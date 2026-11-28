@@ -11,8 +11,13 @@ import { st, useStore, type Item, type Wait } from "../../src/store"
 
 const q = new URLSearchParams(location.search)
 document.documentElement.classList.toggle("dark", q.has("dark") || matchMedia("(prefers-color-scheme: dark)").matches)
-document.documentElement.classList.toggle("font-large", q.has("large"))
-if (q.has("sysmono")) setAppearance({ mono: "system-mono" }); else resetAppearance()
+resetAppearance()
+if (q.has("large") || q.has("sysmono")) {
+  setAppearance({
+    ...(q.has("sysmono") ? { mono: "system-mono" } : {}),
+    ...(q.has("large") ? { typeSizes: { body: "xl", heading: "xl", meta: "xl", code: "xl" } } : {}),
+  })
+}
 if (q.has("en")) void setLang("en")
 const containerW = Number(q.get("container")) || 0
 

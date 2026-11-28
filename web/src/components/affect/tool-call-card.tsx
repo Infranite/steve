@@ -810,8 +810,8 @@ const css = /* css */ `
   box-shadow: inset 0 0 0 0.5px var(--ui-tclc-line);
   color: var(--ui-tclc-muted);
   font-family: var(--ui-tclc-mono);
-  font-size: calc(12px * var(--type-scale, 1));
-  line-height: 20px;
+  font-size: calc(12px * var(--type-scale-code, 1));
+  line-height: calc(20px * var(--type-scale-code, 1));
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   tab-size: 2;

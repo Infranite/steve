@@ -127,13 +127,6 @@
   ],
   "look": [
     {
-      "key": "fontSize",
-      "label": "字号",
-      "values": ["标准", "大"],
-      "def": "标准",
-      "live": true
-    },
-    {
       "key": "reduceMotion",
       "label": "减弱动态效果",
       "values": ["开", "关"],

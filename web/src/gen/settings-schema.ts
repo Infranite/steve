@@ -18,7 +18,6 @@ export const WORKSPACE_SETTINGS_SCHEMA = {
     { key: "quiet", values: ["23:00 – 08:00","22:00 – 09:00","关闭"], def: "23:00 – 08:00", live: false },
   ],
   "look": [
-    { key: "fontSize", values: ["标准","大"], def: "标准", live: true },
     { key: "reduceMotion", values: ["开","关"], def: "关", live: true },
   ],
   "data": [
@@ -40,7 +39,6 @@ export const WORKSPACE_SETTING_DEFAULTS = {
   "quotaWaitMinutes": "10",
   "archDays": "30",
   "quiet": "23:00 – 08:00",
-  "fontSize": "标准",
   "reduceMotion": "关",
   "keepSess": "永久",
   "keepRaw": "7",
@@ -59,7 +57,6 @@ export const WORKSPACE_SETTING_VALUES = {
   "quotaWaitMinutes": ["0","5","10","15","30"],
   "archDays": ["7","30","90","0"],
   "quiet": ["23:00 – 08:00","22:00 – 09:00","关闭"],
-  "fontSize": ["标准","大"],
   "reduceMotion": ["开","关"],
   "keepSess": ["90 天","1 年","永久"],
   "keepRaw": ["7","30","90"],

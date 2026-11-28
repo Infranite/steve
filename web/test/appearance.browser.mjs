@@ -60,12 +60,20 @@ try {
     assert.match(await page.evaluate(() => getComputedStyle(document.body).fontFamily), /^-apple-system/)
     await page.locator('[data-appearance="radius"] [data-seg="rounded"]').click()
     assert.equal(await css(page, "--radius-xl"), "16px")
+    await page.locator('[data-type-size="heading"] [data-seg="xl"]').click()
+    await page.locator('[data-type-size="code"] [data-seg="lg"]').click()
+    assert.equal(await css(page, "--type-scale-heading"), "1.25")
+    assert.equal(await css(page, "--type-scale-code"), "1.125")
     await page.waitForFunction(() => {
       const el = document.querySelector("[data-appearance-preview] .shadow-\\[var\\(--lift\\)\\]")
       return !!el && getComputedStyle(el).borderTopLeftRadius === "16px"
     })
     const card = await page.locator("[data-appearance-preview] .shadow-\\[var\\(--lift\\)\\]").evaluate((el) => getComputedStyle(el).borderTopLeftRadius)
     assert.equal(card, "16px", "rounded-xl reads the variable")
+    const pvHead = await page.locator('[data-appearance-preview] [data-preview-kind="heading"]').evaluate((el) => getComputedStyle(el).fontSize)
+    assert.equal(pvHead, "18.75px", "preview heading follows heading size")
+    const pvCode = await page.locator('[data-appearance-preview] [data-preview-kind="code"]').evaluate((el) => getComputedStyle(el).fontSize)
+    assert.equal(pvCode, "14.0625px", "preview code follows code size")
     if (shots) await page.screenshot({ path: `${shots}/appearance-${theme}.png`, fullPage: true })
 
     /* a reload keeps all of it */
@@ -73,8 +81,13 @@ try {
     await page.locator("[data-appearance-section]").waitFor()
     assert.equal(await css(page, "--primary"), "#6e56cf", `${theme}: the accent survives a reload`)
     assert.equal(await css(page, "--radius-xl"), "16px")
+    assert.equal(await css(page, "--type-scale-heading"), "1.25")
+    assert.equal(await css(page, "--type-scale-code"), "1.125")
     assert.equal(await page.locator('[data-appearance="accent"] [aria-checked="true"]').getAttribute("data-choice"), "violet")
-    assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("steve-appearance"))), { accent: "violet", neutral: "sand", sans: "system", radius: "rounded" })
+    assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("steve-appearance"))), {
+      accent: "violet", neutral: "sand", sans: "system", radius: "rounded",
+      typeSizes: { heading: "xl", code: "lg" },
+    })
 
     /* a theme with a token outside the whitelist is refused and nothing changes; a good one shows up as a choice */
     const r = await page.evaluate(() => {

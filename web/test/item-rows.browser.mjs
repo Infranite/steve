@@ -220,7 +220,8 @@ try {
       const title9999 = r9999?.querySelector("[data-item-title]")
       const projChipP2 = r9999?.querySelector('[data-project-chip="p2"]')
       return {
-        fontLarge: document.documentElement.classList.contains("font-large"),
+        typeSizeBody: document.documentElement.dataset.typeSizeBody,
+        typeSizeMeta: document.documentElement.dataset.typeSizeMeta,
         themeMono: document.documentElement.dataset.themeMono,
         lang: document.documentElement.lang,
         pageOverflow: document.documentElement.scrollWidth > width,
@@ -246,7 +247,8 @@ try {
       }
     }, { tier: c.tier, width: c.width })
 
-    assert.equal(g.fontLarge, true, `${c.name}: html.font-large set`)
+    assert.equal(g.typeSizeBody, "xl", `${c.name}: xl body size set`)
+    assert.equal(g.typeSizeMeta, "xl", `${c.name}: xl meta size set`)
     assert.equal(g.themeMono, "system-mono", `${c.name}: system-mono applied`)
     assert.equal(g.pageOverflow, false, `${c.name}: no page horizontal overflow`)
     assert.ok(g.rowCount >= 14 && g.groupCount >= 5, `${c.name}: multi-group rows rendered`)
@@ -273,5 +275,5 @@ try {
     await page.close()
   }
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["new cycle waiting for your word", "running after take-up", "approval reason and entry", "question entry", "no overflow", "board: four columns as the list groups, counts and filters agree, state words at 1066, opens the item", "1066/390px", "dark/light", "font-large + system-mono multi-group geometry (1280/1066/720/390, zh-CN/en)"] }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["new cycle waiting for your word", "running after take-up", "approval reason and entry", "question entry", "no overflow", "board: four columns as the list groups, counts and filters agree, state words at 1066, opens the item", "1066/390px", "dark/light", "xl typeSizes + system-mono multi-group geometry (1280/1066/720/390, zh-CN/en)"] }))
 } finally { await browser.close() }
