@@ -50,7 +50,7 @@ import { homeTilde } from "@/lib/path"
 import { NativeIdLine } from "@/resume"
 import { ItemStatsRows } from "@/stats/drill"
 import { ACC, accKey, botName, closedSt, setDesignGate, accOf, active, addDep, archive, defaultHarness, deleteItem, depsOpen, doFork, handoff, hm, importSessions, it, itemThread, link, loadLocalSessions, markDone, newItem, patchItem, reassign, rmDep, runtimeName, saveGoal, setAcc, actOnItem, setTags, setKind, kindOf, kindTags, isKind, DOMAIN_CATS, st, star, startItemCycle, supp, tag, tagCatLabel, tagDesc, tagLabel, threadFollow, tm, toast, type Item, type Out, type PlanRound, type Reply } from "@/store"
-import { BotName, closeSheet, Empty, go, Group, ItemNo, KindTag, Meta, openSheet, Page, Row, SectionLabel, Segmented, Status, StatusDot, Tags, ThemeSwitch, Chevron, Panel, Section, Tile } from "@/ui"
+import { BotName, closeSheet, Empty, go, Group, ItemNo, KindTag, Meta, openSheet, Page, Row, SectionLabel, Segmented, Status, StatusDot, Strip, Tags, ThemeSwitch, Chevron, Panel, Section, Tile } from "@/ui"
 import { disambiguateActors, formatActorName, resolveActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { Composer, type ComposerHandle } from "@/composer"
@@ -546,17 +546,6 @@ export function ItemView({ id }: { id: string }) {
     isBlocked: i?.st === "block",
   })
 
-  /* Restore remembered scroll position when returning from a session view */
-  useEffect(() => {
-    if (!i) return
-    const saved = recallItemScroll(i.id)
-    if (saved == null || saved <= 0) return
-    const frame = requestAnimationFrame(() => {
-      if (scroll.current) scroll.current.scrollTop = saved
-    })
-    return () => cancelAnimationFrame(frame)
-  }, [i?.id])
-
   /* the one state the page states: what is happening and whose move it is (item-state.ts) */
   const rootState = i ? itemState(i, work.running) : null
   /* queued supplements show on their comments; the strip above the composer keeps only rows no comment claims */
@@ -584,6 +573,45 @@ export function ItemView({ id }: { id: string }) {
     })
     return out
   }, [i?.tl, queued.byComment])
+  const showWorklog = desktop || mobileTab === "live"
+  const virtualizeWorklog = showWorklog && worklogRows.length > WORKLOG_VIRTUALIZE_THRESHOLD
+
+  /* Restore remembered scroll position once when returning from a session view */
+  const restoredForId = useRef<string | null>(null)
+  useEffect(() => {
+    if (!i || restoredForId.current === i.id) return
+    const saved = recallItemScroll(i.id)
+    if (saved == null || saved <= 0) {
+      restoredForId.current = i.id
+      return
+    }
+    let f1 = 0, f2 = 0
+    f1 = requestAnimationFrame(() => {
+      f2 = requestAnimationFrame(() => {
+        if (scroll.current && scroll.current.scrollHeight > scroll.current.clientHeight) {
+          scroll.current.scrollTop = saved
+          restoredForId.current = i.id
+        }
+      })
+    })
+    return () => {
+      cancelAnimationFrame(f1)
+      cancelAnimationFrame(f2)
+    }
+  }, [i?.id, worklogRows.length])
+
+  /* Persist latest scrollTop on unmount so any navigation out (SessionBlock, rail, etc.) restores cleanly */
+  useEffect(() => {
+    const el = scroll.current
+    if (!i || !el) return
+    let lastTop = el.scrollTop
+    const onScroll = () => { lastTop = el.scrollTop }
+    el.addEventListener("scroll", onScroll, { passive: true })
+    return () => {
+      el.removeEventListener("scroll", onScroll)
+      if (lastTop > 0) rememberItemScroll(i.id, lastTop)
+    }
+  }, [i?.id, virtualizeWorklog])
 
   if (!i) return <Page title={t("views:item.title")} back={["#/items", t("views:items.title")]}><Empty title={t("views:item.notFound")} sub={t("views:item.notFoundSub")} /></Page>
 
@@ -595,8 +623,6 @@ export function ItemView({ id }: { id: string }) {
   const targets = (a && a.st === "run" ? ["auto", "steer", "new"] : ["auto", "new"]) as ("auto" | "steer" | "new")[]
   const qSess = getSession(i.qs ?? "") ?? null
   const qNote = a ? queueNote(qSess) : t("views:item.queueNewSession")
-  const showWorklog = desktop || mobileTab === "live"
-  const virtualizeWorklog = showWorklog && worklogRows.length > WORKLOG_VIRTUALIZE_THRESHOLD
   const over = closedSt(i.st)
   const state = rootState!
 
@@ -711,11 +737,11 @@ export function ItemView({ id }: { id: string }) {
 
   const quick = (
     <div className="flex items-center gap-1.5" data-quick-actions>
-      {!over && i.ss.length > 0 && <Button variant="ghost" size="sm" className="text-muted-foreground max-sm:w-8 max-sm:px-0" aria-label={t("views:item.handoff")} title={t("views:item.handoff")} onClick={() => openSheet("handoff", { item: i.id })} data-quick="handoff"><ArrowRightLeftIcon /><span className="max-sm:sr-only">{t("views:item.handoff")}</span></Button>}
+      {!over && i.ss.length > 0 && <Button variant="ghost" size="sm" className="text-muted-foreground max-sm:w-8 max-sm:gap-0 max-sm:px-0" aria-label={t("views:item.handoff")} title={t("views:item.handoff")} onClick={() => openSheet("handoff", { item: i.id })} data-quick="handoff"><ArrowRightLeftIcon /><span className="max-sm:sr-only">{t("views:item.handoff")}</span></Button>}
       <Button
         variant="ghost"
         size="sm"
-        className="text-muted-foreground max-sm:w-8 max-sm:px-0"
+        className="text-muted-foreground max-sm:w-8 max-sm:gap-0 max-sm:px-0"
         aria-label={pl}
         title={pl}
         disabled={i.st === "prop" || (over && !!i.arch)}
@@ -728,7 +754,7 @@ export function ItemView({ id }: { id: string }) {
       <Button
         variant="outline"
         size="sm"
-        className="max-sm:w-8 max-sm:px-0"
+        className="max-sm:w-8 max-sm:gap-0 max-sm:px-0"
         aria-label={t("views:item.markDone")}
         title={t("views:item.markDone")}
         disabled={over || !st.owner}
@@ -903,30 +929,32 @@ export function ItemView({ id }: { id: string }) {
               {t("views:item.muse.propsChip")}
             </button>
           </div>
-          <div className="flex items-center gap-1 overflow-x-auto border-b border-border/60 pb-2 [scrollbar-width:none]" role="tablist" data-mobile-item-tabs>
-            {mobileTabs.map((tab) => {
-              const on = mobileTab === tab.id
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={on}
-                  aria-label={tab.label}
-                  data-seg={tab.id}
-                  onClick={() => setMobileTab(tab.id)}
-                  className={cn(
-                    "inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 type-footnote transition-colors",
-                    on ? "bg-card font-medium text-foreground shadow-xs ring-1 ring-border/70" : "text-muted-foreground hover:bg-accent/70 hover:text-foreground",
-                  )}
-                >
-                  {tab.icon}
-                  <span>{tab.label}</span>
-                  {tab.badge}
-                </button>
-              )
-            })}
-          </div>
+          <Strip watch={mobileTab}>
+            <div className="flex items-center gap-1 border-b border-border/60 pb-2" role="tablist" data-mobile-item-tabs>
+              {mobileTabs.map((tab) => {
+                const on = mobileTab === tab.id
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={on}
+                    aria-label={tab.label}
+                    data-seg={tab.id}
+                    onClick={() => setMobileTab(tab.id)}
+                    className={cn(
+                      "inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 type-footnote transition-colors",
+                      on ? "bg-card font-medium text-foreground shadow-xs ring-1 ring-border/70" : "text-muted-foreground hover:bg-accent/70 hover:text-foreground",
+                    )}
+                  >
+                    {tab.icon}
+                    <span>{tab.label}</span>
+                    {tab.badge}
+                  </button>
+                )
+              })}
+            </div>
+          </Strip>
         </div>
       )}
 

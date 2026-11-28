@@ -336,6 +336,7 @@ export function GitWorkbenchPane({
                     {onOpenDiffTab && f.patch && (
                       <button
                         type="button"
+                        data-git-open-tab
                         onClick={() => onOpenDiffTab(f.path)}
                         className="hidden shrink-0 cursor-pointer rounded px-1.5 py-0.5 type-footnote text-blue hover:bg-blue/10 sm:inline"
                       >
@@ -403,7 +404,7 @@ export function DiffTabPreview({
 }) {
   const t = useT()
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-3" data-diff-tab={file.path}>
       <div className="flex flex-wrap items-center gap-2 border-b border-border/60 pb-2.5">
         <FileCodeIcon className="size-4 text-blue" />
         <div className="min-w-0 flex-1">
