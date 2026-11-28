@@ -358,3 +358,22 @@ details[open]::details-content { height: auto; }
   [data-session-time] { width: calc(4.75rem * var(--type-scale)); }
   :lang(en) [data-session-time] { width: calc(6.75rem * var(--type-scale)); }
 }
+
+/* Muse live stage: whisper-light Bot hue wash, zero heavy box clutter */
+.steve-muse-stage {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--bot-tint, var(--blue)) 6%, var(--card)) 0%,
+    var(--card) 92px
+  );
+}
+.dark .steve-muse-stage {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--bot-tint, var(--blue)) 11%, var(--card)) 0%,
+    var(--card) 92px
+  );
+}
+.steve-muse-perch {
+  filter: drop-shadow(0 6px 14px color-mix(in srgb, var(--bot-tint, var(--blue)) 18%, transparent));
+}
