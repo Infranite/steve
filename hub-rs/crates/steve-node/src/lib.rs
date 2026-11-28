@@ -5660,12 +5660,16 @@ mod fit_tests {
             .unwrap_err();
         assert_eq!(err.code, Code::Forbidden);
         assert!(err.safe_detail.contains("sandbox"), "{}", err.safe_detail);
+        // HostInfo reports the confinement of runs (`confine`), which the capability-sandbox
+        // override above does not change: Seatbelt on macOS, Bubblewrap where it is installed.
         let host = unsandboxed.host().await.unwrap();
-        assert!(
-            matches!(host.confinement, Some(ConfinementStatus::Unconfined { .. })),
-            "expected Unconfined confinement in HostInfo, got {:?}",
-            host.confinement
-        );
+        let expected = match unsandboxed.0.confine.state() {
+            Ok(backend) => ConfinementStatus::Confined {
+                backend: backend.to_string(),
+            },
+            Err(reason) => ConfinementStatus::Unconfined { reason },
+        };
+        assert_eq!(host.confinement, Some(expected));
         unsandboxed.shutdown().await;
     }
 
