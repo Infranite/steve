@@ -678,6 +678,20 @@ async fn installed_hub_binary_inside_steve_home_runs_workflow_step_under_confine
     let installed_sym = steve_home.join("current/bin/steve-hub");
 
     let sandbox = steve_confine::Sandbox::open(&steve_home, &node_home);
+    if std::env::var_os("STEVE_TEST_REQUIRE_SANDBOX").is_some() {
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            sandbox.state(),
+            Ok("bubblewrap"),
+            "Linux CI must run installed workflow step test under bubblewrap"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            sandbox.state(),
+            Ok("seatbelt"),
+            "macOS CI must run installed workflow step test under Seatbelt"
+        );
+    }
     for bin in [installed_sym, installed_real] {
         let r = StepRunner::with_sandbox(bin.clone(), sandbox.clone());
         let frame = r

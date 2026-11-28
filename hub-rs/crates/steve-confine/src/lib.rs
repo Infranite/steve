@@ -2215,14 +2215,24 @@ async fn pure_compute_executes_binary_inside_steve_home_while_denying_rest_of_ho
     std::os::unix::fs::symlink("releases/0.15.0", steve_home.join("current")).unwrap();
     let sym_prog = steve_home.join("current/bin/step-prog");
 
+    let require_sandbox = std::env::var_os("STEVE_TEST_REQUIRE_SANDBOX").is_some();
     let sandbox = Sandbox::choose(&steve_home, &node_home, Some("1".into()));
     if !sandbox.is_confined() {
+        assert!(
+            !require_sandbox,
+            "STEVE_TEST_REQUIRE_SANDBOX is set, but pure-compute sandbox is unavailable ({:?})",
+            sandbox.state()
+        );
         eprintln!(
             "skipped: pure-compute sandbox unavailable here ({:?})",
             sandbox.state()
         );
         return;
     }
+    #[cfg(target_os = "linux")]
+    assert_eq!(sandbox.state(), Ok("bubblewrap"));
+    #[cfg(target_os = "macos")]
+    assert_eq!(sandbox.state(), Ok("seatbelt"));
 
     let limits = PureComputeLimits::for_wall_time(std::time::Duration::from_secs(5));
     let mut proc = Sandbox::spawn_pure_compute(
