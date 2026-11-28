@@ -400,6 +400,7 @@ export default {
       pokeRunning: "Working through this round — I'll report back as soon as it lands.",
       pokeWaiting: "Waiting on your call before moving forward.",
       pokeDone: "Round wrapped up — details and outputs are ready on the right.",
+      pokeDoneMobile: "Round wrapped up — details and outputs are ready in the tabs above.",
       pokeBlocked: "Waiting for upstream dependencies — standing by until unblocked.",
       enterSession: "Open full conversation",
       pendingDeck: "Needs you",
@@ -408,6 +409,7 @@ export default {
       propsButton: "Item details",
       propsChip: "Details ⓘ",
       hoverDoneSpeech: "Ready to accept? Diffs and outputs are lined up on the right.",
+      hoverDoneSpeechMobile: "Ready to accept? Diffs and outputs are lined up in the tabs above.",
     },
     workbench: {
       summary: "Item summary",
@@ -416,7 +418,9 @@ export default {
       collapse: "Collapse workbench",
       resizeAria: "Resize workbench",
       closeTab: "Close {{title}}",
+      loadFailed: "Failed to load",
       tabs: {
+        summary: "Summary",
         live: "Live",
         session: "Session info",
         plan: "Plan",
@@ -622,6 +626,7 @@ export default {
   },
   session: {
     title: "Conversation",
+    backToItem: "Back to item",
     notFound: "Conversation not found",
     numbered: "Conversation #{{n}}",
     numberedBar: "Conversation #{{n}} · ",

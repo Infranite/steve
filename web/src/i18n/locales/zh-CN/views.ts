@@ -390,6 +390,7 @@ export default {
       pokeRunning: "正在推进当前会话，完成后立刻汇报～",
       pokeWaiting: "有一项需要你拍板，确认后我马上继续～",
       pokeDone: "本轮已收口，细节和产出都整理在右侧啦～",
+      pokeDoneMobile: "本轮已收口，细节和产出都整理在上方标签页啦～",
       pokeBlocked: "前置依赖还没就绪，先省电待命，解除后自动接上～",
       enterSession: "进入完整会话",
       pendingDeck: "待你处理",
@@ -398,6 +399,7 @@ export default {
       propsButton: "属性与详情",
       propsChip: "属性 ⓘ",
       hoverDoneSpeech: "准备验收啦？改动和产出都在右侧整理好啦～",
+      hoverDoneSpeechMobile: "准备验收啦？改动和产出都在上方标签页整理好啦～",
     },
     workbench: {
       summary: "事项摘要",
@@ -406,7 +408,9 @@ export default {
       collapse: "收起工作台",
       resizeAria: "拖拽调整工作台宽度",
       closeTab: "关闭 {{title}}",
+      loadFailed: "加载失败",
       tabs: {
+        summary: "摘要",
         live: "实况",
         session: "会话信息",
         plan: "计划",
@@ -603,6 +607,7 @@ export default {
   },
   session: {
     title: "会话",
+    backToItem: "回到事项",
     notFound: "会话不存在",
     numbered: "会话 #{{n}}",
     numberedBar: "会话 #{{n}} · ",

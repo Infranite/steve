@@ -1,14 +1,16 @@
-import { useMemo, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useState, type ReactNode } from "react"
 import { cn } from "cn"
-import { ArrowDownUpIcon, CheckIcon, CopyIcon, FileCodeIcon, GitBranchIcon, MessageSquarePlusIcon } from "lucide-react"
+import { AlertCircleIcon, ArrowDownUpIcon, CheckIcon, CopyIcon, FileCodeIcon, GitBranchIcon, MessageSquarePlusIcon } from "lucide-react"
 import { CommitTrail, type TrailCommit } from "@/components/affect/commit-trail-clean"
 import { diffWords } from "@/components/affect/inline-diff-clean"
 import { Button } from "@/components/ui/button"
 import type { ItemGitDiffFile, ItemGitResponse } from "@/gen"
 import { useT, lang } from "@/i18n"
-import { filesOf } from "@/session/data"
-import { getTranscript } from "@/data/transcript"
+import { COPY_FEEDBACK_RESET_MS } from "./constants"
+import { aggregateSessionFiles } from "./session-files"
 import type { ComposerRefAttachment } from "./state"
+
+export { aggregateSessionFiles }
 
 export function renderUnifiedDiffLines(patch: string): ReactNode[] {
   const lines = patch.replace(/\n+$/, "").split("\n")
@@ -104,40 +106,22 @@ function inferCommitKind(subject: string): string | undefined {
   return m ? m[1].toLowerCase() : undefined
 }
 
-/** Aggregate edited files across one or more sessions from loaded transcripts as offline/no-repo fallback. */
-export function aggregateSessionFiles(sessionIds: string[]): ItemGitDiffFile[] {
-  const byPath = new Map<string, [number, number]>()
-  for (const sid of sessionIds) {
-    const tr = getTranscript(sid)
-    if (!tr) continue
-    const files = filesOf(tr.turns.flatMap((turn) => turn.ev))
-    for (const [path, added, removed] of files) {
-      const prev = byPath.get(path) ?? [0, 0]
-      prev[0] += added
-      prev[1] += removed
-      byPath.set(path, prev)
-    }
-  }
-  return [...byPath.entries()]
-    .sort((a, b) => b[1][0] + b[1][1] - (a[1][0] + a[1][1]))
-    .map(([path, [added, removed]]) => ({
-      path,
-      status: "modified",
-      added,
-      removed,
-      patch: "",
-      binary: false,
-    }))
-}
-
 export function GitWorkbenchPane({
+  itemId,
   git,
+  loading = false,
+  error = null,
+  onRetry,
   branchFallback,
   sessionIds,
   onOpenDiffTab,
   onAttachRef,
 }: {
+  itemId?: string
   git: ItemGitResponse | null
+  loading?: boolean
+  error?: string | null
+  onRetry?: () => void
   branchFallback?: string
   sessionIds: string[]
   onOpenDiffTab?: (path: string) => void
@@ -149,10 +133,16 @@ export function GitWorkbenchPane({
   const [viewed, setViewed] = useState<string[]>([])
   const [copiedBranch, setCopiedBranch] = useState(false)
 
+  // Reset per-file reviewed checkmarks whenever the user switches to a different item.
+  useEffect(() => {
+    setViewed([])
+  }, [itemId])
+
   const transcriptFallbackFiles = useMemo(() => aggregateSessionFiles(sessionIds), [sessionIds])
   const liveReady = git?.status === "ready"
-  const files = liveReady && git.files.length > 0 ? git.files : transcriptFallbackFiles
-  const usingFallback = !liveReady && transcriptFallbackFiles.length > 0
+  // Distinguish "live git ready & clean" (empty array) from "live git unavailable" (transcript fallback with explicit banner).
+  const files = liveReady ? git.files : !loading && !error ? transcriptFallbackFiles : []
+  const usingFallback = !liveReady && !loading && !error && transcriptFallbackFiles.length > 0
   const branchName = git?.branch ?? branchFallback ?? null
 
   const totalAdd = files.reduce((s, f) => s + f.added, 0)
@@ -177,8 +167,10 @@ export function GitWorkbenchPane({
     [chronoAsc, commitsChrono],
   )
 
+  const gitStateAttr = loading ? "loading" : error ? "error" : git?.status ?? "idle"
+
   return (
-    <div className="flex flex-col gap-3.5" data-workbench-git={git?.status ?? "loading"}>
+    <div className="flex flex-col gap-3.5" data-workbench-git={gitStateAttr}>
       {/* Quiet hairline-separated branch summary — zero heavy boxed card */}
       <div className="border-b border-border/60 pb-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -204,7 +196,7 @@ export function GitWorkbenchPane({
               onClick={() => {
                 navigator.clipboard?.writeText(branchName).catch(() => {})
                 setCopiedBranch(true)
-                window.setTimeout(() => setCopiedBranch(false), 1500)
+                window.setTimeout(() => setCopiedBranch(false), COPY_FEEDBACK_RESET_MS)
               }}
               className="ml-auto inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 type-footnote text-muted-foreground hover:bg-accent hover:text-foreground"
             >
@@ -277,9 +269,30 @@ export function GitWorkbenchPane({
         </div>
       )}
 
-      {sub === "diff" && (
+      {loading && !git && (
+        <div className="py-6 text-center type-callout text-muted-foreground" data-git-loading>
+          {t("common:state.loading")}
+        </div>
+      )}
+
+      {error && !loading && !git && (
+        <div className="flex flex-col items-center gap-2 rounded-lg bg-destructive/6 px-3 py-5 text-center" data-git-error>
+          <div className="inline-flex items-center gap-1.5 type-callout font-medium text-destructive">
+            <AlertCircleIcon className="size-4" />
+            <span>{t("views:item.workbench.loadFailed")}</span>
+          </div>
+          <p className="max-w-full break-words type-footnote text-muted-foreground">{error}</p>
+          {onRetry && (
+            <Button size="sm" variant="outline" onClick={onRetry} data-workbench-retry="git">
+              {t("common:action.retry")}
+            </Button>
+          )}
+        </div>
+      )}
+
+      {!loading && !(error && !git) && sub === "diff" && (
         files.length === 0 ? (
-          <div className="py-6 text-center type-callout text-muted-foreground">
+          <div className="py-6 text-center type-callout text-muted-foreground" data-git-empty={git?.status ?? "no_workspace"}>
             {git
               ? t(`views:item.workbench.git.empty.${git.status === "ready" ? "clean" : git.status}`)
               : t("views:item.workbench.git.empty.no_workspace")}
@@ -360,9 +373,9 @@ export function GitWorkbenchPane({
         )
       )}
 
-      {sub === "commits" && (
+      {!loading && !(error && !git) && sub === "commits" && (
         commitsShown.length === 0 ? (
-          <div className="py-6 text-center type-callout text-muted-foreground">
+          <div className="py-6 text-center type-callout text-muted-foreground" data-git-empty={git?.status ?? "no_workspace"}>
             {git
               ? t(`views:item.workbench.git.empty.${git.status === "ready" ? "clean" : git.status}`)
               : t("views:item.workbench.git.empty.no_workspace")}

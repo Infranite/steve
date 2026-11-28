@@ -3,6 +3,7 @@ import { api } from "@/api"
 import { useHubQuery } from "@/data/use-hub-query"
 import type { ItemGitResponse, ItemWorkflowResponse } from "@/gen"
 import type { Out } from "@/store"
+import { DESKTOP_LG_BREAKPOINT_PX, GIT_QUERY_DEBOUNCE_MS, WORKFLOW_QUERY_DEBOUNCE_MS } from "./constants"
 
 export type WorkbenchPinnedTab = "plan" | "workflow" | "git" | "outputs" | "deps" | "session"
 
@@ -32,7 +33,7 @@ export function useItemWorkflow(itemId: string | null | undefined, revisionKey?:
         return null
       }
     },
-    { enabled: enabled && !!itemId, events: ["item", "work"], debounceMs: 300 },
+    { enabled: enabled && !!itemId, events: ["item", "work"], debounceMs: WORKFLOW_QUERY_DEBOUNCE_MS },
   )
 }
 
@@ -48,11 +49,11 @@ export function useItemGit(itemId: string | null | undefined, revisionKey?: unkn
         return null
       }
     },
-    { enabled: enabled && !!itemId, events: ["item", "work"], debounceMs: 500 },
+    { enabled: enabled && !!itemId, events: ["item", "work"], debounceMs: GIT_QUERY_DEBOUNCE_MS },
   )
 }
 
-export function useDesktopLayout(minWidth = 1024): boolean {
+export function useDesktopLayout(minWidth = DESKTOP_LG_BREAKPOINT_PX): boolean {
   const [wide, setWide] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth >= minWidth : true,
   )

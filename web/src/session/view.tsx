@@ -1,7 +1,7 @@
 import { SessionPermission } from "@/approval"
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { cn } from "cn"
-import { ArrowRightLeftIcon, DownloadIcon, GitBranchIcon, InfoIcon, LockIcon, MoreHorizontalIcon, NetworkIcon, PackageIcon, PanelRightIcon, PencilIcon, SquareIcon, TrashIcon, WorkflowIcon, XIcon } from "lucide-react"
+import { ArrowLeftIcon, ArrowRightLeftIcon, DownloadIcon, GitBranchIcon, InfoIcon, LockIcon, MoreHorizontalIcon, NetworkIcon, PackageIcon, PanelRightIcon, PencilIcon, SquareIcon, TrashIcon, WorkflowIcon, XIcon } from "lucide-react"
 import { api, type RAnnotation } from "@/api"
 import { stats, type SessionTotals } from "@/api/stats"
 import type { HeroCue } from "@/bus"
@@ -22,19 +22,27 @@ import { readFullTranscript, useTranscriptSelector } from "@/data/transcript"
 import { activeSubtasksOf, autoModeWarningOf, type ActiveSubtask, type AutoModeClassifierWarning } from "@/data/transcript-model"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { useT } from "@/i18n"
-import { DepsWorkbenchPane } from "@/item-workbench/deps-pane"
-import { GitWorkbenchPane } from "@/item-workbench/git-pane"
-import { EmbeddedOutputPreview, OutputsWorkbenchPane } from "@/item-workbench/outputs-pane"
+import {
+  COMPOSER_REF_FOCUS_DELAY_MS,
+  DESKTOP_XL_BREAKPOINT_PX,
+  MUSE_POKE_DISMISS_MS,
+  SESSION_RAIL_WIDTH_PX,
+  SHEET_CLOSE_FOCUS_DELAY_MS,
+  WORKBENCH_PANE_DEFAULT_PCT,
+  WORKBENCH_PANE_MAX_PCT,
+  WORKBENCH_PANE_MIN_PCT,
+  WORKBENCH_STREAM_DEFAULT_PCT,
+  WORKBENCH_STREAM_MAX_PCT,
+  WORKBENCH_STREAM_MIN_PCT,
+} from "@/item-workbench/constants"
 import { useDesktopLayout, useItemGit, useItemWorkflow, useWorkbenchState, type ComposerRefAttachment, type WorkbenchPinnedTab } from "@/item-workbench/state"
-import { RightWorkbench } from "@/item-workbench/workbench"
-import { WorkflowWorkbenchPane } from "@/item-workbench/workflow-pane"
 import { lazyView } from "@/lazy"
 import { queueNote, QueueStrip } from "@/queue"
 import { useHubQuery } from "@/data/use-hub-query"
 import { Robot } from "@/robot"
 import { fmtPct, fmtUsage, fmtUsageCost, fmtUsd } from "@/stats/format"
-import { botName, closedSt, getItem, getItems, getSession, hm, interrupt, sessPatch, sessRemove, sessSend, st, toast, useItem, useItemDetail, useSessionQueue, type Out, type Sess, useDeviceInventory } from "@/store"
-import { Empty, go, openSheet, Page, PANEL_W, Status, StatusDot } from "@/ui"
+import { botName, closedSt, getItem, getItems, getSession, hm, interrupt, sessPatch, sessRemove, sessSend, st, toast, useItem, useItemDetail, useSessionQueue, type Item, type Out, type Sess, useDeviceInventory } from "@/store"
+import { Empty, go, openSheet, Page, Status, StatusDot } from "@/ui"
 import { Composer, type ComposerHandle } from "@/composer"
 import { formatEffortMapping } from "@/effort-picker"
 import { AutoModeClassifierAlert, RunBar, Transcript } from "@/thread/transcript"
@@ -42,6 +50,12 @@ import { ProjectChip } from "@/view-shared"
 
 const SessionPanel = lazyView(() => import("@/session/panel").then((m) => ({ default: m.SessionPanel })))
 const ItemDebugDialog = lazyView(() => import("@/debug-panel").then((m) => ({ default: m.ItemDebugDialog })))
+const RightWorkbench = lazyView(() => import("@/item-workbench/workbench").then((m) => ({ default: m.RightWorkbench })))
+const WorkflowWorkbenchPane = lazyView(() => import("@/item-workbench/workflow-pane").then((m) => ({ default: m.WorkflowWorkbenchPane })))
+const GitWorkbenchPane = lazyView(() => import("@/item-workbench/git-pane").then((m) => ({ default: m.GitWorkbenchPane })))
+const OutputsWorkbenchPane = lazyView(() => import("@/item-workbench/outputs-pane").then((m) => ({ default: m.OutputsWorkbenchPane })))
+const EmbeddedOutputPreview = lazyView(() => import("@/item-workbench/outputs-pane").then((m) => ({ default: m.EmbeddedOutputPreview })))
+const DepsWorkbenchPane = lazyView(() => import("@/item-workbench/deps-pane").then((m) => ({ default: m.DepsWorkbenchPane })))
 
 function activeSubtasksEqual(a: ActiveSubtask[], b: ActiveSubtask[]): boolean {
   if (a.length !== b.length) return false
@@ -91,8 +105,6 @@ function SessionAutoModeWarning({ k, harness }: { k: string; harness?: string })
   return <AutoModeClassifierAlert warning={warning} harnessFallback={harness} className="mb-2" />
 }
 
-const SESSION_POKE_MS = 3000
-
 function sessionStateToCue(stVal: Sess["st"]): HeroCue {
   if (stVal === "run") return "think"
   if (stVal === "wait") return "inspect"
@@ -102,15 +114,18 @@ function sessionStateToCue(stVal: Sess["st"]): HeroCue {
 
 /**
  * Quiet, single-mascot Muse header at the top of SessionView.
- * Renders the ONLY live mascot on the session page (powered by Steve's shared
- * MascotScheduler clock) — assistant turns in <Transcript> render zero mascots.
+ * - Includes an explicit, touch-friendly "回到事项 · <ID> <Title>" back link when linked to an item.
+ * - Renders the ONLY live mascot on the session page (powered by Steve's shared
+ *   MascotScheduler clock) — assistant turns in <Transcript> render zero mascots.
  */
 function SessionMuseHeader({
   s,
+  item,
   siblingIds,
   phone,
 }: {
   s: Sess
+  item: Item | null
   siblingIds: string[]
   phone: boolean
 }) {
@@ -129,7 +144,7 @@ function SessionMuseHeader({
     if (timer.current != null) window.clearTimeout(timer.current)
   }, [])
 
-  if (s.ro) return null
+  if (s.ro && !item) return null
 
   const poke = () => {
     const msg =
@@ -138,7 +153,7 @@ function SessionMuseHeader({
         : s.st === "wait"
           ? t("views:item.muse.pokeWaiting")
           : s.st === "ended"
-            ? t("views:item.muse.pokeDone")
+            ? t(phone ? "views:item.muse.pokeDoneMobile" : "views:item.muse.pokeDone")
             : t("views:item.muse.pokeDefault")
     setPokeMsg(msg)
     setPokeCue(s.st === "ended" ? "love" : "affirm")
@@ -147,67 +162,85 @@ function SessionMuseHeader({
       setPokeMsg(null)
       setPokeCue(null)
       timer.current = null
-    }, SESSION_POKE_MS)
+    }, MUSE_POKE_DISMISS_MS)
   }
 
   return (
     <div
-      className="mb-5 flex flex-wrap items-center gap-3 border-b border-border/55 pb-4"
+      className="mb-5 flex flex-col gap-3 border-b border-border/55 pb-4"
       data-session-muse-header
     >
-      <button
-        type="button"
-        onClick={poke}
-        aria-label={t("views:item.muse.pokeTitle", { bot: botName(botId) })}
-        title={t("views:item.muse.pokeTitle", { bot: botName(botId) })}
-        data-muse-mascot="session"
-        data-muse-poke
-        className="steve-muse-perch shrink-0 cursor-pointer rounded-full outline-none transition-transform duration-180 hover:scale-[1.04] active:scale-95 focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        <Robot k={botId} size={phone ? 44 : 52} live cue={pokeCue ?? sessionStateToCue(s.st)} listenGlobalCue={false} />
-      </button>
+      {item && (
+        <a
+          href={"#/items/" + item.id}
+          title={`${item.id} · ${item.t}`}
+          data-session-back-item={item.id}
+          className="inline-flex min-h-9 max-w-full items-center gap-2 self-start rounded-lg border border-border/60 bg-muted/45 px-3 py-1.5 type-footnote text-foreground transition-colors hover:bg-accent active:bg-accent/80"
+        >
+          <ArrowLeftIcon className="size-3.5 shrink-0 text-blue" />
+          <span className="shrink-0 font-medium text-blue">{t("views:session.backToItem")}</span>
+          <span className="shrink-0 font-mono tabular-nums text-muted-foreground">{item.id}</span>
+          <span className="min-w-0 truncate text-foreground/90">{item.t}</span>
+        </a>
+      )}
 
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="type-headline text-foreground">{botName(botId)}</span>
-          {s.n > 0 && <span className="font-mono type-footnote text-tertiary">#{s.n}</span>}
-          <Status s={s.st} sess />
-        </div>
-        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 type-footnote text-muted-foreground">
-          <HarnessMark harness={s.harness ?? s.h} className="size-3.5 shrink-0" />
-          <span className="truncate">{hm(s)}</span>
-        </div>
-        {pokeMsg && (
-          <p className="mt-1 inline-block rounded-lg bg-blue/8 px-2.5 py-0.5 type-footnote text-foreground/90 anim-in" data-muse-speech>
-            {pokeMsg}
-          </p>
-        )}
-      </div>
+      {!s.ro && (
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={poke}
+            aria-label={t("views:item.muse.pokeTitle", { bot: botName(botId) })}
+            title={t("views:item.muse.pokeTitle", { bot: botName(botId) })}
+            data-muse-mascot="session"
+            data-muse-poke
+            className="steve-muse-perch shrink-0 cursor-pointer rounded-full outline-none transition-transform duration-180 hover:scale-[1.04] active:scale-95 focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <Robot k={botId} size={phone ? 44 : 52} live cue={pokeCue ?? sessionStateToCue(s.st)} listenGlobalCue={false} />
+          </button>
 
-      {siblingIds.length > 1 && (
-        <div className="flex flex-wrap items-center gap-1" data-session-siblings>
-          {siblingIds.map((sid) => {
-            const sib = getSession(sid)
-            if (!sib) return null
-            const on = sid === s.id
-            return (
-              <button
-                key={sid}
-                type="button"
-                onClick={() => !on && go("#/sessions/" + sid)}
-                data-sibling-session={sid}
-                className={cn(
-                  "inline-flex h-6 cursor-pointer items-center gap-1 rounded-full px-2 font-mono type-footnote transition-colors",
-                  on
-                    ? "bg-blue/12 font-medium text-blue"
-                    : "bg-muted/70 text-muted-foreground hover:bg-accent hover:text-foreground",
-                )}
-              >
-                <StatusDot s={sib.st} />
-                <span>#{sib.n}</span>
-              </button>
-            )
-          })}
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="type-headline text-foreground">{botName(botId)}</span>
+              {s.n > 0 && <span className="font-mono type-footnote text-tertiary">#{s.n}</span>}
+              <Status s={s.st} sess />
+            </div>
+            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 type-footnote text-muted-foreground">
+              <HarnessMark harness={s.harness ?? s.h} className="size-3.5 shrink-0" />
+              <span className="truncate">{hm(s)}</span>
+            </div>
+            {pokeMsg && (
+              <p className="mt-1 inline-block rounded-lg bg-blue/8 px-2.5 py-0.5 type-footnote text-foreground/90 anim-in" data-muse-speech>
+                {pokeMsg}
+              </p>
+            )}
+          </div>
+
+          {siblingIds.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1" data-session-siblings>
+              {siblingIds.map((sid) => {
+                const sib = getSession(sid)
+                if (!sib) return null
+                const on = sid === s.id
+                return (
+                  <button
+                    key={sid}
+                    type="button"
+                    onClick={() => !on && go("#/sessions/" + sid)}
+                    data-sibling-session={sid}
+                    className={cn(
+                      "inline-flex h-6 cursor-pointer items-center gap-1 rounded-full px-2 font-mono type-footnote transition-colors",
+                      on
+                        ? "bg-blue/12 font-medium text-blue"
+                        : "bg-muted/70 text-muted-foreground hover:bg-accent hover:text-foreground",
+                    )}
+                  >
+                    <StatusDot s={sib.st} />
+                    <span>#{sib.n}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -224,7 +257,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
   const [composerRef, setComposerRef] = useState<ComposerRefAttachment | null>(null)
   const [debugOpen, setDebugOpen] = useState(false)
   const phone = useIsMobile()
-  const wideXl = useDesktopLayout(1280)
+  const wideXl = useDesktopLayout(DESKTOP_XL_BREAKPOINT_PX)
   const composer = useRef<ComposerHandle | null>(null)
   const totalsResult = useHubQuery(["stats", "session", k, !!s, s?.st === "run" ? 0 : s?.at], () => (s ? stats.session(k) : Promise.resolve(null)), { events: ["stats"], debounceMs: 200, live: !!s })
   const totals = totalsResult.data ?? undefined
@@ -269,7 +302,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
   const handleAttachRef = (ref: ComposerRefAttachment) => {
     setComposerRef(ref)
     if (infoOpen) setInfoOpen(false)
-    window.setTimeout(() => composer.current?.focus(), 60)
+    window.setTimeout(() => composer.current?.focus(), COMPOSER_REF_FOCUS_DELAY_MS)
   }
 
   const exportMd = async () => {
@@ -376,7 +409,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
         </div></div>
       }>
       <div className="pt-5">
-        <SessionMuseHeader s={s} siblingIds={siblingIds} phone={phone} />
+        <SessionMuseHeader s={s} item={i} siblingIds={siblingIds} phone={phone} />
         <Transcript k={k} scroll={scroller} />
         <SessionCards k={k} />
       </div>
@@ -397,71 +430,107 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
 
   return (
     <div className="flex h-full min-h-0">
-      {wideXl && wb.workbenchOpen ? (
-        <ResizablePanelGroup direction="horizontal" className="h-full min-h-0 flex-1">
-          <ResizablePanel id="session-stream" defaultSize={54} minSize={34} maxSize={72} className="min-h-0 min-w-0">
-            {sessionPage}
-          </ResizablePanel>
-          <ResizableHandle withHandle aria-label={t("views:item.workbench.resizeAria")} />
-          <ResizablePanel id="session-workbench" defaultSize={46} minSize={28} maxSize={66} className="min-h-0 min-w-0" data-session-panel>
-            <RightWorkbench
-              view="session"
-              item={i}
-              dependents={dependents}
-              activeSessionId={k}
-              activeTab={wb.activeTab}
-              onSelectTab={wb.setActiveTab}
-              openTabs={wb.openTabs}
-              onOpenOutputTab={wb.openOutputTab}
-              onOpenDiffTab={wb.openDiffTab}
-              onCloseTab={wb.closeTab}
-              onSelectSession={(sid) => go("#/sessions/" + sid)}
-              onAttachRef={handleAttachRef}
-              onReviewOutput={() => { wb.closeTab(wb.activeTab); window.setTimeout(() => composer.current?.focus(), 120) }}
-              workflow={wfData}
-              workflowLoading={wfQuery.loading}
-              git={gitData}
-              sessionPanelSlot={!infoOpen ? <SessionPanel k={k} tot={totals} /> : null}
-              onCollapse={() => wb.setWorkbenchOpen(false)}
-            />
-          </ResizablePanel>
-        </ResizablePanelGroup>
-      ) : (
-        <>
-          <div className="min-w-0 flex-1">{sessionPage}</div>
-          {/* Quiet borderless default rail (keeps exact centered reading column + zero cards in [data-session-panel-body]) */}
-          <aside className={cn("hidden shrink-0 flex-col border-l border-sidebar-border bg-sidebar xl:flex", PANEL_W)} data-session-panel>
-            <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-sidebar-border px-4" data-session-panel-head>
-              <span className="truncate type-headline">{t("views:session.info")}</span>
-              <div className="flex items-center gap-0.5" role="tablist">
-                {([
-                  ["git", t("views:item.workbench.tabs.git")],
-                  ...(i
-                    ? ([
-                        ["outputs", t("views:item.workbench.tabs.outputs")],
-                        ["workflow", t("views:item.workbench.tabs.workflow")],
-                      ] as const)
-                    : []),
-                ] as const).map(([tabId, label]) => (
-                  <button
-                    key={tabId}
-                    type="button"
-                    role="tab"
-                    aria-selected={false}
-                    aria-label={label}
-                    onClick={() => wb.focusPinnedTab(tabId)}
-                    data-session-rail-tab={tabId}
-                    className="cursor-pointer rounded-md px-1.5 py-0.5 type-footnote text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-8 pt-5" data-session-panel-scroll>{!infoOpen && <SessionPanel k={k} tot={totals} />}</div>
-          </aside>
-        </>
-      )}
+      {/* B1: keep `sessionPage` permanently anchored at child index 0 inside one stable ResizablePanelGroup
+          so toggling the workbench never unmounts `<Transcript>` or resets scroll. */}
+      <ResizablePanelGroup direction="horizontal" className="h-full min-h-0 flex-1">
+        <ResizablePanel
+          key="stream"
+          id="session-stream"
+          defaultSize={WORKBENCH_STREAM_DEFAULT_PCT}
+          minSize={WORKBENCH_STREAM_MIN_PCT}
+          maxSize={WORKBENCH_STREAM_MAX_PCT}
+          className="min-h-0 min-w-0"
+          style={!wideXl || !wb.workbenchOpen ? { flex: "1 1 0px" } : undefined}
+        >
+          {sessionPage}
+        </ResizablePanel>
+        {wideXl && wb.workbenchOpen ? (
+          <ResizableHandle key="handle" withHandle aria-label={t("views:item.workbench.resizeAria")} />
+        ) : null}
+        <ResizablePanel
+          key="workbench"
+          id="session-workbench"
+          defaultSize={WORKBENCH_PANE_DEFAULT_PCT}
+          minSize={WORKBENCH_PANE_MIN_PCT}
+          maxSize={WORKBENCH_PANE_MAX_PCT}
+          className={cn(
+            "min-h-0 min-w-0",
+            !wideXl ? "hidden" : !wb.workbenchOpen && "flex flex-col border-l border-sidebar-border bg-sidebar",
+          )}
+          style={!wideXl ? { flex: "0 0 0px" } : !wb.workbenchOpen ? { flex: `0 0 ${SESSION_RAIL_WIDTH_PX}px` } : undefined}
+          data-session-panel={wideXl ? "" : undefined}
+        >
+          {wideXl && (
+            wb.workbenchOpen ? (
+              <RightWorkbench
+                view="session"
+                item={i}
+                dependents={dependents}
+                activeSessionId={k}
+                activeTab={wb.activeTab}
+                onSelectTab={wb.setActiveTab}
+                openTabs={wb.openTabs}
+                onOpenOutputTab={wb.openOutputTab}
+                onOpenDiffTab={wb.openDiffTab}
+                onCloseTab={wb.closeTab}
+                onSelectSession={(sid) => go("#/sessions/" + sid)}
+                onAttachRef={handleAttachRef}
+                onReviewOutput={() => { wb.closeTab(wb.activeTab); window.setTimeout(() => composer.current?.focus(), SHEET_CLOSE_FOCUS_DELAY_MS) }}
+                workflow={wfData}
+                workflowLoading={wfQuery.loading}
+                workflowError={wfQuery.error?.message ?? null}
+                onRetryWorkflow={() => void wfQuery.reload()}
+                git={gitData}
+                gitLoading={gitQuery.loading}
+                gitError={gitQuery.error?.message ?? null}
+                onRetryGit={() => void gitQuery.reload()}
+                sessionPanelSlot={!infoOpen ? <SessionPanel k={k} tot={totals} /> : null}
+                onCollapse={() => wb.setWorkbenchOpen(false)}
+              />
+            ) : (
+              <>
+                <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-sidebar-border px-4" data-session-panel-head>
+                  <div className="flex min-w-0 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={true}
+                      aria-label={t("views:session.info")}
+                      data-session-rail-tab="session"
+                      className="shrink-0 rounded-md bg-accent/80 px-1.5 py-0.5 type-footnote font-medium text-foreground"
+                    >
+                      {t("views:session.info")}
+                    </button>
+                    {([
+                      ["git", t("views:item.workbench.tabs.git")],
+                      ...(i
+                        ? ([
+                            ["outputs", t("views:item.workbench.tabs.outputs")],
+                            ["workflow", t("views:item.workbench.tabs.workflow")],
+                          ] as const)
+                        : []),
+                    ] as const).map(([tabId, label]) => (
+                      <button
+                        key={tabId}
+                        type="button"
+                        role="tab"
+                        aria-selected={false}
+                        aria-label={label}
+                        onClick={() => wb.focusPinnedTab(tabId)}
+                        data-session-rail-tab={tabId}
+                        className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 type-footnote text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-8 pt-5" data-session-panel-scroll>{!infoOpen && <SessionPanel k={k} tot={totals} />}</div>
+              </>
+            )
+          )}
+        </ResizablePanel>
+      </ResizablePanelGroup>
 
       {debugOpen && s.item && <ItemDebugDialog item={s.item} session={k} onClose={() => setDebugOpen(false)} />}
 
@@ -500,16 +569,25 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
                   out={sheetPreview.o}
                   focus={sheetPreview.focus}
                   onOpenOther={(o, focus) => setSheetPreview({ o, focus })}
-                  onReview={() => { setSheetPreview(null); setInfoOpen(false); window.setTimeout(() => composer.current?.focus(), 120) }}
+                  onReview={() => { setSheetPreview(null); setInfoOpen(false); window.setTimeout(() => composer.current?.focus(), SHEET_CLOSE_FOCUS_DELAY_MS) }}
                 />
               ) : sheetTab === "session" ? (
                 <SessionPanel k={k} tot={totals} />
               ) : sheetTab === "git" ? (
-                <GitWorkbenchPane git={gitData} branchFallback={i?.branch ?? undefined} sessionIds={i?.ss ?? [k]} onAttachRef={handleAttachRef} />
+                <GitWorkbenchPane
+                  itemId={i?.id ?? k}
+                  git={gitData}
+                  loading={gitQuery.loading}
+                  error={gitQuery.error?.message ?? null}
+                  onRetry={() => void gitQuery.reload()}
+                  branchFallback={i?.branch ?? undefined}
+                  sessionIds={i?.ss ?? [k]}
+                  onAttachRef={handleAttachRef}
+                />
               ) : sheetTab === "outputs" && i ? (
                 <OutputsWorkbenchPane outs={i.outs} anns={i.anns as RAnnotation[]} onOpenOutput={(o) => setSheetPreview({ o })} />
               ) : sheetTab === "workflow" ? (
-                <WorkflowWorkbenchPane run={wfData?.run ?? null} loading={wfQuery.loading} />
+                <WorkflowWorkbenchPane run={wfData?.run ?? null} loading={wfQuery.loading} error={wfQuery.error?.message ?? null} onRetry={() => void wfQuery.reload()} />
               ) : sheetTab === "deps" && i ? (
                 <DepsWorkbenchPane item={i} dependents={dependents} />
               ) : null

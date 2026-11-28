@@ -26,9 +26,7 @@ import { DecisionCard } from "@/thread/decision-card"
 import { clip } from "@/thread/topics"
 import { RunBar } from "@/thread/transcript"
 import { RelNote, StatusDot } from "@/ui"
-
-const POKE_DISMISS_MS = 3200
-const HOVER_CUE_RESET_MS = 1800
+import { MUSE_POKE_DISMISS_MS } from "./constants"
 
 export type ItemConfirmAction =
   | { kind: "pause" }
@@ -246,7 +244,7 @@ export function MuseItemStage({
         : state.kind === "asking" || state.kind === "proposed"
           ? t("views:item.muse.pokeWaiting")
           : state.kind === "done"
-            ? t("views:item.muse.pokeDone")
+            ? t(phone ? "views:item.muse.pokeDoneMobile" : "views:item.muse.pokeDone")
             : state.kind === "blocked"
               ? t("views:item.muse.pokeBlocked")
               : t("views:item.muse.pokeDefault")
@@ -257,10 +255,10 @@ export function MuseItemStage({
       setPokeSpeech(null)
       setPokeCue(null)
       pokeTimer.current = null
-    }, Math.max(POKE_DISMISS_MS, HOVER_CUE_RESET_MS))
+    }, MUSE_POKE_DISMISS_MS)
   }
 
-  const speechText = pokeSpeech ?? (hoverDone ? t("views:item.muse.hoverDoneSpeech") : null)
+  const speechText = pokeSpeech ?? (hoverDone ? t(phone ? "views:item.muse.hoverDoneSpeechMobile" : "views:item.muse.hoverDoneSpeech") : null)
   const mascotSize = phone ? 52 : 64
 
   return (

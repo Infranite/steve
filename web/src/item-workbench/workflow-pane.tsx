@@ -1,8 +1,9 @@
 import { useMemo, useState } from "react"
 import { cn } from "cn"
-import { ShieldCheckIcon, WorkflowIcon } from "lucide-react"
+import { AlertCircleIcon, ShieldCheckIcon, WorkflowIcon } from "lucide-react"
 import { AgentLoop, type LoopBack, type LoopStep } from "@/components/affect/agent-loop-clean"
 import { AgentMetroMap, type MetroLine, type MetroStation } from "@/components/affect/agent-metro-map-clean"
+import { Button } from "@/components/ui/button"
 import type { ItemWorkflowCall, ItemWorkflowRun } from "@/gen"
 import { useT } from "@/i18n"
 import { lookOf, Robot } from "@/robot"
@@ -19,9 +20,13 @@ function callLabel(c: ItemWorkflowCall): string {
 export function WorkflowWorkbenchPane({
   run,
   loading = false,
+  error = null,
+  onRetry,
 }: {
   run: ItemWorkflowRun | null
   loading?: boolean
+  error?: string | null
+  onRetry?: () => void
 }) {
   const t = useT()
   const [mode, setMode] = useState<"metro" | "loop">("metro")
@@ -185,13 +190,32 @@ export function WorkflowWorkbenchPane({
   }, [attemptsByCall, run])
 
   if (!run) {
+    if (error && !loading) {
+      return (
+        <div className="flex flex-col items-center gap-2 py-8 text-center" data-workbench-workflow-error>
+          <Empty
+            compact
+            icon={<AlertCircleIcon className="size-4 text-destructive" />}
+            title={t("views:item.workbench.loadFailed")}
+            sub={error}
+          />
+          {onRetry && (
+            <Button size="sm" variant="outline" onClick={onRetry} data-workbench-retry="workflow">
+              {t("common:action.retry")}
+            </Button>
+          )}
+        </div>
+      )
+    }
     return (
-      <Empty
-        compact
-        icon={<WorkflowIcon className="size-4" />}
-        title={loading ? t("common:state.loading") : t("views:item.workbench.workflow.emptyTitle")}
-        sub={loading ? undefined : t("views:item.workbench.workflow.emptySub")}
-      />
+      <div data-workbench-workflow-state={loading ? "loading" : "empty"}>
+        <Empty
+          compact
+          icon={<WorkflowIcon className="size-4" />}
+          title={loading ? t("common:state.loading") : t("views:item.workbench.workflow.emptyTitle")}
+          sub={loading ? undefined : t("views:item.workbench.workflow.emptySub")}
+        />
+      </div>
     )
   }
 

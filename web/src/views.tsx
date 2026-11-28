@@ -36,20 +36,27 @@ import { EffortPicker } from "@/effort-picker"
 import type { ReasoningEffort } from "@/gen"
 import { RuntimeAvailability, RuntimePermissionNotice, RuntimeSelect, RuntimeSetupLink } from "@/runtime-access"
 import { AnnRefs } from "@/annotate"
-import { DepsWorkbenchPane } from "@/item-workbench/deps-pane"
-import { GitWorkbenchPane } from "@/item-workbench/git-pane"
+import {
+  COMPOSER_REF_FOCUS_DELAY_MS,
+  DESKTOP_LG_BREAKPOINT_PX,
+  REVIEW_CLOSE_FOCUS_DELAY_MS,
+  SUMMARY_RAIL_WIDTH_PX,
+  WORKBENCH_PANE_DEFAULT_PCT,
+  WORKBENCH_PANE_MAX_PCT,
+  WORKBENCH_PANE_MIN_PCT,
+  WORKBENCH_STREAM_DEFAULT_PCT,
+  WORKBENCH_STREAM_MAX_PCT,
+  WORKBENCH_STREAM_MIN_PCT,
+} from "@/item-workbench/constants"
 import { ClosedItemCycleComposer, ItemActionConfirmDialog, MuseItemStage, type ItemConfirmAction } from "@/item-workbench/muse-stage"
-import { EmbeddedOutputPreview, OutputsWorkbenchPane } from "@/item-workbench/outputs-pane"
 import { recallItemScroll, rememberItemScroll } from "@/item-workbench/scroll-memory"
 import { useDesktopLayout, useItemGit, useItemWorkflow, useWorkbenchState, type ComposerRefAttachment } from "@/item-workbench/state"
-import { CollapsedSummaryRail, RightWorkbench } from "@/item-workbench/workbench"
-import { WorkflowWorkbenchPane } from "@/item-workbench/workflow-pane"
 import { ItemPeopleProp } from "@/people/item-people"
 import { QueuedComment, queuedComments, queueNote, QueueStrip } from "@/queue"
 import { homeTilde } from "@/lib/path"
 import { NativeIdLine } from "@/resume"
 import { ItemStatsRows } from "@/stats/drill"
-import { ACC, accKey, botName, closedSt, setDesignGate, accOf, active, addDep, archive, defaultHarness, deleteItem, depsOpen, doFork, handoff, hm, importSessions, it, itemThread, link, loadLocalSessions, markDone, newItem, patchItem, reassign, rmDep, runtimeName, saveGoal, setAcc, actOnItem, setTags, setKind, kindOf, kindTags, isKind, DOMAIN_CATS, st, star, startItemCycle, supp, tag, tagCatLabel, tagDesc, tagLabel, threadFollow, tm, toast, type Item, type Out, type PlanRound, type Reply } from "@/store"
+import { ACC, accKey, botName, closedSt, setDesignGate, accOf, active, addDep, archive, defaultHarness, deleteItem, depsOpen, doFork, handoff, hm, importSessions, it, itemThread, link, loadLocalSessions, markDone, newItem, patchItem, reassign, rmDep, runtimeName, saveGoal, setAcc, actOnItem, setTags, setKind, kindOf, kindTags, isKind, DOMAIN_CATS, st, star, startItemCycle, supp, tag, tagCatLabel, tagDesc, tagLabel, threadFollow, tm, toast, type Item, type Out, type Reply } from "@/store"
 import { BotName, closeSheet, Empty, go, Group, ItemNo, KindTag, Meta, openSheet, Page, Row, SectionLabel, Segmented, Status, StatusDot, Strip, Tags, ThemeSwitch, Chevron, Panel, Section, Tile } from "@/ui"
 import { disambiguateActors, formatActorName, resolveActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
@@ -59,11 +66,19 @@ import { ChoiceCards, dueLabel, ProjectChip, Select } from "@/view-shared"
 import { cn } from "cn"
 import { t as tr, useT } from "@/i18n"
 import { dayHeading, hm as clock, num } from "@/i18n/format"
-import { ArchiveIcon, ArrowRightLeftIcon, BanIcon, BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, CheckIcon, ChevronRightIcon, CircleCheckIcon, ContactRoundIcon, CopyIcon, FolderIcon, GitBranchIcon, GitPullRequestIcon, InfoIcon, KeyRoundIcon, LinkIcon, ListIcon, LockIcon, MailIcon, MessageSquareIcon, MessagesSquareIcon, MinusIcon, MoreHorizontalIcon, NetworkIcon, PackageIcon, PanelRightIcon, PauseIcon, PlayIcon, PlugIcon, PlusIcon, RadioIcon, RotateCcwIcon, SettingsIcon, SquareTerminalIcon, StarIcon, TrashIcon, XIcon, ZapIcon, BlocksIcon, UploadIcon, NewspaperIcon, WorkflowIcon } from "lucide-react"
+import { ArchiveIcon, ArrowRightLeftIcon, BanIcon, BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, ChevronRightIcon, CircleCheckIcon, ContactRoundIcon, CopyIcon, FolderIcon, GitBranchIcon, GitPullRequestIcon, KeyRoundIcon, LinkIcon, ListIcon, LockIcon, MailIcon, MessageSquareIcon, MessagesSquareIcon, MoreHorizontalIcon, NetworkIcon, PackageIcon, PanelRightIcon, PauseIcon, PlayIcon, PlugIcon, PlusIcon, RadioIcon, RotateCcwIcon, SettingsIcon, SquareTerminalIcon, StarIcon, TrashIcon, XIcon, ZapIcon, BlocksIcon, UploadIcon, NewspaperIcon, WorkflowIcon } from "lucide-react"
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 export { ChoiceCards,ItemRowExport,Select } from "@/view-shared"
 const RelationGraph = lazyView(() => import("@/graph").then((m) => ({ default: m.RelationGraph })))
 const GraphLegend = lazyView(() => import("@/graph").then((m) => ({ default: m.GraphLegend })))
+const CollapsedSummaryRail = lazyView(() => import("@/item-workbench/summary-rail").then((m) => ({ default: m.CollapsedSummaryRail })))
+const RightWorkbench = lazyView(() => import("@/item-workbench/workbench").then((m) => ({ default: m.RightWorkbench })))
+const ItemPlanView = lazyView(() => import("@/item-workbench/plan-pane").then((m) => ({ default: m.ItemPlanView })))
+const WorkflowWorkbenchPane = lazyView(() => import("@/item-workbench/workflow-pane").then((m) => ({ default: m.WorkflowWorkbenchPane })))
+const GitWorkbenchPane = lazyView(() => import("@/item-workbench/git-pane").then((m) => ({ default: m.GitWorkbenchPane })))
+const OutputsWorkbenchPane = lazyView(() => import("@/item-workbench/outputs-pane").then((m) => ({ default: m.OutputsWorkbenchPane })))
+const EmbeddedOutputPreview = lazyView(() => import("@/item-workbench/outputs-pane").then((m) => ({ default: m.EmbeddedOutputPreview })))
+const DepsWorkbenchPane = lazyView(() => import("@/item-workbench/deps-pane").then((m) => ({ default: m.DepsWorkbenchPane })))
 
 /* priority is stored as these Chinese values; only its labels are translated (due presets: dueLabel in view-shared; acceptance modes: ACC in the store) */
 const PRI_LABEL = { 高: "views:item.priHigh", 中: "views:item.priMid", 低: "views:item.priLow" } as const
@@ -240,13 +255,13 @@ export function LinkDialog({ k }: { k: string }) {
   )
 }
 /* ═════════ 事项详情 ═════════ */
-const STATE_TONE: Record<ItemState["tone"], [string, string]> = {
-  run: ["text-blue", "bg-blue/12 text-blue"], wait: ["text-attention", "bg-attention/12 text-attention"], pause: ["text-muted-foreground", "bg-muted text-muted-foreground"],
-  done: ["text-success", "bg-success/12 text-success"], fail: ["text-destructive", "bg-destructive/12 text-destructive"], neutral: ["text-muted-foreground", "bg-muted text-muted-foreground"],
+const STATE_TONE: Record<ItemState["tone"], string> = {
+  run: "text-blue", wait: "text-attention", pause: "text-muted-foreground",
+  done: "text-success", fail: "text-destructive", neutral: "text-muted-foreground",
 }
 export function StatePill({ state }: { state: ItemState }) {
   const t = useT()
-  return <span className={cn("inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap type-footnote", STATE_TONE[state.tone][0])} data-status={state.kind}><span className="size-1.5 rounded-full bg-current" />{t(`views:itemState.${state.kind}`)}</span>
+  return <span className={cn("inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap type-footnote", STATE_TONE[state.tone])} data-status={state.kind}><span className="size-1.5 rounded-full bg-current" />{t(`views:itemState.${state.kind}`)}</span>
 }
 /** runs of `quiet` rows (two or more in a row) as arrays, to be folded; everything else as it is */
 function foldProcess<T>(rows: T[], quiet: (x: T) => boolean): (T | T[])[] {
@@ -358,49 +373,6 @@ function TagPicker({ i }: { i: Item }) {
     </DropdownMenu>
   )
 }
-/* the plan: earlier rounds folded above the current one; a replaced round is struck through, its open steps abandoned */
-function PlanSteps({ steps, run, old }: { steps: [string, number][]; run?: boolean; old?: PlanRound["end"] }) {
-  const t = useT()
-  const next = old ? -1 : steps.findIndex((x) => !x[1])
-  return (
-    <ol className="flex flex-col gap-1.5 pl-0.5">
-      {steps.map(([l, d], n) => {
-        const gone = old === "replaced" && !d
-        return (
-          <li key={n} className="flex items-start gap-2.5 type-callout" data-step={d === 1 ? "done" : d === 2 ? "left" : gone ? "abandoned" : "open"}>
-            <span className="flex h-[1lh] shrink-0 items-center">
-              {d === 1 ? <CheckIcon className={cn("size-4", old ? "text-muted-foreground" : "text-success")} strokeWidth={2} />
-                : d === 2 || gone ? <MinusIcon className="size-4 text-tertiary" strokeWidth={2} />
-                : run && n === next ? <Spinner className="size-4 text-blue" /> : <span className="mx-[3px] size-2.5 rounded-full border border-tertiary" />}
-            </span>
-            <span className={cn("min-w-0 break-words", gone ? "text-tertiary line-through decoration-tertiary" : n === next && run ? "text-foreground" : "text-muted-foreground")}>{l}</span>
-            {d === 2 && <span className="shrink-0 pt-px type-footnote text-tertiary">{t("views:item.stepSkipped")}</span>}
-          </li>
-        )
-      })}
-    </ol>
-  )
-}
-function Plan({ i }: { i: Item }) {
-  const t = useT()
-  const cur = i.plan ?? [], dn = cur.filter((x) => x[1] === 1).length
-  return (
-    <div className="mt-3 flex flex-col gap-2" data-plan>
-      {i.rounds.map((r) => { const k = r.steps.filter((x) => x[1] === 1).length; return (
-        <Collapsible key={r.n} data-plan-round={r.end}>
-          <CollapsibleTrigger className="group/round flex items-center gap-1.5 type-footnote text-muted-foreground hover:text-foreground">
-            <ChevronRightIcon className="size-3.5 transition-transform duration-180 group-data-[panel-open]/round:rotate-90" />
-            <span className={cn(r.end === "replaced" && "line-through decoration-tertiary")}>{t("views:item.round", { n: r.n })}</span>
-            <span>· {r.end === "done" ? t("views:item.roundDone", { done: k, total: r.steps.length }) : t("views:item.roundReplaced", { done: k, total: r.steps.length })}</span>
-            <span className="tabular-nums text-tertiary">· {r.at}</span>
-          </CollapsibleTrigger>
-          <CollapsibleContent><div className="pl-5 pt-1.5"><PlanSteps steps={r.steps} old={r.end} /></div></CollapsibleContent>
-        </Collapsible>) })}
-      {i.rounds.length > 0 && cur.length > 0 && <div className="mt-1 type-footnote tabular-nums text-muted-foreground">{t("views:item.roundCurrent", { n: i.rounds.length + 1, done: dn, total: cur.length })}</div>}
-      {cur.length > 0 && <PlanSteps steps={cur} run={i.st === "run"} />}
-    </div>
-  )
-}
 type MobileItemTab = "live" | "workflow" | "git" | "outputs" | "deps"
 
 function ItemProperties({
@@ -499,7 +471,7 @@ function ItemProperties({
 export function ItemView({ id }: { id: string }) {
   useShellStore()
   const t = useT()
-  const desktop = useDesktopLayout(1024)
+  const desktop = useDesktopLayout(DESKTOP_LG_BREAKPOINT_PX)
   const scroll = useRef<HTMLDivElement>(null)
   const itemComposer = useRef<ComposerHandle | null>(null)
   const [target, setTarget] = useState<"auto" | "steer" | "new">("auto")
@@ -650,12 +622,12 @@ export function ItemView({ id }: { id: string }) {
     window.setTimeout(() => {
       if (designReview) document.querySelector<HTMLTextAreaElement>("[data-design-feedback]")?.focus()
       else itemComposer.current?.focus()
-    }, 180)
+    }, REVIEW_CLOSE_FOCUS_DELAY_MS)
   }
   const handleAttachRef = (ref: ComposerRefAttachment) => {
     setComposerRef(ref)
     if (!desktop) setMobileTab("live")
-    window.setTimeout(() => itemComposer.current?.focus(), 60)
+    window.setTimeout(() => itemComposer.current?.focus(), COMPOSER_REF_FOCUS_DELAY_MS)
   }
   const handleConfirmExecute = async (action: ItemConfirmAction) => {
     switch (action.kind) {
@@ -680,7 +652,7 @@ export function ItemView({ id }: { id: string }) {
   }
 
   const actions = <>
-    {desktop ? (
+    {desktop && (
       <Tooltip>
         <TooltipTrigger
           render={
@@ -698,17 +670,6 @@ export function ItemView({ id }: { id: string }) {
         </TooltipTrigger>
         <TooltipContent>{wb.workbenchOpen ? t("views:item.workbench.collapse") : t("views:item.workbench.expand")}</TooltipContent>
       </Tooltip>
-    ) : (
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        aria-label={t("views:item.muse.propsButton")}
-        data-item-props-trigger
-        onClick={() => setMobilePropsOpen(true)}
-        className="text-muted-foreground"
-      >
-        <InfoIcon />
-      </Button>
     )}
     <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon-sm" aria-label={t("views:item.star")} data-star onClick={() => star(i.id)} className="text-muted-foreground" />}><StarIcon className={cn(i.star && "fill-current text-foreground")} /></TooltipTrigger><TooltipContent>{i.star ? t("views:item.unstar") : t("views:item.star")}</TooltipContent></Tooltip>
     <DropdownMenu>
@@ -981,11 +942,15 @@ export function ItemView({ id }: { id: string }) {
       )}
 
       {!desktop && mobileTab === "workflow" && (
-        <WorkflowWorkbenchPane run={wfData?.run ?? null} loading={wfQuery.loading} />
+        <WorkflowWorkbenchPane run={wfData?.run ?? null} loading={wfQuery.loading} error={wfQuery.error?.message ?? null} onRetry={() => void wfQuery.reload()} />
       )}
       {!desktop && mobileTab === "git" && (
         <GitWorkbenchPane
+          itemId={i.id}
           git={gitData}
+          loading={gitQuery.loading}
+          error={gitQuery.error?.message ?? null}
+          onRetry={() => void gitQuery.reload()}
           branchFallback={i.branch ?? undefined}
           sessionIds={i.ss}
           onAttachRef={handleAttachRef}
@@ -1002,14 +967,34 @@ export function ItemView({ id }: { id: string }) {
 
   return (
     <div className="flex h-full min-h-0">
-      {desktop ? (
-        wb.workbenchOpen ? (
-          <ResizablePanelGroup direction="horizontal" className="h-full min-h-0 flex-1">
-            <ResizablePanel id="item-stream" defaultSize={54} minSize={34} maxSize={72} className="min-h-0 min-w-0">
-              {leftPage}
-            </ResizablePanel>
-            <ResizableHandle withHandle aria-label={t("views:item.workbench.resizeAria")} />
-            <ResizablePanel id="item-workbench" defaultSize={46} minSize={28} maxSize={66} className="min-h-0 min-w-0">
+      {/* B1: keep `leftPage` permanently anchored at child index 0 inside one stable ResizablePanelGroup
+          so expanding/collapsing the workbench (manual or automatic) never unmounts `<Page>` or resets scroll. */}
+      <ResizablePanelGroup direction="horizontal" className="h-full min-h-0 flex-1">
+        <ResizablePanel
+          key="stream"
+          id="item-stream"
+          defaultSize={WORKBENCH_STREAM_DEFAULT_PCT}
+          minSize={WORKBENCH_STREAM_MIN_PCT}
+          maxSize={WORKBENCH_STREAM_MAX_PCT}
+          className="min-h-0 min-w-0"
+          style={!desktop || !wb.workbenchOpen ? { flex: "1 1 0px" } : undefined}
+        >
+          {leftPage}
+        </ResizablePanel>
+        {desktop && wb.workbenchOpen ? (
+          <ResizableHandle key="handle" withHandle aria-label={t("views:item.workbench.resizeAria")} />
+        ) : null}
+        <ResizablePanel
+          key="workbench"
+          id="item-workbench"
+          defaultSize={WORKBENCH_PANE_DEFAULT_PCT}
+          minSize={WORKBENCH_PANE_MIN_PCT}
+          maxSize={WORKBENCH_PANE_MAX_PCT}
+          className={cn("min-h-0 min-w-0", !desktop && "hidden")}
+          style={!desktop ? { flex: "0 0 0px" } : !wb.workbenchOpen ? { flex: `0 0 ${SUMMARY_RAIL_WIDTH_PX}px` } : undefined}
+        >
+          {desktop && (
+            wb.workbenchOpen ? (
               <RightWorkbench
                 view="item"
                 item={i}
@@ -1027,30 +1012,30 @@ export function ItemView({ id }: { id: string }) {
                 reviewLabel={reviewLabel}
                 workflow={wfData}
                 workflowLoading={wfQuery.loading}
+                workflowError={wfQuery.error?.message ?? null}
+                onRetryWorkflow={() => void wfQuery.reload()}
                 git={gitData}
+                gitLoading={gitQuery.loading}
+                gitError={gitQuery.error?.message ?? null}
+                onRetryGit={() => void gitQuery.reload()}
                 propertiesSlot={propertiesNode}
                 onCollapse={() => wb.setWorkbenchOpen(false)}
               />
-            </ResizablePanel>
-          </ResizablePanelGroup>
-        ) : (
-          <>
-            <div className="min-h-0 min-w-0 flex-1">{leftPage}</div>
-            <CollapsedSummaryRail
-              item={i}
-              dependents={dependents}
-              workflow={wfData}
-              git={gitData}
-              onExpandToTab={wb.focusPinnedTab}
-              onOpenOutput={(o) => wb.openOutputTab(o)}
-              onOpenDiff={wb.openDiffTab}
-              propertiesSlot={propertiesNode}
-            />
-          </>
-        )
-      ) : (
-        <div className="min-h-0 min-w-0 flex-1">{leftPage}</div>
-      )}
+            ) : (
+              <CollapsedSummaryRail
+                item={i}
+                dependents={dependents}
+                workflow={wfData}
+                git={gitData}
+                onExpandToTab={wb.focusPinnedTab}
+                onOpenOutput={(o) => wb.openOutputTab(o)}
+                onOpenDiff={wb.openDiffTab}
+                propertiesSlot={propertiesNode}
+              />
+            )
+          )}
+        </ResizablePanel>
+      </ResizablePanelGroup>
 
       {debugOpen && <ItemDebugDialog item={i.id} onClose={() => setDebugOpen(false)} />}
 
@@ -1078,9 +1063,9 @@ export function ItemView({ id }: { id: string }) {
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[max(2rem,env(safe-area-inset-bottom))] pt-4" data-item-side>
               {(i.plan || i.rounds.length > 0) && (
-                <section className="mb-6" data-progress>
+                <section className="mb-6">
                   <h3 className="mb-2 type-label text-tertiary">{t("views:itemState.progress")}</h3>
-                  <Plan i={i} />
+                  <ItemPlanView item={i} />
                 </section>
               )}
               <section data-details>
