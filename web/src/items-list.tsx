@@ -3,6 +3,7 @@ import { useArchived, useViewKinds } from "@/data/sync"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
 import { laneOf } from "@/item-lanes"
 import { archive, bulk, closedSt, deleteItem, DOMAIN_CATS, getItems, isKind, itemDisplayState, itemDisplayStatus, itemOf, kindOf, kindTags, st, tag, useShellStore, type Item } from "@/store"
 import { BotName, Chips, Empty, go, Group, KindTag, openSheet, Page, SectionLabel, Segmented, StatusDot } from "@/ui"
@@ -36,6 +37,7 @@ export function ItemsView() {
   const t = useT()
   const [, f] = useState(0); const r = () => f((x) => x + 1)
   const [confirmDel, setConfirmDel] = useState<string | null>(null)
+  const [confirmBulk, setConfirmBulk] = useState<ItemConfirmAction | null>(null)
   const arch = filt === "arch"
   const scroll = useRef<HTMLDivElement>(null)
   useViewKinds(["item", "session", "decision"])
@@ -79,6 +81,15 @@ export function ItemsView() {
           <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={() => { deleteItem(confirmDel!); setConfirmDel(null) }} data-delete-confirm>{t("common:action.delete")}</AlertDialogAction></AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      <ItemActionConfirmDialog
+        action={confirmBulk}
+        onClose={() => setConfirmBulk(null)}
+        onConfirm={(act) => {
+          if (act.kind === "bulk_pause") { bulk(act.ids, "pause"); done() }
+          else if (act.kind === "bulk_resume") { bulk(act.ids, "run"); done() }
+          else if (act.kind === "bulk_drop") { bulk(act.ids, "drop"); done() }
+        }}
+      />
       <div className="mb-4 sm:hidden">{seg}</div>
       <div className="mb-6 flex items-center gap-1 max-sm:-mx-4 max-sm:overflow-x-auto max-sm:px-4 max-sm:[scrollbar-width:none] sm:flex-wrap [&>*]:shrink-0" data-items-toolbar>
         <Chips value={filtLabel(filt)} onChange={(v) => { filt = FILTS.find((k) => filtLabel(k) === v) ?? "all"; done() }} options={FILTS.map(filtLabel)} />
@@ -95,7 +106,22 @@ export function ItemsView() {
           <span className="type-callout font-medium tabular-nums">{t("views:items.selected", { count: ids.length })}</span>
           <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => { xs.forEach((i) => selected.add(i.id)); r() }}>{t("views:items.selectAll")}</Button>
           <span className="flex-1" />
-          {([["pause", t("views:items.bulkPause")], ["run", t("views:items.bulkRun")], ["arch", t("views:items.bulkArch")], ["drop", t("views:items.bulkDrop")]] as const).map(([op, l]) => <Button key={op} size="sm" variant={op === "drop" ? "ghost" : "outline"} className={cn(op === "drop" && "text-destructive")} disabled={!ids.length} onClick={() => { bulk(ids, op); done() }} data-bulk={op}>{l}</Button>)}
+          {([["pause", t("views:items.bulkPause")], ["run", t("views:items.bulkRun")], ["arch", t("views:items.bulkArch")], ["drop", t("views:items.bulkDrop")]] as const).map(([op, l]) => (
+            <Button
+              key={op}
+              size="sm"
+              variant={op === "drop" ? "ghost" : "outline"}
+              className={cn(op === "drop" && "text-destructive")}
+              disabled={!ids.length}
+              onClick={() => {
+                if (op === "arch") { bulk(ids, op); done(); return }
+                setConfirmBulk({ kind: op === "pause" ? "bulk_pause" : op === "run" ? "bulk_resume" : "bulk_drop", ids: [...ids] })
+              }}
+              data-bulk={op}
+            >
+              {l}
+            </Button>
+          ))}
         </div>
       )}
       <div key={itemsView}>

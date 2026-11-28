@@ -375,6 +375,12 @@ export default {
       newCycleWithGoalDesc: "事项将重新打开并开启新一轮周期，携带你的新要求：「{{goal}}」。",
       newCycleOk: "确认开新一轮",
       dropOk: "确认放弃",
+      bulkPauseTitle_other: "暂停这 {{count}} 个事项？",
+      bulkPauseDesc: "所选事项正在运行的会话会暂停，排队的补充暂不送达，直到你手动继续。",
+      bulkResumeTitle_other: "继续这 {{count}} 个事项？",
+      bulkResumeDesc: "所选事项将恢复运行，并按当前计划继续推进或送达排队消息。",
+      bulkDropTitle_other: "放弃这 {{count}} 个事项？",
+      bulkDropDesc: "所选事项将结束且不再推进，之后可在事项列表重新打开或归档。",
     },
     closedComposer: {
       label: "已完成或失败的事项需要继续处理？",

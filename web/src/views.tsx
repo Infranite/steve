@@ -48,7 +48,8 @@ import {
   WORKBENCH_STREAM_MAX_PCT,
   WORKBENCH_STREAM_MIN_PCT,
 } from "@/item-workbench/constants"
-import { ClosedItemCycleComposer, ItemActionConfirmDialog, MuseItemStage, type ItemConfirmAction } from "@/item-workbench/muse-stage"
+import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
+import { ClosedItemCycleComposer, MuseItemStage } from "@/item-workbench/muse-stage"
 import { recallItemScroll, rememberItemScroll } from "@/item-workbench/scroll-memory"
 import { useDesktopLayout, useItemGit, useItemWorkflow, useWorkbenchState, type ComposerRefAttachment } from "@/item-workbench/state"
 import { ItemPeopleProp } from "@/people/item-people"
@@ -632,19 +633,19 @@ export function ItemView({ id }: { id: string }) {
   const handleConfirmExecute = async (action: ItemConfirmAction) => {
     switch (action.kind) {
       case "pause":
-        await actOnItem(i.id, "pause")
+        await actOnItem(action.itemId, "pause")
         break
       case "resume":
-        await actOnItem(i.id, "resume")
+        await actOnItem(action.itemId, "resume")
         break
       case "drop":
-        await actOnItem(i.id, "drop")
+        await actOnItem(action.itemId, "drop")
         break
       case "done":
-        await markDone(i.id)
+        await markDone(action.itemId)
         break
       case "new_cycle": {
-        const ok = await startItemCycle(i.id, action.goal)
+        const ok = await startItemCycle(action.itemId, action.goal)
         if (ok) setCycleGoal("")
         break
       }
@@ -683,14 +684,14 @@ export function ItemView({ id }: { id: string }) {
         <DropdownMenuItem onClick={() => { const k = i.ss[i.ss.length - 1]; openSheet("fork", { k }) }} disabled={!i.ss.length}>{t("views:item.fork")}</DropdownMenuItem>
         <DropdownMenuItem onClick={() => { navigator.clipboard?.writeText(location.href).catch(() => {}); toast(t("views:item.linkCopied")) }}><LinkIcon />{t("views:item.copyLink")}</DropdownMenuItem>
         <DropdownMenuSeparator />
-        {!closedSt(i.st) && <DropdownMenuItem variant="destructive" onClick={() => setConfirmAction({ kind: "drop" })} data-quick="drop"><BanIcon />{t("views:item.drop")}</DropdownMenuItem>}
+        {!closedSt(i.st) && <DropdownMenuItem variant="destructive" onClick={() => setConfirmAction({ kind: "drop", itemId: i.id })} data-quick="drop"><BanIcon />{t("views:item.drop")}</DropdownMenuItem>}
         {closedSt(i.st) && <DropdownMenuItem onClick={() => { archive([i.id], !i.arch); if (!i.arch) return; go("#/items") }} data-archive><ArchiveIcon />{i.arch ? t("views:item.restore") : t("views:item.archive")}</DropdownMenuItem>}
         {i.arch && <DropdownMenuItem variant="destructive" onClick={() => setConfirmDel(true)} data-delete><TrashIcon />{t("views:item.deleteForever")}</DropdownMenuItem>}
       </DropdownMenuContent>
     </DropdownMenu>
   </>
 
-  const [pl, PI, confirmKind]: readonly [string, typeof PauseIcon, ItemConfirmAction["kind"]] = over
+  const [pl, PI, confirmKind]: readonly [string, typeof PauseIcon, "pause" | "resume" | "new_cycle"] = over
     ? [t("views:item.reopen"), RotateCcwIcon, "new_cycle"]
     : i.st === "pause"
       ? [t("views:item.resume"), PlayIcon, "resume"]
@@ -706,7 +707,7 @@ export function ItemView({ id }: { id: string }) {
         aria-label={pl}
         title={pl}
         disabled={i.st === "prop" || (over && !!i.arch)}
-        onClick={() => setConfirmAction({ kind: confirmKind })}
+        onClick={() => setConfirmAction({ kind: confirmKind, itemId: i.id })}
         data-quick="pause"
       >
         <PI />
@@ -721,7 +722,7 @@ export function ItemView({ id }: { id: string }) {
         disabled={over || !st.owner}
         onMouseEnter={() => !over && setHoverDone(true)}
         onMouseLeave={() => setHoverDone(false)}
-        onClick={() => setConfirmAction({ kind: "done" })}
+        onClick={() => setConfirmAction({ kind: "done", itemId: i.id })}
         data-quick="done"
       >
         <CircleCheckIcon />
@@ -807,7 +808,7 @@ export function ItemView({ id }: { id: string }) {
             item={i}
             goal={cycleGoal}
             onGoalChange={setCycleGoal}
-            onRequestNewCycle={(goalText) => setConfirmAction({ kind: "new_cycle", goal: goalText })}
+            onRequestNewCycle={(goalText) => setConfirmAction({ kind: "new_cycle", itemId: i.id, goal: goalText })}
           />
         ) : (
           <>
@@ -1040,7 +1041,6 @@ export function ItemView({ id }: { id: string }) {
       {debugOpen && <ItemDebugDialog item={i.id} onClose={() => setDebugOpen(false)} />}
 
       <ItemActionConfirmDialog
-        itemId={i.id}
         action={confirmAction}
         onClose={() => setConfirmAction(null)}
         onConfirm={handleConfirmExecute}

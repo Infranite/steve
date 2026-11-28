@@ -4,18 +4,7 @@ import { ArchiveIcon, ArrowUpRightIcon, ChevronLeftIcon, ChevronRightIcon, Rotat
 import type { HeroCue } from "@/bus"
 import { DispatchDetails } from "@/bot-dispatch"
 import { DependencyWaitPanel } from "@/dependency-wait-panel"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
-import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
 import { decisionView, useOpenDecisions } from "@/data/sync"
 import { useT } from "@/i18n"
@@ -27,13 +16,6 @@ import { clip } from "@/thread/topics"
 import { RunBar } from "@/thread/transcript"
 import { RelNote, StatusDot } from "@/ui"
 import { MUSE_POKE_DISMISS_MS } from "./constants"
-
-export type ItemConfirmAction =
-  | { kind: "pause" }
-  | { kind: "resume" }
-  | { kind: "drop" }
-  | { kind: "done" }
-  | { kind: "new_cycle"; goal?: string }
 
 function stateToHeroCue(kind: ItemState["kind"]): HeroCue {
   switch (kind) {
@@ -56,116 +38,6 @@ function stateToHeroCue(kind: ItemState["kind"]): HeroCue {
     case "idle":
       return "idle"
   }
-}
-
-/**
- * Confirmation dialog guarding every state-changing action on an item
- * (pause, resume, drop, mark done, start new cycle) to prevent accidental taps
- * on mobile and explain exact consequences before executing.
- */
-export function ItemActionConfirmDialog({
-  itemId,
-  action,
-  onClose,
-  onConfirm,
-}: {
-  itemId: string
-  action: ItemConfirmAction | null
-  onClose: () => void
-  onConfirm: (action: ItemConfirmAction) => Promise<void> | void
-}) {
-  const t = useT()
-  const [busy, setBusy] = useState(false)
-
-  useEffect(() => {
-    if (!action) setBusy(false)
-  }, [action])
-
-  const copy = useMemo(() => {
-    if (!action) return null
-    switch (action.kind) {
-      case "pause":
-        return {
-          title: t("views:item.confirm.pauseTitle", { id: itemId }),
-          desc: t("views:item.confirm.pauseDesc"),
-          ok: t("views:item.confirm.pauseOk"),
-          destructive: false,
-        }
-      case "resume":
-        return {
-          title: t("views:item.confirm.resumeTitle", { id: itemId }),
-          desc: t("views:item.confirm.resumeDesc"),
-          ok: t("views:item.confirm.resumeOk"),
-          destructive: false,
-        }
-      case "drop":
-        return {
-          title: t("views:item.dropTitle", { id: itemId }),
-          desc: t("views:item.dropDesc"),
-          ok: t("views:item.confirm.dropOk"),
-          destructive: true,
-        }
-      case "done":
-        return {
-          title: t("views:item.confirm.doneTitle", { id: itemId }),
-          desc: t("views:item.confirm.doneDesc"),
-          ok: t("views:item.confirm.doneOk"),
-          destructive: false,
-        }
-      case "new_cycle": {
-        const trimmed = action.goal?.trim()
-        return {
-          title: t("views:item.confirm.newCycleTitle", { id: itemId }),
-          desc: trimmed
-            ? t("views:item.confirm.newCycleWithGoalDesc", { goal: clip(trimmed, 120) })
-            : t("views:item.confirm.newCycleDesc"),
-          ok: t("views:item.confirm.newCycleOk"),
-          destructive: false,
-        }
-      }
-    }
-  }, [action, itemId, t])
-
-  const submit = async () => {
-    if (!action || busy) return
-    setBusy(true)
-    try {
-      await onConfirm(action)
-      onClose()
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <AlertDialog open={!!action} onOpenChange={(o) => { if (!o && !busy) onClose() }}>
-      <AlertDialogContent
-        size="sm"
-        data-confirm-dialog={action?.kind}
-        data-drop-popover={action?.kind === "drop" ? "" : undefined}
-      >
-        <AlertDialogHeader>
-          <AlertDialogTitle>{copy?.title}</AlertDialogTitle>
-          <AlertDialogDescription>{copy?.desc}</AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel disabled={busy} data-confirm-cancel>
-            {t("common:action.cancel")}
-          </AlertDialogCancel>
-          <AlertDialogAction
-            variant={copy?.destructive ? "destructive" : "default"}
-            disabled={busy}
-            onClick={() => void submit()}
-            data-confirm-ok={action?.kind}
-            data-drop-confirm={action?.kind === "drop" ? "" : undefined}
-          >
-            {busy && <Spinner className="size-3.5" />}
-            {copy?.ok}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
-  )
 }
 
 /**
