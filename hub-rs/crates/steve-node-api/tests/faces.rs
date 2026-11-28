@@ -170,6 +170,7 @@ fn the_new_types_survive_the_wire() {
         GitRead::RemoteUrl {
             remote: "origin".into(),
         },
+        GitRead::DefaultBranch,
     ];
     roundtrip(&GitQuery {
         workspace: w.clone(),
@@ -238,6 +239,9 @@ fn the_new_types_survive_the_wire() {
             tags: vec![("v1".into(), "c".into())],
         },
         GitAnswer::RemoteUrl { url: None },
+        GitAnswer::DefaultBranch {
+            branch: Some("trunk".into()),
+        },
         GitAnswer::TrackedIgnored {
             ignored: true,
             tracked: false,

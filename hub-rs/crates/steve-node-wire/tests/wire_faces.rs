@@ -466,6 +466,7 @@ async fn every_new_kind_crosses_the_wire_unchanged() {
         GitRead::RemoteUrl {
             remote: "origin".into(),
         },
+        GitRead::DefaultBranch,
     ] {
         crosses(&c, r).await;
     }
@@ -523,6 +524,9 @@ async fn every_new_kind_crosses_the_wire_unchanged() {
             tags: vec![("v1".into(), "c".into())],
         },
         GitAnswer::RemoteUrl { url: None },
+        GitAnswer::DefaultBranch {
+            branch: Some("trunk".into()),
+        },
         GitAnswer::TrackedIgnored {
             ignored: false,
             tracked: true,

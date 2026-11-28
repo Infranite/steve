@@ -1266,8 +1266,26 @@ pub async fn git(
     Path(id): Path<String>,
 ) -> Result<axum::Json<steve_types::ItemGitResponse>, ApiError> {
     let t0 = std::time::Instant::now();
-    own_item(&st, &c.ws, &id).await?;
-    match super::outputs::node::item_git(&st, &c.ws, &id).await {
+    let (item_id, ws_id) = (id.clone(), c.ws.clone());
+    let meta = st
+        .read(move |r| {
+            let i = own(r.item_get(&item_id)?, &ws_id, Noun::Item)?;
+            let opt = |k: &str| {
+                i.get(k)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            Ok(super::outputs::node::ItemGitMeta {
+                ws: ws_id,
+                branch: opt("branch"),
+                project_id: opt("project_id"),
+                worktree_hint: opt("cwd")
+                    .map(|p| super::outputs::home_tilde(std::path::Path::new(&p))),
+            })
+        })
+        .await?;
+    match super::outputs::node::item_git(&st, &id, meta).await {
         Ok(resp) => {
             let outcome = match resp.status {
                 steve_types::ItemGitStatus::Ready => "ok",

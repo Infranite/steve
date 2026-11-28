@@ -5,10 +5,12 @@ never touches project directories, worktrees, or runs `git` locally. */
 
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use serde_json::{Value, json};
 use steve_node_api as na;
+use steve_runtime::cache::{CacheSpace, Tag};
 
 use super::{
     DIFF_MAX, Found, LIST_MAX, Out, TEXT_MAX, first_word, home_tilde, is_hash, media, plain,
@@ -962,6 +964,256 @@ async fn node_commit(
     })))
 }
 
+/// Maximum commits loaded for one branch in both artifact branch previews and `/api/items/{id}/git`.
+/// Keeps Node payloads bounded while covering long-running feature branches.
+const BRANCH_LOG_MAX_COMMITS: u32 = 200;
+
+/// Short in-process TTL for `/api/items/{id}/git` responses so rapid tab switches or reconnects do
+/// not repeatedly hit the Node. Item/session events invalidate entries immediately via `Tag::of("item", id)`.
+const ITEM_GIT_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Cache key for `/api/items/{id}/git`: binds the item metadata so branch/project/cwd changes
+/// miss immediately even before an event invalidation arrives.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub(crate) struct ItemGitCacheKey {
+    pub ws: String,
+    pub item_id: String,
+    pub branch: Option<String>,
+    pub project_id: Option<String>,
+    pub worktree_hint: Option<String>,
+}
+
+/// Owned item metadata passed from `api/items.rs::git` after its single workspace-ownership check.
+#[derive(Clone, Debug)]
+pub(crate) struct ItemGitMeta {
+    pub ws: String,
+    pub branch: Option<String>,
+    pub project_id: Option<String>,
+    pub worktree_hint: Option<String>,
+}
+
+/// Approximate memory weight (bytes) of one cached `ItemGitResponse` for moka capacity accounting.
+fn weigh_item_git(resp: &steve_types::ItemGitResponse) -> u32 {
+    let mut bytes = 256usize + resp.stat.len();
+    for c in &resp.commits {
+        bytes += 96 + c.subject.len() + c.body.as_ref().map_or(0, String::len) + c.author.len();
+    }
+    for f in &resp.files {
+        bytes += 64 + f.path.len() + f.patch.len();
+    }
+    bytes.min(u32::MAX as usize) as u32
+}
+
+pub(crate) static ITEM_GIT_SPACE: CacheSpace<ItemGitCacheKey, steve_types::ItemGitResponse> =
+    CacheSpace {
+        name: "item_git",
+        ttl: ITEM_GIT_CACHE_TTL,
+        stale_for: Duration::ZERO,
+        share_pct: 5,
+        tags: |key| vec![Tag::of("item", &key.item_id)],
+        weigh: weigh_item_git,
+    };
+
+pub(crate) const ITEM_GIT_CACHE_SPEC: (&str, u8) = (ITEM_GIT_SPACE.name, ITEM_GIT_SPACE.share_pct);
+
+#[cfg(test)]
+pub(crate) fn register_cache_spaces(caches: &steve_runtime::cache::Caches) {
+    let _ = caches.space(&ITEM_GIT_SPACE);
+}
+
+/// Shared Node-backed snapshot of one Git branch (commits, base, unified diff, and optional
+/// working-tree status when the workspace is checked out on that exact branch).
+struct BranchSnapshot {
+    branch: String,
+    base: Option<String>,
+    head: Option<String>,
+    dirty: bool,
+    dirty_files: u32,
+    commits: Vec<steve_types::ItemGitCommit>,
+    stat: String,
+    diff: String,
+    truncated: bool,
+}
+
+enum BranchQueryError {
+    Probe(na::Error),
+    Detail(na::Error),
+}
+
+/// Unified Node-backed Git branch query shared by artifact branch previews (`node_branch`) and
+/// `GET /api/items/{id}/git`.
+///
+/// - Resolves the repository's real default branch via `GitRead::DefaultBranch` instead of hardcoding `main`/`master`.
+/// - Falls back to the workspace's checked-out `HEAD` branch ONLY when `branch_candidates` is empty
+///   and `allow_checked_out_fallback` is true (never on a shared project root, and never when an
+///   explicit item branch was specified but does not exist).
+/// - Attaches `dirty` / `dirty_files` only when `include_status` is true AND the workspace is
+///   checked out on the resolved branch (preventing a shared repo's working tree from leaking onto
+///   another branch).
+async fn query_branch_snapshot(
+    node: &Arc<dyn na::Node>,
+    w: &na::WorkspaceRef,
+    branch_candidates: &[&str],
+    allow_checked_out_fallback: bool,
+    include_status: bool,
+) -> Result<Option<BranchSnapshot>, BranchQueryError> {
+    let mut valid_candidates: Vec<&str> = Vec::new();
+    for b in branch_candidates {
+        if !b.is_empty() && !b.starts_with('-') && !valid_candidates.contains(b) {
+            valid_candidates.push(b);
+        }
+    }
+    let refs = valid_candidates
+        .iter()
+        .map(|b| format!("refs/heads/{b}"))
+        .collect();
+    let mut probe_reads = vec![na::GitRead::DefaultBranch];
+    if include_status {
+        probe_reads.push(na::GitRead::Status);
+    }
+    let probe = node
+        .git_facts(na::GitQuery {
+            workspace: w.clone(),
+            refs,
+            ranges: vec![],
+            fetch: false,
+            reads: probe_reads,
+            heads_only: !include_status,
+        })
+        .await
+        .map_err(BranchQueryError::Probe)?;
+
+    let has = |b: &str| {
+        probe
+            .refs
+            .iter()
+            .any(|(r, sha)| sha.is_some() && r.strip_prefix("refs/heads/") == Some(b))
+    };
+    let mut default_branch: Option<String> = None;
+    let mut status_entries: u32 = 0;
+    for r in &probe.reads {
+        match &r.answer {
+            na::GitAnswer::DefaultBranch { branch } => {
+                default_branch = branch.clone();
+            }
+            na::GitAnswer::Status { entries } => {
+                status_entries = entries.len() as u32;
+            }
+            _ => {}
+        }
+    }
+
+    let resolved = valid_candidates
+        .iter()
+        .find(|b| has(b))
+        .map(|b| (*b).to_string())
+        .or_else(|| {
+            if valid_candidates.is_empty() && allow_checked_out_fallback {
+                probe.branch.clone()
+            } else {
+                None
+            }
+        });
+    let Some(branch) = resolved else {
+        return Ok(None);
+    };
+
+    let base = default_branch
+        .filter(|b| b != &branch && b.strip_prefix("origin/") != Some(branch.as_str()));
+
+    let rev_range = na::RevRange {
+        from: base.clone(),
+        to: branch.clone(),
+    };
+    let mut detail_reads = vec![na::GitRead::Log {
+        range: rev_range.clone(),
+        max: BRANCH_LOG_MAX_COMMITS,
+    }];
+    if base.is_some() {
+        detail_reads.push(na::GitRead::Diff {
+            range: rev_range,
+            max: DIFF_MAX as u32,
+        });
+    }
+    let detail = node
+        .git_facts(na::GitQuery {
+            workspace: w.clone(),
+            refs: vec![],
+            ranges: vec![],
+            fetch: false,
+            reads: detail_reads,
+            heads_only: true,
+        })
+        .await
+        .map_err(BranchQueryError::Detail)?;
+
+    let mut commits = Vec::new();
+    let mut stat = String::new();
+    let mut diff = String::new();
+    let mut truncated = false;
+    for r in detail.reads {
+        match r.answer {
+            na::GitAnswer::Log {
+                commits: cs,
+                truncated: log_cut,
+            } => {
+                truncated |= log_cut;
+                commits = cs
+                    .into_iter()
+                    .map(|c| {
+                        let abbrev = short(&c);
+                        let body = c
+                            .body
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != c.subject.trim())
+                            .map(str::to_string);
+                        steve_types::ItemGitCommit {
+                            hash: c.sha,
+                            abbrev,
+                            subject: c.subject,
+                            body,
+                            author: c.author,
+                            at: c.time.0,
+                        }
+                    })
+                    .collect();
+            }
+            na::GitAnswer::Diff {
+                stat: s,
+                patch,
+                truncated: diff_cut,
+            } => {
+                stat = s;
+                diff = patch;
+                truncated |= diff_cut;
+            }
+            _ => {}
+        }
+    }
+
+    let on_branch = probe.branch.as_deref() == Some(branch.as_str());
+    let head = commits
+        .first()
+        .map(|c| c.hash.clone())
+        .or_else(|| (on_branch && !probe.head.is_empty()).then_some(probe.head.clone()));
+    Ok(Some(BranchSnapshot {
+        branch,
+        base,
+        head,
+        dirty: include_status && on_branch && probe.dirty,
+        dirty_files: if include_status && on_branch {
+            status_entries
+        } else {
+            0
+        },
+        commits,
+        stat,
+        diff,
+        truncated,
+    }))
+}
+
 async fn node_branch(
     o: &Out,
     v: &View,
@@ -969,100 +1221,67 @@ async fn node_branch(
     w: &na::WorkspaceRef,
 ) -> Result<Shown, ApiError> {
     let named = first_word(&o.title);
-    let wanted: Vec<&str> = [
-        Some(named),
-        o.branch.as_deref(),
-        Some("main"),
-        Some("master"),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|b| !b.is_empty() && !b.starts_with('-'))
-    .collect();
-    let refs = wanted.iter().map(|b| format!("refs/heads/{b}")).collect();
-    let f = match facts(node, w, refs, vec![]).await {
-        Ok(f) => f,
-        Err(e) => return git_miss(e, steve_i18n::t!("hub.output.no_repo")),
-    };
-    let has = |b: &str| {
-        f.refs
-            .iter()
-            .any(|(r, sha)| sha.is_some() && r.strip_prefix("refs/heads/") == Some(b))
-    };
-    let name = [Some(named), o.branch.as_deref()]
+    let candidates: Vec<&str> = [Some(named), o.branch.as_deref()]
         .into_iter()
         .flatten()
-        .find(|b| !b.is_empty() && !b.starts_with('-') && has(b));
-    let Some(name) = name else {
-        let shown = if named.is_empty() {
-            o.branch.as_deref().unwrap_or_default()
-        } else {
-            named
-        };
-        return Ok(Err(steve_i18n::t!(
-            "hub.output.branch_gone",
-            branch = shown
-        )));
-    };
-    let base = ["main", "master"]
-        .into_iter()
-        .find(|b| *b != name && has(b));
-    let range = |from: Option<&str>| na::RevRange {
-        from: from.map(str::to_string),
-        to: name.to_string(),
-    };
-    let mut reads = vec![na::GitRead::Log {
-        range: range(base),
-        max: 200,
-    }];
-    if let Some(b) = base {
-        reads.push(na::GitRead::Diff {
-            range: range(Some(b)),
-            max: DIFF_MAX as u32,
-        });
-    }
-    let answers = match facts(node, w, vec![], reads).await {
-        Ok(f) => f.reads.into_iter().map(|r| r.answer).collect(),
-        Err(e) => match e.code {
+        .filter(|b| !b.is_empty() && !b.starts_with('-'))
+        .collect();
+    let snap = match query_branch_snapshot(node, w, &candidates, false, false).await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            let shown = if named.is_empty() {
+                o.branch.as_deref().unwrap_or_default()
+            } else {
+                named
+            };
+            return Ok(Err(steve_i18n::t!(
+                "hub.output.branch_gone",
+                branch = shown
+            )));
+        }
+        Err(BranchQueryError::Probe(e)) => {
+            return git_miss(e, steve_i18n::t!("hub.output.no_repo"));
+        }
+        Err(BranchQueryError::Detail(e)) => match e.code {
             na::Code::Unavailable => return Err(offline()),
-            na::Code::Invalid | na::Code::Unsupported => vec![],
+            na::Code::Invalid | na::Code::Unsupported => {
+                let name = candidates.first().copied().unwrap_or_default().to_string();
+                BranchSnapshot {
+                    branch: name,
+                    base: None,
+                    head: None,
+                    dirty: false,
+                    dirty_files: 0,
+                    commits: vec![],
+                    stat: String::new(),
+                    diff: String::new(),
+                    truncated: false,
+                }
+            }
             _ => return Ok(Ok(missing(steve_i18n::t!("hub.output.git_failed")))),
         },
     };
-    let mut commits = vec![];
-    let (mut stat, mut diff, mut cut) = (String::new(), String::new(), false);
-    for a in answers {
-        match a {
-            na::GitAnswer::Log { commits: cs, .. } => {
-                commits = cs
-                    .into_iter()
-                    .map(|c| {
-                        json!({
-                            "hash": short(&c),
-                            "subject": c.subject,
-                            "author": c.author,
-                            "at": at_ms(c.time),
-                        })
-                    })
-                    .collect();
-            }
-            na::GitAnswer::Diff {
-                stat: s,
-                patch,
-                truncated,
-            } => (stat, diff, cut) = (s, patch, truncated),
-            _ => {}
-        }
-    }
+    let commits: Vec<Value> = snap
+        .commits
+        .into_iter()
+        .map(|c| {
+            json!({
+                "hash": c.abbrev,
+                "subject": c.subject,
+                "author": c.author,
+                "at": at_ms(na::Timestamp(c.at)),
+            })
+        })
+        .collect();
     Ok(Ok(json!({
         "type": "branch",
-        "branch": name,
-        "base": base,
+        "branch": snap.branch,
+        "base": snap.base,
         "worktree": worktree(o, v).await?,
         "commits": commits,
-        "stat": stat,
-        "diff": diff,
-        "truncated": cut,
+        "stat": snap.stat,
+        "diff": snap.diff,
+        "truncated": snap.truncated,
     })))
 }
 
@@ -1118,9 +1337,6 @@ pub(crate) fn stream(a: Addr, e: &Entry, start: u64, len: u64) -> Body {
     });
     Body::from_stream(s)
 }
-
-/// Maximum commits returned by `GET /api/items/{id}/git` for one branch.
-const ITEM_GIT_MAX_COMMITS: u32 = 60;
 
 fn empty_item_git(status: steve_types::ItemGitStatus) -> steve_types::ItemGitResponse {
     steve_types::ItemGitResponse {
@@ -1212,182 +1428,104 @@ pub(crate) fn parse_unified_diff(patch: &str) -> Vec<steve_types::ItemGitDiffFil
         .collect()
 }
 
-/// Query one Node workspace for live Git branch, commits, status, and branch diff.
+/// Query one Node workspace for live Git branch, commits, status, and branch diff via the shared
+/// [`query_branch_snapshot`] helper.
 async fn query_item_git_in(
     node: &Arc<dyn na::Node>,
     w: &na::WorkspaceRef,
     preferred_branch: Option<&str>,
+    allow_checked_out_fallback: bool,
     worktree_display: Option<String>,
 ) -> Result<steve_types::ItemGitResponse, na::Error> {
-    let mut wanted: Vec<&str> = Vec::new();
-    if let Some(b) = preferred_branch
-        && !b.is_empty()
-        && !b.starts_with('-')
-    {
-        wanted.push(b);
-    }
-    for candidate in ["main", "master"] {
-        if !wanted.contains(&candidate) {
-            wanted.push(candidate);
-        }
-    }
-    let refs = wanted.iter().map(|b| format!("refs/heads/{b}")).collect();
-    let probe = node
-        .git_facts(na::GitQuery {
-            workspace: w.clone(),
-            refs,
-            ranges: vec![],
-            fetch: false,
-            reads: vec![na::GitRead::Status],
-            heads_only: false,
-        })
-        .await?;
-
-    let has = |b: &str| {
-        probe
-            .refs
-            .iter()
-            .any(|(r, sha)| sha.is_some() && r.strip_prefix("refs/heads/") == Some(b))
-    };
-    let dirty_files = probe
-        .reads
-        .iter()
-        .find_map(|r| match &r.answer {
-            na::GitAnswer::Status { entries } => Some(entries.len() as u32),
-            _ => None,
-        })
-        .unwrap_or(0);
-    let active_branch = preferred_branch
-        .filter(|b| !b.is_empty() && !b.starts_with('-') && has(b))
-        .map(str::to_string)
-        .or_else(|| probe.branch.clone());
-    let Some(branch) = active_branch else {
-        let mut resp = empty_item_git(steve_types::ItemGitStatus::NoBranch);
-        resp.worktree = worktree_display;
-        resp.head = (!probe.head.is_empty()).then_some(probe.head);
-        resp.dirty = probe.dirty;
-        resp.dirty_files = dirty_files;
-        return Ok(resp);
-    };
-
-    let base = ["main", "master"]
+    let candidates: Vec<&str> = preferred_branch
         .into_iter()
-        .find(|b| *b != branch && has(b))
-        .map(str::to_string);
-
-    let rev_range = na::RevRange {
-        from: base.clone(),
-        to: branch.clone(),
-    };
-    let mut reads = vec![na::GitRead::Log {
-        range: rev_range.clone(),
-        max: ITEM_GIT_MAX_COMMITS,
-    }];
-    if base.is_some() {
-        reads.push(na::GitRead::Diff {
-            range: rev_range,
-            max: DIFF_MAX as u32,
-        });
-    }
-    let detail = node
-        .git_facts(na::GitQuery {
-            workspace: w.clone(),
-            refs: vec![],
-            ranges: vec![],
-            fetch: false,
-            reads,
-            heads_only: true,
-        })
-        .await?;
-
-    let mut commits = Vec::new();
-    let mut stat = String::new();
-    let mut raw_diff = String::new();
-    let mut truncated = false;
-    for r in detail.reads {
-        match r.answer {
-            na::GitAnswer::Log {
-                commits: cs,
-                truncated: log_cut,
-            } => {
-                truncated |= log_cut;
-                commits = cs
-                    .into_iter()
-                    .map(|c| {
-                        let abbrev = short(&c);
-                        let body = c
-                            .body
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && *s != c.subject.trim())
-                            .map(str::to_string);
-                        steve_types::ItemGitCommit {
-                            hash: c.sha,
-                            abbrev,
-                            subject: c.subject,
-                            body,
-                            author: c.author,
-                            at: c.time.0,
-                        }
-                    })
-                    .collect();
+        .filter(|b| !b.is_empty() && !b.starts_with('-'))
+        .collect();
+    let snap =
+        match query_branch_snapshot(node, w, &candidates, allow_checked_out_fallback, true).await {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                let mut resp = empty_item_git(steve_types::ItemGitStatus::NoBranch);
+                resp.worktree = worktree_display;
+                return Ok(resp);
             }
-            na::GitAnswer::Diff {
-                stat: s,
-                patch,
-                truncated: diff_cut,
-            } => {
-                stat = s;
-                raw_diff = patch;
-                truncated |= diff_cut;
-            }
-            _ => {}
-        }
-    }
-    let files = parse_unified_diff(&raw_diff);
+            Err(BranchQueryError::Probe(e) | BranchQueryError::Detail(e)) => return Err(e),
+        };
+    let files = parse_unified_diff(&snap.diff);
     Ok(steve_types::ItemGitResponse {
         status: steve_types::ItemGitStatus::Ready,
-        branch: Some(branch),
-        base,
+        branch: Some(snap.branch),
+        base: snap.base,
         worktree: worktree_display,
-        head: (!probe.head.is_empty()).then_some(probe.head),
-        dirty: probe.dirty,
-        dirty_files,
-        commits,
+        head: snap.head,
+        dirty: snap.dirty,
+        dirty_files: snap.dirty_files,
+        commits: snap.commits,
         files,
-        stat,
-        truncated,
+        stat: snap.stat,
+        truncated: snap.truncated,
     })
 }
 
-/// Strictly Node-backed live Git facts for `GET /api/items/{id}/git` (zero Hub-local git).
+/// Strictly Node-backed live Git facts for `GET /api/items/{id}/git` (zero Hub-local git),
+/// served through the short-TTL process cache (`ITEM_GIT_SPACE`) invalidated on item/session events.
 pub(crate) async fn item_git(
     st: &crate::api::AppState,
-    ws: &str,
     id: &str,
+    meta: ItemGitMeta,
 ) -> Result<steve_types::ItemGitResponse, ApiError> {
     let Some(workspaces) = st.workspaces.clone() else {
         return Ok(empty_item_git(steve_types::ItemGitStatus::Unavailable));
     };
-    let (item_id, ws_id) = (id.to_string(), ws.to_string());
-    let (branch, project_id, worktree_hint) = st
-        .read(move |r| {
-            let i = crate::api::own(r.item_get(&item_id)?, &ws_id, crate::api::Noun::Item)?;
-            let opt = |k: &str| {
-                i.get(k)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            };
-            Ok((
-                opt("branch"),
-                opt("project_id"),
-                opt("cwd").map(|p| home_tilde(FsPath::new(&p))),
-            ))
-        })
-        .await?;
 
-    let (w, item_key, proj_key) = (workspaces.clone(), id.to_string(), project_id.clone());
+    #[derive(Clone)]
+    enum LoadErr {
+        Uncached(steve_types::ItemGitResponse),
+        Api(ApiError),
+    }
+
+    let key = ItemGitCacheKey {
+        ws: meta.ws.clone(),
+        item_id: id.to_string(),
+        branch: meta.branch.clone(),
+        project_id: meta.project_id.clone(),
+        worktree_hint: meta.worktree_hint.clone(),
+    };
+    let item_id = id.to_string();
+    let res = st
+        .item_git_cache
+        .get_or_load(key, || async move {
+            let resp = load_item_git(workspaces, &item_id, meta)
+                .await
+                .map_err(LoadErr::Api)?;
+            if matches!(
+                resp.status,
+                steve_types::ItemGitStatus::Offline | steve_types::ItemGitStatus::Unavailable
+            ) {
+                return Err(LoadErr::Uncached(resp));
+            }
+            Ok(resp)
+        })
+        .await;
+    match res {
+        Ok(cached) => Ok((*cached).clone()),
+        Err(LoadErr::Uncached(resp)) => Ok(resp),
+        Err(LoadErr::Api(e)) => Err(e),
+    }
+}
+
+async fn load_item_git(
+    workspaces: Arc<Workspaces>,
+    id: &str,
+    meta: ItemGitMeta,
+) -> Result<steve_types::ItemGitResponse, ApiError> {
+    let ItemGitMeta {
+        branch,
+        project_id,
+        worktree_hint,
+        ..
+    } = meta;
+    let (w, item_key, proj_key) = (workspaces, id.to_string(), project_id);
     enum Target {
         Workspace {
             node: Arc<dyn na::Node>,
@@ -1408,7 +1546,10 @@ pub(crate) async fn item_git(
             Err(PlacementError::Offline { .. } | PlacementError::LocalOff) => {
                 return Ok(Target::Status(steve_types::ItemGitStatus::Offline));
             }
-            Err(_) => return Ok(Target::Status(steve_types::ItemGitStatus::Unavailable)),
+            Err(err) => {
+                tracing::warn!(item_id = %item_key, error = %err, "item git placement lookup failed");
+                return Ok(Target::Status(steve_types::ItemGitStatus::Unavailable));
+            }
         };
         let proj_root = proj_key.as_deref().and_then(|pid| {
             w.placement_of(Subject::Project(pid))
@@ -1438,10 +1579,19 @@ pub(crate) async fn item_git(
     })
     .await?;
 
-    let map_err = |e: na::Error| match e.code {
-        na::Code::Unavailable => steve_types::ItemGitStatus::Offline,
-        na::Code::Invalid => steve_types::ItemGitStatus::NoRepo,
-        _ => steve_types::ItemGitStatus::Unavailable,
+    let map_err = |stage: &'static str, e: na::Error| {
+        tracing::warn!(
+            item_id = %id,
+            stage,
+            code = ?e.code,
+            detail = %e.safe_detail,
+            "item git node query failed"
+        );
+        match e.code {
+            na::Code::Unavailable => steve_types::ItemGitStatus::Offline,
+            na::Code::Invalid => steve_types::ItemGitStatus::NoRepo,
+            _ => steve_types::ItemGitStatus::Unavailable,
+        }
     };
 
     match target {
@@ -1451,36 +1601,70 @@ pub(crate) async fn item_git(
             workspace,
             fallback_root,
         } => {
-            let display = node
-                .workspace(workspace.clone())
-                .await
-                .ok()
-                .map(|v| v.display)
-                .or(worktree_hint);
-            match query_item_git_in(&node, &workspace, branch.as_deref(), display.clone()).await {
+            // Avoid an extra `node.workspace(...)` RPC when the DB already has `items.cwd`.
+            let display = match worktree_hint {
+                Some(hint) => Some(hint),
+                None => match node.workspace(workspace.clone()).await {
+                    Ok(v) => Some(v.display),
+                    Err(e) => {
+                        tracing::warn!(
+                            item_id = %id,
+                            code = ?e.code,
+                            detail = %e.safe_detail,
+                            "item git workspace display lookup failed"
+                        );
+                        None
+                    }
+                },
+            };
+            let allow_checked_out_fallback = branch.is_none();
+            match query_item_git_in(
+                &node,
+                &workspace,
+                branch.as_deref(),
+                allow_checked_out_fallback,
+                display.clone(),
+            )
+            .await
+            {
                 Ok(resp) => Ok(resp),
                 Err(e) if e.code == na::Code::Invalid => {
-                    if let Some((fnode, froot)) = fallback_root
-                        && let Ok(pw) = prepare_root_workspace(&fnode, &froot).await
-                    {
-                        return Ok(query_item_git_in(&fnode, &pw, branch.as_deref(), display)
-                            .await
-                            .unwrap_or_else(|err| empty_item_git(map_err(err))));
+                    if let Some((fnode, froot)) = fallback_root {
+                        match prepare_root_workspace(&fnode, &froot).await {
+                            Ok(pw) => {
+                                // Shared project root: never fall back to the root's checked-out branch.
+                                return Ok(query_item_git_in(
+                                    &fnode,
+                                    &pw,
+                                    branch.as_deref(),
+                                    false,
+                                    display,
+                                )
+                                .await
+                                .unwrap_or_else(|err| {
+                                    empty_item_git(map_err("fallback_root_query", err))
+                                }));
+                            }
+                            Err(err) => {
+                                let _ = map_err("fallback_root_prepare", err);
+                            }
+                        }
                     }
                     Ok(empty_item_git(steve_types::ItemGitStatus::NoRepo))
                 }
-                Err(e) => Ok(empty_item_git(map_err(e))),
+                Err(e) => Ok(empty_item_git(map_err("workspace_query", e))),
             }
         }
         Target::ProjectRoot { node, root } => {
             let pw = match prepare_root_workspace(&node, &root).await {
                 Ok(w) => w,
-                Err(e) => return Ok(empty_item_git(map_err(e))),
+                Err(e) => return Ok(empty_item_git(map_err("project_root_prepare", e))),
             };
+            // Shared project root: strictly require the item's own branch; never show main as ready.
             Ok(
-                query_item_git_in(&node, &pw, branch.as_deref(), worktree_hint)
+                query_item_git_in(&node, &pw, branch.as_deref(), false, worktree_hint)
                     .await
-                    .unwrap_or_else(|e| empty_item_git(map_err(e))),
+                    .unwrap_or_else(|e| empty_item_git(map_err("project_root_query", e))),
             )
         }
     }
@@ -2000,5 +2184,77 @@ Binary files a/img.png and b/img.png differ
         assert_eq!(files[2].path, "new.txt");
         assert_eq!(files[2].status, steve_types::ItemGitFileStatus::Renamed);
         assert!(files[3].binary);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn item_git_shared_root_never_falls_back_to_default_branch_and_detects_custom_default() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let r = dir.join("repo");
+        std::fs::create_dir_all(&r).unwrap();
+        g(&r, &["init", "-q", "-b", "trunk"]);
+        g(&r, &["config", "init.defaultBranch", "trunk"]);
+        g(&r, &["config", "user.email", "test@example.com"]);
+        g(&r, &["config", "user.name", "Test"]);
+        std::fs::write(r.join("README.md"), "# Trunk\n").unwrap();
+        g(&r, &["add", "."]);
+        g(&r, &["commit", "-q", "-m", "initial trunk commit"]);
+
+        // Create a feature branch off `trunk` with one commit, then switch back to `trunk` and dirty it.
+        g(&r, &["checkout", "-q", "-b", "steve/st-custom"]);
+        std::fs::write(r.join("feature.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        g(&r, &["add", "."]);
+        g(&r, &["commit", "-q", "-m", "add feature"]);
+        // Also create an untouched clean branch at `trunk` tip.
+        g(&r, &["branch", "steve/st-clean", "trunk"]);
+        g(&r, &["checkout", "-q", "trunk"]);
+        std::fs::write(r.join("untracked-on-trunk.txt"), "dirty on shared root").unwrap();
+
+        let n = local_node(&dir);
+        let ws = workspace_of(&n, "repo").await;
+        let node: Arc<dyn na::Node> = n.clone();
+
+        // 1. Shared project root with no preferred branch MUST return `NoBranch` (never `trunk`!).
+        let no_branch = query_item_git_in(&node, &ws, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(no_branch.status, steve_types::ItemGitStatus::NoBranch);
+        assert!(no_branch.branch.is_none());
+        assert!(!no_branch.dirty);
+        assert_eq!(no_branch.dirty_files, 0);
+
+        // 2. Explicit missing branch MUST return `NoBranch` even if fallback were allowed.
+        let missing_branch =
+            query_item_git_in(&node, &ws, Some("steve/does-not-exist"), true, None)
+                .await
+                .unwrap();
+        assert_eq!(missing_branch.status, steve_types::ItemGitStatus::NoBranch);
+        assert!(missing_branch.branch.is_none());
+
+        // 3. Existing item branch diffs against custom default branch `trunk`, and does NOT inherit
+        //    dirty files from `trunk` checked out in the shared root.
+        let custom = query_item_git_in(&node, &ws, Some("steve/st-custom"), false, None)
+            .await
+            .unwrap();
+        assert_eq!(custom.status, steve_types::ItemGitStatus::Ready);
+        assert_eq!(custom.branch.as_deref(), Some("steve/st-custom"));
+        assert_eq!(custom.base.as_deref(), Some("trunk"));
+        assert_eq!(custom.commits.len(), 1);
+        assert_eq!(custom.commits[0].subject, "add feature");
+        assert_eq!(custom.files.len(), 1);
+        assert_eq!(custom.files[0].path, "feature.rs");
+        assert!(!custom.dirty);
+        assert_eq!(custom.dirty_files, 0);
+
+        // 4. Clean branch at base tip returns `Ready` with empty `files` and `commits`.
+        let clean = query_item_git_in(&node, &ws, Some("steve/st-clean"), false, None)
+            .await
+            .unwrap();
+        assert_eq!(clean.status, steve_types::ItemGitStatus::Ready);
+        assert_eq!(clean.branch.as_deref(), Some("steve/st-clean"));
+        assert_eq!(clean.base.as_deref(), Some("trunk"));
+        assert!(clean.files.is_empty());
+        assert!(clean.commits.is_empty());
+        assert!(!clean.dirty);
     }
 }
