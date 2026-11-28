@@ -678,7 +678,7 @@ async fn installed_hub_binary_inside_steve_home_runs_workflow_step_under_confine
     let installed_sym = steve_home.join("current/bin/steve-hub");
 
     let sandbox = steve_confine::Sandbox::open(&steve_home, &node_home);
-    if std::env::var_os("STEVE_TEST_REQUIRE_SANDBOX").is_some() {
+    if std::env::var("STEVE_TEST_REQUIRE_SANDBOX").is_ok_and(|v| v == "1") {
         #[cfg(target_os = "linux")]
         assert_eq!(
             sandbox.state(),

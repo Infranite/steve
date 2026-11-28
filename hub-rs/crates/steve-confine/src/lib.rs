@@ -1112,6 +1112,10 @@ mod tests {
         std::fs::write(node.join("secrets/op1/V"), "v").unwrap();
         let c = Confine::choose(&home, &node, Some("on".into()));
         if !c.on() {
+            assert!(
+                !std::env::var("STEVE_TEST_REQUIRE_SANDBOX").is_ok_and(|v| v == "1"),
+                "STEVE_TEST_REQUIRE_SANDBOX=1, but bubblewrap confinement is unavailable: {c:?}"
+            );
             eprintln!("skipped: {c:?}");
             return;
         }
@@ -2215,7 +2219,7 @@ async fn pure_compute_executes_binary_inside_steve_home_while_denying_rest_of_ho
     std::os::unix::fs::symlink("releases/0.15.0", steve_home.join("current")).unwrap();
     let sym_prog = steve_home.join("current/bin/step-prog");
 
-    let require_sandbox = std::env::var_os("STEVE_TEST_REQUIRE_SANDBOX").is_some();
+    let require_sandbox = std::env::var("STEVE_TEST_REQUIRE_SANDBOX").is_ok_and(|v| v == "1");
     let sandbox = Sandbox::choose(&steve_home, &node_home, Some("1".into()));
     if !sandbox.is_confined() {
         assert!(
@@ -2268,4 +2272,27 @@ async fn pure_compute_executes_binary_inside_steve_home_while_denying_rest_of_ho
         String::from_utf8_lossy(&err),
     );
     assert_eq!(out, b"ok\n");
+}
+
+#[cfg(test)]
+#[test]
+fn probe_does_not_create_missing_home_directories() {
+    let t = tempfile::tempdir().unwrap();
+    let steve_home = t.path().join("steve");
+    let node_home = steve_home.join("data/node");
+    std::fs::create_dir_all(&steve_home).unwrap();
+
+    let sandbox = Sandbox::choose(&steve_home, &node_home, Some("1".into()));
+    if std::env::var("STEVE_TEST_REQUIRE_SANDBOX").is_ok_and(|v| v == "1") {
+        #[cfg(target_os = "linux")]
+        assert_eq!(sandbox.state(), Ok("bubblewrap"));
+        #[cfg(target_os = "macos")]
+        assert_eq!(sandbox.state(), Ok("seatbelt"));
+    }
+    for dir in ["data", "worktrees", "scratch"] {
+        assert!(
+            !steve_home.join(dir).exists(),
+            "sandbox probe must not create {dir}/ under steve_home"
+        );
+    }
 }

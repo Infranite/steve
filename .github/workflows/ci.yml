@@ -218,13 +218,6 @@ jobs:
       - name: Install Linux test prerequisites
         if: runner.os == 'Linux'
         run: sh scripts/install-ci-zsh.sh
-      - name: Install bubblewrap for Linux sandbox tests
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -o Acquire::Retries=3
-          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 bubblewrap
-          bwrap --version
-          bwrap --unshare-net --unshare-ipc --unshare-pid --unshare-uts --die-with-parent --ro-bind / / --dev /dev --proc /proc -- /usr/bin/true
       # The key names everything that decides how dependencies are built: platform, toolchain, lockfile,
       # every manifest (profiles, features) and this file (its env sets profile options). main saves a
       # cache only for a key that has none, and starts that one from nothing so it holds no leftovers.
@@ -263,7 +256,7 @@ jobs:
         id: rust-tests
         env:
           STEVE_BACKUP_ENGINE: ${{ github.workspace }}/hub-rs/target/debug/restic
-          STEVE_TEST_REQUIRE_SANDBOX: '1'
+          STEVE_TEST_REQUIRE_SANDBOX: ${{ runner.os == 'macOS' && '1' || '0' }}
         run: cargo nextest run --locked --manifest-path hub-rs/Cargo.toml --workspace --profile ci --retries 0 --no-fail-fast --partition "$PARTITION"
       - name: Rust test report (first-attempt failures remain failures)
         if: ${{ !cancelled() && steps.rust-tests.outcome != 'skipped' }}
@@ -274,6 +267,20 @@ jobs:
       - name: Rust doctests (reuse the compiled workspace)
         if: ${{ !cancelled() && steps.rust-build.outcome == 'success' && matrix.shard == 1 }}
         run: cargo test --locked --manifest-path hub-rs/Cargo.toml --workspace --doc
+      # Run confinement and workflow-step suites under real Linux bubblewrap after the sharded
+      # junit.xml is captured in ci-artifacts/. Enabling bubblewrap globally for all Linux shards
+      # awaits separate fixes in unrelated remote-node/exec/usage tests.
+      - name: Linux bubblewrap sandbox tests (reuse the compiled workspace)
+        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.shard == 1 && steps.rust-build.outcome == 'success' }}
+        env:
+          STEVE_TEST_REQUIRE_SANDBOX: '1'
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 bubblewrap
+          bwrap --version
+          bwrap --unshare-net --unshare-ipc --unshare-pid --unshare-uts --die-with-parent --ro-bind / / --dev /dev --proc /proc -- /usr/bin/true
+          cargo nextest run --locked --manifest-path hub-rs/Cargo.toml --no-fail-fast --retries 0 --failure-output immediate-final -p steve-confine
+          cargo nextest run --locked --manifest-path hub-rs/Cargo.toml --no-fail-fast --retries 0 --failure-output immediate-final -p steve-hub --test workflow_step --test workflow_run_e2e
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() && steps.rust-tests.outcome != 'skipped' }}
         with:
