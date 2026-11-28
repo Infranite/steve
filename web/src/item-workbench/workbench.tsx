@@ -80,7 +80,7 @@ export function CollapsedSummaryRail({
       </div>
 
       {/* Compact 1-click workbench launchers (quiet hairlines, zero boxed cards) */}
-      <div className="mb-3 flex flex-wrap gap-1 border-b border-border/50 pb-3" data-summary-launchers>
+      <div className="mb-3 flex flex-wrap gap-1 border-b border-border/50 pb-3" role="tablist" data-summary-launchers>
         {([
           ["plan", t("views:item.workbench.tabs.plan")],
           ["workflow", t("views:item.workbench.tabs.workflow")],
@@ -91,6 +91,9 @@ export function CollapsedSummaryRail({
           <button
             key={tabId}
             type="button"
+            role="tab"
+            aria-selected={false}
+            aria-label={label}
             data-workbench-launch={tabId}
             data-seg={tabId}
             onClick={() => onExpandToTab(tabId)}
@@ -98,7 +101,7 @@ export function CollapsedSummaryRail({
           >
             <span>{label}</span>
             {tabId === "outputs" && item.outs.length > 0 && (
-              <span className="font-mono text-[10px] text-tertiary">{item.outs.length}</span>
+              <span className="font-mono text-[10px] text-tertiary" aria-hidden>{item.outs.length}</span>
             )}
           </button>
         ))}
@@ -389,7 +392,10 @@ export function RightWorkbench({
       if (e.key !== "Escape" || e.defaultPrevented) return
       const target = e.target as HTMLElement | null
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return
-      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return
+      const hasOpenDialog = [...document.querySelectorAll<HTMLElement>('[role="dialog"], [role="alertdialog"]')].some(
+        (el) => !el.hidden && el.offsetParent !== null && !el.closest("[hidden]"),
+      )
+      if (hasOpenDialog) return
       e.preventDefault()
       onCloseTab(activeOpenTab.id)
     }
@@ -410,6 +416,7 @@ export function RightWorkbench({
                 type="button"
                 role="tab"
                 aria-selected={on}
+                aria-label={tab.label}
                 data-workbench-tab={tab.id}
                 data-seg={tab.id}
                 onClick={() => onSelectTab(tab.id)}
