@@ -631,14 +631,11 @@ function Pane({ id }: { id: string }) {
   }
   if (id === "notify") return st.workspace ? <NotificationSettingsPane key={`${currentHub()}:${st.workspace.id}`} workspace={st.workspace.id} /> : null
   if (id === "look") {
-    const fontLabels = [t("manage:look.fontNormal"), t("manage:look.fontLarge")]
-    const fontOpts: [string, string][] = WORKSPACE_SETTING_VALUES.fontSize.map((v, i) => [v, fontLabels[i] ?? v])
     const [motionOn, motionOff] = WORKSPACE_SETTING_VALUES.reduceMotion
     return <div className="flex flex-col gap-8">
       <Section label={t("manage:look.ui")}><Panel>
         <Row title={t("manage:look.theme")}><ThemeSwitch labels /></Row>
         <LanguageRow />
-        <Row title={t("manage:look.fontSize")}><Segmented size="sm" value={c.fontSize} onChange={(v) => setSetting({ fontSize: v })} options={fontOpts} /></Row>
         <Row title={t("manage:look.reduceMotion")} sub={t("manage:look.reduceMotionSub")}><SetSwitch testId="reduce-motion" label={t("manage:look.reduceMotion")} checked={c.reduceMotion === motionOn} onChange={(v) => setSetting({ reduceMotion: v ? motionOn : motionOff })} /></Row>
       </Panel></Section>
       <AppearanceSection />

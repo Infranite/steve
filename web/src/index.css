@@ -188,35 +188,45 @@
 
 /* elevation: cards are hairline-only; only floating layers cast shadows */
 
-/* type size (Settings → 外观 → 字号): every size of the type scale, the Tailwind text-* sizes and the affectUI parts'
- * font sizes are multiplied by --type-scale; "大" sets html.font-large (web/src/lib/motion.ts). Spacing and widths stay,
- * so layouts keep their geometry and only the words grow */
-:root { --type-scale: 1; }
-html.font-large { --type-scale: 1.125; }
+/* type size (Settings → 外观 → 字号): each kind of text reads its own scale variable (--type-scale-body,
+ * --type-scale-heading, --type-scale-meta, --type-scale-code) written onto <html> by web/src/themes;
+ * --type-scale aliases --type-scale-body for shared affectUI controls. Spacing and widths stay, so layouts
+ * keep their geometry and only the words scale */
+:root {
+  --type-scale-body: 1;
+  --type-scale-heading: 1;
+  --type-scale-meta: 1;
+  --type-scale-code: 1;
+  --type-scale: var(--type-scale-body);
+}
 @theme {
-  --text-xs: calc(0.75rem * var(--type-scale)); --text-sm: calc(0.875rem * var(--type-scale)); --text-base: calc(1rem * var(--type-scale));
-  --text-lg: calc(1.125rem * var(--type-scale)); --text-xl: calc(1.25rem * var(--type-scale)); --text-2xl: calc(1.5rem * var(--type-scale));
+  --text-xs: calc(0.75rem * var(--type-scale-meta));
+  --text-sm: calc(0.875rem * var(--type-scale-body));
+  --text-base: calc(1rem * var(--type-scale-body));
+  --text-lg: calc(1.125rem * var(--type-scale-heading));
+  --text-xl: calc(1.25rem * var(--type-scale-heading));
+  --text-2xl: calc(1.5rem * var(--type-scale-heading));
 }
 
 /* type scale — the only sizes (no text-[Npx]): display · title · headline · body · chat · callout · footnote · label · code */
-@utility type-display { font-family: var(--font-heading); font-size: calc(28px * var(--type-scale)); line-height: calc(36px * var(--type-scale)); font-weight: 600; letter-spacing: -0.022em; }
-@utility type-large-title { font-family: var(--font-heading); font-size: calc(28px * var(--type-scale)); line-height: calc(36px * var(--type-scale)); font-weight: 600; letter-spacing: -0.022em; }
-@utility type-title { font-family: var(--font-heading); font-size: calc(20px * var(--type-scale)); line-height: calc(28px * var(--type-scale)); font-weight: 600; letter-spacing: -0.014em; }
-@utility type-headline { font-size: calc(15px * var(--type-scale)); line-height: calc(22px * var(--type-scale)); font-weight: 600; letter-spacing: -0.006em; }
-@utility type-body { font-size: calc(14px * var(--type-scale)); line-height: calc(22px * var(--type-scale)); font-weight: 400; }
+@utility type-display { font-family: var(--font-heading); font-size: calc(28px * var(--type-scale-heading)); line-height: calc(36px * var(--type-scale-heading)); font-weight: 600; letter-spacing: -0.022em; }
+@utility type-large-title { font-family: var(--font-heading); font-size: calc(28px * var(--type-scale-heading)); line-height: calc(36px * var(--type-scale-heading)); font-weight: 600; letter-spacing: -0.022em; }
+@utility type-title { font-family: var(--font-heading); font-size: calc(20px * var(--type-scale-heading)); line-height: calc(28px * var(--type-scale-heading)); font-weight: 600; letter-spacing: -0.014em; }
+@utility type-headline { font-size: calc(15px * var(--type-scale-heading)); line-height: calc(22px * var(--type-scale-heading)); font-weight: 600; letter-spacing: -0.006em; }
+@utility type-body { font-size: calc(14px * var(--type-scale-body)); line-height: calc(22px * var(--type-scale-body)); font-weight: 400; }
 /* conversation text: one step up from body, CJK needs the extra leading */
-@utility type-chat { font-size: calc(15px * var(--type-scale)); line-height: calc(26px * var(--type-scale)); font-weight: 400; }
-@utility type-callout { font-size: calc(13px * var(--type-scale)); line-height: calc(20px * var(--type-scale)); font-weight: 400; }
-@utility type-footnote { font-size: calc(12px * var(--type-scale)); line-height: calc(18px * var(--type-scale)); font-weight: 400; }
-@utility type-label { font-size: calc(12px * var(--type-scale)); line-height: calc(16px * var(--type-scale)); font-weight: 500; letter-spacing: 0.01em; }
-@utility type-code { font-family: var(--font-mono); font-size: calc(12.5px * var(--type-scale)); line-height: calc(20px * var(--type-scale)); }
+@utility type-chat { font-size: calc(15px * var(--type-scale-body)); line-height: calc(26px * var(--type-scale-body)); font-weight: 400; }
+@utility type-callout { font-size: calc(13px * var(--type-scale-body)); line-height: calc(20px * var(--type-scale-body)); font-weight: 400; }
+@utility type-footnote { font-size: calc(12px * var(--type-scale-meta)); line-height: calc(18px * var(--type-scale-meta)); font-weight: 400; }
+@utility type-label { font-size: calc(12px * var(--type-scale-meta)); line-height: calc(16px * var(--type-scale-meta)); font-weight: 500; letter-spacing: 0.01em; }
+@utility type-code { font-family: var(--font-mono); font-size: calc(12.5px * var(--type-scale-code)); line-height: calc(20px * var(--type-scale-code)); }
 
 @layer base {
   * { @apply border-border outline-ring/50; }
   html { @apply font-sans; -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; text-rendering: optimizeLegibility; }
   /* a sideways swipe must not pull the page past its edge (ST-50: a light seam showed beside the conversation) */
   html, body { overflow-x: clip; overscroll-behavior-x: none; }
-  body { @apply bg-background text-foreground; font-size: calc(14px * var(--type-scale)); line-height: calc(22px * var(--type-scale)); font-feature-settings: "kern", "ss01"; }
+  body { @apply bg-background text-foreground; font-size: calc(14px * var(--type-scale-body)); line-height: calc(22px * var(--type-scale-body)); font-feature-settings: "kern", "ss01"; }
   /* figures line up wherever they are compared */
   .font-mono, .tabular-nums, time { font-variant-numeric: tabular-nums; }
   /* every interactive surface eases its colors instead of snapping */
@@ -286,8 +296,8 @@ details[open]::details-content { height: auto; }
 /* Markdown in messages and cards — sized to the type scale, not a document */
 .md { overflow-wrap: anywhere; }
 .md > * + * { margin-top: 8px; }
-.md :is(h1, h2, h3, h4, h5, h6) { margin: 14px 0 4px; font-size: calc(15px * var(--type-scale)); line-height: calc(22px * var(--type-scale)); font-weight: 600; }
-.md :is(h1, h2) { font-size: calc(16px * var(--type-scale)); }
+.md :is(h1, h2, h3, h4, h5, h6) { margin: 14px 0 4px; font-size: calc(15px * var(--type-scale-heading)); line-height: calc(22px * var(--type-scale-heading)); font-weight: 600; }
+.md :is(h1, h2) { font-size: calc(16px * var(--type-scale-heading)); }
 /* Streamdown lists are list-inside with padded items: wrapped lines fall under the bullet and items drift apart. Hang them instead */
 .md :is(ul, ol) { list-style-position: outside; padding-left: 1.35em; }
 .md li { padding: 0; }
@@ -302,17 +312,17 @@ details[open]::details-content { height: auto; }
 }
 /* code: one surface, a quiet header, no frame inside the frame */
 .md [data-streamdown="code-block"] { margin: 12px 0; padding: 0; gap: 0; border-radius: 10px; background: var(--code); overflow: hidden; }
-.md [data-streamdown="code-block-header"] { height: 32px; padding: 0 12px; border-bottom: 1px solid var(--border); font-size: calc(12px * var(--type-scale)); }
+.md [data-streamdown="code-block-header"] { height: 32px; padding: 0 12px; border-bottom: 1px solid var(--border); font-size: calc(12px * var(--type-scale-meta)); }
 .md [data-streamdown="code-block-header"] > span { margin-left: 0; }
-.md [data-streamdown="code-block-body"] { border: 0; border-radius: 0; background: transparent; padding: 10px 14px; font-size: calc(12.5px * var(--type-scale)); line-height: calc(20px * var(--type-scale)); }
+.md [data-streamdown="code-block-body"] { border: 0; border-radius: 0; background: transparent; padding: 10px 14px; font-size: calc(12.5px * var(--type-scale-code)); line-height: calc(20px * var(--type-scale-code)); }
 .md [data-streamdown="code-block-actions"] { border: 0; background: transparent; padding: 0; backdrop-filter: none; }
 .md [data-streamdown="code-block"] > .absolute { top: 2px; right: 6px; }
-.md :not(pre) > code { padding: 1px 5px; border-radius: 5px; background: var(--muted); font-size: 0.9em; }
-.md table { font-size: calc(13px * var(--type-scale)); }
+.md :not(pre) > code { padding: 1px 5px; border-radius: 5px; background: var(--muted); font-size: calc(12.5px * var(--type-scale-code)); }
+.md table { font-size: calc(13px * var(--type-scale-body)); }
 /* tables sit in the text, no frame or toolbar: rules between rows, the header in secondary weight */
 /* as wide as its content up to the column; wider content scrolls sideways */
 .md [data-md-table] table { width: auto; border-collapse: collapse; }
-.md [data-md-table] :is(th, td) { padding: 7px 12px 7px 0; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; line-height: calc(20px * var(--type-scale)); }
+.md [data-md-table] :is(th, td) { padding: 7px 12px 7px 0; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; line-height: calc(20px * var(--type-scale-body)); }
 .md [data-md-table] :is(th, td):last-child { padding-right: 0; }
 .md [data-md-table] th { font-weight: 600; color: var(--muted-foreground); white-space: nowrap; }
 .md [data-md-table] tbody tr:last-child > td { border-bottom: 0; }
@@ -336,15 +346,15 @@ details[open]::details-content { height: auto; }
   contain-intrinsic-block-size: auto 0px;
 }
 
-/* ItemRow fixed right-side metadata tracks: scale with --type-scale, widen English timestamps ("Yesterday 11:47"),
+/* ItemRow fixed right-side metadata tracks: scale with --type-scale-meta, widen English timestamps ("Yesterday 11:47"),
  * and progressively hide secondary columns by the row's inline width (Items 1040/762, Project/Bot 720, mobile 390). */
 [data-item-row] { container-type: inline-size; container-name: item-row; }
-[data-item-col="kind"] { width: calc(3.75rem * var(--type-scale)); }
-[data-item-col="project"] { width: calc(6.5rem * var(--type-scale)); }
-[data-item-col="plan"] { width: calc(4.75rem * var(--type-scale)); }
-[data-item-col="exec"] { width: calc(5.25rem * var(--type-scale)); }
-[data-item-col="time"] { width: calc(4.75rem * var(--type-scale)); }
-:lang(en) [data-item-col="time"] { width: calc(6.75rem * var(--type-scale)); }
+[data-item-col="kind"] { width: calc(3.75rem * var(--type-scale-meta)); }
+[data-item-col="project"] { width: calc(6.5rem * var(--type-scale-meta)); }
+[data-item-col="plan"] { width: calc(4.75rem * var(--type-scale-meta)); }
+[data-item-col="exec"] { width: calc(5.25rem * var(--type-scale-meta)); }
+[data-item-col="time"] { width: calc(4.75rem * var(--type-scale-meta)); }
+:lang(en) [data-item-col="time"] { width: calc(6.75rem * var(--type-scale-meta)); }
 @container item-row (max-width: 779.98px) {
   [data-item-col="kind"], [data-item-col="project"] { display: none; }
 }
@@ -355,6 +365,6 @@ details[open]::details-content { height: auto; }
   [data-item-col="exec"] { display: none; }
 }
 @media (width >= 40rem) {
-  [data-session-time] { width: calc(4.75rem * var(--type-scale)); }
-  :lang(en) [data-session-time] { width: calc(6.75rem * var(--type-scale)); }
+  [data-session-time] { width: calc(4.75rem * var(--type-scale-meta)); }
+  :lang(en) [data-session-time] { width: calc(6.75rem * var(--type-scale-meta)); }
 }

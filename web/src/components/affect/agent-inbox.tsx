@@ -648,7 +648,7 @@ const css = /* css */ `
 .ui-aic__card:hover, .ui-aic__card[data-open] { box-shadow: var(--aui-shadow-card-hover, var(--lift-hover, 0 0 0 1px #dcdce1, 0 4px 14px -6px rgba(0, 0, 0, 0.12))); }
 .ui-aic__card-main { display: grid; gap: 6px; width: 100%; padding: 12px 14px 12px 12px; border-radius: var(--aui-radius-lg, 10px); container: aic-card / inline-size; }
 /* Top-aligned: the spark stays on the first line when a long title wraps */
-.ui-aic__code { padding-left: 26px; font-family: var(--aui-font-mono, ui-monospace, monospace); font-size: calc(12px * var(--type-scale, 1)); line-height: 16px; color: var(--ui-aic-muted); text-align: start; }
+.ui-aic__code { padding-left: 26px; font-family: var(--aui-font-mono, ui-monospace, monospace); font-size: calc(12px * var(--type-scale-code, 1)); line-height: calc(16px * var(--type-scale-code, 1)); color: var(--ui-aic-muted); text-align: start; }
 .ui-aic__plan { position: relative; display: block; width: 32px; height: 4px; border-radius: 999px; background: var(--ui-aic-track); overflow: hidden; }
 .ui-aic__plan > span { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--ui-aic-muted); }
 .ui-aic__card[data-tone="pause"] .ui-aic__spark, .ui-aic__card[data-tone="neutral"] .ui-aic__spark { color: var(--ui-aic-muted); }

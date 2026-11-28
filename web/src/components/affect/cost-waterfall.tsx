@@ -1021,7 +1021,7 @@ const css = /* css */ `
 /* Up to six lines, then the text scrolls in its box – a pasted thread or a long tool payload stays readable */
 .ui-cwfc__io p { max-height: 108px; margin: 0 -4px; padding: 0 4px; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; font-size: calc(12px * var(--type-scale, 1)); line-height: 18px; color: var(--ui-cwfc-ink); white-space: pre-line; border-radius: 4px; outline: none; scrollbar-width: thin; }
 .ui-cwfc__io p:focus-visible { outline: 2px solid var(--ui-cwfc-focus); outline-offset: 2px; }
-.ui-cwfc__io p[data-mono] { font-family: var(--aui-font-mono, ui-monospace, "SF Mono", Menlo, Consolas, monospace); font-size: calc(11.5px * var(--type-scale, 1)); }
+.ui-cwfc__io p[data-mono] { font-family: var(--aui-font-mono, ui-monospace, "SF Mono", Menlo, Consolas, monospace); font-size: calc(11.5px * var(--type-scale-code, 1)); }
 .ui-cwfc__io p[data-live] { color: var(--ui-cwfc-muted); }
 .ui-cwfc__error { display: flex; gap: 8px; padding: 8px 10px; border-radius: 8px; background: var(--ui-cwfc-error-bg); font-size: calc(12px * var(--type-scale, 1)); line-height: 16px; color: var(--ui-cwfc-error-ink); }
 .ui-cwfc__error > svg { margin-top: 2px; }

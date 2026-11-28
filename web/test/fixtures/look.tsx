@@ -1,5 +1,6 @@
-/* 设置 · 外观 with the real store: the type size and reduced motion go to the Hub (the browser test answers /api/settings
- * and /api/shell) and come back through the state refresh, which puts them on <html>. ?theme=dark switches to dark. */
+/* 设置 · 外观 with the real store: per-text-kind font sizes live per device in localStorage["steve-appearance"]
+ * (web/src/themes), and reduced motion goes to the Hub (the browser test answers /api/settings and /api/shell)
+ * and comes back through the state refresh, which puts it on <html>. ?theme=dark switches to dark. */
 import { StrictMode } from "react"
 import { createRoot } from "react-dom/client"
 import "../../src/index.css"
@@ -15,8 +16,11 @@ void refresh()
 function Fixture() {
   useStore()
   return <SidebarProvider><main style={{ width: "100%", minWidth: 0 }}>
+    <p className="type-title" data-sample-heading>标题 Heading</p>
     <p className="type-body" data-sample-body>正文 Body</p>
     <p className="text-sm" data-sample-sm>text-sm</p>
+    <p className="type-footnote" data-sample-meta>次要 Meta</p>
+    <p className="type-code" data-sample-code>const x = 1</p>
     <button type="button" data-sample-button>按钮</button>
     <SettingsView />
   </main></SidebarProvider>

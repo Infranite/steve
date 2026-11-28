@@ -456,7 +456,7 @@ async fn a_request_that_changes_nothing_says_how_it_is_set() {
     let ms = settle(&k, 2).await;
     assert_eq!(
         ms[1].text,
-        "我没看出要改「设置 · 外观」的哪一项，换个说法试试？现在是：\n- 字号：标准\n- 减弱动态效果：关"
+        "我没看出要改「设置 · 外观」的哪一项，换个说法试试？现在是：\n- 减弱动态效果：关"
     );
     assert!(ms[1].meta.get("proposal").is_none());
 }

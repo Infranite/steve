@@ -5,6 +5,7 @@ import "@fontsource-variable/geist"
 import "@fontsource-variable/geist-mono"
 import "./index.css"
 import App from "./App.tsx"
+import "@/themes" /* the theme and per-kind font sizes chosen on this device, on <html> before the first paint */
 import { applyStoredLook } from "@/lib/motion"
 import { deliveryRoute } from "@/delivery"
 import { lazyView } from "@/lazy"

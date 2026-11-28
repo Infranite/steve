@@ -95,6 +95,7 @@ export const SMOKE = [
   "stream-resume",
   "tool-approval",
   "tool-pins",
+  "type-sizes",
   "usage-ledger",
   "work-trail",
 ]

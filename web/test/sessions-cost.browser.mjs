@@ -97,5 +97,5 @@ try {
     await page.close()
   }
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["1440/390px × light/dark", "1440/390px × zh-CN/en × font-large × system-mono", "session rows show tokens + USD cost", "active rows show live memory + disk written bytes", "ItemNo & time column geometry", "no horizontal overflow"] }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["1440/390px × light/dark", "1440/390px × zh-CN/en × xl typeSizes × system-mono", "session rows show tokens + USD cost", "active rows show live memory + disk written bytes", "ItemNo & time column geometry", "no horizontal overflow"] }))
 } finally { await browser.close() }

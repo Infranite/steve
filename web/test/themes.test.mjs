@@ -3,6 +3,10 @@ import { readFileSync } from "node:fs"
 import { test } from "node:test"
 import { ACCENTS, BUILTIN, MONOS, NEUTRALS, RADIUS, SANS } from "../src/themes/builtin.ts"
 import { combine, contrast, radiusVars, toCss, tokenValue, validateManifest } from "../src/themes/manifest.ts"
+import {
+  DEFAULT_TYPE_SIZES, DEFAULT_TYPE_SIZE_ID, TEXT_KINDS, TEXT_KIND_SPECS, TYPE_SCALE_DEFAULT, TYPE_SCALE_MAX, TYPE_SCALE_MIN,
+  TYPE_SIZE_IDS, TYPE_SIZE_SCALES, hasCustomTypeSizes, parseTypeSizes, resolvedPx, scaleOf, typeSizeVars,
+} from "../src/themes/type-sizes.ts"
 
 const css = readFileSync(new URL("../src/index.css", import.meta.url), "utf8")
 /** the declarations of the first `<sel> {` block of index.css */
@@ -117,5 +121,56 @@ test("themes from elsewhere register through a check and never break what is cho
     assert.equal(T.chosen("skin"), undefined)
     T.resetAppearance()
     assert.deepEqual(T.getAppearance(), T.DEFAULT_APPEARANCE)
+    assert.equal(T.isDefaultAppearance(), true)
+
+    /* per-text-kind sizes compose with theme overrides and reset cleanly */
+    T.setTypeSize("heading", "xl")
+    T.setAppearance({ typeSizes: { body: "sm", code: "lg" } })
+    assert.deepEqual(T.getAppearance().typeSizes, { body: "sm", heading: "xl", meta: "md", code: "lg" })
+    assert.equal(T.isDefaultAppearance(), false)
+    const sizeCss = T.appearanceCss()
+    assert.match(sizeCss, /--type-scale-body: 0\.875;/)
+    assert.match(sizeCss, /--type-scale-heading: 1\.25;/)
+    assert.match(sizeCss, /--type-scale-code: 1\.125;/)
+    assert.doesNotMatch(sizeCss, /--type-scale-meta:/)
+    T.resetAppearance()
+    assert.deepEqual(T.getAppearance(), T.DEFAULT_APPEARANCE)
+    assert.equal(T.isDefaultAppearance(), true)
+    assert.equal(T.appearanceCss(), "")
   } finally { console.warn = warn }
+})
+
+test("per-text-kind type size contract, limits and index.css variables stay in sync", () => {
+  assert.deepEqual(TEXT_KINDS, ["body", "heading", "meta", "code"])
+  assert.deepEqual(TYPE_SIZE_IDS, ["sm", "md", "lg", "xl"])
+  assert.equal(TYPE_SCALE_MIN, 0.875)
+  assert.equal(TYPE_SCALE_DEFAULT, 1)
+  assert.equal(TYPE_SCALE_MAX, 1.25)
+  assert.equal(DEFAULT_TYPE_SIZE_ID, "md")
+  assert.equal(TYPE_SIZE_SCALES[DEFAULT_TYPE_SIZE_ID], TYPE_SCALE_DEFAULT)
+  for (const k of TEXT_KINDS) {
+    const spec = TEXT_KIND_SPECS[k]
+    assert.equal(spec.minScale, TYPE_SCALE_MIN)
+    assert.equal(spec.maxScale, TYPE_SCALE_MAX)
+    assert.equal(spec.defaultScale, TYPE_SCALE_DEFAULT)
+    assert.equal(scaleOf(k, "sm"), TYPE_SCALE_MIN)
+    assert.equal(scaleOf(k, "xl"), TYPE_SCALE_MAX)
+    assert.equal(resolvedPx(k, "md"), spec.basePx)
+  }
+  assert.deepEqual(parseTypeSizes(null), DEFAULT_TYPE_SIZES)
+  assert.deepEqual(parseTypeSizes(["xl"]), DEFAULT_TYPE_SIZES)
+  assert.deepEqual(parseTypeSizes({ body: "xl", heading: "bogus", code: 42 }), { body: "xl", heading: "md", meta: "md", code: "md" })
+  assert.equal(hasCustomTypeSizes(DEFAULT_TYPE_SIZES), false)
+  assert.deepEqual(typeSizeVars(DEFAULT_TYPE_SIZES), {})
+  assert.deepEqual(typeSizeVars({ body: "md", heading: "lg", meta: "sm", code: "xl" }), {
+    "type-scale-heading": "1.125",
+    "type-scale-meta": "0.875",
+    "type-scale-code": "1.25",
+  })
+  assert.match(css, /--type-scale-body:\s*1;/)
+  assert.match(css, /--type-scale-heading:\s*1;/)
+  assert.match(css, /--type-scale-meta:\s*1;/)
+  assert.match(css, /--type-scale-code:\s*1;/)
+  assert.match(css, /--type-scale:\s*var\(--type-scale-body\);/)
+  assert.doesNotMatch(css, /html\.font-large/)
 })
