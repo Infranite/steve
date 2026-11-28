@@ -3,13 +3,15 @@
  * events (debounced), and routes expired sessions (`Unauthenticated`) to sign-in. */
 import { useCallback, useRef } from "react"
 import { useQuery, type QueryKey } from "@tanstack/react-query"
-import { HubError, Unauthenticated } from "@/api"
+import { HubError, Unauthenticated, type HubEvent } from "@/api"
 import { qc, scopeKey } from "@/data/sync"
-import { emit, st, useHubEvents } from "@/store"
+import { emit, st, useHubEvents, type ModuleEvent } from "@/store"
 
 export type HubQueryOptions = {
   /** Hub SSE event types that trigger a refetch. */
   events?: readonly string[]
+  /** Optional predicate narrowing which SSE events trigger a refetch (e.g. scoped to one item id). */
+  filter?: (e: HubEvent | ModuleEvent) => boolean
   /** Debounce window (ms) for SSE-triggered refetches; defaults to 150ms. */
   debounceMs?: number
   /** Disable SSE refetching without changing the events array (e.g. historical stats ranges). */
@@ -46,7 +48,7 @@ export function useHubQuery<T>(
   fn: (signal: AbortSignal) => Promise<T>,
   options: HubQueryOptions = {},
 ): HubQuery<T> {
-  const { events = EMPTY_EVENTS, debounceMs = 150, live = true, pollMs, enabled = true } = options
+  const { events = EMPTY_EVENTS, filter, debounceMs = 150, live = true, pollMs, enabled = true } = options
   const fullKey = hubQueryKey(key)
   const fnRef = useRef(fn)
   fnRef.current = fn
@@ -88,7 +90,7 @@ export function useHubQuery<T>(
   const subscribed = live && enabled && events.length > 0
   useHubEvents(subscribed ? events : EMPTY_EVENTS, () => {
     if (subscribed) void refetchRef.current()
-  }, debounceMs)
+  }, debounceMs, { filter })
 
   const unauth = q.error instanceof Unauthenticated
   const error = unauth ? null : (q.error as (Error & { status?: number }) | null)

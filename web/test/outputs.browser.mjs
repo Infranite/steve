@@ -107,6 +107,7 @@ try {
   /* ── 1440 light: the whole flow ── */
   let page = await open(1440, "light", true)
   await tab(page, "outputs")
+  await page.locator("[data-outs-final]").waitFor()
   const finals = await page.locator("[data-outs-final] [data-out-id]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-out-id")))
   assert.deepEqual(finals, ["a_branch", "a_plan", "a_img1", "a_img2", "a_img3", "a_docx", "a_xlsx", "a_pptx"], "only the latest delivery's results")
   assert.match(await page.locator("[data-out-id=a_plan]").innerText(), /v2/)

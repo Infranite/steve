@@ -1,7 +1,6 @@
 import type { RAnnotation } from "@/api"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Button } from "@/components/ui/button"
 import { groupOuts, isImageOut, type OutV } from "@/out-groups"
 import { OutPreview } from "@/outputs"
 import { tm, type Out } from "@/store"
@@ -58,22 +57,111 @@ export function OutList({ outs, anns, open }: { outs: Out[]; anns: RAnnotation[]
   )
 }
 
-/** an output in a dialog; the pictures delivered with it are its neighbours */
-export function OutDialog({ item, outs, anns, view, setView, onReview, reviewLabel }: { item: string; outs: Out[]; anns: RAnnotation[]; view: OutOpen | null; setView: (v: OutOpen | null) => void; onReview?: () => void; reviewLabel?: string }) {
-  const g = groupOuts(outs), t = useT()
+/** Resolve version metadata and image siblings for one output inside its delivery group. */
+export function resolveOutputMeta(outs: Out[], out: Out): { meta: OutV<Out> | undefined; siblings: Out[] } {
+  const g = groupOuts(outs)
   const all = [...g.final, ...g.records.flatMap((r) => r.outs)]
-  const x = view && all.find((y) => y.o[3] === view.o[3])
+  const meta = all.find((y) => y.o[3] === out[3])
   /* neighbours: the pictures of the same group (the outputs, or the same delivery in the record) */
-  const group = !x ? [] : g.final.includes(x) ? g.final : g.records.find((r) => r.outs.includes(x))?.outs ?? []
+  const group = !meta ? [] : g.final.includes(meta) ? g.final : g.records.find((r) => r.outs.includes(meta))?.outs ?? []
   const siblings = group.map((y) => y.o).filter(isImageOut)
+  return { meta, siblings }
+}
+
+/** Shared subtitle metadata line (`kind · from ST-42 · v2 of 2 · record`) used by both OutDialog and workbench tabs. */
+export function OutputMetaLine({ item, out, meta }: { item: string; out: Out; meta: OutV<Out> | undefined }) {
+  const t = useT()
+  return (
+    <>
+      {out[0]} · {t("shell:outs.from", { item })}
+      {meta && meta.vs > 1 && (
+        <span className={cn(meta.v < meta.vs && "text-attention")} data-preview-ver>
+          {" "}
+          · {meta.v < meta.vs ? t("shell:outs.versionOfOld", { v: meta.v, count: meta.vs }) : t("shell:outs.versionOf", { v: meta.v, count: meta.vs })}
+        </span>
+      )}
+      {meta?.record && ` · ${t("shell:outs.record")}`}
+    </>
+  )
+}
+
+/** Shared output preview body (Hub DeliveryView or Node-backed OutPreview) used by both OutDialog and workbench tabs. */
+export function OutputPreviewBody({
+  item,
+  outs,
+  anns,
+  out,
+  focus,
+  siblings,
+  onOpenOther,
+  scrollableDelivery = false,
+}: {
+  item: string
+  outs: Out[]
+  anns: RAnnotation[]
+  out: Out
+  focus?: string
+  siblings: Out[]
+  onOpenOther: (o: Out, focus?: string) => void
+  scrollableDelivery?: boolean
+}) {
+  const deliveryId = outputDeliveryId(out)
+  if (deliveryId) {
+    const view = <DeliveryView key={out[3]} id={deliveryId} embedded />
+    return scrollableDelivery ? <div className="min-h-0 overflow-y-auto">{view}</div> : view
+  }
+  return (
+    <OutPreview
+      key={out[3]}
+      o={out}
+      item={item}
+      anns={anns}
+      focus={focus}
+      siblings={siblings}
+      outs={outs}
+      onOpen={onOpenOther}
+    />
+  )
+}
+
+/** An output in a dialog; the pictures delivered with it are its neighbours. */
+export function OutDialog({
+  item,
+  outs,
+  anns,
+  view,
+  setView,
+}: {
+  item: string
+  outs: Out[]
+  anns: RAnnotation[]
+  view: OutOpen | null
+  setView: (v: OutOpen | null) => void
+}) {
+  const resolved = view ? resolveOutputMeta(outs, view.o) : null
   return (
     <Dialog open={!!view} onOpenChange={(o) => !o && setView(null)}>
       <DialogContent className="flex max-h-[92dvh] flex-col gap-4 rounded-2xl max-sm:max-w-[calc(100%-1rem)] max-sm:p-4 sm:max-w-240" data-preview>
-        {/* the action sits at the header's end, beside the close button: an action, not a caption */}
-        <DialogHeader className="gap-3 sm:flex-row sm:items-start sm:pr-10"><div className="flex min-w-0 flex-1 flex-col gap-1"><DialogTitle className="type-title break-words max-sm:pr-6">{view?.o[1]}</DialogTitle>
-          <DialogDescription className="type-callout text-muted-foreground">{view?.o[0]} · {t("shell:outs.from", { item })}{x && x.vs > 1 && <span className={cn(x.v < x.vs && "text-attention")} data-preview-ver> · {x.v < x.vs ? t("shell:outs.versionOfOld", { v: x.v, count: x.vs }) : t("shell:outs.versionOf", { v: x.v, count: x.vs })}</span>}{x?.record && " · " + t("shell:outs.record")}</DialogDescription></div>
-          {onReview && <Button size="sm" className="shrink-0 self-start" onClick={onReview} title={reviewLabel ?? t("views:item.messageBot")} data-output-review>{!reviewLabel || reviewLabel === t("views:item.messageBot") ? t("shell:outs.toBot") : reviewLabel}</Button>}</DialogHeader>
-        {view && (outputDeliveryId(view.o) ? <div className="min-h-0 overflow-y-auto"><DeliveryView key={view.o[3]} id={outputDeliveryId(view.o)!} embedded /></div> : <OutPreview key={view.o[3]} o={view.o} item={item} anns={anns} focus={view.focus} siblings={siblings} outs={outs} onOpen={(o, focus) => setView({ o, focus })} />)}
+        <DialogHeader className="gap-3 sm:flex-row sm:items-start sm:pr-10">
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <DialogTitle className="type-title break-words max-sm:pr-6">{view?.o[1]}</DialogTitle>
+            <DialogDescription className="type-callout text-muted-foreground">
+              {view && <OutputMetaLine item={item} out={view.o} meta={resolved?.meta} />}
+            </DialogDescription>
+          </div>
+        </DialogHeader>
+        {view && (
+          <OutputPreviewBody
+            item={item}
+            outs={outs}
+            anns={anns}
+            out={view.o}
+            focus={view.focus}
+            siblings={resolved?.siblings ?? []}
+            onOpenOther={(o, focus) => setView({ o, focus })}
+            scrollableDelivery
+          />
+        )}
       </DialogContent>
     </Dialog>
   )

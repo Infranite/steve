@@ -520,7 +520,6 @@ export default {
         filesCount_other: "{{count}} files",
       },
       outputs: {
-        treeTitle: "Output tree",
         previewSheetTitle: "Output preview",
       },
       deps: {

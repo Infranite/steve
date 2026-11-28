@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react"
-import { api } from "@/api"
+import { api, type HubEvent } from "@/api"
 import { useHubQuery } from "@/data/use-hub-query"
 import type { ItemGitResponse, ItemWorkflowResponse } from "@/gen"
-import type { Out } from "@/store"
+import type { ModuleEvent, Out } from "@/store"
 import { DESKTOP_LG_BREAKPOINT_PX, GIT_QUERY_DEBOUNCE_MS, WORKFLOW_QUERY_DEBOUNCE_MS } from "./constants"
 
 export type WorkbenchPinnedTab = "plan" | "workflow" | "git" | "outputs" | "deps" | "session"
@@ -21,35 +21,64 @@ export interface ComposerRefAttachment {
   hint?: string
 }
 
-/** Read `GET /api/items/{id}/workflow` gracefully (returns `null` when unavailable or in minimal fixtures). */
+/** Track browser tab visibility so background tabs do not refetch `/workflow` or `/git`. */
+export function usePageVisible(): boolean {
+  const [visible, setVisible] = useState<boolean>(() =>
+    typeof document === "undefined" ? true : document.visibilityState !== "hidden",
+  )
+  useEffect(() => {
+    const onChange = () => setVisible(document.visibilityState !== "hidden")
+    document.addEventListener("visibilitychange", onChange)
+    return () => document.removeEventListener("visibilitychange", onChange)
+  }, [])
+  return visible
+}
+
+/** Match only Hub SSE events that belong to `itemId` so unrelated workspace activity never triggers refetches. */
+function eventMatchesItem(e: HubEvent | ModuleEvent, itemId: string): boolean {
+  if (e.type === "workflow.run") return e.item_id === itemId
+  if (e.type === "item") return e.id === itemId
+  if (e.type === "session") return e.item_id === itemId
+  if (e.type === "patch") {
+    return e.ops.some(
+      (op) =>
+        (op.type === "item" && op.id === itemId) ||
+        (op.type === "session" && op.view != null && "item_id" in op.view && op.view.item_id === itemId),
+    )
+  }
+  return false
+}
+
+const WORKFLOW_EVENTS = ["workflow.run", "item", "patch"] as const
+const GIT_EVENTS = ["item", "session", "patch"] as const
+
+/** Read `GET /api/items/{id}/workflow` with abort support, item-scoped SSE filtering, visibility gating, and explicit errors. */
 export function useItemWorkflow(itemId: string | null | undefined, revisionKey?: unknown, enabled = true) {
+  const visible = usePageVisible()
   return useHubQuery<ItemWorkflowResponse | null>(
     ["item-workflow", itemId ?? null, revisionKey ?? 0],
-    async () => {
-      if (!itemId) return null
-      try {
-        return await api.itemWorkflow(itemId)
-      } catch {
-        return null
-      }
+    (signal) => (itemId ? api.itemWorkflow(itemId, signal) : Promise.resolve(null)),
+    {
+      enabled: enabled && !!itemId && visible,
+      events: WORKFLOW_EVENTS,
+      filter: (e) => !!itemId && eventMatchesItem(e, itemId),
+      debounceMs: WORKFLOW_QUERY_DEBOUNCE_MS,
     },
-    { enabled: enabled && !!itemId, events: ["item", "work"], debounceMs: WORKFLOW_QUERY_DEBOUNCE_MS },
   )
 }
 
-/** Read `GET /api/items/{id}/git` gracefully (returns `null` when unavailable or in minimal fixtures). */
+/** Read `GET /api/items/{id}/git` only when Git/diff is visible, with abort support, item-scoped SSE filtering, and explicit errors. */
 export function useItemGit(itemId: string | null | undefined, revisionKey?: unknown, enabled = true) {
+  const visible = usePageVisible()
   return useHubQuery<ItemGitResponse | null>(
     ["item-git", itemId ?? null, revisionKey ?? 0],
-    async () => {
-      if (!itemId) return null
-      try {
-        return await api.itemGit(itemId)
-      } catch {
-        return null
-      }
+    (signal) => (itemId ? api.itemGit(itemId, signal) : Promise.resolve(null)),
+    {
+      enabled: enabled && !!itemId && visible,
+      events: GIT_EVENTS,
+      filter: (e) => !!itemId && eventMatchesItem(e, itemId),
+      debounceMs: GIT_QUERY_DEBOUNCE_MS,
     },
-    { enabled: enabled && !!itemId, events: ["item", "work"], debounceMs: GIT_QUERY_DEBOUNCE_MS },
   )
 }
 

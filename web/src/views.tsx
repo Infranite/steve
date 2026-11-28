@@ -507,9 +507,7 @@ export function ItemView({ id }: { id: string }) {
   useSessionQueue(i?.qs)
 
   const wfQuery = useItemWorkflow(i?.id, i?.up, !!i)
-  const gitQuery = useItemGit(i?.id, i?.up, !!i)
   const wfData = wfQuery.data ?? null
-  const gitData = gitQuery.data ?? null
 
   const hasActiveWorkflow = wfData?.run?.status === "running" || wfData?.run?.status === "paused"
   const wb = useWorkbenchState({
@@ -518,6 +516,11 @@ export function ItemView({ id }: { id: string }) {
     hasActiveWorkflow,
     isBlocked: i?.st === "block",
   })
+
+  // Query live Git only when the Git tab or a diff tab is actually open and visible.
+  const gitTabVisible = !!i && (desktop ? wb.workbenchOpen && (wb.activeTab === "git" || wb.activeTab.startsWith("diff:")) : mobileTab === "git")
+  const gitQuery = useItemGit(i?.id, i?.up, gitTabVisible)
+  const gitData = gitQuery.data ?? null
 
   /* the one state the page states: what is happening and whose move it is (item-state.ts) */
   const rootState = i ? itemState(i, work.running) : null

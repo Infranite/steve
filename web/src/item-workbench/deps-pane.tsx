@@ -3,7 +3,6 @@ import { cn } from "cn"
 import { ArrowUpRightIcon, Link2Icon, NetworkIcon, XIcon } from "lucide-react"
 import { AgentMetroMap, type MetroLine, type MetroStation } from "@/components/affect/agent-metro-map-clean"
 import { HandoffSwimlanes, type SwimLane, type SwimTask } from "@/components/affect/handoff-swimlanes-clean"
-import { DependencyWaitPanel } from "@/dependency-wait-panel"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { useT } from "@/i18n"
 import { addDep, depsOpen, getItem, getItems, itemDisplayStatus, rmDep, type Item } from "@/store"
@@ -124,11 +123,7 @@ export function DepsWorkbenchPane({
 
   return (
     <div className="flex flex-col gap-4" data-workbench-deps>
-      {item.dependencyWait && upstream.length > 0 && (
-        <DependencyWaitPanel key={`${item.id}:${item.dependencyWait.cycle}`} item={item.id} wait={item.dependencyWait} />
-      )}
-
-      {/* Quiet borderless Blocked-by / Blocks matrix */}
+      {/* Quiet borderless Blocked-by / Blocks matrix (DependencyWaitPanel renders once in MuseItemStage) */}
       <div className="flex flex-col gap-3">
         <div>
           <div className="mb-1.5 flex items-center justify-between gap-2">

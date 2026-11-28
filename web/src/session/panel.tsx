@@ -193,7 +193,7 @@ function filesSliceEqual(a: FilesSlice, b: FilesSlice): boolean {
   }
   return true
 }
-function Outputs({ k, s, det }: { k: string; s: Sess; det: RItemDetail | null }) {
+function Outputs({ k, s, det, onOpenOutput }: { k: string; s: Sess; det: RItemDetail | null; onOpenOutput?: (o: Out) => void }) {
   const t = useT()
   const { partial, files } = useTranscriptSelector<FilesSlice>(k, (data) => ({
     partial: !!data?.oldest,
@@ -215,7 +215,7 @@ function Outputs({ k, s, det }: { k: string; s: Sess; det: RItemDetail | null })
     <Section label={<>{t("views:sessionPanel.outputs")}{outs.length > 0 && <span className="ml-1.5 tabular-nums">{outs.length}</span>}</>} data-session-outputs={outs.length}>
       {outs.length > 0 && <div className="flex flex-col">
         {outsShown.map((o) => (
-          <button key={o[3]} type="button" onClick={() => setView({ o })} className={ROW} data-session-out={o[3]}>
+          <button key={o[3]} type="button" onClick={() => (onOpenOutput ? onOpenOutput(o) : setView({ o }))} className={ROW} data-session-out={o[3]}>
             <PackageIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} />
             <span className="min-w-0 flex-1"><span className="block truncate type-callout text-foreground">{o[1]}</span>
               <span className="block truncate type-footnote text-muted-foreground">{[o[0], o[5] === "record" ? t("views:sessionPanel.record") : null, o[4] ? pastTime(o[4], now) : null].filter(Boolean).join(" · ")}</span></span>
@@ -228,7 +228,7 @@ function Outputs({ k, s, det }: { k: string; s: Sess; det: RItemDetail | null })
           <li key={p} className="flex min-w-0 items-center gap-2 py-0.5" title={p}><span className="min-w-0 flex-1 truncate font-mono type-footnote text-muted-foreground">{p.split("/").pop()}</span>{num(a, d)}</li>))}</ul>
         {files.length > 5 && <div className="pl-[26px]"><button type="button" onClick={() => setAllFiles(!allFiles)} className={cn(LINK, "mt-1")} data-session-files-more>{allFiles ? t("views:sessionPanel.less") : t("core:transcript.moreFiles", { count: files.length - 5 })}</button></div>}
       </div>}
-      {det && view && <OutDialog item={det.id} outs={outs} anns={det.annotations ?? []} view={view} setView={setView} />}
+      {!onOpenOutput && det && view && <OutDialog item={det.id} outs={outs} anns={det.annotations ?? []} view={view} setView={setView} />}
     </Section>
   )
 }
@@ -339,10 +339,26 @@ const Runtime = memo(function Runtime({ s }: { s: Sess }) {
   )
 })
 
-export function SessionPanel({ k, tot }: { k: string; tot?: SessionTotals }) {
+export function SessionPanel({
+  k,
+  tot,
+  showOutputs = true,
+  onOpenOutput,
+}: {
+  k: string
+  tot?: SessionTotals
+  /** Set false inside multi-tab views where dedicated Outputs / Git tabs sit alongside Session Info. */
+  showOutputs?: boolean
+  /** Open a session output in the surrounding workbench tab instead of spawning a second OutDialog. */
+  onOpenOutput?: (o: Out) => void
+}) {
   const s = useSession(k)
   const item: Item | undefined = useItem(s?.item)
-  const det = useHubQuery<RItemDetail | null>(["item", s?.item ?? null, item?.updated ?? 0], () => (s?.item ? api.item(s.item) : Promise.resolve(null)))
+  const det = useHubQuery<RItemDetail | null>(
+    ["item", s?.item ?? null, item?.updated ?? 0],
+    () => (s?.item ? api.item(s.item) : Promise.resolve(null)),
+    { enabled: showOutputs && !!s?.item },
+  )
   if (!s) return null
   return (
     <div className="flex flex-col gap-8" data-session-panel-body>
@@ -350,7 +366,7 @@ export function SessionPanel({ k, tot }: { k: string; tot?: SessionTotals }) {
         <Head s={s} />
         <LiveFigures k={k} s={s} tot={tot} />
       </div>
-      <Outputs k={k} s={s} det={det.data ?? null} />
+      {showOutputs && <Outputs k={k} s={s} det={det.data ?? null} onOpenOutput={onOpenOutput} />}
       <Relations s={s} />
       <SessionKnowledge id={k} />
       <Runtime s={s} />

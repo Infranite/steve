@@ -503,7 +503,6 @@ export default {
         filesCount_other: "{{count}} 个文件",
       },
       outputs: {
-        treeTitle: "产物目录树",
         previewSheetTitle: "产物预览",
       },
       deps: {

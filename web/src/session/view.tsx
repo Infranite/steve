@@ -282,8 +282,10 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
   const needItemExtras = !!s?.item && (wb.workbenchOpen || infoOpen)
   const itemDetail = useItemDetail(s?.item ?? "", needItemExtras)
   const i = itemDetail ?? itemSummary
-  const wfQuery = useItemWorkflow(s?.item, i?.up, needItemExtras)
-  const gitQuery = useItemGit(s?.item, i?.up, needItemExtras || (wb.workbenchOpen && wb.activeTab === "git"))
+  const wfTabVisible = !!s?.item && (wideXl ? wb.workbenchOpen && wb.activeTab === "workflow" : infoOpen && sheetTab === "workflow")
+  const gitTabVisible = !!s?.item && (wideXl ? wb.workbenchOpen && (wb.activeTab === "git" || wb.activeTab.startsWith("diff:")) : infoOpen && sheetTab === "git")
+  const wfQuery = useItemWorkflow(s?.item, i?.up, wfTabVisible)
+  const gitQuery = useItemGit(s?.item, i?.up, gitTabVisible)
   const wfData = wfQuery.data ?? null
   const gitData = gitQuery.data ?? null
 
@@ -484,7 +486,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
                 gitLoading={gitQuery.loading}
                 gitError={gitQuery.error?.message ?? null}
                 onRetryGit={() => void gitQuery.reload()}
-                sessionPanelSlot={!infoOpen ? <SessionPanel k={k} tot={totals} /> : null}
+                sessionPanelSlot={!infoOpen ? <SessionPanel k={k} tot={totals} showOutputs={false} /> : null}
                 onCollapse={() => wb.setWorkbenchOpen(false)}
               />
             ) : (
@@ -525,7 +527,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
                     ))}
                   </div>
                 </div>
-                <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-8 pt-5" data-session-panel-scroll>{!infoOpen && <SessionPanel k={k} tot={totals} />}</div>
+                <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-8 pt-5" data-session-panel-scroll>{!infoOpen && <SessionPanel k={k} tot={totals} onOpenOutput={i ? (o) => wb.openOutputTab(o) : undefined} />}</div>
               </>
             )
           )}
@@ -572,7 +574,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
                   onReview={() => { setSheetPreview(null); setInfoOpen(false); window.setTimeout(() => composer.current?.focus(), SHEET_CLOSE_FOCUS_DELAY_MS) }}
                 />
               ) : sheetTab === "session" ? (
-                <SessionPanel k={k} tot={totals} />
+                <SessionPanel k={k} tot={totals} showOutputs={!i} />
               ) : sheetTab === "git" ? (
                 <GitWorkbenchPane
                   itemId={i?.id ?? k}

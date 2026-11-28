@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { cn } from "cn"
 import { AlertCircleIcon, ArrowDownUpIcon, CheckIcon, CopyIcon, FileCodeIcon, GitBranchIcon, MessageSquarePlusIcon } from "lucide-react"
 import { CommitTrail, type TrailCommit } from "@/components/affect/commit-trail-clean"
-import { diffWords } from "@/components/affect/inline-diff-clean"
+import { renderUnifiedDiffLines } from "@/components/unified-diff"
 import { Button } from "@/components/ui/button"
 import type { ItemGitDiffFile, ItemGitResponse } from "@/gen"
 import { useT, lang } from "@/i18n"
@@ -10,90 +10,7 @@ import { COPY_FEEDBACK_RESET_MS } from "./constants"
 import { aggregateSessionFiles } from "./session-files"
 import type { ComposerRefAttachment } from "./state"
 
-export { aggregateSessionFiles }
-
-export function renderUnifiedDiffLines(patch: string): ReactNode[] {
-  const lines = patch.replace(/\n+$/, "").split("\n")
-  const out: ReactNode[] = []
-  let i = 0
-  while (i < lines.length) {
-    const l = lines[i]
-    if (l.startsWith("-") && !l.startsWith("---")) {
-      const remStart = i
-      while (i < lines.length && lines[i].startsWith("-") && !lines[i].startsWith("---")) i++
-      const addStart = i
-      while (i < lines.length && lines[i].startsWith("+") && !lines[i].startsWith("+++")) i++
-      const rem = lines.slice(remStart, addStart)
-      const add = lines.slice(addStart, i)
-      const pairs = Math.min(rem.length, add.length)
-      const segs = Array.from({ length: pairs }, (_, p) => diffWords(rem[p].slice(1), add[p].slice(1)))
-      rem.forEach((line, idx) => {
-        const s = idx < pairs ? segs[idx] : null
-        out.push(
-          <div key={`r-${remStart + idx}`} className="bg-destructive/10 px-3 py-0.5 whitespace-pre">
-            {s ? (
-              <>
-                <span className="select-none text-destructive">−</span>
-                {s.map((seg, j) =>
-                  seg.type === "equal" ? (
-                    <span key={j}>{seg.text}</span>
-                  ) : seg.remove ? (
-                    <del key={j} className="rounded-xs bg-destructive/22 no-underline">
-                      {seg.remove}
-                    </del>
-                  ) : null,
-                )}
-              </>
-            ) : (
-              line
-            )}
-          </div>,
-        )
-      })
-      add.forEach((line, idx) => {
-        const s = idx < pairs ? segs[idx] : null
-        out.push(
-          <div key={`a-${addStart + idx}`} className="bg-success/10 px-3 py-0.5 whitespace-pre">
-            {s ? (
-              <>
-                <span className="select-none text-success">+</span>
-                {s.map((seg, j) =>
-                  seg.type === "equal" ? (
-                    <span key={j}>{seg.text}</span>
-                  ) : seg.insert ? (
-                    <ins key={j} className="rounded-xs bg-success/22 no-underline">
-                      {seg.insert}
-                    </ins>
-                  ) : null,
-                )}
-              </>
-            ) : (
-              line
-            )}
-          </div>,
-        )
-      })
-      continue
-    }
-    out.push(
-      <div
-        key={i}
-        className={cn(
-          "px-3 py-0.5 whitespace-pre",
-          l.startsWith("@@")
-            ? "bg-blue/8 text-muted-foreground"
-            : l.startsWith("+")
-              ? "bg-success/10 text-foreground"
-              : "text-foreground/85",
-        )}
-      >
-        {l || " "}
-      </div>,
-    )
-    i++
-  }
-  return out
-}
+export { aggregateSessionFiles, renderUnifiedDiffLines }
 
 function splitPath(full: string): { dir: string; name: string } {
   const parts = full.split("/")
