@@ -7,7 +7,7 @@
 // - Virtualized long worklog + Item <-> Session round-trip scroll restore + desktop/mobile × light/dark
 import assert from "node:assert/strict"
 import { mkdir } from "node:fs/promises"
-import { itemView, sessionView, snapshotViews, viewsResponse } from "./fixtures/wire-views.ts"
+import { decisionView, itemView, sessionView, snapshotViews, viewsResponse } from "./fixtures/wire-views.ts"
 import { settle } from "./settle.mjs"
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
@@ -41,6 +41,9 @@ function buildState() {
     ["ST-42", itemView({ id: "ST-42", title: "重构导出任务的异步队列与重试退避", state: { kind: "active" }, bot_id: "dev", deps: ["ST-40"], created: now - 3600_000, updated: now, goals: 2, detail_stamp: 2, has_branch: true })],
     ["ST-45", itemView({ id: "ST-45", title: "切换前端导出监控大盘数据源", state: { kind: "active" }, waits: ["prerequisite"], deps: ["ST-42"], bot_id: "qa", created: now - 1800_000, updated: now, goals: 1, detail_stamp: 1 })],
     ["ST-WF", itemView({ id: "ST-WF", title: "并行编排导出模块改造与独立终审", state: { kind: "active" }, bot_id: "steve", created: now - 1800_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
+    ["ST-DEC", itemView({ id: "ST-DEC", title: "确认数据库迁移停机窗口", state: { kind: "active" }, waits: ["decision"], bot_id: "dev", created: now - 1500_000, updated: now, goals: 1, detail_stamp: 1 })],
+    ["ST-CLEAN", itemView({ id: "ST-CLEAN", title: "干净分支无差异验证", state: { kind: "active" }, bot_id: "dev", created: now - 1400_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
+    ["ST-GITERR", itemView({ id: "ST-GITERR", title: "Git 查询异常提示验证", state: { kind: "active" }, bot_id: "dev", created: now - 1300_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
     ["ST-DONE", itemView({ id: "ST-DONE", title: "已完成：补齐异步队列监控指标", state: { kind: "closed", outcome: "finished", by: "owner" }, bot_id: "dev", created: now - 7200_000, updated: now - 600_000, goals: 1, detail_stamp: 1 })],
     ["ST-FAIL", itemView({ id: "ST-FAIL", title: "失败结束：压测环境连接超时", state: { kind: "closed", outcome: "failed", by: "rule" }, bot_id: "dev", created: now - 7200_000, updated: now - 500_000, goals: 1, detail_stamp: 1 })],
     ["ST-DROP", itemView({ id: "ST-DROP", title: "已放弃：旧版轮询兼容方案", state: { kind: "closed", outcome: "cancelled", by: "owner" }, bot_id: "dev", created: now - 7200_000, updated: now - 400_000, goals: 1, detail_stamp: 1 })],
@@ -125,7 +128,21 @@ function buildState() {
     },
   }
 
-  return { rev: 1, items, sessions, longTimeline, gitReady, wfActive }
+  const decisions = [
+    decisionView({
+      id: "dec_1",
+      item_id: "ST-DEC",
+      kind: "ask",
+      subject_type: "item",
+      subject_id: "ST-DEC",
+      question: { kind: "raw", text: "是否允许今晚 23:00 执行 2 分钟只读切换？" },
+      options: ["允许", "延期到明早"],
+      requested_by: "dev",
+      created: now - 120_000,
+    }),
+  ]
+
+  return { rev: 1, items, sessions, decisions, longTimeline, gitReady, wfActive, gitRequests: [], wfHold: null }
 }
 
 async function mountRoute(page, state, calls, theme = "light") {
@@ -141,14 +158,20 @@ async function mountRoute(page, state, calls, theme = "light") {
     if (p === "/auth/hello") return route.fulfill({ json: { name: "steve", version: "0.14.1", api: 2, login: { token: false, oidc: false } } })
     if (!p.startsWith("/api/")) return route.continue()
     if (p === "/api/shell") return route.fulfill({ json: { version: "0.14.1", web_version: "0.14.1", owner: true, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })), projects: [], tags: [], tagUses: {}, settings: { onboard: "1" }, devices, runtimes } })
-    if (p === "/api/snapshot") return route.fulfill({ json: snapshotViews({ item: [...state.items.values()], session: state.sessions, decision: [] }, { rev: state.rev }) })
+    if (p === "/api/snapshot") return route.fulfill({ json: snapshotViews({ item: [...state.items.values()], session: state.sessions, decision: state.decisions }, { rev: state.rev }) })
     if (p === "/api/views") {
       const kind = u.searchParams.get("kind")
       const idsParam = u.searchParams.get("ids")
       const wanted = idsParam ? new Set(idsParam.split(",")) : null
-      const baseList = kind === "item" ? [...state.items.values()] : kind === "session" ? state.sessions : []
+      const baseList = kind === "item" ? [...state.items.values()] : kind === "session" ? state.sessions : kind === "decision" ? state.decisions : []
       const list = wanted ? baseList.filter((x) => wanted.has(x.id)) : baseList
       return route.fulfill({ json: viewsResponse(list, state.rev) })
+    }
+    if (p === "/api/items/bulk" && req.method() === "POST") {
+      const body = req.postDataJSON()
+      calls.push({ kind: "bulk", body })
+      state.rev += 1
+      return route.fulfill({ json: { ok: true, n: body.ids?.length ?? 0 }, headers: { "x-steve-rev": String(state.rev) } })
     }
     if (p === "/api/summary") return route.fulfill({ json: { ws: "default", workspace_name: ws.name, thinking: false, hold: null } })
     if (p === "/api/devices") return route.fulfill({ json: { devices } })
@@ -208,13 +231,21 @@ async function mountRoute(page, state, calls, theme = "light") {
     const wfMatch = /^\/api\/items\/([^/]+)\/workflow$/.exec(p)
     if (wfMatch) {
       const id = decodeURIComponent(wfMatch[1])
+      if (id === "ST-WF" && state.wfHold) await state.wfHold
       return route.fulfill({ json: id === "ST-WF" ? state.wfActive : { run: null } })
     }
 
     const gitMatch = /^\/api\/items\/([^/]+)\/git$/.exec(p)
     if (gitMatch) {
       const id = decodeURIComponent(gitMatch[1])
-      return route.fulfill({ json: id === "ST-42" || id === "ST-WF" ? state.gitReady : { status: "no_workspace", branch: null, base: null, worktree: null, dirty_files: 0, commits: [], files: [], truncated: false } })
+      state.gitRequests.push(id)
+      if (id === "ST-GITERR") {
+        return route.fulfill({ status: 500, json: { error: "node rpc timeout" } })
+      }
+      if (id === "ST-CLEAN") {
+        return route.fulfill({ json: { status: "ready", branch: "feat/clean-branch", base: "trunk", worktree: "/workspace/acme-export", head: "abcdef1234", dirty: false, dirty_files: 0, commits: [], files: [], stat: "", truncated: false } })
+      }
+      return route.fulfill({ json: id === "ST-42" || id === "ST-WF" ? state.gitReady : { status: "no_workspace", branch: null, base: null, worktree: null, head: null, dirty: false, dirty_files: 0, commits: [], files: [], stat: "", truncated: false } })
     }
 
     const itemMatch = /^\/api\/items\/([^/]+)$/.exec(p)
@@ -227,7 +258,7 @@ async function mountRoute(page, state, calls, theme = "light") {
             id,
             source: ["对话", "chat"],
             cwd: "/workspace/acme-export",
-            branch: id === "ST-42" || id === "ST-WF" ? "feat/export-async-queue" : null,
+            branch: id === "ST-42" || id === "ST-WF" ? "feat/export-async-queue" : id === "ST-CLEAN" ? "feat/clean-branch" : null,
             plan: id === "ST-42"
               ? [
                   { step: "拆出有界异步队列与重试退避常量", done: true },
@@ -237,7 +268,7 @@ async function mountRoute(page, state, calls, theme = "light") {
               : [],
             goalsList: [{ version: 1, text: v.title, created: now - 3600_000 }],
             planRounds: [],
-            timeline: id === "ST-42" ? state.longTimeline : [{ id: 1, ts: now - 600_000, actor: "steve", kind: "sys", text: "建立事项", session_id: null }],
+            timeline: id === "ST-42" || id === "ST-WF" ? state.longTimeline : [{ id: 1, ts: now - 600_000, actor: "steve", kind: "sys", text: "建立事项", session_id: null }],
             artifacts: id === "ST-42"
               ? [{ id: "art_report", kind: "报告", title: "导出队列压测摘要.md", location: "docs/export-bench.md", created: now - 120_000, delivery_id: null }]
               : [],
@@ -288,13 +319,14 @@ try {
     const state = buildState(), calls = []
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" })
     page.setDefaultTimeout(10000)
-    page.on("pageerror", (e) => errors.push(`desktop-light: ${e.message}`))
+    page.on("pageerror", (e) => { console.error("pageerror:", e); errors.push(`desktop-light: ${e.message}`) })
     await mountRoute(page, state, calls, "light")
 
     await page.goto(`${base}/#/items/ST-42`)
     await page.locator('[data-muse-stage="item"]').waitFor()
     await page.locator('[data-summary-rail]').waitFor()
     await noOverflow(page, "item desktop light")
+    assert.equal(state.gitRequests.filter((id) => id === "ST-42").length, 0, "Git endpoint must NOT fire while summary rail is collapsed")
     if (shots) { await settle(page); await page.screenshot({ path: `${shots}/item-running-desktop-light.png` }) }
 
     // Muse live mascot poke interaction
@@ -352,9 +384,87 @@ try {
     await page.locator('[data-confirm-dialog="drop"]').waitFor({ state: "detached" })
     assert.deepEqual(calls.at(-1), { kind: "action", id: "ST-45", body: { action: "drop" } })
 
-    // Done confirmation: Cancel -> 0 calls; Confirm -> executes finish (tested on ST-WF)
+    // DecisionCard ⋯ -> "放弃事项" inside MuseItemStage must confirm first
+    await page.goto(`${base}/#/items/ST-DEC`)
+    await page.locator('[data-decision-more="ST-DEC"]').waitFor()
+    const beforeDecDrop = calls.length
+    await page.locator('[data-decision-more="ST-DEC"]').click()
+    await page.locator('[data-drop-item="ST-DEC"]').click()
+    await page.locator('[data-confirm-dialog="drop"]').waitFor()
+    await page.locator('[data-confirm-cancel]').click()
+    await page.locator('[data-confirm-dialog="drop"]').waitFor({ state: "detached" })
+    assert.equal(calls.length, beforeDecDrop, "cancelling DecisionCard drop must send 0 calls")
+    await page.locator('[data-decision-more="ST-DEC"]').click()
+    await page.locator('[data-drop-item="ST-DEC"]').click()
+    await page.locator('[data-confirm-ok="drop"]').click()
+    await page.locator('[data-confirm-dialog="drop"]').waitFor({ state: "detached" })
+    assert.deepEqual(calls.at(-1), { kind: "action", id: "ST-DEC", body: { action: "drop" } })
+
+    // ItemsView bulk pause & bulk drop must confirm first
+    await page.goto(`${base}/#/items`)
+    await page.locator('[data-select-mode]').click()
+    await page.locator('[data-item-row="ST-42"]').click()
+    const beforeBulk = calls.length
+    await page.locator('[data-bulk="pause"]').click()
+    await page.locator('[data-confirm-dialog="bulk_pause"]').waitFor()
+    await page.locator('[data-confirm-cancel]').click()
+    await page.locator('[data-confirm-dialog="bulk_pause"]').waitFor({ state: "detached" })
+    assert.equal(calls.length, beforeBulk, "cancelling bulk pause must send 0 calls")
+    await page.locator('[data-bulk="pause"]').click()
+    await page.locator('[data-confirm-ok="bulk_pause"]').click()
+    await page.locator('[data-confirm-dialog="bulk_pause"]').waitFor({ state: "detached" })
+    await page.waitForFunction(() => !document.querySelector('[data-bulk-bar]'))
+    assert.equal(calls.at(-1).kind, "bulk")
+    assert.equal(calls.at(-1).body.op, "pause")
+
+    // Bulk drop confirmation: cancel sends 0 calls; confirm posts { op: "drop" }
+    await page.locator('[data-select-mode]').click()
+    await page.locator('[data-item-row="ST-45"]').click()
+    const beforeBulkDrop = calls.length
+    await page.locator('[data-bulk="drop"]').click()
+    await page.locator('[data-confirm-dialog="bulk_drop"]').waitFor()
+    await page.locator('[data-confirm-cancel]').click()
+    await page.locator('[data-confirm-dialog="bulk_drop"]').waitFor({ state: "detached" })
+    assert.equal(calls.length, beforeBulkDrop, "cancelling bulk drop must send 0 calls")
+    await page.locator('[data-bulk="drop"]').click()
+    await page.locator('[data-confirm-ok="bulk_drop"]').click()
+    await page.locator('[data-confirm-dialog="bulk_drop"]').waitFor({ state: "detached" })
+    await page.waitForFunction(() => !document.querySelector('[data-bulk-bar]'))
+    assert.equal(calls.at(-1).kind, "bulk")
+    assert.equal(calls.at(-1).body.op, "drop")
+
+    // B1 regression test: item with running workflow — scroll to middle BEFORE /workflow resolves ->
+    // workbench auto-opens -> same DOM scroller stays mounted, scrollTop preserved, composer draft preserved!
+    let releaseWf = () => {}
+    state.wfHold = new Promise((resolve) => { releaseWf = resolve })
     await page.goto(`${base}/#/items/ST-WF`)
+    await page.locator('[data-summary-rail]').waitFor()
+    await page.locator('[data-composer="item"] textarea').fill("B1 保留草稿验证")
+    const b1Before = await page.evaluate(() => {
+      const worklog = document.querySelector("[data-worklog]")
+      let scroller = worklog?.parentElement
+      while (scroller && scroller.scrollHeight <= scroller.clientHeight + 50) scroller = scroller.parentElement
+      if (!scroller) return { ok: false, top: 0 }
+      window.__b1Scroller = scroller
+      scroller.scrollTop = 420
+      return { ok: scroller.scrollTop > 300, top: scroller.scrollTop }
+    })
+    assert.equal(b1Before.ok, true, `B1 setup scroll should reach middle (${JSON.stringify(b1Before)})`)
+    releaseWf()
+    state.wfHold = null
     await page.locator('[data-workbench-workflow="wf_run_1"]').waitFor()
+    const b1After = await page.evaluate(() => {
+      const worklog = document.querySelector("[data-worklog]")
+      let scroller = worklog?.parentElement
+      while (scroller && scroller.scrollHeight <= scroller.clientHeight + 50) scroller = scroller.parentElement
+      const draft = document.querySelector('[data-composer="item"] textarea')?.value ?? ""
+      return { sameNode: scroller === window.__b1Scroller, top: scroller?.scrollTop ?? 0, draft }
+    })
+    assert.equal(b1After.sameNode, true, "B1: auto-opening workbench must NOT remount the scroll container")
+    assert.ok(b1After.top > 300, `B1: auto-opening workbench must preserve scrollTop (got ${b1After.top})`)
+    assert.equal(b1After.draft, "B1 保留草稿验证", "B1: auto-opening workbench must preserve composer draft")
+
+    // Done confirmation: Cancel -> 0 calls; Confirm -> executes finish (tested on ST-WF)
     const beforeDone = calls.length
     await page.locator('[data-quick="done"]').click()
     await page.locator('[data-confirm-dialog="done"]').waitFor()
@@ -373,6 +483,7 @@ try {
     await page.locator('[data-summary-rail]').waitFor()
     await page.locator('[data-workbench-launch="git"]').click()
     await page.locator('[data-workbench-git="ready"]').waitFor()
+    assert.ok(state.gitRequests.includes("ST-42"), "Git endpoint fires when Git tab opens")
     await page.locator('[data-git-file="src/worker.rs"]').waitFor()
     if (shots) { await settle(page); await page.screenshot({ path: `${shots}/item-workbench-git-desktop-light.png` }) }
     await page.locator('[data-git-file="src/worker.rs"] [data-git-open-tab]').click()
@@ -385,7 +496,21 @@ try {
     await page.locator('[data-workbench-collapse]').click()
     await page.locator('[data-summary-rail]').waitFor()
 
-    // Scroll long virtualized worklog -> jump into Session -> verify SINGLE live mascot -> return & restore scroll
+    // Git clean vs error states: never conflate clean or error with no_workspace
+    await page.goto(`${base}/#/items/ST-CLEAN`)
+    await page.locator('[data-workbench-launch="git"]').click()
+    await page.locator('[data-git-empty="ready"]').waitFor()
+    assert.match(await page.locator('[data-git-empty="ready"]').innerText(), /没有代码改动/)
+    await page.goto(`${base}/#/items/ST-GITERR`)
+    await page.locator('[data-workbench-launch="git"]').click()
+    await page.locator('[data-git-error]').waitFor()
+    assert.match(await page.locator('[data-git-error]').innerText(), /加载失败/)
+    assert.match(await page.locator('[data-git-error]').innerText(), /node rpc timeout/)
+    assert.equal(await page.locator('[data-workbench-retry="git"]').count(), 1)
+
+    // Scroll long virtualized worklog -> jump into Session -> verify SINGLE live mascot & explicit "回到事项" -> return & restore scroll
+    await page.goto(`${base}/#/items/ST-42`)
+    await page.locator('[data-summary-rail]').waitFor()
     const scrollInfo = await page.evaluate(() => {
       const worklog = document.querySelector("[data-worklog]")
       let scroller = worklog?.parentElement
@@ -403,20 +528,28 @@ try {
     assert.equal(await page.locator('[data-muse-mascot="session"]').count(), 1, "SessionView renders exactly ONE live mascot header")
     assert.equal(await page.locator('[data-transcript] [data-muse-mascot]').count(), 0, "Transcript renders ZERO duplicate mascots")
     assert.equal(await page.locator('[data-session-panel-body] .bg-card, [data-session-panel-body] .shadow-\\[var\\(--lift\\)\\]').count(), 0, "SessionPanel keeps zero cards")
+    const backLink = page.locator('[data-session-back-item="ST-42"]')
+    await backLink.waitFor()
+    assert.match(await backLink.innerText(), /回到事项[\s\S]*ST-42[\s\S]*重构导出任务的异步队列与重试退避/)
     await noOverflow(page, "session desktop light")
     if (shots) { await settle(page); await page.screenshot({ path: `${shots}/session-desktop-light.png` }) }
 
-    // Sibling session pill switch & workbench expand
+    // B1 on SessionView: expanding/collapsing workbench must NOT remount SessionMuseHeader
+    await page.evaluate(() => { window.__sessHeader = document.querySelector('[data-session-muse-header]') })
+    await page.locator('[data-session-rail-tab="git"]').click()
+    await page.locator('[data-workbench="session"]').waitFor()
+    assert.equal(await page.evaluate(() => document.querySelector('[data-session-muse-header]') === window.__sessHeader), true, "B1: toggling session workbench must not remount stream")
+    await page.locator('[data-workbench-collapse]').click()
+    assert.equal(await page.evaluate(() => document.querySelector('[data-session-muse-header]') === window.__sessHeader), true, "B1: collapsing session workbench must not remount stream")
+
+    // Sibling session pill switch
     await page.locator('[data-sibling-session="ses_1"]').click()
     await page.waitForFunction(() => location.hash === "#/sessions/ses_1")
     await page.locator('[data-sibling-session="ses_2"]').click()
     await page.waitForFunction(() => location.hash === "#/sessions/ses_2")
-    await page.locator('[data-session-rail-tab="git"]').click()
-    await page.locator('[data-workbench="session"]').waitFor()
-    await page.locator('[data-workbench-collapse]').click()
 
-    // Return to ST-42 via breadcrumb and verify scroll position restored
-    await page.locator('[data-back]').click()
+    // Return to ST-42 via explicit "回到事项" control and verify scroll position restored
+    await page.locator('[data-session-back-item="ST-42"]').click()
     await page.locator('[data-muse-stage="item"]').waitFor()
     await page.waitForFunction(() => {
       const worklog = document.querySelector("[data-worklog]")
@@ -475,6 +608,13 @@ try {
     await noOverflow(page, "item desktop dark")
     if (shots) { await settle(page); await page.screenshot({ path: `${shots}/item-running-desktop-dark.png` }) }
 
+    // Deps tab in dark mode: verify Chinese copy without English parentheticals & theme CSS vars
+    await page.locator('[data-workbench-launch="deps"]').click()
+    await page.locator('[data-workbench-deps]').waitFor()
+    const depsText = await page.locator('[data-workbench-deps]').innerText()
+    assert.ok(!depsText.includes("Blocked by") && !depsText.includes("Blocks"), `zh-CN deps pane should drop English parentheticals: ${depsText}`)
+    if (shots) { await settle(page); await page.screenshot({ path: `${shots}/item-workbench-deps-desktop-dark.png` }) }
+
     await page.goto(`${base}/#/items/ST-WF`)
     await page.locator('[data-workbench-workflow="wf_run_1"]').waitFor()
     await noOverflow(page, "workflow desktop dark")
@@ -501,7 +641,8 @@ try {
     await noOverflow(page, `item mobile ${theme}`)
     if (shots && theme === "light") { await settle(page); await page.screenshot({ path: `${shots}/item-running-mobile-light.png` }) }
 
-    // Mobile properties bottom sheet (not buried at bottom)
+    // Mobile properties bottom sheet: single entry point (no duplicate top-right info icon)
+    assert.equal(await page.locator('[data-item-props-trigger]').count(), 0, "no duplicate mobile info icon button")
     await page.locator('[data-mobile-props-chip]').click()
     await page.locator('[data-item-props-sheet]').waitFor()
     await page.keyboard.press("Escape")
@@ -532,13 +673,19 @@ try {
     await dlg.waitFor({ state: "detached" })
     assert.deepEqual(calls.at(-1), { kind: "action", id: "ST-42", body: { action: "pause" } })
 
-    // Mobile SessionView: single live mascot & zero overflow
+    // Mobile SessionView: single live mascot, explicit touch-friendly "回到事项" control & zero overflow
     await page.goto(`${base}/#/sessions/ses_2`)
     await page.locator('[data-session-muse-header]').waitFor()
     assert.equal(await page.locator('[data-muse-mascot="session"]').count(), 1)
     assert.equal(await page.locator('[data-transcript] [data-muse-mascot]').count(), 0)
+    const mobileBack = page.locator('[data-session-back-item="ST-42"]')
+    await mobileBack.waitFor()
+    const mobileBackBox = await mobileBack.boundingBox()
+    assert.ok(mobileBackBox && mobileBackBox.height >= 36 && mobileBackBox.width <= 390, `mobile back-to-item button should have generous touch target (${JSON.stringify(mobileBackBox)})`)
     await noOverflow(page, `session mobile ${theme}`)
     if (shots && theme === "light") { await settle(page); await page.screenshot({ path: `${shots}/session-mobile-light.png` }) }
+    await mobileBack.click()
+    await page.locator('[data-muse-stage="item"]').waitFor()
     await page.close()
   }
 
