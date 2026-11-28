@@ -829,6 +829,11 @@ impl Core {
         reservation
     }
 
+    /// Read-only snapshot of the newest non-superseded workflow run for `item_id`'s current cycle.
+    pub fn item_workflow_snapshot(&self, item_id: &str) -> Result<Option<WfRunSnapshot>> {
+        self.tx().item_workflow_snapshot(item_id)
+    }
+
     /// MCP entrypoint for `steve_workflow_run`.
     ///
     /// Offloads all synchronous `Core::tx()` / SQLite operations onto Tokio's blocking pool so
@@ -1499,6 +1504,18 @@ impl Tx<'_> {
             update_active_runs_gauge(self.db().store());
         }
         Ok(())
+    }
+
+    pub(crate) fn item_workflow_snapshot(&self, item_id: &str) -> Result<Option<WfRunSnapshot>> {
+        let item = self.item(item_id)?;
+        let latest = self
+            .db()
+            .store()
+            .read(|r| WorkflowRuns(r).latest_run_for_cycle(item_id, item.cycle))?;
+        match latest {
+            Some(run) => self.wf_run_snapshot(&run.id).map(Some),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn wf_run_snapshot(&self, run_id: &str) -> Result<WfRunSnapshot> {

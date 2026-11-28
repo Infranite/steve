@@ -20,7 +20,7 @@ use crate::error::BackendError;
 use crate::error::{ApiError, json_response};
 use crate::files::disposition;
 
-mod node;
+pub(crate) mod node;
 
 /// Text shown inline; longer files are cut and say so.
 const TEXT_MAX: usize = 512 * 1024;

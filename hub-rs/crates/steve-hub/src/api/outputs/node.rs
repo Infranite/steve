@@ -1119,6 +1119,373 @@ pub(crate) fn stream(a: Addr, e: &Entry, start: u64, len: u64) -> Body {
     Body::from_stream(s)
 }
 
+/// Maximum commits returned by `GET /api/items/{id}/git` for one branch.
+const ITEM_GIT_MAX_COMMITS: u32 = 60;
+
+fn empty_item_git(status: steve_types::ItemGitStatus) -> steve_types::ItemGitResponse {
+    steve_types::ItemGitResponse {
+        status,
+        branch: None,
+        base: None,
+        worktree: None,
+        head: None,
+        dirty: false,
+        dirty_files: 0,
+        commits: Vec::new(),
+        files: Vec::new(),
+        stat: String::new(),
+        truncated: false,
+    }
+}
+
+/// Deterministically split a unified `git diff` string into strongly-typed per-file entries.
+pub(crate) fn parse_unified_diff(patch: &str) -> Vec<steve_types::ItemGitDiffFile> {
+    if patch.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut blocks: Vec<&str> = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut offset = 0usize;
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            if let Some(s) = start {
+                blocks.push(&patch[s..offset]);
+            }
+            start = Some(offset);
+        }
+        offset += line.len();
+    }
+    if let Some(s) = start {
+        blocks.push(&patch[s..]);
+    }
+    blocks
+        .into_iter()
+        .filter_map(|block| {
+            let trimmed = block.trim_end_matches('\n');
+            let first = trimmed.lines().next()?;
+            let mut path = first
+                .strip_prefix("diff --git ")
+                .and_then(|rest| rest.rsplit_once(" b/").map(|(_, b)| b))
+                .unwrap_or("?")
+                .to_string();
+            let mut status = steve_types::ItemGitFileStatus::Modified;
+            let mut binary = false;
+            let mut added: u32 = 0;
+            let mut removed: u32 = 0;
+            let mut body_start: Option<usize> = None;
+            let mut pos = 0usize;
+            for line in trimmed.split_inclusive('\n') {
+                let l = line.trim_end_matches('\n');
+                if l.starts_with("new file mode ") {
+                    status = steve_types::ItemGitFileStatus::Added;
+                } else if l.starts_with("deleted file mode ") {
+                    status = steve_types::ItemGitFileStatus::Deleted;
+                } else if let Some(to) = l.strip_prefix("rename to ") {
+                    status = steve_types::ItemGitFileStatus::Renamed;
+                    path = to.to_string();
+                } else if l.starts_with("Binary files ") || l == "GIT binary patch" {
+                    binary = true;
+                } else if l.starts_with("@@") && body_start.is_none() {
+                    body_start = Some(pos);
+                }
+                if body_start.is_some() {
+                    if l.starts_with('+') && !l.starts_with("+++") {
+                        added = added.saturating_add(1);
+                    } else if l.starts_with('-') && !l.starts_with("---") {
+                        removed = removed.saturating_add(1);
+                    }
+                }
+                pos += line.len();
+            }
+            let hunk_patch = body_start
+                .map(|idx| trimmed[idx..].to_string())
+                .unwrap_or_default();
+            Some(steve_types::ItemGitDiffFile {
+                path,
+                status,
+                added,
+                removed,
+                patch: hunk_patch,
+                binary,
+            })
+        })
+        .collect()
+}
+
+/// Query one Node workspace for live Git branch, commits, status, and branch diff.
+async fn query_item_git_in(
+    node: &Arc<dyn na::Node>,
+    w: &na::WorkspaceRef,
+    preferred_branch: Option<&str>,
+    worktree_display: Option<String>,
+) -> Result<steve_types::ItemGitResponse, na::Error> {
+    let mut wanted: Vec<&str> = Vec::new();
+    if let Some(b) = preferred_branch
+        && !b.is_empty()
+        && !b.starts_with('-')
+    {
+        wanted.push(b);
+    }
+    for candidate in ["main", "master"] {
+        if !wanted.contains(&candidate) {
+            wanted.push(candidate);
+        }
+    }
+    let refs = wanted.iter().map(|b| format!("refs/heads/{b}")).collect();
+    let probe = node
+        .git_facts(na::GitQuery {
+            workspace: w.clone(),
+            refs,
+            ranges: vec![],
+            fetch: false,
+            reads: vec![na::GitRead::Status],
+            heads_only: false,
+        })
+        .await?;
+
+    let has = |b: &str| {
+        probe
+            .refs
+            .iter()
+            .any(|(r, sha)| sha.is_some() && r.strip_prefix("refs/heads/") == Some(b))
+    };
+    let dirty_files = probe
+        .reads
+        .iter()
+        .find_map(|r| match &r.answer {
+            na::GitAnswer::Status { entries } => Some(entries.len() as u32),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let active_branch = preferred_branch
+        .filter(|b| !b.is_empty() && !b.starts_with('-') && has(b))
+        .map(str::to_string)
+        .or_else(|| probe.branch.clone());
+    let Some(branch) = active_branch else {
+        let mut resp = empty_item_git(steve_types::ItemGitStatus::NoBranch);
+        resp.worktree = worktree_display;
+        resp.head = (!probe.head.is_empty()).then_some(probe.head);
+        resp.dirty = probe.dirty;
+        resp.dirty_files = dirty_files;
+        return Ok(resp);
+    };
+
+    let base = ["main", "master"]
+        .into_iter()
+        .find(|b| *b != branch && has(b))
+        .map(str::to_string);
+
+    let rev_range = na::RevRange {
+        from: base.clone(),
+        to: branch.clone(),
+    };
+    let mut reads = vec![na::GitRead::Log {
+        range: rev_range.clone(),
+        max: ITEM_GIT_MAX_COMMITS,
+    }];
+    if base.is_some() {
+        reads.push(na::GitRead::Diff {
+            range: rev_range,
+            max: DIFF_MAX as u32,
+        });
+    }
+    let detail = node
+        .git_facts(na::GitQuery {
+            workspace: w.clone(),
+            refs: vec![],
+            ranges: vec![],
+            fetch: false,
+            reads,
+            heads_only: true,
+        })
+        .await?;
+
+    let mut commits = Vec::new();
+    let mut stat = String::new();
+    let mut raw_diff = String::new();
+    let mut truncated = false;
+    for r in detail.reads {
+        match r.answer {
+            na::GitAnswer::Log {
+                commits: cs,
+                truncated: log_cut,
+            } => {
+                truncated |= log_cut;
+                commits = cs
+                    .into_iter()
+                    .map(|c| {
+                        let abbrev = short(&c);
+                        let body = c
+                            .body
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != c.subject.trim())
+                            .map(str::to_string);
+                        steve_types::ItemGitCommit {
+                            hash: c.sha,
+                            abbrev,
+                            subject: c.subject,
+                            body,
+                            author: c.author,
+                            at: c.time.0,
+                        }
+                    })
+                    .collect();
+            }
+            na::GitAnswer::Diff {
+                stat: s,
+                patch,
+                truncated: diff_cut,
+            } => {
+                stat = s;
+                raw_diff = patch;
+                truncated |= diff_cut;
+            }
+            _ => {}
+        }
+    }
+    let files = parse_unified_diff(&raw_diff);
+    Ok(steve_types::ItemGitResponse {
+        status: steve_types::ItemGitStatus::Ready,
+        branch: Some(branch),
+        base,
+        worktree: worktree_display,
+        head: (!probe.head.is_empty()).then_some(probe.head),
+        dirty: probe.dirty,
+        dirty_files,
+        commits,
+        files,
+        stat,
+        truncated,
+    })
+}
+
+/// Strictly Node-backed live Git facts for `GET /api/items/{id}/git` (zero Hub-local git).
+pub(crate) async fn item_git(
+    st: &crate::api::AppState,
+    ws: &str,
+    id: &str,
+) -> Result<steve_types::ItemGitResponse, ApiError> {
+    let Some(workspaces) = st.workspaces.clone() else {
+        return Ok(empty_item_git(steve_types::ItemGitStatus::Unavailable));
+    };
+    let (item_id, ws_id) = (id.to_string(), ws.to_string());
+    let (branch, project_id, worktree_hint) = st
+        .read(move |r| {
+            let i = crate::api::own(r.item_get(&item_id)?, &ws_id, crate::api::Noun::Item)?;
+            let opt = |k: &str| {
+                i.get(k)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            Ok((
+                opt("branch"),
+                opt("project_id"),
+                opt("cwd").map(|p| home_tilde(FsPath::new(&p))),
+            ))
+        })
+        .await?;
+
+    let (w, item_key, proj_key) = (workspaces.clone(), id.to_string(), project_id.clone());
+    enum Target {
+        Workspace {
+            node: Arc<dyn na::Node>,
+            workspace: na::WorkspaceRef,
+            fallback_root: Option<(Arc<dyn na::Node>, na::RootPath)>,
+        },
+        ProjectRoot {
+            node: Arc<dyn na::Node>,
+            root: na::RootPath,
+        },
+        Status(steve_types::ItemGitStatus),
+    }
+
+    let target = blocking(move || {
+        let item_p = match w.placement_of(Subject::Item(&item_key)) {
+            Ok(p) => Some(p),
+            Err(PlacementError::NoWorkspace | PlacementError::NotFound(_)) => None,
+            Err(PlacementError::Offline { .. } | PlacementError::LocalOff) => {
+                return Ok(Target::Status(steve_types::ItemGitStatus::Offline));
+            }
+            Err(_) => return Ok(Target::Status(steve_types::ItemGitStatus::Unavailable)),
+        };
+        let proj_root = proj_key.as_deref().and_then(|pid| {
+            w.placement_of(Subject::Project(pid))
+                .ok()
+                .and_then(|p| match p.at {
+                    At::Root(r) => Some((p.node, r)),
+                    At::Workspace(_) => None,
+                })
+        });
+        match item_p {
+            Some(p) => match p.at {
+                At::Workspace(ws_ref) => Ok(Target::Workspace {
+                    node: p.node,
+                    workspace: ws_ref,
+                    fallback_root: proj_root,
+                }),
+                At::Root(r) => Ok(Target::ProjectRoot {
+                    node: p.node,
+                    root: r,
+                }),
+            },
+            None => match proj_root {
+                Some((node, root)) => Ok(Target::ProjectRoot { node, root }),
+                None => Ok(Target::Status(steve_types::ItemGitStatus::NoWorkspace)),
+            },
+        }
+    })
+    .await?;
+
+    let map_err = |e: na::Error| match e.code {
+        na::Code::Unavailable => steve_types::ItemGitStatus::Offline,
+        na::Code::Invalid => steve_types::ItemGitStatus::NoRepo,
+        _ => steve_types::ItemGitStatus::Unavailable,
+    };
+
+    match target {
+        Target::Status(s) => Ok(empty_item_git(s)),
+        Target::Workspace {
+            node,
+            workspace,
+            fallback_root,
+        } => {
+            let display = node
+                .workspace(workspace.clone())
+                .await
+                .ok()
+                .map(|v| v.display)
+                .or(worktree_hint);
+            match query_item_git_in(&node, &workspace, branch.as_deref(), display.clone()).await {
+                Ok(resp) => Ok(resp),
+                Err(e) if e.code == na::Code::Invalid => {
+                    if let Some((fnode, froot)) = fallback_root
+                        && let Ok(pw) = prepare_root_workspace(&fnode, &froot).await
+                    {
+                        return Ok(query_item_git_in(&fnode, &pw, branch.as_deref(), display)
+                            .await
+                            .unwrap_or_else(|err| empty_item_git(map_err(err))));
+                    }
+                    Ok(empty_item_git(steve_types::ItemGitStatus::NoRepo))
+                }
+                Err(e) => Ok(empty_item_git(map_err(e))),
+            }
+        }
+        Target::ProjectRoot { node, root } => {
+            let pw = match prepare_root_workspace(&node, &root).await {
+                Ok(w) => w,
+                Err(e) => return Ok(empty_item_git(map_err(e))),
+            };
+            Ok(
+                query_item_git_in(&node, &pw, branch.as_deref(), worktree_hint)
+                    .await
+                    .unwrap_or_else(|e| empty_item_git(map_err(e))),
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{g, out, repo};
@@ -1593,5 +1960,45 @@ mod tests {
         assert_eq!(joined("app", ""), Some(("app".into(), String::new())));
         assert_eq!(joined("app", "../x"), None);
         assert_eq!(joined("app", "/etc"), None);
+    }
+
+    #[test]
+    fn parse_unified_diff_extracts_status_counts_and_hunks() {
+        let raw = "\
+diff --git a/crates/export/src/worker.rs b/crates/export/src/worker.rs
+index 1111111..2222222 100644
+--- a/crates/export/src/worker.rs
++++ b/crates/export/src/worker.rs
+@@ -1,3 +1,4 @@
+ fn run() {
+-    old();
++    new_one();
++    new_two();
+ }
+diff --git a/crates/export/tests/new_test.rs b/crates/export/tests/new_test.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/export/tests/new_test.rs
+@@ -0,0 +1,2 @@
++#[test]
++fn works() {}
+diff --git a/old.txt b/new.txt
+similarity index 100%
+rename from old.txt
+rename to new.txt
+diff --git a/img.png b/img.png
+Binary files a/img.png and b/img.png differ
+";
+        let files = parse_unified_diff(raw);
+        assert_eq!(files.len(), 4);
+        assert_eq!(files[0].path, "crates/export/src/worker.rs");
+        assert_eq!(files[0].status, steve_types::ItemGitFileStatus::Modified);
+        assert_eq!((files[0].added, files[0].removed), (2, 1));
+        assert!(files[0].patch.starts_with("@@ -1,3 +1,4 @@"));
+        assert_eq!(files[1].status, steve_types::ItemGitFileStatus::Added);
+        assert_eq!((files[1].added, files[1].removed), (2, 0));
+        assert_eq!(files[2].path, "new.txt");
+        assert_eq!(files[2].status, steve_types::ItemGitFileStatus::Renamed);
+        assert!(files[3].binary);
     }
 }

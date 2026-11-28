@@ -57,6 +57,11 @@ pub(super) fn describe() {
         Seconds,
         "Time to commit an owner's explicit item finish."
     );
+    describe_histogram!(
+        "steve_item_workbench_read_seconds",
+        Seconds,
+        "Latency of item workbench read endpoints (workflow snapshot and Node-backed live git view). Labels: kind (workflow, git), outcome (ok, empty, degraded, error)."
+    );
     describe_counter!(
         "steve_worktree_cleanup_total",
         Count,

@@ -1377,6 +1377,13 @@ impl CoreDomain {
         let (c, id) = (self.core.clone(), id.to_string());
         blocking(move || c.lifecycle_view(&id).map(Some)).await
     }
+    pub async fn item_workflow_snapshot(
+        &self,
+        id: &str,
+    ) -> BResult<Option<steve_core::WfRunSnapshot>> {
+        let (c, id) = (self.core.clone(), id.to_string());
+        blocking(move || c.item_workflow_snapshot(&id)).await
+    }
     pub async fn diagnostic_snapshot(&self, id: &str) -> BResult<Value> {
         let (c, id) = (self.core.clone(), id.to_string());
         blocking(move || c.diagnostic_snapshot(&id)).await

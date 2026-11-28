@@ -41,6 +41,7 @@ pub mod fact;
 pub mod gateway;
 pub mod id;
 pub mod integrations;
+pub mod item_workbench;
 pub mod knowledge;
 pub mod orchestration;
 pub mod people;
@@ -92,6 +93,12 @@ pub use config::{ConfigEvent, ConfigReason};
 pub use devices::DevicesEvent;
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};
 pub use integrations::IntegrationsEvent;
+pub use item_workbench::{
+    ItemGitCommit, ItemGitDiffFile, ItemGitFileStatus, ItemGitResponse, ItemGitStatus,
+    ItemWorkflowAttempt, ItemWorkflowAttemptStatus, ItemWorkflowCall, ItemWorkflowCallStatus,
+    ItemWorkflowPauseReason, ItemWorkflowResponse, ItemWorkflowReviewGate,
+    ItemWorkflowReviewGateFailure, ItemWorkflowRun, ItemWorkflowRunStatus,
+};
 pub use knowledge::KnowledgeEvent;
 pub use people::{AvatarRef, MemberIdentity, PeopleEvent};
 pub use stats::StatsEvent;

@@ -229,6 +229,21 @@ fn bindings_match() {
         SnapshotViews,
         ById,
         PageOf<DecisionView>,
+        ItemWorkflowRunStatus,
+        ItemWorkflowPauseReason,
+        ItemWorkflowCallStatus,
+        ItemWorkflowAttemptStatus,
+        ItemWorkflowReviewGateFailure,
+        ItemWorkflowReviewGate,
+        ItemWorkflowCall,
+        ItemWorkflowAttempt,
+        ItemWorkflowRun,
+        ItemWorkflowResponse,
+        ItemGitStatus,
+        ItemGitFileStatus,
+        ItemGitCommit,
+        ItemGitDiffFile,
+        ItemGitResponse,
     );
     let index = files
         .keys()
