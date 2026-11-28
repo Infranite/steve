@@ -9,12 +9,16 @@ import { useT } from "@/i18n"
 import { lookOf, Robot } from "@/robot"
 import { botName } from "@/store"
 import { Empty, go } from "@/ui"
+import { WORKFLOW_CALL_LABEL_CLIP_CHARS, WORKFLOW_CALL_LABEL_MAX_CHARS } from "./constants"
+import { loopLabels, metroLabels } from "./diagram-labels"
 
 const MAX_PARALLEL_LANES = 4
 
 function callLabel(c: ItemWorkflowCall): string {
   if (c.title?.trim()) return c.title.trim()
-  return c.prompt_preview.length > 26 ? `${c.prompt_preview.slice(0, 25)}…` : c.prompt_preview
+  return c.prompt_preview.length > WORKFLOW_CALL_LABEL_MAX_CHARS
+    ? `${c.prompt_preview.slice(0, WORKFLOW_CALL_LABEL_CLIP_CHARS)}…`
+    : c.prompt_preview
 }
 
 export function WorkflowWorkbenchPane({
@@ -53,7 +57,7 @@ export function WorkflowWorkbenchPane({
         label: `v${run.active_script_version}`,
         col: 0,
         row: workCalls.length > 1 ? 1 : 0,
-        detail: `${t(`views:item.workbench.workflow.status.${run.status}`)} · rev ${run.run_revision}`,
+        detail: `${t(`views:item.workbench.workflow.status.${run.status}`)} · ${t("views:item.workbench.workflow.revision", { rev: run.run_revision })}`,
       },
     ]
     const childMap = new Map<string, string>()
@@ -275,6 +279,7 @@ export function WorkflowWorkbenchPane({
           title={`${t("views:item.workbench.tabs.workflow")} · ${t(`views:item.workbench.workflow.status.${run.status}`)}`}
           lines={lines}
           stations={stations}
+          labels={metroLabels(t)}
           onSelect={(sel) => {
             if (sel && "station" in sel) {
               const childId = stationToChild.get(sel.station.id)
@@ -292,6 +297,7 @@ export function WorkflowWorkbenchPane({
           })}
           steps={loopSteps}
           loops={loopBacks}
+          labels={loopLabels(t)}
         />
       )}
 

@@ -49,6 +49,74 @@ export type SwimTask = {
   detail?: string;
 };
 
+export type HandoffSwimlanesLabels = {
+  empty: string;
+  countOf: (done: number, total: number) => string;
+  statusQueued: string;
+  statusActive: string;
+  statusWaiting: string;
+  statusDone: string;
+  statusFailed: string;
+  statusSkipped: string;
+  stateFailed: string;
+  stateWaiting: string;
+  stateActive: string;
+  stateDone: string;
+  stateQueued: string;
+  kindPerson: string;
+  kindAgent: string;
+  kindTool: string;
+  nodeApproval: string;
+  nodeStart: string;
+  nodeEnd: string;
+  nodeTask: string;
+  from: string;
+  to: string;
+  working: string;
+  idle: string;
+  tasks: string;
+  done: string;
+  handedIn: string;
+  handedOut: string;
+  approve: string;
+  reject: string;
+  close: string;
+};
+
+const DEFAULT_SWIM_LABELS: HandoffSwimlanesLabels = {
+  empty: "Nothing to hand over yet",
+  countOf: (done, total) => `${done} of ${total}`,
+  statusQueued: "Queued",
+  statusActive: "Running",
+  statusWaiting: "Waiting",
+  statusDone: "Done",
+  statusFailed: "Failed",
+  statusSkipped: "Skipped",
+  stateFailed: "Failed",
+  stateWaiting: "Waiting for you",
+  stateActive: "Running",
+  stateDone: "Done",
+  stateQueued: "Not started",
+  kindPerson: "Person",
+  kindAgent: "Agent",
+  kindTool: "Tool",
+  nodeApproval: "Approval",
+  nodeStart: "Start",
+  nodeEnd: "End",
+  nodeTask: "Task",
+  from: "From",
+  to: "To",
+  working: "Working",
+  idle: "Idle",
+  tasks: "Tasks",
+  done: "Done",
+  handedIn: "Handed to it",
+  handedOut: "Handed on",
+  approve: "Approve",
+  reject: "Reject",
+  close: "Close",
+};
+
 export type HandoffSwimlanesProps = {
   lanes: SwimLane[];
   tasks: SwimTask[];
@@ -62,6 +130,8 @@ export type HandoffSwimlanesProps = {
   laneHeight?: number;
   /** Room in px the diagram may fill in height – when the width alone would scale it down, it grows back into this room (up to its own size) and scrolls sideways instead */
   fitHeight?: number;
+  /** Localized UI labels overriding built-in English defaults */
+  labels?: Partial<HandoffSwimlanesLabels>;
   className?: string;
 };
 
@@ -87,8 +157,6 @@ const pattern = (id: string) => {
 };
 /** The agents after the first take these in order */
 const COLORS = ["rgba(166, 81, 240, 0.85)", "rgba(20, 179, 240, 0.85)", "rgba(95, 200, 138, 0.9)", "rgba(238, 62, 158, 0.8)", "rgba(94, 106, 210, 0.85)", "rgba(20, 160, 150, 0.85)"];
-const STATUS: Record<SwimStatus, string> = { queued: "Queued", active: "Running", waiting: "Waiting", done: "Done", failed: "Failed", skipped: "Skipped" };
-const KIND: Record<NonNullable<SwimLane["kind"]>, string> = { person: "Person", agent: "Agent", tool: "Tool" };
 
 /* Geometry, px */
 const LANE_HEIGHT = 60;
@@ -312,7 +380,21 @@ function Card({
 type Node = { t: SwimTask; status: SwimStatus; kind: NonNullable<SwimTask["kind"]>; col: number; lane: number; x: number; y: number; w: number };
 type Edge = { from: Node; to: Node; d: string; head: string; state: "done" | "live" | "next" };
 
-export function HandoffSwimlanes({ lanes, tasks, title = "Handoffs", onSelect, onApprove, onReject, laneHeight, fitHeight, className }: HandoffSwimlanesProps) {
+export function HandoffSwimlanes({ lanes, tasks, title = "Handoffs", onSelect, onApprove, onReject, laneHeight, fitHeight, labels, className }: HandoffSwimlanesProps) {
+  const L: HandoffSwimlanesLabels = { ...DEFAULT_SWIM_LABELS, ...labels };
+  const statusMap: Record<SwimStatus, string> = {
+    queued: L.statusQueued,
+    active: L.statusActive,
+    waiting: L.statusWaiting,
+    done: L.statusDone,
+    failed: L.statusFailed,
+    skipped: L.statusSkipped,
+  };
+  const kindMap: Record<NonNullable<SwimLane["kind"]>, string> = {
+    person: L.kindPerson,
+    agent: L.kindAgent,
+    tool: L.kindTool,
+  };
   const LANE = Math.max(48, laneHeight ?? LANE_HEIGHT);
   const root = useRef<HTMLElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
@@ -454,7 +536,7 @@ export function HandoffSwimlanes({ lanes, tasks, title = "Handoffs", onSelect, o
         : all.length && done === all.length
           ? "done"
           : "queued";
-  const label = { failed: "Failed", waiting: "Waiting for you", active: "Running", done: "Done", queued: "Not started" }[state];
+  const label = { failed: L.stateFailed, waiting: L.stateWaiting, active: L.stateActive, done: L.stateDone, queued: L.stateQueued }[state];
   const busyLanes = new Set(all.filter((n) => n.status === "active").map((n) => n.t.lane));
 
   const openNode = open?.kind === "task" ? layout.nodes.get(open.id) : undefined;
@@ -473,7 +555,7 @@ export function HandoffSwimlanes({ lanes, tasks, title = "Handoffs", onSelect, o
         {all.length ? (
           <span className="ui-hsc__sum">
             <span className="ui-hsc__count">
-              {done} of {all.length}
+              {L.countOf(done, all.length)}
             </span>
             <span className="ui-hsc__state" data-state={state} role="status">
               {state === "active" ? <span className="ui-hsc__pulse" aria-hidden="true" /> : null}
@@ -526,7 +608,7 @@ export function HandoffSwimlanes({ lanes, tasks, title = "Handoffs", onSelect, o
             })}
 
             {/* Lanes but nothing in them yet */}
-            {!layout.nodes.size ? <p className="ui-hsc__empty ui-hsc__empty--over">Nothing to hand over yet</p> : null}
+            {!layout.nodes.size ? <p className="ui-hsc__empty ui-hsc__empty--over">{L.empty}</p> : null}
 
             {/* The handoffs */}
             <svg className="ui-hsc__edges" width={layout.width} height={layout.height} viewBox={`0 0 ${layout.width} ${layout.height}`} aria-hidden="true">
@@ -593,7 +675,7 @@ export function HandoffSwimlanes({ lanes, tasks, title = "Handoffs", onSelect, o
                   data-open={isOpen ? "" : undefined}
                   style={style}
                   aria-expanded={isOpen}
-                  aria-label={`${name} – ${lane.name}, ${STATUS[n.status]}`}
+                  aria-label={`${name} – ${lane.name}, ${statusMap[n.status]}`}
                   onClick={(e) => {
                     const el = e.currentTarget;
                     const next = isOpen ? null : { kind: "task" as const, id: n.t.id, el, kb: e.detail === 0 };
@@ -623,7 +705,7 @@ export function HandoffSwimlanes({ lanes, tasks, title = "Handoffs", onSelect, o
             })}
           </div>
         ) : (
-          <p className="ui-hsc__empty">Nothing to hand over yet</p>
+          <p className="ui-hsc__empty">{L.empty}</p>
         )}
       </div>
 
@@ -645,7 +727,7 @@ export function HandoffSwimlanes({ lanes, tasks, title = "Handoffs", onSelect, o
                   </span>
                 );
               });
-            const kind = openNode.kind === "gate" ? "Approval" : openNode.kind === "start" ? "Start" : openNode.kind === "end" ? "End" : "Task";
+            const kind = openNode.kind === "gate" ? L.nodeApproval : openNode.kind === "start" ? L.nodeStart : openNode.kind === "end" ? L.nodeEnd : L.nodeTask;
             const waiting = openNode.kind === "gate" && openNode.status === "waiting";
             return (
               <>
@@ -653,11 +735,11 @@ export function HandoffSwimlanes({ lanes, tasks, title = "Handoffs", onSelect, o
                   <span className="ui-hsc__chip">{kind}</span>
                   {openNode.kind === "task" || openNode.kind === "gate" ? (
                     <span className="ui-hsc__chip" data-status={openNode.status}>
-                      {STATUS[openNode.status]}
+                      {statusMap[openNode.status]}
                     </span>
                   ) : null}
                   {openNode.t.duration ? <span className="ui-hsc__card-time">{openNode.t.duration}</span> : null}
-                  <button type="button" className="ui-hsc__card-close" aria-label="Close" onClick={() => close(true)}>
+                  <button type="button" className="ui-hsc__card-close" aria-label={L.close} onClick={() => close(true)}>
                     <CloseIcon />
                   </button>
                 </div>
@@ -680,14 +762,14 @@ export function HandoffSwimlanes({ lanes, tasks, title = "Handoffs", onSelect, o
                   <dl className="ui-hsc__card-flow">
                     {ins.length ? (
                       <div>
-                        <dt>From</dt>
+                        <dt>{L.from}</dt>
                         <dd>{who(ins)}</dd>
                       </div>
                     ) : null}
                     {outs.length ? (
                       <div>
                         <dt>
-                          To <ArrowIcon />
+                          {L.to} <ArrowIcon />
                         </dt>
                         <dd>{who(outs)}</dd>
                       </div>
@@ -701,7 +783,7 @@ export function HandoffSwimlanes({ lanes, tasks, title = "Handoffs", onSelect, o
                           onReject(openNode.t);
                           close(true);
                         }}>
-                        Reject
+                        {L.reject}
                       </button>
                     ) : null}
                     {onApprove ? (
@@ -709,7 +791,7 @@ export function HandoffSwimlanes({ lanes, tasks, title = "Handoffs", onSelect, o
                           onApprove(openNode.t);
                           close(true);
                         }}>
-                        Approve
+                        {L.approve}
                       </button>
                     ) : null}
                   </div>
@@ -735,16 +817,16 @@ export function HandoffSwimlanes({ lanes, tasks, title = "Handoffs", onSelect, o
                   <p className="ui-hsc__card-name" dir="auto">
                     {openLane.name}
                   </p>
-                  <button type="button" className="ui-hsc__card-close" aria-label="Close" onClick={() => close(true)}>
+                  <button type="button" className="ui-hsc__card-close" aria-label={L.close} onClick={() => close(true)}>
                     <CloseIcon />
                   </button>
                 </div>
                 <p className="ui-hsc__card-tags">
-                  <span className="ui-hsc__chip">{KIND[kind]}</span>
+                  <span className="ui-hsc__chip">{kindMap[kind]}</span>
                   {openLane.role ? <span className="ui-hsc__chip">{openLane.role}</span> : null}
                   {kind !== "person" ? (
                     <span className="ui-hsc__chip" data-status={busyLanes.has(openLane.id) ? "active" : undefined}>
-                      {busyLanes.has(openLane.id) ? "Working" : "Idle"}
+                      {busyLanes.has(openLane.id) ? L.working : L.idle}
                     </span>
                   ) : null}
                 </p>
@@ -755,19 +837,19 @@ export function HandoffSwimlanes({ lanes, tasks, title = "Handoffs", onSelect, o
                 ) : null}
                 <dl className="ui-hsc__card-stats">
                   <div>
-                    <dt>Tasks</dt>
+                    <dt>{L.tasks}</dt>
                     <dd>{mine.length}</dd>
                   </div>
                   <div>
-                    <dt>Done</dt>
+                    <dt>{L.done}</dt>
                     <dd>{mine.filter((n) => n.status === "done").length}</dd>
                   </div>
                   <div>
-                    <dt>Handed to it</dt>
+                    <dt>{L.handedIn}</dt>
                     <dd>{handIn}</dd>
                   </div>
                   <div>
-                    <dt>Handed on</dt>
+                    <dt>{L.handedOut}</dt>
                     <dd>{handOut}</dd>
                   </div>
                 </dl>

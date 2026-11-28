@@ -72,6 +72,62 @@ export type LoopArtifact = {
   logo?: ReactNode;
 };
 
+export type AgentLoopLabels = {
+  statusQueued: string;
+  statusRunning: string;
+  statusDone: string;
+  statusFailed: string;
+  badgeFailed: (label: string) => string;
+  badgeRunning: (label: string) => string;
+  badgeDone: string;
+  badgePaused: string;
+  badgeIdle: string;
+  iteration: (n: string) => string;
+  tokensShort: (n: string) => string;
+  stepOf: (index: number, total: number) => string;
+  time: string;
+  tokens: string;
+  ran: string;
+  notYet: string;
+  retry: string;
+  wentBack: string;
+  never: string;
+  pending: string;
+  log: string;
+  screenshot: string;
+  pass: string;
+  fail: string;
+  close: string;
+};
+
+const DEFAULT_LOOP_LABELS: AgentLoopLabels = {
+  statusQueued: "Queued",
+  statusRunning: "Running",
+  statusDone: "Done",
+  statusFailed: "Failed",
+  badgeFailed: (label) => `Failed · ${label}`,
+  badgeRunning: (label) => `Running · ${label}`,
+  badgeDone: "Done",
+  badgePaused: "Paused",
+  badgeIdle: "Not started",
+  iteration: (n) => `Iteration ${n}`,
+  tokensShort: (n) => `${n} tokens`,
+  stepOf: (i, n) => `Step ${i} of ${n}`,
+  time: "Time",
+  tokens: "Tokens",
+  ran: "Ran",
+  notYet: "Not yet",
+  retry: "Retry",
+  wentBack: "Went back",
+  never: "Never",
+  pending: "Pending",
+  log: "Log",
+  screenshot: "Screenshot",
+  pass: "Pass",
+  fail: "Fail",
+  close: "Close",
+};
+
 export type AgentLoopProps = {
   steps: LoopStep[];
   loops?: LoopBack[];
@@ -89,6 +145,8 @@ export type AgentLoopProps = {
   children?: ReactNode;
   /** Formats a time – 12s, 2m 05s by default */
   formatTime?: (ms: number) => string;
+  /** Localized UI labels overriding built-in English defaults */
+  labels?: Partial<AgentLoopLabels>;
   className?: string;
 };
 
@@ -105,7 +163,6 @@ const num = (n: number) => new Intl.NumberFormat("en").format(Math.max(0, Math.r
 /** Tokens short – 840, 48K, 1.2M */
 const tok = (n: number) => (n >= 1000 ? new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: n >= 10_000 ? 0 : 1 }).format(Math.max(0, n)) : num(n));
 const lid = (l: LoopBack) => l.id ?? `${l.from}->${l.to}`;
-const STATUS: Record<LoopStatus, string> = { queued: "Queued", running: "Running", done: "Done", failed: "Failed" };
 const tone = (line: string) => (/^\s*(✗|×|fail|err)/i.test(line) ? "bad" : /^\s*(✓|pass|ok\b)/i.test(line) ? "ok" : undefined);
 
 /** Twinkle order of a pixel mark – a diagonal wave */
@@ -389,7 +446,14 @@ type Box = { s: LoopStep; i: number; x: number; y: number; w: number };
 type Arc = { l: LoopBack; id: string; from: Box; to: Box; d: string; head: string; chip: [number, number]; room: number };
 type Link = { i: number; head: string };
 
-export function AgentLoop({ steps, loops = [], artifacts = [], title = "Agent loop", subtitle, logo, iteration, onSelect, children, formatTime = took, className }: AgentLoopProps) {
+export function AgentLoop({ steps, loops = [], artifacts = [], title = "Agent loop", subtitle, logo, iteration, onSelect, children, formatTime = took, labels, className }: AgentLoopProps) {
+  const L: AgentLoopLabels = { ...DEFAULT_LOOP_LABELS, ...labels };
+  const statusText: Record<LoopStatus, string> = {
+    queued: L.statusQueued,
+    running: L.statusRunning,
+    done: L.statusDone,
+    failed: L.statusFailed,
+  };
   const root = useRef<HTMLElement>(null);
   const track = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(0);
@@ -543,7 +607,13 @@ export function AgentLoop({ steps, loops = [], artifacts = [], title = "Agent lo
   const all = layout.boxes.length;
   const doneAll = all > 0 && layout.boxes.every((b) => b.s.status === "done");
   const state = failed ? "failed" : running ? "active" : doneAll ? "done" : layout.boxes.some((b) => b.s.status === "done") ? "paused" : "idle";
-  const badge = { failed: `Failed · ${failed?.s.label}`, active: `Running · ${running?.s.label}`, done: "Done", paused: "Paused", idle: "Not started" }[state];
+  const badge = {
+    failed: L.badgeFailed(failed?.s.label ?? ""),
+    active: L.badgeRunning(running?.s.label ?? ""),
+    done: L.badgeDone,
+    paused: L.badgePaused,
+    idle: L.badgeIdle,
+  }[state];
   const backs = layout.arcs.reduce((n, a) => n + Math.max(0, a.l.count), 0);
   const iter = ok(iteration) ? Math.max(1, Math.round(iteration)) : 1 + backs;
   const time = layout.boxes.reduce((n, b) => n + (ok(b.s.time) ? Math.max(0, b.s.time) : 0), 0);
@@ -591,9 +661,9 @@ export function AgentLoop({ steps, loops = [], artifacts = [], title = "Agent lo
         {all ? (
           <span className="ui-alpc__sum">
             <span className="ui-alpc__nums">
-              <span>Iteration {num(iter)}</span>
+              <span>{L.iteration(num(iter))}</span>
               {time ? <span>{formatTime(time)}</span> : null}
-              {tokens ? <span>{tok(tokens)} tokens</span> : null}
+              {tokens ? <span>{L.tokensShort(tok(tokens))}</span> : null}
             </span>
             <span className="ui-alpc__badge" data-state={state} role="status">
               {state === "active" ? <span className="ui-alpc__pulse" aria-hidden="true" /> : null}
@@ -649,7 +719,7 @@ export function AgentLoop({ steps, loops = [], artifacts = [], title = "Agent lo
                   data-dim={dimStep(b) ? "" : undefined}
                   style={{ left: b.x, top: b.y, width: b.w, "--ui-alpc-i": b.i } as CSSProperties}
                   aria-expanded={isOpen}
-                  aria-label={`${s.label}, step ${b.i + 1} of ${all}: ${STATUS[s.status]}${s.model ? `, ${s.model}` : ""}${s.summary ? `. ${s.summary}` : ""}${ok(s.time) ? `. ${formatTime(s.time)}` : ""}${meta ? `, ${meta}` : ""}${n > 1 ? `, ran ${num(n)} times` : ""}${s.tools?.length ? `. Tools: ${s.tools.map((t) => t.name).join(", ")}` : ""}`}
+                aria-label={`${s.label}, ${L.stepOf(b.i + 1, all)}: ${statusText[s.status]}${s.model ? `, ${s.model}` : ""}${s.summary ? `. ${s.summary}` : ""}${ok(s.time) ? `. ${formatTime(s.time)}` : ""}${meta ? `, ${meta}` : ""}${n > 1 ? `, ${num(n)}×` : ""}`}
                   onPointerEnter={() => setHover({ step: s.id })}
                   onPointerLeave={() => setHover(null)}
                   onFocus={() => setHover({ step: s.id })}
@@ -779,7 +849,7 @@ export function AgentLoop({ steps, loops = [], artifacts = [], title = "Agent lo
                       </span>
                     </span>
                     <span className="ui-alpc__art-step" dir="auto">
-                      {a.status === "pending" ? "Pending" : a.kind === "log" ? "Log" : "Screenshot"}
+                      {a.status === "pending" ? L.pending : a.kind === "log" ? L.log : L.screenshot}
                       {from ? ` · ${from}` : ""}
                     </span>
                   </button>
@@ -797,12 +867,12 @@ export function AgentLoop({ steps, loops = [], artifacts = [], title = "Agent lo
         <Card anchor={open.el} bounds={root} label={openStep.s.label} focusIn={open.kb} onClose={close}>
           <div className="ui-alpc__card-top">
             <span className="ui-alpc__status" data-status={openStep.s.status}>
-              {STATUS[openStep.s.status]}
+              {statusText[openStep.s.status]}
             </span>
             <span className="ui-alpc__card-muted">
-              Step {openStep.i + 1} of {all}
+              {L.stepOf(openStep.i + 1, all)}
             </span>
-            <button type="button" className="ui-alpc__card-close" aria-label="Close" onClick={() => close(true)}>
+            <button type="button" className="ui-alpc__card-close" aria-label={L.close} onClick={() => close(true)}>
               <CloseIcon />
             </button>
           </div>
@@ -840,16 +910,16 @@ export function AgentLoop({ steps, loops = [], artifacts = [], title = "Agent lo
           ) : null}
           <dl className="ui-alpc__card-stats">
             <div>
-              <dt>Time</dt>
+              <dt>{L.time}</dt>
               <dd>{ok(openStep.s.time) ? formatTime(openStep.s.time) : "–"}</dd>
             </div>
             <div>
-              <dt>Tokens</dt>
+              <dt>{L.tokens}</dt>
               <dd>{ok(openStep.s.tokens) ? num(openStep.s.tokens) : "–"}</dd>
             </div>
             <div>
-              <dt>Ran</dt>
-              <dd>{(runs.get(openStep.s.id) ?? 0) ? `${num(runs.get(openStep.s.id)!)}×` : "Not yet"}</dd>
+              <dt>{L.ran}</dt>
+              <dd>{(runs.get(openStep.s.id) ?? 0) ? `${num(runs.get(openStep.s.id)!)}×` : L.notYet}</dd>
             </div>
           </dl>
           {layout.arcs.some((a) => a.l.from === openStep.s.id || a.l.to === openStep.s.id) ? (
@@ -871,11 +941,11 @@ export function AgentLoop({ steps, loops = [], artifacts = [], title = "Agent lo
 
       {/* A loop's card */}
       {openArc && open ? (
-        <Card anchor={open.el} bounds={root} label={openArc.l.label ?? `${openArc.from.s.label} back to ${openArc.to.s.label}`} focusIn={open.kb} onClose={close}>
+        <Card anchor={open.el} bounds={root} label={openArc.l.label ?? `${openArc.from.s.label} → ${openArc.to.s.label}`} focusIn={open.kb} onClose={close}>
           <div className="ui-alpc__card-top">
-            <span className="ui-alpc__chip">{openArc.from === openArc.to ? "Retry" : "Went back"}</span>
-            <span className="ui-alpc__card-muted">{openArc.l.count > 0 ? `${num(openArc.l.count)}×` : "Never"}</span>
-            <button type="button" className="ui-alpc__card-close" aria-label="Close" onClick={() => close(true)}>
+            <span className="ui-alpc__chip">{openArc.from === openArc.to ? L.retry : L.wentBack}</span>
+            <span className="ui-alpc__card-muted">{openArc.l.count > 0 ? `${num(openArc.l.count)}×` : L.never}</span>
+            <button type="button" className="ui-alpc__card-close" aria-label={L.close} onClick={() => close(true)}>
               <CloseIcon />
             </button>
           </div>
@@ -906,13 +976,13 @@ export function AgentLoop({ steps, loops = [], artifacts = [], title = "Agent lo
       {openArt && open ? (
         <Card anchor={open.el} bounds={root} label={openArt.title} focusIn={open.kb} onClose={close} wide>
           <div className="ui-alpc__card-top">
-            <span className="ui-alpc__chip">{openArt.kind === "log" ? "Log" : "Screenshot"}</span>
+            <span className="ui-alpc__chip">{openArt.kind === "log" ? L.log : L.screenshot}</span>
             {openArt.status && openArt.status !== "pending" ? (
               <span className="ui-alpc__status" data-status={openArt.status === "pass" ? "done" : "failed"}>
-                {openArt.status === "pass" ? "Pass" : "Fail"}
+                {openArt.status === "pass" ? L.pass : L.fail}
               </span>
             ) : null}
-            <button type="button" className="ui-alpc__card-close" aria-label="Close" onClick={() => close(true)}>
+            <button type="button" className="ui-alpc__card-close" aria-label={L.close} onClick={() => close(true)}>
               <CloseIcon />
             </button>
           </div>

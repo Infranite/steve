@@ -7,6 +7,18 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { useT } from "@/i18n"
 import { addDep, depsOpen, getItem, getItems, itemDisplayStatus, rmDep, type Item } from "@/store"
 import { Empty, go, ItemNo, StatusDot } from "@/ui"
+import {
+  DEPS_SWIMLANE_HEIGHT_PX,
+  METRO_STATION_LABEL_MAX_CHARS,
+  SWIMLANE_ROLE_MAX_CHARS,
+  SWIMLANE_TASK_TITLE_MAX_CHARS,
+} from "./constants"
+import { metroLabels, swimlanesLabels } from "./diagram-labels"
+
+const TONE_SUCCESS = "var(--success)"
+const TONE_ATTENTION = "var(--attention)"
+const TONE_BLUE = "var(--blue)"
+const TONE_MUTED = "var(--muted-foreground)"
 
 export function DepsWorkbenchPane({
   item,
@@ -30,7 +42,7 @@ export function DepsWorkbenchPane({
     upstream.forEach((u, idx) => {
       stList.push({
         id: u.id,
-        label: `${u.id} ${u.t.slice(0, 10)}`,
+        label: `${u.id} ${u.t.slice(0, METRO_STATION_LABEL_MAX_CHARS)}`,
         col: 0,
         row: idx,
         labelSide: idx === 0 ? "above" : "below",
@@ -52,7 +64,7 @@ export function DepsWorkbenchPane({
     dependents.forEach((d, idx) => {
       stList.push({
         id: d.id,
-        label: `${d.id} ${d.t.slice(0, 10)}`,
+        label: `${d.id} ${d.t.slice(0, METRO_STATION_LABEL_MAX_CHARS)}`,
         col: downCol,
         row: idx,
         labelSide: idx === 0 ? "above" : "below",
@@ -67,7 +79,7 @@ export function DepsWorkbenchPane({
       mLines.push({
         id: "ready",
         name: t("views:item.workbench.deps.readyLine"),
-        color: "#2b9a66",
+        color: TONE_SUCCESS,
         stations: [...doneUp.map((u) => u.id), item.id, ...(dependents[0] ? [dependents[0].id] : [])],
         at: item.id,
         status: blocked ? "idle" : "running",
@@ -77,7 +89,7 @@ export function DepsWorkbenchPane({
       mLines.push({
         id: "blocked",
         name: t("views:item.workbench.deps.blockedLine"),
-        color: blocked ? "#c27c0e" : "#3e63dd",
+        color: blocked ? TONE_ATTENTION : TONE_BLUE,
         stations: [...openUp.map((u) => u.id), item.id, ...(dependents.slice(1).map((d) => d.id))],
         at: openUp[0].id,
         status: "running",
@@ -87,7 +99,7 @@ export function DepsWorkbenchPane({
       mLines.push({
         id: "out",
         name: t("views:item.workbench.deps.blocks"),
-        color: "#3e63dd",
+        color: TONE_BLUE,
         stations: [item.id, ...dependents.map((d) => d.id)],
         at: item.id,
         status: "running",
@@ -102,21 +114,21 @@ export function DepsWorkbenchPane({
     const upIds: string[] = []
     upstream.forEach((u) => {
       const lid = `up-${u.id}`
-      lanes.push({ id: lid, name: u.id, kind: "tool", role: u.t.slice(0, 12), color: u.st === "done" ? "#2b9a66" : "#c27c0e" })
-      tasks.push({ id: `t-${u.id}`, lane: lid, title: u.t.slice(0, 18), status: u.st === "done" ? "done" : blocked ? "waiting" : "active", after: [] })
+      lanes.push({ id: lid, name: u.id, kind: "tool", role: u.t.slice(0, SWIMLANE_ROLE_MAX_CHARS), color: u.st === "done" ? TONE_SUCCESS : TONE_ATTENTION })
+      tasks.push({ id: `t-${u.id}`, lane: lid, title: u.t.slice(0, SWIMLANE_TASK_TITLE_MAX_CHARS), status: u.st === "done" ? "done" : blocked ? "waiting" : "active", after: [] })
       upIds.push(`t-${u.id}`)
     })
-    lanes.push({ id: "cur", name: item.id, kind: "agent", role: item.t.slice(0, 12), color: "#3e63dd" })
+    lanes.push({ id: "cur", name: item.id, kind: "agent", role: item.t.slice(0, SWIMLANE_ROLE_MAX_CHARS), color: TONE_BLUE })
     if (upIds.length) {
       tasks.push({ id: "t-gate", lane: "cur", title: blocked ? t("views:item.depsLeft", { count: depsOpen(item).length }) : t("views:item.workbench.deps.readyLine"), kind: "gate", status: blocked ? "waiting" : "done", after: upIds })
-      tasks.push({ id: "t-cur", lane: "cur", title: item.t.slice(0, 18), status: blocked ? "queued" : item.st === "done" ? "done" : "active", after: ["t-gate"] })
+      tasks.push({ id: "t-cur", lane: "cur", title: item.t.slice(0, SWIMLANE_TASK_TITLE_MAX_CHARS), status: blocked ? "queued" : item.st === "done" ? "done" : "active", after: ["t-gate"] })
     } else {
-      tasks.push({ id: "t-cur", lane: "cur", title: item.t.slice(0, 18), status: item.st === "done" ? "done" : "active", after: [] })
+      tasks.push({ id: "t-cur", lane: "cur", title: item.t.slice(0, SWIMLANE_TASK_TITLE_MAX_CHARS), status: item.st === "done" ? "done" : "active", after: [] })
     }
     dependents.forEach((d) => {
       const lid = `dn-${d.id}`
-      lanes.push({ id: lid, name: d.id, kind: "tool", role: t("views:item.workbench.deps.waitingMe"), color: "#80838d" })
-      tasks.push({ id: `t-${d.id}`, lane: lid, title: d.t.slice(0, 18), status: "queued", after: ["t-cur"] })
+      lanes.push({ id: lid, name: d.id, kind: "tool", role: t("views:item.workbench.deps.waitingMe"), color: TONE_MUTED })
+      tasks.push({ id: `t-${d.id}`, lane: lid, title: d.t.slice(0, SWIMLANE_TASK_TITLE_MAX_CHARS), status: "queued", after: ["t-cur"] })
     })
     return { swimLanes: lanes, swimTasks: tasks }
   }, [blocked, dependents, item, t, upstream])
@@ -226,6 +238,7 @@ export function DepsWorkbenchPane({
               title={t("views:item.workbench.deps.flowTitle")}
               lines={lines}
               stations={stations}
+              labels={metroLabels(t)}
               onSelect={(sel) => {
                 if (sel && "station" in sel && sel.station.id !== item.id) go(`#/items/${sel.station.id}`)
               }}
@@ -235,7 +248,8 @@ export function DepsWorkbenchPane({
               title={t("views:item.workbench.deps.flowTitle")}
               lanes={swimLanes}
               tasks={swimTasks}
-              laneHeight={52}
+              laneHeight={DEPS_SWIMLANE_HEIGHT_PX}
+              labels={swimlanesLabels(t)}
             />
           )}
         </div>

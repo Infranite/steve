@@ -38,6 +38,36 @@ export type PlanStep = {
   error?: string;
 };
 
+export type AgentPlanLabels = {
+  statusPending: string;
+  statusActive: string;
+  statusDone: string;
+  statusFailed: string;
+  statusSkipped: string;
+  planSteps: (count: number) => string;
+  runningProgress: (current: number, total: number) => string;
+  stoppedFailed: (step: number) => string;
+  doneIn: (duration: string) => string;
+  skipped: string;
+  retryFromHere: string;
+  addStep: string;
+};
+
+const DEFAULT_PLAN_LABELS: AgentPlanLabels = {
+  statusPending: "Pending",
+  statusActive: "In progress",
+  statusDone: "Done",
+  statusFailed: "Failed",
+  statusSkipped: "Skipped",
+  planSteps: (n) => `Plan · ${count.format(n)} ${n === 1 ? "step" : "steps"}`,
+  runningProgress: (current, total) => `Running · ${count.format(current)} of ${count.format(total)}`,
+  stoppedFailed: (step) => `Stopped · step ${count.format(step)} failed`,
+  doneIn: (duration) => `Done in ${duration}`,
+  skipped: "Skipped",
+  retryFromHere: "Retry from here",
+  addStep: "Add step",
+};
+
 export type AgentPlanProps = {
   /** Controlled steps – pair with onChange */
   steps?: PlanStep[];
@@ -57,6 +87,8 @@ export type AgentPlanProps = {
   title?: string;
   /** Estimated run time shown in review, e.g. "~2 min" */
   estimate?: string;
+  /** Localized UI labels overriding built-in English defaults */
+  labels?: Partial<AgentPlanLabels>;
   className?: string;
 };
 
@@ -136,14 +168,6 @@ const Ticking = ({ since, whole }: { since?: number; whole?: boolean }) => {
   return <>{whole ? fmtWhole(ms) : fmt(ms)}</>;
 };
 
-const STATUS_TEXT: Record<PlanStepStatus, string> = {
-  pending: "Pending",
-  active: "In progress",
-  done: "Done",
-  failed: "Failed",
-  skipped: "Skipped",
-};
-
 type Drag = {
   id: string;
   pointer: number;
@@ -167,8 +191,17 @@ export function AgentPlan({
   onRetry,
   title,
   estimate,
+  labels,
   className,
 }: AgentPlanProps) {
+  const L: AgentPlanLabels = { ...DEFAULT_PLAN_LABELS, ...labels };
+  const statusText: Record<PlanStepStatus, string> = {
+    pending: L.statusPending,
+    active: L.statusActive,
+    done: L.statusDone,
+    failed: L.statusFailed,
+    skipped: L.statusSkipped,
+  };
   const [inner, setInner] = useState(defaultSteps);
   const steps = controlled ?? inner;
   const draft = status === "draft";
@@ -499,14 +532,14 @@ export function AgentPlan({
   let label = "";
   if (status === "done") {
     phase = "done";
-    label = `Done in ${fmtWhole(total ?? 0)}`;
+    label = L.doneIn(fmtWhole(total ?? 0));
   } else if (status === "running") {
     if (failedAt >= 0 && activeAt < 0) {
       phase = "failed";
-      label = `Stopped · step ${count.format(failedAt + 1)} failed`;
+      label = L.stoppedFailed(failedAt + 1);
     } else {
       phase = "running";
-      label = `Running · ${count.format(activeAt >= 0 ? activeAt + 1 : Math.min(finished + 1, n))} of ${count.format(n)}`;
+      label = L.runningProgress(activeAt >= 0 ? activeAt + 1 : Math.min(finished + 1, n), n);
     }
   }
 
@@ -535,7 +568,7 @@ export function AgentPlan({
                 </svg>
               </span>
               <span className="ui-plc__state-label">
-                Plan · {count.format(n)} {n === 1 ? "step" : "steps"}
+                {L.planSteps(n)}
               </span>
             </span>
             {draft && estimate ? (
@@ -672,7 +705,7 @@ export function AgentPlan({
                       )}
                     </span>
                   )}
-                  {!draft && <span className="ui-plc__sr">, {STATUS_TEXT[st]}</span>}
+                  {!draft && <span className="ui-plc__sr">, {statusText[st]}</span>}
                   {!draft && st === "failed" && (
                     <span className="ui-plc__fail">
                       <span className="ui-plc__error" dir="auto">
@@ -684,7 +717,7 @@ export function AgentPlan({
                             <path d="M13 8a5 5 0 1 1-1.6-3.7" />
                             <path d="M13 3v2.6h-2.6" />
                           </svg>
-                          Retry from here
+                          {L.retryFromHere}
                         </button>
                       )}
                     </span>
@@ -714,7 +747,7 @@ export function AgentPlan({
                     </span>
                   ) : st === "skipped" ? (
                     <span className="ui-plc__time" aria-hidden="true">
-                      Skipped
+                      {L.skipped}
                     </span>
                   ) : null}
                 </span>
@@ -737,7 +770,7 @@ export function AgentPlan({
               <input
                 ref={addInput}
                 value={adding}
-                placeholder="Add step"
+                placeholder={L.addStep}
                 aria-label="Add a step at the end"
                 enterKeyHint="done"
                 onChange={(e) => setAdding(e.target.value)}

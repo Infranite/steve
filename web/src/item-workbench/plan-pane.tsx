@@ -4,6 +4,7 @@ import { AgentPlan, type PlanStep as AffectPlanStep } from "@/components/affect/
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { useT } from "@/i18n"
 import type { Item } from "@/store"
+import { planLabels } from "./diagram-labels"
 
 /**
  * Single shared Plan renderer (affectUI `AgentPlan` + folded previous rounds),
@@ -39,6 +40,7 @@ export function ItemPlanView({ item }: { item: Item }) {
           title={t("views:item.workbench.plan.title")}
           steps={planSteps}
           status={item.st === "done" ? "done" : "running"}
+          labels={planLabels(t)}
         />
       )}
       {item.rounds.length > 0 && (

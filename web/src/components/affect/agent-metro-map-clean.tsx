@@ -52,6 +52,42 @@ export type MetroLine = {
   logo?: ReactNode;
 };
 
+export type AgentMetroMapLabels = {
+  empty: string;
+  now: string;
+  station: string;
+  interchange: string;
+  stateNow: string;
+  stateDone: string;
+  stateAhead: string;
+  stateWaiting: string;
+  stateFailed: string;
+  close: string;
+  linesAria: string;
+  toolsAria: string;
+  stopOf: (index: number, total: number) => string;
+  approve: string;
+  reject: string;
+};
+
+const DEFAULT_METRO_LABELS: AgentMetroMapLabels = {
+  empty: "No lines yet",
+  now: "Now",
+  station: "Station",
+  interchange: "Interchange",
+  stateNow: "Train here",
+  stateDone: "Passed",
+  stateAhead: "Not reached",
+  stateWaiting: "Waiting for you",
+  stateFailed: "Failed",
+  close: "Close",
+  linesAria: "Lines",
+  toolsAria: "Tools",
+  stopOf: (i, n) => `stop ${i} of ${n}`,
+  approve: "Approve",
+  reject: "Reject",
+};
+
 export type AgentMetroMapProps = {
   lines: MetroLine[];
   stations: MetroStation[];
@@ -61,6 +97,8 @@ export type AgentMetroMapProps = {
   onReject?: (station: MetroStation) => void;
   /** A click on a station or a line – its card opens; null when it closes */
   onSelect?: (item: { station: MetroStation } | { line: MetroLine } | null) => void;
+  /** Localized UI labels overriding built-in English defaults */
+  labels?: Partial<AgentMetroMapLabels>;
   className?: string;
 };
 
@@ -300,7 +338,8 @@ const PAD_TOP = 22;
 const PAD_BOTTOM = 22;
 const MOVE = 1100;
 
-export function AgentMetroMap({ lines, stations, title = "Metro map", onApprove, onReject, onSelect, className }: AgentMetroMapProps) {
+export function AgentMetroMap({ lines, stations, title = "Metro map", onApprove, onReject, onSelect, labels, className }: AgentMetroMapProps) {
+  const L: AgentMetroMapLabels = { ...DEFAULT_METRO_LABELS, ...labels };
   const root = useRef<HTMLElement>(null);
   const track = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(0);
@@ -680,7 +719,7 @@ export function AgentMetroMap({ lines, stations, title = "Metro map", onApprove,
             })}
           </div>
         ) : (
-          <p className="ui-ammc__empty">No lines yet</p>
+          <p className="ui-ammc__empty">{L.empty}</p>
         )}
       </div>
 
@@ -690,16 +729,16 @@ export function AgentMetroMap({ lines, stations, title = "Metro map", onApprove,
           {(() => {
             const via = layout.through.get(openStation.id) ?? [];
             const state = stationState(openStation);
-            const label = { now: "Train here", done: "Passed", ahead: "Not reached", waiting: "Waiting for you", failed: "Failed" }[state];
+            const label = { now: L.stateNow, done: L.stateDone, ahead: L.stateAhead, waiting: L.stateWaiting, failed: L.stateFailed }[state];
             return (
               <>
                 <div className="ui-ammc__card-top">
-                  <span className="ui-ammc__chip">{via.length > 1 ? "Interchange" : "Station"}</span>
+                  <span className="ui-ammc__chip">{via.length > 1 ? L.interchange : L.station}</span>
                   <span className="ui-ammc__chip" data-state={state}>
                     {label}
                   </span>
                   {openStation.duration ? <span className="ui-ammc__card-time">{openStation.duration}</span> : null}
-                  <button type="button" className="ui-ammc__card-close" aria-label="Close" onClick={() => close(true)}>
+                  <button type="button" className="ui-ammc__card-close" aria-label={L.close} onClick={() => close(true)}>
                     <CloseIcon />
                   </button>
                 </div>
@@ -711,7 +750,7 @@ export function AgentMetroMap({ lines, stations, title = "Metro map", onApprove,
                     {openStation.detail}
                   </p>
                 ) : null}
-                <ul className="ui-ammc__card-list" aria-label="Lines">
+                <ul className="ui-ammc__card-list" aria-label={L.linesAria}>
                   {via.map((id) => {
                     const r = layout.routes.get(id)!;
                     const i = r.ids.indexOf(openStation.id);
@@ -722,14 +761,14 @@ export function AgentMetroMap({ lines, stations, title = "Metro map", onApprove,
                           {r.l.name}
                         </span>
                         <span className="ui-ammc__card-muted">
-                          stop {i + 1} of {r.ids.length}
+                          {L.stopOf(i + 1, r.ids.length)}
                         </span>
                       </li>
                     );
                   })}
                 </ul>
                 {openStation.tools?.length ? (
-                  <ul className="ui-ammc__card-tools" aria-label="Tools">
+                  <ul className="ui-ammc__card-tools" aria-label={L.toolsAria}>
                     {openStation.tools.map((t, k) => (
                       <li key={k}>
                         <span className="ui-ammc__tile" aria-hidden="true">
@@ -751,7 +790,7 @@ export function AgentMetroMap({ lines, stations, title = "Metro map", onApprove,
                           close(true);
                         }}
                       >
-                        Reject
+                        {L.reject}
                       </button>
                     ) : null}
                     {onApprove ? (
@@ -763,7 +802,7 @@ export function AgentMetroMap({ lines, stations, title = "Metro map", onApprove,
                           close(true);
                         }}
                       >
-                        Approve
+                        {L.approve}
                       </button>
                     ) : null}
                   </div>
@@ -776,13 +815,13 @@ export function AgentMetroMap({ lines, stations, title = "Metro map", onApprove,
 
       {/* A line's card */}
       {openLine && open ? (
-        <Card anchor={open.el} bounds={root} label={`${openLine.l.name} line`} focusIn={open.kb} onClose={close}>
+        <Card anchor={open.el} bounds={root} label={openLine.l.name} focusIn={open.kb} onClose={close}>
           <div className="ui-ammc__card-top">
             <Mark id={openLine.l.id} color={colors.get(openLine.l.id)!} busy={openLine.l.status !== "done" && openLine.l.status !== "idle"} />
             <p className="ui-ammc__card-name" dir="auto">
               {openLine.l.name}
             </p>
-            <button type="button" className="ui-ammc__card-close" aria-label="Close" onClick={() => close(true)}>
+            <button type="button" className="ui-ammc__card-close" aria-label={L.close} onClick={() => close(true)}>
               <CloseIcon />
             </button>
           </div>
@@ -805,7 +844,7 @@ export function AgentMetroMap({ lines, stations, title = "Metro map", onApprove,
                 <li key={id} data-passed={passed ? "" : undefined} data-here={here ? "" : undefined}>
                   <span className="ui-ammc__stop-dot" aria-hidden="true" />
                   <span dir="auto">{s.label}</span>
-                  {here ? <span className="ui-ammc__chip" data-state="now">Now</span> : null}
+                  {here ? <span className="ui-ammc__chip" data-state="now">{L.now}</span> : null}
                 </li>
               );
             })}
