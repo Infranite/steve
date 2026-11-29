@@ -144,17 +144,16 @@ function Timeline({ d }: { d: ItemDetail }) {
 }
 
 /** 事项详情属性里的两行（stats.md §6.5）：用量与用时，点击进下钻 */
-/** an item's usage and time for its properties: `usage` is null while nothing was reported (the row is left out); `time`
- * is the Agent's time and the owner's wait when there was one, `timeTitle` the whole account with the age */
-export function ItemStatsRows({ id, render }: { id: string; render: (usage: string | null, time: string, timeTitle: string, href: string) => React.ReactNode }) {
+/** an item's usage and time for its properties: `usage` says the same as the session and the stats pages in all four
+ * coverage states; `time` is the Agent's time and the owner's wait when there was one, `timeTitle` the whole account */
+export function ItemStatsRows({ id, render }: { id: string; render: (usage: string, time: string, timeTitle: string, href: string) => React.ReactNode }) {
   const t = useT()
   const d = useHubQuery(["stats", "item-summary", id, getItem(id)?.updated ?? 0], () => stats.item(id, true), { events: ["stats"], debounceMs: 200 })
   if (d.error) return <p role="alert" className="type-footnote text-destructive">{d.error.message}</p>
   if (!d.data) return null
   const u = d.data.usage, f = d.data.facts
   const usage = u.coverage.total === null ? fmtUsage(u) : u.total || u.coverage.state === "complete" ? (u.hit_rate != null ? t("stats:drill.usageHit", { tokens: fmtUsage(u), pct: fmtPct(u.hit_rate), usd: fmtUsageCost(u) }) : t("stats:drill.usage", { tokens: fmtUsage(u), usd: fmtUsageCost(u) })) : u.reported ? t("stats:word.adapterQuoteFloor", { usd: fmtUsd(u.reported) }) : fmtUsage(u)
-  const silent = u.coverage.state === "not_reported" && !u.reported
   const time = t(f.wait_ms ? "stats:drill.timeShortWait" : "stats:drill.timeShort", { agent: fmtMs(f.agent_ms ?? 0), wait: fmtMs(f.wait_ms ?? 0) })
   const tm = t(f.done_at ? "stats:drill.timeDone" : "stats:drill.timeOpen", { agent: fmtMs(f.agent_ms ?? 0), wait: fmtMs(f.wait_ms ?? 0), age: fmtMs(d.data.age_ms) })
-  return <>{render(silent ? null : usage, time, tm, "#/stats/items/" + id)}</>
+  return <>{render(usage, time, tm, "#/stats/items/" + id)}</>
 }

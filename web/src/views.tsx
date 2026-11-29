@@ -7,7 +7,7 @@ import { getItem, getItems, getSession, itemDisplayStatus } from "@/store"
 import { VirtualList } from "@/components/virtual-list"
 import { itemState } from "@/item-state"
 import { clip } from "@/thread/topics"
-import { BlockedPlacement, BotProposalCard, PlacementWhy, NO_TEAM, formatDispatchTimeline, useBotTeams } from "@/bot-dispatch"
+import { BlockedPlacement, BotProposalCard, DispatchDetails, PlacementWhy, NO_TEAM, formatDispatchTimeline, useBotTeams } from "@/bot-dispatch"
 import { SetSelect } from "@/settings-controls"
 import { ItemDebugDialog } from "@/debug-panel"
 import { Files } from "@/attach"
@@ -315,7 +315,7 @@ function ProcessRun({ count, last, renderChildren }: { count: number; last: any[
 /* a long goal (a pasted brief) folds to its first lines so the page still opens on what is happening */
 function GoalText({ text, children, after }: { text: string; children: ReactNode; after?: ReactNode }) {
   const t = useT()
-  const inner = useRef<HTMLDivElement>(null)
+  const inner = useRef<HTMLDivElement>(null), box = useRef<HTMLDivElement>(null)
   /* the text's full height, measured on the text itself so a clamped box still learns when it grows */
   const [open, setOpen] = useState(false), [full, setFull] = useState(0)
   const [fold, setFold] = useState({ at: GOAL_LINE_PX * GOAL_FOLD_LINES, cut: true })
@@ -323,14 +323,16 @@ function GoalText({ text, children, after }: { text: string; children: ReactNode
   useEffect(() => {
     const el = inner.current
     if (!el) return
-    /* the goal opens on its first lines (the title already names the item); a first paragraph shorter than that folds
-     * at its end, so the fold never stops partway into the heading after it */
+    /* the goal opens on its first lines (the title already names the item); an opening paragraph shorter than that
+     * folds at its end, so the fold never stops partway into the heading after it. Measured from the clipping box, so
+     * a margin collapsing through the text is counted; a goal that opens with a heading keeps the plain line fold */
     const measure = () => {
       setFull(el.scrollHeight)
       const first = el.querySelector(GOAL_BLOCKS)
       const line = parseFloat(getComputedStyle(first ?? el).lineHeight) || GOAL_LINE_PX
       const most = Math.ceil(line * GOAL_FOLD_LINES)
-      const lead = first ? first.getBoundingClientRect().bottom - el.getBoundingClientRect().top : 0
+      const top = (box.current ?? el).getBoundingClientRect().top
+      const lead = first?.tagName === "P" ? first.getBoundingClientRect().bottom - top : 0
       setFold(lead >= line && lead < most ? { at: Math.ceil(lead), cut: false } : { at: most, cut: true })
     }
     measure()
@@ -342,7 +344,7 @@ function GoalText({ text, children, after }: { text: string; children: ReactNode
     {/* opening and closing ease the height between the fold and the measured text, like every other collapse; a fold
      *  inside a paragraph fades its last line, one at a paragraph's end does not need to */}
     <div className={cn("overflow-hidden transition-[max-height] duration-260 ease-(--ease-out)", !open && long && fold.cut && "[mask-image:linear-gradient(to_bottom,black_60%,transparent)]")}
-      style={{ maxHeight: open && full ? full : fold.at }} data-goal-text>
+      style={{ maxHeight: open && full ? full : fold.at }} ref={box} data-goal-text>
       <div ref={inner}><Markdown text={text} className="type-body text-foreground/80" /></div>
     </div>
     <div className="mt-1.5 flex items-center gap-3 type-footnote text-muted-foreground">
@@ -395,7 +397,15 @@ function ItemProperties({
   return (
     <>
       <dl className="grid grid-cols-[minmax(64px,max-content)_minmax(0,1fr)] items-start gap-x-3 gap-y-2.5 [&_[data-select]]:-ml-2">
-        <Prop label={t("views:item.propBot")}><Select quiet testId="bot" value={i.b} placeholder={!i.b ? t("manage:dispatch.chooseBot") : undefined} onChange={(k) => reassign(i.id, k)} options={Object.keys(st.bots).filter((k) => st.bots[k].on || k === i.b).map((k) => ({ v: k, l: st.bots[k].main ? <span><BotName k={k} /> · {t("manage:dispatch.coordinator")}</span> : <BotName k={k} /> }))} /></Prop>
+        <Prop label={t("views:item.propBot")}><Select quiet testId="bot" value={i.b} placeholder={!i.b ? t("manage:dispatch.chooseBot") : undefined} onChange={(k) => reassign(i.id, k)} options={Object.keys(st.bots).filter((k) => st.bots[k].on || k === i.b).map((k) => ({ v: k, l: st.bots[k].main ? <span><BotName k={k} /> · {t("manage:dispatch.coordinator")}</span> : <BotName k={k} /> }))} />
+          {/* why Steve chose it (the team and the reasoning), one click away; an out-of-the-ordinary placement is on the
+           *  status line instead */}
+          {(i.dispatch?.team || i.placement) && i.placement?.reason !== "coordinator_deferred" && (
+            <details className="type-footnote text-muted-foreground" data-item-dispatch-why>
+              <summary className="cursor-pointer select-none list-none text-tertiary hover:text-foreground [&::-webkit-details-marker]:hidden">{t("views:item.dispatchWhy")}</summary>
+              <div className="mt-1 border-l border-border/60 pl-2"><DispatchDetails dispatch={i.dispatch} placement={i.placement} /></div>
+            </details>
+          )}</Prop>
         {/* a session per line: its number and state (the Bot only when it is not the item's), the harness and model under
          *  it opening the permission it runs with, where it was placed and its native id */}
         <Prop label={t("views:item.propSessions")}>
@@ -424,7 +434,7 @@ function ItemProperties({
             }) : <span className="text-muted-foreground">{t("common:state.empty")}</span>}
           </div>
         </Prop>
-        <ItemStatsRows id={i.id} render={(u, time, timeTitle, href) => <>{u != null && <Prop label={t("views:item.propUsage")}><a href={href} className="block pt-1 hover:underline" data-item-usage>{u}</a></Prop>}<Prop label={t("views:item.propTime")}><a href={href} title={timeTitle} className="block pt-1 hover:underline" data-item-time>{time}</a></Prop></>} />
+        <ItemStatsRows id={i.id} render={(u, time, timeTitle, href) => <><Prop label={t("views:item.propUsage")}><a href={href} className="block pt-1 hover:underline" data-item-usage>{u}</a></Prop><Prop label={t("views:item.propTime")}><a href={href} title={timeTitle} className="block pt-1 hover:underline" data-item-time>{time}</a></Prop></>} />
         <Prop label={t("views:item.propProject")}><Select quiet testId="project" value={i.project ?? "none"} onChange={(v) => patchItem(i.id, { project: v === "none" ? null : v })} options={[{ v: "none", l: t("common:state.none") }, ...st.projects.map((p) => ({ v: p.id, l: p.name }))]} />
           {i.projNext && <div className="type-footnote text-muted-foreground">{t("views:item.projNext")}</div>}</Prop>
       </dl>
@@ -897,40 +907,43 @@ export function ItemView({ id }: { id: string }) {
       {/* a phone's way to what the desktop rail and workbench hold: one row of words, the open one underlined, and the
        *  item's properties at its end (never buried at the bottom of the page) */}
       {!desktop && (
-        <div className="-mt-3 mb-6" data-mobile-item-chrome>
-          <Strip watch={mobileTab}>
-            <div className="flex items-center gap-4 border-b border-border/60" role="tablist" data-mobile-item-tabs>
-              {mobileTabs.map((tab) => {
-                const on = mobileTab === tab.id
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={on}
-                    aria-label={tab.label}
-                    data-seg={tab.id}
-                    onClick={() => setMobileTab(tab.id)}
-                    className={cn(
-                      "-mb-px inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 border-b-2 type-callout transition-colors",
-                      on ? "border-foreground font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    <span>{tab.label}</span>
-                    {tab.badge}
-                  </button>
-                )
-              })}
-              <button
-                type="button"
-                onClick={() => setMobilePropsOpen(true)}
-                data-mobile-props-chip
-                className="-mb-px ml-auto inline-flex h-9 shrink-0 cursor-pointer items-center border-b-2 border-transparent type-callout text-muted-foreground hover:text-foreground"
-              >
-                {t("views:item.muse.propsChip")}
-              </button>
-            </div>
-          </Strip>
+        <div className="-mt-3 mb-6 flex items-center gap-4 border-b border-border/60" data-mobile-item-chrome>
+          <div className="min-w-0 flex-1">
+            <Strip watch={mobileTab}>
+              <div className="flex items-center gap-4" role="tablist" data-mobile-item-tabs>
+                {mobileTabs.map((tab) => {
+                  const on = mobileTab === tab.id
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={on}
+                      aria-label={tab.label}
+                      data-seg={tab.id}
+                      onClick={() => setMobileTab(tab.id)}
+                      className={cn(
+                        "-mb-px inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 border-b-2 type-callout transition-colors",
+                        on ? "border-foreground font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <span>{tab.label}</span>
+                      {tab.badge}
+                    </button>
+                  )
+                })}
+              </div>
+            </Strip>
+          </div>
+          {/* the properties are a sheet, not a tab: kept outside the scrolling row so they are always in reach */}
+          <button
+            type="button"
+            onClick={() => setMobilePropsOpen(true)}
+            data-mobile-props-chip
+            className="-mb-px inline-flex h-9 shrink-0 cursor-pointer items-center border-b-2 border-transparent type-callout text-muted-foreground hover:text-foreground"
+          >
+            {t("views:item.muse.propsChip")}
+          </button>
         </div>
       )}
 

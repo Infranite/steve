@@ -338,7 +338,7 @@ export function DispatchDetails({ dispatch, placement, unassigned }: { dispatch?
   const t = useT()
   const team = dispatch?.team, blocked = unassigned && dispatch?.blocked
   if (!team && !placement && !blocked) return null
-  return <div className="mt-3 flex flex-col gap-1 border-t pt-2 type-footnote text-muted-foreground" data-item-dispatch>
+  return <div className="flex flex-col gap-1 type-footnote text-muted-foreground" data-item-dispatch>
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
       {team && <><Badge>{team.name}</Badge><span>{t(`manage:dispatch.source.${team.source}`)}</span></>}
       {placement && <span>{botName(placement.bot)}</span>}

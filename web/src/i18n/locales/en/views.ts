@@ -299,6 +299,7 @@ export default {
     star: "Star",
     unstar: "Unstar",
     starred: "Starred",
+    dispatchWhy: "Why this Bot",
     copyId: "Copy ID",
     editGoal: "Edit goal",
     rename: "Rename",

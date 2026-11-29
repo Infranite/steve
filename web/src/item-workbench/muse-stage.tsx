@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { cn } from "cn"
 import { ArchiveIcon, ChevronLeftIcon, ChevronRightIcon } from "lucide-react"
 import type { HeroCue } from "@/bus"
-import { BlockedPlacement } from "@/bot-dispatch"
+import { BlockedPlacement, PlacementWhy } from "@/bot-dispatch"
 import { DependencyWaitPanel } from "@/dependency-wait-panel"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
@@ -46,11 +46,9 @@ function stateToHeroCue(kind: ItemState["kind"]): HeroCue {
 }
 
 /**
- * Muse floating live stage for ItemView.
- * - Perched live Bot mascot runs on Steve's single shared MascotScheduler clock
- *   (pauses automatically when hidden / offscreen / prefers-reduced-motion).
- * - Preserves Visual System v2 quiet precision (no heavy card-in-card nesting)
- *   and all item-state DOM contracts (`[data-now][data-state]`, `p-4`/`p-5`).
+ * The item's status line: the live Bot mascot (on Steve's single shared MascotScheduler clock, paused when hidden,
+ * offscreen or under reduced motion), the state in a word and the latest progress, then only what needs the owner.
+ * DOM contract: `[data-now][data-state]`; it is a line, never a card (no fill, shadow or gradient).
  */
 export function MuseItemStage({
   item,
@@ -192,6 +190,10 @@ export function MuseItemStage({
             <p className="mt-0.5 type-callout text-muted-foreground">{t("views:itemState.idleHint")}</p>
           )}
 
+          {item.placement?.reason === "coordinator_deferred" && (
+            <div className="mt-1"><PlacementWhy value={item.placement} detail /></div>
+          )}
+
           {/* several sessions relayed on this item: which one the line follows */}
           {item.ss.length > 1 && (
             <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 type-footnote" data-muse-sessions>
@@ -210,7 +212,7 @@ export function MuseItemStage({
                   >
                     <StatusDot s={s.st} />
                     <span className="tabular-nums">#{s.n}</span>
-                    <span className="max-w-24 truncate">{botName(s.b ?? "steve")}</span>
+                    {(s.b ?? "steve") !== item.b && <span className="max-w-24 truncate">{botName(s.b ?? "steve")}</span>}
                   </button>
                 )
               })}
@@ -219,7 +221,8 @@ export function MuseItemStage({
         </div>
       </div>
 
-      {/* only a placement that could not be made needs the owner here; the reasoning of a made one is in the activity */}
+      {/* a placement is said on this line only when it is out of the ordinary: none could be made (below), or Steve took
+       *  the work itself because no Bot could (above, beside the state). Why an ordinary choice was made is under 执行 */}
       {!item.b && item.dispatch?.blocked && (
         <div className="mt-3"><BlockedPlacement blocked={item.dispatch.blocked} /></div>
       )}

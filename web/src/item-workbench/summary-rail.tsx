@@ -89,14 +89,15 @@ export function CollapsedSummaryRail({
             data-rail-changes
           >
             <span className="flex min-w-0 items-baseline gap-2">
-              <span className="min-w-0 flex-1 truncate font-mono type-footnote text-foreground/85">{branch || t("views:item.workbench.tabs.git")}</span>
+              {/* the branch by name; while its name is not loaded, the size of the change stands in for it */}
+              <span className={cn("min-w-0 flex-1 truncate type-footnote text-foreground/85", branch && "font-mono")}>{branch || t("views:item.workbench.git.files", { count: files.length })}</span>
               {files.length > 0 && (
                 <span className="shrink-0 font-mono type-footnote tabular-nums">
                   <span className="text-success">+{add}</span> <span className={del ? "text-destructive" : "text-tertiary"}>−{del}</span>
                 </span>
               )}
             </span>
-            {files.length > 0 && <span className="type-footnote text-muted-foreground">{t("views:item.workbench.git.files", { count: files.length })}</span>}
+            {branch && files.length > 0 && <span className="type-footnote text-muted-foreground">{t("views:item.workbench.git.files", { count: files.length })}</span>}
           </button>
         </RailSection>
       )}

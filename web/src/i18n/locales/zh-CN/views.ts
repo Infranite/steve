@@ -292,6 +292,7 @@ export default {
     star: "关注",
     unstar: "取消关注",
     starred: "已关注",
+    dispatchWhy: "为什么派给它",
     copyId: "复制编号",
     editGoal: "修改目标",
     rename: "改标题",
