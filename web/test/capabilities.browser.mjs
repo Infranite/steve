@@ -59,7 +59,7 @@ const run = async ({ width, height, scheme }) => {
 
   /* Steve · 内置: always on, its tools inside the fold */
   const steve = page.locator('[data-steve-server]')
-  await steve.waitFor()
+  await steve.filter({ hasText: /6 个工具/ }).waitFor()
   assert.match(await steve.innerText(), /Steve · 内置[^]*总是启用[^]*6 个工具/)
   await steve.locator('[data-steve-fold] button').first().click()
   await page.locator('[data-steve-tool=steve_memory_list]').waitFor()
@@ -67,6 +67,8 @@ const run = async ({ width, height, scheme }) => {
 
   /* from outside: the address the Hub gives, public first; a token made once fills the client's configuration */
   const out = page.locator('[data-outside]')
+  await out.waitFor()
+  await out.locator('[data-outside-url] [data-copy-value]').waitFor()
   assert.equal(await out.locator('[data-outside-url] [data-copy-value]').innerText(), 'https://hub.example.test/mcp')
   assert.match(await out.locator('[data-outside-snippet]').innerText(), /<你的访问令牌>/)
   await out.locator('[data-outside-token-create]').click()
@@ -75,10 +77,13 @@ const run = async ({ width, height, scheme }) => {
   assert.deepEqual(calls[0], ['TOKEN', { name: 'MCP 客户端' }])
   assert.match(await out.locator('[data-outside-snippet]').innerText(), /"Authorization": "Bearer stt_test_once"/)
   await out.locator('[data-seg=claudeDesktop]').click()
+  await out.locator('[data-outside-snippet=claudeDesktop]').waitFor()
   assert.match(await out.locator('[data-outside-snippet=claudeDesktop]').innerText(), /mcp-remote[^]*STEVE_AUTH/)
   await out.locator('[data-seg=claudeCode]').click()
+  await out.locator('[data-outside-snippet=claudeCode]').waitFor()
   assert.match(await out.locator('[data-outside-snippet=claudeCode]').innerText(), /claude mcp add --transport http steve https:\/\/hub\.example\.test\/mcp/)
   await out.locator('[data-seg="1"]').click()
+  await out.locator('[data-outside-url] [data-copy-value]').filter({ hasText: 'http://192.168.1.20:8440/mcp' }).waitFor()
   assert.equal(await out.locator('[data-outside-url] [data-copy-value]').innerText(), 'http://192.168.1.20:8440/mcp')
   await out.locator('[data-outside-scope] button').first().click()
   await out.locator('[data-steve-tool=steve_item_create]').waitFor()
@@ -87,6 +92,8 @@ const run = async ({ width, height, scheme }) => {
 
   /* the library: who uses each server; choosing Bots from the card */
   const gh = page.locator('[data-mcp-list] [data-mcp-server=github]')
+  await gh.waitFor()
+  await page.locator('[data-mcp-server=postgres]').waitFor()
   assert.equal(await gh.locator('[data-used-by]').getAttribute('data-used-by'), 'dev,doc')
   assert.equal(await page.locator('[data-mcp-server=postgres] [data-used-by]').getAttribute('data-used-by'), '')
   await page.locator('[data-assign=postgres]').click()
@@ -122,6 +129,7 @@ const run = async ({ width, height, scheme }) => {
   assert.match(await dlg.locator('[data-a2a-preview]').innerText(), /Trip Planner[^]*安排行程/)
   await dlg.locator('[data-seg=header]').click()
   await dlg.locator('input[data-a2a-header], [data-a2a-header] input').first().fill('X-Api-Key')
+  await dlg.locator('[data-a2a-save][disabled]').waitFor()
   assert.equal(await dlg.locator('[data-a2a-save]').isDisabled(), true, 'a key is needed for a header')
   await dlg.locator('input[data-a2a-secret]').fill('agent-KEY')
   await fits(); await shot('a2a-add', false)

@@ -218,12 +218,22 @@ pub fn finish_pending(
     ]))? == 1)
 }
 
-pub fn retry_interrupted_check(w: &mut W<'_>, id: &str, now: i64) -> Result<()> {
-    w.exec(
-        from_state(id, state::VERIFYING)
-            .values([("state", state::SAVED.into()), ("updated", now.into())]),
-    )?;
-    Ok(())
+pub fn retry_interrupted_check(w: &mut W<'_>, id: &str, now: i64) -> Result<bool> {
+    Ok(w.exec(from_state(id, state::VERIFYING).values([
+        ("state", state::SAVED.into()),
+        ("error", None::<String>.into()),
+        ("error_kind", None::<String>.into()),
+        ("updated", now.into()),
+    ]))? == 1)
+}
+
+/// Clears a previous failure on `credentials_saved` so a retry attempt can claim verification.
+pub fn request_retry(w: &mut W<'_>, id: &str, now: i64) -> Result<bool> {
+    Ok(w.exec(from_state(id, state::SAVED).values([
+        ("error", None::<String>.into()),
+        ("error_kind", None::<String>.into()),
+        ("updated", now.into()),
+    ]))? == 1)
 }
 
 pub fn set_interval(w: &mut W<'_>, id: &str, interval: i64, now: i64) -> Result<()> {
@@ -294,6 +304,8 @@ pub fn claim_verification(w: &mut W<'_>, id: &str, now: i64) -> Result<bool> {
     Ok(w.exec(
         from_state(id, state::SAVED)
             .and_where(Expr::col("vault_item").is_not_null())
+            .and_where(Expr::col("error").is_null())
+            .and_where(Expr::col("error_kind").is_null())
             .values([
                 ("state", state::VERIFYING.into()),
                 ("error", None::<String>.into()),

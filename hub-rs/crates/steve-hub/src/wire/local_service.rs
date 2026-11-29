@@ -95,7 +95,13 @@ pub fn home(cfg: &Config) -> PathBuf {
 pub fn port(cfg: &Config, vars: &super::Vars) -> u16 {
     vars("STEVE_LOCAL_NODE_PORT")
         .and_then(|v| v.trim().parse::<u16>().ok())
-        .unwrap_or(cfg.listen.port.saturating_add(3))
+        .unwrap_or_else(|| {
+            if cfg.listen.port == 0 {
+                0
+            } else {
+                cfg.listen.port.saturating_add(3)
+            }
+        })
 }
 
 fn identity(home: &Path) -> std::io::Result<Identity> {
@@ -818,5 +824,24 @@ mod tests {
             ),
             SuperviseAction::RestartCapReached(999)
         );
+    }
+
+    #[test]
+    fn default_port_follows_ephemeral_hub_or_explicit_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_with = |hub_port: &str| {
+            Config::from_vars(|k| match k {
+                "STEVE_HOME" => Some(dir.path().display().to_string()),
+                "STEVE_PORT" => Some(hub_port.into()),
+                _ => None,
+            })
+            .unwrap()
+        };
+        let empty: crate::wire::Vars = Arc::new(|_| None);
+        let explicit_zero: crate::wire::Vars =
+            Arc::new(|k| (k == "STEVE_LOCAL_NODE_PORT").then(|| "0".into()));
+        assert_eq!(port(&cfg_with("0"), &empty), 0);
+        assert_eq!(port(&cfg_with("8440"), &empty), 8443);
+        assert_eq!(port(&cfg_with("8440"), &explicit_zero), 0);
     }
 }

@@ -10,6 +10,7 @@ mod digest_env;
 use digest_env::TestEnv;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use steve_runtime::Clock;
 use steve_runtime::testkit::{eventually, eventually_sync};
 
 use axum::Router;
@@ -128,13 +129,21 @@ async fn begin(h: &H, brand: &str) -> Value {
     v
 }
 
-/// Polls `GET :id` until the state is not in `while_in`.
+/// Polls `GET :id` until the state is not in `while_in`, advancing the test clock whenever a
+/// pending registration is parked in its poll backoff sleep.
 async fn settle(h: &H, id: &str, while_in: &[&str]) -> Value {
     let path = format!("/channels/feishu/registrations/{id}");
     let last = Mutex::new(Value::Null);
     eventually(format!("registration {id} leaves {while_in:?}"), || async {
         let value = send(&h.api, &me(), "GET", &path, None).await.1;
-        let ready = !while_in.contains(&value["state"].as_str().unwrap_or_default());
+        let state = value["state"].as_str().unwrap_or_default();
+        let now = h.env.clock.now();
+        if state == "pending" && h.env.clock.observed(now) {
+            let step =
+                value["interval"].as_i64().unwrap_or(1).clamp(1, 60) * TICK.as_millis() as i64;
+            h.env.clock.advance(step);
+        }
+        let ready = !while_in.contains(&state);
         *last.lock().unwrap() = value;
         ready
     })
@@ -417,9 +426,10 @@ async fn denied_and_expired_end_and_destroy_the_ticket() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_first_means_never_bound() {
     let h = setup().await;
-    h.fake.reg_poll_delay(Duration::from_millis(150));
+    let (arrived, release) = h.fake.reg_hold_next_poll();
     let v = begin(&h, "feishu").await;
     let id = s(&v["id"]);
+    arrived.await.expect("first poll in flight");
     let (st, c) = send(
         &h.api,
         &me(),
@@ -434,10 +444,13 @@ async fn a_cancel_first_means_never_bound() {
         (Some("cancelled"), Some(true))
     );
     // the provider confirms afterwards: nothing is kept or bound
-    h.fake.reg_polls(vec![h.fake.reg_issued("feishu")]);
-    // Negative window: let the real HTTP fake's 150 ms delayed answer arrive after cancellation;
-    // observing "cancelled" immediately would not rule out a later credential/binding write.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    release
+        .send((200, h.fake.reg_issued("feishu")))
+        .expect("release poll");
+    eventually_sync("cancelled registration poll task exits", || {
+        !h.regs.has_background_task(&id)
+    })
+    .await;
     let after = settle(&h, &id, ACTIVE).await;
     assert_eq!(after["state"], "cancelled");
     assert_eq!(fixtures::connections(h.env.store(), None).unwrap(), 0);
@@ -481,7 +494,7 @@ async fn a_failed_check_keeps_the_credential_and_retry_binds_once() {
     assert_eq!(begin(&h, "feishu").await["id"], json!(id));
     assert_eq!(begins(&h), 1);
     h.fake.allow(Endpoint::BotInfo);
-    let (st, _) = send(
+    let (st, retried) = send(
         &h.api,
         &me(),
         "POST",
@@ -490,6 +503,8 @@ async fn a_failed_check_keeps_the_credential_and_retry_binds_once() {
     )
     .await;
     assert_eq!(st, 200);
+    assert!(retried["error"].is_null(), "{retried}");
+    assert!(retried["error_kind"].is_null(), "{retried}");
     let done = settle(&h, &id, ACTIVE).await;
     assert_eq!(done["state"], "succeeded", "{done}");
     assert_eq!(fixtures::connections(h.env.store(), None).unwrap(), 1);

@@ -160,6 +160,12 @@ fn store_err(e: impl std::fmt::Display) -> ApiError {
     ApiError::Internal(format!("注册记录读写失败：{e}"))
 }
 
+#[derive(Default)]
+struct TaskMarks {
+    running: HashSet<String>,
+    reverify: HashSet<String>,
+}
+
 /// Feishu / Lark app registrations of one Hub.
 #[derive(Clone)]
 pub struct Registrations {
@@ -167,7 +173,7 @@ pub struct Registrations {
     bases: Arc<Bases>,
     /// One second in the Hub; tests shorten it (intervals are counted in it).
     tick: Duration,
-    running: Arc<Mutex<HashSet<String>>>,
+    tasks: Arc<Mutex<TaskMarks>>,
     /// One begin at a time per person and workspace (held across the provider call, not a DB lock).
     begins: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
@@ -177,11 +183,32 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Removes a running mark when its task ends (or panics).
-struct Running(Arc<Mutex<HashSet<String>>>, String);
+struct Running {
+    tasks: Arc<Mutex<TaskMarks>>,
+    key: String,
+    disarmed: bool,
+}
+
+impl Running {
+    fn new(tasks: Arc<Mutex<TaskMarks>>, key: String) -> Self {
+        Self {
+            tasks,
+            key,
+            disarmed: false,
+        }
+    }
+
+    fn release_locked(&mut self, marks: &mut TaskMarks) {
+        marks.running.remove(&self.key);
+        self.disarmed = true;
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        lock(&self.0).remove(&self.1);
+        if !self.disarmed {
+            lock(&self.tasks).running.remove(&self.key);
+        }
     }
 }
 
@@ -191,7 +218,7 @@ impl Registrations {
             conns,
             bases: Arc::new(bases),
             tick: Duration::from_secs(1),
-            running: Arc::new(Mutex::new(HashSet::new())),
+            tasks: Arc::new(Mutex::new(TaskMarks::default())),
             begins: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -200,6 +227,17 @@ impl Registrations {
     pub fn with_tick(mut self, tick: Duration) -> Self {
         self.tick = tick;
         self
+    }
+
+    /// Whether a background poll or verification worker is currently running for `id`.
+    pub fn has_background_task(&self, id: &str) -> bool {
+        let marks = lock(&self.tasks);
+        marks.running.contains(&format!("poll:{id}"))
+            || marks.running.contains(&format!("verify:{id}"))
+    }
+
+    fn is_running(&self, kind: &str, id: &str) -> bool {
+        lock(&self.tasks).running.contains(&format!("{kind}:{id}"))
     }
 
     fn modules(&self) -> &Modules {
@@ -231,7 +269,7 @@ impl Registrations {
             return Ok(false);
         }
         // a running poll ends its own attempt (it may be saving a credential issued in time)
-        if lock(&self.running).contains(&format!("poll:{}", r.id)) {
+        if self.is_running("poll", &r.id) {
             return Ok(false);
         }
         self.drop_ticket(tx, &r.id)?;
@@ -415,7 +453,9 @@ impl Registrations {
     /// `POST :id/retry`: checks the saved credential again (`credentials_saved` only).
     pub fn retry(&self, who: &Caller, id: &str) -> VaultResult<Value> {
         let r = self.own(who, id)?;
-        if r.state != state::SAVED {
+        let now = self.now();
+        let queued = self.write(|tx| Ok(repo::request_retry(tx, &r.id, now)?))?;
+        if !queued {
             return Err(
                 ApiError::conflict(steve_i18n::t!("channels.error.nothing_to_retry")).into(),
             );
@@ -441,12 +481,10 @@ impl Registrations {
                 }
                 state::VERIFYING => {
                     // stopped mid-check: the binding never committed (it would have said succeeded)
-                    self.write(|tx| {
-                        repo::retry_interrupted_check(tx, &r.id, now)?;
-                        Ok(())
-                    })?;
-                    self.spawn_verify(r.id.clone());
-                    n += 1;
+                    if self.write(|tx| Ok(repo::retry_interrupted_check(tx, &r.id, now)?))? {
+                        self.spawn_verify(r.id.clone());
+                        n += 1;
+                    }
                 }
                 _ if r.error.is_none() => {
                     self.spawn_verify(r.id.clone());
@@ -464,13 +502,10 @@ impl Registrations {
             state::PENDING => self.spawn_poll(r.id.clone(), false),
             state::SAVED if r.error.is_none() => self.spawn_verify(r.id.clone()),
             // verifying with no check running (it died): check again
-            state::VERIFYING if !lock(&self.running).contains(&format!("verify:{}", r.id)) => {
+            state::VERIFYING if !self.is_running("verify", &r.id) => {
                 let now = self.now();
-                let reset = self.write(|tx| {
-                    repo::retry_interrupted_check(tx, &r.id, now)?;
-                    Ok(())
-                });
-                if reset.is_ok() {
+                let reset = self.write(|tx| Ok(repo::retry_interrupted_check(tx, &r.id, now)?));
+                if matches!(reset, Ok(true)) {
                     self.spawn_verify(r.id.clone());
                 }
             }
@@ -479,11 +514,11 @@ impl Registrations {
     }
 
     fn mark(&self, key: String) -> Option<Running> {
-        let mut m = lock(&self.running);
-        if !m.insert(key.clone()) {
+        let mut m = lock(&self.tasks);
+        if !m.running.insert(key.clone()) {
             return None;
         }
-        Some(Running(self.running.clone(), key))
+        Some(Running::new(self.tasks.clone(), key))
     }
 
     fn spawn_poll(&self, id: String, resumed: bool) {
@@ -499,21 +534,42 @@ impl Registrations {
         });
     }
 
-    fn spawn_verify(&self, id: String) {
-        let Some(mark) = self.mark(format!("verify:{id}")) else {
-            return;
-        };
-        let me = self.clone();
-        tokio::spawn(async move {
-            let _mark = mark;
-            if let Err(e) = me.verify(&id).await {
+    fn finish_verify_iteration(&self, id: &str, guard: &mut Running) -> bool {
+        let mut m = lock(&self.tasks);
+        if m.reverify.remove(id) {
+            true
+        } else {
+            guard.release_locked(&mut m);
+            false
+        }
+    }
+
+    async fn run_verify_loop(self, id: String, mut guard: Running) {
+        loop {
+            if let Err(e) = self.verify(&id).await {
                 // an internal failure mid-check: back to a retryable saved credential, never stuck
                 tracing::error!(registration = %id, "feishu app registration check stopped: {e}");
-                if let Err(e) = me.back_to_saved(&id, Kind::Network) {
+                if let Err(e) = self.back_to_saved(&id, Kind::Network) {
                     tracing::error!(registration = %id, "feishu app registration: could not reset: {e}");
                 }
             }
-        });
+            if !self.finish_verify_iteration(&id, &mut guard) {
+                break;
+            }
+        }
+    }
+
+    fn spawn_verify(&self, id: String) {
+        let key = format!("verify:{id}");
+        let guard = {
+            let mut m = lock(&self.tasks);
+            if !m.running.insert(key.clone()) {
+                m.reverify.insert(id);
+                return;
+            }
+            Running::new(self.tasks.clone(), key)
+        };
+        tokio::spawn(self.clone().run_verify_loop(id, guard));
     }
 
     /// A form POST on one of our hosts; the JSON answer whatever the status (poll errors come
@@ -579,7 +635,10 @@ impl Registrations {
                     .tick
                     .saturating_mul(r.interval_s.clamp(1, MAX_INTERVAL_S) as u32);
                 let left_ms = (r.expires_at - self.now()).max(0) as u64;
-                tokio::time::sleep(wait.min(Duration::from_millis(left_ms).max(self.tick))).await;
+                self.modules()
+                    .clock
+                    .sleep(wait.min(Duration::from_millis(left_ms).max(self.tick)))
+                    .await;
                 slept = true;
                 continue;
             }
@@ -737,5 +796,88 @@ impl Registrations {
             repo::verification_failed(tx, id, (kind.text(), kind.code()), now)?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::feishu::auth::FeishuApp;
+    use crate::fake::feishu::{Endpoint, FakeFeishu, World};
+    use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
+    use steve_modules::testkit::{ME, TestEnv, WS, caller};
+    use steve_modules::vault::Vault;
+    use steve_modules::vault::keystore::FileKeyStore;
+    use steve_runtime::testkit::eventually_sync;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retry_while_verifying_worker_is_unwinding_runs_a_second_pass() {
+        let fake = FakeFeishu::start_with(World::sample())
+            .await
+            .expect("fake feishu");
+        fake.deny(Endpoint::BotInfo);
+        fake.reg_polls(vec![fake.reg_issued("feishu")]);
+
+        let env = TestEnv::new(connections::register);
+        let keys = tempfile::tempdir().expect("tmp");
+        let vault = Vault::new(
+            env.store().clone(),
+            Arc::new(FileKeyStore::open(keys.path()).expect("keys")),
+        );
+        vault.init(WS, ME).expect("vault init");
+        let cfg = ConnectionsConfig::new(vec!["http://hub.test:8440".into()], true, |_| None);
+        let conns = Connections::builder(env.modules.clone(), vault, cfg)
+            .provider(Arc::new(FeishuApp::new()))
+            .build();
+        let regs = Registrations::new(conns, Bases::fake(fake.base_url()))
+            .with_tick(Duration::from_millis(1));
+        let me = caller(WS, ME);
+
+        let started = regs.begin(&me, Brand::Feishu).await.expect("begin");
+        let id = started["id"].as_str().expect("id").to_string();
+
+        eventually_sync("registration settles in failed credentials_saved", || {
+            let Ok(Some(row)) = env.store().read(|r| repo::get(r, &id)) else {
+                return false;
+            };
+            row.state == state::SAVED
+                && row.error_kind.as_deref() == Some(Kind::VerifyFailed.code())
+                && !regs.has_background_task(&id)
+        })
+        .await;
+
+        fake.allow(Endpoint::BotInfo);
+
+        // A stale reverify cannot bypass an uncleared verification failure.
+        regs.verify(&id).await.expect("verify on failed saved row");
+        assert_eq!(
+            regs.get(&me, &id).expect("get")["state"],
+            state::SAVED,
+            "failed credential stays saved until explicitly retried"
+        );
+
+        // Simulate the exact race: back_to_saved committed, verify mark still held by unwinding task.
+        let mut guard = regs
+            .mark(format!("verify:{id}"))
+            .expect("verify mark free before retry");
+        let retried = regs.retry(&me, &id).expect("retry queued during unwind");
+        assert_eq!(retried["state"], state::SAVED);
+        assert!(retried["error"].is_null(), "{retried}");
+        assert!(retried["error_kind"].is_null(), "{retried}");
+        assert!(lock(&regs.tasks).reverify.contains(&id));
+
+        assert!(
+            regs.finish_verify_iteration(&id, &mut guard),
+            "unwinding worker must observe reverify instead of dropping mark"
+        );
+        regs.clone().run_verify_loop(id.clone(), guard).await;
+
+        assert!(!regs.has_background_task(&id));
+        let done = regs.get(&me, &id).expect("final get");
+        assert_eq!(done["state"], state::SUCCEEDED, "{done}");
+        assert_eq!(
+            steve_store::feishu_registration::fixtures::connections(env.store(), None).unwrap(),
+            1
+        );
     }
 }

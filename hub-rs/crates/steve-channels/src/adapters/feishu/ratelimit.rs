@@ -18,9 +18,11 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use steve_runtime::Clock;
 use tokio::time::Instant;
 
 use super::client::FeishuError;
@@ -48,11 +50,11 @@ const PRUNE_AT: usize = 4096;
 struct Bucket {
     tokens: f64,
     rate: f64,
-    last: Instant,
+    last: Duration,
 }
 
 impl Bucket {
-    fn new(per_sec: u32, now: Instant) -> Self {
+    fn new(per_sec: u32, now: Duration) -> Self {
         Self {
             tokens: f64::from(per_sec.max(1)),
             rate: f64::from(per_sec.max(1)),
@@ -61,8 +63,9 @@ impl Bucket {
     }
 
     /// Takes one token at `now`; how long to wait before using it.
-    fn take(&mut self, now: Instant) -> Duration {
-        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+    fn take(&mut self, now: Duration) -> Duration {
+        let now = self.last.max(now);
+        let elapsed = now.saturating_sub(self.last).as_secs_f64();
         self.tokens = (self.tokens + elapsed * self.rate).min(self.rate);
         self.last = now;
         self.tokens -= 1.0;
@@ -74,16 +77,86 @@ impl Bucket {
     }
 }
 
+/// Monotonic time since the limiter was built: Tokio's clock, or the injected domain clock.
+/// A backward domain clock does not replenish quotas or move limiter time backwards.
+enum ClockSource {
+    Monotonic(Instant),
+    Injected {
+        clock: Arc<dyn Clock>,
+        epoch: i64,
+        high_water_ms: AtomicU64,
+    },
+}
+
+impl std::fmt::Debug for ClockSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Monotonic(origin) => f.debug_tuple("Monotonic").field(origin).finish(),
+            Self::Injected { epoch, .. } => f
+                .debug_struct("Injected")
+                .field("epoch", epoch)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl ClockSource {
+    fn now(&self) -> Duration {
+        match self {
+            Self::Monotonic(origin) => origin.elapsed(),
+            Self::Injected {
+                clock,
+                epoch,
+                high_water_ms,
+            } => {
+                let delta = (i128::from(clock.now()) - i128::from(*epoch)).max(0);
+                let ms = u64::try_from(delta).unwrap_or(u64::MAX);
+                let mono = high_water_ms.fetch_max(ms, Ordering::Relaxed).max(ms);
+                Duration::from_millis(mono)
+            }
+        }
+    }
+
+    async fn sleep(&self, d: Duration) {
+        match self {
+            Self::Monotonic(_) => tokio::time::sleep(d).await,
+            Self::Injected { clock, .. } => clock.sleep(d).await,
+        }
+    }
+}
+
 /// Token buckets by key. One per process ([`Limiter::global`]): Feishu counts per app, and the Hub
 /// runs one consumer per app.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Limiter {
     buckets: Mutex<HashMap<String, Bucket>>,
+    clock: ClockSource,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Limiter {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+            clock: ClockSource::Monotonic(Instant::now()),
+        }
+    }
+
+    /// Creates a limiter driven by `clock` (for deterministic tests and explicit time domains).
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+            clock: ClockSource::Injected {
+                epoch: clock.now(),
+                clock,
+                high_water_ms: AtomicU64::new(0),
+            },
+        }
     }
 
     /// The process-wide limiter.
@@ -92,12 +165,11 @@ impl Limiter {
         L.get_or_init(Limiter::new)
     }
 
-    /// Takes a token from each `(key, per_sec)` bucket and returns the longest wait.
-    pub fn reserve(&self, keys: &[(&str, u32)]) -> Duration {
-        let now = Instant::now();
+    /// Takes a token from each `(key, per_sec)` bucket at `now` and returns the longest wait.
+    pub fn reserve_at(&self, now: Duration, keys: &[(&str, u32)]) -> Duration {
         let mut b = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         if b.len() > PRUNE_AT {
-            b.retain(|_, x| now.saturating_duration_since(x.last) < IDLE);
+            b.retain(|_, x| now.saturating_sub(x.last) < IDLE);
         }
         keys.iter()
             .map(|(k, rate)| {
@@ -109,6 +181,11 @@ impl Limiter {
             .unwrap_or(Duration::ZERO)
     }
 
+    /// Takes a token from each `(key, per_sec)` bucket and returns the longest wait.
+    pub fn reserve(&self, keys: &[(&str, u32)]) -> Duration {
+        self.reserve_at(self.clock.now(), keys)
+    }
+
     /// Waits for a token of each bucket.
     pub async fn acquire(&self, keys: &[(&str, u32)]) {
         let wait = self.reserve(keys);
@@ -117,7 +194,7 @@ impl Limiter {
                 wait_ms = wait.as_millis() as u64,
                 "feishu: send waits for its rate"
             );
-            tokio::time::sleep(wait).await;
+            self.clock.sleep(wait).await;
         }
     }
 
@@ -202,10 +279,11 @@ where
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use steve_runtime::FakeClock;
 
     #[test]
     fn buckets_allow_a_burst_then_space_out() {
-        let t0 = Instant::now();
+        let t0 = Duration::ZERO;
         let mut b = Bucket::new(5, t0);
         for _ in 0..5 {
             assert_eq!(b.take(t0), Duration::ZERO);
@@ -226,13 +304,53 @@ mod tests {
 
     #[test]
     fn the_strictest_bucket_wins() {
-        let l = Limiter::new();
+        let clock = Arc::new(FakeClock::new(10_000));
+        let l = Limiter::with_clock(clock.clone());
         for _ in 0..5 {
             assert_eq!(l.reserve(&[("a", 50), ("c", 5)]), Duration::ZERO);
         }
-        assert!(l.reserve(&[("a", 50), ("c", 5)]) > Duration::from_millis(150));
+        assert_eq!(
+            l.reserve(&[("a", 50), ("c", 5)]),
+            Duration::from_millis(200)
+        );
         // another chat of the same connection is not held up
         assert_eq!(l.reserve(&[("a", 50), ("d", 5)]), Duration::ZERO);
+        // backward wall-clock jump neither refills nor rewinds debt
+        clock.set(9_000);
+        assert_eq!(
+            l.reserve(&[("a", 50), ("c", 5)]),
+            Duration::from_millis(400)
+        );
+        // advancing 600 ms from epoch pays the 400 ms debt and earns one token
+        clock.set(10_600);
+        assert_eq!(l.reserve(&[("a", 50), ("c", 5)]), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn acquire_waits_on_the_injected_clock() {
+        let clock = Arc::new(FakeClock::new(1_000));
+        let limiter = Arc::new(Limiter::with_clock(clock.clone()));
+        for _ in 0..5 {
+            limiter.acquire(&[("c", 5)]).await;
+        }
+        let l = limiter.clone();
+        let task = tokio::spawn(async move {
+            l.acquire(&[("c", 5)]).await;
+        });
+        while !clock.observed(1_000) {
+            assert!(!task.is_finished());
+            tokio::task::yield_now().await;
+        }
+        clock.advance(199);
+        while !clock.observed(1_199) {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !task.is_finished(),
+            "must still wait until the full 200 ms elapse"
+        );
+        clock.advance(1);
+        task.await.unwrap();
     }
 
     #[test]
@@ -279,10 +397,13 @@ mod tests {
 #[cfg(test)]
 mod retry_sequence_tests {
     use super::*;
-    #[tokio::test(start_paused = true)]
-    async fn reservation_table_preserves_debt_and_independent_keys() {
+    use steve_runtime::FakeClock;
+
+    #[test]
+    fn reservation_table_preserves_debt_and_independent_keys() {
         for rate in [5, 50] {
-            let limiter = Limiter::new();
+            let clock = Arc::new(FakeClock::new(0));
+            let limiter = Limiter::with_clock(clock.clone());
             for n in 1..=rate + 3 {
                 let expected = if n <= rate {
                     0.0
@@ -292,13 +413,13 @@ mod retry_sequence_tests {
                 assert!((limiter.reserve(&[("app", rate)]).as_secs_f64() - expected).abs() < 1e-6);
             }
             assert_eq!(limiter.reserve(&[("another", rate)]), Duration::ZERO);
-            tokio::time::advance(Duration::from_secs(2)).await;
+            clock.advance(2_000);
             assert_eq!(limiter.reserve(&[("app", rate)]), Duration::ZERO);
         }
     }
     #[test]
     fn bucket_balance_table_pins_debt_refill_and_the_burst_ceiling() {
-        let start = Instant::now();
+        let start = Duration::ZERO;
         let mut bucket = Bucket::new(2, start);
         for (at_ms, tokens, wait_ms) in [
             (0, 1.0, 0),
@@ -320,9 +441,11 @@ mod retry_sequence_tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn multi_key_table_reserves_every_key_and_preserves_individual_deadlines() {
-        let limiter = Limiter::new();
+    #[test]
+    fn multi_key_table_reserves_every_key_and_preserves_individual_deadlines() {
+        let clock = Arc::new(FakeClock::new(0));
+        let limiter = Limiter::with_clock(clock.clone());
+        let mut elapsed_ms = 0i64;
         for (advance_ms, app_tokens, chat_tokens, app_wait_ms, chat_wait_ms) in [
             (0, 1.0, 0.0, 0, 0),
             (0, 0.0, -1.0, 0, 1000),
@@ -330,8 +453,9 @@ mod retry_sequence_tests {
             (250, -1.5, -2.75, 750, 2750),
             (4750, 1.0, 0.0, 0, 0),
         ] {
-            tokio::time::advance(Duration::from_millis(advance_ms)).await;
-            let now = Instant::now();
+            clock.advance(advance_ms);
+            elapsed_ms += advance_ms;
+            let now = Duration::from_millis(elapsed_ms as u64);
             let wait = limiter.reserve(&[("app", 2), ("chat", 1)]);
             let buckets = limiter.buckets.lock().unwrap();
             let app = &buckets["app"];

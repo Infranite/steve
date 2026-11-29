@@ -23,8 +23,23 @@ const ok = (value, message) => { assert.ok(value, message); assertions++ }
 async function open(kind, { width = 1280, lang = "zh-CN", dark = true, fail = false, refreshFails = true, missingContext = false, delayedContext = false, staleRead = false } = {}) {
   const page = await browser.newPage({ locale: lang, viewport: { width, height: 1000 } })
   page.setDefaultTimeout(30_000)
-  const errors = [], calls = []
+  const errors = [], calls = [], callWaiters = []
   let release, contextRelease, stateRelease, failNext = fail, stateReads = 0
+  let stateStartedResolve, contextStartedResolve
+  const stateReady = new Promise((resolve) => { stateStartedResolve = resolve })
+  const contextReady = new Promise((resolve) => { contextStartedResolve = resolve })
+  const notifyCalls = () => {
+    for (let i = callWaiters.length - 1; i >= 0; i--) {
+      if (calls.length >= callWaiters[i].n) {
+        callWaiters[i].resolve()
+        callWaiters.splice(i, 1)
+      }
+    }
+  }
+  const waitForCalls = (n) => calls.length >= n ? Promise.resolve() : new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timed out waiting for ${n} decision call(s); saw ${calls.length}`)), 10_000)
+    callWaiters.push({ n, resolve: () => { clearTimeout(timer); resolve() } })
+  })
   let decisions = refreshFails ? null : [], rev = 10
   page.on("pageerror", (e) => errors.push(e.message))
   await page.addInitScript((lang) => localStorage.setItem("steve-lang", lang), lang)
@@ -35,14 +50,18 @@ async function open(kind, { width = 1280, lang = "zh-CN", dark = true, fail = fa
     const body = route.request().method() === "POST" ? route.request().postDataJSON() : null
     if (u.pathname.startsWith("/api/decisions/") && body) {
       calls.push({ path: u.pathname, body })
-      await new Promise((resolve) => { release = resolve })
+      const gate = new Promise((resolve) => { release = resolve })
+      notifyCalls()
+      await gate
       const failed = failNext; failNext = false
       receipts.push({ scenario: kind, width, lang, request: calls.at(-1), response: failed ? { status: 503, error: "fixture: channel unavailable" } : { status: 200, result: { revision: 1, choice: body.choice, send_at: body.choice === "yes" ? 2000 : undefined } } })
       return failed ? route.fulfill({ status: 503, json: { error: "fixture: channel unavailable" } }) : route.fulfill({ headers: { "x-steve-rev": String(++rev) }, json: channelReplyDecisionAnswer(body.choice) })
     }
     if (u.pathname.endsWith("/context")) {
       const id = u.pathname.split("/")[3]
-      if (delayedContext && id === "cm_next") await new Promise((resolve) => { contextRelease = resolve })
+      if (delayedContext && id === "cm_next") {
+        await new Promise((resolve) => { contextRelease = resolve; contextStartedResolve() })
+      }
       return missingContext ? route.fulfill({ status: 404, json: { error: "fixture: context unavailable" } }) : route.fulfill({ json: channelReplyContext(id) })
     }
     if (u.pathname === "/api/views" && !refreshFails) return route.fulfill({ json: decisionViews([], rev, ["dc_reply"]) })
@@ -50,7 +69,10 @@ async function open(kind, { width = 1280, lang = "zh-CN", dark = true, fail = fa
     if (u.pathname === "/api/snapshot") {
       stateReads++
       const snapshot = (rows, at = ++rev) => route.fulfill({ json: decisionSnapshot(rows, at) })
-      if (staleRead && stateReads === 1) { await new Promise((resolve) => { stateRelease = resolve }); return snapshot([channelReplyOpenDecision], 1) }
+      if (staleRead && stateReads === 1) {
+        await new Promise((resolve) => { stateRelease = resolve; stateStartedResolve() })
+        return snapshot([channelReplyOpenDecision], 1)
+      }
       return decisions ? snapshot(decisions) : route.fulfill({ status: 503, json: { error: "fixture: snapshot unavailable" } })
     }
     return route.fulfill({ status: 404, json: { error: "fixture: unavailable" } })
@@ -59,15 +81,32 @@ async function open(kind, { width = 1280, lang = "zh-CN", dark = true, fail = fa
   await page.locator(kind === "composer" ? "[data-pending-strip]" : "[data-decision-id]").first().waitFor()
   return {
     page, calls,
-    async started(n = 1) { await page.waitForFunction(() => document.querySelector('[aria-busy="true"]')); eq(calls.length, n, "exactly one decision request per click") },
+    async started(n = 1) {
+      await waitForCalls(n)
+      await page.waitForFunction(() => document.querySelector('[aria-busy="true"]'))
+      eq(calls.length, n, "exactly one decision request per click")
+    },
     release() { assert.ok(release, "a request is waiting"); release() },
     authoritativeOpen() { decisions = [channelReplyOpenDecision] },
     authoritativeClosed() { decisions = [] },
-    async stateStarted() { for (let n = 0; n < 100 && !stateRelease; n++) await page.waitForTimeout(10); assert.ok(stateRelease) },
+    async stateStarted() {
+      await Promise.race([
+        stateReady,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("timed out waiting for stale snapshot read")), 10_000)),
+      ])
+      assert.ok(stateRelease)
+    },
     releaseState() { assert.ok(stateRelease); stateRelease() },
     async shot(name) { if (shots) await page.screenshot({ path: `${shots}/${name}.png`, fullPage: true, animations: "disabled" }) },
     async close() { eq(errors, [], "no browser runtime errors"); ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "no horizontal overflow"); await page.close() },
-    async releaseContext() { for (let n = 0; n < 100 && !contextRelease; n++) await page.waitForTimeout(10); assert.ok(contextRelease); contextRelease() },
+    async releaseContext() {
+      await Promise.race([
+        contextReady,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("timed out waiting for delayed context read")), 10_000)),
+      ])
+      assert.ok(contextRelease)
+      contextRelease()
+    },
   }
 }
 
@@ -82,6 +121,12 @@ try {
     ok((await p.locator("[data-reply-draft]").textContent()).includes("\n"), "formal draft keeps its lines")
     eq(await p.locator("[data-reply-choice='to_item']").count(), 1)
     eq(await p.locator("[data-reply-choice='no']").count(), 1)
+    await p.waitForFunction(() => {
+      const b = document.querySelector("[data-reply-send]")
+      if (!b) return false
+      const s = getComputedStyle(b)
+      return s.backgroundColor !== "rgba(0, 0, 0, 0)" && parseFloat(s.paddingLeft) > 0 && b.getBoundingClientRect().height >= 28
+    })
     const buttonStyle = await p.locator("[data-reply-send]").evaluate((b) => { const s = getComputedStyle(b); return { background: s.backgroundColor, padding: parseFloat(s.paddingLeft), height: b.getBoundingClientRect().height } })
     ok(buttonStyle.background !== "rgba(0, 0, 0, 0)" && buttonStyle.padding > 0 && buttonStyle.height >= 28, "embedded affectUI send button retains its theme and hit area")
     await x.shot(`review-${width}-${lang}`)
@@ -104,8 +149,10 @@ try {
   const edit = await open("draft", { fail: true })
   await edit.page.locator("[data-reply-edit]").click()
   const editor = edit.page.locator("[data-reply-editor]")
+  await editor.waitFor()
   ok((await editor.inputValue()).startsWith("我是值班助手"), "editing starts with formal draft")
   await editor.fill("   ")
+  await edit.page.locator("[data-reply-send][disabled]").waitFor()
   ok(await edit.page.locator("[data-reply-send]").isDisabled(), "blank edits cannot silently send the old draft")
   await editor.fill("我是项目答疑助手。\n我可以帮你整理问题。")
   await edit.page.locator("[data-reply-send]").click()

@@ -32,6 +32,10 @@ try {
     assert.equal(await heading(page), "你好，我是 Steve")
     /* Steve's own buttons inside the form keep their padding (the form's reset only touches its own buttons) */
     const skip = card(page).locator("[data-onboard-skip]")
+    await page.waitForFunction(() => {
+      const el = document.querySelector("[data-onboard-skip]")
+      return !!el && parseFloat(getComputedStyle(el).paddingLeft) > 0
+    })
     assert.ok(parseFloat(await skip.evaluate((el) => getComputedStyle(el).paddingLeft)) > 0, `skip lost its padding at ${tag}`)
     if (shots) await page.screenshot({ path: `${shots}/onboarding-hello-${tag}.png` })
 
