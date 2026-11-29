@@ -799,8 +799,9 @@ async fn git_facts_gates_bounded_diff_reads_on_node_capability() {
     ]);
     n.script_git(&ws, scripted);
 
-    // 1. Legacy peer without FEATURE_GIT_BOUNDED_DIFF: old reads succeed; new reads fail locally
-    //    with Code::Unsupported without ever sending git.facts over the wire.
+    // 1. Legacy peer without FEATURE_GIT_BOUNDED_DIFF: v0.17 reads (`Status`, `DefaultBranch`)
+    //    succeed; new bounded-diff reads fail locally with Code::Unsupported without ever sending
+    //    git.inspect over the wire.
     n.set_features(vec![]);
     let counter = Arc::new(CountingNode {
         inner: n.clone(),
@@ -824,15 +825,32 @@ async fn git_facts_gates_bounded_diff_reads_on_node_capability() {
         .await
         .expect("legacy GitRead::Status works on old Node");
     assert_eq!(legacy_ok.reads.len(), 1);
+
+    let default_branch_ok = remote
+        .git_facts(GitQuery {
+            workspace: ws.clone(),
+            refs: vec![],
+            ranges: vec![],
+            fetch: false,
+            reads: vec![GitRead::DefaultBranch],
+            heads_only: true,
+        })
+        .await
+        .expect("v0.17 GitRead::DefaultBranch must not be gated behind FEATURE_GIT_BOUNDED_DIFF");
+    assert_eq!(
+        default_branch_ok.reads[0].answer,
+        GitAnswer::DefaultBranch {
+            branch: Some("main".into()),
+        }
+    );
     assert_eq!(
         counter
             .git_facts_calls
             .load(std::sync::atomic::Ordering::SeqCst),
-        1
+        2
     );
 
     for read in [
-        GitRead::DefaultBranch,
         GitRead::DiffSummary {
             range: RevRange {
                 from: Some("main".into()),
@@ -867,7 +885,7 @@ async fn git_facts_gates_bounded_diff_reads_on_node_capability() {
         counter
             .git_facts_calls
             .load(std::sync::atomic::Ordering::SeqCst),
-        1,
+        2,
         "gated bounded-diff reads must never be sent to old Node"
     );
 
@@ -912,6 +930,6 @@ async fn git_facts_gates_bounded_diff_reads_on_node_capability() {
         counter
             .git_facts_calls
             .load(std::sync::atomic::Ordering::SeqCst),
-        2
+        3
     );
 }

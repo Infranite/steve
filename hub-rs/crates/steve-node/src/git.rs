@@ -65,6 +65,10 @@ const PATCH_CAP: usize = 64 << 20;
 pub(crate) const NET_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long one local read may take.
 const READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+/// Maximum reflog entries inspected on a branch when checking whether `to_sha` was authored on
+/// that branch (distinguishing a fast-forward merge of branch commits from an untouched branch
+/// fast-forwarded onto mainline).
+const BRANCH_REFLOG_SCAN_LIMIT: usize = 64;
 
 /// The refs a branch may have started from, most authoritative first (as the Hub's own git has
 /// always looked for them).
@@ -311,9 +315,68 @@ impl Git<'_> {
         Ok((porcelain(&out), more))
     }
 
-    /// Returns true only when `to_sha` was merged into `from_sha` (or fast-forwarded after advancing
-    /// past its recorded cut-off base), NOT when `to_ref` is an untouched branch whose recorded base
-    /// or mainline position simply lags behind `from_sha`.
+    /// Whether one reflog subject represents commits authored or replayed on this branch (as
+    /// opposed to a pure fast-forward or reset onto an upstream tip).
+    fn is_branch_commit_reflog_action(&self, entry_sha: &str, subject: &str) -> ApiResult<bool> {
+        if subject.starts_with("commit:")
+            || subject.starts_with("commit (")
+            || subject.starts_with("cherry-pick:")
+            || subject.starts_with("revert:")
+            || subject.starts_with("am:")
+        {
+            return Ok(true);
+        }
+        if (subject.starts_with("merge ") || subject.starts_with("pull "))
+            && subject.contains(": Merge made by ")
+        {
+            return Ok(true);
+        }
+        if let Some(rest) = subject.strip_prefix("rebase (finish): ")
+            && let Some((_, onto)) = rest.rsplit_once(" onto ")
+        {
+            let onto = onto.trim();
+            if onto.is_empty() || onto == entry_sha {
+                return Ok(false);
+            }
+            if onto.len() == entry_sha.len() && onto.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(true);
+            }
+            return Ok(self.commit(onto)?.as_deref() != Some(entry_sha));
+        }
+        Ok(false)
+    }
+
+    /// Whether `branch_name`'s reflog shows `to_sha` arriving via work authored on that branch.
+    fn branch_authored_commit(&self, branch_name: &str, to_sha: &str) -> ApiResult<bool> {
+        if branch_name.is_empty() || branch_name.starts_with('-') || branch_name == "HEAD" {
+            return Ok(false);
+        }
+        let limit = BRANCH_REFLOG_SCAN_LIMIT.to_string();
+        let ref_spec = format!("refs/heads/{branch_name}");
+        let r = self.ran(
+            &["log", "-g", "-n", &limit, "--format=%H%x1f%gs", &ref_spec],
+            &[("LC_ALL", "C")],
+            &[],
+            OUT_CAP,
+            READ_DEADLINE,
+        )?;
+        if r.code != Some(0) {
+            return Ok(false);
+        }
+        for line in String::from_utf8_lossy(&r.stdout).lines() {
+            let Some((sha, subject)) = line.split_once('\u{1f}') else {
+                continue;
+            };
+            if sha == to_sha && self.is_branch_commit_reflog_action(sha, subject)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns true only when `to_sha` was merged into `from_sha` via a non-fast-forward merge or
+    /// fast-forwarded after `to_ref` actually authored commits, NOT when `to_ref` is an untouched
+    /// branch whose recorded base lags behind `from_sha` or that was fast-forwarded onto mainline.
     fn is_branch_merged(&self, from_sha: &str, to_ref: &str, to_sha: &str) -> ApiResult<bool> {
         if !self.test(&["merge-base", "--is-ancestor", to_sha, from_sha])? {
             return Ok(false);
@@ -334,39 +397,34 @@ impl Git<'_> {
             );
             if let Some(base_ref) = self.may(&["config", "--local", "--get", &key])?
                 && let Some(orig_sha) = self.commit(&base_ref)?
+                && to_sha == orig_sha
             {
-                if to_sha == orig_sha {
-                    return Ok(false);
-                }
-                if self.test(&["merge-base", "--is-ancestor", &orig_sha, to_sha])? {
-                    return Ok(true);
-                }
+                return Ok(false);
             }
         }
-        // Fallback when no cut-off base is recorded (or the branch was reset elsewhere):
-        // an untouched branch pointing at an older mainline commit has `oldest^1 == to_sha` along
-        // `--first-parent --ancestry-path to_sha..from_sha`, whereas a side branch merged via
-        // `--no-ff` enters `from_sha` through a non-first parent (`oldest^1 != to_sha`).
-        if to_sha == from_sha {
-            return Ok(false);
+        // Non-fast-forward merge check: an untouched branch pointing at an older mainline commit has
+        // `oldest^1 == to_sha` along `--first-parent --ancestry-path to_sha..from_sha`, whereas a
+        // side branch merged via `--no-ff` enters `from_sha` through a non-first parent.
+        if to_sha != from_sha {
+            let span = format!("{to_sha}..{from_sha}");
+            let (out, more) = self.out(
+                &["rev-list", "--first-parent", "--ancestry-path", &span],
+                OUT_CAP,
+            )?;
+            if !more
+                && let Some(oldest) = String::from_utf8_lossy(&out)
+                    .lines()
+                    .rfind(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().to_string())
+                && self.commit(&format!("{oldest}^1"))?.as_deref() != Some(to_sha)
+            {
+                return Ok(true);
+            }
         }
-        let span = format!("{to_sha}..{from_sha}");
-        let (out, more) = self.out(
-            &["rev-list", "--first-parent", "--ancestry-path", &span],
-            OUT_CAP,
-        )?;
-        if more {
-            return Ok(false);
-        }
-        let Some(oldest) = String::from_utf8_lossy(&out)
-            .lines()
-            .rfind(|l| !l.trim().is_empty())
-            .map(|l| l.trim().to_string())
-        else {
-            return Ok(false);
-        };
-        let first_parent = self.commit(&format!("{oldest}^1"))?;
-        Ok(first_parent.as_deref() != Some(to_sha))
+        // Fast-forward merge check: distinguish branches that actually authored/replayed commits
+        // from untouched branches fast-forwarded onto mainline (e.g. agent `git pull --ff-only`
+        // or 0-commit `git rebase origin/main`).
+        self.branch_authored_commit(&branch_name, to_sha)
     }
     /// Stat and patch of `cmd … spec` (`show --format= <sha>`, `diff <a>...<b>`) with paths as they
     /// are (`docs/对话.md`), both stat and patch bounded within the wire frame budget.
@@ -1518,11 +1576,10 @@ pub(crate) fn rebase(
         return Err(Error::new(Code::Stale, "changed since"));
     }
     let onto = g.must(onto)?;
-    let tracked = text(
-        &g.out(&["status", "--porcelain", "--untracked-files=no"], OUT_CAP)?
-            .0,
-    );
-    if !tracked.is_empty() {
+    let (tracked_bytes, tracked_more) =
+        g.out(&["status", "--porcelain", "--untracked-files=no"], OUT_CAP)?;
+    let tracked = text(&tracked_bytes);
+    if !tracked.is_empty() || tracked_more {
         let lines: Vec<&str> = tracked.lines().take(10).collect();
         // Uncommitted tracked changes need user or agent cleanup; retrying rebase blindly will not clear them.
         return Err(Error::new(Code::Busy, lines.join("\n")).retry(Retry::Never));
@@ -2635,6 +2692,183 @@ mod tests {
             !g.is_branch_merged(&main_m4, "steve/st-untouched", &after.head)
                 .unwrap(),
             "rebased empty worktree branch must still not be marked merged"
+        );
+    }
+
+    #[test]
+    fn is_branch_merged_ignores_agent_fast_forward_without_own_commits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let seed = tmp.path().join("seed");
+        let repo = tmp.path().join("repo");
+
+        std::fs::create_dir_all(&bare).unwrap();
+        test_git(&bare, &["init", "--bare", "-q"]);
+        test_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+        std::fs::create_dir_all(&seed).unwrap();
+        test_git(&seed, &["init", "-q", "-b", "main"]);
+        std::fs::write(seed.join("README.md"), "m0\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(&seed, &["commit", "-q", "-m", "m0"]);
+        test_git(&seed, &["remote", "add", "origin", &bare.to_string_lossy()]);
+        test_git(&seed, &["push", "-q", "-u", "origin", "main"]);
+
+        let clone = std::process::Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                &bare.to_string_lossy(),
+                &repo.to_string_lossy(),
+            ])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("clone repo");
+        assert!(clone.status.success());
+
+        // Create worktree branches while `main` is at `m0` so `branch.<b>.steveBase = m0`.
+        let wt_pull = tmp.path().join("wt-pull-ff");
+        let wt_rebase = tmp.path().join("wt-rebase-empty");
+        let wt_merge = tmp.path().join("wt-merge-ff");
+        let wt_reset = tmp.path().join("wt-reset-main");
+        let wt_own = tmp.path().join("wt-own-rebase");
+
+        for (wt, br) in [
+            (&wt_pull, "steve/st-pull-ff"),
+            (&wt_rebase, "steve/st-rebase-empty"),
+            (&wt_merge, "steve/st-merge-ff"),
+            (&wt_reset, "steve/st-reset-main"),
+            (&wt_own, "steve/st-own-rebase"),
+        ] {
+            let actual = crate::workspace::add_worktree(
+                &test_commands(tmp.path()).1,
+                &repo,
+                wt,
+                br,
+                Some("main"),
+            )
+            .unwrap();
+            assert_eq!(actual, br);
+        }
+
+        let (_node, commands) = test_commands(tmp.path());
+        let g = Git {
+            c: &commands,
+            dir: &repo,
+        };
+
+        // Advance `origin/main` to `m1`.
+        std::fs::write(seed.join("m1.txt"), "m1\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(&seed, &["commit", "-q", "-m", "m1"]);
+        test_git(&seed, &["push", "-q", "origin", "main"]);
+        test_git(&repo, &["fetch", "-q", "origin"]);
+        let m1 = test_git(&repo, &["rev-parse", "origin/main"]);
+
+        // 1) Agent fast-forwards commit-less branch directly via `git pull --ff-only origin main`.
+        test_git(&wt_pull, &["pull", "-q", "--ff-only", "origin", "main"]);
+        let pull_tip = test_git(&wt_pull, &["rev-parse", "HEAD"]);
+        assert_eq!(pull_tip, m1);
+        assert!(
+            !g.is_branch_merged(&m1, "steve/st-pull-ff", &pull_tip)
+                .unwrap(),
+            "commit-less branch after agent pull --ff-only must not be marked merged at tip"
+        );
+
+        // Advance `origin/main` to `m2`.
+        std::fs::write(seed.join("m2.txt"), "m2\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(&seed, &["commit", "-q", "-m", "m2"]);
+        test_git(&seed, &["push", "-q", "origin", "main"]);
+        test_git(&repo, &["fetch", "-q", "origin"]);
+        let m2 = test_git(&repo, &["rev-parse", "origin/main"]);
+
+        assert!(
+            !g.is_branch_merged(&m2, "steve/st-pull-ff", &pull_tip)
+                .unwrap(),
+            "commit-less branch fast-forwarded via agent pull --ff-only must stay unmerged after origin/main moves ahead"
+        );
+
+        // 2) Agent fast-forwards commit-less branch directly via `git rebase origin/main` (not Steve's rebase).
+        test_git(&wt_rebase, &["rebase", "-q", "origin/main"]);
+        let rebase_tip = test_git(&wt_rebase, &["rev-parse", "HEAD"]);
+        assert_eq!(rebase_tip, m2);
+        assert!(
+            !g.is_branch_merged(&m2, "steve/st-rebase-empty", &rebase_tip)
+                .unwrap(),
+            "commit-less branch after agent rebase must not be marked merged at tip"
+        );
+
+        // Advance `origin/main` to `m3`.
+        std::fs::write(seed.join("m3.txt"), "m3\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(&seed, &["commit", "-q", "-m", "m3"]);
+        test_git(&seed, &["push", "-q", "origin", "main"]);
+        test_git(&repo, &["fetch", "-q", "origin"]);
+        let m3 = test_git(&repo, &["rev-parse", "origin/main"]);
+
+        assert!(
+            !g.is_branch_merged(&m3, "steve/st-rebase-empty", &rebase_tip)
+                .unwrap(),
+            "commit-less branch after agent rebase must stay unmerged after origin/main moves ahead"
+        );
+
+        // 3) Agent fast-forwards commit-less branch directly via `git merge --ff-only origin/main`.
+        test_git(&wt_merge, &["merge", "-q", "--ff-only", "origin/main"]);
+        let merge_tip = test_git(&wt_merge, &["rev-parse", "HEAD"]);
+        assert_eq!(merge_tip, m3);
+
+        // 4) Agent commits then discards with `git reset --hard origin/main`.
+        std::fs::write(wt_reset.join("discard.txt"), "discard\n").unwrap();
+        test_git(&wt_reset, &["add", "."]);
+        test_git(&wt_reset, &["commit", "-q", "-m", "discarded work"]);
+        test_git(&wt_reset, &["reset", "-q", "--hard", "origin/main"]);
+        let reset_tip = test_git(&wt_reset, &["rev-parse", "HEAD"]);
+        assert_eq!(reset_tip, m3);
+
+        // Advance `origin/main` to `m4`.
+        std::fs::write(seed.join("m4.txt"), "m4\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(&seed, &["commit", "-q", "-m", "m4"]);
+        test_git(&seed, &["push", "-q", "origin", "main"]);
+        test_git(&repo, &["fetch", "-q", "origin"]);
+        let m4 = test_git(&repo, &["rev-parse", "origin/main"]);
+
+        assert!(
+            !g.is_branch_merged(&m4, "steve/st-merge-ff", &merge_tip)
+                .unwrap(),
+            "commit-less branch after agent merge --ff-only must not be marked merged"
+        );
+        assert!(
+            !g.is_branch_merged(&m4, "steve/st-reset-main", &reset_tip)
+                .unwrap(),
+            "branch reset to origin/main must not be marked merged"
+        );
+
+        // 5) Positive case: branch commits its own work, agent rebases onto `origin/main`, then
+        // `origin/main` fast-forwards to include that rebased commit and moves ahead.
+        std::fs::write(wt_own.join("own.txt"), "own work\n").unwrap();
+        test_git(&wt_own, &["add", "."]);
+        test_git(&wt_own, &["commit", "-q", "-m", "own work"]);
+        test_git(&wt_own, &["rebase", "-q", "origin/main"]);
+        let own_rebased_tip = test_git(&wt_own, &["rev-parse", "HEAD"]);
+        assert_ne!(own_rebased_tip, m4);
+
+        test_git(&repo, &["merge", "-q", "--ff-only", &own_rebased_tip]);
+        test_git(&repo, &["push", "-q", "origin", "main"]);
+        test_git(&seed, &["pull", "-q", "--ff-only", "origin", "main"]);
+        std::fs::write(seed.join("m5.txt"), "m5\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(&seed, &["commit", "-q", "-m", "m5"]);
+        test_git(&seed, &["push", "-q", "origin", "main"]);
+        test_git(&repo, &["fetch", "-q", "origin"]);
+        let m5 = test_git(&repo, &["rev-parse", "origin/main"]);
+
+        assert!(
+            g.is_branch_merged(&m5, "steve/st-own-rebase", &own_rebased_tip)
+                .unwrap(),
+            "branch whose own rebased commit was fast-forwarded into origin/main must be marked merged"
         );
     }
 }

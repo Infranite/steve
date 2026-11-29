@@ -499,7 +499,7 @@ pub const FEATURE_RESEARCH_JOBS: &str = "research-jobs-v1";
 /// (`ThinkJob::steve_tools`) and auto-approving only those exact Steve MCP tools over ACP.
 pub const FEATURE_THINK_STEVE_TOOLS: &str = "think-steve-tools-v1";
 /// The Node supports bounded Git summary and single-file diff reads
-/// (`GitRead::DiffSummary`, `GitRead::FileDiff`, and `GitRead::DefaultBranch`).
+/// (`GitRead::DiffSummary` and `GitRead::FileDiff`).
 pub const FEATURE_GIT_BOUNDED_DIFF: &str = "git-bounded-diff-v1";
 /// Stage a release on the Node (H→N upgrade-v1 `upgrade_stage`), under `operation`: the Node pulls the archive
 /// `artifact` from the Hub over its link (`blob.fetch`, [`crate::FileAccess::Operation`]), checks

@@ -153,7 +153,6 @@ pub enum GitRead {
     /// The URL `remote` is configured with (`insteadOf` not applied), never with credentials.
     RemoteUrl { remote: String },
     /// The repository's default branch name (`origin/HEAD`, `init.defaultBranch`, or `main`/`master`).
-    /// Capability-gated behind [`crate::FEATURE_GIT_BOUNDED_DIFF`].
     DefaultBranch,
 }
 
