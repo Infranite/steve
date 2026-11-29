@@ -22,8 +22,6 @@ struct CreateBody {
     team: Option<String>,
     node: Option<String>,
     #[serde(default)]
-    node_tag: Option<String>,
-    #[serde(default)]
     node_tags: Vec<String>,
     #[serde(default)]
     required_specialties: Vec<String>,
@@ -144,17 +142,18 @@ pub async fn create(
         bad.push("node".into());
     }
     let mut merged_node_tags = Vec::new();
-    for raw in req.node_tag.iter().chain(req.node_tags.iter()) {
-        let Some(tag) = steve_store::nodes::tag_of(raw) else {
-            bad.push("node_tags".into());
-            break;
-        };
-        if !merged_node_tags.contains(&tag) {
-            merged_node_tags.push(tag);
-        }
-    }
-    if merged_node_tags.len() > steve_core::gateway::MAX_NODE_TAGS_PER_ITEM {
+    if req.node_tags.len() > steve_core::gateway::MAX_NODE_TAGS_PER_ITEM {
         bad.push("node_tags".into());
+    } else {
+        for raw in &req.node_tags {
+            let Some(tag) = steve_store::nodes::tag_of(raw) else {
+                bad.push("node_tags".into());
+                break;
+            };
+            if !merged_node_tags.contains(&tag) {
+                merged_node_tags.push(tag);
+            }
+        }
     }
     if req.required_specialties.len() > 12
         || req

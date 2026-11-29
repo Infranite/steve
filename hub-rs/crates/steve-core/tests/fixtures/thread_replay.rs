@@ -91,7 +91,7 @@ fn set_scripted_gateway(k: &Kit, route_json: Value, answer_text: &'static str) {
         if p.starts_with("You are the router") {
             Ok(r.clone())
         } else if p.starts_with("You are Steve") {
-            Ok(json!({"thought": "", "answer": answer_text, "offer": null}).to_string())
+            Ok(json!({"thought": "", "answer": answer_text, "offers": null}).to_string())
         } else {
             Err(msg("unexpected prompt"))
         }
@@ -1101,7 +1101,7 @@ async fn run_queued(report: &mut Report) {
                     Ok(json!({"kind": "answer", "confidence": 0.9, "after": true}).to_string())
                 }
             } else {
-                Ok(json!({"thought": "", "answer": "回答修改后内容", "offer": null}).to_string())
+                Ok(json!({"thought": "", "answer": "回答修改后内容", "offers": null}).to_string())
             }
         });
         let q = k.core.say(WS, "接着刚才那个说", &[]).unwrap();
@@ -2717,7 +2717,7 @@ async fn run_stream(report: &mut Report) {
             if p.starts_with("You are the router") {
                 Err(msg("router down"))
             } else {
-                Ok(json!({"thought": "", "answer": "降级回答", "offer": null}).to_string())
+                Ok(json!({"thought": "", "answer": "降级回答", "offers": null}).to_string())
             }
         });
         let mid = k.core.say(WS, "把登录页按钮改成蓝色", &[]).unwrap();

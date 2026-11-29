@@ -185,11 +185,15 @@ pub struct TurnEnd {
     pub error: Option<String>,
 }
 
-/// Point-in-time session occupancy and host CPU load of one execution Node for placement.
+/// Default per-Node concurrent turn budget when a Node has not reported `max_sessions`.
+pub const DEFAULT_NODE_MAX_SESSIONS: u32 = steve_store::runtime::SESSIONS_DEFAULT as u32;
+
+/// Point-in-time turn occupancy, bound sessions, and host CPU load of one execution Node for placement.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NodeLoadSnapshot {
-    pub active_sessions: u32,
+    pub running_turns: u32,
     pub waiting_turns: u32,
+    pub bound_sessions: u32,
     pub max_sessions: u32,
     pub load_per_cpu: Option<f64>,
 }
@@ -199,9 +203,10 @@ pub use crate::placement::{NodeLoadKey, node_load_key};
 impl Default for NodeLoadSnapshot {
     fn default() -> Self {
         Self {
-            active_sessions: 0,
+            running_turns: 0,
             waiting_turns: 0,
-            max_sessions: 32,
+            bound_sessions: 0,
+            max_sessions: DEFAULT_NODE_MAX_SESSIONS,
             load_per_cpu: None,
         }
     }

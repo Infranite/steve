@@ -805,20 +805,25 @@ fn validate_offer_override(
     let node_tags_opt = match node_tags {
         None => None,
         Some(raw_tags) => {
-            let mut parsed = Vec::new();
-            for raw in &raw_tags {
-                let Some(tag) = steve_store::nodes::tag_of(raw) else {
-                    bad.push("node_tags".into());
-                    break;
-                };
-                if !parsed.contains(&tag) {
-                    parsed.push(tag);
-                }
-            }
-            if parsed.len() > steve_core::gateway::MAX_NODE_TAGS_PER_ITEM {
+            if raw_tags.len() > steve_core::gateway::MAX_NODE_TAGS_PER_ITEM {
                 bad.push("node_tags".into());
+                None
+            } else {
+                let mut parsed = Vec::with_capacity(raw_tags.len());
+                for raw in &raw_tags {
+                    let Some(tag) = steve_store::nodes::tag_of(raw) else {
+                        bad.push("node_tags".into());
+                        break;
+                    };
+                    if !parsed.contains(&tag) {
+                        parsed.push(tag);
+                    }
+                }
+                if parsed.len() > steve_core::gateway::MAX_NODE_TAGS_PER_ITEM {
+                    bad.push("node_tags".into());
+                }
+                Some(parsed)
             }
-            Some(parsed)
         }
     };
     let project_opt = match project.into_option() {
@@ -871,12 +876,25 @@ pub async fn thread_offer(
         return Err(ApiError::Invalid(vec!["items".into()]));
     }
     let action = if !req.take {
-        match offer_id {
-            Some(oid) => steve_core::thread::OfferAction::DismissOne {
-                offer_id: Some(oid),
-            },
-            None => steve_core::thread::OfferAction::DismissAll,
+        if offer_id.is_some() && !req.items.is_empty() {
+            return Err(ApiError::Invalid(vec!["offer_id".into(), "items".into()]));
         }
+        let offer_ids = if let Some(oid) = offer_id {
+            vec![oid]
+        } else if !req.items.is_empty() {
+            let mut ids = Vec::with_capacity(req.items.len());
+            for entry in req.items {
+                let oid = entry.offer_id.trim().to_owned();
+                if !check_len(&oid, 1, MAX_OFFER_ID_LEN) {
+                    return Err(ApiError::Invalid(vec!["items".into()]));
+                }
+                ids.push(oid);
+            }
+            ids
+        } else {
+            Vec::new()
+        };
+        steve_core::thread::OfferAction::Dismiss { offer_ids }
     } else if !req.items.is_empty() {
         let mut items = Vec::with_capacity(req.items.len());
         for entry in req.items {

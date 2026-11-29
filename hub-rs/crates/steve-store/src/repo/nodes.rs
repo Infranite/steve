@@ -802,25 +802,6 @@ pub fn set_tags(tx: &mut W<'_>, node_id: &str, tags: &[String]) -> Result<Vec<St
     Ok(kept)
 }
 
-/// The Nodes that carry `tag`.
-pub(crate) fn with_tag_on(c: &Connection, tag: &str) -> Result<Vec<String>> {
-    let mut st = c.prepare("SELECT node_id FROM node_tags WHERE tag = ? ORDER BY node_id")?;
-    let v = st
-        .query_map([tag], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    Ok(v)
-}
-
-/// The first tag `item_id` asks of the Node its sessions run on.
-pub(crate) fn item_tag_on(c: &Connection, item_id: &str) -> Result<Option<String>> {
-    Ok(c.query_row(
-        "SELECT tag FROM item_node_tags WHERE item_id = ? ORDER BY tag LIMIT 1",
-        [item_id],
-        |r| r.get(0),
-    )
-    .optional()?)
-}
-
 /// All Node tags `item_id` requires (sorted, deduplicated).
 pub(crate) fn item_tags_on(c: &Connection, item_id: &str) -> Result<Vec<String>> {
     let mut st = c.prepare("SELECT tag FROM item_node_tags WHERE item_id = ? ORDER BY tag")?;
@@ -894,19 +875,6 @@ pub fn set_item_tags(w: &mut crate::W<'_>, item_id: &str, tags: &[String]) -> Re
     Ok(true)
 }
 
-/// Sets (`Some`) or clears (`None`) the tag `item_id` asks for; `false` for an invalid tag.
-pub fn set_item_tag(w: &mut crate::W<'_>, item_id: &str, tag: Option<&str>) -> Result<bool> {
-    match tag {
-        None => set_item_tags(w, item_id, &[]),
-        Some(raw) => {
-            if tag_of(raw).is_none() {
-                return Ok(false);
-            }
-            set_item_tags(w, item_id, &[raw.to_owned()])
-        }
-    }
-}
-
 pub fn list_for_owner(r: &mut impl crate::Read, owner: &str) -> Result<Vec<NodeRow>> {
     list_for_owner_on(r.connection(), owner)
 }
@@ -921,16 +889,8 @@ pub fn owner_context_default(r: &mut impl crate::Read) -> Result<bool> {
     owner_context_default_on(r.connection())
 }
 
-pub fn item_tag(r: &mut impl crate::Read, item_id: &str) -> Result<Option<String>> {
-    item_tag_on(r.connection(), item_id)
-}
-
 pub fn item_tags(r: &mut impl crate::Read, item_id: &str) -> Result<Vec<String>> {
     item_tags_on(r.connection(), item_id)
-}
-
-pub fn with_tag(r: &mut impl crate::Read, tag: &str) -> Result<Vec<String>> {
-    with_tag_on(r.connection(), tag)
 }
 
 pub fn with_all_tags(r: &mut impl crate::Read, tags: &[String]) -> Result<Vec<String>> {

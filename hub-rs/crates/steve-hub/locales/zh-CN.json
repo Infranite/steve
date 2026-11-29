@@ -28,6 +28,7 @@
   "hub.dispatch.bind_failed": "限定范围内的节点绑定未能提交；请检查 Bot 和设备设置后重试。",
   "hub.dispatch.dispatch_failed": "Steve 未能完成执行 Bot 选择（模型或本机 Node 不可用）。",
   "hub.dispatch.invalid_choice": "Steve 选择的 Bot 未通过硬校验。",
+  "hub.dispatch.offer_blocked": "卡片「%{title}」无法派发：%{reason}",
   "hub.error.invalid": "参数不对：%{fields}",
   "hub.error.list_sep": "、",
   "hub.not_found.item": "没有这个事项",

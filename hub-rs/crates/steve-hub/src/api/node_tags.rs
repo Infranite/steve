@@ -67,9 +67,7 @@ pub async fn set(
 #[derive(Deserialize)]
 pub struct ItemTag {
     #[serde(default)]
-    tag: Option<String>,
-    #[serde(default)]
-    tags: Option<Vec<String>>,
+    tags: Vec<String>,
 }
 
 pub async fn set_item(
@@ -78,20 +76,15 @@ pub async fn set_item(
     Json(b): Json<ItemTag>,
 ) -> Result<Json<Value>, ApiError> {
     let s = store(&st)?;
-    let list = match b.tags {
-        Some(tags) => tags
-            .into_iter()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect(),
-        None => b
-            .tag
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(|t| vec![t.to_string()])
-            .unwrap_or_default(),
-    };
+    if b.tags.len() > steve_core::gateway::MAX_NODE_TAGS_PER_ITEM {
+        return Err(ApiError::bad_request(steve_i18n::t!("hub.node.tag_bad")));
+    }
+    let list: Vec<String> = b
+        .tags
+        .into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
     if list.len() > steve_core::gateway::MAX_NODE_TAGS_PER_ITEM {
         return Err(ApiError::bad_request(steve_i18n::t!("hub.node.tag_bad")));
     }

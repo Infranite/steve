@@ -123,6 +123,11 @@ pub(super) fn describe() {
         "OFFER card user actions handled. Labels: action (take, dismiss, already), bot_override (explicit, auto)."
     );
     describe_counter!(
+        "steve_offer_dep_invalid_total",
+        Count,
+        "Invalid or broken intra-batch OFFER dependency references or cycles sanitized during offer parsing. Label: reason."
+    );
+    describe_counter!(
         "steve_dispatch_no_executor_total",
         Count,
         "Automatic dispatch requests where no eligible non-main Bot could execute. Labels: policy (ask, steve), reason."

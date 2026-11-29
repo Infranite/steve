@@ -134,8 +134,17 @@ export default {
     dismissAll: "全部不用",
     takeOne: "派发",
     deps: "前置：{{deps}}",
+    depDismissed: "{{title}}（前置已不用）",
     waitDepsHint: "请先派发前置卡片，或直接点击「全部派发」",
     unbindProject: "不绑定本机项目",
+    warning: {
+      selfDep: "已忽略指向自身的依赖（{{dep}}）",
+      unknownDep: "未找到前置卡片 {{dep}}，已忽略该依赖",
+      beyondCapDep: "前置卡片 {{dep}} 超出单次派发上限，已忽略该依赖",
+      cycleBroken: "检测到依赖环，已断开 {{dep}} 的回边",
+      duplicateKey: "存在重复卡片标识「{{key}}」，已自动重编号",
+      invalidNodeTags: "部分节点标签无效或超过上限，已按规范忽略",
+    },
   },
   ask: {
     canReply: "可以回复：{{options}}",

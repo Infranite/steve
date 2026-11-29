@@ -341,10 +341,12 @@ async function setupProject(p: ProjectSetup, progress: (p: CloneProgress) => voi
 export class BotPlacementError extends Error {
   readonly blocked: PlacementBlocked
   readonly proposal?: BotProposal
-  constructor(message: string, blocked: PlacementBlocked, proposal?: BotProposal) {
+  readonly offerId?: string
+  constructor(message: string, blocked: PlacementBlocked, proposal?: BotProposal, offerId?: string) {
     super(message)
     this.blocked = blocked
     this.proposal = proposal
+    this.offerId = offerId
   }
 }
 
@@ -376,7 +378,7 @@ export async function modReq<T>(method: string, path: string, body?: unknown, si
     throw new Unauthenticated(j?.login ?? null, j?.token === true)
   }
   if (!r.ok) {
-    if (j?.placement) throw new BotPlacementError(j.error, j.placement, j.proposal)
+    if (j?.placement) throw new BotPlacementError(j.error, j.placement, j.proposal, j.offer_id)
     throw new HubError(r.status, j?.error ?? t("shell:http.failed", { status: r.status }), j?.code, j?.reason, j?.params)
   }
   if (!json && method !== "GET" && (await r.text()) === "") return {} as T
@@ -520,7 +522,7 @@ export const api = {
   vitals: () => get<import("./gen/VitalsResponse").VitalsResponse>("/vitals"),
   nodeTags: () => get<{ tags: Record<string, string[]> }>("/node-tags"),
   setNodeTags: (node: string, tags: string[]) => put<{ tags: string[] }>(`/node-tags/${encodeURIComponent(node)}`, { tags }),
-  setItemNodeTag: (item: string, tag: string | null) => put<{ ok: boolean }>(`/items/${encodeURIComponent(item)}/node-tag`, { tag }),
+  setItemNodeTags: (item: string, tags: string[]) => put<{ ok: boolean }>(`/items/${encodeURIComponent(item)}/node-tag`, { tags }),
   nodesTailcat: () => get<RTailcat>("/nodes/tailcat"),
   setNodesTailcat: (enabled: boolean) => put<RTailcat>("/nodes/tailcat", { enabled }),
   createInstall: () => post<RInstall>("/nodes/installs"),

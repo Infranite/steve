@@ -1449,7 +1449,32 @@ async fn load_balanced_tag_aware_and_pinned_node_dispatch() {
     assert_eq!(st, 409, "{missing_tag}");
     assert_eq!(missing_tag["placement"]["reason"], "tag");
 
-    // 3. Explicit Node pinning: always uses specified Node, never falls back silently.
+    // 3. Explicit Node pinning: strictly uses specified Node even when loaded, and never falls back silently.
+    let (st, pin_busy) = c
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({
+                "title": "Busy A", "bot": bot, "project": null,
+                "node": id_a, "goal": "@sleep 6000 @say busy-pin-a"
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{pin_busy}");
+    eventually(
+        "Node A shows active turn load before positive pin check.",
+        || async {
+            let (st, v) = c.call("GET", "/api/dispatch-nodes", None).await;
+            st == 200
+                && v["nodes"].as_array().is_some_and(|ns| {
+                    ns.iter().any(|n| {
+                        n["id"] == id_a.as_str() && n["active_sessions"].as_i64().unwrap_or(0) >= 1
+                    })
+                })
+        },
+    )
+    .await;
+
     let (st, pinned) = c
         .call(
             "POST",
@@ -1461,12 +1486,23 @@ async fn load_balanced_tag_aware_and_pinned_node_dispatch() {
         )
         .await;
     assert_eq!(st, 200, "{pinned}");
-    let pinned_sess = session_of(&c, pinned["id"].as_str().unwrap()).await;
+    let pinned_id = pinned["id"].as_str().unwrap();
+    let pinned_sess = session_of(&c, pinned_id).await;
     assert_eq!(pinned_sess["node_id"], id_a);
     assert_eq!(pinned_sess["placement"]["reason"], "explicit");
-    eventually_sync("Node A runs the explicitly pinned item.", || {
-        a.got("pinned-a") == 1
-    })
+    let store = steve_store::Store::open(&h.db_path(), steve_store::NoPublisher).unwrap();
+    let pinned_initial = store
+        .read(|r| steve_store::bot_dispatch::initial(r, pinned_id))
+        .unwrap()
+        .expect("initial bot placement");
+    assert_eq!(
+        pinned_initial.required_node.as_ref().map(|n| n.as_str()),
+        Some(id_a.as_str())
+    );
+    eventually_sync(
+        "Node A runs the explicitly pinned item even while busy.",
+        || a.got("pinned-a") == 1,
+    )
     .await;
 
     proc_b.kill();

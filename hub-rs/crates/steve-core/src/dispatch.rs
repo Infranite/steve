@@ -628,60 +628,133 @@ impl Tx<'_> {
                     node_tags: chosen_node_tags,
                     why,
                 }) => {
-                    let pin_node = job
-                        .required_node
-                        .as_deref()
-                        .or_else(|| chosen_node.as_deref().filter(|s| !s.is_empty()));
-                    let mut merged_node_tags = initial_item_tags.clone();
-                    let extra_tags = crate::orchestrator::normalize_node_tags(&chosen_node_tags);
-                    let validated = match extra_tags {
-                        Err(e) => Err(e),
-                        Ok(extra) => {
-                            for tag in extra {
-                                if !merged_node_tags.contains(&tag) {
-                                    merged_node_tags.push(tag);
-                                }
+                    let hard_node = job.required_node.as_deref();
+                    let hard_required = required_nodes.as_deref();
+                    let pref_node = hard_node
+                        .is_none()
+                        .then(|| {
+                            chosen_node
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .flatten();
+                    let mut pref_tags = Vec::new();
+                    for raw in &chosen_node_tags {
+                        let Some(tag) = steve_store::nodes::tag_of(raw) else {
+                            tracing::warn!(item = item_id, raw_tag = %raw, "ignoring invalid dispatch node_tag suggestion");
+                            continue;
+                        };
+                        if initial_item_tags.contains(&tag) || pref_tags.contains(&tag) {
+                            continue;
+                        }
+                        if initial_item_tags.len() + pref_tags.len()
+                            >= crate::gateway::MAX_NODE_TAGS_PER_ITEM
+                        {
+                            tracing::warn!(
+                                item = item_id,
+                                "ignoring excess dispatch node_tag suggestion beyond cap"
+                            );
+                            break;
+                        }
+                        pref_tags.push(tag);
+                    }
+                    let combined_nodes = if pref_tags.is_empty() {
+                        None
+                    } else {
+                        let mut merged = initial_item_tags.clone();
+                        merged.extend(pref_tags.iter().cloned());
+                        Some(steve_store::nodes::with_all_tags(w, &merged)?)
+                    };
+                    let started = std::time::Instant::now();
+                    let mut validated: Option<Result<(steve_types::BotPlacement, Option<crate::repo::Project>)>> =
+                        None;
+                    let mut pref_attempts: Vec<(Option<&str>, Option<&[String]>)> = Vec::new();
+                    if let (Some(pn), Some(cn)) = (pref_node, combined_nodes.as_deref()) {
+                        pref_attempts.push((Some(pn), Some(cn)));
+                    }
+                    if let Some(pn) = pref_node {
+                        pref_attempts.push((Some(pn), hard_required));
+                    }
+                    if let Some(cn) = combined_nodes.as_deref() {
+                        pref_attempts.push((hard_node, Some(cn)));
+                    }
+                    for (try_node, try_required) in pref_attempts {
+                        match crate::placement::check_bot_with_count(
+                            &db,
+                            self.rt(),
+                            &crate::placement::DispatchRequest {
+                                workspace: ws,
+                                bot: Some(&chosen),
+                                harness: None,
+                                model: None,
+                                effort: None,
+                                team: team.as_ref(),
+                                project: &project_opt,
+                                required_specialties: &job.required_specialties,
+                                node: try_node,
+                                required_nodes: try_required,
+                                allow_main: false,
+                            },
+                            default_model,
+                            PlacementReason::SteveSelected,
+                            why.clone(),
+                        ) {
+                            Ok((mut placement, resolved_project, count)) => {
+                                // Model suggestions never become hard pins on the item.
+                                placement.required_node = hard_node.map(Into::into);
+                                let result = Ok((placement, resolved_project));
+                                crate::placement::record_selection_metrics(started, &result);
+                                crate::placement::record_node_selection(
+                                    crate::placement::node_selection_mode(
+                                        hard_node,
+                                        hard_required.is_some(),
+                                    ),
+                                    count,
+                                );
+                                validated = Some(result);
+                                break;
                             }
-                            if merged_node_tags.len() > crate::gateway::MAX_NODE_TAGS_PER_ITEM {
-                                Err(CoreError::Placement(PlacementBlocked {
-                                    reason: PlacementRejection::Tag,
-                                    rejected: vec![],
-                                }))
-                            } else {
-                                let eff_required = if merged_node_tags == initial_item_tags {
-                                    required_nodes.clone()
-                                } else {
-                                    Some(steve_store::nodes::with_all_tags(w, &merged_node_tags)?)
-                                };
-                                crate::placement::validate(
-                                    &db,
-                                    self.rt(),
-                                    &crate::placement::DispatchRequest {
-                                        workspace: ws,
-                                        bot: Some(&chosen),
-                                        harness: None,
-                                        model: None,
-                                        effort: None,
-                                        team: team.as_ref(),
-                                        project: &project_opt,
-                                        required_specialties: &job.required_specialties,
-                                        node: pin_node,
-                                        required_nodes: eff_required.as_deref(),
-                                        allow_main: false,
-                                    },
-                                    default_model,
-                                    PlacementReason::SteveSelected,
-                                    why.clone(),
-                                )
+                            Err(CoreError::Placement(blocked)) => {
+                                tracing::info!(
+                                    item = item_id,
+                                    bot = %chosen,
+                                    reason = blocked.reason.as_str(),
+                                    "ignoring ineligible dispatch model node/node_tags preference"
+                                );
+                            }
+                            Err(e) => {
+                                validated = Some(Err(e));
+                                break;
                             }
                         }
+                    }
+                    let validated = match validated {
+                        Some(res) => res,
+                        None => crate::placement::validate(
+                            &db,
+                            self.rt(),
+                            &crate::placement::DispatchRequest {
+                                workspace: ws,
+                                bot: Some(&chosen),
+                                harness: None,
+                                model: None,
+                                effort: None,
+                                team: team.as_ref(),
+                                project: &project_opt,
+                                required_specialties: &job.required_specialties,
+                                node: hard_node,
+                                required_nodes: hard_required,
+                                allow_main: false,
+                            },
+                            default_model,
+                            PlacementReason::SteveSelected,
+                            why.clone(),
+                        ),
                     };
                     match validated {
                         Ok((placement, resolved_project)) => {
                             let bot_id = placement.explanation.bot.as_str().to_owned();
-                            if merged_node_tags != initial_item_tags {
-                                steve_store::nodes::set_item_tags(w, item_id, &merged_node_tags)?;
-                            }
                             if bot_dispatch::initial(w, item_id)?.is_none() {
                                 bot_dispatch::record(w, ws, item_id, None, Ok(&placement))?;
                             }
@@ -1567,5 +1640,127 @@ mod tests {
             dep_files.iter().any(|id| id == "fil_dep_supp"),
             "deferred supplement attachment must reach check_blocked session: {dep_files:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_model_node_and_tag_preferences_never_mutate_hard_constraints_and_fallback() {
+        let k = Kit::new();
+        seed_extra_bot(&k, "review", "Review", true);
+        steve_store::testkit::hub::mutations::seed_users(k.db().store()).unwrap();
+        k.db()
+            .store()
+            .write::<_, steve_store::StoreError>(|tx| {
+                for id in ["mini", "mbp"] {
+                    let code = format!("code-{id}");
+                    steve_store::nodes::create_pairing_as(tx, &code, "u", 1, 9999, true)?;
+                    steve_store::nodes::claim_pairing(
+                        tx,
+                        &code,
+                        &steve_store::nodes::NewNode {
+                            node_id: id,
+                            name: id,
+                            pubkey: &[0u8; 32],
+                            fingerprint: id,
+                        },
+                        2,
+                    )?;
+                }
+                for bot_id in ["dev", "review"] {
+                    steve_store::bot_admin::set_bindings(
+                        tx,
+                        WS,
+                        bot_id,
+                        &["mini".into(), "mbp".into()],
+                    )?;
+                }
+                steve_store::nodes::set_tags(tx, "mini", &["macos".into()])?;
+                steve_store::nodes::set_tags(tx, "mbp", &["macos".into(), "gpu".into()])?;
+                Ok(())
+            })
+            .unwrap();
+
+        // 1. Model returns an ineligible Node and an invalid tag: dispatch falls back to hard item
+        //    constraints and never mutates item required_node or item_node_tags.
+        let item1 = k
+            .core
+            .create_item(CreateItem {
+                ws: WS.into(),
+                title: "Pref fallback".into(),
+                goal: "Fallback when preference is invalid".into(),
+                project: Some(None),
+                ..Default::default()
+            })
+            .unwrap();
+        let job1 = k
+            .db()
+            .store()
+            .write(|w| bot_dispatch::claim_next_dispatch(w, "dsp_pref_fallback"))
+            .unwrap()
+            .expect("claimed job1");
+        k.gw.set(|_, _| {
+            Ok(r#"{"bot":"review","node":"nonexistent-node","node_tags":["BAD TAG","gpu"],"why":"soft pref"}"#.into())
+        });
+        k.core.run_dispatch_job(job1).await;
+        let item1_after = k.db().item(&item1.id).unwrap().unwrap();
+        assert_eq!(item1_after.bot_id.as_deref(), Some("review"));
+        let init1 = k
+            .db()
+            .store()
+            .read(|r| bot_dispatch::initial(r, &item1.id))
+            .unwrap()
+            .expect("initial placement");
+        assert_eq!(
+            init1.required_node, None,
+            "model node preference must never harden into required_node"
+        );
+        let tags1 = k
+            .db()
+            .store()
+            .read(|r| steve_store::nodes::item_tags(r, &item1.id))
+            .unwrap();
+        assert!(
+            tags1.is_empty(),
+            "model node_tags preference must never persist onto item_node_tags: {tags1:?}"
+        );
+
+        // 2. Model returns a valid Node+tag soft preference ("mbp" + "gpu"): that pass wins "mbp",
+        //    while initial placement still leaves required_node = None and item_node_tags empty.
+        let item2 = k
+            .core
+            .create_item(CreateItem {
+                ws: WS.into(),
+                title: "Pref honor".into(),
+                goal: "Use valid preference softly".into(),
+                project: Some(None),
+                ..Default::default()
+            })
+            .unwrap();
+        let job2 = k
+            .db()
+            .store()
+            .write(|w| bot_dispatch::claim_next_dispatch(w, "dsp_pref_honor"))
+            .unwrap()
+            .expect("claimed job2");
+        k.gw.set(|_, _| {
+            Ok(r#"{"bot":"review","node":"mbp","node_tags":["gpu"],"why":"soft match"}"#.into())
+        });
+        k.core.run_dispatch_job(job2).await;
+        let init2 = k
+            .db()
+            .store()
+            .read(|r| bot_dispatch::initial(r, &item2.id))
+            .unwrap()
+            .expect("initial placement2");
+        assert_eq!(init2.node.as_str(), "mbp");
+        assert_eq!(
+            init2.required_node, None,
+            "soft preference must stay unpinned in bot_placements"
+        );
+        let tags2 = k
+            .db()
+            .store()
+            .read(|r| steve_store::nodes::item_tags(r, &item2.id))
+            .unwrap();
+        assert!(tags2.is_empty());
     }
 }

@@ -53,7 +53,7 @@ fn router(
                 .unwrap_or_default();
             Ok(f(&m).to_string())
         } else if p.starts_with("You are Steve") {
-            Ok(r#"{"thought":"想","answer":"主线的回答","offer":null}"#.into())
+            Ok(r#"{"thought":"想","answer":"主线的回答","offers":null}"#.into())
         } else {
             Err(msg("unexpected prompt"))
         }

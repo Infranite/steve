@@ -90,6 +90,7 @@ fn bindings_match() {
         DispatchErrorCode,
         DispatchEvent,
         OfferState,
+        OfferWarning,
         ThreadOffer,
         DispatchNodeSummary,
         BotProposal,

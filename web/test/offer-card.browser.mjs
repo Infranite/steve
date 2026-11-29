@@ -154,6 +154,47 @@ function initialMessages() {
         ],
       },
     }),
+    messageView({ id: "u_5", ws: "default", author: "me", text: "局部不用与警告渲染测试", created: now - 3_000 }),
+    messageView({
+      id: "m_offer_partial",
+      ws: "default",
+      author: "steve",
+      text: "给你两步局部可控方案。",
+      created: now - 1_000,
+      meta: {
+        origin: "u_5",
+        offers: [
+          {
+            id: "prep",
+            title: "准备环境",
+            goal: "安装依赖",
+            project: null,
+            tags: [],
+            bot: "dev",
+            node: null,
+            node_tags: [],
+            deps: [],
+            reason: "steve_selected",
+            warnings: [{ kind: "duplicate_key", key: "k" }],
+            state: "open",
+          },
+          {
+            id: "run",
+            title: "执行回归",
+            goal: "跑全量回归",
+            project: null,
+            tags: [],
+            bot: "dev",
+            node: null,
+            node_tags: ["macos"],
+            deps: ["prep"],
+            reason: "steve_selected",
+            warnings: [{ kind: "cycle_broken", dep: "prep" }],
+            state: "open",
+          },
+        ],
+      },
+    }),
   ]
 }
 
@@ -314,10 +355,37 @@ try {
         take: true,
         items: [
           { offer_id: "api", project: null },
-          { offer_id: "ui", node: "mac-mini" },
+          { offer_id: "ui", node: "mac-mini", node_tags: [] },
         ],
       },
     })
+
+    // 1b. m_offer_partial renders OfferWarning badges, preserves #2 and titled dep when sibling #1 is dismissed individually.
+    const partial = page.locator('[data-offer-batch="m_offer_partial"]')
+    await partial.waitFor()
+    await partial.locator('[data-offer-warning="duplicate_key"]').waitFor()
+    await partial.locator('[data-offer-warning="cycle_broken"]').waitFor()
+    assert.equal(await partial.locator('[data-offer-take="run"]').isDisabled(), true)
+    const disPrep = page.waitForResponse((r) => r.url().endsWith("/api/thread/m_offer_partial/offer") && r.request().method() === "POST")
+    await partial.locator('[data-offer-dismiss="prep"]').click()
+    await disPrep
+    await partial.waitFor({ state: "visible" })
+    const runItem = partial.locator('[data-offer-item="run"]')
+    await runItem.waitFor()
+    assert.match(await runItem.innerText(), /#2/)
+    assert.match(await runItem.locator('[data-offer-deps="run"]').innerText(), /准备环境（前置已不用）/)
+    assert.equal(await runItem.locator('[data-offer-take="run"]').isDisabled(), false)
+    const fastChip = runItem.locator('[data-node-tag-chip="fast"]')
+    assert.equal(await fastChip.getAttribute("aria-pressed"), "false")
+    await fastChip.click()
+    assert.equal(await fastChip.getAttribute("aria-pressed"), "true")
+    const takeRun = page.waitForResponse((r) => r.url().endsWith("/api/thread/m_offer_partial/offer") && r.request().method() === "POST")
+    await runItem.locator('[data-offer-take="run"]').click()
+    await takeRun
+    await partial.waitFor({ state: "detached" })
+    assert.equal(offerCalls.length, 3)
+    assert.deepEqual(offerCalls[1], { id: "m_offer_partial", body: { take: false, offer_id: "prep" } })
+    assert.deepEqual(offerCalls[2], { id: "m_offer_partial", body: { take: true, offer_id: "run", node_tags: ["macos", "fast"] } })
 
     await page.locator('[data-chat-scroll]').evaluate((el) => {
       el.dispatchEvent(new WheelEvent("wheel", { deltaY: -400 }))
@@ -344,8 +412,8 @@ try {
     await page.locator('[data-offer="m_offer_1"] [data-offer-take]').click()
     await post1
     await page.locator('[data-offer="m_offer_1"]').waitFor({ state: "detached" })
-    assert.equal(offerCalls.length, 2)
-    assert.deepEqual(offerCalls[1], { id: "m_offer_1", body: { take: true, offer_id: "o1" } })
+    assert.equal(offerCalls.length, 4)
+    assert.deepEqual(offerCalls[3], { id: "m_offer_1", body: { take: true, offer_id: "o1" } })
 
     // 3. Switching Bot on m_offer_2 sends explicit bot override; a 409 placement refusal keeps the offer open for retry.
     const bot2 = page.locator('[data-offer-bot="m_offer_2"]')
@@ -366,9 +434,9 @@ try {
     await page.locator('[data-offer="m_offer_2"] [data-offer-take]').click()
     assert.equal((await post2).status(), 200)
     await page.locator('[data-offer="m_offer_2"]').waitFor({ state: "detached" })
-    assert.equal(offerCalls.length, 4)
-    assert.deepEqual(offerCalls[2], { id: "m_offer_2", body: { take: true, offer_id: "o1", bot: "bot_doc" } })
-    assert.deepEqual(offerCalls[3], { id: "m_offer_2", body: { take: true, offer_id: "o1", bot: "bot_doc" } })
+    assert.equal(offerCalls.length, 6)
+    assert.deepEqual(offerCalls[4], { id: "m_offer_2", body: { take: true, offer_id: "o1", bot: "bot_doc" } })
+    assert.deepEqual(offerCalls[5], { id: "m_offer_2", body: { take: true, offer_id: "o1", bot: "bot_doc" } })
 
     // 4. Rejected Steve choice surfaces the real rejection reason, blocks take until owner switches Bot.
     const bot3 = page.locator('[data-offer-bot="m_offer_3"]')
@@ -386,8 +454,8 @@ try {
     await page.locator('[data-offer="m_offer_3"] [data-offer-take]').click()
     await post3
     await page.locator('[data-offer="m_offer_3"]').waitFor({ state: "detached" })
-    assert.equal(offerCalls.length, 5)
-    assert.deepEqual(offerCalls[4], { id: "m_offer_3", body: { take: true, offer_id: "o1", bot: "steve" } })
+    assert.equal(offerCalls.length, 7)
+    assert.deepEqual(offerCalls[6], { id: "m_offer_3", body: { take: true, offer_id: "o1", bot: "steve" } })
 
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `no horizontal overflow at ${width}px`)
     await page.close()

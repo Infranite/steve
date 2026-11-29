@@ -218,13 +218,22 @@ impl AgentRuntime for FakeRuntime {
         if let Some(snap) = self.st().node_loads.get(node).copied() {
             return Ok(snap);
         }
-        let active = self
-            .store
-            .store()
-            .read(|r| steve_store::runtime::active_sessions_on_node(r, node))?;
+        let (bound, room) = self.store.store().read(|r| {
+            Ok::<_, steve_store::StoreError>((
+                steve_store::runtime::active_sessions_on_node(r, node)?,
+                steve_store::runtime::session_room(r, node)?,
+            ))
+        })?;
         Ok(crate::runtime::NodeLoadSnapshot {
-            active_sessions: u32::try_from(active.max(0)).unwrap_or(u32::MAX),
-            ..Default::default()
+            running_turns: u32::try_from(room.running.max(0)).unwrap_or(u32::MAX),
+            waiting_turns: u32::try_from(room.waiting.max(0)).unwrap_or(u32::MAX),
+            bound_sessions: u32::try_from(bound.max(0)).unwrap_or(u32::MAX),
+            max_sessions: if room.max > 0 {
+                u32::try_from(room.max).unwrap_or(crate::runtime::DEFAULT_NODE_MAX_SESSIONS)
+            } else {
+                crate::runtime::DEFAULT_NODE_MAX_SESSIONS
+            },
+            load_per_cpu: None,
         })
     }
 

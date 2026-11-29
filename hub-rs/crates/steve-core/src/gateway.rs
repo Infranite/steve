@@ -494,7 +494,7 @@ pub fn dispatch_prompt(input: &DispatchPromptInput<'_>) -> String {
         "你是 Steve，这个工作空间的协调者。现在有一个新建事项需要你思考并选出最合适的执行 Bot。\n",
         "1. 先调用只读工具 steve_bots_list 和 steve_nodes_list，查看各 Bot 的角色描述、专长、默认项目、所属 Team、绑定 Node、当前负载与最近成果，以及各 Node 的在线状态、已就绪 harness、权限档位和负载容量。\n",
         "2. 严格遵守下面给出的所有硬性约束（所属 Team、指定 Node、Node 标签、必需专长、项目、权限档位），不得选择主协调者 Bot（main=true）、已停用 Bot、不在 Team 里的 Bot，或所绑定 Node 离线 / harness 不可用的 Bot。\n",
-        "3. 结合任务目标、Bot 定位与当前负载做出真实判断；若未强制指定 Node 且确需指定特定 Node 或标签，可附带可选字段 \"node\" 或 \"node_tags\"，只输出一行 JSON，不要输出其他解释或 Markdown：\n",
+        "3. 结合任务目标、Bot 定位与当前负载做出真实判断；若未强制指定 Node 且希望优先匹配特定 Node 或标签（仅作偏好提示，不可用时由系统兜底），可附带可选字段 \"node\" 或 \"node_tags\"，只输出一行 JSON，不要输出其他解释或 Markdown：\n",
         "   {\"bot\":\"<bot_id>\",\"why\":\"<一句话说明为什么选这个 Bot>\"}\n",
         "   如果核实后确实没有任何 Bot 满足条件，输出：{\"bot\":null,\"why\":\"<一句话原因>\"}"
     );
@@ -586,26 +586,12 @@ pub fn parse_dispatch_choice(text: &str) -> Option<DispatchChoice> {
                     if !trimmed.is_empty() && !node_tags.iter().any(|t| t == trimmed) {
                         node_tags.push(trimmed.to_owned());
                     }
-                    if node_tags.len() >= MAX_NODE_TAGS_PER_ITEM {
+                    if node_tags.len() >= MAX_NODE_TAGS_PARSE_RAW {
                         break;
                     }
                 }
             }
             Some(_) => return None,
-        }
-        if node_tags.is_empty()
-            && let Some(raw) = obj.get("node_tag")
-        {
-            match raw {
-                Value::Null => {}
-                Value::String(s) => {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        node_tags.push(trimmed.to_owned());
-                    }
-                }
-                _ => return None,
-            }
         }
         let why = match obj.get("why") {
             None | Some(Value::Null) => None,
@@ -1057,6 +1043,8 @@ pub const MAX_OFFER_WHY_CHARS: usize = 200;
 pub const MAX_OFFERS_PER_REPLY: usize = 12;
 /// Maximum number of required Node tags stored or parsed on one item or OFFER.
 pub const MAX_NODE_TAGS_PER_ITEM: usize = 8;
+/// Upper bound on raw parsed Node tag strings kept so offer/dispatch validation can warn on >8 tags.
+const MAX_NODE_TAGS_PARSE_RAW: usize = 32;
 /// Maximum characters kept for a symbolic sibling OFFER dependency key.
 pub const MAX_OFFER_KEY_CHARS: usize = 32;
 
@@ -1375,7 +1363,7 @@ fn route_instructions(c: &RouteCtx) -> Vec<String> {
             .map(|t| format!("  {}: {} · {} · {}", t.id, t.name, t.cat, t.description)),
     );
     head.push("goal: the task, self-contained, in the user language, written as short Markdown a person can scan: first one sentence saying what will be done and what counts as done; then only the sections that apply, each a few short bullets: **背景** (why, at most two lines), **要做**, **验收** (how to check it is done), **不做/约束**. Keep it under about 12 lines; never paste a wall of text, logs or file lists into it (the conversation keeps those). For a short ordinary message whose meaning is plain, the goal may be that one sentence. title: names the work concretely, never just “按建议” or “好的”.".into());
-    head.push("Reply with ONLY one JSON object: {\"kind\":\"answer\"|\"research\"|\"item\"|\"suggest\"|\"ask\"|\"supplement\"|\"status\"|\"config\"|\"reroute\",\"confidence\":0.0-1.0,\"signals\":[\"explicit\"|\"change\"|\"deliverable\"|\"long\"|\"question\"|\"lookup\"|\"vague\"],\"offer\":{\"title\":\"\",\"goal\":\"\"} or null,\"item\":\"<item id or null>\",\"options\":[\"\"],\"title\":\"<= 24 chars, user language\",\"goal\":\"\",\"project\":\"<project id or null>\",\"tags\":[\"<tag id>\"],\"newTags\":[{\"name\":\"\",\"cat\":\"\",\"description\":\"\"}],\"reply\":\"one short sentence in the user language, without tags\",\"why\":\"one short sentence in the user language: why this kind\"}".into());
+    head.push("Reply with ONLY one JSON object: {\"kind\":\"answer\"|\"research\"|\"item\"|\"suggest\"|\"ask\"|\"supplement\"|\"status\"|\"config\"|\"reroute\",\"confidence\":0.0-1.0,\"signals\":[\"explicit\"|\"change\"|\"deliverable\"|\"long\"|\"question\"|\"lookup\"|\"vague\"],\"offers\":[{\"key\":\"1\",\"title\":\"\",\"goal\":\"\"}] or null,\"item\":\"<item id or null>\",\"options\":[\"\"],\"title\":\"<= 24 chars, user language\",\"goal\":\"\",\"project\":\"<project id or null>\",\"tags\":[\"<tag id>\"],\"newTags\":[{\"name\":\"\",\"cat\":\"\",\"description\":\"\"}],\"reply\":\"one short sentence in the user language, without tags\",\"why\":\"one short sentence in the user language: why this kind\"}".into());
     head
 }
 
@@ -1385,6 +1373,23 @@ static TAG_NOTE: LazyLock<Regex> =
 /// The router's reply without the tag note the code appends itself (“标签：前端。” once, not twice).
 pub fn strip_tag_note(reply: &str) -> String {
     TAG_NOTE.replace_all(reply, "").trim().to_string()
+}
+
+fn offer_key_str(v: &Value) -> Option<String> {
+    let raw = match v {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Number(n) => n
+            .as_i64()
+            .map(|i| i.to_string())
+            .or_else(|| n.as_u64().map(|u| u.to_string()))?,
+        _ => return None,
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(js_head(trimmed, MAX_OFFER_KEY_CHARS).trim().to_owned())
+    }
 }
 
 /// An `{title, goal, bot?, node?, node_tags?, project?, deps?, key?, why?}` object as an [`Offer`];
@@ -1402,13 +1407,7 @@ pub fn offer_of(o: &Value) -> Option<Offer> {
         Some(g) if !g.trim().is_empty() => g.trim().to_string(),
         _ => title.to_string(),
     };
-    let key = o
-        .get("key")
-        .or_else(|| o.get("id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| js_head(s, MAX_OFFER_KEY_CHARS).to_string());
+    let key = o.get("key").and_then(offer_key_str);
     let bot = o
         .get("bot")
         .and_then(Value::as_str)
@@ -1422,23 +1421,29 @@ pub fn offer_of(o: &Value) -> Option<Offer> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let mut node_tags = Vec::new();
-    if let Some(arr) = o.get("node_tags").and_then(Value::as_array) {
-        for raw in arr.iter().filter_map(Value::as_str) {
-            if let Some(tag) = steve_store::nodes::tag_of(raw)
-                && !node_tags.contains(&tag)
-            {
-                node_tags.push(tag);
-                if node_tags.len() >= MAX_NODE_TAGS_PER_ITEM {
-                    break;
+    match o.get("node_tags") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                let raw = match item {
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        steve_store::nodes::tag_of(trimmed).unwrap_or_else(|| trimmed.to_owned())
+                    }
+                    _ => "<invalid>".to_owned(),
+                };
+                if !node_tags.contains(&raw) {
+                    node_tags.push(raw);
+                    if node_tags.len() >= MAX_NODE_TAGS_PARSE_RAW {
+                        break;
+                    }
                 }
             }
         }
-    }
-    if node_tags.is_empty()
-        && let Some(raw) = o.get("node_tag").and_then(Value::as_str)
-        && let Some(tag) = steve_store::nodes::tag_of(raw)
-    {
-        node_tags.push(tag);
+        Some(_) => node_tags.push("<invalid>".to_owned()),
     }
     let project = match o.get("project") {
         None => None,
@@ -1455,11 +1460,10 @@ pub fn offer_of(o: &Value) -> Option<Offer> {
     };
     let mut deps = Vec::new();
     if let Some(arr) = o.get("deps").and_then(Value::as_array) {
-        for raw in arr.iter().filter_map(Value::as_str) {
-            let trimmed = js_head(raw.trim(), MAX_OFFER_KEY_CHARS).trim().to_string();
-            if !trimmed.is_empty() && !deps.contains(&trimmed) {
-                deps.push(trimmed);
-                if deps.len() >= MAX_OFFERS_PER_REPLY {
+        for raw in arr.iter().filter_map(offer_key_str) {
+            if !raw.is_empty() && !deps.contains(&raw) {
+                deps.push(raw);
+                if deps.len() >= MAX_OFFERS_PER_REPLY * 2 {
                     break;
                 }
             }
@@ -1591,10 +1595,7 @@ fn parse_route_value(c: &RouteCtx, text: &str, r: &Value, promote: bool) -> Opti
         }
         _ => vec![],
     };
-    let mut offers = r.get("offers").map(offers_of).unwrap_or_default();
-    if offers.is_empty() {
-        offers = r.get("offer").map(offers_of).unwrap_or_default();
-    }
+    let offers = r.get("offers").map(offers_of).unwrap_or_default();
     let options = match r.get("options") {
         Some(Value::Array(a)) => a
             .iter()
@@ -1934,18 +1935,11 @@ pub async fn answer(
                         Some(v) => js_head(jstr(v).trim(), 1200).to_string(),
                     };
                     let (text, line_offers) = split_offers(a.trim());
-                    let mut json_offers = r
+                    let json_offers = r
                         .as_ref()
                         .and_then(|r| r.get("offers"))
                         .map(offers_of)
                         .unwrap_or_default();
-                    if json_offers.is_empty() {
-                        json_offers = r
-                            .as_ref()
-                            .and_then(|r| r.get("offer"))
-                            .map(offers_of)
-                            .unwrap_or_default();
-                    }
                     let offers = if !json_offers.is_empty() {
                         json_offers
                     } else {
@@ -2774,7 +2768,7 @@ mod tests {
     fn route_reads_the_new_fields() {
         let mut c = ctx();
         c.items = vec!["ST-3".into()];
-        let r = parse_route(&c, "x", r#"{"kind":"research","confidence":0.82,"signals":["question","lookup","nope","question"],"offer":{"title":"修评论渲染","goal":""},"project":"prj_a","bot":"steve"}"#, false).unwrap();
+        let r = parse_route(&c, "x", r#"{"kind":"research","confidence":0.82,"signals":["question","lookup","nope","question"],"offers":[{"title":"修评论渲染","goal":""}],"project":"prj_a","bot":"steve"}"#, false).unwrap();
         assert_eq!(r.kind, "research");
         assert_eq!(r.confidence, 0.82);
         assert_eq!(r.signals, vec!["question", "lookup"]);
@@ -3106,5 +3100,40 @@ mod tests {
         assert!(prompt.contains("blocked (nodes: none)"), "{prompt}");
         assert!(prompt.contains("review"), "{prompt}");
         assert!(prompt.contains("要求 Node 标签：macos、build"), "{prompt}");
+    }
+
+    #[test]
+    fn parse_offer_and_dispatch_cut_over_to_canonical_fields_and_preserve_raw_tags() {
+        let (_text, offers) = split_offers(
+            r#"方案如下：
+OFFER: [{"key":1,"title":"步一","goal":"A","node_tags":["Linux","BAD TAG","t1","t2","t3","t4","t5","t6","t7","t8"]},{"key":2,"title":"步二","goal":"B","deps":[1],"node_tag":"legacy_only","id":"legacy_id"}]"#,
+        );
+        assert_eq!(offers.len(), 2);
+        assert_eq!(offers[0].key.as_deref(), Some("1"));
+        // Preserves normalized valid tags and invalid/excess entries up to raw parse cap so offers_meta emits warnings.
+        assert_eq!(offers[0].node_tags.len(), 10);
+        assert_eq!(offers[0].node_tags[0], "linux");
+        assert_eq!(offers[0].node_tags[1], "BAD TAG");
+        assert_eq!(offers[1].key.as_deref(), Some("2"));
+        assert_eq!(offers[1].deps, vec!["1"]);
+
+        // Legacy `node_tag` and `id` fallbacks are not read.
+        let (_t2, legacy_only) =
+            split_offers(r#"OFFER: {"id":"old","title":"X","goal":"x","node_tag":"gpu"}"#);
+        assert_eq!(legacy_only.len(), 1);
+        assert_eq!(legacy_only[0].key, None);
+        assert!(legacy_only[0].node_tags.is_empty());
+
+        // parse_dispatch_choice honors canonical optional `node` / `node_tags` and ignores `node_tag`.
+        let choice = parse_dispatch_choice(
+            r#"{"bot":"dev","node":"node-a","node_tags":["GPU","fast"],"why":"load"}"#,
+        )
+        .unwrap();
+        assert_eq!(choice.node.as_deref(), Some("node-a"));
+        assert_eq!(choice.node_tags, vec!["GPU", "fast"]);
+
+        let legacy_choice =
+            parse_dispatch_choice(r#"{"bot":"dev","node_tag":"gpu","why":"legacy"}"#).unwrap();
+        assert!(legacy_choice.node_tags.is_empty());
     }
 }

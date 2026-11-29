@@ -1959,6 +1959,26 @@ pub fn claim_dispatch_slot(
     if let Some(existing) =
         dispatch_by_origin_slot(w, ws, origin_message_id, effect_kind, dispatch_slot)?
     {
+        if existing.state == "rejected" {
+            let reclaimed = w.exec(
+                Query::update()
+                    .table("thread_dispatch_refs")
+                    .value("state", "pending")
+                    .value("target_item_id", Option::<String>::None)
+                    .value("reply_message_id", Option::<String>::None)
+                    .value("from_question", from_question as i64)
+                    .value("updated", at)
+                    .and_where(Expr::col("id").eq(&existing.id))
+                    .and_where(Expr::col("state").eq("rejected")),
+            )?;
+            let row =
+                dispatch_by_origin_slot(w, ws, origin_message_id, effect_kind, dispatch_slot)?
+                    .ok_or_else(|| StoreError::Storage("reclaimed dispatch ref missing".into()))?;
+            if reclaimed > 0 {
+                return Ok(DispatchClaim::Claimed(row));
+            }
+            return Ok(DispatchClaim::Existing(row));
+        }
         return Ok(DispatchClaim::Existing(existing));
     }
     let id = uid("disp");
@@ -2079,10 +2099,36 @@ pub fn dispatch_by_origin(
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("origin_message_id").eq(origin_message_id))
             .and_where(Expr::col("effect_kind").eq(effect_kind))
-            .order_by("dispatch_slot", Order::Asc)
+            .order_by_expr(
+                Expr::cust("CASE WHEN dispatch_slot = '' THEN 0 ELSE 1 END"),
+                Order::Asc,
+            )
             .order_by("created", Order::Asc)
             .order_by("id", Order::Asc)
             .limit(1),
+        decode_dispatch,
+    )
+}
+
+pub fn dispatches_by_origin(
+    r: &mut impl Read,
+    ws: &str,
+    origin_message_id: &str,
+    effect_kind: &str,
+) -> Result<Vec<DispatchRef>> {
+    r.all(
+        Query::select()
+            .columns(DISPATCH_COLS)
+            .from("thread_dispatch_refs")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("origin_message_id").eq(origin_message_id))
+            .and_where(Expr::col("effect_kind").eq(effect_kind))
+            .order_by_expr(
+                Expr::cust("CASE WHEN dispatch_slot = '' THEN 0 ELSE 1 END"),
+                Order::Asc,
+            )
+            .order_by("created", Order::Asc)
+            .order_by("id", Order::Asc),
         decode_dispatch,
     )
 }
@@ -2120,12 +2166,28 @@ pub fn applied_dispatch_by_origin(
             .and_where(Expr::col("origin_message_id").eq(origin_message_id))
             .and_where(Expr::col("effect_kind").eq(effect_kind))
             .and_where(Expr::col("state").eq("applied"))
-            .order_by("dispatch_slot", Order::Asc)
+            .order_by_expr(
+                Expr::cust("CASE WHEN dispatch_slot = '' THEN 0 ELSE 1 END"),
+                Order::Asc,
+            )
             .order_by("created", Order::Asc)
             .order_by("id", Order::Asc)
             .limit(1),
         decode_dispatch,
     )
+}
+
+pub fn release_dispatch_for_item(w: &mut W<'_>, item_id: &str, at: i64) -> Result<bool> {
+    Ok(w.exec(
+        Query::update()
+            .table("thread_dispatch_refs")
+            .value("state", "rejected")
+            .value("target_item_id", Option::<String>::None)
+            .value("reply_message_id", Option::<String>::None)
+            .value("updated", at)
+            .and_where(Expr::col("target_item_id").eq(item_id))
+            .and_where(Expr::col("effect_kind").eq("create_item")),
+    )? > 0)
 }
 
 pub fn dispatch_by_item(r: &mut impl Read, item_id: &str) -> Result<Option<DispatchRef>> {

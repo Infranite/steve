@@ -48,6 +48,12 @@ pub enum CoreError {
     Handoff(HandoffError),
     #[error("{0}")]
     Placement(steve_types::PlacementBlocked),
+    #[error("{blocked}")]
+    OfferPlacement {
+        offer_id: String,
+        offer_title: String,
+        blocked: steve_types::PlacementBlocked,
+    },
     #[error(transparent)]
     Contract(#[from] steve_types::Error),
     #[error(transparent)]

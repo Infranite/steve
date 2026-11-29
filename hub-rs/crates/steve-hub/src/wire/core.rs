@@ -147,6 +147,18 @@ fn cerr(e: CoreError) -> BackendError {
             status: 409,
             message: super::bot_dispatch::text(blocked.reason),
         },
+        CoreError::OfferPlacement {
+            offer_title,
+            blocked,
+            ..
+        } => BackendError {
+            status: 409,
+            message: steve_i18n::t!(
+                "hub.dispatch.offer_blocked",
+                title = offer_title,
+                reason = super::bot_dispatch::text(blocked.reason)
+            ),
+        },
         // the store refused a write that contradicts the lifecycle: the user's conflict, not a crash
         CoreError::Store(steve_store::StoreError::Conflict(message)) => BackendError {
             status: 409,
@@ -1305,7 +1317,12 @@ impl CoreDomain {
                             tracing::warn!("Bot proposal unavailable: {e}");
                             None
                         });
-                        crate::error::ApiError::Placement { blocked, proposal }
+                        crate::error::ApiError::Placement {
+                            blocked,
+                            proposal,
+                            offer_id: None,
+                            offer_title: None,
+                        }
                     }
                     other => cerr(other).into(),
                 })
@@ -1529,6 +1546,18 @@ impl CoreDomain {
                         CoreError::Placement(blocked) => crate::error::ApiError::Placement {
                             blocked,
                             proposal: None,
+                            offer_id: None,
+                            offer_title: None,
+                        },
+                        CoreError::OfferPlacement {
+                            offer_id,
+                            offer_title,
+                            blocked,
+                        } => crate::error::ApiError::Placement {
+                            blocked,
+                            proposal: None,
+                            offer_id: Some(offer_id),
+                            offer_title: Some(offer_title),
                         },
                         other => cerr(other).into(),
                     })
@@ -1559,6 +1588,18 @@ impl CoreDomain {
                         CoreError::Placement(blocked) => crate::error::ApiError::Placement {
                             blocked,
                             proposal: None,
+                            offer_id: None,
+                            offer_title: None,
+                        },
+                        CoreError::OfferPlacement {
+                            offer_id,
+                            offer_title,
+                            blocked,
+                        } => crate::error::ApiError::Placement {
+                            blocked,
+                            proposal: None,
+                            offer_id: Some(offer_id),
+                            offer_title: Some(offer_title),
                         },
                         other => cerr(other).into(),
                     })
@@ -1897,6 +1938,18 @@ impl CoreDomain {
                         CoreError::Placement(blocked) => crate::error::ApiError::Placement {
                             blocked,
                             proposal: None,
+                            offer_id: None,
+                            offer_title: None,
+                        },
+                        CoreError::OfferPlacement {
+                            offer_id,
+                            offer_title,
+                            blocked,
+                        } => crate::error::ApiError::Placement {
+                            blocked,
+                            proposal: None,
+                            offer_id: Some(offer_id),
+                            offer_title: Some(offer_title),
                         },
                         other => cerr(other).into(),
                     })

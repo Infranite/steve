@@ -105,12 +105,18 @@ fn merged(c: Option<&Value>, item: &str, u: &Update<'_>, at: i64) -> Value {
 }
 
 /// The message carrying the item's card: the latest visible one with `meta.card` for it, else the
-/// announcement. Index into `visible`.
+/// announcement (provided it does not already carry a different item's card). Index into `visible`.
 fn host(visible: &[Message], item: &str, announce: Option<&str>) -> Option<usize> {
     visible
         .iter()
         .rposition(|m| card_of(m).is_some_and(|c| c["item"] == item))
-        .or_else(|| announce.and_then(|a| visible.iter().position(|m| m.id == a)))
+        .or_else(|| {
+            announce.and_then(|a| {
+                visible
+                    .iter()
+                    .position(|m| m.id == a && card_of(m).is_none_or(|c| c["item"] == item))
+            })
+        })
 }
 
 fn with_meta(m: &Message, f: impl FnOnce(&mut Map<String, Value>)) -> Value {

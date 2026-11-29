@@ -265,6 +265,19 @@ pub enum OfferState {
     Dismissed,
 }
 
+/// Non-fatal normalization or dependency validation warning attached to a [`ThreadOffer`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum OfferWarning {
+    SelfDep { dep: String },
+    UnknownDep { dep: String },
+    BeyondCapDep { dep: String },
+    CycleBroken { dep: String },
+    DuplicateKey { key: String },
+    InvalidNodeTags,
+}
+
 /// Typed contract for one proposal inside `messages.meta.offers` on inline Steve answers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -301,6 +314,9 @@ pub struct ThreadOffer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub rejected: Option<PlacementRejection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<OfferWarning>>", optional))]
+    pub warnings: Vec<OfferWarning>,
     pub state: OfferState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]

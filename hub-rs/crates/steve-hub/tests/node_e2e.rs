@@ -2306,7 +2306,7 @@ async fn node_tags_send_work_where_it_fits() {
         .call(
             "PUT",
             &format!("/api/items/{item}/node-tag"),
-            Some(json!({"tag": "not ok!"})),
+            Some(json!({"tags": ["not ok!"]})),
         )
         .await;
     assert_eq!(s, 400);
@@ -2314,7 +2314,7 @@ async fn node_tags_send_work_where_it_fits() {
         .call(
             "PUT",
             &format!("/api/items/{item}/node-tag"),
-            Some(json!({"tag": "gpu"})),
+            Some(json!({"tags": ["gpu"]})),
         )
         .await;
     assert_eq!(s, 200);
@@ -2337,7 +2337,7 @@ async fn node_tags_send_work_where_it_fits() {
         .call(
             "PUT",
             &format!("/api/items/{item}/node-tag"),
-            Some(json!({"tag": "cuda"})),
+            Some(json!({"tags": ["cuda"]})),
         )
         .await;
     assert_eq!(s, 200);

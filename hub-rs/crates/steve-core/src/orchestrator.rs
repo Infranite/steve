@@ -57,6 +57,12 @@ pub(crate) enum AutoDispatchOutcome {
 
 /// Normalize, deduplicate, and validate explicit Node tag requirements for an item.
 pub(crate) fn normalize_node_tags(tags: &[String]) -> Result<Vec<String>> {
+    if tags.len() > crate::gateway::MAX_NODE_TAGS_PER_ITEM {
+        return Err(CoreError::Placement(steve_types::PlacementBlocked {
+            reason: steve_types::PlacementRejection::Tag,
+            rejected: vec![],
+        }));
+    }
     let mut normalized = Vec::new();
     for raw in tags {
         let trimmed = raw.trim();
@@ -72,12 +78,6 @@ pub(crate) fn normalize_node_tags(tags: &[String]) -> Result<Vec<String>> {
         if !normalized.contains(&tag) {
             normalized.push(tag);
         }
-    }
-    if normalized.len() > crate::gateway::MAX_NODE_TAGS_PER_ITEM {
-        return Err(CoreError::Placement(steve_types::PlacementBlocked {
-            reason: steve_types::PlacementRejection::Tag,
-            rejected: vec![],
-        }));
     }
     Ok(normalized)
 }
@@ -1605,6 +1605,7 @@ impl Tx<'_> {
             1 => {
                 let only = assessed.candidates.into_iter().next().expect("1 candidate");
                 let bot = only.bot.clone();
+                let eligible_node_count = only.eligible_node_count;
                 let (placement, project) = only.into_placement(
                     req.node,
                     steve_types::PlacementReason::OnlyEligible,
@@ -1615,6 +1616,10 @@ impl Tx<'_> {
                 );
                 let result = Ok((placement.clone(), project.clone()));
                 crate::placement::record_selection_metrics(started, &result);
+                crate::placement::record_node_selection(
+                    crate::placement::node_selection_mode(req.node, req.required_nodes.is_some()),
+                    eligible_node_count,
+                );
                 metrics::counter!(
                     "steve_model_calls_avoided_total",
                     "purpose" => "dispatch",
@@ -2192,6 +2197,8 @@ impl Tx<'_> {
                             let item = self.item(&wait.item_id)?;
                             let (team, _goal, _tags, required_nodes) =
                                 Self::item_placement_inputs(w, &db, &item)?;
+                            let (wf_node, _) = Self::wf_child_dispatch_constraints_in(w, &item.id)?;
+                            let req_node = wait.constraints.required_node.clone().or(wf_node);
                             let project_opt = Some(item.project_id.clone());
                             let (placement, _) = crate::placement::validate(
                                 &db,
@@ -2205,7 +2212,7 @@ impl Tx<'_> {
                                     team: team.as_ref(),
                                     project: &project_opt,
                                     required_specialties: &[],
-                                    node: None,
+                                    node: req_node.as_deref(),
                                     required_nodes: required_nodes.as_deref(),
                                     allow_main: true,
                                 },
@@ -2303,6 +2310,8 @@ impl Tx<'_> {
                             let item = self.item(&wait.item_id)?;
                             let (team, _goal, _tags, required_nodes) =
                                 Self::item_placement_inputs(w, &db, &item)?;
+                            let (wf_node, _) = Self::wf_child_dispatch_constraints_in(w, &item.id)?;
+                            let req_node = wait.constraints.required_node.clone().or(wf_node);
                             let project_opt = Some(item.project_id.clone());
                             let (placement, _) = crate::placement::validate(
                                 &db,
@@ -2316,7 +2325,7 @@ impl Tx<'_> {
                                     team: team.as_ref(),
                                     project: &project_opt,
                                     required_specialties: &[],
-                                    node: None,
+                                    node: req_node.as_deref(),
                                     required_nodes: required_nodes.as_deref(),
                                     allow_main: false,
                                 },
@@ -2556,6 +2565,8 @@ impl Tx<'_> {
                             let item = self.item(&wait.item_id)?;
                             let (team, _goal, _tags, required_nodes) =
                                 Self::item_placement_inputs(w, &db, &item)?;
+                            let (wf_node, _) = Self::wf_child_dispatch_constraints_in(w, &item.id)?;
+                            let req_node = wait.constraints.required_node.clone().or(wf_node);
                             let project_opt = Some(item.project_id.clone());
                             let (placement, _) = crate::placement::validate_coordinator(
                                 &db,
@@ -2569,7 +2580,7 @@ impl Tx<'_> {
                                     team: team.as_ref(),
                                     project: &project_opt,
                                     required_specialties: &[],
-                                    node: None,
+                                    node: req_node.as_deref(),
                                     required_nodes: required_nodes.as_deref(),
                                     allow_main: true,
                                 },
@@ -6176,6 +6187,10 @@ impl Tx<'_> {
             let default_model = |rt_id: &str| self.c.models().agent_model(ws, rt_id);
             let (cleared, wf_wakeup) = db.store().write::<_, CoreError>(|w| {
                 let (team, _goal, _tags, required_nodes) = Self::item_placement_inputs(w, &db, &i)?;
+                let wait_node = steve_store::bot_dispatch::item_wait(w, id)?
+                    .and_then(|wait| wait.constraints.required_node);
+                let (wf_node, _) = Self::wf_child_dispatch_constraints_in(w, id)?;
+                let req_node = wait_node.or(wf_node);
                 let project_opt = Some(i.project_id.clone());
                 let (placement, _) = crate::placement::validate(
                     &db,
@@ -6189,7 +6204,7 @@ impl Tx<'_> {
                         team: team.as_ref(),
                         project: &project_opt,
                         required_specialties: &[],
-                        node: None,
+                        node: req_node.as_deref(),
                         required_nodes: required_nodes.as_deref(),
                         allow_main: true,
                     },

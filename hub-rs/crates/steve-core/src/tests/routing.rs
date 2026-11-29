@@ -39,7 +39,7 @@ fn router(k: &Kit, f: impl Fn(&str) -> Value + Send + Sync + 'static) {
                 .unwrap_or_default();
             Ok(f(&m).to_string())
         } else if p.starts_with("You are Steve") {
-            Ok(r#"{"thought":"想","answer":"直接回答","offer":null}"#.into())
+            Ok(r#"{"thought":"想","answer":"直接回答","offers":null}"#.into())
         } else {
             Err(msg("unexpected prompt"))
         }
@@ -642,7 +642,7 @@ async fn an_answer_with_an_offer_is_taken_by_a_confirmation() {
                 Ok(r#"{"kind":"answer","confidence":0.8}"#.into())
             }
         } else {
-            Ok(r#"{"thought":"","answer":"评论现在是纯文本。","offer":{"title":"修评论渲染","goal":"让评论支持 markdown"}}"#.into())
+            Ok(r#"{"thought":"","answer":"评论现在是纯文本。","offers":[{"title":"修评论渲染","goal":"让评论支持 markdown"}]}"#.into())
         }
     });
     k.core
@@ -1980,10 +1980,13 @@ async fn offer_invalid_steve_choice_is_rejected_without_silent_swap() {
     assert!(
         matches!(
             err,
-            crate::CoreError::Placement(steve_types::PlacementBlocked {
-                reason: steve_types::PlacementRejection::Bot,
+            crate::CoreError::OfferPlacement {
+                blocked: steve_types::PlacementBlocked {
+                    reason: steve_types::PlacementRejection::Bot,
+                    ..
+                },
                 ..
-            })
+            }
         ),
         "{err}"
     );
@@ -2035,7 +2038,7 @@ async fn offer_explicit_bot_override_and_failed_override_recovery() {
             Ok(json!({
                 "thought": "想",
                 "answer": "直接回答",
-                "offer": {"title": "补文档", "goal": "补齐说明"}
+                "offers": [{"title": "补文档", "goal": "补齐说明"}]
             })
             .to_string())
         }
@@ -2061,10 +2064,13 @@ async fn offer_explicit_bot_override_and_failed_override_recovery() {
     assert!(
         matches!(
             err,
-            crate::CoreError::Placement(steve_types::PlacementBlocked {
-                reason: steve_types::PlacementRejection::Bot,
+            crate::CoreError::OfferPlacement {
+                blocked: steve_types::PlacementBlocked {
+                    reason: steve_types::PlacementRejection::Bot,
+                    ..
+                },
                 ..
-            })
+            }
         ),
         "{err}"
     );
@@ -2168,8 +2174,8 @@ async fn multi_offer_decomposition_validates_atomically_and_wires_toposorted_dep
         .offer_action(
             WS,
             &msg_id,
-            crate::thread::OfferAction::DismissOne {
-                offer_id: Some("skip".into()),
+            crate::thread::OfferAction::Dismiss {
+                offer_ids: vec!["skip".into()],
             },
             None,
         )
@@ -2221,7 +2227,7 @@ async fn multi_offer_decomposition_validates_atomically_and_wires_toposorted_dep
         )
         .unwrap_err();
     assert!(
-        matches!(blocked_batch, crate::CoreError::Placement(_)),
+        matches!(blocked_batch, crate::CoreError::OfferPlacement { .. }),
         "{blocked_batch}"
     );
     assert_eq!(items(&k), 0, "failed batch must leave zero partial items");
@@ -2418,4 +2424,809 @@ async fn unusable_router_output_retries_once_then_succeeds_or_fails_explicitly()
         .unwrap()
         .unwrap();
     assert_eq!(reply.text, steve_i18n::t!("core.thread.route_failed"));
+}
+
+#[tokio::test]
+async fn batch_offer_posts_dedicated_cards_so_flowback_never_collides_and_supports_retries() {
+    use steve_types::{DecisionStatus, OfferState, ThreadOffer};
+
+    let k = Kit::new();
+    let offer_reply = json!({
+        "thought": "",
+        "answer": "拆解为两步卡片推进。",
+        "offers": [
+            {"key": "a", "title": "步 A", "goal": "执行步 A", "bot": "dev", "project": null},
+            {"key": "b", "title": "步 B", "goal": "执行步 B", "bot": "dev", "project": null, "deps": ["a"]}
+        ]
+    })
+    .to_string();
+    let reply_clone = offer_reply.clone();
+    k.gw.set(move |p, _| {
+        if p.starts_with("You are the router") {
+            Ok(r#"{"kind":"answer","confidence":0.9}"#.into())
+        } else {
+            Ok(reply_clone.clone())
+        }
+    });
+    k.core.say(WS, "请帮我拆两步做", &[]).unwrap();
+    let ms = settle(&k, 2).await;
+    let offer_msg_id = ms[1].id.clone();
+
+    let taken_all = k
+        .core
+        .offer_action(
+            WS,
+            &offer_msg_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "a".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "b".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+    assert!(!taken_all.already);
+    let msg_taken = k.db().message(&offer_msg_id).unwrap().unwrap();
+    let offers_after: Vec<ThreadOffer> =
+        serde_json::from_value(msg_taken.meta["offers"].clone()).unwrap();
+    assert_eq!(offers_after.len(), 2);
+    assert_eq!(offers_after[0].state, OfferState::Taken);
+    assert_eq!(offers_after[1].state, OfferState::Taken);
+    let item_a = offers_after[0].item.clone().unwrap();
+    let item_b = offers_after[1].item.clone().unwrap();
+    assert_ne!(item_a, item_b);
+
+    // M2: Retrying an already-taken card in the batch returns `already = true` idempotently.
+    let retry_handled = k
+        .core
+        .offer_action(
+            WS,
+            &offer_msg_id,
+            crate::thread::OfferAction::TakeOne {
+                offer_id: Some("b".into()),
+                overrides: Default::default(),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(retry_handled.already);
+
+    // Blocker #1: One uncarded batch summary message + one dedicated `card_only` card message per item.
+    let all_msgs = k.db().messages(WS).unwrap();
+    let summary = all_msgs
+        .iter()
+        .find(|m| {
+            m.meta.get("reply_to").and_then(Value::as_str) == Some(offer_msg_id.as_str())
+                && m.meta.get("card").is_none()
+        })
+        .expect("uncarded batch summary message");
+    assert_eq!(summary.meta["batch_items"], json!([item_a, item_b]));
+    let card_msgs: Vec<_> = all_msgs
+        .iter()
+        .filter(|m| {
+            m.meta.get("reply_to").and_then(Value::as_str) == Some(offer_msg_id.as_str())
+                && m.meta.get("card_only").and_then(Value::as_bool) == Some(true)
+        })
+        .collect();
+    assert_eq!(card_msgs.len(), 2, "{all_msgs:#?}");
+    let card_a_id = card_msgs
+        .iter()
+        .find(|m| {
+            m.meta
+                .get("card")
+                .and_then(|c| c.get("item"))
+                .and_then(Value::as_str)
+                == Some(item_a.as_str())
+        })
+        .expect("card_a host")
+        .id
+        .clone();
+    let card_b_id = card_msgs
+        .iter()
+        .find(|m| {
+            m.meta
+                .get("card")
+                .and_then(|c| c.get("item"))
+                .and_then(Value::as_str)
+                == Some(item_b.as_str())
+        })
+        .expect("card_b host")
+        .id
+        .clone();
+    assert_ne!(card_a_id, card_b_id);
+
+    // Flowback events (`deliver` on A, `reply` on B) update each item's own card without overwriting the other.
+    crate::thread::flowback::flow(
+        k.db(),
+        &item_a,
+        crate::thread::flowback::Update {
+            kind: "deliver",
+            text: "A 交付摘要".into(),
+            decision: Some("dec_a".into()),
+            reference: None,
+            full: false,
+        },
+    )
+    .unwrap();
+    crate::thread::flowback::flow(
+        k.db(),
+        &item_b,
+        crate::thread::flowback::Update {
+            kind: "reply",
+            text: "B 进展汇报".into(),
+            decision: None,
+            reference: None,
+            full: false,
+        },
+    )
+    .unwrap();
+    let card_a_after = k.db().message(&card_a_id).unwrap().unwrap();
+    let card_b_after = k.db().message(&card_b_id).unwrap().unwrap();
+    assert_eq!(card_a_after.meta["card"]["item"], json!(item_a));
+    assert_eq!(
+        card_a_after.meta["card"]["delivery"]["decision"],
+        json!("dec_a")
+    );
+    assert_eq!(card_a_after.meta["card"]["decision"], json!("dec_a"));
+    assert!(card_a_after.meta["card"].get("reply").is_none());
+
+    assert_eq!(card_b_after.meta["card"]["item"], json!(item_b));
+    assert_eq!(
+        card_b_after.meta["card"]["reply"]["text"],
+        json!("B 进展汇报")
+    );
+    assert!(card_b_after.meta["card"].get("delivery").is_none());
+    assert!(card_b_after.meta["card"].get("decision").is_none());
+
+    // M2: Dismissing prerequisite card A lets dependent card B be dispatched alone.
+    k.core.say(WS, "再来两步试试单独派发", &[]).unwrap();
+    let ms2 = settle(&k, all_msgs.len() + 2).await;
+    let msg2_id = ms2.last().unwrap().id.clone();
+    k.core
+        .offer_action(
+            WS,
+            &msg2_id,
+            crate::thread::OfferAction::Dismiss {
+                offer_ids: vec!["a".into()],
+            },
+            None,
+        )
+        .unwrap();
+    let _taken_q = k
+        .core
+        .offer_action(
+            WS,
+            &msg2_id,
+            crate::thread::OfferAction::TakeOne {
+                offer_id: Some("b".into()),
+                overrides: Default::default(),
+            },
+            None,
+        )
+        .unwrap();
+    let msg2_taken = k.db().message(&msg2_id).unwrap().unwrap();
+    let offers2: Vec<ThreadOffer> =
+        serde_json::from_value(msg2_taken.meta["offers"].clone()).unwrap();
+    assert_eq!(offers2[0].state, OfferState::Dismissed);
+    assert_eq!(offers2[1].state, OfferState::Taken);
+    let item_q = offers2[1].item.as_deref().unwrap();
+    assert!(k.db().store().deps().of(item_q).unwrap().is_empty());
+
+    // #8: Unplaced batch items localize waiting state instead of rendering "交给 它".
+    k.db()
+        .store()
+        .bots()
+        .patch(
+            "dev",
+            &steve_store::BotPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+            "u",
+        )
+        .unwrap();
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(r#"{"kind":"answer","confidence":0.9}"#.into())
+        } else {
+            Ok(json!({
+                "thought": "",
+                "answer": "无可执行 Bot 时的两步方案。",
+                "offers": [
+                    {"key": "u1", "title": "无Bot一步", "goal": "G1", "project": null},
+                    {"key": "u2", "title": "无Bot二步", "goal": "G2", "project": null}
+                ]
+            })
+            .to_string())
+        }
+    });
+    let count_before_unplaced = k.db().messages(WS).unwrap().len();
+    k.core.say(WS, "无 Bot 时拆解测试", &[]).unwrap();
+    let ms3 = settle(&k, count_before_unplaced + 2).await;
+    let msg3_id = ms3.last().unwrap().id.clone();
+    k.core
+        .offer_action(
+            WS,
+            &msg3_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "u1".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "u2".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+    let summary3 = k
+        .db()
+        .messages(WS)
+        .unwrap()
+        .into_iter()
+        .find(|m| {
+            m.meta.get("reply_to").and_then(Value::as_str) == Some(msg3_id.as_str())
+                && m.meta.get("card").is_none()
+        })
+        .expect("unplaced batch summary");
+    assert!(!summary3.text.contains("交给 它"), "{}", summary3.text);
+    assert!(
+        summary3.text.contains("待选执行 Bot") || summary3.text.contains("awaiting Bot selection"),
+        "{}",
+        summary3.text
+    );
+    let _ = DecisionStatus::Open;
+}
+
+#[tokio::test]
+async fn batch_offer_prevalidation_slot_reclaim_mid_batch_persistence_and_pin_clears_tags() {
+    use steve_types::{OfferState, PlacementBlocked, PlacementRejection, ThreadOffer};
+
+    let k = Kit::new();
+    steve_store::testkit::hub::mutations::seed_users(k.db().store()).unwrap();
+    k.db()
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            let code = "code-mini";
+            steve_store::nodes::create_pairing_as(tx, code, "u", 1, 9999, true)?;
+            steve_store::nodes::claim_pairing(
+                tx,
+                code,
+                &steve_store::nodes::NewNode {
+                    node_id: "mini",
+                    name: "mini",
+                    pubkey: &[0u8; 32],
+                    fingerprint: "mini",
+                },
+                2,
+            )?;
+            steve_store::bot_admin::set_bindings(tx, WS, "dev", &["mini".into()])?;
+            steve_store::nodes::set_tags(tx, "mini", &["fast".into()])?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Blocker #2 (store slot reclaim): rejected dispatch slot can be claimed again cleanly.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(r#"{"kind":"answer","confidence":0.9}"#.into())
+        } else {
+            Ok(json!({
+                "thought": "",
+                "answer": "两步拆解。",
+                "offers": [
+                    {"key": "first", "title": "步一", "goal": "正常目标", "bot": "dev", "project": null},
+                    {"key": "second", "title": "步二", "goal": "无Bot坏项目", "project": "missing-proj"}
+                ]
+            })
+            .to_string())
+        }
+    });
+    k.core.say(WS, "检查预校验与槽位回收", &[]).unwrap();
+    let ms = settle(&k, 2).await;
+    let origin_id = ms[0].id.clone();
+    let offer_msg_id = ms[1].id.clone();
+
+    let disp_id = match k
+        .db()
+        .store()
+        .write(|w| {
+            steve_store::thread::claim_dispatch_slot(
+                w,
+                WS,
+                &origin_id,
+                "create_item",
+                "slot:reclaim-test",
+                false,
+                1,
+            )
+        })
+        .unwrap()
+    {
+        steve_store::thread::DispatchClaim::Claimed(d) => d.id,
+        other => panic!("expected Claimed, got {other:?}"),
+    };
+    k.db()
+        .store()
+        .write(|w| steve_store::thread::settle_dispatch(w, &disp_id, "rejected", None, None, 2))
+        .unwrap();
+    let reclaimed_id = match k
+        .db()
+        .store()
+        .write(|w| {
+            steve_store::thread::claim_dispatch_slot(
+                w,
+                WS,
+                &origin_id,
+                "create_item",
+                "slot:reclaim-test",
+                false,
+                3,
+            )
+        })
+        .unwrap()
+    {
+        steve_store::thread::DispatchClaim::Claimed(d) => d.id,
+        other => panic!("rejected dispatch slot must reclaim on retry, got {other:?}"),
+    };
+    assert_eq!(reclaimed_id, disp_id);
+    k.db()
+        .store()
+        .write(|w| {
+            steve_store::thread::settle_dispatch(w, &reclaimed_id, "rejected", None, None, 4)
+        })
+        .unwrap();
+
+    // Blocker #2 (atomicity for unplaced second card): invalid `project` fails pre-validation with 0 items created.
+    let err = k
+        .core
+        .offer_action(
+            WS,
+            &offer_msg_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "first".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "second".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::CoreError::OfferPlacement {
+                ref offer_id,
+                blocked: PlacementBlocked {
+                    reason: PlacementRejection::Project,
+                    ..
+                },
+                ..
+            } if offer_id == "second"
+        ),
+        "{err}"
+    );
+    assert_eq!(items(&k), 0);
+
+    // Passing `project: Some(None)` override on `second` unblocks both cards atomically.
+    k.core
+        .offer_action(
+            WS,
+            &offer_msg_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "first".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "second".into(),
+                        overrides: crate::thread::OfferOverride {
+                            project: Some(None),
+                            ..Default::default()
+                        },
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(items(&k), 2);
+
+    // Blocker #2 (mid-batch partial persistence): if card 2 fails inside creation after card 1
+    // already succeeded, card 1 stays `taken` with its own card message (no orphaned items).
+    let before_mid = k.db().messages(WS).unwrap().len();
+    k.core.say(WS, "再来一组中途失败测试", &[]).unwrap();
+    let ms_mid = settle(&k, before_mid + 2).await;
+    let mid_msg = ms_mid.last().unwrap().clone();
+    let mid_msg_id = mid_msg.id.clone();
+    let mid_origin = mid_msg.meta["origin"].as_str().unwrap().to_string();
+    let mid_slot2 = format!("offer:{mid_msg_id}:second");
+    let mut patched_meta = mid_msg.meta.clone();
+    patched_meta["offers"][1]["project"] = Value::Null;
+    k.db()
+        .message_patch_meta(&mid_msg_id, &patched_meta)
+        .unwrap();
+    k.db()
+        .store()
+        .write(|w| {
+            let disp = match steve_store::thread::claim_dispatch_slot(
+                w,
+                WS,
+                &mid_origin,
+                "create_item",
+                &mid_slot2,
+                false,
+                1,
+            )? {
+                steve_store::thread::DispatchClaim::Claimed(d)
+                | steve_store::thread::DispatchClaim::Existing(d) => d.id,
+            };
+            steve_store::thread::settle_dispatch(w, &disp, "unknown", None, None, 2)
+        })
+        .unwrap();
+
+    let mid_err = k
+        .core
+        .offer_action(
+            WS,
+            &mid_msg_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "first".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "second".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        items(&k),
+        3,
+        "only card 1 created before card 2 error ({mid_err})"
+    );
+    let mid_after = k.db().message(&mid_msg_id).unwrap().unwrap();
+    let mid_offers: Vec<ThreadOffer> =
+        serde_json::from_value(mid_after.meta["offers"].clone()).unwrap();
+    assert_eq!(mid_offers[0].state, OfferState::Taken);
+    let surviving_item = mid_offers[0]
+        .item
+        .clone()
+        .expect("card 1 persisted item id");
+    assert_eq!(mid_offers[1].state, OfferState::Open);
+    assert!(
+        k.db().messages(WS).unwrap().iter().any(|m| {
+            m.meta
+                .get("card")
+                .and_then(|c| c.get("item"))
+                .and_then(Value::as_str)
+                == Some(surviving_item.as_str())
+        }),
+        "card 1 must have a host card posted even when card 2 failed mid-batch"
+    );
+
+    // #3: Pinning Node clears inherited `node_tags` unless explicit `node_tags` are also supplied.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(r#"{"kind":"answer","confidence":0.9}"#.into())
+        } else {
+            Ok(json!({
+                "thought": "",
+                "answer": "需要 gpu 标签的单卡。",
+                "offers": [
+                    {"key": "pin_test", "title": "标签清零卡", "goal": "验证固定节点", "bot": "dev", "node_tags": ["gpu"], "project": null}
+                ]
+            })
+            .to_string())
+        }
+    });
+    let before_pin = k.db().messages(WS).unwrap().len();
+    k.core.say(WS, "测试固定节点清除继承标签", &[]).unwrap();
+    let ms_pin = settle(&k, before_pin + 2).await;
+    let pin_msg_id = ms_pin.last().unwrap().id.clone();
+
+    // Explicit `node` + explicit `node_tags: ["gpu"]` preserves `"gpu"` and fails with card title in OfferPlacement.
+    let err_with_tags = k
+        .core
+        .offer_action(
+            WS,
+            &pin_msg_id,
+            crate::thread::OfferAction::TakeOne {
+                offer_id: Some("pin_test".into()),
+                overrides: crate::thread::OfferOverride {
+                    node: Some(Some("mini".into())),
+                    node_tags: Some(vec!["gpu".into()]),
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_with_tags,
+        crate::CoreError::OfferPlacement {
+            ref offer_id,
+            ref offer_title,
+            blocked: PlacementBlocked {
+                reason: PlacementRejection::Tag,
+                ..
+            },
+        } if offer_id == "pin_test" && offer_title == "标签清零卡"
+    ));
+
+    // Pinning `node: Some("mini")` without `node_tags` override clears inherited `"gpu"` -> succeeds cleanly.
+    let _pinned = k
+        .core
+        .offer_action(
+            WS,
+            &pin_msg_id,
+            crate::thread::OfferAction::TakeOne {
+                offer_id: Some("pin_test".into()),
+                overrides: crate::thread::OfferOverride {
+                    node: Some(Some("mini".into())),
+                    node_tags: None,
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap();
+    let pinned_msg = k.db().message(&pin_msg_id).unwrap().unwrap();
+    let pinned_offers: Vec<ThreadOffer> =
+        serde_json::from_value(pinned_msg.meta["offers"].clone()).unwrap();
+    let pinned_item = pinned_offers[0].item.as_deref().unwrap();
+    let saved_tags = k
+        .db()
+        .store()
+        .read(|r| steve_store::nodes::item_tags(r, pinned_item))
+        .unwrap();
+    assert!(
+        saved_tags.is_empty(),
+        "expected cleared tags, got {saved_tags:?}"
+    );
+}
+
+#[tokio::test]
+async fn multi_offer_confirm_guard_keys_warnings_cycles_and_batch_reroute_inline() {
+    use crate::gateway::Offer;
+    use steve_types::{OfferWarning, ThreadOffer};
+
+    // #5, #6, M4: Numeric/positional key collisions ("0","1","2"), duplicate keys, bad deps,
+    // cycle breaking, and invalid/excess node_tags emit typed OfferWarnings in offers_meta.
+    let k = Kit::new();
+    let raw_offers: Vec<Offer> = serde_json::from_value(json!([
+        {"key": "0", "title": "零号", "goal": "G0", "node_tags": ["ok", "bad tag"]},
+        {"key": "1", "title": "一号", "goal": "G1", "deps": ["0", "1", "nope", "later"]},
+        {"key": "2", "title": "二号", "goal": "G2", "deps": ["3"]},
+        {"key": "dup", "title": "重复 A", "goal": "GD1"},
+        {"key": "dup", "title": "重复 B", "goal": "GD2"},
+        {"key": "cy_a", "title": "环 A", "goal": "GC1", "deps": ["cy_b"]},
+        {"key": "cy_b", "title": "环 B", "goal": "GC2", "deps": ["cy_a"]},
+        {"key": "k8", "title": "八号", "goal": "G8"},
+        {"key": "k9", "title": "九号", "goal": "G9"},
+        {"key": "k10", "title": "十号", "goal": "G10"},
+        {"key": "k11", "title": "十一号", "goal": "G11"},
+        {"key": "k12", "title": "十二号", "goal": "G12"},
+        {"key": "later", "title": "超限十三号", "goal": "G13"}
+    ]))
+    .unwrap();
+    let meta = k.core.offers_meta(WS, &raw_offers, None, &[]).unwrap();
+    let parsed: Vec<ThreadOffer> = serde_json::from_value(meta).unwrap();
+    assert_eq!(parsed.len(), crate::gateway::MAX_OFFERS_PER_REPLY);
+    assert_eq!(parsed[0].id, "0");
+    assert_eq!(parsed[0].node_tags, vec!["ok".to_string()]);
+    assert!(parsed[0].warnings.contains(&OfferWarning::InvalidNodeTags));
+    assert_eq!(parsed[1].id, "1");
+    assert_eq!(
+        parsed[1].deps,
+        vec!["0".to_string()],
+        "explicit key '0' must resolve accurately without positional-alias collision"
+    );
+    assert!(
+        parsed[1]
+            .warnings
+            .contains(&OfferWarning::SelfDep { dep: "1".into() })
+    );
+    assert!(
+        parsed[1]
+            .warnings
+            .contains(&OfferWarning::UnknownDep { dep: "nope".into() })
+    );
+    assert!(parsed[1].warnings.contains(&OfferWarning::BeyondCapDep {
+        dep: "later".into()
+    }));
+    assert_eq!(parsed[4].id, "5");
+    assert!(
+        parsed[4]
+            .warnings
+            .contains(&OfferWarning::DuplicateKey { key: "dup".into() })
+    );
+    assert!(
+        parsed
+            .iter()
+            .flat_map(|o| o.warnings.iter())
+            .any(|w| matches!(w, OfferWarning::CycleBroken { .. })),
+        "cycle between cy_a and cy_b must emit CycleBroken warning: {parsed:?}"
+    );
+
+    // #4, M4, #7: Confirming with bare "好" asks for card selection on >1 open offers; forced cycle returns 400;
+    // batch `reroute(to: Inline)` drops all created items and frees their dispatch slots.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            let m = p
+                .lines()
+                .rfind(|l| l.starts_with("User message: "))
+                .and_then(|l| serde_json::from_str::<String>(&l["User message: ".len()..]).ok())
+                .unwrap_or_default();
+            assert_ne!(
+                m, "好",
+                "bare confirmation of multiple open offers must be handled before router"
+            );
+            Ok(r#"{"kind":"answer","confidence":0.95}"#.into())
+        } else {
+            Ok(json!({
+                "thought": "",
+                "answer": "两张卡方案。",
+                "offers": [
+                    {"key": "r1", "title": "步 1", "goal": "G1", "bot": "dev", "project": null},
+                    {"key": "r2", "title": "步 2", "goal": "G2", "bot": "dev", "project": null, "deps": ["r1"]}
+                ]
+            })
+            .to_string())
+        }
+    });
+    k.core.say(WS, "出两张卡片", &[]).unwrap();
+    let ms = settle(&k, 2).await;
+    let msg_id = ms[1].id.clone();
+
+    // Bare "好" must NOT auto-dispatch card 0 and must reply asking user to pick a card or Dispatch all.
+    k.core.say(WS, "好", &[]).unwrap();
+    let ms2 = settle(&k, 4).await;
+    assert_eq!(items(&k), 0);
+    assert_eq!(
+        ms2[3].text,
+        steve_i18n::t!("core.thread.offer_confirm_multiple", count = 2)
+    );
+
+    // TakeOne without offer_id and RerouteTo::Item on >1 open offers both return 400.
+    let err_select = k
+        .core
+        .offer_action(
+            WS,
+            &msg_id,
+            crate::thread::OfferAction::TakeOne {
+                offer_id: None,
+                overrides: Default::default(),
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err_select, crate::CoreError::Status(400, _)),
+        "{err_select}"
+    );
+    let err_reroute_item = k
+        .core
+        .reroute(WS, &msg_id, RerouteTo::Item, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_reroute_item, crate::CoreError::Status(400, _)),
+        "{err_reroute_item}"
+    );
+
+    // M4: Direct cycle injected into persisted `meta.offers` returns localized 400 cycle error.
+    let original_meta = k.db().message(&msg_id).unwrap().unwrap().meta;
+    let mut cyclic_meta = original_meta.clone();
+    cyclic_meta["offers"][0]["deps"] = json!(["r2"]);
+    k.db().message_patch_meta(&msg_id, &cyclic_meta).unwrap();
+    let cyc_err = k
+        .core
+        .offer_action(
+            WS,
+            &msg_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "r1".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "r2".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(cyc_err, crate::CoreError::Status(400, _)),
+        "{cyc_err}"
+    );
+    assert_eq!(
+        cyc_err.to_string(),
+        steve_i18n::t!("core.thread.offer_cycle")
+    );
+    k.db().message_patch_meta(&msg_id, &original_meta).unwrap();
+
+    // #7: Batch dispatch then reroute back to Inline drops both items and frees both dispatch slots.
+    let _taken_batch = k
+        .core
+        .offer_action(
+            WS,
+            &msg_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "r1".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "r2".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+    let taken = k.db().message(&msg_id).unwrap().unwrap();
+    let taken_offers: Vec<ThreadOffer> =
+        serde_json::from_value(taken.meta["offers"].clone()).unwrap();
+    let id1 = taken_offers[0].item.clone().unwrap();
+    let id2 = taken_offers[1].item.clone().unwrap();
+    k.gw.set(|_, _| Ok(r#"{"thought":"","answer":"改回对话的综合回答","offers":null}"#.into()));
+    k.core
+        .reroute(WS, &msg_id, RerouteTo::Inline, None)
+        .await
+        .unwrap();
+    for s in k
+        .db()
+        .sessions_of_item(&id1)
+        .unwrap()
+        .into_iter()
+        .chain(k.db().sessions_of_item(&id2).unwrap())
+    {
+        if k.rt.st().cancelled.contains(&s.id) {
+            k.rt.end_turn(&k.core, &s.id, "cancelled", None);
+        }
+    }
+    assert_eq!(k.item_label(&id1), "drop");
+    assert_eq!(k.item_label(&id2), "drop");
+    let remaining_applied = k
+        .db()
+        .store()
+        .read(|r| steve_store::thread::dispatches_by_origin(r, WS, &ms[0].id, "create_item"))
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.state == "applied")
+        .count();
+    assert_eq!(
+        remaining_applied, 0,
+        "reroute(inline) must release every batch dispatch slot"
+    );
 }

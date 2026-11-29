@@ -229,7 +229,7 @@ export function ExecutionNodes({ bot }: { bot: string }) {
                 label={name} data-bind-node={n.id} onChange={e => change(e.currentTarget.checked ? [...ids, n.id] : ids.filter(id => id !== n.id))} />
             </div>
             <Badge tone={n.state === "candidate" ? "success" : n.state === "pending" ? "warning" : "neutral"}>{t(`manage:dispatch.${n.state}`)}</Badge>
-            {at >= 0 && <Badge tone="info">{at === 0 ? t("manage:dispatch.preferred") : t("manage:dispatch.backup", { n: at })}</Badge>}
+            {at >= 0 && <Badge tone="info">{t("manage:dispatch.tieBreakOrder", { n: at + 1 })}</Badge>}
             {summaryTags.map(tag => <Badge key={tag} tone="neutral">#{tag}</Badge>)}
             {value.editable && at >= 0 && <div className="flex gap-1">
               <Button size="icon-xs" variant="ghost" disabled={busy || at === 0} onClick={() => move(n.id, -1)} aria-label={t("manage:dispatch.moveUp", { name })}><ArrowUpIcon /></Button>

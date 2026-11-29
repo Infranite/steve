@@ -143,6 +143,7 @@ export type { NodeVitalsLatest } from "./NodeVitalsLatest";
 export type { NodeVitalsPoint } from "./NodeVitalsPoint";
 export type { NotificationId } from "./NotificationId";
 export type { OfferState } from "./OfferState";
+export type { OfferWarning } from "./OfferWarning";
 export type { Op } from "./Op";
 export type { OperationBlocker } from "./OperationBlocker";
 export type { OptionalModules } from "./OptionalModules";

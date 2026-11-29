@@ -667,11 +667,42 @@ impl Core {
         if confirms(text)
             && let Some(offer_msg) = self.open_offer_before(ws, mid)?
         {
+            let open_offers = super::offer::open_offers_of(&offer_msg.meta);
+            if open_offers.len() > 1 {
+                let reply_text = steve_i18n::t!(
+                    "core.thread.offer_confirm_multiple",
+                    count = open_offers.len()
+                );
+                let confirm_info = RouteInfo {
+                    kind: "answer".into(),
+                    model_kind: "answer".into(),
+                    guard: Some("offer".into()),
+                    confidence: Some(1.0),
+                    ..Default::default()
+                };
+                self.commit_simple(
+                    task,
+                    lease,
+                    false,
+                    "answered",
+                    Some(&reply_text),
+                    None,
+                    json!({"origin": mid, "reply_to": offer_msg.id}),
+                    &confirm_info,
+                    None,
+                    None,
+                    ReceiptDispatch::NoDispatch,
+                    None,
+                    None,
+                )?;
+                return Ok(());
+            }
+            let target_offer_id = open_offers.into_iter().next().map(|o| o.id);
             let h = self.offer_action_as(
                 ws,
                 &offer_msg.id,
                 OfferAction::TakeOne {
-                    offer_id: None,
+                    offer_id: target_offer_id,
                     overrides: OfferOverride::default(),
                 },
                 conv.start,

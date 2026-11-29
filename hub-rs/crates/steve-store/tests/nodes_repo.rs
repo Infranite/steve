@@ -185,7 +185,6 @@ fn multi_tag_node_matching_and_active_session_count() {
         )?);
         assert!(!set_item_tags(tx, "ST-1", &["bad tag!".into()])?);
         assert_eq!(item_tags(tx, "ST-1")?, vec!["build", "macos"]);
-        assert_eq!(item_tag(tx, "ST-1")?.as_deref(), Some("build"));
         Ok(())
     })
     .unwrap();

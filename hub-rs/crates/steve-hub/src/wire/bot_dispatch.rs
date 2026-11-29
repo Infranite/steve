@@ -205,7 +205,9 @@ impl RoutedRuntime {
                 steve_store::runtime::session_room(r, node)?,
             ))
         })?;
-        let since = crate::nodes::now() - crate::wire::research_mcp::NODE_VITALS_MAX_AGE_MS;
+        /// Maximum age (ms) for a Node's 1-minute CPU load average sample to affect placement.
+        const PLACEMENT_NODE_VITALS_MAX_AGE_MS: i64 = 60 * 1000;
+        let since = crate::nodes::now() - PLACEMENT_NODE_VITALS_MAX_AGE_MS;
         let load_per_cpu =
             crate::metrics::latest_node(node, since).and_then(|v| match (v.load, v.cpus) {
                 (Some(l), Some(c)) if c > 0 && l[0].is_finite() && l[0] >= 0.0 => {
@@ -213,22 +215,18 @@ impl RoutedRuntime {
                 }
                 _ => None,
             });
-        let running = u32::try_from(room.running.max(0)).unwrap_or(u32::MAX);
-        let active_sessions = u32::try_from(active.max(0))
-            .unwrap_or(u32::MAX)
-            .max(running);
+        let running_turns = u32::try_from(room.running.max(0)).unwrap_or(u32::MAX);
         let waiting_turns = u32::try_from(room.waiting.max(0)).unwrap_or(u32::MAX);
-        // Fallback concurrency cap matching the Hub's default per-Node session budget when
-        // a Node has not yet reported `max_sessions`.
-        const DEFAULT_NODE_MAX_SESSIONS: u32 = 32;
+        let bound_sessions = u32::try_from(active.max(0)).unwrap_or(u32::MAX);
         let max_sessions = if room.max > 0 {
-            u32::try_from(room.max).unwrap_or(DEFAULT_NODE_MAX_SESSIONS)
+            u32::try_from(room.max).unwrap_or(steve_core::runtime::DEFAULT_NODE_MAX_SESSIONS)
         } else {
-            DEFAULT_NODE_MAX_SESSIONS
+            steve_core::runtime::DEFAULT_NODE_MAX_SESSIONS
         };
         Ok(steve_core::runtime::NodeLoadSnapshot {
-            active_sessions,
+            running_turns,
             waiting_turns,
+            bound_sessions,
             max_sessions,
             load_per_cpu,
         })
@@ -262,7 +260,7 @@ impl RoutedRuntime {
                 local,
                 online,
                 tags,
-                active_sessions: snap.active_sessions,
+                active_sessions: snap.running_turns,
                 max_sessions: snap.max_sessions,
                 load_per_cpu: snap.load_per_cpu,
             });
@@ -576,13 +574,23 @@ impl RoutedRuntime {
             ranked.push((*priority, node, load_key));
         }
         ranked.sort_by_key(|(_, _, key)| *key);
+        let item_tags = self
+            .store
+            .read(|r| steve_store::nodes::item_tags(r, &item.id))?;
+        let selection_mode = steve_core::placement::node_selection_mode(
+            routes
+                .initial
+                .as_ref()
+                .and_then(|p| p.required_node.as_ref().map(|n| n.as_str())),
+            !item_tags.is_empty(),
+        );
         let mut rejected = Vec::new();
-        for (priority, node, _) in ranked {
+        for (idx, (priority, node, _)) in ranked.iter().enumerate() {
             if let Some(why) = self.route_blocker(&target, node)? {
                 rejected.push(why);
                 continue;
             }
-            let planned = if node == "local" {
+            let planned = if node.as_str() == "local" {
                 self.node.as_ref().ok_or(Reason::Offline).and_then(|node| {
                     self.local_plan(session)
                         .map(|plan| (node.clone(), plan))
@@ -592,7 +600,7 @@ impl RoutedRuntime {
                 node_binding::scoped_remote_plan(&self.store, session, mode.as_deref())
                     .ok_or(Reason::Project)
                     .and_then(|plan| {
-                        NodeId::new(node.clone())
+                        NodeId::new((*node).clone())
                             .ok()
                             .and_then(|id| self.fleet.as_ref()?.start(&id))
                             .map(|rt| (rt, plan))
@@ -610,9 +618,18 @@ impl RoutedRuntime {
                 rejected.push(Reason::BindFailed);
                 continue;
             }
-            let receipt = routes.placement(node, priority, &choice, &rejected, explanation);
+            let receipt = routes.placement(node, *priority, &choice, &rejected, explanation);
             match rt.bind_after_scoped(&plan, after, &receipt, system_context) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    let mut eligible_count = 1usize;
+                    for (_, other_node, _) in &ranked[idx + 1..] {
+                        if self.route_blocker(&target, other_node)?.is_none() {
+                            eligible_count += 1;
+                        }
+                    }
+                    steve_core::placement::record_node_selection(selection_mode, eligible_count);
+                    return Ok(());
+                }
                 Err(e) => tracing::info!(session, node, "scoped binding refused: {e}"),
             }
             rejected.push(Reason::BindFailed);

@@ -81,7 +81,7 @@ fn fake_adapter(dir: &Path) -> std::path::PathBuf {
 import {{ serve }} from "{stub}"
 const item = {{kind: "item", confidence: 0.95, signals: ["change"], title: "改按钮", goal: "把 X 改成 Y", bot: "steve"}}
 const answer = {{kind: "answer", confidence: 0.9}}
-const reply = {{thought: "", answer: "评论是纯文本。", offer: {{title: "修评论", goal: "让评论支持 markdown"}}}}
+const reply = {{thought: "", answer: "评论是纯文本。", offers: [{{title: "修评论", goal: "让评论支持 markdown"}}]}}
 serve((head, rest) => {{
   const all = head + "\n" + rest
   if (all.includes("You are the router")) {{
@@ -1808,7 +1808,7 @@ async fn multi_offer_batch_dispatch_with_deps_and_node_overrides() {
 
     let offer_path = format!("/api/thread/{}/offer", card["id"].as_str().unwrap());
 
-    // Blocked pre-validation must keep both offers open atomically.
+    // Blocked pre-validation must keep both offers open atomically, including when a later card fails.
     let (s, blocked) = e
         .call(
             "POST",
@@ -1816,14 +1816,47 @@ async fn multi_offer_batch_dispatch_with_deps_and_node_overrides() {
             Some(json!({
                 "take": true,
                 "items": [
-                    {"offer_id": "step1", "bot": bot_a_id, "node_tags": ["nonexistent"]},
-                    {"offer_id": "step2", "bot": bot_b_id, "node": "local"}
+                    {"offer_id": "step1", "bot": bot_a_id, "node_tags": ["fast"]},
+                    {"offer_id": "step2", "bot": bot_b_id, "node_tags": ["nonexistent"]}
                 ]
             })),
         )
         .await;
     assert_eq!(s, 409, "{blocked}");
     assert_eq!(blocked["placement"]["reason"], "tag", "{blocked}");
+    assert_eq!(blocked["offer_id"], "step2", "{blocked}");
+    assert!(
+        blocked["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("第二步")),
+        "409 error must identify the failing card: {blocked}"
+    );
+    let (snap_s, snap_after_blocked) = e.call("GET", "/api/snapshot?kinds=item", None).await;
+    assert_eq!(snap_s, 200, "{snap_after_blocked}");
+    assert_eq!(
+        snap_after_blocked["views"]["item"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "pre-validation failure on card 2 must create 0 items: {snap_after_blocked}"
+    );
+
+    // Oversized `node_tags` (> 8) is rejected with 400 Invalid.
+    let nine_tags: Vec<String> = (0..9).map(|i| format!("tag{i}")).collect();
+    let (s, too_many) = e
+        .call(
+            "POST",
+            &offer_path,
+            Some(json!({
+                "take": true,
+                "offer_id": "step1",
+                "bot": bot_a_id,
+                "node_tags": nine_tags
+            })),
+        )
+        .await;
+    assert_eq!(s, 400, "{too_many}");
 
     // Batch dispatch with dependency, per-card overrides, and project unbind (`project: null`).
     let (s, taken) = e
@@ -1856,4 +1889,73 @@ async fn multi_offer_batch_dispatch_with_deps_and_node_overrides() {
     assert_eq!(item1_tags, vec!["fast".to_string()]);
     let deps_of_item2 = store.deps().of(&item2).unwrap();
     assert_eq!(deps_of_item2, vec![item1]);
+
+    // Separate batch message: test partial single dismiss (`take:false, items:[...]`) and pinning clearing inherited `node_tags`.
+    let before_v2 = e.thread().await.len();
+    assert_eq!(
+        before_v2,
+        messages.len() + 3,
+        "batch take must post 1 summary message + 2 per-item card messages"
+    );
+    let (s, v2) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "再拆解多张卡片测试局部不用与固定节点清标签"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{v2}");
+    let messages2 = e.settle(before_v2 + 2).await;
+    let card2 = messages2
+        .iter()
+        .rfind(|m| m["meta"]["offers"].as_array().is_some())
+        .expect("second offer card");
+    assert_ne!(card2["id"], card["id"]);
+    let offer_path2 = format!("/api/thread/{}/offer", card2["id"].as_str().unwrap());
+
+    let (s, dis_step2) = e
+        .call(
+            "POST",
+            &offer_path2,
+            Some(json!({
+                "take": false,
+                "items": [{"offer_id": "step2"}]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{dis_step2}");
+    let after_partial_dismiss = store
+        .messages()
+        .get(card2["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_partial_dismiss.meta["offers"][0]["state"], "open");
+    assert_eq!(
+        after_partial_dismiss.meta["offers"][1]["state"],
+        "dismissed"
+    );
+
+    // Taking step1 with an explicit node pin (`node: "local"`) clears inherited `node_tags: ["fast"]`.
+    let (s, pinned_take) = e
+        .call(
+            "POST",
+            &offer_path2,
+            Some(json!({
+                "take": true,
+                "offer_id": "step1",
+                "bot": bot_a_id,
+                "node": "local",
+                "project": null
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{pinned_take}");
+    let pinned_id = pinned_take["item"]["id"].as_str().unwrap().to_string();
+    let pinned_tags = store
+        .read(|r| steve_store::nodes::item_tags(r, &pinned_id))
+        .unwrap();
+    assert!(
+        pinned_tags.is_empty(),
+        "explicit node pin must clear inherited node_tags unless explicitly re-supplied: {pinned_tags:?}"
+    );
 }

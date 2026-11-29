@@ -143,8 +143,17 @@ export default {
     dismissAll: "Skip all",
     takeOne: "Dispatch",
     deps: "After: {{deps}}",
+    depDismissed: "{{title}} (skipped)",
     waitDepsHint: "Dispatch prerequisite cards first, or click “Dispatch all”",
     unbindProject: "Unbind local project",
+    warning: {
+      selfDep: "Ignored self-dependency ({{dep}})",
+      unknownDep: "Ignored unknown prerequisite card {{dep}}",
+      beyondCapDep: "Ignored prerequisite card {{dep}} beyond the batch cap",
+      cycleBroken: "Broke dependency cycle on edge {{dep}}",
+      duplicateKey: "Duplicate card key “{{key}}” was renumbered",
+      invalidNodeTags: "Ignored invalid or excess node tags",
+    },
   },
   ask: {
     canReply: "They can reply: {{options}}",

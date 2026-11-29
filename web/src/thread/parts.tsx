@@ -6,7 +6,7 @@ import { lazy, Suspense, useEffect, useId, useLayoutEffect, useRef, useState, ty
 import { itemDisplayState } from "@/store"
 import { cn } from "cn"
 import { CornerDownRightIcon, FileTextIcon, LibraryIcon, RotateCcwIcon, SearchIcon, XIcon, CircleCheckIcon, BanIcon, CircleAlertIcon, MessageSquareReplyIcon, CheckIcon, ChevronDownIcon, RocketIcon, TerminalIcon, PencilIcon, GlobeIcon } from "lucide-react"
-import type { DispatchNodeSummary, ThreadPlanEntry, ThreadSubtask } from "@/gen"
+import type { DispatchNodeSummary, OfferWarning, ThreadPlanEntry, ThreadSubtask } from "@/gen"
 import { SubtaskList, type SubtaskEntry } from "@/components/subtask-list"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
@@ -244,7 +244,7 @@ function buildOfferOverride(o: Offer, d: OfferDraft, enabledBots: string[]): Off
   const out: OfferOverrideReq = {}
   if (effectiveBot !== AUTO_OFFER_BOT) out.bot = effectiveBot
   if (d.node !== (o.node ?? null)) out.node = d.node
-  if (d.node === null && !sameTagList(d.nodeTags, o.node_tags ?? [])) out.node_tags = d.nodeTags
+  if (!sameTagList(d.nodeTags, o.node_tags ?? [])) out.node_tags = d.nodeTags
   if (d.unbindProject && o.project) out.project = null
   return out
 }
@@ -321,7 +321,7 @@ function OfferItemControls({
       {showNodes && (
         <NodeTargetPicker compact node={d.node} tags={d.nodeTags} nodes={nodes} availableTags={availableTags}
           disabled={busy} testId={pickerId}
-          onChange={(next) => onPatch({ node: next.node, nodeTags: next.tags })} />
+          onChange={(next) => onPatch(next.node !== null && next.node !== d.node ? { node: next.node, nodeTags: [] } : { node: next.node, nodeTags: next.tags })} />
       )}
       {showUnbind && (
         <button type="button" disabled={busy} aria-pressed={d.unbindProject} data-offer-unbind-project={o.id}
@@ -337,6 +337,23 @@ function OfferItemControls({
   )
 }
 
+function offerWarningText(w: OfferWarning, t: ReturnType<typeof useT>): string {
+  switch (w.kind) {
+    case "self_dep":
+      return t("thread:offer.warning.selfDep", { dep: w.dep })
+    case "unknown_dep":
+      return t("thread:offer.warning.unknownDep", { dep: w.dep })
+    case "beyond_cap_dep":
+      return t("thread:offer.warning.beyondCapDep", { dep: w.dep })
+    case "cycle_broken":
+      return t("thread:offer.warning.cycleBroken", { dep: w.dep })
+    case "duplicate_key":
+      return t("thread:offer.warning.duplicateKey", { key: w.key })
+    case "invalid_node_tags":
+      return t("thread:offer.warning.invalidNodeTags")
+  }
+}
+
 function OfferItemNotice({
   pickerId,
   offer: o,
@@ -347,19 +364,27 @@ function OfferItemNotice({
   meta: ReturnType<typeof botMetaForOffer>
 }) {
   const t = useT()
-  if (meta.usingAuto && o.rejected && meta.rejectedReason) {
-    return (
-      <p className="type-footnote text-attention" data-offer-rejected={o.rejected}>
-        {o.bot
-          ? t("thread:offer.rejectedNotice", { bot: botName(o.bot), reason: meta.rejectedReason })
-          : t("thread:offer.unassignedNotice", { reason: meta.rejectedReason })}
-      </p>
-    )
-  }
-  if (meta.usingAuto && !o.rejected && o.why) {
-    return <p className="type-footnote text-muted-foreground" data-offer-why={pickerId}>{o.why}</p>
-  }
-  return null
+  const warnings = o.warnings ?? []
+  const hasRejected = Boolean(meta.usingAuto && o.rejected && meta.rejectedReason)
+  const hasWhy = Boolean(meta.usingAuto && !o.rejected && o.why)
+  if (!hasRejected && !hasWhy && !warnings.length) return null
+  return (
+    <>
+      {hasRejected && (
+        <p className="type-footnote text-attention" data-offer-rejected={o.rejected}>
+          {o.bot
+            ? t("thread:offer.rejectedNotice", { bot: botName(o.bot), reason: meta.rejectedReason })
+            : t("thread:offer.unassignedNotice", { reason: meta.rejectedReason })}
+        </p>
+      )}
+      {hasWhy && <p className="type-footnote text-muted-foreground" data-offer-why={pickerId}>{o.why}</p>}
+      {warnings.map((w, idx) => (
+        <p key={`${w.kind}:${idx}`} className="type-footnote text-attention" data-offer-warning={w.kind}>
+          {offerWarningText(w, t)}
+        </p>
+      ))}
+    </>
+  )
 }
 
 /** "要我改吗？ [执行 Bot] [执行节点] [做成事项：…] [不用]" under an answer, single or multi-card batch. */
@@ -377,12 +402,12 @@ export function OfferLine({ m }: { m: Msg }) {
   return (
     <>
       {takenLinks}
-      <OpenOffers m={m} offers={open} />
+      <OpenOffers m={m} offers={open} allOffers={offers} />
     </>
   )
 }
 
-function OpenOffers({ m, offers }: { m: Msg; offers: Offer[] }) {
+function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffers: Offer[] }) {
   useShellStore()
   const t = useT()
   const { data: dispatchNodes } = useDispatchNodes()
@@ -412,7 +437,7 @@ function OpenOffers({ m, offers }: { m: Msg; offers: Offer[] }) {
     }
   }
 
-  if (offers.length === 1) {
+  if (allOffers.length === 1) {
     const o = offers[0]
     if (o.folded && !unfolded) {
       return (
@@ -443,13 +468,14 @@ function OpenOffers({ m, offers }: { m: Msg; offers: Offer[] }) {
           </Button>
         </div>
         <OfferItemNotice pickerId={pickerId} offer={o} meta={meta} />
-        {placementError && <div data-offer-error={m.id}><BlockedPlacement blocked={placementError.blocked} /></div>}
+        {placementError && <div data-offer-error={m.id} data-offer-error-id={placementError.offerId}><BlockedPlacement blocked={placementError.blocked} /></div>}
       </div>
     )
   }
 
   const openIds = new Set(offers.map((o) => o.id))
-  const byId = new Map(offers.map((o) => [o.id, o]))
+  const allById = new Map(allOffers.map((o) => [o.id, o]))
+  const indexById = new Map(allOffers.map((o, idx) => [o.id, idx]))
   const anyBlocked = offers.some((o) => {
     const d = draftOf(o)
     const meta = botMetaForOffer(o, d.bot, enabledBots, t)
@@ -479,7 +505,14 @@ function OpenOffers({ m, offers }: { m: Msg; offers: Offer[] }) {
           const d = draftOf(o)
           const meta = botMetaForOffer(o, d.bot, enabledBots, t)
           const openDeps = (o.deps ?? []).filter((dep) => openIds.has(dep))
-          const depLabels = (o.deps ?? []).map((dep) => byId.get(dep)?.title || dep)
+          const depLabels = (o.deps ?? []).map((dep) => {
+            const target = allById.get(dep)
+            if (!target) return dep
+            return target.state === "dismissed"
+              ? t("thread:offer.depDismissed", { title: target.title })
+              : target.title
+          })
+          const displayIdx = (indexById.get(o.id) ?? idx) + 1
           const blocked = isOfferBlockedUnchanged(o, d, meta, enabledBots)
           const pickerId = `${m.id}:${o.id}`
           const takeSingle = () => runAction({ take: true, offer_id: o.id, ...buildOfferOverride(o, d, enabledBots) })
@@ -489,7 +522,7 @@ function OpenOffers({ m, offers }: { m: Msg; offers: Offer[] }) {
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="type-footnote font-mono text-muted-foreground">#{idx + 1}</span>
+                    <span className="type-footnote font-mono text-muted-foreground">#{displayIdx}</span>
                     <span className="type-callout font-medium [overflow-wrap:anywhere]">{o.title}</span>
                     {depLabels.length > 0 && (
                       <span className="rounded bg-muted px-1.5 py-0.5 type-footnote text-muted-foreground" data-offer-deps={o.id}>
@@ -523,7 +556,14 @@ function OpenOffers({ m, offers }: { m: Msg; offers: Offer[] }) {
           )
         })}
       </ul>
-      {placementError && <div data-offer-error={m.id}><BlockedPlacement blocked={placementError.blocked} /></div>}
+      {placementError && (
+        <div className="flex flex-col gap-1" data-offer-error={m.id} data-offer-error-id={placementError.offerId}>
+          {placementError.offerId && allById.has(placementError.offerId) && (
+            <p className="type-footnote font-medium text-attention">{placementError.message}</p>
+          )}
+          <BlockedPlacement blocked={placementError.blocked} />
+        </div>
+      )}
     </div>
   )
 }
