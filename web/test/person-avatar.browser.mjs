@@ -187,7 +187,8 @@ const ITEM_DETAIL = {
   timeline: [
     { id: 1, ts: NOW - 60 * MIN, actor: "system", kind: "sys", text: "建立事项 ST-42", session_id: null },
     { id: 2, ts: NOW - 50 * MIN, actor: "usr_zhou_fe", kind: "me", text: "前端亮/暗主题与圆角比例已核对，视觉一致。", session_id: null },
-    { id: 3, ts: NOW - 40 * MIN, actor: "code", kind: "sys", text: "提交了 PR #526（统一 ActorAvatar 与人物身份）", session_id: null },
+    { id: 3, ts: NOW - 40 * MIN, actor: "steve", kind: "sys", text: "补充了验收要求", session_id: null },
+    { id: 7, ts: NOW - 35 * MIN, actor: "code", kind: "progress", text: "提交了 PR #526（统一 ActorAvatar 与人物身份）", session_id: null },
     { id: 4, ts: NOW - 30 * MIN, actor: "usr_zhou_be", kind: "me", text: "迁移 125 与 decisions.resolved_by 已验证通过。", session_id: null },
     { id: 5, ts: NOW - 20 * MIN, actor: "usr_owner", kind: "me", text: "批准合并 PR #526", session_id: null },
     { id: 6, ts: NOW - 10 * MIN, actor: "system", kind: "sys", text: "CI 检查全部通过", session_id: null },
@@ -363,9 +364,14 @@ async function runTheme(theme) {
   assert.notEqual(feSig.bg, beSig.bg, `same-named people get distinct avatar colors (${feSig.bg} vs ${beSig.bg})`)
 
   // Bot & System timeline rows
-  const botRow = page.locator('[data-timeline-sys]').filter({ hasText: "开发 Bot" })
+  /* another Bot's line carries its face and name; the item's own Bot, the page's subject, a quiet mark only */
+  const botRow = page.locator('[data-timeline-sys]').filter({ hasText: "补充了验收要求" })
   assert.equal(await botRow.locator('[data-actor-avatar]').getAttribute("data-actor-kind"), "bot")
-  assert.equal(await botRow.locator('[data-actor-avatar]').getAttribute("data-actor-tooltip"), "开发 Bot · Bot")
+  assert.match(await botRow.locator('[data-actor-avatar]').getAttribute("data-actor-tooltip"), /^Steve · /)
+  assert.equal((await botRow.locator('[data-timeline-actor]').innerText()).trim(), "Steve")
+  const ownRow = page.locator('[data-timeline-progress]').filter({ hasText: "提交了 PR #526" })
+  assert.equal(await ownRow.locator('[data-actor-avatar]').count(), 0, "the item's own Bot shows no avatar on its lines")
+  assert.equal(await ownRow.locator('[data-timeline-actor]').count(), 0, "the item's own Bot is not named on its lines")
   const sysRow = page.locator('[data-timeline-sys]').filter({ hasText: "CI 检查全部通过" })
   assert.equal(await sysRow.locator('[data-actor-avatar]').getAttribute("data-actor-kind"), "system")
   assert.equal(await sysRow.locator('[data-actor-avatar]').getAttribute("data-actor-tooltip"), "系统")

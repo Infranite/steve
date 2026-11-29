@@ -9,7 +9,7 @@ import { SelectContent, SelectItem, SelectTrigger, SelectValue, Select as UISele
 import { go, ItemNo, Meta, RelNote, StatusDot } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { cn } from "cn"
-import { FolderIcon, GitBranchIcon, StarIcon } from "lucide-react"
+import { GitBranchIcon, StarIcon } from "lucide-react"
 import { memo, type ReactNode } from "react"
 import { t as tr, useT } from "@/i18n"
 
@@ -21,10 +21,10 @@ export const dueLabel = (v: string): string => (v in DUE_LABEL ? String(tr(DUE_L
 /** the item's project as a link; items without one say so, since the work then happens in a scratch directory */
 export function ProjectChip({ id, className, plain }: { id: string | null; className?: string; plain?: boolean }) {
   const p = st.projects.find((x) => x.id === id), t = useT()
-  if (!p) return <span className={cn("inline-flex items-center gap-1", className)} data-project-chip="none"><FolderIcon className="size-3.5" strokeWidth={1.75} />{t("shell:item.noProject")}</span>
+  if (!p) return <span className={cn("inline-flex items-center gap-1", className)} data-project-chip="none">{t("shell:item.noProject")}</span>
   /* plain: inside a clickable row or card, where a nested link would be a control inside a control */
-  if (plain) return <span title={p.name} className={cn("inline-flex min-w-0 items-center gap-1", className)} data-project-chip={p.id}><FolderIcon className="size-3.5 shrink-0" strokeWidth={1.75} /><span className="truncate">{p.name}</span></span>
-  return <a href={"#/projects/" + p.id} onClick={(e) => e.stopPropagation()} className={cn("inline-flex items-center gap-1 text-foreground/80 hover:text-foreground hover:underline", className)} data-project-chip={p.id}><FolderIcon className="size-3.5" strokeWidth={1.75} />{p.name}</a>
+  if (plain) return <span title={p.name} className={cn("inline-flex min-w-0 items-center gap-1", className)} data-project-chip={p.id}><span className="truncate">{p.name}</span></span>
+  return <a href={"#/projects/" + p.id} onClick={(e) => e.stopPropagation()} className={cn("inline-flex items-center gap-1 text-foreground/80 hover:text-foreground hover:underline", className)} data-project-chip={p.id}>{p.name}</a>
 }
 
 /** the system's picker. A toolbar filter by default (`sm`, the muted fill every control shares); `size="default"` for a
@@ -32,7 +32,7 @@ export function ProjectChip({ id, className, plain }: { id: string | null; class
 export function Select({ value, options, onChange, align = "start", testId, quiet, className, label, disabled, placeholder, size = "sm" }: { value: string; options: { v: string; l: ReactNode; disabled?: boolean }[]; onChange: (v: string) => void; align?: "start" | "end"; testId?: string; quiet?: boolean; className?: string; label?: string; disabled?: boolean; placeholder?: string; size?: "sm" | "default" }) {
   return (
     <UISelect items={Object.fromEntries(options.map((o) => [o.v, o.l]))} value={value || (placeholder ? null : value)} onValueChange={(v) => v != null && onChange(String(v))} disabled={disabled}>
-      <SelectTrigger size={size} aria-label={label} className={cn("min-w-0 max-w-full rounded-lg font-normal", size === "default" ? "type-callout" : "type-footnote", quiet ? "-ml-px bg-transparent px-2 shadow-none! hover:bg-accent [&_.ui-selc__chevron]:opacity-0 hover:[&_.ui-selc__chevron]:opacity-100" : "text-foreground", className)} data-select={testId}><SelectValue placeholder={placeholder} className="min-w-0 overflow-hidden truncate" /></SelectTrigger>
+      <SelectTrigger size={size} aria-label={label} className={cn("min-w-0 max-w-full rounded-lg font-normal", size === "default" ? "type-callout" : "type-footnote", quiet ? "steve-select-quiet -ml-px bg-transparent px-2 shadow-none! hover:bg-accent" : "text-foreground", className)} data-select={testId}><SelectValue placeholder={placeholder} className="min-w-0 overflow-hidden truncate" /></SelectTrigger>
       <SelectContent align={align === "end" ? "end" : "start"} className="min-w-44">{options.map((o) => <SelectItem key={o.v} value={o.v} disabled={o.disabled}>{o.l}</SelectItem>)}</SelectContent>
     </UISelect>
   )

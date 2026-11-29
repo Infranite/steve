@@ -60,7 +60,7 @@ export type Item = {
   designGate?: boolean
   queued?: number
   goals: string[]; progress: string; planDone?: number; planTotal?: number; plan?: [string, number][]; rounds: PlanRound[]; wait?: Wait; waits: Wait[]; ss: string[]; tl: any[]; outs: Out[]; anns: RAnnotation[]; q: RQueued[]; qs: string | null; parent?: { item?: string; s?: string; at?: number } | null
-  due?: string; pri?: "high" | "medium" | "low"; arch?: boolean; snooze?: string; snoozeUntil?: number; tags?: string[]; branch: string | null; cwd: string | null; projNext?: boolean; detail: boolean; dependents: string[]; created: number; updated: number
+  due?: string; pri?: "high" | "medium" | "low"; arch?: boolean; snooze?: string; snoozeUntil?: number; tags?: string[]; branch: string | null; /** the item works on a branch of its own (the Hub knows one, whether or not its name is loaded) */ hasBranch?: boolean; cwd: string | null; projNext?: boolean; detail: boolean; dependents: string[]; created: number; updated: number
   /** the last approved release of this item and what became of it */
   rel?: Rel
   dependencyWait?: RItemDetail["dependency_wait"]
@@ -577,10 +577,12 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
   const after = new Map(blockSlots(rows).flatMap((at, k) => at < 0 ? [] : [[at, k] as const])), tl: any[] = []
   lines.forEach((t, n) => {
     const sid = started(t)
-    /* [8] is the moment itself, for the page's day headings; [9] is the Hub actor id */
+    /* [8] is the moment itself, for the page's day headings; [9] is the Hub actor id; [10] the Hub's kind of line, so the
+     * page tells a Bot's own progress (`progress`) from the system's bookkeeping */
     const row: any[] = sid ? ["sys", i18n.t("core:sessionStarted"), tm(t.ts)] : t.kind === "me" ? ["me", t.text, tm(t.ts), t.session_id ?? undefined, replies.get(t.id), t.files, t.via, t.id] : t.kind === "dispatch" ? ["dispatch", t.text, tm(t.ts)] : ["sys", t.text, tm(t.ts)]
     row[8] = t.ts
     row[9] = t.actor
+    row[10] = t.kind
     tl.push(row)
     const k = after.get(n); if (k == null) return
     const sk = started(lines[k]); tl.push(sk ? ["sess", sk] : ["reply", replies.get(lines[k].id)])
@@ -598,7 +600,7 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
     get queued() { return itemWork(i.id).queued }, get q() { const a = act(); return a ? sessOf(a).queue : emptyQueue }, get qs() { return act()?.id ?? null },
     parent: i.parent?.item || i.parent?.session ? { item: i.parent.item ?? undefined, s: i.parent.session ?? undefined, at: i.parent.at ?? undefined } : null, due: i.due ?? undefined, pri: (i.priority as Item["pri"]) ?? "medium", arch: i.archived, get snooze() { return snooze()?.label }, get snoozeUntil() { return snooze()?.until }, tags: i.tags,
     /* the hub clears cwd when the project changes; a session still running then is in the old directory */
-    branch: det?.branch ?? null, cwd: det?.cwd ?? null, get projNext() { return !det?.cwd && !!act() }, detail: !!det, dependents: det?.dependents ?? [], created: i.created, updated: i.updated,
+    branch: det?.branch ?? null, hasBranch: !!i.has_branch, cwd: det?.cwd ?? null, get projNext() { return !det?.cwd && !!act() }, detail: !!det, dependents: det?.dependents ?? [], created: i.created, updated: i.updated,
     /* an open release card wins (it is the newest); a settled one says what happened */
     get rel() {
       if (decisionsForItem(i.id).some((d) => d.subject_type === "release")) return undefined

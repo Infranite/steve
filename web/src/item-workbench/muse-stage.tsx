@@ -1,21 +1,26 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { cn } from "cn"
-import { ArchiveIcon, ArrowUpRightIcon, ChevronLeftIcon, ChevronRightIcon, RotateCcwIcon } from "lucide-react"
+import { ArchiveIcon, ChevronLeftIcon, ChevronRightIcon } from "lucide-react"
 import type { HeroCue } from "@/bus"
-import { DispatchDetails } from "@/bot-dispatch"
+import { BlockedPlacement, PlacementWhy } from "@/bot-dispatch"
 import { DependencyWaitPanel } from "@/dependency-wait-panel"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { decisionView, useOpenDecisions } from "@/data/sync"
 import { useT } from "@/i18n"
-import { isClosedItemState, itemStateSublabel, type ItemState } from "@/item-state"
+import { itemStateSublabel, type ItemState } from "@/item-state"
 import { Robot } from "@/robot"
 import { archive, botName, closeRel, decideCards, getSession, type Item } from "@/store"
 import { DecisionCard } from "@/thread/decision-card"
 import { clip } from "@/thread/topics"
-import { RunBar } from "@/thread/transcript"
 import { RelNote, StatusDot } from "@/ui"
-import { MUSE_POKE_DISMISS_MS } from "./constants"
+import { MUSE_MASCOT_PHONE_PX, MUSE_MASCOT_PX, MUSE_POKE_DISMISS_MS } from "./constants"
+
+/* the state word's ink: only what waits on the owner, and a failure, take a colour; the rest reads as text */
+const STATE_INK: Record<ItemState["tone"], string> = {
+  run: "text-foreground", wait: "text-attention", pause: "text-muted-foreground",
+  done: "text-foreground", fail: "text-destructive", neutral: "text-muted-foreground",
+}
 
 function stateToHeroCue(kind: ItemState["kind"]): HeroCue {
   switch (kind) {
@@ -41,11 +46,9 @@ function stateToHeroCue(kind: ItemState["kind"]): HeroCue {
 }
 
 /**
- * Muse floating live stage for ItemView.
- * - Perched live Bot mascot runs on Steve's single shared MascotScheduler clock
- *   (pauses automatically when hidden / offscreen / prefers-reduced-motion).
- * - Preserves Visual System v2 quiet precision (no heavy card-in-card nesting)
- *   and all item-state DOM contracts (`[data-now][data-state]`, `p-4`/`p-5`).
+ * The item's status line: the live Bot mascot (on Steve's single shared MascotScheduler clock, paused when hidden,
+ * offscreen or under reduced motion), the state in a word and the latest progress, then only what needs the owner.
+ * DOM contract: `[data-now][data-state]`; it is a line, never a card (no fill, shadow or gradient).
  */
 export function MuseItemStage({
   item,
@@ -103,7 +106,6 @@ export function MuseItemStage({
 
   const safeDeckIdx = pendingCards.length ? Math.min(deckIndex, pendingCards.length - 1) : 0
   const hasWaitCards = pendingCards.length > 0
-  const compact = !item.waits.length && isClosedItemState(state)
   const sublabel = itemStateSublabel(state)
   const selectedSession = selectedSessionId ? getSession(selectedSessionId) : undefined
   const stageBotId = selectedSession?.b ?? item.b ?? "steve"
@@ -131,24 +133,16 @@ export function MuseItemStage({
   }
 
   const speechText = pokeSpeech ?? (hoverDone ? t(phone ? "views:item.muse.hoverDoneSpeechMobile" : "views:item.muse.hoverDoneSpeech") : null)
-  const mascotSize = phone ? 52 : 64
+  const mascotSize = phone ? MUSE_MASCOT_PHONE_PX : MUSE_MASCOT_PX
+  const detail = state.detail && !(item.waits.length > 0 && state.detail === item.waits[0].q) ? state.detail : null
 
+  /* The page's one answer to "what is happening": the live mascot, the state in a word, the latest thing the Bot said it
+   * is doing, and the way into the session. No card, no command line, no dispatch reasoning (that is in the activity
+   * below and on the session page); what needs the owner (a blocked placement, a decision, a release, a prerequisite)
+   * follows and is the only emphasis. */
   return (
-    <section
-      className={cn(
-        "anim-in relative",
-        hasWaitCards
-          ? "pt-2"
-          : compact
-            ? "steve-muse-stage rounded-xl bg-card p-4 shadow-[var(--lift)]"
-            : "steve-muse-stage rounded-xl bg-card p-5 shadow-[var(--lift)]",
-      )}
-      data-now
-      data-state={state.kind}
-      data-muse-stage="item"
-    >
-      <div className={cn("flex items-start gap-3.5", compact && !hasWaitCards && "items-center")}>
-        {/* Perched live Bot mascot (single shared MascotScheduler clock) */}
+    <section className="anim-in relative" data-now data-state={state.kind} data-muse-stage="item">
+      <div className="flex items-start gap-3">
         <button
           type="button"
           onClick={triggerPoke}
@@ -156,17 +150,14 @@ export function MuseItemStage({
           title={t("views:item.muse.pokeTitle", { bot: botName(stageBotId) })}
           data-muse-poke
           data-muse-mascot="item"
-          className="steve-muse-perch shrink-0 cursor-pointer rounded-full outline-none transition-transform duration-180 hover:scale-[1.04] active:scale-95 focus-visible:ring-2 focus-visible:ring-ring"
+          className="shrink-0 cursor-pointer rounded-full outline-none transition-transform duration-180 hover:scale-[1.04] active:scale-95 focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Robot k={stageBotId} size={mascotSize} live cue={effectiveCue} listenGlobalCue={false} />
         </button>
 
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <h2
-              className={cn("type-headline text-foreground", state.kind === "working" && "shimmer shimmer-once")}
-              data-state-title
-            >
+        <div className={cn("min-w-0 flex-1", !detail && !speechText && "self-center")}>
+          <div className="flex min-w-0 items-baseline gap-2">
+            <h2 className={cn("type-headline", STATE_INK[state.tone])} data-state-title>
               {t(`views:itemState.${state.kind}`)}
             </h2>
             {sublabel && (
@@ -175,40 +166,37 @@ export function MuseItemStage({
               </span>
             )}
             {selectedSessionId && (
-              <Button
-                size="xs"
-                variant="ghost"
+              <button
+                type="button"
                 onClick={() => onEnterSession(selectedSessionId)}
-                className="ml-auto h-6 gap-1 px-2 type-footnote text-blue hover:bg-blue/10 hover:text-blue"
+                className="ml-auto inline-flex shrink-0 cursor-pointer items-center gap-0.5 type-footnote text-muted-foreground hover:text-foreground"
                 data-muse-enter-session={selectedSessionId}
               >
-                <span>{t("views:item.muse.enterSession")}</span>
-                <ArrowUpRightIcon className="size-3" />
-              </Button>
+                <span>{t("views:item.muse.enterSession", { n: getSession(selectedSessionId)?.n ?? "" })}</span>
+                <ChevronRightIcon className="size-3.5" />
+              </button>
             )}
           </div>
 
           {speechText && (
-            <p
-              className="mt-1 inline-block rounded-lg bg-blue/8 px-2.5 py-1 type-footnote text-foreground/90 anim-in"
-              data-muse-speech
-            >
-              {speechText}
+            <p className="mt-0.5 type-callout text-foreground/85 anim-in" data-muse-speech>{speechText}</p>
+          )}
+          {!speechText && detail && (
+            <p className="mt-0.5 line-clamp-2 break-words type-callout text-muted-foreground" data-now-detail>
+              {clip(detail, 360)}
             </p>
           )}
-
-          {state.detail && !(item.waits.length > 0 && state.detail === item.waits[0].q) && (
-            <p className="mt-1 line-clamp-3 break-words type-callout text-muted-foreground">
-              {clip(state.detail, 360)}
-            </p>
-          )}
-          {state.kind === "idle" && (
-            <p className="mt-1 type-callout text-muted-foreground">{t("views:itemState.idleHint")}</p>
+          {!speechText && state.kind === "idle" && !detail && (
+            <p className="mt-0.5 type-callout text-muted-foreground">{t("views:itemState.idleHint")}</p>
           )}
 
-          {/* Sibling session switcher pills (multi-session relay) */}
+          {item.placement?.reason === "coordinator_deferred" && (
+            <div className="mt-1"><PlacementWhy value={item.placement} detail /></div>
+          )}
+
+          {/* several sessions relayed on this item: which one the line follows */}
           {item.ss.length > 1 && (
-            <div className="mt-2.5 flex flex-wrap items-center gap-1" data-muse-sessions>
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 type-footnote" data-muse-sessions>
               {item.ss.map((sid) => {
                 const s = getSession(sid)
                 if (!s) return null
@@ -218,17 +206,13 @@ export function MuseItemStage({
                     key={sid}
                     type="button"
                     onClick={() => onSelectSession(sid)}
+                    aria-pressed={on}
                     data-muse-session-pill={sid}
-                    className={cn(
-                      "inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-full px-2 type-footnote transition-colors",
-                      on
-                        ? "bg-blue/12 font-medium text-blue"
-                        : "bg-muted/70 text-muted-foreground hover:bg-accent hover:text-foreground",
-                    )}
+                    className={cn("inline-flex cursor-pointer items-center gap-1.5", on ? "font-medium text-foreground" : "text-muted-foreground hover:text-foreground")}
                   >
                     <StatusDot s={s.st} />
-                    <span className="font-mono">#{s.n}</span>
-                    <span className="max-w-24 truncate">{botName(s.b ?? "steve")}</span>
+                    <span className="tabular-nums">#{s.n}</span>
+                    {(s.b ?? "steve") !== item.b && <span className="max-w-24 truncate">{botName(s.b ?? "steve")}</span>}
                   </button>
                 )
               })}
@@ -237,15 +221,10 @@ export function MuseItemStage({
         </div>
       </div>
 
-      {/* Quiet borderless live progress strip for open sessions (zero nested card) */}
-      {!compact && !hasWaitCards && selectedSessionId && (
-        <div className="mt-3 border-t border-border/50 pt-2.5 empty:hidden" data-muse-live-bar>
-          <RunBar k={selectedSessionId} />
-        </div>
-      )}
-
-      {(item.dispatch || item.placement) && (
-        <DispatchDetails dispatch={item.dispatch} placement={item.placement} unassigned={!item.b} />
+      {/* a placement is said on this line only when it is out of the ordinary: none could be made (below), or Steve took
+       *  the work itself because no Bot could (above, beside the state). Why an ordinary choice was made is under 执行 */}
+      {!item.b && item.dispatch?.blocked && (
+        <div className="mt-3"><BlockedPlacement blocked={item.dispatch.blocked} /></div>
       )}
 
       {/* Unified Pending Action Deck: single card renders directly; 2+ waits switch cleanly via 1 / N tabs */}
@@ -353,7 +332,6 @@ export function ClosedItemCycleComposer({
 
   return (
     <div className="flex flex-col gap-2" data-closed-cycle-composer>
-      <div className="type-footnote font-medium text-foreground/80">{t("views:item.closedComposer.label")}</div>
       <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
         <Textarea
           rows={2}
@@ -371,15 +349,14 @@ export function ClosedItemCycleComposer({
         />
         <Button
           size="sm"
-          className="h-10 shrink-0 gap-1.5 rounded-xl px-4"
+          variant="outline"
+          className="h-10 shrink-0 rounded-xl px-4"
           onClick={() => onRequestNewCycle(goal.trim() || undefined)}
           data-closed-cycle-submit
         >
-          <RotateCcwIcon className="size-3.5" />
-          <span>{t("views:item.closedComposer.action")}</span>
+          {t("views:item.closedComposer.action")}
         </Button>
       </div>
-      <div className="type-footnote text-tertiary">{t("views:item.closedComposer.hint")}</div>
     </div>
   )
 }

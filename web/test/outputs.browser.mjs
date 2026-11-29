@@ -86,7 +86,8 @@ async function open(width, theme, fresh, design = false) {
   await page.locator("[data-title]").first().waitFor()
   return page
 }
-const tab = async (page, name) => { await page.locator(`[data-seg="${name}"]`).first().click() }
+/* a phone's tab row, or on a wide screen the rail's section that opens that workbench tab */
+const tab = async (page, name) => { await page.locator(`[data-seg="${name}"]:visible, [data-workbench-launch="${name}"]:visible`).first().click() }
 const dialog = (page) => page.locator("[data-preview]")
 const noOverflow = async (page, what) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${what}: nothing widens the page`)
 
@@ -123,7 +124,7 @@ try {
   await dialog(page).locator("[data-output-review]").click()
   await dialog(page).waitFor({ state: "detached" })
   await page.waitForFunction(() => document.activeElement?.closest('[data-composer="item"]'))
-  assert.match(await page.locator("[data-item-feedback-label]").innerText(), /发送后继续处理/)
+  assert.match(await page.locator('[data-composer="item"] textarea').getAttribute("placeholder"), /^补充给 /)
 
   // pictures: the arrow keys, the buttons, a swipe and the strip
   await page.locator("[data-out-id=a_img1]").click()

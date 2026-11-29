@@ -32,6 +32,11 @@ export const REVIEW_CLOSE_FOCUS_DELAY_MS = 180
 /** Duration (ms) to display transient "Copied" feedback on branch copy buttons. */
 export const COPY_FEEDBACK_RESET_MS = 1500
 
+/** The live mascot beside the item's status line: present enough to read as the Bot at work, small enough to stay a
+ * face beside a sentence rather than a card of its own. */
+export const MUSE_MASCOT_PX = 40
+export const MUSE_MASCOT_PHONE_PX = 36
+
 /** Duration (ms) before a mascot poke speech bubble auto-dismisses. */
 export const MUSE_POKE_DISMISS_MS = 3200
 

@@ -369,21 +369,13 @@ details[open]::details-content { height: auto; }
   :lang(en) [data-session-time] { width: calc(6.75rem * var(--type-scale-meta)); }
 }
 
-/* Muse live stage: whisper-light Bot hue wash, zero heavy box clutter */
-.steve-muse-stage {
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--bot-tint, var(--blue)) 6%, var(--card)) 0%,
-    var(--card) 92px
-  );
-}
-.dark .steve-muse-stage {
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--bot-tint, var(--blue)) 11%, var(--card)) 0%,
-    var(--card) 92px
-  );
-}
+/* select chevrons: a quiet picker (plain text until hovered) shows its chevron on hover, focus or while open; a toolbar
+ * filter keeps it soft. A Tailwind arbitrary variant cannot name `.ui-selc__chevron`: its underscores read as spaces */
+.steve-select-quiet .ui-selc__chevron { opacity: 0; transition: opacity 120ms var(--ease-out), transform 240ms var(--ui-selc-ease); }
+.steve-select-quiet:is(:hover, :focus-visible, [aria-expanded="true"]) .ui-selc__chevron { opacity: 1; }
+@media (hover: none) { .steve-select-quiet .ui-selc__chevron { opacity: 1; } }
+.steve-select-soft .ui-selc__chevron { opacity: 0.6; }
+
 .steve-muse-perch {
   filter: drop-shadow(0 6px 14px color-mix(in srgb, var(--bot-tint, var(--blue)) 18%, transparent));
 }
