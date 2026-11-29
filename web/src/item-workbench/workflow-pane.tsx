@@ -11,6 +11,7 @@ import { botName } from "@/store"
 import { Empty, go } from "@/ui"
 import { WORKFLOW_CALL_LABEL_CLIP_CHARS, WORKFLOW_CALL_LABEL_MAX_CHARS } from "./constants"
 import { loopLabels, metroLabels } from "./diagram-labels"
+import { WorkflowSubtasks } from "./workflow-subtasks"
 
 const MAX_PARALLEL_LANES = 4
 
@@ -26,11 +27,13 @@ export function WorkflowWorkbenchPane({
   loading = false,
   error = null,
   onRetry,
+  showSubtasks = false,
 }: {
   run: ItemWorkflowRun | null
   loading?: boolean
   error?: string | null
   onRetry?: () => void
+  showSubtasks?: boolean
 }) {
   const t = useT()
   const [mode, setMode] = useState<"metro" | "loop">("metro")
@@ -75,7 +78,12 @@ export function WorkflowWorkbenchPane({
         row,
         labelSide: row === 0 ? "above" : "below",
         status: c.status === "failed" ? "failed" : c.status === "queued" ? "waiting" : undefined,
-        detail: [latest?.child_item_id, latest?.bot_id ? botName(latest.bot_id) : null, atts.length > 1 ? `#${atts.length}` : null, c.prompt_preview]
+        detail: [
+          latest?.child_item_id,
+          latest?.bot_id ? botName(latest.bot_id) : null,
+          atts.length > 1 ? `#${atts.length}` : null,
+          c.result_preview || latest?.child_progress || latest?.error_message || c.prompt_preview,
+        ]
           .filter(Boolean)
           .join(" · "),
       })
@@ -95,7 +103,13 @@ export function WorkflowWorkbenchPane({
           row: idx,
           labelSide: idx === 0 ? "above" : "below",
           status: c.status === "failed" ? "failed" : c.status === "queued" ? "waiting" : undefined,
-          detail: [latest?.child_item_id, latest?.bot_id ? botName(latest.bot_id) : null, c.prompt_preview].filter(Boolean).join(" · "),
+          detail: [
+            latest?.child_item_id,
+            latest?.bot_id ? botName(latest.bot_id) : null,
+            c.result_preview || latest?.child_progress || latest?.error_message || c.prompt_preview,
+          ]
+            .filter(Boolean)
+            .join(" · "),
         })
       })
     } else {
@@ -172,7 +186,7 @@ export function WorkflowWorkbenchPane({
         status,
         agent: { id: botId, name: botName(botId), color: lookOf(botId).color },
         model: latest?.model ?? latest?.harness ?? undefined,
-        summary: latest?.error_message || c.prompt_preview,
+        summary: c.result_preview || latest?.child_progress || latest?.error_message || c.prompt_preview,
         time: dur,
       }
     })
@@ -302,6 +316,8 @@ export function WorkflowWorkbenchPane({
       )}
 
       <p className="type-footnote text-tertiary">{t("views:item.workbench.workflow.hint")}</p>
+
+      {showSubtasks && <WorkflowSubtasks run={run} showHeader={false} />}
     </div>
   )
 }

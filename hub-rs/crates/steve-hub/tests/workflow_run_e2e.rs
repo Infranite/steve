@@ -992,11 +992,16 @@ async fn scenario_01_sequential_with_real_subprocess_and_independent_review() {
         .unwrap();
     assert!(run.review_verified_call_id.is_some());
 
-    // Now parent delivery succeeds cleanly!
+    // Now parent wakes up into a turn and its delivery + turn end closes cleanly!
+    assert!(
+        env.rt.is_busy(&coord.id),
+        "completed workflow must wake parent session into an active turn"
+    );
     env.mcp
         .deliver(&coord, "all done".into(), vec![], vec![], None, None)
         .await
         .expect("parent delivery should succeed after verified independent review");
+    env.rt.end_turn(&env.core, &coord.id, "end_turn");
     let parent = env.store.items().get(&parent_id).unwrap().unwrap();
     assert_eq!(parent.phase, ItemPhase::Closed);
 }
@@ -3578,4 +3583,176 @@ async fn review_11_workflow_child_uses_create_item_from_and_owner_finish_api() {
         .unwrap()
         .unwrap();
     assert_eq!(attempt.status, WfAttemptStatus::Succeeded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_12_review_omitting_bot_excludes_workers_and_completion_wakes_parent() {
+    let env = Env::new(false);
+    let (_parent_id, coord) = env.create_parent(None);
+
+    // Work call targets `coder`; review call specifies `{ review: true }` WITHOUT `bot`,
+    // so placement must automatically exclude worker `coder` and dispatch to `reviewer`.
+    let script = r#"
+        export default async function () {
+            const w = await agent("implement feature", { bot: "coder", title: "Implement" });
+            const r = await agent("independent final review", { title: "Independent review", review: true });
+            return { w, approved: r.approved, summary: r.summary };
+        }
+    "#;
+    let snap = env
+        .wf_tool(&coord, json!({ "action": "submit", "script": script }))
+        .await
+        .unwrap();
+    let run_id = snap["run"]["id"].as_str().unwrap().to_owned();
+    let work_child = snap["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    env.deliver_child(&work_child, json!({ "ok": true, "summary": "worker done" }))
+        .await;
+    env.wait_for_dispatched_count(&run_id, 2).await;
+
+    let attempts = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run_id))
+        .unwrap();
+    assert_eq!(attempts[1].bot_id.as_deref(), Some("reviewer"));
+    let review_child = attempts[1].child_item_id.as_deref().unwrap().to_owned();
+
+    let prompts_before_complete = env.rt.st.lock().unwrap().prompts.len();
+    env.deliver_child(
+        &review_child,
+        json!({ "approved": true, "summary": "LGTM verified" }),
+    )
+    .await;
+    env.wait_for_run_status(&run_id, WfRunStatus::Completed)
+        .await;
+
+    assert!(matches!(
+        env.store
+            .read(|r| WorkflowRuns(r).verify_independent_review(&run_id))
+            .unwrap(),
+        ReviewGateVerdict::Verified { .. }
+    ));
+
+    let parent_prompts: Vec<String> = {
+        let st = env.rt.st.lock().unwrap();
+        st.prompts[prompts_before_complete..]
+            .iter()
+            .filter(|(sid, _)| sid == &coord.id)
+            .map(|(_, text)| text.clone())
+            .collect()
+    };
+    assert!(
+        parent_prompts
+            .iter()
+            .any(|p| p.contains("脚本工作流已完成") && p.contains("LGTM verified")),
+        "expected automatic wakeup prompt on parent session {}, got {:?}",
+        coord.id,
+        parent_prompts
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_13_workflow_decision_single_session_and_cancel_wake_parent() {
+    let env = Env::new(false);
+
+    // 1. SingleSession override wakes parent session.
+    let (parent1, coord1) = env.create_parent(None);
+    let script1 = r#"
+        export default async function () {
+            const w = await agent("work without review", { bot: "coder" });
+            return w;
+        }
+    "#;
+    let snap1 = env
+        .wf_tool(&coord1, json!({ "action": "submit", "script": script1 }))
+        .await
+        .unwrap();
+    let run1 = snap1["run"]["id"].as_str().unwrap().to_owned();
+    let child1 = snap1["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    env.deliver_child(&child1, json!({ "ok": true })).await;
+    env.wait_for_run_status(&run1, WfRunStatus::Paused).await;
+
+    let dec1 = env
+        .store
+        .decisions()
+        .of_item(&parent1)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == WF_RUN_SUBJECT && d.status == DecisionStatus::Open)
+        .expect("open workflow decision 1");
+    let before1 = env.rt.st.lock().unwrap().prompts.len();
+    env.core
+        .decision_command(
+            &env.owner(),
+            &dec1.id,
+            Some(dec1.revision),
+            DecisionCommand::Resolve {
+                choice: "single_session".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    let p1: Vec<String> = env.rt.st.lock().unwrap().prompts[before1..]
+        .iter()
+        .filter(|(sid, _)| sid == &coord1.id)
+        .map(|(_, t)| t.clone())
+        .collect();
+    assert!(
+        p1.iter().any(|t| t.contains("单会话执行")),
+        "expected single_session wakeup on {}, got {:?}",
+        coord1.id,
+        p1
+    );
+
+    // 2. Cancel decision wakes parent session.
+    let (parent2, coord2) = env.create_parent(None);
+    let snap2 = env
+        .wf_tool(&coord2, json!({ "action": "submit", "script": script1 }))
+        .await
+        .unwrap();
+    let run2 = snap2["run"]["id"].as_str().unwrap().to_owned();
+    let child2 = snap2["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    env.deliver_child(&child2, json!({ "ok": true })).await;
+    env.wait_for_run_status(&run2, WfRunStatus::Paused).await;
+
+    let dec2 = env
+        .store
+        .decisions()
+        .of_item(&parent2)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == WF_RUN_SUBJECT && d.status == DecisionStatus::Open)
+        .expect("open workflow decision 2");
+    let before2 = env.rt.st.lock().unwrap().prompts.len();
+    env.core
+        .decision_command(
+            &env.owner(),
+            &dec2.id,
+            Some(dec2.revision),
+            DecisionCommand::Resolve {
+                choice: "cancel".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    let p2: Vec<String> = env.rt.st.lock().unwrap().prompts[before2..]
+        .iter()
+        .filter(|(sid, _)| sid == &coord2.id)
+        .map(|(_, t)| t.clone())
+        .collect();
+    assert!(
+        p2.iter().any(|t| t.contains("已取消当前脚本工作流")),
+        "expected cancel wakeup on {}, got {:?}",
+        coord2.id,
+        p2
+    );
 }

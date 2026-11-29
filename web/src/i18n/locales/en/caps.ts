@@ -9,7 +9,7 @@ export default {
   },
   pins: {
     title: "Tool loading",
-    note: "Eight core tools stay loaded. Other tools are discovered when needed; pin frequently used tools to load them directly. Pins never grant permission.",
+    note: "Nine core tools stay loaded. Other tools are discovered when needed; pin frequently used tools to load them directly. Pins never grant permission.",
     retry: "Retry",
     builtin: "Built-in",
     coreTool: "A core tool loaded for every session.",
@@ -36,7 +36,7 @@ export default {
   },
   steve: {
     section: "Built-in server",
-    note: "Every Bot uses Steve's MCP endpoint: eight core tools and pins load directly, while other tools are discovered on demand, the same for every harness.",
+    note: "Every Bot uses Steve's MCP endpoint: nine core tools and pins load directly, while other tools are discovered on demand, the same for every harness.",
     name: "Steve · built-in",
     always: "Always on",
     meta_one: "{{count}} built-in tool available on demand",
@@ -270,6 +270,7 @@ export default {
     approval: "Ask your approval before external actions",
     deliver: "Deliver for your acceptance",
     deliverFile: "Save a file or HTML ZIP on the Hub and return its stable sign-in-protected delivery link",
+    workflowRun: "Split multi-part items into parallel child tasks via a script workflow with independent review",
     publish: "Request a release after acceptance (only in projects with releases set up)",
     laneStatus: "Check its own release progress: which batch, whose approval it waits for, why it failed, the released version (read-only)",
     itemsSearch: "Find items by number or words",

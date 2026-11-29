@@ -1295,6 +1295,7 @@ impl CoreDomain {
             node: p.node,
             node_tags: p.node_tags,
             required_specialties: p.required_specialties,
+            excluded_bots: vec![],
             deps: p.deps,
             project: p.project,
             source: Some((a, b)),

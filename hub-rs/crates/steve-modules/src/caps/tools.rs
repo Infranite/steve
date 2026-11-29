@@ -29,12 +29,13 @@ use crate::vault::{VaultError, VaultResult};
 use crate::{ApiError, Caller};
 
 /// What every session of every Bot lists, in this order: the turn's own tools (report, ask, approval,
-/// delivery), finding items and knowledge, and finding and running every other tool.
+/// delivery, script workflow), finding items and knowledge, and finding and running every other tool.
 pub const CORE: &[&str] = &[
     "steve_update",
     "steve_ask",
     "steve_request_approval",
     "steve_deliver",
+    "steve_workflow_run",
     "steve_items_search",
     "steve_knowledge_search",
     SEARCH,

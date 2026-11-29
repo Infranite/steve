@@ -338,7 +338,7 @@ export function RightWorkbench({
         )}
 
         {activeTab === "workflow" && (
-          <WorkflowWorkbenchPane run={wfRun} loading={workflowLoading} error={workflowError} onRetry={onRetryWorkflow} />
+          <WorkflowWorkbenchPane run={wfRun} loading={workflowLoading} error={workflowError} onRetry={onRetryWorkflow} showSubtasks={view === "session"} />
         )}
 
         {activeTab === "git" && (

@@ -14,11 +14,13 @@ use steve_hub::api::AppState;
 use steve_hub::bus::Bus;
 use steve_hub::config::Config;
 use steve_store::workflow_runs::{
-    NewWfAttempt, NewWfCall, WfAttemptStatus, WfCallStatus, WorkflowRuns,
+    NewWfAttempt, NewWfCall, WfAttemptStatus, WfCallStatus, WfChildOutcome, WorkflowRuns,
 };
-use steve_store::{NewItem, NewWorkspace, Store, WS};
+use steve_store::{
+    ItemPatch, LifecycleWrite, NewItem, NewWorkspace, PlanStep, Store, WS, lifecycle_write_in,
+};
 use steve_types::{
-    ItemGitFileDiffResponse, ItemGitFileDiffStatus, ItemGitResponse, ItemGitStatus,
+    ItemGitFileDiffResponse, ItemGitFileDiffStatus, ItemGitResponse, ItemGitStatus, ItemPhase,
     ItemWorkflowAttemptStatus, ItemWorkflowCallStatus, ItemWorkflowResponse,
     ItemWorkflowReviewGate, ItemWorkflowReviewGateFailure, ItemWorkflowRunStatus,
 };
@@ -223,6 +225,30 @@ fn seed_item(store: &Store, ws: &str, title: &str, goal: &str) -> String {
         )
         .expect("create item")
         .expect("item created");
+    item.id
+}
+
+fn seed_task_item(store: &Store, ws: &str, title: &str, goal: &str) -> String {
+    let tag = store.tags().kinds(ws).unwrap().remove(0).id;
+    let item = store
+        .items()
+        .create(
+            ws,
+            &NewItem {
+                title: title.into(),
+                goal: goal.into(),
+                bot_id: "steve".into(),
+                project_id: None,
+                kind: Some("task".into()),
+                phase: Some(ItemPhase::Active),
+                source: Some(("manual".into(), "manual".into())),
+                parent: None,
+                tags: vec![tag],
+                requested_by: None,
+            },
+        )
+        .expect("create task item")
+        .expect("task item created");
     item.id
 }
 
@@ -660,4 +686,293 @@ async fn item_git_and_diff_http_real_repo_cache_reuse_and_invalid_retry() {
     if let Some(node) = e.local_node.take() {
         node.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn item_workflow_enriches_child_progress_results_and_isolates_workspaces() {
+    let e = start_hub().await;
+
+    let other_ws = e
+        .store
+        .workspaces()
+        .create(
+            &NewWorkspace {
+                name: "Other WS".into(),
+                description: None,
+                item_prefix: Some("OW".into()),
+            },
+            &e.owner_id,
+        )
+        .expect("create other workspace");
+    let foreign_child = seed_task_item(
+        &e.store,
+        &other_ws.id,
+        "Secret foreign task",
+        "Must stay hidden across workspaces",
+    );
+
+    let parent_id = seed_task_item(&e.store, WS, "Parent workflow item", "Coordinate subtasks");
+    let active_child = seed_task_item(&e.store, WS, "Active worker child", "Implement feature");
+    let review_child = seed_task_item(&e.store, WS, "Review child", "Independent review");
+
+    e.store
+        .items()
+        .patch(
+            &active_child,
+            &ItemPatch {
+                plan: Some(vec![
+                    PlanStep {
+                        step: "Design".into(),
+                        done: true,
+                        left: false,
+                    },
+                    PlanStep {
+                        step: "Verify".into(),
+                        done: false,
+                        left: false,
+                    },
+                ]),
+                ..Default::default()
+            },
+        )
+        .expect("patch child plan");
+    e.store
+        .timeline()
+        .add(
+            &active_child,
+            "coder",
+            "progress",
+            "正在运行并发退避基准测试",
+            None,
+            &[],
+        )
+        .expect("add active child progress");
+    e.store
+        .timeline()
+        .add(
+            &review_child,
+            "reviewer",
+            "progress",
+            "核对全部改动与回归测试",
+            None,
+            &[],
+        )
+        .expect("add review child progress");
+
+    e.store
+        .write(|w| {
+            lifecycle_write_in(
+                w,
+                &review_child,
+                &LifecycleWrite {
+                    phase: ItemPhase::Closed,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: Some("completed".into()),
+                    acceptance: Some("automatic".into()),
+                    closing: None,
+                    closed_at: Some(steve_store::now()),
+                    closed_reason: None,
+                },
+            )?;
+
+            let mut repo = WorkflowRuns(w);
+            let run = repo.create_run(
+                WS,
+                &parent_id,
+                1,
+                1,
+                "export default async function() { return { summary: 'All done' }; }",
+                "sha256-enrich",
+                None,
+            )?;
+
+            let (c_work, _) = repo.ensure_call(&NewWfCall {
+                run_id: &run.id,
+                workspace_id: WS,
+                identity_hash: "id-work",
+                phase: Some("build"),
+                title: Some("Backend worker"),
+                prompt: "Run benchmark",
+                options_canonical_json: "{}",
+                schema_json: None,
+                occurrence: 1,
+                is_review: false,
+                mutex_key: None,
+            })?;
+            repo.set_call_status(&c_work.id, WfCallStatus::Dispatched)?;
+            repo.create_attempt(&NewWfAttempt {
+                call_id: &c_work.id,
+                run_id: &run.id,
+                parent_item_id: &parent_id,
+                parent_cycle: 1,
+                attempt_no: 1,
+                child_item_id: Some(&active_child),
+                bot_id: Some("coder"),
+                placement_id: None,
+                harness: Some("claude-code"),
+                model: Some("claude-opus-4-6"),
+                status: WfAttemptStatus::Dispatched,
+                dispatched_at_revision: 1,
+                error_code: None,
+                error_message: None,
+            })?;
+
+            let (c_rev, _) = repo.ensure_call(&NewWfCall {
+                run_id: &run.id,
+                workspace_id: WS,
+                identity_hash: "id-rev",
+                phase: Some("review"),
+                title: Some("Independent review"),
+                prompt: "Review diff",
+                options_canonical_json: "{}",
+                schema_json: None,
+                occurrence: 1,
+                is_review: true,
+                mutex_key: None,
+            })?;
+            repo.set_call_status(&c_rev.id, WfCallStatus::Dispatched)?;
+            repo.create_attempt(&NewWfAttempt {
+                call_id: &c_rev.id,
+                run_id: &run.id,
+                parent_item_id: &parent_id,
+                parent_cycle: 1,
+                attempt_no: 1,
+                child_item_id: Some(&review_child),
+                bot_id: Some("reviewer"),
+                placement_id: None,
+                harness: Some("codex"),
+                model: Some("gpt-5.4"),
+                status: WfAttemptStatus::Dispatched,
+                dispatched_at_revision: 2,
+                error_code: None,
+                error_message: None,
+            })?;
+            repo.stage_attempt_closing(
+                &review_child,
+                1,
+                r#"{"approved":true,"summary":"All checks verified"}"#,
+                "[]",
+            )?;
+            repo.finalize_attempt(&review_child, 1, WfChildOutcome::Completed, None, None)?;
+
+            let (c_foreign, _) = repo.ensure_call(&NewWfCall {
+                run_id: &run.id,
+                workspace_id: WS,
+                identity_hash: "id-foreign",
+                phase: Some("build"),
+                title: Some("Cross-ws check"),
+                prompt: "Should omit cross-workspace child metadata",
+                options_canonical_json: "{}",
+                schema_json: None,
+                occurrence: 1,
+                is_review: false,
+                mutex_key: None,
+            })?;
+            repo.set_call_status(&c_foreign.id, WfCallStatus::Dispatched)?;
+            repo.create_attempt(&NewWfAttempt {
+                call_id: &c_foreign.id,
+                run_id: &run.id,
+                parent_item_id: &parent_id,
+                parent_cycle: 1,
+                attempt_no: 1,
+                child_item_id: Some(&foreign_child),
+                bot_id: Some("coder"),
+                placement_id: None,
+                harness: None,
+                model: None,
+                status: WfAttemptStatus::Dispatched,
+                dispatched_at_revision: 3,
+                error_code: None,
+                error_message: None,
+            })?;
+
+            repo.complete_run(
+                &run.id,
+                r#"{"summary":"Parallel implementation and review finished"}"#,
+                Some(&c_rev.id),
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .expect("seed enriched workflow");
+
+    let tx_before = e.store.write_tx_count();
+    let (status, _, body) = send_req(
+        &e.app,
+        Some(&e.cookie),
+        "GET",
+        &format!("/api/items/{parent_id}/workflow"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        e.store.write_tx_count(),
+        tx_before,
+        "GET /workflow enrichment must execute 0 SQLite write transactions"
+    );
+
+    let resp: ItemWorkflowResponse = serde_json::from_str(&body).expect("typed enriched response");
+    let run = resp.run.expect("run present");
+    assert_eq!(
+        run.result_preview.as_deref(),
+        Some("Parallel implementation and review finished")
+    );
+    assert_eq!(run.calls.len(), 3);
+    let call_work = run
+        .calls
+        .iter()
+        .find(|c| c.title.as_deref() == Some("Backend worker"))
+        .expect("work call");
+    assert_eq!(call_work.result_preview, None);
+    assert_eq!(call_work.review_approved, None);
+
+    let call_rev = run
+        .calls
+        .iter()
+        .find(|c| c.title.as_deref() == Some("Independent review"))
+        .expect("review call");
+    assert_eq!(
+        call_rev.result_preview.as_deref(),
+        Some("All checks verified")
+    );
+    assert_eq!(call_rev.review_approved, Some(true));
+
+    assert_eq!(run.attempts.len(), 3);
+    let att_work = run
+        .attempts
+        .iter()
+        .find(|a| a.child_item_id.as_deref() == Some(active_child.as_str()))
+        .expect("work attempt");
+    assert_eq!(att_work.child_title.as_deref(), Some("Active worker child"));
+    assert_eq!(att_work.child_status.as_deref(), Some("active"));
+    assert_eq!(
+        att_work.child_progress.as_deref(),
+        Some("正在运行并发退避基准测试")
+    );
+    assert_eq!(att_work.child_plan_done, Some(1));
+    assert_eq!(att_work.child_plan_total, Some(2));
+
+    let att_rev = run
+        .attempts
+        .iter()
+        .find(|a| a.child_item_id.as_deref() == Some(review_child.as_str()))
+        .expect("review attempt");
+    assert_eq!(att_rev.child_title.as_deref(), Some("Review child"));
+    assert_eq!(att_rev.child_status.as_deref(), Some("completed"));
+    assert_eq!(
+        att_rev.child_progress.as_deref(),
+        Some("核对全部改动与回归测试")
+    );
+    assert_eq!(att_rev.child_plan_done, None);
+    assert_eq!(att_rev.child_plan_total, None);
+
+    let att_foreign = run
+        .attempts
+        .iter()
+        .find(|a| a.child_item_id.as_deref() == Some(foreign_child.as_str()))
+        .expect("foreign attempt");
+    assert_eq!(att_foreign.child_title, None);
+    assert_eq!(att_foreign.child_status, None);
+    assert_eq!(att_foreign.child_progress, None);
+    assert!(!body.contains("Secret foreign task"));
 }

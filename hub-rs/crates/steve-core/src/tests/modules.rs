@@ -247,6 +247,108 @@ fn session_context_goes_into_the_protocol_before_the_steve_tools() {
 }
 
 #[test]
+fn protocol_teaches_workflow_run_to_normal_items_and_omits_it_for_wf_children() {
+    let k = Kit::new();
+    let parent = new_item(&k, "拆分多个独立模块并行调研实现并做独立复核");
+    let parent_sess = k.db().sessions_of_item(&parent.id).unwrap().remove(0);
+    let parent_prompt = &k.rt.prompts_of(&parent_sess.id)[0];
+    for expected in [
+        "- steve_workflow_run:",
+        "When to split:",
+        "When NOT to split:",
+        "agent(",
+        "all(",
+        "race(",
+        "phase(",
+        "review: true",
+        "export default async function",
+    ] {
+        assert!(
+            parent_prompt.contains(expected),
+            "missing `{expected}` in parent protocol:\n{parent_prompt}"
+        );
+    }
+    assert!(
+        !parent_prompt.contains("\n\n"),
+        "protocol must not contain blank lines:\n{parent_prompt}"
+    );
+
+    let child_meta = k
+        .core
+        .tx()
+        .create_item_with(
+            CreateItem {
+                ws: WS.into(),
+                goal: "执行工作流子任务 A".into(),
+                title: "子任务 A".into(),
+                source: Some(("workflow".into(), "script".into())),
+                ..Default::default()
+            },
+            |w, child, _placement, _blocked, _dispatching| {
+                let mut repo = steve_store::workflow_runs::WorkflowRuns(w);
+                let run = repo.create_run(
+                    WS,
+                    &parent.id,
+                    1,
+                    1,
+                    "export default async function () { return 1; }",
+                    "sha-test",
+                    None,
+                )?;
+                let (call, _) = repo.ensure_call(&steve_store::workflow_runs::NewWfCall {
+                    run_id: &run.id,
+                    workspace_id: WS,
+                    identity_hash: "id-test-child",
+                    phase: Some("work"),
+                    title: Some("子任务 A"),
+                    prompt: "执行工作流子任务 A",
+                    options_canonical_json: "{}",
+                    schema_json: None,
+                    occurrence: 1,
+                    is_review: false,
+                    mutex_key: None,
+                })?;
+                repo.create_attempt(&steve_store::workflow_runs::NewWfAttempt {
+                    call_id: &call.id,
+                    run_id: &run.id,
+                    parent_item_id: &parent.id,
+                    parent_cycle: 1,
+                    attempt_no: 1,
+                    child_item_id: Some(&child.id),
+                    bot_id: Some("steve"),
+                    placement_id: None,
+                    harness: Some("fixture"),
+                    model: None,
+                    status: steve_store::workflow_runs::WfAttemptStatus::Dispatched,
+                    dispatched_at_revision: 1,
+                    error_code: None,
+                    error_message: None,
+                })?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    let child_sess = k
+        .db()
+        .sessions_of_item(&child_meta.item.id)
+        .unwrap()
+        .remove(0);
+    let child_prompt = &k.rt.prompts_of(&child_sess.id)[0];
+    assert!(
+        child_prompt.contains("This is a script-workflow child item."),
+        "expected child delivery instruction in child protocol:\n{child_prompt}"
+    );
+    assert!(
+        !child_prompt.contains("- steve_workflow_run:"),
+        "workflow child protocol must omit parent split guidance:\n{child_prompt}"
+    );
+    assert!(
+        !child_prompt.contains("\n\n"),
+        "child protocol must not contain blank lines:\n{child_prompt}"
+    );
+}
+
+#[test]
 fn declarative_append_system_context_routes_user_context_natively_or_to_protocol() {
     struct UserCtxProvider(&'static str, &'static str);
     impl PromptContext for UserCtxProvider {

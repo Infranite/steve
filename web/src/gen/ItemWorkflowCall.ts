@@ -5,4 +5,4 @@ import type { ItemWorkflowCallStatus } from "./ItemWorkflowCallStatus";
 /**
  * Read projection of a dynamic workflow call node.
  */
-export type ItemWorkflowCall = { id: string, phase?: string, title?: string, prompt_preview: string, occurrence: number, is_review: boolean, mutex_key?: string, status: ItemWorkflowCallStatus, git_head?: string, settled_at_revision?: number, created_at: number, updated_at: number, };
+export type ItemWorkflowCall = { id: string, phase?: string, title?: string, prompt_preview: string, occurrence: number, is_review: boolean, mutex_key?: string, status: ItemWorkflowCallStatus, result_preview?: string, review_approved?: boolean, git_head?: string, settled_at_revision?: number, created_at: number, updated_at: number, };

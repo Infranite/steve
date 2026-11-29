@@ -486,6 +486,7 @@ pub struct DispatchPromptInput<'a> {
     pub required_node: Option<&'a str>,
     pub node_tags: &'a [String],
     pub required_specialties: &'a [String],
+    pub excluded_bots: &'a [String],
 }
 
 /// Build the cached-head prompt for Steve's async Bot-selection Think job.
@@ -538,6 +539,12 @@ pub fn dispatch_prompt(input: &DispatchPromptInput<'_>) -> String {
         lines.push(format!(
             "必需专长：{}",
             input.required_specialties.join("、")
+        ));
+    }
+    if !input.excluded_bots.is_empty() {
+        lines.push(format!(
+            "不得选择的 Bot ID（独立复核约束）：{}",
+            input.excluded_bots.join("、")
         ));
     }
     with_static(head, &lines.join("\n"))
@@ -3107,6 +3114,7 @@ mod tests {
             required_node: None,
             node_tags: &node_tags,
             required_specialties: &[],
+            excluded_bots: &[],
         });
         assert!(prompt.contains("dev (nodes: local, node_b)"), "{prompt}");
         assert!(prompt.contains("blocked (nodes: none)"), "{prompt}");

@@ -47,6 +47,16 @@ pub struct SummaryFacts {
     pub devices_total: usize,
 }
 
+/// Compact read-only projection of a workflow child item for `GET /api/items/{id}/workflow`.
+#[derive(Debug, Clone)]
+pub struct WorkflowChildSummary {
+    pub title: String,
+    pub status: String,
+    pub progress: Option<String>,
+    pub plan_done: Option<u32>,
+    pub plan_total: Option<u32>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BotExtras {
     pub workspaces: HashMap<String, Vec<String>>,
@@ -548,6 +558,66 @@ impl StoreBackend {
     }
     pub fn item_goal(&self, id: &str) -> BResult<String> {
         self.0.items().goal(id).map_err(err)
+    }
+    /// Batch read-only summary of workflow child items scoped to `ws` (zero writes).
+    pub fn workflow_child_summaries(
+        &self,
+        ws: &str,
+        ids: &[String],
+    ) -> BResult<HashMap<String, WorkflowChildSummary>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = HashMap::new();
+        for id in ids {
+            if id.is_empty() || !seen.insert(id.as_str()) {
+                continue;
+            }
+            let Some(item) = self.0.items().get(id).map_err(err)? else {
+                continue;
+            };
+            if item.workspace_id != ws {
+                continue;
+            }
+            let status = if item.is_closed() {
+                item.outcome.as_deref().unwrap_or("completed").to_string()
+            } else {
+                item.phase.as_str().to_string()
+            };
+            let (plan_done, plan_total) = if item.plan.is_empty() {
+                (None, None)
+            } else {
+                let done = item.plan.iter().filter(|p| p.done).count() as u32;
+                let total = item.plan.len() as u32;
+                (Some(done), Some(total))
+            };
+            let tl = self.0.timeline().list(id).map_err(err)?;
+            let latest_progress = tl
+                .iter()
+                .rev()
+                .find(|entry| entry.kind == "progress" && !entry.text.trim().is_empty())
+                .map(|entry| entry.text.trim().to_string());
+            let progress = if item.is_closed() {
+                latest_progress.or_else(|| {
+                    item.closed_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            } else {
+                latest_progress
+            };
+            out.insert(
+                id.clone(),
+                WorkflowChildSummary {
+                    title: item.title,
+                    status,
+                    progress,
+                    plan_done,
+                    plan_total,
+                },
+            );
+        }
+        Ok(out)
     }
     pub fn deps_of(&self, item: &str) -> BResult<Vec<String>> {
         self.0.deps().of(item).map_err(err)

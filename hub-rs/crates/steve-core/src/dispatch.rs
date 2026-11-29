@@ -424,15 +424,17 @@ impl Tx<'_> {
             });
             return Ok(None);
         }
-        let (team, goal, tags, node_tags, project_name) = db.store().read::<_, CoreError>(|r| {
-            let (team, goal, tags, _) = Self::item_placement_inputs(r, &db, &item)?;
-            let node_tags = steve_store::nodes::item_tags(r, &item.id)?;
-            let project_name = match item.project_id.as_deref() {
-                Some(pid) => db.project(Some(pid))?.map(|p| p.name),
-                None => None,
-            };
-            Ok((team, goal, tags, node_tags, project_name))
-        })?;
+        let (team, goal, tags, node_tags, project_name, wf_excluded_bots) =
+            db.store().read::<_, CoreError>(|r| {
+                let (team, goal, tags, _) = Self::item_placement_inputs(r, &db, &item)?;
+                let node_tags = steve_store::nodes::item_tags(r, &item.id)?;
+                let project_name = match item.project_id.as_deref() {
+                    Some(pid) => db.project(Some(pid))?.map(|p| p.name),
+                    None => None,
+                };
+                let (_, _, wf_excluded_bots) = Self::wf_child_dispatch_constraints_in(r, &item.id)?;
+                Ok((team, goal, tags, node_tags, project_name, wf_excluded_bots))
+            })?;
         let prompt = dispatch_prompt(&DispatchPromptInput {
             title: &item.title,
             goal: &goal,
@@ -443,6 +445,7 @@ impl Tx<'_> {
             required_node: job.required_node.as_deref(),
             node_tags: &node_tags,
             required_specialties: &job.required_specialties,
+            excluded_bots: &wf_excluded_bots,
         });
         Ok(Some(PreparedDispatch { prompt }))
     }
@@ -490,6 +493,7 @@ impl Tx<'_> {
             }
             let (team, _goal, _tags, required_nodes) = Self::item_placement_inputs(w, &db, &item)?;
             let initial_item_tags = steve_store::nodes::item_tags(w, item_id)?;
+            let (_, _, wf_excluded_bots) = Self::wf_child_dispatch_constraints_in(w, item_id)?;
             let project_opt = if !job.project_explicit && item.project_id.is_none() {
                 None
             } else {
@@ -543,6 +547,7 @@ impl Tx<'_> {
                             required_specialties: &job.required_specialties,
                             node: job.required_node.as_deref(),
                             required_nodes: required_nodes.as_deref(),
+                            excluded_bots: &wf_excluded_bots,
                             allow_main: true,
                         };
                         match crate::placement::validate_coordinator(
@@ -694,6 +699,7 @@ impl Tx<'_> {
                                 required_specialties: &job.required_specialties,
                                 node: try_node,
                                 required_nodes: try_required,
+                                excluded_bots: &wf_excluded_bots,
                                 allow_main: false,
                             },
                             default_model,
@@ -746,6 +752,7 @@ impl Tx<'_> {
                                 required_specialties: &job.required_specialties,
                                 node: hard_node,
                                 required_nodes: hard_required,
+                                excluded_bots: &wf_excluded_bots,
                                 allow_main: false,
                             },
                             default_model,

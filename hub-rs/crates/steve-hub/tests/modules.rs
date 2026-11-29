@@ -799,6 +799,7 @@ async fn contacts_tools_are_served_over_mcp() {
     for t in [
         "steve_update",
         "steve_deliver",
+        "steve_workflow_run",
         "steve_tools_search",
         "steve_tool_call",
     ] {
@@ -853,7 +854,7 @@ async fn contacts_tools_are_served_over_mcp() {
     let (_, pinned) = mcp(json!({"jsonrpc":"2.0","id":10,"method":"tools/list"})).await;
     let pinned: Value = serde_json::from_str(&pinned).unwrap();
     let tools = pinned["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 10);
     assert_eq!(
         tools
             .iter()
@@ -1773,7 +1774,7 @@ async fn tools_are_searched_validated_proxied_and_pinned_through_the_hub() {
     let list: Value = serde_json::from_str(&list).unwrap();
     assert_eq!(
         list["result"]["tools"].as_array().unwrap().len(),
-        8,
+        9,
         "{list}"
     );
     let (_, result) = mcp(rpc(
@@ -1820,7 +1821,7 @@ async fn tools_are_searched_validated_proxied_and_pinned_through_the_hub() {
     let list: Value = serde_json::from_str(&list).unwrap();
     assert_eq!(
         list["result"]["tools"].as_array().unwrap().len(),
-        9,
+        10,
         "{list}"
     );
     let (_, out) = mcp(rpc("fixture__echo", json!({"id":"ST-8"}))).await;
@@ -1891,7 +1892,7 @@ async fn tools_are_searched_validated_proxied_and_pinned_through_the_hub() {
             .as_array()
             .unwrap()
             .len(),
-        8
+        9
     );
     server.abort();
 }

@@ -4,7 +4,7 @@ import {
   FileCheckIcon, GitBranchIcon, GitForkIcon, GitPullRequestIcon, HistoryIcon, KeyRoundIcon, LibraryIcon,
   LightbulbIcon, ListChecksIcon, ListPlusIcon, ListTodoIcon, MailIcon, MessageCircleQuestionIcon,
   MessagesSquareIcon, MonitorIcon, NotebookPenIcon, PackageCheckIcon, PenLineIcon,
-  RocketIcon, SearchIcon, SendIcon, ShieldCheckIcon, UserRoundIcon, WrenchIcon,
+  RocketIcon, SearchIcon, SendIcon, ShieldCheckIcon, UserRoundIcon, WorkflowIcon, WrenchIcon,
   type LucideIcon,
 } from "lucide-react"
 
@@ -17,6 +17,7 @@ const ICONS: Record<string, LucideIcon> = {
   steve_request_approval: ShieldCheckIcon,
   steve_deliver: PackageCheckIcon,
   steve_deliver_file: FileCheckIcon,
+  steve_workflow_run: WorkflowIcon,
   steve_publish: RocketIcon,
   steve_lane_status: ActivityIcon,
   steve_items_search: ListTodoIcon,

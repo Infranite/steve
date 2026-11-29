@@ -123,3 +123,5 @@
 /* Parallel Attempts: the running step's text in dark mode is a literal light blue; it takes the accent's blue so an
  * appearance choice (web/src/themes) reaches it */
 :where(.dark, [data-theme="dark"]) .ui-pac.ui-pac { --ui-pac-running-ink: var(--blue); }
+/* Workflow subtasks keep each child item link visible and clickable even after completion */
+[data-wf-subtasks] .ui-pac[data-steps] .ui-pac__act { opacity: 1; min-width: 0; }

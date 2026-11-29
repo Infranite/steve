@@ -1073,6 +1073,7 @@ impl Tx<'_> {
                 required_specialties: &[],
                 node: node_constraint.as_deref(),
                 required_nodes: required_nodes.as_deref(),
+                excluded_bots: &[],
                 allow_main: true,
             },
             |rt_id| self.c.models().agent_model(ws, rt_id),

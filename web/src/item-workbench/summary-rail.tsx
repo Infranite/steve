@@ -102,7 +102,12 @@ export function CollapsedSummaryRail({
       )}
 
       {wfRun && (
-        <RailSection label={t("views:item.workbench.tabs.workflow")} launch="workflow" onLaunch={onExpandToTab}>
+        <RailSection
+          label={t("views:item.workbench.tabs.workflow")}
+          aside={wfRun.calls.length > 0 ? `${wfRun.calls.filter((c) => c.status === "completed").length}/${wfRun.calls.length}` : undefined}
+          launch="workflow"
+          onLaunch={onExpandToTab}
+        >
           <p className="type-footnote text-muted-foreground">
             {t(`views:item.workbench.workflow.status.${wfRun.status}`)} ·{" "}
             {t("views:item.workbench.workflow.budget", { used: wfRun.cycle_attempts_used, limit: wfRun.cycle_attempts_limit, ver: wfRun.active_script_version })}

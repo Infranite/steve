@@ -560,7 +560,7 @@ async fn bot_tool_pins_are_scoped_bounded_and_follow_enabled_capabilities() {
     );
     let (code, value) = req(&h, "GET", "/bots/dev/tools", None).await;
     assert_eq!(code, 200, "{value}");
-    assert_eq!(value["core"].as_array().unwrap().len(), 8);
+    assert_eq!(value["core"].as_array().unwrap().len(), 9);
     assert_eq!(
         value["pins"],
         json!([{"kind":"tool", "target":"steve_item_read"}])

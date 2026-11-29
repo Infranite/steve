@@ -9,7 +9,7 @@ export default {
   },
   pins: {
     title: "工具加载",
-    note: "8 个核心工具常驻，其余按需发现。常用的可钉住直接加载；钉住不是授权，不改变账号或工具权限。",
+    note: "9 个核心工具常驻，其余按需发现。常用的可钉住直接加载；钉住不是授权，不改变账号或工具权限。",
     retry: "重试",
     builtin: "内置",
     coreTool: "每个会话都会加载的核心工具。",
@@ -36,7 +36,7 @@ export default {
   },
   steve: {
     section: "内置服务器",
-    note: "每个 Bot 都使用 Steve 的 MCP 入口：8 个核心工具和钉住项直接加载，其余按需发现，哪种 harness 都一样。",
+    note: "每个 Bot 都使用 Steve 的 MCP 入口：9 个核心工具和钉住项直接加载，其余按需发现，哪种 harness 都一样。",
     name: "Steve · 内置",
     always: "总是启用",
     meta_other: "{{count}} 个内置工具，可按需发现",
@@ -261,6 +261,7 @@ export default {
     approval: "对外操作前请你批准",
     deliver: "交付，请你验收",
     deliverFile: "把文件或 HTML ZIP 保存到 Hub，返回需登录查看的稳定交付链接",
+    workflowRun: "用脚本工作流把复杂事项拆成可并行的子任务并做独立复核",
     publish: "验收后申请发布（只在配置了发布的项目里）",
     laneStatus: "查看自己的发布进度：在哪一批、等谁批准、失败原因、发布的版本（只读）",
     itemsSearch: "按编号或关键词查找事项",

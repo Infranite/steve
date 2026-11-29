@@ -598,7 +598,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
               ) : sheetTab === "outputs" && i ? (
                 <OutputsWorkbenchPane outs={i.outs} anns={i.anns as RAnnotation[]} onOpenOutput={(o) => setSheetPreview({ o })} />
               ) : sheetTab === "workflow" ? (
-                <WorkflowWorkbenchPane run={wfData?.run ?? null} loading={wfQuery.loading} error={wfQuery.error?.message ?? null} onRetry={() => void wfQuery.reload()} />
+                <WorkflowWorkbenchPane run={wfData?.run ?? null} loading={wfQuery.loading} error={wfQuery.error?.message ?? null} onRetry={() => void wfQuery.reload()} showSubtasks />
               ) : sheetTab === "deps" && i ? (
                 <DepsWorkbenchPane item={i} dependents={dependents} />
               ) : null

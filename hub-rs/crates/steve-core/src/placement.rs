@@ -84,6 +84,8 @@ pub(crate) struct DispatchRequest<'a> {
     pub required_specialties: &'a [String],
     pub node: Option<&'a str>,
     pub required_nodes: Option<&'a [String]>,
+    /// Bot IDs explicitly excluded from selection (e.g. non-review workers during independent review).
+    pub excluded_bots: &'a [String],
     /// Whether the workspace coordinator (`main = true`) is permitted as an explicit choice.
     /// Steve-driven selection (OFFER `SteveSelected`, async dispatch) sets this to `false`.
     pub allow_main: bool,
@@ -397,6 +399,7 @@ pub(crate) fn eligible(
     let mut rejected = Vec::new();
     for bot in bots.into_iter().filter(|b| {
         !b.main
+            && !req.excluded_bots.iter().any(|ex| ex == &b.id)
             && req.team.is_none_or(|t| t.member(&b.id).is_some())
             && req.harness.is_none_or(|rt_id| rt_id == b.harness.as_str())
     }) {
@@ -448,7 +451,7 @@ pub(crate) fn check_bot_with_count(
             rejected: vec![],
         }));
     };
-    if bot.main && !req.allow_main {
+    if (bot.main && !req.allow_main) || req.excluded_bots.iter().any(|ex| ex == &bot.id) {
         return Err(CoreError::Placement(PlacementBlocked {
             reason: Rejection::OutsideTeam,
             rejected: vec![PlacementBlocker {
@@ -553,6 +556,17 @@ pub(crate) fn validate_coordinator(
             .find(|b| b.main)
             .ok_or_else(|| CoreError::Placement(blocked.clone()))?;
         let main_id = main.id.clone();
+        if req.excluded_bots.iter().any(|ex| ex == &main_id) {
+            let mut rejected = blocked.rejected;
+            rejected.push(PlacementBlocker {
+                bot: Some(main_id.into()),
+                reason: Rejection::OutsideTeam,
+            });
+            return Err(CoreError::Placement(PlacementBlocked {
+                reason: Rejection::OutsideTeam,
+                rejected,
+            }));
+        }
         match assess_bot(db, rt, req, main, &[], &default_model)? {
             Ok(eligible_bot) => {
                 eligible_count = Some(eligible_bot.eligible_node_count);
@@ -637,6 +651,7 @@ mod tests {
             required_specialties: &[],
             node: None,
             required_nodes: None,
+            excluded_bots: &[],
             allow_main: false,
         };
         let found = eligible(db, k.rt.as_ref(), &req, |_| None).unwrap();
@@ -765,6 +780,7 @@ mod tests {
             required_specialties: &[],
             node: None,
             required_nodes: None,
+            excluded_bots: &[],
             allow_main: false,
         };
 
@@ -891,6 +907,7 @@ mod tests {
                 required_specialties: &[],
                 node: None,
                 required_nodes: None,
+                excluded_bots: &[],
                 allow_main: false,
             },
             |_| None,
@@ -918,6 +935,7 @@ mod tests {
                 required_specialties: &[],
                 node: None,
                 required_nodes: None,
+                excluded_bots: &[],
                 allow_main: false,
             },
             |_| None,
@@ -979,6 +997,7 @@ mod tests {
             required_specialties: &[],
             node: None,
             required_nodes: None,
+            excluded_bots: &[],
             allow_main: false,
         };
 
@@ -1513,6 +1532,7 @@ mod tests {
                     required_specialties: &[],
                     node: None,
                     required_nodes: None,
+                    excluded_bots: &[],
                     allow_main: false,
                 };
                 let _ = eligible(db, k.rt.as_ref(), &req, |_| None).unwrap();

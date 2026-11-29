@@ -1223,6 +1223,10 @@ mod dependency_text_tests {
 
 /// Maximum UTF-8 scalar characters kept in `ItemWorkflowCall.prompt_preview`.
 const ITEM_WORKFLOW_PROMPT_PREVIEW_CHARS: usize = 160;
+/// Maximum UTF-8 scalar characters kept in `ItemWorkflowCall.result_preview` / `ItemWorkflowRun.result_preview`.
+const ITEM_WORKFLOW_RESULT_PREVIEW_CHARS: usize = 320;
+/// Maximum UTF-8 scalar characters kept in `ItemWorkflowAttempt.child_progress`.
+const ITEM_WORKFLOW_PROGRESS_PREVIEW_CHARS: usize = 200;
 
 fn clip_preview(text: &str, max_chars: usize) -> String {
     let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1234,7 +1238,61 @@ fn clip_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn map_wf_snapshot(snap: steve_core::WfRunSnapshot) -> steve_types::ItemWorkflowRun {
+fn summarize_wf_result_json(raw: &str, max_chars: usize) -> (Option<String>, Option<bool>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        let preview = clip_preview(trimmed, max_chars);
+        return ((!preview.is_empty()).then_some(preview), None);
+    };
+    let approved = val.get("approved").and_then(Value::as_bool);
+    let preview = match &val {
+        Value::Null => None,
+        Value::String(s) => {
+            let p = clip_preview(s, max_chars);
+            (!p.is_empty()).then_some(p)
+        }
+        Value::Object(map) => {
+            let preferred = [
+                "summary",
+                "conclusion",
+                "notes",
+                "reason",
+                "message",
+                "result",
+            ]
+            .into_iter()
+            .find_map(|key| {
+                map.get(key)
+                    .and_then(Value::as_str)
+                    .map(|s| clip_preview(s, max_chars))
+                    .filter(|p| !p.is_empty())
+            });
+            preferred.or_else(|| {
+                if map.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&val)
+                        .ok()
+                        .map(|s| clip_preview(&s, max_chars))
+                        .filter(|p| !p.is_empty())
+                }
+            })
+        }
+        _ => {
+            let p = clip_preview(&val.to_string(), max_chars);
+            (!p.is_empty()).then_some(p)
+        }
+    };
+    (preview, approved)
+}
+
+fn map_wf_snapshot(
+    snap: steve_core::WfRunSnapshot,
+    children: &std::collections::HashMap<String, crate::wire::store::WorkflowChildSummary>,
+) -> steve_types::ItemWorkflowRun {
     use steve_store::workflow_runs as sw;
     use steve_types as st;
 
@@ -1290,52 +1348,78 @@ fn map_wf_snapshot(snap: steve_core::WfRunSnapshot) -> steve_types::ItemWorkflow
     let calls = snap
         .calls
         .into_iter()
-        .map(|c| st::ItemWorkflowCall {
-            id: c.id,
-            phase: c.phase,
-            title: c.title,
-            prompt_preview: clip_preview(&c.prompt, ITEM_WORKFLOW_PROMPT_PREVIEW_CHARS),
-            occurrence: c.occurrence,
-            is_review: c.is_review,
-            mutex_key: c.mutex_key,
-            status: match c.status {
-                sw::WfCallStatus::Queued => st::ItemWorkflowCallStatus::Queued,
-                sw::WfCallStatus::Dispatched => st::ItemWorkflowCallStatus::Dispatched,
-                sw::WfCallStatus::Completed => st::ItemWorkflowCallStatus::Completed,
-                sw::WfCallStatus::Failed => st::ItemWorkflowCallStatus::Failed,
-                sw::WfCallStatus::Cancelled => st::ItemWorkflowCallStatus::Cancelled,
-            },
-            git_head: c.git_head,
-            settled_at_revision: c.settled_at_revision,
-            created_at: c.created_at,
-            updated_at: c.updated_at,
+        .map(|c| {
+            let (result_preview, approved) = c
+                .result_json
+                .as_deref()
+                .map(|raw| summarize_wf_result_json(raw, ITEM_WORKFLOW_RESULT_PREVIEW_CHARS))
+                .unwrap_or((None, None));
+            st::ItemWorkflowCall {
+                id: c.id,
+                phase: c.phase,
+                title: c.title,
+                prompt_preview: clip_preview(&c.prompt, ITEM_WORKFLOW_PROMPT_PREVIEW_CHARS),
+                occurrence: c.occurrence,
+                is_review: c.is_review,
+                mutex_key: c.mutex_key,
+                status: match c.status {
+                    sw::WfCallStatus::Queued => st::ItemWorkflowCallStatus::Queued,
+                    sw::WfCallStatus::Dispatched => st::ItemWorkflowCallStatus::Dispatched,
+                    sw::WfCallStatus::Completed => st::ItemWorkflowCallStatus::Completed,
+                    sw::WfCallStatus::Failed => st::ItemWorkflowCallStatus::Failed,
+                    sw::WfCallStatus::Cancelled => st::ItemWorkflowCallStatus::Cancelled,
+                },
+                result_preview,
+                review_approved: c.is_review.then_some(approved).flatten(),
+                git_head: c.git_head,
+                settled_at_revision: c.settled_at_revision,
+                created_at: c.created_at,
+                updated_at: c.updated_at,
+            }
         })
         .collect();
     let attempts = snap
         .attempts
         .into_iter()
-        .map(|a| st::ItemWorkflowAttempt {
-            id: a.id,
-            call_id: a.call_id,
-            attempt_no: a.attempt_no,
-            child_item_id: a.child_item_id,
-            bot_id: a.bot_id,
-            harness: a.harness,
-            model: a.model,
-            status: match a.status {
-                sw::WfAttemptStatus::Blocked => st::ItemWorkflowAttemptStatus::Blocked,
-                sw::WfAttemptStatus::Dispatched => st::ItemWorkflowAttemptStatus::Dispatched,
-                sw::WfAttemptStatus::Closing => st::ItemWorkflowAttemptStatus::Closing,
-                sw::WfAttemptStatus::Succeeded => st::ItemWorkflowAttemptStatus::Succeeded,
-                sw::WfAttemptStatus::Failed => st::ItemWorkflowAttemptStatus::Failed,
-                sw::WfAttemptStatus::Cancelled => st::ItemWorkflowAttemptStatus::Cancelled,
-            },
-            error_code: a.error_code,
-            error_message: a.error_message,
-            created_at: a.created_at,
-            settled_at: a.settled_at,
+        .map(|a| {
+            let child = a.child_item_id.as_deref().and_then(|cid| children.get(cid));
+            st::ItemWorkflowAttempt {
+                id: a.id,
+                call_id: a.call_id,
+                attempt_no: a.attempt_no,
+                child_item_id: a.child_item_id,
+                child_title: child.map(|ch| ch.title.clone()),
+                child_status: child.map(|ch| ch.status.clone()),
+                child_progress: child
+                    .and_then(|ch| ch.progress.as_deref())
+                    .map(|p| clip_preview(p, ITEM_WORKFLOW_PROGRESS_PREVIEW_CHARS))
+                    .filter(|p| !p.is_empty()),
+                child_plan_done: child.and_then(|ch| ch.plan_done),
+                child_plan_total: child.and_then(|ch| ch.plan_total),
+                bot_id: a.bot_id,
+                harness: a.harness,
+                model: a.model,
+                status: match a.status {
+                    sw::WfAttemptStatus::Blocked => st::ItemWorkflowAttemptStatus::Blocked,
+                    sw::WfAttemptStatus::Dispatched => st::ItemWorkflowAttemptStatus::Dispatched,
+                    sw::WfAttemptStatus::Closing => st::ItemWorkflowAttemptStatus::Closing,
+                    sw::WfAttemptStatus::Succeeded => st::ItemWorkflowAttemptStatus::Succeeded,
+                    sw::WfAttemptStatus::Failed => st::ItemWorkflowAttemptStatus::Failed,
+                    sw::WfAttemptStatus::Cancelled => st::ItemWorkflowAttemptStatus::Cancelled,
+                },
+                error_code: a.error_code,
+                error_message: a.error_message,
+                created_at: a.created_at,
+                settled_at: a.settled_at,
+            }
         })
         .collect();
+    let (run_result_preview, _) = snap
+        .run
+        .result_json
+        .as_deref()
+        .map(|raw| summarize_wf_result_json(raw, ITEM_WORKFLOW_RESULT_PREVIEW_CHARS))
+        .unwrap_or((None, None));
 
     st::ItemWorkflowRun {
         id: snap.run.id,
@@ -1354,6 +1438,7 @@ fn map_wf_snapshot(snap: steve_core::WfRunSnapshot) -> steve_types::ItemWorkflow
         script_versions_limit: snap.script_versions_limit,
         review_gate,
         decision_id: snap.decision_id,
+        result_preview: run_result_preview,
         created_at: snap.run.created_at,
         updated_at: snap.run.updated_at,
         calls,
@@ -1442,10 +1527,10 @@ pub async fn workflow(
 ) -> Result<axum::Json<steve_types::ItemWorkflowResponse>, ApiError> {
     let t0 = std::time::Instant::now();
     own_item(&st, &c.ws, &id).await?;
-    let res = st.domain.item_workflow_snapshot(&id).await;
+    let res = load_workflow_response(&st, &c.ws, &id).await;
     match res {
-        Ok(snap) => {
-            let outcome = if snap.is_some() { "ok" } else { "empty" };
+        Ok(resp) => {
+            let outcome = if resp.run.is_some() { "ok" } else { "empty" };
             metrics::histogram!(
                 "steve_item_workbench_read_seconds",
                 "kind" => "workflow",
@@ -1453,9 +1538,7 @@ pub async fn workflow(
                 "status" => outcome
             )
             .record(t0.elapsed().as_secs_f64());
-            Ok(axum::Json(steve_types::ItemWorkflowResponse {
-                run: snap.map(map_wf_snapshot),
-            }))
+            Ok(axum::Json(resp))
         }
         Err(e) => {
             metrics::histogram!(
@@ -1465,9 +1548,34 @@ pub async fn workflow(
                 "status" => "error"
             )
             .record(t0.elapsed().as_secs_f64());
-            Err(e.into())
+            Err(e)
         }
     }
+}
+
+async fn load_workflow_response(
+    st: &AppState,
+    ws: &str,
+    id: &str,
+) -> Result<steve_types::ItemWorkflowResponse, ApiError> {
+    let Some(snap) = st.domain.item_workflow_snapshot(id).await? else {
+        return Ok(steve_types::ItemWorkflowResponse { run: None });
+    };
+    let child_ids: Vec<String> = snap
+        .attempts
+        .iter()
+        .filter_map(|a| a.child_item_id.clone())
+        .collect();
+    let children = if child_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        let ws = ws.to_string();
+        st.read(move |r| Ok(r.workflow_child_summaries(&ws, &child_ids)?))
+            .await?
+    };
+    Ok(steve_types::ItemWorkflowResponse {
+        run: Some(map_wf_snapshot(snap, &children)),
+    })
 }
 
 pub async fn git(

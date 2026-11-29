@@ -52,6 +52,7 @@ import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
 import { ClosedItemCycleComposer, MuseItemStage } from "@/item-workbench/muse-stage"
 import { recallItemScroll, rememberItemScroll } from "@/item-workbench/scroll-memory"
 import { useDesktopLayout, useItemGit, useItemWorkflow, useWorkbenchState, type ComposerRefAttachment } from "@/item-workbench/state"
+import { WorkflowSubtasks } from "@/item-workbench/workflow-subtasks"
 import { ItemPeopleProp } from "@/people/item-people"
 import { QueuedComment, queuedComments, queueNote, QueueStrip } from "@/queue"
 import { homeTilde } from "@/lib/path"
@@ -487,7 +488,7 @@ function ItemProperties({
             {dependents.length > 0 && <Prop label={t("views:item.propDependents")}><div className="flex flex-col gap-1 pt-1">{dependents.map((x) => <a key={x.id} href={"#/items/" + x.id} className="flex items-center gap-2 hover:underline"><StatusDot s={x.st} /><span className="flex min-w-0 items-baseline gap-1.5"><ItemNo id={x.id} /><span className="truncate">{x.t}</span></span></a>)}</div></Prop>}
             {i.cwd && <Prop label={t("views:item.propCwd")}><span className="block break-all pt-1 type-code text-muted-foreground" data-cwd>{homeTilde(i.cwd)}</span></Prop>}
             {i.branch && <Prop label={t("views:item.propBranch")}><span className="block break-all pt-1 type-code" data-branch>{i.branch}</span></Prop>}
-            <Prop label={t("views:item.propSource")}><span className="block pt-1">{i.parent?.item ? <a href={"#/items/" + i.parent.item} className="hover:underline">{t("views:item.forkedFrom", { id: i.parent.item })}</a> : i.src[1] === "chat" ? <a href="#/" className="hover:underline">{t("views:item.fromChat")}</a> : i.src[0]}</span>
+            <Prop label={t("views:item.propSource")}><span className="block pt-1">{i.parent?.item ? <a href={"#/items/" + i.parent.item} className="hover:underline">{t(i.src[1] === "script" || i.src[0] === "workflow" ? "views:item.workflowChildOf" : "views:item.forkedFrom", { id: i.parent.item })}</a> : i.src[1] === "chat" ? <a href="#/" className="hover:underline">{t("views:item.fromChat")}</a> : i.src[0]}</span>
               {itemThread(i.id) && <label className="mt-1.5 flex items-center gap-2 pl-0.5 type-footnote text-muted-foreground" data-thread-follow><Switch size="sm" checked={!itemThread(i.id)!.follow} onCheckedChange={(v) => void threadFollow(i.id, !v)} />{t("views:item.noFollow")}</label>}</Prop>
           </dl>
         </CollapsibleContent>
@@ -917,7 +918,19 @@ export function ItemView({ id }: { id: string }) {
       toolbar={desktop ? quick(false) : undefined}
       toolbarTop
       footer={footerNode}
-      sub={<Meta><button type="button" className="font-mono tabular-nums hover:text-foreground" title={t("views:item.copyId")} data-copy-id onClick={async () => { const res = await copyText(i.id); if (!res.ok) { console.warn("item id copy failed", res.error); toast(t("common:action.copyFailed")); return } toast(t("views:item.idCopied", { id: i.id })) }}>{i.id}</button>{i.star && <StarIcon className="size-3 fill-current" aria-label={t("views:item.starred")} data-starred />}<ProjectChip id={i.project} /><span>{t("views:item.updated", { time: i.up })}</span></Meta>}
+      sub={
+        <Meta>
+          <button type="button" className="font-mono tabular-nums hover:text-foreground" title={t("views:item.copyId")} data-copy-id onClick={async () => { const res = await copyText(i.id); if (!res.ok) { console.warn("item id copy failed", res.error); toast(t("common:action.copyFailed")); return } toast(t("views:item.idCopied", { id: i.id })) }}>{i.id}</button>
+          {i.parent?.item && (
+            <a href={"#/items/" + i.parent.item} className="inline-flex items-center gap-1 hover:text-foreground hover:underline" data-parent-item={i.parent.item}>
+              {t(i.src[1] === "script" || i.src[0] === "workflow" ? "views:item.workflowChildOf" : "views:item.parentItem", { id: i.parent.item })}
+            </a>
+          )}
+          {i.star && <StarIcon className="size-3 fill-current" aria-label={t("views:item.starred")} data-starred />}
+          <ProjectChip id={i.project} />
+          <span>{t("views:item.updated", { time: i.up })}</span>
+        </Meta>
+      }
     >
       {i.arch && <div className="mb-6 flex items-center gap-3 rounded-xl bg-muted/60 px-4 py-2.5 type-callout" data-arch-banner><ArchiveIcon className="size-4 text-muted-foreground" /><span className="flex-1">{t("views:item.archived")}</span><Button size="sm" variant="ghost" onClick={() => archive([i.id], false)}>{t("views:item.restore")}</Button></div>}
 
@@ -976,6 +989,12 @@ export function ItemView({ id }: { id: string }) {
             hoverDone={hoverDone}
             phone={!desktop}
           />
+          {wfData?.run && wfData.run.calls.length > 0 && (
+            <WorkflowSubtasks
+              run={wfData.run}
+              onOpenWorkflow={() => (desktop ? wb.focusPinnedTab("workflow") : setMobileTab("workflow"))}
+            />
+          )}
           <section className="flex flex-col gap-3" data-item-blockers={work.blockers.map((b) => b.kind).join(" ")} data-item-closing-waits={work.waiting.join(" ")}>
             <div className="anim-in flex flex-col" data-worklog>
               {virtualizeWorklog
