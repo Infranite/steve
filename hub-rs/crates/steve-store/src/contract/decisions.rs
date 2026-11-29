@@ -103,7 +103,7 @@ pub fn delivery_summary(c: &mut impl Read, item: &str) -> Result<Option<String>>
     )
 }
 
-const COLUMNS: [&str; 24] = [
+pub(crate) const COLUMNS: [&str; 24] = [
     "id",
     "workspace_id",
     "kind",
@@ -129,7 +129,7 @@ const COLUMNS: [&str; 24] = [
     "wait_on_timeout",
     "resolved_by",
 ];
-fn decode(r: &Row<'_>) -> Result<Decision> {
+pub(crate) fn decode(r: &Row<'_>) -> Result<Decision> {
     let wait = crate::wait_repo::decode_contract(r.get(19)?, r.get(20)?, r.get(21)?, r.get(22)?)?;
     Ok(Decision {
         id: r.get(0)?,

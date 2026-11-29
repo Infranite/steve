@@ -41,6 +41,7 @@ mod contacts;
 pub mod core_fixture;
 pub mod core_usage;
 pub mod decisions;
+pub mod delegated_approval;
 mod digest_notes;
 pub mod feishu_registration;
 pub mod files;

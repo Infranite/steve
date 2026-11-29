@@ -221,6 +221,8 @@ mod tests {
             .unwrap();
 
         let s_claude = seed_session(&store, "claude", "claude-code", "ask");
+        let s_kimi = seed_session(&store, "kimi", "kimi-code", "ask");
+        let s_pi = seed_session(&store, "pi", "pi", "ask");
         let s_agy = seed_session(&store, "agy", "antigravity", "ask");
         let s_opencode = seed_session(&store, "opencode", "opencode", "ask");
         let s_plan = seed_session(&store, "plan", "claude-code", "plan");
@@ -249,6 +251,16 @@ mod tests {
             (d.mode, d.policy_supported, d.native_id.as_deref()),
             (PermissionMode::Auto, true, Some("auto"))
         );
+        let d = modes.desired(&store, &s_kimi).unwrap().unwrap();
+        assert_eq!(
+            (d.mode, d.policy_supported, d.native_id.as_deref()),
+            (PermissionMode::Auto, true, Some("yolo"))
+        );
+        let d = modes.desired(&store, &s_pi).unwrap().unwrap();
+        assert_eq!(
+            (d.mode, d.policy_supported, d.native_id.as_deref()),
+            (PermissionMode::Ask, false, None)
+        );
         let d = modes.desired(&store, &s_opencode).unwrap().unwrap();
         assert_eq!(
             (d.mode, d.policy_supported, d.native_id.as_deref()),
@@ -258,12 +270,22 @@ mod tests {
         assert_eq!(d.mode, PermissionMode::Plan);
         assert!(modes.desired(&store, &s_ro).unwrap().is_none());
 
-        // FullAccess: modes.full_access and mode_args.full_access both work; opencode unsupported; plan stays Plan
+        // FullAccess: modes.full_access and mode_args.full_access both work; pi (ask-bot) and opencode are unsupported; plan stays Plan
         set_policy(&store, &owner, ApprovalMode::FullAccess);
         let d = modes.desired(&store, &s_claude).unwrap().unwrap();
         assert_eq!(
             (d.mode, d.policy_supported, d.native_id.as_deref()),
             (PermissionMode::FullAccess, true, Some("bypassPermissions"))
+        );
+        let d = modes.desired(&store, &s_kimi).unwrap().unwrap();
+        assert_eq!(
+            (d.mode, d.policy_supported, d.native_id.as_deref()),
+            (PermissionMode::FullAccess, true, Some("auto"))
+        );
+        let d = modes.desired(&store, &s_pi).unwrap().unwrap();
+        assert_eq!(
+            (d.mode, d.policy_supported, d.native_id.as_deref()),
+            (PermissionMode::Ask, false, None)
         );
         let d = modes.desired(&store, &s_agy).unwrap().unwrap();
         assert_eq!(

@@ -10,21 +10,53 @@ const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5197"
 const HARNESSES = [
   { id: "claude-code", name: "Claude Code", ready: true, auto: true, auto_mode: "auto", full_access: true, full_access_mode: "bypassPermissions", nested_sandbox: true },
   { id: "codex", name: "Codex", ready: true, auto: true, auto_mode: "agent", full_access: true, full_access_mode: "agent-full-access", nested_sandbox: false },
+  { id: "kimi-code", name: "Kimi Code", ready: true, auto: true, auto_mode: "yolo", full_access: true, full_access_mode: "auto", nested_sandbox: true },
+  { id: "pi", name: "Pi", ready: true, auto: false, auto_mode: null, full_access: true, full_access_mode: null, nested_sandbox: true },
   { id: "opencode", name: "OpenCode", ready: true, auto: false, auto_mode: null, full_access: false, full_access_mode: null, nested_sandbox: true },
 ]
 const UNCONFINED = ["Codex", "Custom Box"]
 
 const errors = []
 
-async function openWorkspace({ lang = "zh-CN", editable = true } = {}) {
+async function openWorkspace({ lang = "zh-CN", editable = true, breakerTripped = false } = {}) {
   const page = await browser.newPage({ locale: lang, viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" })
   page.on("pageerror", (e) => errors.push(e.message))
   const puts = []
+  const delegatedPuts = []
+  let breakerResets = 0
   let state = {
     policy: { mode: "ask", revision: 0, actor: null },
     editable,
     harnesses: HARNESSES,
     unconfined_harnesses: UNCONFINED,
+  }
+  let delegatedState = {
+    policy: {
+      enabled: false,
+      min_confidence_pct: 80,
+      categories: { tool_call: true, question: true, action: false, stall: true, acceptance: true },
+      revision: 0,
+      actor: null,
+    },
+    editable,
+    breaker: breakerTripped
+      ? { tripped: true, consecutive_errors: 3, limit: 3, last_error: "gateway timeout", tripped_at: 1000 }
+      : { tripped: false, consecutive_errors: 0, limit: 3, last_error: null, tripped_at: null },
+    stats: { approved: 1, rejected: 0, escalated: 1, blocked_red_line: 1, errors: breakerTripped ? 3 : 0 },
+    recent: [
+      {
+        decision_id: "dec_sample",
+        item_id: "ST-1",
+        category: "tool_call",
+        outcome: "approved",
+        choice: "allow_once",
+        confidence_pct: 92,
+        reason: "safe local cargo test",
+        rule_code: null,
+        model: "smart-model",
+        created_at: 1000,
+      },
+    ],
   }
   await page.addInitScript((l) => localStorage.setItem("steve-lang", l), lang)
   await page.route((u) => u.pathname.startsWith("/api/"), async (route) => {
@@ -42,35 +74,85 @@ async function openWorkspace({ lang = "zh-CN", editable = true } = {}) {
       state = { ...state, policy: { mode: body.mode, revision: state.policy.revision + 1, actor: "owner" } }
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(state) })
     }
+    if (u.pathname === "/api/permission-policy/delegated" && req.method() === "GET") {
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(delegatedState) })
+    }
+    if (u.pathname === "/api/permission-policy/delegated" && req.method() === "PUT") {
+      const body = JSON.parse(req.postData() || "{}")
+      delegatedPuts.push(body)
+      delegatedState = {
+        ...delegatedState,
+        policy: {
+          enabled: body.enabled,
+          min_confidence_pct: body.min_confidence_pct,
+          categories: body.categories,
+          revision: delegatedState.policy.revision + 1,
+          actor: "owner",
+        },
+      }
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(delegatedState) })
+    }
+    if (u.pathname === "/api/permission-policy/delegated/reset-breaker" && req.method() === "POST") {
+      breakerResets += 1
+      delegatedState = {
+        ...delegatedState,
+        breaker: { tripped: false, consecutive_errors: 0, limit: 3, last_error: null, tripped_at: null },
+      }
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(delegatedState) })
+    }
     return route.fulfill({ status: 200, contentType: "application/json", body: "{}" })
   })
   await page.goto(base + "/test/fixtures/settings-panes.html#/settings/workspace")
   await page.locator('[data-permission-policy]').waitFor()
-  return { page, puts }
+  await page.locator('[data-delegated-approval]').waitFor()
+  return { page, puts, delegatedPuts, getBreakerResets: () => breakerResets }
 }
 
 try {
   // 1. zh-CN owner flow: Ask -> Auto -> Full access (Cancel does not write, Confirm writes confirmed: true)
   {
-    const { page, puts } = await openWorkspace({ lang: "zh-CN", editable: true })
+    const { page, puts, delegatedPuts } = await openWorkspace({ lang: "zh-CN", editable: true })
     const group = page.locator('[data-choices="permission-policy"]')
     assert.equal(await group.locator('[data-choice="ask"]').getAttribute("aria-checked"), "true")
 
-    // Discovered harnesses matrix shows Auto & Full access capabilities and outside-sandbox tag
+    // Discovered harnesses matrix shows Auto & Full access capabilities (including Kimi Code and Pi) and outside-sandbox tag
     const table = page.locator("[data-permission-harnesses]")
     await table.waitFor()
     assert.equal(await table.locator('[data-permission-harness="claude-code"] [data-harness-auto]').getAttribute("data-harness-auto"), "yes")
+    assert.equal(await table.locator('[data-permission-harness="kimi-code"] [data-harness-auto]').getAttribute("data-harness-auto"), "yes")
+    assert.equal(await table.locator('[data-permission-harness="kimi-code"] [data-harness-full-access]').getAttribute("data-harness-full-access"), "yes")
+    assert.equal(await table.locator('[data-permission-harness="pi"] [data-harness-auto]').getAttribute("data-harness-auto"), "no")
+    assert.equal(await table.locator('[data-permission-harness="pi"] [data-harness-full-access]').getAttribute("data-harness-full-access"), "yes")
     assert.equal(await table.locator('[data-permission-harness="opencode"] [data-harness-auto]').getAttribute("data-harness-auto"), "no")
     assert.equal(await table.locator('[data-permission-harness="opencode"] [data-harness-full-access]').getAttribute("data-harness-full-access"), "no")
     assert.equal(await table.locator('[data-permission-harness="codex"] [data-outside-sandbox]').count(), 1)
 
-    // No YOLO text anywhere on screen
-    assert.doesNotMatch(await page.locator('[data-settings-pane="workspace"]').innerText(), /\byolo\b/i)
+    // Honest Layer 2 copy & default `action: false`
+    const delegatedBox = page.locator('[data-delegated-approval]')
+    assert.doesNotMatch(await group.innerText(), /\byolo\b/i)
+    assert.doesNotMatch(await delegatedBox.innerText(), /\byolo\b/i)
+    assert.equal(await page.locator('[data-delegated-category="action"]').isChecked(), false)
+    assert.match(await delegatedBox.innerText(), /永不自动批准/)
+    assert.match(await delegatedBox.innerText(), /结构化只读\/搜索/)
 
     // Switch Ask -> Auto directly without confirmation dialog
     await group.locator('[data-choice="auto"]').click()
     await page.waitForFunction(() => document.querySelector('[data-permission-policy]')?.getAttribute('data-permission-policy') === 'auto')
     assert.deepEqual(puts, [{ mode: "auto", revision: 0 }])
+
+    // Layer 2 Delegated approval: enable toggle, toggle acceptance category, change confidence threshold
+    await page.locator('[data-delegated-toggle]').click()
+    await page.waitForFunction(() => document.querySelector('[data-delegated-approval]')?.getAttribute('data-delegated-approval') === 'enabled')
+    assert.equal(delegatedPuts[0].enabled, true)
+
+    await page.locator('[data-delegated-category="acceptance"]').click()
+    await page.waitForFunction(() => document.querySelector('[data-delegated-category="acceptance"]')?.checked === false)
+    assert.equal(delegatedPuts[1].categories.acceptance, false)
+
+    await page.locator('[data-delegated-threshold]').click()
+    await page.getByRole("option", { name: "90%" }).click()
+    await page.waitForFunction(() => (document.querySelector('[data-delegated-threshold]')?.textContent || "").includes("90%"))
+    assert.equal(delegatedPuts[2].min_confidence_pct, 90)
 
     // Click Full access -> risk dialog MUST appear and NO PUT sent yet
     await group.locator('[data-choice="full_access"]').click()
@@ -123,12 +205,22 @@ try {
     await page.close()
   }
 
-  // 3. Non-owner cannot change permission level
+  // 3. Tripped breaker reset and non-owner disabled controls
   {
-    const { page, puts } = await openWorkspace({ lang: "zh-CN", editable: false })
+    const { page, getBreakerResets } = await openWorkspace({ lang: "zh-CN", editable: true, breakerTripped: true })
+    await page.locator('[data-delegated-breaker="tripped"]').waitFor()
+    await page.locator('[data-delegated-reset-breaker]').click()
+    await page.locator('[data-delegated-breaker="tripped"]').waitFor({ state: "hidden" })
+    assert.equal(getBreakerResets(), 1)
+    await page.close()
+  }
+  {
+    const { page, puts, delegatedPuts } = await openWorkspace({ lang: "zh-CN", editable: false })
     const autoBtn = page.locator('[data-choices="permission-policy"] [data-choice="auto"]')
     assert.equal(await autoBtn.isDisabled(), true, "non-owner control is disabled")
+    assert.equal(await page.locator('[data-delegated-toggle]').isDisabled(), true, "non-owner delegated toggle is disabled")
     assert.equal(puts.length, 0)
+    assert.equal(delegatedPuts.length, 0)
     await page.close()
   }
 

@@ -1380,4 +1380,29 @@ pub(super) fn describe() {
         Count,
         "Current entries in each bounded in-process window cache. Labels: cache (attention, feed)."
     );
+    describe_counter!(
+        "steve_delegated_approval_evaluations_total",
+        Count,
+        "Layer 2 delegated approval evaluations by category and outcome. Labels: category, outcome (approved, rejected, escalated, blocked_red_line, error)."
+    );
+    describe_histogram!(
+        "steve_delegated_approval_latency_seconds",
+        Seconds,
+        "Latency of Layer 2 delegated approval model evaluations. Labels: category."
+    );
+    describe_counter!(
+        "steve_delegated_approval_breaker_trips_total",
+        Count,
+        "Number of times the delegated approval consecutive-error circuit breaker tripped."
+    );
+    describe_counter!(
+        "steve_delegated_approval_storage_errors_total",
+        Count,
+        "Number of delegated approval local store write failures triggering per-workspace backoff pause."
+    );
+    describe_counter!(
+        "steve_delegated_approval_policy_updates_total",
+        Count,
+        "Owner updates to workspace delegated approval policy. Labels: enabled (true, false)."
+    );
 }

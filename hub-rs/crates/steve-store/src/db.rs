@@ -314,6 +314,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/149.sql"),
     // 150: sink Bot.default_project into workspace-scoped bot_workspaces (#582).
     include_str!("../migrations/150.sql"),
+    // 151: workspace-scoped delegated approval policy, breaker, and single-attempt ledger.
+    include_str!("../migrations/151.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

@@ -1,0 +1,1 @@
+{"type":"delegated_approval_policy","policy":{"enabled":false,"min_confidence_pct":80,"categories":{"tool_call":true,"question":true,"action":false,"stall":true,"acceptance":true},"revision":0,"actor":null}}

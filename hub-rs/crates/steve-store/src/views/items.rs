@@ -158,7 +158,7 @@ fn row(r: &Row<'_>) -> Result<ItemView> {
             by: match acceptance.as_deref() {
                 Some("owner") => ClosedBy::Owner,
                 Some("human" | "waived") => ClosedBy::Acceptance,
-                Some("automatic") => ClosedBy::Rule,
+                Some("automatic" | "delegated") => ClosedBy::Rule,
                 _ => ClosedBy::Unknown,
             },
         },

@@ -78,7 +78,8 @@ pub(super) fn target(e: &DomainEvent) -> Dirty<'_> {
             | AutomationEvent::Calendar { .. } => Dirty::None,
         },
         DomainEvent::Autonomy(e) => match e {
-            AutonomyEvent::ApprovalPolicy { .. } => Dirty::None,
+            AutonomyEvent::ApprovalPolicy { .. }
+            | AutonomyEvent::DelegatedApprovalPolicy { .. } => Dirty::None,
         },
         DomainEvent::Stats(e) => match e {
             StatsEvent::Stats { .. } => Dirty::None,

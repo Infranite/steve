@@ -572,7 +572,7 @@ impl EventCapability {
             "device" | "node" | "client" | "release.hold" | "local_node.updating" => {
                 Ok(Self::Devices)
             }
-            "approval_policy" => Ok(Self::Autonomy),
+            "approval_policy" | "delegated_approval_policy" => Ok(Self::Autonomy),
             "stats" => Ok(Self::Stats),
             _ => Err(EventTypeRefusal::Unknown),
         }

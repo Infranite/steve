@@ -272,6 +272,43 @@ export default {
       "allowed": "允许",
       "rejected": "拒绝",
       "unknown": "未知"
+    },
+    "delegated": {
+      "title": "替我审批",
+      "subtitle": "在 harness 原生权限之后担任第 2 层评审：仅对到达「待我决定」且不在硬红线内的打开卡片做单次低成本评审。",
+      "toggleLabel": "启用替我审批",
+      "toggleDesc": "保持工作空间权限档位控制 harness 原生能力；仅处理仍上浮到待我决定的已勾选类别，低置信度一律交回主人。",
+      "ownerOnly": "仅工作空间主人可修改或复位熔断。",
+      "statusOn": "运行中",
+      "statusOff": "已关闭",
+      "statusTripped": "已熔断",
+      "thresholdLabel": "最低自动执行置信度",
+      "thresholdOption": "{{pct}}%",
+      "thresholdHint": "低于该阈值将标为待主人决定，绝不盲猜放行。",
+      "categoriesLabel": "允许评审的决策类别",
+      "categories": {
+        "tool_call": { "name": "工具权限请求", "desc": "在 Ask / Auto 模式下仍到达 Steve 的结构化只读/搜索权限卡（仅 Read、Search、只读白名单命令及只读检索工具；写入、删除、移动、外网请求及外部工具一律交还主人）。" },
+        "question": { "name": "Agent 提问", "desc": "仅当主人明确写下的事项目标可直接确定非设计类二元或澄清回答时代答；多选、方案取舍、缺少目标或需本人扫码登录验证时一律交还主人。" },
+        "action": { "name": "动作确认", "desc": "动作确认卡默认关闭且永不自动批准；即使勾选，第 2 层也仅能在明显越权时代为拒绝，否则一律交还主人。" },
+        "stall": { "name": "停滞续跑", "desc": "已确认停滞的会话决定继续推进或丢弃挂起回合。" },
+        "acceptance": { "name": "自动验收", "desc": "全部检查通过且无未完成步骤时复核是否 pass 或返工；替我审批通过的验收会如实记为代批（delegated），而非主人亲验；缺少或未通过检查时交还主人。" }
+      },
+      "redLinesTitle": "不可关闭的硬红线",
+      "redLinesSummary": "动作确认批准、非只读白名单工具调用、多选/设计取舍提问、缺失目标、本人扫码/登录/OTP 验证、.steve 与凭据路径、破坏性或超长截断命令、以及缺少/未通过检查的验收卡一律交还主人，绝不自动批准。",
+      "breakerTitle": "连续失败已触发保护性熔断（{{errors}}/{{limit}} 次）",
+      "breakerDesc": "已暂停所有自动审批，全部卡片直接留给主人决定。请检查模型配置后手动复位。{{error}}",
+      "resetBreaker": "复位熔断",
+      "statsSummary": "已批准 {{approved}} · 已拒绝/返工 {{rejected}} · 已转交 {{escalated}} · 红线拦截 {{blocked}} · 失败 {{errors}}",
+      "recentTitle": "最近评审记录",
+      "recentEmpty": "暂无替我审批记录。",
+      "confidence": "{{pct}}% 置信度",
+      "outcomes": {
+        "approved": "已批准",
+        "rejected": "已拒绝",
+        "escalated": "交还主人",
+        "blocked_red_line": "红线拦截",
+        "error": "评审失败"
+      }
     }
   },
 

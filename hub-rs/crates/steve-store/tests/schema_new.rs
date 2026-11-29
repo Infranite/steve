@@ -951,6 +951,329 @@ fn approval_policy_is_an_owner_cas_and_only_emits_changes() {
 }
 
 #[test]
+fn delegated_approval_policy_breaker_and_ledger_contracts() {
+    use steve_types::{
+        DELEGATED_APPROVAL_ACTOR, DelegatedApprovalCategories, DelegatedApprovalCategory,
+        DelegatedApprovalOutcome, DelegatedApprovalRecord, DelegatedApprovalStats,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (bus, mut receiver) = tokio::sync::broadcast::channel::<steve_types::BusEvent>(16);
+    let store = Store::open(dir.path().join("delegated.sqlite3"), bus).unwrap();
+    store.ensure_workspace().unwrap();
+    store
+        .fixture_write(|c| {
+            c.execute_batch(
+                "INSERT INTO users(id,workspace_id,subject,name,role,created)
+                   VALUES ('o','default','o','Owner','owner',1),('m','default','m','Member','member',1);
+                 INSERT INTO workspace_members VALUES ('default','o','owner',1),('default','m','member',1);
+                 INSERT INTO decisions(id,workspace_id,kind,subject_type,subject_id,question,options,status,requested_by,created)
+                   VALUES ('dec_1','default','approve','tool_call','tc_1','Run cargo test?', '[\"allow_once\",\"reject_once\"]', 'open', 'bot_1', 10),
+                          ('dec_2','default','ask','question','q_1','Continue?', '[\"yes\",\"no\"]', 'open', 'bot_1', 20);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    while receiver.try_recv().is_ok() {}
+
+    let cats = DelegatedApprovalCategories {
+        tool_call: true,
+        question: false,
+        action: false,
+        stall: true,
+        acceptance: false,
+    };
+    // Non-owner and out-of-range confidence are rejected.
+    assert!(matches!(
+        store.write(|w| steve_store::delegated_approval::set_policy(
+            w,
+            "default",
+            "m",
+            0,
+            true,
+            80,
+            cats.clone(),
+            100,
+        )),
+        Err(steve_store::StoreError::Rejected(_))
+    ));
+    assert!(matches!(
+        store.write(|w| steve_store::delegated_approval::set_policy(
+            w,
+            "default",
+            "o",
+            0,
+            true,
+            49,
+            cats.clone(),
+            100,
+        )),
+        Err(steve_store::StoreError::Rejected(_))
+    ));
+
+    // Owner CAS updates and emits DelegatedApprovalPolicy.
+    let p1 = store
+        .write(|w| {
+            steve_store::delegated_approval::set_policy(
+                w,
+                "default",
+                "o",
+                0,
+                true,
+                85,
+                cats.clone(),
+                100,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        (p1.enabled, p1.min_confidence_pct, p1.revision),
+        (true, 85, 1)
+    );
+    assert_eq!(
+        store
+            .read(|r| steve_store::delegated_approval::enabled_workspaces(r))
+            .unwrap(),
+        vec!["default".to_string()]
+    );
+    assert!(matches!(
+        store.write(|w| steve_store::delegated_approval::set_policy(
+            w,
+            "default",
+            "o",
+            0,
+            false,
+            85,
+            cats.clone(),
+            101
+        )),
+        Err(steve_store::StoreError::Conflict(_))
+    ));
+    let mut emitted = Vec::new();
+    while let Ok(ev) = receiver.try_recv() {
+        let v = serde_json::to_value(ev).unwrap();
+        if v["type"] == "delegated_approval_policy" {
+            emitted.push(v["policy"]["revision"].as_i64().unwrap());
+        }
+    }
+    assert_eq!(emitted, [1]);
+
+    // Single-attempt ledger prevents re-evaluation of the same decision_id, and deleting a
+    // decision row preserves the audit ledger (no ON DELETE CASCADE on decision_id).
+    let rec = DelegatedApprovalRecord {
+        decision_id: "dec_1".into(),
+        item_id: None,
+        category: DelegatedApprovalCategory::ToolCall,
+        outcome: DelegatedApprovalOutcome::Approved,
+        choice: Some("allow_once".into()),
+        confidence_pct: Some(92),
+        reason: "safe local test".into(),
+        rule_code: None,
+        model: Some("test-model".into()),
+        created_at: 200,
+    };
+    assert!(
+        store
+            .write(|w| steve_store::delegated_approval::record_attempt(w, "default", &rec))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .write(|w| steve_store::delegated_approval::record_attempt(w, "default", &rec))
+            .unwrap()
+    );
+    // dec_2 is `question`, which is disabled in `cats`, so candidates returns empty instead of
+    // wasting batch slots on disabled/unsupported/unready cards.
+    let cands_disabled = store
+        .read(|r| steve_store::delegated_approval::candidates(r, "default", &cats, 200, 10))
+        .unwrap();
+    assert!(cands_disabled.is_empty());
+
+    // Delete dec_1 and verify its audit record remains intact.
+    store
+        .fixture_write(|c| {
+            c.execute("DELETE FROM decisions WHERE id = 'dec_1'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let stats = store
+        .read(|r| steve_store::delegated_approval::stats(r, "default"))
+        .unwrap();
+    assert_eq!(
+        stats,
+        DelegatedApprovalStats {
+            approved: 1,
+            rejected: 0,
+            escalated: 0,
+            blocked_red_line: 0,
+            errors: 0,
+        }
+    );
+    let recent = store
+        .read(|r| steve_store::delegated_approval::recent(r, "default", 10))
+        .unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].decision_id, "dec_1");
+
+    // Starvation check: seed 15 older unsupported/disabled/unready cards before a newer eligible
+    // question card; a limit=10 candidates query with question enabled must return the eligible card.
+    store
+        .fixture_write(|c| {
+            for idx in 1..=12 {
+                c.execute(
+                    "INSERT INTO decisions(id,workspace_id,kind,subject_type,subject_id,question,options,status,requested_by,created)
+                     VALUES (?1,'default','ask','design_decision',?2,'Approve design?','[\"implement\"]','open','bot_1',?3)",
+                    rusqlite::params![format!("dec_old_{idx}"), format!("dd_{idx}"), idx],
+                )?;
+            }
+            // Unready tool_call (no runtime_permissions row) + disabled action card.
+            c.execute_batch(
+                "INSERT INTO decisions(id,workspace_id,kind,subject_type,subject_id,question,options,status,requested_by,created)
+                   VALUES ('dec_unready_tc','default','approve','tool_call','tc_unready','Run?', '[\"allow_once\"]','open','bot_1',13),
+                          ('dec_disabled_act','default','approve','action','act_1','Proceed?', '[\"yes\",\"no\"]','open','bot_1',14),
+                          ('dec_eligible_q','default','ask','question','q_eligible','Pick?', '[\"yes\",\"no\"]','open','bot_1',25);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut cats_q = cats.clone();
+    cats_q.question = true;
+    let cands_q = store
+        .read(|r| steve_store::delegated_approval::candidates(r, "default", &cats_q, 200, 10))
+        .unwrap();
+    assert_eq!(
+        cands_q.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        vec!["dec_2", "dec_eligible_q"]
+    );
+
+    // commit_settlement_in enforces live policy/category/threshold/breaker atomically.
+    let q_rec = DelegatedApprovalRecord {
+        decision_id: "dec_eligible_q".into(),
+        item_id: None,
+        category: DelegatedApprovalCategory::Question,
+        outcome: DelegatedApprovalOutcome::Approved,
+        choice: Some("yes".into()),
+        confidence_pct: Some(80),
+        reason: "goal answered".into(),
+        rule_code: None,
+        model: Some("test-model".into()),
+        created_at: 210,
+    };
+    // Question is disabled in current stored `p1` (rev 1) -> Conflict.
+    assert!(matches!(
+        store.write(|w| steve_store::delegated_approval::commit_settlement_in(
+            w,
+            "default",
+            DelegatedApprovalCategory::Question,
+            &q_rec
+        )),
+        Err(steve_store::StoreError::Conflict(_))
+    ));
+    // Enable question with threshold 85 -> confidence 80 still conflicts.
+    store
+        .write(|w| {
+            steve_store::delegated_approval::set_policy(
+                w,
+                "default",
+                "o",
+                1,
+                true,
+                85,
+                cats_q.clone(),
+                215,
+            )
+        })
+        .unwrap();
+    assert!(matches!(
+        store.write(|w| steve_store::delegated_approval::commit_settlement_in(
+            w,
+            "default",
+            DelegatedApprovalCategory::Question,
+            &q_rec
+        )),
+        Err(steve_store::StoreError::Conflict(_))
+    ));
+    // Confidence 90 >= 85 commits and clears transient errors.
+    let q_rec_hi = DelegatedApprovalRecord {
+        confidence_pct: Some(90),
+        ..q_rec.clone()
+    };
+    store
+        .write(|w| {
+            steve_store::delegated_approval::commit_settlement_in(
+                w,
+                "default",
+                DelegatedApprovalCategory::Question,
+                &q_rec_hi,
+            )
+        })
+        .unwrap();
+    // Duplicate commit on same decision_id conflicts.
+    assert!(matches!(
+        store.write(|w| steve_store::delegated_approval::commit_settlement_in(
+            w,
+            "default",
+            DelegatedApprovalCategory::Question,
+            &q_rec_hi
+        )),
+        Err(steve_store::StoreError::Conflict(_))
+    ));
+
+    // Consecutive errors trip the breaker on error #3, clear_errors never resets a tripped breaker,
+    // and only the owner can reset it.
+    let b1 = store
+        .write(|w| steve_store::delegated_approval::record_error(w, "default", "timeout", 300))
+        .unwrap();
+    assert!(!b1.tripped && b1.consecutive_errors == 1);
+    store
+        .write(|w| steve_store::delegated_approval::clear_errors(w, "default", 301))
+        .unwrap();
+    assert_eq!(
+        store
+            .read(|r| steve_store::delegated_approval::breaker(r, "default"))
+            .unwrap()
+            .consecutive_errors,
+        0
+    );
+    for step in 1..=3 {
+        store
+            .write(|w| {
+                steve_store::delegated_approval::record_error(
+                    w,
+                    "default",
+                    &format!("err {step}"),
+                    310 + step,
+                )
+            })
+            .unwrap();
+    }
+    let tripped = store
+        .read(|r| steve_store::delegated_approval::breaker(r, "default"))
+        .unwrap();
+    assert!(tripped.tripped && tripped.consecutive_errors == 3);
+    store
+        .write(|w| steve_store::delegated_approval::clear_errors(w, "default", 320))
+        .unwrap();
+    assert!(
+        store
+            .read(|r| steve_store::delegated_approval::breaker(r, "default"))
+            .unwrap()
+            .tripped
+    );
+    assert!(matches!(
+        store.write(|w| steve_store::delegated_approval::reset_breaker(w, "default", "m", 321)),
+        Err(steve_store::StoreError::Rejected(_))
+    ));
+    let reset = store
+        .write(|w| steve_store::delegated_approval::reset_breaker(w, "default", "o", 322))
+        .unwrap();
+    assert!(
+        !reset.tripped
+            && reset.consecutive_errors == 0
+            && DELEGATED_APPROVAL_ACTOR.contains("delegated")
+    );
+}
+
+#[test]
 fn migration_147_rewrites_approval_policies_and_tracks_turn_modes() {
     let before_147 = db::MIGRATIONS
         .iter()

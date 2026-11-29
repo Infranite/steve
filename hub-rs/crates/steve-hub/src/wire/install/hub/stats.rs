@@ -1,7 +1,7 @@
 use super::*;
 
-install! { install(reg, cx) [db, mut jobs] => [db, jobs, price_url] {
-    let HubEnv { vars, .. } = *cx;
+install! { install(reg, cx) [core, db, mut jobs] => [core, db, jobs, price_url] {
+    let HubEnv { cfg, vars, .. } = *cx;
     // statistics: the item facts refresher runs after boot (after recover has closed the turns the
     // restart cut); the routes sit with the module routes behind the login (jobs already holds the
     // module and Node jobs)
@@ -18,6 +18,13 @@ install! { install(reg, cx) [db, mut jobs] => [db, jobs, price_url] {
         jobs.push(Job::task("prices.sync", move || {
             crate::price_sync::task(db, price_url)
         }));
+    }
+    if !cfg.diagnostic() {
+        let worker = crate::wire::delegated_approval::DelegatedApprovalWorker::new(
+            db.clone(),
+            core.clone(),
+        );
+        jobs.push(Job::task("delegated_approval.worker", move || worker.task()));
     }
 }}
 

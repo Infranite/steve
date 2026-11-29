@@ -88,6 +88,7 @@ pub enum ClosePolicy {
     Automatic,
     Waived,
     Owner,
+    Delegated,
 }
 
 impl ClosePolicy {
@@ -97,6 +98,7 @@ impl ClosePolicy {
             ClosePolicy::Automatic => "automatic",
             ClosePolicy::Waived => "waived",
             ClosePolicy::Owner => "owner",
+            ClosePolicy::Delegated => "delegated",
         }
     }
 }

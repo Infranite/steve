@@ -19,6 +19,7 @@ pub mod changes;
 pub mod config;
 mod context_handoff;
 pub mod cycle;
+pub mod delegated_approval;
 mod dependencies;
 mod diagnostics;
 pub mod dispatch;
@@ -72,8 +73,8 @@ pub use orchestrator::{
 };
 pub use quota::has_quota_reset;
 pub use runtime::{
-    AgentRuntime, Answered, Check, Flushed, McpEndpoint, ModeState, Output, PermissionAction,
-    PermissionAnswer, Prompted, Released, Running, Stop, TurnEnd,
+    AgentRuntime, Answered, Check, DelegatedPermissionSettlement, Flushed, McpEndpoint, ModeState,
+    Output, PermissionAction, PermissionAnswer, Prompted, Released, Running, Stop, TurnEnd,
 };
 pub use workflow_run::{
     ChildResultError, MAX_BUDGET_ALLOWANCE_DELTA, MAX_CONCURRENT_WORKFLOW_STEPS,

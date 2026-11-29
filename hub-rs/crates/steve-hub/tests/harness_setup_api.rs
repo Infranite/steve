@@ -197,6 +197,17 @@ async fn disconnect_after_ready_stays_unknown_in_state_and_model_catalogue() {
             json!(["full_access"]),
             "declared native execution limits remain known while offline"
         );
+        let kimi = state
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "kimi-code")
+            .unwrap();
+        assert_eq!(
+            kimi["modes"],
+            json!(["plan", "ask", "auto", "full_access"]),
+            "declared partial mode limits remain known while offline"
+        );
         assert_eq!(pi(&state)["models"], json!([]));
         let (_, models) = e.call("GET", "/api/system/models?harness=pi", None).await;
         assert_eq!(models["models"], json!([]), "{models}");

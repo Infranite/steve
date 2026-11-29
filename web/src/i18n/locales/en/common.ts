@@ -106,5 +106,6 @@ export default {
     kind: { person: "Person", bot: "Bot", system: "System", org: "Organization", team: "Team" },
     hover: "{{name}} · {{kind}}",
     disambiguated: "{{name}} ({{extra}})",
+    delegatedApproval: "Delegated approval",
   },
 }

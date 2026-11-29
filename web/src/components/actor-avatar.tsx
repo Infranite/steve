@@ -53,6 +53,7 @@ export function ActorAvatar({
       bots: st.bots,
       fallbackName: name,
       systemName: t("common:actor.kind.system"),
+      delegatedApprovalName: t("common:actor.delegatedApproval"),
     })
   const kindLabel = t(`common:actor.kind.${resolved.kind}`)
   const displayName = formatActorName(resolved.name || kindLabel, disambiguator, (n, extra) =>

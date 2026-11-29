@@ -67,15 +67,19 @@ Steve does not simulate automatic approvals or rewrite your harness configuratio
 | Antigravity CLI | `auto` (inside Steve's sandbox its own terminal sandbox cannot start; its classifier lets safe commands run and asks before risky ones) | `--dangerously-skip-permissions` (still inside Steve's sandbox) |
 | goose | `smart_approve` | `auto` |
 | Mistral Vibe | `smart-approve` | `auto-approve` |
-| Pi | Unsupported | Native (`full_access_only`, requires Bot configured for `full_access`) |
-| Other built-ins declaring full access (Gemini CLI, GitHub Copilot CLI, Qwen Code, Kimi Code, Grok Build, Factory Droid, CodeBuddy Code, Qoder CLI) | Unsupported | Declared `modes.full_access` / `mode_meta.full_access` |
+| Kimi Code | `yolo` | `auto` |
+| Pi | Unsupported | Native (`full_access_only`) |
+| Other built-ins declaring full access (Gemini CLI, GitHub Copilot CLI, Qwen Code, Grok Build, Factory Droid, CodeBuddy Code, Qoder CLI) | Unsupported | Declared `modes.full_access` / `mode_meta.full_access` |
 | OpenCode, Kilo Code, Cursor, Kiro CLI | Unsupported | Unsupported |
 
+- **Two-layer permission architecture**:
+  - **Layer 1 (harness-native modes)**: Controlled by workspace **Permissions** (`ask`, `auto`, `full_access`) and applied natively by each harness session.
+  - **Layer 2 (Delegated approval / 替我审批)**: Optional opt-in reviewer behind Layer 1 that evaluates eligible open owner decision cards across configured categories (`tool_call`, `question`, `action` disabled by default and reject/escalate only, `stall`, `acceptance`) once via the smart model tier, enforces hard deterministic non-overridable red lines (`action` never auto-approves; `tool_call` is restricted to a structured read-only/search allowlist over full `runtime_permissions.request`; `question` requires an explicit owner item goal and escalates multi-option/design choices or owner interactive actions; manual login/QR/OTP/2FA, protected `.steve`/credential paths, destructive or over-length commands, external sends/deploys/charges/permission changes, and deliveries with failing or missing checks are all escalated), requires confidence at or above the configured threshold (`50–99%`, default `80%`), records delegated acceptance under `ClosePolicy::Delegated` (`delegated`) / `steve:delegated_approval`, and trips a manual-reset circuit breaker after 3 consecutive evaluation failures.
 - **Invariants**:
   - `plan` and read-only sessions are never widened.
   - A Node owner's ceiling (`PolicyCeiling`) still caps the widest mode allowed on that Node.
   - Running turns keep their current mode; changes take effect at the next idle boundary or session open.
-  - Agent questions, Steve tool permissions, vault secret use, personal external sends, design decisions, and SHA-pinned PR merges always require human confirmation.
+  - Hard red lines, vault secret use, release approvals, workflow run cards, and design decisions never auto-approve through Layer 2.
 
 ## Deterministic session handoff
 

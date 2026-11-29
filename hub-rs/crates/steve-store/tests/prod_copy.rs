@@ -834,6 +834,13 @@ fn expected_migration_changes(path: &Path, v_before: i64) -> MigrationChanges {
     // 147: Three-level workspace permissions (`ask`, `auto`, `full_access`) and `approval_turns.mode`
     // (no table/row count change).
 
+    // 151: Delegated approval policy, circuit breaker, and single-attempt audit ledger.
+    if v_before < 151 {
+        changes.create_table("delegated_approval_policies", 0);
+        changes.create_table("delegated_approval_breaker", 0);
+        changes.create_table("delegated_approval_ledger", 0);
+    }
+
     changes
 }
 
