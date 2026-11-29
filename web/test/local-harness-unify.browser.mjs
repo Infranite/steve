@@ -139,7 +139,7 @@ try {
     assert.ok(sections <= 4, `Bot Settings sub-tab ${seg} has ${sections} sections (max 4)`)
   }
 
-  // 3) Item detail: single pending card, compact 2-line session card, details folded
+  // 3) Item detail: single pending card, a two-line session entry, details folded
   await page.goto(base + "/#/items/ST-42")
   await page.locator("[data-now]").waitFor()
   assert.equal(await page.locator('[data-decision-id="dec_pr_128"]').count(), 1)
@@ -147,9 +147,13 @@ try {
   assert.equal(nowText.split("合并 PR #128 (acme/acme-api) ？").length - 1, 1, "pending question appears once, not duplicated above card")
   const sessCard = page.locator('[data-item-session="ses_1"]')
   await sessCard.waitFor()
-  assert.ok((await sessCard.boundingBox()).width >= 200, "session card spans sidebar width without narrow truncation")
-  assert.match(await sessCard.innerText(), /后端 Bot/)
-  assert.match(await sessCard.innerText(), /Claude Code · claude-opus-4-6/)
+  /* one line per session: its number and state, the harness and model under it; the item's own Bot is named once, in
+   * the 执行 row above, not again on its session */
+  const sessText = await sessCard.innerText()
+  assert.match(sessText, /#1/)
+  assert.doesNotMatch(sessText, /后端 Bot/, "the session line does not repeat the item's Bot")
+  assert.match(sessText, /Claude Code · claude-opus-4-6/)
+  assert.doesNotMatch(await page.locator("[data-item-side]").innerText(), /Bot Bot/)
   assert.equal(await sessCard.locator("[data-item-session-details]").evaluate(el => el.open), false, "approval & nativeId folded by default")
 
   // 4) Session detail: Node printed once, NativeIdLine inside collapsible Runtime drawer, refusal reason inline

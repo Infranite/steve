@@ -245,15 +245,11 @@ try {
       assert.doesNotMatch(cardText, /等 agent 处理|With the agents/, `${locale} ${c.kind}: no misleading sublabel text`)
       if (c.hint) assert.ok(cardText.includes(c.hint[locale]), `${locale} ${c.kind}: shows idleHint`)
 
-      if (c.compact !== null) {
-        const classes = await nowCard.evaluate((el) => el.className.split(/\s+/))
-        if (c.compact) {
-          assert.ok(classes.includes("p-4"), `${locale} ${c.kind}: closed card uses compact p-4`)
-        } else {
-          assert.ok(classes.includes("p-5"), `${locale} ${c.kind}: open card uses p-5`)
-          assert.equal(classes.includes("p-4"), false, `${locale} ${c.kind}: open card must not use compact p-4`)
-        }
-      }
+      /* the state is a line beside the mascot, not a card: no frame, fill or shadow in any state */
+      const frame = await nowCard.evaluate((el) => { const cs = getComputedStyle(el); return { bg: cs.backgroundColor, shadow: cs.boxShadow, image: cs.backgroundImage } })
+      assert.equal(frame.bg, "rgba(0, 0, 0, 0)", `${locale} ${c.kind}: status line has no fill`)
+      assert.equal(frame.shadow, "none", `${locale} ${c.kind}: status line has no shadow`)
+      assert.equal(frame.image, "none", `${locale} ${c.kind}: status line has no gradient`)
 
       if (shots && shotKinds.has(c.kind)) {
         await settle(page)

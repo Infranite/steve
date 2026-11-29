@@ -184,13 +184,14 @@ function ComposerInput({ placeholder, onSend, model, modelIcon, left, autoFocus,
   const head = menu?.kind === "#" ? <><HashIcon className="size-3.5" />{tr("core:composer.headItem")}</> : menu?.kind === "@" ? <><AtSignIcon className="size-3.5" />{tr("core:composer.headMention")}</> : <><SlashIcon className="size-3.5" />{tr("core:composer.headCommand")}</>
   const mentionError = menu?.kind === "@" ? men.error : null
   const [floating, leaving] = useLinger(menu && (opts.length > 0 || !!mentionError) && { kind: menu.kind, opts, groups: menu.kind === "@" && men.opts ? men.groups(opts) : [{ head, xs: opts }] })
-  /* the keys, said once in the row: while a turn runs what Enter does, else how to send (the chat says its menus instead) */
+  /* the keys, said once in the row and only while typing: while a turn runs what Enter does, else the # reference and
+   * how to send (the chat says all its menus instead) */
   const hint = queues ? (steers ? <><Kbd>⏎</Kbd>{tr("core:composer.steer")}<Kbd>{ALT.glyph}⏎</Kbd>{tr("core:composer.queue")}</> : <><Kbd>Esc</Kbd>{tr("core:composer.stop")}</>)
     : chat ? <><Kbd>#</Kbd>{tr("core:composer.hintItem")}<Kbd>@</Kbd>Bot<Kbd>/</Kbd>{tr("core:composer.hintCommand")}</>
-    : <><Kbd>⏎</Kbd>{tr("core:composer.hintSend")}<Kbd>⇧⏎</Kbd>{tr("core:composer.hintNewline")}</>
+    : <><Kbd>#</Kbd>{tr("core:composer.hintItem")}<Kbd>⏎</Kbd>{tr("core:composer.hintSend")}</>
   const keysHelp = queues ? (steers ? tr("core:composer.keysSteer", { alt: ALT.name }) : tr("core:composer.keysQueue")) : tr("core:composer.keysSend")
   return (
-    <div className="relative" data-dropzone
+    <div className="group/composer relative" data-dropzone
       onDragEnter={(e) => { if (isFileDrag(e)) { e.preventDefault(); setDrag((n) => n + 1) } }}
       onDragOver={(e) => { if (isFileDrag(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy" } }}
       onDragLeave={(e) => { if (isFileDrag(e)) setDrag((n) => Math.max(0, n - 1)) }}
@@ -231,7 +232,7 @@ function ComposerInput({ placeholder, onSend, model, modelIcon, left, autoFocus,
         model={model} modelIcon={modelIcon}
         end={<>
           {/* once something is typed during a turn, the buttons themselves say what it can do */}
-          {!(queues && has) && <span className={cn("mr-1 hidden items-center gap-1 whitespace-nowrap type-footnote text-tertiary", chat || queues ? "lg:inline-flex" : "xl:inline-flex")} aria-hidden data-composer-hint>{hint}</span>}
+          {!(queues && has) && <span className={cn("mr-1 hidden items-center gap-1 whitespace-nowrap type-footnote text-tertiary opacity-0 transition-opacity duration-180 group-focus-within/composer:opacity-100", chat || queues ? "lg:inline-flex" : "xl:inline-flex")} aria-hidden data-composer-hint>{hint}</span>}
           {context && <RunContext value={context.value} title={context.title} />}
           <RunActions running={!!busy} has={has} canSend={canSend} sending={sending} stopping={stopping} steers={steers} onStop={onStop ? stop : undefined}
             onSend={() => void send()} onQueue={() => void send("queue")} onSteer={() => void send("steer")}

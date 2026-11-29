@@ -361,6 +361,8 @@ export default {
     markTip: "{{label}} {{time}}",
     usage: "{{tokens}} tokens · est. {{usd}}",
     usageHit: "{{tokens}} tokens · hit {{pct}} · est. {{usd}}",
+    timeShort: "Agent {{agent}}",
+    timeShortWait: "Agent {{agent}} · waiting on you {{wait}}",
     timeDone: "Agent {{agent}} · waiting on you {{wait}} · took {{age}}",
     timeOpen: "Agent {{agent}} · waiting on you {{wait}} · {{age}} so far",
     sessionTitle: "This conversation: {{tokens}} tokens; cost is an estimate",

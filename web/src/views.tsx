@@ -1,12 +1,11 @@
 import { PermissionPolicyPanel, SessionPermission } from "@/approval"
 import type { BotPlacementError, RAnnotation } from "@/api"
 import { useTranscript } from "@/data/transcript"
-import { HarnessMark } from "@/components/harness-mark"
 import { useItemState, useViewKinds } from "@/data/sync"
 import { useItemDetail, useNotices, useSessionQueue, useShellStore } from "@/store"
 import { getItem, getItems, getSession, itemDisplayStatus } from "@/store"
 import { VirtualList } from "@/components/virtual-list"
-import { itemState, type ItemState } from "@/item-state"
+import { itemState } from "@/item-state"
 import { clip } from "@/thread/topics"
 import { BlockedPlacement, BotProposalCard, PlacementWhy, NO_TEAM, formatDispatchTimeline, useBotTeams } from "@/bot-dispatch"
 import { SetSelect } from "@/settings-controls"
@@ -59,7 +58,7 @@ import { homeTilde } from "@/lib/path"
 import { NativeIdLine } from "@/resume"
 import { ItemStatsRows } from "@/stats/drill"
 import { ACC, accKey, botName, closedSt, setDesignGate, accOf, active, addDep, archive, defaultHarness, deleteItem, depsOpen, doFork, handoff, hm, importSessions, it, itemThread, link, loadLocalSessions, markDone, newItem, patchItem, reassign, rmDep, runtimeName, saveGoal, setAcc, actOnItem, setTags, setKind, kindOf, kindTags, isKind, DOMAIN_CATS, st, star, startItemCycle, supp, tag, tagCatLabel, tagDesc, tagLabel, threadFollow, tm, toast, type Item, type Out, type Reply } from "@/store"
-import { BotName, closeSheet, Empty, go, Group, ItemNo, KindTag, Meta, openSheet, Page, Row, SectionLabel, Segmented, Status, StatusDot, Strip, Tags, ThemeSwitch, Chevron, Panel, Section, Tile } from "@/ui"
+import { BotName, closeSheet, Empty, go, Group, ItemNo, KindTag, Meta, openSheet, Page, Row, SectionLabel, Status, StatusDot, Strip, Tags, ThemeSwitch, Chevron, Panel, Section, Tile } from "@/ui"
 import { disambiguateActors, formatActorName, resolveActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { Composer, type ComposerHandle } from "@/composer"
@@ -68,7 +67,7 @@ import { ChoiceCards, dueLabel, ProjectChip, Select } from "@/view-shared"
 import { cn } from "cn"
 import { t as tr, useT } from "@/i18n"
 import { dayHeading, hm as clock, num } from "@/i18n/format"
-import { ArchiveIcon, ArrowRightLeftIcon, BanIcon, BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, ChevronRightIcon, CircleCheckIcon, ContactRoundIcon, CopyIcon, FolderIcon, GitBranchIcon, GitPullRequestIcon, KeyRoundIcon, LinkIcon, ListIcon, LockIcon, MailIcon, MessageSquareIcon, MessagesSquareIcon, MoreHorizontalIcon, NetworkIcon, PackageIcon, PanelRightIcon, PauseIcon, PlayIcon, PlugIcon, PlusIcon, RadioIcon, RotateCcwIcon, SettingsIcon, SquareTerminalIcon, StarIcon, TrashIcon, XIcon, ZapIcon, BlocksIcon, UploadIcon, NewspaperIcon, WorkflowIcon } from "lucide-react"
+import { ArchiveIcon, ArrowRightLeftIcon, BanIcon, BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, ChevronRightIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, GitPullRequestIcon, KeyRoundIcon, LinkIcon, ListIcon, LockIcon, MailIcon, MessageSquareIcon, MessagesSquareIcon, MoreHorizontalIcon, PanelRightIcon, PauseIcon, PlayIcon, PlugIcon, PlusIcon, RadioIcon, RotateCcwIcon, SettingsIcon, SquareTerminalIcon, StarIcon, TrashIcon, XIcon, ZapIcon, BlocksIcon, UploadIcon, NewspaperIcon, WorkflowIcon } from "lucide-react"
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 export { ChoiceCards,ItemRowExport,Select } from "@/view-shared"
 const RelationGraph = lazyView(() => import("@/graph").then((m) => ({ default: m.RelationGraph })))
@@ -257,14 +256,6 @@ export function LinkDialog({ k }: { k: string }) {
   )
 }
 /* ═════════ 事项详情 ═════════ */
-const STATE_TONE: Record<ItemState["tone"], string> = {
-  run: "text-blue", wait: "text-attention", pause: "text-muted-foreground",
-  done: "text-success", fail: "text-destructive", neutral: "text-muted-foreground",
-}
-export function StatePill({ state }: { state: ItemState }) {
-  const t = useT()
-  return <span className={cn("inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap type-footnote", STATE_TONE[state.tone])} data-status={state.kind}><span className="size-1.5 rounded-full bg-current" />{t(`views:itemState.${state.kind}`)}</span>
-}
 /** runs of `quiet` rows (two or more in a row) as arrays, to be folded; everything else as it is */
 function foldProcess<T>(rows: T[], quiet: (x: T) => boolean): (T | T[])[] {
   const out: (T | T[])[] = []
@@ -327,30 +318,44 @@ function GoalText({ text, children, after }: { text: string; children: ReactNode
   const inner = useRef<HTMLDivElement>(null)
   /* the text's full height, measured on the text itself so a clamped box still learns when it grows */
   const [open, setOpen] = useState(false), [full, setFull] = useState(0)
+  const [fold, setFold] = useState({ at: GOAL_LINE_PX * GOAL_FOLD_LINES, cut: true })
   useEffect(() => { setOpen(false) }, [text])
   useEffect(() => {
     const el = inner.current
     if (!el) return
-    const measure = () => setFull(el.scrollHeight)
+    /* the goal opens on its first lines (the title already names the item); a first paragraph shorter than that folds
+     * at its end, so the fold never stops partway into the heading after it */
+    const measure = () => {
+      setFull(el.scrollHeight)
+      const first = el.querySelector(GOAL_BLOCKS)
+      const line = parseFloat(getComputedStyle(first ?? el).lineHeight) || GOAL_LINE_PX
+      const most = Math.ceil(line * GOAL_FOLD_LINES)
+      const lead = first ? first.getBoundingClientRect().bottom - el.getBoundingClientRect().top : 0
+      setFold(lead >= line && lead < most ? { at: Math.ceil(lead), cut: false } : { at: most, cut: true })
+    }
     measure()
     const ro = new ResizeObserver(measure); ro.observe(el)
     return () => ro.disconnect()
   }, [text])
-  const long = full > GOAL_FOLD + 1
+  const long = full > fold.at + 1
   return <>
-    {/* opening and closing ease the height between the fold and the measured text, like every other collapse */}
-    <div className={cn("overflow-hidden transition-[max-height] duration-260 ease-(--ease-out)", !open && long && "[mask-image:linear-gradient(to_bottom,black_70%,transparent)]")}
-      style={{ maxHeight: open && full ? full : GOAL_FOLD }} data-goal-text>
+    {/* opening and closing ease the height between the fold and the measured text, like every other collapse; a fold
+     *  inside a paragraph fades its last line, one at a paragraph's end does not need to */}
+    <div className={cn("overflow-hidden transition-[max-height] duration-260 ease-(--ease-out)", !open && long && fold.cut && "[mask-image:linear-gradient(to_bottom,black_60%,transparent)]")}
+      style={{ maxHeight: open && full ? full : fold.at }} data-goal-text>
       <div ref={inner}><Markdown text={text} className="type-body text-foreground/80" /></div>
     </div>
-    <div className="mt-2 flex items-center gap-3 type-footnote text-muted-foreground">
-      {(long || open) && <button type="button" className="font-medium text-foreground/80 hover:text-foreground" onClick={() => setOpen(!open)} aria-expanded={open} data-goal-more>{open ? t("views:item.goalLess") : t("views:item.goalMore")}</button>}
+    <div className="mt-1.5 flex items-center gap-3 type-footnote text-muted-foreground">
+      {(long || open) && <button type="button" className="hover:text-foreground" onClick={() => setOpen(!open)} aria-expanded={open} data-goal-more>{open ? t("views:item.goalLess") : t("views:item.goalMore")}</button>}
       {children}
     </div>
     {after}
   </>
 }
-const GOAL_FOLD = 68
+/** how many lines of the goal show folded, and the body line height to assume before the text is measured */
+const GOAL_FOLD_LINES = 2
+const GOAL_LINE_PX = 22
+const GOAL_BLOCKS = "p, h1, h2, h3, h4, h5, h6, ul, ol, pre, blockquote, table"
 function Prop({ label, children, top }: { label: string; children: ReactNode; top?: boolean }) {
   return <><dt className={cn("pt-1.5 type-callout text-muted-foreground", top && "pt-1")}>{label}</dt><dd className="min-w-0 type-callout text-foreground">{children}</dd></>
 }
@@ -391,29 +396,23 @@ function ItemProperties({
     <>
       <dl className="grid grid-cols-[minmax(64px,max-content)_minmax(0,1fr)] items-start gap-x-3 gap-y-2.5 [&_[data-select]]:-ml-2">
         <Prop label={t("views:item.propBot")}><Select quiet testId="bot" value={i.b} placeholder={!i.b ? t("manage:dispatch.chooseBot") : undefined} onChange={(k) => reassign(i.id, k)} options={Object.keys(st.bots).filter((k) => st.bots[k].on || k === i.b).map((k) => ({ v: k, l: st.bots[k].main ? <span><BotName k={k} /> · {t("manage:dispatch.coordinator")}</span> : <BotName k={k} /> }))} /></Prop>
-        <div className="col-span-2 flex min-w-0 flex-col gap-1.5">
-          <dt className="type-callout text-muted-foreground">{t("views:item.propSessions")}</dt>
-          <dd className="flex min-w-0 flex-col gap-2">
+        {/* a session per line: its number and state (the Bot only when it is not the item's), the harness and model under
+         *  it opening the permission it runs with, where it was placed and its native id */}
+        <Prop label={t("views:item.propSessions")}>
+          <div className="flex min-w-0 flex-col gap-2 pt-1">
             {i.ss.length ? i.ss.map((k) => {
               const s = getSession(k)
               return (
-                <div key={k} className="flex min-w-0 flex-col gap-1 rounded-lg border border-border/60 bg-background/60 px-2.5 py-2" data-item-session={k}>
-                  <a href={"#/sessions/" + k} onClick={onNavigateSession} className="flex min-w-0 flex-col gap-1 hover:opacity-85">
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <span className="shrink-0 type-footnote tabular-nums text-tertiary">#{s?.n ?? "—"}</span>
-                      {s?.b && <ActorAvatar actorId={s.b} size={16} />}
-                      <span className="min-w-0 flex-1 truncate type-callout font-medium text-foreground">{s?.b ? botName(s.b) : t("core:unknownBot")}</span>
-                      {s && <Status s={s.st} sess className="shrink-0" />}
-                    </span>
-                    {s && (
-                      <span className="flex min-w-0 items-center gap-1.5 type-footnote text-muted-foreground">
-                        <HarnessMark harness={s.harness ?? s.h} title={s.h} className="size-3.5 shrink-0" />
-                        <span className="min-w-0 truncate">{hm(s)}</span>
-                      </span>
-                    )}
+                <div key={k} className="flex min-w-0 flex-col" data-item-session={k}>
+                  <a href={"#/sessions/" + k} onClick={onNavigateSession} className="flex min-w-0 items-center gap-1.5 hover:underline">
+                    <span className="shrink-0 tabular-nums">#{s?.n ?? "—"}</span>
+                    {s?.b && s.b !== i.b && <><ActorAvatar actorId={s.b} size={14} /><span className="min-w-0 truncate">{botName(s.b)}</span></>}
+                    {s && <Status s={s.st} sess className="shrink-0 type-footnote" />}
                   </a>
                   <details className="type-footnote text-muted-foreground" data-item-session-details>
-                    <summary className="cursor-pointer select-none text-tertiary hover:text-foreground">{t("views:item.sessionTechDetails")}</summary>
+                    <summary className="flex min-w-0 cursor-pointer select-none list-none items-center gap-1 text-tertiary hover:text-foreground [&::-webkit-details-marker]:hidden">
+                      <span className="min-w-0 truncate">{s ? hm(s) : t("views:item.sessionTechDetails")}</span>
+                    </summary>
                     <div className="mt-1 flex flex-col gap-1 border-l border-border/60 pl-2">
                       <SessionPermission id={k} />
                       {s?.placement && <PlacementWhy value={s.placement} />}
@@ -422,10 +421,10 @@ function ItemProperties({
                   </details>
                 </div>
               )
-            }) : <span className="type-callout text-muted-foreground">{t("common:state.empty")}</span>}
-          </dd>
-        </div>
-        <ItemStatsRows id={i.id} render={(u, time, href) => <><Prop label={t("views:item.propUsage")}><a href={href} className="block pt-1 hover:underline" data-item-usage>{u}</a></Prop><Prop label={t("views:item.propTime")}><a href={href} className="block pt-1 hover:underline" data-item-time>{time}</a></Prop></>} />
+            }) : <span className="text-muted-foreground">{t("common:state.empty")}</span>}
+          </div>
+        </Prop>
+        <ItemStatsRows id={i.id} render={(u, time, timeTitle, href) => <>{u != null && <Prop label={t("views:item.propUsage")}><a href={href} className="block pt-1 hover:underline" data-item-usage>{u}</a></Prop>}<Prop label={t("views:item.propTime")}><a href={href} title={timeTitle} className="block pt-1 hover:underline" data-item-time>{time}</a></Prop></>} />
         <Prop label={t("views:item.propProject")}><Select quiet testId="project" value={i.project ?? "none"} onChange={(v) => patchItem(i.id, { project: v === "none" ? null : v })} options={[{ v: "none", l: t("common:state.none") }, ...st.projects.map((p) => ({ v: p.id, l: p.name }))]} />
           {i.projNext && <div className="type-footnote text-muted-foreground">{t("views:item.projNext")}</div>}</Prop>
       </dl>
@@ -534,7 +533,8 @@ export function ItemView({ id }: { id: string }) {
   const worklogRows = useMemo<WorklogRow[]>(() => {
     if (!i) return []
     const feed = i.tl.map((e, n) => ({ e, n }))
-    const days = byDay(foldProcess(feed, (x) => (x.e[0] === "sys" || x.e[0] === "dispatch") && !queued.byComment.has(x.n)))
+    /* the system's bookkeeping folds; a Bot's own account of its progress is what the page is read for and stays open */
+    const days = byDay(foldProcess(feed, (x) => (x.e[0] === "sys" || x.e[0] === "dispatch") && x.e[10] !== "progress" && !queued.byComment.has(x.n)))
     const out: WorklogRow[] = []
     days.forEach(([day, gs], dayIndex) => {
       if (day) out.push({ id: `day:${day}:${dayIndex}`, kind: "day", day, first: dayIndex === 0 })
@@ -676,10 +676,11 @@ export function ItemView({ id }: { id: string }) {
         <TooltipContent>{wb.workbenchOpen ? t("views:item.workbench.collapse") : t("views:item.workbench.expand")}</TooltipContent>
       </Tooltip>
     )}
-    <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon-sm" aria-label={t("views:item.star")} data-star onClick={() => star(i.id)} className="text-muted-foreground" />}><StarIcon className={cn(i.star && "fill-current text-foreground")} /></TooltipTrigger><TooltipContent>{i.star ? t("views:item.unstar") : t("views:item.star")}</TooltipContent></Tooltip>
     <DropdownMenu>
       <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={t("common:action.more")} className="text-muted-foreground" data-item-more />}><MoreHorizontalIcon /></DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-40">
+        <DropdownMenuItem onClick={() => star(i.id)} data-star><StarIcon className={cn(i.star && "fill-current")} />{i.star ? t("views:item.unstar") : t("views:item.star")}</DropdownMenuItem>
+        <DropdownMenuSeparator />
         <DropdownMenuItem onClick={() => { setG(i.goals[i.goals.length - 1]); setEditing(true) }}>{t("views:item.editGoal")}</DropdownMenuItem>
         <DropdownMenuItem onClick={() => setTitleEdit(true)}>{t("views:item.rename")}</DropdownMenuItem>
         <DropdownMenuItem onClick={() => openSheet("graph", { k: id })}>{t("views:item.viewGraph")}</DropdownMenuItem>
@@ -701,37 +702,39 @@ export function ItemView({ id }: { id: string }) {
       ? [t("views:item.resume"), PlayIcon, "resume"]
       : [t("views:item.pause"), PauseIcon, "pause"]
 
-  const quick = (
-    <div className="flex items-center gap-1.5" data-quick-actions>
-      {!over && i.ss.length > 0 && <Button variant="ghost" size="sm" className="text-muted-foreground max-sm:w-8 max-sm:gap-0 max-sm:px-0" aria-label={t("views:item.handoff")} title={t("views:item.handoff")} onClick={() => openSheet("handoff", { item: i.id })} data-quick="handoff"><ArrowRightLeftIcon /><span className="max-sm:sr-only">{t("views:item.handoff")}</span></Button>}
-      <Button
+  /* the item's two state actions: words beside the title on a wide screen, quiet icons in the bar on a phone (both ask
+   * before they act). Closed and not archived, a new cycle is the composer's below, so the title line has no reopen */
+  const cycleBelow = over && i.st !== "drop" && !i.arch
+  const quick = (compact: boolean) => (
+    <div className="flex items-center gap-1" data-quick-actions>
+      {!cycleBelow && !(over && i.arch) && <Button
         variant="ghost"
-        size="sm"
-        className="text-muted-foreground max-sm:w-8 max-sm:gap-0 max-sm:px-0"
+        size={compact ? "icon-sm" : "sm"}
+        className="text-muted-foreground"
         aria-label={pl}
         title={pl}
-        disabled={i.st === "prop" || (over && !!i.arch)}
+        disabled={i.st === "prop"}
         onClick={() => setConfirmAction({ kind: confirmKind, itemId: i.id })}
         data-quick="pause"
       >
         <PI />
-        <span className="max-sm:sr-only">{pl}</span>
-      </Button>
-      <Button
-        variant="outline"
-        size="sm"
-        className="max-sm:w-8 max-sm:gap-0 max-sm:px-0"
+        {!compact && <span>{pl}</span>}
+      </Button>}
+      {!over && <Button
+        variant={compact ? "ghost" : "outline"}
+        size={compact ? "icon-sm" : "sm"}
+        className={cn(compact && "text-muted-foreground")}
         aria-label={t("views:item.markDone")}
         title={t("views:item.markDone")}
-        disabled={over || !st.owner}
-        onMouseEnter={() => !over && setHoverDone(true)}
+        disabled={!st.owner}
+        onMouseEnter={() => setHoverDone(true)}
         onMouseLeave={() => setHoverDone(false)}
         onClick={() => setConfirmAction({ kind: "done", itemId: i.id })}
         data-quick="done"
       >
         <CircleCheckIcon />
-        <span className="max-sm:sr-only">{t("views:item.markDone")}</span>
-      </Button>
+        {!compact && <span>{t("views:item.markDone")}</span>}
+      </Button>}
     </div>
   )
 
@@ -744,7 +747,8 @@ export function ItemView({ id }: { id: string }) {
         <Collapsible className="group/goal">
           <GoalText text={i.goals[i.goals.length - 1]} after={i.goals.length > 1 && <CollapsibleContent>
             <div className="flex flex-col gap-1 pt-2 type-footnote text-muted-foreground" data-goal-history>{i.goals.slice(0, -1).map((g, n) => <div key={n} className="line-clamp-2">{t("views:item.historyRow", { n: n + 1, goal: g })}</div>)}</div></CollapsibleContent>}>
-            <span>{t("views:item.goalVersion", { n: i.goals.length })}</span>
+            {/* a first goal has no version worth naming; a revised one says which and opens the earlier ones */}
+            {i.goals.length > 1 && <span>{t("views:item.goalVersion", { n: i.goals.length })}</span>}
             {i.goals.length > 1 && <CollapsibleTrigger className="hover:text-foreground">{t("views:item.history")}</CollapsibleTrigger>}
             <button type="button" className="opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/goal:opacity-100 [@media(hover:none)]:opacity-100" data-edit-goal onClick={() => { setG(i.goals[i.goals.length - 1]); setEditing(true) }}>{t("views:item.edit")}</button>
           </GoalText>
@@ -781,15 +785,28 @@ export function ItemView({ id }: { id: string }) {
     if (e[0] === "me") return (
       <div key={n} className="flex items-start gap-2 py-1.5" data-comment><ActorAvatar actor={actor} disambiguator={extra} size={20} className="mt-0.5" />
         <div className="min-w-0 flex-1">{notes.length ? <div data-comment-notes><div className="type-body">{t("views:item.notes", { count: notes.length })}</div><AnnRefs item={i.id} anns={notes} outs={i.outs} open={(o, ann) => openOutput(o, ann)} /></div>
-          : (e[1] !== "（附件）" || !e[5]?.length) && <div className="type-body"><Markdown text={e[1]} /></div>}<Files files={e[5]} className="my-1" /><div className="type-footnote tabular-nums text-tertiary"><span className="font-medium text-muted-foreground" data-timeline-actor>{shownName(actor)}</span> · {when(e)}{e[3] && getSession(e[3]) ? ` · ${t("views:item.deliveredTo", { n: getSession(e[3])!.n })}` : ""}{e[6] === "thread" && <a href="#/" className="ml-1.5 rounded-md bg-muted px-1.5 hover:text-foreground" data-from-thread>{t("views:item.fromThread")}</a>}</div></div></div>
+          : (e[1] !== "（附件）" || !e[5]?.length) && <div className="type-body"><Markdown text={e[1]} /></div>}<Files files={e[5]} className="my-1" /><div className="type-footnote tabular-nums text-tertiary"><span className="font-medium text-muted-foreground" data-timeline-actor>{shownName(actor)}</span> · {when(e)}{e[6] === "thread" && <> · <a href="#/" className="hover:text-foreground" data-from-thread>{t("views:item.fromThread")}</a></>}</div></div></div>
+    )
+    /* a Bot's account of its own progress: the actor is its avatar (named on hover), the words read as text */
+    /* the item's own Bot is the page's subject: its lines carry a quiet mark, not its face and name on every row */
+    const own = !!i.b && e[9] === i.b
+    const mark = own
+      ? <span className="flex size-[18px] shrink-0 items-center justify-center" aria-hidden><span className="size-1.5 rounded-full bg-tertiary/45" /></span>
+      : <ActorAvatar actor={actor} disambiguator={extra} size={18} />
+    if (e[10] === "progress") return (
+      <div key={n} className="flex items-start gap-2 py-1" data-timeline-progress>
+        <span className="mt-px">{mark}</span>
+        <p className="line-clamp-3 min-w-0 flex-1 break-words type-callout text-foreground/85">{!own && <span className="mr-1.5 font-medium" data-timeline-actor>{shownName(actor)}</span>}{String(e[1] ?? "")}</p>
+        <span className="shrink-0 type-footnote tabular-nums text-tertiary">{when(e)}</span>
+      </div>
     )
     const sysText = e[0] === "dispatch" ? formatDispatchTimeline(String(e[1] ?? ""), t) : String(e[1] ?? "")
     return (
       <div key={n} className="flex items-center gap-2 py-1 type-footnote text-muted-foreground" data-timeline-sys>
-        <ActorAvatar actor={actor} disambiguator={extra} size={18} />
-        {actor.kind !== "system" && <span className="shrink-0 font-medium text-foreground/80" data-timeline-actor>{shownName(actor)}</span>}
+        {mark}
+        {!own && actor.kind !== "system" && <span className="shrink-0 font-medium text-foreground/80" data-timeline-actor>{shownName(actor)}</span>}
         <span className="min-w-0 truncate" title={sysText}>{clip(sysText, 240)}</span>
-        <span className="shrink-0 tabular-nums text-tertiary">{when(e)}</span>
+        <span className="ml-auto shrink-0 tabular-nums text-tertiary">{when(e)}</span>
       </div>
     )
   }
@@ -801,8 +818,6 @@ export function ItemView({ id }: { id: string }) {
 
   const propertiesNode = <ItemProperties i={i} dependents={dependents} onNavigateSession={saveScrollBeforeNav} />
   const reviewLabel = t(designReview ? "views:item.reviewDesign" : "views:item.messageBot")
-  const plan = i.plan ?? []
-  const planDone = plan.filter((p) => p[1] === 1).length
 
   const footerNode = (
     <div className="w-full shrink-0 border-t bg-background/85 backdrop-blur-xl">
@@ -816,11 +831,9 @@ export function ItemView({ id }: { id: string }) {
           />
         ) : (
           <>
+            {composerRef && (
             <div className="mb-2 flex flex-wrap items-center gap-2">
-              <span className="type-footnote font-medium text-foreground/80" data-item-feedback-label>
-                {t("views:item.messageBot")}
-              </span>
-              {composerRef && (
+              {(
                 <span className="inline-flex max-w-full items-center gap-1 rounded-md bg-blue/10 px-2 py-0.5 type-footnote text-blue" data-composer-ref>
                   <span className="truncate">{t("views:item.workbench.refAttach.label", { title: composerRef.label })}</span>
                   <button
@@ -834,6 +847,7 @@ export function ItemView({ id }: { id: string }) {
                 </span>
               )}
             </div>
+            )}
             <Composer
               draftKey={draftKey(st.workspace?.id, "item", i.id)}
               handle={itemComposer}
@@ -845,7 +859,7 @@ export function ItemView({ id }: { id: string }) {
                 return supp(i.id, body, target, files)
               }}
               queue={i.qs && <QueueStrip sid={i.qs} rows={queued.rest} prefix="补充信息：" composer={itemComposer} note={qNote} starting={qSess?.starting} numbered={false} />}
-              left={<Segmented size="sm" value={targets.includes(target) ? target : "auto"} onChange={setTarget} options={targets.map((x) => [x, targetLabel[x]] as const)} />}
+              left={<Select quiet testId="item-target" label={t("views:item.targetLabel")} value={targets.includes(target) ? target : "auto"} onChange={(v) => setTarget(v as typeof target)} options={targets.map((x) => ({ v: x, l: targetLabel[x] }))} />}
             />
           </>
         )}
@@ -853,12 +867,12 @@ export function ItemView({ id }: { id: string }) {
     </div>
   )
 
-  const mobileTabs: { id: MobileItemTab; label: string; icon: ReactNode; badge?: ReactNode }[] = [
-    { id: "live", label: t("views:item.workbench.tabs.live"), icon: <MessageSquareIcon className="size-3.5" /> },
-    { id: "workflow", label: t("views:item.workbench.tabs.workflow"), icon: <WorkflowIcon className="size-3.5" />, badge: hasActiveWorkflow ? <span className="size-1.5 rounded-full bg-blue" /> : undefined },
-    { id: "git", label: t("views:item.workbench.tabs.git"), icon: <GitBranchIcon className="size-3.5" /> },
-    { id: "outputs", label: t("views:item.workbench.tabs.outputs"), icon: <PackageIcon className="size-3.5" />, badge: i.outs.length > 0 ? <span className="font-mono text-[10px] text-tertiary" aria-hidden>{i.outs.length}</span> : undefined },
-    { id: "deps", label: t("views:item.workbench.tabs.deps"), icon: <NetworkIcon className="size-3.5" />, badge: i.st === "block" ? <span className="text-[10px] text-attention" aria-hidden>!</span> : undefined },
+  const mobileTabs: { id: MobileItemTab; label: string; badge?: ReactNode }[] = [
+    { id: "live", label: t("views:item.workbench.tabs.live") },
+    { id: "workflow", label: t("views:item.workbench.tabs.workflow"), badge: hasActiveWorkflow ? <span className="size-1.5 rounded-full bg-foreground" /> : undefined },
+    { id: "git", label: t("views:item.workbench.tabs.git") },
+    { id: "outputs", label: t("views:item.workbench.tabs.outputs"), badge: i.outs.length > 0 ? <span className="type-footnote tabular-nums text-tertiary" aria-hidden>{i.outs.length}</span> : undefined },
+    { id: "deps", label: t("views:item.workbench.tabs.deps"), badge: i.st === "block" ? <span className="size-1.5 rounded-full bg-attention" aria-hidden /> : undefined },
   ]
 
   const leftPage = (
@@ -872,31 +886,20 @@ export function ItemView({ id }: { id: string }) {
           onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== i.t) patchItem(i.id, { t: v }); setTitleEdit(false) }} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); if (e.key === "Escape") setTitleEdit(false) }} />
         : <span className="cursor-text" onDoubleClick={() => setTitleEdit(true)} data-title>{i.t}</span>}
       back={["#/items", t("views:items.title")]}
-      actions={actions}
-      toolbar={quick}
+      actions={<>{!desktop && quick(true)}{actions}</>}
+      toolbar={desktop ? quick(false) : undefined}
       toolbarTop
       footer={footerNode}
-      sub={<Meta><button type="button" className="inline-flex items-center gap-1 font-mono tabular-nums hover:text-foreground" data-copy-id onClick={async () => { const res = await copyText(i.id); if (!res.ok) { console.warn("item id copy failed", res.error); toast(t("common:action.copyFailed")); return } toast(t("views:item.idCopied", { id: i.id })) }}>{i.id}<CopyIcon className="size-3" /></button><StatePill state={state} /><ProjectChip id={i.project} /><span>{t("views:item.updated", { time: i.up })}</span></Meta>}
+      sub={<Meta><button type="button" className="font-mono tabular-nums hover:text-foreground" title={t("views:item.copyId")} data-copy-id onClick={async () => { const res = await copyText(i.id); if (!res.ok) { console.warn("item id copy failed", res.error); toast(t("common:action.copyFailed")); return } toast(t("views:item.idCopied", { id: i.id })) }}>{i.id}</button>{i.star && <StarIcon className="size-3 fill-current" aria-label={t("views:item.starred")} data-starred />}<ProjectChip id={i.project} /><span>{t("views:item.updated", { time: i.up })}</span></Meta>}
     >
       {i.arch && <div className="mb-6 flex items-center gap-3 rounded-xl bg-muted/60 px-4 py-2.5 type-callout" data-arch-banner><ArchiveIcon className="size-4 text-muted-foreground" /><span className="flex-1">{t("views:item.archived")}</span><Button size="sm" variant="ghost" onClick={() => archive([i.id], false)}>{t("views:item.restore")}</Button></div>}
 
-      {/* Mobile-only top metadata chips + 5-tab bar (never buried at page bottom) */}
+      {/* a phone's way to what the desktop rail and workbench hold: one row of words, the open one underlined, and the
+       *  item's properties at its end (never buried at the bottom of the page) */}
       {!desktop && (
-        <div className="mb-5 flex flex-col gap-2.5" data-mobile-item-chrome>
-          <div className="flex flex-wrap items-center gap-1.5 type-footnote text-muted-foreground">
-            {i.b && <span className="inline-flex items-center gap-1 rounded-md bg-muted/70 px-2 py-0.5"><BotName k={i.b} /></span>}
-            {plan.length > 0 && <span className="rounded-md bg-muted/70 px-2 py-0.5 tabular-nums">{t("views:item.muse.planShort", { done: planDone, total: plan.length })}</span>}
-            <button
-              type="button"
-              onClick={() => setMobilePropsOpen(true)}
-              data-mobile-props-chip
-              className="ml-auto inline-flex cursor-pointer items-center gap-1 rounded-md bg-muted/70 px-2 py-0.5 text-foreground/85 hover:bg-accent"
-            >
-              {t("views:item.muse.propsChip")}
-            </button>
-          </div>
+        <div className="-mt-3 mb-6" data-mobile-item-chrome>
           <Strip watch={mobileTab}>
-            <div className="flex items-center gap-1 border-b border-border/60 pb-2" role="tablist" data-mobile-item-tabs>
+            <div className="flex items-center gap-4 border-b border-border/60" role="tablist" data-mobile-item-tabs>
               {mobileTabs.map((tab) => {
                 const on = mobileTab === tab.id
                 return (
@@ -909,16 +912,23 @@ export function ItemView({ id }: { id: string }) {
                     data-seg={tab.id}
                     onClick={() => setMobileTab(tab.id)}
                     className={cn(
-                      "inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 type-footnote transition-colors",
-                      on ? "bg-card font-medium text-foreground shadow-xs ring-1 ring-border/70" : "text-muted-foreground hover:bg-accent/70 hover:text-foreground",
+                      "-mb-px inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 border-b-2 type-callout transition-colors",
+                      on ? "border-foreground font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
                     )}
                   >
-                    {tab.icon}
                     <span>{tab.label}</span>
                     {tab.badge}
                   </button>
                 )
               })}
+              <button
+                type="button"
+                onClick={() => setMobilePropsOpen(true)}
+                data-mobile-props-chip
+                className="-mb-px ml-auto inline-flex h-9 shrink-0 cursor-pointer items-center border-b-2 border-transparent type-callout text-muted-foreground hover:text-foreground"
+              >
+                {t("views:item.muse.propsChip")}
+              </button>
             </div>
           </Strip>
         </div>

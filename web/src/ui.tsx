@@ -499,8 +499,9 @@ export function Page({ title, sub, back, actions, toolbar, toolbarTop = false, c
         ) : <MineButton className="-ml-0.5" />}
         {bar ?? (!back && <span className={cn("min-w-0 truncate type-headline transition-opacity duration-180", scrolled || noTitle ? "opacity-100" : "opacity-0")}>{title}</span>)}
         <span className="flex-1" />
-        {/* on a phone the sidebar is away: the running-status pill sits in the page's header instead */}
-        <span className="md:hidden"><RunningNowPill className="steve-rn-head" align="end" quiet /></span>
+        {/* on a phone the sidebar is away: the running-status pill sits in a top-level page's header instead (a page
+          * with a way back is one thing already open, and its bar keeps to that) */}
+        {!back && <span className="md:hidden"><RunningNowPill className="steve-rn-head" align="end" quiet /></span>}
         <div className="flex shrink-0 items-center gap-1.5">{actions}</div>
       </header>
       <PageScroll scrollRef={scrollRef ?? own} onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 36)} virtual={virtual}>

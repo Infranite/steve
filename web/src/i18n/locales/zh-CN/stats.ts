@@ -350,6 +350,8 @@ export default {
     markTip: "{{label}} {{time}}",
     usage: "{{tokens}} tokens · 估 {{usd}}",
     usageHit: "{{tokens}} tokens · 命中 {{pct}} · 估 {{usd}}",
+    timeShort: "Agent {{agent}}",
+    timeShortWait: "Agent {{agent}} · 等你 {{wait}}",
     timeDone: "Agent {{agent}} · 等你 {{wait}} · 用了 {{age}}",
     timeOpen: "Agent {{agent}} · 等你 {{wait}} · 已 {{age}}",
     sessionTitle: "本会话 {{tokens}} tokens；费用是估算",
