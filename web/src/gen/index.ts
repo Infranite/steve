@@ -78,6 +78,8 @@ export type { InstallNodeHarnessResponse } from "./InstallNodeHarnessResponse";
 export type { IntegrationsEvent } from "./IntegrationsEvent";
 export type { ItemGitCommit } from "./ItemGitCommit";
 export type { ItemGitDiffFile } from "./ItemGitDiffFile";
+export type { ItemGitFileDiffResponse } from "./ItemGitFileDiffResponse";
+export type { ItemGitFileDiffStatus } from "./ItemGitFileDiffStatus";
 export type { ItemGitFileStatus } from "./ItemGitFileStatus";
 export type { ItemGitResponse } from "./ItemGitResponse";
 export type { ItemGitStatus } from "./ItemGitStatus";

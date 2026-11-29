@@ -24,8 +24,8 @@ pub(crate) mod node;
 
 /// Text shown inline; longer files are cut and say so.
 const TEXT_MAX: usize = 512 * 1024;
-/// A diff beyond this is cut.
-const DIFF_MAX: usize = 400 * 1024;
+/// A diff beyond half of the Node wire frame ceiling is cut so the JSON response always fits.
+const DIFF_MAX: usize = steve_node_api::MAX_FRAME / 2;
 /// Images and Office files the page renders itself (it reads them whole): above this size the preview
 /// says the file is large and offers the download. `/raw` serves every size, video and audio by range.
 const RAW_MAX: u64 = 64 * 1024 * 1024;

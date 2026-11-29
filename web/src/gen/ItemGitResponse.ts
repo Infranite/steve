@@ -7,4 +7,4 @@ import type { ItemGitStatus } from "./ItemGitStatus";
 /**
  * Response body of `GET /api/items/{id}/git`.
  */
-export type ItemGitResponse = { status: ItemGitStatus, branch?: string, base?: string, worktree?: string, head?: string, dirty: boolean, dirty_files: number, commits: Array<ItemGitCommit>, files: Array<ItemGitDiffFile>, stat: string, truncated: boolean, };
+export type ItemGitResponse = { status: ItemGitStatus, reason?: string, branch?: string, base?: string, worktree?: string, head?: string, dirty: boolean, dirty_files: number, merged: boolean, commits: Array<ItemGitCommit>, total_commits: number, omitted_commits: number, files: Array<ItemGitDiffFile>, total_files: number, omitted_files: number, total_added: number, total_removed: number, truncated: boolean, };

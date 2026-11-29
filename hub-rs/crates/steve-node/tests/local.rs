@@ -4231,10 +4231,15 @@ async fn git_facts_reads_files_commits_logs_and_diffs_of_a_workspace() {
     assert!(stat.contains("docs/方案.md"), "{stat}");
     assert!(patch.contains("diff --git a/docs/方案.md"), "{patch}");
     assert!(!truncated);
-    let GitAnswer::Log { commits, truncated } = a[3] else {
+    let GitAnswer::Log {
+        commits,
+        truncated,
+        total,
+    } = a[3]
+    else {
         panic!("{:?}", a[3])
     };
-    assert_eq!((commits.len(), *truncated), (1, false));
+    assert_eq!((commits.len(), *truncated, *total), (1, false, Some(1)));
     assert_eq!(commits[0].subject, "加方案");
     assert_eq!(commits[0].abbrev.as_deref(), Some(&tip[..7]));
     let GitAnswer::Diff {
@@ -4368,7 +4373,7 @@ async fn git_facts_answer_the_tree_its_own_change_ranges_and_where_it_landed() {
     assert_eq!(f.ranges[0].behind, 0);
     assert_eq!(f.ranges[0].merge_base.as_deref(), Some(main.as_str()));
     let a: Vec<&GitAnswer> = f.reads.iter().map(|r| &r.answer).collect();
-    let GitAnswer::Status { entries } = a[0] else {
+    let GitAnswer::Status { entries, .. } = a[0] else {
         panic!("{:?}", a[0])
     };
     assert_eq!(entries[0].code, "??");

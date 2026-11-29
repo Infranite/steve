@@ -2,7 +2,7 @@
 
 use axum::Extension;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use serde_json::{Value, json};
 
 use super::{
@@ -1341,6 +1341,80 @@ fn map_wf_snapshot(snap: steve_core::WfRunSnapshot) -> steve_types::ItemWorkflow
     }
 }
 
+fn de_query_flag<'de, D>(de: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    let raw = Option::<String>::deserialize(de)?;
+    Ok(matches!(
+        raw.as_deref().map(str::trim),
+        Some("1" | "true" | "yes")
+    ))
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct GitRefreshQuery {
+    #[serde(default, deserialize_with = "de_query_flag")]
+    pub refresh: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub struct GitFileDiffQuery {
+    pub path: String,
+    #[serde(default)]
+    pub old_path: Option<String>,
+}
+
+fn item_git_status_label(status: steve_types::ItemGitStatus) -> &'static str {
+    match status {
+        steve_types::ItemGitStatus::Ready => "ready",
+        steve_types::ItemGitStatus::NoWorkspace => "no_workspace",
+        steve_types::ItemGitStatus::NoRepo => "no_repo",
+        steve_types::ItemGitStatus::NoBranch => "no_branch",
+        steve_types::ItemGitStatus::Offline => "offline",
+        steve_types::ItemGitStatus::NodeOutdated => "node_outdated",
+        steve_types::ItemGitStatus::Unavailable => "unavailable",
+    }
+}
+
+fn item_git_diff_status_label(status: steve_types::ItemGitFileDiffStatus) -> &'static str {
+    match status {
+        steve_types::ItemGitFileDiffStatus::Ready => "ready",
+        steve_types::ItemGitFileDiffStatus::NotFound => "not_found",
+        steve_types::ItemGitFileDiffStatus::NoWorkspace => "no_workspace",
+        steve_types::ItemGitFileDiffStatus::NoRepo => "no_repo",
+        steve_types::ItemGitFileDiffStatus::NoBranch => "no_branch",
+        steve_types::ItemGitFileDiffStatus::Offline => "offline",
+        steve_types::ItemGitFileDiffStatus::NodeOutdated => "node_outdated",
+        steve_types::ItemGitFileDiffStatus::Unavailable => "unavailable",
+    }
+}
+
+async fn load_item_git_meta(
+    st: &AppState,
+    id: &str,
+    ws: &str,
+) -> Result<super::outputs::node::ItemGitMeta, ApiError> {
+    let (item_id, ws_id) = (id.to_string(), ws.to_string());
+    st.read(move |r| {
+        let i = own(r.item_get(&item_id)?, &ws_id, Noun::Item)?;
+        let opt = |k: &str| {
+            i.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        Ok(super::outputs::node::ItemGitMeta {
+            ws: ws_id,
+            branch: opt("branch"),
+            project_id: opt("project_id"),
+            worktree_hint: opt("cwd").map(|p| super::outputs::home_tilde(std::path::Path::new(&p))),
+        })
+    })
+    .await
+}
+
 pub async fn workflow(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
@@ -1355,7 +1429,8 @@ pub async fn workflow(
             metrics::histogram!(
                 "steve_item_workbench_read_seconds",
                 "kind" => "workflow",
-                "outcome" => outcome
+                "outcome" => outcome,
+                "status" => outcome
             )
             .record(t0.elapsed().as_secs_f64());
             Ok(axum::Json(steve_types::ItemWorkflowResponse {
@@ -1366,7 +1441,8 @@ pub async fn workflow(
             metrics::histogram!(
                 "steve_item_workbench_read_seconds",
                 "kind" => "workflow",
-                "outcome" => "error"
+                "outcome" => "error",
+                "status" => "error"
             )
             .record(t0.elapsed().as_secs_f64());
             Err(e.into())
@@ -1378,42 +1454,26 @@ pub async fn git(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
     Path(id): Path<String>,
+    Query(q): Query<GitRefreshQuery>,
 ) -> Result<axum::Json<steve_types::ItemGitResponse>, ApiError> {
     let t0 = std::time::Instant::now();
-    let (item_id, ws_id) = (id.clone(), c.ws.clone());
-    let meta = st
-        .read(move |r| {
-            let i = own(r.item_get(&item_id)?, &ws_id, Noun::Item)?;
-            let opt = |k: &str| {
-                i.get(k)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            };
-            Ok(super::outputs::node::ItemGitMeta {
-                ws: ws_id,
-                branch: opt("branch"),
-                project_id: opt("project_id"),
-                worktree_hint: opt("cwd")
-                    .map(|p| super::outputs::home_tilde(std::path::Path::new(&p))),
-            })
-        })
-        .await?;
-    match super::outputs::node::item_git(&st, &id, meta).await {
+    let meta = load_item_git_meta(&st, &id, &c.ws).await?;
+    match super::outputs::node::item_git(&st, &id, meta, q.refresh).await {
         Ok(resp) => {
             let outcome = match resp.status {
                 steve_types::ItemGitStatus::Ready => "ok",
                 steve_types::ItemGitStatus::NoWorkspace
                 | steve_types::ItemGitStatus::NoRepo
                 | steve_types::ItemGitStatus::NoBranch => "empty",
-                steve_types::ItemGitStatus::Offline | steve_types::ItemGitStatus::Unavailable => {
-                    "degraded"
-                }
+                steve_types::ItemGitStatus::Offline
+                | steve_types::ItemGitStatus::NodeOutdated
+                | steve_types::ItemGitStatus::Unavailable => "degraded",
             };
             metrics::histogram!(
                 "steve_item_workbench_read_seconds",
                 "kind" => "git",
-                "outcome" => outcome
+                "outcome" => outcome,
+                "status" => item_git_status_label(resp.status)
             )
             .record(t0.elapsed().as_secs_f64());
             Ok(axum::Json(resp))
@@ -1422,7 +1482,68 @@ pub async fn git(
             metrics::histogram!(
                 "steve_item_workbench_read_seconds",
                 "kind" => "git",
-                "outcome" => "error"
+                "outcome" => "error",
+                "status" => "error"
+            )
+            .record(t0.elapsed().as_secs_f64());
+            Err(e)
+        }
+    }
+}
+
+pub async fn git_diff(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path(id): Path<String>,
+    Query(q): Query<GitFileDiffQuery>,
+) -> Result<axum::Json<steve_types::ItemGitFileDiffResponse>, ApiError> {
+    let t0 = std::time::Instant::now();
+    let trimmed = q.path.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("invalid diff path"));
+    }
+    let rel_path = steve_node_api::RelPath::new(trimmed)
+        .map_err(|_| ApiError::bad_request("invalid diff path"))?;
+    let rel_old_path = match q
+        .old_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(old) => Some(
+            steve_node_api::RelPath::new(old)
+                .map_err(|_| ApiError::bad_request("invalid old_path"))?,
+        ),
+        None => None,
+    };
+    let meta = load_item_git_meta(&st, &id, &c.ws).await?;
+    match super::outputs::node::item_git_diff(&st, &id, meta, rel_path, rel_old_path).await {
+        Ok(resp) => {
+            let outcome = match resp.status {
+                steve_types::ItemGitFileDiffStatus::Ready => "ok",
+                steve_types::ItemGitFileDiffStatus::NotFound
+                | steve_types::ItemGitFileDiffStatus::NoWorkspace
+                | steve_types::ItemGitFileDiffStatus::NoRepo
+                | steve_types::ItemGitFileDiffStatus::NoBranch => "empty",
+                steve_types::ItemGitFileDiffStatus::Offline
+                | steve_types::ItemGitFileDiffStatus::NodeOutdated
+                | steve_types::ItemGitFileDiffStatus::Unavailable => "degraded",
+            };
+            metrics::histogram!(
+                "steve_item_workbench_read_seconds",
+                "kind" => "git_diff",
+                "outcome" => outcome,
+                "status" => item_git_diff_status_label(resp.status)
+            )
+            .record(t0.elapsed().as_secs_f64());
+            Ok(axum::Json(resp))
+        }
+        Err(e) => {
+            metrics::histogram!(
+                "steve_item_workbench_read_seconds",
+                "kind" => "git_diff",
+                "outcome" => "error",
+                "status" => "error"
             )
             .record(t0.elapsed().as_secs_f64());
             Err(e)
@@ -1444,6 +1565,7 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         )
         .route("/items/{id}/workflow", get(items::workflow))
         .route("/items/{id}/git", get(items::git))
+        .route("/items/{id}/git/diff", get(items::git_diff))
         .route("/items/{id}/actions", post(items::actions))
         .route("/items/{id}/lifecycle", post(items::lifecycle))
         .route(

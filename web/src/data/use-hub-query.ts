@@ -18,6 +18,8 @@ export type HubQueryOptions = {
   live?: boolean
   /** Periodic polling interval in ms (e.g. node probe refresh). */
   pollMs?: number
+  /** How long (ms) fetched data remains fresh before remount/tab switch triggers a refetch (defaults to 0). */
+  staleTimeMs?: number
   /** When false, the query does not execute. Defaults to true. */
   enabled?: boolean
 }
@@ -48,7 +50,7 @@ export function useHubQuery<T>(
   fn: (signal: AbortSignal) => Promise<T>,
   options: HubQueryOptions = {},
 ): HubQuery<T> {
-  const { events = EMPTY_EVENTS, filter, debounceMs = 150, live = true, pollMs, enabled = true } = options
+  const { events = EMPTY_EVENTS, filter, debounceMs = 150, live = true, pollMs, staleTimeMs = 0, enabled = true } = options
   const fullKey = hubQueryKey(key)
   const fnRef = useRef(fn)
   fnRef.current = fn
@@ -69,7 +71,7 @@ export function useHubQuery<T>(
       }
     },
     enabled,
-    staleTime: 0,
+    staleTime: staleTimeMs,
     gcTime: QUERY_GC_MS,
     retry: false,
     refetchOnWindowFocus: false,

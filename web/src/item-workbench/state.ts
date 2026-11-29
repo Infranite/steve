@@ -1,9 +1,14 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { api, type HubEvent } from "@/api"
 import { useHubQuery } from "@/data/use-hub-query"
-import type { ItemGitResponse, ItemWorkflowResponse } from "@/gen"
+import type { ItemGitFileDiffResponse, ItemGitResponse, ItemWorkflowResponse } from "@/gen"
 import type { ModuleEvent, Out } from "@/store"
-import { DESKTOP_LG_BREAKPOINT_PX, GIT_QUERY_DEBOUNCE_MS, WORKFLOW_QUERY_DEBOUNCE_MS } from "./constants"
+import {
+  DESKTOP_LG_BREAKPOINT_PX,
+  GIT_QUERY_DEBOUNCE_MS,
+  ITEM_GIT_DIFF_STALE_TIME_MS,
+  WORKFLOW_QUERY_DEBOUNCE_MS,
+} from "./constants"
 
 export type WorkbenchPinnedTab = "plan" | "workflow" | "git" | "outputs" | "deps" | "session"
 
@@ -67,17 +72,75 @@ export function useItemWorkflow(itemId: string | null | undefined, revisionKey?:
   )
 }
 
-/** Read `GET /api/items/{id}/git` only when Git/diff is visible, with abort support, item-scoped SSE filtering, and explicit errors. */
+/** Read `GET /api/items/{id}/git` only when Git/diff is visible, with stable queryKey so `up` ticks revalidate without clearing loaded data. */
 export function useItemGit(itemId: string | null | undefined, revisionKey?: unknown, enabled = true) {
   const visible = usePageVisible()
-  return useHubQuery<ItemGitResponse | null>(
-    ["item-git", itemId ?? null, revisionKey ?? 0],
-    (signal) => (itemId ? api.itemGit(itemId, signal) : Promise.resolve(null)),
+  const refreshNextRef = useRef(false)
+  const q = useHubQuery<ItemGitResponse | null>(
+    ["item-git", itemId ?? null],
+    (signal) => {
+      if (!itemId) return Promise.resolve(null)
+      const refresh = refreshNextRef.current
+      refreshNextRef.current = false
+      return api.itemGit(itemId, signal, refresh ? { refresh: true } : undefined)
+    },
     {
       enabled: enabled && !!itemId && visible,
       events: GIT_EVENTS,
       filter: (e) => !!itemId && eventMatchesItem(e, itemId),
       debounceMs: GIT_QUERY_DEBOUNCE_MS,
+    },
+  )
+  const reloadRef = useRef(q.reload)
+  reloadRef.current = q.reload
+
+  const prevRevRef = useRef<{ itemId: string | null | undefined; rev: unknown }>({
+    itemId,
+    rev: revisionKey,
+  })
+  useEffect(() => {
+    const prev = prevRevRef.current
+    if (prev.itemId !== itemId) {
+      prevRevRef.current = { itemId, rev: revisionKey }
+      return
+    }
+    if (prev.rev !== revisionKey) {
+      prevRevRef.current = { itemId, rev: revisionKey }
+      if (enabled && !!itemId && visible) {
+        void reloadRef.current()
+      }
+    }
+  }, [enabled, itemId, revisionKey, visible])
+
+  const retry = useCallback(async () => {
+    refreshNextRef.current = true
+    try {
+      await reloadRef.current()
+    } finally {
+      refreshNextRef.current = false
+    }
+  }, [])
+
+  return { ...q, retry }
+}
+
+/** Lazy on-demand single-file diff query (`GET /api/items/{id}/git/diff`), only fired when a row or diff tab is opened. */
+export function useItemGitDiff(
+  itemId: string | null | undefined,
+  path: string | null | undefined,
+  opts: { oldPath?: string | null; head?: string | null; enabled: boolean },
+) {
+  const visible = usePageVisible()
+  return useHubQuery<ItemGitFileDiffResponse | null>(
+    ["item-git-diff", itemId ?? null, path ?? null, opts.oldPath ?? null, opts.head ?? null],
+    (signal) =>
+      itemId && path
+        ? api.itemGitDiff(itemId, path, { oldPath: opts.oldPath ?? undefined, signal })
+        : Promise.resolve(null),
+    {
+      enabled: opts.enabled && !!itemId && !!path && visible,
+      live: false,
+      staleTimeMs: ITEM_GIT_DIFF_STALE_TIME_MS,
     },
   )
 }

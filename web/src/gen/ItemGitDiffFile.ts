@@ -3,6 +3,6 @@
 import type { ItemGitFileStatus } from "./ItemGitFileStatus";
 
 /**
- * One file's parsed unified diff entry in the item's branch diff.
+ * One file's bounded summary entry in the item's branch diff.
  */
-export type ItemGitDiffFile = { path: string, status: ItemGitFileStatus, added: number, removed: number, patch: string, binary: boolean, };
+export type ItemGitDiffFile = { path: string, old_path?: string, status: ItemGitFileStatus, added: number, removed: number, binary: boolean, };

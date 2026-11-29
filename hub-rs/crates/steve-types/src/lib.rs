@@ -98,10 +98,11 @@ pub use devices::{DevicesEvent, SessionOpenReason};
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};
 pub use integrations::IntegrationsEvent;
 pub use item_workbench::{
-    ItemGitCommit, ItemGitDiffFile, ItemGitFileStatus, ItemGitResponse, ItemGitStatus,
-    ItemWorkflowAttempt, ItemWorkflowAttemptStatus, ItemWorkflowCall, ItemWorkflowCallStatus,
-    ItemWorkflowPauseReason, ItemWorkflowResponse, ItemWorkflowReviewGate,
-    ItemWorkflowReviewGateFailure, ItemWorkflowRun, ItemWorkflowRunStatus,
+    ItemGitCommit, ItemGitDiffFile, ItemGitFileDiffResponse, ItemGitFileDiffStatus,
+    ItemGitFileStatus, ItemGitResponse, ItemGitStatus, ItemWorkflowAttempt,
+    ItemWorkflowAttemptStatus, ItemWorkflowCall, ItemWorkflowCallStatus, ItemWorkflowPauseReason,
+    ItemWorkflowResponse, ItemWorkflowReviewGate, ItemWorkflowReviewGateFailure, ItemWorkflowRun,
+    ItemWorkflowRunStatus,
 };
 pub use knowledge::KnowledgeEvent;
 pub use people::{AvatarRef, MemberIdentity, PeopleEvent};

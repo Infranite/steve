@@ -102,6 +102,10 @@ pub use workspace::*;
 /// update the baseline fixtures under `tests/fixtures/ordinary_compat/`.
 pub const PROTOCOL: u32 = 17;
 
+/// Ordinary WebSocket envelope size ceiling (288 KiB), shared across Node and Hub so answers
+/// bound themselves before crossing the wire.
+pub const MAX_FRAME: usize = 288 * 1024;
+
 /// Why an execution a Node held is `unknown` after the Node restarted (its process, the harness
 /// with it, is gone): what the Hub gives up and continues on its own (B6), unlike other unknowns.
 pub const RESTARTED: &str = "the node restarted while it ran";

@@ -381,17 +381,24 @@ impl Commands {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut truncated = false;
+        let mut out_eof = false;
+        let mut err_eof = false;
         const ERR_CAP: usize = 64 * 1024;
         let status = loop {
-            truncated |= drain_git_pipe(&mut out, &mut stdout, cap);
-            drain_git_pipe(&mut err, &mut stderr, ERR_CAP);
+            if !out_eof {
+                let (t, eof) = drain_git_pipe(&mut out, &mut stdout, cap);
+                truncated |= t;
+                out_eof = eof;
+            }
+            if !err_eof {
+                let (_, eof) = drain_git_pipe(&mut err, &mut stderr, ERR_CAP);
+                err_eof = eof;
+            }
             if let Ok(Some(status)) = child.try_wait() {
                 break Some(status);
             }
-            if sent.is_err()
-                || self.inner.closed.load(Ordering::SeqCst)
-                || std::time::Instant::now() >= deadline
-            {
+            let now = std::time::Instant::now();
+            if sent.is_err() || self.inner.closed.load(Ordering::SeqCst) || now >= deadline {
                 // Child is unreaped, so its pid cannot have been recycled. Descendants are killed
                 // only while the group identity still matches; uncertainty retains the procs row.
                 if crate::procs::state(pid, started) == crate::procs::Stopped::Alive {
@@ -403,10 +410,18 @@ impl Commands {
                 let _ = child.wait();
                 break None;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            wait_git_pipes(
+                (!out_eof).then(|| out.as_raw_fd()),
+                (!err_eof).then(|| err.as_raw_fd()),
+                deadline.saturating_duration_since(now),
+            );
         };
-        truncated |= drain_git_pipe(&mut out, &mut stdout, cap);
-        drain_git_pipe(&mut err, &mut stderr, ERR_CAP);
+        if !out_eof {
+            truncated |= drain_git_pipe(&mut out, &mut stdout, cap).0;
+        }
+        if !err_eof {
+            let _ = drain_git_pipe(&mut err, &mut stderr, ERR_CAP);
+        }
         if !crate::procs::wait_gone(pid, started).gone() {
             return Err(Failed::Pipe("git group stop uncertain".into()));
         }
@@ -520,23 +535,75 @@ struct GitPipes {
     err: std::process::ChildStderr,
 }
 
+/// Minimum `poll(2)` timeout (ms) when draining git pipes so we never busy-spin on sub-millisecond remainders.
+const GIT_PIPE_POLL_MIN_MS: u128 = 1;
+/// Maximum `poll(2)` wait slice (ms) so timeout and shutdown checks stay responsive.
+const GIT_PIPE_POLL_MAX_MS: u128 = 10;
+/// Brief sleep step after both stdout and stderr reach EOF while waiting for the child process to exit.
+const GIT_PIPE_EOF_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(1);
+/// Single non-blocking `read(2)` buffer size when draining git stdout/stderr pipes.
+const GIT_PIPE_READ_BUF_BYTES: usize = 4096;
+/// Maximum read iterations per tick so a continuously writable pipe never starves deadline checks.
+const GIT_PIPE_DRAIN_ITERS_PER_TICK: usize = 64;
+
+/// Wait until any open git output pipe is readable (or closed), bounded to [`GIT_PIPE_POLL_MAX_MS`]
+/// so timeout and shutdown checks stay responsive without sleeping on every EAGAIN.
+fn wait_git_pipes(out_fd: Option<i32>, err_fd: Option<i32>, remaining: std::time::Duration) {
+    let mut fds = [
+        libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let mut nfds = 0usize;
+    for fd in [out_fd, err_fd].into_iter().flatten() {
+        fds[nfds].fd = fd;
+        nfds += 1;
+    }
+    if nfds == 0 {
+        std::thread::sleep(remaining.min(GIT_PIPE_EOF_WAIT_STEP));
+        return;
+    }
+    let timeout_ms = remaining
+        .as_millis()
+        .clamp(GIT_PIPE_POLL_MIN_MS, GIT_PIPE_POLL_MAX_MS) as libc::c_int;
+    let _ = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+}
+
 /// Drain a bounded per-tick batch; excess bytes are discarded so the child can finish.
-fn drain_git_pipe(reader: &mut dyn std::io::Read, dest: &mut Vec<u8>, cap: usize) -> bool {
+/// Returns `(truncated, eof)`.
+fn drain_git_pipe(reader: &mut dyn std::io::Read, dest: &mut Vec<u8>, cap: usize) -> (bool, bool) {
     let mut cut = false;
-    let mut buf = [0; 4096];
+    let mut eof = false;
+    let mut buf = [0; GIT_PIPE_READ_BUF_BYTES];
     // Per tick budget; a continuously writable pipe must not starve timeout checks.
-    for _ in 0..64 {
+    for _ in 0..GIT_PIPE_DRAIN_ITERS_PER_TICK {
         match reader.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => {
+                eof = true;
+                break;
+            }
             Ok(n) => {
                 // past the cap the rest is read and dropped, so git can finish
                 let keep = n.min(cap.saturating_sub(dest.len()));
                 dest.extend_from_slice(&buf[..keep]);
                 cut |= keep < n;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                eof = true;
+                break;
+            }
         }
     }
-    cut
+    (cut, eof)
 }
 
 /// How long a git under the pipe may take, unless its caller says otherwise.
@@ -659,6 +726,9 @@ pub(crate) fn choose_worktree_branch(
     format!("steve/{}-{suffix}", &namespace[..12])
 }
 
+/// Local git config key suffix recording the exact commit SHA an item branch was cut from.
+pub(crate) const BRANCH_BASE_CONFIG_SUFFIX: &str = "steveBase";
+
 /// A worktree of `repo` at `path` on `branch` (created from `base`, else from [`fresh_base`], when
 /// new). One that is there already is adopted only if it is a worktree of that very repository on
 /// that branch. If `branch` is already checked out in a different worktree, a namespaced branch is
@@ -707,8 +777,14 @@ pub(crate) fn add_worktree(
                     &base,
                 ],
             )
-            .map(|_| actual_branch)
-            .map_err(invalid)
+            .map_err(invalid)?;
+        if let Ok(base_sha) = commands.git(path, &["rev-parse", "--verify", "HEAD^{commit}"]) {
+            let key = format!("branch.{actual_branch}.{BRANCH_BASE_CONFIG_SUFFIX}");
+            if let Err(err) = commands.git(repo, &["config", "--local", &key, &base_sha]) {
+                tracing::warn!(branch = %actual_branch, error = %err, "failed to record branch cut-off base");
+            }
+        }
+        Ok(actual_branch)
     }
 }
 

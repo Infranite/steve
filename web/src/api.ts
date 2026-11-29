@@ -7,6 +7,7 @@ import type {
   EffortMode,
   FileAccessReport,
   InstallNodeHarnessResponse,
+  ItemGitFileDiffResponse,
   ItemGitResponse,
   ItemWorkflowResponse,
   MissingCommandDiagnostic,
@@ -419,7 +420,13 @@ export const api = {
   dismissNotice: (id: string) => post<{ ok: true }>(`/notifications/${encodeURIComponent(id)}/dismiss`, {}),
   item: (id: string, signal?: AbortSignal) => get<RItemDetail>("/items/" + id, signal),
   itemWorkflow: (id: string, signal?: AbortSignal) => get<ItemWorkflowResponse>(`/items/${encodeURIComponent(id)}/workflow`, signal),
-  itemGit: (id: string, signal?: AbortSignal) => get<ItemGitResponse>(`/items/${encodeURIComponent(id)}/git`, signal),
+  itemGit: (id: string, signal?: AbortSignal, opts?: { refresh?: boolean }) =>
+    get<ItemGitResponse>(`/items/${encodeURIComponent(id)}/git${qs({ refresh: opts?.refresh ? 1 : undefined })}`, signal),
+  itemGitDiff: (id: string, path: string, opts?: { oldPath?: string; signal?: AbortSignal }) =>
+    get<ItemGitFileDiffResponse>(
+      `/items/${encodeURIComponent(id)}/git/diff${qs({ path, old_path: opts?.oldPath || undefined })}`,
+      opts?.signal,
+    ),
   outPreview: (id: string, art: string, path?: string) => get<ROutPreview>(`/items/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(art)}/preview${qs({ path })}`),
   delivery: (id: string) => get<Delivery>(`/file-deliveries/${encodeURIComponent(id)}`),
   /** "我的发布": the deliveries this user manages in the current workspace, newest first */

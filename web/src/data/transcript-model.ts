@@ -40,6 +40,7 @@ function toolEv(t: Ev, v: any) {
   const text = result.filter((p) => p?.type === "text").map((p) => String(p.text ?? "")).join("\n")
   const kind = KIND[v.category] ?? (v.action?.type === "exec" ? "run" : "other")
   let fileDiffs: FileDiff[] | undefined
+  let perFilePatches: Record<string, string> | undefined
   t.length = 0
   if (steve) t.push("tool", "steve", toolName(short), "Steve", "", live)
   else t.push("tool", kind, name || title.split(" ")[0] || i18n.t("core:tool.fallback"), v.target ?? title.split(" ").slice(1).join(" ").slice(0, 80), "", live)
@@ -47,12 +48,18 @@ function toolEv(t: Ev, v: any) {
     t[4] = diffs.map(diffText).filter(Boolean).join("\n⋯\n")
     let totalAdded = 0, totalRemoved = 0
     const perFile = new Map<string, FileDiff>()
+    const patchMap: Record<string, string[]> = {}
     for (const d of diffs) {
       const added = Number(d.added) || 0, removed = Number(d.removed) || 0
       totalAdded += added
       totalRemoved += removed
       const path = String(d.path || (diffs.length === 1 && !steve ? v.target ?? "" : ""))
-      if (!path || (added <= 0 && removed <= 0)) continue
+      if (!path) continue
+      const hunks = diffText(d)
+      if (hunks) {
+        (patchMap[path] ??= []).push(hunks)
+      }
+      if (added <= 0 && removed <= 0) continue
       const f = perFile.get(path) ?? [path, 0, 0]
       f[1] += added; f[2] += removed
       perFile.set(path, f)
@@ -60,6 +67,8 @@ function toolEv(t: Ev, v: any) {
     t[6] = totalAdded
     t[7] = totalRemoved
     fileDiffs = [...perFile.values()]
+    const joinedEntries = Object.entries(patchMap).map(([p, chunks]) => [p, chunks.join("\n⋯\n")] as const)
+    if (joinedEntries.length > 0) perFilePatches = Object.fromEntries(joinedEntries)
     if (!steve && diffs[0].path) t[3] = diffs[0].path
   }
   else if (text) t[4] = t[1] === "run" ? unfence(text) : text
@@ -77,11 +86,12 @@ function toolEv(t: Ev, v: any) {
     /* [14]: what went into one of Steve's own tools, as the Hub stored it, for the call's card and timeline */
     if (steve && Object.keys(args).length) t[14] = args
   }
-  /* [15]: call id, [16]: parent subtask id when nested, [17]: adapter-observed duration in ms, [18]: per-file non-empty diff stats */
+  /* [15]: call id, [16]: parent subtask id when nested, [17]: adapter-observed duration in ms, [18]: per-file stats, [19]: per-file patches */
   t[15] = String(v.id ?? "")
   if (typeof v.parent === "string" && v.parent) t[16] = v.parent
   if (typeof v.duration_ms === "number" && Number.isFinite(v.duration_ms)) t[17] = v.duration_ms
   if (fileDiffs) t[18] = fileDiffs
+  if (perFilePatches) t[19] = perFilePatches
   return t
 }
 
@@ -99,6 +109,18 @@ export function toolFileDiffs(e: Ev): FileDiff[] {
   if (e[6] == null || !e[3]) return []
   const a = Number(e[6]) || 0, d = Number(e[7]) || 0
   return a > 0 || d > 0 ? [[String(e[3]), a, d]] : []
+}
+
+/** Per-file recorded diff text keyed by file path for a non-failed edit tool tuple. */
+export function toolFilePatches(e: Ev): Record<string, string> {
+  if (e[0] !== "tool" || e[1] !== "edit" || e[8] === 1) return {}
+  if (e[19] && typeof e[19] === "object" && !Array.isArray(e[19])) {
+    return e[19] as Record<string, string>
+  }
+  if (typeof e[3] === "string" && e[3] && typeof e[4] === "string" && e[4]) {
+    return { [e[3]]: e[4] }
+  }
+  return {}
 }
 
 function addEditedFiles(files: Map<string, FileDiff>, e: Ev) {

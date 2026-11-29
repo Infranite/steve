@@ -60,7 +60,7 @@ pub(super) fn describe() {
     describe_histogram!(
         "steve_item_workbench_read_seconds",
         Seconds,
-        "Latency of item workbench read endpoints (workflow snapshot and Node-backed live git view). Labels: kind (workflow, git), outcome (ok, empty, degraded, error)."
+        "Latency of item workbench read endpoints (workflow snapshot, bounded git summary, and single-file diff). Labels: kind (workflow, git, git_diff), outcome (ok, empty, degraded, error), status."
     );
     describe_counter!(
         "steve_worktree_cleanup_total",
@@ -736,6 +736,11 @@ pub(super) fn describe() {
         "steve_node_ledger_read_errors_total",
         Count,
         "Node ledger JSON decode errors surfaced when reading persisted receipts or refusals. Label: kind (receipt, refusal)."
+    );
+    describe_counter!(
+        "steve_node_git_wire_truncations_total",
+        Count,
+        "Git facts responses trimmed by a Node to fit within MAX_FRAME before wire serialization."
     );
     describe_gauge!(
         "steve_node_confined",

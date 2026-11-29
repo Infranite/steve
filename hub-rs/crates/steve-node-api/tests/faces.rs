@@ -148,6 +148,22 @@ fn the_new_types_survive_the_wire() {
             },
             max: 4096,
         },
+        GitRead::DiffSummary {
+            range: RevRange {
+                from: Some("origin/main".into()),
+                to: "HEAD".into(),
+            },
+            max_files: GIT_DIFF_SUMMARY_MAX_FILES,
+        },
+        GitRead::FileDiff {
+            range: RevRange {
+                from: Some("origin/main".into()),
+                to: "HEAD".into(),
+            },
+            path: rel("README.md"),
+            old_path: Some(rel("README.old.md")),
+            max: 4096,
+        },
         GitRead::IsAncestor {
             ancestor: "a".into(),
             of: "b".into(),
@@ -203,10 +219,37 @@ fn the_new_types_survive_the_wire() {
         GitAnswer::Log {
             commits: vec![commit],
             truncated: false,
+            total: Some(1),
         },
         GitAnswer::Diff {
             stat: String::new(),
             patch: String::new(),
+            truncated: false,
+        },
+        GitAnswer::DiffSummary {
+            files: vec![GitDiffFileSummary {
+                path: "README.md".into(),
+                old_path: Some("README.old.md".into()),
+                status: GitFileChangeKind::Renamed,
+                added: 4,
+                removed: 1,
+                binary: false,
+            }],
+            total_files: 1,
+            omitted_files: 0,
+            total_added: 4,
+            total_removed: 1,
+            truncated: false,
+            merged: false,
+        },
+        GitAnswer::FileDiff {
+            found: true,
+            status: GitFileChangeKind::Modified,
+            old_path: None,
+            added: 1,
+            removed: 0,
+            binary: false,
+            patch: "@@ -1 +1 @@\n+hi".into(),
             truncated: false,
         },
         GitAnswer::IsAncestor { yes: true },
@@ -215,6 +258,8 @@ fn the_new_types_survive_the_wire() {
                 path: rel("a.rs"),
                 code: " M".into(),
             }],
+            truncated: false,
+            total: Some(1),
         },
         GitAnswer::Fingerprint {
             tree: "t1".into(),
@@ -1033,4 +1078,34 @@ async fn probe_reports_roots_and_features() {
     let c = n.probe(false).await.unwrap();
     assert_eq!(c.roots[1].access, RootAccess::ReadOnly);
     assert_eq!(c.features, [FEATURE_SECRET_FILE]);
+}
+
+#[test]
+fn legacy_status_and_diff_summary_deserialize_with_defaults() {
+    let legacy_status: GitAnswer =
+        serde_json::from_str(r#"{"type":"status","entries":[]}"#).expect("legacy status json");
+    assert_eq!(
+        legacy_status,
+        GitAnswer::Status {
+            entries: vec![],
+            truncated: false,
+            total: None,
+        }
+    );
+    let legacy_summary: GitAnswer = serde_json::from_str(
+        r#"{"type":"diff_summary","files":[],"total_files":0,"omitted_files":0,"total_added":0,"total_removed":0,"truncated":false}"#,
+    )
+    .expect("legacy diff_summary json");
+    assert_eq!(
+        legacy_summary,
+        GitAnswer::DiffSummary {
+            files: vec![],
+            total_files: 0,
+            omitted_files: 0,
+            total_added: 0,
+            total_removed: 0,
+            truncated: false,
+            merged: false,
+        }
+    );
 }

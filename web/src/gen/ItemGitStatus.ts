@@ -4,4 +4,4 @@
 /**
  * Machine-readable availability status of an item's live Git inspection.
  */
-export type ItemGitStatus = "ready" | "no_workspace" | "no_repo" | "no_branch" | "offline" | "unavailable";
+export type ItemGitStatus = "ready" | "no_workspace" | "no_repo" | "no_branch" | "offline" | "node_outdated" | "unavailable";

@@ -4889,7 +4889,11 @@ impl Discovery for LocalNode {
             },
             // a command's secret as a temp file on this machine
             features: {
-                let mut f = vec![FEATURE_SECRET_FILE.into(), FEATURE_RESUME_PROBE.into()];
+                let mut f = vec![
+                    FEATURE_SECRET_FILE.into(),
+                    FEATURE_RESUME_PROBE.into(),
+                    FEATURE_GIT_BOUNDED_DIFF.into(),
+                ];
                 if self.0.host_ops.load(Ordering::Acquire) {
                     f.push(FEATURE_COLOCATED_HOST.into());
                 }
@@ -5476,6 +5480,7 @@ mod fit_tests {
         let caps = remote.probe(false).await.unwrap();
         assert!(!caps.supports_colocated_host());
         assert!(caps.supports_resume_probe());
+        assert!(caps.supports_git_bounded_diff());
         assert_eq!(
             remote
                 .browse_dir(BrowseDirRequest {

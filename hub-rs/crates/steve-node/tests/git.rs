@@ -392,7 +392,11 @@ async fn facts_of_a_workspace() {
                 url: Some("https://github.com/o/r.git".into())
             },
             GitAnswer::RemoteUrl { url: None },
-            GitAnswer::Status { entries: vec![] },
+            GitAnswer::Status {
+                entries: vec![],
+                truncated: false,
+                total: Some(0),
+            },
         ]
     );
 

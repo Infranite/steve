@@ -318,7 +318,7 @@ async fn rebase(port: &dyn NodeGit, item: &str, operation: &str) -> crate::git::
     let mut on_main = false;
     for r in &f.reads {
         match &r.answer {
-            na::GitAnswer::Status { entries } => tracked.extend(
+            na::GitAnswer::Status { entries, .. } => tracked.extend(
                 entries
                     .iter()
                     .filter(|e| e.code != "??")

@@ -44,6 +44,11 @@ function buildState() {
     ["ST-DEC", itemView({ id: "ST-DEC", title: "确认数据库迁移停机窗口", state: { kind: "active" }, waits: ["decision"], bot_id: "dev", created: now - 1500_000, updated: now, goals: 1, detail_stamp: 1 })],
     ["ST-CLEAN", itemView({ id: "ST-CLEAN", title: "干净分支无差异验证", state: { kind: "active" }, bot_id: "dev", created: now - 1400_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
     ["ST-GITERR", itemView({ id: "ST-GITERR", title: "Git 查询异常提示验证", state: { kind: "active" }, bot_id: "dev", created: now - 1300_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
+    ["ST-LARGE", itemView({ id: "ST-LARGE", title: "大分支截断与按需加载 diff 验证", state: { kind: "active" }, bot_id: "dev", created: now - 1250_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
+    ["ST-MERGED", itemView({ id: "ST-MERGED", title: "已合并分支状态显示验证", state: { kind: "active" }, bot_id: "dev", created: now - 1200_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
+    ["ST-UNAVAIL", itemView({ id: "ST-UNAVAIL", title: "Git 节点不可用重试恢复验证", state: { kind: "active" }, bot_id: "dev", created: now - 1150_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
+    ["ST-OUTDATED", itemView({ id: "ST-OUTDATED", title: "Node 版本过旧提示与重试升级验证", state: { kind: "active" }, bot_id: "dev", created: now - 1125_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
+    ["ST-FALLBACK", itemView({ id: "ST-FALLBACK", title: "节点离线会话回退列表与补丁打开验证", state: { kind: "active" }, bot_id: "dev", created: now - 1100_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
     ["ST-DONE", itemView({ id: "ST-DONE", title: "已完成：补齐异步队列监控指标", state: { kind: "closed", outcome: "finished", by: "owner" }, bot_id: "dev", created: now - 7200_000, updated: now - 600_000, goals: 1, detail_stamp: 1 })],
     ["ST-FAIL", itemView({ id: "ST-FAIL", title: "失败结束：压测环境连接超时", state: { kind: "closed", outcome: "failed", by: "rule" }, bot_id: "dev", created: now - 7200_000, updated: now - 500_000, goals: 1, detail_stamp: 1 })],
     ["ST-DROP", itemView({ id: "ST-DROP", title: "已放弃：旧版轮询兼容方案", state: { kind: "closed", outcome: "cancelled", by: "owner" }, bot_id: "dev", created: now - 7200_000, updated: now - 400_000, goals: 1, detail_stamp: 1 })],
@@ -53,6 +58,7 @@ function buildState() {
   const sessions = [
     sessionView({ id: "ses_1", ws: "default", item_id: "ST-42", no: 1, bot_id: "dev", title: "拆分异步队列契约与初版重试", harness: "claude-code", model: "claude-opus-4-6", device_id: "hub", node_id: "local", status: "ended", readonly: false, cwd: "/workspace/acme-export", source: "Steve", created: now - 3000_000, updated: now - 1200_000 }),
     sessionView({ id: "ses_2", ws: "default", item_id: "ST-42", no: 2, bot_id: "dev", title: "补齐超时结构化日志并跑回归测试", harness: "claude-code", model: "claude-opus-4-6", device_id: "hub", node_id: "local", status: "running", readonly: false, cwd: "/workspace/acme-export", source: "Steve", created: now - 900_000, updated: now }),
+    sessionView({ id: "ses_fb", ws: "default", item_id: "ST-FALLBACK", no: 1, bot_id: "dev", title: "离线回退编辑记录会话", harness: "claude-code", model: "claude-opus-4-6", device_id: "hub", node_id: "local", status: "ended", readonly: false, cwd: "/workspace/acme-export", source: "Steve", created: now - 900_000, updated: now }),
   ]
 
   // 60+ non-folding timeline rows on ST-42 to verify VirtualList windowing (> 40 threshold) & scroll restore
@@ -75,14 +81,19 @@ function buildState() {
   const gitReady = {
     status: "ready",
     branch: "feat/export-async-queue",
-    base: "main",
+    base: "origin/main",
     worktree: "/workspace/acme-export",
+    head: "a1b2c3d4e5f67890",
+    dirty: true,
     dirty_files: 1,
+    merged: false,
     truncated: false,
     commits: [
       { hash: "a1b2c3d4e5f67890", abbrev: "a1b2c3d", subject: "fix(queue): guard reentrant cancel retry counter", body: null, author: "dev", at: now - 180_000 },
       { hash: "9876543210fedcba", abbrev: "9876543", subject: "feat(queue): add bounded exponential backoff worker", body: null, author: "dev", at: now - 900_000 },
     ],
+    total_commits: 2,
+    omitted_commits: 0,
     files: [
       {
         path: "src/worker.rs",
@@ -90,7 +101,6 @@ function buildState() {
         added: 18,
         removed: 4,
         binary: false,
-        patch: "@@ -10,4 +10,7 @@\n-let delay = 500;\n+const MAX_RETRY_MS: u64 = 30_000;\n+let delay = compute_backoff(attempt, MAX_RETRY_MS);\n emit_retry_metric(attempt, delay);",
       },
       {
         path: "src/queue_test.rs",
@@ -98,10 +108,55 @@ function buildState() {
         added: 42,
         removed: 0,
         binary: false,
-        patch: "@@ -0,0 +1,3 @@\n+#[test]\n+fn retries_stop_on_cancel() {}\n",
       },
     ],
+    total_files: 2,
+    omitted_files: 0,
+    total_added: 60,
+    total_removed: 4,
   }
+
+  const gitFileDiffs = new Map([
+    [
+      "ST-42:src/worker.rs",
+      {
+        status: "ready",
+        path: "src/worker.rs",
+        change: "modified",
+        added: 18,
+        removed: 4,
+        binary: false,
+        patch: "@@ -10,4 +10,7 @@\n-let delay = 500;\n+const MAX_RETRY_MS: u64 = 30_000;\n+let delay = compute_backoff(attempt, MAX_RETRY_MS);\n emit_retry_metric(attempt, delay);",
+        truncated: false,
+      },
+    ],
+    [
+      "ST-42:src/queue_test.rs",
+      {
+        status: "ready",
+        path: "src/queue_test.rs",
+        change: "added",
+        added: 42,
+        removed: 0,
+        binary: false,
+        patch: "@@ -0,0 +1,3 @@\n+#[test]\n+fn retries_stop_on_cancel() {}\n",
+        truncated: false,
+      },
+    ],
+    [
+      "ST-LARGE:src/oversized.rs",
+      {
+        status: "ready",
+        path: "src/oversized.rs",
+        change: "modified",
+        added: 9500,
+        removed: 120,
+        binary: false,
+        patch: "@@ -1,2 +1,4 @@\n-old_generated_table();\n+new_generated_table();\n+// ... truncated huge hunk ...",
+        truncated: true,
+      },
+    ],
+  ])
 
   const wfActive = {
     run: {
@@ -142,7 +197,22 @@ function buildState() {
     }),
   ]
 
-  return { rev: 1, items, sessions, decisions, longTimeline, gitReady, wfActive, gitRequests: [], wfHold: null }
+  return {
+    rev: 1,
+    items,
+    sessions,
+    decisions,
+    longTimeline,
+    gitReady,
+    gitFileDiffs,
+    wfActive,
+    gitRequests: [],
+    gitRefreshRequests: [],
+    gitDiffRequests: [],
+    unavailRecovered: false,
+    outdatedRecovered: false,
+    wfHold: null,
+  }
 }
 
 async function mountRoute(page, state, calls, theme = "light") {
@@ -235,17 +305,141 @@ async function mountRoute(page, state, calls, theme = "light") {
       return route.fulfill({ json: id === "ST-WF" ? state.wfActive : { run: null } })
     }
 
+    const gitDiffMatch = /^\/api\/items\/([^/]+)\/git\/diff$/.exec(p)
+    if (gitDiffMatch) {
+      const id = decodeURIComponent(gitDiffMatch[1])
+      const pathParam = u.searchParams.get("path") ?? ""
+      state.gitDiffRequests.push({ id, path: pathParam })
+      const hit = state.gitFileDiffs.get(`${id}:${pathParam}`)
+      if (hit) return route.fulfill({ json: hit })
+      return route.fulfill({
+        json: { status: "not_found", path: pathParam, added: 0, removed: 0, binary: false, patch: "", truncated: false },
+      })
+    }
+
     const gitMatch = /^\/api\/items\/([^/]+)\/git$/.exec(p)
     if (gitMatch) {
       const id = decodeURIComponent(gitMatch[1])
+      const refresh = u.searchParams.get("refresh") === "1"
       state.gitRequests.push(id)
+      if (refresh) state.gitRefreshRequests.push(id)
       if (id === "ST-GITERR") {
         return route.fulfill({ status: 500, json: { error: "node rpc timeout" } })
       }
       if (id === "ST-CLEAN") {
-        return route.fulfill({ json: { status: "ready", branch: "feat/clean-branch", base: "trunk", worktree: "/workspace/acme-export", head: "abcdef1234", dirty: false, dirty_files: 0, commits: [], files: [], stat: "", truncated: false } })
+        return route.fulfill({ json: { status: "ready", branch: "feat/clean-branch", base: "trunk", worktree: "/workspace/acme-export", head: "abcdef1234", dirty: false, dirty_files: 0, merged: false, commits: [], total_commits: 0, omitted_commits: 0, files: [], total_files: 0, omitted_files: 0, total_added: 0, total_removed: 0, truncated: false } })
       }
-      return route.fulfill({ json: id === "ST-42" || id === "ST-WF" ? state.gitReady : { status: "no_workspace", branch: null, base: null, worktree: null, head: null, dirty: false, dirty_files: 0, commits: [], files: [], stat: "", truncated: false } })
+      if (id === "ST-MERGED") {
+        return route.fulfill({ json: { status: "ready", branch: "feat/already-merged", base: "origin/main", worktree: "/workspace/acme-export", head: "deadbeef", dirty: false, dirty_files: 0, merged: true, commits: [], total_commits: 0, omitted_commits: 0, files: [], total_files: 0, omitted_files: 0, total_added: 0, total_removed: 0, truncated: false } })
+      }
+      if (id === "ST-LARGE") {
+        return route.fulfill({
+          json: {
+            status: "ready",
+            branch: "feat/huge-branch",
+            base: "origin/main",
+            worktree: "/workspace/acme-export",
+            head: "beadfeed",
+            dirty: false,
+            dirty_files: 0,
+            merged: false,
+            commits: state.gitReady.commits,
+            total_commits: 206,
+            omitted_commits: 204,
+            files: [{ path: "src/oversized.rs", status: "modified", added: 9500, removed: 120, binary: false }],
+            total_files: 528,
+            omitted_files: 527,
+            total_added: 9600,
+            total_removed: 120,
+            truncated: true,
+          },
+        })
+      }
+      if (id === "ST-UNAVAIL") {
+        if (refresh || state.unavailRecovered) {
+          state.unavailRecovered = true
+          return route.fulfill({ json: { ...state.gitReady, branch: "feat/recovered" } })
+        }
+        return route.fulfill({
+          json: {
+            status: "unavailable",
+            reason: "git output exceeded MAX_FRAME",
+            branch: "feat/recovered",
+            base: null,
+            worktree: "/workspace/acme-export",
+            head: null,
+            dirty: false,
+            dirty_files: 0,
+            merged: false,
+            commits: [],
+            total_commits: 0,
+            omitted_commits: 0,
+            files: [],
+            total_files: 0,
+            omitted_files: 0,
+            total_added: 0,
+            total_removed: 0,
+            truncated: false,
+          },
+        })
+      }
+      if (id === "ST-OUTDATED") {
+        if (refresh || state.outdatedRecovered) {
+          state.outdatedRecovered = true
+          return route.fulfill({ json: { ...state.gitReady, branch: "feat/outdated-node" } })
+        }
+        return route.fulfill({
+          json: {
+            status: "node_outdated",
+            reason: "Connected node version is too old for bounded Git inspection; please upgrade the node.",
+            branch: "feat/outdated-node",
+            base: null,
+            worktree: "/workspace/acme-export",
+            head: null,
+            dirty: false,
+            dirty_files: 0,
+            merged: false,
+            commits: [],
+            total_commits: 0,
+            omitted_commits: 0,
+            files: [],
+            total_files: 0,
+            omitted_files: 0,
+            total_added: 0,
+            total_removed: 0,
+            truncated: false,
+          },
+        })
+      }
+      if (id === "ST-FALLBACK") {
+        return route.fulfill({
+          json: {
+            status: "offline",
+            reason: "execution node offline",
+            branch: "feat/offline-fallback",
+            base: null,
+            worktree: "/workspace/acme-export",
+            head: null,
+            dirty: false,
+            dirty_files: 0,
+            merged: false,
+            commits: [],
+            total_commits: 0,
+            omitted_commits: 0,
+            files: [],
+            total_files: 0,
+            omitted_files: 0,
+            total_added: 0,
+            total_removed: 0,
+            truncated: false,
+          },
+        })
+      }
+      return route.fulfill({
+        json: id === "ST-42" || id === "ST-WF"
+          ? state.gitReady
+          : { status: "no_workspace", branch: null, base: null, worktree: null, head: null, dirty: false, dirty_files: 0, merged: false, commits: [], total_commits: 0, omitted_commits: 0, files: [], total_files: 0, omitted_files: 0, total_added: 0, total_removed: 0, truncated: false },
+      })
     }
 
     const itemMatch = /^\/api\/items\/([^/]+)$/.exec(p)
@@ -258,7 +452,22 @@ async function mountRoute(page, state, calls, theme = "light") {
             id,
             source: ["对话", "chat"],
             cwd: "/workspace/acme-export",
-            branch: id === "ST-42" || id === "ST-WF" ? "feat/export-async-queue" : id === "ST-CLEAN" ? "feat/clean-branch" : null,
+            branch:
+              id === "ST-42" || id === "ST-WF"
+                ? "feat/export-async-queue"
+                : id === "ST-CLEAN"
+                  ? "feat/clean-branch"
+                  : id === "ST-LARGE"
+                    ? "feat/huge-branch"
+                    : id === "ST-MERGED"
+                      ? "feat/already-merged"
+                      : id === "ST-UNAVAIL"
+                        ? "feat/recovered"
+                        : id === "ST-OUTDATED"
+                          ? "feat/outdated-node"
+                          : id === "ST-FALLBACK"
+                            ? "feat/offline-fallback"
+                            : null,
             plan: id === "ST-42"
               ? [
                   { step: "拆出有界异步队列与重试退避常量", done: true },
@@ -268,7 +477,12 @@ async function mountRoute(page, state, calls, theme = "light") {
               : [],
             goalsList: [{ version: 1, text: v.title, created: now - 3600_000 }],
             planRounds: [],
-            timeline: id === "ST-42" || id === "ST-WF" ? state.longTimeline : [{ id: 1, ts: now - 600_000, actor: "steve", kind: "sys", text: "建立事项", session_id: null }],
+            timeline:
+              id === "ST-42" || id === "ST-WF"
+                ? state.longTimeline
+                : id === "ST-FALLBACK"
+                  ? [{ id: 1, ts: now - 600_000, actor: "dev", kind: "sess", text: "ses_fb", session_id: "ses_fb" }]
+                  : [{ id: 1, ts: now - 600_000, actor: "steve", kind: "sys", text: "建立事项", session_id: null }],
             artifacts: id === "ST-42"
               ? [{ id: "art_report", kind: "报告", title: "导出队列压测摘要.md", location: "docs/export-bench.md", created: now - 120_000, delivery_id: null }]
               : [],
@@ -280,6 +494,32 @@ async function mountRoute(page, state, calls, theme = "light") {
       }
     }
 
+    if (p.startsWith("/api/sessions/ses_fb/events")) {
+      return route.fulfill({
+        json: {
+          events: [
+            { seq: 1, kind: "user", ts: now - 600_000, data: { text: "修复离线回退文件的超时参数。", via: "me" } },
+            {
+              seq: 2,
+              kind: "tool",
+              ts: now - 500_000,
+              data: {
+                tool: {
+                  id: "tool_fb",
+                  name: "edit_file",
+                  category: "edit",
+                  target: "src/fallback.rs",
+                  phase: "succeeded",
+                  result: [{ type: "diff", path: "src/fallback.rs", old: "let old_timeout = 100;", new: "const MAX_TIMEOUT_MS: u64 = 500;", added: 1, removed: 1 }],
+                },
+              },
+            },
+            { seq: 3, kind: "text", ts: now - 400_000, data: { role: "answer", text: "已更新 `src/fallback.rs`。" } },
+          ],
+          next: null,
+        },
+      })
+    }
     if (p.startsWith("/api/sessions/") && p.endsWith("/events")) {
       return route.fulfill({
         json: {
@@ -419,6 +659,7 @@ try {
 
     // Bulk drop confirmation: cancel sends 0 calls; confirm posts { op: "drop" }
     await page.locator('[data-select-mode]').click()
+    await page.locator('[data-items-group="drop"]').scrollIntoViewIfNeeded()
     await page.locator('[data-item-row="ST-45"]').click()
     const beforeBulkDrop = calls.length
     await page.locator('[data-bulk="drop"]').click()
@@ -478,16 +719,28 @@ try {
     assert.equal(calls.at(-1).id, "ST-WF")
     assert.equal(calls.at(-1).body.command, "finish")
 
-    // Expand Git workbench tab, inspect diff + commits + closable diff tab + quote ref
+    // Expand Git workbench tab: summary is bounded, file diffs load lazily on click/tab open, quote ref & close tab
     await page.goto(`${base}/#/items/ST-42`)
     await page.locator('[data-summary-rail]').waitFor()
     await page.locator('[data-workbench-launch="git"]').click()
     await page.locator('[data-workbench-git="ready"]').waitFor()
     assert.ok(state.gitRequests.includes("ST-42"), "Git endpoint fires when Git tab opens")
     await page.locator('[data-git-file="src/worker.rs"]').waitFor()
+    assert.equal(state.gitDiffRequests.length, 0, "Single-file diff MUST NOT fetch eagerly before user opens a file")
+    await page.locator('[data-git-file="src/worker.rs"] [data-git-file-toggle]').click()
+    await page.waitForFunction(() => document.querySelector('[data-git-file="src/worker.rs"]')?.textContent?.includes("MAX_RETRY_MS"))
+    const diffRequestsAfterExpand = state.gitDiffRequests.filter((r) => r.id === "ST-42" && r.path === "src/worker.rs").length
+    assert.ok(diffRequestsAfterExpand >= 1, "Clicking file row fetches single-file diff on demand")
+    assert.equal(state.gitDiffRequests.filter((r) => r.id === "ST-42" && r.path === "src/queue_test.rs").length, 0, "Unopened file MUST NOT fetch diff")
     if (shots) { await settle(page); await page.screenshot({ path: `${shots}/item-workbench-git-desktop-light.png` }) }
     await page.locator('[data-git-file="src/worker.rs"] [data-git-open-tab]').click()
     await page.locator('[data-diff-tab="src/worker.rs"]').waitFor()
+    await page.waitForFunction(() => document.querySelector('[data-diff-tab="src/worker.rs"]')?.textContent?.includes("MAX_RETRY_MS"))
+    assert.equal(
+      state.gitDiffRequests.filter((r) => r.id === "ST-42" && r.path === "src/worker.rs").length,
+      diffRequestsAfterExpand,
+      "Opening diff tab reuses cached diff for same head without extra /git/diff call",
+    )
     await page.locator('[data-diff-tab="src/worker.rs"] button').click()
     await page.locator('[data-composer-ref]').waitFor()
     await page.evaluate(() => (document.activeElement)?.blur?.())
@@ -495,6 +748,60 @@ try {
     await page.locator('[data-diff-tab="src/worker.rs"]').waitFor({ state: "detached" })
     await page.locator('[data-workbench-collapse]').click()
     await page.locator('[data-summary-rail]').waitFor()
+
+    // Large / truncated branch + oversized single-file diff notice
+    await page.goto(`${base}/#/items/ST-LARGE`)
+    await page.locator('[data-workbench-launch="git"]').click()
+    await page.locator('[data-git-truncated]').waitFor()
+    const truncText = await page.locator('[data-git-truncated]').innerText()
+    assert.match(truncText, /528[\s\S]*527/)
+    assert.match(truncText, /206[\s\S]*204/)
+    await page.locator('[data-git-file="src/oversized.rs"] [data-git-file-toggle]').click()
+    await page.locator('[data-diff-truncated="src/oversized.rs"]').waitFor()
+    await page.waitForFunction(() => document.querySelector('[data-git-file="src/oversized.rs"]')?.textContent?.includes("new_generated_table"))
+
+    // Merged branch state
+    await page.goto(`${base}/#/items/ST-MERGED`)
+    await page.locator('[data-workbench-launch="git"]').click()
+    await page.locator('[data-git-empty="merged"]').waitFor()
+    await page.locator('[data-git-merged]').waitFor()
+
+    // Unavailable reason + explicit Retry (?refresh=1) recovery
+    await page.goto(`${base}/#/items/ST-UNAVAIL`)
+    await page.locator('[data-workbench-launch="git"]').click()
+    await page.locator('[data-git-empty="unavailable"]').waitFor()
+    assert.match(await page.locator('[data-git-empty="unavailable"]').innerText(), /git output exceeded MAX_FRAME/)
+    await page.locator('[data-workbench-retry="git"]').click()
+    await page.locator('[data-workbench-git="ready"]').waitFor()
+    assert.ok(state.gitRefreshRequests.includes("ST-UNAVAIL"), "Retry must bypass cache via ?refresh=1")
+    await page.locator('[data-git-file="src/worker.rs"]').waitFor()
+
+    // Outdated node status + explicit Retry (?refresh=1) recovery
+    await page.goto(`${base}/#/items/ST-OUTDATED`)
+    await page.locator('[data-workbench-launch="git"]').click()
+    await page.locator('[data-git-empty="node_outdated"]').waitFor()
+    assert.match(
+      await page.locator('[data-git-empty="node_outdated"]').innerText(),
+      /too old|过旧|upgrade|升级/i,
+    )
+    await page.locator('[data-workbench-retry="git"]').click()
+    await page.locator('[data-workbench-git="ready"]').waitFor()
+    assert.ok(
+      state.gitRefreshRequests.includes("ST-OUTDATED"),
+      "Outdated node Retry must bypass cache via ?refresh=1",
+    )
+    await page.locator('[data-git-file="src/worker.rs"]').waitFor()
+
+    // Offline transcript fallback list + opening recorded transcript hunk without /git/diff call
+    await page.goto(`${base}/#/items/ST-FALLBACK`)
+    await page.locator('[data-workbench-launch="git"]').click()
+    await page.locator('[data-git-fallback="offline"]').waitFor()
+    await page.locator('[data-git-file="src/fallback.rs"]').waitFor()
+    const diffCallsBeforeFb = state.gitDiffRequests.length
+    await page.locator('[data-git-file="src/fallback.rs"] [data-git-file-toggle]').click()
+    await page.locator('[data-diff-transcript-fallback="src/fallback.rs"]').waitFor()
+    await page.waitForFunction(() => document.querySelector('[data-git-file="src/fallback.rs"]')?.textContent?.includes("MAX_TIMEOUT_MS"))
+    assert.equal(state.gitDiffRequests.length, diffCallsBeforeFb, "Offline fallback diff must use session transcript without live /git/diff call")
 
     // Git clean vs error states: never conflate clean or error with no_workspace
     await page.goto(`${base}/#/items/ST-CLEAN`)

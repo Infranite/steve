@@ -406,6 +406,7 @@ fn capabilities_complete(caps: &steve_node_api::Capabilities) -> bool {
         && caps.supports_research()
         && caps.supports_colocated_host()
         && caps.supports_resume_probe()
+        && caps.supports_git_bounded_diff()
 }
 
 pub(crate) fn observe_local_service(
