@@ -597,3 +597,14 @@ export async function allEvents(
   }))
   return chunks.flat()
 }
+
+/** the kinds of work a turn's counts are kept by, in the order they are read out */
+export type WorkStatKey = "sub" | "run" | "read" | "changed" | "search" | "other" | "thought" | "failed"
+/** what a folded turn names of its work: what it changed, what failed, then what it ran (commands before subtasks),
+ * at most WORK_SUMMARY_MAX of them, kept in their usual order; the whole count goes on hover */
+export const WORK_SUMMARY_MAX = 2
+export const WORK_SUMMARY_RANK: readonly WorkStatKey[] = ["changed", "failed", "run", "sub", "read", "search", "other", "thought"]
+export function workSummaryOf<T>(stats: readonly (readonly [WorkStatKey, T])[], max = WORK_SUMMARY_MAX): T[] {
+  const keep = new Set(WORK_SUMMARY_RANK.filter((k) => stats.some((x) => x[0] === k)).slice(0, max))
+  return stats.filter((x) => keep.has(x[0])).map((x) => x[1])
+}

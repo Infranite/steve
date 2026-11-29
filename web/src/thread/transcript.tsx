@@ -29,7 +29,7 @@ import { Notice, Segmented, Status, StatusDot, go, openSheet } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 
 import { getTranscript, loadOlderTranscript, useTranscript, useTranscriptSelector } from "@/data/transcript"
-import { isActiveSubtaskStatus, partitionWork, segmentsOf, subtaskOf, subtaskTimes, toolDurationMs, toolFileDiffs, type AutoModeClassifierWarning, type Seg } from "@/data/transcript-model"
+import { isActiveSubtaskStatus, partitionWork, segmentsOf, subtaskOf, subtaskTimes, toolDurationMs, toolFileDiffs, workSummaryOf, type AutoModeClassifierWarning, type Seg, type WorkStatKey } from "@/data/transcript-model"
 import { SubtaskList, type SubtaskEntry } from "@/components/subtask-list"
 import { recordTranscriptOpen } from "@/perf"
 import { VirtualList } from "@/components/virtual-list"
@@ -115,8 +115,16 @@ function workStats(evs: any[]) {
     else if (e[1] === "search" || e[1] === "fetch") n.search++
     else n.other++
   }
-  return [n.sub && t("core:transcript.stats.subtask", { count: n.sub }), n.run && t("core:transcript.stats.run", { count: n.run }), n.read && t("core:transcript.stats.read", { count: n.read }), files.size && t("core:transcript.stats.changed", { count: files.size }), n.search && t("core:transcript.stats.search", { count: n.search }), n.other && t("core:transcript.stats.other", { count: n.other }), n.th && t("core:transcript.stats.thought", { count: n.th }), n.fail && t("core:transcript.stats.failed", { count: n.fail })].filter(Boolean) as string[]
+  const all: [WorkStatKey, string | 0][] = [
+    ["sub", n.sub && t("core:transcript.stats.subtask", { count: n.sub })], ["run", n.run && t("core:transcript.stats.run", { count: n.run })],
+    ["read", n.read && t("core:transcript.stats.read", { count: n.read })], ["changed", files.size && t("core:transcript.stats.changed", { count: files.size })],
+    ["search", n.search && t("core:transcript.stats.search", { count: n.search })], ["other", n.other && t("core:transcript.stats.other", { count: n.other })],
+    ["thought", n.th && t("core:transcript.stats.thought", { count: n.th })], ["failed", n.fail && t("core:transcript.stats.failed", { count: n.fail })],
+  ]
+  return all.filter((x): x is [WorkStatKey, string] => !!x[1])
 }
+const workSummary = (stats: [WorkStatKey, string][]) => workSummaryOf(stats)
+const statText = (stats: [WorkStatKey, string][]) => stats.map((x) => x[1]).join(" · ")
 function Detail({ text }: { text: string }) {
   const lines = String(text || "").split("\n").filter(Boolean)
   if (!lines.length) return null
@@ -266,7 +274,7 @@ function WorkBlock({ k, g, live }: { k: string; g: Seg; live: boolean }) {
         <ChevronDownIcon className="size-4 shrink-0 -rotate-90 text-muted-foreground transition-transform duration-180 ease-(--ease-out) group-aria-expanded/work:rotate-0" />
         <span className={cn("shrink-0", live ? "text-foreground" : "text-foreground/85")}>{live ? <span className="shimmer">{t("core:transcript.working")}</span> : endLabel}</span>
         <WorkClock t0={g.t0} t1={g.t1} live={live} />
-        {stats.length > 0 && <span className="min-w-0 truncate text-muted-foreground">· {stats.join(" · ")}</span>}
+        {stats.length > 0 && <span className="min-w-0 truncate text-muted-foreground" title={statText(stats)}>· {workSummary(stats).join(" · ")}</span>}
         {usage && <span className="ml-auto hidden shrink-0 pl-2 type-footnote tabular-nums text-tertiary sm:inline" data-work-usage>{usage.coverage.total === null ? fmtUsage(usage) : t("views:sessionPanel.turnUsage", { tokens: fmtUsage(usage), usd: fmtUsageCost(usage) })}</span>}
       </CollapsibleTrigger>
       {/* open, the work can be read as steps or on a timeline; the switch sits on the header's line, beside the trigger */}
@@ -502,7 +510,7 @@ export function RunBar({ k }: { k: string }) {
       t0: latest?.events[0]?.ts || 0,
       endAt: latest?.ts[endIndex] ?? 0,
       endStop: endIndex >= 0 ? String(turn[endIndex][1] ?? "") : "",
-      stats: latest && !run ? workStats(turn) : [],
+      stats: latest && !run ? workStats(turn).map((x) => x[1]) : [],
       doingText: latest && run ? doing(turn) : "",
     }
   }, runBarSliceEqual, run)
@@ -518,18 +526,20 @@ export function RunBar({ k }: { k: string }) {
       : !run && s.st !== "wait" && stalled
         ? t(slice.endStop === "turn_stall_repeated_failure" ? "core:runBar.stalledRepeatedFailure" : "core:runBar.stalledNoProgress")
         : t(`core:runBar.${tone}`)
-  const what = run ? null : tone === "wait" ? t("core:runBar.waitWhat") : slice.stats.join(" · ")
+  /* a finished turn says that it finished and how long it took; what it did, counted, is on hover (the turn's work
+   * block in the transcript has the breakdown) */
+  const what = tone === "wait" ? t("core:runBar.waitWhat") : null
   return (
     /* running, the Thinking Loader inside is the live region that speaks each step; the bar itself would say it twice */
-    <div role={run ? undefined : "status"} aria-live={run ? undefined : "polite"} data-runbar={tone}
+    <div role={run ? undefined : "status"} aria-live={run ? undefined : "polite"} data-runbar={tone} title={!run && slice.stats.length ? slice.stats.join(" · ") : undefined}
       className={cn("mb-2 flex items-center gap-2.5 rounded-xl type-callout transition-colors duration-180 ease-(--ease-out)",
-        tone === "run" ? "min-h-10 bg-blue/8 px-3.5 py-2" : tone === "wait" ? "min-h-10 bg-attention/10 px-3.5 py-2" : "min-h-8 py-1")}>
+        tone === "run" ? "min-h-10 bg-muted/70 px-3.5 py-2" : tone === "wait" ? "min-h-10 bg-attention/10 px-3.5 py-2" : "min-h-8 py-1")}>
       {/* running: a Thinking Loader whose label is the step under way, rolling over as the steps change */}
       {run ? <span className="flex min-w-0 flex-1 items-center" data-doing><ThinkingLoader variant="plain" size="sm" phases={[starting || s.room ? label : slice.doingText]} phase={0} className="min-w-0 [--ui-tlc-accent:var(--blue)]! [--ui-tlc-ink:var(--foreground)]!" /></span>
         : tone === "wait" ? <StatusDot s="wait" className="mx-1" /> : tone === "done" ? <CircleCheckIcon className="size-4 shrink-0 text-success" strokeWidth={1.75} /> : tone === "stop" ? <CircleSlashIcon className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} /> : <StatusDot s="ended" className="mx-1" />}
       {!run && <span className={cn("shrink-0 font-medium", tone === "wait" ? "text-attention" : "text-foreground/85")}>{label}</span>}
       {/* plain text in its own box: a flex row cuts text off without the ellipsis */}
-      {what && <span className={cn("flex min-w-0 items-baseline gap-1.5 truncate max-sm:hidden", run ? "text-foreground/85" : "text-muted-foreground")} data-doing>{typeof what === "string" ? <span className="min-w-0 truncate">{what}</span> : what}</span>}
+      {what && <span className="flex min-w-0 items-baseline gap-1.5 truncate text-muted-foreground max-sm:hidden" data-doing><span className="min-w-0 truncate">{what}</span></span>}
       <RunBarClock run={run} t0={t0} endAt={slice.endAt} />
     </div>
   )
@@ -590,7 +600,7 @@ export function ReplyBlock({ r }: { r: Reply }) {
       <div className="flex min-h-7 min-w-0 items-center gap-1.5 type-footnote text-muted-foreground">
         <ActorAvatar actorId={who} size={16} /><span className="shrink-0 font-medium text-foreground/80">{botName(who)}</span>
         <span className="shrink-0">{t("core:session.replyNo", { n: s.n })}</span>
-        {stats.length > 0 && <span className="min-w-0 truncate" data-reply-stats>· {stats.join(" · ")}</span>}
+        {stats.length > 0 && <span className="min-w-0 truncate" title={statText(stats)} data-reply-stats>· {workSummary(stats).join(" · ")}</span>}
         {r.live && !open && <Spinner className="size-3 shrink-0" />}
         <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="ml-auto shrink-0 hover:text-foreground" data-reply-toggle>{t(open ? "core:session.collapseWork" : "core:session.expandWork")}</button>
         <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon-xs" onClick={() => go("#/sessions/" + r.s)} aria-label={t("core:session.enter")} className="text-muted-foreground" />}><ArrowUpRightIcon /></TooltipTrigger><TooltipContent>{t("core:session.enter")}</TooltipContent></Tooltip>

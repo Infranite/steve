@@ -4,10 +4,8 @@ export default {
   /* words several stats views share */
   word: {
     est: "估",
-    estShort: "估 {{usd}}",
     estTitle: "估算：tokens × 价格表，不是账单",
     estAria: "估算",
-    quoteFloor: "报价 ≥{{usd}}",
     adapterQuote: "适配器报价 {{usd}}",
     adapterQuoteFloor: "适配器报价 ≥{{usd}}",
     adapterQuoteLowerBound: "适配器报价（下限）",
@@ -354,10 +352,6 @@ export default {
     timeShortWait: "Agent {{agent}} · 等你 {{wait}}",
     timeDone: "Agent {{agent}} · 等你 {{wait}} · 用了 {{age}}",
     timeOpen: "Agent {{agent}} · 等你 {{wait}} · 已 {{age}}",
-    sessionTitle: "本会话 {{tokens}} tokens；费用是估算",
-    sessionTitleHit: "本会话 {{tokens}} tokens，缓存命中 {{pct}}；费用是估算",
-    sessionLine_other: "本会话 {{est}} · {{count}} 回合",
-    sessionLineNoEst_other: "本会话 {{count}} 回合",
   },
   /* the event explorer (stats/events.tsx) */
   events: {

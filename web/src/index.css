@@ -376,6 +376,6 @@ details[open]::details-content { height: auto; }
 @media (hover: none) { .steve-select-quiet .ui-selc__chevron { opacity: 1; } }
 .steve-select-soft .ui-selc__chevron { opacity: 0.6; }
 
-.steve-muse-perch {
-  filter: drop-shadow(0 6px 14px color-mix(in srgb, var(--bot-tint, var(--blue)) 18%, transparent));
-}
+/* a running count that is part of a page's bar, not a control of its own: no lifted button */
+.steve-rn-flat .ui-rnc__trigger { background: transparent; box-shadow: none; }
+.steve-rn-flat .ui-rnc__trigger:hover { background: var(--accent); }

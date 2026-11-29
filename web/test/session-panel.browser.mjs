@@ -34,8 +34,8 @@ try {
     /* no boxes: nothing in the panel draws a card's lift */
     assert.equal(await panel.locator("[data-session-panel-body] .shadow-\\[var\\(--lift\\)\\], [data-session-panel-body] .bg-card").count(), 0, "the panel has no cards")
     assert.equal(await panel.locator("[data-session-monitor], .ui-agmc").count(), 0, "the turn-by-turn monitor is gone: the transcript has the turns")
-    /* the header and the composer's label carry the harness's mark */
-    assert.equal(await page.locator("[data-session-mark]").getAttribute("data-session-mark"), "claude-code")
+    /* the composer's label carries the harness's mark; the bar does not repeat it */
+    assert.equal(await page.locator("[data-session-mark]").count(), 0, "the bar names the session only")
     assert.equal(await page.locator("[data-model] .ui-ccc__model-icon svg").count(), 1, "the composer's label has the harness mark")
     /* the head: harness and model, state, number and item */
     const head = panel.locator("[data-session-head]")
@@ -103,7 +103,6 @@ try {
     const page = await open(1440, "?codex")
     const panel = page.locator("[data-session-panel]")
     await panel.locator("[data-session-head]").waitFor()
-    assert.equal(await page.locator("[data-session-mark]").getAttribute("data-session-mark"), "codex")
     assert.equal(await page.locator("[data-runtime-harness] svg[aria-label=Codex]").count(), 1, "the read-only runtime line names the harness with its mark")
     for (const row of ["context", "cost"]) assert.equal(await panel.locator(`[data-session-${row}]`).count(), 0, `nothing reported: no ${row} row`)
     assert.match(await text(panel.locator("[data-session-usage]")), /尚未上报/, "nothing reported: explicit unknown usage")
