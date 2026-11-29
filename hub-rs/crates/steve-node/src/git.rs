@@ -38,6 +38,20 @@ use crate::workspace::{Commands, Failed};
 const OUT_CAP: usize = 8 << 20;
 /// Bytes of a patch read past `max`, so the cut is made after git's leading blank line is trimmed.
 const SLACK: usize = 4096;
+/// Reserve inside [`MAX_FRAME`] for the surrounding JSON envelope and `GitFacts` metadata.
+const FRAME_ENVELOPE_RESERVE: usize = 4 * 1024;
+/// Hard JSON byte budget for one `git.facts` response before the wire envelope check.
+const GIT_FACTS_WIRE_BUDGET: usize = MAX_FRAME - FRAME_ENVELOPE_RESERVE;
+/// Maximum `--stat` bytes kept for `Commit` and `Diff` answers (`1/8` of `MAX_FRAME`).
+const DIFF_STAT_MAX_BYTES: usize = MAX_FRAME / 8;
+/// Maximum unified patch bytes kept for `Commit`, `Diff`, and `FileDiff` (`1/2` of `MAX_FRAME`).
+const DIFF_PATCH_MAX_BYTES: usize = MAX_FRAME / 2;
+/// Maximum raw blob bytes returned inside a `GitAnswer::Blob` (hex encoding doubles size).
+const BLOB_WIRE_MAX_BYTES: usize = (GIT_FACTS_WIRE_BUDGET - 4 * 1024) / 2;
+/// Maximum file summary entries returned by `GitRead::DiffSummary`.
+const DIFF_SUMMARY_MAX_FILES: usize = 500;
+/// Maximum commit entries returned by `GitRead::Log`.
+const LOG_MAX_COMMITS: u32 = 200;
 /// What a patch fed to `patch-id` may be (a branch's whole upstream log, for `Landed`).
 const PATCH_CAP: usize = 64 << 20;
 /// How long a fetch or `ls-remote` may take.
@@ -289,7 +303,7 @@ impl Git<'_> {
         Ok(porcelain(&out))
     }
     /// Stat and patch of `cmd … spec` (`show --format= <sha>`, `diff <a>...<b>`) with paths as they
-    /// are (`docs/对话.md`), the patch cut at `max`.
+    /// are (`docs/对话.md`), both stat and patch bounded within the wire frame budget.
     fn stat_patch(&self, cmd: &[&str], spec: &str, max: u32) -> ApiResult<(String, String, bool)> {
         fn with<'a>(cmd: &[&'a str], extra: &[&'a str], spec: &'a str) -> Vec<&'a str> {
             let mut all = vec!["-c", "core.quotePath=false"];
@@ -298,33 +312,43 @@ impl Git<'_> {
             all.push(spec);
             all
         }
-        let stat = text(&self.out(&with(cmd, &["--stat=120"], spec), OUT_CAP)?.0);
-        let (patch, more) = self.out(
-            &with(cmd, &["--patch", "--no-color"], spec),
-            (max as usize + SLACK).min(OUT_CAP),
+        let (stat_bytes, stat_more) = self.out(
+            &with(cmd, &["--stat=120"], spec),
+            DIFF_STAT_MAX_BYTES + SLACK,
         )?;
-        let (patch, truncated) = cut(text(&patch), max as usize, more);
-        Ok((stat, patch, truncated))
+        let (stat, stat_cut) = cut(text(&stat_bytes), DIFF_STAT_MAX_BYTES, stat_more);
+        let eff_max = (max as usize).min(DIFF_PATCH_MAX_BYTES);
+        let (patch, patch_more) = self.out(
+            &with(cmd, &["--patch", "--no-color"], spec),
+            (eff_max + SLACK).min(OUT_CAP),
+        )?;
+        let (patch, patch_cut) = cut(text(&patch), eff_max, patch_more);
+        Ok((stat, patch, stat_cut || patch_cut))
     }
 
-    /// The repository's default branch name (local branch name when present, else `origin/<name>`),
-    /// resolved deterministically from `origin/HEAD`, `init.defaultBranch`, or `main`/`master`.
+    /// The repository's default branch name (`origin/<name>` when `origin` tracks it and local is
+    /// not strictly ahead, else local `<name>`), resolved deterministically from `origin/HEAD`,
+    /// `init.defaultBranch`, or `main`/`master`.
     fn default_branch(&self) -> ApiResult<Option<String>> {
         let resolve_candidate = |name: &str| -> ApiResult<Option<String>> {
             let trimmed = name.trim();
             if trimmed.is_empty() || trimmed.starts_with('-') {
                 return Ok(None);
             }
-            if self.commit(&format!("refs/heads/{trimmed}"))?.is_some() {
-                return Ok(Some(trimmed.to_string()));
+            let remote_sha = self.commit(&format!("refs/remotes/origin/{trimmed}"))?;
+            let local_sha = self.commit(&format!("refs/heads/{trimmed}"))?;
+            match (remote_sha, local_sha) {
+                (Some(r), Some(l)) => {
+                    if l != r && self.test(&["merge-base", "--is-ancestor", &r, &l])? {
+                        Ok(Some(trimmed.to_string()))
+                    } else {
+                        Ok(Some(format!("origin/{trimmed}")))
+                    }
+                }
+                (Some(_), None) => Ok(Some(format!("origin/{trimmed}"))),
+                (None, Some(_)) => Ok(Some(trimmed.to_string())),
+                (None, None) => Ok(None),
             }
-            if self
-                .commit(&format!("refs/remotes/origin/{trimmed}"))?
-                .is_some()
-            {
-                return Ok(Some(format!("origin/{trimmed}")));
-            }
-            Ok(None)
         };
         if let Some(sym) =
             self.may(&["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"])?
@@ -347,7 +371,12 @@ impl Git<'_> {
         Ok(None)
     }
 
-    fn answer(&self, r: &GitRead) -> ApiResult<(String, GitAnswer)> {
+    fn answer(
+        &self,
+        r: &GitRead,
+        observed_head: &str,
+        observed_status: Option<&[u8]>,
+    ) -> ApiResult<(String, GitAnswer)> {
         Ok(match r {
             GitRead::Show {
                 rev: at,
@@ -361,18 +390,35 @@ impl Git<'_> {
             } => self.answer_commit(at, *max)?,
             GitRead::Log { range, max } => self.answer_log(range, *max)?,
             GitRead::Diff { range, max } => self.answer_diff(range, *max)?,
+            GitRead::DiffSummary { range, max_files } => {
+                self.answer_diff_summary(range, *max_files)?
+            }
+            GitRead::FileDiff {
+                range,
+                path,
+                old_path,
+                max,
+            } => self.answer_file_diff(range, path, old_path.as_ref(), *max)?,
             GitRead::IsAncestor { ancestor, of } => {
                 let a = self.must(ancestor)?;
                 let of = self.must(of)?;
                 let yes = self.test(&["merge-base", "--is-ancestor", &a, &of])?;
                 (of, GitAnswer::IsAncestor { yes })
             }
-            GitRead::Status => (
-                self.must("HEAD")?,
-                GitAnswer::Status {
-                    entries: self.status()?,
-                },
-            ),
+            GitRead::Status => match observed_status {
+                Some(bytes) => (
+                    observed_head.to_string(),
+                    GitAnswer::Status {
+                        entries: porcelain(bytes),
+                    },
+                ),
+                None => (
+                    observed_head.to_string(),
+                    GitAnswer::Status {
+                        entries: self.status()?,
+                    },
+                ),
+            },
             GitRead::Fingerprint => {
                 let head = self.must("HEAD")?;
                 let a = self.fingerprint(&head)?;
@@ -443,7 +489,8 @@ impl Git<'_> {
             return Ok((String::new(), not_found()));
         };
         let spec = format!("{sha}:{}", path.as_str());
-        Ok(match self.out(&["show", &spec], max as usize) {
+        let eff_max = (max as usize).min(BLOB_WIRE_MAX_BYTES);
+        Ok(match self.out(&["show", &spec], eff_max) {
             Ok((bytes, truncated)) => (
                 sha,
                 GitAnswer::Blob {
@@ -489,15 +536,16 @@ impl Git<'_> {
         ))
     }
 
-    /// Read one extra log entry to preserve the original truncation signal.
+    /// Read one extra log entry to preserve the original truncation signal and exact commit total.
     fn answer_log(&self, range: &RevRange, max: u32) -> ApiResult<(String, GitAnswer)> {
         let to = self.must(&range.to)?;
         let span = match &range.from {
             Some(from) => format!("{}..{to}", self.must(from)?),
             None => to.clone(),
         };
+        let eff_max = max.min(LOG_MAX_COMMITS);
         // one more than asked: whether there are more
-        let n = (u64::from(max) + 1).to_string();
+        let n = (u64::from(eff_max) + 1).to_string();
         let log = self.line(&[
             "log",
             "--no-color",
@@ -523,9 +571,21 @@ impl Git<'_> {
                 }
             })
             .collect();
-        let truncated = commits.len() > max as usize;
-        commits.truncate(max as usize);
-        Ok((to, GitAnswer::Log { commits, truncated }))
+        let truncated = commits.len() > eff_max as usize;
+        commits.truncate(eff_max as usize);
+        let total = Some(if truncated {
+            self.count(&span)?
+        } else {
+            commits.len() as u32
+        });
+        Ok((
+            to,
+            GitAnswer::Log {
+                commits,
+                truncated,
+                total,
+            },
+        ))
     }
 
     /// Diff the resolved three-dot range, requiring its starting side.
@@ -544,6 +604,157 @@ impl Git<'_> {
             to,
             GitAnswer::Diff {
                 stat,
+                patch,
+                truncated,
+            },
+        ))
+    }
+
+    /// Per-file summary (status, line counts, binary flag) across `from...to`, bounded to `max_files`.
+    fn answer_diff_summary(
+        &self,
+        range: &RevRange,
+        max_files: u32,
+    ) -> ApiResult<(String, GitAnswer)> {
+        let Some(from) = &range.from else {
+            return Err(Error::new(
+                Code::Unsupported,
+                "a diff needs the side it is from",
+            ));
+        };
+        let to = self.must(&range.to)?;
+        let span = format!("{}...{to}", self.must(from)?);
+        let (out, more) = self.out(
+            &[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "-M",
+                "--raw",
+                "--numstat",
+                "-z",
+                &span,
+            ],
+            OUT_CAP,
+        )?;
+        let mut files = parse_raw_numstat(&out);
+        let total_files = u32::try_from(files.len()).unwrap_or(u32::MAX);
+        let mut total_added = 0u64;
+        let mut total_removed = 0u64;
+        for f in &files {
+            total_added = total_added.saturating_add(u64::from(f.added));
+            total_removed = total_removed.saturating_add(u64::from(f.removed));
+        }
+        let cap = (max_files as usize).min(DIFF_SUMMARY_MAX_FILES);
+        files.truncate(cap);
+        let omitted_files = total_files.saturating_sub(files.len() as u32);
+        let truncated = more || omitted_files > 0;
+        Ok((
+            to,
+            GitAnswer::DiffSummary {
+                files,
+                total_files,
+                omitted_files,
+                total_added,
+                total_removed,
+                truncated,
+            },
+        ))
+    }
+
+    /// Single-file unified diff across `from...to`, bounded within the wire frame budget.
+    fn answer_file_diff(
+        &self,
+        range: &RevRange,
+        path: &RelPath,
+        old_path: Option<&RelPath>,
+        max: u32,
+    ) -> ApiResult<(String, GitAnswer)> {
+        let Some(from) = &range.from else {
+            return Err(Error::new(
+                Code::Unsupported,
+                "a diff needs the side it is from",
+            ));
+        };
+        let to = self.must(&range.to)?;
+        let span = format!("{}...{to}", self.must(from)?);
+        let old_filter = old_path.filter(|o| o.as_str() != path.as_str());
+        let mut meta_args = vec![
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "-M",
+            "--raw",
+            "--numstat",
+            "-z",
+            &span,
+            "--",
+        ];
+        if let Some(old) = old_filter {
+            meta_args.push(old.as_str());
+        }
+        meta_args.push(path.as_str());
+        let (meta_out, _) = self.out(&meta_args, OUT_CAP)?;
+        let entries = parse_raw_numstat(&meta_out);
+        let Some(entry) = entries.iter().find(|e| e.path == path.as_str()).cloned() else {
+            return Ok((
+                to,
+                GitAnswer::FileDiff {
+                    found: false,
+                    status: GitFileChangeKind::Modified,
+                    old_path: None,
+                    added: 0,
+                    removed: 0,
+                    binary: false,
+                    patch: String::new(),
+                    truncated: false,
+                },
+            ));
+        };
+        if entry.binary {
+            return Ok((
+                to,
+                GitAnswer::FileDiff {
+                    found: true,
+                    status: entry.status,
+                    old_path: entry.old_path,
+                    added: entry.added,
+                    removed: entry.removed,
+                    binary: true,
+                    patch: String::new(),
+                    truncated: false,
+                },
+            ));
+        }
+        let eff_max = (max as usize).min(DIFF_PATCH_MAX_BYTES);
+        let mut patch_args = vec![
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "-M",
+            "--patch",
+            "--no-color",
+            &span,
+            "--",
+        ];
+        if entry.status == GitFileChangeKind::Renamed
+            && entries.len() == 1
+            && let Some(old) = old_filter
+        {
+            patch_args.push(old.as_str());
+        }
+        patch_args.push(path.as_str());
+        let (raw_patch, more) = self.out(&patch_args, (eff_max + SLACK).min(OUT_CAP))?;
+        let (patch, truncated) = cut(text(&raw_patch), eff_max, more);
+        Ok((
+            to,
+            GitAnswer::FileDiff {
+                found: true,
+                status: entry.status,
+                old_path: entry.old_path,
+                added: entry.added,
+                removed: entry.removed,
+                binary: false,
                 patch,
                 truncated,
             },
@@ -737,16 +948,17 @@ pub(crate) fn facts(c: &Commands, dir: &Path, q: &GitQuery) -> ApiResult<GitFact
     for (from, to) in &q.ranges {
         ranges.push(g.range(from, to)?);
     }
+    let observed_status = (!q.heads_only).then_some(status.as_slice());
     let mut reads = vec![];
     for r in &q.reads {
-        let (observed, answer) = g.answer(r)?;
+        let (observed, answer) = g.answer(r, &head, observed_status)?;
         reads.push(GitReadFact {
             read: r.clone(),
             observed,
             answer,
         });
     }
-    Ok(GitFacts {
+    let mut facts = GitFacts {
         revision,
         head,
         branch,
@@ -754,7 +966,328 @@ pub(crate) fn facts(c: &Commands, dir: &Path, q: &GitQuery) -> ApiResult<GitFact
         refs,
         ranges,
         reads,
-    })
+    };
+    bound_facts_to_wire_budget(&mut facts)?;
+    Ok(facts)
+}
+
+/// Parses `git diff -M --raw --numstat -z` output into typed per-file summaries.
+fn parse_raw_numstat(bytes: &[u8]) -> Vec<GitDiffFileSummary> {
+    let tokens: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
+    let mut status_by_path: std::collections::HashMap<String, (GitFileChangeKind, Option<String>)> =
+        std::collections::HashMap::new();
+    let mut raw_order: Vec<(String, GitFileChangeKind, Option<String>)> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.is_empty() {
+            i += 1;
+            continue;
+        }
+        if !tok.starts_with(b":") {
+            break;
+        }
+        let code = tok.rsplit(|b| *b == b' ').next().unwrap_or_default();
+        if code.starts_with(b"R") || code.starts_with(b"C") {
+            if i + 2 >= tokens.len() {
+                break;
+            }
+            let old = String::from_utf8_lossy(tokens[i + 1]).into_owned();
+            let new = String::from_utf8_lossy(tokens[i + 2]).into_owned();
+            let (kind, old_path) = if code.starts_with(b"R") {
+                (GitFileChangeKind::Renamed, Some(old))
+            } else {
+                (GitFileChangeKind::Added, None)
+            };
+            status_by_path.insert(new.clone(), (kind, old_path.clone()));
+            raw_order.push((new, kind, old_path));
+            i += 3;
+        } else {
+            if i + 1 >= tokens.len() {
+                break;
+            }
+            let path = String::from_utf8_lossy(tokens[i + 1]).into_owned();
+            let kind = match code.first().copied() {
+                Some(b'A') => GitFileChangeKind::Added,
+                Some(b'D') => GitFileChangeKind::Deleted,
+                _ => GitFileChangeKind::Modified,
+            };
+            status_by_path.insert(path.clone(), (kind, None));
+            raw_order.push((path, kind, None));
+            i += 2;
+        }
+    }
+
+    let mut out = Vec::new();
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.is_empty() {
+            i += 1;
+            continue;
+        }
+        let mut parts = tok.splitn(3, |b| *b == b'\t');
+        let (Some(add_b), Some(del_b), Some(rest_b)) = (parts.next(), parts.next(), parts.next())
+        else {
+            i += 1;
+            continue;
+        };
+        let binary = add_b == b"-" && del_b == b"-";
+        let added = if binary {
+            0
+        } else {
+            std::str::from_utf8(add_b)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0)
+        };
+        let removed = if binary {
+            0
+        } else {
+            std::str::from_utf8(del_b)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0)
+        };
+        let (path, numstat_old) = if rest_b.is_empty() {
+            if i + 2 >= tokens.len() {
+                break;
+            }
+            let old = String::from_utf8_lossy(tokens[i + 1]).into_owned();
+            let new = String::from_utf8_lossy(tokens[i + 2]).into_owned();
+            i += 3;
+            (new, Some(old))
+        } else {
+            i += 1;
+            (String::from_utf8_lossy(rest_b).into_owned(), None)
+        };
+        let (status, old_path) = status_by_path
+            .remove(&path)
+            .unwrap_or((GitFileChangeKind::Modified, numstat_old));
+        out.push(GitDiffFileSummary {
+            path,
+            old_path,
+            status,
+            added,
+            removed,
+            binary,
+        });
+    }
+
+    // If an enormous `--raw --numstat` output was truncated before the numstat section started,
+    // keep the parsed raw file entries with zeroed line counts instead of returning an empty list.
+    if out.is_empty() && !raw_order.is_empty() {
+        for (path, status, old_path) in raw_order {
+            out.push(GitDiffFileSummary {
+                path,
+                old_path,
+                status,
+                added: 0,
+                removed: 0,
+                binary: false,
+            });
+        }
+    }
+    out
+}
+
+fn shrinkable_weight(answer: &GitAnswer) -> usize {
+    match answer {
+        GitAnswer::Diff { patch, .. } | GitAnswer::FileDiff { patch, .. } if !patch.is_empty() => {
+            patch.len()
+        }
+        GitAnswer::Diff { stat, .. } if !stat.is_empty() => stat.len(),
+        GitAnswer::Commit {
+            commit,
+            stat,
+            patch,
+            ..
+        } => {
+            if !patch.is_empty() {
+                patch.len()
+            } else if !stat.is_empty() {
+                stat.len()
+            } else {
+                commit.body.as_ref().map_or(0, String::len)
+            }
+        }
+        GitAnswer::DiffSummary { files, .. } if !files.is_empty() => files
+            .iter()
+            .map(|f| 64 + f.path.len() + f.old_path.as_ref().map_or(0, String::len))
+            .sum(),
+        GitAnswer::Log { commits, .. } if !commits.is_empty() => commits
+            .iter()
+            .map(|c| {
+                96 + c.sha.len()
+                    + c.subject.len()
+                    + c.author.len()
+                    + c.body.as_ref().map_or(0, String::len)
+            })
+            .sum(),
+        GitAnswer::ChangedPaths { paths, .. } if !paths.is_empty() => {
+            paths.iter().map(|p| p.len() + 4).sum()
+        }
+        GitAnswer::Blob { bytes, .. } if !bytes.is_empty() => bytes.len() * 2,
+        GitAnswer::Status { entries } if !entries.is_empty() => {
+            entries.iter().map(|e| e.path.as_str().len() + 16).sum()
+        }
+        _ => 0,
+    }
+}
+
+fn shrink_answer(answer: &mut GitAnswer) -> bool {
+    match answer {
+        GitAnswer::Diff {
+            stat,
+            patch,
+            truncated,
+        } => {
+            if !patch.is_empty() {
+                let target = patch.len() / 2;
+                let (next, _) = cut(std::mem::take(patch), target, true);
+                *patch = next;
+                *truncated = true;
+                return true;
+            }
+            if !stat.is_empty() {
+                let target = stat.len() / 2;
+                let (next, _) = cut(std::mem::take(stat), target, true);
+                *stat = next;
+                *truncated = true;
+                return true;
+            }
+            false
+        }
+        GitAnswer::FileDiff {
+            patch, truncated, ..
+        } => {
+            if patch.is_empty() {
+                return false;
+            }
+            let target = patch.len() / 2;
+            let (next, _) = cut(std::mem::take(patch), target, true);
+            *patch = next;
+            *truncated = true;
+            true
+        }
+        GitAnswer::Commit {
+            commit,
+            stat,
+            patch,
+            truncated,
+        } => {
+            if !patch.is_empty() {
+                let target = patch.len() / 2;
+                let (next, _) = cut(std::mem::take(patch), target, true);
+                *patch = next;
+                *truncated = true;
+                return true;
+            }
+            if !stat.is_empty() {
+                let target = stat.len() / 2;
+                let (next, _) = cut(std::mem::take(stat), target, true);
+                *stat = next;
+                *truncated = true;
+                return true;
+            }
+            if let Some(body) = commit.body.take()
+                && !body.is_empty()
+            {
+                let target = body.len() / 2;
+                let (next, _) = cut(body, target, true);
+                if !next.is_empty() {
+                    commit.body = Some(next);
+                }
+                *truncated = true;
+                return true;
+            }
+            false
+        }
+        GitAnswer::DiffSummary {
+            files,
+            omitted_files,
+            truncated,
+            ..
+        } => {
+            if files.is_empty() {
+                return false;
+            }
+            let keep = files.len() / 2;
+            let dropped = files.len() - keep;
+            files.truncate(keep);
+            *omitted_files = omitted_files.saturating_add(dropped as u32);
+            *truncated = true;
+            true
+        }
+        GitAnswer::Log {
+            commits, truncated, ..
+        } => {
+            if commits.is_empty() {
+                return false;
+            }
+            commits.truncate(commits.len() / 2);
+            *truncated = true;
+            true
+        }
+        GitAnswer::ChangedPaths { paths, truncated } => {
+            if paths.is_empty() {
+                return false;
+            }
+            paths.truncate(paths.len() / 2);
+            *truncated = true;
+            true
+        }
+        GitAnswer::Blob {
+            bytes, truncated, ..
+        } => {
+            if bytes.is_empty() {
+                return false;
+            }
+            bytes.truncate(bytes.len() / 2);
+            *truncated = true;
+            true
+        }
+        GitAnswer::Status { entries } => {
+            if entries.is_empty() {
+                return false;
+            }
+            entries.truncate(entries.len() / 2);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Guarantees that the serialized `GitFacts` response fits inside [`GIT_FACTS_WIRE_BUDGET`]
+/// (derived from [`MAX_FRAME`]) so the Node never triggers a wire-level `Exhausted` failure.
+fn bound_facts_to_wire_budget(facts: &mut GitFacts) -> ApiResult<()> {
+    let mut trimmed = false;
+    loop {
+        let len = serde_json::to_vec(facts)
+            .map(|v| v.len())
+            .map_err(|e| Error::new(Code::Internal, e.to_string()))?;
+        if len <= GIT_FACTS_WIRE_BUDGET {
+            break;
+        }
+        let best = facts
+            .reads
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| (idx, shrinkable_weight(&r.answer)))
+            .filter(|(_, w)| *w > 0)
+            .max_by_key(|(_, w)| *w)
+            .map(|(idx, _)| idx);
+        let Some(idx) = best else {
+            break;
+        };
+        if !shrink_answer(&mut facts.reads[idx].answer) {
+            break;
+        }
+        trimmed = true;
+    }
+    if trimmed {
+        metrics::counter!("steve_node_git_wire_truncations_total").increment(1);
+    }
+    Ok(())
 }
 
 /// HEAD, the branch, the working tree's status and the revision they make (what a decision made

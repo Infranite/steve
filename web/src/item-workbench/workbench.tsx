@@ -102,7 +102,7 @@ export function RightWorkbench({
     () => (git?.status === "ready" ? git.files : aggregateSessionFiles(item?.ss ?? (activeSessionId ? [activeSessionId] : []))),
     [activeSessionId, git, item?.ss],
   )
-  const totalAdd = files.reduce((s, f) => s + f.added, 0)
+  const totalAdd = git?.status === "ready" ? git.total_added : files.reduce((s, f) => s + f.added, 0)
 
   const pinnedTabs: { id: WorkbenchPinnedTab; label: string; icon: ReactNode; badge?: ReactNode }[] =
     view === "session"
@@ -343,7 +343,8 @@ export function RightWorkbench({
 
         {activeTab === "git" && (
           <GitWorkbenchPane
-            itemId={item?.id ?? activeSessionId ?? ""}
+            itemId={item?.id ?? null}
+            resetKey={item?.id ?? activeSessionId ?? ""}
             git={git}
             loading={gitLoading}
             error={gitError}
@@ -380,8 +381,17 @@ export function RightWorkbench({
           />
         )}
 
-        {activeOpenTab?.kind === "diff" && activeDiff && (
-          <DiffTabPreview file={activeDiff} branch={git?.branch ?? item?.branch} onAttachRef={onAttachRef} />
+        {activeOpenTab?.kind === "diff" && activeOpenTab.diffPath && (
+          <DiffTabPreview
+            itemId={item?.id ?? null}
+            path={activeOpenTab.diffPath}
+            file={activeDiff}
+            head={git?.head ?? null}
+            branch={git?.branch ?? item?.branch}
+            gitStatus={git?.status ?? null}
+            sessionIds={item?.ss ?? (activeSessionId ? [activeSessionId] : [])}
+            onAttachRef={onAttachRef}
+          />
         )}
       </div>
     </div>

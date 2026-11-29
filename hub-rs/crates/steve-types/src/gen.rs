@@ -249,9 +249,11 @@ fn bindings_match() {
         ItemWorkflowResponse,
         ItemGitStatus,
         ItemGitFileStatus,
+        ItemGitFileDiffStatus,
         ItemGitCommit,
         ItemGitDiffFile,
         ItemGitResponse,
+        ItemGitFileDiffResponse,
     );
     let index = files
         .keys()

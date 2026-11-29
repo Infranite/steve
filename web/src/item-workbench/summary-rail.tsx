@@ -21,7 +21,6 @@ export function CollapsedSummaryRail({
   git,
   onExpandToTab,
   onOpenOutput,
-  onOpenDiff,
   propertiesSlot,
 }: {
   item: Item
@@ -30,7 +29,6 @@ export function CollapsedSummaryRail({
   git: ItemGitResponse | null
   onExpandToTab: (tab: WorkbenchPinnedTab) => void
   onOpenOutput: (out: Out) => void
-  onOpenDiff: (path: string) => void
   propertiesSlot: ReactNode
 }) {
   const t = useT()
@@ -42,8 +40,9 @@ export function CollapsedSummaryRail({
     () => (git?.status === "ready" ? git.files : aggregateSessionFiles(item.ss)),
     [git, item.ss],
   )
-  const add = files.reduce((s, f) => s + f.added, 0)
-  const del = files.reduce((s, f) => s + f.removed, 0)
+  const fileCount = git?.status === "ready" ? git.total_files : files.length
+  const add = git?.status === "ready" ? git.total_added : files.reduce((s, f) => s + f.added, 0)
+  const del = git?.status === "ready" ? git.total_removed : files.reduce((s, f) => s + f.removed, 0)
   const branch = git?.branch ?? item.branch
   const depsCount = (item.deps?.length ?? 0) + dependents.length
 
@@ -80,24 +79,24 @@ export function CollapsedSummaryRail({
       )}
 
       {/* what changed, as one line: the branch and its size; the Git workbench has the files and commits */}
-      {(branch || item.hasBranch || files.length > 0) && (
+      {(branch || item.hasBranch || fileCount > 0) && (
         <RailSection label={t("views:item.workbench.tabs.git")} launch="git" onLaunch={onExpandToTab}>
           <button
             type="button"
-            onClick={() => (files.length === 1 && files[0].patch ? onOpenDiff(files[0].path) : onExpandToTab("git"))}
+            onClick={() => onExpandToTab("git")}
             className="-mx-2 flex min-w-0 cursor-pointer flex-col gap-0.5 rounded-lg px-2 py-1.5 text-left hover:bg-accent"
             data-rail-changes
           >
             <span className="flex min-w-0 items-baseline gap-2">
               {/* the branch by name; while its name is not loaded, the size of the change stands in for it */}
-              <span className={cn("min-w-0 flex-1 truncate type-footnote text-foreground/85", branch && "font-mono")}>{branch || t("views:item.workbench.git.files", { count: files.length })}</span>
-              {files.length > 0 && (
+              <span className={cn("min-w-0 flex-1 truncate type-footnote text-foreground/85", branch && "font-mono")}>{branch || t("views:item.workbench.git.files", { count: fileCount })}</span>
+              {fileCount > 0 && (
                 <span className="shrink-0 font-mono type-footnote tabular-nums">
                   <span className="text-success">+{add}</span> <span className={del ? "text-destructive" : "text-tertiary"}>−{del}</span>
                 </span>
               )}
             </span>
-            {branch && files.length > 0 && <span className="type-footnote text-muted-foreground">{t("views:item.workbench.git.files", { count: files.length })}</span>}
+            {branch && fileCount > 0 && <span className="type-footnote text-muted-foreground">{t("views:item.workbench.git.files", { count: fileCount })}</span>}
           </button>
         </RailSection>
       )}

@@ -1,4 +1,5 @@
 import { getTranscript } from "@/data/transcript"
+import { toolFilePatches } from "@/data/transcript-model"
 import type { ItemGitDiffFile } from "@/gen"
 import { filesOf } from "@/session/data"
 
@@ -27,7 +28,22 @@ export function aggregateSessionFiles(sessionIds: string[]): ItemGitDiffFile[] {
       status: "modified",
       added,
       removed,
-      patch: "",
       binary: false,
     }))
+}
+
+/** Collect recorded per-file diff snippets across loaded transcripts for fallback previewing. */
+export function getSessionFilePatch(sessionIds: string[], path: string): string {
+  const chunks: string[] = []
+  for (const sid of sessionIds) {
+    const tr = getTranscript(sid)
+    if (!tr) continue
+    for (const turn of tr.turns) {
+      for (const ev of turn.ev) {
+        const chunk = toolFilePatches(ev)[path]
+        if (chunk) chunks.push(chunk)
+      }
+    }
+  }
+  return chunks.join("\n⋯\n")
 }

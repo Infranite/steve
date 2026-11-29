@@ -8,7 +8,7 @@ use serde_json::Value;
 use steve_node_api::{Code, Error, Retry};
 
 // Local scheduling policy; these limits may evolve with the ordinary protocol.
-pub const MAX_FRAME: usize = 288 * 1024;
+pub const MAX_FRAME: usize = steve_node_api::MAX_FRAME;
 pub const CONTROL_CAP: usize = 64 * 1024;
 pub const BULK_CAP: usize = 256 * 1024;
 pub const BULK_FRAME: usize = 48 * 1024;

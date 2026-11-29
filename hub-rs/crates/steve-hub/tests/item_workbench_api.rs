@@ -1,12 +1,14 @@
-//! Contract and permission tests for `GET /api/items/{id}/workflow` and `GET /api/items/{id}/git`.
+//! Contract, permission, and metrics tests for `GET /api/items/{id}/workflow`,
+//! `GET /api/items/{id}/git`, and `GET /api/items/{id}/git/diff`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, header};
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use serde_json::Value;
 use steve_hub::api::AppState;
 use steve_hub::bus::Bus;
@@ -16,11 +18,21 @@ use steve_store::workflow_runs::{
 };
 use steve_store::{NewItem, NewWorkspace, Store, WS};
 use steve_types::{
-    ItemGitResponse, ItemGitStatus, ItemWorkflowAttemptStatus, ItemWorkflowCallStatus,
-    ItemWorkflowResponse, ItemWorkflowReviewGate, ItemWorkflowReviewGateFailure,
-    ItemWorkflowRunStatus,
+    ItemGitFileDiffResponse, ItemGitFileDiffStatus, ItemGitResponse, ItemGitStatus,
+    ItemWorkflowAttemptStatus, ItemWorkflowCallStatus, ItemWorkflowResponse,
+    ItemWorkflowReviewGate, ItemWorkflowReviewGateFailure, ItemWorkflowRunStatus,
 };
 use tower::ServiceExt as _;
+
+fn metrics_handle() -> &'static PrometheusHandle {
+    static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+    HANDLE.get_or_init(|| {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _ = metrics::set_global_recorder(recorder);
+        handle
+    })
+}
 
 const LOOPBACK_PEER: ([u8; 4], u16) = ([127, 0, 0, 1], 18798);
 
@@ -62,6 +74,7 @@ async fn send_req(
 }
 
 async fn start_hub() -> Env {
+    let _ = metrics_handle();
     steve_modules::net::forbid_in_this_process();
     let home = tempfile::tempdir().expect("tmp");
     let h = home.path().to_path_buf();
@@ -186,6 +199,7 @@ async fn item_workflow_and_git_enforce_auth_and_workspace_isolation() {
     for path in [
         format!("/api/items/{other_item}/workflow"),
         format!("/api/items/{other_item}/git"),
+        format!("/api/items/{other_item}/git/diff?path=src/lib.rs"),
     ] {
         let (unauth, _, _) = send_req(&e.app, None, "GET", &path).await;
         assert_eq!(unauth, 401, "unauthenticated {path}");
@@ -197,6 +211,7 @@ async fn item_workflow_and_git_enforce_auth_and_workspace_isolation() {
     for path in [
         "/api/items/ST-MISSING/workflow",
         "/api/items/ST-MISSING/git",
+        "/api/items/ST-MISSING/git/diff?path=src/lib.rs",
     ] {
         let (missing, _, _) = send_req(&e.app, Some(&e.cookie), "GET", path).await;
         assert_eq!(missing, 404, "missing item {path}");
@@ -334,6 +349,62 @@ async fn item_workflow_and_git_return_strongly_typed_snapshots() {
     assert_eq!(raw_json["status"], "no_workspace");
     let git: ItemGitResponse = serde_json::from_str(&body).expect("typed git response");
     assert_eq!(git.status, ItemGitStatus::NoWorkspace);
+    assert!(!git.merged);
+    assert_eq!(git.total_commits, 0);
+    assert_eq!(git.omitted_commits, 0);
+    assert_eq!(git.total_files, 0);
+    assert_eq!(git.omitted_files, 0);
+    assert_eq!(git.total_added, 0);
+    assert_eq!(git.total_removed, 0);
     assert!(git.commits.is_empty());
     assert!(git.files.is_empty());
+
+    // 4. `/git?refresh=1` succeeds and bypasses cache cleanly.
+    let (refresh_status, _, refresh_body) = send_req(
+        &e.app,
+        Some(&e.cookie),
+        "GET",
+        &format!("/api/items/{item_id}/git?refresh=1"),
+    )
+    .await;
+    assert_eq!(refresh_status, 200, "{refresh_body}");
+    let refreshed: ItemGitResponse =
+        serde_json::from_str(&refresh_body).expect("typed refresh git");
+    assert_eq!(refreshed.status, ItemGitStatus::NoWorkspace);
+
+    // 5. `/git/diff` validates relative paths strictly and returns typed `ItemGitFileDiffResponse`.
+    for bad in [
+        format!("/api/items/{item_id}/git/diff?path="),
+        format!("/api/items/{item_id}/git/diff?path=../etc/passwd"),
+        format!("/api/items/{item_id}/git/diff?path=/abs/file.rs"),
+        format!("/api/items/{item_id}/git/diff?path=src/lib.rs&old_path=../escape.rs"),
+    ] {
+        let (bad_status, _, bad_body) = send_req(&e.app, Some(&e.cookie), "GET", &bad).await;
+        assert_eq!(bad_status, 400, "invalid diff query {bad}: {bad_body}");
+    }
+
+    let (diff_status, _, diff_body) = send_req(
+        &e.app,
+        Some(&e.cookie),
+        "GET",
+        &format!("/api/items/{item_id}/git/diff?path=src/lib.rs"),
+    )
+    .await;
+    assert_eq!(diff_status, 200, "{diff_body}");
+    let diff: ItemGitFileDiffResponse =
+        serde_json::from_str(&diff_body).expect("typed git diff response");
+    assert_eq!(diff.status, ItemGitFileDiffStatus::NoWorkspace);
+    assert_eq!(diff.path, "src/lib.rs");
+    assert!(diff.patch.is_empty());
+
+    // 6. Workbench read metrics carry `kind`, `outcome`, and `status` labels for all endpoints.
+    let rendered = metrics_handle().render();
+    assert!(
+        rendered.contains("steve_item_workbench_read_seconds")
+            && rendered.contains("kind=\"workflow\"")
+            && rendered.contains("kind=\"git\"")
+            && rendered.contains("kind=\"git_diff\"")
+            && rendered.contains("status=\"no_workspace\""),
+        "missing expected workbench histogram labels in:\n{rendered}"
+    );
 }

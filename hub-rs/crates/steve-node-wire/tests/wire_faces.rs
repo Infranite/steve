@@ -444,6 +444,16 @@ async fn every_new_kind_crosses_the_wire_unchanged() {
             range: range.clone(),
             max: 3,
         },
+        GitRead::DiffSummary {
+            range: range.clone(),
+            max_files: 500,
+        },
+        GitRead::FileDiff {
+            range: range.clone(),
+            path: rel("a"),
+            old_path: Some(rel("old_a")),
+            max: 1024,
+        },
         GitRead::IsAncestor {
             ancestor: "a".into(),
             of: "b".into(),
@@ -493,10 +503,36 @@ async fn every_new_kind_crosses_the_wire_unchanged() {
         GitAnswer::Log {
             commits: vec![commit],
             truncated: true,
+            total: Some(250),
         },
         GitAnswer::Diff {
             stat: "1".into(),
             patch: "+".into(),
+            truncated: false,
+        },
+        GitAnswer::DiffSummary {
+            files: vec![GitDiffFileSummary {
+                path: "a".into(),
+                old_path: None,
+                status: GitFileChangeKind::Modified,
+                added: 1,
+                removed: 0,
+                binary: false,
+            }],
+            total_files: 2,
+            omitted_files: 1,
+            total_added: 5,
+            total_removed: 2,
+            truncated: true,
+        },
+        GitAnswer::FileDiff {
+            found: true,
+            status: GitFileChangeKind::Renamed,
+            old_path: Some("old_a".into()),
+            added: 1,
+            removed: 0,
+            binary: false,
+            patch: "@@ -1 +1 @@\n+a".into(),
             truncated: false,
         },
         GitAnswer::IsAncestor { yes: false },

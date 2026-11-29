@@ -4231,10 +4231,15 @@ async fn git_facts_reads_files_commits_logs_and_diffs_of_a_workspace() {
     assert!(stat.contains("docs/方案.md"), "{stat}");
     assert!(patch.contains("diff --git a/docs/方案.md"), "{patch}");
     assert!(!truncated);
-    let GitAnswer::Log { commits, truncated } = a[3] else {
+    let GitAnswer::Log {
+        commits,
+        truncated,
+        total,
+    } = a[3]
+    else {
         panic!("{:?}", a[3])
     };
-    assert_eq!((commits.len(), *truncated), (1, false));
+    assert_eq!((commits.len(), *truncated, *total), (1, false, Some(1)));
     assert_eq!(commits[0].subject, "加方案");
     assert_eq!(commits[0].abbrev.as_deref(), Some(&tip[..7]));
     let GitAnswer::Diff {

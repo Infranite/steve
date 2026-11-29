@@ -148,6 +148,22 @@ fn the_new_types_survive_the_wire() {
             },
             max: 4096,
         },
+        GitRead::DiffSummary {
+            range: RevRange {
+                from: Some("origin/main".into()),
+                to: "HEAD".into(),
+            },
+            max_files: 500,
+        },
+        GitRead::FileDiff {
+            range: RevRange {
+                from: Some("origin/main".into()),
+                to: "HEAD".into(),
+            },
+            path: rel("README.md"),
+            old_path: Some(rel("README.old.md")),
+            max: 4096,
+        },
         GitRead::IsAncestor {
             ancestor: "a".into(),
             of: "b".into(),
@@ -203,10 +219,36 @@ fn the_new_types_survive_the_wire() {
         GitAnswer::Log {
             commits: vec![commit],
             truncated: false,
+            total: Some(1),
         },
         GitAnswer::Diff {
             stat: String::new(),
             patch: String::new(),
+            truncated: false,
+        },
+        GitAnswer::DiffSummary {
+            files: vec![GitDiffFileSummary {
+                path: "README.md".into(),
+                old_path: Some("README.old.md".into()),
+                status: GitFileChangeKind::Renamed,
+                added: 4,
+                removed: 1,
+                binary: false,
+            }],
+            total_files: 1,
+            omitted_files: 0,
+            total_added: 4,
+            total_removed: 1,
+            truncated: false,
+        },
+        GitAnswer::FileDiff {
+            found: true,
+            status: GitFileChangeKind::Modified,
+            old_path: None,
+            added: 1,
+            removed: 0,
+            binary: false,
+            patch: "@@ -1 +1 @@\n+hi".into(),
             truncated: false,
         },
         GitAnswer::IsAncestor { yes: true },

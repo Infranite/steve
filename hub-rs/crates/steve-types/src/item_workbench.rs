@@ -224,15 +224,17 @@ pub struct ItemGitCommit {
     pub at: i64,
 }
 
-/// One file's parsed unified diff entry in the item's branch diff.
+/// One file's bounded summary entry in the item's branch diff.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct ItemGitDiffFile {
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub old_path: Option<String>,
     pub status: ItemGitFileStatus,
     pub added: u32,
     pub removed: u32,
-    pub patch: String,
     pub binary: bool,
 }
 
@@ -241,6 +243,9 @@ pub struct ItemGitDiffFile {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct ItemGitResponse {
     pub status: ItemGitStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub branch: Option<String>,
@@ -255,8 +260,50 @@ pub struct ItemGitResponse {
     pub head: Option<String>,
     pub dirty: bool,
     pub dirty_files: u32,
+    pub merged: bool,
     pub commits: Vec<ItemGitCommit>,
+    pub total_commits: u32,
+    pub omitted_commits: u32,
     pub files: Vec<ItemGitDiffFile>,
-    pub stat: String,
+    pub total_files: u32,
+    pub omitted_files: u32,
+    pub total_added: u64,
+    pub total_removed: u64,
+    pub truncated: bool,
+}
+
+/// Machine-readable availability status of a single-file diff read (`GET /api/items/{id}/git/diff`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum ItemGitFileDiffStatus {
+    Ready,
+    NotFound,
+    NoWorkspace,
+    NoRepo,
+    NoBranch,
+    Offline,
+    Unavailable,
+}
+
+/// Response body of `GET /api/items/{id}/git/diff`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ItemGitFileDiffResponse {
+    pub status: ItemGitFileDiffStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub reason: Option<String>,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub old_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub change: Option<ItemGitFileStatus>,
+    pub added: u32,
+    pub removed: u32,
+    pub binary: bool,
+    pub patch: String,
     pub truncated: bool,
 }

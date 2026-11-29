@@ -978,7 +978,7 @@ export function ItemView({ id }: { id: string }) {
           git={gitData}
           loading={gitQuery.loading}
           error={gitQuery.error?.message ?? null}
-          onRetry={() => void gitQuery.reload()}
+          onRetry={() => void gitQuery.retry()}
           branchFallback={i.branch ?? undefined}
           sessionIds={i.ss}
           onAttachRef={handleAttachRef}
@@ -1045,7 +1045,7 @@ export function ItemView({ id }: { id: string }) {
                 git={gitData}
                 gitLoading={gitQuery.loading}
                 gitError={gitQuery.error?.message ?? null}
-                onRetryGit={() => void gitQuery.reload()}
+                onRetryGit={() => void gitQuery.retry()}
                 propertiesSlot={propertiesNode}
                 onCollapse={() => wb.setWorkbenchOpen(false)}
               />
@@ -1057,7 +1057,6 @@ export function ItemView({ id }: { id: string }) {
                 git={gitData}
                 onExpandToTab={wb.focusPinnedTab}
                 onOpenOutput={(o) => wb.openOutputTab(o)}
-                onOpenDiff={wb.openDiffTab}
                 propertiesSlot={propertiesNode}
               />
             )

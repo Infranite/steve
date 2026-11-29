@@ -485,7 +485,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
                 git={gitData}
                 gitLoading={gitQuery.loading}
                 gitError={gitQuery.error?.message ?? null}
-                onRetryGit={() => void gitQuery.reload()}
+                onRetryGit={() => void gitQuery.retry()}
                 sessionPanelSlot={!infoOpen ? <SessionPanel k={k} tot={totals} showOutputs={false} /> : null}
                 onCollapse={() => wb.setWorkbenchOpen(false)}
               />
@@ -577,11 +577,12 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
                 <SessionPanel k={k} tot={totals} showOutputs={!i} />
               ) : sheetTab === "git" ? (
                 <GitWorkbenchPane
-                  itemId={i?.id ?? k}
+                  itemId={i?.id ?? null}
+                  resetKey={i?.id ?? k}
                   git={gitData}
                   loading={gitQuery.loading}
                   error={gitQuery.error?.message ?? null}
-                  onRetry={() => void gitQuery.reload()}
+                  onRetry={() => void gitQuery.retry()}
                   branchFallback={i?.branch ?? undefined}
                   sessionIds={i?.ss ?? [k]}
                   onAttachRef={handleAttachRef}

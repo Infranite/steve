@@ -112,6 +112,16 @@ pub enum GitRead {
     Log { range: RevRange, max: u32 },
     /// Stat and patch of `range`, the patch cut at `max` bytes.
     Diff { range: RevRange, max: u32 },
+    /// Bounded per-file summary (path, status, added/removed, binary) of `range`, plus exact totals.
+    DiffSummary { range: RevRange, max_files: u32 },
+    /// Bounded unified diff of one file (`path`, optional `old_path` for renames) across `range`.
+    FileDiff {
+        range: RevRange,
+        path: RelPath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_path: Option<RelPath>,
+        max: u32,
+    },
     /// Whether `ancestor` is an ancestor of (or equal to) `of`.
     IsAncestor { ancestor: String, of: String },
     /// The working tree's changes (what `status --porcelain` lists).
@@ -158,6 +168,27 @@ pub struct StatusEntry {
     pub code: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitFileChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiffFileSummary {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub status: GitFileChangeKind,
+    pub added: u32,
+    pub removed: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binary: bool,
+}
+
 /// The answer to one [`GitRead`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -180,9 +211,30 @@ pub enum GitAnswer {
     Log {
         commits: Vec<CommitInfo>,
         truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u32>,
     },
     Diff {
         stat: String,
+        patch: String,
+        truncated: bool,
+    },
+    DiffSummary {
+        files: Vec<GitDiffFileSummary>,
+        total_files: u32,
+        omitted_files: u32,
+        total_added: u64,
+        total_removed: u64,
+        truncated: bool,
+    },
+    FileDiff {
+        found: bool,
+        status: GitFileChangeKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_path: Option<String>,
+        added: u32,
+        removed: u32,
+        binary: bool,
         patch: String,
         truncated: bool,
     },
