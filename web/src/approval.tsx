@@ -439,12 +439,12 @@ export function SessionPermission({ id, showApplied = true }: { id: string; show
   const pendingLabel = formatMode(pending)
   const levelLabel = t(`core:approval.levels.${d.policy}.name`)
   return (
-    /* the status already says a change is waiting ("待生效"): the harness flag it waits to apply is then on hover, not
-     * said a second time */
+    /* in the one-line form the status already says a change is waiting ("待生效"): the harness flag it waits to apply
+     * is then on hover, not said a second time; the detailed form (showApplied, the session panel) says it inline */
     <span data-session-permission={d.status} data-session-policy={d.policy} title={!d.refused && pendingLabel && pending !== applied ? t("core:approval.pending", { mode: pendingLabel }) : undefined}>
       {t(`core:approval.status.${d.status}`, { level: levelLabel })}
       {showApplied && <>{" · "}{t("core:approval.applied", { mode: modeLabel ?? t("core:approval.unreported") })}</>}
-      {!d.refused && pendingLabel && pending !== applied && d.status !== "pending" && <>{" · "}{t("core:approval.pending", { mode: pendingLabel })}</>}
+      {!d.refused && pendingLabel && pending !== applied && (showApplied || d.status !== "pending") && <>{" · "}{t("core:approval.pending", { mode: pendingLabel })}</>}
       {d.refused && <>{" · "}<span className="text-attention" data-approval-refused>{t("core:approval.refused", { reason: d.refused })}</span></>}
     </span>
   )

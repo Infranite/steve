@@ -29,7 +29,7 @@ import { Notice, Segmented, Status, StatusDot, go, openSheet } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 
 import { getTranscript, loadOlderTranscript, useTranscript, useTranscriptSelector } from "@/data/transcript"
-import { isActiveSubtaskStatus, partitionWork, segmentsOf, subtaskOf, subtaskTimes, toolDurationMs, toolFileDiffs, type AutoModeClassifierWarning, type Seg } from "@/data/transcript-model"
+import { isActiveSubtaskStatus, partitionWork, segmentsOf, subtaskOf, subtaskTimes, toolDurationMs, toolFileDiffs, workSummaryOf, type AutoModeClassifierWarning, type Seg, type WorkStatKey } from "@/data/transcript-model"
 import { SubtaskList, type SubtaskEntry } from "@/components/subtask-list"
 import { recordTranscriptOpen } from "@/perf"
 import { VirtualList } from "@/components/virtual-list"
@@ -123,15 +123,7 @@ function workStats(evs: any[]) {
   ]
   return all.filter((x): x is [WorkStatKey, string] => !!x[1])
 }
-type WorkStatKey = "sub" | "run" | "read" | "changed" | "search" | "other" | "thought" | "failed"
-/** what a folded turn says about its work: the counts that matter most (what it changed, what failed, then what it ran),
- * at most WORK_SUMMARY_MAX of them, in their usual order; the whole count is on hover */
-const WORK_SUMMARY_MAX = 2
-const WORK_SUMMARY_RANK: WorkStatKey[] = ["changed", "failed", "sub", "run", "read", "search", "other", "thought"]
-function workSummary(stats: [WorkStatKey, string][]): string[] {
-  const keep = new Set(WORK_SUMMARY_RANK.filter((k) => stats.some((x) => x[0] === k)).slice(0, WORK_SUMMARY_MAX))
-  return stats.filter((x) => keep.has(x[0])).map((x) => x[1])
-}
+const workSummary = (stats: [WorkStatKey, string][]) => workSummaryOf(stats)
 const statText = (stats: [WorkStatKey, string][]) => stats.map((x) => x[1]).join(" · ")
 function Detail({ text }: { text: string }) {
   const lines = String(text || "").split("\n").filter(Boolean)
@@ -547,7 +539,7 @@ export function RunBar({ k }: { k: string }) {
         : tone === "wait" ? <StatusDot s="wait" className="mx-1" /> : tone === "done" ? <CircleCheckIcon className="size-4 shrink-0 text-success" strokeWidth={1.75} /> : tone === "stop" ? <CircleSlashIcon className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} /> : <StatusDot s="ended" className="mx-1" />}
       {!run && <span className={cn("shrink-0 font-medium", tone === "wait" ? "text-attention" : "text-foreground/85")}>{label}</span>}
       {/* plain text in its own box: a flex row cuts text off without the ellipsis */}
-      {what && <span className={cn("flex min-w-0 items-baseline gap-1.5 truncate max-sm:hidden", run ? "text-foreground/85" : "text-muted-foreground")} data-doing>{typeof what === "string" ? <span className="min-w-0 truncate">{what}</span> : what}</span>}
+      {what && <span className="flex min-w-0 items-baseline gap-1.5 truncate text-muted-foreground max-sm:hidden" data-doing><span className="min-w-0 truncate">{what}</span></span>}
       <RunBarClock run={run} t0={t0} endAt={slice.endAt} />
     </div>
   )

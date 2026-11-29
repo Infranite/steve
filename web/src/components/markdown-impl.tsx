@@ -159,7 +159,9 @@ const hasImage = (n?: Hast): boolean => n?.tagName === "img" || !!n?.children?.s
 
 function Link({ href, children, node: _n, target: _t, rel: _r, ...rest }: ComponentProps<DefaultComponents["a"]>) {
   const t = useT(), reason = replyFileReason(href)
-  if (reason) return <span data-md-file-unavailable className="break-words">{children} <span className="type-footnote text-muted-foreground">({t(`misc:markdown.fileUnavailable.${reason}`)})</span></span>
+  /* a file the reply names but Steve did not keep: the name stays as text, why it cannot open is on hover — not a
+   * sentence after every such name in the answer */
+  if (reason) return <span data-md-file-unavailable={reason} title={t(`misc:markdown.fileUnavailable.${reason}`)} className="break-words underline decoration-dotted decoration-tertiary underline-offset-2">{children}</span>
   if (href?.startsWith("#/")) return <a {...rest} href={href} onClick={(e) => e.stopPropagation()} className="font-medium tabular-nums text-blue hover:underline" data-ref={/^#\/items\/(.+)/.exec(href)?.[1]}>{children}</a>
   const delivery = replyDeliveryUrl(href, currentHub())
   if (delivery) return <a {...rest} href={delivery} onClick={(e) => e.stopPropagation()} className="font-medium text-blue underline underline-offset-2" data-reply-delivery>{children}</a>

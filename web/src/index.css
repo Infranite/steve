@@ -378,3 +378,4 @@ details[open]::details-content { height: auto; }
 
 /* a running count that is part of a page's bar, not a control of its own: no lifted button */
 .steve-rn-flat .ui-rnc__trigger { background: transparent; box-shadow: none; }
+.steve-rn-flat .ui-rnc__trigger:hover { background: var(--accent); }

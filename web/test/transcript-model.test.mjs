@@ -227,3 +227,16 @@ test("0/0 no-op edits do not emit a files summary row", () => {
   assert.equal(turns[0].rows.some((r) => r.t === "files"), false)
   assert.equal(tm.segmentsOf(turns[0]).some((r) => r.t === "files"), false)
 })
+
+test("a folded turn names at most two counts: changed files, failures, then commands, in their usual order", () => {
+  const all = [["sub", "11 subtasks"], ["run", "104 commands"], ["read", "131 files read"], ["changed", "23 files changed"], ["other", "25 other"], ["thought", "112 thoughts"], ["failed", "1 failed"]]
+  assert.deepEqual(tm.workSummaryOf(all), ["23 files changed", "1 failed"])
+  // nothing changed or failed: commands before subtasks
+  assert.deepEqual(tm.workSummaryOf([["sub", "2 subtasks"], ["run", "4 commands"], ["read", "3 read"]]), ["2 subtasks", "4 commands"])
+  assert.deepEqual(tm.workSummaryOf([["run", "4 commands"], ["changed", "1 file changed"]]), ["4 commands", "1 file changed"])
+  // whatever there is, when it is little
+  assert.deepEqual(tm.workSummaryOf([["thought", "1 thought"]]), ["1 thought"])
+  assert.deepEqual(tm.workSummaryOf([["failed", "2 failed"]]), ["2 failed"])
+  assert.deepEqual(tm.workSummaryOf([]), [])
+  assert.equal(tm.WORK_SUMMARY_MAX, 2)
+})

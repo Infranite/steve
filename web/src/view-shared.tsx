@@ -108,7 +108,7 @@ export const ItemRow = memo(function ItemRow({ i, pick, proj = true, bot = true,
       <span data-item-col="exec" className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap">
         {executions.length > 0 ? (
           <>
-            <SessionIdentity session={executions[0]} compact />
+            <SessionIdentity session={executions[0]} compact={bot ? "face" : "harness"} />
             {executions.length > 1 && (
               <span className="shrink-0 tabular-nums" title={executions.map((s) => [botName(s.b), s.h ?? t("core:unknownHarness"), s.m ?? t("core:unknownModel")].join(" · ")).join("\n")}>
                 +{executions.length - 1}

@@ -47,6 +47,7 @@ import { Empty, go, openSheet, Page, Status, StatusDot } from "@/ui"
 import { Composer, type ComposerHandle } from "@/composer"
 import { formatEffortMapping } from "@/effort-picker"
 import { AutoModeClassifierAlert, RunBar, Transcript } from "@/thread/transcript"
+import { ProjectChip } from "@/view-shared"
 
 const SessionPanel = lazyView(() => import("@/session/panel").then((m) => ({ default: m.SessionPanel })))
 const ItemDebugDialog = lazyView(() => import("@/debug-panel").then((m) => ({ default: m.ItemDebugDialog })))
@@ -90,8 +91,10 @@ function SessionSubtasksPill({ k, run, ro }: { k: string; run: boolean; ro?: boo
     try { await api.cancelSubtask(k, id) }
     catch (err) { toast((err as Error).message || t("core:error.generic")) }
   }
-  /* the bar's quiet count of subtasks under way: flat (no lifted button) and left to the transcript on a phone */
-  return <RunningNow className="steve-rn-flat max-sm:hidden" tasks={runningTasks} align="end" onOpen={focusSubtask} onPause={allCancellable ? cancelSubtask : undefined} labels={{ title: t("core:subtask.runningTitle"), pause: t("core:subtask.cancel") }} />
+  /* the bar's quiet count of subtasks under way: flat (no lifted button), and on a phone left to the transcript's
+   * subtask list (which can cancel them too). The wrapper hides it: the component's own unlayered display rule would
+   * win over a utility on it */
+  return <span className="max-sm:hidden"><RunningNow className="steve-rn-flat" tasks={runningTasks} align="end" onOpen={focusSubtask} onPause={allCancellable ? cancelSubtask : undefined} labels={{ title: t("core:subtask.runningTitle"), pause: t("core:subtask.cancel") }} /></span>
 }
 
 function autoModeWarningEqual(a: AutoModeClassifierWarning | null, b: AutoModeClassifierWarning | null): boolean {
@@ -172,6 +175,7 @@ function SessionMuseHeader({
       data-session-muse-header
     >
       {item && (
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3" data-session-item-line>
         <a
           href={"#/items/" + item.id}
           title={`${item.id} · ${item.t}`}
@@ -183,6 +187,9 @@ function SessionMuseHeader({
           <span className="shrink-0 font-mono tabular-nums">{item.id}</span>
           <span className="min-w-0 truncate">{item.t}</span>
         </a>
+        {/* the project the item belongs to: said here once, the bar keeps to the session */}
+        {item.project && <ProjectChip id={item.project} className="type-footnote text-muted-foreground" />}
+        </div>
       )}
 
       {!s.ro && (
@@ -603,4 +610,3 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
   )
 }
 
-/** 会话页顶栏：“本会话 估 $1.88 · 38 回合”（stats.md §6.5） */
