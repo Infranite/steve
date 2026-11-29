@@ -775,24 +775,25 @@ impl Env {
     }
 
     async fn wait_for_run_status(&self, run_id: &str, target: WfRunStatus) {
-        for _ in 0..80 {
+        for _ in 0..200 {
             let cur = self
                 .store
                 .read(|r| WorkflowRuns(r).get_run(run_id))
                 .unwrap()
                 .unwrap();
-            if cur.status == target {
+            if cur.status == target && !self.core.workflow_run_lock_held(run_id) {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let cur = self
             .store
             .read(|r| WorkflowRuns(r).get_run(run_id))
             .unwrap()
             .unwrap();
+        let lock_held = self.core.workflow_run_lock_held(run_id);
         panic!(
-            "timed out waiting for run {run_id} status={target:?}, stuck in {:?} (pause={:?})",
+            "timed out waiting for run {run_id} status={target:?} (lock_held={lock_held}), stuck in {:?} (pause={:?})",
             cur.status, cur.pause_reason_code
         );
     }

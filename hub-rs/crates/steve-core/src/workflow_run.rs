@@ -811,6 +811,15 @@ impl Core {
             .len()
     }
 
+    /// Returns true while a step lock is held or awaited for `run_id`.
+    pub fn workflow_run_lock_held(&self, run_id: &str) -> bool {
+        self.0
+            .workflow_run_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(run_id)
+    }
+
     async fn acquire_workflow_run_lock(&self, run_id: &str) -> WorkflowRunLockGuard {
         let mut reservation = {
             let mut locks = self
