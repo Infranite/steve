@@ -1,7 +1,7 @@
 //! The sole OS sandbox probe. Node admission supplies its full control-plane policy; generic
 //! availability checks supply the historical minimal policy. Their candidate selection and
 //! cache lifetimes remain unchanged.
-use super::{Backend, Confine, SANDBOX_EXEC};
+use super::{Backend, SANDBOX_EXEC};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -23,26 +23,49 @@ fn starts(program: &Path, args: &[OsString]) -> Result<(), String> {
     }
 }
 fn try_backend(backend: &Backend, full: bool) -> Result<(), String> {
-    let (program, args) = if full {
-        Confine {
-            sandbox: backend.clone(),
-            files: false,
-            env: None,
+    let (program, args) = match (full, backend) {
+        (true, Backend::Seatbelt { rules, .. }) => (
+            SANDBOX_EXEC.into(),
+            vec![
+                "-p".into(),
+                super::profile::seatbelt_run(rules, None, &[], &[], &[], None).into(),
+                "/usr/bin/true".into(),
+            ],
+        ),
+        (
+            true,
+            Backend::Bwrap {
+                bwrap,
+                steve_home,
+                node_home,
+            },
+        ) => {
+            let plan = super::bwrap_plan(steve_home, node_home);
+            let args = super::profile::bwrap_run(
+                &plan,
+                None,
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+                "/usr/bin/true".into(),
+                vec![],
+            );
+            (bwrap.clone(), args)
         }
-        .wrap("/usr/bin/true".into(), vec![], &[])
-    } else {
-        match backend {
-            Backend::Seatbelt(_) => (
-                SANDBOX_EXEC.into(),
-                vec![
-                    "-p".into(),
-                    super::profile::minimal_profile().into(),
-                    "/usr/bin/true".into(),
-                ],
-            ),
-            Backend::Bwrap { bwrap, .. } => (bwrap.clone(), super::profile::minimal_bwrap_probe()),
-            Backend::Off(why) => return Err(why.clone()),
+        (false, Backend::Seatbelt { .. }) => (
+            SANDBOX_EXEC.into(),
+            vec![
+                "-p".into(),
+                super::profile::minimal_profile().into(),
+                "/usr/bin/true".into(),
+            ],
+        ),
+        (false, Backend::Bwrap { bwrap, .. }) => {
+            (bwrap.clone(), super::profile::minimal_bwrap_probe())
         }
+        (_, Backend::Off(why)) => return Err(why.clone()),
     };
     starts(&program, &args)
 }
@@ -56,7 +79,11 @@ pub(super) fn detect(homes: Option<(&Path, &Path)>) -> Result<Backend, String> {
                 .ok_or_else(|| "a Steve path cannot be written in a profile".to_owned())?,
             None => String::new(),
         };
-        let backend = Backend::Seatbelt(rules);
+        let backend = Backend::Seatbelt {
+            rules,
+            steve_home: homes.map(|(s, _)| s.to_path_buf()),
+            node_home: homes.map(|(_, n)| n.to_path_buf()),
+        };
         try_backend(&backend, homes.is_some())?;
         return Ok(backend);
     }

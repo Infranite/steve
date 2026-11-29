@@ -386,7 +386,7 @@ const css = /* css */ `
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  font-size: calc(12px * var(--type-scale, 1));
+  font-size: calc(12px * var(--type-scale-meta, 1));
   line-height: 16px;
   font-weight: 500;
   color: var(--ui-codec-muted);
@@ -454,8 +454,8 @@ const css = /* css */ `
   margin: 0;
   padding: 10px 0;
   font-family: var(--ui-codec-mono);
-  font-size: calc(12px * var(--type-scale, 1));
-  line-height: 20px;
+  font-size: calc(12px * var(--type-scale-code, 1));
+  line-height: calc(20px * var(--type-scale-code, 1));
   color: var(--ui-codec-ink);
   tab-size: 2;
   text-align: left;

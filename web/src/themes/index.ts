@@ -1,10 +1,10 @@
-/* Appearance: which theme manifests are chosen on this device, and putting them on <html>.
+/* Appearance: which theme manifests and per-text-kind font sizes are chosen on this device, and putting them on <html>.
  *
- * The choice (accent, neutral, sans and mono font, radius, and an optional skin) is kept per device in
- * localStorage["steve-appearance"], like the light/dark choice in "steve-theme". The chosen manifests become one
- * <style id="steve-appearance"> whose rules sit on <html> above index.css's :root and .dark, light and dark each
- * their own, so the existing .dark switch keeps working and nothing reloads. A default choice adds nothing: the
- * stylesheet already is the default.
+ * The choice (accent, neutral, sans and mono font, radius, an optional skin, and per-kind typeSizes) is kept per device in
+ * localStorage["steve-appearance"], like the light/dark choice in "steve-theme". The chosen manifests and non-default
+ * type scales become one <style id="steve-appearance"> whose rules sit on <html> above index.css's :root and .dark,
+ * light and dark each their own, so the existing .dark switch keeps working and nothing reloads. A default choice adds
+ * nothing: the stylesheet already is the default.
  *
  * registerTheme(manifest) is the hook for themes from elsewhere (a future "theme" plugin kind): it checks the
  * manifest (validateManifest) and refuses a bad one without touching what is on screen. A registered theme shows up
@@ -12,13 +12,22 @@
 import { useSyncExternalStore } from "react"
 import { BUILTIN } from "./builtin.ts"
 import { combine, toCss, validateManifest, type Checked, type Kind, type Manifest } from "./manifest.ts"
+import {
+  DEFAULT_TYPE_SIZES, DEFAULT_TYPE_SIZE_ID, TEXT_KINDS, hasCustomTypeSizes, isTypeSizeId, parseTypeSizes, typeSizeVars,
+  type TextKind, type TypeSizeId, type TypeSizes,
+} from "./type-sizes.ts"
 
 export type { Manifest, Kind } from "./manifest.ts"
 export { validateManifest } from "./manifest.ts"
+export * from "./type-sizes.ts"
 
 export type Slot = "accent" | "neutral" | "sans" | "mono" | "radius" | "skin"
-export type Appearance = Record<Slot, string>
-export const DEFAULT_APPEARANCE: Appearance = { accent: "indigo", neutral: "slate", sans: "geist", mono: "geist-mono", radius: "standard", skin: "" }
+export type Appearance = Record<Slot, string> & { typeSizes: TypeSizes }
+export type AppearancePatch = Partial<Record<Slot, string>> & { typeSizes?: Partial<TypeSizes> }
+export const DEFAULT_APPEARANCE: Appearance = {
+  accent: "indigo", neutral: "slate", sans: "geist", mono: "geist-mono", radius: "standard", skin: "",
+  typeSizes: { ...DEFAULT_TYPE_SIZES },
+}
 /** the kind of manifest each choice takes */
 export const SLOT_KIND: Record<Slot, Kind> = { accent: "accent", neutral: "neutral", sans: "sans", mono: "mono", radius: "radius", skin: "full" }
 /** the order the chosen manifests are laid over each other: a skin goes over the colours, fonts and radius last */
@@ -32,18 +41,22 @@ for (const m of BUILTIN) registry.set(m.id, { manifest: m, builtin: true })
 const hasDom = typeof document !== "undefined"
 const storage = (): Storage | undefined => { try { return hasDom ? localStorage : undefined } catch { return undefined } }
 function read(): Appearance {
-  const out = { ...DEFAULT_APPEARANCE }
+  const out: Appearance = { ...DEFAULT_APPEARANCE, typeSizes: { ...DEFAULT_TYPE_SIZES } }
   try {
     const v = JSON.parse(storage()?.getItem(KEY) ?? "{}")
-    if (v && typeof v === "object") for (const k of Object.keys(out) as Slot[]) if (typeof v[k] === "string") out[k] = v[k]
+    if (v && typeof v === "object") {
+      for (const k of ORDER) if (typeof v[k] === "string") out[k] = v[k]
+      out.typeSizes = parseTypeSizes((v as Record<string, unknown>).typeSizes)
+    }
   } catch { /* a damaged value is the default */ }
   return out
 }
+const snapshot = (): Appearance & { version: number } => ({ ...current, typeSizes: { ...current.typeSizes }, version })
 let current = read()
 let version = 0
 const subs = new Set<() => void>()
-const changed = () => { version++; snap = { ...current, version }; for (const f of subs) f() }
-let snap: Appearance & { version: number } = { ...current, version }
+const changed = () => { version++; snap = snapshot(); for (const f of subs) f() }
+let snap: Appearance & { version: number } = snapshot()
 
 /** the manifests that can be chosen for a slot, built-ins first in their order, then registered ones */
 export function themesFor(slot: Slot): Manifest[] {
@@ -62,7 +75,11 @@ export function layers(a: Appearance = current): Manifest[] {
   return ORDER.flatMap((s) => { const m = chosen(s, a); return m && m.id !== DEFAULT_APPEARANCE[s] ? [m] : [] })
 }
 /** the CSS the choice puts on <html> ("" for the defaults) */
-export const appearanceCss = (a: Appearance = current) => toCss(combine(layers(a)))
+export function appearanceCss(a: Appearance = current): string {
+  const r = combine(layers(a))
+  Object.assign(r.common, typeSizeVars(a.typeSizes))
+  return toCss(r)
+}
 
 export function applyAppearance() {
   if (!hasDom) return
@@ -72,18 +89,42 @@ export function applyAppearance() {
   if (el.textContent !== css) el.textContent = css
   const root = document.documentElement
   for (const s of ORDER) root.dataset[`theme${s[0].toUpperCase()}${s.slice(1)}`] = chosen(s)?.id ?? ""
+  for (const k of TEXT_KINDS) root.dataset[`typeSize${k[0].toUpperCase()}${k.slice(1)}`] = current.typeSizes[k]
 }
 
-export const getAppearance = (): Appearance => ({ ...current })
+export const getAppearance = (): Appearance => ({ ...current, typeSizes: { ...current.typeSizes } })
+export const isDefaultAppearance = (a: Appearance = current) => ORDER.every((s) => a[s] === DEFAULT_APPEARANCE[s]) && !hasCustomTypeSizes(a.typeSizes)
 /** changes some of the choice on this device and shows it at once */
-export function setAppearance(p: Partial<Appearance>) {
-  current = { ...current, ...p }
-  const diff = Object.fromEntries(Object.entries(current).filter(([k, v]) => DEFAULT_APPEARANCE[k as Slot] !== v))
+export function setAppearance(p: AppearancePatch) {
+  const nextSizes: TypeSizes = { ...current.typeSizes }
+  if (p.typeSizes) {
+    for (const k of TEXT_KINDS) {
+      const v = p.typeSizes[k]
+      if (isTypeSizeId(v)) nextSizes[k] = v
+    }
+  }
+  const next: Appearance = { ...current, typeSizes: nextSizes }
+  for (const s of ORDER) if (typeof p[s] === "string") next[s] = p[s]
+  current = next
+  const diff: Record<string, unknown> = {}
+  for (const s of ORDER) if (DEFAULT_APPEARANCE[s] !== current[s]) diff[s] = current[s]
+  const sizeDiff: Partial<TypeSizes> = {}
+  for (const k of TEXT_KINDS) if (current.typeSizes[k] !== DEFAULT_TYPE_SIZE_ID) sizeDiff[k] = current.typeSizes[k]
+  if (Object.keys(sizeDiff).length) diff.typeSizes = sizeDiff
   const ls = storage()
   if (Object.keys(diff).length) ls?.setItem(KEY, JSON.stringify(diff)); else ls?.removeItem(KEY)
   applyAppearance(); changed()
 }
-export const resetAppearance = () => setAppearance({ ...DEFAULT_APPEARANCE })
+export const setTypeSize = (kind: TextKind, size: TypeSizeId) => setAppearance({ typeSizes: { [kind]: size } })
+export const resetAppearance = () => setAppearance({
+  accent: DEFAULT_APPEARANCE.accent,
+  neutral: DEFAULT_APPEARANCE.neutral,
+  sans: DEFAULT_APPEARANCE.sans,
+  mono: DEFAULT_APPEARANCE.mono,
+  radius: DEFAULT_APPEARANCE.radius,
+  skin: DEFAULT_APPEARANCE.skin,
+  typeSizes: { ...DEFAULT_TYPE_SIZES },
+})
 
 /** adds a theme from outside the built-ins (a plugin). A bad manifest, or one that would replace a built-in, is
  *  refused and nothing on screen changes; the same id again replaces the earlier registration. */

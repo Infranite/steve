@@ -453,7 +453,7 @@ const css = /* css */ `
 .ui-aga-details > div { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 4px 16px; font-size: calc(12px * var(--type-scale, 1)); line-height: 18px; }
 .ui-aga-details dt { color: var(--ui-aga-muted); overflow-wrap: anywhere; }
 .ui-aga-details dd { margin: 0; color: var(--ui-aga-ink); overflow-wrap: anywhere; white-space: pre-wrap; }
-.ui-aga-details dd[data-mono] { font-family: var(--aui-font-mono, ui-monospace, monospace); font-size: calc(11.5px * var(--type-scale, 1)); }
+.ui-aga-details dd[data-mono] { font-family: var(--aui-font-mono, ui-monospace, monospace); font-size: calc(11.5px * var(--type-scale-code, 1)); }
 .ui-aga-why { display: grid; gap: 4px; padding: 10px 12px; font-size: calc(13px * var(--type-scale, 1)); }
 .ui-aga-why .ui-aga-who { font-size: calc(12px * var(--type-scale, 1)); font-weight: 500; color: var(--ui-aga-ink); }
 .ui-aga-why__text { margin: 0; line-height: 20px; color: var(--ui-aga-muted); }

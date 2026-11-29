@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button"
 import { lang, useT } from "@/i18n"
 import { useStore } from "@/store"
 import { Card, Section, Segmented, Pill, resolvedTheme } from "@/ui"
-import { chosen, DEFAULT_APPEARANCE, resetAppearance, setAppearance, themeName, themesFor, useAppearance, type Manifest, type Slot } from "@/themes"
+import { chosen, isDefaultAppearance, resetAppearance, resolvedPx, setAppearance, setTypeSize, TEXT_KINDS, themeName, themesFor, TYPE_SIZE_IDS, useAppearance, type Manifest, type Slot } from "@/themes"
 
 type T = ReturnType<typeof useT>
 /** a theme's name in the language of the moment (`t` ties the call to a component that re-renders on a language change) */
@@ -81,12 +81,13 @@ function Preview() {
         <div className="flex min-w-0 flex-1 flex-col gap-3 p-4" aria-hidden>
           <div className="flex flex-wrap items-center gap-2">
             <span className="type-code text-muted-foreground">ST-27</span>
-            <span className="min-w-0 type-headline">{t("manage:look.pvTitle")}</span>
+            <span className="min-w-0 type-headline" data-preview-kind="heading">{t("manage:look.pvTitle")}</span>
             <Pill tone="info"><span className="size-1.5 rounded-full bg-blue dot-running" />{t("manage:look.pvRunning")}</Pill>
           </div>
           <div className="rounded-xl bg-card p-3 shadow-[var(--lift)]">
-            <p className="type-callout text-foreground">{t("manage:look.pvBody")} <span className="text-blue underline-offset-2 hover:underline">{t("manage:look.pvLink")}</span></p>
-            <p className="mt-1 type-footnote text-muted-foreground">{t("manage:look.pvMeta")} · <code className="rounded-sm bg-muted px-1 font-mono">git rebase dev</code></p>
+            <p className="type-body text-foreground" data-preview-kind="body">{t("manage:look.pvBody")} <span className="text-blue underline-offset-2 hover:underline">{t("manage:look.pvLink")}</span></p>
+            <p className="mt-1 type-footnote text-muted-foreground" data-preview-kind="meta">{t("manage:look.pvMeta")}</p>
+            <pre className="mt-2 overflow-x-auto rounded-md bg-code px-2.5 py-1.5 type-code text-foreground/90" data-preview-kind="code"><code>git rebase dev</code></pre>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <span className="flex h-8 min-w-0 flex-1 basis-40 items-center rounded-lg bg-muted px-2.5 type-callout text-tertiary shadow-[inset_0_0_0_1px_var(--input)]">{t("manage:look.pvInput")}</span>
@@ -111,7 +112,7 @@ export function AppearanceSection() {
   const t = useT()
   useStore() // the light/dark choice: the swatches show the mode on screen
   const a = useAppearance()
-  const changed = (Object.keys(DEFAULT_APPEARANCE) as Slot[]).some((k) => a[k] !== DEFAULT_APPEARANCE[k])
+  const changed = !isDefaultAppearance(a)
   const opt = (m: Manifest, style: "sans" | "mono" | null) => [m.id, <span key={m.id} style={style ? { fontFamily: m.fonts?.[style] } : undefined}>{nameOf(t, m)}</span>, nameOf(t, m)] as const
   const skins = themesFor("skin")
   return (
@@ -136,6 +137,20 @@ export function AppearanceSection() {
               <span className="type-callout text-muted-foreground">{t("manage:look.fontMono")}</span>
               <span data-appearance="mono" className="contents"><Segmented size="sm" label={t("manage:look.fontMono")} value={a.mono} onChange={(v) => setAppearance({ mono: v })} options={themesFor("mono").map((m) => opt(m, "mono"))} /></span>
             </div>
+          </Block>
+          <Block label={t("manage:look.fontSize")} sub={t("manage:look.fontSizeSub")}>
+            {TEXT_KINDS.map((kind) => (
+              <div key={kind} className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                <span className="flex items-baseline gap-2 type-callout text-muted-foreground">
+                  <span>{t(`manage:look.sizeKinds.${kind}`)}</span>
+                  <span className="type-footnote tabular-nums text-tertiary" data-type-size-px={kind}>{resolvedPx(kind, a.typeSizes[kind])} px</span>
+                </span>
+                <span data-type-size={kind} className="contents">
+                  <Segmented size="sm" label={t(`manage:look.sizeKinds.${kind}`)} value={a.typeSizes[kind]} onChange={(v) => setTypeSize(kind, v)}
+                    options={TYPE_SIZE_IDS.map((id) => [id, t(`manage:look.sizeSteps.${id}`)] as const)} />
+                </span>
+              </div>
+            ))}
           </Block>
           <Block label={t("manage:look.radius")}>
             <span data-appearance="radius" className="contents"><Segmented size="sm" label={t("manage:look.radius")} value={a.radius} onChange={(v) => setAppearance({ radius: v })} className="self-start"

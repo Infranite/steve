@@ -570,7 +570,7 @@ const css = /* css */ `
 .ui-cmc__empty { margin: 0; padding: 28px 8px; text-align: center; font-size: calc(13px * var(--type-scale, 1)); line-height: 20px; color: var(--ui-cmc-muted); }
 .ui-cmc__busy { flex: none; width: 14px; height: 14px; margin: 0 4px; border-radius: 50%; border: 1.5px solid var(--ui-cmc-line-strong); border-top-color: var(--ui-cmc-icon); animation: ui-cmc-spin 700ms linear infinite; }
 @keyframes ui-cmc-spin { to { transform: rotate(360deg); } }
-.ui-cmc__hint[data-mono] { font-family: var(--aui-font-mono, ui-monospace, monospace); font-size: calc(12px * var(--type-scale, 1)); }
+.ui-cmc__hint[data-mono] { font-family: var(--aui-font-mono, ui-monospace, monospace); font-size: calc(12px * var(--type-scale-code, 1)); }
 .ui-cmc__glyph { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.1; stroke-linecap: round; stroke-linejoin: round; }
 .ui-cmc__glyph path { vector-effect: non-scaling-stroke; }
 .ui-cmc__item[aria-selected="true"] .ui-cmc__icon { color: var(--ui-cmc-ink); }

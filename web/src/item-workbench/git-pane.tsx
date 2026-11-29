@@ -7,6 +7,8 @@ import { Button } from "@/components/ui/button"
 import type { ItemGitDiffFile, ItemGitResponse } from "@/gen"
 import { useT, lang } from "@/i18n"
 import { COPY_FEEDBACK_RESET_MS } from "./constants"
+import { copyText } from "@/lib/clipboard"
+import { toast } from "@/store"
 import { aggregateSessionFiles } from "./session-files"
 import type { ComposerRefAttachment } from "./state"
 
@@ -110,8 +112,13 @@ export function GitWorkbenchPane({
           {branchName && (
             <button
               type="button"
-              onClick={() => {
-                navigator.clipboard?.writeText(branchName).catch(() => {})
+              onClick={async () => {
+                const res = await copyText(branchName)
+                if (!res.ok) {
+                  console.warn("branch name copy failed", res.error)
+                  toast(t("common:action.copyFailed"))
+                  return
+                }
                 setCopiedBranch(true)
                 window.setTimeout(() => setCopiedBranch(false), COPY_FEEDBACK_RESET_MS)
               }}
