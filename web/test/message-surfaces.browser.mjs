@@ -14,15 +14,20 @@ await page.route("**/*", route => {
   if (!u.pathname.startsWith("/api/")) return route.continue()
   let data
   if (u.pathname === "/api/conversations") data = { conversations: [] }
-  /* the channel switcher and a conversation's record (#243): none here; showing it moves the read marker */
+  /* the channel switcher and a conversation's record (#243): this space's message record */
   else if (u.pathname === "/api/conversations/channels") data = { channels: [] }
-  else if (u.pathname.endsWith("/record")) data = { records: [], has_more: false, next: null }
+  else if (u.pathname === "/api/conversations/space/record") data = { records: [purged ? { ...message, text: null, attachments: [], purged: 200, turn: "m1" } : { ...message, turn: "m1" }], has_more: false, next: null }
+  else if (u.pathname === "/api/conversations/other/record") return route.fulfill({ status: 404, contentType: "application/json", body: '{"error":"没有这个对话"}' })
   else if (u.pathname.endsWith("/read")) data = { ok: true }
   else if (u.pathname === "/api/conversations/space/messages") data = { conversation: badge, messages: [{ id: "m1", author: "me", text: "旧的文字不应泄漏", item_id: null, meta: { chan: { message: "cm_fixture", sender: "同事" } }, created: 100, channel_message: purged ? { ...message, text: null, attachments: [], purged: 200 } : message }] }
   else if (u.pathname === "/api/conversations/other/messages") return route.fulfill({ status: 404, contentType: "application/json", body: '{"error":"没有这个对话"}' })
   else if (u.pathname === "/api/spaces/space") data = { id: "space", connection_id: "connection", kind: "group", name: "项目群", title: "", counterpart: null, self_chat: false, suggest_quiet: null, member_count: 3, has_external: false, status: "active", persona: null, duty: "", rules: [], effective_rules: [], flow_id: null, muted: true, collab: false, memory_scope: "space", disclosure: "never", item_defaults: { tags: [], project_id: null, bot_id: null }, configured: true, teams: [], revision: 1, attention: "realtime", reply_as_you: "record", bot_notices: "auto", role: "record", voice: null, identities: [], conflicts: [], recent: [message], open_url: OPEN }
   else if (["/api/connections", "/api/personas"].includes(u.pathname)) data = []
   else if (u.pathname === "/api/connections/integrations") data = { areas: [], providers: [], callback_urls: [] }
+  else if (u.pathname === "/api/notifications") data = []
+  else if (u.pathname === "/api/shell") return route.fulfill({ status: 503, contentType: "application/json", body: '{"error":"fixture"}' })
+  else if (u.pathname === "/api/me/contact") return route.fulfill({ status: 404, contentType: "application/json", body: '{"error":"fixture"}' })
+  else if (u.pathname === "/api/me") data = { user: { id: "u1", name: "Morgan", email: null, role: "member" }, version: "fixture", web_version: "fixture" }
   else throw new Error(`unexpected API ${u.pathname}`)
   return route.fulfill({ contentType: "application/json", body: JSON.stringify(data) })
 })
@@ -40,20 +45,21 @@ try {
   assert.equal(await page.getByRole("button", { name: "下载：资料.pdf" }).count(), 1)
   assert.equal(await page.getByText("旧的文字不应泄漏", { exact: true }).count(), 0)
   // … the conversation's header, and the actions of its chat message
-  assert.equal(await page.locator("[data-conv-switcher] a[data-open-in-app]", { hasText: "在飞书中打开" }).getAttribute("href"), OPEN)
+  assert.equal(await page.locator("[data-im-head] a[data-open-in-app]", { hasText: "在飞书中打开" }).getAttribute("href"), OPEN)
   const opened = await page.evaluate(() => new Promise(resolve => {
     const click = HTMLAnchorElement.prototype.click
     HTMLAnchorElement.prototype.click = function () { HTMLAnchorElement.prototype.click = click; resolve([this.href, this.target, this.rel]) }
-    document.querySelector("[data-im-turn] [data-im-msg-actions] button[data-open-in-app]").click()
+    document.querySelector('[data-msg="cm_fixture"] button[data-open-in-app]').click()
   }))
   assert.deepEqual(opened, [OPEN, "_blank", "noopener noreferrer"])
   await page.evaluate(() => window.dispatchEvent(new Event("fixture-switch")))
   await page.locator('[data-conv-missing]').waitFor()
   assert.equal(await page.getByText("两处入口的同一张卡片", { exact: true }).count(), 0)
   purged = true; await page.goto(base + "/test/fixtures/message-surfaces.html")
-  await page.getByText("原文已过保留期限", { exact: true }).waitFor()
+  await page.locator('[data-im-purged="1"]').waitFor()
+  assert.match(await page.locator('[data-im-purged="1"]').innerText(), /原文已过保留期限/)
   assert.equal(await page.getByText("旧的文字不应泄漏", { exact: true }).count(), 0)
   assert.equal(await page.getByRole("button", { name: "下载：资料.pdf" }).count(), 0)
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["actual SpaceView", "actual ChatView", "same card and attachment", "conversation switch clears content", "purged source hides old conversation text", "open in Feishu: space header, conversation header, message actions"] }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["actual SpaceView", "actual ImPage", "same card and attachment", "conversation switch clears content", "purged source hides old conversation text", "open in Feishu: space header, conversation header, message actions"] }))
 } catch (e) { console.error(await page.locator("body").innerText(), errors); throw e } finally { await browser.close() }

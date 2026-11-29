@@ -7,7 +7,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { cn } from "cn"
 import { ArrowLeftIcon, ChevronDownIcon, ExternalLinkIcon, MessagesSquareIcon, MoreHorizontalIcon, UserIcon, UsersIcon } from "lucide-react"
-import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvRow, type ConvState } from "@/api/conversations"
+import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvRecord, type ConvRow, type ConvState } from "@/api/conversations"
 import { partyActor } from "@/actor"
 import { ChannelMessageBody } from "@/channels/message-body"
 import { OpenInSourceApp, openable, openInApp, openInSourceAppLabel } from "@/channels/open-in-app"
@@ -18,12 +18,13 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Spinner } from "@/components/ui/spinner"
+import { useOpenDecisions } from "@/data/sync"
 import { t as tr, useT } from "@/i18n"
 import { hm as clock } from "@/i18n/format"
 import { DESKTOP_LG_BREAKPOINT_PX } from "@/item-workbench/constants"
 import { useDesktopLayout } from "@/item-workbench/state"
-import { MineButton } from "@/mine"
-import { st, tm, useHubEvents, useShellSelector, type Msg } from "@/store"
+import { MineButton, useMe } from "@/mine"
+import { discardOut, st, tm, useHubEvents, useShellSelector, type Msg } from "@/store"
 import { handlingWorthSaying, imTimeline, type ImItem } from "@/thread/channel-record"
 import { ConversationDraft, HandlingLine, ImReadOnly, OlderRecords, outStatusLabel, useChannels, useConversation } from "@/thread/conversations"
 import { dayLabel } from "@/thread/history-panel"
@@ -253,22 +254,53 @@ const STICK_PX = 80
 function ImConversation({ space, conversation, back }: { space: string; conversation: ReturnType<typeof useConversation>; back?: string }) {
   const t = useT()
   const { data, error, loading, reload, older, loadingOlder } = conversation
-  const me = useShellSelector(() => st.me?.party_id ?? null)
-  const items = useMemo(() => (data ? imTimeline(data.records, me) : []), [data, me])
+  const me = useMe()?.party_id ?? null
+  const openDecisions = useOpenDecisions()
+  const spaceId = space.replace(/^chan:/, "")
   /* Steve's processing of a message it answered: the turn that answered the message's own turn */
   const answers = useMemo(() => answersOf(data?.msgs ?? [], data?.records ?? []), [data])
-  const decisionIds = useMemo(() => new Set([...data?.raw.values() ?? []].flatMap((m) => m.meta?.chan_out?.decision ? [String(m.meta.chan_out.decision)] : [])), [data?.raw])
+  const decisionIds = useMemo(() => new Set([
+    ...[...data?.raw.values() ?? []].flatMap((m) => m.meta?.chan_out?.decision ? [String(m.meta.chan_out.decision)] : []),
+    ...(data?.records ?? []).flatMap((r) => [r.out?.decision, r.handling?.decision].filter((d): d is string => !!d)),
+  ]), [data?.raw, data?.records])
+  /* an open `tier === "draft"` decision is rendered once by <ConversationDraft>; omit its duplicate draft record */
+  const ownedDrafts = useMemo(() => {
+    const decisions = new Set<string>(), subjects = new Set<string>()
+    for (const d of openDecisions) {
+      if (d.tier === "draft" && (d.space_id === spaceId || decisionIds.has(d.id))) {
+        decisions.add(d.id)
+        if (d.subject_id) subjects.add(d.subject_id)
+      }
+    }
+    return { decisions, subjects }
+  }, [openDecisions, spaceId, decisionIds])
+  const items = useMemo(() => {
+    if (!data) return []
+    const visible = ownedDrafts.decisions.size
+      ? data.records.filter((r) => !(r.direction === "out" && r.out?.status === "draft" && ((r.out.decision && ownedDrafts.decisions.has(r.out.decision)) || ownedDrafts.subjects.has(r.id))))
+      : data.records
+    return imTimeline(visible, me)
+  }, [data, me, ownedDrafts])
   const memory = useMemo<ProcessMemory>(() => new Map(), [space])
   const badge = data?.badge, provider = badge?.open_provider ?? badge?.provider
   const scroller = useRef<HTMLDivElement>(null), stuck = useRef(true), fromEnd = useRef(0), prepending = useRef(false)
-  /* the newest at the bottom; reading the latest stays there as messages come; an earlier page keeps your place */
+  /* the newest at the bottom; reading the latest stays there as messages or async draft context arrive; an earlier page keeps your place */
   useLayoutEffect(() => {
     const el = scroller.current
     if (!el) return
     if (prepending.current) { el.scrollTop = el.scrollHeight - fromEnd.current; prepending.current = false }
     else if (stuck.current) el.scrollTop = el.scrollHeight
   }, [items])
-  useEffect(() => { stuck.current = true }, [space])
+  useEffect(() => {
+    stuck.current = true
+    const el = scroller.current, inner = el?.firstElementChild
+    if (!el || !inner) return
+    const ro = new ResizeObserver(() => {
+      if (!prepending.current && stuck.current) el.scrollTop = el.scrollHeight
+    })
+    ro.observe(inner); ro.observe(el)
+    return () => ro.disconnect()
+  }, [space])
   const onScroll = () => {
     const el = scroller.current
     if (!el) return
@@ -311,8 +343,11 @@ function ImConversation({ space, conversation, back }: { space: string; conversa
           {loading && !data && <p role="status" className="flex items-center justify-center gap-2 py-6 type-callout text-muted-foreground" data-conv-loading><Spinner className="size-3.5" />{t("common:state.loading")}</p>}
           {error && <div role="alert" className="flex flex-wrap items-center justify-center gap-2 py-3 type-callout text-destructive" data-conv-error><span>{t("pages:chat.loadFailed")}</span><Button size="sm" variant="outline" onClick={reload} data-conv-retry>{t("common:action.retry")}</Button></div>}
           {!loading && !error && data === null && <div className="py-16 text-center type-body text-muted-foreground" data-conv-missing>{t("pages:chat.missing")}</div>}
-          {items.map((x, n) => <ImRow key={x.k === "msg" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} />)}
-          {data && <div className="mt-6"><ConversationDraft conv={space} decisionIds={decisionIds} provider={provider} /></div>}
+          {items.map((x, n) => {
+            const draftOwned = x.k === "msg" && x.r.handling?.state === "drafted" && !!x.r.handling.decision && ownedDrafts.decisions.has(x.r.handling.decision)
+            return <ImRow key={x.k === "msg" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} hideDraftHandling={draftOwned} />
+          })}
+          {data && <div className="mt-6 empty:hidden"><ConversationDraft conv={space} decisionIds={decisionIds} provider={provider} /></div>}
         </div>
       </div>
       {badge && <div className="mx-auto w-full max-w-[820px] shrink-0 px-4 pb-[76px] pt-2 sm:px-6 md:pb-4" data-chat-input><ImReadOnly b={badge} /></div>}
@@ -333,13 +368,12 @@ function answersOf(msgs: readonly Msg[], records: readonly { id: string; turn: s
   return out
 }
 
-const ImRow = memo(function ImRow({ item, provider, answer, memory, last }: { item: ImItem; provider?: string | null; answer?: Msg; memory: ProcessMemory; last: boolean }) {
+const ImRow = memo(function ImRow({ item, provider, answer, memory, last, hideDraftHandling }: { item: ImItem; provider?: string | null; answer?: Msg; memory: ProcessMemory; last: boolean; hideDraftHandling?: boolean }) {
   const t = useT()
   if (item.k === "day") return <div className="my-5 flex items-center gap-4 type-label text-tertiary" data-chat-day><span className="h-px flex-1 bg-border/70" /><span>{dayLabel(item.at)}</span><span className="h-px flex-1 bg-border/70" /></div>
   if (item.k === "purged") return <p className="my-3 text-center type-footnote text-tertiary" title={`${clock(item.first)}–${clock(item.last)}`} data-im-purged={item.count}>{t("thread:conv.purged", { count: item.count })}</p>
   const { r, mine, head, asYou } = item
   const name = r.sender.name || t("thread:who.someone")
-  const out = r.out && r.out.status !== "sent" ? r.out : null
   const href = openable(r.open_url)
   return (
     <div className={cn("group/im relative flex min-w-0 gap-2.5", mine ? "flex-row-reverse" : "flex-row", head ? "mt-4" : "mt-1")} data-msg={r.id} data-record={r.direction} data-im-side={mine ? "me" : "them"}>
@@ -357,10 +391,8 @@ const ImRow = memo(function ImRow({ item, provider, answer, memory, last }: { it
           <LongFold><ChannelMessageBody message={r} provider={r.open_provider ?? provider} /></LongFold>
         </div>
         {asYou && <span className="px-1 type-footnote text-tertiary" data-im-as-you>{t("thread:conv.asYou", { name: st.bots.steve?.n ?? "Steve" })}</span>}
-        {handlingWorthSaying(r.handling?.state, mine) && <HandlingLine h={r.handling} side={mine ? "end" : "start"} />}
-        {out && <span className={cn("px-1 type-footnote", out.status === "failed" || out.status === "disconnected" ? "text-destructive" : "text-tertiary")} data-chan-out={out.status}>
-          {outStatusLabel(out.status)}{out.error ? ` · ${out.error}` : ""}
-        </span>}
+        {!hideDraftHandling && handlingWorthSaying(r.handling?.state, mine) && <HandlingLine h={r.handling} side={mine ? "end" : "start"} />}
+        {r.out && <ImOutStatus out={r.out} side={mine ? "end" : "start"} />}
         {answer && <div className="w-full min-w-0 max-w-[640px] pt-1" data-im-process><StepsBlock m={answer} memory={memory} /></div>}
       </div>
       {href && <Button variant="ghost" size="icon-xs" title={openInSourceAppLabel(r.open_provider ?? provider, href)} aria-label={openInSourceAppLabel(r.open_provider ?? provider, href)}
@@ -369,6 +401,33 @@ const ImRow = memo(function ImRow({ item, provider, answer, memory, last }: { it
     </div>
   )
 })
+
+/** Outbound delivery state under a channel message; drafts waiting in 待处理 can be discarded here or reviewed there. */
+function ImOutStatus({ out, side }: { out: NonNullable<ConvRecord["out"]>; side: "start" | "end" }) {
+  const t = useT()
+  const [closed, setClosed] = useState(false)
+  const decision = out.decision ?? undefined
+  const busy = useShellSelector(() => !!decision && st.pendingActions.has("decision:" + decision))
+  /* a new state from the Hub replaces what a local click assumed */
+  useEffect(() => setClosed(false), [out.status, decision])
+  /* only a draft can be assumed closed: whatever the Hub says past it wins over a late click */
+  const shown = closed && out.status === "draft" ? "discarded" : out.status
+  if (shown === "sent") return null
+  const note = (
+    <span className={cn("type-footnote", shown === "failed" || shown === "disconnected" ? "text-destructive" : "text-tertiary")} data-chan-out={shown}>
+      {outStatusLabel(shown)}{out.error ? ` · ${out.error}` : ""}
+    </span>
+  )
+  if (shown !== "draft" || !decision) return <div className="px-1">{note}</div>
+  const discard = async () => { if (await discardOut(decision)) setClosed(true) }
+  return (
+    <div className={cn("flex flex-wrap items-center gap-2 px-1", side === "end" && "justify-end")} data-chan-out-decision={decision}>
+      {note}
+      <Button size="xs" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void discard()} data-chan-out-discard>{t("thread:chanOut.discard")}</Button>
+      <Button size="xs" variant="outline" disabled={busy} onClick={() => go("#/inbox")} data-chan-out-review>{t("thread:record.open")}</Button>
+    </div>
+  )
+}
 
 /** a message taller than this folds to it (an alert dump, a long log), with the way to the rest */
 const LONG_FOLD_PX = 320

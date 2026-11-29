@@ -180,8 +180,8 @@ try {
     // A9: the IM conversations are one row away in 历史.
     await page.locator("[data-history-toggle]").click()
     await page.locator("[data-open-conversations]").click()
-    await page.locator("[data-conversation-manager]").waitFor()
-    await page.keyboard.press("Escape")
+    await page.waitForFunction(() => location.hash === "#/im")
+    await page.evaluate(() => { location.hash = "" })
 
     // A12: nothing wider than the screen.
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))

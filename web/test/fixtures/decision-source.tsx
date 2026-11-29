@@ -1,4 +1,4 @@
-import { fixtureBot, seedMessages } from "./view-data"
+import { fixtureBot, fixtureWait, seedDecisions, seedMessages } from "./view-data"
 import { createRoot } from "react-dom/client"
 import "../../src/index.css"
 import { api } from "../../src/api"
@@ -7,7 +7,7 @@ import ImPage from "../../src/channels/im"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
 import { st, useStore, hubSubs, type Msg } from "../../src/store"
 
-/* `?main`: your own conversation with a follow-up question; otherwise the IM conversation `chan:sp1` from the mocked API */
+/* `?main`: your own conversation with a follow-up question; `?draft`: an open `tier === "draft"` decision rendered by ConversationDraft; otherwise the IM conversation `chan:sp1` from the mocked API */
 document.documentElement.classList.toggle("dark", location.search.includes("dark"))
 const now = Date.now()
 const main: Msg[] = [
@@ -16,6 +16,13 @@ const main: Msg[] = [
 ]
 st.bots = { steve: fixtureBot({ id: "steve", main: true, n: "Steve", role: "你的助手" }) }
 seedMessages(location.search.includes("main") ? main : [])
+if (location.search.includes("draft")) {
+  seedDecisions([fixtureWait({
+    decision: "dc1", type: "approve", subject: "chan_message", subjectId: "cm_out", space: "sp1",
+    q: "回复「示例 Agent 交流群」", draft: "这条消息看起来是发给林知远的，而且没写完，你是想让我帮忙处理吗？",
+    options: ["yes", "no"], by: "steve", tier: "draft",
+  })])
+}
 const origSay = api.say
 api.say = async (...args) => {
   const r = await origSay(...args)
