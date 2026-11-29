@@ -85,7 +85,7 @@ function ChannelsView() {
                     {s.last_message ? <span className="type-footnote tabular-nums text-muted-foreground" title={t("channels:list.recent", { time: tm(s.last_message) })}>{tm(s.last_message)}</span> : null}</Row>
                   <AttentionMenu s={s} disabled={busy} onPick={(x) => pick(s, x)} /></div>))}</Group>
                 : <Blank>{t(showBlocked ? "channels:list.noBlocked" : acc !== ALL ? "channels:list.noMatch" : "channels:list.noSpaces")}</Blank>}</section>
-            <Section label={t("channels:list.accountsLabel", { n: all.length })} note={<Trans t={t} i18nKey="channels:list.connectMore" components={{ link: <button type="button" className="text-blue hover:underline" onClick={() => go("#/integrations")} /> }} />}>
+            <Section label={t("channels:list.accountsLabel", { n: all.length })} note={<Trans t={t} i18nKey="channels:list.connectMore" components={{ link: <button type="button" className="steve-link" onClick={() => go("#/integrations")} /> }} />}>
               <Group>{all.map((a) => <AccountRow key={a.connection.id} a={a} />)}</Group></Section>
           </>}
         <PersonasSection />

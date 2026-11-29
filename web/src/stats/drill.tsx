@@ -27,7 +27,7 @@ export function StatsItemView({ id }: { id: string }) {
   const title = d.data ? d.data.title : getItem(id)?.t ?? id
   return (
     <Page title={<span className="flex min-w-0 items-baseline gap-2"><span className="shrink-0 font-mono font-normal tabular-nums text-tertiary" data-no>{id}</span><span className="min-w-0 break-words">{title}</span></span>} back={["#/stats", t("stats:page.title")]} max={1280}
-      sub={<a href={"#/items/" + id} className="inline-flex items-center gap-0.5 text-blue hover:underline" data-item-link>{t("stats:drill.openItem")}<ChevronRightIcon className="size-3.5" /></a>}>
+      sub={<a href={"#/items/" + id} className="group inline-flex items-center gap-0.5 text-blue" data-item-link><span className="steve-link">{t("stats:drill.openItem")}</span><ChevronRightIcon className="size-3.5" /></a>}>
       {d.loading ? <div className="flex justify-center py-24"><Spinner className="size-5 text-muted-foreground" /></div>
         : d.error || !d.data ? <Empty title={t("stats:drill.loadFailed")} sub={d.error?.message} />
         : <Drill d={d.data} />}
@@ -59,7 +59,7 @@ function Drill({ d }: { d: ItemDetail }) {
           <div className="pb-2"><Table label={t("stats:drill.byModel")} min={640} head={<tr><th className={th}>{t("stats:col.model")}</th><th className={cn(th, "pl-4 text-right")}>{t("stats:col.input")}</th><th className={cn(th, "pl-4 text-right")}>{t("stats:col.output")}</th><th className={cn(th, "pl-4 text-right")}>{t("stats:col.cacheRead")}</th><th className={cn(th, "pl-4 text-right")}>{t("stats:col.cacheWrite")}</th><th className={cn(th, "pl-4 text-right")}>{t("stats:col.hitRate")}</th><th className={cn(th, "pl-4 text-right")}><span className="inline-flex items-center gap-1">{t("stats:col.cost")}<Est /></span></th></tr>}>
             {d.by_model.map((m) => (
               <tr key={m.model} data-model={m.model}><td className="py-2.5">{m.label}</td><td className={num}>{fmtUsage(m,"input")}</td><td className={num}>{fmtUsage(m,"output")}</td><td className={num}>{fmtUsage(m,"cache_read")}</td><td className={num}>{fmtUsage(m,"cache_write")}</td><td className={num}>{fmtPct(m.hit_rate)}</td>
-                <td className={num}>{m.total ? (m.unpriced_tokens ? <a href="#/settings/stats" className="text-blue hover:underline">{t("stats:word.unpriced")}</a> : fmtUsd(m.est)) : m.reported ? <span title={t("stats:word.adapterQuoteLowerBound")}>≥{fmtUsd(m.reported)}</span> : "—"}</td></tr>
+                <td className={num}>{m.total ? (m.unpriced_tokens ? <a href="#/settings/stats" className="steve-link">{t("stats:word.unpriced")}</a> : fmtUsd(m.est)) : m.reported ? <span title={t("stats:word.adapterQuoteLowerBound")}>≥{fmtUsd(m.reported)}</span> : "—"}</td></tr>
             ))}
           </Table></div>
         </Panel>

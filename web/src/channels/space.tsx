@@ -167,8 +167,8 @@ function Msg({ m, spaceId, provider, bot, me }: { m: ChanMessage; spaceId: strin
       <div className="min-w-0 flex-1">
         <div className="type-footnote text-muted-foreground"><span className="font-medium text-foreground/80">{m.sender.name || t("channels:space.unknownSender")}</span> · <span className="tabular-nums">{tm(m.created)}</span>{MSG_STATUS[m.status] && <span className={m.status === "failed" ? "text-destructive" : undefined}> · {MSG_STATUS[m.status]}</span>}{m.on_behalf === "proxy" && ` · ${t("channels:space.proxy")}`}{m.history && <span title={t(m.history === "late" ? "channels:space.historyLateHint" : m.history === "backfill" ? "channels:space.historyBackfillHint" : "channels:space.historyBeforeHint")}> · {t("channels:space.history")}</span>}</div>
         <ChannelMessageBody message={m} provider={provider} />
-        {m.work_item_id && <button type="button" className="mt-1 type-footnote text-blue hover:underline" onClick={() => go("#/items/" + m.work_item_id)}>{t("channels:space.madeItem", { id: m.work_item_id })}</button>}
-        {m.decision_id && m.status === "draft" && <button type="button" className="mt-1 block type-footnote text-blue hover:underline" onClick={() => go(channelConversationHref(spaceId))} data-msg-draft-open={m.id}>{t("channels:space.approve")}</button>}
+        {m.work_item_id && <button type="button" className="mt-1 type-footnote steve-link" onClick={() => go("#/items/" + m.work_item_id)}>{t("channels:space.madeItem", { id: m.work_item_id })}</button>}
+        {m.decision_id && m.status === "draft" && <button type="button" className="mt-1 block type-footnote steve-link" onClick={() => go(channelConversationHref(spaceId))} data-msg-draft-open={m.id}>{t("channels:space.approve")}</button>}
         <BasisView b={m.basis} />
       </div>
     </div>

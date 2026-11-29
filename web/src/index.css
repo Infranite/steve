@@ -37,11 +37,11 @@
   --input: #d9d9e0;
   --ring: var(--foreground);
   --tertiary: #80838d;
-  --blue: #3d5680;
+  --blue: #3b66c4;
   --attention: #c27c0e;
   --success: #2b9a66;
   --danger-icon: #e5484d;
-  --chart-1: #3d5680; --chart-2: #8b8d98; --chart-3: #c1c2cb; --chart-4: #1c2024; --chart-5: #e2a336;
+  --chart-1: #3b66c4; --chart-2: #8b8d98; --chart-3: #c1c2cb; --chart-4: #1c2024; --chart-5: #e2a336;
   /* 统计图里“谁”的颜色（模型、Bot、项目、token 类型）：低饱和、避开状态色，按顺序取，第 6 个起并入“其他”（灰）。 */
   --series-1: #2f5fae; --series-2: #3fb8a0; --series-3: #7457d1; --series-4: #c9a24a; --series-5: #b04a7a; --series-other: #b9bbc6;
   --radius: 0.75rem;
@@ -91,11 +91,11 @@
   --input: #34373c;
   --ring: var(--foreground);
   --tertiary: #6f747d;
-  --blue: #8ea6d0;
+  --blue: #6486dc;
   --attention: #e8a92e;
   --success: #3dbe82;
   --danger-icon: #ec5d5e;
-  --chart-1: #8ea6d0; --chart-2: #8b8d98; --chart-3: #4b5058; --chart-4: #edeef0; --chart-5: #e8a92e;
+  --chart-1: #6486dc; --chart-2: #8b8d98; --chart-3: #4b5058; --chart-4: #edeef0; --chart-5: #e8a92e;
   --series-1: #4f7fd4; --series-2: #3aa58f; --series-3: #8f78e6; --series-4: #b08a3a; --series-5: #cc6597; --series-other: #5a6169;
   --sidebar: #0e0e10;
   --sidebar-foreground: #edeef0;
@@ -337,7 +337,30 @@ details[open]::details-content { height: auto; }
 .md [data-a2ui] :is(h1, h2, h3, h4, h5, h6) { margin: 0; }
 .md li:has(> input[type="checkbox"]) { list-style: none; margin-left: -18px; }
 .md blockquote { border-left: 2px solid var(--border); padding-left: 12px; color: var(--muted-foreground); font-style: normal; }
-.md [data-streamdown="link"] { color: var(--blue); text-underline-offset: 2px; }
+/* Shared link treatment: slate blue with a subtle resting underline so links stay unmistakable beside ink body text.
+ * For flex/inline-flex links, wrap the label text in <span className="steve-link"> (with `group text-blue` on the
+ * outer link) because CSS text-decoration on flex containers does not propagate to flex items. */
+@layer components {
+  .steve-link {
+    color: var(--blue);
+    text-decoration-line: underline;
+    text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+    text-underline-offset: 3px;
+    transition: color 120ms var(--ease-out), text-decoration-color 120ms var(--ease-out);
+  }
+  .steve-link:hover,
+  .group:hover .steve-link {
+    text-decoration-color: currentColor;
+  }
+}
+
+.md [data-streamdown="link"] {
+  color: var(--blue);
+  text-decoration-line: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: 3px;
+}
+.md [data-streamdown="link"]:hover { text-decoration-color: currentColor; }
 /* where a note on selected text is (ST-38), found again when the note is located */
 ::highlight(steve-ann) { background-color: color-mix(in oklab, var(--attention) 35%, transparent); color: inherit; }
 

@@ -111,7 +111,7 @@ function HtmlBody({ id }: { id: string }) {
   return (
     <div className="flex flex-col gap-1.5" data-html-body={images ? "images" : "blocked"}>
       {!images && <div className="flex items-center gap-2 rounded-lg bg-muted/60 px-3 py-1.5 type-footnote text-muted-foreground"><ImageIcon className="size-3.5" aria-hidden />{t("mail:thread.imagesBlocked")}
-        <button type="button" className="ml-auto shrink-0 whitespace-nowrap text-blue hover:underline" onClick={() => setImages(true)} data-show-images>{t("mail:thread.showImages")}</button></div>}
+        <button type="button" className="ml-auto shrink-0 whitespace-nowrap steve-link" onClick={() => setImages(true)} data-show-images>{t("mail:thread.showImages")}</button></div>}
       <iframe key={String(images)} title={t("mail:thread.frameTitle")} sandbox="" referrerPolicy="no-referrer" loading="lazy" src={mailApi.htmlUrl(id, images)}
         className="h-[480px] w-full resize-y rounded-lg border bg-white" data-html-frame />
     </div>

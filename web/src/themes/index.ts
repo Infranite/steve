@@ -93,7 +93,7 @@ export function applyAppearance() {
 }
 
 export const getAppearance = (): Appearance => ({ ...current, typeSizes: { ...current.typeSizes } })
-export const isDefaultAppearance = (a: Appearance = current) => ORDER.every((s) => a[s] === DEFAULT_APPEARANCE[s]) && !hasCustomTypeSizes(a.typeSizes)
+export const isDefaultAppearance = (a: Appearance = current) => ORDER.every((s) => (chosen(s, a)?.id ?? "") === DEFAULT_APPEARANCE[s]) && !hasCustomTypeSizes(a.typeSizes)
 /** changes some of the choice on this device and shows it at once */
 export function setAppearance(p: AppearancePatch) {
   const nextSizes: TypeSizes = { ...current.typeSizes }

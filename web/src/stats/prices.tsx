@@ -54,7 +54,7 @@ function CatalogSync({ v, reload }: { v: Prices; reload: () => void }) {
     : c.error ? t("stats:prices.neverOk") : t("stats:prices.notYet")
   return (
     <section data-catalog>
-      <SectionLabel right={<a href="https://models.dev" target="_blank" rel="noreferrer" className="type-footnote text-blue hover:underline">models.dev</a>}>{t("stats:prices.catalog")}</SectionLabel>
+      <SectionLabel right={<a href="https://models.dev" target="_blank" rel="noreferrer" className="type-footnote steve-link">models.dev</a>}>{t("stats:prices.catalog")}</SectionLabel>
       <p className="mb-2 type-callout text-muted-foreground">{t("stats:prices.catalogIntro")}</p>
       <Group>
         <Row title={t("stats:prices.syncStatus")} sub={<span data-catalog-status>{status}</span>}>

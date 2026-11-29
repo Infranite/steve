@@ -9,6 +9,7 @@ import { lang, useT } from "@/i18n"
 import { useStore } from "@/store"
 import { Card, Section, Segmented, Pill, resolvedTheme } from "@/ui"
 import { chosen, isDefaultAppearance, resetAppearance, resolvedPx, setAppearance, setTypeSize, TEXT_KINDS, themeName, themesFor, TYPE_SIZE_IDS, useAppearance, type Manifest, type Slot } from "@/themes"
+import { fallbackPrimaryForeground } from "@/themes/manifest"
 
 type T = ReturnType<typeof useT>
 /** a theme's name in the language of the moment (`t` ties the call to a component that re-renders on a language change) */
@@ -44,11 +45,12 @@ function Choices({ slot, label, value, items, render, className }: { slot: Slot;
 const mode = () => resolvedTheme() as "light" | "dark"
 /** an accent: its primary as a filled circle, a check in its own text colour when chosen */
 function AccentDot({ m, on }: { m: Manifest; on: boolean }) {
-  const tk = m.tokens?.[mode()] ?? {}
+  const md = mode(), tk = m.tokens?.[md] ?? {}
+  const fg = tk["primary-foreground"] ?? (tk.primary ? fallbackPrimaryForeground(tk.primary, md) : undefined)
   return (
     <span className={cn("flex size-8 items-center justify-center rounded-full shadow-[inset_0_0_0_1px_rgb(0_0_0/0.08)] transition-shadow duration-120", on && "shadow-[0_0_0_2px_var(--card),0_0_0_4px_var(--swatch)]")}
       style={{ background: tk.primary, "--swatch": tk.primary } as CSSProperties} aria-hidden>
-      {on && <CheckIcon className="size-4" strokeWidth={2.5} style={{ color: tk["primary-foreground"] }} />}
+      {on && <CheckIcon className="size-4" strokeWidth={2.5} style={{ color: fg }} />}
     </span>
   )
 }
@@ -85,7 +87,7 @@ function Preview() {
             <Pill tone="info"><span className="size-1.5 rounded-full bg-blue dot-running" />{t("manage:look.pvRunning")}</Pill>
           </div>
           <div className="rounded-xl bg-card p-3 shadow-[var(--lift)]">
-            <p className="type-body text-foreground" data-preview-kind="body">{t("manage:look.pvBody")} <span className="text-blue underline-offset-2 hover:underline">{t("manage:look.pvLink")}</span></p>
+            <p className="type-body text-foreground" data-preview-kind="body">{t("manage:look.pvBody")} <span className="steve-link">{t("manage:look.pvLink")}</span></p>
             <p className="mt-1 type-footnote text-muted-foreground" data-preview-kind="meta">{t("manage:look.pvMeta")}</p>
             <pre className="mt-2 overflow-x-auto rounded-md bg-code px-2.5 py-1.5 type-code text-foreground/90" data-preview-kind="code"><code>git rebase dev</code></pre>
           </div>

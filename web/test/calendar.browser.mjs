@@ -127,6 +127,12 @@ try {
       assert.match(await page.locator('[data-cal-sum="goals"]').innerText(), /Hub 协调器上线 30% · 11月20日/)
       assert.match(await page.locator('[data-cal-next="ev_yf"]').innerText(), /18 分钟后 · 10:30/)
       assert.equal(await page.locator('[data-cal-next="ev_yf"] [data-cal-join]').getAttribute("href"), "https://meet.example/q4")
+      const nextColor = await page.evaluate(() => {
+        const resolve = (v) => { const s = document.createElement("span"); s.style.color = `var(${v})`; document.body.appendChild(s); const c = getComputedStyle(s).color; s.remove(); return c }
+        const row = document.querySelector('[data-cal-next="ev_yf"] > div')
+        return { actual: getComputedStyle(row).color, blue: resolve("--blue") }
+      })
+      assert.equal(nextColor.actual, nextColor.blue, `${theme}: NextCard countdown uses --blue`)
       assert.deepEqual(await ids(page, "[data-cal-due] [data-todo]", "data-todo"), ["td_1", "td_2"], "overdue and due today")
       assert.match(await page.locator("[data-cal-fresh]").innerText(), /数据截至 3 小时前/)
       assert.equal(await page.locator("[data-cal-fresh-failed]").innerText(), "1 本日历同步失败")
@@ -138,6 +144,12 @@ try {
       await page.locator('[data-cal-event="ev_yf"]').click()
       await page.waitForURL(/#\/calendar\/e\/ev_yf\?view=day$/)
       await page.locator('[data-cal-panel] [data-cal-detail="ev_yf"]').waitFor()
+      const detailUntil = await page.evaluate(() => {
+        const resolve = (v) => { const s = document.createElement("span"); s.style.color = `var(${v})`; document.body.appendChild(s); const c = getComputedStyle(s).color; s.remove(); return c }
+        const span = document.querySelector('[data-cal-detail="ev_yf"] [data-cal-fact="when"] > div:last-child > span:last-child')
+        return { actual: getComputedStyle(span).color, blue: resolve("--blue") }
+      })
+      assert.equal(detailUntil.actual, detailUntil.blue, `${theme}: Event detail countdown uses --blue`)
       assert.deepEqual(await ids(page, "[data-cal-person]", "data-cal-person"), ["Morgan", "周可", "许岚", "林舟"])
       assert.deepEqual(await ids(page, "[data-cal-rsvp]", "data-cal-rsvp"), ["accepted", "accepted", "tentative", "needs_action"])
       assert.equal(await page.locator("[data-cal-also]").innerText(), "也出现在：团队")
@@ -150,6 +162,21 @@ try {
       /* the week: the month, the sources by person, seven days with deadlines and a goal */
       await page.locator('[data-seg="week"]').click()
       await page.locator('[data-cal-view="week"] [data-cal-grid="7"]').waitFor()
+      const weekToday = await page.evaluate(() => {
+        const resolve = (v) => { const s = document.createElement("span"); s.style.color = `var(${v})`; document.body.appendChild(s); const c = getComputedStyle(s).color; s.remove(); return c }
+        const todayNum = document.querySelector('[data-cal-day-head="2026-11-18"] > span:last-child')
+        const otherNum = document.querySelector('[data-cal-day-head="2026-11-19"] > span:last-child')
+        return {
+          todayBg: getComputedStyle(todayNum).backgroundColor,
+          todayFg: getComputedStyle(todayNum).color,
+          otherBg: getComputedStyle(otherNum).backgroundColor,
+          primary: resolve("--primary"),
+          onPrimary: resolve("--primary-foreground"),
+        }
+      })
+      assert.equal(weekToday.todayBg, weekToday.primary, `${theme}: week header highlights today with primary pill`)
+      assert.equal(weekToday.todayFg, weekToday.onPrimary, `${theme}: week header today pill uses primary-foreground`)
+      assert.equal(weekToday.otherBg, "rgba(0, 0, 0, 0)", `${theme}: other days have no solid background pill`)
       assert.equal(await page.locator("[data-cal-label]").innerText(), "11月16日 – 11月22日")
       assert.deepEqual(await ids(page, "[data-cal-day-head]", "data-cal-day-head"), ["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-21", "2026-11-22"])
       assert.equal(await page.locator('[data-cal-allday-cell="2026-11-20"] [data-cal-mark="goal"]').count(), 1)
@@ -175,6 +202,18 @@ try {
       /* the agenda */
       await page.goto(base + "/#/calendar?view=agenda")
       await page.locator("[data-cal-agenda]").waitFor()
+      const agendaToday = await page.evaluate(() => {
+        const resolve = (v) => { const s = document.createElement("span"); s.style.color = `var(${v})`; document.body.appendChild(s); const c = getComputedStyle(s).color; s.remove(); return c }
+        const badge = document.querySelector('[data-cal-agenda-day="2026-11-18"] > a > span')
+        return {
+          bg: badge ? getComputedStyle(badge).backgroundColor : null,
+          fg: badge ? getComputedStyle(badge).color : null,
+          primary: resolve("--primary"),
+          onPrimary: resolve("--primary-foreground"),
+        }
+      })
+      assert.equal(agendaToday.bg, agendaToday.primary, `${theme}: agenda today pill uses primary background`)
+      assert.equal(agendaToday.fg, agendaToday.onPrimary, `${theme}: agenda today pill uses primary-foreground`)
       assert.equal(await page.locator("[data-cal-label]").innerText(), "11月18日 – 12月1日")
       assert.deepEqual((await ids(page, "[data-cal-agenda-day]", "data-cal-agenda-day")).slice(0, 4), ["2026-11-18", "2026-11-19", "2026-11-20", "2026-11-21"])
       await shot(page, `calendar-agenda-1440-${theme}`)

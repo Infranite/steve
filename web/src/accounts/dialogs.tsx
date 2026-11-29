@@ -142,7 +142,7 @@ function DeviceDialog({ adapter, d, onClose, done }: { adapter: RAdapter; d: RDe
       footer={<Button variant="outline" onClick={onClose}>{err ? t("common:action.close") : t("common:action.cancel")}</Button>}>
       <div className="flex flex-col items-center gap-3 py-2" data-device-flow>
         <div className="select-all rounded-xl bg-muted/60 px-5 py-3 type-display font-mono! tracking-[0.2em]!" aria-label={t("accounts:device.code")} data-device-code>{d.user_code}</div>
-        <a href={url} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-1 type-callout text-blue hover:underline">{d.verification_uri}<ExternalLinkIcon className="size-3.5" /></a>
+        <a href={url} target="_blank" rel="noreferrer noopener" className="group inline-flex items-center gap-1 type-callout text-blue"><span className="steve-link">{d.verification_uri}</span><ExternalLinkIcon className="size-3.5" /></a>
         <div className="type-footnote text-muted-foreground" role="status">{err ? <span className="text-destructive">{err}</span> : <span className="inline-flex items-center gap-1.5"><Spinner className="size-3" />{t("accounts:device.waiting", { name: adapter.name, left: `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` })}</span>}</div>
       </div>
     </Modal>

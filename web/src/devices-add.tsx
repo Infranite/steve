@@ -159,7 +159,7 @@ export function AddDeviceDialog(payload: { kind?: Kind; node?: string; ask?: boo
           <div className="flex flex-col gap-2" data-install-steve>
             <p className="type-callout text-foreground">{t("devices:add.installCli")}</p>
             <CodeBlock compact wrap code="brew install infranite/tap/steve" language="bash" data-install-steve-command />
-            <p className="type-footnote text-pretty text-muted-foreground">{t("devices:add.installCliPlatforms")} <a href="https://brew.sh/" target="_blank" rel="noreferrer" className="text-blue hover:underline">{t("devices:add.installHomebrew")}</a></p>
+            <p className="type-footnote text-pretty text-muted-foreground">{t("devices:add.installCliPlatforms")} <a href="https://brew.sh/" target="_blank" rel="noreferrer" className="steve-link">{t("devices:add.installHomebrew")}</a></p>
           </div>
           <p className="type-callout text-foreground">{t("devices:add.run")}</p>
           <CodeBlock compact wrap code={`steve setup node --hub ${hubUrl}${pin}`} language="bash" data-setup-command />

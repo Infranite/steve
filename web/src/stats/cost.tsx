@@ -139,7 +139,7 @@ function Facts({ rows, foot }: { rows: [string, ReactNode][]; foot?: ReactNode }
     </div>
   )
 }
-const link = "text-blue hover:underline"
+const link = "steve-link"
 
 const usd = (u: Usage) => fmtUsageCost(u)
 /** the adapter's own quote beside an estimate that leaves tokens out: what the unpriced part may have cost */

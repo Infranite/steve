@@ -26,8 +26,8 @@ export const ACCENTS: Manifest[] = [
   {
     ...named("ink"), kind: "accent",
     tokens: {
-      light: { primary: "var(--foreground)", "primary-foreground": "var(--card)", ring: "var(--foreground)", blue: "#3d5680", "chart-1": "#3d5680", "sidebar-ring": "var(--foreground)" },
-      dark: { primary: "var(--foreground)", "primary-foreground": "var(--background)", ring: "var(--foreground)", blue: "#8ea6d0", "chart-1": "#8ea6d0", "sidebar-ring": "var(--foreground)" },
+      light: { primary: "var(--foreground)", "primary-foreground": "var(--card)", ring: "var(--foreground)", blue: "#3b66c4", "chart-1": "#3b66c4", "sidebar-ring": "var(--foreground)" },
+      dark: { primary: "var(--foreground)", "primary-foreground": "var(--background)", ring: "var(--foreground)", blue: "#6486dc", "chart-1": "#6486dc", "sidebar-ring": "var(--foreground)" },
     },
   },
   accent("indigo", "#3e63dd", { ring: "#5472e4", blue: "#6683ec" }),

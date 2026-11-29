@@ -97,7 +97,7 @@ export function SessionsHeatmap() {
     )
   } else {
     /* a bar per day; the accent comes from the theme, read here because the chart draws SVG */
-    const blue = getComputedStyle(document.documentElement).getPropertyValue("--blue").trim() || "#3d5680"
+    const blue = getComputedStyle(document.documentElement).getPropertyValue("--blue").trim() || "#3b66c4"
     const data = { bucket: "day" as const, buckets: span_days.map(ymd), series: [{ key: m, label: m === "active" ? t("views:sessions.heat.tasks") : t("views:sessions.heat.tokens"), values: span_days.map((_, i) => (loaded ? perDay[i] : 0)) }] }
     grid = <Chart data={data} kind="stack" colors={[blue]} int={m === "active"} height={sp === "7d" ? 96 : 120} label={line || t("views:sessions.heat.title")}
       fmt={(v) => (m === "active" ? String(Math.round(v)) : fmtN(v))} tipFmt={(v) => (v > 0 ? amount(v) : t("views:sessions.heat.none"))} />

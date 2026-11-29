@@ -543,7 +543,7 @@ export default {
     reset: "Reset to default",
     preview: "Preview",
     accent: "Accent",
-    accentSub: "Buttons, links, selection and work in progress",
+    accentSub: "Primary buttons, checked controls and focus rings",
     neutral: "Neutrals",
     neutralSub: "The greys of the page, cards, hairlines and text",
     font: "Font",

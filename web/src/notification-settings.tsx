@@ -46,7 +46,7 @@ export function NotificationSettingsPane({ workspace }: { workspace: string }) {
         {targets.loading ? <p role="status">{t("manage:notify.routesLoading")}</p> : targets.error ? failed(targets.error, () => void targets.reload(), t("manage:notify.routesFailed")) : null}
       </div>
     </Section>
-    <a href="#/feed?kind=completion" className="text-sm text-primary underline underline-offset-4" data-notification-feed>{t("manage:notify.feedLink")}</a>
+    <a href="#/feed?kind=completion" className="text-sm steve-link" data-notification-feed>{t("manage:notify.feedLink")}</a>
   </div>
 }
 

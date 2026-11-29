@@ -539,7 +539,7 @@ export default {
     reset: "恢复默认",
     preview: "预览",
     accent: "强调色",
-    accentSub: "按钮、链接、选中和进行中的颜色",
+    accentSub: "主按钮、勾选控件和焦点框的颜色",
     neutral: "底色调",
     neutralSub: "页面、卡片、分隔线和文字的灰",
     font: "字体",

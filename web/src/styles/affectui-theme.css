@@ -39,6 +39,12 @@
   --aui-ease: var(--ease-out);
 }
 
+/* Colored accents in light mode darken on hover instead of mixing toward the pale background, keeping white button
+ * text above WCAG AA (4.5:1) when hovering over Indigo, Violet, or Green primary buttons. */
+:root:not(.dark)[data-theme-accent]:not([data-theme-accent="ink"]) {
+  --aui-primary-hover: color-mix(in oklch, var(--primary), black 9%);
+}
+
 /* Switch: checked switches use --aui-on-primary for the thumb (dark on the light-ink track in dark mode, white on
  * colored accents; affectUI's own default hardcodes #161618 in dark mode) */
 :where(.dark, [data-theme="dark"]) .ui-swc__input:checked + .ui-swc__track .ui-swc__thumb { background: var(--aui-on-primary); box-shadow: 0 1px 2px rgb(0 0 0 / 0.3); }

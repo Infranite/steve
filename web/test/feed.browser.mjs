@@ -106,6 +106,34 @@ try {
     await page.getByText("阅读而不是待处理", { exact: true }).waitFor()
     assert.equal(await page.getByRole("link", { name: "Unsafe action" }).count(), 0)
     assert.equal(await page.getByRole("link", { name: "查看事项", exact: true }).getAttribute("href"), "#/items/ST-42")
+    const linkCheck = await page.evaluate(() => {
+      const resolve = (v) => {
+        const s = document.createElement("span")
+        s.style.color = `var(${v})`
+        document.body.appendChild(s)
+        const c = getComputedStyle(s).color
+        s.remove()
+        return c
+      }
+      const src = document.querySelector('[data-feed-entry="entry-80"] [data-feed-source]')
+      const srcText = src.querySelector("span") ?? src
+      const itemLink = document.querySelector('[data-feed-entry="entry-80"] a[href="#/items/ST-42"]')
+      const dot = document.querySelector('[data-feed-entry="entry-80"] [aria-label="未读"]')
+      return {
+        blue: resolve("--blue"),
+        fg: resolve("--foreground"),
+        srcColor: getComputedStyle(src).color,
+        srcDeco: getComputedStyle(srcText).textDecorationLine,
+        itemColor: getComputedStyle(itemLink).color,
+        itemDeco: getComputedStyle(itemLink).textDecorationLine,
+        dotBg: getComputedStyle(dot).backgroundColor,
+      }
+    })
+    assert.equal(linkCheck.srcColor, linkCheck.blue, `${theme}: feed source link uses link blue`)
+    assert.equal(linkCheck.srcDeco, "underline", `${theme}: feed source link is underlined`)
+    assert.equal(linkCheck.itemColor, linkCheck.blue, `${theme}: feed ref link uses link blue`)
+    assert.equal(linkCheck.itemDeco, "underline", `${theme}: feed ref link is underlined`)
+    assert.equal(linkCheck.dotBg, linkCheck.blue, `${theme}: unread dot uses link blue instead of body ink`)
     assert.equal(calls.filter((call) => call.method !== "GET").length, 0, "expanding does not mark read")
     await shot(page, `feed-long-${width}-${theme}`)
     await page.close()

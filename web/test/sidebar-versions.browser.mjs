@@ -38,6 +38,37 @@ try {
     if (shots) await page.screenshot({ path: `${shots}/sidebar-versions-${theme}.png`, animations: "disabled" })
     await page.close()
   }
+  for (const theme of ["light", "dark"]) {
+    // sidebar update notices stay clearly distinguishable from body ink (link color + underline)
+    const { page } = await open({ locale: "zh-CN", colorScheme: theme }, "?hub=0.2.53&update=1.2.0&web=newer")
+    const hubUp = page.locator('[data-sidebar-hub-update="1.2.0"]')
+    const webUp = page.locator("[data-sidebar-web-update]")
+    await hubUp.waitFor()
+    await webUp.waitFor()
+    const check = await page.evaluate(() => {
+      const resolve = (v) => {
+        const s = document.createElement("span")
+        s.style.color = `var(${v})`
+        document.body.appendChild(s)
+        const c = getComputedStyle(s).color
+        s.remove()
+        return c
+      }
+      const inspect = (sel) => {
+        const el = document.querySelector(sel)
+        const textEl = el.querySelector("span:not([aria-hidden])") ?? el
+        return { color: getComputedStyle(el).color, textColor: getComputedStyle(textEl).color, deco: getComputedStyle(textEl).textDecorationLine }
+      }
+      return { blue: resolve("--blue"), fg: resolve("--foreground"), hub: inspect('[data-sidebar-hub-update="1.2.0"]'), web: inspect("[data-sidebar-web-update]") }
+    })
+    assert.notEqual(check.blue, check.fg, `${theme}: link color differs from body ink`)
+    assert.equal(check.hub.color, check.blue, `${theme}: hub update uses link color`)
+    assert.equal(check.hub.textColor, check.blue, `${theme}: hub update text uses link color`)
+    assert.equal(check.hub.deco, "underline", `${theme}: hub update label is underlined`)
+    assert.equal(check.web.color, check.blue, `${theme}: web update uses link color`)
+    assert.equal(check.web.deco, "underline", `${theme}: web update is underlined`)
+    await page.close()
+  }
   {
     const { page, v } = await open({ locale: "en", colorScheme: "light" })
     await page.waitForFunction(() => document.documentElement.lang === "en")

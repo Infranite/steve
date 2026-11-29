@@ -81,7 +81,7 @@ function EnableVault({ onDone }: { onDone: () => void }) {
 }
 function KeychainBanner({ s }: { s: RVaultStatus }) {
   const t = useT()
-  return s.initialized && s.keychain !== "ok" ? <Notice tone="attention" className="mb-8" role="alert" data-keychain={s.keychain}>{t("vault:keychainBanner", { state: keyStoreState(s) })}{s.keychain === "missing" && <> · <a className="font-medium text-blue hover:underline" href="#/settings/vault">{t("vault:recoverWithCode")}</a></>}</Notice> : null
+  return s.initialized && s.keychain !== "ok" ? <Notice tone="attention" className="mb-8" role="alert" data-keychain={s.keychain}>{t("vault:keychainBanner", { state: keyStoreState(s) })}{s.keychain === "missing" && <> · <a className="font-medium steve-link" href="#/settings/vault">{t("vault:recoverWithCode")}</a></>}</Notice> : null
 }
 
 /* ═════════ 保险箱首页 ═════════ */

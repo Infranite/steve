@@ -96,9 +96,9 @@ export function TimeGrid({ days, events, todos, tz, now, nav, colors }: { days: 
       <div className="grid border-b" style={cols}>
         <span />
         {days.map((d) => (
-          <a key={d} href={nav.day(d)} className="flex min-w-0 items-baseline gap-1.5 border-l px-2 py-2 hover:bg-accent/50" aria-current={d === today ? "date" : undefined} data-cal-day-head={d}>
-            <span className={cn("type-footnote", d === today ? "text-primary" : "text-muted-foreground")}>{weekdayLabel(d)}</span>
-            <span className={cn("type-headline tabular-nums", d === today ? "text-primary" : "text-foreground")}>{Number(d.slice(8))}</span>
+          <a key={d} href={nav.day(d)} className="flex min-w-0 items-center gap-1.5 border-l px-2 py-2 hover:bg-accent/50" aria-current={d === today ? "date" : undefined} data-cal-day-head={d}>
+            <span className={cn("type-footnote", d === today ? "font-medium text-foreground" : "text-muted-foreground")}>{weekdayLabel(d)}</span>
+            <span className={cn("inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 type-headline tabular-nums", d === today ? "bg-primary font-semibold text-primary-foreground" : "text-foreground")} data-cal-day-num={d}>{Number(d.slice(8))}</span>
           </a>
         ))}
       </div>
@@ -159,8 +159,8 @@ export function AgendaList({ days, events, todos, tz, now, nav, colors }: { days
     <div className="flex flex-col gap-6" data-cal-agenda>
       {rows.map(({ d, xs, marks }) => (
         <section key={d} className="min-w-0" data-cal-agenda-day={d}>
-          <a href={nav.day(d)} className={cn("mb-1.5 flex items-baseline gap-2 px-1 type-label hover:text-foreground", d === today ? "text-primary" : "text-tertiary")}>
-            {dayLong(d)}{d === today ? <span>{t("calendar:agenda.today")}</span> : d === plusDays(today, 1) ? <span>{t("calendar:agenda.tomorrow")}</span> : null}
+          <a href={nav.day(d)} className={cn("mb-1.5 flex items-center gap-2 px-1 type-label hover:text-foreground", d === today ? "font-semibold text-foreground" : "text-tertiary")}>
+            {dayLong(d)}{d === today ? <span className="rounded-full bg-primary px-1.5 py-0.5 text-[11px] leading-none font-semibold text-primary-foreground" data-cal-agenda-today>{t("calendar:agenda.today")}</span> : d === plusDays(today, 1) ? <span>{t("calendar:agenda.tomorrow")}</span> : null}
           </a>
           {marks.length > 0 && <div className="mb-1.5 flex flex-wrap gap-1.5 px-1">{marks.map((m) => <span key={m.kind + m.todo.id} className="max-w-full"><AllDayChip x={m} colors={colors} nav={nav} /></span>)}</div>}
           <div className="flex flex-col">

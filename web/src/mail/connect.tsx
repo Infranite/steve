@@ -51,7 +51,7 @@ export function ImapFields({ fields, vals, setVals }: { fields: RFieldDef[]; val
         <FieldLabel>{t("mail:connect.provider")}</FieldLabel>
         <Chips value={preset?.name ?? ""} onChange={pick} options={IMAP_PRESETS.map((p) => p.name)} className="flex-wrap" />
         <FieldDescription data-imap-hint>{preset
-          ? <>{preset.hint}{preset.help && <> · <a href={preset.help} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-0.5 text-blue hover:underline">{t("mail:connect.appPasswordHelp")}<ExternalLinkIcon className="size-3" aria-hidden /></a></>}</>
+          ? <>{preset.hint}{preset.help && <> · <a href={preset.help} target="_blank" rel="noreferrer noopener" className="group inline-flex items-center gap-0.5 text-blue"><span className="steve-link">{t("mail:connect.appPasswordHelp")}</span><ExternalLinkIcon className="size-3" aria-hidden /></a></>}</>
           : t("mail:connect.pickProvider")}</FieldDescription>
       </Field>
       {input("address", { placeholder: "you@example.com" })}

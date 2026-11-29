@@ -199,7 +199,7 @@ function RunLog({ v, open, setOpen, ref }: { v: View; open: boolean; setOpen: (o
         <Turn open={open} flip />
       </button>
       <Reveal open={open}><div className="pb-1">
-        <p className="mb-3 px-1 type-footnote text-muted-foreground"><Trans t={t} i18nKey="pages:models.log.note" components={{ a: <a href="#/stats" className="ml-0.5 whitespace-nowrap text-blue hover:underline" /> }} /></p>
+        <p className="mb-3 px-1 type-footnote text-muted-foreground"><Trans t={t} i18nKey="pages:models.log.note" components={{ a: <a href="#/stats" className="ml-0.5 whitespace-nowrap steve-link" /> }} /></p>
         {used.length ? <Panel>{used.map((p) => (
           <div key={p.key} className="px-3 py-2.5" data-log-purpose={p.key}>
             <div className="flex items-baseline justify-between gap-3">
@@ -325,7 +325,7 @@ export function SteveJudges({ harness, model }: { harness: string; model: string
       {v?.lightweight && <div className="mt-1.5 type-footnote text-muted-foreground">{t("pages:models.roles.lightweight")} · <ChoiceLine c={v.lightweight_effective ?? v.lightweight} className="inline" /></div>}
       {v && <div className="mt-1.5 type-footnote text-muted-foreground">
         {own.length ? t("pages:models.judges.someOwn", { list: listOf(own.map((p) => p.label)) }) : v.lightweight ? t("pages:models.roles.judgesFollow") : t("pages:models.judges.allFollow")}
-        <a href="#/settings/models" className="ml-1 text-blue hover:underline" data-goto-advanced>{t("pages:models.judges.link")}</a>
+        <a href="#/settings/models" className="ml-1 steve-link" data-goto-advanced>{t("pages:models.judges.link")}</a>
       </div>}
     </div>
   )

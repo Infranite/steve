@@ -58,7 +58,7 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
     return (
       <DCard icon={<ArrowUpCircleIcon />} title={t("device:upgrade.title")}
         sub={<span data-node-build>{t("devices:upgrade.builtIn", { version: effectiveHub || "?" })}</span>}
-        action={<a className="type-footnote text-blue hover:underline" href="#/settings/about">{t("devices:upgrade.hubUpdates")}</a>}
+        action={<a className="type-footnote steve-link" href="#/settings/about">{t("devices:upgrade.hubUpdates")}</a>}
         data-node-upgrade="builtIn" />
     )
   }
