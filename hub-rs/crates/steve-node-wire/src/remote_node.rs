@@ -372,12 +372,10 @@ impl WorkspaceExecutor for RemoteNode {
         self.cmd(WORKSPACE_TIDY, &c, false).await
     }
     async fn git_facts(&self, q: GitQuery) -> ApiResult<GitFacts> {
-        let needs_bounded_diff = q.reads.iter().any(|r| {
-            matches!(
-                r,
-                GitRead::DiffSummary { .. } | GitRead::FileDiff { .. } | GitRead::DefaultBranch
-            )
-        });
+        let needs_bounded_diff = q
+            .reads
+            .iter()
+            .any(|r| matches!(r, GitRead::DiffSummary { .. } | GitRead::FileDiff { .. }));
         if needs_bounded_diff
             && !self
                 .ensure_capabilities()

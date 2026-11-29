@@ -316,14 +316,20 @@ async fn rebase(port: &dyn NodeGit, item: &str, operation: &str) -> crate::git::
     };
     let mut tracked = vec![];
     let mut on_main = false;
+    let mut status_truncated = false;
     for r in &f.reads {
         match &r.answer {
-            na::GitAnswer::Status { entries, .. } => tracked.extend(
-                entries
-                    .iter()
-                    .filter(|e| e.code != "??")
-                    .map(|e| format!("{} {}", e.code, e.path.as_str())),
-            ),
+            na::GitAnswer::Status {
+                entries, truncated, ..
+            } => {
+                status_truncated |= *truncated;
+                tracked.extend(
+                    entries
+                        .iter()
+                        .filter(|e| e.code != "??")
+                        .map(|e| format!("{} {}", e.code, e.path.as_str())),
+                );
+            }
             na::GitAnswer::IsAncestor { yes } => on_main = *yes,
             _ => {}
         }
@@ -332,7 +338,7 @@ async fn rebase(port: &dyn NodeGit, item: &str, operation: &str) -> crate::git::
         tracked.truncate(10);
         return Rebase::Dirty(tracked.join("\n"));
     }
-    if on_main {
+    if on_main && !status_truncated {
         return Rebase::Ok { moved: false };
     }
     let action = na::GitAction::Rebase {
@@ -625,3 +631,82 @@ impl Tx<'_> {
 
 /// The per-item git state the core keeps.
 pub(crate) type Slots = HashMap<String, Slot>;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use steve_node_api as na;
+
+    use super::{Applied, Ask, NodeGit, rebase};
+
+    struct TruncatedStatusPort {
+        apply_called: AtomicBool,
+    }
+
+    #[async_trait]
+    impl NodeGit for TruncatedStatusPort {
+        fn on_node(&self, _item: &str) -> bool {
+            true
+        }
+
+        async fn facts(&self, _item: &str, _q: Ask) -> na::ApiResult<na::GitFacts> {
+            Ok(na::GitFacts {
+                revision: na::Revision::new("rev1").unwrap(),
+                head: "abc1234".into(),
+                branch: Some("steve/st-1".into()),
+                dirty: true,
+                refs: vec![],
+                ranges: vec![],
+                reads: vec![
+                    na::GitReadFact {
+                        read: na::GitRead::Status,
+                        observed: "abc1234".into(),
+                        answer: na::GitAnswer::Status {
+                            entries: vec![na::StatusEntry {
+                                path: na::RelPath::new("untracked.txt").unwrap(),
+                                code: "??".into(),
+                            }],
+                            truncated: true,
+                            total: None,
+                        },
+                    },
+                    na::GitReadFact {
+                        read: na::GitRead::IsAncestor {
+                            ancestor: "main".into(),
+                            of: "HEAD".into(),
+                        },
+                        observed: "abc1234".into(),
+                        answer: na::GitAnswer::IsAncestor { yes: true },
+                    },
+                ],
+            })
+        }
+
+        async fn apply(
+            &self,
+            _item: &str,
+            _operation: &str,
+            _subject: &str,
+            _on: &na::GitFacts,
+            _action: na::GitAction,
+        ) -> Applied {
+            self.apply_called.store(true, Ordering::SeqCst);
+            Applied::Failed(na::Error::new(na::Code::Busy, " M tracked.rs"))
+        }
+    }
+
+    #[tokio::test]
+    async fn rebase_does_not_skip_dirty_check_when_status_is_truncated() {
+        let port = TruncatedStatusPort {
+            apply_called: AtomicBool::new(false),
+        };
+        let outcome = rebase(&port, "ST-1", "op-1").await;
+        assert!(
+            port.apply_called.load(Ordering::SeqCst),
+            "truncated status listing must not bypass Node dirty check via on_main shortcut"
+        );
+        assert_eq!(outcome, crate::git::Rebase::Dirty(" M tracked.rs".into()));
+    }
+}

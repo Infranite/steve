@@ -789,6 +789,14 @@ fn missing(reason: String) -> Value {
     json!({ "type": "missing", "reason": reason })
 }
 
+fn missing_node_outdated() -> Value {
+    json!({
+        "type": "missing",
+        "code": steve_types::ItemGitStatus::NodeOutdated,
+        "reason": steve_i18n::t!("hub.output.node_outdated"),
+    })
+}
+
 /// [`super::describe`] through the Node.
 pub(crate) async fn describe(o: Out, v: View, sub: Option<String>) -> Result<Value, ApiError> {
     if let Some(u) = o
@@ -904,7 +912,7 @@ type Shown = Result<Value, String>;
 fn git_miss(e: na::Error, otherwise: String) -> Result<Shown, ApiError> {
     match e.code {
         na::Code::Unavailable => Err(offline()),
-        na::Code::Unsupported => Ok(Ok(missing(steve_i18n::t!("hub.output.git_elsewhere")))),
+        na::Code::Unsupported => Ok(Ok(missing_node_outdated())),
         na::Code::Invalid => Ok(Err(otherwise)),
         _ => Ok(Ok(missing(steve_i18n::t!("hub.output.git_failed")))),
     }
@@ -1031,12 +1039,6 @@ pub(crate) fn register_cache_spaces(caches: &steve_runtime::cache::Caches) {
     let _ = caches.space(&ITEM_GIT_SPACE);
 }
 
-#[derive(Clone, Copy)]
-enum BranchDetailMode {
-    FullPatch,
-    BoundedSummary { max_files: u32 },
-}
-
 struct BranchFullPatch {
     branch: String,
     base: Option<String>,
@@ -1064,11 +1066,17 @@ struct BranchBoundedSummary {
     truncated: bool,
 }
 
-/// Shared Node-backed snapshot of one Git branch, typed separately for full-patch artifact
-/// previews vs. bounded workbench summaries.
-enum BranchSnapshot {
-    FullPatch(BranchFullPatch),
-    BoundedSummary(BranchBoundedSummary),
+struct BranchDetailCore {
+    branch: String,
+    base: Option<String>,
+    probe: na::GitFacts,
+    status_entries: u32,
+    status_count_incomplete: bool,
+    commits: Vec<steve_types::ItemGitCommit>,
+    total_commits: u32,
+    omitted_commits: u32,
+    truncated: bool,
+    extra_answers: Vec<na::GitAnswer>,
 }
 
 enum BranchQueryError {
@@ -1169,25 +1177,22 @@ async fn probe_branch_base(
     ))
 }
 
-/// Unified Node-backed Git branch query shared by artifact branch previews (`node_branch`) and
-/// `GET /api/items/{id}/git`.
+/// Shared Node-backed Git branch query used by [`query_branch_full_patch`] and
+/// [`query_branch_bounded_summary`].
 ///
 /// - Resolves the repository's real default branch via `GitRead::DefaultBranch` (preferring
 ///   up-to-date `origin/<default>` over stale local default branches).
 /// - Falls back to the workspace's checked-out `HEAD` branch ONLY when `branch_candidates` is empty
 ///   and `allow_checked_out_fallback` is true (never on a shared project root, and never when an
 ///   explicit item branch was specified but does not exist).
-/// - Attaches `dirty` / `dirty_files` only when `include_status` is true AND the workspace is
-///   checked out on the resolved branch (preventing a shared repo's working tree from leaking onto
-///   another branch).
-async fn query_branch_snapshot(
+async fn query_branch_detail(
     node: &Arc<dyn na::Node>,
     w: &na::WorkspaceRef,
     branch_candidates: &[&str],
     allow_checked_out_fallback: bool,
     include_status: bool,
-    mode: BranchDetailMode,
-) -> Result<Option<BranchSnapshot>, BranchQueryError> {
+    extra_read: impl FnOnce(na::RevRange) -> na::GitRead,
+) -> Result<Option<BranchDetailCore>, BranchQueryError> {
     let (probe, resolved, base, status_entries, status_count_incomplete) = probe_branch_base(
         node,
         w,
@@ -1210,20 +1215,7 @@ async fn query_branch_snapshot(
         max: na::GIT_LOG_MAX_COMMITS,
     }];
     if base.is_some() {
-        match mode {
-            BranchDetailMode::FullPatch => {
-                detail_reads.push(na::GitRead::Diff {
-                    range: rev_range,
-                    max: DIFF_MAX as u32,
-                });
-            }
-            BranchDetailMode::BoundedSummary { max_files } => {
-                detail_reads.push(na::GitRead::DiffSummary {
-                    range: rev_range,
-                    max_files,
-                });
-            }
-        }
+        detail_reads.push(extra_read(rev_range));
     }
     let detail = node
         .git_facts(na::GitQuery {
@@ -1240,15 +1232,8 @@ async fn query_branch_snapshot(
     let mut commits = Vec::new();
     let mut total_commits: u32 = 0;
     let mut omitted_commits: u32 = 0;
-    let mut stat = String::new();
-    let mut diff = String::new();
-    let mut files = Vec::new();
-    let mut total_files: u32 = 0;
-    let mut omitted_files: u32 = 0;
-    let mut total_added: u64 = 0;
-    let mut total_removed: u64 = 0;
-    let mut merged = false;
     let mut truncated = false;
+    let mut extra_answers = Vec::new();
     for r in detail.reads {
         match r.answer {
             na::GitAnswer::Log {
@@ -1280,86 +1265,147 @@ async fn query_branch_snapshot(
                 omitted_commits = total_commits.saturating_sub(commits.len() as u32);
                 truncated |= log_cut || omitted_commits > 0;
             }
-            na::GitAnswer::Diff {
-                stat: s,
-                patch,
-                truncated: diff_cut,
-            } => {
-                stat = s;
-                diff = patch;
-                truncated |= diff_cut;
-            }
-            na::GitAnswer::DiffSummary {
-                files: fs,
-                total_files: tf,
-                omitted_files: of,
-                total_added: ta,
-                total_removed: tr,
-                truncated: sum_cut,
-                merged: is_merged,
-            } => {
-                files = fs
-                    .into_iter()
-                    .map(|f| steve_types::ItemGitDiffFile {
-                        path: f.path,
-                        old_path: f.old_path,
-                        status: map_file_status(f.status),
-                        added: f.added,
-                        removed: f.removed,
-                        binary: f.binary,
-                    })
-                    .collect();
-                total_files = tf;
-                omitted_files = of;
-                total_added = ta;
-                total_removed = tr;
-                merged = is_merged;
-                truncated |= sum_cut;
-            }
-            _ => {}
+            other => extra_answers.push(other),
         }
     }
 
-    let on_branch = probe.branch.as_deref() == Some(branch.as_str());
-    if include_status && on_branch && status_count_incomplete {
+    Ok(Some(BranchDetailCore {
+        branch,
+        base,
+        probe,
+        status_entries,
+        status_count_incomplete,
+        commits,
+        total_commits,
+        omitted_commits,
+        truncated,
+        extra_answers,
+    }))
+}
+
+async fn query_branch_full_patch(
+    node: &Arc<dyn na::Node>,
+    w: &na::WorkspaceRef,
+    branch_candidates: &[&str],
+) -> Result<Option<BranchFullPatch>, BranchQueryError> {
+    let Some(core) = query_branch_detail(node, w, branch_candidates, false, false, |range| {
+        na::GitRead::Diff {
+            range,
+            max: DIFF_MAX as u32,
+        }
+    })
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let mut stat = String::new();
+    let mut diff = String::new();
+    let mut truncated = core.truncated;
+    for answer in core.extra_answers {
+        if let na::GitAnswer::Diff {
+            stat: s,
+            patch,
+            truncated: diff_cut,
+        } = answer
+        {
+            stat = s;
+            diff = patch;
+            truncated |= diff_cut;
+        }
+    }
+    Ok(Some(BranchFullPatch {
+        branch: core.branch,
+        base: core.base,
+        commits: core.commits,
+        stat,
+        diff,
+        truncated,
+    }))
+}
+
+async fn query_branch_bounded_summary(
+    node: &Arc<dyn na::Node>,
+    w: &na::WorkspaceRef,
+    branch_candidates: &[&str],
+    allow_checked_out_fallback: bool,
+    max_files: u32,
+) -> Result<Option<BranchBoundedSummary>, BranchQueryError> {
+    let Some(core) = query_branch_detail(
+        node,
+        w,
+        branch_candidates,
+        allow_checked_out_fallback,
+        true,
+        |range| na::GitRead::DiffSummary { range, max_files },
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let mut files = Vec::new();
+    let mut total_files: u32 = 0;
+    let mut omitted_files: u32 = 0;
+    let mut total_added: u64 = 0;
+    let mut total_removed: u64 = 0;
+    let mut merged = false;
+    let mut truncated = core.truncated;
+    for answer in core.extra_answers {
+        if let na::GitAnswer::DiffSummary {
+            files: fs,
+            total_files: tf,
+            omitted_files: of,
+            total_added: ta,
+            total_removed: tr,
+            truncated: sum_cut,
+            merged: is_merged,
+        } = answer
+        {
+            files = fs
+                .into_iter()
+                .map(|f| steve_types::ItemGitDiffFile {
+                    path: f.path,
+                    old_path: f.old_path,
+                    status: map_file_status(f.status),
+                    added: f.added,
+                    removed: f.removed,
+                    binary: f.binary,
+                })
+                .collect();
+            total_files = tf;
+            omitted_files = of;
+            total_added = ta;
+            total_removed = tr;
+            merged = is_merged;
+            truncated |= sum_cut;
+        }
+    }
+
+    let on_branch = core.probe.branch.as_deref() == Some(core.branch.as_str());
+    if on_branch && core.status_count_incomplete {
         truncated = true;
     }
-    let head = commits
-        .first()
-        .map(|c| c.hash.clone())
-        .or_else(|| (on_branch && !probe.head.is_empty()).then_some(probe.head.clone()));
-    Ok(Some(match mode {
-        BranchDetailMode::FullPatch => BranchSnapshot::FullPatch(BranchFullPatch {
-            branch,
-            base,
-            commits,
-            stat,
-            diff,
-            truncated,
-        }),
-        BranchDetailMode::BoundedSummary { .. } => {
-            BranchSnapshot::BoundedSummary(BranchBoundedSummary {
-                branch,
-                base,
-                head,
-                dirty: include_status && on_branch && probe.dirty,
-                dirty_files: if include_status && on_branch {
-                    status_entries
-                } else {
-                    0
-                },
-                merged,
-                commits,
-                total_commits,
-                omitted_commits,
-                files,
-                total_files,
-                omitted_files,
-                total_added,
-                total_removed,
-                truncated,
-            })
-        }
+    let head =
+        core.commits.first().map(|c| c.hash.clone()).or_else(|| {
+            (on_branch && !core.probe.head.is_empty()).then_some(core.probe.head.clone())
+        });
+    Ok(Some(BranchBoundedSummary {
+        branch: core.branch,
+        base: core.base,
+        head,
+        dirty: on_branch && core.probe.dirty,
+        dirty_files: if on_branch { core.status_entries } else { 0 },
+        merged,
+        commits: core.commits,
+        total_commits: core.total_commits,
+        omitted_commits: core.omitted_commits,
+        files,
+        total_files,
+        omitted_files,
+        total_added,
+        total_removed,
+        truncated,
     }))
 }
 
@@ -1375,18 +1421,8 @@ async fn node_branch(
         .flatten()
         .filter(|b| !b.is_empty() && !b.starts_with('-'))
         .collect();
-    let snap = match query_branch_snapshot(
-        node,
-        w,
-        &candidates,
-        false,
-        false,
-        BranchDetailMode::FullPatch,
-    )
-    .await
-    {
-        Ok(Some(BranchSnapshot::FullPatch(s))) => s,
-        Ok(Some(BranchSnapshot::BoundedSummary(_))) => unreachable!("requested FullPatch"),
+    let snap = match query_branch_full_patch(node, w, &candidates).await {
+        Ok(Some(s)) => s,
         Ok(None) => {
             let shown = if named.is_empty() {
                 o.branch.as_deref().unwrap_or_default()
@@ -1403,7 +1439,8 @@ async fn node_branch(
         }
         Err(BranchQueryError::Detail(e)) => match e.code {
             na::Code::Unavailable => return Err(offline()),
-            na::Code::Invalid | na::Code::Unsupported => {
+            na::Code::Unsupported => return Ok(Ok(missing_node_outdated())),
+            na::Code::Invalid => {
                 let name = candidates.first().copied().unwrap_or_default().to_string();
                 BranchFullPatch {
                     branch: name,
@@ -1560,8 +1597,20 @@ fn extract_hunk_patch(patch: &str) -> String {
     String::new()
 }
 
+fn outdated_item_git(
+    branch: Option<&str>,
+    worktree_display: Option<String>,
+    reason: String,
+) -> steve_types::ItemGitResponse {
+    let mut resp =
+        empty_item_git_with_reason(steve_types::ItemGitStatus::NodeOutdated, Some(reason));
+    resp.worktree = worktree_display;
+    resp.branch = branch.map(str::to_string);
+    resp
+}
+
 /// Query one Node workspace for bounded live Git branch summary, commits, status, and changed file
-/// metadata via the shared [`query_branch_snapshot`] helper (no full patch on summary).
+/// metadata via the shared [`query_branch_bounded_summary`] helper (no full patch on summary).
 async fn query_item_git_in(
     node: &Arc<dyn na::Node>,
     w: &na::WorkspaceRef,
@@ -1570,39 +1619,39 @@ async fn query_item_git_in(
     worktree_display: Option<String>,
 ) -> Result<steve_types::ItemGitResponse, na::Error> {
     if let Some(reason) = probe_git_bounded_diff_support("<direct>", node).await? {
-        let mut resp =
-            empty_item_git_with_reason(steve_types::ItemGitStatus::NodeOutdated, Some(reason));
-        resp.worktree = worktree_display;
-        resp.branch = preferred_branch.map(str::to_string);
-        return Ok(resp);
+        return Ok(outdated_item_git(
+            preferred_branch,
+            worktree_display,
+            reason,
+        ));
     }
     let candidates: Vec<&str> = preferred_branch
         .into_iter()
         .filter(|b| !b.is_empty() && !b.starts_with('-'))
         .collect();
-    let snap = match query_branch_snapshot(
+    let snap = match query_branch_bounded_summary(
         node,
         w,
         &candidates,
         allow_checked_out_fallback,
-        true,
-        BranchDetailMode::BoundedSummary {
-            max_files: na::GIT_DIFF_SUMMARY_MAX_FILES,
-        },
+        na::GIT_DIFF_SUMMARY_MAX_FILES,
     )
     .await
     {
-        Ok(Some(BranchSnapshot::BoundedSummary(s))) => s,
-        Ok(Some(BranchSnapshot::FullPatch(_))) => {
-            return Err(na::Error::new(
-                na::Code::Internal,
-                "unexpected FullPatch snapshot for BoundedSummary request",
-            ));
-        }
+        Ok(Some(s)) => s,
         Ok(None) => {
             let mut resp = empty_item_git(steve_types::ItemGitStatus::NoBranch);
             resp.worktree = worktree_display;
             return Ok(resp);
+        }
+        Err(BranchQueryError::Probe(e) | BranchQueryError::Detail(e))
+            if e.code == na::Code::Unsupported =>
+        {
+            return Ok(outdated_item_git(
+                preferred_branch,
+                worktree_display,
+                NODE_OUTDATED_GIT_REASON.to_string(),
+            ));
         }
         Err(BranchQueryError::Probe(e) | BranchQueryError::Detail(e)) => return Err(e),
     };
@@ -1748,9 +1797,14 @@ fn map_git_err(
     let status = match e.code {
         na::Code::Unavailable => steve_types::ItemGitStatus::Offline,
         na::Code::Invalid => steve_types::ItemGitStatus::NoRepo,
+        na::Code::Unsupported => steve_types::ItemGitStatus::NodeOutdated,
         _ => steve_types::ItemGitStatus::Unavailable,
     };
-    let reason = (!e.safe_detail.trim().is_empty()).then(|| e.safe_detail.clone());
+    let reason = if e.code == na::Code::Unsupported {
+        Some(NODE_OUTDATED_GIT_REASON.to_string())
+    } else {
+        (!e.safe_detail.trim().is_empty()).then(|| e.safe_detail.clone())
+    };
     (status, reason)
 }
 
@@ -1964,9 +2018,18 @@ async fn query_item_git_diff_in(
     let (branch, base) = match cached_branch_base {
         Some((br, b)) => (Some(br), b),
         None => {
-            let (_, resolved, base, _, _) =
-                probe_branch_base(node, w, &candidates, allow_checked_out_fallback, false).await?;
-            (resolved, base)
+            match probe_branch_base(node, w, &candidates, allow_checked_out_fallback, false).await {
+                Ok((_, resolved, base, _, _)) => (resolved, base),
+                Err(e) if e.code == na::Code::Unsupported => {
+                    return Ok(empty_file_diff(
+                        steve_types::ItemGitFileDiffStatus::NodeOutdated,
+                        path_str,
+                        old_path_fallback,
+                        Some(NODE_OUTDATED_GIT_REASON.to_string()),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
         }
     };
     let Some(branch) = branch else {
@@ -1985,7 +2048,7 @@ async fn query_item_git_diff_in(
             None,
         ));
     };
-    let facts = node
+    let facts = match node
         .git_facts(na::GitQuery {
             workspace: w.clone(),
             refs: vec![],
@@ -2002,7 +2065,19 @@ async fn query_item_git_diff_in(
             }],
             heads_only: true,
         })
-        .await?;
+        .await
+    {
+        Ok(facts) => facts,
+        Err(e) if e.code == na::Code::Unsupported => {
+            return Ok(empty_file_diff(
+                steve_types::ItemGitFileDiffStatus::NodeOutdated,
+                path_str,
+                old_path_fallback,
+                Some(NODE_OUTDATED_GIT_REASON.to_string()),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
     for r in facts.reads {
         if let na::GitAnswer::FileDiff {
             found,
@@ -2605,6 +2680,10 @@ mod tests {
                 Ok(missing(steve_i18n::t!("hub.output.git_failed")))
             );
         }
+        assert_eq!(
+            failed(na::Code::Unsupported).unwrap(),
+            Ok(missing_node_outdated())
+        );
         assert_eq!(failed(na::Code::Invalid).unwrap(), Err("gone".into()));
         assert_eq!(failed(na::Code::Unavailable).unwrap_err(), offline());
         assert_eq!(
@@ -3142,6 +3221,7 @@ index 1111111..2222222 100644
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn old_node_without_git_bounded_diff_feature_returns_node_outdated_without_sending_new_reads()
      {
+        use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct NoopHandler;
@@ -3153,30 +3233,59 @@ index 1111111..2222222 100644
         }
 
         struct CountingLegacyServer {
-            inner: Arc<steve_node_wire::NodeServer<FakeNode>>,
-            git_facts_calls: Arc<AtomicUsize>,
-            workspace_calls: Arc<AtomicUsize>,
+            inner: Arc<steve_node_wire::NodeServer<steve_node::LocalNode>>,
+            received_methods: Arc<Mutex<Vec<String>>>,
+            git_inspect_calls: Arc<AtomicUsize>,
+            workspace_inspect_calls: Arc<AtomicUsize>,
+            workspace_prepare_calls: Arc<AtomicUsize>,
         }
         #[async_trait::async_trait]
         impl steve_node_wire::Handler for CountingLegacyServer {
             async fn handle(&self, method: &str, params: Value) -> na::ApiResult<Value> {
+                self.received_methods
+                    .lock()
+                    .unwrap()
+                    .push(method.to_string());
                 match method {
-                    "git.facts" => {
-                        self.git_facts_calls.fetch_add(1, Ordering::SeqCst);
+                    steve_node_wire::methods::GIT_INSPECT => {
+                        self.git_inspect_calls.fetch_add(1, Ordering::SeqCst);
                     }
-                    "workspace" => {
-                        self.workspace_calls.fetch_add(1, Ordering::SeqCst);
+                    steve_node_wire::methods::WORKSPACE_INSPECT => {
+                        self.workspace_inspect_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    steve_node_wire::methods::WORKSPACE_PREPARE => {
+                        self.workspace_prepare_calls.fetch_add(1, Ordering::SeqCst);
                     }
                     _ => {}
                 }
-                self.inner.handle(method, params).await
+                let out = self.inner.handle(method, params).await?;
+                if method == steve_node_wire::methods::HARNESS_PROBE {
+                    let mut caps: na::Capabilities = serde_json::from_value(out)
+                        .map_err(|e| na::Error::new(na::Code::Internal, e.to_string()))?;
+                    caps.features.retain(|f| f != na::FEATURE_GIT_BOUNDED_DIFF);
+                    return serde_json::to_value(caps)
+                        .map_err(|e| na::Error::new(na::Code::Internal, e.to_string()));
+                }
+                Ok(out)
             }
         }
 
-        let fake = FakeNode::new("legacy-015");
-        fake.set_features(vec![]);
-        let git_facts_calls = Arc::new(AtomicUsize::new(0));
-        let workspace_calls = Arc::new(AtomicUsize::new(0));
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let r = repo(&dir);
+        g(&r, &["checkout", "-q", "-b", "steve/st-old"]);
+        std::fs::write(r.join("old.txt"), "v0.17 branch work\n").unwrap();
+        g(&r, &["add", "."]);
+        g(&r, &["commit", "-q", "-m", "old branch work"]);
+        g(&r, &["checkout", "-q", "main"]);
+
+        let local = local_node(&dir);
+        let ws = workspace_of(&local, "repo").await;
+
+        let received_methods = Arc::new(Mutex::new(Vec::new()));
+        let git_inspect_calls = Arc::new(AtomicUsize::new(0));
+        let workspace_inspect_calls = Arc::new(AtomicUsize::new(0));
+        let workspace_prepare_calls = Arc::new(AtomicUsize::new(0));
 
         let (h, n) = steve_node_wire::testkit::pair();
         let hub_conn = steve_node_wire::Conn::spawn(
@@ -3194,23 +3303,20 @@ index 1111111..2222222 100644
             n.stream,
             1,
             Arc::new(CountingLegacyServer {
-                inner: steve_node_wire::NodeServer::new(fake.clone()),
-                git_facts_calls: git_facts_calls.clone(),
-                workspace_calls: workspace_calls.clone(),
+                inner: steve_node_wire::NodeServer::new(local.clone()),
+                received_methods: received_methods.clone(),
+                git_inspect_calls: git_inspect_calls.clone(),
+                workspace_inspect_calls: workspace_inspect_calls.clone(),
+                workspace_prepare_calls: workspace_prepare_calls.clone(),
             }),
             steve_node_wire::ConnOptions {
                 side: "n",
                 ..Default::default()
             },
         );
-        let remote = steve_node_wire::RemoteNode::new(na::NodeId::new("legacy-015").unwrap());
+        let remote = steve_node_wire::RemoteNode::new(ws.node.clone());
         remote.attach(hub_conn, false);
         let wire_node: Arc<dyn na::Node> = remote;
-
-        let ws = na::WorkspaceRef {
-            node: na::NodeId::new("legacy-015").unwrap(),
-            id: na::WorkspaceId::new("w_legacy").unwrap(),
-        };
 
         let git_resp = query_item_git_in(
             &wire_node,
@@ -3256,11 +3362,234 @@ index 1111111..2222222 100644
         assert!(diff_resp.reason.is_some());
 
         assert_eq!(
-            git_facts_calls.load(Ordering::SeqCst),
-            0,
-            "Hub must gate new GitRead variants behind FEATURE_GIT_BOUNDED_DIFF before wire send"
+            *received_methods.lock().unwrap(),
+            vec![steve_node_wire::methods::HARNESS_PROBE.to_string()],
+            "Hub must probe capabilities and never send git/workspace reads before gating out old Node"
         );
-        assert_eq!(workspace_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(git_inspect_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(workspace_inspect_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(workspace_prepare_calls.load(Ordering::SeqCst), 0);
+
+        // On that same v0.17.x Node without FEATURE_GIT_BOUNDED_DIFF, artifact branch preview
+        // (`DefaultBranch` + `Log` + `Diff`) MUST NOT be blocked by the capability gate.
+        let preview_view = view(
+            vec![],
+            Git::Node {
+                node: wire_node.clone(),
+                workspace: ws.clone(),
+                fallback_root: None,
+            },
+        );
+        let preview = through(
+            &out("branch", "steve/st-old", None, &r, Some(&r)),
+            &preview_view,
+            None,
+        )
+        .await;
+        assert_eq!(preview["type"], "branch", "{preview}");
+        assert_eq!(preview["branch"], "steve/st-old");
+        assert_eq!(preview["base"], "main");
+        assert_eq!(preview["commits"][0]["subject"], "old branch work");
+        assert!(
+            preview["diff"]
+                .as_str()
+                .is_some_and(|d| d.contains("+v0.17 branch work"))
+        );
+        assert_eq!(
+            git_inspect_calls.load(Ordering::SeqCst),
+            2,
+            "wire method counter must observe real git.inspect probe + detail calls for DefaultBranch preview"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unsupported_git_reads_map_to_typed_node_outdated_across_previews_and_workbench() {
+        use std::sync::Mutex;
+
+        struct NoopHandler;
+        #[async_trait::async_trait]
+        impl steve_node_wire::Handler for NoopHandler {
+            async fn handle(&self, method: &str, _: Value) -> na::ApiResult<Value> {
+                Err(na::Error::new(na::Code::Unsupported, method))
+            }
+        }
+
+        enum GitInspectMode {
+            AllUnsupported,
+            DetailUnsupported,
+        }
+
+        struct ScriptedUnsupportedServer {
+            inner: Arc<steve_node_wire::NodeServer<steve_node::LocalNode>>,
+            advertise_bounded_diff: bool,
+            mode: Mutex<GitInspectMode>,
+        }
+        #[async_trait::async_trait]
+        impl steve_node_wire::Handler for ScriptedUnsupportedServer {
+            async fn handle(&self, method: &str, params: Value) -> na::ApiResult<Value> {
+                if method == steve_node_wire::methods::GIT_INSPECT {
+                    let q: na::GitQuery = serde_json::from_value(params.clone())
+                        .map_err(|e| na::Error::new(na::Code::Internal, e.to_string()))?;
+                    let mode = self.mode.lock().unwrap();
+                    match *mode {
+                        GitInspectMode::AllUnsupported => {
+                            return Err(na::Error::new(
+                                na::Code::Unsupported,
+                                "git read unsupported on pre-0.17 node",
+                            ));
+                        }
+                        GitInspectMode::DetailUnsupported => {
+                            let is_detail = q.reads.iter().any(|r| {
+                                matches!(r, na::GitRead::Log { .. } | na::GitRead::Diff { .. })
+                            });
+                            if is_detail {
+                                return Err(na::Error::new(
+                                    na::Code::Unsupported,
+                                    "detail read unsupported",
+                                ));
+                            }
+                        }
+                    }
+                }
+                let out = self.inner.handle(method, params).await?;
+                if method == steve_node_wire::methods::HARNESS_PROBE && !self.advertise_bounded_diff
+                {
+                    let mut caps: na::Capabilities = serde_json::from_value(out)
+                        .map_err(|e| na::Error::new(na::Code::Internal, e.to_string()))?;
+                    caps.features.retain(|f| f != na::FEATURE_GIT_BOUNDED_DIFF);
+                    return serde_json::to_value(caps)
+                        .map_err(|e| na::Error::new(na::Code::Internal, e.to_string()));
+                }
+                Ok(out)
+            }
+        }
+
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let r = repo(&dir);
+        g(&r, &["checkout", "-q", "-b", "steve/st-pre017"]);
+        std::fs::write(r.join("work.txt"), "work\n").unwrap();
+        g(&r, &["add", "."]);
+        g(&r, &["commit", "-q", "-m", "branch work"]);
+        g(&r, &["checkout", "-q", "main"]);
+
+        let local = local_node(&dir);
+        let ws = workspace_of(&local, "repo").await;
+
+        // 1. Pre-0.17 remote Node returning Code::Unsupported on Probe and Detail maps branch
+        //    preview to typed `NodeOutdated` (never `hub.output.git_elsewhere`).
+        let server = Arc::new(ScriptedUnsupportedServer {
+            inner: steve_node_wire::NodeServer::new(local.clone()),
+            advertise_bounded_diff: false,
+            mode: Mutex::new(GitInspectMode::AllUnsupported),
+        });
+        let (h, n) = steve_node_wire::testkit::pair();
+        let hub_conn = steve_node_wire::Conn::spawn(
+            h.sink,
+            h.stream,
+            1,
+            Arc::new(NoopHandler),
+            steve_node_wire::ConnOptions {
+                side: "h",
+                ..Default::default()
+            },
+        );
+        let _node_conn = steve_node_wire::Conn::spawn(
+            n.sink,
+            n.stream,
+            1,
+            server.clone(),
+            steve_node_wire::ConnOptions {
+                side: "n",
+                ..Default::default()
+            },
+        );
+        let remote = steve_node_wire::RemoteNode::new(ws.node.clone());
+        remote.attach(hub_conn, false);
+        let wire_node: Arc<dyn na::Node> = remote;
+        let preview_view = view(
+            vec![],
+            Git::Node {
+                node: wire_node.clone(),
+                workspace: ws.clone(),
+                fallback_root: None,
+            },
+        );
+        let branch_out = out("branch", "steve/st-pre017", None, &r, Some(&r));
+
+        let probe_unsupported = through(&branch_out, &preview_view, None).await;
+        assert_eq!(probe_unsupported, missing_node_outdated());
+        assert_ne!(
+            probe_unsupported["reason"],
+            steve_i18n::t!("hub.output.git_elsewhere")
+        );
+
+        *server.mode.lock().unwrap() = GitInspectMode::DetailUnsupported;
+        let detail_unsupported = through(&branch_out, &preview_view, None).await;
+        assert_eq!(detail_unsupported, missing_node_outdated());
+
+        // 2. Workbench helper & `map_git_err` map wire `Code::Unsupported` to `NodeOutdated`.
+        assert_eq!(
+            map_git_err("ST-1", "stage", &na::Error::new(na::Code::Unsupported, "x")),
+            (
+                steve_types::ItemGitStatus::NodeOutdated,
+                Some(NODE_OUTDATED_GIT_REASON.to_string())
+            )
+        );
+
+        let cap_server = Arc::new(ScriptedUnsupportedServer {
+            inner: steve_node_wire::NodeServer::new(local),
+            advertise_bounded_diff: true,
+            mode: Mutex::new(GitInspectMode::AllUnsupported),
+        });
+        let (h2, n2) = steve_node_wire::testkit::pair();
+        let hub_conn2 = steve_node_wire::Conn::spawn(
+            h2.sink,
+            h2.stream,
+            2,
+            Arc::new(NoopHandler),
+            steve_node_wire::ConnOptions {
+                side: "h",
+                ..Default::default()
+            },
+        );
+        let _node_conn2 = steve_node_wire::Conn::spawn(
+            n2.sink,
+            n2.stream,
+            2,
+            cap_server,
+            steve_node_wire::ConnOptions {
+                side: "n",
+                ..Default::default()
+            },
+        );
+        let cap_remote = steve_node_wire::RemoteNode::new(ws.node.clone());
+        cap_remote.attach(hub_conn2, false);
+        let cap_node: Arc<dyn na::Node> = cap_remote;
+
+        let item_git_resp = query_item_git_in(&cap_node, &ws, Some("steve/st-pre017"), false, None)
+            .await
+            .expect("Code::Unsupported in query_item_git_in should degrade to NodeOutdated");
+        assert_eq!(
+            item_git_resp.status,
+            steve_types::ItemGitStatus::NodeOutdated
+        );
+
+        let file_diff_resp = query_item_git_diff_in(
+            &cap_node,
+            &ws,
+            Some("steve/st-pre017"),
+            false,
+            None,
+            na::RelPath::new("work.txt").unwrap(),
+            None,
+        )
+        .await
+        .expect("Code::Unsupported in query_item_git_diff_in should degrade to NodeOutdated");
+        assert_eq!(
+            file_diff_resp.status,
+            steve_types::ItemGitFileDiffStatus::NodeOutdated
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3292,9 +3621,55 @@ index 1111111..2222222 100644
         assert!(clone.status.success());
         g(&r, &["config", "user.email", "test@example.com"]);
         g(&r, &["config", "user.name", "Test"]);
+        let initial_sha = g(&r, &["rev-parse", "origin/main"]);
 
         // Branch cut from initial base and never committed to.
         g(&r, &["branch", "steve/st-untouched", "origin/main"]);
+        // Worktree branches cut from initial base with recorded `steveBase`.
+        let wt_ff = dir.join("wt-agent-ff");
+        let wt_rebase = dir.join("wt-agent-rebase");
+        g(
+            &r,
+            &[
+                "worktree",
+                "add",
+                "--no-track",
+                "-b",
+                "steve/st-agent-ff",
+                &wt_ff.to_string_lossy(),
+                "origin/main",
+            ],
+        );
+        g(
+            &r,
+            &[
+                "config",
+                "--local",
+                "branch.steve/st-agent-ff.steveBase",
+                &initial_sha,
+            ],
+        );
+        g(
+            &r,
+            &[
+                "worktree",
+                "add",
+                "--no-track",
+                "-b",
+                "steve/st-agent-rebase",
+                &wt_rebase.to_string_lossy(),
+                "origin/main",
+            ],
+        );
+        g(
+            &r,
+            &[
+                "config",
+                "--local",
+                "branch.steve/st-agent-rebase.steveBase",
+                &initial_sha,
+            ],
+        );
 
         // Move `origin/main` forward both by fast-forward commit and a merged branch.
         g(&seed, &["checkout", "-q", "-b", "steve/st-landed"]);
@@ -3325,6 +3700,17 @@ index 1111111..2222222 100644
             &["branch", "-f", "steve/st-landed", "origin/steve/st-landed"],
         );
 
+        // Agent fast-forwards its commit-less branches directly (leaving `steveBase` unchanged).
+        g(&wt_ff, &["pull", "-q", "--ff-only", "origin", "main"]);
+        g(&wt_rebase, &["rebase", "-q", "origin/main"]);
+
+        // Advance `origin/main` once more so both fast-forwarded branches lag behind `origin/main`.
+        std::fs::write(seed.join("even_later.txt"), "even later\n").unwrap();
+        g(&seed, &["add", "."]);
+        g(&seed, &["commit", "-q", "-m", "main moved again"]);
+        g(&seed, &["push", "-q", "origin", "main"]);
+        g(&r, &["fetch", "-q", "origin"]);
+
         let local = local_node(&dir);
         let ws = workspace_of(&local, "repo").await;
         let node: Arc<dyn na::Node> = local;
@@ -3340,6 +3726,20 @@ index 1111111..2222222 100644
         );
         assert_eq!(untouched.total_commits, 0);
         assert!(untouched.files.is_empty());
+
+        for agent_br in ["steve/st-agent-ff", "steve/st-agent-rebase"] {
+            let resp = query_item_git_in(&node, &ws, Some(agent_br), false, None)
+                .await
+                .unwrap();
+            assert_eq!(resp.status, steve_types::ItemGitStatus::Ready);
+            assert_eq!(resp.base.as_deref(), Some("origin/main"));
+            assert!(
+                !resp.merged,
+                "{agent_br} fast-forwarded directly by agent without own commits must not be flagged merged"
+            );
+            assert_eq!(resp.total_commits, 0);
+            assert!(resp.files.is_empty());
+        }
 
         let landed = query_item_git_in(&node, &ws, Some("steve/st-landed"), false, None)
             .await
