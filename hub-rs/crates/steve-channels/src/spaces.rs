@@ -392,6 +392,26 @@ fn platform_known(r: &mut impl steve_store::Read, conn: &str) -> ChannelResult<O
     }
 }
 
+/// What to call the platform a connection's chats are on: the platform its service named (`config.platform`,
+/// ext_ws §16, or the one it was seen on) when the Hub knows that system, else the space's own system. A Feishu
+/// account reached through a plugin is then 飞书 in the conversations and the channel switcher, as on the 接入 page,
+/// rather than the plugin transport's 其他聊天工具.
+pub fn provider_label(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    system: &str,
+    conn: &str,
+) -> ChannelResult<String> {
+    if !conn.is_empty()
+        && let Some(platform) = platform_known(r, conn)?
+        && platform != system
+        && steve_store::Systems(r).get(ws, &platform)?.is_some()
+    {
+        return Ok(steve_store::Systems(r).provider_label(ws, &platform)?);
+    }
+    Ok(steve_store::Systems(r).provider_label(ws, system)?)
+}
+
 /// A chat's space as seen by a connection, using its recorded platform.
 pub fn find(
     r: &mut impl steve_store::Read,

@@ -265,8 +265,12 @@ fn chan_meta(ch: &Channels, plan: &Plan, command: bool) -> ChannelResult<Value> 
     ch.store().read(|r| {
         let space = steve_store::channel_spaces::rows::get(r, &plan.space_id)?
             .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
-        let provider =
-            steve_store::Systems(r).provider_label(&space.workspace_id, &space.system_id)?;
+        let provider = crate::spaces::provider_label(
+            r,
+            &space.workspace_id,
+            &space.system_id,
+            &space.connection_id,
+        )?;
         Ok(json!({
             "message": plan.message_id,
             "space": space.id,
@@ -1316,7 +1320,12 @@ impl Channels {
 
 /// The badge of a conversation: where it lives.
 fn badge(r: &mut impl steve_store::Read, space: &crate::spaces::SpaceRow) -> ChannelResult<Value> {
-    let provider = steve_store::Systems(r).provider_label(&space.workspace_id, &space.system_id)?;
+    let provider = crate::spaces::provider_label(
+        r,
+        &space.workspace_id,
+        &space.system_id,
+        &space.connection_id,
+    )?;
     let mode = crate::arbiter::mode_of(r, &space.workspace_id, &space.connection_id)?;
     let link = crate::open_link::space_link(r, space)?;
     Ok(json!({

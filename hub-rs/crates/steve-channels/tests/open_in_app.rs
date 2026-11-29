@@ -243,3 +243,66 @@ async fn open_links_require_chat_ids_but_not_member_read_visibility() {
         Some(FEISHU)
     );
 }
+
+/// A channel service that names the platform it reaches (`config.platform`, ext_ws §16) is called by that platform's
+/// name in the conversations and the channel switcher, as on the 接入 page, not by its transport's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_service_that_names_feishu_is_called_feishu() {
+    let h = setup(Some("utest-me"));
+    let m = h.push(CHAT, "om_test9").await;
+    h.turn(&m.space_id, &m.message_id);
+    let viewer = Viewer::bare(WS, ME);
+    let label = |system: &str| {
+        h.env
+            .store()
+            .read(|r| steve_store::Systems(r).provider_label(WS, system))
+            .expect("label")
+    };
+    let provider = |h: &H| {
+        let list = conversations::list(h.env.store(), WS, &viewer).expect("list");
+        let row = list
+            .iter()
+            .find(|r| r["space_id"] == json!(m.space_id))
+            .cloned()
+            .expect("row");
+        let conv = conversations::messages_of(&h.ch, WS, &viewer, &format!("chan:{}", m.space_id))
+            .expect("conversation");
+        let channels = steve_channels::conv_record::channels(&h.ch, h.env.store(), &viewer, 0)
+            .expect("channels");
+        (
+            row["provider"].clone(),
+            conv["conversation"]["provider"].clone(),
+            channels
+                .iter()
+                .find(|c| c.connection == h.con)
+                .map(|c| c.provider.clone()),
+        )
+    };
+
+    let feishu = label("feishu");
+    let (row, badge, _) = provider(&h);
+    assert_ne!(
+        row,
+        json!(feishu),
+        "a connection that names no platform keeps its own system's name"
+    );
+    assert_eq!(row, badge);
+
+    // the channel switcher's entry, for an account the channel module lists (the fake adapter here)
+    h.connection(FakeChannel::ID, json!({"platform": "feishu"}));
+    assert_eq!(
+        provider(&h),
+        (json!(feishu), json!(feishu), Some(feishu.clone()))
+    );
+
+    // the plugin transport naming Feishu: 飞书 in the conversations
+    h.connection("ext_ws", json!({"platform": "feishu"}));
+    let (row, badge, _) = provider(&h);
+    assert_eq!((row, badge), (json!(feishu), json!(feishu)));
+
+    // a platform the Hub does not know: the space's own system's name, as before
+    h.connection("ext_ws", json!({"platform": "slack-unknown"}));
+    let (row, badge, _) = provider(&h);
+    assert_ne!(row, json!(feishu));
+    assert_eq!(badge, row);
+}

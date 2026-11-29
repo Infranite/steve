@@ -508,10 +508,17 @@ pub fn channels(
                     unread += 1;
                 }
             }
+            // the platform's name, as the conversations say it (a plugin's Feishu account is 飞书)
+            let provider = crate::spaces::provider_label(
+                r,
+                &viewer.ws,
+                &account.system,
+                &account.connection_id,
+            )?;
             out.push(ChannelEntry {
                 connection: account.connection_id,
                 name: account.name,
-                provider: account.provider,
+                provider,
                 mode: account.mode,
                 status: account.status,
                 conversations: rows.len() as i64,
