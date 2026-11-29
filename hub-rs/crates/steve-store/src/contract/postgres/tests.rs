@@ -568,6 +568,95 @@ fn workflow_ledger_round_trip(f: &mut Fixture) -> Result<()> {
             }
         );
         Ok(())
+    })?;
+
+    // Verify parent item's assigned Bot (`items.bot_id`) is excluded on PG as well.
+    let parent_bot_run = f.write(|w| {
+        w.db().batch(
+            "INSERT INTO items (id, workspace_id, bot_id) VALUES ('item-pg-parent', 'w', 'bot-parent');",
+        )?;
+        let run =
+            WorkflowRuns(w).create_run("w", "item-pg-parent", 1, 1, "s", "sha3", None)?;
+        let (wc, _) = WorkflowRuns(w).ensure_call(&NewWfCall {
+            run_id: &run.id,
+            workspace_id: "w",
+            identity_hash: "hw-p",
+            phase: None,
+            title: None,
+            prompt: "w",
+            options_canonical_json: "{}",
+            schema_json: None,
+            occurrence: 0,
+            is_review: false,
+            mutex_key: None,
+        })?;
+        WorkflowRuns(w).create_attempt(&NewWfAttempt {
+            call_id: &wc.id,
+            run_id: &run.id,
+            parent_item_id: "item-pg-parent",
+            parent_cycle: 1,
+            attempt_no: 1,
+            child_item_id: Some("cp-w"),
+            bot_id: Some("bot-w"),
+            placement_id: None,
+            harness: None,
+            model: None,
+            status: WfAttemptStatus::Dispatched,
+            dispatched_at_revision: 1,
+            error_code: None,
+            error_message: None,
+        })?;
+        WorkflowRuns(w).stage_attempt_closing("cp-w", 1, r#"{"ok":true}"#, "[]")?;
+        let fin = WorkflowRuns(w)
+            .finalize_attempt("cp-w", 1, WfChildOutcome::Completed, None, None)?
+            .unwrap();
+        let (rc, _) = WorkflowRuns(w).ensure_call(&NewWfCall {
+            run_id: &run.id,
+            workspace_id: "w",
+            identity_hash: "hr-p",
+            phase: None,
+            title: None,
+            prompt: "r",
+            options_canonical_json: r#"{"review":true}"#,
+            schema_json: None,
+            occurrence: 0,
+            is_review: true,
+            mutex_key: None,
+        })?;
+        WorkflowRuns(w).create_attempt(&NewWfAttempt {
+            call_id: &rc.id,
+            run_id: &run.id,
+            parent_item_id: "item-pg-parent",
+            parent_cycle: 1,
+            attempt_no: 1,
+            child_item_id: Some("cp-r"),
+            bot_id: Some("bot-parent"),
+            placement_id: None,
+            harness: None,
+            model: None,
+            status: WfAttemptStatus::Dispatched,
+            dispatched_at_revision: fin.new_run_revision + 1,
+            error_code: None,
+            error_message: None,
+        })?;
+        WorkflowRuns(w).stage_attempt_closing("cp-r", 1, r#"{"approved":true}"#, "[]")?;
+        WorkflowRuns(w).finalize_attempt("cp-r", 1, WfChildOutcome::Completed, None, None)?;
+        Ok(run.id)
+    })?;
+    f.read(|r| {
+        assert_eq!(
+            WorkflowRuns(r).independent_review_excluded_bots("item-pg-parent", 1)?,
+            vec!["bot-parent".to_string(), "bot-w".to_string()]
+        );
+        assert_eq!(
+            WorkflowRuns(r).verify_independent_review(&parent_bot_run)?,
+            ReviewGateVerdict::Blocked {
+                reason: ReviewGateFailure::SameBotAsWorker {
+                    bot_id: "bot-parent".into()
+                }
+            }
+        );
+        Ok(())
     })
 }
 

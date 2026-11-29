@@ -1235,6 +1235,9 @@ impl Tx<'_> {
                 let is_review = steve_store::WorkflowRuns(tx)
                     .get_call(&attempt.call_id)?
                     .is_some_and(|call| call.is_review);
+                let run_is_running = steve_store::WorkflowRuns(tx)
+                    .get_run(&attempt.run_id)?
+                    .is_some_and(|r| r.status == steve_store::workflow_runs::WfRunStatus::Running);
                 let wf_outcome = match c.kind {
                     CloseKind::Complete => steve_store::workflow_runs::WfChildOutcome::Completed,
                     CloseKind::Fail => steve_store::workflow_runs::WfChildOutcome::Failed,
@@ -1247,6 +1250,7 @@ impl Tx<'_> {
                             fin,
                             attempt.attempt_no,
                             is_review,
+                            run_is_running,
                             wf_finalize_started.elapsed(),
                         )
                     })
@@ -1299,7 +1303,7 @@ impl Tx<'_> {
         for run_id in cancelled_wf_runs {
             self.cancel_wf_run_and_children(&run_id, "parent", &reason)?;
         }
-        if let Some((fin, attempt_no, is_review, elapsed)) = wf_finalized {
+        if let Some((fin, attempt_no, is_review, run_is_running, elapsed)) = wf_finalized {
             tracing::info_span!(
                 "wf.finalize",
                 run_id = %fin.run_id,
@@ -1321,7 +1325,9 @@ impl Tx<'_> {
                 "hydrated" => "false"
             )
             .increment(1);
-            self.schedule_wf_step(&fin.run_id);
+            if run_is_running {
+                self.schedule_wf_step(&fin.run_id);
+            }
         }
         if owner.is_none() {
             self.after_cycle_closed(i, outcome, &acceptance, &reason)?;

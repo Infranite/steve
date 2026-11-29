@@ -837,6 +837,46 @@ impl Core {
         reservation
     }
 
+    fn try_acquire_workflow_run_lock(&self, run_id: &str) -> Option<WorkflowRunLockGuard> {
+        let mut locks = self
+            .0
+            .workflow_run_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let lock = locks
+            .get(run_id)
+            .map(|entry| entry.lock.clone())
+            .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())));
+        let guard = lock.clone().try_lock_owned().ok()?;
+        let entry = locks
+            .entry(run_id.to_owned())
+            .or_insert_with(|| WorkflowRunLockEntry { lock, refs: 0 });
+        entry.refs += 1;
+        Some(WorkflowRunLockGuard {
+            core: self.clone(),
+            run_id: run_id.to_owned(),
+            lock: entry.lock.clone(),
+            guard: Some(guard),
+        })
+    }
+
+    async fn step_workflow_run_with_opt_guard(
+        &self,
+        run_id: &str,
+        trigger: StepTrigger,
+        guard: Option<WorkflowRunLockGuard>,
+    ) -> Result<WfRunSnapshot> {
+        if let Some(ref run_guard) = guard
+            && run_guard.run_id == run_id
+        {
+            self.step_workflow_run_locked(run_id, trigger, run_guard)
+                .await
+        } else {
+            drop(guard);
+            self.step_workflow_run_with(run_id, trigger).await
+        }
+    }
+
     /// Read-only snapshot of the newest non-superseded workflow run for `item_id`'s current cycle.
     pub fn item_workflow_snapshot(&self, item_id: &str) -> Result<Option<WfRunSnapshot>> {
         self.tx().item_workflow_snapshot(item_id)
@@ -934,11 +974,16 @@ impl Core {
                 .await
             }
             WfRunAction::Resume => {
+                let pre_guard = self.lock_current_cycle_run(&item_id).await;
                 let core = self.clone();
                 let run_id =
                     run_blocking(move || core.tx().wf_resume_parent_run(&item_id, false)).await?;
                 let snap = self
-                    .step_workflow_run_with(&run_id, StepTrigger::ParentToolCall)
+                    .step_workflow_run_with_opt_guard(
+                        &run_id,
+                        StepTrigger::ParentToolCall,
+                        pre_guard,
+                    )
                     .await?;
                 Ok(WfToolOutput::Snapshot(Box::new(snap)))
             }
@@ -956,13 +1001,36 @@ impl Core {
                 .await
             }
             WfRunAction::Retry { call_id } => {
+                let core_id = self.clone();
+                let call_for_id = call_id.clone();
+                let pre_run_id = run_blocking(move || {
+                    Ok::<_, CoreError>(
+                        core_id
+                            .store()
+                            .store()
+                            .read(|r| WorkflowRuns(r).get_call(&call_for_id))?
+                            .map(|c| c.run_id),
+                    )
+                })
+                .await
+                .ok()
+                .flatten();
+                let pre_guard = match pre_run_id {
+                    Some(ref rid) => Some(self.acquire_workflow_run_lock(rid).await),
+                    None => None,
+                };
                 let core = self.clone();
                 let (run_id, should_step) =
                     run_blocking(move || core.tx().wf_retry_call(&item_id, &call_id)).await?;
                 let snap = if should_step {
-                    self.step_workflow_run_with(&run_id, StepTrigger::ParentToolCall)
-                        .await?
+                    self.step_workflow_run_with_opt_guard(
+                        &run_id,
+                        StepTrigger::ParentToolCall,
+                        pre_guard,
+                    )
+                    .await?
                 } else {
+                    drop(pre_guard);
                     let core = self.clone();
                     run_blocking(move || core.tx().wf_run_snapshot(&run_id)).await?
                 };
@@ -972,6 +1040,28 @@ impl Core {
                 400,
                 "wf_fail_child_only: action=fail is only valid on a workflow child item".into(),
             )),
+        }
+    }
+
+    async fn lock_current_cycle_run(&self, parent_item_id: &str) -> Option<WorkflowRunLockGuard> {
+        let core_id = self.clone();
+        let pid = parent_item_id.to_owned();
+        let run_id = run_blocking(move || {
+            let t = core_id.tx();
+            let parent = t.item(&pid)?;
+            Ok::<_, CoreError>(
+                t.db()
+                    .store()
+                    .read(|r| WorkflowRuns(r).latest_run_for_cycle(&pid, parent.cycle))?
+                    .map(|r| r.id),
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+        match run_id {
+            Some(rid) => Some(self.acquire_workflow_run_lock(&rid).await),
+            None => None,
         }
     }
 
@@ -995,6 +1085,7 @@ impl Core {
                 ),
             ));
         }
+        let pre_guard = self.lock_current_cycle_run(parent_item_id).await;
         let core = self.clone();
         let pid = parent_item_id.to_owned();
         let src = script_source.to_owned();
@@ -1004,11 +1095,24 @@ impl Core {
             StepTrigger::Async
         };
         let sid = session_id.map(str::to_owned);
-        let (run_id, should_step) =
-            run_blocking(move || core.tx().wf_submit_script(&pid, &src, sid.as_deref())).await?;
+        let covered_run_id = pre_guard.as_ref().map(|g| g.run_id.clone());
+        let (run_id, should_step, locked_guard) = run_blocking(move || {
+            let mut t = core.tx();
+            let (run_id, should_step) = t.wf_submit_script(&pid, &src, sid.as_deref())?;
+            let guard = if should_step && covered_run_id.as_deref() != Some(run_id.as_str()) {
+                core.try_acquire_workflow_run_lock(&run_id)
+            } else {
+                None
+            };
+            Ok::<_, CoreError>((run_id, should_step, guard))
+        })
+        .await?;
+        let held_guard = locked_guard.or(pre_guard);
         if should_step {
-            self.step_workflow_run_with(&run_id, trigger).await
+            self.step_workflow_run_with_opt_guard(&run_id, trigger, held_guard)
+                .await
         } else {
+            drop(held_guard);
             let core = self.clone();
             run_blocking(move || core.tx().wf_run_snapshot(&run_id)).await
         }
@@ -1097,7 +1201,17 @@ impl Core {
         run_id: &str,
         trigger: StepTrigger,
     ) -> Result<WfRunSnapshot> {
-        let _run_guard = self.acquire_workflow_run_lock(run_id).await;
+        let run_guard = self.acquire_workflow_run_lock(run_id).await;
+        self.step_workflow_run_locked(run_id, trigger, &run_guard)
+            .await
+    }
+
+    async fn step_workflow_run_locked(
+        &self,
+        run_id: &str,
+        trigger: StepTrigger,
+        _run_guard: &WorkflowRunLockGuard,
+    ) -> Result<WfRunSnapshot> {
         let _step_permit = self
             .0
             .workflow_step_permits
