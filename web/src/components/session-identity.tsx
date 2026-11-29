@@ -18,9 +18,10 @@ export function SessionIdentity({ session, compact = false, showNode = true, sho
       title={[bot, harness, model, node].filter(Boolean).join(" · ")}>
       {session.b && <ActorAvatar actorId={session.b} size={16} />}
       <span className={compact ? "sr-only" : "truncate"}>{bot}</span>
-      <HarnessMark harness={session.harness} title={harness} className="size-3.5" />
+      {/* compact (a list row): the Bot's face only; the harness and model are in the title, not two more marks */}
+      {!compact && <HarnessMark harness={session.harness} title={harness} className="size-3.5" />}
       <span className={compact ? "sr-only" : "truncate"}>{harness}</span>
-      <ModelMark model={session.m} className="size-3.5" />
+      {!compact && <ModelMark model={session.m} className="size-3.5" />}
       <span className={compact ? "sr-only" : "truncate"}>{model}</span>
       {node && <span className={compact ? "sr-only" : "truncate"}>{node}</span>}
       {!compact && showStatus && <Status s={session.st} sess />}

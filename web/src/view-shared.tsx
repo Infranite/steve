@@ -43,10 +43,11 @@ export const selected = new Set<string>();
 /** the count after a section heading's label, one step quieter than the label */
 export const Count = ({ n }: { n: number }) => (n ? <span className="ml-2 font-normal tabular-nums text-tertiary/80">{n}</span> : null)
 
-/** whether an item shows plan progress in a list row (open items with any plan, or closed items with unfinished steps) */
+/** whether an item shows plan progress in a list row: open items with any plan, or finished items with unfinished
+ * steps (worth a look). A dropped item's unfinished plan is expected and says nothing */
 export function itemShowsPlan(i: Item): boolean {
   const total = i.planTotal ?? i.plan?.length ?? 0
-  if (!total) return false
+  if (!total || i.st === "drop") return false
   if (!closedSt(i.st)) return true
   const done = i.planDone ?? i.plan?.filter((x) => x[1] === 1).length ?? 0
   return total > done || !!i.plan?.some((x) => x[1] !== 1)
