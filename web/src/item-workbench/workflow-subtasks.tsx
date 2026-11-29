@@ -45,6 +45,7 @@ export function WorkflowSubtasks({
       attemptRetry: (n: number) => t("views:item.workbench.workflow.attemptRetry", { n }),
       planProgress: (done: number, total: number) =>
         t("views:item.workbench.workflow.planProgress", { done, total }),
+      waitingStatus: t("views:item.workbench.workflow.subtaskStatus.waiting"),
       callStatus: {
         queued: t("views:item.workbench.workflow.callStatus.queued"),
         dispatched: t("views:item.workbench.workflow.callStatus.dispatched"),
@@ -93,7 +94,7 @@ export function WorkflowSubtasks({
         running: t("views:item.workbench.workflow.callStatus.dispatched"),
         done: t("views:item.workbench.workflow.callStatus.completed"),
         failed: t("views:item.workbench.workflow.callStatus.failed"),
-        waiting: t("views:item.workbench.workflow.callStatus.dispatched"),
+        waiting: t("views:item.workbench.workflow.subtaskStatus.waiting"),
         queued: t("views:item.workbench.workflow.callStatus.queued"),
         stopped: t("views:item.workbench.workflow.callStatus.cancelled"),
       },
@@ -103,7 +104,7 @@ export function WorkflowSubtasks({
 
   const attempts: Attempt[] = models.map((m) => {
     const durText = m.durationMs !== undefined ? fmtTime(m.durationMs) : ""
-    const statusText = labels.callStatus[m.callStatus]
+    const statusText = m.status === "waiting" ? labels.waitingStatus : labels.callStatus[m.callStatus]
     const linkAction = m.childItemId ? (
       <a
         href={`#/items/${m.childItemId}`}
@@ -132,6 +133,7 @@ export function WorkflowSubtasks({
       attrs: {
         "data-wf-subtask": m.callId,
         "data-wf-subtask-status": m.callStatus,
+        "data-wf-subtask-state": m.status,
         ...(m.childItemId ? { "data-wf-subtask-item": m.childItemId } : {}),
       },
     }

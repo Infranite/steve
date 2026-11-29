@@ -189,3 +189,251 @@ fn turn_stall_stop_reason_is_not_attributed_to_user_in_stall_watch_or_diagnostic
         assert!(!d.question.contains("你中断了这一回合"));
     }
 }
+
+#[test]
+fn parent_waiting_on_running_workflow_is_not_stalled() {
+    use steve_store::workflow_runs::WorkflowRuns;
+
+    let k = Kit::with(|c| c.takeover_continues = 2);
+    let i = k.item("run", "执行", None);
+    let s = k.session(&i, "idle");
+    k.db()
+        .store()
+        .write(|w| {
+            WorkflowRuns(w).create_run(
+                crate::repo::WS,
+                &i,
+                1,
+                1,
+                "export default async function () { return 1; }",
+                "sha-running",
+                Some(&s),
+            )
+        })
+        .unwrap();
+
+    // Parent ends turn cleanly after submitting workflow (no delivery yet).
+    k.rt.prompt(&s, "拆分子任务", "me", &[]).unwrap();
+    let prompts_before = k.rt.prompts_of(&s).len();
+    k.rt.end_turn(&k.core, &s, "end_turn", None);
+
+    // Past STALL_AFTER_MS: turn_has_wait must be true, check_stalls must return empty,
+    // and neither takeover continues nor a stall fail card may fire.
+    let item = k.db().item(&i).unwrap().unwrap();
+    assert!(k.core.tx().turn_has_wait(&item, false).unwrap());
+    assert!(k.core.tx().check_stalls(later()).unwrap().is_empty());
+    assert_eq!(k.rt.prompts_of(&s).len(), prompts_before);
+    assert!(stall_cards(&k, &i).is_empty());
+}
+
+#[test]
+fn parent_waiting_on_paused_workflow_with_open_card_or_no_executor_is_not_stalled() {
+    use steve_store::decision_repo::DecisionChange;
+    use steve_store::workflow_runs::{WfPauseReason, WorkflowRuns};
+    use steve_store::{DecisionRows, DecisionSource, NewDecision};
+
+    // 1. Paused with an open wf_run decision card -> waiting on owner, not stalled.
+    let k = Kit::new();
+    let i_card = k.item("run", "执行", None);
+    let s_card = k.session(&i_card, "idle");
+    let (run_card, dec_id) = k
+        .db()
+        .store()
+        .write(|w| {
+            let run = WorkflowRuns(w).create_run(
+                crate::repo::WS,
+                &i_card,
+                1,
+                1,
+                "export default async function () { return 1; }",
+                "sha-card",
+                Some(&s_card),
+            )?;
+            WorkflowRuns(w).pause_run(&run.id, WfPauseReason::ScriptFault)?;
+            let (dec, _) = DecisionRows(w).open_in(&NewDecision {
+                workspace_id: crate::repo::WS.into(),
+                kind: "fail".into(),
+                subject_type: crate::workflow_run::WF_RUN_SUBJECT.into(),
+                subject_id: run.id.clone(),
+                item_id: Some(i_card.clone()),
+                session_id: Some(s_card.clone()),
+                question: "fault".into(),
+                options: Some(vec!["revise".into(), "cancel".into()]),
+                requested_by: "steve".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "script_fault:1".into(),
+                }),
+                ..Default::default()
+            })?;
+            Ok::<_, steve_store::StoreError>((run.id, dec.id))
+        })
+        .unwrap();
+
+    // 2. Paused with OwnerPaused -> waiting on owner, not stalled.
+    let i_owner = k.item("run", "执行", None);
+    let s_owner = k.session(&i_owner, "idle");
+    k.db()
+        .store()
+        .write(|w| {
+            let run = WorkflowRuns(w).create_run(
+                crate::repo::WS,
+                &i_owner,
+                1,
+                1,
+                "export default async function () { return 1; }",
+                "sha-owner",
+                Some(&s_owner),
+            )?;
+            WorkflowRuns(w).pause_run(&run.id, WfPauseReason::OwnerPaused)
+        })
+        .unwrap();
+
+    // 3. Paused with PlacementBlocked + open workspace NO_EXECUTOR card -> waiting on owner, not stalled.
+    let i_place = k.item("run", "执行", None);
+    let s_place = k.session(&i_place, "idle");
+    k.db()
+        .store()
+        .write(|w| {
+            let run = WorkflowRuns(w).create_run(
+                crate::repo::WS,
+                &i_place,
+                1,
+                1,
+                "export default async function () { return 1; }",
+                "sha-place",
+                Some(&s_place),
+            )?;
+            WorkflowRuns(w).pause_run(&run.id, WfPauseReason::PlacementBlocked)?;
+            DecisionRows(w).open_in(&NewDecision {
+                workspace_id: crate::repo::WS.into(),
+                kind: "ask".into(),
+                subject_type: steve_types::NO_EXECUTOR.into(),
+                subject_id: crate::repo::WS.into(),
+                item_id: None,
+                session_id: None,
+                question: "no executor".into(),
+                options: Some(vec!["assign_bot".into(), "later".into()]),
+                requested_by: "steve".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "no_executor:0".into(),
+                }),
+                ..Default::default()
+            })?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    for id in [&i_card, &i_owner, &i_place] {
+        let item = k.db().item(id).unwrap().unwrap();
+        assert!(
+            k.core.tx().turn_has_wait(&item, false).unwrap(),
+            "expected wait for {id}"
+        );
+    }
+    assert!(k.core.tx().check_stalls(later()).unwrap().is_empty());
+
+    // Once the wf_run card is resolved (e.g. Revise) with no open card left on i_card,
+    // `Paused` no longer masks an idle parent past STALL_AFTER_MS.
+    k.db()
+        .store()
+        .write(|w| {
+            let d = DecisionRows(w).get(&dec_id)?.unwrap();
+            DecisionRows(w).apply(
+                &d,
+                DecisionChange::Resolve,
+                &serde_json::json!({"choice": "revise"}),
+                None,
+            )
+        })
+        .unwrap();
+    let item_card = k.db().item(&i_card).unwrap().unwrap();
+    assert!(!k.core.tx().turn_has_wait(&item_card, false).unwrap());
+    let stalled = k.core.tx().check_stalls(later()).unwrap();
+    assert_eq!(stalled, vec![i_card.clone()]);
+    let run = k
+        .db()
+        .store()
+        .read(|r| WorkflowRuns(r).get_run(&run_card))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.status, steve_store::workflow_runs::WfRunStatus::Paused);
+}
+
+#[test]
+fn parent_with_coordinator_paused_completed_or_override_workflow_stalls() {
+    use steve_store::workflow_runs::{WfPauseReason, WorkflowRuns};
+
+    let k = Kit::new();
+
+    // CoordinatorPaused with no open owner decision -> parent is supposed to act, so it stalls.
+    let i_coord = k.item("run", "执行", None);
+    k.session(&i_coord, "idle");
+    k.db()
+        .store()
+        .write(|w| {
+            let run = WorkflowRuns(w).create_run(
+                crate::repo::WS,
+                &i_coord,
+                1,
+                1,
+                "export default async function () { return 1; }",
+                "sha-coord",
+                None,
+            )?;
+            WorkflowRuns(w).pause_run(&run.id, WfPauseReason::CoordinatorPaused)
+        })
+        .unwrap();
+
+    // Completed workflow -> parent should have delivered, so an idle parent stalls.
+    let i_done = k.item("run", "执行", None);
+    k.session(&i_done, "idle");
+    k.db()
+        .store()
+        .write(|w| {
+            let run = WorkflowRuns(w).create_run(
+                crate::repo::WS,
+                &i_done,
+                1,
+                1,
+                "export default async function () { return 1; }",
+                "sha-done",
+                None,
+            )?;
+            WorkflowRuns(w).complete_run(&run.id, r#"{"ok":true}"#, None)
+        })
+        .unwrap();
+
+    // Single-session override granted while run is active -> parent should deliver, so it stalls.
+    let i_override = k.item("run", "执行", None);
+    k.session(&i_override, "idle");
+    k.db()
+        .store()
+        .write(|w| {
+            let run = WorkflowRuns(w).create_run(
+                crate::repo::WS,
+                &i_override,
+                1,
+                1,
+                "export default async function () { return 1; }",
+                "sha-override",
+                None,
+            )?;
+            WorkflowRuns(w).grant_single_session_override(&run.id)
+        })
+        .unwrap();
+
+    for id in [&i_coord, &i_done, &i_override] {
+        let item = k.db().item(id).unwrap().unwrap();
+        assert!(
+            !k.core.tx().turn_has_wait(&item, false).unwrap(),
+            "unexpected wait for {id}"
+        );
+    }
+    let stalled = k.core.tx().check_stalls(later()).unwrap();
+    for id in [&i_coord, &i_done, &i_override] {
+        assert!(
+            stalled.contains(id),
+            "expected {id} to stall, got {stalled:?}"
+        );
+    }
+}

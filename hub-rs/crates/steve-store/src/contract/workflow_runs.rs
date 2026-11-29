@@ -432,6 +432,22 @@ pub struct FinalizedAttempt {
     pub status: WfAttemptStatus,
 }
 
+/// Reserved `settings.workspace_id` holding deferred parent wake-up payloads while the parent
+/// item waits on an open owner decision (`steve_ask` / `approve`), keeping user timelines and
+/// `item_marks` statistics free of internal wake-up queueing artifacts.
+pub const DEFERRED_WF_WAKEUP_SCOPE: &str = "_wf_wakeup";
+
+/// Workflow wake-up payload deferred until an open owner decision on the parent item settles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredWfWakeup {
+    pub timeline_note: String,
+    pub prompt: String,
+}
+
+fn deferred_wakeup_key(parent_item_id: &str, parent_cycle: i64) -> String {
+    format!("{parent_item_id}:{parent_cycle}")
+}
+
 const RUN_COLS: [&str; 15] = [
     "id",
     "workspace_id",
@@ -979,11 +995,43 @@ impl<C: Read> WorkflowRuns<'_, C> {
         )
     }
 
+    /// Lists all distinct `bot_id`s that must be excluded from acting as the independent final
+    /// reviewer for `(parent_item_id, parent_cycle)`:
+    /// - every Bot that executed a non-review (`is_review = 0`) attempt in `(parent_item_id, parent_cycle)`; and
+    /// - the parent item's assigned Bot (`items.bot_id`), if any, so the coordinator Bot cannot
+    ///   rubber-stamp its own workflow as independent reviewer.
+    pub fn independent_review_excluded_bots(
+        &mut self,
+        parent_item_id: &str,
+        parent_cycle: i64,
+    ) -> Result<Vec<String>> {
+        let mut excluded: std::collections::BTreeSet<String> = self
+            .non_review_bots_in_cycle(parent_item_id, parent_cycle)?
+            .into_iter()
+            .collect();
+        if let Some(parent_bot) = self
+            .0
+            .one(
+                Query::select()
+                    .column("bot_id")
+                    .from("items")
+                    .and_where(Expr::col("id").eq(parent_item_id)),
+                |r| r.get::<Option<String>>(0),
+            )?
+            .flatten()
+            .filter(|b| !b.is_empty())
+        {
+            excluded.insert(parent_bot);
+        }
+        Ok(excluded.into_iter().collect())
+    }
+
     /// Authoritative Hub verification of the 4 Independent Final Review hard rules (§2.5 & §6.2):
     /// 0. Coverage: if ANY call actually ran in this run (even if every call was tagged
     ///    `review: true`), an independent review is mandatory unless `single_session_override = 1`.
     /// 1. Identity independence: `review_attempt.bot_id` never ran any non-review attempt in
-    ///    `(parent_item_id, parent_cycle)` AND never ran any other call in this run.
+    ///    `(parent_item_id, parent_cycle)`, is not the parent item's assigned `items.bot_id`, and
+    ///    never ran any other call in this run.
     /// 2. Strict freshness: `review_attempt.dispatched_at_revision > MAX(other_calls.settled_at_revision)`.
     /// 3. Structured approval: `review_attempt.status == succeeded` and `result_json.approved === true`.
     /// 4. No dangling work: no call in `queued | dispatched` and no active attempt remains.
@@ -1027,8 +1075,8 @@ impl<C: Read> WorkflowRuns<'_, C> {
         }
 
         let non_review: Vec<&WfCall> = ran_calls.iter().copied().filter(|c| !c.is_review).collect();
-        let cycle_worker_bots: std::collections::HashSet<String> = self
-            .non_review_bots_in_cycle(&run.parent_item_id, run.parent_cycle)?
+        let excluded_worker_bots: std::collections::HashSet<String> = self
+            .independent_review_excluded_bots(&run.parent_item_id, run.parent_cycle)?
             .into_iter()
             .collect();
 
@@ -1094,7 +1142,7 @@ impl<C: Read> WorkflowRuns<'_, C> {
                         && a.status != WfAttemptStatus::Blocked
                         && a.bot_id.as_deref() == Some(bot_id)
                 });
-            if cycle_worker_bots.contains(bot_id) || self_reviewed_disguised_work {
+            if excluded_worker_bots.contains(bot_id) || self_reviewed_disguised_work {
                 same_bot_failure = Some(bot_id.to_owned());
                 continue;
             }
@@ -2235,5 +2283,64 @@ impl WorkflowRuns<'_, W<'_>> {
             ids.push(run.id);
         }
         Ok(ids)
+    }
+
+    /// Persists or replaces a deferred parent wake-up payload while the parent has an open owner
+    /// decision (`steve_ask` / `approve`), stored under reserved scope [`DEFERRED_WF_WAKEUP_SCOPE`].
+    pub fn stage_deferred_wakeup(
+        &mut self,
+        parent_item_id: &str,
+        parent_cycle: i64,
+        wakeup: &DeferredWfWakeup,
+    ) -> Result<()> {
+        let key = deferred_wakeup_key(parent_item_id, parent_cycle);
+        let encoded = serde_json::to_string(wakeup)?;
+        let ts = now();
+        self.0.exec(
+            Query::insert()
+                .into_table("settings")
+                .columns(["workspace_id", "key", "value", "updated"])
+                .values_panic([
+                    DEFERRED_WF_WAKEUP_SCOPE.into(),
+                    key.into(),
+                    encoded.into(),
+                    ts.into(),
+                ])
+                .on_conflict(
+                    OnConflict::columns(["workspace_id", "key"])
+                        .update_columns(["value", "updated"])
+                        .to_owned(),
+                ),
+        )?;
+        Ok(())
+    }
+
+    /// Atomically reads and deletes any deferred workflow wake-up queued for
+    /// `(parent_item_id, parent_cycle)`.
+    pub fn take_deferred_wakeup(
+        &mut self,
+        parent_item_id: &str,
+        parent_cycle: i64,
+    ) -> Result<Option<DeferredWfWakeup>> {
+        let key = deferred_wakeup_key(parent_item_id, parent_cycle);
+        let raw: Option<String> = self.0.one(
+            Query::select()
+                .column("value")
+                .from("settings")
+                .and_where(Expr::col("workspace_id").eq(DEFERRED_WF_WAKEUP_SCOPE))
+                .and_where(Expr::col("key").eq(key.as_str())),
+            |r| r.get(0),
+        )?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        self.0.exec(
+            Query::delete()
+                .from_table("settings")
+                .and_where(Expr::col("workspace_id").eq(DEFERRED_WF_WAKEUP_SCOPE))
+                .and_where(Expr::col("key").eq(key.as_str())),
+        )?;
+        let wakeup: DeferredWfWakeup = serde_json::from_str(&raw)?;
+        Ok(Some(wakeup))
     }
 }

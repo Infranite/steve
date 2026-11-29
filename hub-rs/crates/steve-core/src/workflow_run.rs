@@ -433,6 +433,12 @@ enum StepApplyOutcome {
     PausedWithDecision,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepTrigger {
+    Async,
+    ParentToolCall,
+}
+
 pub(crate) fn update_active_runs_gauge(store: &Store) {
     if let Ok(count) = store.read(|r| WorkflowRuns(r).count_active_runs()) {
         metrics::gauge!("steve_wf_active_runs").set(count as f64);
@@ -931,7 +937,9 @@ impl Core {
                 let core = self.clone();
                 let run_id =
                     run_blocking(move || core.tx().wf_resume_parent_run(&item_id, false)).await?;
-                let snap = self.step_workflow_run(&run_id).await?;
+                let snap = self
+                    .step_workflow_run_with(&run_id, StepTrigger::ParentToolCall)
+                    .await?;
                 Ok(WfToolOutput::Snapshot(Box::new(snap)))
             }
             WfRunAction::Cancel { reason } => {
@@ -952,7 +960,8 @@ impl Core {
                 let (run_id, should_step) =
                     run_blocking(move || core.tx().wf_retry_call(&item_id, &call_id)).await?;
                 let snap = if should_step {
-                    self.step_workflow_run(&run_id).await?
+                    self.step_workflow_run_with(&run_id, StepTrigger::ParentToolCall)
+                        .await?
                 } else {
                     let core = self.clone();
                     run_blocking(move || core.tx().wf_run_snapshot(&run_id)).await?
@@ -989,11 +998,16 @@ impl Core {
         let core = self.clone();
         let pid = parent_item_id.to_owned();
         let src = script_source.to_owned();
+        let trigger = if session_id.is_some() {
+            StepTrigger::ParentToolCall
+        } else {
+            StepTrigger::Async
+        };
         let sid = session_id.map(str::to_owned);
         let (run_id, should_step) =
             run_blocking(move || core.tx().wf_submit_script(&pid, &src, sid.as_deref())).await?;
         if should_step {
-            self.step_workflow_run(&run_id).await
+            self.step_workflow_run_with(&run_id, trigger).await
         } else {
             let core = self.clone();
             run_blocking(move || core.tx().wf_run_snapshot(&run_id)).await
@@ -1074,6 +1088,15 @@ impl Core {
     /// Never holds Core's state mutex across Git commands, Node RPCs, or `--workflow-step` I/O,
     /// and offloads all synchronous `Core::tx()` / SQLite operations onto Tokio's blocking pool.
     pub async fn step_workflow_run(&self, run_id: &str) -> Result<WfRunSnapshot> {
+        self.step_workflow_run_with(run_id, StepTrigger::Async)
+            .await
+    }
+
+    async fn step_workflow_run_with(
+        &self,
+        run_id: &str,
+        trigger: StepTrigger,
+    ) -> Result<WfRunSnapshot> {
         let _run_guard = self.acquire_workflow_run_lock(run_id).await;
         let _step_permit = self
             .0
@@ -1220,7 +1243,9 @@ impl Core {
             let core_f = self.clone();
             let expected_run = prepared.run;
             let outcome = run_blocking(move || {
-                let out = core_f.tx().wf_apply_step_frame(&expected_run, frame)?;
+                let out = core_f
+                    .tx()
+                    .wf_apply_step_frame(&expected_run, frame, trigger)?;
                 update_active_runs_gauge(core_f.store().store());
                 Ok(out)
             })
@@ -1416,18 +1441,55 @@ impl Tx<'_> {
             .is_some())
     }
 
-    /// True when the parent item currently has an active (`running` or `paused`) script workflow
-    /// run for its current cycle, so an idle coordinator turn should wait rather than stall-fail.
+    /// True when the parent item currently has an active (`running`) script workflow run for its
+    /// current cycle, or a `paused` run waiting on owner action (an open `wf_run` card,
+    /// `OwnerPaused`, or `PlacementBlocked` with an open workspace `NO_EXECUTOR` card).
+    /// Idle coordinator turns wait rather than stall-fail only in these states; a `Paused` run
+    /// after `Revise` or `CoordinatorPaused` does not hide an idle parent that stopped acting.
     pub(crate) fn wf_run_parent_waiting(&self, item: &Item) -> Result<bool> {
-        let Some(run) = self
-            .db()
-            .store()
-            .read(|r| WorkflowRuns(r).latest_run_for_cycle(&item.id, item.cycle))?
+        let store = self.db().store();
+        let Some(run) =
+            store.read(|r| WorkflowRuns(r).latest_run_for_cycle(&item.id, item.cycle))?
         else {
             return Ok(false);
         };
-        Ok(!run.single_session_override
-            && matches!(run.status, WfRunStatus::Running | WfRunStatus::Paused))
+        if run.single_session_override {
+            return Ok(false);
+        }
+        match run.status {
+            WfRunStatus::Running => Ok(true),
+            WfRunStatus::Paused => {
+                if run.pause_reason_code == Some(WfPauseReason::OwnerPaused) {
+                    return Ok(true);
+                }
+                let has_open_wf_card =
+                    self.db().decisions_of_item(&item.id)?.into_iter().any(|d| {
+                        d.status == steve_types::DecisionStatus::Open
+                            && d.subject_type == WF_RUN_SUBJECT
+                            && d.subject_id == run.id
+                    });
+                if has_open_wf_card {
+                    return Ok(true);
+                }
+                if run.pause_reason_code == Some(WfPauseReason::PlacementBlocked) {
+                    let has_no_executor = store
+                        .read(|r| {
+                            DecisionRows(r).open_for(
+                                &run.workspace_id,
+                                steve_types::NO_EXECUTOR,
+                                &run.workspace_id,
+                            )
+                        })?
+                        .is_some();
+                    return Ok(has_no_executor);
+                }
+                Ok(false)
+            }
+            WfRunStatus::Completed
+            | WfRunStatus::Failed
+            | WfRunStatus::Cancelled
+            | WfRunStatus::Superseded => Ok(false),
+        }
     }
 
     /// Computes strongly-typed delivery gate blockers for a parent item's script workflow run.
@@ -1803,6 +1865,12 @@ impl Tx<'_> {
         })?;
         if run.parent_item_id != parent_item_id || run.parent_cycle != parent.cycle {
             return Err(CoreError::Status(403, "wf_call_wrong_parent".into()));
+        }
+        if run.status.is_terminal() {
+            return Err(crate::cycle::conflict(format!(
+                "wf_run_terminal: cannot retry call when run is {}",
+                run.status.as_str()
+            )));
         }
         if call.status != WfCallStatus::Failed {
             return Err(crate::cycle::conflict(format!(
@@ -2278,6 +2346,7 @@ impl Tx<'_> {
         &mut self,
         expected: &WfRun,
         frame: StepFrame,
+        trigger: StepTrigger,
     ) -> Result<StepApplyOutcome> {
         let store = self.db().store().clone();
         let Some(current) = store.read(|r| WorkflowRuns(r).get_run(&expected.id))? else {
@@ -2384,7 +2453,20 @@ impl Tx<'_> {
                             WorkflowRuns(w).complete_run(&current.id, &canonical, None)
                         })?;
                         self.c.clear_hydration_cache(&current.id);
-                        self.wake_parent_on_wf_completed(&current.parent_item_id, &canonical)?;
+                        if trigger == StepTrigger::ParentToolCall {
+                            metrics::counter!(
+                                "steve_wf_parent_wakeup_total",
+                                "outcome" => "skipped",
+                                "reason" => "synchronous_tool_call"
+                            )
+                            .increment(1);
+                        } else {
+                            self.wake_parent_on_wf_completed(
+                                &current.parent_item_id,
+                                &canonical,
+                                false,
+                            )?;
+                        }
                         Ok(StepApplyOutcome::Done)
                     }
                     ReviewGateVerdict::Verified { review_call_id } => {
@@ -2398,7 +2480,20 @@ impl Tx<'_> {
                             )
                         })?;
                         self.c.clear_hydration_cache(&current.id);
-                        self.wake_parent_on_wf_completed(&current.parent_item_id, &canonical)?;
+                        if trigger == StepTrigger::ParentToolCall {
+                            metrics::counter!(
+                                "steve_wf_parent_wakeup_total",
+                                "outcome" => "skipped",
+                                "reason" => "synchronous_tool_call"
+                            )
+                            .increment(1);
+                        } else {
+                            self.wake_parent_on_wf_completed(
+                                &current.parent_item_id,
+                                &canonical,
+                                true,
+                            )?;
+                        }
                         Ok(StepApplyOutcome::Done)
                     }
                     ReviewGateVerdict::Blocked { reason } => {
@@ -2856,7 +2951,8 @@ impl Tx<'_> {
         let explicit_bot = options.bot.as_deref().filter(|b| !b.is_empty());
         let excluded_bots = if call.is_review && explicit_bot.is_none() {
             store.read(|r| {
-                WorkflowRuns(r).non_review_bots_in_cycle(&run.parent_item_id, run.parent_cycle)
+                WorkflowRuns(r)
+                    .independent_review_excluded_bots(&run.parent_item_id, run.parent_cycle)
             })?
         } else {
             vec![]
@@ -3112,7 +3208,7 @@ impl Tx<'_> {
         };
         let excluded_bots = if call.is_review && options.bot.as_deref().is_none_or(|b| b.is_empty())
         {
-            repo.non_review_bots_in_cycle(&attempt.parent_item_id, attempt.parent_cycle)?
+            repo.independent_review_excluded_bots(&attempt.parent_item_id, attempt.parent_cycle)?
         } else {
             vec![]
         };
@@ -3270,7 +3366,7 @@ impl Tx<'_> {
                 self.wake_parent_after_wf_event(
                     &run.parent_item_id,
                     "主人已取消脚本工作流",
-                    "主人已取消当前脚本工作流，请核对现状：可直接在本会话继续完成并交付，或重新提交工作流脚本；若不需要继续请用 steve_ask 向主人确认。",
+                    "主人已取消当前脚本工作流。当前周期在重新提交并完成新工作流之前，steve_deliver 会因工作流已取消而被拦截；请重新调用 steve_workflow_run action=\"submit\" 提交新脚本，或调用 steve_ask 请主人决定切换为单会话执行或取消本事项。",
                 )?;
             }
             WfDecisionChoice::Revise => {
@@ -3302,10 +3398,34 @@ impl Tx<'_> {
             .ok_or_else(|| CoreError::Status(404, "decision_not_found".into()))
     }
 
+    pub(crate) fn take_deferred_wf_wakeup_in(
+        w: &mut steve_store::W<'_>,
+        item_id: &str,
+        cycle: i64,
+    ) -> Result<Option<steve_store::workflow_runs::DeferredWfWakeup>> {
+        let Some(deferred) = WorkflowRuns(w).take_deferred_wakeup(item_id, cycle)? else {
+            return Ok(None);
+        };
+        steve_store::item_repo::add_timeline(
+            w,
+            item_id,
+            &deferred.timeline_note,
+            steve_store::now(),
+        )?;
+        metrics::counter!(
+            "steve_wf_parent_wakeup_total",
+            "outcome" => "delivered_with_answer",
+            "reason" => "deferred_owner_answer"
+        )
+        .increment(1);
+        Ok(Some(deferred))
+    }
+
     fn wake_parent_on_wf_completed(
         &mut self,
         parent_item_id: &str,
         canonical_result: &str,
+        review_verified: bool,
     ) -> Result<()> {
         let clipped = crate::util::js_head(canonical_result, MAX_WF_WAKEUP_RESULT_CHARS);
         let result_summary = if clipped.len() < canonical_result.len() {
@@ -3313,9 +3433,15 @@ impl Tx<'_> {
         } else {
             clipped.to_owned()
         };
-        let prompt = format!(
-            "脚本工作流已完成，所有子任务与独立复核均已收口。返回值摘要：{result_summary}\n请核对结果（如需查看子任务明细可调用 steve_workflow_run action=\"get\"），确认无误后调用 steve_deliver 交付本事项。"
-        );
+        let prompt = if review_verified {
+            format!(
+                "脚本工作流已完成，所有子任务与独立复核均已收口。返回值摘要：{result_summary}\n请核对结果（如需查看子任务明细可调用 steve_workflow_run action=\"get\"），确认无误后调用 steve_deliver 交付本事项。"
+            )
+        } else {
+            format!(
+                "脚本工作流已完成（无须独立复核）。返回值摘要：{result_summary}\n请核对结果（如需查看子任务明细可调用 steve_workflow_run action=\"get\"），确认无误后调用 steve_deliver 交付本事项。"
+            )
+        };
         self.wake_parent_after_wf_event(
             parent_item_id,
             "脚本工作流已完成，唤醒父会话汇总交付",
@@ -3330,13 +3456,80 @@ impl Tx<'_> {
         prompt: &str,
     ) -> Result<()> {
         let Some(parent) = self.db().item(parent_item_id)? else {
+            metrics::counter!(
+                "steve_wf_parent_wakeup_total",
+                "outcome" => "skipped",
+                "reason" => "missing_parent"
+            )
+            .increment(1);
             return Ok(());
         };
-        if parent.is_closed()
-            || parent.is_paused()
-            || self.dependency_waiting(parent_item_id)?
+        if parent.is_closed() {
+            metrics::counter!(
+                "steve_wf_parent_wakeup_total",
+                "outcome" => "skipped",
+                "reason" => "closed"
+            )
+            .increment(1);
+            return Ok(());
+        }
+        if parent.phase == crate::cycle::CLOSING {
+            metrics::counter!(
+                "steve_wf_parent_wakeup_total",
+                "outcome" => "skipped",
+                "reason" => "closing"
+            )
+            .increment(1);
+            return Ok(());
+        }
+        if parent.archived {
+            metrics::counter!(
+                "steve_wf_parent_wakeup_total",
+                "outcome" => "skipped",
+                "reason" => "archived"
+            )
+            .increment(1);
+            return Ok(());
+        }
+        if parent.is_paused() {
+            metrics::counter!(
+                "steve_wf_parent_wakeup_total",
+                "outcome" => "skipped",
+                "reason" => "paused"
+            )
+            .increment(1);
+            return Ok(());
+        }
+        if self.dependency_waiting(parent_item_id)?
             || !crate::lifecycle::deps_open(self.db(), parent_item_id)?.is_empty()
         {
+            metrics::counter!(
+                "steve_wf_parent_wakeup_total",
+                "outcome" => "skipped",
+                "reason" => "dependency_waiting"
+            )
+            .increment(1);
+            return Ok(());
+        }
+        let has_open_decision = self
+            .db()
+            .decisions_of_item(parent_item_id)?
+            .iter()
+            .any(|d| d.status == steve_types::DecisionStatus::Open);
+        if has_open_decision {
+            let payload = steve_store::workflow_runs::DeferredWfWakeup {
+                timeline_note: timeline_note.to_owned(),
+                prompt: prompt.to_owned(),
+            };
+            self.db().store().write(|w| {
+                WorkflowRuns(w).stage_deferred_wakeup(&parent.id, parent.cycle, &payload)
+            })?;
+            metrics::counter!(
+                "steve_wf_parent_wakeup_total",
+                "outcome" => "deferred",
+                "reason" => "waiting_on_owner"
+            )
+            .increment(1);
             return Ok(());
         }
         self.db()
@@ -3351,6 +3544,12 @@ impl Tx<'_> {
             {
                 Ok(()) => {
                     let _ = self.rt().flush(&sid, None);
+                    metrics::counter!(
+                        "steve_wf_parent_wakeup_total",
+                        "outcome" => "staged",
+                        "reason" => "live_session"
+                    )
+                    .increment(1);
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -3358,22 +3557,65 @@ impl Tx<'_> {
                         session_id = %sid,
                         "wake parent session after workflow event failed: {e}"
                     );
-                    if !self.busy(&sid)
-                        && let Err(start_err) =
-                            self.start_or_fail(parent_item_id, Some(prompt), None)
-                    {
-                        tracing::warn!(
-                            parent_item_id,
-                            "fallback start parent session after workflow wakeup failure also failed: {start_err}"
-                        );
+                    if self.busy(&sid) {
+                        metrics::counter!(
+                            "steve_wf_parent_wakeup_total",
+                            "outcome" => "failed",
+                            "reason" => "stage_failed_busy"
+                        )
+                        .increment(1);
+                    } else {
+                        // Retire the live idle session before starting a replacement so two live
+                        // sessions can never coexist on the parent item.
+                        self.hand_off(parent_item_id, &sid)?;
+                        match self.start_or_fail(parent_item_id, Some(prompt), None) {
+                            Ok(_) => {
+                                metrics::counter!(
+                                    "steve_wf_parent_wakeup_total",
+                                    "outcome" => "fallback_started",
+                                    "reason" => "stage_failed"
+                                )
+                                .increment(1);
+                            }
+                            Err(start_err) => {
+                                tracing::warn!(
+                                    parent_item_id,
+                                    "fallback start parent session after workflow wakeup failure also failed: {start_err}"
+                                );
+                                metrics::counter!(
+                                    "steve_wf_parent_wakeup_total",
+                                    "outcome" => "failed",
+                                    "reason" => "fallback_start_failed"
+                                )
+                                .increment(1);
+                            }
+                        }
                     }
                 }
             }
-        } else if let Err(e) = self.start_or_fail(parent_item_id, Some(prompt), None) {
-            tracing::warn!(
-                parent_item_id,
-                "start parent session after workflow event failed: {e}"
-            );
+        } else {
+            match self.start_or_fail(parent_item_id, Some(prompt), None) {
+                Ok(_) => {
+                    metrics::counter!(
+                        "steve_wf_parent_wakeup_total",
+                        "outcome" => "started",
+                        "reason" => "no_live_session"
+                    )
+                    .increment(1);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        parent_item_id,
+                        "start parent session after workflow event failed: {e}"
+                    );
+                    metrics::counter!(
+                        "steve_wf_parent_wakeup_total",
+                        "outcome" => "failed",
+                        "reason" => "start_failed"
+                    )
+                    .increment(1);
+                }
+            }
         }
         Ok(())
     }

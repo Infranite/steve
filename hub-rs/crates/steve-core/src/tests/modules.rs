@@ -255,19 +255,26 @@ fn protocol_teaches_workflow_run_to_normal_items_and_omits_it_for_wf_children() 
     for expected in [
         "- steve_workflow_run:",
         "When to split:",
-        "When NOT to split:",
+        "When NOT:",
         "agent(",
         "all(",
         "race(",
         "phase(",
         "review: true",
+        "{summary,branch,commit}",
+        "`cancel`",
         "export default async function",
+        "Complete the task autonomously",
     ] {
         assert!(
             parent_prompt.contains(expected),
             "missing `{expected}` in parent protocol:\n{parent_prompt}"
         );
     }
+    assert!(
+        !parent_prompt.contains("\nDo the work yourself;"),
+        "parent protocol must not contradict split guidance:\n{parent_prompt}"
+    );
     assert!(
         !parent_prompt.contains("\n\n"),
         "protocol must not contain blank lines:\n{parent_prompt}"

@@ -452,6 +452,9 @@ export default {
           failed: "已失败",
           cancelled: "已取消",
         },
+        subtaskStatus: {
+          waiting: "等待中",
+        },
         metro: "路线图",
         loop: "阶段回环",
         budget: "尝试 {{used}}/{{limit}} · 脚本 v{{ver}}",

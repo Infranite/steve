@@ -177,14 +177,16 @@ function buildState() {
       created_at: now - 600_000,
       updated_at: now,
       calls: [
-        { id: "c_impl", phase: "build", title: "实现异步队列", prompt_preview: "实现有界退避与结构化日志", occurrence: 1, is_review: false, status: "completed", result_preview: "已补齐有界退避 worker 与单元测试", created_at: now - 600_000, updated_at: now - 300_000 },
+        { id: "c_impl", phase: "build", title: "实现异步队列与重试退避", prompt_preview: "实现有界退避与结构化日志", occurrence: 1, is_review: false, status: "completed", result_preview: "已补齐有界退避 worker 与单元测试", created_at: now - 600_000, updated_at: now - 300_000 },
         { id: "c_test", phase: "verify", title: "边界压力测试", prompt_preview: "验证 1000 并发导出取消语义", occurrence: 1, is_review: false, status: "dispatched", created_at: now - 300_000, updated_at: now },
+        { id: "c_wait", phase: "gate", title: "等待审批迁移方案", prompt_preview: "等待主人确认数据库迁移方案", occurrence: 1, is_review: false, status: "dispatched", created_at: now - 150_000, updated_at: now },
         { id: "c_rev", phase: "review", title: "独立终审门禁", prompt_preview: "由复核 Bot 独立审查 diff", occurrence: 1, is_review: true, status: "queued", created_at: now - 100_000, updated_at: now },
       ],
       attempts: [
-        { id: "att_1", call_id: "c_impl", attempt_no: 1, child_item_id: "ST-42", child_title: "重构导出任务的异步队列与重试退避", child_status: "completed", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "succeeded", created_at: now - 600_000, settled_at: now - 300_000 },
+        { id: "att_1", call_id: "c_impl", attempt_no: 1, child_item_id: "ST-42", child_title: "重构导出任务的异步队列与重试退避", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "succeeded", created_at: now - 600_000, settled_at: now - 300_000 },
         { id: "att_2", call_id: "c_test", attempt_no: 1, child_item_id: "ST-45", bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "failed", error_code: "timeout", error_message: "首次压测超时，调整连接池重试", created_at: now - 280_000, settled_at: now - 180_000 },
-        { id: "att_3", call_id: "c_test", attempt_no: 2, child_item_id: "ST-45", child_title: "切换前端导出监控大盘数据源", child_status: "active", child_progress: "正在压测 1000 并发取消语义", child_plan_done: 2, child_plan_total: 3, bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "dispatched", created_at: now - 170_000 },
+        { id: "att_3", call_id: "c_test", attempt_no: 2, child_item_id: "ST-45", child_title: "切换前端导出监控大盘数据源", child_progress: "正在压测 1000 并发取消语义", child_plan_done: 2, child_plan_total: 3, bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "dispatched", created_at: now - 170_000 },
+        { id: "att_4", call_id: "c_wait", attempt_no: 1, child_item_id: "ST-DEC", child_title: "确认数据库迁移停机窗口", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "blocked", created_at: now - 140_000 },
       ],
     },
   }
@@ -213,8 +215,8 @@ function buildState() {
         { id: "c_done_rev", phase: "review", title: "独立终审", prompt_preview: "核对改动与验证", occurrence: 1, is_review: true, status: "completed", result_preview: "边界检查完备，允许合入", review_approved: true, created_at: now - 1700_000, updated_at: now - 300_000 },
       ],
       attempts: [
-        { id: "att_d1", call_id: "c_done_1", attempt_no: 1, child_item_id: "ST-42", child_title: "后端实现与单测", child_status: "completed", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "succeeded", created_at: now - 4800_000, settled_at: now - 1800_000 },
-        { id: "att_d2", call_id: "c_done_rev", attempt_no: 1, child_item_id: "ST-40", child_title: "独立终审", child_status: "completed", bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "succeeded", created_at: now - 1700_000, settled_at: now - 300_000 },
+        { id: "att_d1", call_id: "c_done_1", attempt_no: 1, child_item_id: "ST-42", child_title: "后端实现与单测", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "succeeded", created_at: now - 4800_000, settled_at: now - 1800_000 },
+        { id: "att_d2", call_id: "c_done_rev", attempt_no: 1, child_item_id: "ST-40", child_title: "独立终审", bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "succeeded", created_at: now - 1700_000, settled_at: now - 300_000 },
       ],
     },
   }
@@ -243,6 +245,7 @@ function buildState() {
     gitFileDiffs,
     wfActive,
     wfCompleted,
+    wfRequests: 0,
     gitRequests: [],
     gitRefreshRequests: [],
     gitDiffRequests: [],
@@ -252,12 +255,34 @@ function buildState() {
   }
 }
 
-async function mountRoute(page, state, calls, theme = "light") {
-  await page.addInitScript((t) => {
+async function mountRoute(page, state, calls, theme = "light", { mockSse = false } = {}) {
+  await page.addInitScript(({ t, enableSse }) => {
     localStorage.setItem("steve-lang", "zh-CN")
     localStorage.setItem("steve-onboarded", "1")
     localStorage.setItem("steve-theme", t)
-  }, theme)
+    if (enableSse) {
+      const sources = []
+      window.__mockSseSources = sources
+      window.__emitSse = (payload) => {
+        const data = JSON.stringify(payload)
+        for (const s of sources) s.onmessage?.({ data, lastEventId: "" })
+      }
+      window.EventSource = class MockEventSource {
+        constructor(url) {
+          this.url = url
+          this.readyState = 1
+          this.onopen = null
+          this.onmessage = null
+          this.onerror = null
+          sources.push(this)
+          queueMicrotask(() => this.onopen?.(new Event("open")))
+        }
+        addEventListener() {}
+        removeEventListener() {}
+        close() { this.readyState = 2 }
+      }
+    }
+  }, { t: theme, enableSse: mockSse })
 
   await page.route("**/*", async (route) => {
     const req = route.request(), u = new URL(req.url()), p = u.pathname
@@ -338,7 +363,10 @@ async function mountRoute(page, state, calls, theme = "light") {
     const wfMatch = /^\/api\/items\/([^/]+)\/workflow$/.exec(p)
     if (wfMatch) {
       const id = decodeURIComponent(wfMatch[1])
-      if (id === "ST-WF" && state.wfHold) await state.wfHold
+      if (id === "ST-WF") {
+        state.wfRequests += 1
+        if (state.wfHold) await state.wfHold
+      }
       return route.fulfill({
         json: id === "ST-WF" ? state.wfActive : id === "ST-WF-DONE" ? state.wfCompleted : { run: null },
       })
@@ -744,7 +772,7 @@ try {
     assert.ok(b1After.top > 300, `B1: auto-opening workbench must preserve scrollTop (got ${b1After.top})`)
     assert.equal(b1After.draft, "B1 保留草稿验证", "B1: auto-opening workbench must preserve composer draft")
 
-    // Workflow subtasks visible directly on parent item page (who, progress/result, click-through + child back-link)
+    // Workflow subtasks visible directly on parent item page (who, progress/result, waiting, queued, title legibility, live child SSE, click-through + child back-link)
     const wfSubtasks = page.locator('[data-wf-subtasks="wf_run_1"]')
     await wfSubtasks.waitFor()
     const wfSubtasksText = await wfSubtasks.innerText()
@@ -752,6 +780,24 @@ try {
     assert.ok(wfSubtasksText.includes("复核 Bot"), "parent item subtasks must show reviewer/qa bot name")
     assert.ok(wfSubtasksText.includes("已补齐有界退避 worker 与单元测试"), "completed subtask must show result summary")
     assert.ok(wfSubtasksText.includes("正在压测 1000 并发取消语义"), "running subtask must show live progress")
+    assert.ok(!wfSubtasksText.includes("计划 0/3"), "running child with 2/3 plan must never regress to 0/3")
+
+    // Waiting subtask shows 等待中 (not 执行中)
+    const waitRow = page.locator('[data-wf-subtask="c_wait"]')
+    await waitRow.waitFor()
+    assert.equal(await waitRow.getAttribute("data-wf-subtask-state"), "waiting")
+    const waitText = await waitRow.innerText()
+    assert.ok(waitText.includes("等待中"), `waiting row must display 等待中, got: ${waitText}`)
+    assert.ok(!waitText.includes("执行中"), `waiting row must not display 执行中, got: ${waitText}`)
+
+    // Queued subtask shows 排队中 at most once (not duplicated)
+    const queuedRowText = await page.locator('[data-wf-subtask="c_rev"]').innerText()
+    assert.equal(queuedRowText.split("排队中").length - 1, 1, `queued row must not repeat 排队中 twice: ${queuedRowText}`)
+
+    // At 1440px with workbench open, long subtask titles stay readable (not clipped to ~5 chars)
+    const implTitleBox = await page.locator('[data-wf-subtask="c_impl"] .ui-pac__name-text').boundingBox()
+    assert.ok(implTitleBox && implTitleBox.width >= 90, `subtask title should stay legible at 1440px with workbench open (width=${implTitleBox?.width})`)
+
     await page.locator('[data-wf-subtask-child="ST-42"]').click()
     await page.waitForFunction(() => location.hash.startsWith("#/items/ST-42"))
     await page.locator('[data-parent-item="ST-WF"]').waitFor()
@@ -759,6 +805,28 @@ try {
     await page.locator('[data-parent-item="ST-WF"]').click()
     await page.waitForFunction(() => location.hash.startsWith("#/items/ST-WF"))
     await page.locator('[data-wf-subtasks="wf_run_1"]').waitFor()
+
+    // Child-item SSE event triggers live /workflow refetch on the parent item page
+    const childSsePage = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 900 }, colorScheme: "light", reducedMotion: "reduce" })
+    childSsePage.setDefaultTimeout(10000)
+    childSsePage.on("pageerror", (e) => errors.push(`child-sse: ${e.message}`))
+    const sseState = buildState()
+    await mountRoute(childSsePage, sseState, calls, "light", { mockSse: true })
+    await childSsePage.goto(`${base}/#/items/ST-WF`)
+    await childSsePage.locator('[data-wf-subtask="c_test"]').waitFor()
+    const wfReqBefore = sseState.wfRequests
+    sseState.wfActive = structuredClone(sseState.wfActive)
+    sseState.wfActive.run.attempts[2].child_progress = "SSE 实时推进：第 3/3 项基准完成"
+    await childSsePage.evaluate(() => {
+      window.__emitSse({
+        type: "patch",
+        rev: 2,
+        ops: [{ type: "item", id: "ST-45" }],
+      })
+    })
+    await childSsePage.waitForFunction((prev) => document.body.innerText.includes("SSE 实时推进：第 3/3 项基准完成"), wfReqBefore)
+    assert.ok(sseState.wfRequests > wfReqBefore, "child item SSE event must refetch /api/items/ST-WF/workflow")
+    await childSsePage.close()
 
     // Completed workflow stays visible on parent item page even when workbench stays collapsed
     await page.goto(`${base}/#/items/ST-WF-DONE`)

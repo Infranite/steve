@@ -466,6 +466,9 @@ export default {
           failed: "Failed",
           cancelled: "Cancelled",
         },
+        subtaskStatus: {
+          waiting: "Waiting",
+        },
         metro: "Route map",
         loop: "Stage loop",
         budget: "Attempts {{used}}/{{limit}} · Script v{{ver}}",

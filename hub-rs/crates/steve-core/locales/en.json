@@ -14,6 +14,7 @@
   "core.thread.offer_blocked": "Proposal \"%{title}\" cannot be dispatched: %{reason}",
   "core.placement.no_candidates": "No enabled Bot can take this request in the selected scope.",
   "core.placement.outside_team": "This Bot is not an enabled member of the selected Team.",
+  "core.placement.excluded": "This Bot is excluded from reviewing work it performed or coordinated.",
   "core.placement.bot": "The Bot is disabled or is no longer in this workspace.",
   "core.placement.specialty": "The Bot does not have the required specialties.",
   "core.placement.no_bindings": "No bound execution Node is allowed by this Bot and Team.",

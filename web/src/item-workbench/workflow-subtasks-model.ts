@@ -1,11 +1,5 @@
 import type { ItemWorkflowAttempt, ItemWorkflowCall, ItemWorkflowRun } from "../gen/index.ts"
-import {
-  WORKFLOW_SUBTASK_DEFAULT_RUNNING_PROGRESS,
-  WORKFLOW_SUBTASK_MAX_PLAN_PROGRESS,
-  WORKFLOW_SUBTASK_MIN_PLAN_PROGRESS,
-  WORKFLOW_SUBTASK_SETTLED_FALLBACK_PROGRESS,
-  WORKFLOW_SUBTASK_TITLE_MAX_CHARS,
-} from "./constants.ts"
+import { WORKFLOW_SUBTASK_TITLE_MAX_CHARS } from "./constants.ts"
 
 export type WorkflowSubtaskStatus = "running" | "done" | "failed" | "waiting" | "queued" | "stopped"
 
@@ -26,6 +20,7 @@ export interface WorkflowSubtaskLabels {
   reviewRejected: string
   attemptRetry: (n: number) => string
   planProgress: (done: number, total: number) => string
+  waitingStatus: string
   callStatus: Record<ItemWorkflowCall["status"], string>
 }
 
@@ -39,7 +34,7 @@ export interface WorkflowSubtaskModel {
   model: string | null
   approach: string
   status: WorkflowSubtaskStatus
-  progress: number
+  progress: number | undefined
   stepText: string
   noteText: string
   durationMs: number | undefined
@@ -79,18 +74,13 @@ function deriveProgress(
   status: WorkflowSubtaskStatus,
   planDone: number | undefined,
   planTotal: number | undefined,
-): number {
+): number | undefined {
   if (status === "done") return 1
   if (status === "queued") return 0
-  if (status === "failed" || status === "stopped") return WORKFLOW_SUBTASK_SETTLED_FALLBACK_PROGRESS
-  if (planTotal && planTotal > 0) {
-    const ratio = (planDone ?? 0) / planTotal
-    return Math.max(
-      WORKFLOW_SUBTASK_MIN_PLAN_PROGRESS,
-      Math.min(WORKFLOW_SUBTASK_MAX_PLAN_PROGRESS, ratio),
-    )
+  if (planTotal !== undefined && planTotal > 0) {
+    return Math.max(0, Math.min(1, (planDone ?? 0) / planTotal))
   }
-  return WORKFLOW_SUBTASK_DEFAULT_RUNNING_PROGRESS
+  return undefined
 }
 
 /** Map `ItemWorkflowRun` calls + attempts + live child item snapshots into uniform subtask rows. */
@@ -127,15 +117,16 @@ export function buildWorkflowSubtaskModels(
     const retryLabel = atts.length > 1 ? labels.attemptRetry(atts.length) : null
     const approach = [whoLabel, phaseLabel, retryLabel].filter(Boolean).join(" · ")
 
-    const rawPlanTotal =
-      liveChild?.planTotal && liveChild.planTotal > 0
-        ? liveChild.planTotal
-        : latest?.child_plan_total && latest.child_plan_total > 0
-          ? latest.child_plan_total
-          : undefined
+    const hasLivePlan = liveChild?.planTotal !== undefined && liveChild.planTotal > 0
+    const hasSnapPlan = latest?.child_plan_total !== undefined && latest.child_plan_total > 0
+    const rawPlanTotal = hasLivePlan
+      ? liveChild.planTotal
+      : hasSnapPlan
+        ? latest.child_plan_total
+        : undefined
     const rawPlanDone =
       rawPlanTotal !== undefined
-        ? (liveChild?.planDone ?? latest?.child_plan_done ?? 0)
+        ? (hasLivePlan ? liveChild?.planDone : latest?.child_plan_done) ?? 0
         : undefined
 
     const status = deriveStatus(call, latest, liveChild)
@@ -149,6 +140,7 @@ export function buildWorkflowSubtaskModels(
         : undefined
     const stepText = progressSummary || planSummary || call.prompt_preview
 
+    const statusLabel = status === "waiting" ? labels.waitingStatus : labels.callStatus[call.status]
     let noteText: string
     if (call.status === "failed") {
       noteText =
@@ -160,12 +152,14 @@ export function buildWorkflowSubtaskModels(
       const verdict = call.review_approved ? labels.reviewApproved : labels.reviewRejected
       const summary = call.result_preview?.trim()
       noteText = summary ? `${verdict} · ${summary}` : verdict
+    } else if (call.status === "queued") {
+      noteText = call.prompt_preview?.trim() || planSummary || ""
     } else {
       noteText =
         call.result_preview?.trim() ||
         progressSummary ||
         planSummary ||
-        labels.callStatus[call.status]
+        (status === "waiting" ? call.prompt_preview?.trim() || statusLabel : statusLabel)
     }
 
     const durationMs = latest

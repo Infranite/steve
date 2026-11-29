@@ -4,11 +4,12 @@
 mod common;
 
 use common::fresh;
-use steve_store::StoreError;
 use steve_store::workflow_runs::{
-    NewWfAttempt, NewWfCall, ReviewGateFailure, ReviewGateVerdict, WfAttemptStatus, WfCallStatus,
-    WfChildOutcome, WfGitFingerprint, WfPauseReason, WfRunStatus, WorkflowRuns,
+    DEFERRED_WF_WAKEUP_SCOPE, DeferredWfWakeup, NewWfAttempt, NewWfCall, ReviewGateFailure,
+    ReviewGateVerdict, WfAttemptStatus, WfCallStatus, WfChildOutcome, WfGitFingerprint,
+    WfPauseReason, WfRunStatus, WorkflowRuns,
 };
+use steve_store::{NewBot, NewItem, StoreError, WS};
 
 #[test]
 fn enforces_single_active_and_single_succeeded_attempt_unique_indexes() {
@@ -781,4 +782,260 @@ fn review_12_typed_child_outcome_and_pause_reason_reject_unknown_strings() {
     assert!(WfPauseReason::InfrastructureFault.is_owner_gated());
     assert!(!WfPauseReason::CoordinatorPaused.is_owner_gated());
     assert!("unknown_reason".parse::<WfPauseReason>().is_err());
+}
+
+#[test]
+fn parent_item_bot_is_excluded_from_independent_review_gate() {
+    let t = fresh();
+    for id in ["bot-parent", "bot-worker", "bot-reviewer"] {
+        t.store
+            .bots()
+            .seed(
+                id,
+                false,
+                &NewBot {
+                    name: id.into(),
+                    harness: "fixture".into(),
+                    ..Default::default()
+                },
+                WS,
+            )
+            .unwrap();
+    }
+    let parent = t
+        .store
+        .items()
+        .create(
+            WS,
+            &NewItem {
+                title: "Parent item".into(),
+                goal: "Split work and verify independent review".into(),
+                bot_id: "bot-parent".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+    let (run_id, _rev_call_id) = t
+        .store
+        .write(|w| {
+            let mut repo = WorkflowRuns(w);
+            let run = repo.create_run(WS, &parent.id, 1, 1, "v1", "sha-parent", Some("sess-p"))?;
+            let (work, _) = repo.ensure_call(&NewWfCall {
+                run_id: &run.id,
+                workspace_id: WS,
+                identity_hash: "h-work",
+                phase: Some("work"),
+                title: Some("Work"),
+                prompt: "Do work on bot-worker",
+                options_canonical_json: "{}",
+                schema_json: None,
+                occurrence: 1,
+                is_review: false,
+                mutex_key: None,
+            })?;
+            repo.create_attempt(&NewWfAttempt {
+                call_id: &work.id,
+                run_id: &run.id,
+                parent_item_id: &parent.id,
+                parent_cycle: 1,
+                attempt_no: 1,
+                child_item_id: Some("child-work-parent-excl"),
+                bot_id: Some("bot-worker"),
+                placement_id: None,
+                harness: None,
+                model: None,
+                status: WfAttemptStatus::Dispatched,
+                dispatched_at_revision: 1,
+                error_code: None,
+                error_message: None,
+            })?;
+            repo.stage_attempt_closing("child-work-parent-excl", 1, r#"{"summary":"done"}"#, "[]")?;
+            repo.finalize_attempt(
+                "child-work-parent-excl",
+                1,
+                WfChildOutcome::Completed,
+                None,
+                None,
+            )?;
+
+            let rev = repo.get_run(&run.id)?.unwrap().run_revision;
+            let (review, _) = repo.ensure_call(&NewWfCall {
+                run_id: &run.id,
+                workspace_id: WS,
+                identity_hash: "h-rev",
+                phase: Some("review"),
+                title: Some("Review"),
+                prompt: "Review",
+                options_canonical_json: r#"{"review":true}"#,
+                schema_json: None,
+                occurrence: 1,
+                is_review: true,
+                mutex_key: None,
+            })?;
+            repo.create_attempt(&NewWfAttempt {
+                call_id: &review.id,
+                run_id: &run.id,
+                parent_item_id: &parent.id,
+                parent_cycle: 1,
+                attempt_no: 1,
+                child_item_id: Some("child-rev-parent-bot"),
+                bot_id: Some("bot-parent"),
+                placement_id: None,
+                harness: None,
+                model: None,
+                status: WfAttemptStatus::Dispatched,
+                dispatched_at_revision: rev + 1,
+                error_code: None,
+                error_message: None,
+            })?;
+            repo.stage_attempt_closing(
+                "child-rev-parent-bot",
+                1,
+                r#"{"approved":true,"summary":"self approved"}"#,
+                "[]",
+            )?;
+            repo.finalize_attempt(
+                "child-rev-parent-bot",
+                1,
+                WfChildOutcome::Completed,
+                None,
+                None,
+            )?;
+            Ok::<_, StoreError>((run.id, review.id))
+        })
+        .unwrap();
+
+    let excluded = t
+        .store
+        .read(|r| WorkflowRuns(r).independent_review_excluded_bots(&parent.id, 1))
+        .unwrap();
+    assert_eq!(
+        excluded,
+        vec!["bot-parent".to_owned(), "bot-worker".to_owned()]
+    );
+
+    // Rule 1 rejects a review executed by the parent item's own Bot even though work ran on bot-worker.
+    let blocked = t
+        .store
+        .read(|r| WorkflowRuns(r).verify_independent_review(&run_id))
+        .unwrap();
+    assert_eq!(
+        blocked,
+        ReviewGateVerdict::Blocked {
+            reason: ReviewGateFailure::SameBotAsWorker {
+                bot_id: "bot-parent".into(),
+            },
+        }
+    );
+
+    // Re-running review in a fresh review call on a third Bot satisfies independent review.
+    let rev2_call_id = t
+        .store
+        .write(|w| {
+            let mut repo = WorkflowRuns(w);
+            let rev = repo.get_run(&run_id)?.unwrap().run_revision;
+            let (review2, _) = repo.ensure_call(&NewWfCall {
+                run_id: &run_id,
+                workspace_id: WS,
+                identity_hash: "h-rev-2",
+                phase: Some("review"),
+                title: Some("Review 2"),
+                prompt: "Review by 3rd bot",
+                options_canonical_json: r#"{"review":true}"#,
+                schema_json: None,
+                occurrence: 2,
+                is_review: true,
+                mutex_key: None,
+            })?;
+            repo.create_attempt(&NewWfAttempt {
+                call_id: &review2.id,
+                run_id: &run_id,
+                parent_item_id: &parent.id,
+                parent_cycle: 1,
+                attempt_no: 1,
+                child_item_id: Some("child-rev-third-bot"),
+                bot_id: Some("bot-reviewer"),
+                placement_id: None,
+                harness: None,
+                model: None,
+                status: WfAttemptStatus::Dispatched,
+                dispatched_at_revision: rev + 1,
+                error_code: None,
+                error_message: None,
+            })?;
+            repo.stage_attempt_closing(
+                "child-rev-third-bot",
+                1,
+                r#"{"approved":true,"summary":"verified by 3rd bot"}"#,
+                "[]",
+            )?;
+            repo.finalize_attempt(
+                "child-rev-third-bot",
+                1,
+                WfChildOutcome::Completed,
+                None,
+                None,
+            )?;
+            Ok::<_, StoreError>(review2.id)
+        })
+        .unwrap();
+
+    assert_eq!(
+        t.store
+            .read(|r| WorkflowRuns(r).verify_independent_review(&run_id))
+            .unwrap(),
+        ReviewGateVerdict::Verified {
+            review_call_id: rev2_call_id,
+        }
+    );
+}
+
+#[test]
+fn deferred_workflow_wakeup_round_trips_and_stays_out_of_workspace_settings() {
+    let t = fresh();
+    let payload1 = DeferredWfWakeup {
+        timeline_note: "脚本工作流已完成".into(),
+        prompt: "first prompt".into(),
+    };
+    let payload2 = DeferredWfWakeup {
+        timeline_note: "主人要求修改工作流脚本".into(),
+        prompt: "latest prompt".into(),
+    };
+
+    t.store
+        .write(|w| {
+            let mut repo = WorkflowRuns(w);
+            repo.stage_deferred_wakeup("ST-99", 1, &payload1)?;
+            repo.stage_deferred_wakeup("ST-99", 1, &payload2)
+        })
+        .unwrap();
+
+    // Never leaks into normal workspace settings map or wrong cycle.
+    let ws_settings = t.store.settings().all(WS).unwrap();
+    assert!(
+        !ws_settings.keys().any(|k| k.contains("ST-99")),
+        "deferred wakeup leaked into workspace settings: {ws_settings:?}"
+    );
+    assert!(!DEFERRED_WF_WAKEUP_SCOPE.is_empty());
+
+    assert_eq!(
+        t.store
+            .write(|w| WorkflowRuns(w).take_deferred_wakeup("ST-99", 2))
+            .unwrap(),
+        None
+    );
+
+    let taken = t
+        .store
+        .write(|w| WorkflowRuns(w).take_deferred_wakeup("ST-99", 1))
+        .unwrap();
+    assert_eq!(taken, Some(payload2));
+    assert_eq!(
+        t.store
+            .write(|w| WorkflowRuns(w).take_deferred_wakeup("ST-99", 1))
+            .unwrap(),
+        None
+    );
 }

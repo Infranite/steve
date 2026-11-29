@@ -5,4 +5,4 @@ import type { ItemWorkflowAttemptStatus } from "./ItemWorkflowAttemptStatus";
 /**
  * Read projection of one execution attempt for a workflow call.
  */
-export type ItemWorkflowAttempt = { id: string, call_id: string, attempt_no: number, child_item_id?: string, child_title?: string, child_status?: string, child_progress?: string, child_plan_done?: number, child_plan_total?: number, bot_id?: string, harness?: string, model?: string, status: ItemWorkflowAttemptStatus, error_code?: string, error_message?: string, created_at: number, settled_at?: number, };
+export type ItemWorkflowAttempt = { id: string, call_id: string, attempt_no: number, child_item_id?: string, child_title?: string, child_progress?: string, child_plan_done?: number, child_plan_total?: number, bot_id?: string, harness?: string, model?: string, status: ItemWorkflowAttemptStatus, error_code?: string, error_message?: string, created_at: number, settled_at?: number, };

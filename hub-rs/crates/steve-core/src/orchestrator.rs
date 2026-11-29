@@ -1499,12 +1499,11 @@ impl Tx<'_> {
         ].map(String::from));
         if !is_wf_child {
             lines.extend([
-                "- steve_workflow_run: split multi-part items into tracked child items instead of doing everything in one session.",
-                "  When to split: work has multiple independent parallel parts (e.g. separate modules, parallel research topics) or sequential stages (research -> implementation -> independent review).",
-                "  When NOT to split: small edits, single-step tasks, tightly coupled edits to the same files, pure Q&A, or quick local read-only lookups (keep harness subagents for lightweight local exploration).",
-                "  How to use (QuickJS ES module `export default async function ()`): `agent(prompt, options?)` spawns a child item and returns its delivered JSON `result` (`options`: `{title,bot,specialties,tags,team,node,node_tag,project,review,schema,mutex_key,phase}`); `all([()=>..., ()=>...])` runs thunks in parallel; `race([()=>..., ()=>...])` takes the first winner and cancels losers; `phase(name, ()=>...)` groups calls into a stage (also `state`, `log(msg)`). Always pass thunk functions `() => agent(...)` to `all`/`race`.",
-                "  Review & lifecycle: after work calls settle, await one `{ review: true }` call (omit `bot` to auto-pick an independent reviewer Bot, or name a different Bot; it must deliver `result.approved`). After `action:\"submit\"` returns `status:\"running\"`, end your turn without calling `steve_deliver`; Steve wakes this session automatically when the workflow finishes (use `action:\"get\"|\"pause\"|\"resume\"|\"cancel\"|\"retry\"` to inspect or steer).",
-                "  Minimal example:\n  export default async function () {\n    const [a, b] = await phase(\"work\", () => all([\n      () => agent(\"Complete part A and deliver JSON {summary}\", { title: \"Part A\" }),\n      () => agent(\"Complete part B and deliver JSON {summary}\", { title: \"Part B\" }),\n    ]));\n    const rev = await phase(\"review\", () => agent(`Review outputs: ${JSON.stringify({ a, b })}`, { title: \"Independent review\", review: true }));\n    return { a, b, approved: rev.approved };\n  }",
+                "- steve_workflow_run: split multi-part items into tracked child items instead of one session.",
+                "  When to split: parallel modules/topics or stages (research -> work -> review). When NOT: small single-step edits, same-file coupled changes, Q&A, or quick local lookups.",
+                "  API (QuickJS ES module `export default async function ()`): `agent(prompt, options?)` (`options`: `{title,bot,specialties,tags,team,node,node_tag,project,review,schema,mutex_key,phase}`); pass thunks `() => agent(...)` to `all([...])` / `race([...])`; `phase(name, fn)`, `state`, `log(msg)`.",
+                "  Review & lifecycle: after work calls settle, await one `{ review: true }` call (omitting `bot` excludes parent and worker Bots; must return `{approved,summary}`). On `submit` -> `running`, end your turn (Steve wakes you on completion); `cancel` keeps `steve_deliver` blocked until a new script completes or the owner grants single-session. Inspect/steer: `get|pause|resume|cancel|retry`.",
+                "  Minimal example:\n  export default async function () {\n    const [a, b] = await phase(\"work\", () => all([\n      () => agent(\"Complete part A and deliver JSON {summary,branch,commit}\", { title: \"Part A\" }),\n      () => agent(\"Complete part B and deliver JSON {summary,branch,commit}\", { title: \"Part B\" }),\n    ]));\n    const rev = await phase(\"review\", () => agent(`Review branches/commits and outputs: ${JSON.stringify({ a, b })}`, { title: \"Independent review\", review: true }));\n    return { summary: \"Integrated parts A & B\", a, b, approved: rev.approved };\n  }",
             ].map(String::from));
         }
         let proof = self.proof_line(item)?;
@@ -1517,7 +1516,11 @@ impl Tx<'_> {
         }
         /* what the item's own goal asks to be shown before it closes (ST-57) */
         lines.extend(proof);
-        lines.push("Do the work yourself; do not stop to ask for confirmation you don't need. Reply to the user in Chinese.".into());
+        if is_wf_child {
+            lines.push("Do the work yourself; do not stop to ask for confirmation you don't need. Reply to the user in Chinese.".into());
+        } else {
+            lines.push("Complete the task autonomously (using steve_workflow_run for multi-part work when appropriate); do not stop to ask for confirmation you don't need. Reply to the user in Chinese.".into());
+        }
         lines.retain(|l| !l.is_empty());
         Ok(lines.join("\n"))
     }
@@ -2216,7 +2219,7 @@ impl Tx<'_> {
                             let item = self.item(&wait.item_id)?;
                             let (team, _goal, _tags, required_nodes) =
                                 Self::item_placement_inputs(w, &db, &item)?;
-                            let (wf_node, _, _) =
+                            let (wf_node, _, wf_excluded_bots) =
                                 Self::wf_child_dispatch_constraints_in(w, &item.id)?;
                             let req_node = wait.constraints.required_node.clone().or(wf_node);
                             let project_opt = Some(item.project_id.clone());
@@ -2234,7 +2237,7 @@ impl Tx<'_> {
                                     required_specialties: &[],
                                     node: req_node.as_deref(),
                                     required_nodes: required_nodes.as_deref(),
-                                    excluded_bots: &[],
+                                    excluded_bots: &wf_excluded_bots,
                                     allow_main: true,
                                 },
                                 default_model,
@@ -2331,7 +2334,7 @@ impl Tx<'_> {
                             let item = self.item(&wait.item_id)?;
                             let (team, _goal, _tags, required_nodes) =
                                 Self::item_placement_inputs(w, &db, &item)?;
-                            let (wf_node, _, _) =
+                            let (wf_node, _, wf_excluded_bots) =
                                 Self::wf_child_dispatch_constraints_in(w, &item.id)?;
                             let req_node = wait.constraints.required_node.clone().or(wf_node);
                             let project_opt = Some(item.project_id.clone());
@@ -2349,7 +2352,7 @@ impl Tx<'_> {
                                     required_specialties: &[],
                                     node: req_node.as_deref(),
                                     required_nodes: required_nodes.as_deref(),
-                                    excluded_bots: &[],
+                                    excluded_bots: &wf_excluded_bots,
                                     allow_main: false,
                                 },
                                 default_model,
@@ -2589,7 +2592,7 @@ impl Tx<'_> {
                             let item = self.item(&wait.item_id)?;
                             let (team, _goal, _tags, required_nodes) =
                                 Self::item_placement_inputs(w, &db, &item)?;
-                            let (wf_node, _, _) =
+                            let (wf_node, _, wf_excluded_bots) =
                                 Self::wf_child_dispatch_constraints_in(w, &item.id)?;
                             let req_node = wait.constraints.required_node.clone().or(wf_node);
                             let project_opt = Some(item.project_id.clone());
@@ -2607,7 +2610,7 @@ impl Tx<'_> {
                                     required_specialties: &[],
                                     node: req_node.as_deref(),
                                     required_nodes: required_nodes.as_deref(),
-                                    excluded_bots: &[],
+                                    excluded_bots: &wf_excluded_bots,
                                     allow_main: true,
                                 },
                                 default_model,
@@ -4504,7 +4507,7 @@ impl Tx<'_> {
     ) -> Result<()> {
         let To::Decision { live, item } = to;
         let store = self.db().store().clone();
-        let (wake, expired) = store.write::<_, CoreError>(|w| {
+        let (wake, expired, effective_prompt) = store.write::<_, CoreError>(|w| {
             if let Some(steve_store::DecisionSource::TurnInput { attempt, .. }) = &d.source_revision
                 && let Some(session) = &d.session_id
                 && let Some(turn) = store.sessions().turn_of_attempt(attempt)?
@@ -4520,9 +4523,10 @@ impl Tx<'_> {
                     None,
                     None,
                 )?;
-                return Ok((ConversationWake::None, true));
+                return Ok((ConversationWake::None, true, prompt.to_owned()));
             }
             settle_answer_in(w, d, cx, result, DecisionChange::Resolve, None, delegated)?;
+            let mut effective_prompt = prompt.to_owned();
             if let Some(item) = item {
                 self.answer_line(item, cx.actor, line, d.session_id.as_deref())?;
                 if d.kind == "accept" && cx.choice == "rework" {
@@ -4531,9 +4535,19 @@ impl Tx<'_> {
                         crate::cycle::void::REWORK,
                         "验收没有通过，返工",
                     )?;
+                } else if d.kind != "accept"
+                    && let Some(item_row) = self.db().item(item)?
+                    && let Some(deferred) =
+                        Self::take_deferred_wf_wakeup_in(w, item, item_row.cycle)?
+                {
+                    effective_prompt = format!("{effective_prompt}\n\n{}", deferred.prompt);
                 }
             }
-            Ok((self.stage_conversation_reply(w, to, prompt)?, false))
+            Ok((
+                self.stage_conversation_reply(w, to, &effective_prompt)?,
+                false,
+                effective_prompt,
+            ))
         })?;
         if expired && delegated.is_some() {
             return Err(CoreError::Status(
@@ -4541,7 +4555,7 @@ impl Tx<'_> {
                 steve_i18n::t!("core.decision.handled"),
             ));
         }
-        self.wake_conversation(wake, prompt)
+        self.wake_conversation(wake, &effective_prompt)
     }
 
     /// The timeline line of the user's own answer.
@@ -4943,7 +4957,7 @@ impl Tx<'_> {
                         Some(s) => js_head(&self.last_agent_text(&s.id)?, 600).to_string(),
                         None => String::new(),
                     };
-                    store.write::<_, CoreError>(|w| {
+                    let deferred = store.write::<_, CoreError>(|w| {
                         settle_answer_in(
                             w,
                             &d,
@@ -4954,6 +4968,7 @@ impl Tx<'_> {
                             delegated,
                         )?;
                         self.answer_line(&i, actor, &line, d.session_id.as_deref())?;
+                        let deferred = Self::take_deferred_wf_wakeup_in(w, &i, i0.cycle)?;
                         self.db().item_patch(
                             &i,
                             patch![project_id: p.id.as_str(), cwd: Value::Null, branch: Value::Null],
@@ -4968,14 +4983,22 @@ impl Tx<'_> {
                         if let Some(s) = &s {
                             self.db().session_patch(&s.id, patch![status: "ended"])?;
                         }
-                        Ok(())
+                        Ok(deferred)
                     })?;
                     if let Some(s) = &s
                         && let Some(Released::Pending(op)) = self.release_logged(&s.id)
                     {
                         self.st.handoffs.insert(i.clone(), op);
                     }
-                    self.start_or_fail(&i, Some(&format!("用户把这个事项关联到了项目 {}。上一个会话的最后进展：{last}\n在这个项目里继续。", p.name)), None)?;
+                    let mut start_prompt = format!(
+                        "用户把这个事项关联到了项目 {}。上一个会话的最后进展：{last}\n在这个项目里继续。",
+                        p.name
+                    );
+                    if let Some(deferred) = deferred {
+                        start_prompt.push_str("\n\n");
+                        start_prompt.push_str(&deferred.prompt);
+                    }
+                    self.start_or_fail(&i, Some(&start_prompt), None)?;
                 } else {
                     self.settle_conversation_answer_in(
                         &d,
@@ -5061,7 +5084,7 @@ impl Tx<'_> {
                 let i = iid()?;
                 let before = self.item(&i)?;
                 if choice == "yes" {
-                    let flush_sid = store.write::<_, CoreError>(|w| {
+                    let (flush_sid, deferred_prompt) = store.write::<_, CoreError>(|w| {
                         settle_answer(
                             w,
                             &d,
@@ -5071,12 +5094,17 @@ impl Tx<'_> {
                             None,
                         )?;
                         self.answer_line(&i, actor, "同意开始", None)?;
+                        let deferred = Self::take_deferred_wf_wakeup_in(w, &i, before.cycle)?;
                         if let Some(a) = self.active_session(&i)? {
-                            self.rt()
-                                .stage_decision_prompt(w, &a.id, "用户同意了，开始做。")?;
-                            Ok(Some(a.id))
+                            let mut prompt = "用户同意了，开始做。".to_owned();
+                            if let Some(d) = deferred {
+                                prompt.push_str("\n\n");
+                                prompt.push_str(&d.prompt);
+                            }
+                            self.rt().stage_decision_prompt(w, &a.id, &prompt)?;
+                            Ok((Some(a.id), None))
                         } else {
-                            Ok(None)
+                            Ok((None, deferred.map(|d| d.prompt)))
                         }
                     })?;
                     match flush_sid {
@@ -5087,11 +5115,23 @@ impl Tx<'_> {
                             let ws = before.workspace_id.as_str();
                             let (placed, dispatching, deferred_by_setting, blocked) =
                                 store.write::<_, CoreError>(|w| {
+                                    if let Some(ref p) = deferred_prompt {
+                                        steve_store::item_repo::add_timeline(
+                                            w,
+                                            &i,
+                                            p,
+                                            steve_store::now(),
+                                        )?;
+                                    }
                                     let (team, _goal, _tags, required_nodes) =
                                         Self::item_placement_inputs(w, &db, &before)?;
+                                    let (wf_node, wf_specialties, wf_excluded_bots) =
+                                        Self::wf_child_dispatch_constraints_in(w, &i)?;
                                     let project_opt = Some(before.project_id.clone());
-                                    let constraints =
+                                    let mut constraints =
                                         steve_store::bot_dispatch::DispatchConstraints::default();
+                                    constraints.required_node = wf_node;
+                                    constraints.required_specialties = wf_specialties;
                                     let req = crate::placement::DispatchRequest {
                                         workspace: ws,
                                         bot: None,
@@ -5103,7 +5143,7 @@ impl Tx<'_> {
                                         required_specialties: &constraints.required_specialties,
                                         node: constraints.required_node.as_deref(),
                                         required_nodes: required_nodes.as_deref(),
-                                        excluded_bots: &[],
+                                        excluded_bots: &wf_excluded_bots,
                                         allow_main: false,
                                     };
                                     match self.plan_auto_dispatch_in(w, &req)? {
@@ -6208,6 +6248,10 @@ impl Tx<'_> {
         };
         /* refused before the old session is stopped: a Bot that could not run it does not take it */
         self.rt().can_run(id, &b.id, &b.harness)?;
+        let (_, _, wf_excluded_bots) = self
+            .db()
+            .store()
+            .read(|r| Self::wf_child_dispatch_constraints_in(r, id))?;
         if i.bot_id.is_none() {
             let db = self.db().clone();
             let ws = i.workspace_id.as_str();
@@ -6233,7 +6277,7 @@ impl Tx<'_> {
                         required_specialties: &[],
                         node: req_node.as_deref(),
                         required_nodes: required_nodes.as_deref(),
-                        excluded_bots: &[],
+                        excluded_bots: &wf_excluded_bots,
                         allow_main: true,
                     },
                     default_model,
@@ -6270,6 +6314,15 @@ impl Tx<'_> {
                 recover_quiet(self.db(), id);
             }
             return self.item(id);
+        }
+        if wf_excluded_bots.iter().any(|ex| ex == &b.id) {
+            return Err(CoreError::Placement(steve_types::PlacementBlocked {
+                reason: steve_types::PlacementRejection::Excluded,
+                rejected: vec![steve_types::PlacementBlocker {
+                    bot: Some(b.id.into()),
+                    reason: steve_types::PlacementRejection::Excluded,
+                }],
+            }));
         }
         let s = self.active_session(id)?;
         let handoff = match &s {

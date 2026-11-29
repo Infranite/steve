@@ -67,6 +67,7 @@ struct RtState {
     cancelled: Vec<String>,
     prompts: Vec<(String, String)>,
     placement_rejections: HashMap<String, PlacementRejection>,
+    fail_stage_sessions: HashSet<String>,
 }
 
 struct TestRuntime {
@@ -237,6 +238,25 @@ impl AgentRuntime for TestRuntime {
 
     fn release(&self, _: &str) -> steve_core::Result<Released> {
         Ok(Released::Gone)
+    }
+
+    fn stage_decision_prompt(
+        &self,
+        _w: &mut steve_store::W<'_>,
+        session_id: &str,
+        text: &str,
+    ) -> steve_core::Result<()> {
+        if self
+            .st
+            .lock()
+            .unwrap()
+            .fail_stage_sessions
+            .contains(session_id)
+        {
+            return Err(steve_core::CoreError::Msg("injected_stage_fail".into()));
+        }
+        self.prompt(session_id, text, "steve", &[])?;
+        Ok(())
     }
 
     fn answer_permission(&self, _: PermissionAnswer<'_>) -> steve_core::Result<Answered> {
@@ -596,6 +616,36 @@ impl Env {
         executor: Arc<dyn WorkflowStepExecutor>,
         wire_local_git: bool,
     ) -> Self {
+        Self::attach_with_models(
+            dir,
+            home,
+            store,
+            executor,
+            Arc::new(NoModels),
+            wire_local_git,
+        )
+    }
+
+    fn new_with_models(models: Arc<dyn ModelGateway>) -> Self {
+        let env = Self::new(false);
+        Self::attach_with_models(
+            env.dir,
+            env.mcp.home,
+            env.store,
+            Arc::new(InProcessJsExecutor),
+            models,
+            true,
+        )
+    }
+
+    fn attach_with_models(
+        dir: tempfile::TempDir,
+        home: PathBuf,
+        store: Store,
+        executor: Arc<dyn WorkflowStepExecutor>,
+        models: Arc<dyn ModelGateway>,
+        wire_local_git: bool,
+    ) -> Self {
         let rt = Arc::new(TestRuntime::new(store.clone()));
         let cfg = CoreConfig::for_home(&home);
         std::fs::create_dir_all(&cfg.scratch).unwrap();
@@ -603,7 +653,7 @@ impl Env {
         let core = Core::new(
             steve_core::repo::Db::new(store.clone()),
             rt.clone(),
-            Arc::new(NoModels),
+            models,
             cfg,
         );
         if wire_local_git {
@@ -3755,4 +3805,1082 @@ async fn review_13_workflow_decision_single_session_and_cancel_wake_parent() {
         coord2.id,
         p2
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rework_01_cancel_wakeup_explains_block_and_retry_on_terminal_returns_409() {
+    let env = Env::new(false);
+
+    // 1. Cancel wake-up prompt does not claim direct delivery succeeds, and steve_deliver stays blocked.
+    let (parent1, coord1) = env.create_parent(None);
+    let script1 = r#"
+        export default async function () {
+            return await agent("work without review", { bot: "coder" });
+        }
+    "#;
+    let snap1 = env
+        .wf_tool(&coord1, json!({ "action": "submit", "script": script1 }))
+        .await
+        .unwrap();
+    let run1 = snap1["run"]["id"].as_str().unwrap().to_owned();
+    let child1 = snap1["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    env.deliver_child(&child1, json!({ "ok": true })).await;
+    env.wait_for_run_status(&run1, WfRunStatus::Paused).await;
+
+    let dec1 = env
+        .store
+        .decisions()
+        .of_item(&parent1)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == WF_RUN_SUBJECT && d.status == DecisionStatus::Open)
+        .expect("open workflow decision");
+    let before = env.rt.st.lock().unwrap().prompts.len();
+    env.core
+        .decision_command(
+            &env.owner(),
+            &dec1.id,
+            Some(dec1.revision),
+            DecisionCommand::Resolve {
+                choice: "cancel".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    let cancel_prompts: Vec<String> = env.rt.st.lock().unwrap().prompts[before..]
+        .iter()
+        .filter(|(sid, _)| sid == &coord1.id)
+        .map(|(_, t)| t.clone())
+        .collect();
+    assert!(
+        cancel_prompts
+            .iter()
+            .any(|p| p.contains("wf_run_cancelled") || p.contains("已取消而被拦截")),
+        "Cancel wake-up must explain delivery stays blocked until resubmitted or overridden: {cancel_prompts:?}"
+    );
+    assert!(
+        !cancel_prompts
+            .iter()
+            .any(|p| p.contains("可直接在本会话继续完成并交付")),
+        "Cancel wake-up must not falsely tell parent it can deliver directly: {cancel_prompts:?}"
+    );
+    let deliver_err = env
+        .mcp
+        .deliver(
+            &coord1,
+            "try after cancel".into(),
+            vec![],
+            vec![],
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        deliver_err.to_string().contains("wf_run_cancelled"),
+        "delivery after cancel must fail with wf_run_cancelled, got: {deliver_err}"
+    );
+
+    // 2. Catching a failed call and completing with verified review -> action:"retry" returns 409 wf_run_terminal.
+    let (_parent2, coord2) = env.create_parent(None);
+    let script2 = r#"
+        export default async function () {
+            try {
+                await agent("flaky step", { bot: "coder", title: "Flaky" });
+            } catch (_err) {
+                const ok = await agent("fallback step", { bot: "coder", title: "Fallback" });
+                const rev = await agent("review fallback", { title: "Review", review: true });
+                return { ok, approved: rev.approved, summary: "Recovered" };
+            }
+            return { summary: "unexpected" };
+        }
+    "#;
+    let snap2 = env
+        .wf_tool(&coord2, json!({ "action": "submit", "script": script2 }))
+        .await
+        .unwrap();
+    let run2 = snap2["run"]["id"].as_str().unwrap().to_owned();
+    let flaky_call_id = snap2["calls"][0]["id"].as_str().unwrap().to_owned();
+    let flaky_child = snap2["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    env.fail_child(&flaky_child, "intentional failure").await;
+    env.wait_for_dispatched_count(&run2, 2).await;
+
+    let attempts2 = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run2))
+        .unwrap();
+    let fallback_child = attempts2[1].child_item_id.as_deref().unwrap().to_owned();
+    env.deliver_child(&fallback_child, json!({ "ok": true }))
+        .await;
+    env.wait_for_dispatched_count(&run2, 3).await;
+
+    let attempts3 = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run2))
+        .unwrap();
+    let review_child = attempts3[2].child_item_id.as_deref().unwrap().to_owned();
+    env.deliver_child(
+        &review_child,
+        json!({ "approved": true, "summary": "Verified fallback" }),
+    )
+    .await;
+    env.wait_for_run_status(&run2, WfRunStatus::Completed).await;
+
+    let retry_err = env
+        .wf_tool(
+            &coord2,
+            json!({ "action": "retry", "call_id": flaky_call_id }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(retry_err, steve_core::CoreError::Status(409, ref m) if m.contains("wf_run_terminal")),
+        "retry on terminal run must fail with 409 wf_run_terminal, got: {retry_err:?}"
+    );
+    let call_after = env
+        .store
+        .read(|r| WorkflowRuns(r).get_call(&flaky_call_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(call_after.status, WfCallStatus::Failed);
+    env.core
+        .tool_deliver(&coord2, "Delivered after verified workflow", &[], &[], &[])
+        .expect("parent delivery must remain unblocked after rejected terminal retry");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rework_02_wakeup_defers_for_open_owner_question_and_skips_archived_or_closing() {
+    let env = Env::new(false);
+
+    // 1. Open steve_ask question while workflow is running -> completion defers wakeup without expiring steve_ask,
+    //    then answering steve_ask delivers BOTH answer + completion wakeup in one turn.
+    let (parent_ask, coord_ask) = env.create_parent(None);
+    let script = r#"
+        export default async function () {
+            const w = await agent("work", { bot: "coder", title: "Work" });
+            const r = await agent("review", { title: "Review", review: true });
+            return { w, approved: r.approved, summary: "Done cleanly" };
+        }
+    "#;
+    let snap = env
+        .wf_tool(&coord_ask, json!({ "action": "submit", "script": script }))
+        .await
+        .unwrap();
+    let run_id = snap["run"]["id"].as_str().unwrap().to_owned();
+    let work_child = snap["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    env.core
+        .tool_ask(
+            &coord_ask,
+            "Need owner preference on formatting?",
+            &["Option A".into(), "Option B".into()],
+        )
+        .unwrap();
+    let ask_dec = env
+        .store
+        .decisions()
+        .of_item(&parent_ask)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.kind == "ask" && d.status == DecisionStatus::Open)
+        .expect("open steve_ask decision");
+
+    env.deliver_child(&work_child, json!({ "ok": true })).await;
+    env.wait_for_dispatched_count(&run_id, 2).await;
+    let rev_child = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run_id))
+        .unwrap()[1]
+        .child_item_id
+        .clone()
+        .unwrap();
+
+    let prompts_before_complete = env.rt.st.lock().unwrap().prompts.len();
+    env.deliver_child(&rev_child, json!({ "approved": true, "summary": "OK" }))
+        .await;
+    env.wait_for_run_status(&run_id, WfRunStatus::Completed)
+        .await;
+
+    let prompts_during_ask: Vec<String> = env.rt.st.lock().unwrap().prompts
+        [prompts_before_complete..]
+        .iter()
+        .filter(|(sid, _)| sid == &coord_ask.id)
+        .map(|(_, t)| t.clone())
+        .collect();
+    assert!(
+        prompts_during_ask.is_empty(),
+        "parent must NOT be woken while steve_ask is open: {prompts_during_ask:?}"
+    );
+    let ask_still_open = env.store.decisions().get(&ask_dec.id).unwrap().unwrap();
+    assert_eq!(ask_still_open.status, DecisionStatus::Open);
+
+    let prompts_before_answer = env.rt.st.lock().unwrap().prompts.len();
+    env.core
+        .decision_command(
+            &env.owner(),
+            &ask_dec.id,
+            Some(ask_dec.revision),
+            DecisionCommand::Resolve {
+                choice: "Option A".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    let combined_prompts: Vec<String> = env.rt.st.lock().unwrap().prompts[prompts_before_answer..]
+        .iter()
+        .filter(|(sid, _)| sid == &coord_ask.id)
+        .map(|(_, t)| t.clone())
+        .collect();
+    assert_eq!(combined_prompts.len(), 1);
+    assert!(
+        combined_prompts[0].contains("Option A")
+            && combined_prompts[0].contains("脚本工作流已完成"),
+        "owner answer must carry combined completion wake-up: {:?}",
+        combined_prompts
+    );
+
+    // 2. Archived parent is skipped on workflow completion.
+    let (parent_arch, coord_arch) = env.create_parent(None);
+    let snap_arch = env
+        .wf_tool(&coord_arch, json!({ "action": "submit", "script": script }))
+        .await
+        .unwrap();
+    let run_arch = snap_arch["run"]["id"].as_str().unwrap().to_owned();
+    let child_arch_w = snap_arch["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    env.deliver_child(&child_arch_w, json!({ "ok": true }))
+        .await;
+    env.wait_for_dispatched_count(&run_arch, 2).await;
+    let child_arch_r = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run_arch))
+        .unwrap()[1]
+        .child_item_id
+        .clone()
+        .unwrap();
+    env.store
+        .items()
+        .patch(
+            &parent_arch,
+            &steve_store::ItemPatch {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let before_arch = env.rt.st.lock().unwrap().prompts.len();
+    env.deliver_child(&child_arch_r, json!({ "approved": true }))
+        .await;
+    env.wait_for_run_status(&run_arch, WfRunStatus::Completed)
+        .await;
+    assert!(
+        !env.rt.st.lock().unwrap().prompts[before_arch..]
+            .iter()
+            .any(|(sid, _)| sid == &coord_arch.id),
+        "archived parent must not be woken"
+    );
+
+    // 3. Closing parent is skipped on workflow completion.
+    let (parent_closing, coord_closing) = env.create_parent(None);
+    let snap_closing = env
+        .wf_tool(
+            &coord_closing,
+            json!({ "action": "submit", "script": script }),
+        )
+        .await
+        .unwrap();
+    let run_closing = snap_closing["run"]["id"].as_str().unwrap().to_owned();
+    let child_closing_w = snap_closing["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    env.deliver_child(&child_closing_w, json!({ "ok": true }))
+        .await;
+    env.wait_for_dispatched_count(&run_closing, 2).await;
+    let child_closing_r = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run_closing))
+        .unwrap()[1]
+        .child_item_id
+        .clone()
+        .unwrap();
+    env.store
+        .write(|w| {
+            steve_store::lifecycle_write_in(
+                w,
+                &parent_closing,
+                &steve_store::LifecycleWrite {
+                    phase: ItemPhase::Closing,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: None,
+                    acceptance: None,
+                    closing: None,
+                    closed_at: None,
+                    closed_reason: None,
+                },
+            )
+        })
+        .unwrap();
+    let before_closing = env.rt.st.lock().unwrap().prompts.len();
+    env.deliver_child(&child_closing_r, json!({ "approved": true }))
+        .await;
+    env.wait_for_run_status(&run_closing, WfRunStatus::Completed)
+        .await;
+    assert!(
+        !env.rt.st.lock().unwrap().prompts[before_closing..]
+            .iter()
+            .any(|(sid, _)| sid == &coord_closing.id),
+        "closing parent must not be woken"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rework_03_sync_submit_or_resume_completion_skips_duplicate_wakeup() {
+    let env = Env::new(false);
+    let (_parent_id, coord) = env.create_parent(None);
+
+    // 1. Synchronous submit completing immediately (zero calls) skips duplicate wake-up prompt.
+    let before_submit = env.rt.st.lock().unwrap().prompts.len();
+    let sync_script = r#"export default async function () { return { summary: "immediate" }; }"#;
+    let snap = env
+        .wf_tool(&coord, json!({ "action": "submit", "script": sync_script }))
+        .await
+        .unwrap();
+    assert_eq!(snap["run"]["status"], "completed");
+    assert!(
+        !env.rt.st.lock().unwrap().prompts[before_submit..]
+            .iter()
+            .any(|(sid, _)| sid == &coord.id),
+        "synchronous submit completion inside parent tool call must not queue duplicate wake-up"
+    );
+
+    // 2. CoordinatorPaused -> deliver final review while paused -> synchronous action:"resume"
+    //    finishes `completed` inside the parent's tool call without queuing duplicate wake-up.
+    let (_parent2, coord2) = env.create_parent(None);
+    let resume_script = r#"
+        export default async function () {
+            const w = await agent("work 1", { bot: "coder", title: "Work 1" });
+            const r = await agent("rev 1", { title: "Rev 1", review: true });
+            return { w, approved: r.approved, summary: "Done via resume" };
+        }
+    "#;
+    let snap2 = env
+        .wf_tool(
+            &coord2,
+            json!({ "action": "submit", "script": resume_script }),
+        )
+        .await
+        .unwrap();
+    let run2 = snap2["run"]["id"].as_str().unwrap().to_owned();
+    let child_w = snap2["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    env.deliver_child(&child_w, json!({ "ok": true })).await;
+    env.wait_for_dispatched_count(&run2, 2).await;
+    let child_r = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run2))
+        .unwrap()[1]
+        .child_item_id
+        .clone()
+        .unwrap();
+    let paused_snap = env
+        .wf_tool(&coord2, json!({ "action": "pause" }))
+        .await
+        .unwrap();
+    assert_eq!(paused_snap["run"]["status"], "paused");
+    env.deliver_child(
+        &child_r,
+        json!({ "approved": true, "summary": "OK while paused" }),
+    )
+    .await;
+
+    let before_resume = env.rt.st.lock().unwrap().prompts.len();
+    let resumed_snap = env
+        .wf_tool(&coord2, json!({ "action": "resume" }))
+        .await
+        .unwrap();
+    assert_eq!(resumed_snap["run"]["status"], "completed");
+    assert!(
+        !env.rt.st.lock().unwrap().prompts[before_resume..]
+            .iter()
+            .any(|(sid, _)| sid == &coord2.id),
+        "synchronous resume completion inside parent tool call must not stage duplicate wake-up"
+    );
+
+    // 3. ScriptFault after all calls settled -> Revise -> fixed v2 submit completes synchronously
+    //    via lazy hydration without queuing duplicate wake-up.
+    let (parent3, coord3) = env.create_parent(None);
+    let fault_v1 = r#"
+        export default async function () {
+            const w = await agent("work h", { bot: "coder", title: "Work H" });
+            const r = await agent("rev h", { title: "Rev H", review: true });
+            throw new Error("intentional script fault after review");
+        }
+    "#;
+    let snap3 = env
+        .wf_tool(&coord3, json!({ "action": "submit", "script": fault_v1 }))
+        .await
+        .unwrap();
+    let run3 = snap3["run"]["id"].as_str().unwrap().to_owned();
+    let c3_w = snap3["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    env.deliver_child(&c3_w, json!({ "ok": true })).await;
+    env.wait_for_dispatched_count(&run3, 2).await;
+    let c3_r = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run3))
+        .unwrap()[1]
+        .child_item_id
+        .clone()
+        .unwrap();
+    env.deliver_child(
+        &c3_r,
+        json!({ "approved": true, "summary": "Verified before fault" }),
+    )
+    .await;
+    env.wait_for_run_status(&run3, WfRunStatus::Paused).await;
+
+    let dec3 = env
+        .store
+        .decisions()
+        .of_item(&parent3)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == WF_RUN_SUBJECT && d.status == DecisionStatus::Open)
+        .expect("ScriptFault open decision");
+    env.core
+        .decision_command(
+            &env.owner(),
+            &dec3.id,
+            Some(dec3.revision),
+            DecisionCommand::Resolve {
+                choice: "revise".into(),
+                text: "Fix return statement".into(),
+            },
+        )
+        .unwrap();
+    let fixed_v2 = r#"
+        export default async function () {
+            const w = await agent("work h", { bot: "coder", title: "Work H" });
+            const r = await agent("rev h", { title: "Rev H", review: true });
+            return { w, approved: r.approved, summary: "Fixed v2 completed synchronously" };
+        }
+    "#;
+    let before_resubmit = env.rt.st.lock().unwrap().prompts.len();
+    let snap3_v2 = env
+        .wf_tool(&coord3, json!({ "action": "submit", "script": fixed_v2 }))
+        .await
+        .unwrap();
+    assert_eq!(snap3_v2["run"]["status"], "completed");
+    assert!(
+        !env.rt.st.lock().unwrap().prompts[before_resubmit..]
+            .iter()
+            .any(|(sid, _)| sid == &coord3.id),
+        "synchronous v2 submit completion after Revise must not stage duplicate wake-up"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rework_04_revise_no_live_session_and_stage_failure_fallback_ends_old_session() {
+    let env = Env::new(false);
+
+    // 1. Revise decision wakes parent with revision text; completion with no live session starts a fresh one.
+    let (parent1, coord1) = env.create_parent(None);
+    let script1 = r#"
+        export default async function () {
+            const w = await agent("work", { bot: "coder" });
+            return w;
+        }
+    "#;
+    let snap1 = env
+        .wf_tool(&coord1, json!({ "action": "submit", "script": script1 }))
+        .await
+        .unwrap();
+    let run1 = snap1["run"]["id"].as_str().unwrap().to_owned();
+    let child1 = snap1["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    env.deliver_child(&child1, json!({ "ok": true })).await;
+    env.wait_for_run_status(&run1, WfRunStatus::Paused).await;
+
+    let dec1 = env
+        .store
+        .decisions()
+        .of_item(&parent1)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == WF_RUN_SUBJECT && d.status == DecisionStatus::Open)
+        .unwrap();
+    let before_revise = env.rt.st.lock().unwrap().prompts.len();
+    env.core
+        .decision_command(
+            &env.owner(),
+            &dec1.id,
+            Some(dec1.revision),
+            DecisionCommand::Resolve {
+                choice: "revise".into(),
+                text: "请补充独立复核步骤".into(),
+            },
+        )
+        .unwrap();
+    let revise_prompts: Vec<String> = env.rt.st.lock().unwrap().prompts[before_revise..]
+        .iter()
+        .filter(|(sid, _)| sid == &coord1.id)
+        .map(|(_, t)| t.clone())
+        .collect();
+    assert!(
+        revise_prompts
+            .iter()
+            .any(|p| p.contains("请补充独立复核步骤")),
+        "Revise decision must wake parent with owner feedback: {revise_prompts:?}"
+    );
+
+    // Submit script v2 and mark parent session ended before completion -> starts fresh session with wake-up prompt.
+    let script2 = r#"
+        export default async function () {
+            const w = await agent("work", { bot: "coder" });
+            const r = await agent("review", { title: "Review", review: true });
+            return { w, approved: r.approved, summary: "No-live-session ok" };
+        }
+    "#;
+    let snap2 = env
+        .wf_tool(&coord1, json!({ "action": "submit", "script": script2 }))
+        .await
+        .unwrap();
+    assert_eq!(snap2["run"]["active_script_version"], 2);
+    env.wait_for_dispatched_count(&run1, 2).await;
+    let rev_child = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run1))
+        .unwrap()[1]
+        .child_item_id
+        .clone()
+        .unwrap();
+    env.store
+        .sessions()
+        .patch(
+            &coord1.id,
+            &steve_store::SessionPatch {
+                status: Some("ended".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    env.deliver_child(
+        &rev_child,
+        json!({ "approved": true, "summary": "No-live ok" }),
+    )
+    .await;
+    env.wait_for_run_status(&run1, WfRunStatus::Completed).await;
+    let sessions1 = env.store.sessions().of_item(&parent1).unwrap();
+    assert_eq!(
+        sessions1.len(),
+        2,
+        "expected fresh session started when none was live"
+    );
+    let new_sid = &sessions1[1].id;
+    let new_prompts = env
+        .rt
+        .st
+        .lock()
+        .unwrap()
+        .prompts
+        .iter()
+        .filter(|(sid, _)| sid == new_sid)
+        .map(|(_, t)| t.clone())
+        .collect::<Vec<_>>();
+    assert!(
+        new_prompts.iter().any(|p| p.contains("脚本工作流已完成")),
+        "new session must start with completion prompt: {new_prompts:?}"
+    );
+
+    // 2. Staging failure on a live idle session ends old session BEFORE starting replacement (never 2 live sessions).
+    let (parent2, coord2) = env.create_parent(None);
+    let snap_f = env
+        .wf_tool(
+            &coord2,
+            json!({
+                "action": "submit",
+                "script": r#"
+                    export default async function () {
+                        const w = await agent("work", { bot: "coder" });
+                        const r = await agent("review", { title: "Review", review: true });
+                        return { w, approved: r.approved, summary: "Fallback ok" };
+                    }
+                "#
+            }),
+        )
+        .await
+        .unwrap();
+    let run_f = snap_f["run"]["id"].as_str().unwrap().to_owned();
+    let w_f = snap_f["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    env.deliver_child(&w_f, json!({ "ok": true })).await;
+    env.wait_for_dispatched_count(&run_f, 2).await;
+    let r_f = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run_f))
+        .unwrap()[1]
+        .child_item_id
+        .clone()
+        .unwrap();
+
+    env.rt
+        .st
+        .lock()
+        .unwrap()
+        .fail_stage_sessions
+        .insert(coord2.id.clone());
+    env.deliver_child(
+        &r_f,
+        json!({ "approved": true, "summary": "Stage fallback" }),
+    )
+    .await;
+    env.wait_for_run_status(&run_f, WfRunStatus::Completed)
+        .await;
+
+    let sessions2 = env.store.sessions().of_item(&parent2).unwrap();
+    assert_eq!(
+        sessions2.len(),
+        2,
+        "expected replacement session after stage fail"
+    );
+    let old_sess = sessions2.iter().find(|s| s.id == coord2.id).unwrap();
+    assert_eq!(
+        old_sess.status, "ended",
+        "old idle session MUST be handed off / ended before starting fallback session"
+    );
+    let live_count = sessions2.iter().filter(|s| s.status != "ended").count();
+    assert_eq!(
+        live_count, 1,
+        "at most one live session may exist on parent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rework_05_reviewer_exclusion_no_reviewer_left_assign_reassign_dispatch_and_parent_bot() {
+    // Part A: Fixed dispatch model picking an excluded Bot produces InvalidChoice wrapping Excluded.
+    struct ExcludedPickModel;
+    #[async_trait::async_trait]
+    impl ModelGateway for ExcludedPickModel {
+        async fn call(
+            &self,
+            _: &str,
+            _: Tier,
+            _: Duration,
+            _: &steve_core::gateway::ThinkTools,
+        ) -> steve_core::Result<steve_core::gateway::Printed> {
+            Ok(steve_core::gateway::Printed {
+                text: r#"{"bot":"coder","why":"wrongly picked worker bot"}"#.into(),
+                model: "mock".into(),
+                ..Default::default()
+            })
+        }
+    }
+    let env_model = Env::new_with_models(Arc::new(ExcludedPickModel));
+    env_model
+        .store
+        .bots()
+        .seed(
+            "reviewer2",
+            false,
+            &NewBot {
+                name: "Reviewer2".into(),
+                harness: "fixture".into(),
+                ..Default::default()
+            },
+            WS,
+        )
+        .unwrap();
+    let (_p_model, coord_model) = env_model.create_parent(None);
+    let snap_m = env_model
+        .wf_tool(
+            &coord_model,
+            json!({
+                "action": "submit",
+                "script": r#"
+                    export default async function () {
+                        await agent("w", { bot: "coder" });
+                        return await agent("rev", { review: true });
+                    }
+                "#
+            }),
+        )
+        .await
+        .unwrap();
+    let run_m = snap_m["run"]["id"].as_str().unwrap().to_owned();
+    let w_m = snap_m["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    env_model.deliver_child(&w_m, json!({ "ok": true })).await;
+    // Wait for async dispatch attempt of review call to spawn, then drain dispatch once.
+    for _ in 0..80 {
+        let atts = env_model
+            .store
+            .read(|r| WorkflowRuns(r).list_attempts_for_run(&run_m))
+            .unwrap();
+        if atts.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(env_model.core.drain_dispatch_once().await.unwrap());
+    env_model
+        .wait_for_run_status(&run_m, WfRunStatus::Paused)
+        .await;
+    let no_exec_m = env_model
+        .store
+        .decisions()
+        .open(WS)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == NO_EXECUTOR)
+        .expect("NO_EXECUTOR card from InvalidChoice");
+    match &no_exec_m.question_template {
+        Some(DecisionPrompt::NoExecutor {
+            reason, rejected, ..
+        }) => {
+            assert_eq!(*reason, PlacementRejection::InvalidChoice);
+            assert!(
+                rejected
+                    .iter()
+                    .any(|b| b.bot.as_ref().map(|id| id.as_str()) == Some("coder")
+                        && b.reason == PlacementRejection::Excluded),
+                "expected InvalidChoice wrapping coder=Excluded, got: {rejected:?}"
+            );
+        }
+        other => panic!("unexpected question_template: {other:?}"),
+    }
+
+    // Part B: No reviewer left (all enabled bots ran non-review work) -> Excluded reason + rejected list,
+    // and assign_bot / reassign reject excluded bot with PlacementRejection::Excluded.
+    let env = Env::new(false);
+    let (_p_none, coord_none) = env.create_parent(None);
+    let snap_none = env
+        .wf_tool(
+            &coord_none,
+            json!({
+                "action": "submit",
+                "script": r#"
+                    export default async function () {
+                        await all([
+                            () => agent("w1", { bot: "coder" }),
+                            () => agent("w2", { bot: "reviewer" }),
+                        ]);
+                        return await agent("rev", { review: true });
+                    }
+                "#
+            }),
+        )
+        .await
+        .unwrap();
+    let run_none = snap_none["run"]["id"].as_str().unwrap().to_owned();
+    let atts0 = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run_none))
+        .unwrap();
+    for a in &atts0 {
+        env.deliver_child(a.child_item_id.as_deref().unwrap(), json!({ "ok": true }))
+            .await;
+    }
+    env.wait_for_run_status(&run_none, WfRunStatus::Paused)
+        .await;
+
+    let blocked_rev_child = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run_none))
+        .unwrap()
+        .into_iter()
+        .find(|a| a.status == WfAttemptStatus::Blocked)
+        .expect("blocked review attempt")
+        .child_item_id
+        .unwrap();
+    let no_exec_none = env
+        .store
+        .decisions()
+        .open(WS)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == NO_EXECUTOR)
+        .expect("NO_EXECUTOR card when no reviewer left");
+    match &no_exec_none.question_template {
+        Some(DecisionPrompt::NoExecutor {
+            reason, rejected, ..
+        }) => {
+            assert_eq!(*reason, PlacementRejection::Excluded);
+            for expected_bot in ["coder", "reviewer"] {
+                assert!(
+                    rejected.iter().any(|b| {
+                        b.bot.as_ref().map(|id| id.as_str()) == Some(expected_bot)
+                            && b.reason == PlacementRejection::Excluded
+                    }),
+                    "expected {expected_bot}=Excluded in {rejected:?}"
+                );
+            }
+        }
+        other => panic!("unexpected question_template: {other:?}"),
+    }
+
+    let assign_err = env
+        .core
+        .decision_command(
+            &env.owner(),
+            &no_exec_none.id,
+            Some(no_exec_none.revision),
+            DecisionCommand::Resolve {
+                choice: "assign_bot".into(),
+                text: "coder".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            assign_err,
+            steve_core::CoreError::Placement(steve_types::PlacementBlocked {
+                reason: PlacementRejection::Excluded,
+                ..
+            })
+        ),
+        "assign_bot with excluded worker must reject with Excluded, got: {assign_err:?}"
+    );
+
+    let reassign_err = env
+        .core
+        .reassign(&blocked_rev_child, "coder", "owner")
+        .unwrap_err();
+    assert!(
+        matches!(
+            reassign_err,
+            steve_core::CoreError::Placement(steve_types::PlacementBlocked {
+                reason: PlacementRejection::Excluded,
+                ..
+            })
+        ),
+        "reassign with excluded worker must reject with Excluded, got: {reassign_err:?}"
+    );
+
+    // Part C: Parent item's Bot (`worker-parent`) AND worker Bot (`coder`) are BOTH excluded when
+    // `{ review: true }` omits `bot`, automatically placing independent review on 3rd Bot (`reviewer`).
+    env.store
+        .bots()
+        .seed(
+            "worker2",
+            false,
+            &NewBot {
+                name: "Worker2".into(),
+                harness: "fixture".into(),
+                ..Default::default()
+            },
+            WS,
+        )
+        .unwrap();
+    let tag = env.store.tags().kinds(WS).unwrap().remove(0).id;
+    let p_third = env
+        .store
+        .items()
+        .create(
+            WS,
+            &NewItem {
+                title: "Parent on coder".into(),
+                goal: "Ensure parent bot is excluded from review".into(),
+                bot_id: "coder".into(),
+                tags: vec![tag],
+                requested_by: Some("owner".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let sess_third = env
+        .store
+        .sessions()
+        .create(&NewSession {
+            workspace_id: WS.into(),
+            item_id: Some(p_third.id.clone()),
+            bot_id: Some("coder".into()),
+            harness: "fixture".into(),
+            model: None,
+            reasoning_effort: steve_types::ReasoningEffort::Default,
+            cwd: env.dir.path().to_string_lossy().into(),
+            title: "Parent on coder".into(),
+            token: "tok-third".into(),
+        })
+        .unwrap();
+    env.store
+        .sessions()
+        .patch(
+            &sess_third.id,
+            &steve_store::SessionPatch {
+                status: Some("idle".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let snap_3 = env
+        .wf_tool(
+            &sess_third,
+            json!({
+                "action": "submit",
+                "script": r#"
+                    export default async function () {
+                        const w = await agent("work on worker2", { bot: "worker2" });
+                        const r = await agent("independent review", { title: "Review", review: true });
+                        return { w, approved: r.approved, summary: "3rd bot ok" };
+                    }
+                "#
+            }),
+        )
+        .await
+        .unwrap();
+    let run_3 = snap_3["run"]["id"].as_str().unwrap().to_owned();
+    let w_3 = snap_3["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    env.deliver_child(&w_3, json!({ "ok": true })).await;
+    env.wait_for_dispatched_count(&run_3, 2).await;
+    let rev_att_3 = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run_3))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        rev_att_3.bot_id.as_deref(),
+        Some("reviewer"),
+        "parent bot `coder` and worker `worker2` must both be excluded, leaving `reviewer`"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rework_06_verbatim_protocol_example_runs_end_to_end() {
+    struct SelectCoderModel;
+    #[async_trait::async_trait]
+    impl ModelGateway for SelectCoderModel {
+        async fn call(
+            &self,
+            _: &str,
+            _: Tier,
+            _: Duration,
+            _: &steve_core::gateway::ThinkTools,
+        ) -> steve_core::Result<steve_core::gateway::Printed> {
+            Ok(steve_core::gateway::Printed {
+                text: r#"{"bot":"coder","why":"pick coder for parallel work steps"}"#.into(),
+                model: "mock".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let env = Env::new_with_models(Arc::new(SelectCoderModel));
+    let tag = env.store.tags().kinds(WS).unwrap().remove(0).id;
+    let prompts_before = env.rt.st.lock().unwrap().prompts.len();
+    let parent = env
+        .core
+        .create_item(steve_core::CreateItem {
+            ws: WS.into(),
+            title: "Multi-part feature with protocol example".into(),
+            goal: "Implement Part A and Part B then verify with independent review".into(),
+            bot: Some("steve".into()),
+            project: Some(None),
+            tag_ids: vec![tag],
+            actor: Some("owner".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let parent_sess = env.store.sessions().of_item(&parent.id).unwrap().remove(0);
+    let prompt = env.rt.st.lock().unwrap().prompts[prompts_before..]
+        .iter()
+        .find(|(sid, _)| sid == &parent_sess.id)
+        .map(|(_, text)| text.clone())
+        .expect("parent opening prompt");
+
+    let start_idx = prompt
+        .find("export default async function () {")
+        .expect("protocol prompt must contain minimal example");
+    let end_rel = prompt[start_idx..]
+        .find("\n  }")
+        .expect("protocol minimal example closing brace");
+    let verbatim_script = &prompt[start_idx..start_idx + end_rel + "\n  }".len()];
+
+    let snap = env
+        .wf_tool(
+            &parent_sess,
+            json!({ "action": "submit", "script": verbatim_script }),
+        )
+        .await
+        .expect("verbatim protocol example must execute cleanly");
+    let run_id = snap["run"]["id"].as_str().unwrap().to_owned();
+    while env.core.drain_dispatch_once().await.unwrap() {}
+    env.wait_for_dispatched_count(&run_id, 2).await;
+
+    let work_children: Vec<String> = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run_id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|a| a.child_item_id)
+        .collect();
+    assert_eq!(work_children.len(), 2);
+    for (idx, cid) in work_children.iter().enumerate() {
+        env.deliver_child(
+            cid,
+            json!({
+                "summary": format!("Part {} complete", idx + 1),
+                "branch": format!("steve/part-{}", idx + 1),
+                "commit": format!("deadbeef000{}", idx + 1),
+            }),
+        )
+        .await;
+    }
+    env.wait_for_dispatched_count(&run_id, 3).await;
+
+    let review_att = env
+        .store
+        .read(|r| WorkflowRuns(r).list_attempts_for_run(&run_id))
+        .unwrap()
+        .into_iter()
+        .last()
+        .unwrap();
+    assert_eq!(review_att.bot_id.as_deref(), Some("reviewer"));
+    let rev_child = review_att.child_item_id.unwrap();
+    let rev_goals = env.store.items().goals(&rev_child).unwrap();
+    assert!(
+        rev_goals.last().unwrap().text.contains("deadbeef0001")
+            && rev_goals.last().unwrap().text.contains("steve/part-1"),
+        "verbatim review prompt must receive worker branch & commit"
+    );
+    env.deliver_child(
+        &rev_child,
+        json!({ "approved": true, "summary": "All branches and commits verified" }),
+    )
+    .await;
+    env.wait_for_run_status(&run_id, WfRunStatus::Completed)
+        .await;
+    assert!(matches!(
+        env.store
+            .read(|r| WorkflowRuns(r).verify_independent_review(&run_id))
+            .unwrap(),
+        ReviewGateVerdict::Verified { .. }
+    ));
 }

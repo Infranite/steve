@@ -399,11 +399,17 @@ pub(crate) fn eligible(
     let mut rejected = Vec::new();
     for bot in bots.into_iter().filter(|b| {
         !b.main
-            && !req.excluded_bots.iter().any(|ex| ex == &b.id)
             && req.team.is_none_or(|t| t.member(&b.id).is_some())
             && req.harness.is_none_or(|rt_id| rt_id == b.harness.as_str())
     }) {
         let id = bot.id.clone();
+        if req.excluded_bots.iter().any(|ex| ex == &id) {
+            rejected.push(PlacementBlocker {
+                bot: Some(id.into()),
+                reason: Rejection::Excluded,
+            });
+            continue;
+        }
         match assess_bot(db, rt, req, bot, &mandatory, &default_model)? {
             Ok(eligible_bot) => candidates.push(eligible_bot),
             Err(reasons) => rejected.extend(reasons.into_iter().map(|reason| PlacementBlocker {
@@ -451,7 +457,16 @@ pub(crate) fn check_bot_with_count(
             rejected: vec![],
         }));
     };
-    if (bot.main && !req.allow_main) || req.excluded_bots.iter().any(|ex| ex == &bot.id) {
+    if req.excluded_bots.iter().any(|ex| ex == &bot.id) {
+        return Err(CoreError::Placement(PlacementBlocked {
+            reason: Rejection::Excluded,
+            rejected: vec![PlacementBlocker {
+                bot: Some(bot.id.into()),
+                reason: Rejection::Excluded,
+            }],
+        }));
+    }
+    if bot.main && !req.allow_main {
         return Err(CoreError::Placement(PlacementBlocked {
             reason: Rejection::OutsideTeam,
             rejected: vec![PlacementBlocker {
@@ -560,10 +575,10 @@ pub(crate) fn validate_coordinator(
             let mut rejected = blocked.rejected;
             rejected.push(PlacementBlocker {
                 bot: Some(main_id.into()),
-                reason: Rejection::OutsideTeam,
+                reason: Rejection::Excluded,
             });
             return Err(CoreError::Placement(PlacementBlocked {
-                reason: Rejection::OutsideTeam,
+                reason: Rejection::Excluded,
                 rejected,
             }));
         }
@@ -1579,5 +1594,136 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn excluded_bots_are_reported_with_excluded_reason_in_eligible_check_and_coordinator() {
+        let k = Kit::new();
+        let db = k.core.store();
+        db.store()
+            .bots()
+            .seed(
+                "dev",
+                false,
+                &NewBot {
+                    name: "Dev".into(),
+                    harness: "fixture".into(),
+                    ..Default::default()
+                },
+                WS,
+            )
+            .unwrap();
+        db.store()
+            .bots()
+            .seed(
+                "review",
+                false,
+                &NewBot {
+                    name: "Review".into(),
+                    harness: "fixture".into(),
+                    ..Default::default()
+                },
+                WS,
+            )
+            .unwrap();
+
+        let excluded = vec!["dev".to_owned(), "steve".to_owned()];
+        let req = DispatchRequest {
+            workspace: WS,
+            bot: None,
+            harness: None,
+            model: None,
+            effort: None,
+            team: None,
+            project: &Some(None),
+            required_specialties: &[],
+            node: None,
+            required_nodes: None,
+            excluded_bots: &excluded,
+            allow_main: false,
+        };
+
+        // 1. eligible keeps `review` as candidate and explicitly records `dev` as Excluded.
+        let found = eligible(db, k.rt.as_ref(), &req, |_| None).unwrap();
+        let candidate_ids: Vec<&str> = found.candidates.iter().map(|c| c.bot.id.as_str()).collect();
+        assert_eq!(candidate_ids, vec!["review"]);
+        assert!(
+            found
+                .rejected
+                .iter()
+                .any(|b| b.bot.as_ref().map(|id| id.as_str()) == Some("dev")
+                    && b.reason == Rejection::Excluded),
+            "expected dev to appear in rejected with Excluded, got {:?}",
+            found.rejected
+        );
+        assert_eq!(found.primary_rejection, Some(Rejection::Excluded));
+
+        // 2. When every non-main bot is excluded, primary_rejection is Excluded (not NoCandidates).
+        let all_excluded = vec!["dev".to_owned(), "review".to_owned()];
+        let none_left = eligible(
+            db,
+            k.rt.as_ref(),
+            &DispatchRequest {
+                excluded_bots: &all_excluded,
+                ..req
+            },
+            |_| None,
+        )
+        .unwrap();
+        assert!(none_left.candidates.is_empty());
+        assert_eq!(none_left.primary_rejection, Some(Rejection::Excluded));
+        assert_eq!(none_left.rejected.len(), 2);
+        assert!(
+            none_left
+                .rejected
+                .iter()
+                .all(|b| b.reason == Rejection::Excluded)
+        );
+
+        // 3. check_bot rejects excluded Bot with Rejection::Excluded even when allow_main=true.
+        let picked_err = check_bot(
+            db,
+            k.rt.as_ref(),
+            &DispatchRequest {
+                bot: Some("dev"),
+                allow_main: true,
+                ..req
+            },
+            |_| None,
+            PlacementReason::Explicit,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            picked_err,
+            CoreError::Placement(PlacementBlocked {
+                reason: Rejection::Excluded,
+                ref rejected,
+            }) if rejected.iter().any(|b| b.bot.as_ref().map(|id| id.as_str()) == Some("dev") && b.reason == Rejection::Excluded)
+        ));
+
+        // 4. validate_coordinator rejects excluded coordinator main bot with Rejection::Excluded.
+        let coord_err = validate_coordinator(
+            db,
+            k.rt.as_ref(),
+            &req,
+            |_| None,
+            PlacementBlocked {
+                reason: Rejection::Excluded,
+                rejected: vec![PlacementBlocker {
+                    bot: Some("dev".into()),
+                    reason: Rejection::Excluded,
+                }],
+            },
+            CoordinatorDeferSource::Card,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            coord_err,
+            CoreError::Placement(PlacementBlocked {
+                reason: Rejection::Excluded,
+                ref rejected,
+            }) if rejected.iter().any(|b| b.bot.as_ref().map(|id| id.as_str()) == Some("steve") && b.reason == Rejection::Excluded)
+        ));
     }
 }

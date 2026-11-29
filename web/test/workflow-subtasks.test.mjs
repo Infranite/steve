@@ -10,6 +10,7 @@ const labels = {
   reviewRejected: "未通过",
   attemptRetry: (n) => `第 ${n} 次`,
   planProgress: (done, total) => `计划 ${done}/${total}`,
+  waitingStatus: "等待中",
   callStatus: {
     queued: "排队中",
     dispatched: "执行中",
@@ -92,7 +93,6 @@ test("buildWorkflowSubtaskModels maps who, live/fallback progress, review outcom
         attempt_no: 1,
         child_item_id: "ST-11",
         child_title: "子项 11",
-        child_status: "active",
         child_progress: "旧快照进展",
         child_plan_done: 1,
         child_plan_total: 4,
@@ -175,6 +175,7 @@ test("buildWorkflowSubtaskModels maps who, live/fallback progress, review outcom
 
   const retried = models[1]
   assert.equal(retried.status, "failed")
+  assert.equal(retried.progress, undefined)
   assert.equal(retried.childItemId, "ST-13")
   assert.equal(retried.attemptCount, 2)
   assert.equal(retried.approach, "开发 Bot · verify · 第 2 次")
@@ -194,6 +195,7 @@ test("buildWorkflowSubtaskModels maps who, live/fallback progress, review outcom
   assert.equal(queued.progress, 0)
   assert.equal(queued.childItemId, null)
   assert.equal(queued.whoLabel, "待派发")
+  assert.equal(queued.noteText, "等待前面完成后打包")
 })
 
 test("buildWorkflowSubtaskModels marks waiting child and rejected review clearly", () => {
@@ -234,6 +236,16 @@ test("buildWorkflowSubtaskModels marks waiting child and rejected review clearly
         created_at: 1500,
         updated_at: 2000,
       },
+      {
+        id: "c_run_no_plan",
+        title: "无计划运行中任务",
+        prompt_preview: "跑全量集成",
+        occurrence: 1,
+        is_review: false,
+        status: "dispatched",
+        created_at: 1600,
+        updated_at: 2000,
+      },
     ],
     attempts: [
       {
@@ -257,14 +269,32 @@ test("buildWorkflowSubtaskModels marks waiting child and rejected review clearly
         created_at: 1500,
         settled_at: 2000,
       },
+      {
+        id: "a_np",
+        call_id: "c_run_no_plan",
+        attempt_no: 1,
+        child_item_id: "ST-23",
+        bot_id: "dev",
+        status: "dispatched",
+        created_at: 1600,
+      },
     ],
   }
 
-  const models = buildWorkflowSubtaskModels(run, () => undefined, labels, 3000)
+  // Simulate wire live-item defaults (planDone: 0, planTotal: 0) alongside snapshot plan (1/2).
+  const models = buildWorkflowSubtaskModels(
+    run,
+    (id) => (id === "ST-21" ? { st: "wait", planDone: 0, planTotal: 0 } : undefined),
+    labels,
+    3000,
+  )
   assert.equal(models[0].status, "waiting")
   assert.equal(models[0].title, "子项 21")
   assert.equal(models[0].stepText, "计划 1/2")
   assert.equal(models[0].progress, 0.5)
+  assert.equal(models[0].noteText, "计划 1/2")
   assert.equal(models[1].noteText, "未通过")
   assert.equal(models[1].reviewApproved, false)
+  assert.equal(models[2].status, "running")
+  assert.equal(models[2].progress, undefined)
 })

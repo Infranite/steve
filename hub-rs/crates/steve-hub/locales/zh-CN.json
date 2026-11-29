@@ -10,6 +10,7 @@
   "hub.dispatch.team_member_main_bot": "Steve 是工作空间协调者，不能加入 Team 成员列表。",
   "hub.dispatch.invalid": "Bot Team 或节点列表无效。",
   "hub.dispatch.outside_team": "这个 Bot 不在所选 Team 的启用成员中。",
+  "hub.dispatch.excluded": "这个 Bot 参与了当前工作流的执行或协调，不能作为独立复核者。",
   "hub.dispatch.no_bindings": "该 Bot 和 Team 的范围内没有已绑定的执行节点。",
   "hub.dispatch.offline": "合格的执行节点已离线或正在重连。",
   "hub.dispatch.permission": "节点不支持要求的权限模式。",

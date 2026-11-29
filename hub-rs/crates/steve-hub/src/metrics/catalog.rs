@@ -203,6 +203,11 @@ pub(super) fn describe() {
         Count,
         "Hub-authoritative independent final review gate evaluations. Label: result."
     );
+    describe_counter!(
+        "steve_wf_parent_wakeup_total",
+        Count,
+        "Workflow parent session wake-up attempts by outcome and reason. Labels: outcome, reason."
+    );
     describe_gauge!(
         "steve_wf_active_runs",
         Count,

@@ -944,7 +944,6 @@ async fn item_workflow_enriches_child_progress_results_and_isolates_workspaces()
         .find(|a| a.child_item_id.as_deref() == Some(active_child.as_str()))
         .expect("work attempt");
     assert_eq!(att_work.child_title.as_deref(), Some("Active worker child"));
-    assert_eq!(att_work.child_status.as_deref(), Some("active"));
     assert_eq!(
         att_work.child_progress.as_deref(),
         Some("正在运行并发退避基准测试")
@@ -958,7 +957,6 @@ async fn item_workflow_enriches_child_progress_results_and_isolates_workspaces()
         .find(|a| a.child_item_id.as_deref() == Some(review_child.as_str()))
         .expect("review attempt");
     assert_eq!(att_rev.child_title.as_deref(), Some("Review child"));
-    assert_eq!(att_rev.child_status.as_deref(), Some("completed"));
     assert_eq!(
         att_rev.child_progress.as_deref(),
         Some("核对全部改动与回归测试")
@@ -972,7 +970,298 @@ async fn item_workflow_enriches_child_progress_results_and_isolates_workspaces()
         .find(|a| a.child_item_id.as_deref() == Some(foreign_child.as_str()))
         .expect("foreign attempt");
     assert_eq!(att_foreign.child_title, None);
-    assert_eq!(att_foreign.child_status, None);
     assert_eq!(att_foreign.child_progress, None);
     assert!(!body.contains("Secret foreign task"));
+}
+
+#[tokio::test]
+async fn item_workflow_batched_summaries_and_typed_result_envelope_handle_fallbacks_and_truncation()
+{
+    let e = start_hub().await;
+    let parent_id = seed_task_item(&e.store, WS, "Batch parent", "Check batched summary");
+    let closed_fallback_child = seed_task_item(
+        &e.store,
+        WS,
+        "Closed fallback child",
+        "Closed without progress",
+    );
+    let heavy_tl_child = seed_task_item(
+        &e.store,
+        WS,
+        "Heavy timeline child",
+        "Over 100 timeline rows",
+    );
+
+    // Seed >100 timeline rows (mix of non-progress and progress + whitespace) on one child.
+    for i in 0..105 {
+        e.store
+            .timeline()
+            .add(
+                &heavy_tl_child,
+                "coder",
+                "sys",
+                &format!("sys noise #{i}"),
+                None,
+                &[],
+            )
+            .expect("sys noise");
+    }
+    e.store
+        .timeline()
+        .add(
+            &heavy_tl_child,
+            "coder",
+            "progress",
+            "阶段进度 1：完成基础校验",
+            None,
+            &[],
+        )
+        .expect("progress 1");
+    e.store
+        .timeline()
+        .add(
+            &heavy_tl_child,
+            "coder",
+            "progress",
+            "最新进度：已完成全部单元测试",
+            None,
+            &[],
+        )
+        .expect("progress latest");
+    e.store
+        .timeline()
+        .add(&heavy_tl_child, "coder", "progress", "   ", None, &[])
+        .expect("blank progress must be ignored");
+
+    // Closed child with no progress timeline falls back to trimmed closed_reason.
+    e.store
+        .write(|w| {
+            lifecycle_write_in(
+                w,
+                &closed_fallback_child,
+                &LifecycleWrite {
+                    phase: ItemPhase::Closed,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: Some("completed".into()),
+                    acceptance: Some("automatic".into()),
+                    closing: None,
+                    closed_at: Some(steve_store::now()),
+                    closed_reason: Some("  交付理由：所有检查通过  ".into()),
+                },
+            )?;
+
+            let mut repo = WorkflowRuns(w);
+            let run = repo.create_run(
+                WS,
+                &parent_id,
+                1,
+                1,
+                "export default async function() { return 1; }",
+                "sha256-batch",
+                None,
+            )?;
+
+            // Call 1: plain string result, closed_reason fallback on attempt child.
+            let (c1, _) = repo.ensure_call(&NewWfCall {
+                run_id: &run.id,
+                workspace_id: WS,
+                identity_hash: "c-str",
+                phase: Some("work"),
+                title: Some("String result call"),
+                prompt: "Run string check",
+                options_canonical_json: "{}",
+                schema_json: None,
+                occurrence: 1,
+                is_review: false,
+                mutex_key: None,
+            })?;
+            repo.set_call_status(&c1.id, WfCallStatus::Dispatched)?;
+            repo.create_attempt(&NewWfAttempt {
+                call_id: &c1.id,
+                run_id: &run.id,
+                parent_item_id: &parent_id,
+                parent_cycle: 1,
+                attempt_no: 1,
+                child_item_id: Some(&closed_fallback_child),
+                bot_id: Some("coder"),
+                placement_id: None,
+                harness: None,
+                model: None,
+                status: WfAttemptStatus::Dispatched,
+                dispatched_at_revision: 1,
+                error_code: None,
+                error_message: None,
+            })?;
+            repo.stage_attempt_closing(&closed_fallback_child, 1, r#""纯字符串返回值摘要""#, "[]")?;
+            repo.finalize_attempt(
+                &closed_fallback_child,
+                1,
+                WfChildOutcome::Completed,
+                None,
+                None,
+            )?;
+
+            // Call 2: long Unicode JSON object without `summary` -> compact JSON truncated on char boundary.
+            let long_val = "汉".repeat(360);
+            let obj_json = format!(r#"{{"details":"{long_val}"}}"#);
+            let (c2, _) = repo.ensure_call(&NewWfCall {
+                run_id: &run.id,
+                workspace_id: WS,
+                identity_hash: "c-obj",
+                phase: Some("work"),
+                title: Some("Long JSON call"),
+                prompt: "Run obj check",
+                options_canonical_json: "{}",
+                schema_json: None,
+                occurrence: 1,
+                is_review: false,
+                mutex_key: None,
+            })?;
+            repo.set_call_status(&c2.id, WfCallStatus::Dispatched)?;
+            repo.create_attempt(&NewWfAttempt {
+                call_id: &c2.id,
+                run_id: &run.id,
+                parent_item_id: &parent_id,
+                parent_cycle: 1,
+                attempt_no: 1,
+                child_item_id: Some(&heavy_tl_child),
+                bot_id: Some("coder"),
+                placement_id: None,
+                harness: None,
+                model: None,
+                status: WfAttemptStatus::Dispatched,
+                dispatched_at_revision: 2,
+                error_code: None,
+                error_message: None,
+            })?;
+            repo.stage_attempt_closing(&heavy_tl_child, 1, &obj_json, "[]")?;
+            repo.finalize_attempt(&heavy_tl_child, 1, WfChildOutcome::Completed, None, None)?;
+
+            // Call 3: missing child item -> empty child fields; non-JSON result_json on completed run.
+            let (c3, _) = repo.ensure_call(&NewWfCall {
+                run_id: &run.id,
+                workspace_id: WS,
+                identity_hash: "c-missing",
+                phase: Some("review"),
+                title: Some("Review call"),
+                prompt: "Review",
+                options_canonical_json: "{}",
+                schema_json: None,
+                occurrence: 1,
+                is_review: true,
+                mutex_key: None,
+            })?;
+            repo.set_call_status(&c3.id, WfCallStatus::Dispatched)?;
+            repo.create_attempt(&NewWfAttempt {
+                call_id: &c3.id,
+                run_id: &run.id,
+                parent_item_id: &parent_id,
+                parent_cycle: 1,
+                attempt_no: 1,
+                child_item_id: Some("ST-DOES-NOT-EXIST"),
+                bot_id: Some("reviewer"),
+                placement_id: None,
+                harness: None,
+                model: None,
+                status: WfAttemptStatus::Dispatched,
+                dispatched_at_revision: 3,
+                error_code: None,
+                error_message: None,
+            })?;
+            repo.stage_attempt_closing(
+                "ST-DOES-NOT-EXIST",
+                1,
+                &format!(r#"{{"approved":false,"summary":"{}"}}"#, "评".repeat(360)),
+                "[]",
+            )?;
+            repo.finalize_attempt(
+                "ST-DOES-NOT-EXIST",
+                1,
+                WfChildOutcome::Completed,
+                None,
+                None,
+            )?;
+
+            repo.complete_run(&run.id, "plain-text-final-result", None)?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .expect("seed batch fallback workflow");
+
+    let tx_before = e.store.write_tx_count();
+    let (status, _, body) = send_req(
+        &e.app,
+        Some(&e.cookie),
+        "GET",
+        &format!("/api/items/{parent_id}/workflow"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(e.store.write_tx_count(), tx_before);
+
+    let resp: ItemWorkflowResponse = serde_json::from_str(&body).expect("typed response");
+    let run = resp.run.expect("run present");
+    assert_eq!(
+        run.result_preview.as_deref(),
+        Some("plain-text-final-result")
+    );
+
+    let call_str = run
+        .calls
+        .iter()
+        .find(|c| c.title.as_deref() == Some("String result call"))
+        .expect("string call");
+    assert_eq!(
+        call_str.result_preview.as_deref(),
+        Some("纯字符串返回值摘要")
+    );
+
+    let call_obj = run
+        .calls
+        .iter()
+        .find(|c| c.title.as_deref() == Some("Long JSON call"))
+        .expect("obj call");
+    let obj_preview = call_obj.result_preview.as_deref().expect("truncated json");
+    assert!(obj_preview.ends_with('…'));
+    assert_eq!(obj_preview.chars().count(), 320);
+
+    let call_rev = run
+        .calls
+        .iter()
+        .find(|c| c.title.as_deref() == Some("Review call"))
+        .expect("rev call");
+    assert_eq!(call_rev.review_approved, Some(false));
+    let rev_preview = call_rev.result_preview.as_deref().expect("truncated rev");
+    assert!(rev_preview.ends_with('…'));
+    assert_eq!(rev_preview.chars().count(), 320);
+
+    let att_closed = run
+        .attempts
+        .iter()
+        .find(|a| a.child_item_id.as_deref() == Some(closed_fallback_child.as_str()))
+        .expect("closed fallback attempt");
+    assert_eq!(
+        att_closed.child_progress.as_deref(),
+        Some("交付理由：所有检查通过")
+    );
+
+    let att_heavy = run
+        .attempts
+        .iter()
+        .find(|a| a.child_item_id.as_deref() == Some(heavy_tl_child.as_str()))
+        .expect("heavy tl attempt");
+    assert_eq!(
+        att_heavy.child_progress.as_deref(),
+        Some("最新进度：已完成全部单元测试")
+    );
+
+    let att_missing = run
+        .attempts
+        .iter()
+        .find(|a| a.child_item_id.as_deref() == Some("ST-DOES-NOT-EXIST"))
+        .expect("missing attempt");
+    assert_eq!(att_missing.child_title, None);
+    assert_eq!(att_missing.child_progress, None);
+    assert_eq!(att_missing.child_plan_done, None);
+    assert_eq!(att_missing.child_plan_total, None);
 }

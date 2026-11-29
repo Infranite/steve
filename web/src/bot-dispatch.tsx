@@ -471,7 +471,7 @@ export function DispatchDetails({ dispatch, placement, unassigned }: { dispatch?
 export function BlockedPlacement({ blocked }: { blocked: PlacementBlocked }) {
   const t = useT()
   const reasons = [...new Set(blocked.rejected.map(b => b.reason))].filter(reason => reason !== blocked.reason)
-  const botSetup: PlacementRejection[] = ["bot", "no_bindings", "no_candidates", "outside_team", "unauthorized"]
+  const botSetup: PlacementRejection[] = ["bot", "excluded", "no_bindings", "no_candidates", "outside_team", "unauthorized"]
   const deviceSetup: PlacementRejection[] = ["offline", "harness", "model", "permission", "signin", "session_probe", "pending", "effort", "tag"]
   const fix = botSetup.includes(blocked.reason) ? "bots" : deviceSetup.includes(blocked.reason) ? "devices" : undefined
   return <div role="alert" className="rounded-lg bg-muted p-3 type-footnote" data-placement-blocked={blocked.reason}>

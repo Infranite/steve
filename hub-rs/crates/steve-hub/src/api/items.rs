@@ -1238,6 +1238,14 @@ fn clip_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
+#[derive(serde::Deserialize)]
+struct WfResultEnvelope {
+    #[serde(default)]
+    approved: Option<bool>,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
 fn summarize_wf_result_json(raw: &str, max_chars: usize) -> (Option<String>, Option<bool>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1247,46 +1255,38 @@ fn summarize_wf_result_json(raw: &str, max_chars: usize) -> (Option<String>, Opt
         let preview = clip_preview(trimmed, max_chars);
         return ((!preview.is_empty()).then_some(preview), None);
     };
-    let approved = val.get("approved").and_then(Value::as_bool);
+    if let Value::Object(ref map) = val
+        && let Ok(env) = serde_json::from_value::<WfResultEnvelope>(val.clone())
+    {
+        let preview = env
+            .summary
+            .as_deref()
+            .map(|s| clip_preview(s, max_chars))
+            .filter(|p| !p.is_empty())
+            .or_else(|| {
+                (!map.is_empty())
+                    .then(|| {
+                        serde_json::to_string(&val)
+                            .ok()
+                            .map(|s| clip_preview(&s, max_chars))
+                            .unwrap_or_default()
+                    })
+                    .filter(|p| !p.is_empty())
+            });
+        return (preview, env.approved);
+    }
     let preview = match &val {
         Value::Null => None,
         Value::String(s) => {
             let p = clip_preview(s, max_chars);
             (!p.is_empty()).then_some(p)
         }
-        Value::Object(map) => {
-            let preferred = [
-                "summary",
-                "conclusion",
-                "notes",
-                "reason",
-                "message",
-                "result",
-            ]
-            .into_iter()
-            .find_map(|key| {
-                map.get(key)
-                    .and_then(Value::as_str)
-                    .map(|s| clip_preview(s, max_chars))
-                    .filter(|p| !p.is_empty())
-            });
-            preferred.or_else(|| {
-                if map.is_empty() {
-                    None
-                } else {
-                    serde_json::to_string(&val)
-                        .ok()
-                        .map(|s| clip_preview(&s, max_chars))
-                        .filter(|p| !p.is_empty())
-                }
-            })
-        }
         _ => {
             let p = clip_preview(&val.to_string(), max_chars);
             (!p.is_empty()).then_some(p)
         }
     };
-    (preview, approved)
+    (preview, None)
 }
 
 fn map_wf_snapshot(
@@ -1389,7 +1389,6 @@ fn map_wf_snapshot(
                 attempt_no: a.attempt_no,
                 child_item_id: a.child_item_id,
                 child_title: child.map(|ch| ch.title.clone()),
-                child_status: child.map(|ch| ch.status.clone()),
                 child_progress: child
                     .and_then(|ch| ch.progress.as_deref())
                     .map(|p| clip_preview(p, ITEM_WORKFLOW_PROGRESS_PREVIEW_CHARS))

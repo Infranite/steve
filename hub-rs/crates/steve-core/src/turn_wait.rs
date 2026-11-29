@@ -117,6 +117,7 @@ impl Tx<'_> {
             || item.is_paused()
             || item.phase == CLOSING
             || self.dependency_waiting(&item.id)?
+            || self.wf_run_parent_waiting(item)?
         {
             return Ok(true);
         }
