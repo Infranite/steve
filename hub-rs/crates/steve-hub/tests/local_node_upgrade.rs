@@ -518,6 +518,7 @@ async fn old_zero_jobs_service_node_surfaces_updating_state_and_recovers_on_repl
         assert!(caps.supports_colocated_host());
         assert!(caps.supports_research());
         assert!(caps.supports_resume_probe());
+        assert!(caps.supports_git_bounded_diff());
         (local, hub_conn, node_conn)
     };
     let updating_after =

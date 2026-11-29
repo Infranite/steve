@@ -44,6 +44,12 @@ export const MUSE_POKE_DISMISS_MS = 3200
 export const WORKFLOW_QUERY_DEBOUNCE_MS = 300
 export const GIT_QUERY_DEBOUNCE_MS = 500
 
+/**
+ * Client-side freshness window (ms) for on-demand single-file diffs keyed by `(item, path, oldPath, head)`.
+ * Avoids redundant Hub/Node RPCs when switching back to a recently viewed file while `head` is unchanged.
+ */
+export const ITEM_GIT_DIFF_STALE_TIME_MS = 30_000
+
 /** Character limits keeping affectUI diagram nodes legible without overflowing compact panes. */
 export const WORKFLOW_CALL_LABEL_MAX_CHARS = 26
 export const WORKFLOW_CALL_LABEL_CLIP_CHARS = 25

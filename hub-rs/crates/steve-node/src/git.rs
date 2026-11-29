@@ -36,6 +36,9 @@ use crate::workspace::{Commands, Failed};
 /// What one fixed command may print before it is cut (a patch or a file is cut at the read's own
 /// `max`, well below this).
 const OUT_CAP: usize = 8 << 20;
+/// Stdout cap for the compact one-line `git diff --shortstat` fallback used when `--raw --numstat`
+/// hits [`OUT_CAP`].
+const SHORTSTAT_OUT_CAP: usize = 4 * 1024;
 /// Bytes of a patch read past `max`, so the cut is made after git's leading blank line is trimmed.
 const SLACK: usize = 4096;
 /// Reserve inside [`MAX_FRAME`] for the surrounding JSON envelope and `GitFacts` metadata.
@@ -46,12 +49,16 @@ const GIT_FACTS_WIRE_BUDGET: usize = MAX_FRAME - FRAME_ENVELOPE_RESERVE;
 const DIFF_STAT_MAX_BYTES: usize = MAX_FRAME / 8;
 /// Maximum unified patch bytes kept for `Commit`, `Diff`, and `FileDiff` (`1/2` of `MAX_FRAME`).
 const DIFF_PATCH_MAX_BYTES: usize = MAX_FRAME / 2;
+/// Hex encoding doubles binary blob byte length (`crate::blob::hexbytes`).
+const BLOB_HEX_ENCODING_FACTOR: usize = 2;
 /// Maximum raw blob bytes returned inside a `GitAnswer::Blob` (hex encoding doubles size).
-const BLOB_WIRE_MAX_BYTES: usize = (GIT_FACTS_WIRE_BUDGET - 4 * 1024) / 2;
-/// Maximum file summary entries returned by `GitRead::DiffSummary`.
-const DIFF_SUMMARY_MAX_FILES: usize = 500;
-/// Maximum commit entries returned by `GitRead::Log`.
-const LOG_MAX_COMMITS: u32 = 200;
+const BLOB_WIRE_MAX_BYTES: usize =
+    (GIT_FACTS_WIRE_BUDGET - FRAME_ENVELOPE_RESERVE) / BLOB_HEX_ENCODING_FACTOR;
+/// Estimated per-entry JSON framing bytes used by `shrinkable_weight` when ranking large answers.
+const DIFF_SUMMARY_ENTRY_JSON_OVERHEAD: usize = 64;
+const LOG_COMMIT_JSON_OVERHEAD: usize = 96;
+const CHANGED_PATH_JSON_OVERHEAD: usize = 4;
+const STATUS_ENTRY_JSON_OVERHEAD: usize = 16;
 /// What a patch fed to `patch-id` may be (a branch's whole upstream log, for `Landed`).
 const PATCH_CAP: usize = 64 << 20;
 /// How long a fetch or `ls-remote` may take.
@@ -297,10 +304,69 @@ impl Git<'_> {
         let all = self.patch_ids(&["diff-tree", "-p", "--no-color", &mb, head])?;
         Ok(all.first().and_then(|(p, _)| find(p)))
     }
-    /// The working tree's changes, as `status --porcelain -z` lists them.
-    fn status(&self) -> ApiResult<Vec<StatusEntry>> {
-        let (out, _) = self.out(&["status", "--porcelain", "-z"], OUT_CAP)?;
-        Ok(porcelain(&out))
+    /// The working tree's changes, as `status --porcelain -z` lists them, plus whether git stdout
+    /// hit [`OUT_CAP`].
+    fn status(&self) -> ApiResult<(Vec<StatusEntry>, bool)> {
+        let (out, more) = self.out(&["status", "--porcelain", "-z"], OUT_CAP)?;
+        Ok((porcelain(&out), more))
+    }
+
+    /// Returns true only when `to_sha` was merged into `from_sha` (or fast-forwarded after advancing
+    /// past its recorded cut-off base), NOT when `to_ref` is an untouched branch whose recorded base
+    /// or mainline position simply lags behind `from_sha`.
+    fn is_branch_merged(&self, from_sha: &str, to_ref: &str, to_sha: &str) -> ApiResult<bool> {
+        if !self.test(&["merge-base", "--is-ancestor", to_sha, from_sha])? {
+            return Ok(false);
+        }
+        let branch_name = if to_ref == "HEAD" {
+            self.may(&["symbolic-ref", "--short", "-q", "HEAD"])?
+                .unwrap_or_else(|| "HEAD".to_string())
+        } else {
+            to_ref
+                .strip_prefix("refs/heads/")
+                .unwrap_or(to_ref)
+                .to_string()
+        };
+        if branch_name != "HEAD" {
+            let key = format!(
+                "branch.{branch_name}.{}",
+                crate::workspace::BRANCH_BASE_CONFIG_SUFFIX
+            );
+            if let Some(base_ref) = self.may(&["config", "--local", "--get", &key])?
+                && let Some(orig_sha) = self.commit(&base_ref)?
+            {
+                if to_sha == orig_sha {
+                    return Ok(false);
+                }
+                if self.test(&["merge-base", "--is-ancestor", &orig_sha, to_sha])? {
+                    return Ok(true);
+                }
+            }
+        }
+        // Fallback when no cut-off base is recorded (or the branch was reset elsewhere):
+        // an untouched branch pointing at an older mainline commit has `oldest^1 == to_sha` along
+        // `--first-parent --ancestry-path to_sha..from_sha`, whereas a side branch merged via
+        // `--no-ff` enters `from_sha` through a non-first parent (`oldest^1 != to_sha`).
+        if to_sha == from_sha {
+            return Ok(false);
+        }
+        let span = format!("{to_sha}..{from_sha}");
+        let (out, more) = self.out(
+            &["rev-list", "--first-parent", "--ancestry-path", &span],
+            OUT_CAP,
+        )?;
+        if more {
+            return Ok(false);
+        }
+        let Some(oldest) = String::from_utf8_lossy(&out)
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .map(|l| l.trim().to_string())
+        else {
+            return Ok(false);
+        };
+        let first_parent = self.commit(&format!("{oldest}^1"))?;
+        Ok(first_parent.as_deref() != Some(to_sha))
     }
     /// Stat and patch of `cmd … spec` (`show --format= <sha>`, `diff <a>...<b>`) with paths as they
     /// are (`docs/对话.md`), both stat and patch bounded within the wire frame budget.
@@ -375,7 +441,7 @@ impl Git<'_> {
         &self,
         r: &GitRead,
         observed_head: &str,
-        observed_status: Option<&[u8]>,
+        observed_status: Option<(&[u8], bool)>,
     ) -> ApiResult<(String, GitAnswer)> {
         Ok(match r {
             GitRead::Show {
@@ -405,20 +471,21 @@ impl Git<'_> {
                 let yes = self.test(&["merge-base", "--is-ancestor", &a, &of])?;
                 (of, GitAnswer::IsAncestor { yes })
             }
-            GitRead::Status => match observed_status {
-                Some(bytes) => (
+            GitRead::Status => {
+                let (entries, more) = match observed_status {
+                    Some((bytes, status_more)) => (porcelain(bytes), status_more),
+                    None => self.status()?,
+                };
+                let total = (!more).then(|| u32::try_from(entries.len()).unwrap_or(u32::MAX));
+                (
                     observed_head.to_string(),
                     GitAnswer::Status {
-                        entries: porcelain(bytes),
+                        entries,
+                        truncated: more,
+                        total,
                     },
-                ),
-                None => (
-                    observed_head.to_string(),
-                    GitAnswer::Status {
-                        entries: self.status()?,
-                    },
-                ),
-            },
+                )
+            }
             GitRead::Fingerprint => {
                 let head = self.must("HEAD")?;
                 let a = self.fingerprint(&head)?;
@@ -543,7 +610,7 @@ impl Git<'_> {
             Some(from) => format!("{}..{to}", self.must(from)?),
             None => to.clone(),
         };
-        let eff_max = max.min(LOG_MAX_COMMITS);
+        let eff_max = max.min(GIT_LOG_MAX_COMMITS);
         // one more than asked: whether there are more
         let n = (u64::from(eff_max) + 1).to_string();
         let log = self.line(&[
@@ -616,14 +683,24 @@ impl Git<'_> {
         range: &RevRange,
         max_files: u32,
     ) -> ApiResult<(String, GitAnswer)> {
+        self.answer_diff_summary_with_cap(range, max_files, OUT_CAP)
+    }
+
+    fn answer_diff_summary_with_cap(
+        &self,
+        range: &RevRange,
+        max_files: u32,
+        raw_cap: usize,
+    ) -> ApiResult<(String, GitAnswer)> {
         let Some(from) = &range.from else {
             return Err(Error::new(
                 Code::Unsupported,
                 "a diff needs the side it is from",
             ));
         };
-        let to = self.must(&range.to)?;
-        let span = format!("{}...{to}", self.must(from)?);
+        let from_sha = self.must(from)?;
+        let to_sha = self.must(&range.to)?;
+        let span = format!("{from_sha}...{to_sha}");
         let (out, more) = self.out(
             &[
                 "-c",
@@ -635,22 +712,47 @@ impl Git<'_> {
                 "-z",
                 &span,
             ],
-            OUT_CAP,
+            raw_cap,
         )?;
-        let mut files = parse_raw_numstat(&out);
-        let total_files = u32::try_from(files.len()).unwrap_or(u32::MAX);
+        let mut files = parse_raw_numstat(&out, more);
+        let mut total_files = u32::try_from(files.len()).unwrap_or(u32::MAX);
         let mut total_added = 0u64;
         let mut total_removed = 0u64;
         for f in &files {
             total_added = total_added.saturating_add(u64::from(f.added));
             total_removed = total_removed.saturating_add(u64::from(f.removed));
         }
-        let cap = (max_files as usize).min(DIFF_SUMMARY_MAX_FILES);
+        if more {
+            let short = self.ran(
+                &[
+                    "-c",
+                    "core.quotePath=false",
+                    "diff",
+                    "-M",
+                    "--shortstat",
+                    &span,
+                ],
+                &[("LC_ALL", "C")],
+                &[],
+                SHORTSTAT_OUT_CAP,
+                READ_DEADLINE,
+            )?;
+            if short.code == Some(0)
+                && let Some((ss_files, ss_added, ss_removed)) =
+                    parse_shortstat(&String::from_utf8_lossy(&short.stdout))
+            {
+                total_files = total_files.max(ss_files);
+                total_added = total_added.max(ss_added);
+                total_removed = total_removed.max(ss_removed);
+            }
+        }
+        let cap = (max_files as usize).min(GIT_DIFF_SUMMARY_MAX_FILES as usize);
         files.truncate(cap);
         let omitted_files = total_files.saturating_sub(files.len() as u32);
         let truncated = more || omitted_files > 0;
+        let merged = self.is_branch_merged(&from_sha, &range.to, &to_sha)?;
         Ok((
-            to,
+            to_sha,
             GitAnswer::DiffSummary {
                 files,
                 total_files,
@@ -658,6 +760,7 @@ impl Git<'_> {
                 total_added,
                 total_removed,
                 truncated,
+                merged,
             },
         ))
     }
@@ -680,6 +783,7 @@ impl Git<'_> {
         let span = format!("{}...{to}", self.must(from)?);
         let old_filter = old_path.filter(|o| o.as_str() != path.as_str());
         let mut meta_args = vec![
+            "--literal-pathspecs",
             "-c",
             "core.quotePath=false",
             "diff",
@@ -694,8 +798,8 @@ impl Git<'_> {
             meta_args.push(old.as_str());
         }
         meta_args.push(path.as_str());
-        let (meta_out, _) = self.out(&meta_args, OUT_CAP)?;
-        let entries = parse_raw_numstat(&meta_out);
+        let (meta_out, meta_more) = self.out(&meta_args, OUT_CAP)?;
+        let entries = parse_raw_numstat(&meta_out, meta_more);
         let Some(entry) = entries.iter().find(|e| e.path == path.as_str()).cloned() else {
             return Ok((
                 to,
@@ -728,6 +832,7 @@ impl Git<'_> {
         }
         let eff_max = (max as usize).min(DIFF_PATCH_MAX_BYTES);
         let mut patch_args = vec![
+            "--literal-pathspecs",
             "-c",
             "core.quotePath=false",
             "diff",
@@ -939,7 +1044,7 @@ pub(crate) fn facts(c: &Commands, dir: &Path, q: &GitQuery) -> ApiResult<GitFact
             None => return Err(Error::new(Code::Internal, "fetch timed out")),
         }
     }
-    let (head, branch, status, revision) = observe(&g, q.heads_only)?;
+    let (head, branch, status, status_more, revision) = observe(&g, q.heads_only)?;
     let mut refs = vec![];
     for r in &q.refs {
         refs.push((r.clone(), g.commit(r)?));
@@ -948,7 +1053,7 @@ pub(crate) fn facts(c: &Commands, dir: &Path, q: &GitQuery) -> ApiResult<GitFact
     for (from, to) in &q.ranges {
         ranges.push(g.range(from, to)?);
     }
-    let observed_status = (!q.heads_only).then_some(status.as_slice());
+    let observed_status = (!q.heads_only).then_some((status.as_slice(), status_more));
     let mut reads = vec![];
     for r in &q.reads {
         let (observed, answer) = g.answer(r, &head, observed_status)?;
@@ -971,9 +1076,49 @@ pub(crate) fn facts(c: &Commands, dir: &Path, q: &GitQuery) -> ApiResult<GitFact
     Ok(facts)
 }
 
+/// Parses `LC_ALL=C git diff --shortstat` summary lines (`N file(s) changed[, X insertion(s)(+)][, Y deletion(s)(-)]`).
+fn parse_shortstat(line: &str) -> Option<(u32, u64, u64)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut files = None;
+    let mut added = 0u64;
+    let mut removed = 0u64;
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        let Some(num_str) = part.split_whitespace().next() else {
+            continue;
+        };
+        if part.contains("file changed") || part.contains("files changed") {
+            files = num_str.parse::<u32>().ok();
+        } else if part.contains("insertion") {
+            added = num_str.parse::<u64>().unwrap_or(0);
+        } else if part.contains("deletion") {
+            removed = num_str.parse::<u64>().unwrap_or(0);
+        }
+    }
+    files.map(|f| (f, added, removed))
+}
+
 /// Parses `git diff -M --raw --numstat -z` output into typed per-file summaries.
-fn parse_raw_numstat(bytes: &[u8]) -> Vec<GitDiffFileSummary> {
-    let tokens: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
+/// When `cut` is true, discards any incomplete trailing token past the final NUL byte and appends
+/// any parsed `--raw` entries whose `--numstat` entries were truncated away.
+fn parse_raw_numstat(bytes: &[u8], cut: bool) -> Vec<GitDiffFileSummary> {
+    let usable = if cut {
+        match bytes.iter().rposition(|b| *b == 0) {
+            Some(last_nul) => &bytes[..=last_nul],
+            None => &[],
+        }
+    } else {
+        bytes
+    };
+    let trimmed = usable.strip_suffix(&[0]).unwrap_or(usable);
+    let tokens: Vec<&[u8]> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split(|b| *b == 0).collect()
+    };
     let mut status_by_path: std::collections::HashMap<String, (GitFileChangeKind, Option<String>)> =
         std::collections::HashMap::new();
     let mut raw_order: Vec<(String, GitFileChangeKind, Option<String>)> = Vec::new();
@@ -990,6 +1135,7 @@ fn parse_raw_numstat(bytes: &[u8]) -> Vec<GitDiffFileSummary> {
         let code = tok.rsplit(|b| *b == b' ').next().unwrap_or_default();
         if code.starts_with(b"R") || code.starts_with(b"C") {
             if i + 2 >= tokens.len() {
+                i = tokens.len();
                 break;
             }
             let old = String::from_utf8_lossy(tokens[i + 1]).into_owned();
@@ -1004,6 +1150,7 @@ fn parse_raw_numstat(bytes: &[u8]) -> Vec<GitDiffFileSummary> {
             i += 3;
         } else {
             if i + 1 >= tokens.len() {
+                i = tokens.len();
                 break;
             }
             let path = String::from_utf8_lossy(tokens[i + 1]).into_owned();
@@ -1073,10 +1220,10 @@ fn parse_raw_numstat(bytes: &[u8]) -> Vec<GitDiffFileSummary> {
         });
     }
 
-    // If an enormous `--raw --numstat` output was truncated before the numstat section started,
-    // keep the parsed raw file entries with zeroed line counts instead of returning an empty list.
-    if out.is_empty() && !raw_order.is_empty() {
-        for (path, status, old_path) in raw_order {
+    // If `--raw --numstat` output was truncated before or mid-way through the numstat section,
+    // keep any remaining parsed `--raw` entries with zeroed line counts rather than dropping them.
+    for (path, status, old_path) in raw_order {
+        if status_by_path.remove(&path).is_some() {
             out.push(GitDiffFileSummary {
                 path,
                 old_path,
@@ -1112,24 +1259,33 @@ fn shrinkable_weight(answer: &GitAnswer) -> usize {
         }
         GitAnswer::DiffSummary { files, .. } if !files.is_empty() => files
             .iter()
-            .map(|f| 64 + f.path.len() + f.old_path.as_ref().map_or(0, String::len))
+            .map(|f| {
+                DIFF_SUMMARY_ENTRY_JSON_OVERHEAD
+                    + f.path.len()
+                    + f.old_path.as_ref().map_or(0, String::len)
+            })
             .sum(),
         GitAnswer::Log { commits, .. } if !commits.is_empty() => commits
             .iter()
             .map(|c| {
-                96 + c.sha.len()
+                LOG_COMMIT_JSON_OVERHEAD
+                    + c.sha.len()
                     + c.subject.len()
                     + c.author.len()
                     + c.body.as_ref().map_or(0, String::len)
             })
             .sum(),
-        GitAnswer::ChangedPaths { paths, .. } if !paths.is_empty() => {
-            paths.iter().map(|p| p.len() + 4).sum()
+        GitAnswer::ChangedPaths { paths, .. } if !paths.is_empty() => paths
+            .iter()
+            .map(|p| p.len() + CHANGED_PATH_JSON_OVERHEAD)
+            .sum(),
+        GitAnswer::Blob { bytes, .. } if !bytes.is_empty() => {
+            bytes.len() * BLOB_HEX_ENCODING_FACTOR
         }
-        GitAnswer::Blob { bytes, .. } if !bytes.is_empty() => bytes.len() * 2,
-        GitAnswer::Status { entries } if !entries.is_empty() => {
-            entries.iter().map(|e| e.path.as_str().len() + 16).sum()
-        }
+        GitAnswer::Status { entries, .. } if !entries.is_empty() => entries
+            .iter()
+            .map(|e| e.path.as_str().len() + STATUS_ENTRY_JSON_OVERHEAD)
+            .sum(),
         _ => 0,
     }
 }
@@ -1246,11 +1402,20 @@ fn shrink_answer(answer: &mut GitAnswer) -> bool {
             *truncated = true;
             true
         }
-        GitAnswer::Status { entries } => {
+        GitAnswer::Status {
+            entries,
+            truncated,
+            total,
+        } => {
             if entries.is_empty() {
                 return false;
             }
+            // Preserve the exact pre-shrink entry count unless git stdout itself already hit OUT_CAP.
+            if total.is_none() && !*truncated {
+                *total = Some(u32::try_from(entries.len()).unwrap_or(u32::MAX));
+            }
             entries.truncate(entries.len() / 2);
+            *truncated = true;
             true
         }
         _ => false,
@@ -1290,9 +1455,12 @@ fn bound_facts_to_wire_budget(facts: &mut GitFacts) -> ApiResult<()> {
     Ok(())
 }
 
-/// HEAD, the branch, the working tree's status and the revision they make (what a decision made
-/// on them checks again).
-fn observe(g: &Git, heads_only: bool) -> ApiResult<(String, Option<String>, Vec<u8>, Revision)> {
+/// HEAD, the branch, the working tree's status, whether status stdout hit [`OUT_CAP`],
+/// and the revision they make (what a decision made on them checks again).
+fn observe(
+    g: &Git,
+    heads_only: bool,
+) -> ApiResult<(String, Option<String>, Vec<u8>, bool, Revision)> {
     let head = g
         .commit("HEAD")?
         .ok_or_else(|| invalid("not a git checkout with a commit"))?;
@@ -1300,9 +1468,9 @@ fn observe(g: &Git, heads_only: bool) -> ApiResult<(String, Option<String>, Vec<
         .may(&["symbolic-ref", "--short", "-q", "HEAD"])?
         .filter(|b| !b.is_empty());
     // a preview reads no working tree: no untracked-file scan for it
-    let status = match heads_only {
-        true => vec![],
-        false => g.out(&["status", "--porcelain", "-z"], OUT_CAP)?.0,
+    let (status, status_more) = match heads_only {
+        true => (vec![], false),
+        false => g.out(&["status", "--porcelain", "-z"], OUT_CAP)?,
     };
     let mut h = sha2::Sha256::new();
     h.update(head.as_bytes());
@@ -1313,12 +1481,12 @@ fn observe(g: &Git, heads_only: bool) -> ApiResult<(String, Option<String>, Vec<
     let kind = if heads_only { "h" } else { "g" };
     let revision = Revision::new(format!("{kind}{}", &hex::encode(h.finalize())[..32]))
         .map_err(|e| Error::new(Code::Internal, e.to_string()))?;
-    Ok((head, branch, status, revision))
+    Ok((head, branch, status, status_more, revision))
 }
 
 /// The facts of the checkout at `dir` with nothing asked beyond them (what an apply checks).
 pub(crate) fn now(c: &Commands, dir: &Path) -> ApiResult<GitFacts> {
-    let (head, branch, status, revision) = observe(&Git { c, dir }, false)?;
+    let (head, branch, status, _, revision) = observe(&Git { c, dir }, false)?;
     Ok(GitFacts {
         revision,
         head,
@@ -1362,12 +1530,31 @@ pub(crate) fn rebase(
     if g.test(&["merge-base", "--is-ancestor", &onto, "HEAD"])? {
         return Ok(before);
     }
+    let base_before = before.branch.as_deref().and_then(|br| {
+        let key = format!(
+            "branch.{br}.{}",
+            crate::workspace::BRANCH_BASE_CONFIG_SUFFIX
+        );
+        g.may(&["config", "--local", "--get", &key])
+            .ok()
+            .flatten()
+            .and_then(|v| g.commit(&v).ok().flatten())
+            .map(|orig_sha| (key, orig_sha))
+    });
     let pipe = |f| Error::new(Code::Internal, String::from(f));
     let r = c
         .write_with(dir, &["rebase", &onto], &[], REBASE_DEADLINE)
         .map_err(pipe)?;
     if r.code == Some(0) {
-        return now(c, dir);
+        let after = now(c, dir)?;
+        if let Some((key, orig_sha)) = base_before
+            && orig_sha == before.head
+            && after.head != before.head
+            && let Err(err) = c.git(dir, &["config", "--local", &key, &after.head])
+        {
+            tracing::warn!(error = %err, "failed to advance branch cut-off base on fast-forward rebase");
+        }
+        return Ok(after);
     }
     let files = c
         .write_with(
@@ -1681,7 +1868,7 @@ pub(crate) fn check_push(c: &Commands, dir: &Path, apply: &GitApply) -> ApiResul
         Some(_) => {}
     }
     let heads_only = apply.expected.as_str().starts_with('h');
-    let (head, _, _, revision) = observe(&g, heads_only)?;
+    let (head, _, _, _, revision) = observe(&g, heads_only)?;
     if revision != apply.expected || head != apply.expected_head {
         return Err(Error::new(Code::Stale, "changed since"));
     }
@@ -1929,5 +2116,525 @@ mod tests {
         ] {
             assert!(!branch_ok(b), "{b}");
         }
+    }
+
+    fn test_git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn test_commands(tmp: &Path) -> (crate::LocalNode, Commands) {
+        let cfg = crate::NodeConfig {
+            ceiling: crate::PolicyCeiling::unlimited(),
+            node: NodeId::new("n1").unwrap(),
+            home: tmp.join("node-home"),
+            acp: steve_acp::AcpConfig {
+                declared: Default::default(),
+                adapters: Default::default(),
+                node: "node".into(),
+                claude_executable: PathBuf::from("/usr/bin/false"),
+                claude_config_dir: None,
+                steve_home: tmp.join("steve"),
+                codex_home: tmp.join("codex"),
+                user_home: tmp.to_path_buf(),
+                version: "0.0.0".into(),
+            },
+            roots: vec![],
+            capacity: Capacity {
+                sessions: Capacity::SESSIONS_DEFAULT,
+                jobs: 0,
+                execs: 4,
+            },
+            storage: crate::Storage::default(),
+        };
+        let node = crate::LocalNode::open(cfg).unwrap();
+        let commands = Commands {
+            inner: node.0.clone(),
+            op: OperationId::new("op_git_unit").unwrap(),
+        };
+        (node, commands)
+    }
+
+    #[test]
+    fn status_wire_shrink_sets_truncated_and_preserves_exact_total() {
+        let entries: Vec<StatusEntry> = (0..5_000)
+            .map(|i| StatusEntry {
+                path: RelPath::new(format!("dir/sub_{i:04}_with_a_long_filename_payload.rs"))
+                    .unwrap(),
+                code: " M".into(),
+            })
+            .collect();
+        let mut facts = GitFacts {
+            revision: Revision::new("g1").unwrap(),
+            head: "a".repeat(40),
+            branch: Some("main".into()),
+            dirty: true,
+            refs: vec![],
+            ranges: vec![],
+            reads: vec![GitReadFact {
+                read: GitRead::Status,
+                observed: "a".repeat(40),
+                answer: GitAnswer::Status {
+                    entries: entries.clone(),
+                    truncated: false,
+                    total: None,
+                },
+            }],
+        };
+        bound_facts_to_wire_budget(&mut facts).unwrap();
+        let wire_len = serde_json::to_vec(&facts).unwrap().len();
+        assert!(
+            wire_len <= GIT_FACTS_WIRE_BUDGET,
+            "shrunk wire len {wire_len} exceeded budget {GIT_FACTS_WIRE_BUDGET}"
+        );
+        match &facts.reads[0].answer {
+            GitAnswer::Status {
+                entries: shrunk,
+                truncated,
+                total,
+            } => {
+                assert!(shrunk.len() < 5_000);
+                assert!(*truncated);
+                assert_eq!(*total, Some(5_000));
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        // If git stdout itself hit OUT_CAP (`truncated: true, total: None`), wire shrinking must
+        // keep `total == None` instead of promoting the partial entry count to an exact total.
+        let mut partial_facts = GitFacts {
+            revision: Revision::new("g2").unwrap(),
+            head: "a".repeat(40),
+            branch: Some("main".into()),
+            dirty: true,
+            refs: vec![],
+            ranges: vec![],
+            reads: vec![GitReadFact {
+                read: GitRead::Status,
+                observed: "a".repeat(40),
+                answer: GitAnswer::Status {
+                    entries,
+                    truncated: true,
+                    total: None,
+                },
+            }],
+        };
+        bound_facts_to_wire_budget(&mut partial_facts).unwrap();
+        match &partial_facts.reads[0].answer {
+            GitAnswer::Status {
+                truncated, total, ..
+            } => {
+                assert!(*truncated);
+                assert_eq!(*total, None);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_shortstat_and_partial_raw_numstat_handle_truncation_cleanly() {
+        assert_eq!(parse_shortstat(""), None);
+        assert_eq!(
+            parse_shortstat(" 1 file changed, 3 insertions(+)"),
+            Some((1, 3, 0))
+        );
+        assert_eq!(
+            parse_shortstat(" 1 file changed, 2 deletions(-)"),
+            Some((1, 0, 2))
+        );
+        assert_eq!(
+            parse_shortstat(" 20 files changed, 140 insertions(+), 35 deletions(-)"),
+            Some((20, 140, 35))
+        );
+        assert_eq!(parse_shortstat(" 2 files changed"), Some((2, 0, 0)));
+
+        // Cut mid-way through a `--raw` rename entry (missing destination NUL terminator):
+        let mid_raw =
+            b":100644 100644 111 222 M\0ok.rs\0:100644 100644 333 444 R080\0old.rs\0partial_new";
+        let parsed_mid_raw = parse_raw_numstat(mid_raw, true);
+        assert_eq!(parsed_mid_raw.len(), 1);
+        assert_eq!(parsed_mid_raw[0].path, "ok.rs");
+
+        // Cut mid-way through `--numstat` after `--raw` completed both entries:
+        let mid_numstat =
+            b":100644 100644 111 222 A\0first.rs\0:100644 100644 333 444 M\0second.rs\0\
+            12\t3\tfirst.rs\x005\t2\tsec";
+        let parsed_mid_numstat = parse_raw_numstat(mid_numstat, true);
+        assert_eq!(parsed_mid_numstat.len(), 2);
+        assert_eq!(parsed_mid_numstat[0].path, "first.rs");
+        assert_eq!(
+            (parsed_mid_numstat[0].added, parsed_mid_numstat[0].removed),
+            (12, 3)
+        );
+        assert_eq!(parsed_mid_numstat[1].path, "second.rs");
+        assert_eq!(
+            (parsed_mid_numstat[1].added, parsed_mid_numstat[1].removed),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn answer_diff_summary_with_small_cap_recovers_exact_totals_via_shortstat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        test_git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "base\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "base"]);
+
+        test_git(&repo, &["checkout", "-q", "-b", "feat"]);
+        for i in 0..20 {
+            let body = (0..5)
+                .map(|l| format!("file {i:02} line {l}\n"))
+                .collect::<String>();
+            std::fs::write(
+                repo.join(format!("long_file_name_{i:02}_payload.txt")),
+                body,
+            )
+            .unwrap();
+        }
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "add 20 files"]);
+
+        let (_node, commands) = test_commands(tmp.path());
+        let g = Git {
+            c: &commands,
+            dir: &repo,
+        };
+        let range = RevRange {
+            from: Some("main".into()),
+            to: "feat".into(),
+        };
+
+        // 1. Cut inside `--raw` so few or 0 files parse, yet shortstat supplies exact totals.
+        let (_, ans_raw_cut) = g.answer_diff_summary_with_cap(&range, 500, 128).unwrap();
+        match ans_raw_cut {
+            GitAnswer::DiffSummary {
+                files,
+                total_files,
+                omitted_files,
+                total_added,
+                total_removed,
+                truncated,
+                merged,
+            } => {
+                assert!(truncated);
+                assert!(!merged);
+                assert_eq!(total_files, 20);
+                assert_eq!(omitted_files, total_files - files.len() as u32);
+                assert_eq!(total_added, 100);
+                assert_eq!(total_removed, 0);
+                assert!(files.iter().all(|f| f.path.ends_with("_payload.txt")));
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        // 2. Cut mid-way through `--numstat` after `--raw` finishes: all 20 files keep clean paths
+        //    and `--shortstat` supplies exact added/removed totals.
+        let (_, ans_numstat_cut) = g.answer_diff_summary_with_cap(&range, 500, 1850).unwrap();
+        match ans_numstat_cut {
+            GitAnswer::DiffSummary {
+                files,
+                total_files,
+                omitted_files,
+                total_added,
+                total_removed,
+                truncated,
+                merged,
+            } => {
+                assert!(truncated);
+                assert!(!merged);
+                assert_eq!(files.len(), 20);
+                assert_eq!(total_files, 20);
+                assert_eq!(omitted_files, 0);
+                assert_eq!(total_added, 100);
+                assert_eq!(total_removed, 0);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn answer_file_diff_treats_glob_metacharacters_literally() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("app/[id]")).unwrap();
+        std::fs::create_dir_all(repo.join("app/i")).unwrap();
+        std::fs::create_dir_all(repo.join("glob")).unwrap();
+
+        test_git(&repo, &["init", "-q", "-b", "main"]);
+        let old_lines = (1..=10)
+            .map(|i| format!("export const line_{i} = {i};\n"))
+            .collect::<String>();
+        std::fs::write(repo.join("app/[id]/old.tsx"), &old_lines).unwrap();
+        std::fs::write(repo.join("app/i/page.tsx"), "decoy_base\n").unwrap();
+        std::fs::write(repo.join("glob/a*b?c.txt"), "star_base\n").unwrap();
+        std::fs::write(repo.join("glob/axbyc.txt"), "axbyc_base\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "base"]);
+
+        test_git(&repo, &["checkout", "-q", "-b", "feat"]);
+        test_git(&repo, &["mv", "app/[id]/old.tsx", "app/[id]/page.tsx"]);
+        std::fs::write(
+            repo.join("app/[id]/page.tsx"),
+            format!("{old_lines}export const extra = 11;\n"),
+        )
+        .unwrap();
+        std::fs::write(repo.join("app/i/page.tsx"), "decoy_i_changed\n").unwrap();
+        std::fs::write(repo.join("glob/a*b?c.txt"), "literal_star_changed\n").unwrap();
+        std::fs::write(repo.join("glob/axbyc.txt"), "decoy_axbyc_changed\n").unwrap();
+        test_git(&repo, &["add", "-A"]);
+        test_git(&repo, &["commit", "-q", "-m", "literal metachar changes"]);
+
+        let (_node, commands) = test_commands(tmp.path());
+        let g = Git {
+            c: &commands,
+            dir: &repo,
+        };
+        let range = RevRange {
+            from: Some("main".into()),
+            to: "feat".into(),
+        };
+
+        // Brackets `[id]` must NOT match `app/i/page.tsx`, and rename must stay `Renamed`.
+        let (_, renamed) = g
+            .answer_file_diff(
+                &range,
+                &RelPath::new("app/[id]/page.tsx").unwrap(),
+                Some(&RelPath::new("app/[id]/old.tsx").unwrap()),
+                u32::MAX,
+            )
+            .unwrap();
+        match renamed {
+            GitAnswer::FileDiff {
+                found,
+                status,
+                old_path,
+                added,
+                removed,
+                patch,
+                ..
+            } => {
+                assert!(found);
+                assert_eq!(status, GitFileChangeKind::Renamed);
+                assert_eq!(old_path.as_deref(), Some("app/[id]/old.tsx"));
+                assert_eq!((added, removed), (1, 0));
+                assert!(patch.contains("export const extra = 11;"), "{patch}");
+                assert!(!patch.contains("decoy_i_changed"), "{patch}");
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        // `*` and `?` must NOT match `glob/axbyc.txt`.
+        let (_, glob_file) = g
+            .answer_file_diff(
+                &range,
+                &RelPath::new("glob/a*b?c.txt").unwrap(),
+                None,
+                u32::MAX,
+            )
+            .unwrap();
+        match glob_file {
+            GitAnswer::FileDiff {
+                found,
+                status,
+                added,
+                removed,
+                patch,
+                ..
+            } => {
+                assert!(found);
+                assert_eq!(status, GitFileChangeKind::Modified);
+                assert_eq!((added, removed), (1, 1));
+                assert!(patch.contains("literal_star_changed"), "{patch}");
+                assert!(!patch.contains("decoy_axbyc_changed"), "{patch}");
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_branch_handles_local_strictly_ahead_and_diverged_from_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let seed = tmp.path().join("seed");
+        let clone = tmp.path().join("clone");
+        std::fs::create_dir_all(&bare).unwrap();
+        test_git(&bare, &["init", "--bare", "-q"]);
+        test_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+        std::fs::create_dir_all(&seed).unwrap();
+        test_git(&seed, &["init", "-q", "-b", "main"]);
+        std::fs::write(seed.join("README.md"), "init\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(&seed, &["commit", "-q", "-m", "init"]);
+        test_git(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        test_git(&seed, &["push", "-q", "-u", "origin", "main"]);
+
+        let cloned = std::process::Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                bare.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(cloned.status.success());
+
+        let (_node, commands) = test_commands(tmp.path());
+        let g = Git {
+            c: &commands,
+            dir: &clone,
+        };
+
+        // 1. Local `main` strictly ahead of `origin/main` -> resolves `"main"`.
+        std::fs::write(clone.join("local.txt"), "ahead\n").unwrap();
+        test_git(&clone, &["add", "."]);
+        test_git(&clone, &["commit", "-q", "-m", "local ahead"]);
+        assert_eq!(g.default_branch().unwrap().as_deref(), Some("main"));
+
+        // 2. Diverged: `origin/main` also advances independently -> resolves `"origin/main"`.
+        std::fs::write(seed.join("remote.txt"), "diverged\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(&seed, &["commit", "-q", "-m", "remote advance"]);
+        test_git(&seed, &["push", "-q", "origin", "main"]);
+        test_git(&clone, &["fetch", "-q", "origin"]);
+        assert_eq!(g.default_branch().unwrap().as_deref(), Some("origin/main"));
+    }
+
+    #[test]
+    fn is_branch_merged_distinguishes_untouched_behind_branch_from_merged_branches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        test_git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "m0\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "m0"]);
+        let m0 = test_git(&repo, &["rev-parse", "main"]);
+
+        // Untouched branch pointing at m0 (without steveBase config).
+        test_git(&repo, &["branch", "untouched-no-cfg", "main"]);
+
+        // Side branch with its own commit merged via --no-ff into main.
+        test_git(&repo, &["checkout", "-q", "-b", "side-noff"]);
+        std::fs::write(repo.join("side.txt"), "side\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "side commit"]);
+        let side_sha = test_git(&repo, &["rev-parse", "HEAD"]);
+
+        test_git(&repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("m1.txt"), "m1\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "m1"]);
+        test_git(
+            &repo,
+            &["merge", "--no-ff", "-q", "side-noff", "-m", "merge side"],
+        );
+        std::fs::write(repo.join("m2.txt"), "m2\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "m2"]);
+
+        let (_node, commands) = test_commands(tmp.path());
+        let g = Git {
+            c: &commands,
+            dir: &repo,
+        };
+        let main_sha = test_git(&repo, &["rev-parse", "main"]);
+
+        // Untouched branch behind `main` MUST NOT be reported as merged.
+        assert!(
+            !g.is_branch_merged(&main_sha, "untouched-no-cfg", &m0)
+                .unwrap(),
+            "untouched branch behind main must not be marked merged"
+        );
+        // Side branch merged via `--no-ff` IS reported as merged.
+        assert!(
+            g.is_branch_merged(&main_sha, "side-noff", &side_sha)
+                .unwrap(),
+            "merged side branch must be marked merged"
+        );
+
+        // Worktree branch created via `add_worktree` records `steveBase`:
+        // 1) Untouched worktree branch stays unmerged even after `main` advances (and after a
+        //    no-commit fast-forward rebase onto newer `main`).
+        let wt_untouched = tmp.path().join("wt-untouched");
+        let b_untouched = crate::workspace::add_worktree(
+            &commands,
+            &repo,
+            &wt_untouched,
+            "steve/st-untouched",
+            Some("main"),
+        )
+        .unwrap();
+        assert_eq!(b_untouched, "steve/st-untouched");
+
+        let wt_ff = tmp.path().join("wt-ff");
+        let b_ff =
+            crate::workspace::add_worktree(&commands, &repo, &wt_ff, "steve/st-ff", Some("main"))
+                .unwrap();
+        assert_eq!(b_ff, "steve/st-ff");
+        std::fs::write(wt_ff.join("ff.txt"), "ff work\n").unwrap();
+        test_git(&wt_ff, &["add", "."]);
+        test_git(&wt_ff, &["commit", "-q", "-m", "ff work"]);
+        let ff_sha = test_git(&wt_ff, &["rev-parse", "HEAD"]);
+
+        // Fast-forward `main` to include `ff_sha`, then advance `main` one step further.
+        test_git(&repo, &["merge", "--ff-only", &ff_sha]);
+        std::fs::write(repo.join("m3.txt"), "m3\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "m3"]);
+        let main_after = test_git(&repo, &["rev-parse", "main"]);
+
+        assert!(
+            !g.is_branch_merged(&main_after, "steve/st-untouched", &main_sha)
+                .unwrap(),
+            "untouched worktree branch behind moved main must not be marked merged"
+        );
+        assert!(
+            g.is_branch_merged(&main_after, "steve/st-ff", &ff_sha)
+                .unwrap(),
+            "worktree branch with own commit fast-forwarded into main must be marked merged"
+        );
+
+        // Rebase the untouched worktree branch onto `main_after`; `steveBase` updates too, so it
+        // remains non-merged (not falsely merged if `main` moves again later).
+        let before = now(&commands, &wt_untouched).unwrap();
+        let after = rebase(
+            &commands,
+            &wt_untouched,
+            "main",
+            &before.revision,
+            &before.head,
+        )
+        .unwrap();
+        assert_eq!(after.head, main_after);
+        std::fs::write(repo.join("m4.txt"), "m4\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "m4"]);
+        let main_m4 = test_git(&repo, &["rev-parse", "main"]);
+        assert!(
+            !g.is_branch_merged(&main_m4, "steve/st-untouched", &after.head)
+                .unwrap(),
+            "rebased empty worktree branch must still not be marked merged"
+        );
     }
 }

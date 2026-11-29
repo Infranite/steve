@@ -24,6 +24,9 @@ use steve_types::{
 };
 use tower::ServiceExt as _;
 
+#[path = "support/local_node.rs"]
+mod local_node;
+
 fn metrics_handle() -> &'static PrometheusHandle {
     static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
     HANDLE.get_or_init(|| {
@@ -38,17 +41,20 @@ const LOOPBACK_PEER: ([u8; 4], u16) = ([127, 0, 0, 1], 18798);
 
 struct Env {
     _home: tempfile::TempDir,
+    local_node: Option<local_node::AttachedLocalNode>,
+    workspaces: Arc<steve_hub::wire::workspaces::Workspaces>,
     app: axum::Router,
     cookie: String,
     owner_id: String,
     store: Store,
 }
 
-async fn send_req(
+async fn send_req_with_body(
     app: &axum::Router,
     cookie: Option<&str>,
     method: &str,
     path: &str,
+    body: Option<Value>,
 ) -> (u16, axum::http::HeaderMap, String) {
     let mut b = Request::builder()
         .method(Method::from_bytes(method.as_bytes()).expect("method"))
@@ -57,7 +63,14 @@ async fn send_req(
     if let Some(c) = cookie {
         b = b.header(header::COOKIE, c);
     }
-    let mut req = b.body(Body::empty()).expect("request");
+    let req_body = match body {
+        Some(v) => {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+            Body::from(serde_json::to_vec(&v).expect("serialize json body"))
+        }
+        None => Body::empty(),
+    };
+    let mut req = b.body(req_body).expect("request");
     req.extensions_mut()
         .insert(ConnectInfo(SocketAddr::from(LOOPBACK_PEER)));
     let resp = app.clone().oneshot(req).await.expect("oneshot");
@@ -73,7 +86,30 @@ async fn send_req(
     )
 }
 
+async fn send_req(
+    app: &axum::Router,
+    cookie: Option<&str>,
+    method: &str,
+    path: &str,
+) -> (u16, axum::http::HeaderMap, String) {
+    send_req_with_body(app, cookie, method, path, None).await
+}
+
+async fn send_json_req(
+    app: &axum::Router,
+    cookie: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> (u16, axum::http::HeaderMap, String) {
+    send_req_with_body(app, cookie, method, path, Some(body)).await
+}
+
 async fn start_hub() -> Env {
+    start_hub_with(false).await
+}
+
+async fn start_hub_with(with_node: bool) -> Env {
     let _ = metrics_handle();
     steve_modules::net::forbid_in_this_process();
     let home = tempfile::tempdir().expect("tmp");
@@ -99,6 +135,10 @@ async fn start_hub() -> Env {
     ] {
         vars.insert(k.into(), v);
     }
+    if with_node {
+        vars.remove("STEVE_NO_RESUME");
+        vars.insert("STEVE_LOCAL_NODE_PORT".into(), "0".into());
+    }
     let vars = Arc::new(vars);
     let get = {
         let vars = vars.clone();
@@ -112,16 +152,27 @@ async fn start_hub() -> Env {
         Default::default(),
     )));
     let w = steve_hub::wire::wire_with(&cfg, &bus, Arc::new(get.clone())).expect("wire");
+    let local_node = if with_node {
+        local_node::attach(&w, &cfg, &vars).await
+    } else {
+        None
+    };
+    let workspaces = w.workspaces.clone();
     let store = w.modules.as_ref().expect("modules").store.clone();
     let st = AppState::new(cfg.clone(), w.backend, w.domain, bus)
         .with_modules(w.modules)
-        .with_workspaces(Some(w.workspaces));
-    let b = st.backend.clone();
-    tokio::task::spawn_blocking(move || b.ensure_workspace())
-        .await
-        .expect("join")
-        .expect("ensure workspace");
-    st.domain.seed().await.expect("seed");
+        .with_workspaces(Some(workspaces.clone()));
+    if with_node {
+        local_node::start_jobs(w.jobs, &st.jobs);
+        steve_hub::app::boot(&st).await.expect("boot");
+    } else {
+        let b = st.backend.clone();
+        tokio::task::spawn_blocking(move || b.ensure_workspace())
+            .await
+            .expect("join")
+            .expect("ensure workspace");
+        st.domain.seed().await.expect("seed");
+    }
     let app = steve_hub::app::app(st, w.auth, w.mcp, w.module_routes, w.root_routes);
     let (status, headers, body) = send_req(&app, None, "GET", "/auth/dev").await;
     assert!(
@@ -143,6 +194,8 @@ async fn start_hub() -> Env {
         .expect("session cookie");
     Env {
         _home: home,
+        local_node,
+        workspaces,
         app,
         cookie,
         owner_id,
@@ -407,4 +460,204 @@ async fn item_workflow_and_git_return_strongly_typed_snapshots() {
             && rendered.contains("status=\"no_workspace\""),
         "missing expected workbench histogram labels in:\n{rendered}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn item_git_and_diff_http_real_repo_cache_reuse_and_invalid_retry() {
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize tempdir");
+    let bare = root.join("origin.git");
+    let seed = root.join("seed");
+    let demo = root.join("demo");
+
+    std::fs::create_dir_all(&bare).expect("bare dir");
+    git(&bare, &["init", "--bare", "-q"]);
+    git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    std::fs::create_dir_all(&seed).expect("seed dir");
+    git(&seed, &["init", "-q", "-b", "main"]);
+    std::fs::write(seed.join("README.md"), "# Demo\n").expect("write readme");
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-q", "-m", "init"]);
+    git(&seed, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    git(&seed, &["push", "-q", "-u", "origin", "main"]);
+
+    let clone = std::process::Command::new("git")
+        .args([
+            "clone",
+            "-q",
+            &bare.to_string_lossy(),
+            &demo.to_string_lossy(),
+        ])
+        .output()
+        .expect("git clone");
+    assert!(clone.status.success(), "git clone failed");
+    git(&demo, &["checkout", "-q", "-b", "steve/st-http"]);
+    std::fs::create_dir_all(demo.join("src")).expect("src dir");
+    std::fs::create_dir_all(demo.join("app/[id]")).expect("app/[id] dir");
+    std::fs::create_dir_all(demo.join("app/i")).expect("app/i dir");
+    std::fs::write(demo.join("src/app.rs"), "pub fn run() -> i32 { 42 }\n").expect("write app.rs");
+    std::fs::write(
+        demo.join("app/[id]/page.tsx"),
+        "export default function DynamicPage() { return 'page-[id]'; }\n",
+    )
+    .expect("write dynamic page");
+    std::fs::write(
+        demo.join("app/i/page.tsx"),
+        "export default function StaticIPage() { return 'page-i'; }\n",
+    )
+    .expect("write static i page");
+    git(&demo, &["add", "."]);
+    git(&demo, &["commit", "-q", "-m", "http feature changes"]);
+    // Keep checked-out HEAD off the feature branch too? Staying on steve/st-http or main both work via ProjectRoot.
+    git(&demo, &["checkout", "-q", "main"]);
+
+    let mut e = start_hub_with(true).await;
+
+    let (proj_status, _, proj_body) = send_json_req(
+        &e.app,
+        Some(&e.cookie),
+        "POST",
+        "/api/projects",
+        serde_json::json!({ "name": "Demo", "path": demo.to_string_lossy() }),
+    )
+    .await;
+    assert_eq!(proj_status, 200, "POST /api/projects: {proj_body}");
+    let proj_json: Value = serde_json::from_str(&proj_body).expect("project json");
+    let project_id = proj_json["id"].as_str().expect("project id").to_string();
+    e.workspaces.refresh_roots().expect("refresh roots");
+
+    let created = e
+        .store
+        .items()
+        .create(
+            WS,
+            &NewItem {
+                title: "Real repo HTTP Git test".into(),
+                goal: "Verify live /git and /git/diff over HTTP".into(),
+                bot_id: "steve".into(),
+                project_id: Some(project_id),
+                kind: Some("chat".into()),
+                phase: None,
+                source: Some(("manual".into(), "manual".into())),
+                parent: None,
+                tags: vec![],
+                requested_by: None,
+            },
+        )
+        .expect("create item")
+        .expect("item created");
+    e.store
+        .items()
+        .patch(
+            &created.id,
+            &steve_store::ItemPatch {
+                branch: Some(Some("steve/st-http".into())),
+                ..Default::default()
+            },
+        )
+        .expect("patch branch")
+        .expect("patched item");
+
+    // 1. Live GET /api/items/{id}/git populates `ITEM_GIT_SPACE` with `base = origin/main`.
+    let (s1, _, b1) = send_req(
+        &e.app,
+        Some(&e.cookie),
+        "GET",
+        &format!("/api/items/{}/git", created.id),
+    )
+    .await;
+    assert_eq!(s1, 200, "{b1}");
+    let git1: ItemGitResponse = serde_json::from_str(&b1).expect("parse ItemGitResponse");
+    assert_eq!(git1.status, ItemGitStatus::Ready, "{b1}");
+    assert_eq!(git1.branch.as_deref(), Some("steve/st-http"));
+    assert_eq!(git1.base.as_deref(), Some("origin/main"));
+    assert!(!git1.merged);
+    assert!(git1.files.iter().any(|f| f.path == "src/app.rs"));
+    assert!(git1.files.iter().any(|f| f.path == "app/[id]/page.tsx"));
+    assert!(git1.files.iter().any(|f| f.path == "app/i/page.tsx"));
+
+    // 2. Live GET /api/items/{id}/git/diff with URL-encoded `[id]` path resolves literally via cached branch/base.
+    let (ds1, _, db1) = send_req(
+        &e.app,
+        Some(&e.cookie),
+        "GET",
+        &format!(
+            "/api/items/{}/git/diff?path=app/%5Bid%5D/page.tsx",
+            created.id
+        ),
+    )
+    .await;
+    assert_eq!(ds1, 200, "{db1}");
+    let diff1: ItemGitFileDiffResponse = serde_json::from_str(&db1).expect("parse diff1");
+    assert_eq!(diff1.status, ItemGitFileDiffStatus::Ready, "{db1}");
+    assert!(diff1.patch.contains("page-[id]"));
+    assert!(!diff1.patch.contains("page-i"));
+
+    // 3. Remove `origin` so cached `origin/main` becomes stale, then confirm `/git` hits cache first.
+    git(&demo, &["remote", "remove", "origin"]);
+    let (s2, _, b2) = send_req(
+        &e.app,
+        Some(&e.cookie),
+        "GET",
+        &format!("/api/items/{}/git", created.id),
+    )
+    .await;
+    assert_eq!(s2, 200, "{b2}");
+    let git2: ItemGitResponse = serde_json::from_str(&b2).expect("parse cached git2");
+    assert_eq!(
+        git2.base.as_deref(),
+        Some("origin/main"),
+        "expected cached entry reuse before stale diff invalidation"
+    );
+
+    // 4. `/git/diff` fails on stale `origin/main` (Code::Invalid), invalidates cache tag, and retries with `base = main`.
+    let (ds2, _, db2) = send_req(
+        &e.app,
+        Some(&e.cookie),
+        "GET",
+        &format!("/api/items/{}/git/diff?path=src/app.rs", created.id),
+    )
+    .await;
+    assert_eq!(ds2, 200, "{db2}");
+    let diff2: ItemGitFileDiffResponse = serde_json::from_str(&db2).expect("parse retried diff2");
+    assert_eq!(diff2.status, ItemGitFileDiffStatus::Ready, "{db2}");
+    assert!(diff2.patch.contains("pub fn run() -> i32 { 42 }"));
+
+    // 5. Subsequent `/git` without `?refresh=1` observes cache invalidation and returns `base = "main"`.
+    let (s3, _, b3) = send_req(
+        &e.app,
+        Some(&e.cookie),
+        "GET",
+        &format!("/api/items/{}/git", created.id),
+    )
+    .await;
+    assert_eq!(s3, 200, "{b3}");
+    let git3: ItemGitResponse = serde_json::from_str(&b3).expect("parse invalidated git3");
+    assert_eq!(git3.status, ItemGitStatus::Ready, "{b3}");
+    assert_eq!(git3.base.as_deref(), Some("main"));
+
+    if let Some(node) = e.local_node.take() {
+        node.shutdown().await;
+    }
 }

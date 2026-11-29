@@ -504,6 +504,7 @@ export default {
           no_branch: "当前目录尚未检出事项分支。",
           offline: "执行节点离线，暂时无法读取实时 Git 变动。",
           unavailable: "当前环境未启用节点工作区 Git 查询。",
+          node_outdated: "当前连接的 Node 版本过旧，无法使用新版 Git 读取，请升级 Node。",
           merged: "当前分支已合并到基线，没有未合并改动。",
           clean: "当前分支相比基线没有代码改动。",
         },

@@ -196,6 +196,7 @@ pub enum ItemGitStatus {
     NoRepo,
     NoBranch,
     Offline,
+    NodeOutdated,
     Unavailable,
 }
 
@@ -283,6 +284,7 @@ pub enum ItemGitFileDiffStatus {
     NoRepo,
     NoBranch,
     Offline,
+    NodeOutdated,
     Unavailable,
 }
 

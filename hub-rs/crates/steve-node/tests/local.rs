@@ -4373,7 +4373,7 @@ async fn git_facts_answer_the_tree_its_own_change_ranges_and_where_it_landed() {
     assert_eq!(f.ranges[0].behind, 0);
     assert_eq!(f.ranges[0].merge_base.as_deref(), Some(main.as_str()));
     let a: Vec<&GitAnswer> = f.reads.iter().map(|r| &r.answer).collect();
-    let GitAnswer::Status { entries } = a[0] else {
+    let GitAnswer::Status { entries, .. } = a[0] else {
         panic!("{:?}", a[0])
     };
     assert_eq!(entries[0].code, "??");

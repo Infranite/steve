@@ -141,9 +141,18 @@ function FileDiffBody({
     )
   }
 
-  const isFailure = !!diffQuery.error || diff?.status === "offline" || diff?.status === "unavailable"
+  const isFailure =
+    !!diffQuery.error ||
+    diff?.status === "offline" ||
+    diff?.status === "unavailable" ||
+    diff?.status === "node_outdated"
   if (isFailure) {
-    const detail = diffQuery.error?.message || diff?.reason || t("views:item.workbench.git.diffFailed")
+    const detail =
+      diffQuery.error?.message ||
+      diff?.reason ||
+      (diff?.status === "node_outdated"
+        ? t("views:item.workbench.git.empty.node_outdated")
+        : t("views:item.workbench.git.diffFailed"))
     return (
       <div
         className="flex flex-col items-start gap-2 rounded-lg bg-destructive/6 px-3 py-3"
@@ -239,7 +248,9 @@ export function GitWorkbenchPane({
   )
 
   const gitStateAttr = loading && !git ? "loading" : error && !git ? "error" : git?.status ?? "idle"
-  const canRetryStatus = !!onRetry && (git?.status === "offline" || git?.status === "unavailable")
+  const canRetryStatus =
+    !!onRetry &&
+    (git?.status === "offline" || git?.status === "unavailable" || git?.status === "node_outdated")
   const emptyKey: Exclude<ItemGitResponse["status"], "ready"> | "merged" | "clean" = liveReady
     ? git.merged
       ? "merged"

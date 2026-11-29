@@ -58,6 +58,8 @@ fn status_read() -> GitReadFact {
                 path: rel("src/中文.rs"),
                 code: "??".into(),
             }],
+            truncated: false,
+            total: Some(1),
         },
     }
 }
@@ -446,7 +448,7 @@ async fn every_new_kind_crosses_the_wire_unchanged() {
         },
         GitRead::DiffSummary {
             range: range.clone(),
-            max_files: 500,
+            max_files: GIT_DIFF_SUMMARY_MAX_FILES,
         },
         GitRead::FileDiff {
             range: range.clone(),
@@ -524,6 +526,7 @@ async fn every_new_kind_crosses_the_wire_unchanged() {
             total_added: 5,
             total_removed: 2,
             truncated: true,
+            merged: false,
         },
         GitAnswer::FileDiff {
             found: true,
@@ -536,7 +539,11 @@ async fn every_new_kind_crosses_the_wire_unchanged() {
             truncated: false,
         },
         GitAnswer::IsAncestor { yes: false },
-        GitAnswer::Status { entries: vec![] },
+        GitAnswer::Status {
+            entries: vec![],
+            truncated: false,
+            total: Some(0),
+        },
         GitAnswer::Fingerprint {
             tree: "t".into(),
             own: None,
@@ -696,4 +703,215 @@ async fn an_answer_of_a_newer_kind_is_uncertain_not_unsupported() {
     // while a request of a kind unknown here is unsupported
     let e = from_value::<GitRead>(json!({"type": "hologram"})).unwrap_err();
     assert_eq!(e.code, Code::Unsupported);
+}
+
+#[tokio::test]
+async fn git_facts_gates_bounded_diff_reads_on_node_capability() {
+    struct CountingNode {
+        inner: Arc<FakeNode>,
+        git_facts_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Handler for CountingNode {
+        async fn handle(&self, method: &str, params: Value) -> ApiResult<Value> {
+            if method == GIT_INSPECT {
+                self.git_facts_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            steve_node_wire::NodeServer::new(self.inner.clone())
+                .handle(method, params)
+                .await
+        }
+    }
+
+    let n = FakeNode::new("n1");
+    fixture(&n).await;
+    let w = n
+        .prepare_workspace(cmd(
+            "op_prep_gate",
+            Prepare {
+                resource: "item:ST-GATE".into(),
+                kind: PrepareKind::Existing {
+                    dir: at("code", "app"),
+                },
+            },
+        ))
+        .await
+        .unwrap();
+    let ws = match w.state {
+        Observed::Finished {
+            result: Some(OperationResult::Workspace(v)),
+            ..
+        } => v.workspace,
+        other => panic!("unexpected prepare state: {other:?}"),
+    };
+    let mut scripted = facts();
+    scripted.reads.extend([
+        GitReadFact {
+            read: GitRead::DefaultBranch,
+            observed: String::new(),
+            answer: GitAnswer::DefaultBranch {
+                branch: Some("main".into()),
+            },
+        },
+        GitReadFact {
+            read: GitRead::DiffSummary {
+                range: RevRange {
+                    from: Some("main".into()),
+                    to: "HEAD".into(),
+                },
+                max_files: GIT_DIFF_SUMMARY_MAX_FILES,
+            },
+            observed: "abc".into(),
+            answer: GitAnswer::DiffSummary {
+                files: vec![],
+                total_files: 0,
+                omitted_files: 0,
+                total_added: 0,
+                total_removed: 0,
+                truncated: false,
+                merged: false,
+            },
+        },
+        GitReadFact {
+            read: GitRead::FileDiff {
+                range: RevRange {
+                    from: Some("main".into()),
+                    to: "HEAD".into(),
+                },
+                path: rel("src/lib.rs"),
+                old_path: None,
+                max: 4096,
+            },
+            observed: "abc".into(),
+            answer: GitAnswer::FileDiff {
+                found: false,
+                status: GitFileChangeKind::Modified,
+                old_path: None,
+                added: 0,
+                removed: 0,
+                binary: false,
+                patch: String::new(),
+                truncated: false,
+            },
+        },
+    ]);
+    n.script_git(&ws, scripted);
+
+    // 1. Legacy peer without FEATURE_GIT_BOUNDED_DIFF: old reads succeed; new reads fail locally
+    //    with Code::Unsupported without ever sending git.facts over the wire.
+    n.set_features(vec![]);
+    let counter = Arc::new(CountingNode {
+        inner: n.clone(),
+        git_facts_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let (h, peer) = pair();
+    let hub_conn = Conn::spawn(h.sink, h.stream, 1, Arc::new(Echo), opts("h"));
+    let _node_conn = Conn::spawn(peer.sink, peer.stream, 1, counter.clone(), opts("n"));
+    let remote = steve_node_wire::RemoteNode::new(NodeId::new("n1").unwrap());
+    remote.attach(hub_conn, false);
+
+    let legacy_ok = remote
+        .git_facts(GitQuery {
+            workspace: ws.clone(),
+            refs: vec![],
+            ranges: vec![],
+            fetch: false,
+            reads: vec![GitRead::Status],
+            heads_only: false,
+        })
+        .await
+        .expect("legacy GitRead::Status works on old Node");
+    assert_eq!(legacy_ok.reads.len(), 1);
+    assert_eq!(
+        counter
+            .git_facts_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    for read in [
+        GitRead::DefaultBranch,
+        GitRead::DiffSummary {
+            range: RevRange {
+                from: Some("main".into()),
+                to: "HEAD".into(),
+            },
+            max_files: GIT_DIFF_SUMMARY_MAX_FILES,
+        },
+        GitRead::FileDiff {
+            range: RevRange {
+                from: Some("main".into()),
+                to: "HEAD".into(),
+            },
+            path: rel("src/lib.rs"),
+            old_path: None,
+            max: 4096,
+        },
+    ] {
+        let err = remote
+            .git_facts(GitQuery {
+                workspace: ws.clone(),
+                refs: vec![],
+                ranges: vec![],
+                fetch: false,
+                reads: vec![read],
+                heads_only: true,
+            })
+            .await
+            .expect_err("bounded diff read must be gated off on old Node");
+        assert_eq!(err.code, Code::Unsupported);
+    }
+    assert_eq!(
+        counter
+            .git_facts_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "gated bounded-diff reads must never be sent to old Node"
+    );
+
+    // 2. Upgraded link advertising FEATURE_GIT_BOUNDED_DIFF allows all new reads through.
+    n.set_features(vec![FEATURE_GIT_BOUNDED_DIFF.into()]);
+    let (h2, peer2) = pair();
+    let hub_conn2 = Conn::spawn(h2.sink, h2.stream, 2, Arc::new(Echo), opts("h"));
+    let _node_conn2 = Conn::spawn(peer2.sink, peer2.stream, 2, counter.clone(), opts("n"));
+    remote.attach(hub_conn2, false);
+
+    let new_ok = remote
+        .git_facts(GitQuery {
+            workspace: ws,
+            refs: vec![],
+            ranges: vec![],
+            fetch: false,
+            reads: vec![
+                GitRead::DefaultBranch,
+                GitRead::DiffSummary {
+                    range: RevRange {
+                        from: Some("main".into()),
+                        to: "HEAD".into(),
+                    },
+                    max_files: GIT_DIFF_SUMMARY_MAX_FILES,
+                },
+                GitRead::FileDiff {
+                    range: RevRange {
+                        from: Some("main".into()),
+                        to: "HEAD".into(),
+                    },
+                    path: rel("src/lib.rs"),
+                    old_path: None,
+                    max: 4096,
+                },
+            ],
+            heads_only: true,
+        })
+        .await
+        .expect("capable Node serves bounded diff reads");
+    assert_eq!(new_ok.reads.len(), 3);
+    assert_eq!(
+        counter
+            .git_facts_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
 }

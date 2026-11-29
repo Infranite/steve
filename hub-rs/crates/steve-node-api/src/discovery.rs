@@ -478,6 +478,10 @@ impl Capabilities {
     pub fn supports_resume_probe(&self) -> bool {
         self.has_feature(FEATURE_RESUME_PROBE)
     }
+
+    pub fn supports_git_bounded_diff(&self) -> bool {
+        self.has_feature(FEATURE_GIT_BOUNDED_DIFF)
+    }
 }
 
 /// The Node writes a secret to a temporary file for a command ([`crate::SecretDelivery::File`]).
@@ -494,6 +498,9 @@ pub const FEATURE_RESEARCH_JOBS: &str = "research-jobs-v1";
 /// The Node supports mounting Steve's read-only dispatch MCP tools on a `JobWork::Think` job
 /// (`ThinkJob::steve_tools`) and auto-approving only those exact Steve MCP tools over ACP.
 pub const FEATURE_THINK_STEVE_TOOLS: &str = "think-steve-tools-v1";
+/// The Node supports bounded Git summary and single-file diff reads
+/// (`GitRead::DiffSummary`, `GitRead::FileDiff`, and `GitRead::DefaultBranch`).
+pub const FEATURE_GIT_BOUNDED_DIFF: &str = "git-bounded-diff-v1";
 /// Stage a release on the Node (H→N upgrade-v1 `upgrade_stage`), under `operation`: the Node pulls the archive
 /// `artifact` from the Hub over its link (`blob.fetch`, [`crate::FileAccess::Operation`]), checks
 /// its size and SHA256 and the build identity of what it unpacks, and keeps it next to its current

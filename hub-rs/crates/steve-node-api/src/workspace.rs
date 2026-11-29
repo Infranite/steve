@@ -87,6 +87,14 @@ pub struct GitQuery {
     pub heads_only: bool,
 }
 
+/// Maximum changed file summary entries returned by one [`GitRead::DiffSummary`] read.
+/// Shared between Hub and Node so wire frames and workbench rendering stay bounded in lockstep.
+pub const GIT_DIFF_SUMMARY_MAX_FILES: u32 = 500;
+
+/// Maximum commit entries returned by one [`GitRead::Log`] read for branch inspection.
+/// Shared between Hub and Node so Hub requests and Node clamping never drift apart.
+pub const GIT_LOG_MAX_COMMITS: u32 = 200;
+
 /// A commit range: `from..to`, or everything reachable from `to` when `from` is `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevRange {
@@ -113,8 +121,10 @@ pub enum GitRead {
     /// Stat and patch of `range`, the patch cut at `max` bytes.
     Diff { range: RevRange, max: u32 },
     /// Bounded per-file summary (path, status, added/removed, binary) of `range`, plus exact totals.
+    /// Capability-gated behind [`crate::FEATURE_GIT_BOUNDED_DIFF`].
     DiffSummary { range: RevRange, max_files: u32 },
     /// Bounded unified diff of one file (`path`, optional `old_path` for renames) across `range`.
+    /// Capability-gated behind [`crate::FEATURE_GIT_BOUNDED_DIFF`].
     FileDiff {
         range: RevRange,
         path: RelPath,
@@ -143,6 +153,7 @@ pub enum GitRead {
     /// The URL `remote` is configured with (`insteadOf` not applied), never with credentials.
     RemoteUrl { remote: String },
     /// The repository's default branch name (`origin/HEAD`, `init.defaultBranch`, or `main`/`master`).
+    /// Capability-gated behind [`crate::FEATURE_GIT_BOUNDED_DIFF`].
     DefaultBranch,
 }
 
@@ -226,6 +237,9 @@ pub enum GitAnswer {
         total_added: u64,
         total_removed: u64,
         truncated: bool,
+        /// True when the target branch had commits of its own that are already ancestors of `from`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        merged: bool,
     },
     FileDiff {
         found: bool,
@@ -243,6 +257,12 @@ pub enum GitAnswer {
     },
     Status {
         entries: Vec<StatusEntry>,
+        /// True when `entries` was truncated by the git output cap or wire-frame budget.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+        /// Exact entry count before wire-frame trimming (`None` if git stdout itself hit its cap or from an older Node).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u32>,
     },
     Fingerprint {
         tree: String,

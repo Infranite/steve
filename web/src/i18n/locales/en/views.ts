@@ -520,6 +520,7 @@ export default {
           no_branch: "No item branch checked out yet.",
           offline: "Execution node is offline; live Git diff unavailable.",
           unavailable: "Node workspace Git inspection is unavailable.",
+          node_outdated: "Connected Node version is too old; please upgrade the Node to view Git changes.",
           merged: "This branch has already been merged into base with no unmerged changes.",
           clean: "No code changes on this branch relative to base.",
         },

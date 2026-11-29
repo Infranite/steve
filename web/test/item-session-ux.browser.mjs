@@ -47,6 +47,7 @@ function buildState() {
     ["ST-LARGE", itemView({ id: "ST-LARGE", title: "大分支截断与按需加载 diff 验证", state: { kind: "active" }, bot_id: "dev", created: now - 1250_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
     ["ST-MERGED", itemView({ id: "ST-MERGED", title: "已合并分支状态显示验证", state: { kind: "active" }, bot_id: "dev", created: now - 1200_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
     ["ST-UNAVAIL", itemView({ id: "ST-UNAVAIL", title: "Git 节点不可用重试恢复验证", state: { kind: "active" }, bot_id: "dev", created: now - 1150_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
+    ["ST-OUTDATED", itemView({ id: "ST-OUTDATED", title: "Node 版本过旧提示与重试升级验证", state: { kind: "active" }, bot_id: "dev", created: now - 1125_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
     ["ST-FALLBACK", itemView({ id: "ST-FALLBACK", title: "节点离线会话回退列表与补丁打开验证", state: { kind: "active" }, bot_id: "dev", created: now - 1100_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
     ["ST-DONE", itemView({ id: "ST-DONE", title: "已完成：补齐异步队列监控指标", state: { kind: "closed", outcome: "finished", by: "owner" }, bot_id: "dev", created: now - 7200_000, updated: now - 600_000, goals: 1, detail_stamp: 1 })],
     ["ST-FAIL", itemView({ id: "ST-FAIL", title: "失败结束：压测环境连接超时", state: { kind: "closed", outcome: "failed", by: "rule" }, bot_id: "dev", created: now - 7200_000, updated: now - 500_000, goals: 1, detail_stamp: 1 })],
@@ -209,6 +210,7 @@ function buildState() {
     gitRefreshRequests: [],
     gitDiffRequests: [],
     unavailRecovered: false,
+    outdatedRecovered: false,
     wfHold: null,
   }
 }
@@ -381,6 +383,34 @@ async function mountRoute(page, state, calls, theme = "light") {
           },
         })
       }
+      if (id === "ST-OUTDATED") {
+        if (refresh || state.outdatedRecovered) {
+          state.outdatedRecovered = true
+          return route.fulfill({ json: { ...state.gitReady, branch: "feat/outdated-node" } })
+        }
+        return route.fulfill({
+          json: {
+            status: "node_outdated",
+            reason: "Connected node version is too old for bounded Git inspection; please upgrade the node.",
+            branch: "feat/outdated-node",
+            base: null,
+            worktree: "/workspace/acme-export",
+            head: null,
+            dirty: false,
+            dirty_files: 0,
+            merged: false,
+            commits: [],
+            total_commits: 0,
+            omitted_commits: 0,
+            files: [],
+            total_files: 0,
+            omitted_files: 0,
+            total_added: 0,
+            total_removed: 0,
+            truncated: false,
+          },
+        })
+      }
       if (id === "ST-FALLBACK") {
         return route.fulfill({
           json: {
@@ -433,9 +463,11 @@ async function mountRoute(page, state, calls, theme = "light") {
                       ? "feat/already-merged"
                       : id === "ST-UNAVAIL"
                         ? "feat/recovered"
-                        : id === "ST-FALLBACK"
-                          ? "feat/offline-fallback"
-                          : null,
+                        : id === "ST-OUTDATED"
+                          ? "feat/outdated-node"
+                          : id === "ST-FALLBACK"
+                            ? "feat/offline-fallback"
+                            : null,
             plan: id === "ST-42"
               ? [
                   { step: "拆出有界异步队列与重试退避常量", done: true },
@@ -627,6 +659,7 @@ try {
 
     // Bulk drop confirmation: cancel sends 0 calls; confirm posts { op: "drop" }
     await page.locator('[data-select-mode]').click()
+    await page.locator('[data-items-group="drop"]').scrollIntoViewIfNeeded()
     await page.locator('[data-item-row="ST-45"]').click()
     const beforeBulkDrop = calls.length
     await page.locator('[data-bulk="drop"]').click()
@@ -741,6 +774,22 @@ try {
     await page.locator('[data-workbench-retry="git"]').click()
     await page.locator('[data-workbench-git="ready"]').waitFor()
     assert.ok(state.gitRefreshRequests.includes("ST-UNAVAIL"), "Retry must bypass cache via ?refresh=1")
+    await page.locator('[data-git-file="src/worker.rs"]').waitFor()
+
+    // Outdated node status + explicit Retry (?refresh=1) recovery
+    await page.goto(`${base}/#/items/ST-OUTDATED`)
+    await page.locator('[data-workbench-launch="git"]').click()
+    await page.locator('[data-git-empty="node_outdated"]').waitFor()
+    assert.match(
+      await page.locator('[data-git-empty="node_outdated"]').innerText(),
+      /too old|过旧|upgrade|升级/i,
+    )
+    await page.locator('[data-workbench-retry="git"]').click()
+    await page.locator('[data-workbench-git="ready"]').waitFor()
+    assert.ok(
+      state.gitRefreshRequests.includes("ST-OUTDATED"),
+      "Outdated node Retry must bypass cache via ?refresh=1",
+    )
     await page.locator('[data-git-file="src/worker.rs"]').waitFor()
 
     // Offline transcript fallback list + opening recorded transcript hunk without /git/diff call

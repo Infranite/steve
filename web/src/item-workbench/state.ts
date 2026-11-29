@@ -3,7 +3,12 @@ import { api, type HubEvent } from "@/api"
 import { useHubQuery } from "@/data/use-hub-query"
 import type { ItemGitFileDiffResponse, ItemGitResponse, ItemWorkflowResponse } from "@/gen"
 import type { ModuleEvent, Out } from "@/store"
-import { DESKTOP_LG_BREAKPOINT_PX, GIT_QUERY_DEBOUNCE_MS, WORKFLOW_QUERY_DEBOUNCE_MS } from "./constants"
+import {
+  DESKTOP_LG_BREAKPOINT_PX,
+  GIT_QUERY_DEBOUNCE_MS,
+  ITEM_GIT_DIFF_STALE_TIME_MS,
+  WORKFLOW_QUERY_DEBOUNCE_MS,
+} from "./constants"
 
 export type WorkbenchPinnedTab = "plan" | "workflow" | "git" | "outputs" | "deps" | "session"
 
@@ -135,7 +140,7 @@ export function useItemGitDiff(
     {
       enabled: opts.enabled && !!itemId && !!path && visible,
       live: false,
-      staleTimeMs: 30_000,
+      staleTimeMs: ITEM_GIT_DIFF_STALE_TIME_MS,
     },
   )
 }

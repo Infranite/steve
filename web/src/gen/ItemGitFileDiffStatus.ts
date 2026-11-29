@@ -4,4 +4,4 @@
 /**
  * Machine-readable availability status of a single-file diff read (`GET /api/items/{id}/git/diff`).
  */
-export type ItemGitFileDiffStatus = "ready" | "not_found" | "no_workspace" | "no_repo" | "no_branch" | "offline" | "unavailable";
+export type ItemGitFileDiffStatus = "ready" | "not_found" | "no_workspace" | "no_repo" | "no_branch" | "offline" | "node_outdated" | "unavailable";

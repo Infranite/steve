@@ -535,8 +535,19 @@ struct GitPipes {
     err: std::process::ChildStderr,
 }
 
-/// Wait until any open git output pipe is readable (or closed), bounded to 10 ms so timeout and
-/// shutdown checks stay responsive without sleeping on every EAGAIN.
+/// Minimum `poll(2)` timeout (ms) when draining git pipes so we never busy-spin on sub-millisecond remainders.
+const GIT_PIPE_POLL_MIN_MS: u128 = 1;
+/// Maximum `poll(2)` wait slice (ms) so timeout and shutdown checks stay responsive.
+const GIT_PIPE_POLL_MAX_MS: u128 = 10;
+/// Brief sleep step after both stdout and stderr reach EOF while waiting for the child process to exit.
+const GIT_PIPE_EOF_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(1);
+/// Single non-blocking `read(2)` buffer size when draining git stdout/stderr pipes.
+const GIT_PIPE_READ_BUF_BYTES: usize = 4096;
+/// Maximum read iterations per tick so a continuously writable pipe never starves deadline checks.
+const GIT_PIPE_DRAIN_ITERS_PER_TICK: usize = 64;
+
+/// Wait until any open git output pipe is readable (or closed), bounded to [`GIT_PIPE_POLL_MAX_MS`]
+/// so timeout and shutdown checks stay responsive without sleeping on every EAGAIN.
 fn wait_git_pipes(out_fd: Option<i32>, err_fd: Option<i32>, remaining: std::time::Duration) {
     let mut fds = [
         libc::pollfd {
@@ -556,10 +567,12 @@ fn wait_git_pipes(out_fd: Option<i32>, err_fd: Option<i32>, remaining: std::time
         nfds += 1;
     }
     if nfds == 0 {
-        std::thread::sleep(remaining.min(std::time::Duration::from_millis(1)));
+        std::thread::sleep(remaining.min(GIT_PIPE_EOF_WAIT_STEP));
         return;
     }
-    let timeout_ms = remaining.as_millis().clamp(1, 10) as libc::c_int;
+    let timeout_ms = remaining
+        .as_millis()
+        .clamp(GIT_PIPE_POLL_MIN_MS, GIT_PIPE_POLL_MAX_MS) as libc::c_int;
     let _ = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
 }
 
@@ -568,9 +581,9 @@ fn wait_git_pipes(out_fd: Option<i32>, err_fd: Option<i32>, remaining: std::time
 fn drain_git_pipe(reader: &mut dyn std::io::Read, dest: &mut Vec<u8>, cap: usize) -> (bool, bool) {
     let mut cut = false;
     let mut eof = false;
-    let mut buf = [0; 4096];
+    let mut buf = [0; GIT_PIPE_READ_BUF_BYTES];
     // Per tick budget; a continuously writable pipe must not starve timeout checks.
-    for _ in 0..64 {
+    for _ in 0..GIT_PIPE_DRAIN_ITERS_PER_TICK {
         match reader.read(&mut buf) {
             Ok(0) => {
                 eof = true;
@@ -713,6 +726,9 @@ pub(crate) fn choose_worktree_branch(
     format!("steve/{}-{suffix}", &namespace[..12])
 }
 
+/// Local git config key suffix recording the exact commit SHA an item branch was cut from.
+pub(crate) const BRANCH_BASE_CONFIG_SUFFIX: &str = "steveBase";
+
 /// A worktree of `repo` at `path` on `branch` (created from `base`, else from [`fresh_base`], when
 /// new). One that is there already is adopted only if it is a worktree of that very repository on
 /// that branch. If `branch` is already checked out in a different worktree, a namespaced branch is
@@ -761,8 +777,14 @@ pub(crate) fn add_worktree(
                     &base,
                 ],
             )
-            .map(|_| actual_branch)
-            .map_err(invalid)
+            .map_err(invalid)?;
+        if let Ok(base_sha) = commands.git(path, &["rev-parse", "--verify", "HEAD^{commit}"]) {
+            let key = format!("branch.{actual_branch}.{BRANCH_BASE_CONFIG_SUFFIX}");
+            if let Err(err) = commands.git(repo, &["config", "--local", &key, &base_sha]) {
+                tracing::warn!(branch = %actual_branch, error = %err, "failed to record branch cut-off base");
+            }
+        }
+        Ok(actual_branch)
     }
 }
 

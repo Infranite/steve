@@ -1373,6 +1373,7 @@ fn item_git_status_label(status: steve_types::ItemGitStatus) -> &'static str {
         steve_types::ItemGitStatus::NoRepo => "no_repo",
         steve_types::ItemGitStatus::NoBranch => "no_branch",
         steve_types::ItemGitStatus::Offline => "offline",
+        steve_types::ItemGitStatus::NodeOutdated => "node_outdated",
         steve_types::ItemGitStatus::Unavailable => "unavailable",
     }
 }
@@ -1385,6 +1386,7 @@ fn item_git_diff_status_label(status: steve_types::ItemGitFileDiffStatus) -> &'s
         steve_types::ItemGitFileDiffStatus::NoRepo => "no_repo",
         steve_types::ItemGitFileDiffStatus::NoBranch => "no_branch",
         steve_types::ItemGitFileDiffStatus::Offline => "offline",
+        steve_types::ItemGitFileDiffStatus::NodeOutdated => "node_outdated",
         steve_types::ItemGitFileDiffStatus::Unavailable => "unavailable",
     }
 }
@@ -1463,9 +1465,9 @@ pub async fn git(
                 steve_types::ItemGitStatus::NoWorkspace
                 | steve_types::ItemGitStatus::NoRepo
                 | steve_types::ItemGitStatus::NoBranch => "empty",
-                steve_types::ItemGitStatus::Offline | steve_types::ItemGitStatus::Unavailable => {
-                    "degraded"
-                }
+                steve_types::ItemGitStatus::Offline
+                | steve_types::ItemGitStatus::NodeOutdated
+                | steve_types::ItemGitStatus::Unavailable => "degraded",
             };
             metrics::histogram!(
                 "steve_item_workbench_read_seconds",
@@ -1524,6 +1526,7 @@ pub async fn git_diff(
                 | steve_types::ItemGitFileDiffStatus::NoRepo
                 | steve_types::ItemGitFileDiffStatus::NoBranch => "empty",
                 steve_types::ItemGitFileDiffStatus::Offline
+                | steve_types::ItemGitFileDiffStatus::NodeOutdated
                 | steve_types::ItemGitFileDiffStatus::Unavailable => "degraded",
             };
             metrics::histogram!(

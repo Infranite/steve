@@ -153,7 +153,7 @@ fn the_new_types_survive_the_wire() {
                 from: Some("origin/main".into()),
                 to: "HEAD".into(),
             },
-            max_files: 500,
+            max_files: GIT_DIFF_SUMMARY_MAX_FILES,
         },
         GitRead::FileDiff {
             range: RevRange {
@@ -240,6 +240,7 @@ fn the_new_types_survive_the_wire() {
             total_added: 4,
             total_removed: 1,
             truncated: false,
+            merged: false,
         },
         GitAnswer::FileDiff {
             found: true,
@@ -257,6 +258,8 @@ fn the_new_types_survive_the_wire() {
                 path: rel("a.rs"),
                 code: " M".into(),
             }],
+            truncated: false,
+            total: Some(1),
         },
         GitAnswer::Fingerprint {
             tree: "t1".into(),
@@ -1075,4 +1078,34 @@ async fn probe_reports_roots_and_features() {
     let c = n.probe(false).await.unwrap();
     assert_eq!(c.roots[1].access, RootAccess::ReadOnly);
     assert_eq!(c.features, [FEATURE_SECRET_FILE]);
+}
+
+#[test]
+fn legacy_status_and_diff_summary_deserialize_with_defaults() {
+    let legacy_status: GitAnswer =
+        serde_json::from_str(r#"{"type":"status","entries":[]}"#).expect("legacy status json");
+    assert_eq!(
+        legacy_status,
+        GitAnswer::Status {
+            entries: vec![],
+            truncated: false,
+            total: None,
+        }
+    );
+    let legacy_summary: GitAnswer = serde_json::from_str(
+        r#"{"type":"diff_summary","files":[],"total_files":0,"omitted_files":0,"total_added":0,"total_removed":0,"truncated":false}"#,
+    )
+    .expect("legacy diff_summary json");
+    assert_eq!(
+        legacy_summary,
+        GitAnswer::DiffSummary {
+            files: vec![],
+            total_files: 0,
+            omitted_files: 0,
+            total_added: 0,
+            total_removed: 0,
+            truncated: false,
+            merged: false,
+        }
+    );
 }
