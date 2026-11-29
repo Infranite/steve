@@ -1,11 +1,11 @@
 name: Auto-merge
-# Optional workflow: turns on GitHub's auto-merge (rebase) for a pull request opened by an allowed
-# author, so it merges by itself once the branch rules' required checks, `CI gate` and
+# Optional workflow: turns on GitHub's auto-merge for a pull request opened by an allowed author,
+# so it merges (merge commit) by itself once the branch rules' required checks, `CI gate` and
 # `PR description`, pass.
 # - Allowed authors are the repository variable AUTO_MERGE_AUTHORS, a JSON array of GitHub logins.
 #   Unset or empty, no pull request qualifies.
 # - Pull requests from forks, drafts (until marked ready for review), and release branches
-#   (`release/*`, merged with a merge commit and tagged by `ops/cut-release.py cut`) never qualify.
+#   (`release/*`, merged and tagged by `ops/cut-release.py cut`) never qualify.
 # - The repository secret AUTO_MERGE_TOKEN turns auto-merge on: a fine-grained token for this
 #   repository with Contents and Pull requests read/write. Not `GITHUB_TOKEN`: a merge made with it
 #   would not start the push run on `main` that `cut` needs before it releases a commit.
@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
-      - name: Enable auto-merge (rebase)
+      - name: Enable auto-merge (merge commit)
         env:
           GH_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}
@@ -38,11 +38,11 @@ jobs:
           if [ -z "$GH_TOKEN" ]; then
             echo "::notice title=Auto-merge skipped::AUTO_MERGE_TOKEN is not set; auto-merge stays off for $PR_URL. Configure the AUTO_MERGE_TOKEN repository secret to enable it."
             if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-              printf '### Auto-merge skipped\n\nRepository secret `AUTO_MERGE_TOKEN` is not configured, so auto-merge stays off for %s.\n\nTo enable auto-merge (rebase), add a fine-grained token with **Contents** and **Pull requests** read/write permissions as the `AUTO_MERGE_TOKEN` Actions secret (see `CONTRIBUTING.md`).\n' "$PR_URL" >> "$GITHUB_STEP_SUMMARY"
+              printf '### Auto-merge skipped\n\nRepository secret `AUTO_MERGE_TOKEN` is not configured, so auto-merge stays off for %s.\n\nTo enable auto-merge (merge commit), add a fine-grained token with **Contents** and **Pull requests** read/write permissions as the `AUTO_MERGE_TOKEN` Actions secret (see `CONTRIBUTING.md`).\n' "$PR_URL" >> "$GITHUB_STEP_SUMMARY"
             fi
             exit 0
           fi
-          gh pr merge --auto --rebase "$PR_URL"
+          gh pr merge --auto --merge "$PR_URL"
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-            printf 'Auto-merge (rebase) enabled for %s.\n' "$PR_URL" >> "$GITHUB_STEP_SUMMARY"
+            printf 'Auto-merge (merge commit) enabled for %s.\n' "$PR_URL" >> "$GITHUB_STEP_SUMMARY"
           fi
