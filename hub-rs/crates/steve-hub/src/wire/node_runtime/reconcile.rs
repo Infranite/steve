@@ -287,7 +287,7 @@ impl NodeRuntime {
                 system_in(
                     tx,
                     &session,
-                    &steve_i18n::stored(|| steve_i18n::t!("hub.node.stranger")),
+                    &steve_i18n::t!("hub.node.stranger"),
                     self.clock.now(),
                 )?;
                 *changed += 1;

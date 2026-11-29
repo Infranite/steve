@@ -36,6 +36,45 @@ use crate::journal::{Tx, internal};
 use crate::procs::{self, Stopped};
 use crate::{Inner, now};
 
+fn session_open_error(e: RpcError) -> Error {
+    let data = e.data.as_ref();
+    let kind = data.and_then(|v| v.get("kind")).and_then(Value::as_str);
+    let field = |k: &str| {
+        data.and_then(|v| v.get(k))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+    let msg = e.message;
+    match kind {
+        Some("missing_session_id") => SessionOpenReason::missing_session_id(msg),
+        Some("mode_unresolvable") => SessionOpenReason::mode_unresolvable(field("detail"), msg),
+        Some("mode_apply_failed") => {
+            SessionOpenReason::mode_apply_failed(field("mode"), field("detail"), msg)
+        }
+        Some("model_apply_failed") => {
+            SessionOpenReason::model_apply_failed(field("model"), field("detail"), msg)
+        }
+        Some("model_mismatch") => {
+            SessionOpenReason::model_mismatch(field("requested"), field("actual"), msg)
+        }
+        Some("effort_apply_failed") => SessionOpenReason::effort_apply_failed(
+            field("requested"),
+            field("applied"),
+            field("detail"),
+            msg,
+        ),
+        Some("effort_mismatch") => {
+            let actual = data
+                .and_then(|v| v.get("actual"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("—");
+            SessionOpenReason::effort_mismatch(field("requested"), field("expected"), actual, msg)
+        }
+        _ => Error::new(Code::Unsupported, msg),
+    }
+}
+
 /// Periodic workspace change sensing interval while a turn is prompting.
 const WORKSPACE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// Minimum gap between tool-triggered workspace fingerprint probes.
@@ -3054,7 +3093,7 @@ async fn open_harness(
                 ));
             }
             inner.j.tx(|t| t.drop_proc(session, pgid))?;
-            return Err(Error::new(Code::Unsupported, e.message));
+            return Err(session_open_error(e));
         }
     };
     session_routes.lock().unwrap().root = Some(opened.acp_id.clone());
@@ -3381,5 +3420,70 @@ mod journal_regressions {
         assert!(actor.run.as_ref().unwrap().stopped.is_none());
         release_tx.send(()).unwrap();
         hold.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn rpc_session_open_errors_roundtrip_into_typed_reasons() {
+        use steve_acp::session::SessionOpenError;
+
+        let cases = [
+            (
+                SessionOpenError::MissingSessionId,
+                SessionOpenReason::MissingSessionId,
+            ),
+            (
+                SessionOpenError::ModeUnresolvable {
+                    detail: "mode unsupported".into(),
+                },
+                SessionOpenReason::ModeUnresolvable,
+            ),
+            (
+                SessionOpenError::ModeApplyFailed {
+                    mode: "plan".into(),
+                    detail: "bad mode".into(),
+                },
+                SessionOpenReason::ModeApplyFailed,
+            ),
+            (
+                SessionOpenError::ModelApplyFailed {
+                    model: "claude-opus-4-6".into(),
+                    detail: "unknown model".into(),
+                },
+                SessionOpenReason::ModelApplyFailed,
+            ),
+            (
+                SessionOpenError::ModelMismatch {
+                    requested: "opus".into(),
+                    actual: "sonnet".into(),
+                },
+                SessionOpenReason::ModelMismatch,
+            ),
+            (
+                SessionOpenError::EffortApplyFailed {
+                    requested: ReasoningEffort::High,
+                    applied: "high".into(),
+                    detail: "rejected".into(),
+                },
+                SessionOpenReason::EffortApplyFailed,
+            ),
+            (
+                SessionOpenError::EffortMismatch {
+                    requested: ReasoningEffort::Medium,
+                    expected: "medium".into(),
+                    actual: None,
+                },
+                SessionOpenReason::EffortMismatch,
+            ),
+        ];
+        for (src, expected_variant) in cases {
+            let err = session_open_error(src.into_rpc_error());
+            assert_eq!(err.code, Code::Unsupported);
+            assert_eq!(
+                err.reason
+                    .as_ref()
+                    .and_then(|r| r.known::<SessionOpenReason>()),
+                Some(expected_variant)
+            );
+        }
     }
 }

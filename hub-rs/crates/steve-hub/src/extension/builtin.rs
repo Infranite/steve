@@ -217,11 +217,356 @@ impl Extension for Calendars {
     fn declare(&self, d: &mut Declare<'_>) -> Result<(), ExtensionError> {
         use steve_calendar::sources::{DemoSource, IcsSource};
         d.system(IcsSource::ID, "ICS 日历")?;
-        d.calendar(Arc::new(IcsSource::new()))?;
+        d.calendar(Arc::new(LocalizedCalendar::ics(IcsSource::new())))?;
         if (d.vars)(CALENDAR_DEMO_VAR).as_deref().map(str::trim) == Some("1") {
             d.system(DemoSource::ID, "示例日历")?;
-            d.calendar(Arc::new(DemoSource::new()))?;
+            d.calendar(Arc::new(LocalizedCalendar::demo(DemoSource::new())))?;
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CalendarKind {
+    Ics,
+    Demo,
+}
+
+struct LocalizedCalendar<T> {
+    inner: T,
+    kind: CalendarKind,
+}
+
+impl<T> LocalizedCalendar<T> {
+    fn ics(inner: T) -> Self {
+        Self {
+            inner,
+            kind: CalendarKind::Ics,
+        }
+    }
+
+    fn demo(inner: T) -> Self {
+        Self {
+            inner,
+            kind: CalendarKind::Demo,
+        }
+    }
+
+    fn localized_name(&self) -> String {
+        match self.kind {
+            CalendarKind::Ics => steve_i18n::t!("hub.calendar.ics.name"),
+            CalendarKind::Demo => steve_i18n::t!("hub.calendar.demo.name"),
+        }
+    }
+
+    fn localized_note(&self) -> String {
+        match self.kind {
+            CalendarKind::Ics => steve_i18n::t!("hub.calendar.ics.note"),
+            CalendarKind::Demo => steve_i18n::t!("hub.calendar.demo.note"),
+        }
+    }
+
+    fn localized_field(
+        &self,
+        f: &steve_modules::accounts::connections::FieldDef,
+    ) -> steve_modules::accounts::connections::FieldOut {
+        let (label, hint) = match (self.kind, f.key) {
+            (CalendarKind::Ics, "name") => (
+                steve_i18n::t!("hub.calendar.ics.field_name"),
+                Some(steve_i18n::t!("hub.calendar.ics.field_name_hint")),
+            ),
+            (CalendarKind::Ics, "url") => (
+                steve_i18n::t!("hub.calendar.ics.field_url"),
+                Some(steve_i18n::t!("hub.calendar.ics.field_url_hint")),
+            ),
+            (CalendarKind::Ics, "tz") => (
+                steve_i18n::t!("hub.calendar.ics.field_tz"),
+                Some(steve_i18n::t!("hub.calendar.ics.field_tz_hint")),
+            ),
+            (CalendarKind::Demo, "tz") => (
+                steve_i18n::t!("hub.calendar.demo.field_tz"),
+                Some(steve_i18n::t!("hub.calendar.demo.field_tz_hint")),
+            ),
+            _ => (f.label.to_owned(), f.hint.map(str::to_owned)),
+        };
+        steve_modules::accounts::connections::FieldOut {
+            key: f.key,
+            label,
+            secret: f.secret,
+            required: f.required,
+            kind: f.kind,
+            default: f.default,
+            hint,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl<T: ConnectionProvider> ConnectionProvider for LocalizedCalendar<T> {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn system(&self) -> &str {
+        self.inner.system()
+    }
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn display_name(&self) -> String {
+        self.localized_name()
+    }
+    fn caps(&self) -> &[&'static str] {
+        self.inner.caps()
+    }
+    fn auth(&self) -> steve_modules::accounts::connections::AuthKind {
+        self.inner.auth()
+    }
+    fn oauth(&self) -> Option<&steve_modules::accounts::connections::OAuthSpec> {
+        self.inner.oauth()
+    }
+    fn fields(&self) -> &[steve_modules::accounts::connections::FieldDef] {
+        self.inner.fields()
+    }
+    fn display_fields(&self) -> Vec<steve_modules::accounts::connections::FieldOut> {
+        self.inner
+            .fields()
+            .iter()
+            .map(|f| self.localized_field(f))
+            .collect()
+    }
+    fn token_kind(&self) -> steve_modules::accounts::connections::TokenKind {
+        self.inner.token_kind()
+    }
+    fn available_caps(&self, granted_scopes: &[String]) -> Vec<String> {
+        self.inner.available_caps(granted_scopes)
+    }
+    fn integration(&self) -> steve_modules::accounts::connections::Integration {
+        let mut i = self.inner.integration();
+        i.provider_name = self.display_name();
+        let note = self.localized_note();
+        for c in &mut i.capabilities {
+            c.note = Some(note.clone());
+        }
+        i
+    }
+    fn integration_detail(
+        &self,
+        config: &serde_json::Value,
+        caps: &[steve_modules::accounts::connections::CapState],
+    ) -> Option<serde_json::Value> {
+        self.inner.integration_detail(config, caps)
+    }
+    async fn recheck(
+        &self,
+        cx: &steve_modules::accounts::connections::ConnCx,
+    ) -> Option<serde_json::Value> {
+        self.inner.recheck(cx).await
+    }
+    fn reauth_question(&self, account: &str) -> String {
+        self.inner.reauth_question(account)
+    }
+    async fn oauth_client(
+        &self,
+        cx: &steve_modules::accounts::connections::StartCx<'_>,
+    ) -> Result<
+        Option<steve_modules::accounts::connections::OAuthClient>,
+        steve_modules::accounts::connections::ProviderError,
+    > {
+        self.inner.oauth_client(cx).await
+    }
+    async fn refresh_tokens(
+        &self,
+        http: &reqwest::Client,
+        client: &steve_modules::accounts::connections::OAuthClient,
+        refresh_token: &str,
+    ) -> Result<
+        steve_modules::accounts::connections::TokenSet,
+        steve_modules::accounts::connections::ProviderError,
+    > {
+        self.inner.refresh_tokens(http, client, refresh_token).await
+    }
+    async fn refresh_tokens_for(
+        &self,
+        cx: &steve_modules::accounts::connections::ConnCx,
+        http: &reqwest::Client,
+        client: &steve_modules::accounts::connections::OAuthClient,
+        refresh_token: &str,
+    ) -> Result<
+        steve_modules::accounts::connections::TokenSet,
+        steve_modules::accounts::connections::ProviderError,
+    > {
+        self.inner
+            .refresh_tokens_for(cx, http, client, refresh_token)
+            .await
+    }
+    async fn verify(
+        &self,
+        cx: &steve_modules::accounts::connections::ConnCx,
+    ) -> Result<
+        steve_modules::accounts::connections::AccountInfo,
+        steve_modules::accounts::connections::ProviderError,
+    > {
+        self.inner.verify(cx).await
+    }
+    async fn health(
+        &self,
+        cx: &steve_modules::accounts::connections::ConnCx,
+    ) -> steve_modules::accounts::connections::Health {
+        self.inner.health(cx).await
+    }
+    async fn mint(
+        &self,
+        cx: &steve_modules::accounts::connections::ConnCx,
+    ) -> Result<
+        steve_modules::accounts::connections::Minted,
+        steve_modules::accounts::connections::ProviderError,
+    > {
+        self.inner.mint(cx).await
+    }
+    fn pairing(&self) -> Option<steve_modules::accounts::connections::Pairing> {
+        self.inner.pairing()
+    }
+    fn check_config(
+        &self,
+        cx: &steve_modules::accounts::connections::StartCx<'_>,
+        config: &serde_json::Value,
+    ) -> Result<(), steve_modules::accounts::connections::ProviderError> {
+        self.inner.check_config(cx, config)
+    }
+    fn claims_self(&self) -> bool {
+        self.inner.claims_self()
+    }
+    fn config_version(&self) -> u32 {
+        self.inner.config_version()
+    }
+    async fn revoke(
+        &self,
+        cx: &steve_modules::accounts::connections::ConnCx,
+    ) -> Result<(), steve_modules::accounts::connections::ProviderError> {
+        self.inner.revoke(cx).await
+    }
+}
+
+#[async_trait::async_trait]
+impl<T: steve_calendar::CalendarSource> steve_calendar::CalendarSource for LocalizedCalendar<T> {
+    fn adapter(&self) -> &str {
+        self.inner.adapter()
+    }
+    async fn features(
+        &self,
+        cx: &steve_modules::accounts::connections::ConnCx,
+    ) -> Result<Option<steve_calendar::Features>, steve_calendar::SourceError> {
+        self.inner.features(cx).await
+    }
+    async fn calendars(
+        &self,
+        cx: &steve_modules::accounts::connections::ConnCx,
+    ) -> Result<Vec<steve_calendar::profile::RemoteCalendar>, steve_calendar::SourceError> {
+        self.inner.calendars(cx).await
+    }
+    async fn changes(
+        &self,
+        cx: &steve_modules::accounts::connections::ConnCx,
+        calendar: &str,
+        cursor: Option<&str>,
+        w: steve_calendar::profile::Window,
+    ) -> Result<steve_calendar::profile::Changes, steve_calendar::SourceError> {
+        self.inner.changes(cx, calendar, cursor, w).await
+    }
+    async fn list(
+        &self,
+        cx: &steve_modules::accounts::connections::ConnCx,
+        calendar: &str,
+        w: steve_calendar::profile::Window,
+    ) -> Result<Vec<steve_calendar::profile::RemoteEvent>, steve_calendar::SourceError> {
+        self.inner.list(cx, calendar, w).await
+    }
+    async fn get(
+        &self,
+        cx: &steve_modules::accounts::connections::ConnCx,
+        calendar: &str,
+        event: &str,
+    ) -> Result<Option<steve_calendar::profile::RemoteEvent>, steve_calendar::SourceError> {
+        self.inner.get(cx, calendar, event).await
+    }
+    async fn freebusy(
+        &self,
+        cx: &steve_modules::accounts::connections::ConnCx,
+        calendar: &str,
+        w: steve_calendar::profile::Window,
+    ) -> Result<Vec<steve_calendar::profile::Busy>, steve_calendar::SourceError> {
+        self.inner.freebusy(cx, calendar, w).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steve_calendar::sources::{DemoSource, IcsSource};
+
+    #[test]
+    fn calendar_providers_localize_name_fields_and_notes_in_zh_and_en() {
+        let ics = LocalizedCalendar::ics(IcsSource::new());
+        let demo = LocalizedCalendar::demo(DemoSource::new());
+
+        steve_i18n::with(steve_i18n::ZH_CN, || {
+            assert_eq!(ics.display_name(), "ICS 日历订阅");
+            assert_eq!(ics.display_fields()[0].label, "名称");
+            assert_eq!(ics.display_fields()[1].label, "订阅地址");
+            assert!(
+                ics.display_fields()[1]
+                    .hint
+                    .as_deref()
+                    .unwrap()
+                    .contains("上传 .ics 文件")
+            );
+            assert!(
+                ics.integration().capabilities[0]
+                    .note
+                    .as_deref()
+                    .unwrap()
+                    .contains("只读")
+            );
+
+            assert_eq!(demo.display_name(), "示例日历");
+            assert_eq!(demo.display_fields()[0].label, "时区");
+            assert!(
+                demo.integration().capabilities[0]
+                    .note
+                    .as_deref()
+                    .unwrap()
+                    .contains("示例日程")
+            );
+        });
+
+        steve_i18n::with(steve_i18n::EN, || {
+            assert_eq!(ics.display_name(), "ICS calendar subscription");
+            assert_eq!(ics.display_fields()[0].label, "Name");
+            assert_eq!(ics.display_fields()[1].label, "Subscription address");
+            assert!(
+                ics.display_fields()[1]
+                    .hint
+                    .as_deref()
+                    .unwrap()
+                    .contains("upload an .ics file")
+            );
+            assert!(
+                ics.integration().capabilities[0]
+                    .note
+                    .as_deref()
+                    .unwrap()
+                    .contains("read only")
+            );
+
+            assert_eq!(demo.display_name(), "Demo calendar");
+            assert_eq!(demo.display_fields()[0].label, "Time zone");
+            assert!(
+                demo.integration().capabilities[0]
+                    .note
+                    .as_deref()
+                    .unwrap()
+                    .contains("Made-up demo")
+            );
+        });
     }
 }

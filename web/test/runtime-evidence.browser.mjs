@@ -15,7 +15,7 @@ const browser = await chromium.launch({
   ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}),
 })
 const ws = { id: "fixture", name: "HTTP fixture", description: "Simulated API", item_prefix: "ST", sort: 0, created: 0 }
-const device = { id: "hub", name: "HTTP fixture Hub", roles: ["Hub"], node_id: "local", connected: true, can_configure: true, revision: 0, os: "fixture", version: "fixture", status: "正常", max_sessions: 4, seen: 0, created: 0 }
+const device = { id: "hub", name: "HTTP fixture Hub", roles: ["Hub"], node_id: "local", connected: true, can_configure: true, revision: 0, os: "fixture", version: "fixture", status: "active", max_sessions: 4, seen: 0, created: 0 }
 const runtime = (state, extra = {}) => ({ id: "registry-fixture", name: "Registry fixture", ok: state === "ready", version: "", path: "/fixture/adapter", models: [], note: "HTTP fixture; no real Pi process", modes: ["full_access"], install_hint: "Generic: install components first", ...extra,
   setup: { state, can_install: true, components: ["agent", "adapter"].map(id => ({ id, name: id, package: "@example/" + id, status: "installed", path: "/fixture/managed/" + id })), help: "Review provider configuration on the Node; recheck discovery", ...extra.setup } })
 const clone = value => JSON.parse(JSON.stringify(value))

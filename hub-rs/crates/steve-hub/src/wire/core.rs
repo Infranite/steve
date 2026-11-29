@@ -145,6 +145,10 @@ fn cerr(e: CoreError) -> BackendError {
             status: 409,
             message,
         },
+        CoreError::Store(steve_store::StoreError::TypedConflict(c)) => BackendError {
+            status: 409,
+            message: super::store::conflict_shown(&c),
+        },
         CoreError::NoNodeAvailable(message) => BackendError {
             status: 503,
             message,
@@ -479,8 +483,8 @@ impl RoutedRuntime {
     }
 }
 
-/// Why the local Node cannot take a session, as text (in the current language: call it inside
-/// [`steve_i18n::stored`]). `None`: maybe only for now (a row unreadable, gone or ended).
+/// Why the local Node cannot take a session, as text in the current language.
+/// `None`: maybe only for now (a row unreadable, gone or ended).
 pub(super) fn unbound_why(u: super::node_binding::Unbound) -> Option<String> {
     use super::node_binding::Unbound;
     Some(match u {
@@ -522,26 +526,24 @@ impl RoutedRuntime {
         )
     }
 
-    /// Why nothing runs `session_id` (bound to no Node), as stored text (zh-CN).
+    /// Why nothing runs `session_id` (bound to no Node), in the current language.
     fn refused(&self, session_id: &str) -> String {
         if let Some(why) = self.dispatch_refusal(session_id) {
             return why;
         }
-        steve_i18n::stored(|| {
-            let why = match &self.node {
-                None => steve_i18n::t!("hub.node.unbound.diagnostic"),
-                Some(n) if n.is_stopped() => steve_i18n::t!("hub.node.unbound.stopped"),
-                Some(_) => match self.check_session_gate(session_id) {
-                    Err(e) => e.to_string(),
-                    Ok(()) => match self.local_plan(session_id) {
-                        Err(u) => unbound_why(u)
-                            .unwrap_or_else(|| steve_i18n::t!("hub.node.unbound.unreadable")),
-                        Ok(_) => steve_i18n::t!("hub.node.unbound.bind_failed"),
-                    },
+        let why = match &self.node {
+            None => steve_i18n::t!("hub.node.unbound.diagnostic"),
+            Some(n) if n.is_stopped() => steve_i18n::t!("hub.node.unbound.stopped"),
+            Some(_) => match self.check_session_gate(session_id) {
+                Err(e) => e.to_string(),
+                Ok(()) => match self.local_plan(session_id) {
+                    Err(u) => unbound_why(u)
+                        .unwrap_or_else(|| steve_i18n::t!("hub.node.unbound.unreadable")),
+                    Ok(_) => steve_i18n::t!("hub.node.unbound.bind_failed"),
                 },
-            };
-            steve_i18n::t!("hub.node.refused", why = why)
-        })
+            },
+        };
+        steve_i18n::t!("hub.node.refused", why = why)
     }
     /// Asynchronously probes a single session's colocated working directory outside Core's lock
     /// so [`steve_core::AgentRuntime::cwd_usable`] reads a fresh cached value without blocking.
@@ -1583,7 +1585,7 @@ impl CoreDomain {
         actor: &str,
     ) -> BResult<String> {
         let files = refs(files)?;
-        let interrupt = mode == "插话";
+        let interrupt = mode == "steer";
         let (c, sid, text, actor) = (
             self.core.clone(),
             session.to_string(),
@@ -2266,6 +2268,11 @@ impl steve_mcp::Backend for CoreMcp {
                 tool(move || {
                     if !validated_wf_child && let Some(item) = s.item_id.as_deref() {
                         let goal = store.items().goal(item)?;
+                        for o in &mut outputs {
+                            if let Some(canon) = steve_store::canonical_output_kind_alias(&o.kind) {
+                                o.kind = canon.into();
+                            }
+                        }
                         /* the design gate confirms a file Steve holds: while a design is pending,
                          * the delivery body is always saved as one, whatever else the Bot listed (an
                          * external link, a format that does not open) */
@@ -2276,16 +2283,16 @@ impl steve_mcp::Backend for CoreMcp {
                         let referenced = outputs
                             .iter()
                             .any(|o| super::output_files::summary_reference(o.location.as_deref()));
-                        let text_result = outputs.iter().any(|o| {
-                            o.role.as_deref() != Some("record")
-                                && ["设计", "方案", "报告", "报表", "分析", "评审", "规范"]
-                                    .iter()
-                                    .any(|word| o.kind.contains(word))
-                        });
-                        let report_goal = goal.contains("报告")
-                            || goal.contains("报表")
-                            || goal.contains("分析")
-                            || goal.contains("调研");
+                        let is_text_kind = |kind: &str| {
+                            matches!(
+                                steve_store::canonical_output_kind(kind).as_ref(),
+                                "design" | "plan" | "report" | "spec" | "analysis" | "review"
+                            )
+                        };
+                        let text_result = outputs
+                            .iter()
+                            .any(|o| o.role.as_deref() != Some("record") && is_text_kind(&o.kind));
+                        let report_goal = super::output_files::report_goal(&goal);
                         if gated || referenced || text_result || report_goal || summary.len() > 2000
                         {
                             let report = svc
@@ -2297,16 +2304,14 @@ impl steve_mcp::Backend for CoreMcp {
                             for o in &mut outputs {
                                 if super::output_files::summary_reference(o.location.as_deref())
                                     || (o.location.as_deref().is_none_or(|p| p.trim().is_empty())
-                                        && o.role.as_deref() == Some("result")
-                                        && ["设计", "方案", "报告", "报表", "分析", "评审", "规范"]
-                                            .iter()
-                                            .any(|word| o.kind.contains(word)))
+                                        && o.role.as_deref() != Some("record")
+                                        && is_text_kind(&o.kind))
                                 {
                                     o.location = Some(location.clone());
                                 }
                             }
                             outputs.push(steve_core::Output {
-                                kind: "报告".into(),
+                                kind: "report".into(),
                                 title: "交付正文".into(),
                                 location: Some(location),
                                 role: Some("result".into()),

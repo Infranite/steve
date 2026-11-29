@@ -1,4 +1,5 @@
 import type { RAnnotation } from "@/api"
+import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { groupOuts, isImageOut, type OutV } from "@/out-groups"
@@ -16,6 +17,13 @@ const DeliveryView = lazyView(() => import("@/delivery-page").then((m) => ({ def
 /* the 产出 tab of an item: what the latest delivery handed over; the work record keeps the records of the work and what
  * earlier deliveries handed over, by delivery, each still openable. And the dialog an output opens in. */
 
+const OUT_KINDS = ["branch", "commit", "pr", "file", "document", "report", "design", "plan"] as const
+type OutKind = (typeof OUT_KINDS)[number]
+export const outKindLabel = (kind: string, t: ReturnType<typeof useT>): string => {
+  const k = kind.toLowerCase() as OutKind
+  return (OUT_KINDS as readonly string[]).includes(k) ? t(`shell:outs.kind.${k}`) : kind
+}
+
 export type OutOpen = { o: Out; focus?: string }
 
 function OutRowV({ x, anns, open, n }: { x: OutV<Out>; anns: RAnnotation[]; open: (o: Out) => void; n: string }) {
@@ -27,7 +35,7 @@ function OutRowV({ x, anns, open, n }: { x: OutV<Out>; anns: RAnnotation[]; open
         {mine.length - drafts > 0 && <span data-out-sent>{t("shell:outs.notes", { count: mine.length - drafts })}</span>}
         {x.record ? <span className="rounded-md bg-muted px-1.5">{t("shell:outs.record")}</span> : x.old ? <span className="rounded-md bg-muted px-1.5">{x.v < x.vs ? t("shell:outs.oldVersion") : t("shell:outs.earlier")}</span> : null}
         {x.vs > 1 && <span className="tabular-nums" data-out-ver>v{x.v}</span>}
-        <span>{o[0]}</span>
+        <span>{outKindLabel(o[0], t)}</span>
       </span>
       <ChevronRightIcon className="size-4 text-tertiary" />
     </Row>
@@ -73,7 +81,7 @@ export function OutputMetaLine({ item, out, meta }: { item: string; out: Out; me
   const t = useT()
   return (
     <>
-      {out[0]} · {t("shell:outs.from", { item })}
+      {outKindLabel(out[0], t)} · {t("shell:outs.from", { item })}
       {meta && meta.vs > 1 && (
         <span className={cn(meta.v < meta.vs && "text-attention")} data-preview-ver>
           {" "}
@@ -131,17 +139,23 @@ export function OutDialog({
   anns,
   view,
   setView,
+  onReview,
+  reviewLabel,
 }: {
   item: string
   outs: Out[]
   anns: RAnnotation[]
   view: OutOpen | null
   setView: (v: OutOpen | null) => void
+  onReview?: () => void
+  reviewLabel?: string
 }) {
   const resolved = view ? resolveOutputMeta(outs, view.o) : null
+  const t = useT()
   return (
     <Dialog open={!!view} onOpenChange={(o) => !o && setView(null)}>
       <DialogContent className="flex max-h-[92dvh] flex-col gap-4 rounded-2xl max-sm:max-w-[calc(100%-1rem)] max-sm:p-4 sm:max-w-240" data-preview>
+        {/* the action sits at the header's end, beside the close button: an action, not a caption */}
         <DialogHeader className="gap-3 sm:flex-row sm:items-start sm:pr-10">
           <div className="flex min-w-0 flex-1 flex-col gap-1">
             <DialogTitle className="type-title break-words max-sm:pr-6">{view?.o[1]}</DialogTitle>
@@ -149,6 +163,7 @@ export function OutDialog({
               {view && <OutputMetaLine item={item} out={view.o} meta={resolved?.meta} />}
             </DialogDescription>
           </div>
+          {onReview && <Button size="sm" className="shrink-0 self-start" onClick={onReview} title={reviewLabel ?? t("views:item.messageBot")} data-output-review>{!reviewLabel || reviewLabel === t("views:item.messageBot") ? t("shell:outs.toBot") : reviewLabel}</Button>}
         </DialogHeader>
         {view && (
           <OutputPreviewBody

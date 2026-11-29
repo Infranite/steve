@@ -23,7 +23,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { useT } from "@/i18n"
 import { clockDur, longDur, nearTime, pastTime } from "@/i18n/format"
-import { OutDialog, type OutOpen } from "@/item-outputs"
+import { OutDialog, outKindLabel, type OutOpen } from "@/item-outputs"
 import { itemDisplayStatus } from "@/store"
 import { SessionKnowledge } from "@/knowledge/parts"
 import { SessionPermission } from "@/approval"
@@ -218,7 +218,7 @@ function Outputs({ k, s, det, onOpenOutput }: { k: string; s: Sess; det: RItemDe
           <button key={o[3]} type="button" onClick={() => (onOpenOutput ? onOpenOutput(o) : setView({ o }))} className={ROW} data-session-out={o[3]}>
             <PackageIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} />
             <span className="min-w-0 flex-1"><span className="block truncate type-callout text-foreground">{o[1]}</span>
-              <span className="block truncate type-footnote text-muted-foreground">{[o[0], o[5] === "record" ? t("views:sessionPanel.record") : null, o[4] ? pastTime(o[4], now) : null].filter(Boolean).join(" · ")}</span></span>
+              <span className="block truncate type-footnote text-muted-foreground">{[outKindLabel(o[0], t), o[5] === "record" ? t("views:sessionPanel.record") : null, o[4] ? pastTime(o[4], now) : null].filter(Boolean).join(" · ")}</span></span>
           </button>))}
         {outs.length > 3 && <div><More count={outs.length} all={allOuts} set={setAllOuts} data-session-outs-more /></div>}
       </div>}

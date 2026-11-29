@@ -1,73 +1,9 @@
 pub mod ext_ws;
 pub mod feishu;
 
-/// The fixed text the adapters declare for the 接入 page and the connection forms (names, field labels
-/// and hints, the provider name, notes, what each scope is for), each written in zh-CN where it is
-/// declared: these keys hold the same zh-CN text and its translations.
-const TEXT_KEYS: &[&str] = &[
-    "channels.text.feishu_provider",
-    "channels.text.feishu_app_name",
-    "channels.text.feishu_user_name",
-    "channels.text.ext_ws_name",
-    "channels.text.planned_docs",
-    "channels.text.planned_sheets",
-    "channels.text.planned_calendar",
-    "channels.text.planned_tasks",
-    "channels.text.planned_approval",
-    "channels.text.planned_minutes",
-    "channels.text.bot_channel_note",
-    "channels.text.bot_directory_note",
-    "channels.text.send_as_user_note",
-    "channels.text.user_channel_note",
-    "channels.text.send_as_user_purpose",
-    "channels.text.field_app_id_hint",
-    "channels.text.field_webhook_hint",
-    "channels.text.field_domain",
-    "channels.text.field_domain_hint",
-    "channels.text.field_ext_url",
-    "channels.text.field_ext_url_hint",
-    "channels.text.field_ext_token",
-    "channels.text.field_ext_pin",
-    "channels.text.field_ext_pin_hint",
-    "channels.text.ext_channel_note",
-    "channels.text.ext_send_note",
-    "channels.scope.im_message",
-    "channels.scope.send_as_bot",
-    "channels.scope.p2p",
-    "channels.scope.group_at",
-    "channels.scope.group_msg",
-    "channels.scope.chat",
-    "channels.scope.resource",
-    "channels.scope.reactions",
-    "channels.scope.contact",
-    "channels.scope.contact_dept",
-    "channels.scope.contact_user",
-    "channels.scope.contact_email",
-    "channels.scope.contact_user_dept",
-    "channels.scope.contact_group",
-    "channels.scope.members",
-    "channels.scope.contact_lookup",
-    "channels.scope.tenant",
-    "channels.scope.offline",
-    "channels.scope.user_message",
-    "channels.scope.user_read",
-    "channels.scope.user_p2p",
-    "channels.scope.user_group",
-    "channels.scope.user_chats",
-    "channels.scope.user_send",
-    "channels.scope.search",
-];
-
-/// An adapter's fixed text in the request's language (`ConnectionProvider::localize`).
-pub(crate) fn localize(text: &str) -> Option<String> {
-    steve_i18n::reword!(text, TEXT_KEYS)
-}
-
 #[cfg(test)]
 mod tests {
-    use steve_modules::accounts::connections::{
-        ConnectionProvider, fields_shown, integration_shown, shown,
-    };
+    use steve_modules::accounts::connections::{ConnectionProvider, fields_shown};
 
     fn chinese(s: &str) -> bool {
         s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
@@ -75,8 +11,8 @@ mod tests {
 
     /// Every text an adapter shows on the 接入 page and in its form, in one language.
     fn texts(p: &dyn ConnectionProvider) -> Vec<String> {
-        let i = integration_shown(p);
-        let mut out = vec![shown(p, p.name()), i.provider_name];
+        let i = p.integration();
+        let mut out = vec![p.display_name(), i.provider_name];
         for c in i.capabilities {
             out.extend(c.note);
             out.extend(c.scopes.into_iter().map(|s| s.purpose));

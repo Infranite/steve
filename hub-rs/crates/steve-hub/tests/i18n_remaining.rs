@@ -1,16 +1,8 @@
-//! The Chinese string literals still in the code behind steve-hub's API responses, listed in
-//! `tests/i18n_remaining.txt`.
+//! Guards against Chinese string literals creeping back into `steve-hub`'s API display paths.
 //!
-//! A heuristic, not a proof: it reads the source files whose text reaches API responses (`src/api/`, `error.rs`,
-//! the update status, the model catalog and price sync, the channel wire), drops comments, test modules, `t!()`
-//! calls and log lines, and lists every remaining literal with a Han character. Many of them stay Chinese on
-//! purpose (stored values such as priority or status, timeline entries, text for a model; see steve-i18n's doc
-//! comment), so the list is a ratchet: the test fails on a literal that isn't listed (move it to `t!()`) and on a listed one that is gone (drop it from the list).
-//!
-//! `STEVE_GUARD_BLESS=1 cargo test -p steve-hub --test i18n_remaining` rewrites the list from the code.
-
-#[path = "support/ratchet.rs"]
-mod ratchet;
+//! Reads the source files whose text reaches API responses (`src/api/`, `error.rs`, the update
+//! status, the model catalog and price sync, the channel wire), drops comments, test modules,
+//! `t!()` calls and log lines, and fails if any literal containing a Han character remains.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -24,8 +16,6 @@ const SCOPE: &[&str] = &[
     "src/price_sync.rs",
     "src/wire/chan.rs",
 ];
-
-const LIST: &str = "tests/i18n_remaining.txt";
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -114,17 +104,12 @@ fn remaining() -> BTreeSet<String> {
 }
 
 #[test]
-fn chinese_literals_in_api_display_paths_are_listed() {
-    let now = remaining()
-        .into_iter()
-        .map(|line| (line.split('\t').map(str::to_owned).collect(), 1))
-        .collect();
-    ratchet::check(
-        now,
-        &crate_dir().join(LIST),
-        2,
-        "# Chinese literals still in steve-hub API display paths; only shrinks.\n# path<TAB>literal<TAB>count (distinct literal per file). STEVE_GUARD_BLESS=1 rewrites after removals.\n",
-        "move API display text to t!()",
+fn chinese_literals_in_api_display_paths_are_zero() {
+    let now = remaining();
+    assert!(
+        now.is_empty(),
+        "move API display text to t!():\n{}",
+        now.into_iter().collect::<Vec<_>>().join("\n")
     );
 }
 

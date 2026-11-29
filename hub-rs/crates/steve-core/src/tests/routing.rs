@@ -279,8 +279,8 @@ async fn a2_a_clear_change_becomes_an_item() {
     assert_eq!(items(&k), before + 1);
     let id = ms[1].item_id.clone().unwrap();
     assert_eq!(
-        ms[1].text, "好，交给 Steve 开发 Bot 了，做完请你验收。 标签：feat。",
-        "the router's tag note is dropped; the code adds the item's own, its category first"
+        ms[1].text, "好，交给 Steve 开发 Bot 了，做完请你验收。",
+        "the router's tag note is dropped; an uncategorized item has no tag suffix"
     );
     let ti = k
         .db()
@@ -1857,7 +1857,7 @@ async fn offer_carries_route_tags_into_preview_and_item() {
     let k = Kit::new();
     let tag = k
         .db()
-        .tag_create(WS, "文档", "领域", "文档与资料", "owner")
+        .tag_create(WS, "文档", "domain", "文档与资料", "owner")
         .unwrap();
     k.db()
         .store()

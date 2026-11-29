@@ -22,11 +22,11 @@ const designDecision: DecisionView = decisionView({
 })
 const art = (id: string, kind: string, title: string, location: string | null, created: number) => ({ id, kind, title, location, created, delivery_id: null })
 const artifacts = [
-  art("a_branch1", "分支", "steve/st-9", null, T1), art("a_shots", "文件", "自查截图", "/tmp/st9/shots", T1 + 1), art("a_plan1", "文档", "方案", "docs/plan.md", T1 + 2),
-  art("a_branch", "分支", "steve/st-9", null, T2), art("a_plan", "文档", "方案", "docs/plan.md", T2 + 1),
+  art("a_branch1", "branch", "steve/st-9", null, T1), art("a_shots", "file", "自查截图", "/tmp/st9/shots", T1 + 1), art("a_plan1", "document", "方案", "docs/plan.md", T1 + 2),
+  art("a_branch", "branch", "steve/st-9", null, T2), art("a_plan", "document", "方案", "docs/plan.md", T2 + 1),
   art("a_img1", "图片", "首页.png", "/tmp/st9/out/home.png", T2 + 2), art("a_img2", "图片", "详情.png", "/tmp/st9/out/detail.png", T2 + 3), art("a_img3", "图片", "设置.png", "/tmp/st9/out/settings.png", T2 + 4),
-  art("a_docx", "文档", "说明.docx", "/tmp/st9/out/说明.docx", T2 + 5), art("a_xlsx", "表格", "数据.xlsx", "/tmp/st9/out/数据.xlsx", T2 + 6), art("a_pptx", "演示", "汇报.pptx", "/tmp/st9/out/汇报.pptx", T2 + 7),
-  art("a_rec", "文件", "截图", "/tmp/st9/shots2", T2 + 8),
+  art("a_docx", "document", "说明.docx", "/tmp/st9/out/说明.docx", T2 + 5), art("a_xlsx", "表格", "数据.xlsx", "/tmp/st9/out/数据.xlsx", T2 + 6), art("a_pptx", "演示", "汇报.pptx", "/tmp/st9/out/汇报.pptx", T2 + 7),
+  art("a_rec", "file", "截图", "/tmp/st9/shots2", T2 + 8),
 ]
 const roles = { a_rec: "record" }
 const file = (type: "image" | "office", name: string, path: string): ROutPreview => ({ type, name, path, mime: "", large: false, size: 2048 })

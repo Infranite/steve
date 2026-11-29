@@ -37,7 +37,19 @@ reasons! {
     }
     retired { }
 }
-pub const REASONS: &[ReasonSet] = &[NodeReason::SET, NodeStopReason::SET];
+reasons! {
+    pub enum SessionOpenReason = "session_open" {
+        MissingSessionId = missing_session_id [Unsupported] (),
+        ModeUnresolvable = mode_unresolvable [Unsupported] (cause),
+        ModeApplyFailed = mode_apply_failed [Unsupported] (mode, cause),
+        ModelApplyFailed = model_apply_failed [Unsupported] (model, cause),
+        ModelMismatch = model_mismatch [Unsupported] (requested, actual),
+        EffortApplyFailed = effort_apply_failed [Unsupported] (requested, applied, cause),
+        EffortMismatch = effort_mismatch [Unsupported] (requested, expected, actual),
+    }
+    retired { }
+}
+pub const REASONS: &[ReasonSet] = &[NodeReason::SET, NodeStopReason::SET, SessionOpenReason::SET];
 
 /// Whether a Node's live link serves normal protocol work or only the frozen upgrade channel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]

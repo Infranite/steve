@@ -89,15 +89,15 @@ struct ResolveBody {
 
 #[derive(serde::Deserialize, serde::Serialize)]
 enum TagCat {
-    #[serde(rename = "项目")]
+    #[serde(rename = "project")]
     Project,
-    #[serde(rename = "类型")]
+    #[serde(rename = "kind")]
     Kind,
-    #[serde(rename = "领域")]
+    #[serde(rename = "domain")]
     Domain,
-    #[serde(rename = "客户")]
+    #[serde(rename = "client")]
     Client,
-    #[serde(rename = "主题")]
+    #[serde(rename = "topic")]
     Topic,
 }
 
@@ -129,9 +129,9 @@ struct ConfigDraftBody {
 
 #[derive(serde::Deserialize, serde::Serialize)]
 enum DeviceStatus {
-    #[serde(rename = "正常")]
+    #[serde(rename = "active")]
     Normal,
-    #[serde(rename = "暂停接活")]
+    #[serde(rename = "paused")]
     Paused,
 }
 
@@ -252,11 +252,12 @@ pub async fn shell(
             (id, spec.name)
         })
         .collect();
+    let is_en = steve_i18n::current() == steve_i18n::EN;
     st.read(move |r| {
         let ws = &c.ws;
         let mut workspace = r.workspace_get(ws)?;
         if let Some(w) = workspace.as_mut() {
-            steve_store::seeded::show(w, steve_store::seeded::WORKSPACE);
+            steve_store::seeded::show(w, steve_store::seeded::WORKSPACE, is_en);
         }
         let my_workspaces = r.workspaces_of_user(&c.me)?;
         let allowed_ws: std::collections::BTreeSet<String> = my_workspaces
@@ -267,7 +268,7 @@ pub async fn shell(
         let (bots, all_bots) = super::bots_out(r, ws, &c.me, &allowed_ws)?;
         let mut projects = r.projects_list(ws)?;
         for p in &mut projects {
-            steve_store::seeded::show(p, steve_store::seeded::PROJECT);
+            steve_store::seeded::show(p, steve_store::seeded::PROJECT, is_en);
         }
         let mut settings: Obj = steve_types::settings::defaults()
             .map(|(k, v)| (k.into(), json!(v)))
@@ -351,6 +352,7 @@ pub async fn summary(
     let workspace_name = steve_store::seeded::shown(
         &facts.workspace_name,
         &[steve_store::seeded::WORKSPACE_NAME],
+        steve_i18n::current() == steve_i18n::EN,
     )
     .unwrap_or(facts.workspace_name);
     let views = snap.unwrap_or_default();
@@ -504,9 +506,10 @@ pub async fn workspace_patch(
         )));
     }
     let p = workspace_in(&body(&b)?, true)?;
+    let is_en = steve_i18n::current() == steve_i18n::EN;
     st.write(move |r| {
         let mut w = r.workspace_patch(&id, &p)?;
-        steve_store::seeded::show(&mut w, steve_store::seeded::WORKSPACE);
+        steve_store::seeded::show(&mut w, steve_store::seeded::WORKSPACE, is_en);
         ok(Value::Object(w))
     })
     .await
@@ -964,7 +967,7 @@ pub async fn tag_create(
             &name,
             &str_of(&p, "cat"),
             &str_of(&p, "description"),
-            "你",
+            "user",
         )?))
     })
     .await

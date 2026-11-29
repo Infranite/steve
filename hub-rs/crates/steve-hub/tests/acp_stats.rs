@@ -202,7 +202,7 @@ async fn turns_and_tokens_land_in_the_stats_tables() {
         .call(
             "POST",
             &format!("/api/sessions/{sid}/messages"),
-            Some(json!({"text": "再来 @tally 5 6 7 8 @usage 10 100 0.8", "mode": "排队"})),
+            Some(json!({"text": "再来 @tally 5 6 7 8 @usage 10 100 0.8", "mode": "queue"})),
         )
         .await;
     assert_eq!(s, 200, "{v}");

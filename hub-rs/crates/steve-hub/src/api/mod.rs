@@ -870,8 +870,9 @@ pub(crate) fn sess_out_with(
 
 /// Workspaces as the pages show them: a seeded name in the request's language ([`steve_store::seeded`]).
 pub(crate) fn workspaces_out(mut ws: Vec<Obj>) -> Vec<Obj> {
+    let is_en = steve_i18n::current() == steve_i18n::EN;
     for w in &mut ws {
-        steve_store::seeded::show(w, steve_store::seeded::WORKSPACE);
+        steve_store::seeded::show(w, steve_store::seeded::WORKSPACE, is_en);
     }
     ws
 }
@@ -896,7 +897,8 @@ pub(crate) fn bot_out(
     allowed_ws: &std::collections::BTreeSet<String>,
 ) -> BResult<Obj> {
     let id = str_of(&b, "id");
-    steve_store::seeded::show(&mut b, steve_store::seeded::BOT);
+    let is_en = steve_i18n::current() == steve_i18n::EN;
+    steve_store::seeded::show(&mut b, steve_store::seeded::BOT, is_en);
     let visible: Vec<String> = r
         .bot_workspaces(&id)?
         .into_iter()
@@ -936,10 +938,11 @@ pub(crate) fn bots_out(
     allowed_ws: &std::collections::BTreeSet<String>,
 ) -> BResult<(Vec<Obj>, Vec<Value>)> {
     let x = r.bot_extras()?;
+    let is_en = steve_i18n::current() == steve_i18n::EN;
     let mut bots = vec![];
     for mut b in r.bots_list(Some(ws))? {
         let id = str_of(&b, "id");
-        steve_store::seeded::show(&mut b, steve_store::seeded::BOT);
+        steve_store::seeded::show(&mut b, steve_store::seeded::BOT, is_en);
         b.insert("workspaces".into(), json!(bot_ws(&x, &id, allowed_ws)));
         let dp = x
             .default_projects

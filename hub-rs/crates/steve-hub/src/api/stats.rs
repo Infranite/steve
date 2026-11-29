@@ -674,11 +674,19 @@ fn quote_json(q: &steve_stats::Quote) -> Value {
 async fn prices_get(State(api): State<StatsApi>, Extension(c): Extension<Ctx>) -> ApiResult {
     let enabled = api.0.price_url.is_some();
     api.read(move |db| {
-        let custom = StatsSettings(db).prices(&c.ws).map_err(serr)?.and_then(|value| serde_json::from_value::<Vec<Price>>(value).ok());
-        // the default rows' notes are the Hub's and read in your language; rows you saved are yours
-        let prices = custom
-            .clone()
-            .unwrap_or_else(|| steve_stats::prices::rows_shown(&default_prices()));
+        let custom = StatsSettings(db)
+            .prices(&c.ws)
+            .map_err(serr)?
+            .and_then(|value| serde_json::from_value::<Vec<Price>>(value).ok());
+        let defaults;
+        let rows_in = match custom.as_deref() {
+            Some(rows) => rows,
+            None => {
+                defaults = default_prices();
+                &defaults
+            }
+        };
+        let prices = steve_stats::prices::rows_shown(rows_in);
         let rows = DailyRows(db).model_totals(&c.ws).map_err(serr)?;
         let book = metrics::book_of(db, &c.ws, rows.iter().map(|(model, _)| model.as_str())).map_err(serr)?;
         let mut unpriced: BTreeMap<String, i64> = BTreeMap::new();
@@ -783,13 +791,15 @@ async fn prices_put(
 ) -> ApiResult {
     let v = body(&b)?;
     let prices = parse_prices(&v)?;
-    let value = prices
+    let stored = prices.as_deref().map(steve_stats::prices::rows_stored);
+    let value = stored
         .as_ref()
         .map(|p| serde_json::to_value(p).unwrap_or(Value::Null));
     let s = api.0.store.clone();
     blocking(move || save_setting(&s, &c.ws, &c.me, Setting::Prices, value.as_ref())).await?;
     api.forget();
-    ok(json!({ "ok": true, "prices": prices.unwrap_or_else(default_prices) }))
+    let shown = steve_stats::prices::rows_shown(stored.as_deref().unwrap_or(&default_prices()));
+    ok(json!({ "ok": true, "prices": shown }))
 }
 
 /// `POST /stats/prices/sync`: syncs the Models.dev prices now and answers with the outcome (`409` while

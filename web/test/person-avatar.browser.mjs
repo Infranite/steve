@@ -69,7 +69,7 @@ const ITEM_VIEW = {
   delivery_revision: 1,
   delivery: [],
   bot_id: "code",
-  priority: "高",
+  priority: "high",
   star: true,
   source: "chat",
   created: NOW - 120 * MIN,

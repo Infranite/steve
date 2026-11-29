@@ -102,6 +102,7 @@ pub(crate) async fn declare(
         }
         item_delivery::declare(w, &who.ws, &who.me, &pinned).map_err(|error| match error {
             StoreError::Conflict(reason) => ApiError::conflict(reason),
+            StoreError::TypedConflict(c) => ApiError::conflict(c.to_string()),
             error => ApiError::from(error),
         })?;
         Ok::<_, VaultError>(())

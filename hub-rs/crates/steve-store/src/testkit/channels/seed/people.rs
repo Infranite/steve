@@ -442,7 +442,7 @@ pub fn ops_tag(store: &Store) -> Result<()> {
     fixture_write(store, |c| {
         c.execute(
             "INSERT INTO tags (id,workspace_id,name,cat,description,created_by,created)
-                   VALUES ('tag_ops','default','运维','领域','','usr_dev',1)",
+                   VALUES ('tag_ops','default','运维','domain','','usr_dev',1)",
             [],
         )?;
         Ok(())

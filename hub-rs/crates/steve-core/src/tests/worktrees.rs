@@ -582,3 +582,48 @@ fn backfill_closed_worktrees_cleans_leftovers_enqueues_busy_and_is_idempotent() 
     assert_eq!(second.scanned, 0);
     assert!(later_wt.exists(), "no rescan occurred on second boot");
 }
+
+#[test]
+fn worktree_cleanup_timeline_deduplicates_across_locales_and_renders_per_request_language() {
+    let k = kit(true);
+    let (_, p) = project(&k);
+    let item = k.item("done", "收尾", Some(&p));
+    let wt = k.core.config().worktrees.join(&item);
+    k.db()
+        .item_patch(&item, patch![cwd: wt.to_string_lossy().to_string()])
+        .unwrap();
+
+    steve_i18n::with(steve_i18n::ZH_CN, || {
+        k.core
+            .workspace_tidied(&item, false, Some("worktree locked"))
+            .unwrap();
+    });
+    steve_i18n::with(steve_i18n::EN, || {
+        k.core
+            .workspace_tidied(&item, false, Some("worktree locked"))
+            .unwrap();
+    });
+
+    let rows = k.db().timeline(&item).unwrap();
+    let failed: Vec<_> = rows
+        .iter()
+        .filter(|e| e.code.as_deref() == Some("core.worktree.cleanup_failed"))
+        .collect();
+    assert_eq!(failed.len(), 1, "{rows:?}");
+    let row = failed[0];
+    assert!(row.text.contains("工作区清理失败"), "{}", row.text);
+    let params = row.params.as_ref().unwrap();
+    assert_eq!(params["cwd"], wt.to_string_lossy().as_ref());
+    assert_eq!(params["error"], "worktree locked");
+
+    let zh = steve_i18n::with(steve_i18n::ZH_CN, || {
+        crate::render_worktree_timeline("core.worktree.cleanup_failed", params).unwrap()
+    });
+    let en = steve_i18n::with(steve_i18n::EN, || {
+        crate::render_worktree_timeline("core.worktree.cleanup_failed", params).unwrap()
+    });
+    assert!(zh.contains("工作区清理失败"), "{zh}");
+    assert!(zh.contains("worktree locked"), "{zh}");
+    assert!(en.contains("Workspace cleanup failed"), "{en}");
+    assert!(en.contains("worktree locked"), "{en}");
+}

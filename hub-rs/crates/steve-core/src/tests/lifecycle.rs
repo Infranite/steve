@@ -21,7 +21,7 @@ fn design_report(k: &Kit, item: &str, body: &str) -> Output {
     let path = dir.join(format!("output-{hash}.md"));
     std::fs::write(&path, body).unwrap();
     Output {
-        kind: "方案".into(),
+        kind: "plan".into(),
         title: "设计方案".into(),
         location: Some(path.to_string_lossy().into_owned()),
         role: Some("result".into()),
@@ -332,7 +332,7 @@ fn gated_delivery_passes_over_an_unverifiable_link_to_the_design_file() {
     let sid = k.session(&item, "idle");
     let session = k.db().session(&sid).unwrap().unwrap();
     let external = Output {
-        kind: "方案".into(),
+        kind: "plan".into(),
         title: "外部文档".into(),
         location: Some("https://docs.example/design".into()),
         role: Some("result".into()),
@@ -518,7 +518,7 @@ fn delivery_url_design_approval_checks_the_exact_record_and_bytes() {
             },
         );
         let mut report = Output {
-            kind: "方案".into(),
+            kind: "plan".into(),
             title: "设计方案".into(),
             location: Some(url.replace("steve.example", "other.example")),
             role: Some("result".into()),

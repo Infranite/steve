@@ -20,7 +20,7 @@ fn setup() -> T {
             c.execute_batch(
                 "INSERT INTO users (id, workspace_id, subject, name, role, created) VALUES ('usr_a', 'default', 'a', 'A', 'owner', 1), ('usr_b', 'default', 'b', 'B', 'member', 1);
                  INSERT INTO workspaces (id, name, created) VALUES ('w2', '另一个', 1);
-                 INSERT INTO tags (id, workspace_id, name, cat, description, created_by, created) VALUES ('tag_1', 'default', '客户', '客户', '', 'me', 1), ('tag_2', 'default', '重要', '主题', '', 'me', 1), ('tag_w2', 'w2', '别处', '主题', '', 'me', 1);",
+                 INSERT INTO tags (id, workspace_id, name, cat, description, created_by, created) VALUES ('tag_1', 'default', '客户', 'client', '', 'me', 1), ('tag_2', 'default', '重要', 'topic', '', 'me', 1), ('tag_w2', 'w2', '别处', 'topic', '', 'me', 1);",
             )?;
             Ok(())
         })
@@ -789,13 +789,4 @@ fn audit_and_revisions() {
         Ok(())
     })
     .unwrap();
-}
-
-#[test]
-fn show_matches_changes_ts() {
-    assert_eq!(base::show(""), "（空）");
-    assert_eq!(base::show("短"), "短");
-    let long = "一".repeat(41);
-    assert_eq!(base::show(&long), format!("{}…", "一".repeat(40)));
-    assert_eq!(base::show(&"a".repeat(40)), "a".repeat(40));
 }

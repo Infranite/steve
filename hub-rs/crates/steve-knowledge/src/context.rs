@@ -109,7 +109,7 @@ pub fn snippet_line(prefix: &str, h: &Hit) -> String {
         "[{prefix}{}] {} —— 来源：{}；级别：{}",
         h.n,
         one_line(&h.text),
-        h.label,
+        crate::index::doc_label_shown(&h.label),
         level_label(h.level)
     )
 }

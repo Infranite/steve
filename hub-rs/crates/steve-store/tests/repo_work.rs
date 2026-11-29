@@ -85,15 +85,21 @@ fn delivery_tags_are_multi_select_and_do_not_change_the_item_type() {
             .map(|id| s.tags().get(&id).unwrap().unwrap().name)
             .collect()
     };
+    assert_eq!(names(s), vec!["doc"]);
+    for (art_kind, title) in [
+        ("design", "设计方案"),
+        ("data", "数据导出"),
+        ("report", "分析报告"),
+        ("deploy", "部署记录"),
+    ] {
+        s.artifacts()
+            .add_as(&item.id, art_kind, title, None, Some("result"))
+            .unwrap();
+    }
     let labels = names(s);
-    for name in ["doc", "方案", "数据", "报告"] {
+    for name in ["doc", "方案", "数据", "报告", "操作"] {
         assert!(labels.contains(&name.to_string()), "{name}: {labels:?}");
     }
-    s.artifacts()
-        .add_as(&item.id, "部署记录", "升级完成", None, Some("result"))
-        .unwrap();
-    let labels = names(s);
-    assert!(labels.contains(&"操作".to_string()));
     assert_eq!(
         labels
             .iter()
@@ -182,7 +188,7 @@ fn item_json_shape() {
         json!({
             "id": "ST-1", "workspace_id": "default", "no": 1, "kind": "task", "title": "派生",
             "bot_id": "steve", "cwd": null, "branch": null, "plan": [], "accept_mode": null,
-            "priority": "中", "archived": false, "created": i.created, "updated": i.updated, "project_id": null, "star": false,
+            "priority": "medium", "archived": false, "created": i.created, "updated": i.updated, "project_id": null, "star": false,
             "due": null, "snooze": null, "source": ["派生", "fork"], "parent": {"item": null, "session": "ses_1", "at": 12},
             "phase": "paused", "cycle": 1, "delivery_revision": 0, "cas_revision": i.cas_revision, "outcome": null, "acceptance": null, "closing": null,
             "closed_at": null, "closed_reason": null, "design_gate": false
@@ -1312,10 +1318,10 @@ fn records_and_annotations_drafts_one_send_per_key_and_removal() {
     let s = &t.store;
     let a = new_item(s, WS, "a");
     s.artifacts()
-        .add_as(&a.id, "文件", "截图", Some("/tmp/shots"), Some("record"))
+        .add_as(&a.id, "file", "截图", Some("/tmp/shots"), Some("record"))
         .unwrap();
     s.artifacts()
-        .add_as(&a.id, "文档", "方案", Some("docs/a.md"), Some("result"))
+        .add_as(&a.id, "document", "方案", Some("docs/a.md"), Some("result"))
         .unwrap();
     let arts = s.artifacts().list(&a.id).unwrap();
     assert_eq!(
@@ -1327,7 +1333,7 @@ fn records_and_annotations_drafts_one_send_per_key_and_removal() {
         "what the agent said"
     );
     s.artifacts()
-        .add_as(&a.id, "文件", "x", None, Some("other"))
+        .add_as(&a.id, "file", "x", None, Some("other"))
         .unwrap();
     assert_eq!(
         s.artifacts().roles(&a.id).unwrap().len(),

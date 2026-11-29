@@ -554,7 +554,7 @@ impl NodeRuntime {
                         &steve_i18n::t!(
                             "hub.node.control_unknown",
                             what = if method == "abandon" {
-                                steve_i18n::stored(|| steve_i18n::t!("hub.node.what.abandon_run"))
+                                steve_i18n::t!("hub.node.what.abandon_run")
                             } else {
                                 recover::what(&method)
                             },
@@ -673,8 +673,7 @@ impl NodeRuntime {
         }
         // Failed opens never spend the same queued startup message again automatically.
         // The durable stop is independent of the card's UI status and survives Hub restarts.
-        let text =
-            steve_i18n::stored(|| steve_i18n::t!("hub.node.stop.reopen_failed", detail = detail));
+        let text = steve_i18n::t!("hub.node.stop.reopen_failed", detail = detail);
         let mut end = Some(End {
             session: s.to_string(),
             attempt: None,

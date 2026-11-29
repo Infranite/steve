@@ -34,7 +34,6 @@ mod marks;
 pub mod models;
 mod modules;
 pub mod node_git;
-pub mod notice_line;
 mod occupancy;
 mod orchestrator;
 pub mod outbox_work;
@@ -82,7 +81,10 @@ pub use workflow_run::{
     WfDeliveryBlocker, WfRunAction, WfRunSnapshot, WfToolOutput, WorkflowStepExecutor,
     validate_child_result,
 };
-pub use worktrees::{CLOSED_WORKTREE_BACKFILL_KEY, WorkspaceFailure, WorktreeBackfillReport};
+pub use worktrees::{
+    CLOSED_WORKTREE_BACKFILL_KEY, WorkspaceFailure, WorktreeBackfillReport,
+    render_worktree_timeline,
+};
 
 use repo::Db;
 use std::collections::HashMap;

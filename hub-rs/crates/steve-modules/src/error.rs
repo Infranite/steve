@@ -35,6 +35,8 @@ pub enum ApiError {
     Internal(String),
     #[error("回复没有生成：{0}")]
     Gateway(crate::gateway::GatewayError),
+    #[error(transparent)]
+    Typed(steve_types::Error),
 }
 
 /// "参数不对：a、b" / "Invalid parameters: a, b".
@@ -102,6 +104,7 @@ fn not_found_message(n: &str) -> String {
         ("模板", || t!("modules.not_found.template")),
         ("运行", || t!("modules.not_found.run")),
         ("消息", || t!("modules.not_found.message")),
+        ("message", || t!("modules.not_found.message")),
         ("对话", || t!("modules.not_found.chat")),
         ("邮件", || t!("modules.not_found.mail")),
         ("对外身份", || t!("modules.not_found.outward_identity")),
@@ -148,6 +151,9 @@ impl ApiError {
     pub fn forbidden(msg: impl Into<String>) -> Self {
         Self::Forbidden(msg.into())
     }
+    pub fn typed(err: steve_types::Error) -> Self {
+        Self::Typed(err)
+    }
 
     pub fn status(&self) -> u16 {
         match self {
@@ -157,6 +163,7 @@ impl ApiError {
             Self::NotFound(_) => 404,
             Self::Conflict(_) => 409,
             Self::Internal(_) | Self::Gateway(_) => 500,
+            Self::Typed(e) => e.code.http_status(),
         }
     }
 }
@@ -175,6 +182,9 @@ impl<E: Into<StoreError>> From<E> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let code = StatusCode::from_u16(self.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        if let Self::Typed(e) = &self {
+            return (code, Json(e.to_http())).into_response();
+        }
         let msg = match &self {
             Self::Internal(m) => {
                 tracing::error!("module api: {m}");

@@ -243,7 +243,7 @@ impl Db {
     pub fn tags_of_item(&self, item: &str) -> Result<Vec<String>> {
         Ok(self.s.tags().of_item(item)?)
     }
-    /// Replaces an item's tags; a task item's must hold exactly one category. Returns the ids kept.
+    /// Replaces an item's tags; a task item's may hold at most one category. Returns the ids kept.
     pub fn set_item_tags(&self, item: &str, ids: &[String]) -> Result<Vec<String>> {
         Ok(self.s.tags().set_item(item, ids)?)
     }
@@ -343,6 +343,22 @@ impl Db {
             .s
             .timeline()
             .add(item, actor, kind, text, session, files)?)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn timeline_add_coded(
+        &self,
+        item: &str,
+        actor: &str,
+        kind: &str,
+        text: &str,
+        session: Option<&str>,
+        code: &str,
+        params: &serde_json::Value,
+    ) -> Result<()> {
+        Ok(self
+            .s
+            .timeline()
+            .add_coded(item, actor, kind, text, session, &[], code, params)?)
     }
     pub fn timeline(&self, item: &str) -> Result<Vec<TimelineRow>> {
         Ok(self.s.timeline().list(item)?)

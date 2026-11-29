@@ -32,6 +32,18 @@ pub fn setting_defaults() -> Map<String, Value> {
         .collect()
 }
 
+fn tag_cat_shown(cat: &str) -> String {
+    match cat {
+        "project" => steve_i18n::t!("core.tag_cat.project"),
+        "kind" => steve_i18n::t!("core.tag_cat.kind"),
+        "delivery" => steve_i18n::t!("core.tag_cat.delivery"),
+        "domain" => steve_i18n::t!("core.tag_cat.domain"),
+        "client" => steve_i18n::t!("core.tag_cat.client"),
+        "topic" => steve_i18n::t!("core.tag_cat.topic"),
+        other => other.to_owned(),
+    }
+}
+
 const ACC: [(&str, &str); 3] = [
     ("inherit", "跟随全局"),
     ("manual", "需要你验收"),
@@ -1383,7 +1395,7 @@ impl Core {
                         } else {
                             format!(" · {}", js_head(t.description.trim(), 40))
                         };
-                        (t.name, format!("{}{d}", t.cat))
+                        (t.name, format!("{}{d}", tag_cat_shown(&t.cat)))
                     })
                     .collect(),
             ),
@@ -1749,7 +1761,10 @@ impl Core {
             .collect();
         for t in &create {
             changes.push(Change {
-                label: steve_i18n::t!("core.draft.tag.create", cat = jstr(&t["cat"])),
+                label: steve_i18n::t!(
+                    "core.draft.tag.create",
+                    cat = tag_cat_shown(&jstr(&t["cat"]))
+                ),
                 from: "—".into(),
                 to: steve_i18n::t!(
                     "core.draft.tag.create_to",
@@ -1788,8 +1803,8 @@ impl Core {
             if let Some(c) = cat {
                 changes.push(Change {
                     label: steve_i18n::t!("core.draft.tag.cat", name = t.name),
-                    from: t.cat.clone(),
-                    to: c.into(),
+                    from: tag_cat_shown(&t.cat),
+                    to: tag_cat_shown(c),
                 });
                 keep.insert("cat".into(), json!(c));
             }

@@ -50,7 +50,7 @@ export function itemView(fields: Partial<ItemView> & Pick<ItemView, "id" | "titl
     delivery_revision: 0,
     delivery: [],
     waits: [],
-    priority: "中",
+    priority: "medium",
     star: false,
     archived: false,
     design_gate: false,

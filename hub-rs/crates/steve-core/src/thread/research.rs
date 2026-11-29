@@ -791,13 +791,11 @@ impl Core {
                 meta["error"] = json!(true);
                 meta[SYSTEM] = json!(true);
                 meta["error_code"] = json!("researcher_unavailable");
-                let reply_text = steve_i18n::stored(|| {
-                    if conv.guest() {
-                        steve_i18n::t!("core.thread.researcher_unavailable_guest")
-                    } else {
-                        steve_i18n::t!("core.thread.researcher_unavailable")
-                    }
-                });
+                let reply_text = if conv.guest() {
+                    steve_i18n::t!("core.thread.researcher_unavailable_guest")
+                } else {
+                    steve_i18n::t!("core.thread.researcher_unavailable")
+                };
                 let committed = self.commit_inline_reply(
                     task,
                     lease,
@@ -1167,10 +1165,9 @@ impl Core {
         let (reply_text, failed) = match r {
             Ok(t) if !t.trim().is_empty() => (t, false),
             Ok(_) => (format!("（没能生成回答。{FIX_MODEL}）"), true),
-            Err(steve_modules::gateway::GatewayError::LocalNodeUpdating) => (
-                steve_i18n::stored(|| steve_i18n::t!("core.node.local_updating")),
-                true,
-            ),
+            Err(steve_modules::gateway::GatewayError::LocalNodeUpdating) => {
+                (steve_i18n::t!("core.node.local_updating"), true)
+            }
             Err(e) if e.can_handoff() => (handoff::NEEDS_TOOLS_HERE.to_string(), true),
             Err(e) => (
                 format!(

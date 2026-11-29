@@ -148,11 +148,10 @@ fn note_nodes(g: &mut Value, noted: &[(usize, Fix)]) -> Vec<String> {
                 fix = f.text()
             ));
         }
-        // the graph is stored: its note is in zh-CN like every stored text
-        let mut note = steve_i18n::stored(|| {
+        let mut note = {
             let texts: Vec<String> = fixes.iter().map(|f| f.text()).collect();
             steve_i18n::t!("flow.flow_draft.fix_note", fixes = texts.join("；"))
-        });
+        };
         if let Some(old) = node["note"]
             .as_str()
             .map(str::trim)
@@ -510,18 +509,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_list_is_in_the_request_language_the_note_in_zh_cn() {
+    async fn the_list_and_note_follow_the_request_language() {
         let mut g = json!({"nodes": [{"id": "a", "kind": "action", "title": "建事项", "config": {"action": "item.create", "accept": "manual"}}]});
         let notes = steve_i18n::scope(steve_i18n::EN, async { repair(&mut g, &bots()) }).await;
         assert!(
             notes[0].contains("acceptance “manual” isn't supported"),
             "{notes:?}"
         );
+        let note = g["nodes"][0]["note"].as_str().unwrap();
         assert!(
-            g["nodes"][0]["note"]
-                .as_str()
-                .unwrap()
-                .starts_with("Steve 起草时改过：")
+            note.starts_with("Changed by Steve while drafting:")
+                && note.contains("acceptance “manual” isn't supported"),
+            "{note}"
         );
     }
 

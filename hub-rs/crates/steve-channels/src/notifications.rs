@@ -542,40 +542,38 @@ impl AlarmIntake {
 /// (a relative `#/…` fragment cannot be opened from a DM). [`steve_flow::alarms::AlarmLine::link`] stays
 /// in the event payload only.
 pub fn alarm_body(topic: &str, a: &steve_flow::alarms::AlarmFired) -> String {
-    steve_i18n::stored(|| {
-        let snooze = topic == steve_flow::alarms::SNOOZE_WAKE;
-        let mut out = match a.lines.as_slice() {
-            [one] => {
-                let mut s = if snooze {
-                    steve_i18n::t!("channels.notify.snooze_wake_one", text = one.text)
-                } else {
-                    steve_i18n::t!("channels.notify.todo_due_one", text = one.text)
-                };
-                if let Some(d) = &one.detail {
-                    s.push_str(&format!("\n{d}"));
-                }
-                s
+    let snooze = topic == steve_flow::alarms::SNOOZE_WAKE;
+    let mut out = match a.lines.as_slice() {
+        [one] => {
+            let mut s = if snooze {
+                steve_i18n::t!("channels.notify.snooze_wake_one", text = one.text)
+            } else {
+                steve_i18n::t!("channels.notify.todo_due_one", text = one.text)
+            };
+            if let Some(d) = &one.detail {
+                s.push_str(&format!("\n{d}"));
             }
-            many => {
-                let mut s = if snooze {
-                    steve_i18n::t!("channels.notify.snooze_wake_many", count = many.len())
-                } else {
-                    steve_i18n::t!("channels.notify.todo_due_many", count = many.len())
-                };
-                for l in many {
-                    s.push_str(&format!("\n- {}", l.text));
-                    if let Some(d) = &l.detail {
-                        s.push_str(&format!(" · {d}"));
-                    }
-                }
-                s
-            }
-        };
-        if a.late {
-            out.push_str(&format!("\n{}", steve_i18n::t!("channels.notify.late")));
+            s
         }
-        out
-    })
+        many => {
+            let mut s = if snooze {
+                steve_i18n::t!("channels.notify.snooze_wake_many", count = many.len())
+            } else {
+                steve_i18n::t!("channels.notify.todo_due_many", count = many.len())
+            };
+            for l in many {
+                s.push_str(&format!("\n- {}", l.text));
+                if let Some(d) = &l.detail {
+                    s.push_str(&format!(" · {d}"));
+                }
+            }
+            s
+        }
+    };
+    if a.late {
+        out.push_str(&format!("\n{}", steve_i18n::t!("channels.notify.late")));
+    }
+    out
 }
 
 impl Consumer for AlarmIntake {

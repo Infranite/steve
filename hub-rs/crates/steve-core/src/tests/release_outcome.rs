@@ -117,9 +117,23 @@ fn a_rebase_conflict_records_not_released_and_keeps_the_item_open() {
     let n = tl.len();
     assert_eq!(tl[n - 2], format!("批准发布 {name}"));
     assert!(tl[n - 1].starts_with("rebase 到 main 有冲突"));
+    let notices = steve_store::notify::list_recent(k.db().store(), WS, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.level == "fail")
+        .collect::<Vec<_>>();
+    assert_eq!(notices.len(), 1);
     assert_eq!(
-        fail_notices(&k),
-        vec!["批准了发布，但没有发布：rebase 到 main 有冲突（a.txt）；已交回给它处理"]
+        notices[0].text,
+        "The release was approved but did not go out: rebase 到 main 有冲突（a.txt）; 已交回给它处理"
+    );
+    assert_eq!(
+        notices[0].code.as_deref(),
+        Some("hub.notice.not_released_then")
+    );
+    assert_eq!(
+        notices[0].params.as_ref(),
+        Some(&json!({"reason": "rebase 到 main 有冲突（a.txt）", "then": "已交回给它处理"}))
     );
     assert!(k.core.tx().st.releasing.is_none());
 

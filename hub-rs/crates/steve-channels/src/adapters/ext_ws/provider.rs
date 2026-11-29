@@ -17,8 +17,8 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use steve_flow::AdapterError;
 use steve_modules::accounts::connections::{
-    AccountInfo, AuthKind, BlockScope, CapSpec, ConnCx, ConnectionProvider, FieldDef, Health,
-    Integration, Owner, ProviderError, StartCx,
+    AccountInfo, AuthKind, BlockScope, CapSpec, ConnCx, ConnectionProvider, FieldDef, FieldOut,
+    Health, Integration, Owner, ProviderError, StartCx,
 };
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -881,8 +881,11 @@ impl ConnectionProvider for ExtWs {
         }
     }
 
-    fn localize(&self, text: &str) -> Option<String> {
-        crate::adapters::localize(text)
+    fn display_name(&self) -> String {
+        match self.identity {
+            Identity::Self_ => steve_i18n::t!("channels.text.ext_ws_name"),
+            Identity::Bot => self.name().to_owned(),
+        }
     }
 
     fn caps(&self) -> &[&'static str] {
@@ -900,17 +903,41 @@ impl ConnectionProvider for ExtWs {
         &self.fields
     }
 
+    fn display_fields(&self) -> Vec<FieldOut> {
+        self.fields
+            .iter()
+            .map(|f| {
+                let mut out = FieldOut::from_def(f);
+                match f.key {
+                    URL => {
+                        out.label = steve_i18n::t!("channels.text.field_ext_url");
+                        out.hint = Some(steve_i18n::t!("channels.text.field_ext_url_hint"));
+                    }
+                    TOKEN => {
+                        out.label = steve_i18n::t!("channels.text.field_ext_token");
+                    }
+                    PIN => {
+                        out.label = steve_i18n::t!("channels.text.field_ext_pin");
+                        out.hint = Some(steve_i18n::t!("channels.text.field_ext_pin_hint"));
+                    }
+                    _ => {}
+                }
+                out
+            })
+            .collect()
+    }
+
     fn integration(&self) -> Integration {
         Integration {
             provider: SYSTEM.into(),
-            provider_name: "其他聊天工具".into(),
+            provider_name: steve_i18n::t!("channels.text.ext_ws_name"),
             identity: self.identity.name().into(),
             capabilities: match self.identity {
                 Identity::Self_ => vec![
                     CapSpec::supported("channel", &["msg.receive"])
-                        .with_note("通过渠道服务（WebSocket 协议）接收你的消息"),
+                        .with_note(&steve_i18n::t!("channels.text.ext_channel_note")),
                     CapSpec::supported("send_as_you", &["msg.send_as_user"])
-                        .with_note("以你本人的身份发送、回复、撤回和表情回应"),
+                        .with_note(&steve_i18n::t!("channels.text.ext_send_note")),
                 ],
                 Identity::Bot => vec![
                     CapSpec::supported("channel", &["msg.receive", "msg.send"])

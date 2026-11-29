@@ -135,6 +135,14 @@ export async function loadViews(): Promise<void> {
   }
 }
 
+/** Re-fetches hot views and localized queries in place without wiping loaded views. */
+export async function reloadViews(): Promise<void> {
+  etag = undefined
+  await loadViews()
+  void qc.invalidateQueries({ queryKey: ["detail", scope] })
+  void qc.invalidateQueries({ queryKey: ["notifications", scope] })
+}
+
 export function resetViews() {
   qc.removeQueries({ queryKey: ["page", scope] })
   qc.removeQueries({ queryKey: ["detail", scope] })

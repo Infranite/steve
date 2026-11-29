@@ -73,9 +73,38 @@ impl Core {
             }
             /* one notification per run, not one per item */
             if !archived.is_empty() {
-                let text = crate::notice_line::archived(&archived, &days.to_string());
-                let one = (archived.len() == 1).then(|| archived[0].as_str());
-                steve_store::notify::notify(t.db().store(), &ws, "archive", "info", &text, one)?;
+                let count = archived.len();
+                let head: Vec<&str> = archived.iter().take(3).map(String::as_str).collect();
+                let named = head.join(", ");
+                let (code, text) = if count > 3 {
+                    (
+                        "hub.notice.archived_more",
+                        format!(
+                            "Archived {count} items finished {days} days ago or more: {named} and more"
+                        ),
+                    )
+                } else {
+                    (
+                        "hub.notice.archived",
+                        format!("Archived {count} items finished {days} days ago or more: {named}"),
+                    )
+                };
+                let one = (count == 1).then(|| archived[0].as_str());
+                let params = serde_json::json!({
+                    "n": count,
+                    "days": days.to_string(),
+                    "ids": head,
+                });
+                steve_store::notify::notify_with_code(
+                    t.db().store(),
+                    &ws,
+                    "archive",
+                    "info",
+                    &text,
+                    code,
+                    &params,
+                    one,
+                )?;
             }
             if keep_sessions_ms(&t.db().setting(&ws, "keepSess", "永久")?).is_none() {
                 continue;

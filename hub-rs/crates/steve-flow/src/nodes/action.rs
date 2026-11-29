@@ -102,7 +102,7 @@ async fn item_create(cx: &FlowCx, run: &RunRow, cfg: &Value) -> FlowResult<Actio
         .map(|p| {
             format!(
                 "。上次结果：{}",
-                steve_i18n::stored(|| crate::runs::display_text(&p).outcome_label)
+                crate::runs::display_text(&p).outcome_label
             )
         })
         .unwrap_or_default();

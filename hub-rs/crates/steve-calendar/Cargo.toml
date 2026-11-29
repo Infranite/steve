@@ -10,8 +10,6 @@ steve-types = { path = "../steve-types" }
 steve-runtime = { path = "../steve-runtime" }
 steve-store = { path = "../steve-store" }
 steve-modules = { path = "../steve-modules" }
-steve-i18n = { path = "../steve-i18n" }
-rust-i18n = "=4.2.4"
 async-trait = "=0.1.92"
 axum = { version = "=0.8.9", default-features = false, features = ["json", "query"] }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }

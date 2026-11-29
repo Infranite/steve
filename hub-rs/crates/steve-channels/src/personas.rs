@@ -458,11 +458,12 @@ pub struct PersonaOut {
 
 /// A persona's `field` as shown: still as seeded, in the request's language ([`steve_store::seeded`]).
 fn shown(v: &str, field: &str) -> String {
+    let is_en = steve_i18n::current() == steve_i18n::EN;
     let keys = seeded::PERSONA
         .iter()
         .find(|(f, _)| *f == field)
         .map_or(&[][..], |(_, k)| *k);
-    seeded::shown(v, keys).unwrap_or_else(|| v.to_owned())
+    seeded::shown(v, keys, is_en).unwrap_or_else(|| v.to_owned())
 }
 
 /// A persona's `field` as a page sent it: one that is a seed shown in another language is stored as seeded.

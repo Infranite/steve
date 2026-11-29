@@ -1,0 +1,6 @@
+{
+  "starts_with": ["本次交付摘要", "交付摘要", "本次交付正文"],
+  "contains": ["steve_deliver summary"],
+  "prefixed_contains": [["ST-", "交付摘要"]],
+  "report_goal_markers": ["报告", "报表", "分析", "调研", "report", "analysis", "research"]
+}

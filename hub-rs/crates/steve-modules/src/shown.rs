@@ -21,13 +21,25 @@ pub fn source_label(stored: &str) -> String {
     }
 }
 
+fn legacy_ext_ws() -> &'static str {
+    static ZH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ZH.get_or_init(|| {
+        serde_json::from_str::<serde_json::Value>(include_str!("../locales/zh-CN.json"))
+            .ok()
+            .and_then(|v| {
+                v.get("modules.system.ext_ws")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default()
+    })
+}
+
 /// The name of a system: a built-in one still under its seeded name in the request's language.
 pub fn system_name(id: &str, builtin: bool, stored: &str) -> String {
-    // the external-channel extension declares its system under its zh-CN name
-    if id == "ext_ws"
-        && let Some(s) = steve_i18n::reword!(stored, &["modules.system.ext_ws"])
-    {
-        return s;
+    // the external-channel extension declares its system under its seeded name
+    if id == "ext_ws" && (stored == legacy_ext_ws() || stored == "Other chat app") {
+        return t!("modules.system.ext_ws");
     }
     if !builtin {
         return stored.to_string();

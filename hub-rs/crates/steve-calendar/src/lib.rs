@@ -23,8 +23,6 @@
 //! [`Calendar`] with the sources (and a [`profile::JsonSource`] per connector adapter), merge
 //! [`api::routes`], run [`Calendar::run`], dispatch [`tools`].
 
-steve_i18n::init!();
-
 pub mod api;
 pub mod ics;
 pub mod merge;

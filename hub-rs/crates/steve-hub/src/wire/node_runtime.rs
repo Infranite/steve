@@ -96,7 +96,7 @@ const ACCEPT_WINDOW_MS: i64 = 10 * 60_000;
 /// that is also the language a model reads it in where it reaches one (a gateway or research
 /// error), as the prompts are.
 pub(crate) fn said(e: &Error) -> String {
-    steve_i18n::stored(|| match NodeStop::of(e) {
+    match NodeStop::of(e) {
         Some(stop) => stop_text(stop),
         None if workspace_binding_conflict(e) => steve_i18n::t!("hub.node.workspace_conflict"),
         None if e
@@ -116,8 +116,64 @@ pub(crate) fn said(e: &Error) -> String {
                 path = e.safe_detail.as_str()
             )
         }
-        None => e.safe_detail.clone(),
-    })
+        None => match e
+            .reason
+            .as_ref()
+            .and_then(|r| r.known::<SessionOpenReason>())
+        {
+            Some(reason) => session_open_text(e, reason),
+            None => e.safe_detail.clone(),
+        },
+    }
+}
+
+fn error_param<'a>(e: &'a Error, k: &str) -> &'a str {
+    match e.params.0.get(k) {
+        Some(steve_types::Param::Str(s)) => s.as_str(),
+        _ => "",
+    }
+}
+
+fn session_open_text(e: &Error, reason: SessionOpenReason) -> String {
+    use steve_i18n::t;
+    match reason {
+        SessionOpenReason::MissingSessionId => t!("hub.session_open.missing_session_id"),
+        SessionOpenReason::ModeUnresolvable => error_param(e, "cause").to_owned(),
+        SessionOpenReason::ModeApplyFailed => t!(
+            "hub.session_open.mode_apply_failed",
+            mode = error_param(e, "mode"),
+            cause = error_param(e, "cause")
+        ),
+        SessionOpenReason::ModelApplyFailed => t!(
+            "hub.session_open.model_apply_failed",
+            model = error_param(e, "model"),
+            cause = error_param(e, "cause")
+        ),
+        SessionOpenReason::ModelMismatch => t!(
+            "hub.session_open.model_mismatch",
+            requested = error_param(e, "requested"),
+            actual = error_param(e, "actual")
+        ),
+        SessionOpenReason::EffortApplyFailed => t!(
+            "hub.session_open.effort_apply_failed",
+            requested = error_param(e, "requested"),
+            applied = error_param(e, "applied"),
+            cause = error_param(e, "cause")
+        ),
+        SessionOpenReason::EffortMismatch => {
+            let unknown = t!("hub.session_open.unknown");
+            let actual = match error_param(e, "actual") {
+                "" | "—" | "unknown" => unknown.as_str(),
+                v => v,
+            };
+            t!(
+                "hub.session_open.effort_mismatch",
+                requested = error_param(e, "requested"),
+                expected = error_param(e, "expected"),
+                actual = actual
+            )
+        }
+    }
 }
 
 /// Only the Node's own immutable-workspace conflict; a harness's arbitrary conflict stays intact.

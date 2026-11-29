@@ -156,11 +156,19 @@ fn fail_cards_are_marked_with_their_reason() {
     let k = Kit::new();
     let i = k.item("run", "执行", None);
     k.session(&i, "idle");
-    k.core.fail_item(&i, "会话出错：boom").unwrap();
     k.core
-        .fail_item(&i, "Hub 重启时这个会话正在运行，这一回合被中断了")
+        .fail_item(&i, crate::marks::fail_reason::ERROR, "会话出错：boom")
         .unwrap();
-    k.core.fail_item(&i, "随便什么").unwrap();
+    k.core
+        .fail_item(
+            &i,
+            crate::marks::fail_reason::RESTART,
+            "Hub 重启时这个会话正在运行，这一回合被中断了",
+        )
+        .unwrap();
+    k.core
+        .fail_item(&i, crate::marks::fail_reason::OTHER, "随便什么")
+        .unwrap();
     let reasons: Vec<_> = of_kind(&k, &i, "fail")
         .into_iter()
         .map(|m| m.0.unwrap())

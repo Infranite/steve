@@ -798,10 +798,10 @@ pub(crate) async fn describe(o: Out, v: View, sub: Option<String>) -> Result<Val
     {
         return Ok(json!({ "type": "link", "url": u }));
     }
-    let k = o.kind.to_lowercase();
+    let k = steve_store::canonical_output_kind(&o.kind);
     if sub.is_none() {
-        let is_commit = k.contains("提交") || k == "commit";
-        if is_commit || k.contains("分支") || k == "branch" {
+        let is_commit = k == "commit";
+        if is_commit || k == "branch" {
             return match &v.git {
                 Git::Elsewhere => Ok(missing(steve_i18n::t!("hub.output.git_elsewhere"))),
                 Git::Node {
@@ -1820,7 +1820,7 @@ mod tests {
                 ("nope.md", None),
                 ("https://a.example/x", None),
             ] {
-                let o = out("文档", "x", Some(loc), &w, None);
+                let o = out("document", "x", Some(loc), &w, None);
                 let disk = on_disk(&o, sub);
                 let got = through(&o, v, sub).await;
                 assert_eq!(got, disk, "{loc} {sub:?}");
@@ -1828,7 +1828,7 @@ mod tests {
         }
         assert_eq!(
             through(
-                &out("文档", "x", Some("docs/说明.md"), &w, None),
+                &out("document", "x", Some("docs/说明.md"), &w, None),
                 &as_ws,
                 None
             )
@@ -1836,7 +1836,7 @@ mod tests {
             "# 标题\n\n正文"
         );
 
-        let o = out("文件", "x", Some("docs/shots"), &w, None);
+        let o = out("file", "x", Some("docs/shots"), &w, None);
         let Ok(Located::Node(a, e)) = locate(&o, &as_ws, Some("a.png")).await else {
             panic!("located")
         };
@@ -1860,7 +1860,7 @@ mod tests {
         let elsewhere = tempfile::tempdir().unwrap();
         std::fs::write(elsewhere.path().join("key"), "s").unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), w.join("link")).unwrap();
-        let o = out("文件", "x", Some("link/key"), &w, None);
+        let o = out("file", "x", Some("link/key"), &w, None);
         for v in [&as_root, &as_ws] {
             let disk = on_disk(&o, None);
             let got = through(&o, v, None).await;
@@ -1902,7 +1902,7 @@ mod tests {
         );
 
         let mut b = out(
-            "分支",
+            "branch",
             "steve/st-1（已 rebase 到 0.2.19）",
             Some(&gone.to_string_lossy()),
             &gone,
@@ -1917,7 +1917,7 @@ mod tests {
         assert_eq!(got["worktree"], Value::Null);
 
         let c = through(
-            &out("提交", &format!("{hash} 加方案"), None, &gone, Some(&r)),
+            &out("commit", &format!("{hash} 加方案"), None, &gone, Some(&r)),
             &v,
             None,
         )
@@ -1933,7 +1933,7 @@ mod tests {
         );
         assert_eq!(
             through(
-                &out("提交", "1234567 不存在", None, &gone, Some(&r)),
+                &out("commit", "1234567 不存在", None, &gone, Some(&r)),
                 &v,
                 None
             )
@@ -1941,11 +1941,11 @@ mod tests {
             "missing"
         );
         assert_eq!(
-            through(&out("提交", "无", None, &gone, Some(&r)), &v, None).await["type"],
+            through(&out("commit", "无", None, &gone, Some(&r)), &v, None).await["type"],
             "missing"
         );
 
-        b.kind = "文档".into();
+        b.kind = "document".into();
         b.loc = Some("docs/方案.md".into());
         b.branch = Some("steve/st-1".into());
         let doc = through(&b, &v, None).await;
@@ -1953,7 +1953,7 @@ mod tests {
         assert_eq!(doc["text"], "# 方案");
         assert_eq!(doc["from"], "git steve/st-1");
 
-        b.kind = "分支".into();
+        b.kind = "branch".into();
         b.title = "steve/st-9".into();
         b.branch = None;
         assert_eq!(through(&b, &v, None).await["type"], "missing");
@@ -1991,16 +1991,19 @@ mod tests {
                 }),
             },
         );
-        let mut doc = out("文档", "x", Some("方案.md"), &plain, Some(&r));
+        let mut doc = out("document", "x", Some("方案.md"), &plain, Some(&r));
         doc.branch = Some("steve/st-1".into());
         for (o, expected_type) in [
-            (out("分支", "steve/st-1", None, &plain, Some(&r)), "branch"),
             (
-                out("提交", &format!("{hash} 加方案"), None, &plain, Some(&r)),
+                out("branch", "steve/st-1", None, &plain, Some(&r)),
+                "branch",
+            ),
+            (
+                out("commit", &format!("{hash} 加方案"), None, &plain, Some(&r)),
                 "commit",
             ),
             (
-                out("提交", "1234567 不存在", None, &plain, Some(&r)),
+                out("commit", "1234567 不存在", None, &plain, Some(&r)),
                 "missing",
             ),
             (doc, "text"),
@@ -2016,7 +2019,7 @@ mod tests {
                 fallback_root: None,
             },
         );
-        let o = out("分支", "steve/st-1", None, &plain, Some(&r));
+        let o = out("branch", "steve/st-1", None, &plain, Some(&r));
         let shown = describe(o, far, None).await.unwrap();
         assert_eq!(
             shown,
@@ -2088,12 +2091,12 @@ mod tests {
             };
             describe(o, v, sub.map(str::to_string))
         };
-        let text = d(o("文档", "docs/a.md"), None).await.unwrap();
+        let text = d(o("document", "docs/a.md"), None).await.unwrap();
         assert_eq!(
             (&text["type"], &text["text"], &text["path"]),
             (&json!("text"), &json!("# A"), &json!("work/far/docs/a.md"))
         );
-        let dir = d(o("文件", "docs"), None).await.unwrap();
+        let dir = d(o("file", "docs"), None).await.unwrap();
         let names: Vec<&str> = dir["entries"]
             .as_array()
             .unwrap()
@@ -2102,10 +2105,10 @@ mod tests {
             .collect();
         assert_eq!(names, ["a.md", "b.png"]);
         assert_eq!(
-            d(o("文件", "docs"), Some("b.png")).await.unwrap()["type"],
+            d(o("file", "docs"), Some("b.png")).await.unwrap()["type"],
             "image"
         );
-        let abs = d(o("文件", "/etc/hosts"), None).await.unwrap();
+        let abs = d(o("file", "/etc/hosts"), None).await.unwrap();
         assert_eq!(abs["reason"], steve_i18n::t!("hub.output.outside_roots"));
         let mut far = v.bases[0].clone();
         far.at = Place::Root(na::RootPath {
@@ -2113,9 +2116,9 @@ mod tests {
             rel: na::RelPath::new("").unwrap(),
         });
         assert!(matches!(far.stat().await.unwrap(), Seen::Outside));
-        let cleaned = d(o("文档", "docs/gone.md"), None).await.unwrap();
+        let cleaned = d(o("document", "docs/gone.md"), None).await.unwrap();
         assert_eq!(cleaned["type"], "missing");
-        for kind in ["分支", "提交"] {
+        for kind in ["branch", "commit"] {
             let v = d(o(kind, "x"), None).await.unwrap();
             assert_eq!(
                 v,

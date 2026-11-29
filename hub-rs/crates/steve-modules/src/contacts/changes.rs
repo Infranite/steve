@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use steve_store::base::links::{LinkKey, Links, NewLink};
 use steve_store::base::mems::NewMem;
-use steve_store::base::{Change, Level, Viewer, show};
+use steve_store::base::{Change, Level, Viewer};
 use steve_store::knowledge::Memories;
 use steve_store::{Attributes, Contacts, Read, Teams, W};
 
@@ -34,7 +34,9 @@ use super::service::{
 };
 use super::teams::chart_readonly;
 use super::teams::repo::Details;
-use crate::changes::{Candidate, ChangeOp, DraftTarget, FieldSpec, OpCx, OpSpec, Plan, Prepared};
+use crate::changes::{
+    Candidate, ChangeOp, DraftTarget, FieldSpec, OpCx, OpSpec, Plan, Prepared, show,
+};
 use crate::{ApiError, ApiResult, Caller, Check, Registry, own, parse};
 
 /// Registers the three targets and the contacts operations. `ports` tells whether the accounts module is

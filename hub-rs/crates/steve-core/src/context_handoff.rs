@@ -517,7 +517,13 @@ impl Tx<'_> {
                 requested_by: "steve".into(),
                 ..Default::default()
             })?;
-            self.mark_fail(&i.workspace_id, &item.id, &why, &d.id);
+            self.mark_fail(
+                &i.workspace_id,
+                &item.id,
+                crate::marks::fail_reason::OTHER,
+                &why,
+                &d.id,
+            );
             self.db()
                 .timeline_add(&item.id, "steve", "sys", &why, Some(&session.id))?;
             flow_quiet(

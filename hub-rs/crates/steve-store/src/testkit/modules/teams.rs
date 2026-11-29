@@ -48,7 +48,7 @@ pub fn member_audits(store: &Store) -> Result<i64> {
 pub fn seed_cross_workspace_tags(store: &Store) -> Result<()> {
     execute(
         store,
-        "INSERT INTO tags (id, workspace_id, name, cat, description, created_by, created) VALUES ('tag_a', 'default', 'A', '客户', '', 'usr_dev', 1), ('tag_w2', 'w2', 'B', '客户', '', 'usr_dev', 1);",
+        "INSERT INTO tags (id, workspace_id, name, cat, description, created_by, created) VALUES ('tag_a', 'default', 'A', 'client', '', 'usr_dev', 1), ('tag_w2', 'w2', 'B', 'client', '', 'usr_dev', 1);",
     )
 }
 

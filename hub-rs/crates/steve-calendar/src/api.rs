@@ -159,11 +159,15 @@ async fn upload(
     let f = cal.own_source(&who, &conn).await?;
     let out = cal.connections().get(&who, &conn).map_err(api)?;
     if out.adapter != IcsSource::ID {
-        return Err(ApiError::rule(steve_i18n::t!("calendar.api.not_ics")));
+        return Err(ApiError::typed(steve_types::CalendarReason::not_ics(
+            "Only an ICS calendar takes an .ics file",
+        )));
     }
     let cx = cal.connections().cx(&who.ws, &conn).map_err(api)?;
     if IcsSource::subscribed_cx(&cx).await {
-        return Err(ApiError::rule(steve_i18n::t!("calendar.api.subscribed")));
+        return Err(ApiError::typed(steve_types::CalendarReason::subscribed(
+            "This ICS calendar reads a subscription address; to use a file instead, disconnect it and connect again",
+        )));
     }
     let parsed = ics::Calendar::parse(&b.text).map_err(ApiError::Rule)?;
     let name = b
@@ -255,8 +259,8 @@ impl Calendar {
                         None => cur.detail.clone(),
                     };
                     if detail == "full" && cur.role == "free_busy" {
-                        return Err(ApiError::rule(steve_i18n::t!(
-                            "calendar.api.free_busy_only"
+                        return Err(ApiError::typed(steve_types::CalendarReason::free_busy_only(
+                            "The source shows only free/busy for this calendar; its details cannot be kept",
                         )));
                     }
                     let color = match &e.color {

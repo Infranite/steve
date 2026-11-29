@@ -66,7 +66,7 @@ export function nodeViews(devices: readonly RDevice[], nodes: readonly RNode[] |
       id: LOCAL_NODE, name: localDevice?.name ?? localNode!.name, local: true, device: localDevice, node: localNode,
       state: localNode?.state ?? "active", linked: localNode ? localNode.linked : localDevice?.connected !== false,
       linkMode: localNode?.link_mode ?? "normal", protocolOlder: localNode?.protocol_older ?? null,
-      paused: localNode ? localNode.state === "paused" : localDevice?.status === "暂停接活",
+      paused: localNode ? localNode.state === "paused" : localDevice?.status === "paused",
       running: localDevice?.running ?? localNode?.running, waiting: localDevice?.waiting ?? localNode?.waiting,
       max: localDevice?.max_sessions ?? localNode?.max_sessions, lastSeen: localNode?.last_seen, linkError: localNode?.link_error ?? null,
       version: localNode?.node_version ?? localNode?.upgrade?.build?.version ?? (hubVersion || localDevice?.version || null),

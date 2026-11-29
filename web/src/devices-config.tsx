@@ -18,8 +18,8 @@ import type { NodeView } from "@/device-model"
 import { useDevices } from "@/devices-data"
 import { DCard, DRow } from "@/devices-ui"
 
-/** the device row's persisted status words (the Hub stores them as they are) */
-const PAUSED = "暂停接活", NORMAL = "正常"
+/** the device row's persisted status codes */
+const PAUSED = "paused", NORMAL = "active"
 /** a tag as the Hub keeps it (steve-store `tag_of`): letters, digits, `-`, `_`, `.` and `:`, at most 40 */
 const TAG = /^[\p{L}\p{N}_.:-]{1,40}$/u
 

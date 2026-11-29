@@ -1749,8 +1749,21 @@ async fn a_failed_trigger_word_is_visible_in_its_thread_and_in_steve() {
     .unwrap();
     let notice = notice.as_str().unwrap();
     assert!(
-        notice.contains("连接只读") && notice.contains("接入"),
+        notice.contains("连接只读") && notice.contains("Connections"),
         "why and where to fix it: {notice}"
+    );
+    let rows = steve_store::notify::list_recent(h.env.store(), WS, 10).unwrap();
+    let stored = rows
+        .iter()
+        .find(|n| n.kind == steve_channels::unsendable::NOTICE_KIND)
+        .expect("stored trigger unsendable notice");
+    assert_eq!(
+        stored.code.as_deref(),
+        Some("hub.notice.trigger_unsendable")
+    );
+    assert_eq!(
+        stored.params.as_ref().unwrap()["error"],
+        json!("连接只读：渠道服务禁止写入")
     );
     assert_eq!(
         inspect::conversations::turn_count_value(

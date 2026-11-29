@@ -638,9 +638,14 @@ pub fn park(
         queue_in(w, session, text, via, files, at)?;
         if !node_sessions::has_current_park_notice(w, session)? {
             w.events().add(
-                session, "system",
-                json!({ "text": steve_i18n::stored(|| steve_i18n::t!("hub.session.node_parked")), "parked": true }),
-                None, at,
+                session,
+                "system",
+                json!({
+                    "text": "This session is bound to a Node, but its Node is unavailable here. The message is queued.",
+                    "parked": true
+                }),
+                None,
+                at,
             )?;
         }
         Ok(())
@@ -810,7 +815,7 @@ mod admission_tests {
             .patch(
                 "hub",
                 &steve_store::DevicePatch {
-                    status: Some("暂停接活".into()),
+                    status: Some("paused".into()),
                     ..Default::default()
                 },
             )
@@ -878,7 +883,7 @@ mod admission_tests {
             .patch(
                 "hub",
                 &steve_store::DevicePatch {
-                    status: Some("暂停接活".into()),
+                    status: Some("paused".into()),
                     ..Default::default()
                 },
             )
@@ -907,7 +912,7 @@ mod admission_tests {
                 .patch(
                     "hub",
                     &steve_store::DevicePatch {
-                        status: Some("正常".into()),
+                        status: Some("active".into()),
                         max_sessions: Some(limit),
                         ..Default::default()
                     },
@@ -935,7 +940,7 @@ mod admission_tests {
                     "hub",
                     &steve_store::DevicePatch {
                         max_sessions: Some(1),
-                        status: Some("暂停接活".into()),
+                        status: Some("paused".into()),
                         ..Default::default()
                     },
                 )

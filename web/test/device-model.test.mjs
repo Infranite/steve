@@ -8,7 +8,7 @@ import {
 import i18n from "../src/i18n/index.ts"
 
 const NOW = Date.UTC(2026, 10, 17, 8)
-const hubDevice = { id: "hub", name: "Studio Mac", roles: ["Hub"], os: "macOS", version: "0.2.112", status: "正常", max_sessions: 32, seen: NOW, created: 0, node_id: LOCAL_NODE, connected: true, running: 3, waiting: 0 }
+const hubDevice = { id: "hub", name: "Studio Mac", roles: ["Hub"], os: "macOS", version: "0.2.112", status: "active", max_sessions: 32, seen: NOW, created: 0, node_id: LOCAL_NODE, connected: true, running: 3, waiting: 0 }
 const node = (id, extra = {}) => ({ node_id: id, name: id, fingerprint: "9E3F5A07", state: "active", linked: true, local: false, last_seen: NOW - 60_000, max_sessions: 6, running: 1, waiting: 0, ...extra })
 const view = (extra = {}) => ({ id: "n", name: "n", local: false, state: "active", linked: true, paused: false, running: 0, waiting: 0, max: 4, version: "0.2.112", ...extra })
 const run = (phase, extra = {}) => ({ operation_id: "op", version: "0.2.112", from_version: "0.2.109", phase, requested_by: "owner", force: false, created: NOW, updated: NOW, ...extra })

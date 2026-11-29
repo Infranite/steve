@@ -342,5 +342,18 @@
   "core.workspace.node_unconnected_reclaim": "Local device Node is not connected; cannot reclaim workspaces",
   "core.workspace.node_unconnected_disk": "Local device Node is not connected; cannot inspect workspace disk usage",
   "core.workspace.node_offline": "Local device Node is offline: %{detail}",
-  "core.release.no_node_rebase": "No device Node available to run rebase"
+  "core.release.no_node_rebase": "No device Node available to run rebase",
+  "core.dep_wait.add_first": "Add a prerequisite first",
+  "core.dep_wait.no_resume": "This instance has automatic resume turned off",
+  "core.dep_wait.holding": "This instance has paused scheduling for now",
+  "core.dep_wait.fallback": "This wait now reminds you to start instead; see the card in your inbox",
+  "core.dep_wait.item_ending": "The item has ended or is ending; a wait for prerequisites can't be registered",
+  "core.dep_wait.no_session": "The current owner has no live session to resume",
+  "core.dep_wait.open_decisions": "The item still has open decisions to resolve before it can wait on prerequisites",
+  "core.tag_cat.project": "Project",
+  "core.tag_cat.kind": "Type",
+  "core.tag_cat.delivery": "Delivery",
+  "core.tag_cat.domain": "Domain",
+  "core.tag_cat.client": "Client",
+  "core.tag_cat.topic": "Topic"
 }

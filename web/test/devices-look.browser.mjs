@@ -189,7 +189,7 @@ async function hub(page, scene, state) {
     if (path === "/api/access/pairings" && !get) return json(route, { id: "cp1", code: "fixture-client-code", name: "New client", expires: NOW + 10 * MIN, public_url: "https://hub.example.net", lan_urls: ["http://192.168.1.10:8080"], loopback_only: false, links: [{ url: "https://hub.example.net", kind: "public", link: "https://hub.example.net/#/pair/fixture-client-code" }] })
     if (path.startsWith("/api/access/pairings/")) return json(route, { id: "cp1", status: "pending", expires: NOW + 10 * MIN, client: null })
     if (path === "/api/hub-metadata") return json(route, metadata)
-    if (path === "/api/devices") return json(route, { devices: [{ id: "hub", name: "Studio Mac", roles: ["Hub"], node_id: "local", os: "macOS 26.1", version: HUB, status: "正常", max_sessions: 32, seen: NOW, created: 0 }], runtimes })
+    if (path === "/api/devices") return json(route, { devices: [{ id: "hub", name: "Studio Mac", roles: ["Hub"], node_id: "local", os: "macOS 26.1", version: HUB, status: "active", max_sessions: 32, seen: NOW, created: 0 }], runtimes })
     if (path === "/api/runtimes") return json(route, runtimes)
     if (path.startsWith("/api/stewards/")) return json(route, {}, 404)
     /* the owner chip asks for the people module, which this Hub (like any without it) does not have */

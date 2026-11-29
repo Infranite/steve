@@ -82,8 +82,7 @@ impl AlarmSource for TodoAlarms {
             (None, None, Some(d)) => Some(d),
             _ => None,
         };
-        let detail =
-            at.map(|at| steve_i18n::stored(|| steve_i18n::t!("digest.alarm.due", at = at)));
+        let detail = at.map(|at| steve_i18n::t!("digest.alarm.due", at = at));
         Ok(Some(AlarmLine {
             subject: format!("todo:{id}"),
             text: crate::cut(fields.text.trim(), LINE_MAX),

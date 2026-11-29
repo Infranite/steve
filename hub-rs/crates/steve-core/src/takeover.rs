@@ -104,11 +104,11 @@ impl Tx<'_> {
             "（Steve）你上一次的交付已经作废：{why}。确认这些改动该算进结果后，重新用 steve_deliver 交付；已经完成的推送、合并、打 tag、发布不要重做。"
         );
         let Some(s) = self.active_session(item_id)? else {
-            return self.fail(item_id, why);
+            return self.fail(item_id, crate::marks::fail_reason::OTHER, why);
         };
         /* its session is in error: a message would only wait in its queue (#347) */
         if s.status == "error" {
-            return self.fail(item_id, why);
+            return self.fail(item_id, crate::marks::fail_reason::ERROR, why);
         }
         let waiting = self.db().decisions_of_item(item_id)?.iter().any(|d| {
             d.status == steve_types::DecisionStatus::Open
@@ -119,7 +119,7 @@ impl Tx<'_> {
             return Ok(());
         }
         if let Some(why) = self.takeover_continue(&i, &s.id, why, &text)? {
-            self.fail(item_id, &why)?;
+            self.fail(item_id, crate::marks::fail_reason::ERROR, &why)?;
         }
         Ok(())
     }

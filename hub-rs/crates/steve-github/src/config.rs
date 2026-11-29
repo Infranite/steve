@@ -10,10 +10,10 @@
 
 use serde_json::{Map, Value, json};
 use steve_modules::changes::{
-    Candidate, ChangeOp, DraftTarget, FieldSpec, OpCx, OpSpec, Plan, Prepared,
+    Candidate, ChangeOp, DraftTarget, FieldSpec, OpCx, OpSpec, Plan, Prepared, show,
 };
 use steve_modules::{ApiError, ApiResult, Registry};
-use steve_store::base::{Change, Viewer, show};
+use steve_store::base::{Change, Viewer};
 use steve_store::uid;
 
 use crate::accept::Slot;

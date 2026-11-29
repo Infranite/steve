@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use steve_modules::accounts::connections::{ConnCx, Connections, shown};
+use steve_modules::accounts::connections::{ConnCx, Connections};
 use steve_modules::{ApiError, ApiResult, Caller};
 use steve_store::Connections as ConnectionRows;
 use steve_store::{
@@ -253,10 +253,11 @@ pub fn view(
         .map(|t: &EventTypeDef| -> FlowResult<Value> {
             let set = first.and_then(|s| s.types.get(t.key));
             let n24 = stored.get(t.key).copied().unwrap_or(0) + cx.drops.count(&ids, t.key, since);
+            let (label, desc) = a.event_type_display(t.key, t.label, t.desc);
             Ok(json!({
                 "key": t.key,
-                "label": shown(a, t.label),
-                "desc": shown(a, t.desc),
+                "label": label,
+                "desc": desc,
                 "on": first.map_or(t.default_on, |s| s.type_on(t.key, t.default_on)),
                 "param": set.and_then(|s| s.param.clone()).or(t.param.map(String::from)),
                 "n24": n24,
@@ -275,7 +276,7 @@ pub fn view(
     Ok(SourceView {
         adapter: a.id().into(),
         source: a.source().into(),
-        name: shown(a, a.name()),
+        name: a.display_name(),
         paused: !sets.is_empty() && sets.iter().all(|s| s.paused),
         triage_bot: first.and_then(|s| s.triage_bot.clone()),
         connections: conns

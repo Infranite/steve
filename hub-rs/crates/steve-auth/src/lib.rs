@@ -15,8 +15,6 @@
 //! Handlers then take [`CurrentUser`] (the router state must give `Auth<St>: FromRef<_>`, e.g. a
 //! `#[derive(FromRef)]` field). `/auth/dev` needs `ConnectInfo<SocketAddr>` (loopback only).
 
-steve_i18n::init!();
-
 mod config;
 mod cookies;
 mod oidc;
@@ -92,6 +90,24 @@ struct PendingLogin {
     at: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMessage {
+    LoginExpired,
+    NotInvited,
+    LoginFailed,
+    DevOwnerExists,
+}
+
+fn default_message(m: AuthMessage) -> String {
+    match m {
+        AuthMessage::LoginExpired => "Your sign-in expired, please sign in again",
+        AuthMessage::NotInvited => "This account hasn't been invited to Steve yet",
+        AuthMessage::LoginFailed => "Sign-in failed",
+        AuthMessage::DevOwnerExists => "This Hub already has an owner, local sign-in is off",
+    }
+    .into()
+}
+
 struct Inner<St> {
     store: St,
     config: AuthConfig,
@@ -100,6 +116,7 @@ struct Inner<St> {
     oidc: std::sync::RwLock<Arc<oidc::Oidc>>,
     oidc_config: std::sync::RwLock<OidcConfig>,
     logins: Mutex<HashMap<String, PendingLogin>>,
+    messages: std::sync::RwLock<Arc<dyn Fn(AuthMessage) -> String + Send + Sync>>,
 }
 
 /// Login state shared by the routes and the extractor. Cheap to clone.
@@ -212,8 +229,28 @@ impl<St: UserStore> Auth<St> {
                 config,
                 oidc: std::sync::RwLock::new(Arc::new(oidc)),
                 logins: Mutex::default(),
+                messages: std::sync::RwLock::new(Arc::new(default_message)),
             }),
         })
+    }
+
+    pub fn with_messages(self, f: impl Fn(AuthMessage) -> String + Send + Sync + 'static) -> Self {
+        *self
+            .inner
+            .messages
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::new(f);
+        self
+    }
+
+    fn msg(&self, m: AuthMessage) -> String {
+        let f = self
+            .inner
+            .messages
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        f(m)
     }
 
     pub fn store(&self) -> &St {
@@ -412,10 +449,7 @@ async fn callback<St: UserStore>(State(a): State<Auth<St>>, req: Request) -> Res
         }
     });
     let Some(l) = pending else {
-        return text(
-            StatusCode::BAD_REQUEST,
-            steve_i18n::t!("auth.login.expired"),
-        );
+        return text(StatusCode::BAD_REQUEST, a.msg(AuthMessage::LoginExpired));
     };
     let clear = cookies::clear(LOGIN, "/auth");
     let mut res = match finish(&a, &parts, &l).await {
@@ -425,13 +459,10 @@ async fn callback<St: UserStore>(State(a): State<Auth<St>>, req: Request) -> Res
             cookies::append(&mut r, session_cookie);
             return r;
         }
-        Ok(None) => text(
-            StatusCode::FORBIDDEN,
-            steve_i18n::t!("auth.login.not_invited"),
-        ),
+        Ok(None) => text(StatusCode::FORBIDDEN, a.msg(AuthMessage::NotInvited)),
         Err(e) => {
             tracing::error!("oidc callback {e}");
-            text(StatusCode::BAD_REQUEST, steve_i18n::t!("auth.login.failed"))
+            text(StatusCode::BAD_REQUEST, a.msg(AuthMessage::LoginFailed))
         }
     };
     cookies::append(&mut res, clear);
@@ -510,10 +541,7 @@ async fn dev<St: UserStore>(State(a): State<Auth<St>>, req: Request) -> Response
         Err(e) => return internal_error("dev login", e),
     };
     let Some(id) = id else {
-        return text(
-            StatusCode::FORBIDDEN,
-            steve_i18n::t!("auth.dev.owner_exists"),
-        );
+        return text(StatusCode::FORBIDDEN, a.msg(AuthMessage::DevOwnerExists));
     };
     match a.start_session(&id) {
         Ok(cookie) => {

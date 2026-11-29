@@ -342,5 +342,18 @@
   "core.workspace.node_unconnected_reclaim": "本地设备节点未连接，无法执行工作区回收",
   "core.workspace.node_unconnected_disk": "本地设备节点未连接，无法检查工作区磁盘占用",
   "core.workspace.node_offline": "本地设备节点离线：%{detail}",
-  "core.release.no_node_rebase": "没有可用的设备节点执行 rebase"
+  "core.release.no_node_rebase": "没有可用的设备节点执行 rebase",
+  "core.dep_wait.add_first": "请先添加前置事项",
+  "core.dep_wait.no_resume": "实例已禁用自动续跑",
+  "core.dep_wait.holding": "实例暂时暂停调度",
+  "core.dep_wait.fallback": "本次等待已转为提醒开始，请查看待处理卡片",
+  "core.dep_wait.item_ending": "事项已结束或正在结束，不能登记前置等待",
+  "core.dep_wait.no_session": "没有当前负责人可续跑的有效会话",
+  "core.dep_wait.open_decisions": "事项还有验收或授权待处理，不能改为前置等待",
+  "core.tag_cat.project": "项目",
+  "core.tag_cat.kind": "类型",
+  "core.tag_cat.delivery": "交付",
+  "core.tag_cat.domain": "领域",
+  "core.tag_cat.client": "客户",
+  "core.tag_cat.topic": "主题"
 }

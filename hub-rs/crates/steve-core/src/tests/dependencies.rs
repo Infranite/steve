@@ -850,13 +850,73 @@ fn revocation_during_wait_never_starts_execution_and_fallback_is_explicit() {
         assert_eq!(view["resume_mode"], "notify");
         assert_eq!(view["resume_override"], "automatic");
         assert_eq!(view["resume_source"], "fallback");
-        assert!(
-            view["resume_fallback_reason"]
-                .as_str()
-                .unwrap()
-                .contains("提醒开始")
+        assert_eq!(
+            view["resume_fallback_reason"],
+            "本次等待已转为提醒开始，请查看待处理卡片"
+        );
+        let en_view = steve_i18n::with(steve_i18n::EN, || {
+            k.core.tx().dependency_view(&item).unwrap()
+        });
+        assert_eq!(
+            en_view["resume_fallback_reason"],
+            "This wait now reminds you to start instead; see the card in your inbox"
         );
     }
+}
+
+#[test]
+fn dependency_wait_blockers_and_errors_localize_in_zh_and_en() {
+    let k = Kit::with(|c| c.no_resume = true);
+    let item = k.item("run", "执行", None);
+    let sid = k.session(&item, "idle");
+    let s = k.db().session(&sid).unwrap().unwrap();
+
+    // Without prerequisites: register_blocker + resume_blocker localize cleanly.
+    let zh = k
+        .core
+        .tool_item_dependencies(&s, json!({"action":"get"}))
+        .unwrap();
+    assert_eq!(zh["register_blocker"], "请先添加前置事项");
+    assert_eq!(zh["resume_blocker"], "实例已禁用自动续跑");
+    let en = steve_i18n::with(steve_i18n::EN, || {
+        k.core
+            .tool_item_dependencies(&s, json!({"action":"get"}))
+            .unwrap()
+    });
+    assert_eq!(en["register_blocker"], "Add a prerequisite first");
+    assert_eq!(
+        en["resume_blocker"],
+        "This instance has automatic resume turned off"
+    );
+
+    // With open approval/acceptance decision: wait command refuses with localized copy.
+    let dep = k.item("run", "执行", None);
+    k.core
+        .tool_request_approval(&s, "批准发布", "需要确认")
+        .unwrap();
+    let err_zh = k
+        .core
+        .tool_item_dependencies(
+            &s,
+            json!({"action":"wait", "deps":[dep.clone()], "reason":"等发布"}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err_zh.to_string(),
+        "事项还有验收或授权待处理，不能改为前置等待"
+    );
+    let err_en = steve_i18n::with(steve_i18n::EN, || {
+        k.core
+            .tool_item_dependencies(
+                &s,
+                json!({"action":"wait", "deps":[dep], "reason":"wait release"}),
+            )
+            .unwrap_err()
+    });
+    assert_eq!(
+        err_en.to_string(),
+        "The item still has open decisions to resolve before it can wait on prerequisites"
+    );
 }
 
 #[test]

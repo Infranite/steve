@@ -107,10 +107,9 @@ async fn errors_and_labels_in_english() {
     assert_eq!(crate::models::purpose_label("route"), "分流");
 }
 
-/// A start failure from an English request is stored as it always was: the fail card, the timeline line and the
-/// same-card check are zh-CN, for every member.
+/// A start failure follows the active request's locale on its fail card and timeline line.
 #[tokio::test]
-async fn a_start_failure_is_stored_in_zh_cn() {
+async fn a_start_failure_follows_the_request_locale() {
     let k = Kit::new();
     let p = k
         .db()

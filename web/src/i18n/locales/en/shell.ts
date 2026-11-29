@@ -630,6 +630,7 @@ export default {
     versionOf_other: "Version {{v}} of {{count}}",
     versionOfOld_one: "Version {{v}} of {{count}} (not the latest)",
     versionOfOld_other: "Version {{v}} of {{count}} (not the latest)",
+    kind: { branch: "Branch", commit: "Commit", pr: "PR", file: "File", document: "Document", report: "Report", design: "Design", plan: "Plan" },
   },
   attach: {
     screenshotName: "screenshot-{{stamp}}.{{ext}}",

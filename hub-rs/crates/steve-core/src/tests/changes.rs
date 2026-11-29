@@ -377,8 +377,8 @@ async fn a_settings_draft_with_the_item_prefix() {
 #[tokio::test]
 async fn tags_are_created_and_described_then_undone() {
     let k = Kit::new();
-    let old = k.db().tag_create(WS, "财务", "领域", "钱", "你").unwrap();
-    k.gw.set(|_, _| Ok(r#"{"create":[{"name":"健康","cat":"领域","description":"身体"},{"name":"坏","cat":"不存在","description":"x"},{"name":"财务","cat":"领域","description":"重复"}],"edit":[{"name":"财务","description":"钱和账"},{"name":"没有","description":"x"}]}"#.into()));
+    let old = k.db().tag_create(WS, "财务", "domain", "钱", "你").unwrap();
+    k.gw.set(|_, _| Ok(r#"{"create":[{"name":"健康","cat":"domain","description":"身体"},{"name":"坏","cat":"不存在","description":"x"},{"name":"财务","cat":"domain","description":"重复"}],"edit":[{"name":"财务","description":"钱和账"},{"name":"没有","description":"x"}]}"#.into()));
     let p = k
         .core
         .draft(WS, target("tags", None), "加个健康标签")
@@ -560,16 +560,18 @@ async fn a_models_draft_sets_lists_effort_and_agent_defaults_and_undoes() {
 #[tokio::test]
 async fn tags_are_renamed_moved_and_removed_only_when_unused_then_undone() {
     let k = Kit::new();
-    let ui = k.db().tag_create(WS, "UI", "领域", "界面", "你").unwrap();
-    k.db().tag_create(WS, "旧", "主题", "不用了", "你").unwrap();
-    let used = k.db().tag_create(WS, "在用", "领域", "", "你").unwrap();
+    let ui = k.db().tag_create(WS, "UI", "domain", "界面", "你").unwrap();
+    k.db()
+        .tag_create(WS, "旧", "topic", "不用了", "你")
+        .unwrap();
+    let used = k.db().tag_create(WS, "在用", "domain", "", "你").unwrap();
     let item = k.item("run", "x", None);
     // every item keeps exactly one category tag next to the others
     k.db()
         .set_item_tags(&item, &[used.id.clone(), kind_id(&k, "feat")])
         .unwrap();
     k.gw.set(|_, _| {
-        Ok(r#"{"edit":[{"name":"UI","newName":"前端","cat":"主题"},{"name":"在用","newName":"旧"}],"remove":["旧","在用","没有"]}"#.into())
+        Ok(r#"{"edit":[{"name":"UI","newName":"前端","cat":"topic"},{"name":"在用","newName":"旧"}],"remove":["旧","在用","没有"]}"#.into())
     });
     let p = k
         .core
@@ -592,16 +594,16 @@ async fn tags_are_renamed_moved_and_removed_only_when_unused_then_undone() {
     );
     k.core.apply(&p.id, "me", WS).unwrap();
     let t = k.db().tag(&ui.id).unwrap().unwrap();
-    assert_eq!((t.name.as_str(), t.cat.as_str()), ("前端", "主题"));
+    assert_eq!((t.name.as_str(), t.cat.as_str()), ("前端", "topic"));
     assert!(k.db().tag_by_name(WS, "旧").unwrap().is_none());
     assert!(k.db().tag(&used.id).unwrap().is_some());
     k.core.undo(&p.id, "me", WS).unwrap();
     let t = k.db().tag(&ui.id).unwrap().unwrap();
-    assert_eq!((t.name.as_str(), t.cat.as_str()), ("UI", "领域"));
+    assert_eq!((t.name.as_str(), t.cat.as_str()), ("UI", "domain"));
     let back = k.db().tag_by_name(WS, "旧").unwrap().unwrap();
     assert_eq!(
         (back.cat.as_str(), back.description.as_str()),
-        ("主题", "不用了")
+        ("topic", "不用了")
     );
 }
 

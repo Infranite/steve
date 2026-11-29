@@ -9,7 +9,9 @@ use serde_json::Value;
 
 use super::{Sets, all, kinds, must, one, revision, to_json};
 use crate::types::double;
-use crate::{Device, Link, Project, Release, Result, Store, StoreError, Tag, now, uid};
+use crate::{
+    Device, Link, Project, Release, Result, Store, StoreConflict, StoreError, Tag, now, uid,
+};
 
 impl Store {
     pub fn projects(&self) -> Projects<'_> {
@@ -180,14 +182,13 @@ pub struct Tags<'a>(&'a Store);
 const TAG: &str = "SELECT * FROM tags WHERE id = ?";
 const TAG_BY_NAME: &str = "SELECT * FROM tags WHERE workspace_id = ? AND name = ?";
 /// An item's tag ids, its category first, the rest as they were added.
-pub(crate) const ITEM_TAGS: &str = "SELECT it.tag_id FROM item_tags it LEFT JOIN tags t ON t.id = it.tag_id WHERE it.item_id = ? ORDER BY coalesce(t.cat = '类型', 0) DESC, it.rowid";
+pub(crate) const ITEM_TAGS: &str = "SELECT it.tag_id FROM item_tags it LEFT JOIN tags t ON t.id = it.tag_id WHERE it.item_id = ? ORDER BY coalesce(t.cat = 'kind', 0) DESC, it.rowid";
 
 fn not_a_kind() -> StoreError {
-    StoreError::Conflict(steve_i18n::t!(
-        "store.tag.not_a_kind",
-        cat = kinds::KIND_CAT,
-        names = kinds::names()
-    ))
+    StoreError::TypedConflict(StoreConflict::TagNotAKind {
+        cat: kinds::KIND_CAT.into(),
+        names: kinds::names(),
+    })
 }
 
 /// Writes an item's tags as given (already [`kinds::checked`]).
@@ -270,23 +271,20 @@ impl Tags<'_> {
             if let Some(t) = one(w.c, TAG, [id], Tag::from_row)? {
                 let kind = kinds::is_kind_tag(w.c, id)?;
                 if kind && p.name.as_ref().is_some_and(|n| *n != t.name) {
-                    return Err(StoreError::Conflict(steve_i18n::t!(
-                        "store.tag.kind_rename"
-                    )));
+                    return Err(StoreError::TypedConflict(StoreConflict::TagKindRename));
                 }
                 if kind && p.cat.as_ref().is_some_and(|c| c != kinds::KIND_CAT) {
-                    return Err(StoreError::Conflict(steve_i18n::t!(
-                        "store.tag.kind_recategorize"
-                    )));
+                    return Err(StoreError::TypedConflict(
+                        StoreConflict::TagKindRecategorize,
+                    ));
                 }
                 if !kind && t.cat != kinds::KIND_CAT && p.cat.as_deref() == Some(kinds::KIND_CAT) {
                     return Err(not_a_kind());
                 }
                 if !kind && p.name.as_deref().is_some_and(kinds::is_kind) {
-                    return Err(StoreError::Conflict(steve_i18n::t!(
-                        "store.tag.kind_name",
-                        name = p.name.as_deref().unwrap_or_default()
-                    )));
+                    return Err(StoreError::TypedConflict(StoreConflict::TagKindName {
+                        name: p.name.as_deref().unwrap_or_default().to_string(),
+                    }));
                 }
             }
             let mut s = Sets::default();
@@ -320,9 +318,7 @@ impl Tags<'_> {
     pub fn remove(&self, id: &str) -> Result<()> {
         self.0.write_conn(|w| {
             if kinds::is_kind_tag(w.c, id)? {
-                return Err(StoreError::Conflict(steve_i18n::t!(
-                    "store.tag.kind_delete"
-                )));
+                return Err(StoreError::TypedConflict(StoreConflict::TagKindDelete));
             }
             let transaction = w.tx()?;
             let tx = transaction.connection();
@@ -363,7 +359,7 @@ impl Tags<'_> {
     pub fn merge(&self, from: &str, into: &str) -> Result<()> {
         self.0.write_conn(|w| {
             if kinds::is_kind_tag(w.c, from)? || kinds::is_kind_tag(w.c, into)? {
-                return Err(StoreError::Conflict(steve_i18n::t!("store.tag.kind_merge")));
+                return Err(StoreError::TypedConflict(StoreConflict::TagKindMerge));
             }
             let transaction = w.tx()?;
             let tx = transaction.connection();
@@ -415,9 +411,9 @@ impl Tags<'_> {
             .read_conn(|c| all(c, ITEM_TAGS, [item], |r| r.get(0)))
     }
 
-    /// Replaces the item's tags; publishes `item`. A task item's set must hold exactly one category
-    /// ([`kinds::checked`]: `Conflict` otherwise, nothing written); ids of other workspaces are dropped.
-    /// Returns the ids kept, the category first.
+    /// Replaces the item's tags; publishes `item`. A task item's set may hold at most one category
+    /// ([`kinds::checked`]: `Conflict` if several, nothing written); ids of other workspaces are dropped.
+    /// Returns the ids kept, the category (if any) first.
     pub fn set_item(&self, item: &str, ids: &[String]) -> Result<Vec<String>> {
         self.0.write_conn(|w| {
             let (ws, kind): (String, String) =
@@ -489,7 +485,7 @@ impl Devices<'_> {
     pub fn upsert(&self, d: &DeviceInfo) -> Result<()> {
         self.0.write_conn(|w| {
             w.c.run(
-                "INSERT INTO devices (id, name, roles, os, version, seen, created) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET os = excluded.os, version = excluded.version, seen = excluded.seen",
+                "INSERT INTO devices (id, name, roles, os, version, status, seen, created) VALUES (?, ?, ?, ?, ?, 'active', ?, ?) ON CONFLICT(id) DO UPDATE SET os = excluded.os, version = excluded.version, seen = excluded.seen",
                 params![d.id, d.name, to_json(&d.roles)?, d.os, d.version, now(), now()],
             )?;
             Ok(())

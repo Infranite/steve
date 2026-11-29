@@ -1257,7 +1257,7 @@ pub fn ensure_default_memory_source(
         "include": ["**/*.md"],
         "exclude": [".obsidian/**", ".git/**"],
     });
-    let name = steve_i18n::stored(|| steve_i18n::t!("knowledge.builtin.context"));
+    let name = steve_i18n::t!("knowledge.builtin.context");
     Documents(tx).insert_source(
         &id,
         ws,

@@ -10,7 +10,7 @@ const before = process.env.STEVE_SCOPE_BEFORE === '1'
 const shots = process.env.STEVE_TEST_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
 const ws = { id: 'fixture', name: 'Scope fixture', description: '', item_prefix: 'ST', sort: 0, created: 0 }
-const device = { id: 'hub', name: 'Fixture Hub', roles: ['Hub'], node_id: 'local', connected: true, can_configure: true, revision: 0, os: 'fixture', version: 'fixture', status: '正常', max_sessions: 4, seen: 0, created: 0 }
+const device = { id: 'hub', name: 'Fixture Hub', roles: ['Hub'], node_id: 'local', connected: true, can_configure: true, revision: 0, os: 'fixture', version: 'fixture', status: 'active', max_sessions: 4, seen: 0, created: 0 }
 const runtime = state => ({ id: 'registry-fixture', name: 'Registry fixture', ok: false, models: [], version: '', path: '', modes: state === 'unavailable' ? [] : ['full_access'], error: `Local probe: ${state}`, setup: { state, can_install: state === 'not_installed', reason: `Local probe: ${state}`, help: 'Review local Node setup', components: [] } })
 const bot = (id = 'scope-bot') => ({ id, name: id, role: 'Fixture Bot', main: false, harness: 'registry-fixture', model: 'existing-target-model', rules: '', persona: '', proactive: 1, accept_mode: 'inherit', perm_mode: 'full_access', avatar: {}, default_project: null, prompt: null, device: null, enabled: true, revision: 1, updated: 0, workspaces: ['fixture'], memories: 0 })
 let f
@@ -53,7 +53,7 @@ const server = http.createServer(async (req, res) => {
     else if (p === '/api/items' && req.method === 'POST') {
       // Only acknowledge the submitted protocol. A proposal has no execution/session at all.
       assert.ok(['start', 'propose'].includes(body.mode))
-      const item = { id: `ST-${900 + f.items.length}`, workspace_id: 'fixture', no: 900 + f.items.length, title: body.goal, goal: body.goal, mode: body.mode, status: body.mode === 'propose' ? 'wait' : 'queued', stage: '', bot_id: body.bot || 'scope-bot', project_id: body.project || null, cwd: '', branch: null, plan: [], now: 'HTTP fixture receipt only', accept_mode: null, priority: '中', archived: false, star: false, due: null, snooze: null, source: ['web', ''], parent: null, created: 0, updated: 0, goals: 1, tags: [], deps: [], sessionIds: [], open: [], queued: 0, live: false }
+      const item = { id: `ST-${900 + f.items.length}`, workspace_id: 'fixture', no: 900 + f.items.length, title: body.goal, goal: body.goal, mode: body.mode, status: body.mode === 'propose' ? 'wait' : 'queued', stage: '', bot_id: body.bot || 'scope-bot', project_id: body.project || null, cwd: '', branch: null, plan: [], now: 'HTTP fixture receipt only', accept_mode: null, priority: 'medium', archived: false, star: false, due: null, snooze: null, source: ['web', ''], parent: null, created: 0, updated: 0, goals: 1, tags: [], deps: [], sessionIds: [], open: [], queued: 0, live: false }
       f.items.push(item); data = item
     } else if (p.startsWith('/api/items/ST-')) data = { ...f.items.find(i => i.id === p.split('/')[3]), goalsList: [], timeline: [], artifacts: [], decisions: [], dependents: [] }
     else if (p.endsWith('/events')) data = []

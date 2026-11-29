@@ -1,0 +1,5 @@
+{
+  "starts_with": ["[AI]"],
+  "contains": ["（由 Steve 代发）", "AI 代答", "AI代答"],
+  "pairs": [["🤖", "仅供参考"]]
+}

@@ -191,7 +191,7 @@ async fn resume_waiting_parent(cx: &FlowCx, run: &RunRow) {
                 json!({ "output": run.context.get("input").cloned().unwrap_or(Value::Null) })
             } else {
                 let name = FlowRows(w).identity(&run.flow_id)?.map_or_else(String::new, |(name, _)| name);
-                json!({ "error": format!("子流程「{name}」没有完成：{}", steve_i18n::stored(|| crate::runs::display_text(&run).error).unwrap_or_else(|| run.status.clone())) })
+                json!({ "error": format!("子流程「{name}」没有完成：{}", crate::runs::display_text(&run).error.unwrap_or_else(|| run.status.clone())) })
             };
             resume_in(w, p, &node, res)
         });
@@ -630,7 +630,7 @@ pub async fn call_child(cx: &mut RunCx<'_>, flow_id: &str, input: Value) -> Node
         })),
         (_, r) => NodeOutcome::Fail(format!(
             "子流程「{name}」没有完成：{}",
-            r.and_then(|r| steve_i18n::stored(|| crate::runs::display_text(&r).error))
+            r.and_then(|r| crate::runs::display_text(&r).error)
                 .unwrap_or_default()
         )),
     }

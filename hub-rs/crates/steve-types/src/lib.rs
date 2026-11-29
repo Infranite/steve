@@ -82,7 +82,7 @@ pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction}
 #[cfg(test)]
 mod r#gen;
 
-pub use automation::AutomationEvent;
+pub use automation::{AutomationEvent, CalendarReason};
 pub use autonomy::{
     ApprovalMode, ApprovalPolicy, AutonomyEvent, DEFAULT_DELEGATED_CONSECUTIVE_ERRORS_LIMIT,
     DEFAULT_DELEGATED_MIN_CONFIDENCE_PCT, DELEGATED_APPROVAL_ACTOR, DelegatedApprovalBreaker,
@@ -94,7 +94,7 @@ pub use autonomy::{
 pub use bot_accessory::BotAccessory;
 pub use channels::ChannelsEvent;
 pub use config::{ConfigEvent, ConfigReason};
-pub use devices::DevicesEvent;
+pub use devices::{DevicesEvent, SessionOpenReason};
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};
 pub use integrations::IntegrationsEvent;
 pub use item_workbench::{

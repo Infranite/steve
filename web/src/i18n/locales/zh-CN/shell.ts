@@ -608,6 +608,7 @@ export default {
     from: "来自 {{item}}",
     versionOf_other: "第 {{v}} 版，共 {{count}} 版",
     versionOfOld_other: "第 {{v}} 版，共 {{count}} 版（不是最新）",
+    kind: { branch: "分支", commit: "提交", pr: "PR", file: "文件", document: "文档", report: "报告", design: "设计", plan: "方案" },
   },
   /* attach.tsx */
   attach: {

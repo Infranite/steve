@@ -303,6 +303,8 @@ pub struct ThreadNotice {
     pub level: String,
     pub item_id: Option<String>,
     pub text: String,
+    pub code: Option<String>,
+    pub params: Option<Value>,
     pub closed_at: Option<i64>,
     pub closed_by: Option<String>,
     pub created: i64,
@@ -529,7 +531,7 @@ fn decode_delivery(r: &Row<'_>) -> Result<DeliveryRefRow> {
     })
 }
 
-const NOTICE_COLS: [&str; 11] = [
+const NOTICE_COLS: [&str; 13] = [
     "id",
     "workspace_id",
     "causal_key",
@@ -541,9 +543,14 @@ const NOTICE_COLS: [&str; 11] = [
     "closed_at",
     "closed_by",
     "created",
+    "code",
+    "params",
 ];
 
 fn decode_notice(r: &Row<'_>) -> Result<ThreadNotice> {
+    let params = r
+        .get::<Option<String>>(12)?
+        .and_then(|s| serde_json::from_str(&s).ok());
     Ok(ThreadNotice {
         id: r.get(0)?,
         workspace_id: r.get(1)?,
@@ -553,6 +560,8 @@ fn decode_notice(r: &Row<'_>) -> Result<ThreadNotice> {
         level: r.get(5)?,
         item_id: r.get(6)?,
         text: r.get(7)?,
+        code: r.get(11)?,
+        params,
         closed_at: r.get(8)?,
         closed_by: r.get(9)?,
         created: r.get(10)?,
@@ -2320,6 +2329,33 @@ pub fn post_notice(
     post_host_line: bool,
     at: i64,
 ) -> Result<ThreadNotice> {
+    post_notice_with_code(
+        w,
+        ws,
+        kind,
+        level,
+        text,
+        None,
+        None,
+        item_id,
+        post_host_line,
+        at,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn post_notice_with_code(
+    w: &mut W<'_>,
+    ws: &str,
+    kind: &str,
+    level: &str,
+    text: &str,
+    code: Option<&str>,
+    params: Option<&Value>,
+    item_id: Option<&str>,
+    post_host_line: bool,
+    at: i64,
+) -> Result<ThreadNotice> {
     let causal_key = if kind == "release" {
         item_id.map(|id| format!("release:{id}"))
     } else {
@@ -2359,13 +2395,17 @@ pub fn post_notice(
 
     let id = uid("ntc");
     let host_message_id = if post_host_line {
-        let meta = json!({
-            "notice": {
-                "kind": kind,
-                "level": level,
-                "ref": id,
-            }
-        });
+        let mut notice = serde_json::Map::new();
+        notice.insert("kind".into(), json!(kind));
+        notice.insert("level".into(), json!(level));
+        notice.insert("ref".into(), json!(id));
+        if let Some(code) = code {
+            notice.insert("code".into(), json!(code));
+        }
+        if let Some(params) = params {
+            notice.insert("params".into(), params.clone());
+        }
+        let meta = json!({ "notice": Value::Object(notice) });
         Some(insert_message(
             w, ws, MAIN_SPACE, "steve", text, item_id, &meta, at,
         )?)
@@ -2373,6 +2413,7 @@ pub fn post_notice(
         None
     };
 
+    let params_json = params.map(serde_json::to_string).transpose()?;
     w.exec(
         Query::insert()
             .into_table("thread_notices")
@@ -2385,6 +2426,8 @@ pub fn post_notice(
                 "level",
                 "item_id",
                 "text",
+                "code",
+                "params",
                 "created",
             ])
             .values_panic([
@@ -2396,6 +2439,8 @@ pub fn post_notice(
                 level.into(),
                 item_id.into(),
                 text.into(),
+                code.into(),
+                params_json.as_deref().into(),
                 at.into(),
             ]),
     )?;
@@ -2414,6 +2459,8 @@ pub fn post_notice(
         level: level.into(),
         item_id: item_id.map(Into::into),
         text: text.into(),
+        code: code.map(Into::into),
+        params: params.cloned(),
         closed_at: None,
         closed_by: None,
         created: at,

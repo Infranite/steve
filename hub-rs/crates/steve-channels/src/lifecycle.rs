@@ -661,9 +661,9 @@ async fn supervise(inner: Arc<Inner>, id: String, mut rx: watch::Receiver<Option
                         AdapterError::Provider(p) => Health::from(p),
                         e => Health::Failed(e.to_string()),
                     }),
-                    Err(e) if e.is_panic() => Some(Health::Failed(steve_i18n::stored(|| {
-                        steve_i18n::t!("channels.error.run_panicked")
-                    }))),
+                    Err(e) if e.is_panic() => {
+                        Some(Health::Failed(steve_i18n::t!("channels.error.run_panicked")))
+                    }
                     // aborted by us: nothing to say
                     Err(_) => None,
                 };

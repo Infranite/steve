@@ -64,7 +64,7 @@ pub fn local_admits_work(r: &mut impl Read) -> Result<bool> {
             .column("id")
             .from("devices")
             .and_where(Expr::col("id").eq(crate::runtime::HUB_DEVICE))
-            .and_where(Expr::col("status").eq("暂停接活")),
+            .and_where(Expr::col("status").eq("paused")),
         |_| Ok(()),
     )?;
     Ok(paused.is_none())

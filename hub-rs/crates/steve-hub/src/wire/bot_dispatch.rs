@@ -533,7 +533,7 @@ impl RoutedRuntime {
             .store
             .read(|r| bot_dispatch::refusal(r, session))
             .ok()??;
-        Some(steve_i18n::stored(|| match error.reason {
+        Some(match error.reason {
             Reason::Local => match self
                 .local_plan(session)
                 .err()
@@ -543,7 +543,7 @@ impl RoutedRuntime {
                 None => text(Reason::Local),
             },
             reason => text(reason),
-        }))
+        })
     }
 }
 

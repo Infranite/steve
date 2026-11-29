@@ -45,28 +45,136 @@ pub fn notify(
 ) -> BResult<String> {
     r.notices_post(ws, kind, level, text, item, level == "fail")
 }
-/// A stored notice text the Hub wrote itself in the request's language (`steve_core::notice_line`, and
-/// the Hub's own: a device's disk, a device that went offline, background delivery that gave up);
-/// `None`: as stored.
-pub fn shown(stored: &str) -> Option<String> {
-    const HUB: &[&str] = &[
-        "hub.node.disk_low",
-        "hub.node.handed_over",
-        "hub.node.harness_auto_upgraded",
-        "hub.node.harness_auto_upgrade_failed",
-        "hub.node.harness_upgraded",
-        "hub.node.harness_upgrade_failed",
-        "hub.notice.outbox_dead",
-    ];
-    steve_core::notice_line::shown(stored)
-        .or_else(|| steve_channels::unsendable::shown(stored))
-        .or_else(|| steve_i18n::reword!(stored, HUB))
+fn param_str<'a>(params: Option<&'a Value>, k: &str) -> &'a str {
+    params
+        .and_then(|v| v.get(k))
+        .and_then(Value::as_str)
+        .unwrap_or("")
 }
 
-/// `text` of a message or a notice row in the request's language, when it is a notice.
-fn show_text(text: Option<&Value>) -> Option<Value> {
-    let t = text?.as_str()?;
-    Some(Value::String(shown(t)?))
+fn param_num(params: Option<&Value>, k: &str) -> String {
+    params
+        .and_then(|v| v.get(k))
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .unwrap_or_default()
+}
+
+fn archived_ids(params: Option<&Value>) -> String {
+    let sep = steve_i18n::t!("hub.store.list_sep");
+    match params.and_then(|v| v.get("ids")) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(&sep),
+        Some(Value::String(s)) => s.replace('、', &sep),
+        _ => String::new(),
+    }
+}
+
+/// Render a notice's text in the request's language when it carries a structured code; otherwise
+/// return the stored text unchanged.
+pub fn render_notice(code: Option<&str>, params: Option<&Value>, stored: &str) -> String {
+    match code {
+        Some("hub.notice.disk_low") => steve_i18n::t!(
+            "hub.notice.disk_low",
+            free = param_str(params, "free"),
+            low = param_str(params, "low"),
+            floor = param_str(params, "floor")
+        ),
+        Some("hub.notice.disk_floor") => steve_i18n::t!(
+            "hub.notice.disk_floor",
+            free = param_str(params, "free"),
+            floor = param_str(params, "floor")
+        ),
+        Some("hub.notice.archived") => steve_i18n::t!(
+            "hub.notice.archived",
+            n = param_num(params, "n"),
+            days = param_str(params, "days"),
+            ids = archived_ids(params)
+        ),
+        Some("hub.notice.archived_more") => steve_i18n::t!(
+            "hub.notice.archived_more",
+            n = param_num(params, "n"),
+            days = param_str(params, "days"),
+            ids = archived_ids(params)
+        ),
+        Some("hub.notice.not_released") => {
+            steve_i18n::t!(
+                "hub.notice.not_released",
+                reason = param_str(params, "reason")
+            )
+        }
+        Some("hub.notice.not_released_then") => steve_i18n::t!(
+            "hub.notice.not_released_then",
+            reason = param_str(params, "reason"),
+            then = param_str(params, "then")
+        ),
+        Some("hub.notice.trigger_unsendable") => {
+            let err_raw = param_str(params, "error");
+            let err = if err_raw.is_empty() {
+                steve_i18n::t!("hub.notice.no_reason")
+            } else {
+                err_raw.to_owned()
+            };
+            steve_i18n::t!(
+                "hub.notice.trigger_unsendable",
+                provider = param_str(params, "provider"),
+                account = param_str(params, "account"),
+                error = err
+            )
+        }
+        Some("hub.node.disk_low") => steve_i18n::t!(
+            "hub.node.disk_low",
+            name = param_str(params, "name"),
+            free = param_str(params, "free")
+        ),
+        Some("hub.node.handed_over") => steve_i18n::t!(
+            "hub.node.handed_over",
+            name = param_str(params, "name"),
+            minutes = param_num(params, "minutes")
+        ),
+        Some("hub.node.harness_auto_upgraded") => steve_i18n::t!(
+            "hub.node.harness_auto_upgraded",
+            node = param_str(params, "node"),
+            harness = param_str(params, "harness"),
+            versions = param_str(params, "versions")
+        ),
+        Some("hub.node.harness_auto_upgrade_failed") => steve_i18n::t!(
+            "hub.node.harness_auto_upgrade_failed",
+            node = param_str(params, "node"),
+            harness = param_str(params, "harness"),
+            error = param_str(params, "error")
+        ),
+        Some("hub.node.harness_upgraded") => steve_i18n::t!(
+            "hub.node.harness_upgraded",
+            node = param_str(params, "node"),
+            harness = param_str(params, "harness"),
+            versions = param_str(params, "versions")
+        ),
+        Some("hub.node.harness_upgrade_failed") => steve_i18n::t!(
+            "hub.node.harness_upgrade_failed",
+            node = param_str(params, "node"),
+            harness = param_str(params, "harness"),
+            error = param_str(params, "error")
+        ),
+        Some("hub.node.takeover_suspected") => {
+            steve_i18n::t!(
+                "hub.node.takeover_suspected",
+                name = param_str(params, "name")
+            )
+        }
+        Some("hub.notice.outbox_dead") => steve_i18n::t!(
+            "hub.notice.outbox_dead",
+            consumer = param_str(params, "consumer"),
+            topic = param_str(params, "topic"),
+            why = param_str(params, "why")
+        ),
+        _ => stored.to_owned(),
+    }
 }
 
 /// The latest notices, newest first (ties: later insert first), at most `limit`.
@@ -75,7 +183,7 @@ pub fn list(r: &StoreBackend, ws: &str, limit: i64) -> BResult<Vec<Value>> {
     Ok(rows
         .into_iter()
         .map(|n| {
-            let text = shown(&n.text).unwrap_or(n.text);
+            let text = render_notice(n.code.as_deref(), n.params.as_ref(), &n.text);
             json!({
                 "id": n.id,
                 "kind": n.kind,
@@ -95,6 +203,28 @@ pub fn thread_search(r: &StoreBackend, ws: &str, q: &str, limit: i64) -> BResult
     visible(r, ws, msgs)
 }
 
+fn render_message_text(meta: &Value, stored: &str) -> Option<String> {
+    if let Some(notice) = meta.get("notice")
+        && let Some(code) = notice.get("code").and_then(Value::as_str)
+    {
+        return Some(render_notice(Some(code), notice.get("params"), stored));
+    }
+    if meta.get("onboard") == Some(&Value::Bool(true)) {
+        return Some(steve_i18n::t!("hub.onboard.welcome"));
+    }
+    None
+}
+
+/// Render a projected main-conversation [`steve_types::MessageView`] in the request's language.
+pub fn localize_message_view(v: &mut steve_types::MessageView) {
+    let Ok(meta) = serde_json::to_value(&v.meta) else {
+        return;
+    };
+    if let Some(text) = render_message_text(&meta, &v.text) {
+        v.text = text;
+    }
+}
+
 fn visible(r: &StoreBackend, ws: &str, msgs: Vec<Obj>) -> BResult<Vec<Obj>> {
     let shut: HashSet<String> = r
         .notices_list(ws, WINDOW)?
@@ -111,21 +241,13 @@ fn visible(r: &StoreBackend, ws: &str, msgs: Vec<Obj>) -> BResult<Vec<Obj>> {
                 .and_then(|x| x.get("hidden"))
                 .is_some_and(|h| h.as_bool() == Some(true))
         })
-        /* a notice's line in the conversation reads like the notice */
+        /* a notice's line in the conversation and the onboarding welcome follow the reader's language */
         .map(|mut m| {
-            if notice_of(&m, "kind").is_some()
-                && let Some(t) = show_text(m.get("text"))
-            {
-                m.insert("text".into(), t);
-            }
-            /* the first meeting's welcome Steve said in zh-CN, in the reader's language */
-            if m.get("meta").and_then(|x| x.get("onboard")) == Some(&Value::Bool(true))
-                && let Some(t) = m
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .and_then(steve_core::thread::onboard::welcome_shown)
-            {
-                m.insert("text".into(), Value::String(t));
+            if let Some(meta) = m.get("meta") {
+                let stored = m.get("text").and_then(Value::as_str).unwrap_or_default();
+                if let Some(text) = render_message_text(meta, stored) {
+                    m.insert("text".into(), Value::String(text));
+                }
             }
             m
         })
@@ -212,13 +334,33 @@ mod tests {
         );
     }
 
-    /// Notices use the request language for built-in text and preserve other text.
+    /// Notices use the request language for structured codes and preserve uncoded text.
     #[test]
     fn notices_by_language() {
         let (_d, r) = store();
-        let disk = steve_i18n::t!("hub.node.disk_low", name = "studio", free = "3 GB");
-        notify(&r, "default", "disk", "info", &disk, None).expect("notify");
-        // preserve the text of an existing historical notice
+        r.notices_post_with_code(
+            "default",
+            "disk",
+            "info",
+            "Device “studio” has only 3 GB left on its project disk.",
+            Some("hub.node.disk_low"),
+            Some(&json!({"name": "studio", "free": "3 GB"})),
+            None,
+            false,
+        )
+        .expect("notify");
+        r.notices_post_with_code(
+            "default",
+            "archive",
+            "info",
+            "Archived 4 items finished 30 days ago or more: ST-1, ST-2, ST-3 and more",
+            Some("hub.notice.archived_more"),
+            Some(&json!({"n": 4, "days": "30", "ids": ["ST-1", "ST-2", "ST-3"]})),
+            None,
+            false,
+        )
+        .expect("notify");
+        // preserve the text of an existing historical notice without code
         notify(&r, "default", "system", "fail", "自定义系统提醒", None).expect("notify");
         notify(
             &r,
@@ -230,17 +372,55 @@ mod tests {
         )
         .expect("notify");
         let en = steve_i18n::with(steve_i18n::EN, || closed_of(&r));
-        let texts: Vec<_> = en.iter().map(|x| x.0.as_str()).collect();
+        let en_texts: Vec<_> = en.iter().map(|x| x.0.as_str()).collect();
         assert_eq!(
-            texts,
+            en_texts,
             [
                 "没有发布：冲突",
                 "自定义系统提醒",
+                "Archived 4 items finished 30 days ago or more: ST-1, ST-2, ST-3 and more",
                 "Device “studio” has only 3 GB left on its project disk. Free some space on that machine, or check it on the devices page."
             ]
         );
         let zh = steve_i18n::with(steve_i18n::ZH_CN, || closed_of(&r));
-        assert_eq!(zh[1].0, "自定义系统提醒");
+        let zh_texts: Vec<_> = zh.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(
+            zh_texts,
+            [
+                "没有发布：冲突",
+                "自定义系统提醒",
+                "自动归档了 4 件完成满 30 天的事项：ST-1、ST-2、ST-3 等",
+                "设备「studio」的项目磁盘只剩 3 GB，快满了。可以在那台机器上清理一下，或在设备页查看状态。"
+            ]
+        );
+    }
+
+    #[test]
+    fn onboard_welcome_follows_request_language() {
+        let (_d, r) = store();
+        let msg = json!({
+            "id": "m1",
+            "role": "steve",
+            "text": "Hi, I'm Steve.",
+            "meta": {"onboard": true},
+        });
+        let rows = vec![msg.as_object().unwrap().clone()];
+        let en = steve_i18n::with(steve_i18n::EN, || visible(&r, "default", rows.clone()))
+            .expect("visible en");
+        assert!(
+            en[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Hi, I'm Steve.")
+        );
+        let zh = steve_i18n::with(steve_i18n::ZH_CN, || visible(&r, "default", rows))
+            .expect("visible zh");
+        assert!(
+            zh[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("你好，我是 Steve。")
+        );
     }
 
     #[test]
@@ -268,5 +448,58 @@ mod tests {
         dismiss(&r, "default", &line).expect("dismiss twice");
         assert_eq!(closed_of(&r), [("没有发布".into(), true)]);
         assert_eq!(dismissed(&r, "default").expect("dismissed"), vec![nid]);
+    }
+
+    #[test]
+    fn localize_message_view_projects_failure_notices_and_onboard_in_request_language() {
+        let mut notice_msg = steve_types::MessageView {
+            id: "m1".to_string().into(),
+            ws: "default".to_string().into(),
+            author: "steve".into(),
+            text: "English stored fallback".into(),
+            item_id: None,
+            created: steve_types::Millis(10),
+            meta: steve_types::RawJson::from_str(
+                &json!({
+                    "notice": {
+                        "kind": "system",
+                        "level": "fail",
+                        "ref": "n1",
+                        "code": "hub.notice.outbox_dead",
+                        "params": {"consumer": "work", "topic": "work.item.done", "why": "boom"}
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        };
+        steve_i18n::with(steve_i18n::ZH_CN, || localize_message_view(&mut notice_msg));
+        assert!(
+            notice_msg.text.contains("后台投递 work"),
+            "{}",
+            notice_msg.text
+        );
+        steve_i18n::with(steve_i18n::EN, || localize_message_view(&mut notice_msg));
+        assert!(
+            notice_msg.text.contains("Background delivery work"),
+            "{}",
+            notice_msg.text
+        );
+
+        let mut onboard = steve_types::MessageView {
+            id: "m2".to_string().into(),
+            ws: "default".to_string().into(),
+            author: "steve".into(),
+            text: "你好，我是 Steve。".into(),
+            item_id: None,
+            created: steve_types::Millis(11),
+            meta: steve_types::RawJson::from_str(r#"{"onboard":true}"#).unwrap(),
+        };
+        steve_i18n::with(steve_i18n::EN, || localize_message_view(&mut onboard));
+        assert!(
+            onboard.text.starts_with("Hi, I'm Steve."),
+            "{}",
+            onboard.text
+        );
     }
 }

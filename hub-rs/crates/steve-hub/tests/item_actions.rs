@@ -31,11 +31,24 @@ struct Env {
 
 impl Env {
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        self.call_lang(method, path, body, None).await
+    }
+
+    async fn call_lang(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        lang: Option<&str>,
+    ) -> (u16, Value) {
         let m = reqwest::Method::from_bytes(method.as_bytes()).expect("method");
         let mut req = self
             .http
             .request(m, format!("{}{path}", self.base))
             .header("cookie", &self.cookie);
+        if let Some(l) = lang {
+            req = req.header("accept-language", l);
+        }
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -634,7 +647,155 @@ async fn pause_finish_drop_and_new_cycles() {
 
     workspace_is_named_never_guessed(&e).await;
     an_item_keeps_exactly_one_category(&e).await;
+    timeline_and_tag_errors_project_by_request_language(&e).await;
     optional_delivery_names_do_not_block_creation(&e).await;
+}
+
+async fn timeline_and_tag_errors_project_by_request_language(e: &Env) {
+    let (_, state) = e.call("GET", "/api/shell", None).await;
+    let tags = state["tags"].as_array().expect("tags");
+    let kind = |n: &str| {
+        tags.iter()
+            .find(|t| t["cat"] == "kind" && t["name"] == n)
+            .and_then(|t| t["id"].as_str())
+            .unwrap()
+            .to_string()
+    };
+    let (feat, bug) = (kind("feat"), kind("bug"));
+    let (s, extra) = e
+        .call_lang(
+            "POST",
+            "/api/tags",
+            Some(json!({"name": "性能", "cat": "domain", "description": "perf"})),
+            Some("en"),
+        )
+        .await;
+    assert_eq!(s, 200, "{extra}");
+    let extra = extra["id"].as_str().unwrap().to_string();
+    let bot = state["bots"][0]["id"].as_str().unwrap().to_string();
+
+    let (s, created) = e
+        .call_lang(
+            "POST",
+            "/api/items",
+            Some(json!({"goal": "Timeline localization test", "title": "Initial title", "bot": bot, "project": null, "mode": "propose"})),
+            Some("en"),
+        )
+        .await;
+    assert_eq!(s, 200, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let path = format!("/api/items/{id}");
+
+    let (s, v) = e
+        .call_lang(
+            "PATCH",
+            &path,
+            Some(json!({"title": "Revised title", "due": "2026-12-31", "tags": [feat, extra]})),
+            Some("en"),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = e
+        .call_lang(
+            "PATCH",
+            &path,
+            Some(json!({"due": null, "tags": [bug]})),
+            Some("en"),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = e
+        .call_lang("PATCH", &path, Some(json!({"tags": []})), Some("en"))
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = e
+        .call_lang(
+            "PUT",
+            &format!("{path}/design-gate"),
+            Some(json!({"on": true})),
+            Some("en"),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+
+    let timeline_texts = |v: &Value| -> Vec<String> {
+        v["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["text"].as_str().map(str::to_string))
+            .collect()
+    };
+
+    let (s, zh_item) = e.call_lang("GET", &path, None, Some("zh-CN")).await;
+    assert_eq!(s, 200, "{zh_item}");
+    let zh_texts = timeline_texts(&zh_item);
+    for expected in [
+        "标题改为「Revised title」",
+        "截止时间设为 2026-12-31",
+        "移除截止时间",
+        "分类设为 feat",
+        "分类改为 bug（原来是 feat）",
+        "清除分类（原 bug）",
+        "添加标签：性能",
+        "移除标签：性能",
+        "开启设计确认：交付后先由你确认设计，再决定是否实现",
+    ] {
+        assert!(
+            zh_texts.iter().any(|t| t == expected),
+            "missing zh timeline `{expected}` in {zh_texts:?}"
+        );
+    }
+
+    let (s, en_item) = e.call_lang("GET", &path, None, Some("en")).await;
+    assert_eq!(s, 200, "{en_item}");
+    let en_texts = timeline_texts(&en_item);
+    for expected in [
+        "Renamed to “Revised title”",
+        "Set due date to 2026-12-31",
+        "Cleared due date",
+        "Set category to feat",
+        "Changed category to bug (was feat)",
+        "Cleared category (was bug)",
+        "Added tags: 性能",
+        "Removed tags: 性能",
+        "Turned on design confirmation: wait for your confirmation after delivery before implementing",
+    ] {
+        assert!(
+            en_texts.iter().any(|t| t == expected),
+            "missing en timeline `{expected}` in {en_texts:?}"
+        );
+    }
+
+    let (s, zh_tag_err) = e
+        .call_lang(
+            "POST",
+            "/api/tags",
+            Some(json!({"name": "需求", "cat": "kind", "description": "x"})),
+            Some("zh-CN"),
+        )
+        .await;
+    assert_eq!(s, 409, "{zh_tag_err}");
+    assert!(
+        zh_tag_err["error"].as_str().unwrap().contains("“类型”只放"),
+        "{zh_tag_err}"
+    );
+    let (s, en_tag_err) = e
+        .call_lang(
+            "POST",
+            "/api/tags",
+            Some(json!({"name": "需求", "cat": "kind", "description": "x"})),
+            Some("en"),
+        )
+        .await;
+    assert_eq!(s, 409, "{en_tag_err}");
+    assert!(
+        en_tag_err["error"]
+            .as_str()
+            .unwrap()
+            .contains("“Type” holds only"),
+        "{en_tag_err}"
+    );
 }
 
 async fn optional_delivery_names_do_not_block_creation(e: &Env) {
@@ -643,7 +804,7 @@ async fn optional_delivery_names_do_not_block_creation(e: &Env) {
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["name"] == "报告" && t["cat"] == "交付")
+        .find(|t| t["name"] == "报告" && t["cat"] == "delivery")
         .unwrap()["id"]
         .as_str()
         .unwrap();
@@ -669,12 +830,12 @@ async fn optional_delivery_names_do_not_block_creation(e: &Env) {
             "POST",
             "/api/tags",
             Some(json!({
-                "name":"报告","cat":"领域","description":"user report"
+                "name":"报告","cat":"domain","description":"user report"
             })),
         )
         .await;
     assert_eq!(status, 200, "{ordinary}");
-    assert_eq!(ordinary["cat"], "领域");
+    assert_eq!(ordinary["cat"], "domain");
     assert_ne!(ordinary["id"], report);
     let (status, body) = e.call("POST", "/api/items", Some(request)).await;
     assert_eq!(status, 200, "{body}");
@@ -693,7 +854,7 @@ async fn optional_delivery_names_do_not_block_creation(e: &Env) {
         .iter()
         .find(|t| t["id"] == ordinary["id"])
         .unwrap();
-    assert_eq!(kept["cat"], "领域");
+    assert_eq!(kept["cat"], "domain");
     assert_eq!(kept["description"], "user report");
 }
 
@@ -704,18 +865,18 @@ async fn an_item_keeps_exactly_one_category(e: &Env) {
     let tags = state["tags"].as_array().expect("tags").clone();
     let kind = |n: &str| {
         tags.iter()
-            .find(|t| t["cat"] == "类型" && t["name"] == n)
+            .find(|t| t["cat"] == "kind" && t["name"] == n)
             .and_then(|t| t["id"].as_str())
             .unwrap_or_else(|| panic!("no category {n} in {tags:?}"))
             .to_string()
     };
     let (bug, feat) = (kind("bug"), kind("feat"));
-    assert_eq!(tags.iter().filter(|t| t["cat"] == "类型").count(), 6);
+    assert_eq!(tags.iter().filter(|t| t["cat"] == "kind").count(), 6);
     let (s, web) = e
         .call(
             "POST",
             "/api/tags",
-            Some(json!({"name": "前端", "cat": "领域", "description": "界面"})),
+            Some(json!({"name": "前端", "cat": "domain", "description": "界面"})),
         )
         .await;
     assert_eq!(s, 200, "{web}");
@@ -737,28 +898,25 @@ async fn an_item_keeps_exactly_one_category(e: &Env) {
     let (_, v) = e.call("GET", &format!("/api/items/{iid}"), None).await;
     assert_eq!(
         tags_of(&v),
-        std::slice::from_ref(&feat),
-        "Steve gave it one: {v}"
+        Vec::<String>::new(),
+        "item created without a category stays uncategorized: {v}"
     );
 
     let path = format!("/api/items/{iid}");
-    for (bad, why) in [
-        (json!([]), "必须"),
-        (json!([web]), "必须"),
-        (json!([bug, feat, web]), "只能有一个"),
-    ] {
-        let (s, v) = e
-            .call("PATCH", &path, Some(json!({"tags": bad, "title": "改了"})))
-            .await;
-        assert_eq!(s, 409, "{bad} → {v}");
-        assert!(v["error"].as_str().unwrap().contains(why), "{v}");
-    }
+    let (s, v) = e
+        .call("PATCH", &path, Some(json!({"tags": [bug, feat, web]})))
+        .await;
+    assert_eq!(s, 409, "two categories refused → {v}");
+    assert!(v["error"].as_str().unwrap().contains("只能有一个"), "{v}");
     let (_, v) = e.call("GET", &path, None).await;
     assert_eq!(
         (tags_of(&v), v["title"].as_str()),
-        (vec![feat.clone()], Some("新页面")),
+        (Vec::<String>::new(), Some("新页面")),
         "nothing written"
     );
+    // clearing the category or keeping domain-only tags is allowed
+    let (s, v) = e.call("PATCH", &path, Some(json!({"tags": [feat]}))).await;
+    assert_eq!(s, 200, "{v}");
     // switching is one write, the category first
     let (s, v) = e
         .call("PATCH", &path, Some(json!({"tags": [web, bug]})))
@@ -776,6 +934,11 @@ async fn an_item_keeps_exactly_one_category(e: &Env) {
         texts.contains(&"分类改为 bug（原来是 feat）") && texts.contains(&"添加标签：前端"),
         "{texts:?}"
     );
+    // clearing the category removes it cleanly
+    let (s, v) = e.call("PATCH", &path, Some(json!({"tags": [web]}))).await;
+    assert_eq!(s, 200, "{v}");
+    let (_, v) = e.call("GET", &path, None).await;
+    assert_eq!(tags_of(&v), [web.clone()]);
 
     let (s, _) = e.call("DELETE", &format!("/api/tags/{bug}"), None).await;
     assert_eq!(s, 409);
@@ -799,7 +962,7 @@ async fn an_item_keeps_exactly_one_category(e: &Env) {
         .call(
             "POST",
             "/api/tags",
-            Some(json!({"name": "需求", "cat": "类型", "description": "x"})),
+            Some(json!({"name": "需求", "cat": "kind", "description": "x"})),
         )
         .await;
     assert_eq!(s, 409);
@@ -821,7 +984,7 @@ async fn workspace_is_named_never_guessed(e: &Env) {
             let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
             let mut r = http.request(m, url).header("cookie", cookie);
             if method == "POST" {
-                r = r.json(&json!({"name": format!("t{}", rand_suffix()), "cat": "主题", "description": "测试"}));
+                r = r.json(&json!({"name": format!("t{}", rand_suffix()), "cat": "topic", "description": "测试"}));
             }
             for (k, v) in headers {
                 r = r.header(k, v);

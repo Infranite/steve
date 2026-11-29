@@ -965,8 +965,8 @@ pub fn partial_str(t: &str, key: &str) -> Option<String> {
     decode(body).or_else(|| decode(&body[..body.rfind("\\u")?]))
 }
 
-/// The tag categories a new tag may have; `类型` holds only the six item categories (ST-34).
-pub const TAG_CATS: [&str; 4] = ["项目", "领域", "客户", "主题"];
+/// The tag categories a new tag may have; `kind` holds only the six item categories (ST-34).
+pub const TAG_CATS: [&str; 4] = ["project", "domain", "client", "topic"];
 
 /// The routing results.
 pub const KINDS: [&str; 8] = [
@@ -1812,7 +1812,7 @@ pub async fn answer(
             }
         }
         Err(CoreError::Gateway(GatewayError::LocalNodeUpdating)) => Answer {
-            text: steve_i18n::stored(|| steve_i18n::t!("core.node.local_updating")),
+            text: steve_i18n::t!("core.node.local_updating"),
             thought: String::new(),
             offer: None,
             model: None,
@@ -2273,7 +2273,7 @@ mod tests {
                     id: "tag_1".into(),
                     workspace_id: "default".into(),
                     name: "t".into(),
-                    cat: "领域".into(),
+                    cat: "domain".into(),
                     description: "d".into(),
                     created_by: "你".into(),
                     created: 0,
@@ -2282,7 +2282,7 @@ mod tests {
                     id: "tag_bug".into(),
                     workspace_id: "default".into(),
                     name: "bug".into(),
-                    cat: "类型".into(),
+                    cat: "kind".into(),
                     description: "修复".into(),
                     created_by: "Steve".into(),
                     created: 0,
@@ -2291,7 +2291,7 @@ mod tests {
                     id: "tag_feat".into(),
                     workspace_id: "default".into(),
                     name: "feat".into(),
-                    cat: "类型".into(),
+                    cat: "kind".into(),
                     description: "新增".into(),
                     created_by: "Steve".into(),
                     created: 0,
@@ -2315,12 +2315,12 @@ mod tests {
     #[test]
     fn route_validates_against_what_exists() {
         let c = ctx();
-        let r = parse_route(&c, "做个东西", r#"{"kind":"item","title":"","bot":"ghost","project":"prj_x","tags":["tag_1","tag_9"],"newTags":[{"name":"x","cat":"类型","description":"d"},{"name":"n","cat":"领域","description":"d"},{"name":"m","cat":"领域","description":"d"}],"reply":"好"}"#, false).unwrap();
+        let r = parse_route(&c, "做个东西", r#"{"kind":"item","title":"","bot":"ghost","project":"prj_x","tags":["tag_1","tag_9"],"newTags":[{"name":"x","cat":"kind","description":"d"},{"name":"n","cat":"domain","description":"d"},{"name":"m","cat":"domain","description":"d"}],"reply":"好"}"#, false).unwrap();
         assert_eq!(r.project, None);
         assert_eq!(r.title, "做个东西");
         assert_eq!(r.goal, "做个东西");
         assert_eq!(r.tag_ids, vec!["tag_1"]);
-        // a new tag never goes under 类型: the first one that may is taken
+        // a new tag never goes under kind: the first one that may is taken
         assert_eq!(
             r.new_tags.iter().map(|t| &*t.name).collect::<Vec<_>>(),
             ["n"]

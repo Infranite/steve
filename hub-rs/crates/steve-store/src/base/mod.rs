@@ -225,28 +225,6 @@ impl Change {
     }
 }
 
-/// `show(v)` from changes.ts: empty → “（空）”, longer than 40 characters → cut with “…”.
-pub fn show(v: &str) -> String {
-    if v.is_empty() {
-        return steve_i18n::t!("store.show.empty");
-    }
-    // JS counts UTF-16 units; for the CJK and Latin text shown here that is the char count.
-    if v.encode_utf16().count() > 40 {
-        let mut out = String::new();
-        let mut n = 0;
-        for ch in v.chars() {
-            n += ch.len_utf16();
-            if n > 40 {
-                break;
-            }
-            out.push(ch);
-        }
-        out.push('…');
-        return out;
-    }
-    v.into()
-}
-
 /// `audit(ws, actor, action, target, detail)` inside a transaction. `action` is `<object>.<verb>`;
 /// `detail` must not contain secret values or message text.
 pub fn audit(

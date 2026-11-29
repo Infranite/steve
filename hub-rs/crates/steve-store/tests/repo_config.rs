@@ -695,7 +695,7 @@ fn tags() {
     let feat = s.tags().kinds(WS).unwrap()[1].id.clone();
     let nt = |n: &str| NewTag {
         name: n.into(),
-        cat: "主题".into(),
+        cat: "topic".into(),
         description: "".into(),
     };
     let a = s.tags().create(WS, &nt("前端"), "me").unwrap();
@@ -756,7 +756,7 @@ fn tags() {
             .list(WS)
             .unwrap()
             .iter()
-            .all(|t| t.cat == "类型" || t.cat == "交付")
+            .all(|t| t.cat == "kind" || t.cat == "delivery")
     );
 }
 
@@ -788,7 +788,7 @@ fn devices_and_links() {
             got.status.as_str(),
             got.max_sessions
         ),
-        ("Hub", "2", "正常", 32)
+        ("Hub", "2", "active", 32)
     );
     assert_eq!(
         serde_json::to_value(got).unwrap()["roles"],
@@ -864,7 +864,7 @@ fn device_configuration_cas_rejects_stale_revision_without_partial_writes() {
             "hub",
             &DevicePatch {
                 revision: Some(revision),
-                status: Some("暂停接活".into()),
+                status: Some("paused".into()),
                 max_sessions: Some(2),
                 ..Default::default()
             },
@@ -875,7 +875,7 @@ fn device_configuration_cas_rejects_stale_revision_without_partial_writes() {
             "hub",
             &DevicePatch {
                 revision: Some(revision),
-                status: Some("正常".into()),
+                status: Some("active".into()),
                 max_sessions: Some(8),
                 ..Default::default()
             }
@@ -885,7 +885,7 @@ fn device_configuration_cas_rejects_stale_revision_without_partial_writes() {
     let d = &s.devices().list().unwrap()[0];
     assert_eq!(d.revision, revision + 1);
     assert_eq!(d.max_sessions, 2);
-    assert_eq!(d.status, "暂停接活");
+    assert_eq!(d.status, "paused");
 }
 
 #[test]
@@ -911,7 +911,7 @@ fn device_limits_cover_full_contract_without_clamping_or_partial_writes() {
             .unwrap();
         let d = s.devices().list().unwrap().remove(0);
         assert_eq!(d.max_sessions, limit);
-        for status in ["暂停接活", "正常"] {
+        for status in ["paused", "active"] {
             s.devices()
                 .patch(
                     "hub",
@@ -936,7 +936,7 @@ fn device_limits_cover_full_contract_without_clamping_or_partial_writes() {
                     "hub",
                     &DevicePatch {
                         name: Some("Invalid".into()),
-                        status: Some("暂停接活".into()),
+                        status: Some("paused".into()),
                         max_sessions: Some(limit),
                         ..Default::default()
                     }

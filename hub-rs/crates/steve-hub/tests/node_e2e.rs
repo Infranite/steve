@@ -1067,7 +1067,7 @@ async fn the_upgrade_drain_does_not_wait_for_service_node_turns() {
         .call(
             "POST",
             "/api/tags",
-            Some(json!({"name": "blocked-tag", "cat": "主题"})),
+            Some(json!({"name": "blocked-tag", "cat": "topic"})),
         )
         .await;
     assert_eq!(

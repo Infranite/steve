@@ -117,10 +117,10 @@ async fn error_of(r: reqwest::RequestBuilder) -> (u16, String) {
 #[tokio::test(flavor = "multi_thread")]
 async fn api_errors_follow_accept_language() {
     let e = start().await;
-    let tag = json!({"name": "i18n", "cat": "主题", "description": "d"});
+    let tag = json!({"name": "i18n", "cat": "topic", "description": "d"});
 
     // validation (error.rs `Invalid`)
-    let bad = json!({"name": "", "cat": "主题", "description": "d"});
+    let bad = json!({"name": "", "cat": "topic", "description": "d"});
     assert_eq!(
         error_of(e.req(Method::POST, "/api/tags").json(&bad)).await,
         (400, "参数不对：name".into())
@@ -318,9 +318,10 @@ async fn seeded_defaults_follow_the_language_until_edited() {
         "Calm and concise; conclusion first; no pleasantries"
     );
     assert!(steve(&en)["rules"].as_str().unwrap().is_ascii());
-    assert_eq!(
-        welcome(&get("/api/views/page?kind=message", "en").await),
-        welcome(&get("/api/views/page?kind=message", "zh-CN").await)
+    assert!(
+        welcome(&get("/api/views/page?kind=message", "en").await)
+            .unwrap()
+            .starts_with("Hi, I'm Steve.")
     );
     let me = get("/api/me", "en").await;
     assert_eq!(me["workspaces"][0]["name"], "Personal");

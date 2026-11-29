@@ -70,7 +70,7 @@ seedSessions(codex ? { s1: sess } : { s1: sess, s0: other })
 api.item = async (id: string): Promise<RItemDetail> => fixtureItemDetail({
   id, dependents: id === "ST-2" ? ["ST-3"] : [], annotations: [], planRounds: [],
   timeline: [{ id: 1, ts: s(320), actor: "sys", kind: "sys", text: "交付", session_id: "s1" }, { id: 2, ts: s(500), actor: "sys", kind: "sys", text: "交付", session_id: "s0" }],
-  artifacts: [{ id: "art1", kind: "报告", title: "数据契约核实摘要", location: "outputs/a.md", created: s(320), delivery_id: null }, { id: "art2", kind: "报告", title: "别的会话的产出", location: null, created: s(500), delivery_id: null }],
+  artifacts: [{ id: "art1", kind: "report", title: "数据契约核实摘要", location: "outputs/a.md", created: s(320), delivery_id: null }, { id: "art2", kind: "report", title: "别的会话的产出", location: null, created: s(500), delivery_id: null }],
 })
 api.resumeInfo = async () => ({ harness: sess.harness, id: null, cwd: sess.cwd, cwd_exists: true, command: null, transcript: null })
 const notReportedUsage = (): Usage => ({

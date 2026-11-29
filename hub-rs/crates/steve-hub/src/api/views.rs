@@ -150,11 +150,12 @@ async fn snapshot(
     let mut scope = DefaultHasher::new();
     c.ws.hash(&mut scope);
     let etag = format!(
-        r#""{}:{:x}:{}:{}""#,
+        r#""{}:{:x}:{}:{}:{}""#,
         st.bus.epoch(),
         scope.finish(),
         snap.changed,
-        names.join(",")
+        names.join(","),
+        steve_i18n::current()
     );
     if headers
         .get(header::IF_NONE_MATCH)
@@ -165,6 +166,11 @@ async fn snapshot(
     let mut out = snap.into_snapshot(st.bus.epoch(), &kinds);
     if let Some(sessions) = out.views.session.as_mut() {
         enrich_sessions(&st, &c.ws, sessions).await?;
+    }
+    if let Some(messages) = out.views.message.as_mut() {
+        for m in &mut messages.views {
+            crate::notify::localize_message_view(m);
+        }
     }
     let body = json(&out)?;
     let mut r = json_body(body);
@@ -232,6 +238,12 @@ async fn by_id(
     .await?;
     if k == ViewKind::Session {
         enrich_views(&st, &c.ws, &mut views).await?;
+    } else if k == ViewKind::Message {
+        for v in &mut views {
+            if let View::Message(m) = v {
+                crate::notify::localize_message_view(m);
+            }
+        }
     }
     let found: std::collections::HashSet<String> =
         views.iter().map(|v| v.id().to_owned()).collect();
@@ -330,6 +342,12 @@ async fn page(
     }
     if kind == ViewKind::Session {
         enrich_views(&st, &c.ws, &mut views).await?;
+    } else if kind == ViewKind::Message {
+        for v in &mut views {
+            if let View::Message(m) = v {
+                crate::notify::localize_message_view(m);
+            }
+        }
     }
     Ok(json_body(json(&PageOf { rev, views, next })?))
 }

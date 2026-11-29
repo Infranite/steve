@@ -816,7 +816,7 @@ async fn r4g_fix_run_detail_projects_the_readers_label_and_error() {
 }
 
 #[tokio::test]
-async fn r4g_fix_next_item_goal_quotes_the_previous_error_in_stored_language() {
+async fn r4g_fix_next_item_goal_quotes_the_previous_error_in_active_language() {
     let (e, flow, _) = readable_startup_fixture("item_auto").await;
     let (run, go) = steve_flow::scheduler::start_manual(&e.flow, WS, &flow).unwrap();
     assert!(go);
@@ -825,8 +825,9 @@ async fn r4g_fix_next_item_goal_quotes_the_previous_error_in_stored_language() {
         .unwrap();
     let created = e.core.created();
     assert_eq!(created.len(), 1);
+    let expected = steve_i18n::with(steve_i18n::EN, steve_flow::scheduler::start_rejected);
     assert!(
-        created[0].goal.contains("。上次结果：此调度无法启动"),
+        created[0].goal.contains(&format!("。上次结果：{expected}")),
         "{}",
         created[0].goal
     );

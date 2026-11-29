@@ -309,7 +309,7 @@ pub enum RemoteRefusal {
 }
 
 impl RemoteRefusal {
-    /// Why, in the current language (inside [`steve_i18n::stored`] for stored text).
+    /// Why, in the current language.
     pub fn why(&self) -> String {
         match self {
             RemoteRefusal::Inactive => steve_i18n::t!("hub.workspaces.offline"),

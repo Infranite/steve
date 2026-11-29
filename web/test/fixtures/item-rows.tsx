@@ -40,10 +40,10 @@ st.projects = [
   fixtureProject({ id: "p2", name: "long-project-workspace-name", default_bot: "rev" }),
 ]
 st.tags = [
-  { id: "t-bug", name: "bug", cat: "类型", desc: "", by: "Steve", created: "" },
-  { id: "t-feat", name: "feat", cat: "类型", desc: "", by: "Steve", created: "" },
-  { id: "t-refactor", name: "refactor", cat: "类型", desc: "", by: "Steve", created: "" },
-  { id: "t-domain", name: "ui", cat: "领域", desc: "", by: "Steve", created: "" },
+  { id: "t-bug", name: "bug", cat: "kind", desc: "", by: "Steve", created: "" },
+  { id: "t-feat", name: "feat", cat: "kind", desc: "", by: "Steve", created: "" },
+  { id: "t-refactor", name: "refactor", cat: "kind", desc: "", by: "Steve", created: "" },
+  { id: "t-domain", name: "ui", cat: "domain", desc: "", by: "Steve", created: "" },
 ]
 const rows = [
   /* a reopened cycle nobody has spoken to yet: it waits for your word, the summary says so */
@@ -58,7 +58,7 @@ const rows = [
   item("ST-44", "下一周期继续", { cycle: 2, progress: "正在补齐测试", q: [{ id: "q1", text: "补充一", via: "me", created: now }, { id: "q2", text: "补充二", via: "me", created: now }], ss: ["s1", "s2"], parent: { item: "ST-1" }, tags: ["t-feat"], project: "p1", updated: tsToday }),
   item("ST-27", "另一项", { progress: "正在处理", updated: tsToday }),
   item("ST-28", "普通派生", { parent: { item: "ST-27" }, progress: "独立工作", updated: tsToday }),
-  item("ST-9999", "修复大字号下编号折行并对齐右侧多列信息（含高优先级与截止时间）", { st: "run", b: "rev", pri: "高", due: "今天 18:00", star: true, tags: ["t-refactor", "t-domain"], project: "p2", plan: [["重构网格", 1], ["对齐列轨", 0], ["补全测试", 0]], progress: "正在核对 4 位数编号与多列宽度对齐情况", ss: ["s9999a", "s9999b", "s9999c"], updated: tsYesterday }),
+  item("ST-9999", "修复大字号下编号折行并对齐右侧多列信息（含高优先级与截止时间）", { st: "run", b: "rev", pri: "high", due: "今天 18:00", star: true, tags: ["t-refactor", "t-domain"], project: "p2", plan: [["重构网格", 1], ["对齐列轨", 0], ["补全测试", 0]], progress: "正在核对 4 位数编号与多列宽度对齐情况", ss: ["s9999a", "s9999b", "s9999c"], updated: tsYesterday }),
   item("ST-239", "#665 修复测试脚本残留本地进程", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "正在验证守护进程退出清理", ss: ["s239a"], updated: tsToday }),
   item("ST-235", "GitHub #651，Linux CI 上校验容器断点", { st: "done", phase: "closed", b: "dev", tags: [], project: null, progress: "已通过全部检查", ss: ["s235a"], updated: tsYesterday }),
   item("ST-231", "把升级演练做成一条命令并保留未完成步骤提示", { st: "done", phase: "closed", b: "rev", tags: ["t-bug"], project: "p1", plan: [["a", 1], ["b", 1], ["c", 1], ["d", 1], ["e", 0]], progress: "收尾待补文档", updated: tsWeekday }),

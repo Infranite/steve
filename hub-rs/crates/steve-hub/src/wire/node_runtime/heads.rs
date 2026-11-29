@@ -402,9 +402,9 @@ fn fault(
     };
     let note = match fault {
         // a rolled-back Node journal
-        Fault::Ahead => steve_i18n::stored(|| steve_i18n::t!("hub.node.ahead")),
+        Fault::Ahead => steve_i18n::t!("hub.node.ahead"),
         // a gap
-        _ => steve_i18n::stored(|| steve_i18n::t!("hub.node.gap")),
+        _ => steve_i18n::t!("hub.node.gap"),
     };
     let session = steve_store::node_sessions::on_node(w, node.as_str())?
         .into_iter()

@@ -236,7 +236,7 @@ async fn say(e: &Env, sid: &str, text: &str) -> String {
         .call(
             "POST",
             &format!("/api/sessions/{sid}/messages"),
-            Some(json!({"text": text, "mode": "排队"})),
+            Some(json!({"text": text, "mode": "queue"})),
         )
         .await;
     assert_eq!(s, 200, "{v}");

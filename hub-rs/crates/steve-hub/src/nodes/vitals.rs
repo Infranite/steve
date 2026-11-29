@@ -148,17 +148,23 @@ async fn warn_low_disks(store: Store, mut warned: HashSet<String>, low: u64) -> 
                 continue;
             };
             if warned.insert(node.node_id) {
-                let text = steve_i18n::t!(
-                    "hub.node.disk_low",
-                    name = node.name,
-                    free = steve_core::workspace::human(free)
+                let free_s = steve_core::workspace::human(free);
+                let text = format!(
+                    "Device “{}” has only {free_s} left on its project disk. Free some space on that machine, or check it on the devices page.",
+                    node.name
                 );
-                if let Err(e) = steve_store::notify::notify(
+                let params = serde_json::json!({
+                    "name": node.name,
+                    "free": free_s,
+                });
+                if let Err(e) = steve_store::notify::notify_with_code(
                     &store,
                     steve_store::WS,
                     "disk",
                     "info",
                     &text,
+                    "hub.node.disk_low",
+                    &params,
                     None,
                 ) {
                     tracing::error!("node disk notice: {e}");

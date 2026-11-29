@@ -56,11 +56,11 @@ struct TextBody {
 
 #[derive(serde::Deserialize, serde::Serialize)]
 enum Priority {
-    #[serde(rename = "高")]
+    #[serde(rename = "high")]
     High,
-    #[serde(rename = "中")]
+    #[serde(rename = "medium")]
     Medium,
-    #[serde(rename = "低")]
+    #[serde(rename = "low")]
     Low,
 }
 
@@ -281,39 +281,13 @@ async fn create_now(
             deps,
             project,
             tag_ids,
-            source: ["手动新建".into(), "manual".into()],
+            source: [steve_i18n::t!("hub.item.source_manual"), "manual".into()],
             mode,
             actor: c.me.clone(),
             opening: None,
         })
         .await?;
     Ok(Value::Object(item))
-}
-
-/// The fixed reasons of a dependency wait view (`steve_core`'s, stored nowhere: written in zh-CN).
-const DEP_WAIT_KEYS: &[&str] = &[
-    "hub.dep_wait.add_first",
-    "hub.dep_wait.no_resume",
-    "hub.dep_wait.holding",
-    "hub.dep_wait.fallback",
-    "hub.dep_wait.item_ending",
-    "hub.dep_wait.no_session",
-];
-
-/// A dependency wait view with its fixed reasons in the request's language.
-fn dependency_shown(mut v: Value) -> Value {
-    for k in [
-        "register_blocker",
-        "resume_blocker",
-        "resume_fallback_reason",
-    ] {
-        if let Some(Value::String(s)) = v.get(k)
-            && let Some(t) = steve_i18n::reword!(s, DEP_WAIT_KEYS)
-        {
-            v[k] = Value::String(t);
-        }
-    }
-    v
 }
 
 pub async fn get_one(
@@ -323,7 +297,7 @@ pub async fn get_one(
 ) -> ApiResult {
     own_item(&st, &c.ws, &id).await?;
     let lifecycle = st.domain.lifecycle_view(&id).await?;
-    let dependency_wait = dependency_shown(st.domain.dependency_get(&id).await?);
+    let dependency_wait = st.domain.dependency_get(&id).await?;
     let dispatch = super::bot_dispatch::store(&st).and_then(|s| {
         super::bot_dispatch::item_dispatch(s, &id, &c.ws)
             .inspect_err(|e| tracing::warn!(item = %id, "item dispatch detail unavailable: {e}"))
@@ -345,7 +319,16 @@ pub async fn get_one(
         out.insert("dependency_wait".into(), dependency_wait);
         out.insert("cycles".into(), objs(r.item_cycles(&id)?));
         out.insert("planRounds".into(), objs(r.item_plan_rounds(&id)?));
-        out.insert("timeline".into(), objs(r.timeline_list(&id)?));
+        let mut timeline = r.timeline_list(&id)?;
+        for entry in &mut timeline {
+            if let Some(code) = entry.get("code").and_then(Value::as_str) {
+                let params = entry.get("params").unwrap_or(&Value::Null);
+                if let Some(text) = render_timeline_text(code, params) {
+                    entry.insert("text".into(), Value::String(text));
+                }
+            }
+        }
+        out.insert("timeline".into(), objs(timeline));
         out.insert("artifacts".into(), objs(r.artifacts_list(&id)?));
         out.insert(
             "artifactRoles".into(),
@@ -370,7 +353,7 @@ pub async fn dependency_get(
     Path(id): Path<String>,
 ) -> ApiResult {
     own_item(&st, &c.ws, &id).await?;
-    ok(dependency_shown(st.domain.dependency_get(&id).await?))
+    ok(st.domain.dependency_get(&id).await?)
 }
 
 pub async fn dependency_wait(
@@ -584,16 +567,39 @@ pub async fn patch_one(
         if let Some(Value::String(t)) = rest.get("title")
             && i.get("title").and_then(Value::as_str) != Some(t)
         {
-            r.timeline_add(&id, me, "sys", &format!("标题改为「{t}」"), None)?;
+            add_coded_timeline(
+                r,
+                &id,
+                me,
+                "sys",
+                None,
+                "hub.item.timeline.title_changed",
+                &json!({ "t": t }),
+            )?;
         }
         if let Some(due) = rest.get("due")
             && Some(due) != i.get("due")
         {
-            let text = match due.as_str() {
-                Some(d) if !d.is_empty() => format!("截止时间设为 {d}"),
-                _ => "移除截止时间".into(),
+            match due.as_str() {
+                Some(d) if !d.is_empty() => add_coded_timeline(
+                    r,
+                    &id,
+                    me,
+                    "sys",
+                    None,
+                    "hub.item.timeline.due_set",
+                    &json!({ "d": d }),
+                )?,
+                _ => add_coded_timeline(
+                    r,
+                    &id,
+                    me,
+                    "sys",
+                    None,
+                    "hub.item.timeline.due_cleared",
+                    &json!({}),
+                )?,
             };
-            r.timeline_add(&id, me, "sys", &text, None)?;
         }
         let project_changed = project_id
             .as_ref()
@@ -603,15 +609,14 @@ pub async fn patch_one(
                 Some(pid) if !pid.is_empty() => r.project_get(pid)?.map(|x| str_of(&x, "name")),
                 _ => None,
             };
-            r.timeline_add(
+            add_coded_timeline(
+                r,
                 &id,
                 me,
                 "sys",
-                &format!(
-                    "项目改为 {}，下一个会话起生效",
-                    name.as_deref().unwrap_or("无")
-                ),
                 None,
+                "hub.item.timeline.project_changed",
+                &json!({ "project": name }),
             )?;
         }
         if let Some((before, kept)) = &tags {
@@ -628,6 +633,85 @@ pub async fn patch_one(
     .await
 }
 
+fn render_hub_timeline(code: &str, params: &Value) -> Option<String> {
+    let s = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or_default();
+    Some(match code {
+        "hub.item.timeline.title_changed" => {
+            steve_i18n::t!("hub.item.timeline.title_changed", t = s("t"))
+        }
+        "hub.item.timeline.due_set" => steve_i18n::t!("hub.item.timeline.due_set", d = s("d")),
+        "hub.item.timeline.due_cleared" => steve_i18n::t!("hub.item.timeline.due_cleared"),
+        "hub.item.timeline.project_changed" => {
+            let none_name = steve_i18n::t!("hub.item.project_none");
+            let project = params
+                .get("project")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(&none_name);
+            steve_i18n::t!("hub.item.timeline.project_changed", project = project)
+        }
+        "hub.item.timeline.kind_changed" => steve_i18n::t!(
+            "hub.item.timeline.kind_changed",
+            to = s("to"),
+            from = s("from")
+        ),
+        "hub.item.timeline.kind_set" => {
+            steve_i18n::t!("hub.item.timeline.kind_set", to = s("to"))
+        }
+        "hub.item.timeline.kind_cleared" => {
+            steve_i18n::t!("hub.item.timeline.kind_cleared", from = s("from"))
+        }
+        "hub.item.timeline.tags_added" | "hub.item.timeline.tags_removed" => {
+            let sep = steve_i18n::t!("hub.store.list_sep");
+            let tags = match params.get("tags") {
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(&sep),
+                Some(Value::String(raw)) => raw.clone(),
+                _ => String::new(),
+            };
+            if code == "hub.item.timeline.tags_added" {
+                steve_i18n::t!("hub.item.timeline.tags_added", tags = tags)
+            } else {
+                steve_i18n::t!("hub.item.timeline.tags_removed", tags = tags)
+            }
+        }
+        "hub.item.timeline.design_gate_on" => {
+            steve_i18n::t!("hub.item.timeline.design_gate_on")
+        }
+        "hub.item.timeline.design_gate_off" => {
+            steve_i18n::t!("hub.item.timeline.design_gate_off")
+        }
+        "hub.item.timeline.snooze_set" => {
+            steve_i18n::t!("hub.item.timeline.snooze_set", l = s("l"))
+        }
+        "hub.session.linked_existing" => steve_i18n::t!("hub.session.linked_existing"),
+        _ => return None,
+    })
+}
+
+pub(crate) fn render_timeline_text(code: &str, params: &Value) -> Option<String> {
+    render_hub_timeline(code, params).or_else(|| steve_core::render_worktree_timeline(code, params))
+}
+
+pub(crate) fn add_coded_timeline(
+    r: &StoreBackend,
+    item: &str,
+    actor: &str,
+    kind: &str,
+    session: Option<&str>,
+    code: &str,
+    params: &Value,
+) -> Result<(), ApiError> {
+    let fallback = steve_i18n::with(steve_i18n::ZH_CN, || {
+        render_timeline_text(code, params).unwrap_or_else(|| code.to_owned())
+    });
+    r.timeline_add_coded(item, actor, kind, &fallback, session, code, params)?;
+    Ok(())
+}
+
 /// Describe the validated tag delta after the field/project change notes, in its original order.
 fn note_tag_changes(
     r: &StoreBackend,
@@ -636,10 +720,10 @@ fn note_tag_changes(
     before: &[String],
     kept: &[String],
 ) -> Result<(), ApiError> {
-    // name and whether it is the category (`类型`); a missing name reads as ""
+    // name and whether it is the category (`kind`); a missing name reads as ""
     let tag = |x: &String| -> Result<(String, bool), ApiError> {
         Ok(r.tag_get(x)?
-            .map(|g| (str_of(&g, "name"), str_of(&g, "cat") == "类型"))
+            .map(|g| (str_of(&g, "name"), str_of(&g, "cat") == "kind"))
             .unwrap_or_default())
     };
     let mut add = vec![];
@@ -658,23 +742,58 @@ fn note_tag_changes(
         }
     }
     if let Some(to) = kind_to {
-        let text = match kind_from {
-            Some(from) => format!("分类改为 {to}（原来是 {from}）"),
-            None => format!("分类设为 {to}"),
-        };
-        r.timeline_add(id, me, "me", &text, None)?;
-    }
-    if !add.is_empty() {
-        r.timeline_add(
-            &id,
+        match kind_from {
+            Some(from) => add_coded_timeline(
+                r,
+                id,
+                me,
+                "me",
+                None,
+                "hub.item.timeline.kind_changed",
+                &json!({ "to": to, "from": from }),
+            )?,
+            None => add_coded_timeline(
+                r,
+                id,
+                me,
+                "me",
+                None,
+                "hub.item.timeline.kind_set",
+                &json!({ "to": to }),
+            )?,
+        }
+    } else if let Some(from) = kind_from {
+        add_coded_timeline(
+            r,
+            id,
             me,
             "me",
-            &format!("添加标签：{}", add.join("、")),
             None,
+            "hub.item.timeline.kind_cleared",
+            &json!({ "from": from }),
+        )?;
+    }
+    if !add.is_empty() {
+        add_coded_timeline(
+            r,
+            id,
+            me,
+            "me",
+            None,
+            "hub.item.timeline.tags_added",
+            &json!({ "tags": add }),
         )?;
     }
     if !rm.is_empty() {
-        r.timeline_add(id, me, "me", &format!("移除标签：{}", rm.join("、")), None)?;
+        add_coded_timeline(
+            r,
+            id,
+            me,
+            "me",
+            None,
+            "hub.item.timeline.tags_removed",
+            &json!({ "tags": rm }),
+        )?;
     }
     Ok(())
 }
@@ -699,12 +818,12 @@ pub async fn design_gate(
     st.write(move |r| {
         let i = own(r.item_get(&id)?, &c.ws, Noun::Item)?;
         if i.get("design_gate").and_then(Value::as_bool) != Some(on) {
-            let line = if on {
-                "开启设计确认：交付后先由你确认设计，再决定是否实现"
+            let code = if on {
+                "hub.item.timeline.design_gate_on"
             } else {
-                "关闭设计确认"
+                "hub.item.timeline.design_gate_off"
             };
-            r.timeline_add(&id, &c.me, "me", line, None)?;
+            add_coded_timeline(r, &id, &c.me, "me", None, code, &json!({}))?;
         }
         ok(opt_obj(r.item_set_design_gate(&id, on)?))
     })
@@ -889,7 +1008,15 @@ pub async fn snooze(
         p.insert("snooze".into(), snooze);
         r.item_patch(&id, &p)?;
         if let Some(l) = label.filter(|l| !l.is_empty()) {
-            r.timeline_add(&id, &c.me, "me", &format!("稍后提醒：{l}"), None)?;
+            add_coded_timeline(
+                r,
+                &id,
+                &c.me,
+                "me",
+                None,
+                "hub.item.timeline.snooze_set",
+                &json!({ "l": l }),
+            )?;
         }
         ok_true()
     })
@@ -1012,22 +1139,6 @@ pub async fn lifecycle(
 #[cfg(test)]
 mod dependency_text_tests {
     use super::*;
-
-    #[test]
-    fn the_reasons_by_language() {
-        let v = json!({"register_blocker": "请先添加前置事项", "resume_blocker": "实例已禁用自动续跑", "reason": "等 ST-1"});
-        let en = steve_i18n::with(steve_i18n::EN, || dependency_shown(v.clone()));
-        assert_eq!(en["register_blocker"], "Add a prerequisite first");
-        assert_eq!(
-            en["resume_blocker"],
-            "This instance has automatic resume turned off"
-        );
-        assert_eq!(en["reason"], "等 ST-1");
-        assert_eq!(
-            steve_i18n::with(steve_i18n::ZH_CN, || dependency_shown(v.clone())),
-            v
-        );
-    }
 
     #[test]
     fn bulk_op_matches_typed_item_state() {

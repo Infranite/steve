@@ -139,18 +139,33 @@ pub fn rescope_source(w: &mut W<'_>, source: &SourceRow) -> Result<usize> {
     Ok(n)
 }
 
-/// `"<prefix> · <title>"`, the citation label of a document (“笔记 · Acme 合同说明”).
-/// The label is stored (and read by models) in zh-CN; [`doc_label_shown`] words it for a person.
+/// `"<prefix> · <title>"`, the citation label of a document.
 pub fn doc_label(source: &SourceRow, title: &str) -> String {
-    let prefix = steve_i18n::stored(|| match source.kind.as_str() {
-        "notes" => steve_i18n::t!("knowledge.doc_prefix.notes"),
-        "files" => steve_i18n::t!("knowledge.doc_prefix.files"),
-        _ => source.name.clone(),
-    });
+    let prefix = match source.kind.as_str() {
+        "notes" => "Note",
+        "files" => "File",
+        _ => source.name.as_str(),
+    };
     format!("{prefix} · {title}")
 }
 
-const DOC_PREFIXES: &[&str] = &["knowledge.doc_prefix.notes", "knowledge.doc_prefix.files"];
+fn legacy_doc_prefixes() -> &'static (String, String) {
+    static ZH: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    ZH.get_or_init(|| {
+        let v = serde_json::from_str::<serde_json::Value>(include_str!("../locales/zh-CN.json"))
+            .unwrap_or(serde_json::Value::Null);
+        let get = |k: &str| {
+            v.get(k)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        (
+            get("knowledge.doc_prefix.notes"),
+            get("knowledge.doc_prefix.files"),
+        )
+    })
+}
 
 /// A stored [`doc_label`] in the request's language: its fixed prefix, and a day of the main thread as
 /// its title; a source's own name and a document's own title as written.
@@ -158,7 +173,14 @@ pub fn doc_label_shown(stored: &str) -> String {
     let Some((prefix, title)) = stored.split_once(" · ") else {
         return stored.to_owned();
     };
-    let prefix = steve_i18n::reword!(prefix, DOC_PREFIXES).unwrap_or_else(|| prefix.to_owned());
+    let (zh_notes, zh_files) = legacy_doc_prefixes();
+    let prefix = if prefix == "Note" || (!zh_notes.is_empty() && prefix == zh_notes) {
+        steve_i18n::t!("knowledge.doc_prefix.notes")
+    } else if prefix == "File" || (!zh_files.is_empty() && prefix == zh_files) {
+        steve_i18n::t!("knowledge.doc_prefix.files")
+    } else {
+        prefix.to_owned()
+    };
     format!("{prefix} · {}", crate::sources::chat_day_shown(title))
 }
 

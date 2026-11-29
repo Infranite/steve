@@ -85,9 +85,9 @@ fn op_of(key: &str, n: u32) -> String {
     }
 }
 
-/// Stored text (the item's timeline, its fail card): zh-CN whoever's request it came in.
+/// Push error formatted cleanly from a Node error.
 fn node_error(e: impl std::fmt::Display) -> PushError {
-    PushError::Node(steve_i18n::stored(|| e.to_string()))
+    PushError::Node(e.to_string())
 }
 
 /// What the Node said, as the Hub's own push says it. `now`: where the branch is now, for a

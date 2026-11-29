@@ -19,17 +19,17 @@ use crate::wire::store::Obj;
 
 #[derive(Clone, Copy, Deserialize, serde::Serialize)]
 enum MessageMode {
-    #[serde(rename = "插话")]
+    #[serde(rename = "steer")]
     Steer,
-    #[serde(rename = "排队")]
+    #[serde(rename = "queue")]
     Queue,
 }
 
 impl MessageMode {
     fn wire(self) -> &'static str {
         match self {
-            MessageMode::Steer => "插话",
-            MessageMode::Queue => "排队",
+            MessageMode::Steer => "steer",
+            MessageMode::Queue => "queue",
         }
     }
 }
@@ -183,27 +183,20 @@ pub async fn marks(
     Ok(Json(marks).into_response())
 }
 
-/// A system event the Hub wrote itself in zh-CN (a message parked for a Node that is not enabled
-/// here), its `text` in the request's language.
-fn system_shown(kind: &str, data: &mut Value) -> bool {
+/// A system event written by the Hub (a parked message or protocol sync): render its `text` in
+/// the request's language.
+pub(crate) fn system_shown(kind: &str, data: &mut Value) -> bool {
     if kind != "system" {
         return false;
     }
-    let keys: &[&str] = if data.get("parked") == Some(&Value::Bool(true)) {
-        &["hub.session.node_parked"]
+    let text = if data.get("parked") == Some(&Value::Bool(true)) {
+        steve_i18n::t!("hub.session.node_parked")
     } else if data.get("steve_protocol_hash").is_some() {
-        &["hub.session.protocol_updated"]
+        steve_i18n::t!("hub.session.protocol_updated")
     } else {
         return false;
     };
-    let Some(t) = data
-        .get("text")
-        .and_then(Value::as_str)
-        .and_then(|t| steve_i18n::reword!(t, keys))
-    else {
-        return false;
-    };
-    data["text"] = Value::String(t);
+    data["text"] = Value::String(text);
     true
 }
 
@@ -391,7 +384,15 @@ pub async fn link(
         p.insert("item_id".into(), json!(iid));
         p.insert("no".into(), json!(r.sessions_of_item(&iid)?.len() + 1));
         r.session_patch(&id, &p)?;
-        r.timeline_add(&iid, &c.me, "session", "关联了一个已有会话", Some(&id))?;
+        super::items::add_coded_timeline(
+            r,
+            &iid,
+            &c.me,
+            "session",
+            Some(&id),
+            "hub.session.linked_existing",
+            &json!({}),
+        )?;
         ok_true()
     })
     .await
@@ -636,17 +637,26 @@ mod tests {
         assert_eq!(data["steve_protocol_hash"], "h");
     }
 
-    /// The parked-session notice reads in the request's language; zh-CN as stored.
+    /// The parked-session notice reads in the request's language.
     #[test]
     fn the_parked_notice_by_language() {
-        let stored = steve_i18n::stored(|| steve_i18n::t!("hub.session.node_parked"));
-        let mut data = json!({ "text": stored, "parked": true });
+        let mut data = json!({
+            "text": "This session is bound to a Node, but its Node is unavailable here. The message is queued.",
+            "parked": true
+        });
         steve_i18n::with(steve_i18n::EN, || system_shown("system", &mut data));
         assert!(
             data["text"]
                 .as_str()
                 .unwrap()
                 .starts_with("This session is bound to a Node")
+        );
+        steve_i18n::with(steve_i18n::ZH_CN, || system_shown("system", &mut data));
+        assert!(
+            data["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("该会话绑定的 Node")
         );
     }
 }
