@@ -64,13 +64,15 @@ test("a manifest with anything outside the whitelist or the syntax is refused, w
 })
 
 test("the chosen manifests lay over each other in order, per mode, onto <html>", () => {
-  const r = combine([NEUTRALS[2], ACCENTS[3], SANS[1], RADIUS[1]])
+  const green = ACCENTS.find((a) => a.id === "green")
+  const blue = ACCENTS.find((a) => a.id === "blue")
+  const r = combine([NEUTRALS[2], green, SANS[1], RADIUS[1]])
   assert.equal(r.light.background, "#fcfcfb")
   assert.equal(r.dark.primary, "#00786e")
   assert.equal(r.common["font-sans"], SANS[1].fonts.sans)
   assert.equal(r.common["font-heading"], SANS[1].fonts.sans)
   assert.equal(r.common["radius-xl"], "8px")
-  const later = combine([ACCENTS[1], { id: "x", name: "x", kind: "full", tokens: { light: { primary: "#111111" } } }])
+  const later = combine([blue, { id: "x", name: "x", kind: "full", tokens: { light: { primary: "#111111" } } }])
   assert.equal(later.light.primary, "#111111", "a later layer wins")
   assert.equal(later.dark.primary, "#0b6bc0", "and only in the mode it sets")
   const out = toCss(r)
@@ -89,8 +91,9 @@ test("every accent on every neutral meets WCAG AA in both modes", () => {
       assert.ok(contrast(v("blue"), v(s)) >= 4.5, `blue text on ${s}, ${at}: ${contrast(v("blue"), v(s)).toFixed(2)}`)
       assert.ok(contrast(v("foreground"), v(s)) >= 7, `ink on ${s}, ${at}`)
       assert.ok(contrast(v("muted-foreground"), v(s)) >= 4.5, `secondary text on ${s}, ${at}`)
+      assert.ok(contrast(v("primary"), v(s)) >= 3, `primary against ${s}, ${at}: ${contrast(v("primary"), v(s)).toFixed(2)}`)
+      assert.ok(contrast(v("ring"), v(s)) >= 3, `focus ring against ${s}, ${at}: ${contrast(v("ring"), v(s)).toFixed(2)}`)
     }
-    assert.ok(contrast(v("primary"), v("background")) >= 3, `primary against the page (a control's edge), ${at}`)
   }
 })
 
@@ -112,7 +115,7 @@ test("themes from elsewhere register through a check and never break what is cho
     T.setAppearance({ accent: "plugin.ocean" })
     assert.match(T.appearanceCss(), /--primary: #0b5e8a/)
     T.unregisterTheme("plugin.ocean")
-    assert.equal(T.chosen("accent").id, "indigo")
+    assert.equal(T.chosen("accent").id, "ink")
     assert.equal(T.appearanceCss(), "", "the defaults add nothing")
     T.registerTheme(ocean)
     assert.equal(T.chosen("accent").id, "plugin.ocean")

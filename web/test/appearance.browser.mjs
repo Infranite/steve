@@ -31,8 +31,8 @@ try {
     const page = await open(ctx)
     await go(page, theme)
     const before = await css(page, "--primary")
-    assert.equal(before, "#3e63dd", `${theme}: indigo is the default`)
-    assert.equal(await page.locator('[data-appearance="accent"] [aria-checked="true"]').getAttribute("data-choice"), "indigo")
+    assert.equal(before, theme === "dark" ? "#edeef0" : "#1c2024", `${theme}: ink is the default`)
+    assert.equal(await page.locator('[data-appearance="accent"] [aria-checked="true"]').getAttribute("data-choice"), "ink")
 
     /* pick violet: --primary changes now, without a reload */
     await page.locator('[data-appearance="accent"] [data-choice="violet"]').click()
@@ -104,7 +104,7 @@ try {
 
     /* 恢复默认 */
     await page.locator("[data-appearance-reset]").click()
-    assert.equal(await css(page, "--primary"), "#3e63dd")
+    assert.equal(await css(page, "--primary"), theme === "dark" ? "#edeef0" : "#1c2024")
     assert.equal(await css(page, "--radius-xl"), "12px")
     assert.equal(await page.evaluate(() => localStorage.getItem("steve-appearance")), null)
     assert.equal(await page.evaluate(() => document.getElementById("steve-appearance")?.textContent), "", "the defaults add no CSS")

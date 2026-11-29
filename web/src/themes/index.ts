@@ -25,7 +25,7 @@ export type Slot = "accent" | "neutral" | "sans" | "mono" | "radius" | "skin"
 export type Appearance = Record<Slot, string> & { typeSizes: TypeSizes }
 export type AppearancePatch = Partial<Record<Slot, string>> & { typeSizes?: Partial<TypeSizes> }
 export const DEFAULT_APPEARANCE: Appearance = {
-  accent: "indigo", neutral: "slate", sans: "geist", mono: "geist-mono", radius: "standard", skin: "",
+  accent: "ink", neutral: "slate", sans: "geist", mono: "geist-mono", radius: "standard", skin: "",
   typeSizes: { ...DEFAULT_TYPE_SIZES },
 }
 /** the kind of manifest each choice takes */

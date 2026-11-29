@@ -550,7 +550,7 @@ export default {
     skinSub: "来自插件的整套外观，盖在上面的选择之上",
     skinNone: "不用",
     names: {
-      indigo: "靛蓝", blue: "蓝", violet: "紫", green: "绿", orange: "橙", rose: "玫红", graphite: "石墨",
+      ink: "墨黑", indigo: "靛蓝", blue: "蓝", violet: "紫", green: "绿", orange: "橙", rose: "玫红",
       slate: "冷灰", gray: "中性灰", sand: "暖灰",
       geist: "Geist", system: "系统字体", pingfang: "苹方优先", "geist-mono": "Geist Mono", "system-mono": "系统等宽",
       compact: "紧凑", standard: "标准", rounded: "圆润",
