@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import "../../src/index.css"
 import { ChatView } from "../../src/chat-view"
+import ImPage from "../../src/channels/im"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
 import { st, emit, useStore, hubSubs, type Msg, type Bot, type Item } from "../../src/store"
 
@@ -59,7 +60,13 @@ function Fixture() {
     window.addEventListener("fixture-conversation", switchConv)
     return () => { window.removeEventListener("fixture-refresh", refresh); window.removeEventListener("fixture-scope", switchScope); window.removeEventListener("fixture-conversation", switchConv) }
   }, [])
-  return <SidebarProvider><main style={{ height: "100dvh", width: "100%", minWidth: 0 }}><ChatView conv={conv} /></main></SidebarProvider>
+  /* a channel's page follows its own links (#/c/<space>, #/im/<connection>) as the app's router would */
+  const [hash, setHash] = useState(location.hash)
+  useEffect(() => { const sync = () => setHash(location.hash); window.addEventListener("hashchange", sync); return () => window.removeEventListener("hashchange", sync) }, [])
+  const routed = /^#\/(c|im)\/(.+)$/.exec(hash)
+  const page = routed ? (routed[1] === "c" ? <ImPage key={hash} space={decodeURIComponent(routed[2])} /> : <ImPage key={hash} connection={decodeURIComponent(routed[2])} />)
+    : conv ? <ImPage key={conv} space={conv} /> : <ChatView />
+  return <SidebarProvider><main style={{ height: "100dvh", width: "100%", minWidth: 0 }}>{page}</main></SidebarProvider>
 }
 createRoot(document.getElementById("root")!).render(<Fixture />)
 

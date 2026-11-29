@@ -5,11 +5,11 @@ import { st } from "@/store"
 import { replySnapshot, visibleReply, visibleReplyIDs } from "@/thread/attention-read"
 
 /** Reading a final reply is personal state; opening the window or receiving its notification is not. */
-export function useReplyReading(scroller: RefObject<HTMLDivElement | null>, conversation: string | undefined, ids: readonly string[]) {
+export function useReplyReading(scroller: RefObject<HTMLDivElement | null>, ids: readonly string[]) {
   const workspace = st.workspace?.id, hub = currentHub(), ready = st.ready, login = st.login
   useEffect(() => {
     const root = scroller.current
-    if (conversation || !workspace || !ready || login || !root) return
+    if (!workspace || !ready || login || !root) return
     const controller = new AbortController(), client = attentionApi.forWorkspace(workspace)
     let snapshot: Awaited<ReturnType<typeof replySnapshot>> | undefined, fetched = 0, busy = false
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -44,5 +44,5 @@ export function useReplyReading(scroller: RefObject<HTMLDivElement | null>, conv
       controller.abort(); clearTimeout(timer); observer.disconnect()
       root.removeEventListener("scroll", later); document.removeEventListener("visibilitychange", later); window.removeEventListener("focus", later)
     }
-  }, [workspace, hub, ready, login, conversation, scroller, ids])
+  }, [workspace, hub, ready, login, scroller, ids])
 }

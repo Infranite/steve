@@ -1,5 +1,4 @@
 import { messageViews, useItemView } from "@/data/sync"
-import type { ConvMessage } from "@/api/conversations"
 import { VirtualList } from "@/components/virtual-list"
 import type { Virtualizer } from "@tanstack/react-virtual"
 import { observeChatLive, presentedChatLive, useChatLive } from "@/data/live"
@@ -8,7 +7,6 @@ import type { RFile } from "@/api"
 import { Files } from "@/attach"
 import { MineButton } from "@/mine"
 import { cue, onCue, type HeroCue } from "@/bus"
-import { ChannelMessageBody } from "@/channels/message-body"
 import { ChatRail, LiveSteps, NoticeLine, RailToggle, showNotices, StepsBlock, TurnInterruption, type ProcessMemory } from "@/chat2"
 import { A2uiHost } from "@/a2ui/host"
 import { A2uiActionNote } from "@/a2ui/note"
@@ -34,8 +32,8 @@ import { fillTo, historyState, loadOlder, onJump, threadMsg, threadMessages, use
 import { dayLabel, HistoryPanel, HistoryToggle } from "@/thread/history-panel"
 import { readPos, savePos, type ReadPos } from "@/thread/topics"
 import { useReplyReading } from "@/thread/use-reply-reading"
-import { ChannelSwitcher, ChanOutNote, ConversationDraft, ConvBadgeChip, ConvSwitcher, HandlingLine, ImMsgActions, ImReadOnly, OlderRecords, RecordRow, SenderLine, useChannels, useConversation } from "@/thread/conversations"
-import { weave, type Entry } from "@/thread/channel-record"
+import { useChannels } from "@/thread/conversations"
+import { ChannelTabs } from "@/channels/im"
 import { AskChips, CardLink, ComposerBars, ItemCard, OfferLine, QueuedNote, QuoteHead, Rerun, threadDecisions, Updates } from "@/thread/parts"
 import { Composer, type ComposerHandle } from "@/composer"
 import { go, ItemRef, openSheet } from "@/ui"
@@ -56,7 +54,7 @@ const cueLabel = (c: HeroCue): string | null => c === "wary" ? tr("pages:chat.wa
 const PHASES = ["route", "answer", "research", "item", "config", "supplement"] as const
 const doingLabel = (phase: string) => tr(`pages:chat.doing.${(PHASES as readonly string[]).includes(phase) ? phase as (typeof PHASES)[number] : "answer"}`)
 
-function Hero() {
+export function Hero() {
   const S = st.bots.steve
   const t = useT()
   const [label, setLabel] = useState<string | null>(null)
@@ -204,22 +202,21 @@ class ReadingPosition extends Component<{
 /** Steve's messages this close together read as one run under one name */
 const RUN_GAP = 10 * 60_000
 const FLASH_MS = 1600
-const estimateMessage = ({ entry }: { entry: Entry<Msg> }) => {
-  if (entry.k === "rec") return 100
+const estimateMessage = ({ m }: { m: Msg }) => {
   // Count hard line breaks and block spacing too. Capping every reply at a
   // small estimate moves the history by whole viewports when a long row lands.
   let height = 52
-  const columns = entry.m.k === "me" ? 60 : 80
-  for (const line of (entry.m.t ?? "").split("\n")) {
+  const columns = m.k === "me" ? 60 : 80
+  for (const line of (m.t ?? "").split("\n")) {
     height += line.trim() ? Math.ceil(line.length / columns) * 22 : 12
   }
   return height
 }
 
-/** `conv`: an IM conversation (`chan:<space>`, channels §2.12), read-only; without it, yours */
+/** your conversation with Steve; a channel's conversations are the IM page's (channels/im.tsx) */
 const Onboarding = lazy(() => import("@/onboarding").then((m) => ({ default: m.Onboarding })))
 
-export const ChatView = memo(function ChatView({ conv }: { conv?: string }) {
+export const ChatView = memo(function ChatView() {
   const { channels, error: channelsError, retry: retryChannels } = useChannels()
   useShellSelector(() => st.bots.steve)
   const focusId = useShellSelector(() => st.focus?.item)
@@ -228,26 +225,21 @@ export const ChatView = memo(function ChatView({ conv }: { conv?: string }) {
   const S = st.bots.steve, away = useAway()
   const t = useT()
   const { more, ended, loading } = useHistory()
-  const { data: im, error: imError, loading: imLoading, reload: reloadIm, older: olderRecords, loadingOlder } = useConversation(conv)
-  const ids = useThreadIds(!conv)
+  const ids = useThreadIds(true)
   const thread = useMemo(threadMessages, [ids])
-  const list: Msg[] = conv ? im?.msgs ?? [] : thread
+  const list: Msg[] = thread
   const hasMessages = list.length > 0
-  const woven = useMemo(() => conv && im ? weave(list, im.records) : null, [conv, im, list])
-  const imDecisions = useMemo(() => new Set([...im?.raw.values() ?? []].flatMap((m) => m.meta?.chan_out?.decision ? [String(m.meta.chan_out.decision)] : [])), [im?.raw])
-  const entries = useMemo(() => (woven?.entries ?? list.map((m): Entry<Msg> => ({ k: "msg", m }))).map((entry, index) => ({
-    id: entry.k === "rec" ? "r" + entry.r.id : entry.m.id ?? entry.m.clientId ?? String(index), entry, index,
-  })), [woven, list])
+  const entries = useMemo(() => list.map((m, index) => ({ id: m.id ?? m.clientId ?? String(index), m, index })), [list])
   const virtual = useRef<Virtualizer<HTMLDivElement, HTMLDivElement>>(null)
   const entryIndex = useRef(entries); entryIndex.current = entries
-  const inThread = useMemo(() => conv ? new Set<string>() : threadDecisions(list), [conv, list])
+  const inThread = useMemo(() => threadDecisions(list), [list])
   const scroller = useRef<HTMLDivElement>(null), composer = useRef<ComposerHandle | null>(null), top = useRef<HTMLDivElement>(null)
-  useReplyReading(scroller, conv, ids)
-  const posKey = conv ? "" : st.workspace?.id ?? ""
-  const processMemory = useMemo<ProcessMemory>(() => new Map(), [posKey, conv])
+  useReplyReading(scroller, ids)
+  const posKey = st.workspace?.id ?? ""
+  const processMemory = useMemo<ProcessMemory>(() => new Map(), [posKey])
   /* where you were reading last time (ST-50): reopening there, the page does not start at the bottom first */
   const saved = useRef<ReadPos | null | undefined>(undefined)
-  if (saved.current === undefined) saved.current = conv ? null : readPos(posKey)
+  if (saved.current === undefined) saved.current = readPos(posKey)
   const stuck = useRef(!saved.current || saved.current.bottom), [unread, setUnread] = useState(false)
   // Reopening an old position is a reading action, just like a history jump.
   // Resizing the virtual sizer while it mounts must not turn it into follow mode.
@@ -391,13 +383,13 @@ export const ChatView = memo(function ChatView({ conv }: { conv?: string }) {
   }, [])
   /* the top of the list: the conversation before what was loaded comes in (yours only) */
   useEffect(() => {
-    const el = scroller.current, t = top.current; if (conv || !el || !t) return
+    const el = scroller.current, t = top.current; if (!el || !t) return
     const io = new IntersectionObserver((es) => {
       if (!es[0]?.isIntersecting || stuck.current || restoring.current || !historyState().more || historyState().loading) return
       void loadOlder()
     }, { root: el, rootMargin: "300px 0px 0px 0px" })
     io.observe(t); return () => io.disconnect()
-  }, [conv, hasMessages])
+  }, [hasMessages])
   /* a jump (a search hit, a topic, a quote): load what lies between, show the message, offer the way back */
   const go2 = useRef<(id: string, created?: number) => void>(() => {})
   go2.current = async (id, created) => {
@@ -419,12 +411,12 @@ export const ChatView = memo(function ChatView({ conv }: { conv?: string }) {
       setBack((b) => b ?? from); setFlash(id)
     }))
   }
-  useEffect(() => { if (!conv) return onJump(({ id, created }) => void go2.current(id, created)) }, [conv])
+  useEffect(() => onJump(({ id, created }) => void go2.current(id, created)), [])
   useEffect(() => { if (!flash) return; const t = setTimeout(() => setFlash(null), FLASH_MS); return () => clearTimeout(t) }, [flash])
   /* where you were reading, kept across reloads (with the draft, which the composer keeps) */
   const restored = useRef(false)
   useEffect(() => {
-    if (conv || restored.current || !st.ready || !list.length) return
+    if (restored.current || !st.ready || !list.length) return
     restored.current = true
     const pos = saved.current
     if (!pos || pos.bottom) return
@@ -432,9 +424,8 @@ export const ChatView = memo(function ChatView({ conv }: { conv?: string }) {
     const show = () => { restoring.current = false; if (entryIndex.current.some((row) => row.id === pos.id)) { preserveAnchor(pos); setBack("latest") } else bottom() }
     if (list.some((m) => m.id === pos.id)) requestAnimationFrame(show)
     else void fillTo(pos.created).then(() => requestAnimationFrame(() => requestAnimationFrame(show)))
-  }, [conv, st.ready, list.length])
+  }, [st.ready, list.length])
   useEffect(() => {
-    if (conv) return
     const el = scroller.current; if (!el) return
     let t: any
     const save = () => {
@@ -448,56 +439,45 @@ export const ChatView = memo(function ChatView({ conv }: { conv?: string }) {
     const later = () => { clearTimeout(t); t = setTimeout(save, 300) }
     el.addEventListener("scroll", later, { passive: true }); window.addEventListener("pagehide", save)
     return () => { clearTimeout(t); save(); el.removeEventListener("scroll", later); window.removeEventListener("pagehide", save) }
-  }, [conv, posKey])
+  }, [posKey])
   const lastMe = list.findLast((m) => m.k === "me")?.id, lastSteve = list.findLast((m) => m.k === "steve" && !m.notice)?.id
   const fresh = unread ? list.filter((m) => m.created && m.created > leftAt.current && m.k !== "thinking").length : 0
   return (
-    <div className="flex h-full min-h-0 overflow-hidden text-foreground" data-chat-page data-chat-conversation={conv?.replace(/^chan:/, "")} data-chat-conversation-ready={conv ? !!im && !imLoading && !imError : undefined}><div className="relative flex min-w-0 flex-1 flex-col">
+    <div className="flex h-full min-h-0 overflow-hidden text-foreground" data-chat-page><div className="relative flex min-w-0 flex-1 flex-col">
       <header className="flex h-13 shrink-0 items-center gap-2 border-b border-border/70 px-3 sm:px-5" data-chat-header>
-        {!conv && <MineButton />}
+        <MineButton />
         <Hero />
         <div className="flex-1" />
-        {!conv && <HistoryToggle />}
+        <HistoryToggle />
         <RailToggle />
       </header>
       {channelsError && <div role="alert" className="mx-auto flex w-full max-w-[800px] items-center gap-2 px-4 type-footnote text-destructive sm:px-8">{channelsError}<Button size="xs" variant="ghost" onClick={retryChannels}>{t("common:action.retry")}</Button></div>}
-      <ChannelSwitcher channels={channels} current={conv ? im?.badge ?? null : undefined} />
-      <ConvSwitcher channels={channels} current={conv} badge={im?.badge} />
-      {conv && im && <div className="mx-auto flex w-full max-w-[800px] shrink-0 px-4 pb-1 sm:px-8"><ConvBadgeChip b={im.badge} /></div>}
+      <ChannelTabs channels={channels} current="steve" className="mx-auto max-w-[800px] border-b border-border/60 px-4 sm:px-8" />
       {/* the conversation never scrolls sideways: wide code and tables scroll in their own box, and a pixel too wide here
        * put a horizontal scrollbar line under the messages on every swipe */}
       <div className="relative flex min-h-0 flex-1 flex-col"><div ref={scroller} tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-none [overflow-anchor:none] outline-none" data-chat-scroll>
         <div className="mx-auto flex w-full max-w-[800px] flex-col gap-8 px-4 pb-10 pt-5 sm:px-8" data-chat-messages>
-          {!conv && list.length > 0 && <div ref={top} className="-mb-4 flex min-h-5 justify-center type-footnote text-tertiary" data-chat-older={loading ? "loading" : more ? "more" : ended ? "start" : "none"}>
+          {list.length > 0 && <div ref={top} className="-mb-4 flex min-h-5 justify-center type-footnote text-tertiary" data-chat-older={loading ? "loading" : more ? "more" : ended ? "start" : "none"}>
             {loading ? <span className="flex items-center gap-2"><Spinner className="size-3.5" />{t("pages:chat.loadingOlder")}</span> : more ? <button type="button" className="hover:text-foreground" onClick={() => void loadOlder()}>{t("pages:chat.older")}</button> : ended && <span>{t("pages:chat.start")}</span>}
           </div>}
-          {conv && im && <OlderRecords more={!!im.next} loading={loadingOlder} onMore={olderRecords} />}
-          {conv && imLoading && <p role="status" className="flex items-center justify-center gap-2 py-3 type-callout text-muted-foreground" data-conv-loading><Spinner className="size-3.5" />{t("common:state.loading")}</p>}
-          {conv && imError && <div role="alert" className="flex flex-wrap items-center justify-center gap-2 py-3 type-callout text-destructive" data-conv-error><span>{t("pages:chat.loadFailed")}</span><Button size="sm" variant="outline" onClick={reloadIm} data-conv-retry>{t("common:action.retry")}</Button></div>}
-          {conv && !imLoading && !imError && im === null && <div className="py-16 text-center type-body text-muted-foreground" data-conv-missing>{t("pages:chat.missing")}</div>}
           {entries.length > 0 && <ReadingPosition rows={entries}
             capture={() => !stuck.current && !restoring.current ? preserving.current ?? anchorNow() : null}
             restore={preserveAnchor}>
-            <VirtualList rows={entries} scroll={scroller} handle={virtual} estimate={estimateMessage} gap={32} startAtEnd={stuck.current} render={({ entry, index }) => {
-            const before = entries[index - 1]?.entry
-            const beforeAt = before?.k === "rec" ? before.r.created : before?.m.created
-            const at = entry.k === "rec" ? entry.r.created : entry.m.created
-            const day = !!at && (!beforeAt || new Date(beforeAt).toDateString() !== new Date(at).toDateString())
-            if (entry.k === "rec") return <><Day at={day ? at : undefined} /><RecordRow r={entry.r} provider={im?.badge.open_provider ?? im?.badge.provider} last={entry.r.id === im?.records.at(-1)?.id} /></>
-            const m = entry.m, id = m.id
-            return <MessageRow id={id} channel={conv ? m : undefined} previous={before?.k === "msg" ? before.m : undefined}
-              day={day} last={id === (m.k === "me" ? lastMe : lastSteve)} flashing={id === flash}
-              raw={id ? im?.raw.get(id) : undefined} handling={id ? woven?.byTurn.get(id)?.handling : undefined}
-              openUrl={im?.badge.open_url} openProvider={im?.badge.open_provider ?? im?.badge.provider} memory={processMemory} name={S?.n ?? "Steve"} />
+            <VirtualList rows={entries} scroll={scroller} handle={virtual} estimate={estimateMessage} gap={32} startAtEnd={stuck.current} render={({ m, index }) => {
+            const before = entries[index - 1]?.m
+            const at = m.created
+            const day = !!at && (!before?.created || new Date(before.created).toDateString() !== new Date(at).toDateString())
+            const id = m.id
+            return <MessageRow id={id} previous={before} day={day} last={id === (m.k === "me" ? lastMe : lastSteve)} flashing={id === flash} memory={processMemory} name={S?.n ?? "Steve"} />
           }} /></ReadingPosition>}
-          {conv && im ? <ConversationDraft conv={conv} decisionIds={imDecisions} provider={im.badge.open_provider ?? im.badge.provider} /> : !conv && <LiveTail memory={processMemory} />}
-          {!conv && !list.length && st.ready && st.onboard < 0 && <div className="flex flex-col items-center gap-3 px-6 pt-[18vh] text-center anim-in" data-chat-empty>
+          <LiveTail memory={processMemory} />
+          {!list.length && st.ready && st.onboard < 0 && <div className="flex flex-col items-center gap-3 px-6 pt-[18vh] text-center anim-in" data-chat-empty>
             <ActorAvatar actorId="steve" size={48} tooltip={false} />
             <div className="type-title">{t("pages:chat.emptyHead", { name: S?.n ?? "Steve" })}</div>
             <p className="max-w-[460px] text-balance type-callout text-muted-foreground">{t("pages:chat.emptyBody", { name: S?.n ?? "Steve" })}</p>
           </div>}
-          {!conv && away > 0 && <Away from={away} />}
-          {!conv && st.onboard >= 0 && <Suspense fallback={null}><Onboarding /></Suspense>}
+          {away > 0 && <Away from={away} />}
+          {st.onboard >= 0 && <Suspense fallback={null}><Onboarding /></Suspense>}
         </div>
       </div>
       {/* pinned to the list, not the page: the composer's height differs between phone and desktop and grows with the queue */}
@@ -507,15 +487,13 @@ export const ChatView = memo(function ChatView({ conv }: { conv?: string }) {
         </div>
         : unread && <Button className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full shadow-lg anim-in" size="sm" onClick={bottom} data-new-messages>{fresh ? t("pages:chat.newCount", { count: fresh }) : t("pages:chat.newMessages")}<ArrowDownIcon /></Button>}</div>
       <div className="mx-auto w-full max-w-[800px] shrink-0 px-4 pb-[76px] pt-3 sm:px-8 md:pb-5" data-chat-input>
-        {conv ? im && <ImReadOnly b={im.badge} /> : <>
         <ComposerDecisions skip={inThread} focus={focusItem()} threadItems={threadCardItems()} />
         <ComposerBars />
         <div className="flex min-w-0 justify-start px-1" data-chat-model><SteveModelControl /></div>
         <ChatComposer draftKey={draftKey(st.workspace?.id, "chat")} handle={composer} queue={<ChatQueue composer={composer} />} placeholder={focusItem() ? t("pages:chat.placeholderFocus", { item: focusItem() }) : chatBusy() ? t("pages:chat.placeholderBusy", { name: S?.n ?? "Steve" }) : t("pages:chat.placeholder", { name: S?.n ?? "Steve" })} testId="chat" onSend={(t, files, refs, mentions, clientId) => { bottom(); return chatSend(t, files, refs, mentions, clientId) }} onStop={stopReply}
           onCommand={(c) => { if (c === "digest") { void chatSend("/汇报"); return } openSheet(c) }} />
-        </>}
       </div>
-    </div>{!conv && <HistoryPanel />}<ChatRail /></div>
+    </div><HistoryPanel /><ChatRail /></div>
   )
 })
 
@@ -561,13 +539,10 @@ function LiveReply({ mid }: { mid: string }) {
   return text ? <SteveSays still><Markdown text={text} streaming /></SteveSays> : null
 }
 
-const MessageRow = memo(function MessageRow({ id, channel, previous, day, last, flashing, raw, handling, openUrl, openProvider, memory, name }: {
-  id?: string; channel?: Msg; previous?: Msg; day: boolean; last: boolean; flashing: boolean
-  raw?: ConvMessage; handling?: ComponentProps<typeof HandlingLine>["h"]; openUrl?: string | null; openProvider?: string | null
-  memory: ProcessMemory; name: string
+const MessageRow = memo(function MessageRow({ id, previous, day, last, flashing, memory, name }: {
+  id?: string; previous?: Msg; day: boolean; last: boolean; flashing: boolean; memory: ProcessMemory; name: string
 }) {
-  const selected = useThreadMessage(channel ? undefined : id)
-  const m = channel ?? selected, conv = !!channel
+  const m = useThreadMessage(id)
   const drafted = useChatLive((s) => !!id && s.drafted === id)
   const t = useT()
   if (!m) return null
@@ -584,21 +559,14 @@ const MessageRow = memo(function MessageRow({ id, channel, previous, day, last, 
   if (m.k === "me") {
     return <>
       {dayLabel}
-      {conv ? <div className="group/me relative flex flex-col gap-1.5" data-msg={id} data-im-turn>
-        <SenderLine m={raw} />
-        {raw?.channel_message ? <div className="w-full max-w-[600px] self-end"><ChannelMessageBody message={raw.channel_message} provider={openProvider} /></div>
-          : <Me t={m.t ?? ""} files={m.files} />}
-        <HandlingLine h={handling} reacted={!!raw?.reaction && raw.reaction.state !== "cleared"} />
-        <QueuedNote m={m} />
-        <ImMsgActions url={raw?.channel_message?.open_url ?? openUrl} provider={raw?.channel_message?.open_provider ?? openProvider} side="end" last={last} />
-      </div> : <div tabIndex={-1}
+      <div tabIndex={-1}
         className={cn("group/me relative flex flex-col gap-1.5 rounded-xl outline-none transition-[background-color,box-shadow] duration-260 ease-(--ease-out)", lit)}
         data-msg={id} data-flash={lit ? "" : undefined}>
         <QuoteHead id={replyTo} className="self-end" />
         {m.a2uiAction ? <A2uiActionNote a={m.a2uiAction} /> : <Me t={m.t ?? ""} files={m.files} />}
         <QueuedNote m={m} />
         <MeActions m={m} last={last} />
-      </div>}
+      </div>
     </>
   }
   if (m.notice) return <>{dayLabel}<NoticeLine m={m} onOpen={showNotices} /></>
@@ -606,29 +574,29 @@ const MessageRow = memo(function MessageRow({ id, channel, previous, day, last, 
     {dayLabel}
     <div tabIndex={-1}
       className={cn("group/sm relative flex min-w-0 flex-col gap-2.5 rounded-xl outline-none transition-[background-color,box-shadow] duration-260 ease-(--ease-out)", lit)}
-      data-msg={id} data-attention-reply={!conv && m.k === "steve" && !drafted ? id : undefined} data-flash={lit ? "" : undefined}>
+      data-msg={id} data-attention-reply={m.k === "steve" && !drafted ? id : undefined} data-flash={lit ? "" : undefined}>
       {head && <div className="flex min-w-0 items-center gap-2 px-1 type-footnote text-tertiary" data-chat-author>
         <ActorAvatar actorId="steve" size={18} />
         <span className="truncate type-callout font-semibold text-foreground">{name}</span>
         {m.created && <time className="shrink-0" dateTime={new Date(m.created).toISOString()}>{tm(m.created)}</time>}
       </div>}
       <QuoteHead id={replyTo} />
-      {conv ? <StepsBlock m={m} memory={memory} /> : <TurnInterruption m={m} />}
+      <TurnInterruption m={m} />
       <SteveSays still={drafted}>
-        {!m.update && !m.cardOnly && !delivered && <A2uiHost msg={id} records={m.a2ui} readonly={conv ? t("pages:chat.readonlyUi") : undefined}>
+        {!m.update && !m.cardOnly && !delivered && <A2uiHost msg={id} records={m.a2ui}>
           <Markdown text={linkCites(m.t ?? "", m.cites)} replyFiles />
         </A2uiHost>}
         {m.item && !m.update && !m.card && (m.wasCard || threadCardItems().has(m.item)
           ? <CardLink id={m.item} from={id} /> : <ItemRef id={m.item} />)}
         {m.card ? <ItemCard c={m.card} /> : <Updates m={m} />}
-        <OfferLine m={m} /><AskChips m={m} conv={conv} /><Rerun m={m} conv={conv} />
+        <OfferLine m={m} /><AskChips m={m} /><Rerun m={m} />
       </SteveSays>
       {m.meet && meeting() && id === st.settings.onboardFrom && <Button size="sm" variant="ghost"
         className="-mt-1 self-start text-muted-foreground" onClick={() => void endMeeting()} data-meet-skip>{t("pages:chat.onboard.meetSkip")}</Button>}
       {m.cfgs && <div className="-mt-1 flex flex-col gap-2 self-start">{m.cfgs.map((p) => <ProposalCard key={p.id} p={p} inChat />)}</div>}
       <Cites cites={m.cites} />
-      {!conv && <StepsBlock m={m} memory={memory} />}
-      {conv ? <><ChanOutNote m={raw} /><ImMsgActions url={openUrl} side="start" last={last} /></> : <MsgActions m={m} last={last} />}
+      <StepsBlock m={m} memory={memory} />
+      <MsgActions m={m} last={last} />
     </div>
   </>
 })

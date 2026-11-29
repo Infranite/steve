@@ -1,7 +1,8 @@
-/* A channel conversation's full record in 对话 (#243), on the real chat page against a fixture-only API: the channel
- * switcher, every message of the chat woven in between the turns with what Steve did with it (a failed trigger word with
- * its reason and the way to your own conversation that answered it, a skip, a handoff, a card waiting), a turn's message shown once, earlier pages, the read marker, and the
- * switcher opening an account's conversations. No request reaches a Hub. */
+/* A channel conversation in 对话 (#243, #706), on the IM page against a fixture-only API: the platform tabs, the chat's
+ * whole record laid out as the chat (each message once, by time, on its side), what Steve did with a message only where it
+ * changes something (a failed trigger word with its reason and the way to your own conversation, a handoff, a card
+ * waiting, a send that failed), earlier pages, the read marker, the tab leading to its account's chats every time and
+ * the identity switch. No request reaches a Hub. */
 import assert from "node:assert/strict"
 import { mkdirSync } from "node:fs"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
@@ -65,55 +66,57 @@ try {
     const shot = async (name) => { if (shots) await page.screenshot({ path: `${shots}/channel-record-${name}-${width}.png` }) }
     try {
       await page.goto(base + "/test/fixtures/chat-layout.html?conv=chan:sp_ops")
-      // the switcher: Steve, then each account; this conversation's account is the one picked, with its new conversations
-      const sw = page.locator("[data-channel-switcher]")
-      await sw.waitFor()
-      for (const name of ["Steve", "值班小运", "我的飞书"]) await sw.getByText(name, { exact: true }).waitFor()
-      assert.equal(await sw.locator('[data-channel="con_bot"]').getAttribute("aria-checked"), "true")
-      assert.match(await sw.locator('[data-channel="con_bot"]').innerText(), /2/)
-      // every message of the chat, by time; a turn's message once
+      // the tabs: Steve, then one per platform named by the identity in use (both accounts are 飞书: one tab, an identity switch)
+      const tabs = page.locator("[data-channel-tabs]")
+      await tabs.waitFor()
+      assert.deepEqual(await tabs.locator("[data-channel]").allInnerTexts(), ["Steve", "飞书 · 值班小运\n2"])
+      assert.equal(await tabs.locator('[data-channel="con_bot"]').getAttribute("aria-current"), "page")
+      assert.equal(await tabs.locator('[data-channel="steve"]').getAttribute("href"), "#/")
+      // every message of the chat by time, each once, as the chat reads: no one here is you, so all on the left
       await page.locator('[data-record="in"][data-msg="cm_ai"]').waitFor()
-      assert.equal(await page.getByText("部署挂了怎么办", { exact: true }).count(), 1, "the turn shows its chat message once")
+      assert.equal(await page.getByText("部署挂了怎么办", { exact: true }).count(), 1, "a message shows once")
       assert.equal(await page.getByText("先看部署日志，再按回滚手册处理。", { exact: true }).count(), 1, "Steve's answer once")
-      const order = await page.locator("[data-chat-messages] [data-msg]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-msg")))
-      assert.deepEqual(order, ["cm_lunch", "t1", "s1", "cm_ai", "cm_item", "cm_wait", "cm_late"])
-      // what Steve did: the failed trigger word says why, a handoff links its item, a card waits for you
+      const order = await page.locator("[data-im-timeline] [data-msg]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-msg")))
+      assert.deepEqual(order, ["cm_lunch", "cm_in1", "cm_out1", "cm_ai", "cm_item", "cm_wait", "cm_late"])
+      assert.deepEqual([...new Set(await page.locator("[data-im-timeline] [data-msg]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-im-side"))))], ["them"])
+      // what Steve did, only where it changes something: the failed trigger word says why and leads to your conversation,
+      // a handoff links its item, a card waits; recording a message and an answer given in the chat say nothing
       const ai = page.locator('[data-msg="cm_ai"] [data-handling="failed"]')
       assert.match(await ai.innerText(), /失败/)
       assert.match(await ai.innerText(), /模型服务暂时不可用/)
       assert.match(await ai.locator('[data-handling-main="tm_ai"]').innerText(), /到 Steve 里看/)
-      assert.match(await page.locator('[data-msg="cm_lunch"] [data-handling="recorded"]').innerText(), /只记录.*没有匹配的规则/s)
+      assert.equal(await page.locator('[data-msg="cm_lunch"] [data-handling]').count(), 0, "only recorded: nothing said")
+      assert.equal(await page.locator('[data-msg="cm_in1"] [data-handling]').count(), 0, "answered: the answer is the next message")
       await page.locator('[data-msg="cm_wait"] [data-handling-decision="dec_1"]').waitFor()
       assert.match(await page.locator('[data-msg="cm_late"] [data-chan-out="failed"]').innerText(), /没有发出去.*飞书暂时不可用/s)
-      assert.equal(await page.locator('[data-msg="t1"] [data-handling="answered"]').count(), 1, "persisted delivery remains visible beside the reaction")
       // read up to the newest message shown
-      await page.waitForFunction(() => true)
       for (let i = 0; i < 50 && !reads.length; i++) await page.waitForTimeout(20)
       assert.deepEqual(reads, [page1.at(-1).created])
       await fits(); await shot("record")
       // earlier messages, a page at a time
       await page.locator("[data-record-older] button").click()
-      await page.locator('[data-msg="cm_old"] [data-handling="skipped"]').waitFor()
-      assert.match(await page.locator('[data-msg="cm_old"] [data-handling="skipped"]').innerText(), /已经有人回答了/)
+      await page.locator('[data-msg="cm_old"]').waitFor()
+      assert.equal(await page.locator('[data-msg="cm_old"] [data-handling]').count(), 0, "a skip says nothing")
       assert.equal(await page.locator("[data-record-older]").count(), 0)
       await page.locator('[data-msg="cm_item"] [data-handling-item="ST-12"]').click()
       await page.waitForFunction(() => location.hash === "#/items/ST-12")
-      // the switcher opens an account's conversations; the list has the account picked, the time and what is new
-      await page.locator('[data-channel="con_bot"]').click()
-      await page.locator("[data-conversation-manager]").waitFor()
-      for (let i = 0; i < 50 && lists.at(-1) !== "con_bot"; i++) await page.waitForTimeout(20)
-      assert.equal(lists.at(-1), "con_bot", "the account already picked opens its conversations again")
-      await page.keyboard.press("Escape")
-      await page.locator("[data-conversation-manager]").waitFor({ state: "hidden" })
-      await page.locator('[data-channel="con_me"]').click()
-      await page.locator("[data-conversation-manager]").waitFor()
-      await page.locator('[data-conversation-row="chan:sp_dm"]').waitFor()
-      assert.equal(lists.at(-1), "con_me")
-      await page.locator("[data-conversation-manager]").getByRole("radio", { name: "全部渠道", exact: true }).click()
+      // the platform tab leads to its account's chats, every time; the identity switch to the other account's
+      await page.evaluate(() => { location.hash = "#/c/chan:sp_ops" })
+      await tabs.locator('[data-channel="con_bot"]').click()
+      await page.waitForFunction(() => location.hash === "#/im/con_bot")
       await page.locator('[data-conversation-row="chan:sp_rel"] [data-conversation-unread]').waitFor()
-      assert.equal(lists.at(-1), "")
+      assert.equal(lists.at(-1), "con_bot")
       assert.equal(await page.locator('[data-conversation-row="chan:sp_rel"] [data-conversation-unread]').innerText(), "99+")
       await page.locator('[data-conversation-row="chan:sp_ops"] [data-conversation-last]').waitFor()
+      await page.evaluate(() => { location.hash = "#/" })
+      await tabs.locator('[data-channel="con_bot"]').click()
+      await page.waitForFunction(() => location.hash === "#/im/con_bot", undefined, { timeout: 3000 })
+      await page.locator("[data-channel-identity]").click()
+      await page.locator('[data-channel-identity-option="con_me"]').click()
+      await page.waitForFunction(() => location.hash === "#/im/con_me")
+      await page.locator('[data-conversation-row="chan:sp_dm"]').waitFor()
+      assert.equal(lists.at(-1), "con_me")
+      assert.match(await page.locator('[data-channel-tabs] [aria-current="page"]').innerText(), /飞书 · 我的飞书/)
       await fits(); await shot("list")
       assert.deepEqual(errors, [])
       checks++

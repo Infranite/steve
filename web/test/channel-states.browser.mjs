@@ -1,34 +1,65 @@
+/* What the IM page (#706) says under a message, on one chat of your own account: a skip of your own trigger says why, a
+ * skip of someone else's says nothing; a draft waits for you; a send the channel refused or may have made says so with
+ * its reason; a sent message says nothing. No request reaches a Hub. */
 import assert from "node:assert/strict"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}) })
 const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5193"
+const now = Date.now(), min = 60_000
+const refusal = "ext_ws target_forbidden (-32016)"
+const badge = { space: "chan:sp_states", space_id: "sp_states", name: "我和李雷", provider: "飞书", dm: true, kind: "dm", system: "feishu", member_count: 2, mode: "self", has_external: false, connection: "con_me", open_url: null }
+const me = { name: "我", party_id: "p_me" }, lei = { name: "李雷", party_id: "p_lei" }
+const rec = (id, at, direction, sender, text, more = {}) => ({ id, space_id: "sp_states", direction, sender, persona_id: null, on_behalf: "none", text, attachments: [], mentions: [], status: direction === "in" ? "received" : "sent", thread_key: null, reply_to: null, event_id: null, work_item_id: null, decision_id: null, created: now - at * min, sent: null, purged: null, basis: null, history: null, open_url: null, turn: null, ...more })
+const h = (state, more = {}) => ({ state, label: "", reason: "", error: null, item: null, decision: null, ...more })
+const records = [
+  rec("in_skip_mine", 9, "in", me, "/bot synthetic skip", { handling: h("skipped", { reason: "No explicit request" }) }),
+  rec("in_skip_other", 8, "in", lei, "好的，收到", { handling: h("skipped", { label: "不需要回复", reason: "起草器：只是寒暄" }) }),
+  rec("in_draft", 7, "in", me, "/bot draft synthetic answer", { decision_id: "dec_draft", handling: h("drafted", { decision: "dec_draft" }) }),
+  rec("out_blocked", 6, "out", me, "这条发不出去", { on_behalf: "proxy", out: { status: "blocked", decision: null, error: refusal } }),
+  rec("out_unknown", 5, "out", me, "这条可能发出去了", { on_behalf: "proxy", out: { status: "unknown", decision: null, error: null } }),
+  rec("out_sent", 4, "out", me, "这条发出去了", { on_behalf: "proxy", out: { status: "sent", decision: null, error: null } }),
+]
+const channels = [{ connection: "con_me", name: "我的飞书", provider: "飞书", mode: "self", status: "ok", conversations: 1, unread: 0 }]
+let checks = 0
 try {
   for (const width of [390, 1280]) {
-    const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: 844 } })
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: 900 }, reducedMotion: "reduce" })
+    page.setDefaultTimeout(12000)
     const errors = []
-    page.on("pageerror", e => errors.push(e.message))
-    await page.route("**/api/**", route => {
-      if (!new URL(route.request().url()).pathname.startsWith("/api/")) return route.continue()
-      throw new Error(`unexpected API ${route.request().url()}`)
+    page.on("pageerror", (e) => errors.push(e.message))
+    await page.route("**/*", async (route) => {
+      const req = route.request(), u = new URL(req.url())
+      if (u.origin !== base) return route.abort()
+      if (!u.pathname.startsWith("/api/")) return route.continue()
+      const p = decodeURIComponent(u.pathname)
+      if (p === "/api/conversations/channels") return route.fulfill({ json: { channels } })
+      if (p === "/api/conversations/chan:sp_states/messages") return route.fulfill({ json: { conversation: badge, messages: [] } })
+      if (p === "/api/conversations/chan:sp_states/record") return route.fulfill({ json: { records, has_more: false, next: null } })
+      if (p === "/api/conversations/chan:sp_states/read" && req.method() === "POST") return route.fulfill({ json: { ok: true } })
+      if (p === "/api/conversations") return route.fulfill({ json: { conversations: [{ ...badge, count: records.length, last: now - 4 * min, last_text: "这条发出去了", last_author: "me", closed: false, unread: 0 }], total: 1, has_more: false, next_offset: null } })
+      if (req.method() !== "GET") return route.fulfill({ status: 405, json: { error: "fixture forbids writes" } })
+      return route.fulfill({ status: 404, json: { error: "fixture" } })
     })
     await page.goto(base + "/test/fixtures/channel-states.html")
-    await page.locator("[data-summary]").waitFor()
-    const text = name => page.locator(`[data-case="${name}"]`).innerText()
-    assert.match(await text("eligibility"), /未发送到聊天.*未核实/)
-    assert.match(await text("blocked"), /渠道限制，未发送.*target_forbidden \(-32016\)/)
-    assert.match(await text("draft"), /等你批准后发出/)
-    assert.match(await text("unknown"), /可能已经发出，正在核对/)
-    assert.equal(await text("sent"), "已发出")
-    assert.equal(await text("silent-skip"), "")
-    for (const name of ["reaction-cleared", "reaction-done-rejected"]) {
-      assert.match(await text(name), /表情状态未确认.*target_forbidden \(-32016\)/)
-      assert.doesNotMatch(await text(name), /已回答|已发出/)
-    }
-    assert.equal(await text("reaction-accepted"), "已处理")
-    assert.equal(await page.locator("[data-summary]").innerText(), "只读到了部分片段，无法覆盖最近两天。")
+    const msg = (id) => page.locator(`[data-msg="${id}"]`)
+    await msg("out_sent").waitFor()
+    // your own trigger that Steve let pass says so and why; someone else's message that needed no answer says nothing
+    assert.equal(await msg("in_skip_mine").getAttribute("data-im-side"), "me")
+    assert.match(await msg("in_skip_mine").locator('[data-handling="skipped"]').innerText(), /已跳过.*No explicit request/s)
+    assert.equal(await msg("in_skip_other").getAttribute("data-im-side"), "them")
+    assert.equal(await msg("in_skip_other").locator("[data-handling]").count(), 0)
+    // a draft waits for you, with the way to its card
+    assert.match(await msg("in_draft").locator('[data-handling="drafted"]').innerText(), /仅起草，未发送/)
+    await msg("in_draft").locator('[data-handling-decision="dec_draft"]').waitFor()
+    // a send the channel refused says so with the refusal; one that may have gone out says it is being checked; a sent one says nothing
+    assert.match(await msg("out_blocked").locator('[data-chan-out="blocked"]').innerText(), /渠道限制，未发送.*target_forbidden \(-32016\)/s)
+    assert.match(await msg("out_unknown").locator('[data-chan-out="unknown"]').innerText(), /可能已经发出，正在核对/)
+    assert.equal(await msg("out_sent").locator("[data-chan-out]").count(), 0)
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     assert.deepEqual(errors, [])
+    checks++
     await page.close()
   }
-  console.log("channel states: generated/eligibility/blocked/draft/unknown/sent and rejected reactions pass at 390/1280 px")
+  assert.equal(checks, 2)
+  console.log("channel states: own skip, others' skip, draft, blocked, unknown and sent pass on the IM page at 390/1280 px")
 } finally { await browser.close() }

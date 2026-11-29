@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client"
 import "../../src/index.css"
 import { api } from "../../src/api"
 import { ChatView } from "../../src/chat-view"
+import ImPage from "../../src/channels/im"
 import { SidebarProvider } from "../../src/components/ui/sidebar"
 import { st, useStore, hubSubs, type Msg } from "../../src/store"
 
@@ -28,6 +29,6 @@ api.say = async (...args) => {
 window.addEventListener("fixture-reload", () => hubSubs.forEach((f) => f({ rev: 1, type: "chan_message", id: "cm_out", space_id: "sp1", ws: "default" })))
 function Fixture() {
   useStore()
-  return <SidebarProvider><main style={{ height: "100dvh", width: "100%", minWidth: 0 }}>{location.search.includes("main") ? <ChatView /> : <ChatView conv="chan:sp1" />}</main></SidebarProvider>
+  return <SidebarProvider><main style={{ height: "100dvh", width: "100%", minWidth: 0 }}>{location.search.includes("main") ? <ChatView /> : <ImPage space="chan:sp1" />}</main></SidebarProvider>
 }
 createRoot(document.getElementById("root")!).render(<Fixture />)

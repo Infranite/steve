@@ -26,6 +26,7 @@ const InboxView = lazyView(() => import("@/inbox").then((m) => ({ default: m.Inb
 const loadChat = () => import("@/chat-view")
 const loadItems = () => import("@/items-list")
 const ChatView = lazyView(() => loadChat().then((m) => ({ default: m.ChatView })))
+const ImPage = lazyView(() => import("@/channels/im"))
 const ItemsView = lazyView(() => loadItems().then((m) => ({ default: m.ItemsView })))
 const ItemView = lazyView(() => import("@/views").then((m) => ({ default: m.ItemView })))
 const SessionsView = lazyView(() => import("@/sessions-list").then((m) => ({ default: m.SessionsView })))
@@ -297,7 +298,7 @@ function WorkspacePage({ a, b, c, d, workspace, session }: { a: string; b?: stri
     a === "stats" ? <StatsRoute b={b} c={c} /> :
     a === "contacts" ? (b === "me" ? <MeView /> : b ? <ContactView key={b} id={b} /> : <ContactsView />) : a === "orgs" ? (b ? <OrgView key={b} id={b} /> : <ContactsView />) : a === "teams" ? (b ? <TeamView key={b} id={b} /> : <ContactsView />) :
     a === "publications" ? <MyDeliveriesView /> :
-    a === "more" ? <MoreView /> : a === "c" && b ? <ChatView key={b} conv={decodeURIComponent(b)} /> : <ChatView />
+    a === "more" ? <MoreView /> : a === "c" && b ? <ImPage key={"c:" + b} space={decodeURIComponent(b)} /> : a === "im" ? <ImPage key={"im:" + (b ?? "")} connection={b ? decodeURIComponent(b) : undefined} /> : <ChatView />
   return (
     <TooltipProvider delay={400}>
       <SidebarProvider className="h-[100dvh] min-h-0! bg-background text-foreground [--sidebar-width:15rem]">

@@ -109,6 +109,9 @@ const UNAVAILABLE = {
 } as const
 const unavailableKey = (code?: string) => (code && Object.hasOwn(UNAVAILABLE, code) ? UNAVAILABLE[code as keyof typeof UNAVAILABLE] : undefined)
 
+/** a platform's text stand-in for a message that is only an attachment: one short bracketed word ("[image]") */
+const PLACEHOLDER = /^\[[^\s[\]]{1,12}\]$/u
+
 /** Shared by the space's recent messages and the read-only IM conversation. */
 export function ChannelMessageBody({ message: m, provider }: {
   message: Pick<ChanMessage, "id" | "text" | "status" | "purged" | "attachments" | "open_url" | "open_provider" | "reactions">
@@ -120,11 +123,13 @@ export function ChannelMessageBody({ message: m, provider }: {
   const app = providerAppName(m.open_provider ?? provider, m.open_url) || t("channels:word.feishu")
   const attachments = Array.isArray(m.attachments) ? m.attachments.filter(a => a && typeof a === "object") : []
   const card = attachments.find((a): a is CardAttachment => a.type === "card")
-  const rich = !card && !!m.text && isRichText(m.text)
+  /* the platform's stand-in text for an attachment ("[image]") says nothing next to the attachment itself */
+  const text = m.text && attachments.length && PLACEHOLDER.test(m.text.trim()) ? null : m.text
+  const rich = !card && !!text && isRichText(text)
   return <div className="flex min-w-0 max-w-full flex-col gap-2" data-channel-body>
     {card ? <Card card={card} text={m.text} app={app} />
-      : rich ? <div className="min-w-0 type-body" data-message-rich><Md text={formatRichText(m.text)} /></div>
-      : m.text ? <div className="whitespace-pre-wrap break-words type-body">{m.text}</div>
+      : rich ? <div className="min-w-0 type-body" data-message-rich><Md text={formatRichText(text ?? "")} /></div>
+      : text ? <div className="whitespace-pre-wrap break-words type-body">{text}</div>
       : !attachments.length && <p className="type-body text-muted-foreground">{m.status === "draft" ? t("channels:body.draftEmpty") : t("channels:body.noText")}</p>}
     {attachments.map((a, i) => {
       if (a.type !== "image" && a.type !== "file") return null
