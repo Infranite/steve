@@ -207,6 +207,11 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
             policy: Default::default(),
         })
         .into(),
+        "delegated_approval_policy" => DomainEvent::from(AutonomyEvent::DelegatedApprovalPolicy {
+            ws: ws.into(),
+            policy: Default::default(),
+        })
+        .into(),
         "stats" => DomainEvent::from(StatsEvent::Stats {
             ws: ws.into(),
             day: None,

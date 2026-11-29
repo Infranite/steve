@@ -754,7 +754,7 @@ export function ItemView({ id }: { id: string }) {
   )
 
   const replies: Reply[] = i.tl.flatMap((e) => e[0] === "reply" && e[1] ? [e[1]] : [])
-  const actorCtx = { me: st.me, members: st.members, bots: st.bots, systemName: t("common:actor.kind.system") }
+  const actorCtx = { me: st.me, members: st.members, bots: st.bots, systemName: t("common:actor.kind.system"), delegatedApprovalName: t("common:actor.delegatedApproval") }
   const actorOf = (e: any[]) => resolveActor(
     typeof e[9] === "string" && e[9] ? e[9] : e[0] === "me" ? "me" : "system",
     actorCtx,

@@ -98,6 +98,215 @@ pub struct SessionPermissionView {
     pub released: bool,
 }
 
+/// Actor identifier stored on audit events and decisions settled by「替我审批」.
+pub const DELEGATED_APPROVAL_ACTOR: &str = "steve:delegated_approval";
+/// Default minimum model confidence percentage required before「替我审批」acts automatically.
+pub const DEFAULT_DELEGATED_MIN_CONFIDENCE_PCT: u8 = 80;
+/// Lowest configurable confidence percentage for「替我审批」.
+pub const MIN_DELEGATED_CONFIDENCE_PCT: u8 = 50;
+/// Highest configurable confidence percentage for「替我审批」.
+pub const MAX_DELEGATED_CONFIDENCE_PCT: u8 = 99;
+/// Consecutive evaluation failures before the circuit breaker trips and escalates to the owner.
+pub const DEFAULT_DELEGATED_CONSECUTIVE_ERRORS_LIMIT: u32 = 3;
+
+/// Decision categories that「替我审批」can evaluate when enabled by the workspace owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum DelegatedApprovalCategory {
+    ToolCall,
+    Question,
+    Action,
+    Stall,
+    Acceptance,
+}
+
+impl DelegatedApprovalCategory {
+    pub const ALL: [Self; 5] = [
+        Self::ToolCall,
+        Self::Question,
+        Self::Action,
+        Self::Stall,
+        Self::Acceptance,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolCall => "tool_call",
+            Self::Question => "question",
+            Self::Action => "action",
+            Self::Stall => "stall",
+            Self::Acceptance => "acceptance",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "tool_call" => Some(Self::ToolCall),
+            "question" => Some(Self::Question),
+            "action" => Some(Self::Action),
+            "stall" => Some(Self::Stall),
+            "acceptance" => Some(Self::Acceptance),
+            _ => None,
+        }
+    }
+}
+
+/// Per-category opt-in flags for「替我审批」.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DelegatedApprovalCategories {
+    pub tool_call: bool,
+    pub question: bool,
+    pub action: bool,
+    pub stall: bool,
+    pub acceptance: bool,
+}
+
+impl Default for DelegatedApprovalCategories {
+    fn default() -> Self {
+        Self {
+            tool_call: true,
+            question: true,
+            action: false,
+            stall: true,
+            acceptance: true,
+        }
+    }
+}
+
+impl DelegatedApprovalCategories {
+    pub const fn allows(&self, category: DelegatedApprovalCategory) -> bool {
+        match category {
+            DelegatedApprovalCategory::ToolCall => self.tool_call,
+            DelegatedApprovalCategory::Question => self.question,
+            DelegatedApprovalCategory::Action => self.action,
+            DelegatedApprovalCategory::Stall => self.stall,
+            DelegatedApprovalCategory::Acceptance => self.acceptance,
+        }
+    }
+}
+
+/// Workspace-scoped「替我审批」policy (Layer 2 over open owner decision cards).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DelegatedApprovalPolicy {
+    pub enabled: bool,
+    pub min_confidence_pct: u8,
+    pub categories: DelegatedApprovalCategories,
+    pub revision: i64,
+    // No actor until the owner has updated the policy.
+    pub actor: Option<UserId>,
+}
+
+impl Default for DelegatedApprovalPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_confidence_pct: DEFAULT_DELEGATED_MIN_CONFIDENCE_PCT,
+            categories: DelegatedApprovalCategories::default(),
+            revision: 0,
+            actor: None,
+        }
+    }
+}
+
+/// Circuit breaker state for「替我审批」after consecutive evaluator failures.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DelegatedApprovalBreaker {
+    pub tripped: bool,
+    pub consecutive_errors: u32,
+    pub limit: u32,
+    pub last_error: Option<String>,
+    pub tripped_at: Option<i64>,
+}
+
+impl Default for DelegatedApprovalBreaker {
+    fn default() -> Self {
+        Self {
+            tripped: false,
+            consecutive_errors: 0,
+            limit: DEFAULT_DELEGATED_CONSECUTIVE_ERRORS_LIMIT,
+            last_error: None,
+            tripped_at: None,
+        }
+    }
+}
+
+/// Outcome recorded in the persistent single-attempt ledger for each evaluated decision card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum DelegatedApprovalOutcome {
+    Approved,
+    Rejected,
+    Escalated,
+    BlockedRedLine,
+    Error,
+}
+
+impl DelegatedApprovalOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Escalated => "escalated",
+            Self::BlockedRedLine => "blocked_red_line",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "approved" => Some(Self::Approved),
+            "rejected" => Some(Self::Rejected),
+            "escalated" => Some(Self::Escalated),
+            "blocked_red_line" => Some(Self::BlockedRedLine),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+/// Audit record for one decision card evaluated (or blocked/escalated) by「替我审批」.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DelegatedApprovalRecord {
+    pub decision_id: String,
+    pub item_id: Option<String>,
+    pub category: DelegatedApprovalCategory,
+    pub outcome: DelegatedApprovalOutcome,
+    pub choice: Option<String>,
+    pub confidence_pct: Option<u8>,
+    pub reason: String,
+    pub rule_code: Option<String>,
+    pub model: Option<String>,
+    pub created_at: i64,
+}
+
+/// Aggregate counters rendered alongside the「替我审批」settings panel.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DelegatedApprovalStats {
+    pub approved: u64,
+    pub rejected: u64,
+    pub escalated: u64,
+    pub blocked_red_line: u64,
+    pub errors: u64,
+}
+
+/// Full「替我审批」workspace view (`GET/PUT /api/permission-policy/delegated`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DelegatedApprovalView {
+    pub policy: DelegatedApprovalPolicy,
+    pub editable: bool,
+    pub breaker: DelegatedApprovalBreaker,
+    pub stats: DelegatedApprovalStats,
+    pub recent: Vec<DelegatedApprovalRecord>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, strum::EnumCount)]
 #[serde(tag = "type")]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -107,19 +316,29 @@ pub enum AutonomyEvent {
         ws: WorkspaceId,
         policy: ApprovalPolicy,
     },
+    #[serde(rename = "delegated_approval_policy")]
+    DelegatedApprovalPolicy {
+        ws: WorkspaceId,
+        policy: DelegatedApprovalPolicy,
+    },
 }
 
 impl Scoped for AutonomyEvent {
     fn scope(&self) -> Scope {
         match self {
-            Self::ApprovalPolicy { ws, .. } => Scope::Ws(ws.clone()),
+            Self::ApprovalPolicy { ws, .. } | Self::DelegatedApprovalPolicy { ws, .. } => {
+                Scope::Ws(ws.clone())
+            }
         }
     }
 }
 
 impl AutonomyEvent {
     pub fn wire_type(&self) -> &'static str {
-        "approval_policy"
+        match self {
+            Self::ApprovalPolicy { .. } => "approval_policy",
+            Self::DelegatedApprovalPolicy { .. } => "delegated_approval_policy",
+        }
     }
 
     pub fn entity_id(&self) -> Option<&str> {

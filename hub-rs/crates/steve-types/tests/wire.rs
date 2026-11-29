@@ -575,6 +575,16 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
     fixtures.insert("approval_policy.json".to_owned());
     autonomyevent.insert("approval_policy");
     check(
+        AutonomyEvent::DelegatedApprovalPolicy {
+            ws: "workspace-a".into(),
+            policy: DelegatedApprovalPolicy::default(),
+        },
+        "delegated_approval_policy",
+        Scope::Ws("workspace-a".into()),
+    );
+    fixtures.insert("delegated_approval_policy.json".to_owned());
+    autonomyevent.insert("delegated_approval_policy");
+    check(
         StatsEvent::Stats {
             ws: "workspace-a".into(),
             day: None,

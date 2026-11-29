@@ -60,6 +60,13 @@ impl Flushed {
     }
 }
 
+/// Atomic ledger and policy verification metadata carried with a delegated permission answer.
+#[derive(Clone, Copy)]
+pub struct DelegatedPermissionSettlement<'a> {
+    pub category: steve_types::DelegatedApprovalCategory,
+    pub record: &'a steve_types::DelegatedApprovalRecord,
+}
+
 /// A permission answer is tied to the version of the card the caller acted on.
 #[derive(Clone, Copy)]
 pub struct PermissionAnswer<'a> {
@@ -67,6 +74,7 @@ pub struct PermissionAnswer<'a> {
     pub revision: i64,
     pub actor: &'a str,
     pub action: PermissionAction<'a>,
+    pub delegated: Option<DelegatedPermissionSettlement<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +96,7 @@ impl<'a> PermissionAnswer<'a> {
             revision,
             actor,
             action: PermissionAction::Resolve { choice, text },
+            delegated: None,
         }
     }
 

@@ -484,7 +484,12 @@ impl Tx<'_> {
             c.evidence.push(e.into());
         }
         let w = Self::base(&i);
-        self.change_cycle(&i, w, CycleChange::Close(c), "验收通过", extra)?;
+        let reason = if mode == ClosePolicy::Delegated {
+            "替我审批验收通过"
+        } else {
+            "验收通过"
+        };
+        self.change_cycle(&i, w, CycleChange::Close(c), reason, extra)?;
         self.evaluate_cycle_close(item_id)?;
         Ok(())
     }
@@ -1054,6 +1059,7 @@ impl Tx<'_> {
                 "completed" => match acceptance.as_deref() {
                     Some("waived") => "事项完成（免确认）".to_string(),
                     Some("automatic") => "事项完成（自动确认）".to_string(),
+                    Some("delegated") => "事项完成（替我审批确认）".to_string(),
                     _ => "事项完成".to_string(),
                 },
                 "failed" => format!("事项失败：{reason}"),

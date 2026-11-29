@@ -110,7 +110,7 @@ export function AuditSettingsPane() {
   const items = useMemo(() => {
     if (!page) return []
     const meId = st.me?.user_id ?? me
-    const ctx = { me: st.me, members: st.members, bots: st.bots, names: w.names, systemName: tr("manage:audit.by.hub") }
+    const ctx = { me: st.me, members: st.members, bots: st.bots, names: w.names, systemName: tr("manage:audit.by.hub"), delegatedApprovalName: tr("common:actor.delegatedApproval") }
     const disambig = disambiguateActors([
       ...st.members.map((m) => { const a = resolveActor(m.user_id, ctx); return { key: a.id ?? m.user_id, name: a.name, subtitle: a.subtitle, fallbackId: m.user_id } }),
       ...page.entries.map((e) => {

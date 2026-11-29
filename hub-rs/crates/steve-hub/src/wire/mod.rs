@@ -14,6 +14,7 @@ pub mod bot_skills;
 pub mod calendar;
 pub mod chan;
 pub mod core;
+pub(crate) mod delegated_approval;
 pub mod diagnostics;
 pub mod digest_bot;
 pub mod flow_cmd;

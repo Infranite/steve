@@ -174,7 +174,10 @@ fn session_permissions_have_one_ingress_and_one_hub_ledger_writer() {
         scan_rs_files(dir, &mut files);
         files
             .into_iter()
-            .map(|p| std::fs::read_to_string(p).unwrap().matches(call).count())
+            .map(|p| {
+                let text = std::fs::read_to_string(p).unwrap();
+                strip_tests(&text).matches(call).count()
+            })
             .sum()
     }
     let hub = crates.join("steve-hub/src");

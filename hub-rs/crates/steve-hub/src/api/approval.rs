@@ -4,15 +4,19 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     extract::{Path, State},
-    routing::get,
+    routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use steve_core::AgentRuntime;
 use steve_modules::{ApiError, ApiResult, Caller};
-use steve_store::{Store, StoreError, approval};
+use steve_store::{Store, StoreError, approval, delegated_approval};
 use steve_types::{
-    ApprovalMode, PermissionPolicyView, SessionPermissionStatus, SessionPermissionView,
+    ApprovalMode, DelegatedApprovalCategories, DelegatedApprovalView, MAX_DELEGATED_CONFIDENCE_PCT,
+    MIN_DELEGATED_CONFIDENCE_PCT, PermissionPolicyView, SessionPermissionStatus,
+    SessionPermissionView,
 };
+
+const RECENT_LEDGER_LIMIT: u64 = 20;
 
 use crate::harnesses::HubHarnesses;
 use crate::wire::{approval::ApprovalModes, core::RoutedRuntime};
@@ -35,6 +39,14 @@ pub(crate) fn routes(
 ) -> Router {
     Router::new()
         .route("/permission-policy", get(get_policy).put(set))
+        .route(
+            "/permission-policy/delegated",
+            get(get_delegated).put(set_delegated),
+        )
+        .route(
+            "/permission-policy/delegated/reset-breaker",
+            post(reset_delegated_breaker),
+        )
         .route("/permission-policy/sessions/{id}", get(session))
         .with_state(Api {
             db,
@@ -128,6 +140,120 @@ async fn set(
             harnesses,
             unconfined_harnesses,
         })
+    })
+    .await
+}
+
+async fn get_delegated(
+    State(api): State<Api>,
+    who: Caller,
+) -> ApiResult<Json<DelegatedApprovalView>> {
+    run(move || {
+        api.db
+            .read(|r| {
+                let policy = delegated_approval::policy(r, &who.ws)?;
+                let editable = !api.diagnostic && approval::owner(r, &who.ws, &who.me)?;
+                let breaker = delegated_approval::breaker(r, &who.ws)?;
+                let stats = delegated_approval::stats(r, &who.ws)?;
+                let recent = delegated_approval::recent(r, &who.ws, RECENT_LEDGER_LIMIT)?;
+                Ok(DelegatedApprovalView {
+                    policy,
+                    editable,
+                    breaker,
+                    stats,
+                    recent,
+                })
+            })
+            .map_err(error)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DelegatedUpdate {
+    revision: i64,
+    enabled: bool,
+    min_confidence_pct: u8,
+    categories: DelegatedApprovalCategories,
+}
+
+async fn set_delegated(
+    State(api): State<Api>,
+    who: Caller,
+    Json(body): Json<DelegatedUpdate>,
+) -> ApiResult<Json<DelegatedApprovalView>> {
+    run(move || {
+        if api.diagnostic {
+            return Err(ApiError::Forbidden("diagnostic copy is read-only".into()));
+        }
+        if !(MIN_DELEGATED_CONFIDENCE_PCT..=MAX_DELEGATED_CONFIDENCE_PCT)
+            .contains(&body.min_confidence_pct)
+        {
+            return Err(ApiError::Invalid(vec!["min_confidence_pct".into()]));
+        }
+        let now = steve_store::now();
+        let policy = api
+            .db
+            .write(|w| {
+                delegated_approval::set_policy(
+                    w,
+                    &who.ws,
+                    &who.me,
+                    body.revision,
+                    body.enabled,
+                    body.min_confidence_pct,
+                    body.categories,
+                    now,
+                )
+            })
+            .map_err(error)?;
+        if policy.revision != body.revision {
+            ::metrics::counter!(
+                "steve_delegated_approval_policy_updates_total",
+                "enabled" => if policy.enabled { "true" } else { "false" },
+            )
+            .increment(1);
+        }
+        api.db
+            .read(|r| {
+                Ok(DelegatedApprovalView {
+                    policy,
+                    editable: true,
+                    breaker: delegated_approval::breaker(r, &who.ws)?,
+                    stats: delegated_approval::stats(r, &who.ws)?,
+                    recent: delegated_approval::recent(r, &who.ws, RECENT_LEDGER_LIMIT)?,
+                })
+            })
+            .map_err(error)
+    })
+    .await
+}
+
+async fn reset_delegated_breaker(
+    State(api): State<Api>,
+    who: Caller,
+) -> ApiResult<Json<DelegatedApprovalView>> {
+    run(move || {
+        if api.diagnostic {
+            return Err(ApiError::Forbidden("diagnostic copy is read-only".into()));
+        }
+        let now = steve_store::now();
+        let breaker = api
+            .db
+            .write(|w| delegated_approval::reset_breaker(w, &who.ws, &who.me, now))
+            .map_err(error)?;
+        api.db
+            .read(|r| {
+                Ok(DelegatedApprovalView {
+                    policy: delegated_approval::policy(r, &who.ws)?,
+                    editable: true,
+                    breaker,
+                    stats: delegated_approval::stats(r, &who.ws)?,
+                    recent: delegated_approval::recent(r, &who.ws, RECENT_LEDGER_LIMIT)?,
+                })
+            })
+            .map_err(error)
     })
     .await
 }

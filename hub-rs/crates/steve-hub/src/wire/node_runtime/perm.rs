@@ -505,6 +505,14 @@ impl NodeRuntime {
             if !changed {
                 return Err(conflict("the decision changed while answering it"));
             }
+            if let Some(del) = answer.delegated {
+                steve_store::delegated_approval::commit_settlement_in(
+                    tx,
+                    &card.workspace_id,
+                    del.category,
+                    del.record,
+                )?;
+            }
             Ok((true, true))
         })?;
         if queued {

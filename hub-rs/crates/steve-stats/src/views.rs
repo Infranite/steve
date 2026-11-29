@@ -116,6 +116,7 @@ fn source_label(key: &str) -> Option<String> {
         "extract" => steve_i18n::t!("stats.label.extract"),
         "compose" => steve_i18n::t!("stats.label.compose"),
         "judge" => steve_i18n::t!("stats.label.judge"),
+        "delegated_approval" => steve_i18n::t!("stats.label.delegated_approval"),
         "mail" => steve_i18n::t!("stats.label.mail"),
         "disclosure" => steve_i18n::t!("stats.label.disclosure"),
         "intent" => steve_i18n::t!("stats.label.intent"),

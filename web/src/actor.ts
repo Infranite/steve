@@ -32,6 +32,7 @@ export type ActorResolveContext = {
   names?: Record<string, string>
   fallbackName?: string
   systemName?: string
+  delegatedApprovalName?: string
 }
 
 const SAFE_URL = /^(https?:\/\/|\/|data:image\/)/i
@@ -135,6 +136,14 @@ export function resolveActor(rawId: string | null | undefined, ctx: ActorResolve
   }
   if (id === "agent") {
     return { kind: "bot", id: "agent", botId: null, name: "Agent" }
+  }
+  if (id === "steve:delegated_approval") {
+    return {
+      kind: "system",
+      id,
+      seed: id,
+      name: ctx.names?.[id] || ctx.delegatedApprovalName || systemLabel,
+    }
   }
   return { kind: "system", id, name: ctx.names?.[id] || ctx.fallbackName || id }
 }

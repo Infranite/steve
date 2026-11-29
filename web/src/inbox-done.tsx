@@ -91,7 +91,7 @@ export function InboxDone() {
   const [loading, setLoading] = useState(false)
   const raw = done().sort((a, b) => b.at - a.at)
   const sysName = t("common:actor.kind.system")
-  const ctx = { me: st.me, members: st.members, bots: st.bots, systemName: sysName }
+  const ctx = { me: st.me, members: st.members, bots: st.bots, systemName: sysName, delegatedApprovalName: t("common:actor.delegatedApproval") }
   const resolved = raw.map((d) => {
     const who = whoOf(d)
     const rawId = who === "lapsed" ? "system" : who === "steve" ? "steve" : (d.resolvedBy ?? "me")

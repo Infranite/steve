@@ -201,6 +201,31 @@ pub(crate) enum To {
     },
 }
 
+fn settle_answer_in(
+    w: &mut steve_store::W<'_>,
+    decision: &Decision,
+    cx: &steve_modules::decisions::DecisionCx<'_>,
+    result: Value,
+    change: DecisionChange,
+    undo: Option<DecisionUndo>,
+    delegated: Option<crate::DelegatedPermissionSettlement<'_>>,
+) -> Result<()> {
+    if change == DecisionChange::Resolve {
+        steve_modules::decisions::complete_answer(w, decision, cx, &result, undo.as_ref())?;
+        if let Some(del) = delegated {
+            steve_store::delegated_approval::commit_settlement_in(
+                w,
+                &decision.workspace_id,
+                del.category,
+                del.record,
+            )?;
+        }
+    } else if !steve_store::DecisionRows(w).apply(decision, change, &result, None)? {
+        return Err(msg(steve_i18n::t!("core.decision.handled")));
+    }
+    Ok(())
+}
+
 fn settle_answer(
     w: &mut steve_store::W<'_>,
     decision: &Decision,
@@ -209,12 +234,7 @@ fn settle_answer(
     change: DecisionChange,
     undo: Option<DecisionUndo>,
 ) -> Result<()> {
-    if change == DecisionChange::Resolve {
-        steve_modules::decisions::complete_answer(w, decision, cx, &result, undo.as_ref())?;
-    } else if !steve_store::DecisionRows(w).apply(decision, change, &result, None)? {
-        return Err(msg(steve_i18n::t!("core.decision.handled")));
-    }
-    Ok(())
+    settle_answer_in(w, decision, cx, result, change, undo, None)
 }
 
 /// The bot that develops Steve itself, as `seed` makes it beside Steve's own source (a `NewBot` as JSON).
@@ -231,6 +251,25 @@ pub enum DecisionCommand {
     Resolve { choice: String, text: String },
     Dismiss,
     Undo,
+}
+
+fn validate_decision_choice(d: &Decision, choice: &str) -> Result<()> {
+    if (d.kind != "ask"
+        || d.subject_type == steve_types::NO_EXECUTOR
+        || d.subject_type == crate::workflow_run::WF_RUN_SUBJECT)
+        && !d.options.is_empty()
+        && !d.options.iter().any(|option| {
+            let code = if d.subject_type == "tool_call" {
+                option.split('|').next().unwrap_or(option)
+            } else {
+                option
+            };
+            code == choice
+        })
+    {
+        return Err(steve_modules::ApiError::invalid("choice").into());
+    }
+    Ok(())
 }
 
 impl Core {
@@ -537,26 +576,117 @@ impl Core {
         }
         match command {
             DecisionCommand::Resolve { choice, text } => {
-                if (d.kind != "ask"
-                    || d.subject_type == steve_types::NO_EXECUTOR
-                    || d.subject_type == crate::workflow_run::WF_RUN_SUBJECT)
-                    && !d.options.is_empty()
-                    && !d.options.iter().any(|option| {
-                        let code = if d.subject_type == "tool_call" {
-                            option.split('|').next().unwrap_or(option)
-                        } else {
-                            option
-                        };
-                        code == choice
-                    })
-                {
-                    return Err(steve_modules::ApiError::invalid("choice").into());
-                }
+                validate_decision_choice(&d, &choice)?;
                 self.resolve_at(id, revision, &choice, &text, &caller.me)
             }
             DecisionCommand::Dismiss => self.tx().dismiss_decision_at(id, revision, &caller.me),
             DecisionCommand::Undo => self.tx().undo_decision_at(id, revision, &caller.me),
         }
+    }
+
+    /// Settles an open owner decision on behalf of「替我审批」using the dedicated system actor,
+    /// atomically re-checking live policy/breaker/threshold/red-lines and committing the ledger entry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_delegated_decision(
+        &self,
+        ws: &str,
+        id: &str,
+        revision: i64,
+        category: steve_types::DelegatedApprovalCategory,
+        choice: &str,
+        text: Option<&str>,
+        record: &steve_types::DelegatedApprovalRecord,
+    ) -> Result<Decision> {
+        let store = self.store();
+        let d = store
+            .decision(id)?
+            .filter(|d| d.workspace_id == ws)
+            .ok_or_else(|| steve_modules::ApiError::not_found("决定"))?;
+        if d.status != steve_types::DecisionStatus::Open || d.revision != revision {
+            return Err(CoreError::Status(
+                409,
+                steve_i18n::t!("core.decision.handled"),
+            ));
+        }
+        if crate::delegated_approval::classify_decision(&d)
+            != crate::delegated_approval::CandidateClassification::Eligible(category)
+        {
+            return Err(CoreError::Status(
+                400,
+                format!(
+                    "unsupported delegated decision: {}/{}",
+                    d.kind, d.subject_type
+                ),
+            ));
+        }
+        if category == steve_types::DelegatedApprovalCategory::Action && choice != "no" {
+            return Err(CoreError::Status(
+                400,
+                "delegated approval never approves action cards".into(),
+            ));
+        }
+        let item = d
+            .item_id
+            .as_deref()
+            .and_then(|iid| store.item(iid).ok().flatten());
+        let item_goal = d
+            .item_id
+            .as_deref()
+            .and_then(|iid| store.goal(iid).ok().filter(|s| !s.is_empty()));
+        let (active, runtime_request) = store.store().read(|r| {
+            let active = steve_store::delegated_approval::is_active_for(
+                r,
+                ws,
+                category,
+                record.confidence_pct,
+            )?;
+            let runtime_request = if category == steve_types::DelegatedApprovalCategory::ToolCall {
+                steve_store::delegated_approval::permission_request(r, id)?
+            } else {
+                None
+            };
+            Ok::<_, steve_store::StoreError>((active, runtime_request))
+        })?;
+        if !active {
+            return Err(CoreError::Status(
+                409,
+                "delegated approval policy changed or breaker tripped".into(),
+            ));
+        }
+        if let crate::delegated_approval::RedLineCheck::Blocked { rule_code, reason } =
+            crate::delegated_approval::check_red_lines(
+                category,
+                &d,
+                &crate::delegated_approval::RedLineInput {
+                    item: item.as_ref(),
+                    item_goal: item_goal.as_deref(),
+                    runtime_request: runtime_request.as_ref(),
+                },
+            )
+        {
+            return Err(CoreError::Status(
+                400,
+                format!("delegated approval red-line blocked ({rule_code}): {reason}"),
+            ));
+        }
+        validate_decision_choice(&d, choice)?;
+        let text = text.unwrap_or("");
+        let delegated = crate::DelegatedPermissionSettlement { category, record };
+        self.resolve_at_with_delegated(
+            id,
+            revision,
+            choice,
+            text,
+            steve_types::DELEGATED_APPROVAL_ACTOR,
+            Some(delegated),
+        )
+        .map_err(|err| match err {
+            CoreError::Msg(m) if m == steve_i18n::t!("core.decision.handled") => {
+                CoreError::Status(409, m)
+            }
+            CoreError::Store(steve_store::StoreError::Conflict(m)) => CoreError::Status(409, m),
+            other => other,
+        })
     }
 
     pub fn resolve(&self, id: &str, choice: &str, text: &str, actor: &str) -> Result<Decision> {
@@ -575,6 +705,18 @@ impl Core {
         text: &str,
         actor: &str,
     ) -> Result<Decision> {
+        self.resolve_at_with_delegated(id, revision, choice, text, actor, None)
+    }
+
+    fn resolve_at_with_delegated(
+        &self,
+        id: &str,
+        revision: i64,
+        choice: &str,
+        text: &str,
+        actor: &str,
+        delegated: Option<crate::DelegatedPermissionSettlement<'_>>,
+    ) -> Result<Decision> {
         /* an acceptance (or a release, or a failure's choice about the result) decides on an
          * item's result: on a Node, on what its Node says now. The gathering is one or two git
          * reads on the Node and the answer waits for it, so only those wait: a permission card
@@ -586,7 +728,8 @@ impl Core {
         {
             self.git_before(item);
         }
-        self.tx().resolve_at(id, revision, choice, text, actor)
+        self.tx()
+            .resolve_at_with_delegated(id, revision, choice, text, actor, delegated)
     }
     pub fn undo_decision(&self, id: &str, actor: &str) -> Result<Decision> {
         let d = self
@@ -4316,7 +4459,8 @@ impl Tx<'_> {
         Ok(())
     }
 
-    fn settle_conversation_answer(
+    #[allow(clippy::too_many_arguments)]
+    fn settle_conversation_answer_in(
         &mut self,
         d: &Decision,
         cx: &steve_modules::decisions::DecisionCx<'_>,
@@ -4324,27 +4468,29 @@ impl Tx<'_> {
         result: Value,
         line: &str,
         prompt: &str,
+        delegated: Option<crate::DelegatedPermissionSettlement<'_>>,
     ) -> Result<()> {
         let To::Decision { live, item } = to;
         let store = self.db().store().clone();
-        let wake = store.write::<_, CoreError>(|w| {
+        let (wake, expired) = store.write::<_, CoreError>(|w| {
             if let Some(steve_store::DecisionSource::TurnInput { attempt, .. }) = &d.source_revision
                 && let Some(session) = &d.session_id
                 && let Some(turn) = store.sessions().turn_of_attempt(attempt)?
                 && (live.as_ref() != Some(session)
                     || store.sessions().latest_turn(session)?.as_ref() != Some(&turn))
             {
-                settle_answer(
+                settle_answer_in(
                     w,
                     d,
                     cx,
                     json!({"reason": "turn_scope_changed"}),
                     DecisionChange::Expire,
                     None,
+                    None,
                 )?;
-                return Ok(ConversationWake::None);
+                return Ok((ConversationWake::None, true));
             }
-            settle_answer(w, d, cx, result, DecisionChange::Resolve, None)?;
+            settle_answer_in(w, d, cx, result, DecisionChange::Resolve, None, delegated)?;
             if let Some(item) = item {
                 self.answer_line(item, cx.actor, line, d.session_id.as_deref())?;
                 if d.kind == "accept" && cx.choice == "rework" {
@@ -4355,8 +4501,14 @@ impl Tx<'_> {
                     )?;
                 }
             }
-            self.stage_conversation_reply(w, to, prompt)
+            Ok((self.stage_conversation_reply(w, to, prompt)?, false))
         })?;
+        if expired && delegated.is_some() {
+            return Err(CoreError::Status(
+                409,
+                steve_i18n::t!("core.decision.handled"),
+            ));
+        }
         self.wake_conversation(wake, prompt)
     }
 
@@ -4379,6 +4531,18 @@ impl Tx<'_> {
         text: &str,
         actor: &str,
     ) -> Result<Decision> {
+        self.resolve_at_with_delegated(id, revision, choice, text, actor, None)
+    }
+
+    fn resolve_at_with_delegated(
+        &mut self,
+        id: &str,
+        revision: i64,
+        choice: &str,
+        text: &str,
+        actor: &str,
+        delegated: Option<crate::DelegatedPermissionSettlement<'_>>,
+    ) -> Result<Decision> {
         let db = self.db();
         let d = db
             .decision(id)?
@@ -4390,17 +4554,19 @@ impl Tx<'_> {
             choice,
             text,
         };
-        if db
-            .store()
-            .read(|r| steve_modules::decisions::replay(r, &d, revision, actor, choice, text))?
+        if delegated.is_none()
+            && db
+                .store()
+                .read(|r| steve_modules::decisions::replay(r, &d, revision, actor, choice, text))?
         {
             return Ok(d);
         }
         if d.subject_type == "tool_call" {
-            return self.settle_permission(
+            return self.settle_permission_with_delegated(
                 &d,
                 crate::PermissionAction::Resolve { choice, text },
                 actor,
+                delegated,
             );
         }
         if d.kind == "ask" && d.subject_type == steve_types::NO_EXECUTOR {
@@ -4420,7 +4586,9 @@ impl Tx<'_> {
         }
         let store = db.store().clone();
         let settle = |result, status, undo| {
-            store.write::<_, CoreError>(|w| settle_answer(w, &d, &cx, result, status, undo))
+            store.write::<_, CoreError>(|w| {
+                settle_answer_in(w, &d, &cx, result, status, undo, delegated)
+            })
         };
         if let Some(steve_store::DecisionSource::Delivery { cycle, revision }) = &d.source_revision
             && let Some(item_id) = &d.item_id
@@ -4430,11 +4598,23 @@ impl Tx<'_> {
                     && i.closing.as_ref().and_then(|c| c.decision.as_deref()) == Some(id)
             })
         {
-            settle(
-                json!({"reason": "delivery_scope_changed"}),
-                DecisionChange::Expire,
-                None,
-            )?;
+            store.write::<_, CoreError>(|w| {
+                settle_answer_in(
+                    w,
+                    &d,
+                    &cx,
+                    json!({"reason": "delivery_scope_changed"}),
+                    DecisionChange::Expire,
+                    None,
+                    None,
+                )
+            })?;
+            if delegated.is_some() {
+                return Err(CoreError::Status(
+                    409,
+                    steve_i18n::t!("core.decision.handled"),
+                ));
+            }
             return db
                 .decision(id)?
                 .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")));
@@ -4452,7 +4632,7 @@ impl Tx<'_> {
             .flatten()
             .is_none()
         {
-            return self.resolve_detached(&d, &cx, s);
+            return self.resolve_detached_with_delegated(&d, &cx, s, delegated);
         }
         let sid = s.as_ref().map(|s| s.id.clone());
         let to = To::Decision {
@@ -4656,8 +4836,18 @@ impl Tx<'_> {
                 let i = iid()?;
                 let before = self.item(&i)?;
                 let db = self.db().clone();
+                let is_delegated = actor == steve_types::DELEGATED_APPROVAL_ACTOR;
+                let (close_policy, evidence, tl_label) = if is_delegated {
+                    (
+                        crate::cycle::ClosePolicy::Delegated,
+                        "替我审批验收通过",
+                        "替我审批验收通过",
+                    )
+                } else {
+                    (crate::cycle::ClosePolicy::Human, "你验收通过", "验收通过")
+                };
                 let record = |w: &mut steve_store::W<'_>, _: &Item| {
-                    settle_answer(
+                    settle_answer_in(
                         w,
                         &d,
                         &cx,
@@ -4666,24 +4856,20 @@ impl Tx<'_> {
                         Some(DecisionUndo::RestorePlan {
                             plan: before.plan.clone(),
                         }),
+                        delegated,
                     )?;
-                    db.timeline_add(&i, actor, "me", "验收通过", None)?;
+                    db.timeline_add(&i, actor, "me", tl_label, None)?;
                     Ok(())
                 };
                 if before.phase == crate::cycle::CLOSING {
-                    self.accept_delivery_in(
-                        &i,
-                        crate::cycle::ClosePolicy::Human,
-                        Some("你验收通过"),
-                        record,
-                    )?;
+                    self.accept_delivery_in(&i, close_policy, Some(evidence), record)?;
                 } else {
                     store.write(|w| record(w, &before))?;
                 }
                 return reget(self);
             }
             ("accept", _) => {
-                self.settle_conversation_answer(
+                self.settle_conversation_answer_in(
                     &d,
                     &cx,
                     &to,
@@ -4693,6 +4879,7 @@ impl Tx<'_> {
                         "验收没有通过，返工意见：{}\n改完再用 steve_deliver 交付。",
                         or(text, "请再检查一遍")
                     ),
+                    delegated,
                 )?;
             }
             ("ask", _) => {
@@ -4708,21 +4895,31 @@ impl Tx<'_> {
                 } else {
                     None
                 };
-                let line = format!("回答：{answer}");
-                let prompt = format!("用户的回答：{answer}");
+                let is_delegated = actor == steve_types::DELEGATED_APPROVAL_ACTOR;
+                let line = if is_delegated {
+                    format!("替我审批回答：{answer}")
+                } else {
+                    format!("回答：{answer}")
+                };
+                let prompt = if is_delegated {
+                    format!("替我审批的回答：{answer}")
+                } else {
+                    format!("用户的回答：{answer}")
+                };
                 if let Some(p) = attach {
                     let last = match &s {
                         Some(s) => js_head(&self.last_agent_text(&s.id)?, 600).to_string(),
                         None => String::new(),
                     };
                     store.write::<_, CoreError>(|w| {
-                        settle_answer(
+                        settle_answer_in(
                             w,
                             &d,
                             &cx,
                             json!({"answer": answer}),
                             DecisionChange::Resolve,
                             None,
+                            delegated,
                         )?;
                         self.answer_line(&i, actor, &line, d.session_id.as_deref())?;
                         self.db().item_patch(
@@ -4748,13 +4945,14 @@ impl Tx<'_> {
                     }
                     self.start_or_fail(&i, Some(&format!("用户把这个事项关联到了项目 {}。上一个会话的最后进展：{last}\n在这个项目里继续。", p.name)), None)?;
                 } else {
-                    self.settle_conversation_answer(
+                    self.settle_conversation_answer_in(
                         &d,
                         &cx,
                         &to,
                         json!({"answer": answer}),
                         &line,
                         &prompt,
+                        delegated,
                     )?;
                 }
             }
@@ -4797,24 +4995,34 @@ impl Tx<'_> {
             }
             ("approve", _) => {
                 let yes = choice == "yes";
+                let is_delegated = actor == steve_types::DELEGATED_APPROVAL_ACTOR;
                 let said = match (yes, text) {
                     (_, "") => d.question.clone(),
                     (true, t) => format!("{}。补充：{t}", d.question),
                     (false, t) => format!("{}。原因：{t}", d.question),
                 };
-                let line = format!("{}{said}", if yes { "批准：" } else { "拒绝：" });
+                let line = if yes {
+                    format!("批准：{said}")
+                } else if is_delegated {
+                    format!("替我审批拒绝：{said}")
+                } else {
+                    format!("拒绝：{said}")
+                };
                 let prompt = if yes {
                     format!("用户批准了：{said}")
+                } else if is_delegated {
+                    format!("替我审批拒绝了：{said}。不要执行这个操作。")
                 } else {
                     format!("用户拒绝了：{said}。不要执行这个操作。")
                 };
-                self.settle_conversation_answer(
+                self.settle_conversation_answer_in(
                     &d,
                     &cx,
                     &to,
                     json!({"approved": yes, "text": text}),
                     &line,
                     &prompt,
+                    delegated,
                 )?;
             }
             ("propose", _) => {
@@ -4991,13 +5199,14 @@ impl Tx<'_> {
                             "请继续。完成后用 steve_deliver 交付；需要决定时用 steve_ask。",
                         );
                         let wake = store.write::<_, CoreError>(|w| {
-                            settle_answer(
+                            settle_answer_in(
                                 w,
                                 &d,
                                 &cx,
                                 json!({"choice": choice, "text": text}),
                                 DecisionChange::Resolve,
                                 None,
+                                delegated,
                             )?;
                             recover_quiet(self.db(), &i);
                             self.stage_conversation_reply(w, &to, prompt)
@@ -5199,20 +5408,26 @@ impl Tx<'_> {
                     // the stall card (crate::stall): give the item up
                     "drop" => {
                         let db = self.db().clone();
+                        let stop_reason = if actor == steve_types::DELEGATED_APPROVAL_ACTOR {
+                            "替我审批放弃了"
+                        } else {
+                            "你放弃了"
+                        };
                         let cancels = self.stage_cycle_stop_in(
                             &i,
                             crate::cycle::CloseKind::Cancel,
                             actor,
-                            "你放弃了",
+                            stop_reason,
                             None,
                             |w, item| {
-                                settle_answer(
+                                settle_answer_in(
                                     w,
                                     &d,
                                     &cx,
                                     json!({"choice": choice}),
                                     DecisionChange::Resolve,
                                     None,
+                                    delegated,
                                 )?;
                                 db.audit(actor, "item.drop", &i, &json!({}), &item.workspace_id)?;
                                 db.timeline_add(&i, actor, "me", ItemAction::Drop.label(), None)
@@ -5245,19 +5460,21 @@ impl Tx<'_> {
     /// A decision with no item: the session never had one (forked, imported then continued) or the item was
     /// deleted since. Every kind is answered straight to its session, woken up if it had ended; nothing
     /// item-shaped is touched.
-    fn resolve_detached(
+    fn resolve_detached_with_delegated(
         &mut self,
         d: &Decision,
         cx: &steve_modules::decisions::DecisionCx,
         s: Option<Session>,
+        delegated: Option<crate::DelegatedPermissionSettlement<'_>>,
     ) -> Result<Decision> {
         let id = d.id.as_str();
         let steve_modules::decisions::DecisionCx {
             choice,
-            actor: _,
+            actor,
             text,
             ..
         } = *cx;
+        let is_delegated = actor == steve_types::DELEGATED_APPROVAL_ACTOR;
         let db = self.db().clone();
         let with = |x: &str, pre: &str| {
             if text.is_empty() {
@@ -5283,8 +5500,16 @@ impl Tx<'_> {
                 (
                     json!({"answer": answer}),
                     DecisionChange::Resolve,
-                    Some(format!("你回答了：{}", js_head(answer, 200))),
-                    Some(format!("用户的回答：{answer}")),
+                    Some(if is_delegated {
+                        format!("替我审批回答了：{}", js_head(answer, 200))
+                    } else {
+                        format!("你回答了：{}", js_head(answer, 200))
+                    }),
+                    Some(if is_delegated {
+                        format!("替我审批的回答：{answer}")
+                    } else {
+                        format!("用户的回答：{answer}")
+                    }),
                     false,
                 )
             }
@@ -5307,21 +5532,31 @@ impl Tx<'_> {
                 let yes = choice == "yes";
                 let note = format!(
                     "{}{}",
-                    if yes {
-                        "你批准了："
-                    } else {
-                        "你拒绝了："
+                    match (is_delegated, yes) {
+                        (true, true) => "替我审批批准了：",
+                        (true, false) => "替我审批拒绝了：",
+                        (false, true) => "你批准了：",
+                        (false, false) => "你拒绝了：",
                     },
                     d.question
                 );
-                let m = if yes {
-                    format!("用户批准了：{}{}", d.question, with(text, "。补充："))
-                } else {
-                    format!(
+                let m = match (is_delegated, yes) {
+                    (true, true) => {
+                        format!("替我审批批准了：{}{}", d.question, with(text, "。补充："))
+                    }
+                    (true, false) => format!(
+                        "替我审批拒绝了：{}{}。不要执行这个操作。",
+                        d.question,
+                        with(text, "。原因：")
+                    ),
+                    (false, true) => {
+                        format!("用户批准了：{}{}", d.question, with(text, "。补充："))
+                    }
+                    (false, false) => format!(
                         "用户拒绝了：{}{}。不要执行这个操作。",
                         d.question,
                         with(text, "。原因：")
-                    )
+                    ),
                 };
                 (
                     json!({"approved": yes, "text": text}),
@@ -5334,8 +5569,16 @@ impl Tx<'_> {
             ("accept", _) if choice == "pass" => (
                 json!({"choice": "pass"}),
                 DecisionChange::Resolve,
-                Some("你验收通过了".into()),
-                Some("验收通过。".into()),
+                Some(if is_delegated {
+                    "替我审批验收通过了".into()
+                } else {
+                    "你验收通过了".into()
+                }),
+                Some(if is_delegated {
+                    "替我审批验收通过。".into()
+                } else {
+                    "验收通过。".into()
+                }),
                 false,
             ),
             ("accept", _) => (
@@ -5363,8 +5606,14 @@ impl Tx<'_> {
                 false,
             ),
         };
+        if change != DecisionChange::Resolve && delegated.is_some() {
+            return Err(CoreError::Status(
+                409,
+                steve_i18n::t!("core.decision.handled"),
+            ));
+        }
         let flush_sid = db.store().write::<_, CoreError>(|w| {
-            settle_answer(w, d, cx, result, change, None)?;
+            settle_answer_in(w, d, cx, result, change, None, delegated)?;
             if let Some(s) = &s {
                 if let Some(m) = note_msg.as_deref() {
                     db.event_add(&s.id, "system", json!({"text": m}))?;
@@ -5521,13 +5770,25 @@ impl Tx<'_> {
         action: crate::PermissionAction<'_>,
         actor: &str,
     ) -> Result<Decision> {
+        self.settle_permission_with_delegated(d, action, actor, None)
+    }
+
+    fn settle_permission_with_delegated(
+        &mut self,
+        d: &Decision,
+        action: crate::PermissionAction<'_>,
+        actor: &str,
+        delegated: Option<crate::DelegatedPermissionSettlement<'_>>,
+    ) -> Result<Decision> {
         use crate::{PermissionAction, PermissionAnswer};
         let id = &d.id;
+        let is_delegated = delegated.is_some();
         let answer = PermissionAnswer {
             decision_id: id,
             revision: d.revision,
             actor,
             action,
+            delegated,
         };
         let outcome = self.rt().answer_permission(answer)?;
         let store = self.db().store().clone();
@@ -5547,6 +5808,14 @@ impl Tx<'_> {
                             &json!({"optionId": answer.option()}),
                             None,
                         )?;
+                        if let Some(del) = delegated {
+                            steve_store::delegated_approval::commit_settlement_in(
+                                w,
+                                &d.workspace_id,
+                                del.category,
+                                del.record,
+                            )?;
+                        }
                     }
                     (_, PermissionAction::Dismiss) => {
                         if rows.apply_by(
@@ -5570,6 +5839,12 @@ impl Tx<'_> {
             })?;
         }
         if outcome == Answered::Gone && matches!(action, PermissionAction::Resolve { .. }) {
+            if is_delegated {
+                return Err(CoreError::Status(
+                    409,
+                    steve_i18n::t!("core.decision.handled"),
+                ));
+            }
             let live = d.session_id.clone().filter(|sid| {
                 self.db()
                     .session(sid)

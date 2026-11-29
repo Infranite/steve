@@ -267,6 +267,43 @@ export default {
       "allowed": "Allowed",
       "rejected": "Rejected",
       "unknown": "Unknown"
+    },
+    "delegated": {
+      "title": "Delegated approval",
+      "subtitle": "Layer 2 reviewer behind native harness permissions: evaluates open owner decision cards once unless blocked by hard red lines.",
+      "toggleLabel": "Enable delegated approval",
+      "toggleDesc": "Keeps Layer 1 harness permission modes intact; reviews only selected card categories that still reach your inbox and fails closed on uncertainty.",
+      "ownerOnly": "Only the workspace owner can configure delegated approval or reset the circuit breaker.",
+      "statusOn": "Active",
+      "statusOff": "Off",
+      "statusTripped": "Breaker tripped",
+      "thresholdLabel": "Minimum confidence threshold",
+      "thresholdOption": "{{pct}}%",
+      "thresholdHint": "Lower confidence escalates to the owner instead of guessing.",
+      "categoriesLabel": "Eligible decision categories",
+      "categories": {
+        "tool_call": { "name": "Tool permission requests", "desc": "Structured read-only/search permission cards reaching Steve (Read, Search, allowlisted read-only commands, and read-only Steve search tools; writes, deletes, moves, network fetches, and external tools always escalate)." },
+        "question": { "name": "Agent questions", "desc": "Clarification prompts only when the owner's item goal explicitly determines a non-design answer (multi-option/design choices, missing goal context, and owner login/QR/OTP actions always escalate)." },
+        "action": { "name": "Action approvals", "desc": "Disabled by default and never auto-approved; even when enabled, Layer 2 may only reject clearly unauthorized requests or escalate to the owner." },
+        "stall": { "name": "Stall recovery", "desc": "Decide continue or drop once an interrupted turn is confirmed stopped." },
+        "acceptance": { "name": "Auto acceptance", "desc": "Review pass vs. rework only when all non-baseline checks pass and no steps remain unfinished; delegated passes are recorded as delegated approval (delegated), not personal owner acceptance." }
+      },
+      "redLinesTitle": "Non-overridable hard red lines",
+      "redLinesSummary": "Action approvals, non-read-only tool actions, multi-option or design questions, missing item goal, owner login/QR/OTP verification, protected .steve or credential paths, destructive or over-length commands, external sends/deploys/charges/permission changes, and deliveries missing or failing checks are always escalated to the owner.",
+      "breakerTitle": "Paused by consecutive-error circuit breaker ({{errors}}/{{limit}})",
+      "breakerDesc": "Automatic reviews are paused and open cards remain for the owner. Check model health, then reset manually. {{error}}",
+      "resetBreaker": "Reset breaker",
+      "statsSummary": "Approved {{approved}} · Rejected {{rejected}} · Escalated {{escalated}} · Red-line blocked {{blocked}} · Errors {{errors}}",
+      "recentTitle": "Recent review ledger",
+      "recentEmpty": "No delegated approval evaluations recorded yet.",
+      "confidence": "{{pct}}% confidence",
+      "outcomes": {
+        "approved": "Approved",
+        "rejected": "Rejected",
+        "escalated": "Escalated",
+        "blocked_red_line": "Red-line blocked",
+        "error": "Error"
+      }
     }
   },
 

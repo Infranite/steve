@@ -104,5 +104,6 @@ export default {
     kind: { person: "人", bot: "Bot", system: "系统", org: "组织", team: "团队" },
     hover: "{{name}} · {{kind}}",
     disambiguated: "{{name}}（{{extra}}）",
+    delegatedApproval: "替我审批",
   },
 }

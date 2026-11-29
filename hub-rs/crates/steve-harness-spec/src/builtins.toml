@@ -408,6 +408,10 @@ self_read_only = false
 nested_sandbox = true
 state = {"env" = "KIMI_CODE_HOME", "default" = ".kimi-code", "import" = ["config.toml", "tui.toml"], "extra_dirs" = [".kimi"]}
 brand_mark = "moonshot"
+# Verified against Kimi Code CLI v2.8.1 (`kimi acp` `session/new` + `agent-core-v2` policy chain):
+# `yolo` ("Ask When Needed") runs YoloModeApprove after dangerous-command/sensitive-file/.git-control
+# asks, whereas `auto` ("Never Ask") skips dangerous-command checks and denies AskUserQuestion.
+native_approval = "ask_owner"
 modes = {"plan" = "plan", "ask" = "default", "accept_edits" = "", "auto" = "yolo", "full_access" = "auto"}
 blind_set_mode = false
 native_execution = false

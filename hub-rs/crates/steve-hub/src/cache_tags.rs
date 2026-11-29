@@ -65,7 +65,8 @@ pub fn tags(event: &BusEvent) -> Tags {
                 | AutomationEvent::Calendar { .. } => {}
             },
             DomainEvent::Autonomy(event) => match event {
-                AutonomyEvent::ApprovalPolicy { .. } => {}
+                AutonomyEvent::ApprovalPolicy { .. }
+                | AutonomyEvent::DelegatedApprovalPolicy { .. } => {}
             },
             DomainEvent::Knowledge(event) => match event {
                 KnowledgeEvent::Kb { .. } => {}

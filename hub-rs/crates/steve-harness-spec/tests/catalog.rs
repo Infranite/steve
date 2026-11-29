@@ -128,6 +128,11 @@ fn the_catalog_preserves_the_pre_extraction_registry() {
             entry["properties"]["self_read_only"] = json!(false);
             entry["properties"]["nested_sandbox"] = json!(true);
         }
+        // ST-241 enables native approval on Kimi Code (verified against Kimi CLI v2.8.1:
+        // `yolo` = Ask When Needed, `auto` = Never Ask).
+        if id == "kimi-code" {
+            entry["properties"]["native_approval"] = json!("ask_owner");
+        }
         entry["env"]
             .as_array_mut()
             .unwrap()
@@ -335,12 +340,15 @@ fn ignored_mode_keys_are_available_to_caller_diagnostics() {
 
 #[test]
 fn only_declared_native_approval_modes_are_offered() {
+    use steve_node_api::PermissionMode;
+
     let native = [
         ("claude-code", "auto"),
         ("codex", "agent"),
         ("goose", "smart_approve"),
         ("mistral-vibe", "smart-approve"),
         ("antigravity", "auto"),
+        ("kimi-code", "yolo"),
     ];
     for builtin in builtins() {
         let want = native.iter().find(|(id, _)| *id == builtin.id);
@@ -352,7 +360,6 @@ fn only_declared_native_approval_modes_are_offered() {
             builtin.id
         );
         if let Some((_, id)) = want {
-            use steve_node_api::PermissionMode;
             let offered = [id.to_string(), props.modes.full_access.clone()];
             assert_eq!(
                 props
@@ -412,10 +419,51 @@ fn only_declared_native_approval_modes_are_offered() {
         Some("--dangerously-skip-permissions")
     );
     assert_eq!(
+        builtin("kimi-code")
+            .unwrap()
+            .properties
+            .full_access_mode()
+            .as_deref(),
+        Some("auto")
+    );
+    assert_eq!(
+        builtin("pi")
+            .unwrap()
+            .properties
+            .full_access_mode()
+            .as_deref(),
+        Some("full_access")
+    );
+    assert_eq!(
         builtin("opencode").unwrap().properties.full_access_mode(),
         None
     );
     assert_eq!(builtin("kilo").unwrap().properties.full_access_mode(), None);
+}
+
+#[test]
+fn kimi_permission_declarations_match_contract() {
+    let kimi = builtin("kimi-code").unwrap();
+    assert_eq!(
+        kimi.properties.native_approval(),
+        Some(NativeApprovalFallback::AskOwner)
+    );
+    assert_eq!(kimi.properties.auto_mode_id().as_deref(), Some("yolo"));
+    assert_eq!(kimi.properties.full_access_mode().as_deref(), Some("auto"));
+
+    let pi = builtin("pi").unwrap();
+    assert!(pi.properties.native_execution);
+    assert_eq!(
+        pi.properties.permission_policy,
+        PermissionPolicy::FullAccessOnly
+    );
+    assert_eq!(pi.properties.native_approval(), None);
+    assert_eq!(pi.properties.auto_mode_id(), None);
+    assert_eq!(
+        pi.properties.full_access_mode().as_deref(),
+        Some("full_access")
+    );
+    assert_eq!(pi.properties.state_settings, StateSettings::None);
 }
 
 #[test]

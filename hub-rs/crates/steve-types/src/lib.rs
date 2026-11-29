@@ -84,8 +84,12 @@ mod r#gen;
 
 pub use automation::AutomationEvent;
 pub use autonomy::{
-    ApprovalMode, ApprovalPolicy, AutonomyEvent, PermissionHarnessSupport, PermissionPolicyView,
-    SessionPermissionStatus, SessionPermissionView,
+    ApprovalMode, ApprovalPolicy, AutonomyEvent, DEFAULT_DELEGATED_CONSECUTIVE_ERRORS_LIMIT,
+    DEFAULT_DELEGATED_MIN_CONFIDENCE_PCT, DELEGATED_APPROVAL_ACTOR, DelegatedApprovalBreaker,
+    DelegatedApprovalCategories, DelegatedApprovalCategory, DelegatedApprovalOutcome,
+    DelegatedApprovalPolicy, DelegatedApprovalRecord, DelegatedApprovalStats,
+    DelegatedApprovalView, MAX_DELEGATED_CONFIDENCE_PCT, MIN_DELEGATED_CONFIDENCE_PCT,
+    PermissionHarnessSupport, PermissionPolicyView, SessionPermissionStatus, SessionPermissionView,
 };
 pub use bot_accessory::BotAccessory;
 pub use channels::ChannelsEvent;
