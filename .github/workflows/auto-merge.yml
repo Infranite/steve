@@ -10,7 +10,9 @@ name: Auto-merge
 #   repository with Contents and Pull requests read/write. Not `GITHUB_TOKEN`: a merge made with it
 #   would not start the push run on `main` that `cut` needs before it releases a commit.
 # - When AUTO_MERGE_TOKEN is unset, the job logs a notice and job summary and succeeds, leaving
-#   auto-merge off without marking the pull request red; configuring the secret enables it at once.
+#   auto-merge off without marking the pull request red. This workflow runs only on the events
+#   below, so adding the secret turns auto-merge on for pull requests opened, reopened or marked
+#   ready for review from then on; for one that is already open, re-run this job or reopen it.
 on:
   pull_request:
     branches: [main]
@@ -36,9 +38,9 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
           if [ -z "$GH_TOKEN" ]; then
-            echo "::notice title=Auto-merge skipped::AUTO_MERGE_TOKEN is not set; auto-merge stays off for $PR_URL. Configure the AUTO_MERGE_TOKEN repository secret to enable it."
+            echo "::notice title=Auto-merge skipped::AUTO_MERGE_TOKEN is not set; auto-merge stays off for $PR_URL. Add the AUTO_MERGE_TOKEN repository secret, then re-run this job or reopen the pull request to enable it."
             if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-              printf '### Auto-merge skipped\n\nRepository secret `AUTO_MERGE_TOKEN` is not configured, so auto-merge stays off for %s.\n\nTo enable auto-merge (merge commit), add a fine-grained token with **Contents** and **Pull requests** read/write permissions as the `AUTO_MERGE_TOKEN` Actions secret (see `CONTRIBUTING.md`).\n' "$PR_URL" >> "$GITHUB_STEP_SUMMARY"
+              printf '### Auto-merge skipped\n\nRepository secret `AUTO_MERGE_TOKEN` is not configured, so auto-merge stays off for %s.\n\nTo enable auto-merge (merge commit), add a fine-grained token with **Contents** and **Pull requests** read/write permissions as the `AUTO_MERGE_TOKEN` Actions secret (see `CONTRIBUTING.md`), then re-run this job or reopen the pull request: the workflow runs only when a pull request is opened, reopened or marked ready for review.\n' "$PR_URL" >> "$GITHUB_STEP_SUMMARY"
             fi
             exit 0
           fi
