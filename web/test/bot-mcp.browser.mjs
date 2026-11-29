@@ -59,6 +59,7 @@ const run = async ({ width, height, scheme }) => {
   await caps('doc')
   await page.locator('[data-steve-server]').waitFor()
   await page.locator('[data-tool-pins]').waitFor()
+  await page.locator('[data-tool-pin-count]').filter({ hasText: /8 个核心工具/ }).waitFor()
   assert.match(await page.locator('[data-tool-pin-count]').innerText(), /8 个核心工具.*0 \/ 32/)
   assert.match(await page.locator('[data-steve-server]').innerText(), /Steve · 内置[^]*总是启用/)
   await page.locator('[data-mcp-empty]').waitFor()

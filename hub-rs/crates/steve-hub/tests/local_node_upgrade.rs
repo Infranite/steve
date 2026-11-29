@@ -276,11 +276,6 @@ async fn old_zero_jobs_service_node_surfaces_updating_state_and_recovers_on_repl
         .expect("bind");
     let port = listener.local_addr().expect("addr").port();
     assert_ne!(port, 8440);
-    let service_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("reserve service port")
-        .local_addr()
-        .expect("service addr")
-        .port();
     let adapter = fake_adapter(&h).display().to_string();
     let mut vars: HashMap<String, String> = HashMap::new();
     for (k, v) in [
@@ -294,7 +289,7 @@ async fn old_zero_jobs_service_node_surfaces_updating_state_and_recovers_on_repl
         ("STEVE_VAULT_KEYSTORE", "file".into()),
         ("STEVE_FORBID_REAL_HOSTS", "1".into()),
         ("STEVE_NO_RESUME", "0".into()),
-        ("STEVE_LOCAL_NODE_PORT", service_port.to_string()),
+        ("STEVE_LOCAL_NODE_PORT", "0".into()),
         ("STEVE_BACKUP", "off".into()),
         ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
         ("CODEX_EXECUTABLE", "/usr/bin/false".into()),

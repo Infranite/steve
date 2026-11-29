@@ -113,11 +113,6 @@ async fn start() -> Env {
         .expect("bind");
     let port = listener.local_addr().expect("addr").port();
     assert_ne!(port, 8440);
-    let service_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("reserve service port")
-        .local_addr()
-        .expect("service address")
-        .port();
     let adapter = fake_adapter(&h).display().to_string();
     let mut vars: HashMap<String, String> = HashMap::new();
     for (k, v) in [
@@ -132,7 +127,7 @@ async fn start() -> Env {
         ("STEVE_FORBID_REAL_HOSTS", "1".into()),
         // Route and execute only on the isolated local Node with the fixture adapter.
         ("STEVE_NO_RESUME", "0".into()),
-        ("STEVE_LOCAL_NODE_PORT", service_port.to_string()),
+        ("STEVE_LOCAL_NODE_PORT", "0".into()),
         ("STEVE_BACKUP", "off".into()),
         ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
         ("CODEX_EXECUTABLE", "/usr/bin/false".into()),

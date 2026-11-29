@@ -15,6 +15,11 @@ use std::collections::HashMap;
 
 use super::{FakeFeishu, Shared};
 
+pub(crate) type PollGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<(u16, Value)>,
+);
+
 /// Registration state of the fake.
 #[derive(Debug, Default)]
 pub(crate) struct RegFake {
@@ -23,6 +28,8 @@ pub(crate) struct RegFake {
     /// `(status, body)` for the next polls; empty = `authorization_pending`.
     pub poll_answers: VecDeque<(u16, Value)>,
     pub poll_delay: Duration,
+    /// Optional deterministic barrier for incoming polls: fires arrival and waits for scripted reply.
+    pub poll_gates: VecDeque<PollGate>,
     /// `(brand host, form)` of every call, in order.
     pub calls: Vec<(String, HashMap<String, String>)>,
     pub seq: u64,
@@ -39,7 +46,7 @@ pub(crate) async fn handle(
         "feishu"
     };
     let action = form.get("action").cloned().unwrap_or_default();
-    let (answer, delay) = {
+    let (answer, delay, gate) = {
         let mut rt = sh.rt();
         let r = &mut rt.reg;
         r.calls.push((brand.into(), form.clone()));
@@ -47,6 +54,7 @@ pub(crate) async fn handle(
             "init" => (
                 (200, json!({"supported_auth_methods": ["client_secret"]})),
                 Duration::ZERO,
+                None,
             ),
             "begin" => {
                 r.seq += 1;
@@ -63,21 +71,40 @@ pub(crate) async fn handle(
                         }),
                     )
                 });
-                (a, Duration::ZERO)
+                (a, Duration::ZERO, None)
             }
-            "poll" => (
-                r.poll_answers
-                    .pop_front()
-                    .unwrap_or((400, json!({"error": "authorization_pending"}))),
-                r.poll_delay,
+            "poll" => {
+                if let Some(gate) = r.poll_gates.pop_front() {
+                    ((200, Value::Null), Duration::ZERO, Some(gate))
+                } else {
+                    (
+                        r.poll_answers
+                            .pop_front()
+                            .unwrap_or((400, json!({"error": "authorization_pending"}))),
+                        r.poll_delay,
+                        None,
+                    )
+                }
+            }
+            _ => (
+                (400, json!({"error": "invalid_request"})),
+                Duration::ZERO,
+                None,
             ),
-            _ => ((400, json!({"error": "invalid_request"})), Duration::ZERO),
         }
     };
-    if !delay.is_zero() {
-        // Simulated late provider reply lets cancellation win before credentials arrive.
-        tokio::time::sleep(delay).await;
-    }
+    let answer = if let Some((arrived, reply)) = gate {
+        let _ = arrived.send(());
+        reply
+            .await
+            .unwrap_or((400, json!({"error": "authorization_pending"})))
+    } else {
+        if !delay.is_zero() {
+            // Simulated late provider reply lets cancellation win before credentials arrive.
+            tokio::time::sleep(delay).await;
+        }
+        answer
+    };
     let (status, body) = answer;
     (
         StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
@@ -108,6 +135,22 @@ impl FakeFeishu {
     /// Delays every poll answer.
     pub fn reg_poll_delay(&self, d: Duration) {
         self.shared.rt().reg.poll_delay = d;
+    }
+    /// Holds the next registration poll until the test receives arrival and sends the reply.
+    pub fn reg_hold_next_poll(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<(u16, Value)>,
+    ) {
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.shared
+            .rt()
+            .reg
+            .poll_gates
+            .push_back((arrived_tx, reply_rx));
+        (arrived_rx, reply_tx)
     }
     /// `(brand, action)` of every registration call so far.
     pub fn reg_calls(&self) -> Vec<(String, String)> {
