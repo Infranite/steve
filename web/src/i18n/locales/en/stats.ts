@@ -3,10 +3,8 @@ export default {
   coverage: { not_reported: "Not reported yet", unavailable: "Usage unavailable", partial: "Partial coverage" },
   word: {
     est: "Est.",
-    estShort: "est. {{usd}}",
     estTitle: "Estimate: tokens × price table, not a bill",
     estAria: "Estimate",
-    quoteFloor: "quoted ≥{{usd}}",
     adapterQuote: "Adapter quote {{usd}}",
     adapterQuoteFloor: "Adapter quote ≥{{usd}}",
     adapterQuoteLowerBound: "Adapter quote (lower bound)",
@@ -365,12 +363,6 @@ export default {
     timeShortWait: "Agent {{agent}} · waiting on you {{wait}}",
     timeDone: "Agent {{agent}} · waiting on you {{wait}} · took {{age}}",
     timeOpen: "Agent {{agent}} · waiting on you {{wait}} · {{age}} so far",
-    sessionTitle: "This conversation: {{tokens}} tokens; cost is an estimate",
-    sessionTitleHit: "This conversation: {{tokens}} tokens, cache hit {{pct}}; cost is an estimate",
-    sessionLine_one: "This conversation {{est}} · {{count}} turn",
-    sessionLine_other: "This conversation {{est}} · {{count}} turns",
-    sessionLineNoEst_one: "This conversation {{count}} turn",
-    sessionLineNoEst_other: "This conversation {{count}} turns",
   },
   /* the event explorer (stats/events.tsx) */
   events: {

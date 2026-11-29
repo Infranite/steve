@@ -1,12 +1,11 @@
 import { SessionPermission } from "@/approval"
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { cn } from "cn"
-import { ArrowLeftIcon, ArrowRightLeftIcon, DownloadIcon, GitBranchIcon, InfoIcon, LockIcon, MoreHorizontalIcon, NetworkIcon, PackageIcon, PanelRightIcon, PencilIcon, SquareIcon, TrashIcon, WorkflowIcon, XIcon } from "lucide-react"
+import { ArrowLeftIcon, ArrowRightLeftIcon, ChevronRightIcon, DownloadIcon, GitBranchIcon, InfoIcon, LockIcon, MoreHorizontalIcon, NetworkIcon, PackageIcon, PanelRightIcon, PencilIcon, SquareIcon, TrashIcon, WorkflowIcon, XIcon } from "lucide-react"
 import { api, type RAnnotation } from "@/api"
-import { stats, type SessionTotals } from "@/api/stats"
+import { stats } from "@/api/stats"
 import type { HeroCue } from "@/bus"
 import { SessionCards } from "@/thread/decision-card"
-import { ActorAvatar } from "@/components/actor-avatar"
 import { HarnessMark } from "@/components/harness-mark"
 import { PlacementWhy } from "@/bot-dispatch"
 import { SessionIdentity } from "@/components/session-identity"
@@ -14,6 +13,7 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/componen
 import { RunningNow, type RunningTask } from "@/components/affect/running-now"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Input } from "@/components/ui/input"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -25,6 +25,8 @@ import { useT } from "@/i18n"
 import {
   COMPOSER_REF_FOCUS_DELAY_MS,
   DESKTOP_XL_BREAKPOINT_PX,
+  MUSE_MASCOT_PHONE_PX,
+  MUSE_MASCOT_PX,
   MUSE_POKE_DISMISS_MS,
   SESSION_RAIL_WIDTH_PX,
   SHEET_CLOSE_FOCUS_DELAY_MS,
@@ -40,13 +42,11 @@ import { lazyView } from "@/lazy"
 import { queueNote, QueueStrip } from "@/queue"
 import { useHubQuery } from "@/data/use-hub-query"
 import { Robot } from "@/robot"
-import { fmtPct, fmtUsage, fmtUsageCost, fmtUsd } from "@/stats/format"
 import { botName, closedSt, getItem, getItems, getSession, hm, interrupt, sessPatch, sessRemove, sessSend, st, toast, useItem, useItemDetail, useSessionQueue, type Item, type Out, type Sess, useDeviceInventory } from "@/store"
 import { Empty, go, openSheet, Page, Status, StatusDot } from "@/ui"
 import { Composer, type ComposerHandle } from "@/composer"
 import { formatEffortMapping } from "@/effort-picker"
 import { AutoModeClassifierAlert, RunBar, Transcript } from "@/thread/transcript"
-import { ProjectChip } from "@/view-shared"
 
 const SessionPanel = lazyView(() => import("@/session/panel").then((m) => ({ default: m.SessionPanel })))
 const ItemDebugDialog = lazyView(() => import("@/debug-panel").then((m) => ({ default: m.ItemDebugDialog })))
@@ -90,7 +90,8 @@ function SessionSubtasksPill({ k, run, ro }: { k: string; run: boolean; ro?: boo
     try { await api.cancelSubtask(k, id) }
     catch (err) { toast((err as Error).message || t("core:error.generic")) }
   }
-  return <RunningNow tasks={runningTasks} align="end" onOpen={focusSubtask} onPause={allCancellable ? cancelSubtask : undefined} labels={{ title: t("core:subtask.runningTitle"), pause: t("core:subtask.cancel") }} />
+  /* the bar's quiet count of subtasks under way: flat (no lifted button) and left to the transcript on a phone */
+  return <RunningNow className="steve-rn-flat max-sm:hidden" tasks={runningTasks} align="end" onOpen={focusSubtask} onPause={allCancellable ? cancelSubtask : undefined} labels={{ title: t("core:subtask.runningTitle"), pause: t("core:subtask.cancel") }} />
 }
 
 function autoModeWarningEqual(a: AutoModeClassifierWarning | null, b: AutoModeClassifierWarning | null): boolean {
@@ -175,12 +176,12 @@ function SessionMuseHeader({
           href={"#/items/" + item.id}
           title={`${item.id} · ${item.t}`}
           data-session-back-item={item.id}
-          className="inline-flex min-h-9 max-w-full items-center gap-2 self-start rounded-lg border border-border/60 bg-muted/45 px-3 py-1.5 type-footnote text-foreground transition-colors hover:bg-accent active:bg-accent/80"
+          className="-ml-1 inline-flex min-h-8 max-w-full items-center gap-1.5 self-start rounded-md px-1 type-footnote text-muted-foreground transition-colors hover:text-foreground max-sm:min-h-9"
         >
-          <ArrowLeftIcon className="size-3.5 shrink-0 text-blue" />
-          <span className="shrink-0 font-medium text-blue">{t("views:session.backToItem")}</span>
-          <span className="shrink-0 font-mono tabular-nums text-muted-foreground">{item.id}</span>
-          <span className="min-w-0 truncate text-foreground/90">{item.t}</span>
+          <ArrowLeftIcon className="size-3.5 shrink-0" />
+          <span className="shrink-0">{t("views:session.backToItem")}</span>
+          <span className="shrink-0 font-mono tabular-nums">{item.id}</span>
+          <span className="min-w-0 truncate">{item.t}</span>
         </a>
       )}
 
@@ -193,30 +194,27 @@ function SessionMuseHeader({
             title={t("views:item.muse.pokeTitle", { bot: botName(botId) })}
             data-muse-mascot="session"
             data-muse-poke
-            className="steve-muse-perch shrink-0 cursor-pointer rounded-full outline-none transition-transform duration-180 hover:scale-[1.04] active:scale-95 focus-visible:ring-2 focus-visible:ring-ring"
+            className="shrink-0 cursor-pointer rounded-full outline-none transition-transform duration-180 hover:scale-[1.04] active:scale-95 focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <Robot k={botId} size={phone ? 44 : 52} live cue={pokeCue ?? sessionStateToCue(s.st)} listenGlobalCue={false} />
+            <Robot k={botId} size={phone ? MUSE_MASCOT_PHONE_PX : MUSE_MASCOT_PX} live cue={pokeCue ?? sessionStateToCue(s.st)} listenGlobalCue={false} />
           </button>
 
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
+            {/* who, which session and its state; the harness and model are the composer's label, the details the panel's */}
+            <div className="flex flex-wrap items-baseline gap-2">
               <span className="type-headline text-foreground">{botName(botId)}</span>
-              {s.n > 0 && <span className="font-mono type-footnote text-tertiary">#{s.n}</span>}
-              <Status s={s.st} sess />
-            </div>
-            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 type-footnote text-muted-foreground">
-              <HarnessMark harness={s.harness ?? s.h} className="size-3.5 shrink-0" />
-              <span className="truncate">{hm(s)}</span>
+              {s.n > 0 && <span className="type-footnote tabular-nums text-tertiary">#{s.n}</span>}
+              <Status s={s.st} sess className="type-footnote" />
             </div>
             {pokeMsg && (
-              <p className="mt-1 inline-block rounded-lg bg-blue/8 px-2.5 py-0.5 type-footnote text-foreground/90 anim-in" data-muse-speech>
+              <p className="mt-0.5 type-callout text-foreground/85 anim-in" data-muse-speech>
                 {pokeMsg}
               </p>
             )}
           </div>
 
           {siblingIds.length > 1 && (
-            <div className="flex flex-wrap items-center gap-1" data-session-siblings>
+            <div className="flex flex-wrap items-center gap-3" data-session-siblings>
               {siblingIds.map((sid) => {
                 const sib = getSession(sid)
                 if (!sib) return null
@@ -227,11 +225,10 @@ function SessionMuseHeader({
                     type="button"
                     onClick={() => !on && go("#/sessions/" + sid)}
                     data-sibling-session={sid}
+                    aria-current={on ? "page" : undefined}
                     className={cn(
-                      "inline-flex h-6 cursor-pointer items-center gap-1 rounded-full px-2 font-mono type-footnote transition-colors",
-                      on
-                        ? "bg-blue/12 font-medium text-blue"
-                        : "bg-muted/70 text-muted-foreground hover:bg-accent hover:text-foreground",
+                      "inline-flex h-6 cursor-pointer items-center gap-1.5 type-footnote tabular-nums transition-colors",
+                      on ? "font-medium text-foreground" : "text-muted-foreground hover:text-foreground",
                     )}
                   >
                     <StatusDot s={sib.st} />
@@ -298,7 +295,6 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
   const run = s.st === "run"
   const canHandoff = !s.ro && !!s.item && (!i || !closedSt(i.st))
   const device = s.node && devices.find((d) => d.node_id === s.node || d.id === s.node)
-  const mark = <HarnessMark harness={s.harness ?? s.h} title={s.h} />
   const siblingIds = i?.ss ?? []
 
   const handleAttachRef = (ref: ComposerRefAttachment) => {
@@ -336,11 +332,9 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
 
   const sessionPage = (
     <Page key={k} virtual noTitle title={t("views:session.numbered", { n: s.n })} back={i ? ["#/items/" + i.id, i.id] : ["#/sessions", t("views:sessions.title")]} max={720} center scrollRef={scroller}
-      bar={<div className="flex min-w-0 items-center gap-2" data-session-bar><span className="hidden shrink-0 sm:inline-flex" data-session-mark={s.harness ?? ""}>{mark}</span><span className="truncate type-headline">{s.n ? t("views:session.numberedBar", { n: s.n }) : ""}{renaming ? <Input autoFocus defaultValue={s.title} className="inline-flex h-7 w-56 rounded-md" data-rename-input onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== s.title) sessPatch(k, { title: v }, t("views:session.renamed")); setRenaming(false) }} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} /> : s.title}</span><Status s={s.st} sess pill className="hidden sm:inline-flex" />{i && <ProjectChip id={i.project} className="hidden shrink-0 type-footnote text-muted-foreground sm:inline-flex" />}</div>}
+      bar={<div className="flex min-w-0 items-center gap-2" data-session-bar><span className="truncate type-headline">{s.n ? t("views:session.numberedBar", { n: s.n }) : ""}{renaming ? <Input autoFocus defaultValue={s.title} className="inline-flex h-7 w-56 rounded-md" data-rename-input onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== s.title) sessPatch(k, { title: v }, t("views:session.renamed")); setRenaming(false) }} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} /> : s.title}</span></div>}
       actions={<>
         <SessionSubtasksPill k={k} run={run} ro={s.ro} />
-        {!s.ro && <SessionStats totals={totals} ctx={s.contextKnown ? s.ctx : undefined} />}
-        {canHandoff && <Button size="sm" variant="ghost" className="hidden text-muted-foreground sm:inline-flex" onClick={() => openSheet("handoff", { item: s.item, session: k })} data-session-handoff><ArrowRightLeftIcon />{t("views:session.handoff")}</Button>}
         {wideXl && (
           <Tooltip>
             <TooltipTrigger
@@ -368,30 +362,37 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
       footer={
         /* the transcript's column, centred as it is: the composer and the transcript share both edges */
         <div className="mx-auto w-full max-w-[824px] shrink-0 px-4 pb-[76px] sm:px-8 lg:pb-5"><div>
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 py-2 type-footnote text-tertiary" data-session-runtime>
-            {s.ro ? (
-              <span data-runtime-harness><SessionIdentity session={s} showNode={false} showStatus={false} /></span>
-            ) : s.b ? (
-              <span className="inline-flex min-w-0 items-center gap-1.5 text-muted-foreground" data-runtime-bot>
-                <ActorAvatar actorId={s.b} size={16} />
-                <span className="truncate">{botName(s.b)}</span>
-              </span>
-            ) : null}
-            {device
-              ? <a href={"#/devices/nodes/" + encodeURIComponent(device.id)} className="hover:text-foreground" data-runtime-device>{t("views:session.runsOn", { device: device.name })}</a>
-              : s.node ? <span data-runtime-device>{t("views:session.runsOn", { device: s.node })}</span> : null}
-            <SessionPermission id={k} showApplied={false} />
-            <span>{t("views:session.effortLabel")} <span className="text-muted-foreground" data-session-effort-mapping>{formatEffortMapping(t, s.effortMapping, s.h, s.reasoningEffort)}</span></span>
-            {/* a reported context is the composer's ring; that nothing is reported is said here */}
-            {!s.ro && !s.contextKnown && <span data-session-ctx-unreported>{t("views:session.ctxLabel")} <span className="text-muted-foreground">{t("views:session.unreported")}</span></span>}
-            {composerRef && (
-              <span className="inline-flex items-center gap-1 rounded-md bg-blue/10 px-2 py-0.5 text-blue" data-composer-ref>
-                <span className="max-w-48 truncate">{t("views:item.workbench.refAttach.label", { title: composerRef.label })}</span>
-                <button type="button" aria-label={t("views:item.workbench.refAttach.clear")} onClick={() => setComposerRef(null)} className="cursor-pointer rounded hover:bg-blue/15"><XIcon className="size-3" /></button>
-              </span>
+          {/* where it runs and what it may do, in one quiet line; the reasoning effort, an unreported context and why it
+            *  was placed there open under 运行细节 (the panel has the rest). The Bot is the header's */}
+          <Collapsible data-session-runtime-wrap>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 type-footnote text-tertiary" data-session-runtime>
+              {s.ro && <span data-runtime-harness><SessionIdentity session={s} showNode={false} showStatus={false} /></span>}
+              {device
+                ? <a href={"#/devices/nodes/" + encodeURIComponent(device.id)} className="hover:text-foreground" data-runtime-device>{t("views:session.runsOn", { device: device.name })}</a>
+                : s.node ? <span data-runtime-device>{t("views:session.runsOn", { device: s.node })}</span> : null}
+              <SessionPermission id={k} showApplied={false} />
+              {!s.ro && (
+                <CollapsibleTrigger className="group/rt inline-flex cursor-pointer items-center gap-0.5 hover:text-foreground" data-session-runtime-more>
+                  {t("views:session.runtimeMore")}<ChevronRightIcon className="size-3 transition-transform duration-180 group-data-[panel-open]/rt:rotate-90" />
+                </CollapsibleTrigger>
+              )}
+              {composerRef && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-foreground/85" data-composer-ref>
+                  <span className="max-w-48 truncate">{t("views:item.workbench.refAttach.label", { title: composerRef.label })}</span>
+                  <button type="button" aria-label={t("views:item.workbench.refAttach.clear")} onClick={() => setComposerRef(null)} className="cursor-pointer rounded hover:bg-accent"><XIcon className="size-3" /></button>
+                </span>
+              )}
+            </div>
+            {!s.ro && (
+              <CollapsibleContent>
+                <div className="mb-2 flex flex-col gap-1 border-l border-border/60 pl-2 type-footnote text-tertiary" data-session-runtime-details>
+                  <span>{t("views:session.effortLabel")} <span className="text-muted-foreground" data-session-effort-mapping>{formatEffortMapping(t, s.effortMapping, s.h, s.reasoningEffort)}</span></span>
+                  {!s.contextKnown && <span data-session-ctx-unreported>{t("views:session.ctxLabel")} <span className="text-muted-foreground">{t("views:session.unreported")}</span></span>}
+                  {s.placement && <PlacementWhy value={s.placement} />}
+                </div>
+              </CollapsibleContent>
             )}
-          </div>
-          {s.placement && <PlacementWhy value={s.placement} />}
+          </Collapsible>
           {!s.ro && <SessionAutoModeWarning k={k} harness={s.h} />}
           <RunBar k={k} />
           {s.ro ? (
@@ -539,7 +540,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
       {/* narrower than the panel's room: the same panel + workbench tabs as a sheet */}
       <Sheet open={infoOpen} onOpenChange={(o) => { setInfoOpen(o); if (!o) setSheetPreview(null) }}>
         <SheetContent side={phone ? "bottom" : "right"} showCloseButton={false} className={cn("gap-0 overflow-hidden bg-sidebar p-0", phone ? "max-h-[88dvh] rounded-t-2xl" : "w-[92vw] max-w-[380px]!")} data-session-sheet>
-          <div className="flex h-12 shrink-0 items-center gap-2 border-b border-sidebar-border px-4">{mark}<SheetTitle className="min-w-0 flex-1 truncate type-headline">{t("views:sessionPanel.sheet")}</SheetTitle><Button size="icon-sm" variant="ghost" className="text-muted-foreground" aria-label={t("common:action.close")} onClick={() => setInfoOpen(false)}><XIcon /></Button></div>
+          <div className="flex h-12 shrink-0 items-center gap-2 border-b border-sidebar-border px-4"><SheetTitle className="min-w-0 flex-1 truncate type-headline">{t("views:sessionPanel.sheet")}</SheetTitle><Button size="icon-sm" variant="ghost" className="text-muted-foreground" aria-label={t("common:action.close")} onClick={() => setInfoOpen(false)}><XIcon /></Button></div>
           <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-sidebar-border px-3 py-1.5 [scrollbar-width:none]" role="tablist">
             {sheetTabs.map((tab) => {
               const on = sheetTab === tab.id && !sheetPreview
@@ -603,15 +604,3 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
 }
 
 /** 会话页顶栏：“本会话 估 $1.88 · 38 回合”（stats.md §6.5） */
-function SessionStats({ totals, ctx }: { totals?: SessionTotals; /** the context in use, %, when the harness reports it */ ctx?: number }) {
-  const t = useT()
-  const ctxTag = ctx != null && <span className={cn("hidden whitespace-nowrap px-1 type-footnote tabular-nums md:inline", ctx >= 80 ? "text-attention" : "text-muted-foreground")} data-session-ctx-head={ctx}>{t("views:sessionPanel.ctxShort", { pct: ctx })}</span>
-  if (!totals || (!totals.turns && !totals.usage.total && !totals.usage.reported)) return ctxTag || null
-  const u = totals.usage
-  const est = u.coverage.total === null ? fmtUsage(u) : u.total || u.coverage.state === "complete" ? t("stats:word.estShort", { usd: fmtUsageCost(u) }) : u.reported ? t("stats:word.quoteFloor", { usd: fmtUsd(u.reported) }) : ""
-  return (<>{ctxTag}
-    <span className="hidden whitespace-nowrap px-1 type-footnote tabular-nums text-muted-foreground md:inline" title={u.hit_rate != null ? t("stats:drill.sessionTitleHit", { tokens: fmtUsage(u), pct: fmtPct(u.hit_rate) }) : t("stats:drill.sessionTitle", { tokens: fmtUsage(u) })} data-session-stats>
-      {est ? t("stats:drill.sessionLine", { est, count: totals.turns }) : t("stats:drill.sessionLineNoEst", { count: totals.turns })}
-    </span></>
-  )
-}

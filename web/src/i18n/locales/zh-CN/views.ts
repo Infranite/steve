@@ -640,7 +640,6 @@ export default {
   /* one session's page */
   sessionPanel: {
     turnUsage: "{{tokens}} token · {{usd}}",
-    ctxShort: "上下文 {{pct}}%",
     /* the panel's head: "会话 #1 · 属于 ST-27 …" */
     belongs: "属于",
     /* the label column of the panel's rows: short, about four characters */
@@ -700,6 +699,7 @@ export default {
     toItem: "据此建事项",
     resume: "在 harness 中恢复",
     info: "会话信息",
+    runtimeMore: "运行细节",
     effortLabel: "思考强度",
     effortInherit: "跟随 harness",
     effortDefault: "由模型自己决定",

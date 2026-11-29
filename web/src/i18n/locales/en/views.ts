@@ -660,7 +660,6 @@ export default {
   },
   sessionPanel: {
     turnUsage: "{{tokens}} tokens · {{usd}}",
-    ctxShort: "Context {{pct}}%",
     /* the panel's head: "Conversation #1 · in ST-27 …" */
     belongs: "in",
     /* the label column of the panel's rows: short, about seven letters */
@@ -724,6 +723,7 @@ export default {
     toItem: "Create item from this",
     resume: "Resume in harness",
     info: "Conversation info",
+    runtimeMore: "Run details",
     effortLabel: "Reasoning effort",
     effortInherit: "Harness default",
     effortDefault: "Model decides",
