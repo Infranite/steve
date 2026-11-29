@@ -164,11 +164,22 @@ fn typed_confirm<P: Prompts + ?Sized>(input: &mut P, title: &str, initial: bool)
             Some(if initial { "y" } else { "n" }),
             false,
         )?;
-        match answer.trim().to_lowercase().as_str() {
-            "y" | "yes" | "是" => return Ok(true),
-            "n" | "no" | "否" => return Ok(false),
-            _ if input.interactive() => ui::warn(&t!("install.setup.typed.answer_yes_no")),
-            _ => bail!("{}", t!("install.setup.typed.answer_yes_no")),
+        let trimmed = answer.trim();
+        let lower = trimmed.to_lowercase();
+        if matches!(lower.as_str(), "y" | "yes")
+            || trimmed.eq_ignore_ascii_case(&t!("install.ui.yes"))
+        {
+            return Ok(true);
+        }
+        if matches!(lower.as_str(), "n" | "no")
+            || trimmed.eq_ignore_ascii_case(&t!("install.ui.no"))
+        {
+            return Ok(false);
+        }
+        if input.interactive() {
+            ui::warn(&t!("install.setup.typed.answer_yes_no"));
+        } else {
+            bail!("{}", t!("install.setup.typed.answer_yes_no"));
         }
     }
 }

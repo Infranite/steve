@@ -867,8 +867,8 @@ impl Core {
             Ok(())
         })
     }
-    pub fn fail_item(&self, item: &str, why: &str) -> Result<()> {
-        self.tx().fail(item, why)
+    pub fn fail_item(&self, item: &str, reason_code: &str, why: &str) -> Result<()> {
+        self.tx().fail(item, reason_code, why)
     }
 
     /// The lifecycle commands of the API (`accept` | `finish` | `cancel` | `fail` | `new_cycle`), checked against
@@ -1622,7 +1622,7 @@ impl Tx<'_> {
         ) -> Result<()>,
     {
         let db = self.db();
-        let (item, bot, project, guessed, blocked, dispatching, deferred_by_setting) = db
+        let (item, bot, project, blocked, dispatching, deferred_by_setting) = db
             .store()
             .write::<_, crate::CoreError>(|w| {
                 let ws = n.ws.as_str();
@@ -1714,9 +1714,8 @@ impl Tx<'_> {
                             }
                         }
                     };
-                /* exactly one category, in the same write as the item: Steve's pick if nobody named one */
-                let (tags, guessed) =
-                    crate::kinds::settle(db, ws, &n.tag_ids, &n.title, &n.goal)?;
+                /* at most one optional category, in the same write as the item */
+                let tags = crate::kinds::settle(db, ws, &n.tag_ids)?;
                 /* whose access its runs use: the member who asked (Steve, a flow or a stranger: nobody) */
                 let requested_by = match n.requester.as_deref().or(n.actor.as_deref()) {
                     Some(a) if db.store().workspaces().is_member(ws, a)? => Some(a.to_string()),
@@ -1817,7 +1816,6 @@ impl Tx<'_> {
                     item,
                     bot,
                     project,
-                    guessed,
                     blocked,
                     dispatching,
                     deferred_by_setting,
@@ -1835,9 +1833,6 @@ impl Tx<'_> {
             .as_ref()
             .map(|p| format!("，项目 {}", p.name))
             .unwrap_or_default();
-        let kind = guessed
-            .map(|g| format!("，按目标归为 {}", g.kind))
-            .unwrap_or_default();
         let assigned = bot
             .map(|b| format!("，交给 {}", b.display()))
             .unwrap_or_default();
@@ -1845,7 +1840,7 @@ impl Tx<'_> {
             &item.id,
             "steve",
             "sys",
-            &format!("Steve 建立事项{assigned}{where_}{kind}"),
+            &format!("Steve 建立事项{assigned}{where_}"),
             None,
         )?;
         if dispatching && !n.propose {
@@ -2675,13 +2670,16 @@ impl Tx<'_> {
             self.db().store().dependency_waits().arm(item)?;
             return Ok(());
         }
-        // the error is formatted inside too: an `ApiError`'s text is rendered when displayed
-        steve_i18n::stored(
-            || match self.start_session_files(item, opening, bot, files) {
-                Err(e) => self.fail(item, &format!("开不了会话：{e}")),
-                Ok(_) => Ok(()),
-            },
-        )
+        match steve_i18n::with(steve_i18n::ZH_CN, || {
+            self.start_session_files(item, opening, bot, files)
+        }) {
+            Err(e) => self.fail(
+                item,
+                crate::marks::fail_reason::ERROR,
+                &format!("开不了会话：{e}"),
+            ),
+            Ok(_) => Ok(()),
+        }
     }
 
     pub(crate) fn start_session(
@@ -2828,6 +2826,7 @@ impl Tx<'_> {
                 .event_add(&s.id, "system", json!({"text": why, "refused": true}))?;
             self.fail_with_source(
                 item_id,
+                crate::marks::fail_reason::ERROR,
                 &why,
                 Some(steve_store::DecisionSource::Revision {
                     revision: format!("session_refused:{}", s.id),
@@ -2876,13 +2875,14 @@ impl Tx<'_> {
         })
     }
 
-    pub(crate) fn fail(&mut self, item_id: &str, why: &str) -> Result<()> {
-        self.fail_with_source(item_id, why, None)
+    pub(crate) fn fail(&mut self, item_id: &str, reason_code: &str, why: &str) -> Result<()> {
+        self.fail_with_source(item_id, reason_code, why, None)
     }
 
     pub(crate) fn fail_with_source(
         &mut self,
         item_id: &str,
+        reason_code: &str,
         why: &str,
         source: Option<steve_store::DecisionSource>,
     ) -> Result<()> {
@@ -2927,7 +2927,7 @@ impl Tx<'_> {
                 |old| old.id != d.id && crate::lifecycle::stop_card(old),
                 "有了新的情况",
             )?;
-            self.mark_fail(&i.workspace_id, item_id, why, &d.id); // stats (ST3)
+            self.mark_fail(&i.workspace_id, item_id, reason_code, why, &d.id); // stats (ST3)
             self.db().timeline_add(item_id, "steve", "sys", why, None)?;
             flow_quiet(
                 self.db(),
@@ -3149,10 +3149,7 @@ impl Tx<'_> {
     fn design_file(&self, item_id: &str, outputs: &[Output]) -> Result<String> {
         let named = outputs
             .iter()
-            .filter(|o| {
-                o.role.as_deref() == Some("result")
-                    && DESIGN_KINDS.iter().any(|word| o.kind.contains(word))
-            })
+            .filter(|o| o.role.as_deref() == Some("result") && is_design_output_kind(&o.kind))
             .filter_map(|o| o.location.as_deref());
         let openable = outputs
             .iter()
@@ -3403,7 +3400,7 @@ impl Tx<'_> {
         self.mark(&s.id, Mark::Delivered);
         let saved_summary = outputs
             .iter()
-            .find(|o| o.title == "交付正文")
+            .find(|o| steve_store::is_delivery_body_title(&o.title))
             .and_then(|o| o.location.as_deref())
             .map(|path| format!("完整交付正文：{path}。请从「产出」打开。"));
         let shown_summary = saved_summary.as_deref().unwrap_or(summary);
@@ -3877,7 +3874,7 @@ impl Tx<'_> {
         if error.is_none() {
             self.clear_surface_failures(item_id);
         }
-        let why = match error {
+        let (reason_code, why) = match error {
             Some(e) => {
                 let _ = self
                     .db()
@@ -3935,24 +3932,30 @@ impl Tx<'_> {
                  * restart cut, once the Node confirmed its harness is gone (B6). Any other outcome
                  * nobody knows (abandoned at your Stop) is never continued blindly: it is yours. */
                 if t.stop_reason == crate::runtime::MODEL_SERVICE_UNAVAILABLE {
-                    format!("模型服务容量不足：{e}")
+                    (
+                        crate::marks::fail_reason::ERROR,
+                        format!("模型服务容量不足：{e}"),
+                    )
                 } else if t.stop_reason == crate::runtime::MODEL_STREAM_INTERRUPTED {
                     // The runtime exhausted (or could not safely continue) the same turn's
                     // provider retries. Do not turn it into another no-delivery continue.
-                    format!("模型服务中断：{e}")
+                    (
+                        crate::marks::fail_reason::ERROR,
+                        format!("模型服务中断：{e}"),
+                    )
                 } else if t.stop_reason == "error" {
                     match self.takeover_error(item_id, &session.id, &why, e)? {
-                        Some(why) => why,
+                        Some(why) => (crate::marks::fail_reason::ERROR, why),
                         None => return Ok(()),
                     }
                 } else if t.stop_reason == steve_node_api::NODE_RESTARTED {
                     let why = "运行它的 Node 重启了，这一回合被打断".to_string();
                     match self.takeover_restarted(item_id, &session.id, &why)? {
-                        Some(why) => why,
+                        Some(why) => (crate::marks::fail_reason::RESTART, why),
                         None => return Ok(()),
                     }
                 } else {
-                    why
+                    (crate::marks::fail_reason::ERROR, why)
                 }
             }
             None => {
@@ -3970,12 +3973,12 @@ impl Tx<'_> {
                     answered_you,
                 };
                 match self.takeover(item_id, &session.id, stop)? {
-                    Some(why) => why,
+                    Some(why) => (crate::marks::fail_reason::STALL, why),
                     None => return Ok(()),
                 }
             }
         };
-        self.fail(item_id, &why)
+        self.fail(item_id, reason_code, &why)
     }
 
     pub(crate) fn last_agent_text(&self, sid: &str) -> Result<String> {
@@ -4093,9 +4096,7 @@ impl Tx<'_> {
                     "branch" => "kept"
                 )
                 .increment(1);
-                let note = steve_i18n::stored(|| {
-                    steve_i18n::t!("core.worktree.cleanup_in_use", cwd = cwd.as_str())
-                });
+                let note = crate::worktrees::WorktreeNote::CleanupInUse { cwd: cwd.clone() };
                 self.note_cleanup_once(item_id, &note)?;
                 return Ok(TidyOutcome::DeferredInUse);
             }
@@ -4121,13 +4122,10 @@ impl Tx<'_> {
                 "branch" => "kept"
             )
             .increment(1);
-            let note = steve_i18n::stored(|| {
-                steve_i18n::t!(
-                    "core.worktree.cleanup_failed",
-                    cwd = cwd.as_str(),
-                    error = err.as_str()
-                )
-            });
+            let note = crate::worktrees::WorktreeNote::CleanupFailed {
+                cwd: cwd.clone(),
+                error: err,
+            };
             self.note_cleanup_once(item_id, &note)?;
             return Ok(TidyOutcome::Failed);
         }
@@ -4144,13 +4142,10 @@ impl Tx<'_> {
                 elapsed_ms = (elapsed * 1000.0) as u64,
                 "removed worktree and deleted merged branch"
             );
-            let note = steve_i18n::stored(|| {
-                steve_i18n::t!(
-                    "core.worktree.removed_merged",
-                    cwd = cwd.as_str(),
-                    branch = br.as_str()
-                )
-            });
+            let note = crate::worktrees::WorktreeNote::RemovedMerged {
+                cwd: cwd.clone(),
+                branch: br,
+            };
             ("removed", "deleted", Some(note), TidyOutcome::Cleaned)
         } else if let Some((_, path, br, head)) = resp
             .kept_branches
@@ -4165,22 +4160,18 @@ impl Tx<'_> {
                 elapsed_ms = (elapsed * 1000.0) as u64,
                 "removed worktree and preserved unmerged branch"
             );
-            let note = steve_i18n::stored(|| {
-                if head.is_empty() {
-                    steve_i18n::t!(
-                        "core.worktree.removed_unmerged_no_sha",
-                        cwd = path.as_str(),
-                        branch = br.as_str()
-                    )
-                } else {
-                    steve_i18n::t!(
-                        "core.worktree.removed_unmerged",
-                        cwd = path.as_str(),
-                        branch = br.as_str(),
-                        head = head.as_str()
-                    )
+            let note = if head.is_empty() {
+                crate::worktrees::WorktreeNote::RemovedUnmergedNoSha {
+                    cwd: path,
+                    branch: br,
                 }
-            });
+            } else {
+                crate::worktrees::WorktreeNote::RemovedUnmerged {
+                    cwd: path,
+                    branch: br,
+                    head,
+                }
+            };
             ("removed", "preserved", Some(note), TidyOutcome::Cleaned)
         } else if let Some((_, br, err)) = resp
             .branch_delete_failed
@@ -4194,14 +4185,11 @@ impl Tx<'_> {
                 error = %err,
                 "removed worktree but failed to delete merged branch"
             );
-            let note = steve_i18n::stored(|| {
-                steve_i18n::t!(
-                    "core.worktree.removed_branch_failed",
-                    cwd = cwd.as_str(),
-                    branch = br.as_str(),
-                    error = err.as_str()
-                )
-            });
+            let note = crate::worktrees::WorktreeNote::RemovedBranchFailed {
+                cwd: cwd.clone(),
+                branch: br,
+                error: err,
+            };
             ("partial", "delete_failed", Some(note), TidyOutcome::Failed)
         } else if resp.removed.iter().any(|it| it == item_id) {
             tracing::info!(
@@ -4210,9 +4198,7 @@ impl Tx<'_> {
                 elapsed_ms = (elapsed * 1000.0) as u64,
                 "removed worktree"
             );
-            let note = steve_i18n::stored(|| {
-                steve_i18n::t!("core.worktree.removed_only", cwd = cwd.as_str())
-            });
+            let note = crate::worktrees::WorktreeNote::RemovedOnly { cwd: cwd.clone() };
             ("removed", "none", Some(note), TidyOutcome::Cleaned)
         } else if let Some((_, br)) = resp
             .absent_deleted_branches
@@ -4224,9 +4210,7 @@ impl Tx<'_> {
                 branch = %br,
                 "deleted merged branch for already-absent worktree"
             );
-            let note = steve_i18n::stored(|| {
-                steve_i18n::t!("core.worktree.branch_deleted", branch = br.as_str())
-            });
+            let note = crate::worktrees::WorktreeNote::BranchDeleted { branch: br };
             ("removed", "deleted", Some(note), TidyOutcome::Cleaned)
         } else if let Some((_, br, err)) = resp
             .absent_branch_delete_failed
@@ -4239,13 +4223,10 @@ impl Tx<'_> {
                 error = %err,
                 "failed to delete merged branch for already-absent worktree"
             );
-            let note = steve_i18n::stored(|| {
-                steve_i18n::t!(
-                    "core.worktree.branch_delete_failed",
-                    branch = br.as_str(),
-                    error = err.as_str()
-                )
-            });
+            let note = crate::worktrees::WorktreeNote::BranchDeleteFailed {
+                branch: br,
+                error: err,
+            };
             ("failed", "delete_failed", Some(note), TidyOutcome::Failed)
         } else {
             return Ok(TidyOutcome::Noop);
@@ -6946,6 +6927,7 @@ impl Tx<'_> {
         if let (Some(i), true) = (&item, fail) {
             self.fail_with_source(
                 &i.id,
+                crate::marks::fail_reason::RESTART,
                 INTERRUPTED,
                 Some(steve_store::DecisionSource::Revision {
                     revision: format!("interrupted:{}:{}", s.id, s.updated),
@@ -6984,7 +6966,11 @@ impl Tx<'_> {
 }
 
 /// Output kinds that name a design file for the design gate.
-const DESIGN_KINDS: [&str; 3] = ["方案", "设计", "报告"];
+const DESIGN_KINDS: [&str; 3] = ["design", "plan", "report"];
+
+pub(crate) fn is_design_output_kind(kind: &str) -> bool {
+    DESIGN_KINDS.contains(&steve_store::canonical_output_kind(kind).as_ref())
+}
 /// The decision a gated design delivery opens, and its answer that approves the design.
 const DESIGN_DECISION: &str = "design_implementation";
 const IMPLEMENT_DESIGN: &str = "按方案实现";

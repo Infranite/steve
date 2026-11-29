@@ -76,49 +76,129 @@ fn row(
 /// through [`lookup`] unless the table has a row of its own for them.
 pub fn default_prices() -> Vec<Price> {
     vec![
-        row("claude-opus-5-5", 4.0, 20.0, 0.2, 5.0, "官方标价"),
-        row("claude-sonnet-5-5", 2.0, 10.0, 0.2, 2.5, "官方标价"),
-        row(
-            "claude-haiku-5-5",
-            0.1,
-            0.5,
-            0.01,
-            0.125,
-            "官方标价，提示词 ≤100K；更长的提示词官方价是 0.50/2.50，这里不区分",
-        ),
+        row("claude-opus-5-5", 4.0, 20.0, 0.2, 5.0, "official"),
+        row("claude-sonnet-5-5", 2.0, 10.0, 0.2, 2.5, "official"),
+        row("claude-haiku-5-5", 0.1, 0.5, 0.01, 0.125, "haiku"),
     ]
 }
 
-/// The notes the Hub writes itself (the default rows', a catalog quote's), each a whole note or one
-/// part of a "；"-joined note.
-const NOTE_KEYS: &[&str] = &[
-    "stats.price_note.official",
-    "stats.price_note.haiku",
-    "stats.price_note.no_cache",
-    "stats.price_note.no_cache_read",
-    "stats.price_note.no_cache_write",
-    "stats.price_note.tiered",
+const NOTE_CODES: &[&str] = &[
+    "official",
+    "haiku",
+    "no_cache",
+    "no_cache_read",
+    "no_cache_write",
+    "tiered",
 ];
 
-/// A price `note` in the request's language: the Hub's own notes translated, one you wrote as written.
+fn note_code_shown(code: &str) -> Option<String> {
+    Some(match code {
+        "official" => steve_i18n::t!("stats.price_note.official"),
+        "haiku" => steve_i18n::t!("stats.price_note.haiku"),
+        "no_cache" => steve_i18n::t!("stats.price_note.no_cache"),
+        "no_cache_read" => steve_i18n::t!("stats.price_note.no_cache_read"),
+        "no_cache_write" => steve_i18n::t!("stats.price_note.no_cache_write"),
+        "tiered" => steve_i18n::t!("stats.price_note.tiered"),
+        _ => return None,
+    })
+}
+
+fn note_code_of(segment: &str) -> Option<&'static str> {
+    let s = segment.trim();
+    if NOTE_CODES.contains(&s) {
+        return NOTE_CODES.iter().copied().find(|c| *c == s);
+    }
+    for lang in [steve_i18n::ZH_CN, steve_i18n::EN] {
+        let found = steve_i18n::with(lang, || {
+            NOTE_CODES
+                .iter()
+                .copied()
+                .find(|c| note_code_shown(c).as_deref() == Some(s))
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+fn strip_code_in_lang<'a>(rest: &'a str, lang: &'static str) -> Option<(&'static str, &'a str)> {
+    let sep = steve_i18n::with(lang, || steve_i18n::t!("stats.price_note.sep"));
+    for &code in NOTE_CODES {
+        let shown = steve_i18n::with(lang, || note_code_shown(code).unwrap_or_default());
+        if rest == shown {
+            return Some((code, ""));
+        }
+        if let Some(after) = rest.strip_prefix(&shown)
+            && let Some(tail) = after.strip_prefix(sep.as_str())
+        {
+            return Some((code, tail.trim_start()));
+        }
+    }
+    None
+}
+
+/// Normalize built-in price `note` text (whether ASCII codes or `zh-CN`/`en` display strings)
+/// back to canonical ASCII note codes for persistence, preserving custom free-text notes verbatim.
+pub fn note_stored(note: &str) -> String {
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(code) = note_code_of(trimmed) {
+        return code.to_owned();
+    }
+    let ascii_parts: Vec<&str> = trimmed.split(';').map(str::trim).collect();
+    if ascii_parts.len() > 1 && ascii_parts.iter().all(|p| NOTE_CODES.contains(p)) {
+        return ascii_parts.join("; ");
+    }
+    for lang in [steve_i18n::ZH_CN, steve_i18n::EN] {
+        let mut rest = trimmed;
+        let mut codes = Vec::new();
+        while !rest.is_empty() {
+            let Some((code, next)) = strip_code_in_lang(rest, lang) else {
+                codes.clear();
+                break;
+            };
+            codes.push(code);
+            rest = next;
+        }
+        if !codes.is_empty() {
+            return codes.join("; ");
+        }
+    }
+    note.to_owned()
+}
+
+/// Normalize every row's built-in `note` to canonical ASCII codes before storage ([`note_stored`]).
+pub fn rows_stored(rows: &[Price]) -> Vec<Price> {
+    rows.iter()
+        .map(|p| Price {
+            note: note_stored(&p.note),
+            ..p.clone()
+        })
+        .collect()
+}
+
+/// A price `note` in the request's language: the Hub's ASCII note codes translated, custom user
+/// notes preserved as written.
 pub fn note_shown(note: &str) -> String {
-    if let Some(s) = steve_i18n::reword!(note, NOTE_KEYS) {
-        return s;
+    if note.is_empty() {
+        return String::new();
     }
-    let zh_sep = rust_i18n::t!("stats.price_note.sep", locale = steve_i18n::ZH_CN);
-    let parts: Vec<&str> = note.split(&*zh_sep).collect();
-    let shown: Vec<Option<String>> = parts
-        .iter()
-        .map(|p| steve_i18n::reword!(p, NOTE_KEYS))
-        .collect();
-    if parts.len() < 2 || shown.iter().any(Option::is_none) {
-        return note.to_owned();
+    let parts: Vec<&str> = note.split("; ").collect();
+    let mut out = Vec::with_capacity(parts.len());
+    for part in &parts {
+        let Some(text) = note_code_shown(part) else {
+            return note.to_owned();
+        };
+        out.push(text);
     }
-    shown
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(&steve_i18n::t!("stats.price_note.sep"))
+    if out.len() == 1 {
+        out.into_iter().next().unwrap_or_default()
+    } else {
+        out.join(&steve_i18n::t!("stats.price_note.sep"))
+    }
 }
 
 /// The rows with their notes in the request's language ([`note_shown`]).
@@ -290,13 +370,13 @@ impl PriceBook {
         let r = v.rates;
         let mut note = vec![];
         match (r.cache_read, r.cache_write) {
-            (None, None) => note.push("Models.dev 没列缓存价，缓存按输入价估"),
-            (None, _) => note.push("Models.dev 没列缓存读取价，按输入价估"),
-            (_, None) => note.push("Models.dev 没列缓存写入价，按输入价估"),
+            (None, None) => note.push("no_cache"),
+            (None, _) => note.push("no_cache_read"),
+            (_, None) => note.push("no_cache_write"),
             _ => {}
         }
         if r.tiered {
-            note.push("另有长上下文或分档价，这里按基础价");
+            note.push("tiered");
         }
         Some(Quote {
             price: Price {
@@ -305,7 +385,7 @@ impl PriceBook {
                 output: r.output,
                 cache_read: r.cache_read.unwrap_or(r.input),
                 cache_write: r.cache_write.unwrap_or(r.input),
-                note: note.join("；"),
+                note: note.join("; "),
             },
             via: None,
             source: PriceSource::ModelsDev,
@@ -375,7 +455,7 @@ pub fn validate(prices: &[Price]) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// The Hub's notes read in the reader's language; zh-CN and your own notes as written.
+    /// Built-in ASCII note codes render in the reader's language; custom user notes stay as written.
     #[test]
     fn notes_by_language() {
         let en = |n: &str| steve_i18n::with(steve_i18n::EN, || note_shown(n));
@@ -387,13 +467,17 @@ mod tests {
             rows[2].note
         );
         assert_eq!(
-            en("Models.dev 没列缓存价，缓存按输入价估；另有长上下文或分档价，这里按基础价"),
+            en("no_cache; tiered"),
             "Models.dev lists no cache prices; cache is priced as input; Long-context or tiered prices also exist; the base price is used here"
         );
-        assert_eq!(en("我自己的价；官方标价"), "我自己的价；官方标价");
+        assert_eq!(en("我自己的价；official"), "我自己的价；official");
         assert_eq!(en(""), "");
         let zh = steve_i18n::with(steve_i18n::ZH_CN, || rows_shown(&default_prices()));
-        assert_eq!(zh, default_prices());
+        assert_eq!(zh[0].note, "官方标价");
+        assert_eq!(
+            zh[2].note,
+            "官方标价，提示词 ≤100K；更长的提示词官方价是 0.50/2.50，这里不区分"
+        );
     }
 
     fn pat(p: Option<Priced<'_>>) -> Option<(&str, Option<&str>)> {
@@ -528,7 +612,8 @@ mod tests {
         let q = b.quote("gpt-5", "2026-11-05").unwrap();
         // not listed: cache tokens at the input price, never free
         assert_eq!((q.price.cache_read, q.price.cache_write), (1.25, 1.25));
-        assert!(q.price.note.contains("没列缓存价"), "{}", q.price.note);
+        assert!(q.price.note.contains("no_cache"), "{}", q.price.note);
+        assert!(note_shown(&q.price.note).contains("没列缓存价"));
         // USD per million: 1M input + 1M output = 1.25 + 10
         let t = Tokens {
             input: Some(1_000_000),
@@ -601,5 +686,29 @@ mod tests {
         let p: Price = serde_json::from_value(serde_json::json!({"match": "x*", "input": 1, "output": 2, "cache_read": 0, "cache_write": 0})).unwrap();
         assert_eq!(p.note, "");
         assert_eq!(p.pattern, "x*");
+    }
+
+    #[test]
+    fn note_stored_roundtrips_builtin_codes_across_locales_and_keeps_custom_text() {
+        for code in [
+            "official",
+            "haiku",
+            "no_cache",
+            "no_cache_read",
+            "no_cache_write",
+            "tiered",
+            "no_cache; tiered",
+            "no_cache_read; tiered",
+            "no_cache_write; tiered",
+        ] {
+            let zh = steve_i18n::with(steve_i18n::ZH_CN, || note_shown(code));
+            let en = steve_i18n::with(steve_i18n::EN, || note_shown(code));
+            assert_eq!(note_stored(code), code);
+            assert_eq!(note_stored(&zh), code);
+            assert_eq!(note_stored(&en), code);
+        }
+        assert_eq!(note_stored("我自己的价"), "我自己的价");
+        assert_eq!(note_stored("我自己的价；官方标价"), "我自己的价；官方标价");
+        assert_eq!(note_stored("custom vendor rate"), "custom vendor rate");
     }
 }

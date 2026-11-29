@@ -1,22 +1,38 @@
 //! Stored channel facts used by decision views. All reads run on the decision's read snapshot.
 
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use sea_query::{Alias, Expr, ExprTrait, JoinType, Query, SelectStatement};
+use serde::Deserialize;
 
 use super::CHUNK;
 use crate::{Read, Result};
 
 pub const PROXY_MARK: &str = "（由 Steve 代发）";
 
+#[derive(Deserialize)]
+struct AutomatedMarkers {
+    starts_with: Vec<String>,
+    contains: Vec<String>,
+    pairs: Vec<[String; 2]>,
+}
+
+static AUTOMATED_MARKERS: LazyLock<AutomatedMarkers> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("automated_reply_markers.json"))
+        .expect("valid automated_reply_markers.json")
+});
+
 /// Automated replies on the owner's account do not count as their own words.
 pub fn looks_automated(text: &str) -> bool {
     let text = text.trim();
-    text.starts_with("[AI]")
-        || text.contains(PROXY_MARK)
-        || text.contains("AI 代答")
-        || text.contains("AI代答")
-        || (text.contains('🤖') && text.contains("仅供参考"))
+    let markers = &*AUTOMATED_MARKERS;
+    markers.starts_with.iter().any(|p| text.starts_with(p))
+        || markers.contains.iter().any(|p| text.contains(p))
+        || markers
+            .pairs
+            .iter()
+            .any(|[a, b]| text.contains(a) && text.contains(b))
 }
 
 /// The inbound message the card is about, including the source of a drafted reply.

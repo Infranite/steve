@@ -55,6 +55,45 @@ pub struct BotExtras {
     pub fallback_surfaces: HashMap<String, Vec<Value>>,
 }
 
+fn tag_cat_shown(cat: &str) -> String {
+    match cat {
+        "project" => steve_i18n::t!("hub.tag_cat.project"),
+        "kind" => steve_i18n::t!("hub.tag_cat.kind"),
+        "delivery" => steve_i18n::t!("hub.tag_cat.delivery"),
+        "domain" => steve_i18n::t!("hub.tag_cat.domain"),
+        "client" => steve_i18n::t!("hub.tag_cat.client"),
+        "topic" => steve_i18n::t!("hub.tag_cat.topic"),
+        other => other.to_owned(),
+    }
+}
+
+pub fn conflict_shown(c: &s::StoreConflict) -> String {
+    match c {
+        s::StoreConflict::KindSeedConflict { id, name, cat } => steve_i18n::t!(
+            "hub.store.kinds.seed_conflict",
+            id = id,
+            name = name,
+            cat = cat
+        ),
+        s::StoreConflict::KindsSeveral { tags } => steve_i18n::t!(
+            "hub.store.kinds.several",
+            tags = tags.join(&steve_i18n::t!("hub.store.list_sep"))
+        ),
+        s::StoreConflict::TagNotAKind { cat, names } => steve_i18n::t!(
+            "hub.store.tag.not_a_kind",
+            cat = tag_cat_shown(cat),
+            names = names
+        ),
+        s::StoreConflict::TagKindRename => steve_i18n::t!("hub.store.tag.kind_rename"),
+        s::StoreConflict::TagKindRecategorize => steve_i18n::t!("hub.store.tag.kind_recategorize"),
+        s::StoreConflict::TagKindName { name } => {
+            steve_i18n::t!("hub.store.tag.kind_name", name = name)
+        }
+        s::StoreConflict::TagKindDelete => steve_i18n::t!("hub.store.tag.kind_delete"),
+        s::StoreConflict::TagKindMerge => steve_i18n::t!("hub.store.tag.kind_merge"),
+    }
+}
+
 /// Store errors keep their user-facing text (`没有这个 Bot`, SQLite's `UNIQUE constraint failed: …`) as a 500.
 fn err(e: s::StoreError) -> BackendError {
     match e {
@@ -62,6 +101,10 @@ fn err(e: s::StoreError) -> BackendError {
         s::StoreError::Conflict(message) => BackendError {
             status: 409,
             message,
+        },
+        s::StoreError::TypedConflict(c) => BackendError {
+            status: 409,
+            message: conflict_shown(&c),
         },
         e => BackendError::msg(e.to_string()),
     }
@@ -532,6 +575,22 @@ impl StoreBackend {
             .add(item, actor, kind, text, session, &[])
             .map_err(err)
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn timeline_add_coded(
+        &self,
+        item: &str,
+        actor: &str,
+        kind: &str,
+        text: &str,
+        session: Option<&str>,
+        code: &str,
+        params: &Value,
+    ) -> BResult<()> {
+        self.0
+            .timeline()
+            .add_coded(item, actor, kind, text, session, &[], code, params)
+            .map_err(err)
+    }
     pub fn timeline_list(&self, item: &str) -> BResult<Vec<Obj>> {
         objs(self.0.timeline().list(item).map_err(err)?)
     }
@@ -780,14 +839,30 @@ impl StoreBackend {
         item: Option<&str>,
         post_host_line: bool,
     ) -> BResult<String> {
+        self.notices_post_with_code(ws, kind, level, text, None, None, item, post_host_line)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn notices_post_with_code(
+        &self,
+        ws: &str,
+        kind: &str,
+        level: &str,
+        text: &str,
+        code: Option<&str>,
+        params: Option<&serde_json::Value>,
+        item: Option<&str>,
+        post_host_line: bool,
+    ) -> BResult<String> {
         self.0
             .write(|w| {
-                s::thread::post_notice(
+                s::thread::post_notice_with_code(
                     w,
                     ws,
                     kind,
                     level,
                     text,
+                    code,
+                    params,
                     item,
                     post_host_line,
                     steve_store::now(),

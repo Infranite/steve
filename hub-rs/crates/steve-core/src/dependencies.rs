@@ -115,7 +115,7 @@ impl Tx<'_> {
             "get" => self.dependency_view(id),
             "wait" => {
                 if let Some(why) = self.dependency_registration_blocker(&item, Some(&s))? {
-                    return Err(conflict(why));
+                    return Err(conflict(&dep_wait_shown(why)));
                 }
                 let deps: Vec<String> = serde_json::from_value(args["deps"].clone())
                     .map_err(|_| conflict("deps 必须是前置事项编号数组"))?;
@@ -163,7 +163,7 @@ impl Tx<'_> {
         session: Option<&Session>,
     ) -> Result<Option<&'static str>> {
         if item.phase != ACTIVE || item.archived {
-            return Ok(Some("事项已结束或正在结束，不能登记前置等待"));
+            return Ok(Some("item_ending"));
         }
         let bot = item
             .bot_id
@@ -177,13 +177,13 @@ impl Tx<'_> {
                 .db()
                 .bot_in_workspace(item.bot_id.as_deref().unwrap_or(""), &item.workspace_id)?
         {
-            return Ok(Some("没有当前负责人可续跑的有效会话"));
+            return Ok(Some("no_session"));
         }
         if self.db().decisions_of_item(&item.id)?.iter().any(|d| {
             d.status == steve_types::DecisionStatus::Open
                 && !matches!(d.kind.as_str(), "ask" | "fail")
         }) {
-            return Ok(Some("事项还有验收或授权待处理，不能改为前置等待"));
+            return Ok(Some("open_decisions"));
         }
         Ok(None)
     }
@@ -219,10 +219,20 @@ impl Tx<'_> {
         // collaboration; without registration the workspace's policy applies.
         let session = self.dependency_session(id)?;
         let register_blocker = if dependencies.is_empty() {
-            Some("请先添加前置事项")
+            Some("add_first")
         } else {
             self.dependency_registration_blocker(&item, session.as_ref())?
-        };
+        }
+        .map(dep_wait_shown);
+        let resume_blocker = if self.cfg().no_resume {
+            Some("no_resume")
+        } else if self.holding() {
+            Some("holding")
+        } else {
+            None
+        }
+        .map(dep_wait_shown);
+        let resume_fallback_reason = fallback.then_some("fallback").map(dep_wait_shown);
         Ok(json!({
             "item_id":id,"phase":item.phase,"cycle":item.cycle,
             "dependencies":dependencies,"open_dependencies":deps_open(self.db(),id)?,
@@ -230,9 +240,8 @@ impl Tx<'_> {
             "resume_source":if fallback {"fallback"} else if configured=="workspace" {"workspace"} else {"item"},
             "resume_override":configured,
             "resume_enabled":!self.cfg().no_resume && !self.holding(),
-            "resume_blocker":if self.cfg().no_resume {Some("实例已禁用自动续跑")}
-                else if self.holding() {Some("实例暂时暂停调度")} else {None},
-            "resume_fallback_reason":if fallback {Some("本次等待已转为提醒开始，请查看待处理卡片")} else {None},
+            "resume_blocker":resume_blocker,
+            "resume_fallback_reason":resume_fallback_reason,
             "waiting":wait.as_ref().is_some_and(|w|w.state=="waiting"),
             "wait_state":wait.as_ref().map(|w|&w.state),
             "wait":wait.as_ref().map(|w|&w.wait),
@@ -414,5 +423,18 @@ impl Tx<'_> {
             self.rt().flush(sid, None);
         }
         Ok(true)
+    }
+}
+
+fn dep_wait_shown(code: &str) -> String {
+    match code {
+        "add_first" => steve_i18n::t!("core.dep_wait.add_first"),
+        "no_resume" => steve_i18n::t!("core.dep_wait.no_resume"),
+        "holding" => steve_i18n::t!("core.dep_wait.holding"),
+        "fallback" => steve_i18n::t!("core.dep_wait.fallback"),
+        "item_ending" => steve_i18n::t!("core.dep_wait.item_ending"),
+        "no_session" => steve_i18n::t!("core.dep_wait.no_session"),
+        "open_decisions" => steve_i18n::t!("core.dep_wait.open_decisions"),
+        other => other.to_owned(),
     }
 }

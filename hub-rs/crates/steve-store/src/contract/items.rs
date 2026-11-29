@@ -56,7 +56,7 @@ pub fn add_progress(w: &mut W<'_>, item: &str, actor: &str, text: &str, at: i64)
     store_timeline(w, item, actor, "progress", text, None, None, at)
 }
 
-pub(crate) fn store_timeline(
+pub(crate) fn store_timeline_coded(
     w: &mut W<'_>,
     item: &str,
     actor: &str,
@@ -64,6 +64,8 @@ pub(crate) fn store_timeline(
     text: &str,
     session: Option<&str>,
     files: Option<&str>,
+    code: Option<&str>,
+    params: Option<&str>,
     now: i64,
 ) -> Result<()> {
     w.exec(
@@ -77,6 +79,8 @@ pub(crate) fn store_timeline(
                 "text",
                 "session_id",
                 "files",
+                "code",
+                "params",
             ])
             .values_panic([
                 item.into(),
@@ -86,9 +90,24 @@ pub(crate) fn store_timeline(
                 text.into(),
                 session.into(),
                 files.into(),
+                code.into(),
+                params.into(),
             ]),
     )?;
     Ok(())
+}
+
+pub(crate) fn store_timeline(
+    w: &mut W<'_>,
+    item: &str,
+    actor: &str,
+    kind: &str,
+    text: &str,
+    session: Option<&str>,
+    files: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    store_timeline_coded(w, item, actor, kind, text, session, files, None, None, now)
 }
 
 /// An artifact, unless the item already has one of that kind at that location. `true` if added.

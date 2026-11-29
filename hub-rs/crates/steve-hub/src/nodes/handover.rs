@@ -74,14 +74,21 @@ pub fn task(svc: Arc<NodeService>, core: steve_core::Core, minutes: i64) -> stev
                 let store = svc.store.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     for (_, name, away) in moved {
-                        let text =
-                            steve_i18n::t!("hub.node.handed_over", name = name, minutes = away);
-                        if let Err(e) = steve_store::notify::notify(
+                        let text = format!(
+                            "Device “{name}” has been offline for {away} minutes; the messages waiting for it went on in a new session"
+                        );
+                        let params = serde_json::json!({
+                            "name": name,
+                            "minutes": away,
+                        });
+                        if let Err(e) = steve_store::notify::notify_with_code(
                             &store,
                             steve_store::WS,
                             "system",
                             "info",
                             &text,
+                            "hub.node.handed_over",
+                            &params,
                             None,
                         ) {
                             tracing::error!("hand-over notice: {e}");

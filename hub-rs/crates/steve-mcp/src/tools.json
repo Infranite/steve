@@ -135,7 +135,7 @@
             "properties": {
               "kind": {
                 "type": "string",
-                "description": "e.g. branch, commit, PR, file, document"
+                "description": "e.g. branch, commit, pr, design, plan, report, spec, analysis, review, file, document, data"
               },
               "title": {
                 "type": "string"

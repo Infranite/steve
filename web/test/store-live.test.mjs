@@ -155,7 +155,7 @@ function tagView(name, store, props = {}) {
   }
   visit(fn)
   runInNewContext(code, {
-    ...store, ...components, useTagUses: () => {}, exports, tagCat: "全部", Fragment: "Fragment",
+    ...store, ...components, useTagUses: () => {}, exports, tagCat: "all", Fragment: "Fragment",
     h: (type, props, ...children) => ({ type, props: { ...props, children } }),
     useT: () => (key) => key, useState: (initial) => [typeof initial === "function" ? initial() : initial, () => {}],
     catLabel: (_t, cat) => cat, closeSheet: () => {},
@@ -167,19 +167,19 @@ const nodes = (node) => Array.isArray(node) ? node.flatMap(nodes) : node && type
 test("category tags require both the stored category and one of the six reserved names", () => {
   const s = harness().store
   for (const name of ["bug", "feat", "doc", "refactor", "ops", "chore"]) {
-    assert.equal(s.isKind({ name, cat: "类型" }), true, name)
-    assert.equal(s.isKind({ name, cat: "领域" }), false, name)
+    assert.equal(s.isKind({ name, cat: "kind" }), true, name)
+    assert.equal(s.isKind({ name, cat: "domain" }), false, name)
   }
-  for (const name of ["旧标签", "BUG", " bug", "bug ", "文档", ""]) assert.equal(s.isKind({ name, cat: "类型" }), false, name)
+  for (const name of ["旧标签", "BUG", " bug", "bug ", "文档", ""]) assert.equal(s.isKind({ name, cat: "kind" }), false, name)
   assert.equal(s.isKind(), false)
 })
 
 test("kind lookup and sorting keep nonreserved legacy type tags among ordinary tags", () => {
   const s = harness().store
   s.st.tags = [
-    { id: "legacy", name: "旧标签", cat: "类型" }, { id: "report", name: "报告", cat: "交付" },
-    { id: "topic", name: "文档", cat: "主题" }, { id: "wrong", name: "doc", cat: "领域" },
-    ...["chore", "ops", "refactor", "doc", "feat", "bug"].map((name) => ({ id: `kind-${name}`, name, cat: "类型" })),
+    { id: "legacy", name: "旧标签", cat: "kind" }, { id: "report", name: "报告", cat: "delivery" },
+    { id: "topic", name: "文档", cat: "topic" }, { id: "wrong", name: "doc", cat: "domain" },
+    ...["chore", "ops", "refactor", "doc", "feat", "bug"].map((name) => ({ id: `kind-${name}`, name, cat: "kind" })),
   ]
   assert.deepEqual(Array.from(s.kindTags(), (t) => t.name), ["bug", "feat", "doc", "refactor", "ops", "chore"])
   assert.equal(s.kindOf({ tags: ["legacy", "wrong", "kind-doc"] }), "kind-doc")
@@ -192,7 +192,7 @@ test("kind lookup and sorting keep nonreserved legacy type tags among ordinary t
 test("switching kind preserves ordinary legacy tags and does not mistake one for the current kind", () => {
   const h = harness(), s = h.store, sent = []
   h.api.patchItem = async (id, patch) => { sent.push([id, Array.from(patch.tags)]) }
-  s.st.tags = [{ id: "legacy", name: "旧标签", cat: "类型" }, { id: "doc", name: "doc", cat: "类型" }, { id: "bug", name: "bug", cat: "类型" }]
+  s.st.tags = [{ id: "legacy", name: "旧标签", cat: "kind" }, { id: "doc", name: "doc", cat: "kind" }, { id: "bug", name: "bug", cat: "kind" }]
   h.patch("item", { id: "ST-1", state: { kind: "active" }, cycle: 1, revision: 0, delivery: [], tags: ["legacy", "doc"] })
   s.setKind("ST-1", "bug")
   assert.deepEqual(sent, [["ST-1", ["bug", "legacy"]]])
@@ -204,9 +204,9 @@ test("switching kind preserves ordinary legacy tags and does not mistake one for
 test("tag management renders legacy type tags with ordinary edit, merge and delete actions", () => {
   const s = harness().store
   s.st.tags = [
-    { id: "legacy", name: "旧标签", cat: "类型", desc: "old", by: "me" },
-    { id: "doc", name: "doc", cat: "类型", desc: "docs", by: "Steve" },
-    { id: "topic", name: "主题标签", cat: "主题", desc: "topic", by: "me" },
+    { id: "legacy", name: "旧标签", cat: "kind", desc: "old", by: "me" },
+    { id: "doc", name: "doc", cat: "kind", desc: "docs", by: "Steve" },
+    { id: "topic", name: "主题标签", cat: "topic", desc: "topic", by: "me" },
   ]
   const tree = nodes(tagView("TagsPane", s)), legacy = tree.find((n) => n.props?.["data-tag-row"] === "旧标签"), builtin = tree.find((n) => n.props?.["data-tag-row"] === "doc")
   assert.ok(legacy, "the category section must not hide nonreserved tags")
@@ -219,14 +219,14 @@ test("tag management renders legacy type tags with ordinary edit, merge and dele
 
 test("legacy tag editing preserves its current category without offering type for new ordinary tags", () => {
   const s = harness().store
-  s.st.tags = [{ id: "legacy", name: "旧标签", cat: "类型", desc: "old" }, { id: "doc", name: "doc", cat: "类型", desc: "docs" }]
+  s.st.tags = [{ id: "legacy", name: "旧标签", cat: "kind", desc: "old" }, { id: "doc", name: "doc", cat: "kind", desc: "docs" }]
   const legacy = nodes(tagView("TagDialog", s, { id: "legacy" }))
   assert.equal(legacy.find((n) => n.props?.id === "tag-name").props.disabled, false)
   const selector = legacy.find((n) => n.props?.testId === "tag-cat")
-  assert.equal(selector.props.value, "类型")
-  assert.ok(selector.props.options.some((o) => o.v === "类型"), "an unchanged legacy category remains selectable")
+  assert.equal(selector.props.value, "kind")
+  assert.ok(selector.props.options.some((o) => o.v === "kind"), "an unchanged legacy category remains selectable")
   const fresh = nodes(tagView("TagDialog", s))
-  assert.ok(fresh.find((n) => n.props?.testId === "tag-cat").props.options.every((o) => o.v !== "类型"))
+  assert.ok(fresh.find((n) => n.props?.testId === "tag-cat").props.options.every((o) => o.v !== "kind"))
   const builtin = nodes(tagView("TagDialog", s, { id: "doc" }))
   assert.equal(builtin.find((n) => n.props?.id === "tag-name").props.disabled, true)
   assert.ok(!builtin.some((n) => n.props?.testId === "tag-cat"))
@@ -570,7 +570,7 @@ test("session and decision actions guard duplicates and report no early success"
   const h = harness(), s = h.store, send = defer(), decision = defer(); let sends = 0, decisions = 0
   h.snapshot.decision = [{ id: "d", ws: "ws", kind: "accept", session_id: "a", subject_type: "item", question: { kind: "raw", text: "ok?" }, options: [], status: "open", created: 1 }]
   s.start(); await flush()
-  h.api.sessionSay = (_id, _text, mode) => { assert.equal(mode, "排队"); sends++; return send.promise }
+  h.api.sessionSay = (_id, _text, mode) => { assert.equal(mode, "queue"); sends++; return send.promise }
   const sending = s.sessSend("a", "hello", "queue"); assert.equal(s.st.pendingActions.has("session:a"), true)
   assert.equal(await s.sessSend("a", "hello", "queue"), false); assert.equal(sends, 1); assert.equal(h.notices.length, 0)
   send.resolve({}); await sending; assert.equal(s.st.pendingActions.size, 0)

@@ -69,11 +69,11 @@ pub const FAMILIES: [&str; 15] = [
     OTHER,
 ];
 
-/// The catch-all family. The cached list keeps the zh-CN words; [`with_usage`] shows them in the request's language.
-const OTHER: &str = "其他";
+/// The catch-all family code; [`shown`] translates it to the request's language.
+const OTHER: &str = "other";
 /// Where a list came from: the adapter itself, or the list its manifest declares.
 const ADAPTER: &str = "adapter";
-const BUILTIN: &str = "内置列表";
+const BUILTIN: &str = "builtin";
 
 /// `kiro/claude-opus-5-5` → (`kiro`, `claude-opus-5-5`); ids without a known route prefix as they are.
 fn split_via(id: &str) -> (Option<&str>, &str) {
@@ -323,7 +323,7 @@ mod tests {
         assert_eq!(family("devstral-medium"), "Mistral");
         assert_eq!(family("deepseek/deepseek-flash"), "DeepSeek");
         assert_eq!(family("local/mac-mini/unsloth/Qwen3.6-35B"), "Qwen");
-        assert_eq!(family("auto-mode-classifier"), "其他");
+        assert_eq!(family("auto-mode-classifier"), "other");
         assert_eq!(
             split_via("passthrough/glm-5"),
             (Some("passthrough"), "glm-5")

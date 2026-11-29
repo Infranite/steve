@@ -65,16 +65,19 @@ async fn fetch(
     }
     let mut res = req.send().await.map_err(|e| {
         if e.is_timeout() {
-            "连接 Models.dev 超时".to_string()
+            steve_i18n::t!("hub.price_sync.timeout")
         } else {
-            format!("连不上 Models.dev：{e}")
+            steve_i18n::t!("hub.price_sync.connect_failed", error = e)
         }
     })?;
     if res.status() == reqwest::StatusCode::NOT_MODIFIED {
         return Ok(None);
     }
     if !res.status().is_success() {
-        return Err(format!("Models.dev 返回 {}", res.status().as_u16()));
+        return Err(steve_i18n::t!(
+            "hub.price_sync.http_status",
+            status = res.status().as_u16()
+        ));
     }
     let etag = res
         .headers()
@@ -85,11 +88,11 @@ async fn fetch(
     while let Some(chunk) = res
         .chunk()
         .await
-        .map_err(|e| format!("下载 Models.dev 价格中断：{e}"))?
+        .map_err(|e| steve_i18n::t!("hub.price_sync.interrupted", error = e))?
     {
         body.extend_from_slice(&chunk);
         if body.len() > MAX_BYTES {
-            return Err("Models.dev 返回的内容过大".into());
+            return Err(steve_i18n::t!("hub.price_sync.too_large"));
         }
     }
     Ok(Some((body, etag)))
@@ -119,7 +122,8 @@ pub async fn sync_once(
                 .map_err(|e| e.to_string())?;
             return Ok(Synced::Unchanged);
         };
-        let entries = catalog::parse(&body).map_err(|e| format!("Models.dev 的数据读不懂：{e}"))?;
+        let entries = catalog::parse(&body)
+            .map_err(|e| steve_i18n::t!("hub.price_sync.invalid_data", error = e))?;
         let changed = s
             .write(|w| {
                 let mut catalog = Catalog(w);

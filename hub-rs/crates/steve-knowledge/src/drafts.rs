@@ -19,12 +19,12 @@
 
 use serde_json::{Map, Value, json};
 use steve_modules::changes::{
-    Candidate, ChangeOp, DraftTarget, FieldSpec, OpCx, OpSpec, Plan, Prepared,
+    Candidate, ChangeOp, DraftTarget, FieldSpec, OpCx, OpSpec, Plan, Prepared, show,
 };
 use steve_modules::contacts::repo::{self as people, ContactQuery, Party};
 use steve_modules::{ApiError, ApiResult, Caller, Check, Registry};
 use steve_store::base::mems::NewMem;
-use steve_store::base::{Change, Level, ObjRef, Viewer, Visibility, show};
+use steve_store::base::{Change, Level, ObjRef, Viewer, Visibility};
 use steve_store::knowledge::{Documents, Memories};
 use steve_store::{Read, References, W, now};
 

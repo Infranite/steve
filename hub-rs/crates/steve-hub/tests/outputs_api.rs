@@ -257,36 +257,36 @@ async fn outputs(e: &Env, f: &Fixture) {
     for (id, kind, title, loc) in [
         (
             "doc",
-            "文档",
+            "document",
             "说明".to_string(),
             "docs/说明.md".to_string(),
         ),
-        ("dir", "文件", "截图".into(), "docs/shots".into()),
+        ("dir", "file", "截图".into(), "docs/shots".into()),
         (
             "abs",
-            "文件",
+            "file",
             "说明".into(),
             abs(&f.repo.join("docs/说明.md")),
         ),
         (
             "out",
-            "文件",
+            "file",
             "钥匙".into(),
             abs(&f.root.join("secret/key")),
         ),
-        ("link", "文件", "钥匙".into(), "link/key".into()),
-        ("docx", "文档", "报告".into(), "docs/报告.docx".into()),
-        ("plan", "文档", "方案".into(), "plan/方案.md".into()),
-        ("gone", "文档", "没了".into(), "nope.md".into()),
-        ("branch", "分支", "steve/st-1".into(), String::new()),
+        ("link", "file", "钥匙".into(), "link/key".into()),
+        ("docx", "document", "报告".into(), "docs/报告.docx".into()),
+        ("plan", "document", "方案".into(), "plan/方案.md".into()),
+        ("gone", "document", "没了".into(), "nope.md".into()),
+        ("branch", "branch", "steve/st-1".into(), String::new()),
         (
             "commit",
-            "提交",
+            "commit",
             format!("{} 加方案", f.hash),
             String::new(),
         ),
-        ("clip", "文件", "视频".into(), "media/clip.mp4".into()),
-        ("tmp", "文件", "临时".into(), abs(&f.tmp)),
+        ("clip", "file", "视频".into(), "media/clip.mp4".into()),
+        ("tmp", "file", "临时".into(), abs(&f.tmp)),
     ] {
         fixtures::seed_output_artifact(&e.db, id, kind, &title, &loc).unwrap();
     }
@@ -414,7 +414,7 @@ async fn the_local_node_shows_outputs_as_the_hub_did() {
     assert_eq!(got[PREVIEWS.len() + 8]["status"], 200);
     /* a link from the project into the temp directory stays confined to the project root */
     std::os::unix::fs::symlink(&f.tmp, f.repo.join("tmp-link.txt")).unwrap();
-    fixtures::seed_output_artifact(&on.db, "tl", "文件", "x", "tmp-link.txt").unwrap();
+    fixtures::seed_output_artifact(&on.db, "tl", "file", "x", "tmp-link.txt").unwrap();
     let path = "/api/items/i1/artifacts/tl/preview";
     assert_eq!(on.call("GET", path, None).await.1["type"], "missing");
     let _ = std::fs::remove_file(&f.tmp);
@@ -463,7 +463,7 @@ async fn a_large_recording_plays_by_range_and_only_images_and_office_say_large()
         ("png", "media/long.png"),
         ("bigdoc", "media/long.docx"),
     ] {
-        fixtures::seed_output_artifact(&e.db, id, "文件", "x", loc).unwrap();
+        fixtures::seed_output_artifact(&e.db, id, "file", "x", loc).unwrap();
     }
     let large = |v: &Value| v["large"].as_bool();
     let (_, v) = e

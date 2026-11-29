@@ -1303,21 +1303,33 @@ impl ConnectionProvider for ImapAdapter {
     fn name(&self) -> &str {
         "其他邮箱（IMAP）"
     }
-    fn localize(&self, text: &str) -> Option<String> {
-        const KEYS: &[&str] = &[
-            "mail.text.imap_name",
-            "mail.text.address",
-            "mail.text.username",
-            "mail.text.username_hint",
-            "mail.text.password",
-            "mail.text.imap_host",
-            "mail.text.imap_port",
-            "mail.text.imap_security",
-            "mail.text.smtp_host",
-            "mail.text.smtp_port",
-            "mail.text.smtp_security",
-        ];
-        steve_i18n::reword!(text, KEYS)
+    fn display_name(&self) -> String {
+        steve_i18n::t!("mail.text.imap_name")
+    }
+    fn display_fields(&self) -> Vec<steve_modules::accounts::connections::FieldOut> {
+        use steve_modules::accounts::connections::FieldOut;
+        self.fields
+            .iter()
+            .map(|f| {
+                let mut out = FieldOut::from_def(f);
+                match f.key {
+                    "address" => out.label = steve_i18n::t!("mail.text.address"),
+                    "username" => {
+                        out.label = steve_i18n::t!("mail.text.username");
+                        out.hint = Some(steve_i18n::t!("mail.text.username_hint"));
+                    }
+                    "password" => out.label = steve_i18n::t!("mail.text.password"),
+                    "imap_host" => out.label = steve_i18n::t!("mail.text.imap_host"),
+                    "imap_port" => out.label = steve_i18n::t!("mail.text.imap_port"),
+                    "imap_security" => out.label = steve_i18n::t!("mail.text.imap_security"),
+                    "smtp_host" => out.label = steve_i18n::t!("mail.text.smtp_host"),
+                    "smtp_port" => out.label = steve_i18n::t!("mail.text.smtp_port"),
+                    "smtp_security" => out.label = steve_i18n::t!("mail.text.smtp_security"),
+                    _ => {}
+                }
+                out
+            })
+            .collect()
     }
     fn caps(&self) -> &[&'static str] {
         &["mail.read", "mail.draft", "mail.send", "events"]
@@ -2132,10 +2144,10 @@ mod tests {
 
     #[test]
     fn form_text_by_language() {
-        use steve_modules::accounts::connections::{fields_shown, shown};
+        use steve_modules::accounts::connections::fields_shown;
         let a = ImapAdapter::new(MailConfig::new(std::env::temp_dir()));
         let texts = || {
-            let mut out = vec![shown(&a, a.name())];
+            let mut out = vec![a.display_name()];
             for f in fields_shown(&a).unwrap() {
                 out.push(f.label);
                 out.extend(f.hint);

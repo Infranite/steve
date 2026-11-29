@@ -43,7 +43,7 @@ fn kind(s: &Store, name: &str) -> String {
 fn domain(s: &Store, name: &str) -> String {
     let t = NewTag {
         name: name.into(),
-        cat: "领域".into(),
+        cat: "domain".into(),
         description: "d".into(),
     };
     s.tags().create(WS, &t, "me").unwrap().id
@@ -52,6 +52,7 @@ fn domain(s: &Store, name: &str) -> String {
 fn conflict<T: std::fmt::Debug>(r: Result<T>) -> String {
     match r {
         Err(StoreError::Conflict(m)) => m,
+        Err(StoreError::TypedConflict(c)) => c.to_string(),
         other => panic!("expected a conflict, got {other:?}"),
     }
 }
@@ -106,7 +107,7 @@ fn a_legacy_reserved_name_is_refused_without_reclassifying_its_items() {
     c.execute("UPDATE tags SET name='chore' WHERE id=?", [&legacy])
         .unwrap();
     c.execute(
-        "INSERT INTO tags VALUES ('tag_old_type','default','需求','类型','老的','你',1)",
+        "INSERT INTO tags VALUES ('tag_old_type','default','需求','kind','老的','你',1)",
         [],
     )
     .unwrap();
@@ -133,7 +134,7 @@ fn a_legacy_reserved_name_is_refused_without_reclassifying_its_items() {
             old.cat.as_str(),
             old.description.as_str()
         ),
-        ("chore", "领域", "d")
+        ("chore", "domain", "d")
     );
     assert_eq!(
         s.tags().of_item(&item.id).unwrap(),
@@ -157,7 +158,7 @@ fn a_legacy_reserved_name_is_refused_without_reclassifying_its_items() {
         seeded.iter().find(|tag| tag.name == "chore").unwrap().id,
         legacy
     );
-    assert_eq!(s.tags().get(&legacy).unwrap().unwrap().cat, "领域");
+    assert_eq!(s.tags().get(&legacy).unwrap().unwrap().cat, "domain");
     assert_eq!(s.tags().get("tag_old_type").unwrap().unwrap().cat, KIND_CAT);
     assert_eq!(s.tags().of_item(&item.id).unwrap(), [feat, legacy]);
 }
@@ -173,7 +174,7 @@ fn a_conflicting_workspace_refuses_item_writes_without_side_effects() {
     let existing = item(s, vec![feat.clone(), topic.clone()]).unwrap().unwrap();
     // Simulate a legacy reserved name in the wrong category, without using production data.
     let c = Connection::open(t.dir.path().join("steve.sqlite3")).unwrap();
-    c.execute("UPDATE tags SET cat='领域' WHERE id=?", [&chore])
+    c.execute("UPDATE tags SET cat='domain' WHERE id=?", [&chore])
         .unwrap();
     let tags = s.tags().list(WS).unwrap();
     let counter = s.peek_counter("item:ST").unwrap();
@@ -205,24 +206,14 @@ fn a_conflicting_workspace_refuses_item_writes_without_side_effects() {
     for field in [
         chore.as_str(),
         "chore",
-        "领域",
-        "改名后重试",
-        "离线改名后重启",
+        "domain",
+        "rename it and retry",
+        "offline and restart",
     ] {
         assert!(
             diagnostic.contains(field),
             "missing {field:?}: {diagnostic}"
         );
-    }
-    let english = steve_i18n::with(steve_i18n::EN, || conflict(s.ensure_workspace()));
-    for field in [
-        chore.as_str(),
-        "chore",
-        "领域",
-        "rename it and retry",
-        "offline and restart",
-    ] {
-        assert!(english.contains(field), "missing {field:?}: {english}");
     }
     unchanged();
     assert_eq!(conflict(item(s, vec![feat.clone()])), diagnostic);
@@ -237,7 +228,7 @@ fn a_conflicting_workspace_refuses_item_writes_without_side_effects() {
     let tx = c.unchecked_transaction().unwrap();
     assert_eq!(
         tx.execute(
-            "UPDATE tags SET name='legacy-chore' WHERE id=? AND name='chore' AND cat='领域'",
+            "UPDATE tags SET name='legacy-chore' WHERE id=? AND name='chore' AND cat='domain'",
             [&chore],
         )
         .unwrap(),
@@ -245,7 +236,7 @@ fn a_conflicting_workspace_refuses_item_writes_without_side_effects() {
     );
     tx.commit().unwrap();
     s.ensure_workspace().unwrap();
-    assert_eq!(s.tags().get(&chore).unwrap().unwrap().cat, "领域");
+    assert_eq!(s.tags().get(&chore).unwrap().unwrap().cat, "domain");
     assert_eq!(s.tags().get(&chore).unwrap().unwrap().name, "legacy-chore");
     let next = item(s, vec![feat.clone()]).unwrap().unwrap();
     assert_eq!(next.no, counter + 1);
@@ -266,11 +257,17 @@ fn an_item_has_exactly_one_category() {
     let i = item(s, vec![web.clone(), bug.clone()]).unwrap().unwrap();
     assert_eq!(s.tags().of_item(&i.id).unwrap(), [bug.clone(), web.clone()]);
 
-    // without one, with two, or after removing the only one: refused, nothing written
+    // without a category is allowed (uncategorized); two categories are refused and leave nothing written
+    let empty_item = item(s, vec![]).unwrap().unwrap();
+    assert_eq!(
+        s.tags().of_item(&empty_item.id).unwrap(),
+        Vec::<String>::new()
+    );
+    let domain_only = item(s, vec![web.clone()]).unwrap().unwrap();
+    assert_eq!(s.tags().of_item(&domain_only.id).unwrap(), [web.clone()]);
+
     let n = s.items().all(WS).unwrap().len();
-    assert!(conflict(item(s, vec![])).contains("必须有一个分类"));
-    assert!(conflict(item(s, vec![web.clone()])).contains("必须有一个分类"));
-    assert!(conflict(item(s, vec![bug.clone(), feat.clone()])).contains("只能有一个分类"));
+    assert!(conflict(item(s, vec![bug.clone(), feat.clone()])).contains("only one category tag"));
     assert_eq!(
         s.items().all(WS).unwrap().len(),
         n,
@@ -279,12 +276,23 @@ fn an_item_has_exactly_one_category() {
     let next = item(s, vec![feat.clone()]).unwrap().unwrap();
     assert_eq!(
         next.no,
-        i.no + 1,
+        domain_only.no + 1,
         "refused creates do not consume item numbers"
     );
-    assert!(conflict(s.tags().set_item(&i.id, std::slice::from_ref(&web))).contains("必须"));
-    assert!(conflict(s.tags().set_item(&i.id, &[])).contains("必须"));
-    assert!(conflict(s.tags().set_item(&i.id, &[bug.clone(), feat.clone()])).contains("bug、feat"));
+    // clearing the category is allowed; setting two categories is refused without touching existing tags
+    assert_eq!(
+        s.tags()
+            .set_item(&i.id, std::slice::from_ref(&web))
+            .unwrap(),
+        [web.clone()]
+    );
+    assert_eq!(s.tags().set_item(&i.id, &[]).unwrap(), Vec::<String>::new());
+    let restored = s
+        .tags()
+        .set_item(&i.id, &[bug.clone(), web.clone()])
+        .unwrap();
+    assert_eq!(restored, [bug.clone(), web.clone()]);
+    assert!(conflict(s.tags().set_item(&i.id, &[bug.clone(), feat.clone()])).contains("bug, feat"));
     assert_eq!(s.tags().of_item(&i.id).unwrap(), [bug.clone(), web.clone()]);
 
     // switching is one write; duplicates once; the category first; another workspace's tag dropped
@@ -304,18 +312,20 @@ fn categories_cannot_be_deleted_renamed_recategorised_or_merged() {
     let t = fresh();
     let s = &t.store;
     let (bug, feat, web) = (kind(s, "bug"), kind(s, "feat"), domain(s, "前端"));
-    assert!(conflict(s.tags().remove(&bug)).contains("不能删除"));
-    assert!(conflict(s.tags().merge(&bug, &feat)).contains("不能合并"));
-    assert!(conflict(s.tags().merge(&web, &bug)).contains("不能合并"));
+    assert!(conflict(s.tags().remove(&bug)).contains("can't be deleted"));
+    assert!(conflict(s.tags().merge(&bug, &feat)).contains("can't be merged"));
+    assert!(conflict(s.tags().merge(&web, &bug)).contains("can't be merged"));
     let p = |name: Option<&str>, cat: Option<&str>| TagPatch {
         name: name.map(String::from),
         cat: cat.map(String::from),
         ..Default::default()
     };
-    assert!(conflict(s.tags().patch(&bug, &p(Some("fix"), None))).contains("改名"));
-    assert!(conflict(s.tags().patch(&bug, &p(None, Some("领域")))).contains("类别"));
-    assert!(conflict(s.tags().patch(&web, &p(None, Some(KIND_CAT)))).contains("六个分类"));
-    assert!(conflict(s.tags().patch(&web, &p(Some("ops"), None))).contains("分类标签的名字"));
+    assert!(conflict(s.tags().patch(&bug, &p(Some("fix"), None))).contains("renamed"));
+    assert!(conflict(s.tags().patch(&bug, &p(None, Some("domain")))).contains("another category"));
+    assert!(conflict(s.tags().patch(&web, &p(None, Some(KIND_CAT)))).contains("six category tags"));
+    assert!(
+        conflict(s.tags().patch(&web, &p(Some("ops"), None))).contains("name of a category tag")
+    );
     // only its description may change
     let d = TagPatch {
         description: Some("线上问题".into()),
@@ -332,9 +342,11 @@ fn categories_cannot_be_deleted_renamed_recategorised_or_merged() {
         cat: cat.into(),
         description: "d".into(),
     };
-    assert!(conflict(s.tags().create(WS, &nt("需求", KIND_CAT), "me")).contains("六个分类"));
+    assert!(
+        conflict(s.tags().create(WS, &nt("需求", KIND_CAT), "me")).contains("six category tags")
+    );
     assert_eq!(
-        s.tags().create(WS, &nt("bug", "领域"), "me").unwrap().id,
+        s.tags().create(WS, &nt("bug", "domain"), "me").unwrap().id,
         bug
     );
     assert_eq!(s.tags().kinds(WS).unwrap().len(), 6);
@@ -419,7 +431,7 @@ mod delivery_seeds {
         )
         .unwrap();
         s.fixture_write(|c| {
-            c.execute_batch("CREATE TRIGGER fail_last_delivery BEFORE INSERT ON tags WHEN NEW.cat='交付' AND NEW.name='操作' BEGIN SELECT RAISE(ABORT,'injected delivery seed failure'); END;")?;
+            c.execute_batch("CREATE TRIGGER fail_last_delivery BEFORE INSERT ON tags WHEN NEW.cat='delivery' AND NEW.name='操作' BEGIN SELECT RAISE(ABORT,'injected delivery seed failure'); END;")?;
             Ok(())
         }).unwrap();
         events.take();
@@ -473,7 +485,7 @@ mod delivery_seeds {
         };
         let rows = counts();
         s.fixture_write(|c| {
-            c.execute_batch("CREATE TRIGGER fail_last_delivery BEFORE INSERT ON tags WHEN NEW.cat='交付' AND NEW.name='操作' BEGIN SELECT RAISE(ABORT,'injected delivery seed failure'); END;")?;
+            c.execute_batch("CREATE TRIGGER fail_last_delivery BEFORE INSERT ON tags WHEN NEW.cat='delivery' AND NEW.name='操作' BEGIN SELECT RAISE(ABORT,'injected delivery seed failure'); END;")?;
             Ok(())
         }).unwrap();
         t.events.take();
@@ -583,20 +595,20 @@ mod delivery_seeds {
                 WS,
                 &NewTag {
                     name: "报告".into(),
-                    cat: "领域".into(),
+                    cat: "domain".into(),
                     description: "user report".into(),
                 },
                 "me",
             )
             .unwrap();
-        assert_eq!(ordinary.cat, "领域");
+        assert_eq!(ordinary.cat, "domain");
         assert_ne!(ordinary.id, report.id);
         let after = task(s, "调研报告", vec![feat.clone()]);
         s.tags()
             .set_item(&after.id, std::slice::from_ref(&feat))
             .unwrap();
         s.artifacts()
-            .add_as(&after.id, "报告", "调研结论", None, Some("result"))
+            .add_as(&after.id, "report", "调研结论", None, Some("result"))
             .unwrap();
         assert_eq!(s.tags().of_item(&after.id).unwrap(), [feat]);
         assert_eq!(tag(s, "报告"), ordinary);
@@ -619,7 +631,7 @@ mod delivery_seeds {
             .patch(
                 &report.id,
                 &TagPatch {
-                    cat: Some("领域".into()),
+                    cat: Some("domain".into()),
                     description: Some("user report".into()),
                     ..Default::default()
                 },
@@ -643,7 +655,7 @@ mod delivery_seeds {
                 WS,
                 &NewTag {
                     name: "ordinary topic".into(),
-                    cat: "主题".into(),
+                    cat: "topic".into(),
                     ..Default::default()
                 },
                 "me",
@@ -651,17 +663,25 @@ mod delivery_seeds {
             .unwrap();
         let new = task(s, "设计方案与调研报告", vec![feat.clone()]);
         let labels = s.tags().of_item(&new.id).unwrap();
-        assert!(labels.contains(&tag(s, "方案").id));
         assert!(
             !labels.contains(&ordinary.id),
             "never mistake the ordinary tag for delivery"
         );
         s.artifacts()
-            .add_as(&new.id, "报告", "调研结论", None, Some("result"))
+            .add_as(&new.id, "design", "设计方案", None, Some("result"))
+            .unwrap();
+        assert!(
+            s.tags()
+                .of_item(&new.id)
+                .unwrap()
+                .contains(&tag(s, "方案").id)
+        );
+        s.artifacts()
+            .add_as(&new.id, "report", "调研结论", None, Some("result"))
             .unwrap();
         assert!(!s.tags().of_item(&new.id).unwrap().contains(&ordinary.id));
         s.artifacts()
-            .add_as(&new.id, "部署记录", "升级完成", None, Some("result"))
+            .add_as(&new.id, "operation", "升级完成", None, Some("result"))
             .unwrap();
         assert!(
             s.tags()
@@ -683,7 +703,7 @@ mod delivery_seeds {
             .unwrap();
         s.tags().kinds(WS).unwrap();
         assert!(s.tags().by_name(WS, "报告").unwrap().is_none());
-        assert_eq!(s.tags().get(&ordinary.id).unwrap().unwrap().cat, "领域");
+        assert_eq!(s.tags().get(&ordinary.id).unwrap().unwrap().cat, "domain");
         assert_eq!(
             s.tags().of_item(&old.id).unwrap(),
             [feat.clone(), ordinary.id]
@@ -699,7 +719,7 @@ mod delivery_seeds {
         let feat = tag(s, "feat").id;
         let item = task(s, "设计方案与调研报告", vec![feat.clone()]);
         s.artifacts()
-            .add_as(&item.id, "部署记录", "升级完成", None, Some("result"))
+            .add_as(&item.id, "operation", "升级完成", None, Some("result"))
             .unwrap();
         s.tags()
             .set_item(&item.id, std::slice::from_ref(&feat))
@@ -820,4 +840,61 @@ fn nonreserved_tags_in_the_type_category_remain_editable_removable_and_mergeable
     assert!(s.tags().get(&a).unwrap().is_none());
     assert!(s.tags().get(&b).unwrap().is_none());
     assert!(s.tags().get(&into).unwrap().is_some());
+}
+
+#[test]
+fn canonical_output_kind_maps_chinese_and_git_aliases_without_substring_false_positives() {
+    assert_eq!(canonical_output_kind("Git 提交"), "commit");
+    assert_eq!(canonical_output_kind("Git 分支"), "branch");
+    assert_eq!(canonical_output_kind("git commit"), "commit");
+    assert_eq!(canonical_output_kind("报告"), "report");
+    assert_eq!(canonical_output_kind("调研报告"), "report");
+    assert_eq!(canonical_output_kind("方案"), "plan");
+    assert_eq!(canonical_output_kind("设计"), "design");
+    assert_eq!(canonical_output_kind("explanation"), "explanation");
+    assert!(is_delivery_body_title("交付正文"));
+    assert!(is_delivery_body_title("Delivery body"));
+    assert!(!is_delivery_body_title("最终报告"));
+}
+
+#[test]
+fn output_deliveries_excludes_delivery_body_and_handles_canonical_kinds() {
+    let t = fresh();
+    let s = &t.store;
+    steve(s);
+    let feat = kind(s, "feat");
+    let item = item(s, vec![feat]).unwrap().unwrap();
+    s.artifacts()
+        .add_as(
+            &item.id,
+            "report",
+            "交付正文",
+            Some("report.md"),
+            Some("result"),
+        )
+        .unwrap();
+    let tag_names = |id: &str| -> Vec<String> {
+        let tags = s.tags().list(WS).unwrap();
+        s.tags()
+            .of_item(id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|tid| tags.iter().find(|t| t.id == tid).map(|t| t.name.clone()))
+            .collect()
+    };
+    assert!(
+        !tag_names(&item.id).contains(&"报告".to_string()),
+        "saving report.md for delivery body must not add 报告 delivery tag: {:?}",
+        tag_names(&item.id)
+    );
+    s.artifacts()
+        .add_as(
+            &item.id,
+            "报告",
+            "季度分析",
+            Some("analysis.md"),
+            Some("result"),
+        )
+        .unwrap();
+    assert!(tag_names(&item.id).contains(&"报告".to_string()));
 }

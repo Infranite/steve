@@ -30,8 +30,8 @@ use steve_modules::accounts::connections::integration::{
 use steve_modules::accounts::connections::oauth::{self, DevicePoll};
 use steve_modules::accounts::connections::{
     AccountInfo, AuthKind, ClientAuth, ConnCx, ConnectionProvider, Connections, DeviceOut,
-    FieldDef, Health, Minted, OAuthClient, OAuthSpec, ProviderError, StartCx, TokenKind, TokenSet,
-    TokenStyle,
+    FieldDef, FieldOut, Health, Minted, OAuthClient, OAuthSpec, ProviderError, StartCx, TokenKind,
+    TokenSet, TokenStyle,
 };
 use steve_modules::{ApiError, Caller, Modules};
 use zeroize::Zeroizing;
@@ -138,21 +138,75 @@ const PLANNED: [(&str, &str); 6] = [
     ("minutes", "会议妙记的纪要和待办"),
 ];
 
+fn planned_note(area: &str, fallback: &str) -> String {
+    match area {
+        "docs" => steve_i18n::t!("channels.text.planned_docs"),
+        "sheets" => steve_i18n::t!("channels.text.planned_sheets"),
+        "calendar" => steve_i18n::t!("channels.text.planned_calendar"),
+        "tasks" => steve_i18n::t!("channels.text.planned_tasks"),
+        "approval" => steve_i18n::t!("channels.text.planned_approval"),
+        "minutes" => steve_i18n::t!("channels.text.planned_minutes"),
+        _ => fallback.to_owned(),
+    }
+}
+
+fn bot_scope_purpose(p: &verify::Permission) -> String {
+    match p.scope {
+        "im:message" => steve_i18n::t!("channels.scope.im_message"),
+        "im:message:send_as_bot" => steve_i18n::t!("channels.scope.send_as_bot"),
+        "im:message.p2p_msg:readonly" => steve_i18n::t!("channels.scope.p2p"),
+        "im:message.group_at_msg:readonly" => steve_i18n::t!("channels.scope.group_at"),
+        "im:message.group_msg" => steve_i18n::t!("channels.scope.group_msg"),
+        "im:chat:readonly" => steve_i18n::t!("channels.scope.chat"),
+        "im:resource" => steve_i18n::t!("channels.scope.resource"),
+        "im:message.reactions:write_only" => steve_i18n::t!("channels.scope.reactions"),
+        "contact:contact.base:readonly" => steve_i18n::t!("channels.scope.contact"),
+        "contact:department.base:readonly" => steve_i18n::t!("channels.scope.contact_dept"),
+        "contact:user.base:readonly" => steve_i18n::t!("channels.scope.contact_user"),
+        "contact:user.email:readonly" => steve_i18n::t!("channels.scope.contact_email"),
+        "contact:user.department:readonly" => steve_i18n::t!("channels.scope.contact_user_dept"),
+        "im:chat.members:read" => steve_i18n::t!("channels.scope.members"),
+        "tenant:tenant:readonly" => steve_i18n::t!("channels.scope.tenant"),
+        _ => p.purpose.to_owned(),
+    }
+}
+
+fn user_scope_purpose(p: &verify::Permission) -> String {
+    match p.scope {
+        "offline_access" => steve_i18n::t!("channels.scope.offline"),
+        "im:message" => steve_i18n::t!("channels.scope.user_message"),
+        "im:message:readonly" => steve_i18n::t!("channels.scope.user_read"),
+        "im:message.p2p_msg:get_as_user" => steve_i18n::t!("channels.scope.user_p2p"),
+        "im:message.group_msg:get_as_user" => steve_i18n::t!("channels.scope.user_group"),
+        "im:chat:read" => steve_i18n::t!("channels.scope.user_chats"),
+        "im:message.send_as_user" => steve_i18n::t!("channels.scope.user_send"),
+        "search:message" => steve_i18n::t!("channels.scope.search"),
+        "im:chat.members:read" => steve_i18n::t!("channels.scope.members"),
+        "contact:user.base:readonly" => steve_i18n::t!("channels.scope.contact_lookup"),
+        _ => p.purpose.to_owned(),
+    }
+}
+
 fn scopes(
     rows: &[verify::Permission],
+    purpose_of: impl Fn(&verify::Permission) -> String,
     pick: impl Fn(verify::Level) -> Option<bool>,
 ) -> Vec<ScopeSpec> {
     rows.iter()
-        .filter_map(|p| pick(p.level).map(|req| ScopeSpec::new(p.scope, p.purpose, req)))
+        .filter_map(|p| pick(p.level).map(|req| ScopeSpec::new(p.scope, purpose_of(p), req)))
         .collect()
 }
 
 /// One identity of the app: its supported areas, then the planned ones.
 fn integration(identity: &str, mut caps: Vec<CapSpec>) -> Integration {
-    caps.extend(PLANNED.iter().map(|(a, n)| CapSpec::planned(a, n)));
+    caps.extend(
+        PLANNED
+            .iter()
+            .map(|(a, n)| CapSpec::planned(a, &planned_note(a, n))),
+    );
     Integration {
         provider: PROVIDER.into(),
-        provider_name: PROVIDER_NAME.into(),
+        provider_name: steve_i18n::t!("channels.text.feishu_provider"),
         identity: identity.into(),
         capabilities: caps,
     }
@@ -165,22 +219,27 @@ pub fn app_integration() -> Integration {
         "bot",
         vec![
             CapSpec::supported("channel", &["msg.receive", "msg.send"])
-                .with_note("机器人在群里和私聊里收发消息")
-                .with_scopes(scopes(verify::BOT_PERMISSIONS, |l| match l {
-                    Level::Required => Some(true),
-                    Level::Suggested => Some(false),
-                    _ => None,
-                })),
+                .with_note(&steve_i18n::t!("channels.text.bot_channel_note"))
+                .with_scopes(scopes(
+                    verify::BOT_PERMISSIONS,
+                    bot_scope_purpose,
+                    |l| match l {
+                        Level::Required => Some(true),
+                        Level::Suggested => Some(false),
+                        _ => None,
+                    },
+                )),
             CapSpec::supported("directory", &["directory.read"])
-                .with_note(
-                    "同步部门和成员到联系人；成员名字需要 im:chat.members:read（群成员）或 \
-                     contact:user.base:readonly（通讯录），公司名称需要 tenant:tenant:readonly",
-                )
-                .with_scopes(scopes(verify::BOT_PERMISSIONS, |l| match l {
-                    Level::Directory => Some(true),
-                    Level::Names => Some(false),
-                    _ => None,
-                })),
+                .with_note(&steve_i18n::t!("channels.text.bot_directory_note"))
+                .with_scopes(scopes(
+                    verify::BOT_PERMISSIONS,
+                    bot_scope_purpose,
+                    |l| match l {
+                        Level::Directory => Some(true),
+                        Level::Names => Some(false),
+                        _ => None,
+                    },
+                )),
         ],
     )
 }
@@ -198,12 +257,9 @@ pub fn user_integration() -> Integration {
         "self",
         vec![
             CapSpec::supported("channel", &["msg.receive"])
-                .with_note(
-                    "读你本人的私聊和群消息；成员名字先用你的身份查 \
-                     （im:chat.members:read 群成员、contact:user.base:readonly 通讯录）",
-                )
+                .with_note(&steve_i18n::t!("channels.text.user_channel_note"))
                 .with_scopes(
-                    scopes(verify::USER_PERMISSIONS, |l| match l {
+                    scopes(verify::USER_PERMISSIONS, user_scope_purpose, |l| match l {
                         Level::Required => Some(true),
                         Level::Optional | Level::Names => Some(false),
                         _ => None,
@@ -215,10 +271,10 @@ pub fn user_integration() -> Integration {
             // its own area: not every tenant lets members request it, and without it nothing is
             // drafted or sent as you
             CapSpec::supported("send_as_you", &["msg.send_as_user"])
-                .with_note(SEND_AS_USER_NOTE)
+                .with_note(&steve_i18n::t!("channels.text.send_as_user_note"))
                 .with_scopes(vec![ScopeSpec::new(
                     SEND_AS_USER_SCOPE,
-                    "以你本人身份发出你批准的回复",
+                    steve_i18n::t!("channels.text.send_as_user_purpose"),
                     true,
                 )]),
         ],
@@ -272,8 +328,8 @@ impl ConnectionProvider for FeishuApp {
     fn name(&self) -> &str {
         "飞书应用机器人"
     }
-    fn localize(&self, text: &str) -> Option<String> {
-        crate::adapters::localize(text)
+    fn display_name(&self) -> String {
+        steve_i18n::t!("channels.text.feishu_app_name")
     }
     fn caps(&self) -> &[&'static str] {
         &["msg.receive", "msg.send", "directory.read", "events"]
@@ -286,6 +342,26 @@ impl ConnectionProvider for FeishuApp {
     }
     fn fields(&self) -> &[FieldDef] {
         &self.fields
+    }
+    fn display_fields(&self) -> Vec<FieldOut> {
+        self.fields
+            .iter()
+            .map(|f| {
+                let mut out = FieldOut::from_def(f);
+                match f.key {
+                    "app_id" => out.hint = Some(steve_i18n::t!("channels.text.field_app_id_hint")),
+                    "verification_token" | ENCRYPT_KEY => {
+                        out.hint = Some(steve_i18n::t!("channels.text.field_webhook_hint"))
+                    }
+                    "domain" => {
+                        out.label = steve_i18n::t!("channels.text.field_domain");
+                        out.hint = Some(steve_i18n::t!("channels.text.field_domain_hint"));
+                    }
+                    _ => {}
+                }
+                out
+            })
+            .collect()
     }
     fn token_kind(&self) -> TokenKind {
         TokenKind::Minted
@@ -507,8 +583,8 @@ impl ConnectionProvider for FeishuUser {
     fn name(&self) -> &str {
         "飞书 · 你本人"
     }
-    fn localize(&self, text: &str) -> Option<String> {
-        crate::adapters::localize(text)
+    fn display_name(&self) -> String {
+        steve_i18n::t!("channels.text.feishu_user_name")
     }
     fn caps(&self) -> &[&'static str] {
         &["msg.receive", "msg.send_as_user"]

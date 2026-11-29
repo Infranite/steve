@@ -39,19 +39,13 @@ const EXEC_RECOVERS: i64 = 3;
 /// How a control reads in a session note.
 pub(super) fn what(method: &str) -> String {
     match method {
-        "open_session" => steve_i18n::stored(|| steve_i18n::t!("hub.node.what.open_session")),
-        "release_session" => steve_i18n::stored(|| steve_i18n::t!("hub.node.what.release_session")),
-        "configure_session" => {
-            steve_i18n::stored(|| steve_i18n::t!("hub.node.what.configure_session"))
-        }
-        "prepare_workspace" => {
-            steve_i18n::stored(|| steve_i18n::t!("hub.node.what.prepare_workspace"))
-        }
-        "abandon" => steve_i18n::stored(|| steve_i18n::t!("hub.node.what.abandon")),
-        "resolve_permission" => {
-            steve_i18n::stored(|| steve_i18n::t!("hub.node.what.resolve_permission"))
-        }
-        _ => steve_i18n::stored(|| steve_i18n::t!("hub.node.what.other")),
+        "open_session" => steve_i18n::t!("hub.node.what.open_session"),
+        "release_session" => steve_i18n::t!("hub.node.what.release_session"),
+        "configure_session" => steve_i18n::t!("hub.node.what.configure_session"),
+        "prepare_workspace" => steve_i18n::t!("hub.node.what.prepare_workspace"),
+        "abandon" => steve_i18n::t!("hub.node.what.abandon"),
+        "resolve_permission" => steve_i18n::t!("hub.node.what.resolve_permission"),
+        _ => steve_i18n::t!("hub.node.what.other"),
     }
 }
 
@@ -229,7 +223,7 @@ impl NodeRuntime {
         system_in(
             tx,
             &session,
-            &steve_i18n::stored(|| steve_i18n::t!("hub.node.recover_failed", detail = detail)),
+            &steve_i18n::t!("hub.node.recover_failed", detail = detail),
             self.clock.now(),
         )
     }
@@ -251,23 +245,17 @@ impl NodeRuntime {
             "abandon" => system_in(
                 tx,
                 &session,
-                &steve_i18n::stored(|| steve_i18n::t!("hub.node.recovered_abandon", what = what)),
+                &steve_i18n::t!("hub.node.recovered_abandon", what = what),
                 self.clock.now(),
             )?,
             "resolve_permission" => {
                 if let Some(row) = node_write::permission_of_answer_in(tx, &target)? {
-                    self.close_in(
-                        tx,
-                        &row,
-                        &steve_i18n::stored(|| steve_i18n::t!("hub.node.outcome_unknown")),
-                    )?;
+                    self.close_in(tx, &row, &steve_i18n::t!("hub.node.outcome_unknown"))?;
                 }
                 system_in(
                     tx,
                     &session,
-                    &steve_i18n::stored(|| {
-                        steve_i18n::t!("hub.node.recovered_permission", what = what)
-                    }),
+                    &steve_i18n::t!("hub.node.recovered_permission", what = what),
                     self.clock.now(),
                 )?;
             }
@@ -310,7 +298,7 @@ impl NodeRuntime {
         system_in(
             tx,
             session,
-            &steve_i18n::stored(|| steve_i18n::t!("hub.node.recovered_released", what = what)),
+            &steve_i18n::t!("hub.node.recovered_released", what = what),
             self.clock.now(),
         )?;
         Ok(())
@@ -340,7 +328,7 @@ impl NodeRuntime {
         system_in(
             tx,
             session,
-            &steve_i18n::stored(|| steve_i18n::t!("hub.node.recovered_prepare", what = what)),
+            &steve_i18n::t!("hub.node.recovered_prepare", what = what),
             self.clock.now(),
         )?;
         if !opens.is_empty() {

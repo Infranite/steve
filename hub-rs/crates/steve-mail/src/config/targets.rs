@@ -10,9 +10,11 @@
 
 use connections::ConnectionSource;
 use serde_json::{Map, Value, json};
-use steve_modules::changes::{Candidate, ChangeOp, DraftTarget, FieldSpec, OpCx, Plan, Prepared};
+use steve_modules::changes::{
+    Candidate, ChangeOp, DraftTarget, FieldSpec, OpCx, Plan, Prepared, show,
+};
 use steve_modules::{ApiError, ApiResult, Registry};
-use steve_store::base::{Change, Viewer, show};
+use steve_store::base::{Change, Viewer};
 use steve_store::{W, now};
 use steve_store::{accounts, connections, parties};
 

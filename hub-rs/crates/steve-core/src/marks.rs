@@ -5,7 +5,31 @@
 //! A mark that cannot be written is logged and dropped: statistics never stop the work they describe.
 
 use serde_json::{Map, Value, json};
-use steve_store::{NewMark, fail_reason};
+use steve_store::NewMark;
+
+/// Explicit failure reason codes recorded on `fail` marks (`restart | stall | error | release | other`).
+pub mod fail_reason {
+    /// Interrupted by a Hub or Node restart.
+    pub const RESTART: &str = "restart";
+    /// Agent stopped without delivering or asking.
+    pub const STALL: &str = "stall";
+    /// Session errored or failed to start.
+    pub const ERROR: &str = "error";
+    /// Release failed or did not start.
+    pub const RELEASE: &str = "release";
+    /// Any other failure cause.
+    pub const OTHER: &str = "other";
+
+    pub(crate) fn normalize(code: &str) -> &'static str {
+        match code {
+            RESTART => RESTART,
+            STALL => STALL,
+            ERROR => ERROR,
+            RELEASE => RELEASE,
+            _ => OTHER,
+        }
+    }
+}
 
 use crate::Tx;
 use crate::release::NO_RESULT;
@@ -71,14 +95,21 @@ impl Tx<'_> {
         );
     }
 
-    /// `fail`: the reason code from the card's text, the text itself in `detail.why`.
-    pub(crate) fn mark_fail(&self, ws: &str, item_id: &str, why: &str, decision: &str) {
+    /// `fail`: explicit failure `reason_code` (`fail_reason::*`), and the message in `detail.why`.
+    pub(crate) fn mark_fail(
+        &self,
+        ws: &str,
+        item_id: &str,
+        reason_code: &str,
+        why: &str,
+        decision: &str,
+    ) {
         self.stats_mark(
             ws,
             item_id,
             NewMark {
                 kind: "fail".into(),
-                to_v: Some(fail_reason(why).into()),
+                to_v: Some(fail_reason::normalize(reason_code).into()),
                 actor: "steve".into(),
                 r#ref: Some(decision.into()),
                 detail: json!({ "why": why }),

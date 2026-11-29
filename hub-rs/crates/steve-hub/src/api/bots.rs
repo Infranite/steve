@@ -672,7 +672,7 @@ pub async fn duplicate(
         let Some(mut b) = r.bot_get(&id)? else {
             return Err(ApiError::not_found(Noun::Bot.missing()));
         };
-        let name = format!("{} 副本", str_of(&b, "name"));
+        let name = steve_i18n::t!("hub.bot.copy_name", name = str_of(&b, "name"));
         b.insert("name".into(), json!(name));
         b.insert("enabled".into(), json!(false));
         b.insert("main".into(), json!(false));
@@ -872,7 +872,7 @@ pub async fn memory_add(
     let text = memory_text(&body(&b)?)?;
     st.write(move |r| {
         own_bot(r, &id, &c.ws)?;
-        ok(json!({ "id": r.memory_add(&id, &c.ws, &text, "你手动添加")? }))
+        ok(json!({ "id": r.memory_add(&id, &c.ws, &text, &steve_i18n::t!("hub.memory.source_manual"))? }))
     })
     .await
 }

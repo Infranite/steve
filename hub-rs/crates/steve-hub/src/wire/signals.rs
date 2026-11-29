@@ -15,8 +15,8 @@ use steve_flow::{
     ScopeDef,
 };
 use steve_modules::accounts::connections::{
-    AccountInfo, AuthKind, ConnCx, ConnectionProvider, FieldDef, Health, Minted, OAuthClient,
-    OAuthSpec, ProviderError, StartCx, TokenKind, TokenSet,
+    AccountInfo, AuthKind, ConnCx, ConnectionProvider, FieldDef, FieldOut, Health, Integration,
+    Minted, OAuthClient, OAuthSpec, ProviderError, StartCx, TokenKind, TokenSet,
 };
 use steve_modules::contacts::sync::DirectorySync;
 
@@ -52,29 +52,51 @@ pub const GITHUB_TYPES: &[EventTypeDef] = &[
     ),
 ];
 
-/// The labels and descriptions of [`GITHUB_TYPES`] in every language (zh-CN: as declared there).
-const GITHUB_TYPE_KEYS: &[&str] = &[
-    "hub.github_type.check_failed",
-    "hub.github_type.check_failed_desc",
-    "hub.github_type.check_passed",
-    "hub.github_type.check_passed_desc",
-    "hub.github_type.review_requested",
-    "hub.github_type.review_requested_desc",
-    "hub.github_type.review",
-    "hub.github_type.review_desc",
-    "hub.github_type.pr_comment",
-    "hub.github_type.pr_comment_desc",
-    "hub.github_type.pr_merged",
-    "hub.github_type.pr_merged_desc",
-    "hub.github_type.pr_closed",
-    "hub.github_type.pr_closed_desc",
-    "hub.github_type.issue_opened",
-    "hub.github_type.issue_opened_desc",
-    "hub.github_type.pr_review",
-    "hub.github_type.pr_review_desc",
-    "hub.github_type.issue_triage",
-    "hub.github_type.issue_triage_desc",
-];
+fn github_type_display(key: &str, label: &str, desc: &str) -> (String, String) {
+    match key {
+        "github.check_failed" => (
+            steve_i18n::t!("hub.github_type.check_failed"),
+            steve_i18n::t!("hub.github_type.check_failed_desc"),
+        ),
+        "github.check_passed" => (
+            steve_i18n::t!("hub.github_type.check_passed"),
+            steve_i18n::t!("hub.github_type.check_passed_desc"),
+        ),
+        "github.review_requested" => (
+            steve_i18n::t!("hub.github_type.review_requested"),
+            steve_i18n::t!("hub.github_type.review_requested_desc"),
+        ),
+        "github.review" => (
+            steve_i18n::t!("hub.github_type.review"),
+            steve_i18n::t!("hub.github_type.review_desc"),
+        ),
+        "github.pr_comment" => (
+            steve_i18n::t!("hub.github_type.pr_comment"),
+            steve_i18n::t!("hub.github_type.pr_comment_desc"),
+        ),
+        "github.pr_merged" => (
+            steve_i18n::t!("hub.github_type.pr_merged"),
+            steve_i18n::t!("hub.github_type.pr_merged_desc"),
+        ),
+        "github.pr_closed" => (
+            steve_i18n::t!("hub.github_type.pr_closed"),
+            steve_i18n::t!("hub.github_type.pr_closed_desc"),
+        ),
+        "github.issue_opened" => (
+            steve_i18n::t!("hub.github_type.issue_opened"),
+            steve_i18n::t!("hub.github_type.issue_opened_desc"),
+        ),
+        k if k == steve_github::automation::PR_TYPE => (
+            steve_i18n::t!("hub.github_type.pr_review"),
+            steve_i18n::t!("hub.github_type.pr_review_desc"),
+        ),
+        k if k == steve_github::automation::ISSUE_TYPE => (
+            steve_i18n::t!("hub.github_type.issue_triage"),
+            steve_i18n::t!("hub.github_type.issue_triage_desc"),
+        ),
+        _ => (label.to_owned(), desc.to_owned()),
+    }
+}
 
 /// A GitHub connection provider as an S1 event source: the same provider (all connection calls
 /// delegate to it) plus the `github` source and its types. Events come from G2 through
@@ -93,10 +115,8 @@ impl ConnectionProvider for GithubSource {
     fn name(&self) -> &str {
         self.0.name()
     }
-    fn localize(&self, text: &str) -> Option<String> {
-        self.0
-            .localize(text)
-            .or_else(|| steve_i18n::reword!(text, GITHUB_TYPE_KEYS))
+    fn display_name(&self) -> String {
+        self.0.display_name()
     }
     fn caps(&self) -> &[&'static str] {
         self.0.caps()
@@ -109,6 +129,12 @@ impl ConnectionProvider for GithubSource {
     }
     fn fields(&self) -> &[FieldDef] {
         self.0.fields()
+    }
+    fn display_fields(&self) -> Vec<FieldOut> {
+        self.0.display_fields()
+    }
+    fn integration(&self) -> Integration {
+        self.0.integration()
     }
     fn token_kind(&self) -> TokenKind {
         self.0.token_kind()
@@ -151,6 +177,9 @@ impl EventAdapter for GithubSource {
     }
     fn event_types(&self) -> &'static [EventTypeDef] {
         GITHUB_TYPES
+    }
+    fn event_type_display(&self, key: &str, label: &str, desc: &str) -> (String, String) {
+        github_type_display(key, label, desc)
     }
     async fn scopes(&self, _: &ConnCx) -> Result<Vec<ScopeDef>, AdapterError> {
         Ok(Vec::new())
@@ -321,17 +350,17 @@ async fn hook(State(h): State<Hooks>, Path(id): Path<String>, req: Request) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use steve_modules::accounts::connections::shown;
 
     /// The source page shows the GitHub types and the adapter's name in the reader's language.
     #[test]
     fn github_types_by_language() {
         let src = GithubSource(Arc::new(steve_github::adapters::GitHubPat::default()));
         let texts = || {
-            let mut out = vec![shown(&src, src.name())];
+            let mut out = vec![src.display_name()];
             for t in GITHUB_TYPES {
-                out.push(shown(&src, t.label));
-                out.push(shown(&src, t.desc));
+                let (label, desc) = src.event_type_display(t.key, t.label, t.desc);
+                out.push(label);
+                out.push(desc);
             }
             out
         };

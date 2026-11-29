@@ -379,8 +379,7 @@ pub async fn correct(
             flow_id: None,
         });
     }
-    // the card (title, preview lines) is stored with the changeset and read by every member: zh-CN
-    let (when, describe, describe_shown) = changes::stored(|| condition(&ev, scope))?;
+    let (when, describe, describe_shown) = condition(&ev, scope)?;
     let target = cx.read(|c| -> FlowResult<Option<flows::FlowRow>> {
         Ok(match &ev.flow_id {
             Some(f) => flows::get(c, f)?
@@ -481,25 +480,23 @@ fn prepare_correction(
         "event_id": ev.id,
         "connection_id": ev.connection_id,
     });
-    let exception = steve_i18n::stored(|| {
-        steve_i18n::t!(
-            "flow.correction.exception",
-            describe = describe_shown,
-            verb = action.verb_shown()
-        )
-    });
+    let exception = steve_i18n::t!(
+        "flow.correction.exception",
+        describe = describe_shown,
+        verb = action.verb_shown()
+    );
     let changes = vec![
         Change::new(
             prepared_title.clone(),
             if target.is_some() {
                 String::new()
             } else {
-                steve_i18n::stored(|| steve_i18n::t!("flow.correction.none"))
+                steve_i18n::t!("flow.correction.none")
             },
             exception,
         ),
         Change::new(
-            steve_i18n::stored(|| steve_i18n::t!("flow.correction.rule_memory")),
+            steve_i18n::t!("flow.correction.rule_memory"),
             "",
             rule_text.clone(),
         ),
@@ -508,9 +505,7 @@ fn prepare_correction(
         target_id: Some(flow_id.clone()),
         // applied right away: no staleness window
         revision: None,
-        title: steve_i18n::stored(|| {
-            steve_i18n::t!("flow.correction.title", summary = cut(&ev.summary, 30))
-        }),
+        title: steve_i18n::t!("flow.correction.title", summary = cut(&ev.summary, 30)),
         href: format!("#/auto/rule/{flow_id}"),
         subject: prepared_title,
         fields: Vec::new(),
@@ -548,7 +543,7 @@ fn correction_target(
             (
                 g,
                 json!({ "op": OP_FLOW, "flow_id": f.id, "version": f.version }),
-                steve_i18n::stored(|| steve_i18n::t!("flow.draft.flow_title", name = f.name)),
+                steve_i18n::t!("flow.draft.flow_title", name = f.name),
                 f.id.clone(),
             )
         }
@@ -557,7 +552,7 @@ fn correction_target(
             (
                 starter(&ev),
                 json!({ "op": OP_FLOW, "flow_id": new_id, "create": { "name": name, "description": rule_text } }),
-                steve_i18n::stored(|| steve_i18n::t!("flow.correction.new_flow", name = name)),
+                steve_i18n::t!("flow.correction.new_flow", name = name),
                 new_id.clone(),
             )
         }

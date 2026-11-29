@@ -1,5 +1,8 @@
 // Domain-owned reason texts, grouped by the stable reason prefix.
 export default {
+  "calendar.free_busy_only": "这个日历在来源那里只给看忙闲，不能保存详情",
+  "calendar.not_ics": "只有 ICS 日历能上传 .ics 文件",
+  "calendar.subscribed": "这个 ICS 日历读的是订阅地址；要改用文件，先断开后重新接入",
   "config.bot_foreign_workspaces": "该 Bot 仍属于你未加入的工作区，不能执行全局删除。",
   "config.bot_heir_outside_workspace": "接手事项的 Bot 必须属于所有受影响的工作区。",
   "config.bot_owner_required": "只有该 Bot 的拥有者才能执行此操作。",
@@ -31,6 +34,13 @@ export default {
   "node_stop.output_limit": "输出已达到上限，Node 已停止运行。",
   "node_stop.research_budget": "研究已达到回合数或工具调用次数上限。",
   "node_stop.stopped_by_node": "Node 已停止运行。",
+  "session_open.effort_apply_failed": "思考强度 {{requested}}（映射为 {{applied}}）没能生效：{{cause}}",
+  "session_open.effort_mismatch": "思考强度未生效：请求 {{requested}}（预期 {{expected}}），实际 {{actual}}",
+  "session_open.missing_session_id": "适配器在 session/new 中未返回 sessionId。",
+  "session_open.mode_apply_failed": "权限模式 {{mode}} 没能生效：{{cause}}",
+  "session_open.mode_unresolvable": "{{cause}}",
+  "session_open.model_apply_failed": "模型 {{model}} 没能生效：{{cause}}",
+  "session_open.model_mismatch": "模型没能生效：请求 {{requested}}，实际 {{actual}}",
   "vault.execution_node_unavailable": "当前会话没有可用的执行 Node，机密注入命令不能在 Hub 进程内运行。",
   "vault.key_store_timed_out": "保险箱暂时打不开：密钥存储响应超时，请稍后再试。",
 } as const

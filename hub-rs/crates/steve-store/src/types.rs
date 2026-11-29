@@ -449,6 +449,8 @@ pub struct TimelineEntry {
     pub session_id: Option<String>,
     /// Always an array in the JSON (`json(r.files, [])`).
     pub files: Vec<FileRef>,
+    pub code: Option<String>,
+    pub params: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

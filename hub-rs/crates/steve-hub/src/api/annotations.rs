@@ -217,6 +217,19 @@ fn pct(v: &Value, k: &str) -> String {
     format!("{}%", (v[k].as_f64().unwrap_or(0.0) * 100.0).round())
 }
 
+fn artifact_kind_shown(kind: &str) -> String {
+    match kind {
+        "branch" => steve_i18n::t!("hub.artifact.kind.branch"),
+        "commit" => steve_i18n::t!("hub.artifact.kind.commit"),
+        "file" => steve_i18n::t!("hub.artifact.kind.file"),
+        "document" => steve_i18n::t!("hub.artifact.kind.document"),
+        "report" => steve_i18n::t!("hub.artifact.kind.report"),
+        "design" => steve_i18n::t!("hub.artifact.kind.design"),
+        "plan" => steve_i18n::t!("hub.artifact.kind.plan"),
+        _ => kind.to_string(),
+    }
+}
+
 /// Where in the output a note is, in words.
 fn place(a: &Obj) -> String {
     let anchor = a.get("anchor").cloned().unwrap_or(Value::Null);
@@ -224,12 +237,12 @@ fn place(a: &Obj) -> String {
     let file = path.rsplit('/').next().filter(|s| !s.is_empty());
     let at = anchor["at"].as_str().filter(|s| !s.is_empty());
     let what = match anchor["type"].as_str() {
-        Some("region") => format!(
-            "图片区域（左 {}，上 {}，宽 {}，高 {}）",
-            pct(&anchor, "x"),
-            pct(&anchor, "y"),
-            pct(&anchor, "w"),
-            pct(&anchor, "h")
+        Some("region") => steve_i18n::t!(
+            "hub.annotations.region",
+            x = pct(&anchor, "x"),
+            y = pct(&anchor, "y"),
+            w = pct(&anchor, "w"),
+            h = pct(&anchor, "h")
         ),
         Some("text") => {
             let q: String = anchor["quote"]
@@ -241,12 +254,20 @@ fn place(a: &Obj) -> String {
             let short: String = q.chars().take(120).collect();
             let more = if q.chars().count() > 120 { "…" } else { "" };
             match anchor["line"].as_u64() {
-                Some(n) => format!("选中文字「{short}{more}」（第 {n} 行）"),
-                None => format!("选中文字「{short}{more}」"),
+                Some(n) => steve_i18n::t!(
+                    "hub.annotations.text_line",
+                    short = short,
+                    more = more,
+                    n = n
+                ),
+                None => steve_i18n::t!("hub.annotations.text", short = short, more = more),
             }
         }
-        Some("page") => format!("第 {} 页", anchor["page"].as_u64().unwrap_or(1)),
-        _ => "整体".into(),
+        Some("page") => steve_i18n::t!(
+            "hub.annotations.page",
+            n = anchor["page"].as_u64().unwrap_or(1)
+        ),
+        _ => steve_i18n::t!("hub.annotations.whole"),
     };
     [
         file.map(|f| format!("`{f}`")),
@@ -262,7 +283,7 @@ fn place(a: &Obj) -> String {
 /// The message the notes go out as: grouped by output, each with its version and location.
 fn message(notes: &[Obj], arts: &[Obj]) -> String {
     let ver = versions(arts);
-    let mut out = format!("对产出的批注（{} 条）：", notes.len());
+    let mut out = steve_i18n::t!("hub.annotations.header", n = notes.len());
     let mut n = 0;
     let mut order: Vec<String> = Vec::new();
     for a in notes {
@@ -277,7 +298,12 @@ fn message(notes: &[Obj], arts: &[Obj]) -> String {
             .map(|o| (str_of(o, "kind"), str_of(o, "title"), str_of(o, "location")))
             .unwrap_or_default();
         let v = ver.get(&art).and_then(Value::as_u64).unwrap_or(1);
-        out.push_str(&format!("\n\n**{title}**（{kind} · 第 {v} 版）"));
+        out.push_str(&steve_i18n::t!(
+            "hub.annotations.item_header",
+            title = title,
+            kind = artifact_kind_shown(&kind),
+            v = v
+        ));
         if !loc.is_empty() {
             out.push_str(&format!(" `{loc}`"));
         }
@@ -426,10 +452,10 @@ mod tests {
     #[test]
     fn the_message_names_each_output_its_version_and_the_places() {
         let arts = vec![
-            o(json!({"id": "art_1", "kind": "文件", "title": "截图", "location": "/tmp/shots"})),
-            o(json!({"id": "art_2", "kind": "文档", "title": "方案", "location": "docs/a.md"})),
+            o(json!({"id": "art_1", "kind": "file", "title": "截图", "location": "/tmp/shots"})),
+            o(json!({"id": "art_2", "kind": "document", "title": "方案", "location": "docs/a.md"})),
             o(
-                json!({"id": "art_3", "kind": "文件", "title": "截图（新）", "location": "/tmp/shots"}),
+                json!({"id": "art_3", "kind": "file", "title": "截图（新）", "location": "/tmp/shots"}),
             ),
         ];
         let notes = vec![

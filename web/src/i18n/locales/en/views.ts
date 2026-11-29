@@ -337,6 +337,7 @@ export default {
     edit: "· Edit",
     propBot: "Bot",
     propKind: "Kind",
+    kindUncategorized: "Uncategorized",
     propTags: "Tags",
     propPri: "Priority",
     propDue: "Due",

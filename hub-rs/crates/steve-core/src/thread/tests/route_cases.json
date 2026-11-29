@@ -23,13 +23,13 @@
    {
     "id": "tag_52753841283d4d69",
     "name": "前端",
-    "cat": "领域",
+    "cat": "domain",
     "description": "Steve Web 界面、头像与交互动效相关的工作"
    },
    {
     "id": "tag_2b0cc8a1e54b4321",
     "name": "发布交付",
-    "cat": "主题",
+    "cat": "topic",
     "description": "发布、MR 提交与合并等交付流程相关的工作"
    }
   ],

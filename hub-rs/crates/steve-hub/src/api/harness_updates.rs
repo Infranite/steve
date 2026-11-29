@@ -460,45 +460,63 @@ fn record_finished_notice_in(tx: &mut W<'_>, node_id: &str, info: &FinishedNotic
             .map(|n| n.name)
             .unwrap_or_else(|| node_id.to_string())
     };
-    let (level, text) = match (info.trigger, info.outcome) {
+    let (level, code, text, params) = match (info.trigger, info.outcome) {
         (HarnessUpgradeTrigger::Auto, na::Outcome::Succeeded) => (
             "success",
-            steve_i18n::t!(
-                "hub.node.harness_auto_upgraded",
-                node = node_name,
-                harness = info.harness_name,
-                versions = info.versions
+            "hub.node.harness_auto_upgraded",
+            format!(
+                "{} on “{node_name}” auto-upgraded to {}.",
+                info.harness_name, info.versions
             ),
+            serde_json::json!({
+                "node": node_name,
+                "harness": info.harness_name,
+                "versions": info.versions,
+            }),
         ),
         (HarnessUpgradeTrigger::Auto, _) => (
             "fail",
-            steve_i18n::t!(
-                "hub.node.harness_auto_upgrade_failed",
-                node = node_name,
-                harness = info.harness_name,
-                error = info.error
+            "hub.node.harness_auto_upgrade_failed",
+            format!(
+                "{} auto-upgrade on “{node_name}” failed: {}",
+                info.harness_name, info.error
             ),
+            serde_json::json!({
+                "node": node_name,
+                "harness": info.harness_name,
+                "error": info.error,
+            }),
         ),
         (HarnessUpgradeTrigger::Manual, na::Outcome::Succeeded) => (
             "success",
-            steve_i18n::t!(
-                "hub.node.harness_upgraded",
-                node = node_name,
-                harness = info.harness_name,
-                versions = info.versions
+            "hub.node.harness_upgraded",
+            format!(
+                "{} on “{node_name}” upgraded to {}.",
+                info.harness_name, info.versions
             ),
+            serde_json::json!({
+                "node": node_name,
+                "harness": info.harness_name,
+                "versions": info.versions,
+            }),
         ),
         (HarnessUpgradeTrigger::Manual, _) => (
             "fail",
-            steve_i18n::t!(
-                "hub.node.harness_upgrade_failed",
-                node = node_name,
-                harness = info.harness_name,
-                error = info.error
+            "hub.node.harness_upgrade_failed",
+            format!(
+                "{} upgrade on “{node_name}” failed: {}",
+                info.harness_name, info.error
             ),
+            serde_json::json!({
+                "node": node_name,
+                "harness": info.harness_name,
+                "error": info.error,
+            }),
         ),
     };
-    if let Err(e) = steve_store::notify::notify_in(tx, WS, "system", level, &text, None) {
+    if let Err(e) = steve_store::notify::notify_in_with_code(
+        tx, WS, "system", level, &text, code, &params, None,
+    ) {
         tracing::warn!("harness upgrade notice failed: {e}");
     }
 }

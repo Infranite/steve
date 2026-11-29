@@ -39,15 +39,43 @@ pub fn name_shown(kind: &str, stored: &str) -> String {
     }
 }
 
+fn extract_chat_day(stored: &str) -> Option<&str> {
+    static ZH: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    let (zh_pre, zh_suf) = ZH.get_or_init(|| {
+        let tpl = serde_json::from_str::<serde_json::Value>(include_str!("../locales/zh-CN.json"))
+            .ok()
+            .and_then(|v| {
+                v.get("knowledge.chat.day")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        match tpl.split_once("%{day}") {
+            Some((pre, suf)) => (pre.to_owned(), suf.to_owned()),
+            None => (String::new(), String::new()),
+        }
+    });
+    if (!zh_pre.is_empty() || !zh_suf.is_empty())
+        && let Some(rest) = stored.strip_prefix(zh_pre.as_str())
+        && let Some(day) = rest.strip_suffix(zh_suf.as_str())
+    {
+        return Some(day);
+    }
+    stored.strip_prefix("Conversation on ")
+}
+
 /// A day of the main conversation as stored (`2026-10-31 的对话`, `10-31 的对话`: a label of what
 /// came from it) in the request's language; anything else as written.
 pub fn chat_day_shown(stored: &str) -> String {
-    steve_i18n::reword!(stored, &["knowledge.chat.day"]).unwrap_or_else(|| stored.to_owned())
+    extract_chat_day(stored)
+        .map(|day| steve_i18n::t!("knowledge.chat.day", day = day))
+        .unwrap_or_else(|| stored.to_owned())
 }
 
 /// A stored `source_label` / `origin_label` in the request's language.
 pub fn label_shown(stored: &str) -> String {
-    steve_i18n::reword!(stored, &["knowledge.chat.day"])
+    extract_chat_day(stored)
+        .map(|day| steve_i18n::t!("knowledge.chat.day", day = day))
         .unwrap_or_else(|| steve_modules::shown::source_label(stored))
 }
 

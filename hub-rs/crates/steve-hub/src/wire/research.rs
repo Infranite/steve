@@ -302,9 +302,7 @@ impl ResearchAdapter {
         if node.runtime.node().is_upgrade_only() {
             return ResearchOutcome {
                 end: RunEnd::Failed,
-                error: Some(steve_i18n::stored(|| {
-                    steve_i18n::t!("hub.node.local_updating")
-                })),
+                error: Some(steve_i18n::t!("hub.node.local_updating")),
                 ..Default::default()
             };
         }
@@ -316,9 +314,7 @@ impl ResearchAdapter {
             Ok(caps) if !caps.supports_research() => {
                 return ResearchOutcome {
                     end: RunEnd::Failed,
-                    error: Some(steve_i18n::stored(|| {
-                        steve_i18n::t!("hub.node.local_updating")
-                    })),
+                    error: Some(steve_i18n::t!("hub.node.local_updating")),
                     ..Default::default()
                 };
             }
@@ -329,9 +325,7 @@ impl ResearchAdapter {
             {
                 return ResearchOutcome {
                     end: RunEnd::Failed,
-                    error: Some(steve_i18n::stored(|| {
-                        steve_i18n::t!("hub.node.local_updating")
-                    })),
+                    error: Some(steve_i18n::t!("hub.node.local_updating")),
                     ..Default::default()
                 };
             }

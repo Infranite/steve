@@ -60,6 +60,7 @@
   "modules.vault.no_execution_node": "No execution Node is available for this session; secret-injected commands cannot run on the Hub",
   "modules.changes.stale": "This draft is out of date, please say it again",
   "modules.changes.not_undoable": "This change can no longer be undone",
+  "modules.changes.empty": "(empty)",
   "modules.decision.already_handled": "This decision has already been handled",
   "modules.decision.not_undoable": "This decision can't be undone",
   "modules.contacts_draft.rel.me": "Me",

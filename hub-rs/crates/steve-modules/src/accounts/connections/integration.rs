@@ -12,9 +12,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use super::provider::{
-    AuthKind, ConnectionProvider, FieldOut, Pairing, fields_shown, integration_shown, shown,
-};
+use super::provider::{AuthKind, ConnectionProvider, FieldOut, Pairing, fields_shown};
 use super::repo::ConnRow;
 use super::service::{Connections, HealthOut};
 use crate::Caller;
@@ -513,14 +511,14 @@ impl Connections {
         // the providers an adapter presents, for the connections that name theirs
         let mut known: Vec<(String, String)> = Vec::new();
         for p in self.providers() {
-            let i = integration_shown(p.as_ref());
+            let i = p.integration();
             if !known.iter().any(|(id, _)| *id == i.provider) {
                 known.push((i.provider.clone(), i.provider_name.clone()));
             }
             let k = slot(&mut providers, &i.provider, &i.provider_name);
             providers[k].adapters.push(AdapterInfo {
                 id: p.id().into(),
-                name: shown(p.as_ref(), p.name()),
+                name: p.display_name(),
                 identity: i.identity.clone(),
                 auth: p.auth(),
                 device: p.oauth().is_some_and(|s| s.device_url.is_some()),
@@ -546,7 +544,7 @@ impl Connections {
                 providers[k].connections.push(info);
                 continue;
             };
-            let mut i = integration_shown(p.as_ref());
+            let mut i = p.integration();
             listed_under(&mut i, &r.config, &known);
             let k = slot(&mut providers, &i.provider, &i.provider_name);
             let info = self.info(p.as_ref(), &i, r, a);
@@ -602,7 +600,7 @@ impl Connections {
             id: r.id.clone(),
             account_id: r.account_id.clone(),
             adapter: r.adapter.clone(),
-            adapter_name: shown(p, p.name()),
+            adapter_name: p.display_name(),
             identity: i.identity.clone(),
             name: if a.display_name.is_empty() {
                 a.handle_display.clone()

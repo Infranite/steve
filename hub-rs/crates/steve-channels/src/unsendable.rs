@@ -15,18 +15,18 @@ use steve_store::{Accounts, Read, Systems, audit_repo, channel_message_repo, set
 use crate::deliver::Delivered;
 use crate::{ChannelResult, Channels};
 
-/// The notices, for showing a stored one in the reader's language ([`shown`]).
-const KEYS: &[&str] = &["channels.notice.trigger_unsendable"];
-
-/// The reason a notice gives when the provider gave none.
-const NO_REASON: &str = "渠道没有说明原因";
-
 /// `notice.kind` of the notice.
 pub const NOTICE_KIND: &str = "channel";
 
-/// A stored notice of this module in the current request's language; `None`: not one of ours.
-pub fn shown(stored: &str) -> Option<String> {
-    steve_i18n::reword!(stored, KEYS)
+fn fallback_notice_text(provider: &str, account: &str, error: &str) -> String {
+    let err = if error.is_empty() {
+        "Channel did not give a reason"
+    } else {
+        error
+    };
+    format!(
+        "Your {provider} account ({account}) can't send messages right now: {err}. Replies to trigger words, and why one failed, stay in this chat's conversation in Steve and aren't sent back to the chat. Allow sending for this account in Connections to resume."
+    )
 }
 
 /// The account of connection `conn` as you know it: its provider and its name there.
@@ -46,18 +46,6 @@ fn account(r: &mut impl Read, ws: &str, conn: &str) -> ChannelResult<(String, St
         account.display_name
     };
     Ok((provider, name))
-}
-
-/// The notice for account `conn` that cannot send: `error`, its provider's word.
-pub(crate) fn notice_text(provider: &str, account: &str, error: &str) -> String {
-    steve_i18n::stored(|| {
-        steve_i18n::t!(
-            "channels.notice.trigger_unsendable",
-            provider = provider,
-            account = account,
-            error = error
-        )
-    })
 }
 
 impl Channels {
@@ -91,13 +79,23 @@ impl Channels {
                         audit_repo::channel_send_error(w, ws, message_id)?.unwrap_or_default();
                     let (provider, name) = account(w, ws, conn)?;
                     let why = error.trim().trim_end_matches('。');
-                    let text = notice_text(
-                        &provider,
-                        &name,
-                        if why.is_empty() { NO_REASON } else { why },
-                    );
+                    let text = fallback_notice_text(&provider, &name, why);
+                    let params = serde_json::json!({
+                        "provider": provider,
+                        "account": name,
+                        "error": why,
+                    });
                     settings::report_unsendable(w, ws, conn, &error, now)?;
-                    steve_store::notify::notify_in(w, ws, NOTICE_KIND, "fail", &text, None)?;
+                    steve_store::notify::notify_in_with_code(
+                        w,
+                        ws,
+                        NOTICE_KIND,
+                        "fail",
+                        &text,
+                        "hub.notice.trigger_unsendable",
+                        &params,
+                        None,
+                    )?;
                     Ok(())
                 })?;
             }
@@ -112,17 +110,16 @@ impl Channels {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use steve_i18n::{EN, with};
 
     #[test]
-    fn the_notice_is_stored_in_zh_cn_and_shown_in_the_readers_language() {
-        let stored = with(EN, || notice_text("飞书", "李雷", "连接只读"));
-        assert!(stored.contains("飞书") && stored.contains("连接只读") && stored.contains("接入"));
-        let en = with(EN, || shown(&stored)).expect("one of ours");
+    fn fallback_notice_includes_provider_account_and_reason() {
+        let text = fallback_notice_text("Feishu", "Alice", "read-only connection");
         assert!(
-            en.contains("Connections") && en.contains("连接只读"),
-            "{en}"
+            text.contains("Feishu")
+                && text.contains("Alice")
+                && text.contains("read-only connection")
         );
-        assert!(shown("别的通知").is_none());
+        let empty_reason = fallback_notice_text("Feishu", "Alice", "");
+        assert!(empty_reason.contains("Channel did not give a reason"));
     }
 }

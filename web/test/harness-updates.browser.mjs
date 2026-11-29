@@ -187,7 +187,7 @@ await page.route("**/*", async (route) => {
         },
       ])),
     }
-    : p === "/api/devices" ? { devices: [{ id: "hub", name: "Local", roles: ["Hub"], node_id: "local", connected: true, status: "正常", max_sessions: 4 }], runtimes: [] }
+    : p === "/api/devices" ? { devices: [{ id: "hub", name: "Local", roles: ["Hub"], node_id: "local", connected: true, status: "active", max_sessions: 4 }], runtimes: [] }
     : p === "/api/vitals" ? { nodes: {} }
     : p === "/api/node-context" ? { owner_context: "off" }
     : p === "/api/nodes/upgrade-default" ? { policy: "notify", drain_secs: 1800, health_secs: 180 }

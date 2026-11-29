@@ -611,7 +611,7 @@ impl Service {
                 repo::insert(w, &delivery, Some(&session.id))
             })
             .map_err(|e| match e {
-                StoreError::Conflict(_) => Unavailable::Scope,
+                StoreError::Conflict(_) | StoreError::TypedConflict(_) => Unavailable::Scope,
                 _ => Unavailable::Missing,
             })?;
         if image {

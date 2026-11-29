@@ -259,15 +259,17 @@ fn device_info(row: steve_store::DeviceIdentity) -> ObjectInfo {
 }
 
 fn bot_info(row: steve_store::BotRef) -> ObjectInfo {
+    let is_en = steve_i18n::current() == steve_i18n::EN;
     let mut o = ObjectInfo::new("bot", &row.id, row.name);
-    o.detail =
-        steve_store::seeded::shown(&row.role, steve_store::seeded::BOT[0].1).unwrap_or(row.role);
+    o.detail = steve_store::seeded::shown(&row.role, steve_store::seeded::BOT[0].1, is_en)
+        .unwrap_or(row.role);
     o
 }
 
 fn persona_info(row: steve_store::PersonaIdentity) -> ObjectInfo {
+    let is_en = steve_i18n::current() == steve_i18n::EN;
     let mut o = ObjectInfo::new("persona", &row.id, row.name);
-    let intro = steve_store::seeded::shown(&row.intro, steve_store::seeded::PERSONA[0].1)
+    let intro = steve_store::seeded::shown(&row.intro, steve_store::seeded::PERSONA[0].1, is_en)
         .unwrap_or(row.intro);
     o.detail = intro.chars().take(60).collect();
     o
@@ -718,13 +720,11 @@ fn record(
     let prepared = Prepared {
         target_id: Some(href_person.to_string()),
         revision: None,
-        title: steve_i18n::stored(|| {
-            steve_i18n::t!(
-                "modules.stewards.line",
-                name = o.name,
-                role = role_shown("owner")
-            )
-        }),
+        title: steve_i18n::t!(
+            "modules.stewards.line",
+            name = o.name,
+            role = role_shown("owner")
+        ),
         href: format!("#/contacts/{href_person}"),
         subject: format!("the stewards of {} \"{}\"", o.object_type, o.name),
         fields: Vec::new(),
@@ -768,55 +768,52 @@ pub fn set_from(
 ) -> ApiResult<Changed> {
     let (viewer, _) = super::service::start(m, who)?;
     let role = check_role(b.role.as_deref())?;
-    // the preview line is stored with the changeset: zh-CN (changes::stored)
-    let (o, plan, person) = changes::stored(|| {
-        m.store.read::<_, steve_store::StoreError>(|c| {
-            Ok((|| {
-                let o = own_object(c, &who.ws, object_type, id)?;
-                let p = person(c, &viewer, b.person_id.trim())?;
-                if o.object_type == "party" && o.object_id == p.id {
-                    return Err(ApiError::rule(steve_i18n::t!(
-                        "modules.stewards.not_own_steward"
-                    )));
+    let (o, plan, person) = m.store.read::<_, steve_store::StoreError>(|c| {
+        Ok((|| {
+            let o = own_object(c, &who.ws, object_type, id)?;
+            let p = person(c, &viewer, b.person_id.trim())?;
+            if o.object_type == "party" && o.object_id == p.id {
+                return Err(ApiError::rule(steve_i18n::t!(
+                    "modules.stewards.not_own_steward"
+                )));
+            }
+            let rows = of_object(c, &who.ws, object_type, id)?;
+            let same: Vec<&Steward> = rows.iter().filter(|s| s.role == role).collect();
+            let mut plan = Plan::default();
+            if b.replace.unwrap_or(true) {
+                for s in same.iter().filter(|s| s.person_id != p.id) {
+                    plan.ops.push(remove_op(s));
                 }
-                let rows = of_object(c, &who.ws, object_type, id)?;
-                let same: Vec<&Steward> = rows.iter().filter(|s| s.role == role).collect();
-                let mut plan = Plan::default();
-                if b.replace.unwrap_or(true) {
-                    for s in same.iter().filter(|s| s.person_id != p.id) {
-                        plan.ops.push(remove_op(s));
-                    }
-                }
-                let current = same.iter().find(|s| s.person_id == p.id);
-                if current.is_none_or(|s| s.status != "confirmed") {
-                    plan.ops.push(set_op(&o, &p.id, &role, source));
-                }
-                if !plan.ops.is_empty() {
-                    let after: Vec<&Steward> = if b.replace.unwrap_or(true) {
-                        Vec::new()
-                    } else {
-                        same.iter()
-                            .filter(|s| s.person_id != p.id)
-                            .copied()
-                            .collect()
-                    };
-                    let mut to = name_list(c, &after)?;
-                    to.push(p.name.clone());
-                    let to = shown_names(&to);
-                    plan.changes.push(Change::new(
-                        steve_i18n::t!(
-                            "modules.stewards.line",
-                            name = o.name,
-                            role = role_shown(&role)
-                        ),
-                        names(c, &same)?,
-                        to,
-                    ));
-                }
-                Ok((o, plan, p))
-            })())
-        })?
-    })?;
+            }
+            let current = same.iter().find(|s| s.person_id == p.id);
+            if current.is_none_or(|s| s.status != "confirmed") {
+                plan.ops.push(set_op(&o, &p.id, &role, source));
+            }
+            if !plan.ops.is_empty() {
+                let after: Vec<&Steward> = if b.replace.unwrap_or(true) {
+                    Vec::new()
+                } else {
+                    same.iter()
+                        .filter(|s| s.person_id != p.id)
+                        .copied()
+                        .collect()
+                };
+                let mut to = name_list(c, &after)?;
+                to.push(p.name.clone());
+                let to = shown_names(&to);
+                plan.changes.push(Change::new(
+                    steve_i18n::t!(
+                        "modules.stewards.line",
+                        name = o.name,
+                        role = role_shown(&role)
+                    ),
+                    names(c, &same)?,
+                    to,
+                ));
+            }
+            Ok((o, plan, p))
+        })())
+    })??;
     let undo = record(m, who, &o, &person.id, plan, origin)?;
     let now = m
         .store
@@ -838,51 +835,47 @@ pub fn remove(
 ) -> ApiResult<Changed> {
     let (_, me) = super::service::start(m, who)?;
     let role = check_role(q.role.as_deref())?;
-    let (o, plan, href) = changes::stored(|| {
-        m.store.read::<_, steve_store::StoreError>(|c| {
-            Ok((|| {
-                let o = own_object(c, &who.ws, object_type, id)?;
-                let rows = of_object(c, &who.ws, object_type, id)?;
-                let person = q
-                    .person_id
-                    .as_deref()
-                    .map(|p| if p == "me" { me.id.as_str() } else { p });
-                let gone: Vec<&Steward> = rows
+    let (o, plan, href) = m.store.read::<_, steve_store::StoreError>(|c| {
+        Ok((|| {
+            let o = own_object(c, &who.ws, object_type, id)?;
+            let rows = of_object(c, &who.ws, object_type, id)?;
+            let person = q
+                .person_id
+                .as_deref()
+                .map(|p| if p == "me" { me.id.as_str() } else { p });
+            let gone: Vec<&Steward> = rows
+                .iter()
+                .filter(|s| s.role == role && person.is_none_or(|p| p == s.person_id))
+                .collect();
+            let mut plan = Plan::default();
+            for s in &gone {
+                plan.ops.push(remove_op(s));
+            }
+            if !gone.is_empty() {
+                let left: Vec<&Steward> = rows
                     .iter()
-                    .filter(|s| s.role == role && person.is_none_or(|p| p == s.person_id))
+                    .filter(|s| s.role == role && !gone.iter().any(|g| g.person_id == s.person_id))
                     .collect();
-                let mut plan = Plan::default();
-                for s in &gone {
-                    plan.ops.push(remove_op(s));
-                }
-                if !gone.is_empty() {
-                    let left: Vec<&Steward> = rows
-                        .iter()
-                        .filter(|s| {
-                            s.role == role && !gone.iter().any(|g| g.person_id == s.person_id)
-                        })
-                        .collect();
-                    plan.changes.push(Change::new(
-                        steve_i18n::t!(
-                            "modules.stewards.line",
-                            name = o.name,
-                            role = role_shown(&role)
-                        ),
-                        names(
-                            c,
-                            &rows.iter().filter(|s| s.role == role).collect::<Vec<_>>(),
-                        )?,
-                        names(c, &left)?,
-                    ));
-                }
-                let href = gone
-                    .first()
-                    .map(|s| s.person_id.clone())
-                    .unwrap_or(me.id.clone());
-                Ok::<_, ApiError>((o, plan, href))
-            })())
-        })?
-    })?;
+                plan.changes.push(Change::new(
+                    steve_i18n::t!(
+                        "modules.stewards.line",
+                        name = o.name,
+                        role = role_shown(&role)
+                    ),
+                    names(
+                        c,
+                        &rows.iter().filter(|s| s.role == role).collect::<Vec<_>>(),
+                    )?,
+                    names(c, &left)?,
+                ));
+            }
+            let href = gone
+                .first()
+                .map(|s| s.person_id.clone())
+                .unwrap_or(me.id.clone());
+            Ok::<_, ApiError>((o, plan, href))
+        })())
+    })??;
     let undo = record(m, who, &o, &href, plan, Origin::default())?;
     let now = m
         .store
@@ -1266,22 +1259,18 @@ pub fn apply_with_undo(
             target_type: "contact".into(),
             target_id: Some(person.id.clone()),
             target_revision: None,
-            title: steve_i18n::stored(|| {
+            title: steve_i18n::t!(
+                "modules.stewards.line",
+                name = o.name,
+                role = role_shown(role)
+            ),
+            href: format!("#/contacts/{}", person.id),
+            changes: vec![Change::new(
                 steve_i18n::t!(
                     "modules.stewards.line",
                     name = o.name,
                     role = role_shown(role)
-                )
-            }),
-            href: format!("#/contacts/{}", person.id),
-            changes: vec![Change::new(
-                steve_i18n::stored(|| {
-                    steve_i18n::t!(
-                        "modules.stewards.line",
-                        name = o.name,
-                        role = role_shown(role)
-                    )
-                }),
+                ),
                 String::new(),
                 person.name.clone(),
             )],

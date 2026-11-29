@@ -729,7 +729,7 @@ pub(crate) fn file_location(kind: &str, location: &str) -> bool {
     }
     if matches!(
         kind.to_ascii_lowercase().as_str(),
-        "branch" | "commit" | "pr" | "分支" | "提交"
+        "branch" | "commit" | "pr"
     ) {
         return false;
     }
@@ -737,6 +737,6 @@ pub(crate) fn file_location(kind: &str, location: &str) -> bool {
         || Path::new(location).extension().is_some()
         || matches!(
             kind.to_ascii_lowercase().as_str(),
-            "file" | "document" | "文件" | "文档" | "报告" | "设计"
+            "file" | "document" | "report" | "design" | "plan"
         )
 }

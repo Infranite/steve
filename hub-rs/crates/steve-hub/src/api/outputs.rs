@@ -681,13 +681,16 @@ mod tests {
         std::fs::write(w.join("docs/shots/b.bin"), [1, 0, 2]).unwrap();
         std::fs::write(w.join("docs/shots/.hidden"), "x").unwrap();
 
-        let v = describe(&out("文档", "说明", Some("docs/说明.md"), &w, None), None);
+        let v = describe(
+            &out("document", "说明", Some("docs/说明.md"), &w, None),
+            None,
+        );
         assert_eq!(v["type"], "text");
         assert_eq!(v["lang"], "markdown");
         assert_eq!(v["text"], "# 标题\n\n正文");
 
         let d = out(
-            "文件",
+            "file",
             "截图",
             Some(&w.join("docs/shots/").to_string_lossy()),
             &w,
@@ -709,7 +712,10 @@ mod tests {
         assert_eq!(describe(&d, Some("/etc/hosts"))["type"], "missing");
         assert!(matches!(locate(&d, Some("a.png")), Ok(Found::Disk(p, _)) if p.ends_with("a.png")));
         std::fs::write(w.join("docs/报告.docx"), [b'P', b'K', 3, 4, 0]).unwrap();
-        let v = describe(&out("文档", "报告", Some("docs/报告.docx"), &w, None), None);
+        let v = describe(
+            &out("document", "报告", Some("docs/报告.docx"), &w, None),
+            None,
+        );
         assert_eq!(
             (v["type"].as_str(), v["name"].as_str()),
             (Some("office"), Some("报告.docx")),
@@ -728,7 +734,7 @@ mod tests {
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("key"), "s").unwrap();
         let o = out(
-            "文件",
+            "file",
             "x",
             Some(&elsewhere.join("key").to_string_lossy()),
             &w,
@@ -739,11 +745,11 @@ mod tests {
         assert!(v["reason"].as_str().unwrap().contains("不在"), "{v}");
         std::os::unix::fs::symlink(&elsewhere, w.join("link")).unwrap();
         assert_eq!(
-            describe(&out("文件", "x", Some("link/key"), &w, None), None)["type"],
+            describe(&out("file", "x", Some("link/key"), &w, None), None)["type"],
             "missing"
         );
         assert_eq!(
-            describe(&out("文件", "x", Some("nope.md"), &w, None), None)["type"],
+            describe(&out("file", "x", Some("nope.md"), &w, None), None)["type"],
             "missing"
         );
         assert_eq!(

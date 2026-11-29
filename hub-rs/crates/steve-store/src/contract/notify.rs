@@ -23,6 +23,8 @@ pub struct Notice {
     /// info | success | warn | fail
     pub level: String,
     pub text: String,
+    pub code: Option<String>,
+    pub params: Option<serde_json::Value>,
     pub item_id: Option<String>,
     pub created: i64,
 }
@@ -37,6 +39,20 @@ pub fn notify(
     item: Option<&str>,
 ) -> Result<String> {
     store.write(|tx| notify_in(tx, ws, kind, level, text, item))
+}
+
+/// Record a structured workspace notification in its own transaction. Returns the notification's id.
+pub fn notify_with_code(
+    store: &Store,
+    ws: &str,
+    kind: &str,
+    level: &str,
+    text: &str,
+    code: &str,
+    params: &serde_json::Value,
+    item: Option<&str>,
+) -> Result<String> {
+    store.write(|tx| notify_in_with_code(tx, ws, kind, level, text, code, params, item))
 }
 
 /// Record a workspace notification inside the caller's transaction: what happened and its
@@ -63,6 +79,34 @@ pub fn notify_in(
     Ok(row.id)
 }
 
+/// Record a structured workspace notification inside the caller's transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn notify_in_with_code(
+    tx: &mut W<'_>,
+    ws: &str,
+    kind: &str,
+    level: &str,
+    text: &str,
+    code: &str,
+    params: &serde_json::Value,
+    item: Option<&str>,
+) -> Result<String> {
+    let post_host_line = level == "fail" && item.is_none();
+    let row = crate::thread::post_notice_with_code(
+        tx,
+        ws,
+        kind,
+        level,
+        text,
+        Some(code),
+        Some(params),
+        item,
+        post_host_line,
+        crate::now(),
+    )?;
+    Ok(row.id)
+}
+
 /// Recent workspace notifications, newest first (ties: later insert first), at most `limit`.
 pub fn list_recent(store: &Store, ws: &str, limit: i64) -> Result<Vec<Notice>> {
     let rows = store.read(|r| crate::thread::list_notices(r, ws, limit.max(0)))?;
@@ -73,6 +117,8 @@ pub fn list_recent(store: &Store, ws: &str, limit: i64) -> Result<Vec<Notice>> {
             kind: n.kind,
             level: n.level,
             text: n.text,
+            code: n.code,
+            params: n.params,
             item_id: n.item_id,
             created: n.created,
         })

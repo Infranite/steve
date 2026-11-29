@@ -798,7 +798,7 @@ fn device_revision_migration_preserves_existing_limits_and_reopens() {
     assert_eq!(
         count(
             &c,
-            "SELECT max_sessions FROM devices WHERE id='hub' AND status='暂停接活'"
+            "SELECT max_sessions FROM devices WHERE id='hub' AND status='paused'"
         ),
         32
     );
@@ -2713,4 +2713,303 @@ fn migration_150_moves_default_project_to_bot_workspaces() {
         store.bots().default_project("b_orphan", "w2").unwrap(),
         None
     );
+}
+
+#[test]
+fn migration_152_migrates_chinese_enums_and_adds_notice_code_columns() {
+    let before_152 = db::MIGRATIONS
+        .iter()
+        .position(|sql| sql.contains("ALTER TABLE thread_notices ADD COLUMN code"))
+        .unwrap();
+    let (_dir, path) = at_version(before_152);
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(
+        r#"INSERT OR IGNORE INTO workspaces(id,name,created) VALUES ('default','Personal',1);
+           INSERT INTO items(id,workspace_id,no,kind,title,phase,priority,created,updated)
+             VALUES ('ST-1','default',1,'task','Hi','active','高',1,1),
+                    ('ST-2','default',2,'task','Mid','active','中',1,1),
+                    ('ST-3','default',3,'task','Lo','active','低',1,1);
+           INSERT INTO tags(id,workspace_id,name,cat,description,created_by,created)
+             VALUES ('t_prj','default','p','项目','','你',1),
+                    ('t_kind','default','bug','类型','','Steve',1),
+                    ('t_del','default','plan','交付','','你',1),
+                    ('t_dom','default','d','领域','','me',1),
+                    ('t_cli','default','c','客户','','me',1),
+                    ('t_top','default','t','主题','','me',1);
+           INSERT INTO devices(id,name,roles,status,max_sessions,seen,created)
+             VALUES ('hub','Hub','[]','正常',32,1,1),
+                    ('n2','N2','[]','暂停接活',8,1,1);
+           INSERT INTO artifacts(id,item_id,kind,title,location,created)
+             VALUES ('a_br','ST-1','分支','b',NULL,1),
+                    ('a_co','ST-1','提交','c',NULL,1),
+                    ('a_gc','ST-1','Git 提交','gc',NULL,1),
+                    ('a_gb','ST-1','Git 分支','gb',NULL,1),
+                    ('a_fi','ST-1','文件','f',NULL,1),
+                    ('a_do','ST-1','文档','d',NULL,1),
+                    ('a_re','ST-1','报告','r',NULL,1),
+                    ('a_de','ST-1','设计','g',NULL,1),
+                    ('a_pl','ST-1','方案','p',NULL,1);
+           INSERT INTO settings(workspace_id,key,value,updated)
+             VALUES (
+               'default',
+               'stats.prices',
+               '[{"match":"claude-opus-5-5","input":4,"output":20,"cache_read":0.2,"cache_write":5,"note":"官方标价"},{"match":"claude-haiku-5-5","input":0.1,"output":0.5,"cache_read":0.01,"cache_write":0.125,"note":"官方标价，提示词 ≤100K；更长的提示词官方价是 0.50/2.50，这里不区分"},{"match":"m1","input":1,"output":2,"cache_read":1,"cache_write":1,"note":"Models.dev 没列缓存价，缓存按输入价估；另有长上下文或分档价，这里按基础价"},{"match":"m2","input":1,"output":2,"cache_read":1,"cache_write":1,"note":"我自己的价；官方标价"}]',
+               1
+             );
+           INSERT INTO changesets(id,workspace_id,target_type,target_id,title,ops,status,origin,created_by,created)
+             VALUES (
+               'cs_draft','default','tags',NULL,'标签','[{"op":"core.tags.apply","patch":{"create":[{"name":"前端","cat":"领域","description":"UI"}],"edit":[{"name":"legacy","cat":"主题"}],"remove":[]}}]',
+               'draft','chat','me',1
+             ),
+             (
+               'cs_create_only','default','tags',NULL,'标签','[{"op":"core.tags.apply","patch":{"create":[{"name":"后端","cat":"领域","description":"API"}]}}]',
+               'draft','chat','me',1
+             );
+           INSERT INTO changesets(id,workspace_id,target_type,target_id,title,ops,before,status,origin,created_by,created,applied)
+             VALUES (
+               'cs_done','default','tags',NULL,'标签','[{"op":"core.tags.apply","patch":{"create":[],"edit":[{"name":"t_old","cat":"客户"}],"remove":[]}}]',
+               '[{"op":{"op":"core.tags.apply","patch":{"create":[],"edit":[{"name":"t_old","cat":"客户"}],"remove":[]}},"before":{"made":[],"edits":{"t_1":{"name":"t_old","cat":"领域","description":""}},"removed":[{"name":"t_rm","cat":"交付","description":""}]}}]',
+               'applied','chat','me',2,3
+             );
+           INSERT INTO messages(id,workspace_id,space,author,text,meta,created)
+             VALUES ('m_old_ntc','default','steve','steve','你的飞书账号（Alice）现在发不出消息：渠道没有说明原因。触发词的回复和失败说明只记在 Steve 里这个聊天的对话中，不会发回聊天。到“接入”里给这个账号打开发送后恢复。','{"notice":{"kind":"channel","level":"fail","ref":"n_old_unsend"}}',10);
+           INSERT INTO thread_notices(id,workspace_id,host_message_id,kind,level,text,created)
+             VALUES ('n_old_unsend','default','m_old_ntc','channel','fail','你的飞书账号（Alice）现在发不出消息：渠道没有说明原因。触发词的回复和失败说明只记在 Steve 里这个聊天的对话中，不会发回聊天。到“接入”里给这个账号打开发送后恢复。',10),
+                    ('n_old_arch','default',NULL,'archive','info','自动归档了 4 件完成满 30 天的事项：ST-1、ST-2、ST-3 等',11),
+                    ('n_old_disk','default',NULL,'disk','warn','磁盘只剩 12 GB（提醒线 40 GB）：Steve 已回收已完成和闲置事项的构建缓存。低于 10 GB 时新事项将暂时不建工作区，可以在“设置 · 数据 · 工作区与磁盘”查看占用。',12),
+                    ('n_old_outbox','default',NULL,'system','fail','后台投递 work（work.item.done）有事件一直没能送达，Steve 已停止自动重试（boom）。原因排除后，到“设置 · 数据 · 后台投递”重新投递。',13),
+                    ('n_old_takeover','default',NULL,'system','fail','设备「mac-mini」的连接在一分钟内被反复抢占，像是有另一方持有它的密钥。Steve 已暂停这台设备接活。请在设备页检查：如果确实只有你自己的那台机器在运行，在那台机器上运行 steve-node rotate 更换密钥；否则直接撤销这台设备。',14),
+                    ('n_old_norel_then','default',NULL,'release','warn','批准了发布，但没有发布：CI 未通过；请修复后重来',15);"#,
+    )
+    .unwrap();
+    drop(c);
+
+    let store = Store::open(&path, NoPublisher).unwrap();
+    db::migrate_file(&path).unwrap();
+
+    let cols = columns(&Connection::open(&path).unwrap(), "thread_notices");
+    assert!(cols.contains(&"code".to_string()));
+    assert!(cols.contains(&"params".to_string()));
+    let tl_cols = columns(&Connection::open(&path).unwrap(), "timeline");
+    assert!(tl_cols.contains(&"code".to_string()));
+    assert!(tl_cols.contains(&"params".to_string()));
+
+    let c = Connection::open(&path).unwrap();
+    // Column defaults were updated to ASCII and triggers on `items` survived the rebuild.
+    c.execute_batch(
+        "INSERT INTO items(id,workspace_id,no,title,created,updated) VALUES ('ST-4','default',4,'DefaultPri',1,1);
+         INSERT INTO devices(id,name,roles,seen,created) VALUES ('n3','N3','[]',1,1);",
+    )
+    .unwrap();
+    let default_pri: String = c
+        .query_row("SELECT priority FROM items WHERE id='ST-4'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(default_pri, "medium");
+    let default_dev: String = c
+        .query_row("SELECT status FROM devices WHERE id='n3'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(default_dev, "active");
+    let cas_before: i64 = c
+        .query_row("SELECT cas_revision FROM items WHERE id='ST-1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    c.execute("UPDATE items SET title='Updated' WHERE id='ST-1'", [])
+        .unwrap();
+    let cas_after: i64 = c
+        .query_row("SELECT cas_revision FROM items WHERE id='ST-1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        cas_after,
+        cas_before + 1,
+        "item_cas_update trigger preserved"
+    );
+
+    let pris: Vec<String> = c
+        .prepare("SELECT priority FROM items WHERE id IN ('ST-1','ST-2','ST-3') ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(pris, ["high", "medium", "low"]);
+
+    let cats: Vec<String> = c
+        .prepare("SELECT cat FROM tags ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        cats,
+        ["project", "kind", "delivery", "domain", "client", "topic"]
+    );
+    let creators: Vec<String> = c
+        .prepare("SELECT created_by FROM tags ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(creators, ["user", "Steve", "user", "me", "me", "me"]);
+
+    let devs: Vec<String> = c
+        .prepare("SELECT status FROM devices WHERE id IN ('hub','n2') ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(devs, ["active", "paused"]);
+
+    let arts: Vec<String> = c
+        .prepare("SELECT kind FROM artifacts ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        arts,
+        [
+            "branch", "commit", "commit", "branch", "file", "document", "report", "design", "plan"
+        ]
+    );
+
+    let draft_ops: serde_json::Value = serde_json::from_str(
+        &c.query_row("SELECT ops FROM changesets WHERE id='cs_draft'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(draft_ops[0]["patch"]["create"][0]["cat"], "domain");
+    assert_eq!(draft_ops[0]["patch"]["edit"][0]["cat"], "topic");
+    let create_only_ops: serde_json::Value = serde_json::from_str(
+        &c.query_row(
+            "SELECT ops FROM changesets WHERE id='cs_create_only'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(create_only_ops[0]["patch"]["create"][0]["cat"], "domain");
+    assert!(
+        create_only_ops[0]["patch"].get("edit").is_none(),
+        "missing optional edit key must not materialize as null: {create_only_ops}"
+    );
+    let done_before: serde_json::Value = serde_json::from_str(
+        &c.query_row(
+            "SELECT before FROM changesets WHERE id='cs_done'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(done_before[0]["op"]["patch"]["edit"][0]["cat"], "client");
+    assert_eq!(done_before[0]["before"]["edits"]["t_1"]["cat"], "domain");
+    assert_eq!(done_before[0]["before"]["removed"][0]["cat"], "delivery");
+
+    let host_meta: serde_json::Value = serde_json::from_str(
+        &c.query_row("SELECT meta FROM messages WHERE id='m_old_ntc'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(host_meta["notice"]["code"], "hub.notice.trigger_unsendable");
+    assert_eq!(
+        host_meta["notice"]["params"],
+        serde_json::json!({"provider": "飞书", "account": "Alice", "error": ""})
+    );
+
+    let prices: serde_json::Value = store
+        .settings()
+        .get("default", "stats.prices", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prices[0]["note"], "official");
+    assert_eq!(prices[1]["note"], "haiku");
+    assert_eq!(prices[2]["note"], "no_cache; tiered");
+    assert_eq!(prices[3]["note"], "我自己的价；官方标价");
+
+    let existing_notices = store
+        .read(|r| steve_store::thread::list_notices(r, "default", 10))
+        .unwrap();
+    let find_notice = |id: &str| existing_notices.iter().find(|n| n.id == id).unwrap();
+    assert_eq!(
+        find_notice("n_old_unsend").code.as_deref(),
+        Some("hub.notice.trigger_unsendable")
+    );
+    assert_eq!(
+        find_notice("n_old_arch").code.as_deref(),
+        Some("hub.notice.archived_more")
+    );
+    assert_eq!(
+        find_notice("n_old_arch").params,
+        Some(serde_json::json!({"n": "4", "days": "30", "ids": "ST-1、ST-2、ST-3"}))
+    );
+    assert_eq!(
+        find_notice("n_old_disk").code.as_deref(),
+        Some("hub.notice.disk_low")
+    );
+    assert_eq!(
+        find_notice("n_old_disk").params,
+        Some(serde_json::json!({"free": "12 GB", "low": "40 GB", "floor": "10 GB"}))
+    );
+    assert_eq!(
+        find_notice("n_old_outbox").code.as_deref(),
+        Some("hub.notice.outbox_dead")
+    );
+    assert_eq!(
+        find_notice("n_old_outbox").params,
+        Some(serde_json::json!({"consumer": "work", "topic": "work.item.done", "why": "boom"}))
+    );
+    assert_eq!(
+        find_notice("n_old_takeover").code.as_deref(),
+        Some("hub.node.takeover_suspected")
+    );
+    assert_eq!(
+        find_notice("n_old_takeover").params,
+        Some(serde_json::json!({"name": "mac-mini"}))
+    );
+    assert_eq!(
+        find_notice("n_old_norel_then").code.as_deref(),
+        Some("hub.notice.not_released_then")
+    );
+    assert_eq!(
+        find_notice("n_old_norel_then").params,
+        Some(serde_json::json!({"reason": "CI 未通过", "then": "请修复后重来"}))
+    );
+
+    let n = store
+        .write(|w| {
+            steve_store::thread::post_notice_with_code(
+                w,
+                "default",
+                "system",
+                "fail",
+                "fallback",
+                Some("hub.notice.outbox_dead"),
+                Some(&serde_json::json!({ "group": "g1" })),
+                None,
+                true,
+                100,
+            )
+        })
+        .unwrap();
+    assert_eq!(n.code.as_deref(), Some("hub.notice.outbox_dead"));
+    assert_eq!(n.params, Some(serde_json::json!({ "group": "g1" })));
+    let list = store
+        .read(|r| steve_store::thread::list_notices(r, "default", 10))
+        .unwrap();
+    assert_eq!(list[0].code.as_deref(), Some("hub.notice.outbox_dead"));
+    assert_eq!(list[0].params, Some(serde_json::json!({ "group": "g1" })));
 }

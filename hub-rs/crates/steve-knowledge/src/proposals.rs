@@ -134,7 +134,7 @@ pub fn propose_in(tx: &mut W<'_>, o: &Origin, p: &NewProposal) -> ApiResult<Proj
         Some(pid) => References(tx)
             .name(&ObjRef::new("project", pid))?
             .unwrap_or_else(|| pid.to_string()),
-        None => steve_i18n::stored(|| steve_i18n::t!("knowledge.proposal.skill_target")),
+        None => steve_i18n::t!("knowledge.proposal.skill_target"),
     };
     let mut draft = format!("项目：{target_label}\n目标文件：{target_path}");
     if !p.reason.trim().is_empty() {

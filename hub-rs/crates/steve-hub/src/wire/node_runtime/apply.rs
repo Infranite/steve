@@ -981,7 +981,7 @@ impl NodeRuntime {
 fn tools_missing_in(w: &mut W<'_>, session: &str, at: i64) -> Result<(), StoreError> {
     let told = observations::has_system_code(w, session, STEVE_TOOLS_MISSING)?;
     if !told {
-        let text = steve_i18n::stored(|| steve_i18n::t!("hub.node.steve_tools_missing"));
+        let text = steve_i18n::t!("hub.node.steve_tools_missing");
         w.events().add(
             session,
             "system",
@@ -1015,19 +1015,17 @@ fn auto_mode_classifier_unavailable_in(
         .filter(|id| !id.is_empty())
         .map(|id| steve_harness_spec::spec(&id, None).name)
         .unwrap_or_else(|| "Harness".to_string());
-    let text = steve_i18n::stored(|| {
-        if stopped {
-            steve_i18n::t!(
-                "hub.node.auto_mode_classifier_stopped",
-                harness = harness_name.as_str()
-            )
-        } else {
-            steve_i18n::t!(
-                "hub.node.auto_mode_classifier_unavailable",
-                harness = harness_name.as_str()
-            )
-        }
-    });
+    let text = if stopped {
+        steve_i18n::t!(
+            "hub.node.auto_mode_classifier_stopped",
+            harness = harness_name.as_str()
+        )
+    } else {
+        steve_i18n::t!(
+            "hub.node.auto_mode_classifier_unavailable",
+            harness = harness_name.as_str()
+        )
+    };
     w.events().add(
         session,
         "system",

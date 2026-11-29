@@ -150,7 +150,7 @@ export function seedItems(items: (Pick<Item, "id" | "t" | "st" | "b"> & Partial<
       id: i.id, title: i.t, bot_id: i.b,
       state: fixtureState(i.st, i.phase), cycle: i.cycle ?? 1,
       waits: i.st === "block" ? ["prerequisite"] : [],
-      priority: i.pri ?? "中", star: !!i.star, archived: !!i.arch, design_gate: !!i.designGate,
+      priority: i.pri ?? "medium", star: !!i.star, archived: !!i.arch, design_gate: !!i.designGate,
       parent: parent ? { item: parent.item, session: parent.s, at: parent.at } : undefined,
       accept_mode: i.acc, project_id: i.project ?? undefined, source: i.src?.[1] ?? "", due: i.due ?? undefined,
       created: i.created ?? 0, updated: i.updated ?? 0,

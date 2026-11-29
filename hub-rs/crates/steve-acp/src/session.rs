@@ -16,7 +16,6 @@ use steve_harness_spec::{
     EffortContext, EffortMapping, EffortMode, EffortStrategy, ModeChoice, ReasoningEffort,
     parse_model_variant, resolve_for_model,
 };
-use steve_i18n::t;
 
 use crate::rpc::{Conn, RpcError};
 use crate::util::{coalesce, truthy};
@@ -121,46 +120,40 @@ impl SessionOpenError {
 impl fmt::Display for SessionOpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingSessionId => f.write_str(&t!("acp.session.missing_session_id")),
+            Self::MissingSessionId => f.write_str("Adapter returned no sessionId on session/new."),
             Self::ModeUnresolvable { detail } => f.write_str(detail),
-            Self::ModeApplyFailed { mode, detail } => f.write_str(&t!(
-                "acp.session.mode_apply_failed",
-                mode = mode,
-                detail = detail
-            )),
-            Self::ModelApplyFailed { model, detail } => f.write_str(&t!(
-                "acp.session.model_apply_failed",
-                model = model,
-                detail = detail
-            )),
-            Self::ModelMismatch { requested, actual } => f.write_str(&t!(
-                "acp.session.model_mismatch",
-                requested = requested,
-                actual = actual
-            )),
+            Self::ModeApplyFailed { mode, detail } => {
+                write!(f, "Permission mode {mode} could not be applied: {detail}")
+            }
+            Self::ModelApplyFailed { model, detail } => {
+                write!(f, "Model {model} could not be applied: {detail}")
+            }
+            Self::ModelMismatch { requested, actual } => {
+                write!(
+                    f,
+                    "Model did not take effect: requested {requested}, actual {actual}"
+                )
+            }
             Self::EffortApplyFailed {
                 requested,
                 applied,
                 detail,
-            } => f.write_str(&t!(
-                "acp.session.effort_apply_failed",
-                requested = requested.as_str(),
-                applied = applied,
-                detail = detail
-            )),
+            } => write!(
+                f,
+                "Reasoning effort {} (mapped to {applied}) could not be applied: {detail}",
+                requested.as_str()
+            ),
             Self::EffortMismatch {
                 requested,
                 expected,
                 actual,
             } => {
-                let unknown = t!("acp.session.unknown");
-                let actual = actual.as_deref().unwrap_or(unknown.as_ref());
-                f.write_str(&t!(
-                    "acp.session.effort_mismatch",
-                    requested = requested.as_str(),
-                    expected = expected,
-                    actual = actual
-                ))
+                let actual = actual.as_deref().unwrap_or("unknown");
+                write!(
+                    f,
+                    "Reasoning effort did not take effect: requested {} (expected {expected}), actual {actual}",
+                    requested.as_str()
+                )
             }
         }
     }
@@ -958,8 +951,8 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn session_open_errors_localize_in_en_and_zh_and_carry_structured_code() {
+    #[test]
+    fn session_open_errors_carry_structured_code_and_message() {
         let e = SessionOpenError::EffortMismatch {
             requested: ReasoningEffort::High,
             expected: "xhigh".into(),
@@ -971,10 +964,7 @@ mod tests {
         assert_eq!(rpc.data.as_ref().unwrap()["expected"], "xhigh");
         assert_eq!(rpc.data.as_ref().unwrap()["actual"], "low");
 
-        let en = steve_i18n::scope(steve_i18n::EN, async { e.to_string() }).await;
-        assert!(en.contains("high") && en.contains("xhigh") && en.contains("low"));
-        let zh = steve_i18n::scope(steve_i18n::ZH_CN, async { e.to_string() }).await;
-        assert!(zh.contains("high") && zh.contains("xhigh") && zh.contains("low"));
-        assert_ne!(en, zh);
+        let msg = e.to_string();
+        assert!(msg.contains("high") && msg.contains("xhigh") && msg.contains("low"));
     }
 }

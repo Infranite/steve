@@ -316,6 +316,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/150.sql"),
     // 151: workspace-scoped delegated approval policy, breaker, and single-attempt ledger.
     include_str!("../migrations/151.sql"),
+    // 152: migrate persisted Chinese enums and price notes to ASCII codes and add notice/timeline code/params (#684).
+    include_str!("../migrations/152.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

@@ -355,7 +355,7 @@ impl Core {
             );
             (
                 "local_node_updating",
-                steve_i18n::stored(|| steve_i18n::t!("core.node.local_updating")),
+                steve_i18n::t!("core.node.local_updating"),
                 "local_node_updating".to_string(),
             )
         } else {
@@ -367,13 +367,11 @@ impl Core {
             );
             (
                 "route_failed",
-                steve_i18n::stored(|| {
-                    if guest {
-                        steve_i18n::t!("core.thread.route_failed_guest")
-                    } else {
-                        steve_i18n::t!("core.thread.route_failed")
-                    }
-                }),
+                if guest {
+                    steve_i18n::t!("core.thread.route_failed_guest")
+                } else {
+                    steve_i18n::t!("core.thread.route_failed")
+                },
                 detail,
             )
         };

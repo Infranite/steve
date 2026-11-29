@@ -200,14 +200,14 @@ async fn an_item_with_new_tags_and_a_follow_up_goal() {
     let k = Kit::new();
     router(
         &k,
-        json!({"kind": "item", "title": "整理照片", "goal": "把相册按年份整理", "bot": "steve", "newTags": [{"name": "生活", "cat": "领域", "description": "日常"}], "reply": "好，我来安排。"}),
+        json!({"kind": "item", "title": "整理照片", "goal": "把相册按年份整理", "bot": "steve", "newTags": [{"name": "生活", "cat": "domain", "description": "日常"}], "reply": "好，我来安排。"}),
         "",
     );
     k.core.say(WS, "按建议", &[]).unwrap();
     let ms = settle(&k, 2).await;
     assert_eq!(
         ms[1].text,
-        "好，交给 Steve 开发 Bot 了，做完请你验收。 标签：feat、生活（新建）。"
+        "好，交给 Steve 开发 Bot 了，做完请你验收。 标签：生活（新建）。"
     );
     let id = ms[1].item_id.clone().unwrap();
     assert_eq!(
@@ -227,7 +227,7 @@ async fn at_bot_picks_the_bot_and_skips_chat() {
     k.core.say(WS, "@Steve开发 修一下登录", &[]).unwrap();
     let ms = settle(&k, 2).await;
     assert_eq!(
-        ms[1].text, "按你指定的，交给 Steve 开发 Bot 了。 标签：bug。",
+        ms[1].text, "按你指定的，交给 Steve 开发 Bot 了。",
         "“@Steve开发” (as the composer writes it) names “Steve 开发”"
     );
     let item = k
@@ -238,13 +238,13 @@ async fn at_bot_picks_the_bot_and_skips_chat() {
     assert_eq!(item.bot_id.as_deref(), Some("dev"));
     k.core.say(WS, "@Steve 修", &[]).unwrap();
     let ms = settle(&k, 4).await;
-    assert_eq!(ms[3].text, "按你指定的，交给 Steve Bot 了。 标签：feat。");
+    assert_eq!(ms[3].text, "按你指定的，交给 Steve Bot 了。");
     k.db()
         .bot_patch("dev", json!({"name": "开发"}).as_object().unwrap(), "me")
         .unwrap();
     k.core.say(WS, "@开发Bot 修一下登录", &[]).unwrap();
     let ms = settle(&k, 6).await;
-    assert_eq!(ms[5].text, "按你指定的，交给 开发 Bot 了。 标签：bug。");
+    assert_eq!(ms[5].text, "按你指定的，交给 开发 Bot 了。");
     let item = k
         .db()
         .item(ms[5].item_id.as_deref().unwrap())
@@ -602,10 +602,7 @@ async fn messages_are_handled_in_order() {
         .map(|m| m.text.as_str())
         .collect();
     assert_eq!(steve[0], "现在：0 件等你，0 件在进行，今天完成 0 件。");
-    assert_eq!(
-        steve[1],
-        "好，交给 Steve 开发 Bot 了，做完请你验收。 标签：feat。"
-    );
+    assert_eq!(steve[1], "好，交给 Steve 开发 Bot 了，做完请你验收。");
     assert_eq!(steve[2], "现在：0 件等你，1 件在进行，今天完成 0 件。");
 }
 

@@ -68,7 +68,7 @@ function buildFixtures() {
       bot_id: i % 2 ? "dev" : "ops",
       state: i < 20 ? { kind: "active" } : { kind: "closed", outcome: "finished", by: "owner" },
       cycle: 1, revision: 1, archived: false, star: i % 5 === 0,
-      priority: i % 3 === 0 ? "高" : "中", accept_mode: "manual", design_gate: false,
+      priority: i % 3 === 0 ? "high" : "medium", accept_mode: "manual", design_gate: false,
       project_id: "proj-1", source: "chat", created: NOW - (40 - i) * 600_000, updated: NOW - (40 - i) * 60_000,
       goals: 1, tags: ["tag-feat"], deps: [], waits: [], op_blockers: [], delivery: [],
       plan_done: i % 4, plan_total: 4, has_branch: false,
@@ -261,7 +261,7 @@ const shellPayload = {
   ],
   allBots: [],
   projects: [{ id: "proj-1", workspace_id: WS, name: "steve", description: "", device_id: "hub", path: "/repo", kind: "git", worktree: true, default_bot: "dev", release: null, archived: false, created: NOW - 86400_000, updated: NOW }],
-  tags: [{ id: "tag-feat", name: "feat", cat: "类型", description: "Feature", created_by: "Steve", created: NOW - 86400_000 }],
+  tags: [{ id: "tag-feat", name: "feat", cat: "kind", description: "Feature", created_by: "Steve", created: NOW - 86400_000 }],
   settings: { theme: "light", onboard: "done", awayH: "0" },
   notifySeen: NOW,
 }

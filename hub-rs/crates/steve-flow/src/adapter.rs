@@ -225,6 +225,10 @@ pub trait EventAdapter: ConnectionProvider {
     fn source(&self) -> &'static str;
     /// The types it produces, in display order.
     fn event_types(&self) -> &'static [EventTypeDef];
+    /// Localized `(label, desc)` for an event type; defaults to the declared strings.
+    fn event_type_display(&self, _key: &str, label: &str, desc: &str) -> (String, String) {
+        (label.to_owned(), desc.to_owned())
+    }
     /// Folders, calendars, repositories (`POST /sources/:adapter/refresh-scopes`).
     async fn scopes(&self, cx: &ConnCx) -> Result<Vec<ScopeDef>, AdapterError>;
     fn mode(&self) -> IngestMode;

@@ -50,9 +50,9 @@ fn visible(ch: &Channels, who: &Caller, id: &str) -> ApiResult<()> {
     ch.store().read(|r| {
         let space = steve_store::ChannelSources(r)
             .message_space(&who.ws, id)?
-            .ok_or_else(|| ApiError::not_found("消息"))?;
+            .ok_or_else(|| ApiError::not_found("message"))?;
         steve_channels::spaces::checked_space(r, &viewer, &space)
-            .map_err(|_| ApiError::not_found("消息"))?;
+            .map_err(|_| ApiError::not_found("message"))?;
         Ok(())
     })
 }
@@ -121,7 +121,7 @@ impl steve_core::thread::ConvHost for ChanConvHost {
         let ch = self
             .0
             .upgrade()
-            .ok_or_else(|| "渠道模块已停止".to_string())?;
+            .ok_or_else(|| steve_i18n::t!("hub.chan.stopped"))?;
         ch.conv_answer(ws, origin).await
     }
 
@@ -142,7 +142,7 @@ impl steve_core::thread::ConvHost for ChanConvHost {
         let ch = self
             .0
             .upgrade()
-            .ok_or_else(|| "渠道模块已停止".to_string())?;
+            .ok_or_else(|| steve_i18n::t!("hub.chan.stopped"))?;
         ch.conv_research_answer(ws, origin, text).await
     }
 

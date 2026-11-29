@@ -833,10 +833,9 @@ async fn global_candidates() {
 
 // ---------------------------------------------------------------- language
 
-/// A draft is stored for every member to read: its card is zh-CN whatever the asker's language, and an error
-/// still comes back in the asker's language.
+/// A draft follows the request language; an error also comes back in the requester's language.
 #[tokio::test]
-async fn a_draft_is_stored_in_zh_cn_from_an_english_request() {
+async fn a_draft_follows_the_request_language() {
     let t = env();
     let r = app(&t);
     let w = world(&r).await;
@@ -851,10 +850,10 @@ async fn a_draft_is_stored_in_zh_cn_from_an_english_request() {
         ),
     )
     .await;
-    assert_eq!(p.title, "Sarah Chen 的资料");
-    assert_eq!(lines(&p), vec![line("重要", "否", "是")]);
+    assert_eq!(p.title, "Sarah Chen's profile");
+    assert_eq!(lines(&p), vec![line("Important", "No", "Yes")]);
     let title: String = fixture::changeset_title(t.store(), &p.id).unwrap();
-    assert_eq!(title, "Sarah Chen 的资料");
+    assert_eq!(title, "Sarah Chen's profile");
     let e = steve_i18n::scope(
         steve_i18n::EN,
         changes::draft(

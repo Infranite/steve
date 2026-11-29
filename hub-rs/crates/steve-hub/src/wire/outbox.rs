@@ -38,21 +38,20 @@ pub fn dispatcher(
     Ok(d)
 }
 
-/// The text of the one notice a consumer's first dead delivery in a workspace gets (stored: zh-CN).
-pub fn dead_notice(g: &outbox::DeadGroup) -> String {
-    let why = g
-        .last_error
+fn dead_why(g: &outbox::DeadGroup) -> String {
+    g.last_error
         .as_deref()
         .map(|e| e.chars().take(200).collect::<String>())
-        .unwrap_or_default();
-    steve_i18n::stored(|| {
-        steve_i18n::t!(
-            "hub.notice.outbox_dead",
-            consumer = g.consumer,
-            topic = g.topic,
-            why = why
-        )
-    })
+        .unwrap_or_default()
+}
+
+/// The fallback text of the one notice a consumer's first dead delivery in a workspace gets.
+pub fn dead_notice(g: &outbox::DeadGroup) -> String {
+    let why = dead_why(g);
+    format!(
+        "Background delivery {} ({}) has events it could not deliver, and Steve stopped retrying them ({why}). Once the cause is fixed, deliver them again in Settings · Data · Background delivery.",
+        g.consumer, g.topic
+    )
 }
 
 /// One notice per consumer and workspace that has its first dead delivery (until it is revived).
@@ -66,9 +65,21 @@ async fn notice_dead(store: &Store, groups: &[outbox::DeadGroup]) {
             let Some(ws) = g.workspace_id.as_deref() else {
                 continue;
             };
-            if let Err(e) =
-                steve_store::notify::notify(&store, ws, "system", "fail", &dead_notice(g), None)
-            {
+            let params = serde_json::json!({
+                "consumer": g.consumer,
+                "topic": g.topic,
+                "why": dead_why(g),
+            });
+            if let Err(e) = steve_store::notify::notify_with_code(
+                &store,
+                ws,
+                "system",
+                "fail",
+                &dead_notice(g),
+                "hub.notice.outbox_dead",
+                &params,
+                None,
+            ) {
                 tracing::error!(consumer = %g.consumer, "outbox dead notice: {e}");
             }
         }
@@ -156,5 +167,8 @@ mod tests {
             steve_store::testkit::hub::hub_fixtures::messages_count_default_notify(&store, &text)
                 .unwrap();
         assert_eq!(n, 1);
+        let rows = steve_store::notify::list_recent(&store, "default", 10).unwrap();
+        assert_eq!(rows[0].code.as_deref(), Some("hub.notice.outbox_dead"));
+        assert_eq!(rows[0].params.as_ref().unwrap()["consumer"], "github.after");
     }
 }

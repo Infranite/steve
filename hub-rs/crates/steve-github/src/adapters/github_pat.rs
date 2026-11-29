@@ -5,7 +5,8 @@
 use async_trait::async_trait;
 use serde_json::json;
 use steve_modules::accounts::connections::{
-    AccountInfo, AuthKind, ConnCx, ConnectionProvider, FieldDef, Owner, ProviderError, TokenKind,
+    AccountInfo, AuthKind, ConnCx, ConnectionProvider, FieldDef, FieldOut, Owner, ProviderError,
+    TokenKind,
 };
 
 use crate::api::{DEFAULT_API_BASE, EtagCache, GhConn, GhError, api_base_or};
@@ -55,13 +56,21 @@ impl ConnectionProvider for GitHubPat {
     fn name(&self) -> &str {
         "GitHub 个人令牌"
     }
-    fn localize(&self, text: &str) -> Option<String> {
-        const KEYS: &[&str] = &[
-            "github.text.pat_name",
-            "github.text.pat_token",
-            "github.text.pat_token_hint",
-        ];
-        steve_i18n::reword!(text, KEYS)
+    fn display_name(&self) -> String {
+        steve_i18n::t!("github.text.pat_name")
+    }
+    fn display_fields(&self) -> Vec<FieldOut> {
+        self.fields()
+            .iter()
+            .map(|f| {
+                let mut out = FieldOut::from_def(f);
+                if f.key == TOKEN {
+                    out.label = steve_i18n::t!("github.text.pat_token");
+                    out.hint = Some(steve_i18n::t!("github.text.pat_token_hint"));
+                }
+                out
+            })
+            .collect()
     }
     fn caps(&self) -> &[&'static str] {
         &super::CAPS
@@ -116,15 +125,11 @@ mod tests {
     /// The form and the name in the reader's language; zh-CN as declared.
     #[test]
     fn form_text_by_language() {
-        use steve_modules::accounts::connections::{fields_shown, shown};
+        use steve_modules::accounts::connections::fields_shown;
         let a = GitHubPat::default();
         let texts = || {
             let f = &fields_shown(&a).unwrap()[0];
-            (
-                shown(&a, a.name()),
-                f.label.clone(),
-                f.hint.clone().unwrap(),
-            )
+            (a.display_name(), f.label.clone(), f.hint.clone().unwrap())
         };
         let (name, label, hint) = steve_i18n::with(steve_i18n::EN, texts);
         assert_eq!(

@@ -78,28 +78,30 @@ impl Core {
 
     /// The worktree `session` waited for could not be made: disk low, missing directory, or detail.
     pub fn workspace_failed(&self, session: &str, failure: WorkspaceFailure<'_>) -> Result<()> {
-        steve_i18n::stored(|| self.tx().workspace_failed(session, failure))
+        self.tx().workspace_failed(session, failure)
     }
 
     /// Retire an invalid immutable binding before raising the recovery card. Continue will
     /// create a new session; the previous directory and transcript remain available.
     pub fn workspace_binding_failed(&self, session: &str, detail: &str) -> Result<()> {
-        steve_i18n::stored(|| {
-            let mut tx = self.tx();
-            let Some((s, i)) = tx.current(session)? else {
-                return Ok(());
-            };
-            if i.is_closed() || i.is_paused() {
-                return Ok(());
-            }
-            tx.end_session(&s.id)?;
-            tx.fail(&i.id, &format!("开不了会话：{detail}"))
-        })
+        let mut tx = self.tx();
+        let Some((s, i)) = tx.current(session)? else {
+            return Ok(());
+        };
+        if i.is_closed() || i.is_paused() {
+            return Ok(());
+        }
+        tx.end_session(&s.id)?;
+        tx.fail(
+            &i.id,
+            crate::marks::fail_reason::ERROR,
+            &format!("开不了会话：{detail}"),
+        )
     }
 
     /// The item's worktree was given back by its backend (`removed`), or failed/kept with `detail`.
     pub fn workspace_tidied(&self, item: &str, removed: bool, detail: Option<&str>) -> Result<()> {
-        steve_i18n::stored(|| self.tx().workspace_tidied(item, removed, detail))
+        self.tx().workspace_tidied(item, removed, detail)
     }
 
     /// One-time idempotent backfill for already-closed items whose worktree still exists on the
@@ -213,9 +215,9 @@ impl Core {
                     "branch" => "kept"
                 )
                 .increment(1);
-                let note = steve_i18n::stored(|| {
-                    steve_i18n::t!("core.worktree.cleanup_in_use", cwd = cand.cwd.as_str())
-                });
+                let note = WorktreeNote::CleanupInUse {
+                    cwd: cand.cwd.clone(),
+                };
                 let _ = self.tx().note_cleanup_once(&cand.id, &note);
                 needs_outbox = true;
             }
@@ -335,6 +337,150 @@ fn path_under_root(root: &Path, cwd: &Path) -> bool {
     nc.starts_with(&nr) && nc != nr
 }
 
+/// Structured worktree cleanup note persisted on item timelines for locale-independent dedup and rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorktreeNote {
+    RemovedMerged {
+        cwd: String,
+        branch: String,
+    },
+    RemovedUnmerged {
+        cwd: String,
+        branch: String,
+        head: String,
+    },
+    RemovedUnmergedNoSha {
+        cwd: String,
+        branch: String,
+    },
+    RemovedOnly {
+        cwd: String,
+    },
+    RemovedBranchFailed {
+        cwd: String,
+        branch: String,
+        error: String,
+    },
+    CleanupFailed {
+        cwd: String,
+        error: String,
+    },
+    CleanupInUse {
+        cwd: String,
+    },
+    BranchDeleted {
+        branch: String,
+    },
+    BranchDeleteFailed {
+        branch: String,
+        error: String,
+    },
+}
+
+impl WorktreeNote {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::RemovedMerged { .. } => "core.worktree.removed_merged",
+            Self::RemovedUnmerged { .. } => "core.worktree.removed_unmerged",
+            Self::RemovedUnmergedNoSha { .. } => "core.worktree.removed_unmerged_no_sha",
+            Self::RemovedOnly { .. } => "core.worktree.removed_only",
+            Self::RemovedBranchFailed { .. } => "core.worktree.removed_branch_failed",
+            Self::CleanupFailed { .. } => "core.worktree.cleanup_failed",
+            Self::CleanupInUse { .. } => "core.worktree.cleanup_in_use",
+            Self::BranchDeleted { .. } => "core.worktree.branch_deleted",
+            Self::BranchDeleteFailed { .. } => "core.worktree.branch_delete_failed",
+        }
+    }
+
+    fn params(&self) -> serde_json::Value {
+        match self {
+            Self::RemovedMerged { cwd, branch } => {
+                serde_json::json!({ "cwd": cwd, "branch": branch })
+            }
+            Self::RemovedUnmerged { cwd, branch, head } => {
+                serde_json::json!({ "cwd": cwd, "branch": branch, "head": head })
+            }
+            Self::RemovedUnmergedNoSha { cwd, branch } => {
+                serde_json::json!({ "cwd": cwd, "branch": branch })
+            }
+            Self::RemovedOnly { cwd } => serde_json::json!({ "cwd": cwd }),
+            Self::RemovedBranchFailed { cwd, branch, error } => {
+                serde_json::json!({ "cwd": cwd, "branch": branch, "error": error })
+            }
+            Self::CleanupFailed { cwd, error } => {
+                serde_json::json!({ "cwd": cwd, "error": error })
+            }
+            Self::CleanupInUse { cwd } => serde_json::json!({ "cwd": cwd }),
+            Self::BranchDeleted { branch } => serde_json::json!({ "branch": branch }),
+            Self::BranchDeleteFailed { branch, error } => {
+                serde_json::json!({ "branch": branch, "error": error })
+            }
+        }
+    }
+
+    fn fallback_zh(&self) -> String {
+        let code = self.code();
+        let params = self.params();
+        steve_i18n::with(steve_i18n::ZH_CN, || {
+            render_worktree_timeline(code, &params).unwrap_or_default()
+        })
+    }
+}
+
+/// Renders a coded `core.worktree.*` timeline entry in the active request language.
+pub fn render_worktree_timeline(code: &str, params: &serde_json::Value) -> Option<String> {
+    let s = |k: &str| params.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+    Some(match code {
+        "core.worktree.removed_merged" => steve_i18n::t!(
+            "core.worktree.removed_merged",
+            cwd = s("cwd"),
+            branch = s("branch")
+        ),
+        "core.worktree.removed_unmerged" => steve_i18n::t!(
+            "core.worktree.removed_unmerged",
+            cwd = s("cwd"),
+            branch = s("branch"),
+            head = s("head")
+        ),
+        "core.worktree.removed_unmerged_no_sha" => steve_i18n::t!(
+            "core.worktree.removed_unmerged_no_sha",
+            cwd = s("cwd"),
+            branch = s("branch")
+        ),
+        "core.worktree.removed_only" => {
+            steve_i18n::t!("core.worktree.removed_only", cwd = s("cwd"))
+        }
+        "core.worktree.removed_branch_failed" => steve_i18n::t!(
+            "core.worktree.removed_branch_failed",
+            cwd = s("cwd"),
+            branch = s("branch"),
+            error = s("error")
+        ),
+        "core.worktree.cleanup_failed" => steve_i18n::t!(
+            "core.worktree.cleanup_failed",
+            cwd = s("cwd"),
+            error = s("error")
+        ),
+        "core.worktree.cleanup_in_use" => {
+            steve_i18n::t!("core.worktree.cleanup_in_use", cwd = s("cwd"))
+        }
+        "core.worktree.branch_deleted" => {
+            steve_i18n::t!("core.worktree.branch_deleted", branch = s("branch"))
+        }
+        "core.worktree.branch_delete_failed" => steve_i18n::t!(
+            "core.worktree.branch_delete_failed",
+            branch = s("branch"),
+            error = s("error")
+        ),
+        "core.worktree.branch_preserved" => steve_i18n::t!(
+            "core.worktree.branch_preserved",
+            branch = s("branch"),
+            head = s("head")
+        ),
+        _ => return None,
+    })
+}
+
 impl Tx<'_> {
     /// Whether `cwd` is a managed worktree path under `cfg.worktrees`.
     pub(crate) fn under_worktrees(&self, cwd: &str) -> bool {
@@ -361,15 +507,19 @@ impl Tx<'_> {
     }
 
     /// Appends a system timeline note on `item_id` unless an identical note is already recorded.
-    pub(crate) fn note_cleanup_once(&self, item_id: &str, text: &str) -> Result<()> {
-        let exists = self
-            .db()
-            .timeline(item_id)?
-            .iter()
-            .any(|e| e.actor == "steve" && e.kind == "sys" && e.text == text);
+    pub(crate) fn note_cleanup_once(&self, item_id: &str, note: &WorktreeNote) -> Result<()> {
+        let code = note.code();
+        let params = note.params();
+        let fallback = note.fallback_zh();
+        let exists = self.db().timeline(item_id)?.iter().any(|e| {
+            e.actor == "steve"
+                && e.kind == "sys"
+                && ((e.code.as_deref() == Some(code) && e.params.as_ref() == Some(&params))
+                    || (e.code.is_none() && e.text == fallback))
+        });
         if !exists {
             self.db()
-                .timeline_add(item_id, "steve", "sys", text, None)?;
+                .timeline_add_coded(item_id, "steve", "sys", &fallback, None, code, &params)?;
         }
         Ok(())
     }
@@ -479,13 +629,10 @@ impl Tx<'_> {
                     "branch" => "kept"
                 )
                 .increment(1);
-                let note = steve_i18n::stored(|| {
-                    steve_i18n::t!(
-                        "core.worktree.cleanup_failed",
-                        cwd = cwd,
-                        error = detail.as_str()
-                    )
-                });
+                let note = WorktreeNote::CleanupFailed {
+                    cwd: cwd.into(),
+                    error: detail.clone(),
+                };
                 let _ = self.note_cleanup_once(&i.id, &note);
                 Err(e)
             }
@@ -537,14 +684,18 @@ impl Tx<'_> {
         if i.is_closed() || i.is_paused() {
             return Ok(());
         }
-        let why = match failure {
+        let why = steve_i18n::with(steve_i18n::ZH_CN, || match failure {
             WorkspaceFailure::DiskLow => self.c.disk_low(self.c.worktrees_free().unwrap_or(0)),
             WorkspaceFailure::DirMissing(path) => {
                 steve_i18n::t!("core.project.dir_missing", path = path)
             }
             WorkspaceFailure::Other(detail) => detail.to_string(),
-        };
-        self.fail(&i.id, &format!("开不了会话：{why}"))
+        });
+        self.fail(
+            &i.id,
+            crate::marks::fail_reason::ERROR,
+            &format!("开不了会话：{why}"),
+        )
     }
 
     fn workspace_tidied(&self, item_id: &str, removed: bool, detail: Option<&str>) -> Result<()> {
@@ -577,11 +728,10 @@ impl Tx<'_> {
                 "branch" => "kept"
             )
             .increment(1);
-            let note = steve_i18n::t!(
-                "core.worktree.cleanup_failed",
-                cwd = cwd.as_str(),
-                error = reason
-            );
+            let note = WorktreeNote::CleanupFailed {
+                cwd: cwd.clone(),
+                error: reason.into(),
+            };
             self.note_cleanup_once(item_id, &note)?;
             return Ok(());
         }
@@ -598,12 +748,11 @@ impl Tx<'_> {
                     "node removed worktree but failed to delete branch"
                 );
                 (
-                    steve_i18n::t!(
-                        "core.worktree.removed_branch_failed",
-                        cwd = cwd.as_str(),
-                        branch = branch,
-                        error = err
-                    ),
+                    WorktreeNote::RemovedBranchFailed {
+                        cwd: cwd.clone(),
+                        branch: branch.into(),
+                        error: err.into(),
+                    },
                     "partial",
                     "delete_failed",
                 )
@@ -618,12 +767,11 @@ impl Tx<'_> {
                         "node removed worktree and preserved unmerged branch"
                     );
                     (
-                        steve_i18n::t!(
-                            "core.worktree.removed_unmerged",
-                            cwd = cwd.as_str(),
-                            branch = branch,
-                            head = h.as_str()
-                        ),
+                        WorktreeNote::RemovedUnmerged {
+                            cwd: cwd.clone(),
+                            branch: branch.into(),
+                            head: h,
+                        },
                         "removed",
                         "preserved",
                     )
@@ -636,11 +784,10 @@ impl Tx<'_> {
                         "node removed worktree and deleted merged branch"
                     );
                     (
-                        steve_i18n::t!(
-                            "core.worktree.removed_merged",
-                            cwd = cwd.as_str(),
-                            branch = branch
-                        ),
+                        WorktreeNote::RemovedMerged {
+                            cwd: cwd.clone(),
+                            branch: branch.into(),
+                        },
                         "removed",
                         "deleted",
                     )
@@ -653,11 +800,10 @@ impl Tx<'_> {
                         "node removed worktree; branch status unavailable"
                     );
                     (
-                        steve_i18n::t!(
-                            "core.worktree.removed_unmerged_no_sha",
-                            cwd = cwd.as_str(),
-                            branch = branch
-                        ),
+                        WorktreeNote::RemovedUnmergedNoSha {
+                            cwd: cwd.clone(),
+                            branch: branch.into(),
+                        },
                         "removed",
                         "preserved",
                     )
@@ -666,7 +812,7 @@ impl Tx<'_> {
             _ => {
                 tracing::info!(item = item_id, cwd = %cwd, "node removed worktree");
                 (
-                    steve_i18n::t!("core.worktree.removed_only", cwd = cwd.as_str()),
+                    WorktreeNote::RemovedOnly { cwd: cwd.clone() },
                     "removed",
                     "none",
                 )

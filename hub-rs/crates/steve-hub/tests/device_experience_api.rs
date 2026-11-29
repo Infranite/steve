@@ -188,7 +188,7 @@ async fn device_config_requires_owner_revision_and_returns_committed_receipt() {
         let (code, error) = patch(
             &e,
             &e.owner_cookie,
-            json!({"revision":revision,"status":"暂停接活"}),
+            json!({"revision":revision,"status":"paused"}),
         )
         .await;
         assert_eq!(code, 400);
@@ -197,7 +197,7 @@ async fn device_config_requires_owner_revision_and_returns_committed_receipt() {
             "device_revision_required_refresh_or_upgrade"
         );
     }
-    let (code, error) = patch(&e, &e.owner_cookie, json!({"status":"暂停接活"})).await;
+    let (code, error) = patch(&e, &e.owner_cookie, json!({"status":"paused"})).await;
     assert_eq!(code, 400);
     assert_eq!(
         error["error"],
@@ -206,12 +206,12 @@ async fn device_config_requires_owner_revision_and_returns_committed_receipt() {
     let (status, receipt) = patch(
         &e,
         &e.owner_cookie,
-        json!({"revision":revision,"status":"暂停接活","max_sessions":2}),
+        json!({"revision":revision,"status":"paused","max_sessions":2}),
     )
     .await;
     assert_eq!(status, 200, "{receipt}");
     assert_eq!(receipt["device"]["revision"], revision + 1);
-    assert_eq!(receipt["device"]["status"], "暂停接活");
+    assert_eq!(receipt["device"]["status"], "paused");
     assert_eq!(
         patch(
             &e,
@@ -321,7 +321,7 @@ async fn revoked_owner_waiting_for_sqlite_writer_cannot_patch_any_device_field()
         let before = before["devices"][0].clone();
         let mut body = json!({"revision":before["revision"]});
         body[field] = match field {
-            "status" => json!("暂停接活"),
+            "status" => json!("paused"),
             "name" => json!("Revoked write"),
             _ => json!(32),
         };
@@ -379,7 +379,12 @@ async fn full_range_roundtrip_pause_resume_validation_and_concurrent_cas() {
     // Persisted 32 is a supported existing installation, not a value to clamp on read/save.
     steve_store::testkit::hub::hub_fixtures::set_devices_max_sessions_32(&e.store()).unwrap();
     d["max_sessions"] = json!(32);
-    for (status, limit) in [("暂停接活", 32), ("正常", 32), ("正常", 256), ("正常", 32)] {
+    for (status, limit) in [
+        ("paused", 32),
+        ("active", 32),
+        ("active", 256),
+        ("active", 32),
+    ] {
         let (code, r) = patch(
             &e,
             &e.owner_cookie,
@@ -396,15 +401,15 @@ async fn full_range_roundtrip_pause_resume_validation_and_concurrent_cas() {
         d = r["device"].clone();
     }
     for limit in [json!(0), json!(257), json!(1.5)] {
-        assert_eq!(patch(&e,&e.owner_cookie,json!({"revision":d["revision"],"status":"暂停接活","name":"Invalid","max_sessions":limit})).await.0,400);
+        assert_eq!(patch(&e,&e.owner_cookie,json!({"revision":d["revision"],"status":"paused","name":"Invalid","max_sessions":limit})).await.0,400);
         let persisted = e.store().devices().list().unwrap().remove(0);
         assert_eq!(persisted.revision, d["revision"].as_i64().unwrap());
         assert_eq!(persisted.max_sessions, 32);
         assert_ne!(persisted.name, "Invalid");
-        assert_eq!(persisted.status, "正常");
+        assert_eq!(persisted.status, "active");
     }
     assert_eq!(
-        patch(&e, &e.owner_cookie, json!({"status":"暂停接活"}))
+        patch(&e, &e.owner_cookie, json!({"status":"paused"}))
             .await
             .0,
         400

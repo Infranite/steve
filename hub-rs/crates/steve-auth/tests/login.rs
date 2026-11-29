@@ -551,7 +551,10 @@ async fn first_subject_becomes_owner() {
     let r = login_as(&app, &p, "steve.example.test", "mallory", None).await;
     assert_eq!(
         (r.status, r.body.as_str()),
-        (StatusCode::FORBIDDEN, "这个账号还没有被邀请使用 Steve")
+        (
+            StatusCode::FORBIDDEN,
+            "This account hasn't been invited to Steve yet"
+        )
     );
     assert_eq!(r.cookies(), ["steve_login=; Max-Age=0; Path=/auth"]);
     assert_eq!(store.0.users.lock().unwrap().len(), 1);
@@ -586,7 +589,7 @@ async fn bad_callbacks() {
     let store = MemStore::default();
     let auth = Auth::new(store.clone(), config(Some(&p.issuer), false)).unwrap();
     let app = app(&auth, "10.0.0.5:1");
-    let expired = "登录已过期，请重新登录";
+    let expired = "Your sign-in expired, please sign in again";
 
     // no login cookie, or an unknown one
     let r = send(&app, "GET", "/auth/callback?code=x&state=y", &[]).await;
@@ -624,7 +627,7 @@ async fn bad_callbacks() {
     .await;
     assert_eq!(
         (r.status, r.body.as_str()),
-        (StatusCode::BAD_REQUEST, "登录失败")
+        (StatusCode::BAD_REQUEST, "Sign-in failed")
     );
     assert_eq!(r.cookies(), ["steve_login=; Max-Age=0; Path=/auth"]);
     let path = back.split_once("/auth/callback").unwrap().1;
@@ -647,14 +650,14 @@ async fn bad_callbacks() {
         &[("cookie", &cookie)],
     )
     .await;
-    assert_eq!(r.body, "登录失败");
+    assert_eq!(r.body, "Sign-in failed");
 
     // an ID token for another login (nonce mismatch)
     *p.wrong_nonce.lock().unwrap() = true;
     let r = login_as(&app, &p, "x", "alice", None).await;
     assert_eq!(
         (r.status, r.body.as_str()),
-        (StatusCode::BAD_REQUEST, "登录失败")
+        (StatusCode::BAD_REQUEST, "Sign-in failed")
     );
     assert!(store.0.users.lock().unwrap().is_empty());
 }
@@ -789,7 +792,10 @@ async fn dev_login() {
     let r = send(&app(&auth, "127.0.0.1:1"), "GET", "/auth/dev", LOCAL).await;
     assert_eq!(
         (r.status, r.body.as_str()),
-        (StatusCode::FORBIDDEN, "已有所有者，本机登录不可用")
+        (
+            StatusCode::FORBIDDEN,
+            "This Hub already has an owner, local sign-in is off"
+        )
     );
 }
 

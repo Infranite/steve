@@ -40,8 +40,8 @@ pub struct NewItem {
     pub phase: Option<ItemPhase>,
     pub source: Option<(String, String)>,
     pub parent: Option<Parent>,
-    /// Written in the same transaction; for a task item they must hold exactly one category
-    /// ([`super::kinds::checked`]); empty or ambiguous task categories are refused.
+    /// Written in the same transaction; for a task item they may hold at most one category
+    /// ([`super::kinds::checked`]); ambiguous multiple categories are refused.
     #[serde(default)]
     pub tags: Vec<String>,
     /// The member who asked for it (`items.requested_by`): whose access its runs use. `None`: Steve,
@@ -196,7 +196,7 @@ impl Items<'_> {
             };
             let parent = p.parent.as_ref().map(to_json).transpose()?;
             tx.run(
-                "INSERT INTO items (id, workspace_id, no, kind, title, phase, bot_id, project_id, source, parent, created, updated, requested_by) VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO items (id, workspace_id, no, kind, title, phase, bot_id, project_id, priority, source, parent, created, updated, requested_by) VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, 'medium', ?, ?, ?, ?, ?)",
                 params![
                     id,
                     ws,
@@ -216,9 +216,6 @@ impl Items<'_> {
             super::put_item_tags(tx, &id, &tags)?;
             tx.run("INSERT INTO item_goals (item_id, version, text, created) VALUES (?, 1, ?, ?)", params![id, p.goal, t])?;
             if task {
-                super::kinds::add_delivery_labels(
-                    tx, ws, &id, &super::kinds::expected_deliveries(&p.title, &p.goal),
-                )?;
                 // stats: the item's first status
                 mark_phase_change(tx, ws, &id, t, None, p.phase.unwrap_or_default().as_str())?;
             }
@@ -574,19 +571,54 @@ impl Timeline<'_> {
             .write(|w| timeline_add(w, item_id, actor, kind, text, session_id, files))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_coded(
+        &self,
+        item_id: &str,
+        actor: &str,
+        kind: &str,
+        text: &str,
+        session_id: Option<&str>,
+        files: &[FileRef],
+        code: &str,
+        params: &serde_json::Value,
+    ) -> Result<()> {
+        let params = to_json(params)?;
+        self.0.write(|w| {
+            timeline_add_coded(
+                w,
+                item_id,
+                actor,
+                kind,
+                text,
+                session_id,
+                files,
+                Some(code),
+                Some(&params),
+            )
+        })
+    }
+
     pub fn list(&self, item_id: &str) -> Result<Vec<TimelineEntry>> {
         self.0.read_conn(|c| {
-            all(c, "SELECT id, ts, actor, kind, text, session_id, files FROM timeline WHERE item_id = ? ORDER BY id", [item_id], |r| {
-                Ok(TimelineEntry {
-                    id: r.get(0)?,
-                    ts: r.get(1)?,
-                    actor: r.get(2)?,
-                    kind: r.get(3)?,
-                    text: r.get(4)?,
-                    session_id: r.get(5)?,
-                    files: json_or(r.get(6)?, Vec::new()),
-                })
-            })
+            all(
+                c,
+                "SELECT id, ts, actor, kind, text, session_id, files, code, params FROM timeline WHERE item_id = ? ORDER BY id",
+                [item_id],
+                |r| {
+                    Ok(TimelineEntry {
+                        id: r.get(0)?,
+                        ts: r.get(1)?,
+                        actor: r.get(2)?,
+                        kind: r.get(3)?,
+                        text: r.get(4)?,
+                        session_id: r.get(5)?,
+                        files: json_or(r.get(6)?, Vec::new()),
+                        code: r.get(7)?,
+                        params: json_or(r.get(8)?, None),
+                    })
+                },
+            )
         })
     }
 }
@@ -792,7 +824,8 @@ pub fn timeline_add_in(
     timeline_add(w, item_id, actor, kind, text, session_id, &[])
 }
 
-fn timeline_add(
+#[allow(clippy::too_many_arguments)]
+fn timeline_add_coded(
     w: &mut crate::W<'_>,
     item_id: &str,
     actor: &str,
@@ -800,8 +833,10 @@ fn timeline_add(
     text: &str,
     session_id: Option<&str>,
     files: &[FileRef],
+    code: Option<&str>,
+    params: Option<&str>,
 ) -> Result<()> {
-    crate::item_repo::store_timeline(
+    crate::item_repo::store_timeline_coded(
         w,
         item_id,
         actor,
@@ -809,6 +844,8 @@ fn timeline_add(
         text,
         session_id,
         file_refs(files)?.as_deref(),
+        code,
+        params,
         now(),
     )?;
     if let Some(ws) = crate::item_repo::item_workspace(w, item_id)? {
@@ -818,6 +855,18 @@ fn timeline_add(
         });
     }
     Ok(())
+}
+
+fn timeline_add(
+    w: &mut crate::W<'_>,
+    item_id: &str,
+    actor: &str,
+    kind: &str,
+    text: &str,
+    session_id: Option<&str>,
+    files: &[FileRef],
+) -> Result<()> {
+    timeline_add_coded(w, item_id, actor, kind, text, session_id, files, None, None)
 }
 
 /// The persisted result of an item cycle transition.

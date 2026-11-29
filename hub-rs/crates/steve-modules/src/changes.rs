@@ -36,6 +36,28 @@ pub fn not_undoable() -> String {
     steve_i18n::t!("modules.changes.not_undoable")
 }
 
+/// Preview-card formatter: empty -> localized `(empty)` / `（空）`, longer than 40 UTF-16 units -> cut with `…`.
+pub fn show(v: &str) -> String {
+    if v.is_empty() {
+        return steve_i18n::t!("modules.changes.empty");
+    }
+    // JS counts UTF-16 units; for the CJK and Latin text shown here that is the char count.
+    if v.encode_utf16().count() > 40 {
+        let mut out = String::new();
+        let mut n = 0;
+        for ch in v.chars() {
+            n += ch.len_utf16();
+            if n > 40 {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        return out;
+    }
+    v.into()
+}
+
 /// A field the model may change (`FieldSpec`): `type` is `text | enum | list | ref`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FieldSpec {
@@ -356,11 +378,9 @@ pub async fn draft(
         .blocking(move |m| {
             let viewer = m.viewer(&caller_c)?;
             let t = &m.registry.targets[&kind_s];
-            let p = stored(|| {
-                m.store.read::<_, steve_store::StoreError>(|c| {
-                    Ok(t.prepare(&m.store, c, &viewer, id_s.as_deref()))
-                })?
-            })?;
+            let p = m.store.read::<_, steve_store::StoreError>(|c| {
+                Ok(t.prepare(&m.store, c, &viewer, id_s.as_deref()))
+            })??;
             Ok((viewer, p))
         })
         .await?;
@@ -377,11 +397,9 @@ pub async fn draft(
     let (kind_s, request, caller_c) = (kind.to_string(), request.to_string(), caller.clone());
     m.blocking(move |m| {
         let t = &m.registry.targets[&kind_s];
-        let plan = stored(|| {
-            m.store.read::<_, steve_store::StoreError>(|c| {
-                Ok(t.plan(&m.store, c, &viewer, &prepared, raw.clone()))
-            })?
-        })?;
+        let plan = m.store.read::<_, steve_store::StoreError>(|c| {
+            Ok(t.plan(&m.store, c, &viewer, &prepared, raw.clone()))
+        })??;
         for op in &plan.ops {
             let name = op.get("op").and_then(Value::as_str).unwrap_or("");
             if !m.registry.ops.contains_key(name) {
@@ -413,16 +431,8 @@ pub async fn draft(
     .await
 }
 
-/// `f` (a read-only prepare or plan) in zh-CN: its title and preview lines are stored in `changesets` and read by
-/// every member, so they don't follow the request's language (see steve-i18n, "What stays Chinese"). An error
-/// is the request's own: `f` runs again in the request's language for it.
-pub fn stored<R>(f: impl Fn() -> ApiResult<R>) -> ApiResult<R> {
-    steve_i18n::stored(&f).or_else(|_| f())
-}
-
 /// Stores an already planned changeset (one-click corrections, signal suggestions, core drafts)
-/// and returns it as a draft; the caller may [`apply`] it right away. Build `prepared.title` and
-/// `plan.changes` under [`steve_i18n::stored`]: they are stored for every member to read.
+/// and returns it as a draft; the caller may [`apply`] it right away.
 pub fn store_plan(
     m: &Modules,
     caller: &Caller,
@@ -685,4 +695,19 @@ pub fn candidates(m: &Modules, caller: &Caller) -> ApiResult<Vec<Candidate>> {
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::show;
+
+    #[test]
+    fn show_localizes_empty_and_truncates_at_forty_units() {
+        assert_eq!(steve_i18n::with(steve_i18n::ZH_CN, || show("")), "（空）");
+        assert_eq!(steve_i18n::with(steve_i18n::EN, || show("")), "(empty)");
+        assert_eq!(show("短"), "短");
+        let long = "一".repeat(41);
+        assert_eq!(show(&long), format!("{}…", "一".repeat(40)));
+        assert_eq!(show(&"a".repeat(40)), "a".repeat(40));
+    }
 }

@@ -99,15 +99,15 @@ impl IcsSource {
     pub fn new() -> Self {
         Self {
             fields: vec![
-                FieldDef::plain("name", "名称")
+                FieldDef::plain("name", "Name")
                     .optional()
-                    .with_hint("在 Steve 里显示的名字；不填就用日历文件里的"),
-                FieldDef::secret("url", "订阅地址")
+                    .with_hint("The name shown in Steve; empty: the one in the calendar file"),
+                FieldDef::secret("url", "Subscription address")
                     .optional()
-                    .with_hint("以 https:// 或 webcal:// 开头的 .ics 地址；不填的话，连接后在这里上传 .ics 文件"),
-                FieldDef::plain("tz", "时区")
+                    .with_hint("An .ics address starting with https:// or webcal://; leave it empty to upload an .ics file here after connecting"),
+                FieldDef::plain("tz", "Time zone")
                     .optional()
-                    .with_hint("日历文件没写时区时用，例如 Asia/Shanghai"),
+                    .with_hint("Used when the calendar file names none, for example Asia/Shanghai"),
             ],
             cache: Mutex::default(),
         }
@@ -211,20 +211,7 @@ impl ConnectionProvider for IcsSource {
         Self::ID
     }
     fn name(&self) -> &str {
-        "ICS 日历订阅"
-    }
-    fn localize(&self, text: &str) -> Option<String> {
-        const KEYS: &[&str] = &[
-            "calendar.ics.name",
-            "calendar.ics.field_name",
-            "calendar.ics.field_name_hint",
-            "calendar.ics.field_url",
-            "calendar.ics.field_url_hint",
-            "calendar.ics.field_tz",
-            "calendar.ics.field_tz_hint",
-            "calendar.ics.note",
-        ];
-        steve_i18n::reword!(text, KEYS)
+        "ICS calendar subscription"
     }
     fn caps(&self) -> &[&'static str] {
         READ_CAPS
@@ -238,7 +225,10 @@ impl ConnectionProvider for IcsSource {
     fn integration(&self) -> Integration {
         let mut i = integration(Self::ID, self.name().to_string());
         for c in &mut i.capabilities {
-            c.note = Some("读一个日历订阅地址或 .ics 文件里的日程，只读".into());
+            c.note = Some(
+                "Reads the events of a calendar subscription address or an .ics file, read only"
+                    .into(),
+            );
         }
         i
     }
@@ -348,10 +338,10 @@ impl DemoSource {
     pub fn new() -> Self {
         Self {
             fields: vec![
-                FieldDef::plain("tz", "时区")
+                FieldDef::plain("tz", "Time zone")
                     .optional()
                     .with_default("Asia/Shanghai")
-                    .with_hint("示例日程排在这个时区的工作时间里"),
+                    .with_hint("Demo events are scheduled during working hours in this time zone"),
             ],
         }
     }
@@ -547,16 +537,7 @@ impl ConnectionProvider for DemoSource {
         Self::ID
     }
     fn name(&self) -> &str {
-        "示例日历"
-    }
-    fn localize(&self, text: &str) -> Option<String> {
-        const KEYS: &[&str] = &[
-            "calendar.demo.name",
-            "calendar.demo.field_tz",
-            "calendar.demo.field_tz_hint",
-            "calendar.demo.note",
-        ];
-        steve_i18n::reword!(text, KEYS)
+        "Demo calendar"
     }
     fn caps(&self) -> &[&'static str] {
         READ_CAPS
@@ -570,7 +551,8 @@ impl ConnectionProvider for DemoSource {
     fn integration(&self) -> Integration {
         let mut i = integration(Self::ID, self.name().to_string());
         for c in &mut i.capabilities {
-            c.note = Some("合成的示例日程，用来试用日历；不连接任何服务".into());
+            c.note =
+                Some("Made-up demo events to try the calendar with; connects to no service".into());
         }
         i
     }

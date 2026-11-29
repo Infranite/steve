@@ -382,7 +382,7 @@ fn party_name(c: &mut impl Read, id: &str) -> ApiResult<String> {
 /// A person as an agent names them: a contact id, `me`, or a name exactly one contact has.
 pub fn person(c: &mut impl Read, ws: &str, who: &str) -> ApiResult<Option<String>> {
     let who = who.trim();
-    if who.is_empty() || who.eq_ignore_ascii_case("me") || who == "我" {
+    if who.is_empty() || who.eq_ignore_ascii_case("me") {
         return Ok(None);
     }
     let mut parties = Parties::new(c);

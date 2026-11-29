@@ -38,32 +38,81 @@ use crate::bus::{Bus, Cursor, Delivery, Replay};
 use crate::presence::Here;
 use steve_types::{BusEvent, Envelope, LiveEvent, Scoped, StreamControl};
 
+fn is_locale_sensitive(event: &Envelope<BusEvent>) -> bool {
+    match &event.event {
+        BusEvent::Live(LiveEvent::Work(steve_types::WorkLiveEvent::Event { kind, .. })) => {
+            kind == "system"
+        }
+        BusEvent::Patch(patch) => patch
+            .ops
+            .iter()
+            .any(|op| matches!(op.view, Some(steve_types::View::Message(_)))),
+        _ => false,
+    }
+}
+
+pub(crate) fn encode_event_in(event: &Envelope<BusEvent>, lang: &'static str) -> Bytes {
+    let json = steve_i18n::with(lang, || {
+        if let BusEvent::Live(LiveEvent::Work(steve_types::WorkLiveEvent::Event { .. })) =
+            &event.event
+        {
+            let mut slim = event.clone();
+            if let BusEvent::Live(LiveEvent::Work(steve_types::WorkLiveEvent::Event {
+                kind,
+                data,
+                ..
+            })) = &mut slim.event
+            {
+                let mut value = serde_json::to_value(&*data).expect("transcript JSON");
+                super::sessions::system_shown(kind, &mut value);
+                let value = super::slim::ev_out(kind, value);
+                *data = steve_types::RawJson::from_str(
+                    &serde_json::to_string(&value).expect("slim JSON"),
+                )
+                .expect("validated JSON");
+            }
+            serde_json::to_string(&slim).expect("egress event")
+        } else if is_locale_sensitive(event) {
+            let mut localized = event.clone();
+            if let BusEvent::Patch(patch) = &mut localized.event {
+                for op in &mut patch.ops {
+                    if let Some(steve_types::View::Message(m)) = &mut op.view {
+                        crate::notify::localize_message_view(m);
+                    }
+                }
+            }
+            serde_json::to_string(&localized).expect("egress event")
+        } else {
+            serde_json::to_string(event).expect("egress event")
+        }
+    });
+    Bytes::from(json)
+}
+
 /// The single JSON encoding used by SSE and the plugin boundary. No plugin declares a need for
 /// full transcript payloads: both public exits use the existing SSE slimming policy, while
 /// internal typed taps keep the original opaque data. Keep the transform on the API side.
 pub(crate) fn encode_event(event: &Envelope<BusEvent>) -> Bytes {
-    let json = if matches!(
-        &event.event,
-        BusEvent::Live(LiveEvent::Work(steve_types::WorkLiveEvent::Event { .. }))
-    ) {
-        let mut slim = event.clone();
-        if let BusEvent::Live(LiveEvent::Work(steve_types::WorkLiveEvent::Event {
-            kind,
-            data,
-            ..
-        })) = &mut slim.event
-        {
-            let value =
-                super::slim::ev_out(kind, serde_json::to_value(&*data).expect("transcript JSON"));
-            *data =
-                steve_types::RawJson::from_str(&serde_json::to_string(&value).expect("slim JSON"))
-                    .expect("validated JSON");
-        }
-        serde_json::to_string(&slim).expect("egress event")
-    } else {
-        serde_json::to_string(event).expect("egress event")
-    };
-    Bytes::from(json)
+    encode_event_in(event, steve_i18n::current())
+}
+
+fn frame_bytes_for(event: &Envelope<BusEvent>, lang: &'static str) -> Bytes {
+    let json = encode_event_in(event, lang);
+    let mut bytes = Vec::with_capacity(json.len() + 8);
+    bytes.extend_from_slice(b"data: ");
+    bytes.extend_from_slice(&json);
+    bytes.extend_from_slice(b"\n\n");
+    Bytes::from(bytes)
+}
+
+fn frame_bytes(event: &Delivery, lang: &'static str) -> Bytes {
+    if !is_locale_sensitive(&event.envelope) {
+        return event
+            .encoded
+            .get_or_init(|| frame_bytes_for(&event.envelope, lang))
+            .clone();
+    }
+    frame_bytes_for(&event.envelope, lang)
 }
 
 /// One SSE frame, encoded once at the stream boundary and shared across readers and replay.
@@ -76,16 +125,8 @@ pub struct Frame {
 
 impl From<&Delivery> for Frame {
     fn from(event: &Delivery) -> Self {
-        let bytes = event.encoded.get_or_init(|| {
-            let json = encode_event(&event.envelope);
-            let mut bytes = Vec::with_capacity(json.len() + 8);
-            bytes.extend_from_slice(b"data: ");
-            bytes.extend_from_slice(&json);
-            bytes.extend_from_slice(b"\n\n");
-            Bytes::from(bytes)
-        });
         Self {
-            bytes: bytes.clone(),
+            bytes: frame_bytes(event, steve_i18n::current()),
             scope: event.envelope.scope(),
             id: event.id,
         }
@@ -130,6 +171,7 @@ impl Drop for ActiveSseGuard {
 struct Sub {
     /// The workspace the stream shows; Hub events reach every connection.
     ws: String,
+    lang: &'static str,
     rx: Receiver<Arc<Delivery>>,
     ping: Interval,
     /// `None`: a subscriber without a cursor (it had no state to resume from)
@@ -160,11 +202,21 @@ enum Part {
 /// A replay waiting to be written. It holds the frames the log handed out (shared `Arc`s), not copies of
 /// their bytes: chunks of about [`CHUNK`] bytes are built one at a time as the stream is polled, so a resume
 /// from the start of a full window costs one chunk of memory per subscriber, not the whole window.
-#[derive(Default)]
 struct Pending {
     parts: VecDeque<Part>,
     /// the bus epoch the `id:` lines carry (constant for a bus)
     epoch: Arc<str>,
+    lang: &'static str,
+}
+
+impl Default for Pending {
+    fn default() -> Self {
+        Self {
+            parts: VecDeque::new(),
+            epoch: Arc::from(""),
+            lang: steve_i18n::ZH_CN,
+        }
+    }
 }
 
 impl Pending {
@@ -181,7 +233,7 @@ impl Pending {
             match p {
                 Part::Frame(f, id) => {
                     buf.extend_from_slice(format!("id: {}:{id}\n", self.epoch).as_bytes());
-                    buf.extend_from_slice(&Frame::from(f.as_ref()).bytes);
+                    buf.extend_from_slice(&frame_bytes(f.as_ref(), self.lang));
                 }
                 Part::Bytes(b) => buf.extend_from_slice(&b),
             }
@@ -235,8 +287,10 @@ impl Sub {
     /// [`Sub::resumed`] on a receiver subscribed before this call.
     fn resumed_on(bus: &Bus, ws: String, rx: Receiver<Arc<Delivery>>, after: &str) -> Sub {
         let replay = bus.replay_from(after);
+        let lang = steve_i18n::current();
         let mut sub = Sub {
             ws,
+            lang,
             here: None,
             rx,
             ping: interval_at(Instant::now() + PING_EVERY, PING_EVERY),
@@ -244,7 +298,10 @@ impl Sub {
                 bus: bus.clone(),
                 last: 0,
             }),
-            pending: Pending::default(),
+            pending: Pending {
+                lang,
+                ..Pending::default()
+            },
             _active: ActiveSseGuard::open(),
         };
         sub.write_replay(replay);
@@ -309,9 +366,9 @@ impl Sub {
                     return None;
                 }
                 r.last = id;
-                visible.then(|| Bytes::from(with_id(r.bus.epoch(), id, &Frame::from(f).bytes)))
+                visible.then(|| Bytes::from(with_id(r.bus.epoch(), id, &frame_bytes(f, self.lang))))
             }
-            _ => visible.then(|| Frame::from(f).bytes),
+            _ => visible.then(|| frame_bytes(f, self.lang)),
         }?;
         // a live frame on its way out: from its publish after commit to here
         frames_total(match &f.envelope.event {
@@ -401,14 +458,19 @@ pub fn events(
     here: Option<Here>,
     after: Option<String>,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> + Send + use<> {
+    let lang = steve_i18n::current();
     let mut sub = match after {
         Some(a) => Sub::resumed(&st.bus, ws, &a),
         None => Sub {
             rx: st.bus.subscribe(),
             ws,
+            lang,
             ping: interval_at(Instant::now() + PING_EVERY, PING_EVERY),
             resume: None,
-            pending: Pending::default(),
+            pending: Pending {
+                lang,
+                ..Pending::default()
+            },
             here: None,
             _active: ActiveSseGuard::open(),
         },
@@ -526,6 +588,7 @@ mod tests {
             let start = bus.cursor();
             let subscriber = |ws: &str| Sub {
                 ws: ws.into(),
+                lang: steve_i18n::ZH_CN,
                 here: None,
                 rx: bus.subscribe(),
                 ping: interval_at(Instant::now() + PING_EVERY, PING_EVERY),
@@ -581,6 +644,7 @@ mod tests {
         let presence = Arc::new(crate::presence::Presence::default());
         let subscriber = |client: &str, ws: &str| Sub {
             ws: ws.into(),
+            lang: steve_i18n::ZH_CN,
             here: Some(presence.enter(None, client, "owner")),
             rx: bus.subscribe(),
             ping: interval_at(Instant::now() + PING_EVERY, PING_EVERY),
@@ -625,6 +689,7 @@ mod tests {
         let (tx, rx) = tokio::sync::broadcast::channel(2);
         let mut sub = Sub {
             ws: "private-a".into(),
+            lang: steve_i18n::ZH_CN,
             here: None,
             rx,
             ping: interval_at(Instant::now() + PING_EVERY, PING_EVERY),
@@ -649,6 +714,7 @@ mod tests {
         let first = Frame::from(delivery(Scope::Ws("a".into())).as_ref());
         let mut sub = Sub {
             ws: "a".into(),
+            lang: steve_i18n::ZH_CN,
             here: None,
             rx,
             ping: interval_at(Instant::now() + PING_EVERY, PING_EVERY),
@@ -721,6 +787,7 @@ mod tests {
             )));
             let mut sub = Sub {
                 ws: "a".into(),
+                lang: steve_i18n::ZH_CN,
                 here: None,
                 rx: bus.subscribe(),
                 ping: interval_at(Instant::now() + PING_EVERY, PING_EVERY),
@@ -859,6 +926,7 @@ mod tests {
             }
             let mut sub = Sub {
                 ws: "a".into(),
+                lang: steve_i18n::ZH_CN,
                 here: None,
                 rx,
                 ping: interval_at(Instant::now() + PING_EVERY, PING_EVERY),
@@ -1019,6 +1087,132 @@ mod tests {
                     handle.render()
                 );
             });
+        }
+
+        #[tokio::test]
+        async fn system_event_parked_follows_subscriber_language() {
+            let bus = Bus::new(std::sync::Arc::new(steve_runtime::cache::Caches::new(
+                Default::default(),
+            )));
+            let mut sub_zh = steve_i18n::scope(steve_i18n::ZH_CN, async {
+                Sub {
+                    ws: "a".into(),
+                    lang: steve_i18n::current(),
+                    here: None,
+                    rx: bus.subscribe(),
+                    ping: interval_at(Instant::now() + PING_EVERY, PING_EVERY),
+                    resume: None,
+                    pending: Pending::default(),
+                    _active: ActiveSseGuard::open(),
+                }
+            })
+            .await;
+            let mut sub_en = steve_i18n::scope(steve_i18n::EN, async {
+                Sub {
+                    ws: "a".into(),
+                    lang: steve_i18n::current(),
+                    here: None,
+                    rx: bus.subscribe(),
+                    ping: interval_at(Instant::now() + PING_EVERY, PING_EVERY),
+                    resume: None,
+                    pending: Pending::default(),
+                    _active: ActiveSseGuard::open(),
+                }
+            })
+            .await;
+            let mut watch = bus.subscribe();
+            bus.publish(steve_types::WorkLiveEvent::Event {
+                session_id: "s1".into(),
+                seq: steve_types::Seq(1),
+                kind: "system".into(),
+                data: steve_types::RawJson::from_str(
+                    &serde_json::json!({ "parked": true, "text": "raw english" }).to_string(),
+                )
+                .unwrap(),
+                ws: "a".into(),
+            });
+            let d = sent(&mut watch, 1).await.pop().unwrap();
+            let zh = drain(&mut sub_zh);
+            let en = drain(&mut sub_en);
+            assert!(
+                d.encoded.get().is_none(),
+                "locale-sensitive system events must not share encoded cache"
+            );
+            assert!(zh.contains("该会话绑定的 Node 当前不可用"), "{zh}");
+            assert!(
+                en.contains("bound to a Node, but its Node is unavailable"),
+                "{en}"
+            );
+        }
+
+        #[tokio::test]
+        async fn message_view_patch_notice_follows_subscriber_language() {
+            let bus = Bus::new(std::sync::Arc::new(steve_runtime::cache::Caches::new(
+                Default::default(),
+            )));
+            let mut sub_zh = Sub {
+                ws: "a".into(),
+                lang: steve_i18n::ZH_CN,
+                here: None,
+                rx: bus.subscribe(),
+                ping: interval_at(Instant::now() + PING_EVERY, PING_EVERY),
+                resume: None,
+                pending: Pending::default(),
+                _active: ActiveSseGuard::open(),
+            };
+            let mut sub_en = Sub {
+                ws: "a".into(),
+                lang: steve_i18n::EN,
+                here: None,
+                rx: bus.subscribe(),
+                ping: interval_at(Instant::now() + PING_EVERY, PING_EVERY),
+                resume: None,
+                pending: Pending::default(),
+                _active: ActiveSseGuard::open(),
+            };
+            let mut watch = bus.subscribe();
+            let view = steve_types::MessageView {
+                id: "m1".to_string().into(),
+                ws: "a".to_string().into(),
+                author: "steve".into(),
+                text: "stored fallback".into(),
+                item_id: None,
+                created: steve_types::Millis(10),
+                meta: steve_types::RawJson::from_str(
+                    &serde_json::json!({
+                        "notice": {
+                            "kind": "system",
+                            "level": "fail",
+                            "ref": "n1",
+                            "code": "hub.notice.outbox_dead",
+                            "params": { "consumer": "work", "topic": "work.item.done", "why": "boom" }
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap(),
+            };
+            bus.publish_patch(
+                steve_types::Patch::new(
+                    "a".to_string().into(),
+                    vec![steve_types::PatchOp {
+                        kind: steve_types::ViewKind::Message,
+                        op: steve_types::Op::Upsert,
+                        id: "m1".into(),
+                        view: Some(steve_types::View::Message(view)),
+                    }],
+                ),
+                steve_types::Rev(1),
+            );
+            let d = sent(&mut watch, 1).await.pop().unwrap();
+            let zh = drain(&mut sub_zh);
+            let en = drain(&mut sub_en);
+            assert!(
+                d.encoded.get().is_none(),
+                "locale-sensitive MessageView patches must not share encoded cache"
+            );
+            assert!(zh.contains("后台投递 work"), "{zh}");
+            assert!(en.contains("Background delivery work"), "{en}");
         }
     }
 }

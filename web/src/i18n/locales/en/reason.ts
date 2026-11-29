@@ -1,5 +1,8 @@
 // Domain-owned reason texts, grouped by the stable reason prefix.
 export default {
+  "calendar.free_busy_only": "The source shows only free/busy for this calendar; its details cannot be kept",
+  "calendar.not_ics": "Only an ICS calendar takes an .ics file",
+  "calendar.subscribed": "This ICS calendar reads a subscription address; to use a file instead, disconnect it and connect again",
   "config.bot_foreign_workspaces": "This bot still belongs to workspaces you are not a member of and cannot be deleted globally.",
   "config.bot_heir_outside_workspace": "The handover bot must be a member of every affected workspace.",
   "config.bot_owner_required": "Only the bot's owner can perform this action.",
@@ -31,6 +34,13 @@ export default {
   "node_stop.output_limit": "The Node stopped the run when it reached its output limit.",
   "node_stop.research_budget": "The research run reached its turn or tool call limit.",
   "node_stop.stopped_by_node": "The Node stopped the run.",
+  "session_open.effort_apply_failed": "Reasoning effort {{requested}} (mapped to {{applied}}) could not be applied: {{cause}}",
+  "session_open.effort_mismatch": "Reasoning effort did not take effect: requested {{requested}} (expected {{expected}}), actual {{actual}}",
+  "session_open.missing_session_id": "Adapter returned no sessionId on session/new.",
+  "session_open.mode_apply_failed": "Permission mode {{mode}} could not be applied: {{cause}}",
+  "session_open.mode_unresolvable": "{{cause}}",
+  "session_open.model_apply_failed": "Model {{model}} could not be applied: {{cause}}",
+  "session_open.model_mismatch": "Model did not take effect: requested {{requested}}, actual {{actual}}",
   "vault.execution_node_unavailable": "No execution Node is available for this session; secret-injected commands cannot run on the Hub.",
   "vault.key_store_timed_out": "The vault can't be opened right now because the key store timed out; please try again.",
 } as const

@@ -45,18 +45,17 @@
 //! Built-in tool descriptions (including parameter descriptions) are always English. The UI has
 //! separate localized labels and summaries; do not localize the model contract based on a request.
 //!
-//! # What stays Chinese (never through `t!`)
+//! # Contracts vs display projections
 //!
-//! Prompts and anything else a model reads (tool results included: `/mcp` always runs in zh-CN), text sent to
-//! IM / Feishu / mail / GitHub recipients, regexes and word lists that read what users type, values stored and
-//! compared later (status, stage, settings values), log lines, and text written to the database (timeline,
-//! events, system entries, fail cards). Text made by background work with no request stays zh-CN for now. A
-//! string used both by a model and by the UI is split into two before the UI copy gets a key.
-//!
-//! Text that goes through `t!` but is built inside a request and then stored for every member to read is built
-//! under [`stored`], so it is zh-CN too: a fail card made from a request's error (`开不了会话：…`), and the
-//! title and preview lines of a conversational-config draft (`changesets`), which other members see in the
-//! changeset list and on decision cards. Such a draft comes back in zh-CN to the person who asked for it as well.
+//! Prompts and anything else a model reads (tool results with technical field schemas; `/mcp` runs
+//! in the active locale when formatted with `t!`), text sent to external IM / Feishu / mail / GitHub
+//! recipients, deterministic matchers/enums stored in SQLite (priority, device status, tag
+//! categories, price note codes), and log lines use neutral domain codes or deterministic source
+//! forms. Rows that surface to people (`thread_notices`, main-conversation notice lines, `timeline`
+//! entries, system stream events, dependency blocker reasons) persist structured `(code, params)`
+//! alongside a deterministic `zh-CN` fallback text, and project in the request language at the HTTP,
+//! SSE, and MCP boundaries. A string used both by a model and by the UI is split into two before the
+//! UI copy gets a key.
 
 use std::future::Future;
 
@@ -138,12 +137,6 @@ pub fn bind<F: Future>(f: F) -> impl Future<Output = F::Output> {
     LOCALE.scope(current(), f)
 }
 
-/// Runs `f` in zh-CN whatever the request's language: for text built inside a request and written to the
-/// database (a fail card from a request's error, a stored draft), which every member reads.
-pub fn stored<R>(f: impl FnOnce() -> R) -> R {
-    LOCALE.sync_scope(ZH_CN, f)
-}
-
 /// Runs `f` in `locale` whatever the request's or the process's language: for text whose reader is known
 /// apart from them (a log line, in en; what a program prints for the one that started it, in that one's).
 pub fn with<R>(locale: &'static str, f: impl FnOnce() -> R) -> R {
@@ -209,126 +202,6 @@ macro_rules! t {
     };
 }
 
-/// Fixed zh-CN text, written before the reader's language was known (stored with a notification, a
-/// decision, a constant an adapter declares), in the current language: `text` read against the zh-CN text
-/// of each of `keys` in turn (`%{name}` matches any non-empty value), and the first that matches filled
-/// in the current language with the same values. `None` when the current language is zh-CN (the text
-/// stays as it is, byte for byte) or no key matches (text of a person or a model). `t(key, locale)` looks a
-/// key up in the calling crate's files: use [`reword!`].
-pub fn reword(text: &str, keys: &[&str], t: impl Fn(&str, &str) -> String) -> Option<String> {
-    let locale = current();
-    if locale == ZH_CN || text.is_empty() {
-        return None;
-    }
-    keys.iter().find_map(|k| {
-        let vals = template::read(&t(k, ZH_CN), text)?;
-        Some(template::fill(&t(k, locale), &vals))
-    })
-}
-
-/// [`reword()`] over the calling crate's files: `steve_i18n::reword!(text, KEYS)`, an `Option<String>`.
-#[macro_export]
-macro_rules! reword {
-    ($text:expr, $keys:expr) => {
-        $crate::reword($text, $keys, |k, l| {
-            ::std::string::String::from(rust_i18n::t!(k, locale = l))
-        })
-    };
-}
-
-/// [`reword()`] the other way round, for seeded zh-CN text a page showed in its reader's language and sent
-/// back unchanged: `text` read against each of `keys` in every language but zh-CN, and the first that
-/// matches filled in zh-CN with the same values, so what is stored stays the seed. `None` when no key
-/// matches in any language (text someone wrote, zh-CN included). Use [`unword!`].
-pub fn unword(text: &str, keys: &[&str], t: impl Fn(&str, &str) -> String) -> Option<String> {
-    if text.is_empty() {
-        return None;
-    }
-    LOCALES.iter().filter(|l| **l != ZH_CN).find_map(|l| {
-        keys.iter().find_map(|k| {
-            let vals = template::read(&t(k, l), text)?;
-            Some(template::fill(&t(k, ZH_CN), &vals))
-        })
-    })
-}
-
-/// [`unword()`] over the calling crate's files: `steve_i18n::unword!(text, KEYS)`, an `Option<String>`.
-#[macro_export]
-macro_rules! unword {
-    ($text:expr, $keys:expr) => {
-        $crate::unword($text, $keys, |k, l| {
-            ::std::string::String::from(rust_i18n::t!(k, locale = l))
-        })
-    };
-}
-
-/// `%{name}` templates read backwards: the values that make a template a given text.
-pub mod template {
-    enum Seg<'a> {
-        Lit(&'a str),
-        Var(&'a str),
-    }
-
-    fn parse(t: &str) -> Vec<Seg<'_>> {
-        let mut out = vec![];
-        let mut rest = t;
-        while let Some(at) = rest.find("%{") {
-            let Some(end) = rest[at..].find('}') else {
-                break;
-            };
-            if at > 0 {
-                out.push(Seg::Lit(&rest[..at]));
-            }
-            out.push(Seg::Var(&rest[at + 2..at + end]));
-            rest = &rest[at + end + 1..];
-        }
-        if !rest.is_empty() {
-            out.push(Seg::Lit(rest));
-        }
-        out
-    }
-
-    /// The values of `t`'s placeholders when `s` is `t` filled in (each value non-empty, the shortest
-    /// that lets the rest match), else `None`.
-    pub fn read(t: &str, s: &str) -> Option<Vec<(String, String)>> {
-        fn go(segs: &[Seg<'_>], s: &str, out: &mut Vec<(String, String)>) -> bool {
-            match segs.split_first() {
-                None => s.is_empty(),
-                Some((Seg::Lit(l), rest)) => s.strip_prefix(l).is_some_and(|s| go(rest, s, out)),
-                Some((Seg::Var(name), rest)) => {
-                    let ends = s.char_indices().skip(1).map(|(at, _)| at);
-                    for at in ends.chain([s.len()]).filter(|at| *at > 0) {
-                        let n = out.len();
-                        if go(rest, &s[at..], out) {
-                            out.insert(n, ((*name).into(), s[..at].into()));
-                            return true;
-                        }
-                        out.truncate(n);
-                    }
-                    false
-                }
-            }
-        }
-        let mut out = vec![];
-        go(&parse(t), s, &mut out).then_some(out)
-    }
-
-    /// `t` with its placeholders filled from `vals` (a missing one empty).
-    pub fn fill(t: &str, vals: &[(String, String)]) -> String {
-        parse(t)
-            .into_iter()
-            .map(|s| match s {
-                Seg::Lit(l) => l.to_owned(),
-                Seg::Var(name) => vals
-                    .iter()
-                    .find(|(n, _)| n == name)
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_default(),
-            })
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,7 +231,6 @@ mod tests {
             let lost = tokio::task::spawn_blocking(current).await.unwrap();
             assert_eq!(lost, ZH_CN);
             assert_eq!(tokio::spawn(bind(async { current() })).await.unwrap(), EN);
-            assert_eq!(stored(current), ZH_CN);
             assert_eq!(current(), EN);
         })
         .await;

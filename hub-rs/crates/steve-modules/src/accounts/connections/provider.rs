@@ -157,8 +157,7 @@ impl FieldDef {
     }
 }
 
-/// A [`FieldDef`] as the form shows it: label and hint in the request's language
-/// ([`ConnectionProvider::localize`]).
+/// A [`FieldDef`] as the form shows it: label and hint in the request's language.
 #[derive(Debug, Clone, Serialize)]
 pub struct FieldOut {
     pub key: &'static str,
@@ -173,43 +172,23 @@ pub struct FieldOut {
     pub hint: Option<String>,
 }
 
-/// `p`'s fixed `text` in the request's language ([`ConnectionProvider::localize`]), else as written.
-pub fn shown<P: ConnectionProvider + ?Sized>(p: &P, text: &str) -> String {
-    p.localize(text).unwrap_or_else(|| text.to_owned())
+impl FieldOut {
+    pub fn from_def(f: &FieldDef) -> Self {
+        Self {
+            key: f.key,
+            label: f.label.to_owned(),
+            secret: f.secret,
+            required: f.required,
+            kind: f.kind,
+            default: f.default,
+            hint: f.hint.map(str::to_owned),
+        }
+    }
 }
 
 /// `p`'s credential form as shown, for [`AuthKind::Credential`].
 pub fn fields_shown<P: ConnectionProvider + ?Sized>(p: &P) -> Option<Vec<FieldOut>> {
-    matches!(p.auth(), AuthKind::Credential).then(|| {
-        p.fields()
-            .iter()
-            .map(|f| FieldOut {
-                key: f.key,
-                label: shown(p, f.label),
-                secret: f.secret,
-                required: f.required,
-                kind: f.kind,
-                default: f.default,
-                hint: f.hint.map(|h| shown(p, h)),
-            })
-            .collect()
-    })
-}
-
-/// `p`'s [`ConnectionProvider::integration`] with its fixed text (provider name, notes, what each
-/// scope is for) in the request's language.
-pub fn integration_shown<P: ConnectionProvider + ?Sized>(p: &P) -> Integration {
-    let mut i = p.integration();
-    i.provider_name = shown(p, &i.provider_name);
-    for c in &mut i.capabilities {
-        if let Some(n) = &c.note {
-            c.note = Some(shown(p, n));
-        }
-        for s in &mut c.scopes {
-            s.purpose = shown(p, &s.purpose);
-        }
-    }
-    i
+    matches!(p.auth(), AuthKind::Credential).then(|| p.display_fields())
 }
 
 /// Whose account a new connection is (only these may have one).
@@ -475,13 +454,9 @@ pub trait ConnectionProvider: Send + Sync + 'static {
     fn system(&self) -> &str;
     /// Shown in the new-connection dialog.
     fn name(&self) -> &str;
-    /// Its own fixed text (its name, field labels and hints, and the provider name, notes and scope
-    /// purposes of [`Self::integration`]), written in zh-CN, in the request's language:
-    /// `steve_i18n::reword!(text, KEYS)` over the adapter's keys. `None`: shown as written (and
-    /// always in zh-CN). See [`shown`].
-    fn localize(&self, text: &str) -> Option<String> {
-        let _ = text;
-        None
+    /// Adapter name in the request's language; defaults to [`Self::name`].
+    fn display_name(&self) -> String {
+        self.name().to_owned()
     }
     /// The capabilities it can offer at most.
     fn caps(&self) -> &[&'static str];
@@ -494,6 +469,10 @@ pub trait ConnectionProvider: Send + Sync + 'static {
     /// The credential form, for [`AuthKind::Credential`] (and the secrets a managed one stores).
     fn fields(&self) -> &[FieldDef] {
         &[]
+    }
+    /// Credential form fields in the request's language; defaults to [`Self::fields`].
+    fn display_fields(&self) -> Vec<FieldOut> {
+        self.fields().iter().map(FieldOut::from_def).collect()
     }
     fn token_kind(&self) -> TokenKind {
         match self.auth() {

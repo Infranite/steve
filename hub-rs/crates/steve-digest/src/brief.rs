@@ -101,12 +101,10 @@ pub fn ensure(tx: &mut W<'_>, ws: &str, user: &str, now: i64) -> Result<Option<S
         overlap: steve_flow::policy::OverlapPolicy::Skip,
         budget_usd: 0.0,
     };
-    let (name, label) = steve_i18n::stored(|| {
-        (
-            steve_i18n::t!("digest.brief.name"),
-            steve_i18n::t!("digest.brief.origin"),
-        )
-    });
+    let (name, label) = (
+        steve_i18n::t!("digest.brief.name"),
+        steve_i18n::t!("digest.brief.origin"),
+    );
     let id = schedules::insert_brief(
         tx,
         ws,
@@ -690,7 +688,7 @@ impl BriefIntake {
             (false, "waiting") => (steve_channels::notifications::Mode::Log, "held"),
             (false, s) => (mode, s),
         };
-        let (body, label) = steve_i18n::stored(|| (render(&agenda), outcome.label(&agenda)));
+        let (body, label) = (render(&agenda), outcome.label(&agenda));
         steve_channels::notifications::record(
             tx,
             &ev.workspace_id,

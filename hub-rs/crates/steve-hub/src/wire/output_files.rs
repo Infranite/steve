@@ -3,6 +3,9 @@
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
+
+use serde::Deserialize;
 
 fn item_component(item: &str) -> io::Result<&str> {
     let mut parts = Path::new(item).components();
@@ -29,16 +32,59 @@ pub fn directory(home: &Path, item: &str) -> io::Result<PathBuf> {
         .join("outputs"))
 }
 
+#[derive(Deserialize)]
+struct SummaryMarkers {
+    starts_with: Vec<String>,
+    contains: Vec<String>,
+    prefixed_contains: Vec<[String; 2]>,
+    report_goal_markers: Vec<String>,
+}
+
+static SUMMARY_MARKERS: LazyLock<SummaryMarkers> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("summary_reference_markers.json"))
+        .expect("valid summary_reference_markers.json")
+});
+
+fn contains_ascii_word(lower_haystack: &str, word: &str) -> bool {
+    let bytes = lower_haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = lower_haystack[start..].find(word) {
+        let idx = start + pos;
+        let end = idx + word.len();
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+/// Returns whether the item's goal asks for a report/analysis whose body belongs in `report.md`.
+pub fn report_goal(goal: &str) -> bool {
+    let lower = goal.to_ascii_lowercase();
+    SUMMARY_MARKERS.report_goal_markers.iter().any(|marker| {
+        if marker.is_ascii() {
+            contains_ascii_word(&lower, marker)
+        } else {
+            goal.contains(marker.as_str())
+        }
+    })
+}
+
 /// Agents sometimes use the prose label of their delivery as a file location.
 pub fn summary_reference(location: Option<&str>) -> bool {
     let Some(location) = location.map(str::trim) else {
         return false;
     };
-    location.starts_with("本次交付摘要")
-        || location.starts_with("交付摘要")
-        || location.starts_with("本次交付正文")
-        || location.contains("steve_deliver summary")
-        || (location.starts_with("ST-") && location.contains("交付摘要"))
+    let markers = &*SUMMARY_MARKERS;
+    markers.starts_with.iter().any(|p| location.starts_with(p))
+        || markers.contains.iter().any(|p| location.contains(p))
+        || markers
+            .prefixed_contains
+            .iter()
+            .any(|[prefix, part]| location.starts_with(prefix) && location.contains(part))
 }
 
 /// Rejects paths inside dependency, build or embedded checkout trees that should never be copied into outputs/.

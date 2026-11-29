@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use steve_i18n::t;
 
 /// The directory under a Steve home (a Hub's or a Node's) the adapters are installed in.
 pub fn dir(home: &Path) -> PathBuf {
@@ -491,8 +490,10 @@ pub fn newer(a: &str, b: &str) -> bool {
 /// without ids, the ones this home keeps) and `install --only [<id>…]` (the same, and exactly
 /// those are the choice from now on: none, without ids).
 /// The exit code: 0, 1 (npm failed), 2 (usage, or no npm).
+const USAGE: &str =
+    "Usage: adapters status [--json] | list --json | install [--only] [<id>…] | upgrade";
+
 pub fn cli(home: &Path, node: Option<&Path>, args: &[String]) -> i32 {
-    steve_i18n::set_process(steve_i18n::from_env());
     let json = args.iter().any(|a| a == "--json");
     let npm = npm(node);
     match args.first().map(String::as_str) {
@@ -500,7 +501,7 @@ pub fn cli(home: &Path, node: Option<&Path>, args: &[String]) -> i32 {
         Some("list") => managed_list(home, npm.as_deref()),
         Some(cmd @ ("install" | "upgrade")) => managed_install(home, npm, args, cmd),
         _ => {
-            eprintln!("{}", t!("acp.managed.usage"));
+            eprintln!("{USAGE}");
             2
         }
     }
@@ -513,17 +514,15 @@ fn managed_status(home: &Path, npm: Option<&Path>, json: bool) -> i32 {
     } else {
         for s in &list {
             let state = match (&s.installed, &s.latest, &s.error) {
-                (None, _, _) if !wanted(home, s.id) => t!("acp.managed.not_selected"),
+                (None, _, _) if !wanted(home, s.id) => "not selected".to_owned(),
                 (None, None, Some(e)) => {
-                    t!("acp.managed.not_installed_error", error = e)
+                    format!("not installed (the latest version could not be looked up: {e})")
                 }
-                (None, _, _) => t!("acp.managed.not_installed"),
-                (Some(i), Some(l), _) if newer(l, i) => {
-                    t!("acp.managed.upgradable", installed = i, latest = l)
-                }
-                (Some(i), Some(_), _) => t!("acp.managed.up_to_date", installed = i),
+                (None, _, _) => "not installed".to_owned(),
+                (Some(i), Some(l), _) if newer(l, i) => format!("{i}, {l} is available"),
+                (Some(i), Some(_), _) => format!("{i}, up to date"),
                 (Some(i), None, Some(e)) => {
-                    t!("acp.managed.latest_unknown", installed = i, error = e)
+                    format!("{i} (the latest version could not be looked up: {e})")
                 }
                 (Some(i), None, None) => i.clone(),
             };
@@ -579,7 +578,7 @@ fn managed_install(home: &Path, npm: Option<PathBuf>, args: &[String], cmd: &str
         .filter(|a| !a.starts_with("--"))
         .collect();
     if is_upgrade && !ids.is_empty() {
-        eprintln!("{}", t!("acp.managed.usage"));
+        eprintln!("{USAGE}");
         return 2;
     }
     if let Err(code) = validate_managed_ids(&ids) {
@@ -601,7 +600,7 @@ fn managed_install(home: &Path, npm: Option<PathBuf>, args: &[String], cmd: &str
         })
         .collect();
     if targets.is_empty() {
-        println!("{}", t!("acp.managed.none_selected"));
+        println!("No ACP adapter is selected; add one with steve adapters install <id>.");
         return 0;
     }
     let Some(npm) = npm else {
@@ -610,12 +609,9 @@ fn managed_install(home: &Path, npm: Option<PathBuf>, args: &[String], cmd: &str
     };
     let packages: Vec<&str> = targets.iter().flat_map(|id| packages(id)).collect();
     println!(
-        "{}",
-        t!(
-            "acp.managed.installing",
-            dir = dir(home).display(),
-            packages = packages.join(&t!("acp.managed.list_separator"))
-        )
+        "Installing ACP adapters into {}: {}",
+        dir(home).display(),
+        packages.join(", ")
     );
     let InstalledTargets {
         ids: installed_ids,
@@ -644,9 +640,7 @@ fn managed_install(home: &Path, npm: Option<PathBuf>, args: &[String], cmd: &str
                 "{} ({}): {}",
                 s.id,
                 s.package,
-                s.installed
-                    .as_deref()
-                    .unwrap_or(&t!("acp.managed.not_installed"))
+                s.installed.as_deref().unwrap_or("not installed")
             );
         }
     }
@@ -658,21 +652,14 @@ fn validate_managed_ids(ids: &[&str]) -> Result<(), i32> {
         let spec = crate::adapters::spec(unknown, None);
         if spec.builtin {
             let hint = spec.install_hint.unwrap_or_default();
-            eprintln!(
-                "{}",
-                t!("acp.managed.not_npm_managed", id = unknown, hint = hint)
-            );
+            eprintln!("{unknown} is installed on PATH rather than via npm: {hint}");
         } else {
             let known: Vec<&str> = steve_harness_spec::builtin_packages()
                 .map(|(id, _)| id)
                 .collect();
             eprintln!(
-                "{}",
-                t!(
-                    "acp.managed.unknown_adapter",
-                    unknown = unknown,
-                    known = known.join(&t!("acp.managed.list_separator"))
-                )
+                "No such adapter: {unknown} (available: {})",
+                known.join(", ")
             );
         }
         return Err(2);
@@ -696,7 +683,7 @@ fn install_targets(
     match install(npm, home, packages) {
         Ok(()) => installed_ids.extend_from_slice(&targets),
         Err(e) if packages.len() <= 1 => {
-            eprintln!("{}", t!("acp.managed.install_failed", error = e));
+            eprintln!("Install failed: {e}");
             failed = true;
         }
         Err(_) => {
@@ -705,7 +692,7 @@ fn install_targets(
                     match install(npm, home, &self::packages(id)) {
                         Ok(()) => installed_ids.push(id),
                         Err(e) => {
-                            eprintln!("{}", t!("acp.managed.install_failed", error = e));
+                            eprintln!("Install failed: {e}");
                             failed = true;
                         }
                     }
@@ -721,7 +708,7 @@ fn install_targets(
 
 /// What to do without npm.
 pub fn no_npm() -> String {
-    t!("acp.managed.npm_missing")
+    "npm was not found: ACP adapters need Node.js. On macOS run brew install node, on Linux use your distribution's package or https://nodejs.org, then run steve adapters install again.".into()
 }
 
 #[cfg(test)]

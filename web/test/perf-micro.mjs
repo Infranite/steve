@@ -122,7 +122,7 @@ function benchViewTable() {
   const makeItem = (i) => ({
     id: `ST-${i}`, ws: "ws1", no: i, title: `Work item ${i}`, bot_id: "dev",
     state: { kind: "active" }, cycle: 1, revision: 1, archived: false, star: false,
-    priority: "中", created: 1700000000000 + i * 100, updated: 1700000000000 + i * 100,
+    priority: "medium", created: 1700000000000 + i * 100, updated: 1700000000000 + i * 100,
     tags: ["t1", "t2"], deps: [], waits: [], delivery: [],
   })
   const makeSession = (i) => ({

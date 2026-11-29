@@ -193,7 +193,7 @@ fn entry(h: &Hit) -> String {
         "[K{}] {} · {} · level: {}{id}\n{}",
         h.n,
         h.title,
-        h.label,
+        crate::index::doc_label_shown(&h.label),
         h.level.code(),
         h.text
     )

@@ -504,7 +504,7 @@ impl NodeRuntime {
                 system_in(
                     tx,
                     &session,
-                    &steve_i18n::stored(|| steve_i18n::t!("hub.node.config_unknown")),
+                    &steve_i18n::t!("hub.node.config_unknown"),
                     self.clock.now(),
                 )?;
             }

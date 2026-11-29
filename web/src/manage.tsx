@@ -79,8 +79,8 @@ const permLabel = (t: T, k: string) => ((PERM_KEYS as readonly string[]).include
 const permName = (t: T, k: string) => ((PERM_KEYS as readonly string[]).includes(k) ? t(`manage:form.permName.${k as (typeof PERM_KEYS)[number]}`) : PERM[k] ?? k)
 const PERM_ICON: Record<string, ReactNode> = { plan: <EyeIcon />, ask: <HandIcon />, accept_edits: <PencilIcon />, auto: <SparklesIcon />, full_access: <ShieldOffIcon /> }
 const ACC_ICON: Record<string, ReactNode> = { inherit: <SlidersHorizontalIcon />, manual: <UserCheckIcon />, auto: <CheckCheckIcon /> }
-/* tag categories are stored as Chinese words (store TAG_CATS); only the label is translated */
-const TAG_CAT_KEYS: Record<string, "all" | "project" | "kind" | "delivery" | "domain" | "client" | "topic"> = { 全部: "all", 项目: "project", 类型: "kind", 交付: "delivery", 领域: "domain", 客户: "client", 主题: "topic" }
+/* tag categories are stored as ASCII codes (store TAG_CATS); only the label is translated */
+const TAG_CAT_KEYS: Record<string, "all" | "project" | "kind" | "delivery" | "domain" | "client" | "topic"> = { all: "all", project: "project", kind: "kind", delivery: "delivery", domain: "domain", client: "client", topic: "topic" }
 const catLabel = (t: T, c: string) => (TAG_CAT_KEYS[c] ? t(`manage:tagCat.${TAG_CAT_KEYS[c]}`) : c)
 
 export function BotsView() {
@@ -738,20 +738,20 @@ function DangerRow({ title, sub, label, what, onOk, testId }: { title: string; s
 }
 
 /* ═════════ 标签 ═════════ */
-let tagCat = "全部"
+let tagCat = "all"
 function TagsPane() {
   useShellStore()
   useTagUses()
   const t = useT()
   const [, f] = useState(0); const r = () => f((x) => x + 1)
   const [del, setDel] = useState<string | null>(null), [merge, setMerge] = useState<string | null>(null), [into, setInto] = useState("")
-  const cats = ["全部", ...TAG_CATS.filter((c) => st.tags.some((tg) => tg.cat === c))]
+  const cats = ["all", ...TAG_CATS.filter((c) => st.tags.some((tg) => tg.cat === c))]
   const d = del ? tag(del) : null, m = merge ? tag(merge) : null
   const domain = st.tags.filter((x) => !isKind(x))
   return <div className="flex flex-col gap-8" data-tags-pane>
-    <div className="flex flex-wrap items-center gap-2"><Segmented size="sm" value={cats.includes(tagCat) ? tagCat : "全部"} onChange={(v) => { tagCat = v; r() }} options={cats.map((c) => [c, catLabel(t, c)] as const)} /><span className="flex-1" /><Button size="sm" onClick={() => openSheet("tag", {})} data-new-tag-btn><PlusIcon />{t("manage:tags.new")}</Button></div>
+    <div className="flex flex-wrap items-center gap-2"><Segmented size="sm" value={cats.includes(tagCat) ? tagCat : "all"} onChange={(v) => { tagCat = v; r() }} options={cats.map((c) => [c, catLabel(t, c)] as const)} /><span className="flex-1" /><Button size="sm" onClick={() => openSheet("tag", {})} data-new-tag-btn><PlusIcon />{t("manage:tags.new")}</Button></div>
     {!st.tags.length && <Empty title={t("manage:tags.empty")} sub={t("manage:tags.emptySub")} />}
-    {TAG_CATS.filter((c) => tagCat === "全部" || c === tagCat).map((c) => { const kind = c === KIND_CAT; const xs = kind ? [...kindTags(), ...domain.filter((tg) => tg.cat === c)] : st.tags.filter((tg) => tg.cat === c); return xs.length ? (
+    {TAG_CATS.filter((c) => tagCat === "all" || c === tagCat).map((c) => { const kind = c === KIND_CAT; const xs = kind ? [...kindTags(), ...domain.filter((tg) => tg.cat === c)] : st.tags.filter((tg) => tg.cat === c); return xs.length ? (
       <Section key={c} label={<>{kind ? t("manage:tags.kindSection") : catLabel(t, c)} <span className="tabular-nums">· {xs.length}</span></>} note={kind ? t("manage:tags.intro") : undefined}>
         <Panel>{xs.map((tg) => { const kind = isKind(tg); return (
           <Row key={tg.id} title={<span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5">{kind ? <KindTag id={tg.id} /> : <span className="font-medium">{tagLabel(tg)}</span>}<span className="type-footnote tabular-nums text-muted-foreground">{t("manage:tags.uses", { count: tagUses(tg.id) })}</span>{!kind && tg.by === "Steve" && <span className="type-footnote text-tertiary">{t("manage:tags.bySteve", { created: tg.created })}</span>}</span>} sub={tagDesc(tg)} data-tag-row={tg.name}>
@@ -780,7 +780,7 @@ export function TagDialog({ id, item, name }: { id?: string; item?: string; name
   const t = useT()
   const tg = id ? tag(id) : undefined
   const kind = isKind(tg)
-  const [n, setN] = useState(tg?.name ?? name ?? ""), [c, setC] = useState(tg?.cat ?? "领域"), [d, setD] = useState(tg?.desc ?? "")
+  const [n, setN] = useState(tg?.name ?? name ?? ""), [c, setC] = useState(tg?.cat ?? "domain"), [d, setD] = useState(tg?.desc ?? "")
   const dup = st.tags.find((x) => x.name === n.trim() && x.id !== id)
   const ok = n.trim() && d.trim() && !dup
   const save = async () => {

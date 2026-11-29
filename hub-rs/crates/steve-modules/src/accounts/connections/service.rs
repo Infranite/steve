@@ -603,7 +603,7 @@ impl Connections {
             .map(|p| AdapterOut {
                 id: p.id().into(),
                 system: p.system().into(),
-                name: super::provider::shown(p.as_ref(), p.name()),
+                name: p.display_name(),
                 auth: p.auth(),
                 caps: p.caps().iter().map(|c| c.to_string()).collect(),
                 device: p.oauth().is_some_and(|s| s.device_url.is_some()),

@@ -1195,14 +1195,11 @@ impl Updates {
             self.phase(
                 &mut active,
                 "failed",
-                Some(
-                    if approved {
-                        "实例管理员发起了新的升级请求"
-                    } else {
-                        "升级审批请求已过期"
-                    }
-                    .into(),
-                ),
+                Some(if approved {
+                    steve_i18n::t!("hub.upgrade.superseded")
+                } else {
+                    steve_i18n::t!("hub.upgrade.expired")
+                }),
             )?;
         }
         if self.active()?.is_some_and(|o| !o.terminal()) {
@@ -1258,7 +1255,11 @@ impl Updates {
         }
         if op.phase == "awaiting_approval" {
             if now().saturating_sub(op.created_at) > APPROVAL_TTL_MS {
-                self.phase(&mut op, "failed", Some("升级审批请求已过期".into()))?;
+                self.phase(
+                    &mut op,
+                    "failed",
+                    Some(steve_i18n::t!("hub.upgrade.expired")),
+                )?;
                 bail!("{}", steve_i18n::t!("hub.upgrade.expired"))
             }
 
@@ -1276,7 +1277,11 @@ impl Updates {
         if op.phase != "awaiting_approval" {
             bail!("{}", steve_i18n::t!("hub.upgrade.reject_pending_only"))
         }
-        self.phase(&mut op, "failed", Some("实例管理员拒绝了升级请求".into()))?;
+        self.phase(
+            &mut op,
+            "failed",
+            Some(steve_i18n::t!("hub.upgrade.rejected")),
+        )?;
         Ok(op)
     }
     /// Start an approved upgrade: a local build runs in its own launchd job (this Hub is the process the

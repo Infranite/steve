@@ -24,7 +24,7 @@ import { applyLook } from "./lib/motion"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
 import type { BotAccessory, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, PlacementReason, PlacementRejection, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ViewKind } from "./gen"
-import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
+import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, updateChat } from "./data/live"
 import { itemDisplayStatusOf, itemState } from "./item-state"
 
@@ -60,7 +60,7 @@ export type Item = {
   designGate?: boolean
   queued?: number
   goals: string[]; progress: string; planDone?: number; planTotal?: number; plan?: [string, number][]; rounds: PlanRound[]; wait?: Wait; waits: Wait[]; ss: string[]; tl: any[]; outs: Out[]; anns: RAnnotation[]; q: RQueued[]; qs: string | null; parent?: { item?: string; s?: string; at?: number } | null
-  due?: string; pri?: "高" | "中" | "低"; arch?: boolean; snooze?: string; snoozeUntil?: number; tags?: string[]; branch: string | null; cwd: string | null; projNext?: boolean; detail: boolean; dependents: string[]; created: number; updated: number
+  due?: string; pri?: "high" | "medium" | "low"; arch?: boolean; snooze?: string; snoozeUntil?: number; tags?: string[]; branch: string | null; cwd: string | null; projNext?: boolean; detail: boolean; dependents: string[]; created: number; updated: number
   /** the last approved release of this item and what became of it */
   rel?: Rel
   dependencyWait?: RItemDetail["dependency_wait"]
@@ -68,7 +68,7 @@ export type Item = {
   dispatching?: boolean
   placement?: PlacementExplanation
 }
-export type Tag = { id: string; name: string; cat: string; desc: string; by: "Steve" | "你"; created: string }
+export type Tag = { id: string; name: string; cat: string; desc: string; by: "Steve" | "user"; created: string }
 export type ExecutionSurface = RExecutionSurface
 export type Bot = { id: string; owner?: string | null; main?: boolean; n: string; a: string; role: string; specialties?: string[]; pers: string; pro: number; h: string; harness: string; m: string; model: string | null; fallbackSurfaces?: ExecutionSurface[]; on: boolean; acc: string; ws: string; project: string | null; perm: string; permMode: string; rule: string; prompt: string | null
   reasoningEffort?: ReasoningEffort | null; routines: { t: string; d: string; m: string; on: boolean; last: string }[]; hue: string; color: string; round: number; accessory?: BotAccessory | null; dev?: string; workspaces: string[] }
@@ -596,7 +596,7 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
     get wait() { const d = decisionsForItem(i.id)[0]; return d ? waitOf(d) : undefined },
     get waits() { return itemWork(i.id).decisions.map(waitOf) }, get ss() { return ss().map((s) => s.id) }, tl, outs: det ? det.artifacts.map((a): Out => [a.kind, a.title, a.location, a.id, a.created, det.artifactRoles?.[a.id] as Out[5], a.delivery_id]) : [], anns: det?.annotations ?? [],
     get queued() { return itemWork(i.id).queued }, get q() { const a = act(); return a ? sessOf(a).queue : emptyQueue }, get qs() { return act()?.id ?? null },
-    parent: i.parent?.item || i.parent?.session ? { item: i.parent.item ?? undefined, s: i.parent.session ?? undefined, at: i.parent.at ?? undefined } : null, due: i.due ?? undefined, pri: (i.priority as Item["pri"]) ?? "中", arch: i.archived, get snooze() { return snooze()?.label }, get snoozeUntil() { return snooze()?.until }, tags: i.tags,
+    parent: i.parent?.item || i.parent?.session ? { item: i.parent.item ?? undefined, s: i.parent.session ?? undefined, at: i.parent.at ?? undefined } : null, due: i.due ?? undefined, pri: (i.priority as Item["pri"]) ?? "medium", arch: i.archived, get snooze() { return snooze()?.label }, get snoozeUntil() { return snooze()?.until }, tags: i.tags,
     /* the hub clears cwd when the project changes; a session still running then is in the old directory */
     branch: det?.branch ?? null, cwd: det?.cwd ?? null, get projNext() { return !det?.cwd && !!act() }, detail: !!det, dependents: det?.dependents ?? [], created: i.created, updated: i.updated,
     /* an open release card wins (it is the newest); a settled one says what happened */
@@ -683,7 +683,7 @@ function applyShell(s: Shell) {
   st.members = s.members ?? []
   waitsByView = new WeakMap(); orphansByView = new WeakMap()
   st.bots = Object.fromEntries(s.bots.map((b) => [b.id, botOf(b)])); st.allBots = s.allBots
-  st.tags = s.tags.map((t) => ({ id: t.id, name: t.name, cat: t.cat, desc: t.description, by: t.created_by === "你" ? "你" : "Steve", created: tm(t.created) }))
+  st.tags = s.tags.map((t) => ({ id: t.id, name: t.name, cat: t.cat, desc: t.description, by: t.created_by === "Steve" ? "Steve" : "user", created: tm(t.created) }))
   st.noticeSeen = Math.max(st.noticeSeen, s.notifySeen ?? 0)
   st.dismissedAlerts = s.dismissedAlerts ?? []
   st.settings = s.settings
@@ -703,7 +703,14 @@ onCatalog(() => { maybeOnboard(); unlockClosed(); publishStore() })
 /* the view model holds labels (status words, "默认模型", transcript lines): map it again in the new language */
 i18n.on("languageChanged", () => {
   const s = shell()
-  if (s) { applyShell(s); void refresh() }
+  if (s) {
+    applyShell(s)
+    void refresh()
+    if (typeof EventSource !== "undefined") {
+      if (viewsCursor()) void reloadViews().catch(fail)
+      connect()
+    }
+  }
   emit()
   void qc.invalidateQueries({ queryKey: runtimeKey })
 })
@@ -1450,7 +1457,7 @@ export async function qWithdraw(sid: string, qid: string, composer?: { empty: ()
   const r = await qCall(sid, api.queuedRemove(sid, qid)); if (!r) return
   const files = r.files ?? []
   if (composer?.empty()) { composer.fill(strip(r.text), files); toast(t("core:toast.withdrawnToComposer")); return }
-  toast(t("core:toast.withdrawn"), { action: { label: t("core:toast.undo"), onClick: () => void call(api.sessionSay(sid, r.text, "排队", files.map((f) => f.id))).then((x: any) => x && toast(t(x.result === "queued" ? "core:toast.requeued" : "core:toast.sent"))) } })
+  toast(t("core:toast.withdrawn"), { action: { label: t("core:toast.undo"), onClick: () => void call(api.sessionSay(sid, r.text, "queue", files.map((f) => f.id))).then((x: any) => x && toast(t(x.result === "queued" ? "core:toast.requeued" : "core:toast.sent"))) } })
 }
 export async function qSendNow(sid: string, qid: string) {
   const r = await qCall(sid, api.queuedSendNow(sid, qid)); if (!r) return
@@ -1531,7 +1538,7 @@ export async function sessSend(k: string, v: string, how: "steer" | "queue" | un
   const key = "session:" + k
   if (st.pendingActions.has(key)) return false
   st.pendingActions.add(key); emit()
-  try { return !!await sessionCall(k, api.sessionSay(k, v, how === "queue" ? "排队" : "插话", files), getSession(k)?.st === "run" && how === "queue" ? t("core:toast.queuedAfterTurn") : undefined) }
+  try { return !!await sessionCall(k, api.sessionSay(k, v, how === "queue" ? "queue" : "steer", files), getSession(k)?.st === "run" && how === "queue" ? t("core:toast.queuedAfterTurn") : undefined) }
   finally { st.pendingActions.delete(key); emit() }
 }
 export function interrupt(k: string) { void sessionCall(k, api.cancel(k), t("core:toast.interrupted")) }
@@ -1627,19 +1634,19 @@ const seededTags = () => seeded ??= {
   descs: Object.fromEntries(["zh-CN", "en"].flatMap((l) => Object.entries(i18n.getResource(l, "core", "tagDesc") ?? {}).map(([k, v]) => [v as string, k]))),
 }
 /** a tag's name in the UI language: a built-in delivery tag translated, any other as it was named */
-export const tagLabel = (tg: Pick<Tag, "name" | "cat">): string => { const k = tg.cat === "交付" && seededTags().names[tg.name]; return k ? t(`core:delivery.${k}` as "core:delivery.plan") : tg.name }
+export const tagLabel = (tg: Pick<Tag, "name" | "cat">): string => { const k = tg.cat === "delivery" && seededTags().names[tg.name]; return k ? t(`core:delivery.${k}` as "core:delivery.plan") : tg.name }
 /** a tag's description in the UI language when it is still the one the Hub seeded */
 export const tagDesc = (tg: Pick<Tag, "desc">): string => { const k = seededTags().descs[tg.desc]; return k ? t(`core:tagDesc.${k}` as "core:tagDesc.bug") : tg.desc }
 export const tagName = (id: string) => { const tg = tag(id); return tg ? tagLabel(tg) : id }
 export const tagUses = (id: string) => qc.getQueryData<Awaited<ReturnType<typeof api.tags>>>(tagUsesKey())?.uses?.[id] ?? 0
-/** tag categories as the Hub stores them (Chinese values); show one with tagCatLabel */
-export const TAG_CATS = ["项目", "类型", "交付", "领域", "客户", "主题"]
-const TAG_CAT_KEY: Record<string, "project" | "kind" | "delivery" | "domain" | "client" | "topic"> = { 项目: "project", 类型: "kind", 交付: "delivery", 领域: "domain", 客户: "client", 主题: "topic" }
+/** tag categories as the Hub stores them; show one with tagCatLabel */
+export const TAG_CATS = ["project", "kind", "delivery", "domain", "client", "topic"]
+const TAG_CAT_KEY: Record<string, "project" | "kind" | "delivery" | "domain" | "client" | "topic"> = { project: "project", kind: "kind", delivery: "delivery", domain: "domain", client: "client", topic: "topic" }
 /** a tag category in the UI language; an unknown one as it is */
 export const tagCatLabel = (cat: string) => (TAG_CAT_KEY[cat] ? t(`core:tagCat.${TAG_CAT_KEY[cat]}`) : cat)
-/* item categories (ST-34): every item has exactly one of these six tags of category 类型, the Hub refuses
+/* item categories (ST-34): every item has exactly one of these six tags of category kind, the Hub refuses
    anything else; the other categories are domain tags, as many as fit */
-export const KIND_CAT = "类型"
+export const KIND_CAT = "kind"
 const KIND_HUES = [["bug", "#d9777f"], ["feat", "#7aa7c7"], ["doc", "#8c7ae6"], ["refactor", "#e0a458"], ["ops", "#5fb39a"], ["chore", "#6c7a89"]] as const
 /** [the tag name the Hub keeps, its label, its color] */
 export const KINDS: [string, string, string][] = KIND_HUES.map(([n, c]) => liveList<[string, string, string]>([n, "", c], 1, () => t(`core:kind.${n}`)))
@@ -1648,16 +1655,16 @@ export const DOMAIN_CATS = TAG_CATS.filter((c) => c !== KIND_CAT)
 export const isKind = (t?: Tag) => t?.cat === KIND_CAT && KINDS.some(([name]) => name === t.name)
 export const kindTags = () => KINDS.map(([n]) => st.tags.find((t) => isKind(t) && t.name === n)).filter(Boolean) as Tag[]
 export const kindColor = (name: string) => KINDS.find(([n]) => n === name)?.[2] ?? "currentColor"
-/** the item's category tag id; the Hub keeps exactly one */
+/** the item's category tag id, or undefined when uncategorized */
 export const kindOf = (i: Pick<Item, "tags">) => (i.tags ?? []).find((x) => isKind(tag(x)))
 /** the category first, then the domain tags as they were added */
 export const sortTags = (ids: string[] = []) => [...ids].sort((a, b) => {
-  const rank = (id: string) => isKind(tag(id)) ? 0 : tag(id)?.cat === "交付" ? 1 : 2
+  const rank = (id: string) => isKind(tag(id)) ? 0 : tag(id)?.cat === "delivery" ? 1 : 2
   return rank(a) - rank(b)
 })
 export function setTags(id: string, ids: string[]) { void itemCall(id, api.patchItem(id, { tags: ids })) }
-/** switch the category in one write: the old one goes as the new one comes, never none in between */
-export function setKind(id: string, kind: string) { const i = it(id); if (kindOf(i) === kind) return; setTags(id, [kind, ...(i.tags ?? []).filter((x) => !isKind(tag(x)))]) }
+/** change the item's category (empty string clears it to uncategorized) without losing other tags */
+export function setKind(id: string, kind: string) { const i = it(id); if ((kindOf(i) ?? "") === kind) return; setTags(id, [...(kind ? [kind] : []), ...(i.tags ?? []).filter((x) => !isKind(tag(x)))]) }
 export async function makeTag(t: { name: string; cat: string; desc: string }) { const r = await shellCall(api.newTag({ name: t.name, cat: t.cat, description: t.desc })); return r?.id }
 export function saveTag(id: string, p: Partial<Tag>) { void shellCall(api.patchTag(id, { name: p.name, cat: p.cat, description: p.desc }), t("core:toast.tagSaved")) }
 export function deleteTag(id: string) { const n = tagUses(id), name = tagName(id); void shellCall(api.deleteTag(id), t("core:toast.tagDeleted", { name, count: n })) }

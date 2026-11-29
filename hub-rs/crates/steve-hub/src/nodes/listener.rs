@@ -540,14 +540,19 @@ async fn suspect_takeover(svc: &NodeService, node: &NodeId) -> bool {
                     now(),
                 )?;
                 // a paused Node nobody was told about would just look broken
-                let text = steve_i18n::t!("hub.node.takeover_suspected", name = name);
+                let text = format!(
+                    "The link of device “{name}” was taken over repeatedly within a minute, as if someone else holds its key. Steve has paused it. Check it in Devices: if only your own machine runs it, change its key there with steve-node rotate; otherwise revoke the device."
+                );
+                let params = serde_json::json!({ "name": name });
                 tx.scope(|w| {
-                    steve_store::notify::notify_in(
+                    steve_store::notify::notify_in_with_code(
                         w,
                         steve_store::WS,
                         "system",
                         "fail",
                         &text,
+                        "hub.node.takeover_suspected",
+                        &params,
                         None,
                     )
                 })?;

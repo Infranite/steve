@@ -328,6 +328,7 @@ export default {
     edit: "· 修改",
     propBot: "执行",
     propKind: "分类",
+    kindUncategorized: "未分类",
     propTags: "标签",
     propPri: "优先级",
     propDue: "截止",

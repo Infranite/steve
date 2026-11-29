@@ -1,0 +1,31 @@
+{
+  "exact": {
+    "commit": ["commit", "提交", "git 提交", "代码提交", "提交记录", "git commit"],
+    "branch": ["branch", "分支", "git 分支", "代码分支", "git branch"],
+    "pr": ["pr", "pull request", "合并请求"],
+    "design": ["design", "设计", "设计文档", "架构设计"],
+    "plan": ["plan", "方案", "计划", "实施计划", "技术方案"],
+    "report": ["report", "报告", "报表", "调研报告", "分析报告", "评估报告", "审查报告"],
+    "spec": ["spec", "规范", "规格", "接口规范"],
+    "analysis": ["analysis", "分析", "调研", "排查"],
+    "review": ["review", "评审", "审查", "代码审查"],
+    "document": ["document", "doc", "文档"],
+    "file": ["file", "文件"],
+    "data": ["data", "数据", "数据集"],
+    "operation": ["operation", "操作"],
+    "deploy": ["deploy", "部署"],
+    "release": ["release", "发布"]
+  },
+  "contains": [
+    ["提交", "commit"],
+    ["分支", "branch"],
+    ["设计", "design"],
+    ["方案", "plan"],
+    ["报告", "report"],
+    ["报表", "report"],
+    ["规范", "spec"],
+    ["分析", "analysis"],
+    ["评审", "review"]
+  ],
+  "delivery_body_titles": ["交付正文", "Delivery body"]
+}

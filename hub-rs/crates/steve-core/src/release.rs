@@ -312,18 +312,16 @@ impl Tx<'_> {
     fn not_released(&mut self, item_id: &str, reason: &str, then: &str) -> Result<()> {
         self.release_outcome(item_id, "not_released", json!({"reason": reason}))?;
         let ws = self.item(item_id)?.workspace_id;
-        steve_store::notify::notify(
+        let text = format!("The release was approved but did not go out: {reason}; {then}");
+        let params = json!({ "reason": reason, "then": then });
+        steve_store::notify::notify_with_code(
             self.db().store(),
             &ws,
             "release",
             "fail",
-            &steve_i18n::stored(|| {
-                steve_i18n::t!(
-                    "core.notice.not_released_then",
-                    reason = reason,
-                    then = then
-                )
-            }),
+            &text,
+            "hub.notice.not_released_then",
+            &params,
             Some(item_id),
         )?;
         Ok(())
@@ -332,7 +330,7 @@ impl Tx<'_> {
     /// The release could not start at all (no script, another one running): nothing changed, a fail card asks what next.
     fn refuse_release(&mut self, item_id: &str, reason: &str, why: &str) -> Result<()> {
         self.not_released(item_id, reason, "等你决定怎么处理")?;
-        self.fail(item_id, why)
+        self.fail(item_id, crate::marks::fail_reason::RELEASE, why)
     }
 
     pub(crate) fn start_release(&mut self, branch: &str, item_id: &str) -> Result<()> {
@@ -498,17 +496,23 @@ impl Tx<'_> {
                 self.settle_item_operation(&operation.id, "failed", json!({"reason": reason}))?;
                 self.release_outcome(item_id, "not_released", json!({"reason": reason}))?;
                 let ws = item.workspace_id.clone();
-                steve_store::notify::notify(
+                let text = format!("The release was approved but did not go out: {reason}");
+                let params = json!({ "reason": reason });
+                steve_store::notify::notify_with_code(
                     self.db().store(),
                     &ws,
                     "release",
                     "fail",
-                    &steve_i18n::stored(|| {
-                        steve_i18n::t!("core.notice.not_released", reason = reason)
-                    }),
+                    &text,
+                    "hub.notice.not_released",
+                    &params,
                     Some(item_id),
                 )?;
-                return self.fail(item_id, &format!("{reason}，没有发布"));
+                return self.fail(
+                    item_id,
+                    crate::marks::fail_reason::RELEASE,
+                    &format!("{reason}，没有发布"),
+                );
             }
         }
         self.release_outcome(item_id, RELEASING, json!({"log": log.to_string_lossy()}))?;
@@ -834,6 +838,7 @@ impl Tx<'_> {
                     } else {
                         self.fail_with_source(
                             &i.id,
+                            crate::marks::fail_reason::RELEASE,
                             &text,
                             Some(steve_store::DecisionSource::Revision {
                                 revision: format!("release_fail:{approval_id}"),
@@ -925,7 +930,7 @@ impl Tx<'_> {
             steve_store::operation_repo::set(w, &op.id, "failed", &json!({"reason": NO_RESULT}))?;
             self.record_release_outcome(approval, item, "failed", json!({"reason": NO_RESULT}))?;
             if current {
-                self.fail(item, &why)?;
+                self.fail(item, crate::marks::fail_reason::RELEASE, &why)?;
             }
             steve_store::notify::notify_in(
                 w,

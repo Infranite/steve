@@ -13,8 +13,6 @@
 //! The API is synchronous like better-sqlite3; calls take microseconds,
 //! async callers can run them inline or in `spawn_blocking` for the big reads.
 
-steve_i18n::init!();
-
 /// Physical backup and restore of an offline or WAL-mode SQLite installation. These storage
 /// maintenance operations do not open a Store or run migrations, and never take its writer lock.
 pub mod backup {
@@ -192,6 +190,9 @@ pub enum StoreError {
     /// change on a closed item); the message is user-facing.
     #[error("{0}")]
     Conflict(String),
+    /// Typed store-level conflicts rendered in the caller's language at the Hub boundary.
+    #[error("{0}")]
+    TypedConflict(StoreConflict),
     /// A transient database contention/lock failure (busy, locked, interrupted): retrying the
     /// same operation promptly can succeed.
     #[error("{0}")]
@@ -204,6 +205,131 @@ pub enum StoreError {
     /// storage contract: the same write fails again.
     #[error("{0}")]
     Rejected(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreConflict {
+    KindSeedConflict {
+        id: String,
+        name: String,
+        cat: String,
+    },
+    KindsSeveral {
+        tags: Vec<String>,
+    },
+    TagNotAKind {
+        cat: String,
+        names: String,
+    },
+    TagKindRename,
+    TagKindRecategorize,
+    TagKindName {
+        name: String,
+    },
+    TagKindDelete,
+    TagKindMerge,
+}
+
+impl std::fmt::Display for StoreConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::KindSeedConflict { id, name, cat } => write!(
+                f,
+                "Category initialization conflict: tag id={id}, name={name}, current category={cat} uses a reserved category name; rename it and retry. If the Hub cannot start, rename the tag offline and restart."
+            ),
+            Self::KindsSeveral { tags } => write!(
+                f,
+                "An item can have only one category tag, but it has {}; to change the category, just pick the new one",
+                tags.join(", ")
+            ),
+            Self::TagNotAKind { cat, names } => write!(
+                f,
+                "“{cat}” holds only the six category tags {names}; put new tags in another category, such as a domain or topic"
+            ),
+            Self::TagKindRename => f.write_str("A category tag can't be renamed"),
+            Self::TagKindRecategorize => {
+                f.write_str("A category tag can't be moved to another category")
+            }
+            Self::TagKindName { name } => {
+                write!(f, "{name} is the name of a category tag")
+            }
+            Self::TagKindDelete => f.write_str("A category tag can't be deleted"),
+            Self::TagKindMerge => f.write_str("Category tags can't be merged"),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct OutputKindAliasFile {
+    exact: std::collections::HashMap<String, Vec<String>>,
+    contains: Vec<[String; 2]>,
+    delivery_body_titles: Vec<String>,
+}
+
+struct OutputKindAliases {
+    exact: std::collections::HashMap<String, &'static str>,
+    contains: Vec<(String, &'static str)>,
+    delivery_body_titles: Vec<String>,
+}
+
+static OUTPUT_KIND_ALIASES: std::sync::LazyLock<OutputKindAliases> =
+    std::sync::LazyLock::new(|| {
+        let raw: OutputKindAliasFile =
+            serde_json::from_str(include_str!("output_kind_aliases.json"))
+                .expect("valid output_kind_aliases.json");
+        let canonical = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let mut exact = std::collections::HashMap::new();
+        for (canon, aliases) in raw.exact {
+            let canon = canonical(canon);
+            exact.insert(canon.to_string(), canon);
+            for alias in aliases {
+                exact.insert(alias.trim().to_ascii_lowercase(), canon);
+            }
+        }
+        let contains = raw
+            .contains
+            .into_iter()
+            .map(|[pat, canon]| (pat, canonical(canon)))
+            .collect();
+        OutputKindAliases {
+            exact,
+            contains,
+            delivery_body_titles: raw.delivery_body_titles,
+        }
+    });
+
+/// Resolves known English and historical Chinese output kind aliases to their canonical ASCII code.
+pub fn canonical_output_kind_alias(kind: &str) -> Option<&'static str> {
+    let lower = kind.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let table = &*OUTPUT_KIND_ALIASES;
+    if let Some(&canon) = table.exact.get(&lower) {
+        return Some(canon);
+    }
+    table
+        .contains
+        .iter()
+        .find(|(pat, _)| lower.contains(pat.as_str()))
+        .map(|(_, canon)| *canon)
+}
+
+/// Normalizes an output `kind` to its canonical ASCII code when known, or trimmed lowercase otherwise.
+pub fn canonical_output_kind(kind: &str) -> std::borrow::Cow<'static, str> {
+    if let Some(canon) = canonical_output_kind_alias(kind) {
+        return std::borrow::Cow::Borrowed(canon);
+    }
+    std::borrow::Cow::Owned(kind.trim().to_ascii_lowercase())
+}
+
+/// Returns `true` when an output title names the auto-saved delivery body artifact.
+pub fn is_delivery_body_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    OUTPUT_KIND_ALIASES
+        .delivery_body_titles
+        .iter()
+        .any(|candidate| candidate == trimmed)
 }
 
 /// SQLite result codes of transient database contention/interruption that can clear on retry.

@@ -103,7 +103,7 @@ impl Tx<'_> {
                 }
                 /* the cause from state, never the session's last system line */
                 let cause = StopCause::classify(self.db().store().sessions().stop(&s.id)?.as_ref());
-                let why = steve_i18n::stored(|| cause.text());
+                let why = cause.text();
                 let mut question = format!("它停下了：{}", js_head(&why, 200));
                 /* Steve looks first, unless it was you who stopped it or the stall detector already held it */
                 if !cause.skips_takeover() {
@@ -135,7 +135,13 @@ impl Tx<'_> {
                 if !opened {
                     continue;
                 }
-                self.mark_fail(&i.workspace_id, &i.id, &question, &d.id); // stats (ST3)
+                self.mark_fail(
+                    &i.workspace_id,
+                    &i.id,
+                    crate::marks::fail_reason::STALL,
+                    &question,
+                    &d.id,
+                ); // stats (ST3)
                 self.db()
                     .timeline_add(&i.id, "steve", "sys", &question, Some(&s.id))?;
                 out.push(i.id);

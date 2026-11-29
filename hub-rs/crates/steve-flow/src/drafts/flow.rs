@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use steve_modules::changes::{
-    Candidate, ChangeOp, DraftTarget, FieldSpec, OpCx, OpSpec, Plan, Prepared,
+    Candidate, ChangeOp, DraftTarget, FieldSpec, OpCx, OpSpec, Plan, Prepared, show,
 };
 use steve_modules::{ApiError, ApiResult, Registry};
-use steve_store::base::{Change, Viewer, show};
+use steve_store::base::{Change, Viewer};
 
 use super::{parse_bool, text_of, unrecognized, unrecognized_value};
 use crate::flows::{self, DESCRIPTION_MAX, FlowRow, NAME_MAX};

@@ -4,7 +4,16 @@
 use crate::*;
 use serde::Serialize;
 
-pub const REASONS: &[ReasonSet] = &[];
+reasons! {
+    pub enum CalendarReason = "calendar" {
+        NotIcs = not_ics [Invalid] (),
+        Subscribed = subscribed [Conflict] (),
+        FreeBusyOnly = free_busy_only [Invalid] (),
+    }
+    retired {}
+}
+
+pub const REASONS: &[ReasonSet] = &[CalendarReason::SET];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, strum::EnumCount)]
 #[serde(tag = "type")]

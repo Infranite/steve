@@ -197,7 +197,7 @@ mod tests {
             &schema(DELIVER).unwrap()["properties"]["outputs"]["items"]["properties"]["kind"];
         assert_eq!(
             kind["description"],
-            "e.g. branch, commit, PR, file, document"
+            "e.g. branch, commit, pr, design, plan, report, spec, analysis, review, file, document, data"
         );
     }
 

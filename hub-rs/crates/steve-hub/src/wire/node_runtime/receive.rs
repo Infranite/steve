@@ -200,7 +200,7 @@ impl NodeRuntime {
                 &session,
                 "system",
                 json!({
-                    "text": steve_i18n::stored(|| steve_i18n::t!("hub.node.faulted")),
+                    "text": steve_i18n::t!("hub.node.faulted"),
                     "faulted": true,
                 }),
                 None,

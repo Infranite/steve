@@ -35,22 +35,27 @@ impl NodeDomain for Seen {
     }
 }
 
-/// A cause the Node decided on is told in our words (zh-CN even inside an en request: it is
-/// stored); a harness's own words pass as they came.
+/// A cause the Node decided on is told in the active locale's words; a harness's own words pass
+/// as they came.
 #[tokio::test]
-async fn a_nodes_stop_reason_is_said_in_chinese() {
+async fn a_nodes_stop_reason_follows_active_locale() {
+    assert_eq!(
+        said(&NodeStop::Deadline.error()),
+        "运行超过了时限，Node 已停止它"
+    );
+    assert_eq!(
+        said(&NodeStop::OutputLimit.error()),
+        "输出超过了这次运行的上限，Node 已停止它"
+    );
+    assert_eq!(
+        said(&NodeStop::IngressStalled { secs: 90 }.error()),
+        "Node 连续 90 秒没能接收 harness 的输出（它的本地运行记录或磁盘卡住了），已中断这次运行"
+    );
+
     steve_i18n::scope(steve_i18n::EN, async {
         assert_eq!(
             said(&NodeStop::Deadline.error()),
-            "运行超过了时限，Node 已停止它"
-        );
-        assert_eq!(
-            said(&NodeStop::OutputLimit.error()),
-            "输出超过了这次运行的上限，Node 已停止它"
-        );
-        assert_eq!(
-            said(&NodeStop::IngressStalled { secs: 90 }.error()),
-            "Node 连续 90 秒没能接收 harness 的输出（它的本地运行记录或磁盘卡住了），已中断这次运行"
+            "The run went past its time limit; the Node stopped it"
         );
         // the very words, but another code: not ours to rephrase
         let other = Error::new(Code::Stale, NodeStop::HarnessGone.detail());
@@ -61,9 +66,7 @@ async fn a_nodes_stop_reason_is_said_in_chinese() {
         assert!(workspace_binding_conflict(&changed));
         assert_eq!(
             said(&changed),
-            steve_i18n::with(steve_i18n::ZH_CN, || steve_i18n::t!(
-                "hub.node.workspace_conflict"
-            ))
+            steve_i18n::t!("hub.node.workspace_conflict")
         );
         assert!(!workspace_binding_conflict(&Error::new(
             Code::Internal,
@@ -71,8 +74,36 @@ async fn a_nodes_stop_reason_is_said_in_chinese() {
         )));
         let harness = Error::new(Code::Internal, "rate limited, try later");
         assert_eq!(said(&harness), "rate limited, try later");
+        let open_err = SessionOpenReason::model_apply_failed(
+            "claude-opus-4-6",
+            "bad model",
+            "Model claude-opus-4-6 could not be applied: bad model",
+        );
+        assert_eq!(
+            said(&open_err),
+            "Model claude-opus-4-6 could not be applied: bad model"
+        );
+        let effort_err = SessionOpenReason::effort_mismatch("high", "high", "—", "mismatch");
+        assert_eq!(
+            said(&effort_err),
+            "Reasoning effort did not take effect: requested high (expected high), actual unknown"
+        );
     })
     .await;
+    let open_err_zh = SessionOpenReason::model_apply_failed(
+        "claude-opus-4-6",
+        "bad model",
+        "Model claude-opus-4-6 could not be applied: bad model",
+    );
+    assert_eq!(
+        said(&open_err_zh),
+        "模型 claude-opus-4-6 没能生效：bad model"
+    );
+    let effort_err_zh = SessionOpenReason::effort_mismatch("high", "high", "—", "mismatch");
+    assert_eq!(
+        said(&effort_err_zh),
+        "思考强度未生效：请求 high（预期 high），实际 未知"
+    );
 }
 
 async fn until(what: &str, f: impl Fn() -> bool) {
@@ -616,7 +647,7 @@ async fn device_pause_keeps_existing_attempt_and_retry_then_holds_followup_until
         .patch(
             "hub",
             &steve_store::DevicePatch {
-                status: Some("暂停接活".into()),
+                status: Some("paused".into()),
                 max_sessions: Some(1),
                 ..Default::default()
             },
@@ -730,7 +761,7 @@ async fn device_pause_keeps_existing_attempt_and_retry_then_holds_followup_until
         .patch(
             "hub",
             &steve_store::DevicePatch {
-                status: Some("正常".into()),
+                status: Some("active".into()),
                 max_sessions: Some(32),
                 ..Default::default()
             },
@@ -2107,7 +2138,7 @@ async fn injected_clock_drives_park_mid_turn_desired_config_and_fault_timestamps
     .unwrap();
     assert_eq!(caught.faulted, 1);
     let evs = store.events().after("s1", 0, 100).unwrap();
-    let gap_note = steve_i18n::stored(|| steve_i18n::t!("hub.node.gap"));
+    let gap_note = steve_i18n::t!("hub.node.gap");
     let fault_ev = evs
         .iter()
         .rev()

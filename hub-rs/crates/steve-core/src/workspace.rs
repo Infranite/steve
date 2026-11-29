@@ -622,31 +622,54 @@ impl Core {
 
     fn warn_low(&self, free: u64) -> Result<()> {
         let t = self.tx();
-        let text = steve_i18n::stored(|| {
-            steve_i18n::t!(
-                "core.notice.disk_low",
-                free = human(free),
-                low = human(self.config().disk.low),
-                floor = human(self.config().disk.floor)
-            )
+        let free_s = human(free);
+        let low_s = human(self.config().disk.low);
+        let floor_s = human(self.config().disk.floor);
+        let text = format!(
+            "Only {free_s} of disk left (warning line {low_s}): Steve reclaimed the build caches of finished and idle items. Below {floor_s} new items won't get a workspace for now; see what takes the space in Settings · Data · Workspaces and disk."
+        );
+        let params = serde_json::json!({
+            "free": free_s,
+            "low": low_s,
+            "floor": floor_s,
         });
         for ws in t.db().workspace_ids()? {
-            steve_store::notify::notify(t.db().store(), &ws, "disk", "info", &text, None)?;
+            steve_store::notify::notify_with_code(
+                t.db().store(),
+                &ws,
+                "disk",
+                "info",
+                &text,
+                "hub.notice.disk_low",
+                &params,
+                None,
+            )?;
         }
         Ok(())
     }
 
     fn warn_floor(&self, free: u64) -> Result<()> {
         let t = self.tx();
-        let text = steve_i18n::stored(|| {
-            steve_i18n::t!(
-                "core.notice.disk_floor",
-                free = human(free),
-                floor = human(self.config().disk.floor)
-            )
+        let free_s = human(free);
+        let floor_s = human(self.config().disk.floor);
+        let text = format!(
+            "Only {free_s} of disk left, below the {floor_s} needed to start work: Steve reclaimed what build caches it could, and new items won't get a workspace for now. Free up disk space, or see what takes it in Settings · Data · Workspaces and disk."
+        );
+        let params = serde_json::json!({
+            "free": free_s,
+            "floor": floor_s,
         });
         for ws in t.db().workspace_ids()? {
-            steve_store::notify::notify(t.db().store(), &ws, "disk", "warn", &text, None)?;
+            steve_store::notify::notify_with_code(
+                t.db().store(),
+                &ws,
+                "disk",
+                "warn",
+                &text,
+                "hub.notice.disk_floor",
+                &params,
+                None,
+            )?;
         }
         Ok(())
     }
@@ -867,90 +890,82 @@ impl Tx<'_> {
             let Some(i) = self.db().item(item)? else {
                 continue;
             };
-            let text = steve_i18n::stored(|| match i.cwd.as_deref().filter(|c| !c.is_empty()) {
-                Some(cwd) => steve_i18n::t!(
-                    "core.worktree.removed_merged",
-                    cwd = cwd,
-                    branch = branch.as_str()
-                ),
-                None => steve_i18n::t!("core.worktree.branch_deleted", branch = branch.as_str()),
-            });
-            self.note_cleanup_once(item, &text)?;
+            let note = match i.cwd.as_deref().filter(|c| !c.is_empty()) {
+                Some(cwd) => crate::worktrees::WorktreeNote::RemovedMerged {
+                    cwd: cwd.into(),
+                    branch: branch.clone(),
+                },
+                None => crate::worktrees::WorktreeNote::BranchDeleted {
+                    branch: branch.clone(),
+                },
+            };
+            self.note_cleanup_once(item, &note)?;
         }
         for (item, cwd, branch, head) in &resp.kept_branches {
             if self.db().item(item)?.is_none() {
                 continue;
             }
-            let text = steve_i18n::stored(|| {
-                if head.is_empty() {
-                    steve_i18n::t!(
-                        "core.worktree.removed_unmerged_no_sha",
-                        cwd = cwd.as_str(),
-                        branch = branch.as_str()
-                    )
-                } else {
-                    steve_i18n::t!(
-                        "core.worktree.removed_unmerged",
-                        cwd = cwd.as_str(),
-                        branch = branch.as_str(),
-                        head = head.as_str()
-                    )
+            let note = if head.is_empty() {
+                crate::worktrees::WorktreeNote::RemovedUnmergedNoSha {
+                    cwd: cwd.clone(),
+                    branch: branch.clone(),
                 }
-            });
-            self.note_cleanup_once(item, &text)?;
+            } else {
+                crate::worktrees::WorktreeNote::RemovedUnmerged {
+                    cwd: cwd.clone(),
+                    branch: branch.clone(),
+                    head: head.clone(),
+                }
+            };
+            self.note_cleanup_once(item, &note)?;
         }
         for (item, branch, err) in &resp.branch_delete_failed {
             let Some(i) = self.db().item(item)? else {
                 continue;
             };
             let cwd = i.cwd.as_deref().unwrap_or("");
-            let text = steve_i18n::stored(|| {
-                steve_i18n::t!(
-                    "core.worktree.removed_branch_failed",
-                    cwd = cwd,
-                    branch = branch.as_str(),
-                    error = err.as_str()
-                )
-            });
-            self.note_cleanup_once(item, &text)?;
+            let note = crate::worktrees::WorktreeNote::RemovedBranchFailed {
+                cwd: cwd.into(),
+                branch: branch.clone(),
+                error: err.clone(),
+            };
+            self.note_cleanup_once(item, &note)?;
         }
         for (item, branch) in &resp.absent_deleted_branches {
             if self.db().item(item)?.is_none() {
                 continue;
             }
-            let text = steve_i18n::stored(|| {
-                steve_i18n::t!("core.worktree.branch_deleted", branch = branch.as_str())
-            });
-            self.note_cleanup_once(item, &text)?;
+            let note = crate::worktrees::WorktreeNote::BranchDeleted {
+                branch: branch.clone(),
+            };
+            self.note_cleanup_once(item, &note)?;
         }
         for (item, branch, err) in &resp.absent_branch_delete_failed {
             if self.db().item(item)?.is_none() {
                 continue;
             }
-            let text = steve_i18n::stored(|| {
-                steve_i18n::t!(
-                    "core.worktree.branch_delete_failed",
-                    branch = branch.as_str(),
-                    error = err.as_str()
-                )
-            });
-            self.note_cleanup_once(item, &text)?;
+            let note = crate::worktrees::WorktreeNote::BranchDeleteFailed {
+                branch: branch.clone(),
+                error: err.clone(),
+            };
+            self.note_cleanup_once(item, &note)?;
         }
         for k in &resp.kept {
             let Some(i) = self.db().item(&k.item)? else {
                 continue;
             };
             let cwd = i.cwd.as_deref().unwrap_or("");
-            let text = if k.reason == "in_use" {
-                steve_i18n::stored(|| steve_i18n::t!("core.worktree.cleanup_in_use", cwd = cwd))
+            let note = if k.reason == "in_use" {
+                crate::worktrees::WorktreeNote::CleanupInUse { cwd: cwd.into() }
             } else if let Some(detail) = k.detail.as_deref() {
-                steve_i18n::stored(|| {
-                    steve_i18n::t!("core.worktree.cleanup_failed", cwd = cwd, error = detail)
-                })
+                crate::worktrees::WorktreeNote::CleanupFailed {
+                    cwd: cwd.into(),
+                    error: detail.into(),
+                }
             } else {
                 continue;
             };
-            self.note_cleanup_once(&k.item, &text)?;
+            self.note_cleanup_once(&k.item, &note)?;
         }
         Ok(())
     }

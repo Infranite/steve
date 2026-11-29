@@ -78,7 +78,7 @@ const deferredItemView = {
   delivery_revision: 0,
   delivery: [],
   bot_id: 'steve',
-  priority: '中',
+  priority: 'medium',
   source: '对话',
   created: Date.now() - 60_000,
   updated: Date.now(),

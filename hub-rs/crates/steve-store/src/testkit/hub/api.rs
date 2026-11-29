@@ -63,7 +63,7 @@ pub fn seed_midturn_approval(path: &Path, session: &str) -> Result<()> {
 pub fn seed_annotations(path: &Path, item: &str) -> Result<()> {
     let c = writable(path)?;
     c.execute("INSERT INTO artifacts (id, item_id, kind, title, location, created) VALUES
-               ('art_a', ?1, '文件', '截图', '/tmp/shots', 1), ('art_b', ?1, '文件', '截图', '/tmp/shots', 2)", [item])?;
+               ('art_a', ?1, 'file', '截图', '/tmp/shots', 1), ('art_b', ?1, 'file', '截图', '/tmp/shots', 2)", [item])?;
     c.execute(
         "             INSERT INTO artifact_roles (artifact_id, role) VALUES ('art_a', 'record')",
         [],
@@ -120,7 +120,7 @@ pub fn seed_durable_report(path: &Path, report: &str) -> Result<()> {
     )?;
     c.execute(
         "INSERT INTO artifacts(id,item_id,kind,title,location,created)
-        VALUES('report','i1','报告','交付正文',?,1)",
+        VALUES('report','i1','report','交付正文',?,1)",
         [report],
     )?;
     Ok(())

@@ -63,7 +63,7 @@ fn create_item_starts_a_session_in_a_scratch_dir_with_the_protocol() {
     assert!(!p.contains("\n\n"));
     assert_eq!(
         k.timeline_texts(&i.id),
-        vec!["Steve 建立事项，交给 Steve，按目标归为 feat", "开始会话 #1"]
+        vec!["Steve 建立事项，交给 Steve", "开始会话 #1"]
     );
     /* an MCP token was minted for the session and matches its hash */
     let ep = k.core.mcp_endpoint(&s.id).unwrap();
@@ -104,7 +104,7 @@ fn create_item_with_project_bot_and_tags() {
             None,
         )
         .unwrap();
-    let t = k.db().tag_create(WS, "t", "领域", "d", "你").unwrap();
+    let t = k.db().tag_create(WS, "t", "domain", "d", "你").unwrap();
     let bug = kind_id(&k, "bug");
     let i = k
         .core
@@ -695,7 +695,7 @@ fn deliver_records_outputs_and_rework_goes_back() {
             &s,
             "做好了",
             &[Output {
-                kind: "文件".into(),
+                kind: "file".into(),
                 title: "a.txt".into(),
                 location: Some("/tmp/a.txt".into()),
                 role: None,
@@ -730,7 +730,7 @@ fn deliver_keeps_records_apart_from_results() {
     let i = new_item(&k, "g");
     let s = only_session(&k, &i.id);
     let out = |title: &str, role: Option<&str>| Output {
-        kind: "文件".into(),
+        kind: "file".into(),
         title: title.into(),
         location: Some(format!("/tmp/{title}")),
         role: role.map(str::to_string),
@@ -1320,7 +1320,7 @@ fn session_messages_and_ending() {
 #[test]
 fn fork_into_an_item_or_a_session_with_the_transcript() {
     let k = Kit::new();
-    let t = k.db().tag_create(WS, "t", "领域", "d", "你").unwrap();
+    let t = k.db().tag_create(WS, "t", "domain", "d", "你").unwrap();
     let doc = kind_id(&k, "doc");
     let i = k
         .core

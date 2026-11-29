@@ -30,7 +30,7 @@ pub struct Blocked {
     pub code: &'static str,
     pub bot: String,
     pub harness: String,
-    /// In the request's language (built under `steve_i18n::stored` where it is stored).
+    /// Human-readable reason explaining the preflight block.
     pub reason: String,
     /// Where it is fixed: `devices` (install or sign the harness in on a device).
     pub fix: &'static str,

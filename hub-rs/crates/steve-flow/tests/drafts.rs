@@ -113,19 +113,19 @@ async fn create_from_a_sentence_in_english() {
     )
     .await
     .unwrap();
-    // the draft is stored for every member to read (changeset list, decision cards): its card stays zh-CN
-    assert_eq!(p.title, "新建定时任务");
+    // the draft follows the request language; the stored cron phrase still keeps the user's words
+    assert_eq!(p.title, "New scheduled task");
     assert_eq!(
         p.changes,
         vec![
-            Change::new("名字", "—", "整理周报"),
-            Change::new("时间", "—", "每周五 09:00（0 9 * * 5）"),
-            Change::new("做什么", "—", "整理周报"),
-            Change::new("交给谁", "—", "Steve"),
-            Change::new("方式", "—", "建事项，自动验收"),
-            Change::new("错过了怎么办", "—", "补一次"),
-            Change::new("上一次没结束", "—", "跳过"),
-            Change::new("每次预算", "—", "$2.00"),
+            Change::new("Name", "—", "整理周报"),
+            Change::new("Time", "—", "Every Fri at 09:00 (0 9 * * 5)"),
+            Change::new("What to do", "—", "整理周报"),
+            Change::new("Assigned to", "—", "Steve"),
+            Change::new("Mode", "—", "Create an item, accept automatically"),
+            Change::new("If a run is missed", "—", "Run once to catch up"),
+            Change::new("If the last run hasn't finished", "—", "Skip"),
+            Change::new("Budget per run", "—", "$2.00"),
         ]
     );
     let prompt = e.env.gateway.last_prompt().unwrap();

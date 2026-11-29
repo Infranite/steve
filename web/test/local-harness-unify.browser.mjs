@@ -26,7 +26,7 @@ const devices = [
 const itemView = makeItemView({
   id: "ST-42", ws: "default", no: 42, title: "为 /auth/token 补充限流",
   state: { kind: "wait", detail: "合并 PR #128 (acme/acme-api) ？" },
-  bot_id: "backend", priority: "高", source: "对话", created: now - 60_000, updated: now, goals: 1, detail_stamp: 1,
+  bot_id: "backend", priority: "high", source: "对话", created: now - 60_000, updated: now, goals: 1, detail_stamp: 1,
 })
 const sessionView = makeSessionView({
   id: "ses_1", ws: "default", item_id: "ST-42", no: 1, bot_id: "backend", title: "实现令牌桶限流",

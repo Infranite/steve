@@ -355,8 +355,12 @@ async fn check_candidate_with_timeouts(
         })
         .unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_string());
     bail!(
-        "{} 按当前环境（steve.env）启动不了，没有排空也没有切换，当前版本照常运行。改好 steve.env 里的以下设置，重启 Steve 服务（托管模式只在启动时读取 steve.env）后再升级：{errors}",
-        manifest.version
+        "{}",
+        steve_i18n::t!(
+            "hub.upgrade.preflight_failed",
+            version = manifest.version,
+            errors = errors
+        )
     )
 }
 fn spawn(cfg: &Config, bundle: &Path, op: Option<&Operation>) -> Result<HubChild> {
@@ -667,7 +671,10 @@ async fn apply(
         }
         Err(e) => u.fail_committed(
             op,
-            format!("升级已提交，业务启动失败；保留新数据库，禁止自动回滚：{e:#}"),
+            steve_i18n::t!(
+                "hub.upgrade.committed_start_failed",
+                error = format!("{e:#}")
+            ),
         )?,
     };
     Ok(())
@@ -968,7 +975,7 @@ pub async fn startup_gate(cfg: &Config, listeners: &[tokio::net::TcpListener]) -
             (
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 [(axum::http::header::CONNECTION, "close")],
-                "升级验证中，请稍后重试",
+                steve_i18n::t!("hub.upgrade.verifying"),
             )
         });
     let (done, rx) = tokio::sync::watch::channel(false);

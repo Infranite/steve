@@ -56,7 +56,7 @@ const decisions: DecisionView[] = [
 const items: ShowcaseItem[] = [
   base("ST-9", "重做事项页的视觉层级与动效", "wait", {
     plan: [{ step: "梳理页面结构与信息层级", done: true }, { step: "替换字号与圆角到设计令牌", done: true }, { step: "卡片改为分层表面，去掉嵌套边框", done: false }, { step: "补展开收起与列表进入动效", done: false }, { step: "深浅色与手机宽度截图核对", done: false }],
-    priority: "高", due: "明天", tags: ["t1", "t2"], deps: ["ST-3", "ST-4"], goals: 2, star: true, cwd: "/srv/code/steve", branch: "ds/items",
+    priority: "high", due: "明天", tags: ["t1", "t2"], deps: ["ST-3", "ST-4"], goals: 2, star: true, cwd: "/srv/code/steve", branch: "ds/items",
     goal: "让事项页读起来像一份清楚的工作记录：**标题、目标、此刻的状态、对话**依次排开；右侧是进展与属性。\n\n- 只用设计系统里的字号和圆角\n- 状态色只表示状态\n- 展开收起有高度动画\n- 卡片用分层表面，不用边框套边框\n- 列表进入有淡入\n- 手机宽度下看板一列一屏\n- 深浅色都核对过截图",
   }),
   base("ST-12", "整理事项列表的工具栏", "run", { parent: { item: "ST-9", at: 3 }, plan: [{ step: "对齐", done: true }, { step: "截图", done: false }] }),
@@ -93,9 +93,9 @@ const state: Shell = fixtureShell({
   ],
   projects: [fixtureProject({ path: "/srv/code/steve", default_bot: "dev" })],
   tags: [
-    { id: "t1", name: "设计", cat: "领域", description: "视觉与交互", created_by: "Steve", created: 0 },
-    { id: "t2", name: "Web", cat: "领域", description: "web 客户端", created_by: "Steve", created: 0 },
-    { id: "t3", name: "原型", cat: "领域", description: "", created_by: "Steve", created: 0 },
+    { id: "t1", name: "设计", cat: "domain", description: "视觉与交互", created_by: "Steve", created: 0 },
+    { id: "t2", name: "Web", cat: "domain", description: "web 客户端", created_by: "Steve", created: 0 },
+    { id: "t3", name: "原型", cat: "domain", description: "", created_by: "Steve", created: 0 },
   ],
 })
 api.shell = async () => structuredClone(state)

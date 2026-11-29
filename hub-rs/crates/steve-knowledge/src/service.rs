@@ -142,6 +142,13 @@ pub fn search(m: &Modules, kb: &Knowledge, who: &Caller, p: SearchParams) -> Api
         m.store
             .write(|tx| retrieve::record_use(tx, &who.ws, ("search", &who.me), &q, &hits))?;
     }
+    let hits: Vec<_> = hits
+        .into_iter()
+        .map(|mut h| {
+            h.label = crate::index::doc_label_shown(&h.label);
+            h
+        })
+        .collect();
     Ok(json!({
         "hits": hits,
         "records": records,

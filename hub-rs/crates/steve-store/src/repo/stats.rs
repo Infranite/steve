@@ -251,24 +251,6 @@ impl Stats<'_> {
     }
 }
 
-/// The `fail` mark's reason code for a fail card's text: `restart` (Hub restart),
-/// `stall` (the agent stopped without delivering or asking), `error` (the session failed), `release`
-/// (anything about a release), else `other`.
-pub fn fail_reason(why: &str) -> &'static str {
-    let w = why.trim_start();
-    if w.starts_with("Hub 重启") {
-        "restart"
-    } else if w.starts_with("它停下了") || w.starts_with("Agent 停下来了") {
-        "stall"
-    } else if w.starts_with("会话出错") || w.starts_with("开不了会话") {
-        "error"
-    } else if w.contains("发布") {
-        "release"
-    } else {
-        "other"
-    }
-}
-
 /// [`Stats::mark_add`] inside a transaction the caller holds (item status changes, slice ST3).
 pub(crate) fn mark_in(c: &Connection, m: &NewMark) -> Result<i64> {
     c.run(

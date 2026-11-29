@@ -25,11 +25,24 @@ struct Env {
 
 impl Env {
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        self.call_lang(method, path, body, None).await
+    }
+
+    async fn call_lang(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        lang: Option<&str>,
+    ) -> (u16, Value) {
         let m = reqwest::Method::from_bytes(method.as_bytes()).expect("method");
         let mut req = self
             .http
             .request(m, format!("{}{path}", self.base))
             .header("cookie", &self.cookie);
+        if let Some(lang) = lang {
+            req = req.header("accept-language", lang);
+        }
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -966,4 +979,94 @@ async fn nav_usage_persists_across_days_and_filters_by_range() {
 
     let (s, _) = e.call("GET", "/api/stats/nav?range=90d", None).await;
     assert_eq!(s, 400);
+}
+
+#[tokio::test]
+async fn custom_price_table_notes_store_codes_and_project_by_request_language() {
+    let e = start().await;
+    let (_, zh_default) = e
+        .call_lang("GET", "/api/stats/prices", None, Some("zh-CN"))
+        .await;
+    let zh_official_note = zh_default["prices"][0]["note"].as_str().unwrap().to_owned();
+    let zh_combined = steve_i18n::with(steve_i18n::ZH_CN, || {
+        steve_stats::prices::note_shown("no_cache; tiered")
+    });
+    assert_ne!(zh_official_note, "official");
+    assert_ne!(zh_combined, "no_cache; tiered");
+
+    let payload = json!({
+        "prices": [
+            {
+                "match": "claude-opus-5-5",
+                "input": 4.0,
+                "output": 20.0,
+                "cache_read": 0.2,
+                "cache_write": 5.0,
+                "note": zh_official_note
+            },
+            {
+                "match": "custom-model",
+                "input": 1.0,
+                "output": 2.0,
+                "cache_read": 0.1,
+                "cache_write": 0.5,
+                "note": zh_combined
+            },
+            {
+                "match": "free-text-model",
+                "input": 2.0,
+                "output": 4.0,
+                "cache_read": 0.2,
+                "cache_write": 0.5,
+                "note": "我自己的内部协议价"
+            }
+        ]
+    });
+    let (s, put_res) = e
+        .call_lang("PUT", "/api/stats/prices", Some(payload), Some("zh-CN"))
+        .await;
+    assert_eq!(s, 200, "{put_res}");
+    assert_eq!(put_res["prices"][0]["note"], zh_official_note);
+    assert_eq!(put_res["prices"][1]["note"], zh_combined);
+    assert_eq!(put_res["prices"][2]["note"], "我自己的内部协议价");
+
+    // Stored DB value holds ASCII codes for built-in notes while preserving custom user notes.
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+    let stored = store
+        .settings()
+        .get::<Option<Value>>("default", "stats.prices", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored[0]["note"], "official");
+    assert_eq!(stored[1]["note"], "no_cache; tiered");
+    assert_eq!(stored[2]["note"], "我自己的内部协议价");
+    drop(store);
+
+    // Custom saved tables render in English when requested with `Accept-Language: en`,
+    // and back to Chinese when requested with `zh-CN`.
+    let (s, en_custom) = e
+        .call_lang("GET", "/api/stats/prices", None, Some("en"))
+        .await;
+    assert_eq!(s, 200, "{en_custom}");
+    assert_eq!(en_custom["custom"], true);
+    assert_eq!(
+        en_custom["prices"][0]["note"],
+        steve_i18n::with(steve_i18n::EN, || steve_stats::prices::note_shown(
+            "official"
+        ))
+    );
+    assert_eq!(
+        en_custom["prices"][1]["note"],
+        steve_i18n::with(steve_i18n::EN, || steve_stats::prices::note_shown(
+            "no_cache; tiered"
+        ))
+    );
+    assert_eq!(en_custom["prices"][2]["note"], "我自己的内部协议价");
+
+    let (s, zh_custom) = e
+        .call_lang("GET", "/api/stats/prices", None, Some("zh-CN"))
+        .await;
+    assert_eq!(s, 200, "{zh_custom}");
+    assert_eq!(zh_custom["prices"][0]["note"], zh_official_note);
+    assert_eq!(zh_custom["prices"][1]["note"], zh_combined);
 }
