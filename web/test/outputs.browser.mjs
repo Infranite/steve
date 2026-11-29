@@ -92,7 +92,7 @@ const noOverflow = async (page, what) => assert.ok(await page.evaluate(() => doc
 
 try {
   const designPage = await open(390, "light", true, true)
-  await tab(designPage, "产出")
+  await tab(designPage, "outputs")
   await designPage.locator("[data-out-id=a_plan]").click()
   await dialog(designPage).locator("[data-output-review]").click()
   await dialog(designPage).waitFor({ state: "detached" })
@@ -106,7 +106,8 @@ try {
 
   /* ── 1440 light: the whole flow ── */
   let page = await open(1440, "light", true)
-  await tab(page, "产出")
+  await tab(page, "outputs")
+  await page.locator("[data-outs-final]").waitFor()
   const finals = await page.locator("[data-outs-final] [data-out-id]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-out-id")))
   assert.deepEqual(finals, ["a_branch", "a_plan", "a_img1", "a_img2", "a_img3", "a_docx", "a_xlsx", "a_pptx"], "only the latest delivery's results")
   assert.match(await page.locator("[data-out-id=a_plan]").innerText(), /v2/)
@@ -206,7 +207,7 @@ try {
   await page.keyboard.press("Escape")
 
   // the drafts are on the Hub: a reload keeps them
-  await page.reload(); await page.locator("[data-title]").first().waitFor(); await tab(page, "产出")
+  await page.reload(); await page.locator("[data-title]").first().waitFor(); await tab(page, "outputs")
   await page.locator("[data-out-id=a_img2] [data-out-drafts]").waitFor()
   assert.match(await page.locator("[data-out-id=a_docx]").innerText(), /1 条草稿/)
 
@@ -245,7 +246,7 @@ try {
   /* ── every width and theme: the list, a picture with its note, no overflow ── */
   for (const [width, theme] of [[1440, "dark"], [390, "light"], [390, "dark"]]) {
     page = await open(width, theme, false)
-    await tab(page, "产出")
+    await tab(page, "outputs")
     await page.locator("[data-out-id=a_img2]").waitFor()
     await noOverflow(page, `${width} ${theme} list`)
     if (shots) await page.screenshot({ path: `${shots}/outputs-list-${width}-${theme}.png`, fullPage: true })
@@ -277,7 +278,7 @@ try {
       await noOverflow(page, "390 docx")
       if (shots) await page.screenshot({ path: `${shots}/outputs-docx-390-light.png` })
       await page.keyboard.press("Escape")
-      await tab(page, "动态")
+      await tab(page, "live")
       await page.locator("[data-comment-notes]").waitFor()
       if (shots) await page.screenshot({ path: `${shots}/outputs-reply-390-light.png`, fullPage: true })
     }

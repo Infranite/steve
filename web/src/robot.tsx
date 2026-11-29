@@ -5,6 +5,7 @@
  * - Static sizes render synchronously cached SVGs with zero hidden DOM; `live` instances follow the pointer
  *   and react to Steve's cue bus through the single shared demand-driven animation clock. */
 import { st, defaultColor, defaultRound } from "@/store"
+import type { HeroCue } from "@/bus"
 import { SteveMascot, type BotAccessory } from "@/steve-mascot"
 
 export { AVATAR_COLORS } from "@/store"
@@ -32,6 +33,8 @@ export function Robot({
   k,
   size = 24,
   live,
+  cue,
+  listenGlobalCue,
   className,
   color,
   round,
@@ -40,13 +43,15 @@ export function Robot({
   k: string
   size?: number
   live?: boolean
+  cue?: HeroCue
+  listenGlobalCue?: boolean
   className?: string
   color?: string
   round?: number
   accessory?: BotAccessory | null
 }) {
   if (k === "steve" || st.bots[k]?.main) {
-    return <SteveMascot appearance={{ kind: "steve" }} size={size} live={live} className={className} />
+    return <SteveMascot appearance={{ kind: "steve" }} size={size} live={live} cue={cue} listenGlobalCue={listenGlobalCue} className={className} />
   }
   const base = lookOf(k)
   return (
@@ -60,6 +65,8 @@ export function Robot({
       }}
       size={size}
       live={live}
+      cue={cue}
+      listenGlobalCue={listenGlobalCue}
       className={className}
     />
   )

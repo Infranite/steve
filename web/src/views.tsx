@@ -1,16 +1,15 @@
 import { PermissionPolicyPanel, SessionPermission } from "@/approval"
-import type { BotPlacementError } from "@/api"
+import type { BotPlacementError, RAnnotation } from "@/api"
 import { useTranscript } from "@/data/transcript"
 import { HarnessMark } from "@/components/harness-mark"
-import { useItemState, decisionView, useOpenDecisions, useViewKinds } from "@/data/sync"
-import { decideCards, useItemDetail, useNotices, useSessionQueue, useShellStore } from "@/store"
+import { useItemState, useViewKinds } from "@/data/sync"
+import { useItemDetail, useNotices, useSessionQueue, useShellStore } from "@/store"
 import { getItem, getItems, getSession, itemDisplayStatus } from "@/store"
 import { VirtualList } from "@/components/virtual-list"
-import { isClosedItemState, itemState, itemStateSublabel, type ItemState } from "@/item-state"
+import { itemState, type ItemState } from "@/item-state"
 import { clip } from "@/thread/topics"
-import { BlockedPlacement, BotProposalCard, DispatchDetails, PlacementWhy, NO_TEAM, formatDispatchTimeline, useBotTeams } from "@/bot-dispatch"
+import { BlockedPlacement, BotProposalCard, PlacementWhy, NO_TEAM, formatDispatchTimeline, useBotTeams } from "@/bot-dispatch"
 import { SetSelect } from "@/settings-controls"
-import { DependencyWaitPanel } from "@/dependency-wait-panel"
 import { ItemDebugDialog } from "@/debug-panel"
 import { Files } from "@/attach"
 import { Markdown } from "@/components/markdown"
@@ -22,10 +21,12 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/affect/resizable-clean"
 import { draftKey, newClientId } from "@/composer-draft"
 import { copyText } from "@/lib/clipboard"
 import { GitHubMoreRow } from "@/github/index"
@@ -36,28 +37,50 @@ import { EffortPicker } from "@/effort-picker"
 import type { ReasoningEffort } from "@/gen"
 import { RuntimeAvailability, RuntimePermissionNotice, RuntimeSelect, RuntimeSetupLink } from "@/runtime-access"
 import { AnnRefs } from "@/annotate"
-import { OutDialog, OutList, type OutOpen } from "@/item-outputs"
+import {
+  COMPOSER_REF_FOCUS_DELAY_MS,
+  DESKTOP_LG_BREAKPOINT_PX,
+  REVIEW_CLOSE_FOCUS_DELAY_MS,
+  SUMMARY_RAIL_WIDTH_PX,
+  WORKBENCH_PANE_DEFAULT_PCT,
+  WORKBENCH_PANE_MAX_PCT,
+  WORKBENCH_PANE_MIN_PCT,
+  WORKBENCH_STREAM_DEFAULT_PCT,
+  WORKBENCH_STREAM_MAX_PCT,
+  WORKBENCH_STREAM_MIN_PCT,
+} from "@/item-workbench/constants"
+import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
+import { ClosedItemCycleComposer, MuseItemStage } from "@/item-workbench/muse-stage"
+import { recallItemScroll, rememberItemScroll } from "@/item-workbench/scroll-memory"
+import { useDesktopLayout, useItemGit, useItemWorkflow, useWorkbenchState, type ComposerRefAttachment } from "@/item-workbench/state"
 import { ItemPeopleProp } from "@/people/item-people"
 import { QueuedComment, queuedComments, queueNote, QueueStrip } from "@/queue"
 import { homeTilde } from "@/lib/path"
 import { NativeIdLine } from "@/resume"
 import { ItemStatsRows } from "@/stats/drill"
-import { ACC, accKey, botName, closedSt, setDesignGate, accOf, active, addDep, archive, closeRel, defaultHarness, deleteItem, depsOpen, doFork, handoff, hm, importSessions, it, itemThread, link, loadLocalSessions, markDone, newItem, patchItem, reassign, rmDep, runtimeName, saveGoal, setAcc, actOnItem, setTags, setKind, kindOf, kindTags, isKind, DOMAIN_CATS, st, star, startItemCycle, supp, tag, tagCatLabel, tagDesc, tagLabel, threadFollow, tm, toast, type Item, type PlanRound, type Reply } from "@/store"
-import { BotName, closeSheet, Empty, go, Group, ItemNo, KindTag, Meta, openSheet, Page, RelNote, Row, SectionLabel, Segmented, Status, StatusDot, Tags, ThemeSwitch, Chevron, Panel, Section, Tile } from "@/ui"
+import { ACC, accKey, botName, closedSt, setDesignGate, accOf, active, addDep, archive, defaultHarness, deleteItem, depsOpen, doFork, handoff, hm, importSessions, it, itemThread, link, loadLocalSessions, markDone, newItem, patchItem, reassign, rmDep, runtimeName, saveGoal, setAcc, actOnItem, setTags, setKind, kindOf, kindTags, isKind, DOMAIN_CATS, st, star, startItemCycle, supp, tag, tagCatLabel, tagDesc, tagLabel, threadFollow, tm, toast, type Item, type Out, type Reply } from "@/store"
+import { BotName, closeSheet, Empty, go, Group, ItemNo, KindTag, Meta, openSheet, Page, Row, SectionLabel, Segmented, Status, StatusDot, Strip, Tags, ThemeSwitch, Chevron, Panel, Section, Tile } from "@/ui"
 import { disambiguateActors, formatActorName, resolveActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { Composer, type ComposerHandle } from "@/composer"
-import { DecisionCard } from "@/thread/decision-card"
 import { ReplyBlock, SessionBlock } from "@/thread/transcript"
 import { ChoiceCards, dueLabel, ProjectChip, Select } from "@/view-shared"
 import { cn } from "cn"
 import { t as tr, useT } from "@/i18n"
 import { dayHeading, hm as clock, num } from "@/i18n/format"
-import { ArchiveIcon, ArrowRightLeftIcon, BanIcon, BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, CheckIcon, ChevronRightIcon, CircleAlertIcon, CircleCheckIcon, CircleDashedIcon, CircleHelpIcon, ContactRoundIcon, CopyIcon, FolderIcon, GitPullRequestIcon, HourglassIcon, KeyRoundIcon, LinkIcon, ListIcon, LoaderCircleIcon, LockIcon, MailIcon, MessageSquareIcon, MessagesSquareIcon, MinusIcon, MoreHorizontalIcon, PauseIcon, PlayIcon, PlugIcon, PlusIcon, RadioIcon, RotateCcwIcon, SettingsIcon, SquareTerminalIcon, StarIcon, TrashIcon, XIcon, ZapIcon, BlocksIcon, UploadIcon, NewspaperIcon, WorkflowIcon } from "lucide-react"
+import { ArchiveIcon, ArrowRightLeftIcon, BanIcon, BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, ChevronRightIcon, CircleCheckIcon, ContactRoundIcon, CopyIcon, FolderIcon, GitBranchIcon, GitPullRequestIcon, KeyRoundIcon, LinkIcon, ListIcon, LockIcon, MailIcon, MessageSquareIcon, MessagesSquareIcon, MoreHorizontalIcon, NetworkIcon, PackageIcon, PanelRightIcon, PauseIcon, PlayIcon, PlugIcon, PlusIcon, RadioIcon, RotateCcwIcon, SettingsIcon, SquareTerminalIcon, StarIcon, TrashIcon, XIcon, ZapIcon, BlocksIcon, UploadIcon, NewspaperIcon, WorkflowIcon } from "lucide-react"
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 export { ChoiceCards,ItemRowExport,Select } from "@/view-shared"
 const RelationGraph = lazyView(() => import("@/graph").then((m) => ({ default: m.RelationGraph })))
 const GraphLegend = lazyView(() => import("@/graph").then((m) => ({ default: m.GraphLegend })))
+const CollapsedSummaryRail = lazyView(() => import("@/item-workbench/summary-rail").then((m) => ({ default: m.CollapsedSummaryRail })))
+const RightWorkbench = lazyView(() => import("@/item-workbench/workbench").then((m) => ({ default: m.RightWorkbench })))
+const ItemPlanView = lazyView(() => import("@/item-workbench/plan-pane").then((m) => ({ default: m.ItemPlanView })))
+const WorkflowWorkbenchPane = lazyView(() => import("@/item-workbench/workflow-pane").then((m) => ({ default: m.WorkflowWorkbenchPane })))
+const GitWorkbenchPane = lazyView(() => import("@/item-workbench/git-pane").then((m) => ({ default: m.GitWorkbenchPane })))
+const OutputsWorkbenchPane = lazyView(() => import("@/item-workbench/outputs-pane").then((m) => ({ default: m.OutputsWorkbenchPane })))
+const EmbeddedOutputPreview = lazyView(() => import("@/item-workbench/outputs-pane").then((m) => ({ default: m.EmbeddedOutputPreview })))
+const DepsWorkbenchPane = lazyView(() => import("@/item-workbench/deps-pane").then((m) => ({ default: m.DepsWorkbenchPane })))
 
 /* priority is stored as these Chinese values; only its labels are translated (due presets: dueLabel in view-shared; acceptance modes: ACC in the store) */
 const PRI_LABEL = { 高: "views:item.priHigh", 中: "views:item.priMid", 低: "views:item.priLow" } as const
@@ -234,24 +257,13 @@ export function LinkDialog({ k }: { k: string }) {
   )
 }
 /* ═════════ 事项详情 ═════════ */
-/* tab values stay the original words: they are the data-seg hooks the browser tests click; labels are translated */
-let dtab: "动态" | "产出" = "动态"; let lastItem = ""
-/* the item page's state: its mark and pill take the state's tone; the "now" card's border too */
-const STATE_TONE: Record<ItemState["tone"], [string, string]> = {
-  run: ["text-blue", "bg-blue/12 text-blue"], wait: ["text-attention", "bg-attention/12 text-attention"], pause: ["text-muted-foreground", "bg-muted text-muted-foreground"],
-  done: ["text-success", "bg-success/12 text-success"], fail: ["text-destructive", "bg-destructive/12 text-destructive"], neutral: ["text-muted-foreground", "bg-muted text-muted-foreground"],
-}
-const STATE_ICON: Record<ItemState["kind"], typeof CheckIcon> = {
-  done: CheckIcon, dropped: BanIcon, failed: CircleAlertIcon, proposed: CircleHelpIcon, asking: CircleHelpIcon,
-  paused: PauseIcon, blocked: HourglassIcon, dispatching: LoaderCircleIcon, working: LoaderCircleIcon, queued: HourglassIcon, closing: HourglassIcon, idle: CircleDashedIcon,
-}
-function StateMark({ state, centered }: { state: ItemState; centered?: boolean }) {
-  const I = STATE_ICON[state.kind]
-  return <span className={cn(!centered && "mt-0.5", "flex size-7 shrink-0 items-center justify-center rounded-full", STATE_TONE[state.tone][1])} aria-hidden><I className={cn("size-4", (state.kind === "working" || state.kind === "dispatching") && "motion-safe:animate-spin")} strokeWidth={2.25} /></span>
+const STATE_TONE: Record<ItemState["tone"], string> = {
+  run: "text-blue", wait: "text-attention", pause: "text-muted-foreground",
+  done: "text-success", fail: "text-destructive", neutral: "text-muted-foreground",
 }
 export function StatePill({ state }: { state: ItemState }) {
   const t = useT()
-  return <span className={cn("inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap type-footnote", STATE_TONE[state.tone][0])} data-status={state.kind}><span className="size-1.5 rounded-full bg-current" />{t(`views:itemState.${state.kind}`)}</span>
+  return <span className={cn("inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap type-footnote", STATE_TONE[state.tone])} data-status={state.kind}><span className="size-1.5 rounded-full bg-current" />{t(`views:itemState.${state.kind}`)}</span>
 }
 /** runs of `quiet` rows (two or more in a row) as arrays, to be folded; everything else as it is */
 function foldProcess<T>(rows: T[], quiet: (x: T) => boolean): (T | T[])[] {
@@ -363,342 +375,64 @@ function TagPicker({ i }: { i: Item }) {
     </DropdownMenu>
   )
 }
-/* the plan: earlier rounds folded above the current one; a replaced round is struck through, its open steps abandoned */
-function PlanSteps({ steps, run, old }: { steps: [string, number][]; run?: boolean; old?: PlanRound["end"] }) {
-  const t = useT()
-  const next = old ? -1 : steps.findIndex((x) => !x[1])
-  return (
-    <ol className="flex flex-col gap-1.5 pl-0.5">
-      {steps.map(([l, d], n) => {
-        const gone = old === "replaced" && !d
-        return (
-          <li key={n} className="flex items-start gap-2.5 type-callout" data-step={d === 1 ? "done" : d === 2 ? "left" : gone ? "abandoned" : "open"}>
-            <span className="flex h-[1lh] shrink-0 items-center">
-              {d === 1 ? <CheckIcon className={cn("size-4", old ? "text-muted-foreground" : "text-success")} strokeWidth={2} />
-                : d === 2 || gone ? <MinusIcon className="size-4 text-tertiary" strokeWidth={2} />
-                : run && n === next ? <Spinner className="size-4 text-blue" /> : <span className="mx-[3px] size-2.5 rounded-full border border-tertiary" />}
-            </span>
-            <span className={cn("min-w-0 break-words", gone ? "text-tertiary line-through decoration-tertiary" : n === next && run ? "text-foreground" : "text-muted-foreground")}>{l}</span>
-            {d === 2 && <span className="shrink-0 pt-px type-footnote text-tertiary">{t("views:item.stepSkipped")}</span>}
-          </li>
-        )
-      })}
-    </ol>
-  )
-}
-function Plan({ i }: { i: Item }) {
-  const t = useT()
-  const cur = i.plan ?? [], dn = cur.filter((x) => x[1] === 1).length
-  return (
-    <div className="mt-3 flex flex-col gap-2" data-plan>
-      {i.rounds.map((r) => { const k = r.steps.filter((x) => x[1] === 1).length; return (
-        <Collapsible key={r.n} data-plan-round={r.end}>
-          <CollapsibleTrigger className="group/round flex items-center gap-1.5 type-footnote text-muted-foreground hover:text-foreground">
-            <ChevronRightIcon className="size-3.5 transition-transform duration-180 group-data-[panel-open]/round:rotate-90" />
-            <span className={cn(r.end === "replaced" && "line-through decoration-tertiary")}>{t("views:item.round", { n: r.n })}</span>
-            <span>· {r.end === "done" ? t("views:item.roundDone", { done: k, total: r.steps.length }) : t("views:item.roundReplaced", { done: k, total: r.steps.length })}</span>
-            <span className="tabular-nums text-tertiary">· {r.at}</span>
-          </CollapsibleTrigger>
-          <CollapsibleContent><div className="pl-5 pt-1.5"><PlanSteps steps={r.steps} old={r.end} /></div></CollapsibleContent>
-        </Collapsible>) })}
-      {i.rounds.length > 0 && cur.length > 0 && <div className="mt-1 type-footnote tabular-nums text-muted-foreground">{t("views:item.roundCurrent", { n: i.rounds.length + 1, done: dn, total: cur.length })}</div>}
-      {cur.length > 0 && <PlanSteps steps={cur} run={i.st === "run"} />}
-    </div>
-  )
-}
-export function ItemView({ id }: { id: string }) {
-  useShellStore()
-  const [, f] = useState(0); const r = () => f((x) => x + 1)
-  const t = useT()
-  const scroll = useRef<HTMLDivElement>(null)
-  const [target, setTarget] = useState<"auto" | "steer" | "new">("auto")
-  const [editing, setEditing] = useState(false), [gtxt, setG] = useState("")
-  const [confirmDrop, setConfirmDrop] = useState(false), [confirmDel, setConfirmDel] = useState(false)
-  const [doneBusy, setDoneBusy] = useState(false)
-  const [debugOpen, setDebugOpen] = useState(false)
-  const itemComposer = useRef<ComposerHandle | null>(null)
-  const [titleEdit, setTitleEdit] = useState(false), [preview, setPreview] = useState<OutOpen | null>(null)
-  if (lastItem !== id) { lastItem = id; dtab = "动态" }
+type MobileItemTab = "live" | "workflow" | "git" | "outputs" | "deps"
 
-  useEffect(() => { setDebugOpen(false) }, [id])
-  const i = useItemDetail(id)
-  useNotices(i?.rel?.tone === "fail")
-  const work = useItemState(id)
-  const openDecs = useOpenDecisions()
-  useSessionQueue(i?.qs)
-  /* the one state the page states: what is happening and whose move it is (item-state.ts) */
-  const rootState = i ? itemState(i, work.running) : null
-  /* queued supplements show on their comments; the strip above the composer keeps only rows no comment claims */
-  const queued = useMemo(
-    () => (i ? queuedComments(i.tl, i.qs, i.q, "补充信息：") : { byComment: new Map<number, never>(), rest: [] }),
-    [i?.tl, i?.qs, i?.q],
-  )
-  /* activity: everything, in order; runs of process lines fold where they are shown */
-  const worklogRows = useMemo<WorklogRow[]>(() => {
-    if (!i) return []
-    const feed = i.tl.map((e, n) => ({ e, n }))
-    const days = byDay(foldProcess(feed, (x) => (x.e[0] === "sys" || x.e[0] === "dispatch") && !queued.byComment.has(x.n)))
-    const out: WorklogRow[] = []
-    days.forEach(([day, gs], dayIndex) => {
-      if (day) out.push({ id: `day:${day}:${dayIndex}`, kind: "day", day, first: dayIndex === 0 })
-      for (const g of gs) {
-        if (Array.isArray(g)) {
-          out.push({ id: `run:${g[0].n}`, kind: "run", items: g })
-        } else {
-          const e = g.e
-          const rowId = e[0] === "sess" ? `sess:${e[1]}` : e[0] === "reply" ? `reply:${e[1].s}:${e[1].turn}` : `row:${g.n}`
-          out.push({ id: rowId, kind: "entry", item: g })
-        }
-      }
-    })
-    return out
-  }, [i?.tl, queued.byComment])
-  if (!i) return <Page title={t("views:item.title")} back={["#/items", t("views:items.title")]}><Empty title={t("views:item.notFound")} sub={t("views:item.notFoundSub")} /></Page>
-  const designReview = i.waits.find((w) => w.subject === "design_implementation")
-  const dependents = [...new Set([...i.dependents, ...getItems().filter((x) => x.deps?.includes(i.id)).map((x) => x.id)])].flatMap((id) => getItem(id) ?? [])
-  const a = active(i)
-  const targetLabel = { auto: t("views:item.targetAuto"), steer: t("views:item.targetSteer"), new: t("views:item.targetNew") }
-  const targets = (a && a.st === "run" ? ["auto", "steer", "new"] : ["auto", "new"]) as ("auto" | "steer" | "new")[]
-  const qSess = getSession(i.qs ?? "") ?? null
-  const qNote = a ? queueNote(qSess) : t("views:item.queueNewSession")
-  const activityTab = dtab === "动态"
-  const virtualizeWorklog = activityTab && worklogRows.length > WORKLOG_VIRTUALIZE_THRESHOLD
-  const actions = <>
-    <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon-sm" aria-label={t("views:item.star")} data-star onClick={() => star(i.id)} className="text-muted-foreground" />}><StarIcon className={cn(i.star && "fill-current text-foreground")} /></TooltipTrigger><TooltipContent>{i.star ? t("views:item.unstar") : t("views:item.star")}</TooltipContent></Tooltip>
-    <DropdownMenu>
-      <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={t("common:action.more")} className="text-muted-foreground" />}><MoreHorizontalIcon /></DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="min-w-40">
-        <DropdownMenuItem onClick={() => { setG(i.goals[i.goals.length - 1]); setEditing(true) }}>{t("views:item.editGoal")}</DropdownMenuItem>
-        <DropdownMenuItem onClick={() => setTitleEdit(true)}>{t("views:item.rename")}</DropdownMenuItem>
-        <DropdownMenuItem onClick={() => openSheet("graph", { k: id })}>{t("views:item.viewGraph")}</DropdownMenuItem>
-        <DropdownMenuItem onClick={() => setDebugOpen(true)} data-item-debug>{t("views:debug.open")}</DropdownMenuItem>
-        <DropdownMenuItem onClick={() => openSheet("handoff", { item: i.id })} disabled={closedSt(i.st) || !i.ss.length} data-item-handoff><ArrowRightLeftIcon />{t("views:item.handoff")}</DropdownMenuItem>
-        <DropdownMenuItem onClick={() => { const k = i.ss[i.ss.length - 1]; openSheet("fork", { k }) }} disabled={!i.ss.length}>{t("views:item.fork")}</DropdownMenuItem>
-        <DropdownMenuItem onClick={async () => { const res = await copyText(location.href); if (!res.ok) { console.warn("item link copy failed", res.error); toast(t("common:action.copyFailed")); return } toast(t("views:item.linkCopied")) }}><LinkIcon />{t("views:item.copyLink")}</DropdownMenuItem>
-        <DropdownMenuSeparator />
-        {!closedSt(i.st) && <DropdownMenuItem variant="destructive" onClick={() => setConfirmDrop(true)} data-quick="drop"><BanIcon />{t("views:item.drop")}</DropdownMenuItem>}
-        {closedSt(i.st) && <DropdownMenuItem onClick={() => { archive([i.id], !i.arch); if (!i.arch) return; go("#/items") }} data-archive><ArchiveIcon />{i.arch ? t("views:item.restore") : t("views:item.archive")}</DropdownMenuItem>}
-        {i.arch && <DropdownMenuItem variant="destructive" onClick={() => setConfirmDel(true)} data-delete><TrashIcon />{t("views:item.deleteForever")}</DropdownMenuItem>}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  </>
-  /* always-visible quick actions beside the title: one outlined (mark done), the pause beside it quiet; dropping the
-   * item is in the ⋯ menu behind a confirmation. Labels fold into icons on narrow screens */
-  const over = closedSt(i.st)
-  const [pl, PI, pa] = over ? [t("views:item.reopen"), RotateCcwIcon, () => startItemCycle(i.id)] as const
-    : i.st === "pause" ? [t("views:item.resume"), PlayIcon, () => actOnItem(i.id, "resume")] as const
-    : [t("views:item.pause"), PauseIcon, () => actOnItem(i.id, "pause")] as const
-  const quick = (
-    <div className="flex items-center gap-1.5" data-quick-actions>
-      {!over && i.ss.length > 0 && <Button variant="ghost" size="sm" className="text-muted-foreground max-sm:w-8 max-sm:px-0" aria-label={t("views:item.handoff")} title={t("views:item.handoff")} onClick={() => openSheet("handoff", { item: i.id })} data-quick="handoff"><ArrowRightLeftIcon /><span className="max-sm:sr-only">{t("views:item.handoff")}</span></Button>}
-      <Button variant="ghost" size="sm" className="text-muted-foreground max-sm:w-8 max-sm:px-0" aria-label={pl} title={pl} disabled={i.st === "prop"} onClick={pa} data-quick="pause"><PI /><span className="max-sm:sr-only">{pl}</span></Button>
-      <Button variant="outline" size="sm" className="max-sm:w-8 max-sm:px-0" aria-label={t("views:item.markDone")} title={t("views:item.markDone")} disabled={over || !st.owner || doneBusy} onClick={() => { setDoneBusy(true); void markDone(i.id).finally(() => setDoneBusy(false)) }} data-quick="done"><CircleCheckIcon /><span className="max-sm:sr-only">{t("views:item.markDone")}</span></Button>
-    </div>
-  )
-  const state = rootState!
-  /* the now card with nothing under its headline (finished, say): one centred line in a smaller card */
-  const compact = !i.waits.length && isClosedItemState(state)
-  const centered = compact && !state.detail && state.kind !== "idle" && !i.rel && !i.dependencyWait
-  const sublabel = itemStateSublabel(state)
-  const goal = <>
-          {/* 1 — goal reads as the description of the title */}
-          <section data-goal className="-mt-3">
-            {editing ? (
-              <Field><Textarea className="min-h-24 rounded-lg" value={gtxt} onChange={(e) => setG(e.target.value)} data-goal-input autoFocus />
-                <div className="flex flex-wrap items-center gap-2"><Button size="sm" onClick={() => { saveGoal(i.id, gtxt.trim()); setEditing(false) }}>{t("views:item.saveAs", { n: i.goals.length + 1 })}</Button><Button size="sm" variant="ghost" onClick={() => setEditing(false)}>{t("common:action.cancel")}</Button><FieldDescription className="type-footnote">{t("views:item.goalHint")}</FieldDescription></div></Field>
-            ) : (
-              /* the earlier versions open under the whole line, not inside it */
-              <Collapsible className="group/goal">
-                <GoalText text={i.goals[i.goals.length - 1]} after={i.goals.length > 1 && <CollapsibleContent>
-                  <div className="flex flex-col gap-1 pt-2 type-footnote text-muted-foreground" data-goal-history>{i.goals.slice(0, -1).map((g, n) => <div key={n} className="line-clamp-2">{t("views:item.historyRow", { n: n + 1, goal: g })}</div>)}</div></CollapsibleContent>}>
-                  <span>{t("views:item.goalVersion", { n: i.goals.length })}</span>
-                  {i.goals.length > 1 && <CollapsibleTrigger className="hover:text-foreground">{t("views:item.history")}</CollapsibleTrigger>}
-                  <button type="button" className="opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/goal:opacity-100 [@media(hover:none)]:opacity-100" data-edit-goal onClick={() => { setG(i.goals[i.goals.length - 1]); setEditing(true) }}>{t("views:item.edit")}</button>
-                </GoalText>
-              </Collapsible>
-            )}
-          </section>
-  </>
-  const replies: Reply[] = i.tl.flatMap((e) => e[0] === "reply" && e[1] ? [e[1]] : [])
-  const actorCtx = { me: st.me, members: st.members, bots: st.bots, systemName: t("common:actor.kind.system") }
-  const actorOf = (e: any[]) => resolveActor(
-    typeof e[9] === "string" && e[9] ? e[9] : e[0] === "me" ? "me" : "system",
-    actorCtx,
-  )
-  const timelineDisambig = disambiguateActors([
-    ...st.members.map((m) => { const a = resolveActor(m.user_id, actorCtx); return { key: a.id ?? m.user_id, name: a.name, subtitle: a.subtitle, fallbackId: m.user_id } }),
-    ...i.tl.filter((e) => e[0] === "me" || e[0] === "sys" || e[0] === "dispatch").map((e) => {
-      const a = actorOf(e)
-      return { key: a.id ?? a.name, name: a.name, subtitle: a.subtitle, fallbackId: a.id }
-    }),
-  ])
-  const shownName = (a: ReturnType<typeof actorOf>) => formatActorName(a.name, timelineDisambig.get(a.id ?? a.name), (n, extra) => t("common:actor.disambiguated", { name: n, extra }))
-  const entry = ({ e, n }: { e: any[]; n: number }) => {
-    if (e[0] === "sess") return <SessionBlock key={e[1]} k={e[1]} defaultOpen={false} replies={replies} />
-    if (e[0] === "reply") return <ReplyBlock key={"reply:" + e[1].s + ":" + e[1].turn} r={e[1]} />
-    const actor = actorOf(e)
-    const extra = timelineDisambig.get(actor.id ?? actor.name)
-    const q = e[0] === "me" && queued.byComment.get(n)
-    if (q) return (
-      <div key={n} className="flex items-start gap-2 py-1.5" data-comment><ActorAvatar actor={actor} disambiguator={extra} size={20} className="mt-0.5" />
-        <QueuedComment sid={i.qs!} q={q} prefix="补充信息：" composer={itemComposer} note={qNote} starting={qSess?.starting} at={e[2]} body={(t) => <div className="type-body"><Markdown text={t} /></div>} /></div>
-    )
-    /* notes sent from an output show what they mark and open the output there */
-    const notes = e[0] === "me" && e[7] != null ? i.anns.filter((x) => x.timeline_id === e[7]) : []
-    if (e[0] === "me") return (
-      <div key={n} className="flex items-start gap-2 py-1.5" data-comment><ActorAvatar actor={actor} disambiguator={extra} size={20} className="mt-0.5" />
-        <div className="min-w-0 flex-1">{notes.length ? <div data-comment-notes><div className="type-body">{t("views:item.notes", { count: notes.length })}</div><AnnRefs item={i.id} anns={notes} outs={i.outs} open={(o, ann) => setPreview({ o, focus: ann })} /></div>
-          : (e[1] !== "（附件）" || !e[5]?.length) && <div className="type-body"><Markdown text={e[1]} /></div>}<Files files={e[5]} className="my-1" /><div className="type-footnote tabular-nums text-tertiary"><span className="font-medium text-muted-foreground" data-timeline-actor>{shownName(actor)}</span> · {when(e)}{e[3] && getSession(e[3]) ? ` · ${t("views:item.deliveredTo", { n: getSession(e[3])!.n })}` : ""}{e[6] === "thread" && <a href="#/" className="ml-1.5 rounded-md bg-muted px-1.5 hover:text-foreground" data-from-thread>{t("views:item.fromThread")}</a>}</div></div></div>
-    )
-    const sysText = e[0] === "dispatch" ? formatDispatchTimeline(String(e[1] ?? ""), t) : String(e[1] ?? "")
-    return (
-      <div key={n} className="flex items-center gap-2 py-1 type-footnote text-muted-foreground" data-timeline-sys>
-        <ActorAvatar actor={actor} disambiguator={extra} size={18} />
-        {actor.kind !== "system" && <span className="shrink-0 font-medium text-foreground/80" data-timeline-actor>{shownName(actor)}</span>}
-        <span className="min-w-0 truncate" title={sysText}>{clip(sysText, 240)}</span>
-        <span className="shrink-0 tabular-nums text-tertiary">{when(e)}</span>
-      </div>
-    )
-  }
-  const renderWorklogRow = (row: WorklogRow) => {
-    if (row.kind === "day") return <h3 className={cn("mb-1 type-label text-tertiary", !row.first && "mt-5")} data-day>{row.day}</h3>
-    if (row.kind === "run") return <ProcessRun count={row.items.length} last={row.items[row.items.length - 1].e} renderChildren={() => row.items.map(entry)} />
-    return entry(row.item)
-  }
+function ItemProperties({
+  i,
+  dependents,
+  onNavigateSession,
+}: {
+  i: Item
+  dependents: Item[]
+  onNavigateSession: () => void
+}) {
+  const t = useT()
   return (
-    <Page scrollRef={scroll} virtual={virtualizeWorklog} small title={titleEdit ? <Input autoFocus defaultValue={i.t} className="h-9 rounded-lg type-title" data-title-input
-        onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== i.t) patchItem(i.id, { t: v }); setTitleEdit(false) }} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); if (e.key === "Escape") setTitleEdit(false) }} />
-      : <span className="cursor-text" onDoubleClick={() => setTitleEdit(true)} data-title>{i.t}</span>} back={["#/items", t("views:items.title")]} actions={actions} toolbar={quick} toolbarTop max={1080}
-      footer={<div className="w-full shrink-0 border-t bg-background/85 backdrop-blur-xl"><div className="mx-auto w-full px-4 pb-[76px] pt-3 sm:px-8 md:pb-4" style={{ maxWidth: 1040 + 64 }}><div className="lg:pr-[340px]">
-        <div className="mb-2 type-footnote font-medium text-foreground/80" data-item-feedback-label>{t("views:item.messageBot")}</div>
-        <Composer draftKey={draftKey(st.workspace?.id, "item", i.id)} handle={itemComposer} placeholder={t("views:item.composer", { id: i.id })} testId="item" onSend={(text, files) => supp(i.id, text, target, files)}
-          queue={i.qs && <QueueStrip sid={i.qs} rows={queued.rest} prefix="补充信息：" composer={itemComposer} note={qNote} starting={qSess?.starting} numbered={false} />}
-          left={<Segmented size="sm" value={targets.includes(target) ? target : "auto"} onChange={setTarget} options={targets.map((x) => [x, targetLabel[x]] as const)} />} />
-      </div></div></div>}
-      sub={<Meta><button type="button" className="inline-flex items-center gap-1 font-mono tabular-nums hover:text-foreground" data-copy-id onClick={async () => { const res = await copyText(i.id); if (!res.ok) { console.warn("item id copy failed", res.error); toast(t("common:action.copyFailed")); return } toast(t("views:item.idCopied", { id: i.id })) }}>{i.id}<CopyIcon className="size-3" /></button><StatePill state={state} /><ProjectChip id={i.project} /><span>{t("views:item.updated", { time: i.up })}</span></Meta>}>
-      {debugOpen && <ItemDebugDialog item={i.id} onClose={() => setDebugOpen(false)} />}
-      <AlertDialog open={confirmDrop} onOpenChange={setConfirmDrop}>
-        <AlertDialogContent size="sm" data-drop-popover>
-          <AlertDialogHeader><AlertDialogTitle>{t("views:item.dropTitle", { id: i.id })}</AlertDialogTitle><AlertDialogDescription>{t("views:item.dropDesc")}</AlertDialogDescription></AlertDialogHeader>
-          <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={() => { actOnItem(i.id, "drop"); setConfirmDrop(false) }} data-drop-confirm>{t("views:item.drop")}</AlertDialogAction></AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-      <AlertDialog open={confirmDel} onOpenChange={setConfirmDel}>
-        <AlertDialogContent>
-          <AlertDialogHeader><AlertDialogTitle>{t("views:item.deleteTitle", { id: i.id })}</AlertDialogTitle><AlertDialogDescription>{t("views:item.deleteDesc", { count: i.ss.length })}</AlertDialogDescription></AlertDialogHeader>
-          <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={() => { go("#/items"); deleteItem(i.id) }}>{t("common:action.delete")}</AlertDialogAction></AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-      <OutDialog item={i.id} outs={i.outs} anns={i.anns} view={preview} setView={setPreview} reviewLabel={t(designReview ? "views:item.reviewDesign" : "views:item.messageBot")}
-        onReview={() => { setPreview(null); window.setTimeout(() => { if (designReview) document.querySelector<HTMLTextAreaElement>("[data-design-feedback]")?.focus(); else itemComposer.current?.focus() }, 250) }} />
-      {i.arch && <div className="mb-8 flex items-center gap-3 rounded-xl bg-muted/60 px-4 py-2.5 type-callout" data-arch-banner><ArchiveIcon className="size-4 text-muted-foreground" /><span className="flex-1">{t("views:item.archived")}</span><Button size="sm" variant="ghost" onClick={() => archive([i.id], false)}>{t("views:item.restore")}</Button></div>}
-      <div className="grid gap-10 lg:grid-cols-[minmax(0,1fr)_300px]">
-        <div className="flex min-w-0 flex-col gap-8">
-          {goal}
-          {/* now: the one state, what keeps it there, and what you can do about it — the only boxed block */}
-          <section className={cn("anim-in", i.waits.length ? "" : compact ? "rounded-xl bg-card p-4 shadow-[var(--lift)]" : "rounded-xl bg-card p-5 shadow-[var(--lift)]")} data-now data-state={state.kind}>
-            <div className={cn("flex flex-wrap gap-x-3 gap-y-3", centered ? "items-center" : "items-start")}>
-              <StateMark state={state} centered={centered} />
-              <div className="min-w-[min(100%,14rem)] flex-1 basis-0">
-                <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                  <h2 className={cn("type-headline", state.kind === "working" && "shimmer shimmer-once")} data-state-title>{t(`views:itemState.${state.kind}`)}</h2>
-                  {sublabel && <span className="type-footnote text-muted-foreground" data-state-sublabel={sublabel}>{t(`views:itemState.${sublabel}`)}</span>}
-                </div>
-                {state.detail && !(i.waits.length > 0 && state.detail === i.waits[0].q) && <p className="mt-1 line-clamp-3 break-words type-callout text-muted-foreground">{clip(state.detail, 360)}</p>}
-                {state.kind === "idle" && <p className="mt-1 type-callout text-muted-foreground">{t("views:itemState.idleHint")}</p>}
-              </div>
-            </div>
-            {(i.dispatch || i.placement) && <DispatchDetails dispatch={i.dispatch} placement={i.placement} unassigned={!i.b} />}
-            {(() => {
-              const seen = new Set<string>()
-              const waits = i.waits.filter((w) => {
-                if (seen.has(w.decision)) return false
-                seen.add(w.decision)
-                return true
-              })
-              const noExec = !i.b ? decideCards(openDecs).filter((c) => {
-                if (seen.has(c.w.decision)) return false
-                if (c.w.subject !== "no_executor") return false
-                const dv = decisionView(c.w.decision)
-                if (!(dv?.question.kind === "key" && dv.question.template.code === "no_executor" && dv.question.template.items.some((it) => it.id === i.id))) return false
-                seen.add(c.w.decision)
-                return true
-              }) : []
-              const hasCards = waits.length > 0 || noExec.length > 0
-              return hasCards ? <div className="mt-5 flex flex-col gap-3">
-                {waits.map((w) => <DecisionCard key={w.decision} i={i} w={w} showItem={false} />)}
-                {noExec.map((c) => <DecisionCard key={c.w.decision} i={c.i} w={c.w} showItem={false} />)}
-              </div> : null
-            })()}
-            {i.rel && <RelNote rel={i.rel} box={i.rel.tone !== "ok"} className="mt-3" onClose={i.rel.tone === "fail" ? () => closeRel(i) : undefined} />}
-            {i.dependencyWait && !!i.deps?.length && <div className="mt-4"><DependencyWaitPanel key={`${i.id}:${i.dependencyWait.cycle}`} item={i.id} wait={i.dependencyWait} /></div>}
-          </section>
-          {/* the conversation: what people said and what came back, under day headings; runs of process lines fold to one line */}
-          <section className="flex flex-col gap-3" data-item-blockers={work.blockers.map((b) => b.kind).join(" ")} data-item-closing-waits={work.waiting.join(" ")}>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <Segmented size="sm" value={dtab} onChange={(v) => { dtab = v; r() }} options={[["动态", t("views:item.tabActivity")], ["产出", t("views:item.tabOutputs")]] as const} />
-            </div>
-            {activityTab && (
-              <div key="activity" className="anim-in flex flex-col" data-worklog>
-                {virtualizeWorklog
-                  ? <VirtualList rows={worklogRows} scroll={scroll} render={renderWorklogRow} estimate={estimateWorklogRow} />
-                  : worklogRows.map((row) => <Fragment key={row.id}>{renderWorklogRow(row)}</Fragment>)}
-              </div>
-            )}
-            {dtab === "产出" && <div key="outputs" className="anim-in"><OutList outs={i.outs} anns={i.anns} open={(o) => setPreview({ o })} /></div>}
-          </section>
-        </div>
-        <aside className="flex min-w-0 flex-col gap-8" data-item-side>
-          {(i.plan || i.rounds.length > 0) && <section data-progress>
-            <h3 className="mb-2 type-label text-tertiary">{t("views:itemState.progress")}</h3>
-            <Plan i={i} />
-          </section>}
-          <section data-details>
-            <h3 className="mb-2 type-label text-tertiary">{t("views:itemState.details")}</h3>
-            <dl className="grid grid-cols-[minmax(64px,max-content)_minmax(0,1fr)] items-start gap-x-3 gap-y-2.5 [&_[data-select]]:-ml-2">
-            <Prop label={t("views:item.propBot")}><Select quiet testId="bot" value={i.b} placeholder={!i.b ? t("manage:dispatch.chooseBot") : undefined} onChange={(k) => reassign(i.id, k)} options={Object.keys(st.bots).filter((k) => st.bots[k].on || k === i.b).map((k) => ({ v: k, l: st.bots[k].main ? <span><BotName k={k} /> · {t("manage:dispatch.coordinator")}</span> : <BotName k={k} /> }))} /></Prop>
-            <div className="col-span-2 flex min-w-0 flex-col gap-1.5">
-              <dt className="type-callout text-muted-foreground">{t("views:item.propSessions")}</dt>
-              <dd className="flex min-w-0 flex-col gap-2">
-                {i.ss.length ? i.ss.map((k) => {
-                  const s = getSession(k)
-                  return (
-                    <div key={k} className="flex min-w-0 flex-col gap-1 rounded-lg border border-border/60 bg-background/60 px-2.5 py-2" data-item-session={k}>
-                      <a href={"#/sessions/" + k} className="flex min-w-0 flex-col gap-1 hover:opacity-85">
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <span className="shrink-0 type-footnote tabular-nums text-tertiary">#{s?.n ?? "—"}</span>
-                          {s?.b && <ActorAvatar actorId={s.b} size={16} />}
-                          <span className="min-w-0 flex-1 truncate type-callout font-medium text-foreground">{s?.b ? botName(s.b) : t("core:unknownBot")}</span>
-                          {s && <Status s={s.st} sess className="shrink-0" />}
-                        </span>
-                        {s && (
-                          <span className="flex min-w-0 items-center gap-1.5 type-footnote text-muted-foreground">
-                            <HarnessMark harness={s.harness ?? s.h} title={s.h} className="size-3.5 shrink-0" />
-                            <span className="min-w-0 truncate">{hm(s)}</span>
-                          </span>
-                        )}
-                      </a>
-                      <details className="type-footnote text-muted-foreground" data-item-session-details>
-                        <summary className="cursor-pointer select-none text-tertiary hover:text-foreground">{t("views:item.sessionTechDetails")}</summary>
-                        <div className="mt-1 flex flex-col gap-1 border-l border-border/60 pl-2">
-                          <SessionPermission id={k} />
-                          {s?.placement && <PlacementWhy value={s.placement} />}
-                          <NativeIdLine k={k} label="ID" />
-                        </div>
-                      </details>
+    <>
+      <dl className="grid grid-cols-[minmax(64px,max-content)_minmax(0,1fr)] items-start gap-x-3 gap-y-2.5 [&_[data-select]]:-ml-2">
+        <Prop label={t("views:item.propBot")}><Select quiet testId="bot" value={i.b} placeholder={!i.b ? t("manage:dispatch.chooseBot") : undefined} onChange={(k) => reassign(i.id, k)} options={Object.keys(st.bots).filter((k) => st.bots[k].on || k === i.b).map((k) => ({ v: k, l: st.bots[k].main ? <span><BotName k={k} /> · {t("manage:dispatch.coordinator")}</span> : <BotName k={k} /> }))} /></Prop>
+        <div className="col-span-2 flex min-w-0 flex-col gap-1.5">
+          <dt className="type-callout text-muted-foreground">{t("views:item.propSessions")}</dt>
+          <dd className="flex min-w-0 flex-col gap-2">
+            {i.ss.length ? i.ss.map((k) => {
+              const s = getSession(k)
+              return (
+                <div key={k} className="flex min-w-0 flex-col gap-1 rounded-lg border border-border/60 bg-background/60 px-2.5 py-2" data-item-session={k}>
+                  <a href={"#/sessions/" + k} onClick={onNavigateSession} className="flex min-w-0 flex-col gap-1 hover:opacity-85">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="shrink-0 type-footnote tabular-nums text-tertiary">#{s?.n ?? "—"}</span>
+                      {s?.b && <ActorAvatar actorId={s.b} size={16} />}
+                      <span className="min-w-0 flex-1 truncate type-callout font-medium text-foreground">{s?.b ? botName(s.b) : t("core:unknownBot")}</span>
+                      {s && <Status s={s.st} sess className="shrink-0" />}
+                    </span>
+                    {s && (
+                      <span className="flex min-w-0 items-center gap-1.5 type-footnote text-muted-foreground">
+                        <HarnessMark harness={s.harness ?? s.h} title={s.h} className="size-3.5 shrink-0" />
+                        <span className="min-w-0 truncate">{hm(s)}</span>
+                      </span>
+                    )}
+                  </a>
+                  <details className="type-footnote text-muted-foreground" data-item-session-details>
+                    <summary className="cursor-pointer select-none text-tertiary hover:text-foreground">{t("views:item.sessionTechDetails")}</summary>
+                    <div className="mt-1 flex flex-col gap-1 border-l border-border/60 pl-2">
+                      <SessionPermission id={k} />
+                      {s?.placement && <PlacementWhy value={s.placement} />}
+                      <NativeIdLine k={k} label="ID" />
                     </div>
-                  )
-                }) : <span className="type-callout text-muted-foreground">{t("common:state.empty")}</span>}
-              </dd>
-            </div>
-            <ItemStatsRows id={i.id} render={(u, time, href) => <><Prop label={t("views:item.propUsage")}><a href={href} className="block pt-1 hover:underline" data-item-usage>{u}</a></Prop><Prop label={t("views:item.propTime")}><a href={href} className="block pt-1 hover:underline" data-item-time>{time}</a></Prop></>} />
-            <Prop label={t("views:item.propProject")}><Select quiet testId="project" value={i.project ?? "none"} onChange={(v) => patchItem(i.id, { project: v === "none" ? null : v })} options={[{ v: "none", l: t("common:state.none") }, ...st.projects.map((p) => ({ v: p.id, l: p.name }))]} />
-              {i.projNext && <div className="type-footnote text-muted-foreground">{t("views:item.projNext")}</div>}</Prop>
-            </dl>
-            <Collapsible className="mt-3">
-              <CollapsibleTrigger className="group/more flex items-center gap-1 type-callout text-muted-foreground hover:text-foreground" data-more-props><ChevronRightIcon className="size-3.5 transition-transform duration-180 group-data-[panel-open]/more:rotate-90" />{t("views:itemState.moreProps")}</CollapsibleTrigger>
-              <CollapsibleContent>
-            <dl className="grid grid-cols-[minmax(64px,max-content)_minmax(0,1fr)] items-start gap-x-3 gap-y-2.5 pt-3 [&_[data-select]]:-ml-2">
+                  </details>
+                </div>
+              )
+            }) : <span className="type-callout text-muted-foreground">{t("common:state.empty")}</span>}
+          </dd>
+        </div>
+        <ItemStatsRows id={i.id} render={(u, time, href) => <><Prop label={t("views:item.propUsage")}><a href={href} className="block pt-1 hover:underline" data-item-usage>{u}</a></Prop><Prop label={t("views:item.propTime")}><a href={href} className="block pt-1 hover:underline" data-item-time>{time}</a></Prop></>} />
+        <Prop label={t("views:item.propProject")}><Select quiet testId="project" value={i.project ?? "none"} onChange={(v) => patchItem(i.id, { project: v === "none" ? null : v })} options={[{ v: "none", l: t("common:state.none") }, ...st.projects.map((p) => ({ v: p.id, l: p.name }))]} />
+          {i.projNext && <div className="type-footnote text-muted-foreground">{t("views:item.projNext")}</div>}</Prop>
+      </dl>
+      <Collapsible className="mt-3">
+        <CollapsibleTrigger className="group/more flex items-center gap-1 type-callout text-muted-foreground hover:text-foreground" data-more-props><ChevronRightIcon className="size-3.5 transition-transform duration-180 group-data-[panel-open]/more:rotate-90" />{t("views:itemState.moreProps")}</CollapsibleTrigger>
+        <CollapsibleContent>
+          <dl className="grid grid-cols-[minmax(64px,max-content)_minmax(0,1fr)] items-start gap-x-3 gap-y-2.5 pt-3 [&_[data-select]]:-ml-2">
             <ItemPeopleProp id={i.id} Prop={Prop} />
             <Prop label={t("views:item.propKind")}><Select quiet testId="kind" value={kindOf(i) ?? ""} onChange={(k) => setKind(i.id, k)} options={kindTags().map((x) => ({ v: x.id, l: <KindTag id={x.id} className="border-0 bg-transparent px-0" /> }))} />{kindOf(i) && tag(kindOf(i)!) && <div className="type-footnote text-muted-foreground">{tagDesc(tag(kindOf(i)!)!)}</div>}</Prop>
             <Prop label={t("views:item.propTags")}><div className="flex flex-col gap-1.5 pt-1" data-item-tags>
@@ -729,14 +463,650 @@ export function ItemView({ id }: { id: string }) {
             {i.branch && <Prop label={t("views:item.propBranch")}><span className="block break-all pt-1 type-code" data-branch>{i.branch}</span></Prop>}
             <Prop label={t("views:item.propSource")}><span className="block pt-1">{i.parent?.item ? <a href={"#/items/" + i.parent.item} className="hover:underline">{t("views:item.forkedFrom", { id: i.parent.item })}</a> : i.src[1] === "chat" ? <a href="#/" className="hover:underline">{t("views:item.fromChat")}</a> : i.src[0]}</span>
               {itemThread(i.id) && <label className="mt-1.5 flex items-center gap-2 pl-0.5 type-footnote text-muted-foreground" data-thread-follow><Switch size="sm" checked={!itemThread(i.id)!.follow} onCheckedChange={(v) => void threadFollow(i.id, !v)} />{t("views:item.noFollow")}</label>}</Prop>
+          </dl>
+        </CollapsibleContent>
+      </Collapsible>
+    </>
+  )
+}
 
-            </dl>
-              </CollapsibleContent>
-            </Collapsible>
-          </section>
-        </aside>
+export function ItemView({ id }: { id: string }) {
+  useShellStore()
+  const t = useT()
+  const desktop = useDesktopLayout(DESKTOP_LG_BREAKPOINT_PX)
+  const scroll = useRef<HTMLDivElement>(null)
+  const itemComposer = useRef<ComposerHandle | null>(null)
+  const [target, setTarget] = useState<"auto" | "steer" | "new">("auto")
+  const [editing, setEditing] = useState(false), [gtxt, setG] = useState("")
+  const [confirmAction, setConfirmAction] = useState<ItemConfirmAction | null>(null)
+  const [confirmDel, setConfirmDel] = useState(false)
+  const [debugOpen, setDebugOpen] = useState(false)
+  const [titleEdit, setTitleEdit] = useState(false)
+  const [hoverDone, setHoverDone] = useState(false)
+  const [cycleGoal, setCycleGoal] = useState("")
+  const [selectedSid, setSelectedSid] = useState<string | null>(null)
+  const [composerRef, setComposerRef] = useState<ComposerRefAttachment | null>(null)
+  const [mobileTab, setMobileTab] = useState<MobileItemTab>("live")
+  const [mobilePropsOpen, setMobilePropsOpen] = useState(false)
+  const [mobilePreview, setMobilePreview] = useState<{ o: Out; focus?: string } | null>(null)
+
+  useEffect(() => {
+    setDebugOpen(false)
+    setConfirmAction(null)
+    setConfirmDel(false)
+    setCycleGoal("")
+    setComposerRef(null)
+    setMobileTab("live")
+    setMobilePropsOpen(false)
+    setMobilePreview(null)
+    setSelectedSid(null)
+  }, [id])
+
+  const i = useItemDetail(id)
+  useNotices(i?.rel?.tone === "fail")
+  const work = useItemState(id)
+  useSessionQueue(i?.qs)
+
+  const wfQuery = useItemWorkflow(i?.id, i?.up, !!i)
+  const wfData = wfQuery.data ?? null
+
+  const hasActiveWorkflow = wfData?.run?.status === "running" || wfData?.run?.status === "paused"
+  const wb = useWorkbenchState({
+    view: "item",
+    itemId: i?.id,
+    hasActiveWorkflow,
+    isBlocked: i?.st === "block",
+  })
+
+  // Query live Git only when the Git tab or a diff tab is actually open and visible.
+  const gitTabVisible = !!i && (desktop ? wb.workbenchOpen && (wb.activeTab === "git" || wb.activeTab.startsWith("diff:")) : mobileTab === "git")
+  const gitQuery = useItemGit(i?.id, i?.up, gitTabVisible)
+  const gitData = gitQuery.data ?? null
+
+  /* the one state the page states: what is happening and whose move it is (item-state.ts) */
+  const rootState = i ? itemState(i, work.running) : null
+  /* queued supplements show on their comments; the strip above the composer keeps only rows no comment claims */
+  const queued = useMemo(
+    () => (i ? queuedComments(i.tl, i.qs, i.q, "补充信息：") : { byComment: new Map<number, never>(), rest: [] }),
+    [i?.tl, i?.qs, i?.q],
+  )
+  /* activity: everything, in order; runs of process lines fold where they are shown */
+  const worklogRows = useMemo<WorklogRow[]>(() => {
+    if (!i) return []
+    const feed = i.tl.map((e, n) => ({ e, n }))
+    const days = byDay(foldProcess(feed, (x) => (x.e[0] === "sys" || x.e[0] === "dispatch") && !queued.byComment.has(x.n)))
+    const out: WorklogRow[] = []
+    days.forEach(([day, gs], dayIndex) => {
+      if (day) out.push({ id: `day:${day}:${dayIndex}`, kind: "day", day, first: dayIndex === 0 })
+      for (const g of gs) {
+        if (Array.isArray(g)) {
+          out.push({ id: `run:${g[0].n}`, kind: "run", items: g })
+        } else {
+          const e = g.e
+          const rowId = e[0] === "sess" ? `sess:${e[1]}` : e[0] === "reply" ? `reply:${e[1].s}:${e[1].turn}` : `row:${g.n}`
+          out.push({ id: rowId, kind: "entry", item: g })
+        }
+      }
+    })
+    return out
+  }, [i?.tl, queued.byComment])
+  const showWorklog = desktop || mobileTab === "live"
+  const virtualizeWorklog = showWorklog && worklogRows.length > WORKLOG_VIRTUALIZE_THRESHOLD
+
+  /* Restore remembered scroll position once when returning from a session view */
+  const restoredForId = useRef<string | null>(null)
+  useEffect(() => {
+    if (!i || restoredForId.current === i.id) return
+    const saved = recallItemScroll(i.id)
+    if (saved == null || saved <= 0) {
+      restoredForId.current = i.id
+      return
+    }
+    let f1 = 0, f2 = 0
+    f1 = requestAnimationFrame(() => {
+      f2 = requestAnimationFrame(() => {
+        if (scroll.current && scroll.current.scrollHeight > scroll.current.clientHeight) {
+          scroll.current.scrollTop = saved
+          restoredForId.current = i.id
+        }
+      })
+    })
+    return () => {
+      cancelAnimationFrame(f1)
+      cancelAnimationFrame(f2)
+    }
+  }, [i?.id, worklogRows.length])
+
+  /* Persist latest scrollTop on unmount so any navigation out (SessionBlock, rail, etc.) restores cleanly */
+  useEffect(() => {
+    const el = scroll.current
+    if (!i || !el) return
+    let lastTop = el.scrollTop
+    const onScroll = () => { lastTop = el.scrollTop }
+    el.addEventListener("scroll", onScroll, { passive: true })
+    return () => {
+      el.removeEventListener("scroll", onScroll)
+      if (lastTop > 0) rememberItemScroll(i.id, lastTop)
+    }
+  }, [i?.id, virtualizeWorklog])
+
+  if (!i) return <Page title={t("views:item.title")} back={["#/items", t("views:items.title")]}><Empty title={t("views:item.notFound")} sub={t("views:item.notFoundSub")} /></Page>
+
+  const designReview = i.waits.find((w) => w.subject === "design_implementation")
+  const dependents = [...new Set([...i.dependents, ...getItems().filter((x) => x.deps?.includes(i.id)).map((x) => x.id)])].flatMap((depId) => getItem(depId) ?? [])
+  const a = active(i)
+  const effectiveSessionId = (selectedSid && i.ss.includes(selectedSid) ? selectedSid : a?.id ?? i.ss.at(-1)) ?? null
+  const targetLabel = { auto: t("views:item.targetAuto"), steer: t("views:item.targetSteer"), new: t("views:item.targetNew") }
+  const targets = (a && a.st === "run" ? ["auto", "steer", "new"] : ["auto", "new"]) as ("auto" | "steer" | "new")[]
+  const qSess = getSession(i.qs ?? "") ?? null
+  const qNote = a ? queueNote(qSess) : t("views:item.queueNewSession")
+  const over = closedSt(i.st)
+  const state = rootState!
+
+  const saveScrollBeforeNav = () => {
+    rememberItemScroll(i.id, scroll.current?.scrollTop ?? 0)
+  }
+  const enterSession = (sid: string) => {
+    saveScrollBeforeNav()
+    go("#/sessions/" + sid)
+  }
+  const openOutput = (o: Out, focus?: string) => {
+    if (desktop) {
+      wb.openOutputTab(o, focus)
+    } else {
+      setMobilePreview({ o, focus })
+    }
+  }
+  const handleReviewOutput = () => {
+    if (desktop) {
+      wb.closeTab(wb.activeTab)
+    } else {
+      setMobilePreview(null)
+      if (designReview) setMobileTab("live")
+    }
+    window.setTimeout(() => {
+      if (designReview) document.querySelector<HTMLTextAreaElement>("[data-design-feedback]")?.focus()
+      else itemComposer.current?.focus()
+    }, REVIEW_CLOSE_FOCUS_DELAY_MS)
+  }
+  const handleAttachRef = (ref: ComposerRefAttachment) => {
+    setComposerRef(ref)
+    if (!desktop) setMobileTab("live")
+    window.setTimeout(() => itemComposer.current?.focus(), COMPOSER_REF_FOCUS_DELAY_MS)
+  }
+  const handleConfirmExecute = async (action: ItemConfirmAction) => {
+    switch (action.kind) {
+      case "pause":
+        await actOnItem(action.itemId, "pause")
+        break
+      case "resume":
+        await actOnItem(action.itemId, "resume")
+        break
+      case "drop":
+        await actOnItem(action.itemId, "drop")
+        break
+      case "done":
+        await markDone(action.itemId)
+        break
+      case "new_cycle": {
+        const ok = await startItemCycle(action.itemId, action.goal)
+        if (ok) setCycleGoal("")
+        break
+      }
+    }
+  }
+
+  const actions = <>
+    {desktop && (
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label={wb.workbenchOpen ? t("views:item.workbench.collapse") : t("views:item.workbench.expand")}
+              data-workbench-toggle
+              onClick={() => wb.setWorkbenchOpen((v) => !v)}
+              className={cn("text-muted-foreground", wb.workbenchOpen && "bg-accent text-foreground")}
+            />
+          }
+        >
+          <PanelRightIcon />
+        </TooltipTrigger>
+        <TooltipContent>{wb.workbenchOpen ? t("views:item.workbench.collapse") : t("views:item.workbench.expand")}</TooltipContent>
+      </Tooltip>
+    )}
+    <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon-sm" aria-label={t("views:item.star")} data-star onClick={() => star(i.id)} className="text-muted-foreground" />}><StarIcon className={cn(i.star && "fill-current text-foreground")} /></TooltipTrigger><TooltipContent>{i.star ? t("views:item.unstar") : t("views:item.star")}</TooltipContent></Tooltip>
+    <DropdownMenu>
+      <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={t("common:action.more")} className="text-muted-foreground" data-item-more />}><MoreHorizontalIcon /></DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-40">
+        <DropdownMenuItem onClick={() => { setG(i.goals[i.goals.length - 1]); setEditing(true) }}>{t("views:item.editGoal")}</DropdownMenuItem>
+        <DropdownMenuItem onClick={() => setTitleEdit(true)}>{t("views:item.rename")}</DropdownMenuItem>
+        <DropdownMenuItem onClick={() => openSheet("graph", { k: id })}>{t("views:item.viewGraph")}</DropdownMenuItem>
+        <DropdownMenuItem onClick={() => setDebugOpen(true)} data-item-debug>{t("views:debug.open")}</DropdownMenuItem>
+        <DropdownMenuItem onClick={() => openSheet("handoff", { item: i.id })} disabled={closedSt(i.st) || !i.ss.length} data-item-handoff><ArrowRightLeftIcon />{t("views:item.handoff")}</DropdownMenuItem>
+        <DropdownMenuItem onClick={() => { const k = i.ss[i.ss.length - 1]; openSheet("fork", { k }) }} disabled={!i.ss.length}>{t("views:item.fork")}</DropdownMenuItem>
+        <DropdownMenuItem onClick={async () => { const res = await copyText(location.href); if (!res.ok) { console.warn("item link copy failed", res.error); toast(t("common:action.copyFailed")); return } toast(t("views:item.linkCopied")) }}><LinkIcon />{t("views:item.copyLink")}</DropdownMenuItem>
+        <DropdownMenuSeparator />
+        {!closedSt(i.st) && <DropdownMenuItem variant="destructive" onClick={() => setConfirmAction({ kind: "drop", itemId: i.id })} data-quick="drop"><BanIcon />{t("views:item.drop")}</DropdownMenuItem>}
+        {closedSt(i.st) && <DropdownMenuItem onClick={() => { archive([i.id], !i.arch); if (!i.arch) return; go("#/items") }} data-archive><ArchiveIcon />{i.arch ? t("views:item.restore") : t("views:item.archive")}</DropdownMenuItem>}
+        {i.arch && <DropdownMenuItem variant="destructive" onClick={() => setConfirmDel(true)} data-delete><TrashIcon />{t("views:item.deleteForever")}</DropdownMenuItem>}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  </>
+
+  const [pl, PI, confirmKind]: readonly [string, typeof PauseIcon, "pause" | "resume" | "new_cycle"] = over
+    ? [t("views:item.reopen"), RotateCcwIcon, "new_cycle"]
+    : i.st === "pause"
+      ? [t("views:item.resume"), PlayIcon, "resume"]
+      : [t("views:item.pause"), PauseIcon, "pause"]
+
+  const quick = (
+    <div className="flex items-center gap-1.5" data-quick-actions>
+      {!over && i.ss.length > 0 && <Button variant="ghost" size="sm" className="text-muted-foreground max-sm:w-8 max-sm:gap-0 max-sm:px-0" aria-label={t("views:item.handoff")} title={t("views:item.handoff")} onClick={() => openSheet("handoff", { item: i.id })} data-quick="handoff"><ArrowRightLeftIcon /><span className="max-sm:sr-only">{t("views:item.handoff")}</span></Button>}
+      <Button
+        variant="ghost"
+        size="sm"
+        className="text-muted-foreground max-sm:w-8 max-sm:gap-0 max-sm:px-0"
+        aria-label={pl}
+        title={pl}
+        disabled={i.st === "prop" || (over && !!i.arch)}
+        onClick={() => setConfirmAction({ kind: confirmKind, itemId: i.id })}
+        data-quick="pause"
+      >
+        <PI />
+        <span className="max-sm:sr-only">{pl}</span>
+      </Button>
+      <Button
+        variant="outline"
+        size="sm"
+        className="max-sm:w-8 max-sm:gap-0 max-sm:px-0"
+        aria-label={t("views:item.markDone")}
+        title={t("views:item.markDone")}
+        disabled={over || !st.owner}
+        onMouseEnter={() => !over && setHoverDone(true)}
+        onMouseLeave={() => setHoverDone(false)}
+        onClick={() => setConfirmAction({ kind: "done", itemId: i.id })}
+        data-quick="done"
+      >
+        <CircleCheckIcon />
+        <span className="max-sm:sr-only">{t("views:item.markDone")}</span>
+      </Button>
+    </div>
+  )
+
+  const goal = (
+    <section data-goal className="-mt-3">
+      {editing ? (
+        <Field><Textarea className="min-h-24 rounded-lg" value={gtxt} onChange={(e) => setG(e.target.value)} data-goal-input autoFocus />
+          <div className="flex flex-wrap items-center gap-2"><Button size="sm" onClick={() => { saveGoal(i.id, gtxt.trim()); setEditing(false) }}>{t("views:item.saveAs", { n: i.goals.length + 1 })}</Button><Button size="sm" variant="ghost" onClick={() => setEditing(false)}>{t("common:action.cancel")}</Button><FieldDescription className="type-footnote">{t("views:item.goalHint")}</FieldDescription></div></Field>
+      ) : (
+        <Collapsible className="group/goal">
+          <GoalText text={i.goals[i.goals.length - 1]} after={i.goals.length > 1 && <CollapsibleContent>
+            <div className="flex flex-col gap-1 pt-2 type-footnote text-muted-foreground" data-goal-history>{i.goals.slice(0, -1).map((g, n) => <div key={n} className="line-clamp-2">{t("views:item.historyRow", { n: n + 1, goal: g })}</div>)}</div></CollapsibleContent>}>
+            <span>{t("views:item.goalVersion", { n: i.goals.length })}</span>
+            {i.goals.length > 1 && <CollapsibleTrigger className="hover:text-foreground">{t("views:item.history")}</CollapsibleTrigger>}
+            <button type="button" className="opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/goal:opacity-100 [@media(hover:none)]:opacity-100" data-edit-goal onClick={() => { setG(i.goals[i.goals.length - 1]); setEditing(true) }}>{t("views:item.edit")}</button>
+          </GoalText>
+        </Collapsible>
+      )}
+    </section>
+  )
+
+  const replies: Reply[] = i.tl.flatMap((e) => e[0] === "reply" && e[1] ? [e[1]] : [])
+  const actorCtx = { me: st.me, members: st.members, bots: st.bots, systemName: t("common:actor.kind.system") }
+  const actorOf = (e: any[]) => resolveActor(
+    typeof e[9] === "string" && e[9] ? e[9] : e[0] === "me" ? "me" : "system",
+    actorCtx,
+  )
+  const timelineDisambig = disambiguateActors([
+    ...st.members.map((m) => { const act = resolveActor(m.user_id, actorCtx); return { key: act.id ?? m.user_id, name: act.name, subtitle: act.subtitle, fallbackId: m.user_id } }),
+    ...i.tl.filter((e) => e[0] === "me" || e[0] === "sys" || e[0] === "dispatch").map((e) => {
+      const act = actorOf(e)
+      return { key: act.id ?? act.name, name: act.name, subtitle: act.subtitle, fallbackId: act.id }
+    }),
+  ])
+  const shownName = (act: ReturnType<typeof actorOf>) => formatActorName(act.name, timelineDisambig.get(act.id ?? act.name), (n, extra) => t("common:actor.disambiguated", { name: n, extra }))
+  const entry = ({ e, n }: { e: any[]; n: number }) => {
+    if (e[0] === "sess") return <SessionBlock key={e[1]} k={e[1]} defaultOpen={false} replies={replies} />
+    if (e[0] === "reply") return <ReplyBlock key={"reply:" + e[1].s + ":" + e[1].turn} r={e[1]} />
+    const actor = actorOf(e)
+    const extra = timelineDisambig.get(actor.id ?? actor.name)
+    const q = e[0] === "me" && queued.byComment.get(n)
+    if (q) return (
+      <div key={n} className="flex items-start gap-2 py-1.5" data-comment><ActorAvatar actor={actor} disambiguator={extra} size={20} className="mt-0.5" />
+        <QueuedComment sid={i.qs!} q={q} prefix="补充信息：" composer={itemComposer} note={qNote} starting={qSess?.starting} at={e[2]} body={(txt) => <div className="type-body"><Markdown text={txt} /></div>} /></div>
+    )
+    const notes = e[0] === "me" && e[7] != null ? i.anns.filter((x) => x.timeline_id === e[7]) : []
+    if (e[0] === "me") return (
+      <div key={n} className="flex items-start gap-2 py-1.5" data-comment><ActorAvatar actor={actor} disambiguator={extra} size={20} className="mt-0.5" />
+        <div className="min-w-0 flex-1">{notes.length ? <div data-comment-notes><div className="type-body">{t("views:item.notes", { count: notes.length })}</div><AnnRefs item={i.id} anns={notes} outs={i.outs} open={(o, ann) => openOutput(o, ann)} /></div>
+          : (e[1] !== "（附件）" || !e[5]?.length) && <div className="type-body"><Markdown text={e[1]} /></div>}<Files files={e[5]} className="my-1" /><div className="type-footnote tabular-nums text-tertiary"><span className="font-medium text-muted-foreground" data-timeline-actor>{shownName(actor)}</span> · {when(e)}{e[3] && getSession(e[3]) ? ` · ${t("views:item.deliveredTo", { n: getSession(e[3])!.n })}` : ""}{e[6] === "thread" && <a href="#/" className="ml-1.5 rounded-md bg-muted px-1.5 hover:text-foreground" data-from-thread>{t("views:item.fromThread")}</a>}</div></div></div>
+    )
+    const sysText = e[0] === "dispatch" ? formatDispatchTimeline(String(e[1] ?? ""), t) : String(e[1] ?? "")
+    return (
+      <div key={n} className="flex items-center gap-2 py-1 type-footnote text-muted-foreground" data-timeline-sys>
+        <ActorAvatar actor={actor} disambiguator={extra} size={18} />
+        {actor.kind !== "system" && <span className="shrink-0 font-medium text-foreground/80" data-timeline-actor>{shownName(actor)}</span>}
+        <span className="min-w-0 truncate" title={sysText}>{clip(sysText, 240)}</span>
+        <span className="shrink-0 tabular-nums text-tertiary">{when(e)}</span>
       </div>
+    )
+  }
+  const renderWorklogRow = (row: WorklogRow) => {
+    if (row.kind === "day") return <h3 className={cn("mb-1 type-label text-tertiary", !row.first && "mt-5")} data-day>{row.day}</h3>
+    if (row.kind === "run") return <ProcessRun count={row.items.length} last={row.items[row.items.length - 1].e} renderChildren={() => row.items.map(entry)} />
+    return entry(row.item)
+  }
+
+  const propertiesNode = <ItemProperties i={i} dependents={dependents} onNavigateSession={saveScrollBeforeNav} />
+  const reviewLabel = t(designReview ? "views:item.reviewDesign" : "views:item.messageBot")
+  const plan = i.plan ?? []
+  const planDone = plan.filter((p) => p[1] === 1).length
+
+  const footerNode = (
+    <div className="w-full shrink-0 border-t bg-background/85 backdrop-blur-xl">
+      <div className="mx-auto w-full max-w-[824px] px-4 pb-[76px] pt-3 sm:px-8 md:pb-4">
+        {over ? (
+          <ClosedItemCycleComposer
+            item={i}
+            goal={cycleGoal}
+            onGoalChange={setCycleGoal}
+            onRequestNewCycle={(goalText) => setConfirmAction({ kind: "new_cycle", itemId: i.id, goal: goalText })}
+          />
+        ) : (
+          <>
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              <span className="type-footnote font-medium text-foreground/80" data-item-feedback-label>
+                {t("views:item.messageBot")}
+              </span>
+              {composerRef && (
+                <span className="inline-flex max-w-full items-center gap-1 rounded-md bg-blue/10 px-2 py-0.5 type-footnote text-blue" data-composer-ref>
+                  <span className="truncate">{t("views:item.workbench.refAttach.label", { title: composerRef.label })}</span>
+                  <button
+                    type="button"
+                    aria-label={t("views:item.workbench.refAttach.clear")}
+                    onClick={() => setComposerRef(null)}
+                    className="cursor-pointer rounded hover:bg-blue/15"
+                  >
+                    <XIcon className="size-3" />
+                  </button>
+                </span>
+              )}
+            </div>
+            <Composer
+              draftKey={draftKey(st.workspace?.id, "item", i.id)}
+              handle={itemComposer}
+              placeholder={t("views:item.composer", { id: i.id })}
+              testId="item"
+              onSend={(text, files) => {
+                const body = composerRef ? `[${composerRef.label}] ${text}`.trim() : text
+                setComposerRef(null)
+                return supp(i.id, body, target, files)
+              }}
+              queue={i.qs && <QueueStrip sid={i.qs} rows={queued.rest} prefix="补充信息：" composer={itemComposer} note={qNote} starting={qSess?.starting} numbered={false} />}
+              left={<Segmented size="sm" value={targets.includes(target) ? target : "auto"} onChange={setTarget} options={targets.map((x) => [x, targetLabel[x]] as const)} />}
+            />
+          </>
+        )}
+      </div>
+    </div>
+  )
+
+  const mobileTabs: { id: MobileItemTab; label: string; icon: ReactNode; badge?: ReactNode }[] = [
+    { id: "live", label: t("views:item.workbench.tabs.live"), icon: <MessageSquareIcon className="size-3.5" /> },
+    { id: "workflow", label: t("views:item.workbench.tabs.workflow"), icon: <WorkflowIcon className="size-3.5" />, badge: hasActiveWorkflow ? <span className="size-1.5 rounded-full bg-blue" /> : undefined },
+    { id: "git", label: t("views:item.workbench.tabs.git"), icon: <GitBranchIcon className="size-3.5" /> },
+    { id: "outputs", label: t("views:item.workbench.tabs.outputs"), icon: <PackageIcon className="size-3.5" />, badge: i.outs.length > 0 ? <span className="font-mono text-[10px] text-tertiary" aria-hidden>{i.outs.length}</span> : undefined },
+    { id: "deps", label: t("views:item.workbench.tabs.deps"), icon: <NetworkIcon className="size-3.5" />, badge: i.st === "block" ? <span className="text-[10px] text-attention" aria-hidden>!</span> : undefined },
+  ]
+
+  const leftPage = (
+    <Page
+      scrollRef={scroll}
+      virtual={virtualizeWorklog}
+      small
+      max={760}
+      center
+      title={titleEdit ? <Input autoFocus defaultValue={i.t} className="h-9 rounded-lg type-title" data-title-input
+          onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== i.t) patchItem(i.id, { t: v }); setTitleEdit(false) }} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); if (e.key === "Escape") setTitleEdit(false) }} />
+        : <span className="cursor-text" onDoubleClick={() => setTitleEdit(true)} data-title>{i.t}</span>}
+      back={["#/items", t("views:items.title")]}
+      actions={actions}
+      toolbar={quick}
+      toolbarTop
+      footer={footerNode}
+      sub={<Meta><button type="button" className="inline-flex items-center gap-1 font-mono tabular-nums hover:text-foreground" data-copy-id onClick={async () => { const res = await copyText(i.id); if (!res.ok) { console.warn("item id copy failed", res.error); toast(t("common:action.copyFailed")); return } toast(t("views:item.idCopied", { id: i.id })) }}>{i.id}<CopyIcon className="size-3" /></button><StatePill state={state} /><ProjectChip id={i.project} /><span>{t("views:item.updated", { time: i.up })}</span></Meta>}
+    >
+      {i.arch && <div className="mb-6 flex items-center gap-3 rounded-xl bg-muted/60 px-4 py-2.5 type-callout" data-arch-banner><ArchiveIcon className="size-4 text-muted-foreground" /><span className="flex-1">{t("views:item.archived")}</span><Button size="sm" variant="ghost" onClick={() => archive([i.id], false)}>{t("views:item.restore")}</Button></div>}
+
+      {/* Mobile-only top metadata chips + 5-tab bar (never buried at page bottom) */}
+      {!desktop && (
+        <div className="mb-5 flex flex-col gap-2.5" data-mobile-item-chrome>
+          <div className="flex flex-wrap items-center gap-1.5 type-footnote text-muted-foreground">
+            {i.b && <span className="inline-flex items-center gap-1 rounded-md bg-muted/70 px-2 py-0.5"><BotName k={i.b} /></span>}
+            {plan.length > 0 && <span className="rounded-md bg-muted/70 px-2 py-0.5 tabular-nums">{t("views:item.muse.planShort", { done: planDone, total: plan.length })}</span>}
+            <button
+              type="button"
+              onClick={() => setMobilePropsOpen(true)}
+              data-mobile-props-chip
+              className="ml-auto inline-flex cursor-pointer items-center gap-1 rounded-md bg-muted/70 px-2 py-0.5 text-foreground/85 hover:bg-accent"
+            >
+              {t("views:item.muse.propsChip")}
+            </button>
+          </div>
+          <Strip watch={mobileTab}>
+            <div className="flex items-center gap-1 border-b border-border/60 pb-2" role="tablist" data-mobile-item-tabs>
+              {mobileTabs.map((tab) => {
+                const on = mobileTab === tab.id
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={on}
+                    aria-label={tab.label}
+                    data-seg={tab.id}
+                    onClick={() => setMobileTab(tab.id)}
+                    className={cn(
+                      "inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 type-footnote transition-colors",
+                      on ? "bg-card font-medium text-foreground shadow-xs ring-1 ring-border/70" : "text-muted-foreground hover:bg-accent/70 hover:text-foreground",
+                    )}
+                  >
+                    {tab.icon}
+                    <span>{tab.label}</span>
+                    {tab.badge}
+                  </button>
+                )
+              })}
+            </div>
+          </Strip>
+        </div>
+      )}
+
+      {showWorklog && (
+        <div className="flex min-w-0 flex-col gap-7">
+          {goal}
+          <MuseItemStage
+            item={i}
+            state={state}
+            selectedSessionId={effectiveSessionId}
+            onSelectSession={setSelectedSid}
+            onEnterSession={enterSession}
+            hoverDone={hoverDone}
+            phone={!desktop}
+          />
+          <section className="flex flex-col gap-3" data-item-blockers={work.blockers.map((b) => b.kind).join(" ")} data-item-closing-waits={work.waiting.join(" ")}>
+            <div className="anim-in flex flex-col" data-worklog>
+              {virtualizeWorklog
+                ? <VirtualList rows={worklogRows} scroll={scroll} render={renderWorklogRow} estimate={estimateWorklogRow} />
+                : worklogRows.map((row) => <Fragment key={row.id}>{renderWorklogRow(row)}</Fragment>)}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {!desktop && mobileTab === "workflow" && (
+        <WorkflowWorkbenchPane run={wfData?.run ?? null} loading={wfQuery.loading} error={wfQuery.error?.message ?? null} onRetry={() => void wfQuery.reload()} />
+      )}
+      {!desktop && mobileTab === "git" && (
+        <GitWorkbenchPane
+          itemId={i.id}
+          git={gitData}
+          loading={gitQuery.loading}
+          error={gitQuery.error?.message ?? null}
+          onRetry={() => void gitQuery.reload()}
+          branchFallback={i.branch ?? undefined}
+          sessionIds={i.ss}
+          onAttachRef={handleAttachRef}
+        />
+      )}
+      {!desktop && mobileTab === "outputs" && (
+        <OutputsWorkbenchPane outs={i.outs} anns={i.anns as RAnnotation[]} onOpenOutput={(o) => setMobilePreview({ o })} />
+      )}
+      {!desktop && mobileTab === "deps" && (
+        <DepsWorkbenchPane item={i} dependents={dependents} />
+      )}
     </Page>
+  )
+
+  return (
+    <div className="flex h-full min-h-0">
+      {/* B1: keep `leftPage` permanently anchored at child index 0 inside one stable ResizablePanelGroup
+          so expanding/collapsing the workbench (manual or automatic) never unmounts `<Page>` or resets scroll. */}
+      <ResizablePanelGroup direction="horizontal" className="h-full min-h-0 flex-1">
+        <ResizablePanel
+          key="stream"
+          id="item-stream"
+          defaultSize={WORKBENCH_STREAM_DEFAULT_PCT}
+          minSize={WORKBENCH_STREAM_MIN_PCT}
+          maxSize={WORKBENCH_STREAM_MAX_PCT}
+          className="min-h-0 min-w-0"
+          style={!desktop || !wb.workbenchOpen ? { flex: "1 1 0px" } : undefined}
+        >
+          {leftPage}
+        </ResizablePanel>
+        {desktop && wb.workbenchOpen ? (
+          <ResizableHandle key="handle" withHandle aria-label={t("views:item.workbench.resizeAria")} />
+        ) : null}
+        <ResizablePanel
+          key="workbench"
+          id="item-workbench"
+          defaultSize={WORKBENCH_PANE_DEFAULT_PCT}
+          minSize={WORKBENCH_PANE_MIN_PCT}
+          maxSize={WORKBENCH_PANE_MAX_PCT}
+          className={cn("min-h-0 min-w-0", !desktop && "hidden")}
+          style={!desktop ? { flex: "0 0 0px" } : !wb.workbenchOpen ? { flex: `0 0 ${SUMMARY_RAIL_WIDTH_PX}px` } : undefined}
+        >
+          {desktop && (
+            wb.workbenchOpen ? (
+              <RightWorkbench
+                view="item"
+                item={i}
+                dependents={dependents}
+                activeSessionId={effectiveSessionId}
+                activeTab={wb.activeTab}
+                onSelectTab={wb.setActiveTab}
+                openTabs={wb.openTabs}
+                onOpenOutputTab={wb.openOutputTab}
+                onOpenDiffTab={wb.openDiffTab}
+                onCloseTab={wb.closeTab}
+                onSelectSession={enterSession}
+                onAttachRef={handleAttachRef}
+                onReviewOutput={handleReviewOutput}
+                reviewLabel={reviewLabel}
+                workflow={wfData}
+                workflowLoading={wfQuery.loading}
+                workflowError={wfQuery.error?.message ?? null}
+                onRetryWorkflow={() => void wfQuery.reload()}
+                git={gitData}
+                gitLoading={gitQuery.loading}
+                gitError={gitQuery.error?.message ?? null}
+                onRetryGit={() => void gitQuery.reload()}
+                propertiesSlot={propertiesNode}
+                onCollapse={() => wb.setWorkbenchOpen(false)}
+              />
+            ) : (
+              <CollapsedSummaryRail
+                item={i}
+                dependents={dependents}
+                workflow={wfData}
+                git={gitData}
+                onExpandToTab={wb.focusPinnedTab}
+                onOpenOutput={(o) => wb.openOutputTab(o)}
+                onOpenDiff={wb.openDiffTab}
+                propertiesSlot={propertiesNode}
+              />
+            )
+          )}
+        </ResizablePanel>
+      </ResizablePanelGroup>
+
+      {debugOpen && <ItemDebugDialog item={i.id} onClose={() => setDebugOpen(false)} />}
+
+      <ItemActionConfirmDialog
+        action={confirmAction}
+        onClose={() => setConfirmAction(null)}
+        onConfirm={handleConfirmExecute}
+      />
+
+      <AlertDialog open={confirmDel} onOpenChange={setConfirmDel}>
+        <AlertDialogContent>
+          <AlertDialogHeader><AlertDialogTitle>{t("views:item.deleteTitle", { id: i.id })}</AlertDialogTitle><AlertDialogDescription>{t("views:item.deleteDesc", { count: i.ss.length })}</AlertDialogDescription></AlertDialogHeader>
+          <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={() => { go("#/items"); deleteItem(i.id) }}>{t("common:action.delete")}</AlertDialogAction></AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Mobile properties & plan bottom Sheet */}
+      {!desktop && (
+        <Sheet open={mobilePropsOpen} onOpenChange={setMobilePropsOpen}>
+          <SheetContent side="bottom" showCloseButton={false} className="max-h-[88dvh] gap-0 overflow-hidden rounded-t-2xl bg-sidebar p-0" data-item-props-sheet>
+            <div className="flex h-12 shrink-0 items-center gap-2 border-b border-sidebar-border px-4">
+              <SheetTitle className="min-w-0 flex-1 truncate type-headline">{t("views:item.muse.propsButton")}</SheetTitle>
+              <Button size="icon-sm" variant="ghost" className="text-muted-foreground" aria-label={t("common:action.close")} onClick={() => setMobilePropsOpen(false)}><XIcon /></Button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[max(2rem,env(safe-area-inset-bottom))] pt-4" data-item-side>
+              {(i.plan || i.rounds.length > 0) && (
+                <section className="mb-6">
+                  <h3 className="mb-2 type-label text-tertiary">{t("views:itemState.progress")}</h3>
+                  <ItemPlanView item={i} />
+                </section>
+              )}
+              <section data-details>
+                <h3 className="mb-2 type-label text-tertiary">{t("views:itemState.details")}</h3>
+                {propertiesNode}
+              </section>
+            </div>
+          </SheetContent>
+        </Sheet>
+      )}
+
+      {/* Mobile output preview bottom Sheet */}
+      {!desktop && (
+        <Sheet open={!!mobilePreview} onOpenChange={(o) => { if (!o) setMobilePreview(null) }}>
+          <SheetContent side="bottom" showCloseButton={false} className="flex max-h-[92dvh] flex-col gap-0 overflow-hidden rounded-t-2xl p-0" data-mobile-output-sheet>
+            <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border/60 px-4">
+              <SheetTitle className="min-w-0 flex-1 truncate type-callout font-medium">{mobilePreview?.o[1] ?? t("views:item.workbench.outputs.previewSheetTitle")}</SheetTitle>
+              <Button size="icon-sm" variant="ghost" className="text-muted-foreground" aria-label={t("common:action.close")} onClick={() => setMobilePreview(null)}><XIcon /></Button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-3">
+              {mobilePreview && (
+                <EmbeddedOutputPreview
+                  item={i.id}
+                  outs={i.outs}
+                  anns={i.anns as RAnnotation[]}
+                  out={mobilePreview.o}
+                  focus={mobilePreview.focus}
+                  onOpenOther={(o, focus) => setMobilePreview({ o, focus })}
+                  onReview={handleReviewOutput}
+                  reviewLabel={reviewLabel}
+                />
+              )}
+            </div>
+          </SheetContent>
+        </Sheet>
+      )}
+    </div>
   )
 }
 

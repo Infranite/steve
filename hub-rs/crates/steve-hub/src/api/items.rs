@@ -1090,6 +1090,235 @@ mod dependency_text_tests {
     }
 }
 
+/// Maximum UTF-8 scalar characters kept in `ItemWorkflowCall.prompt_preview`.
+const ITEM_WORKFLOW_PROMPT_PREVIEW_CHARS: usize = 160;
+
+fn clip_preview(text: &str, max_chars: usize) -> String {
+    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() <= max_chars {
+        return single;
+    }
+    let mut out: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn map_wf_snapshot(snap: steve_core::WfRunSnapshot) -> steve_types::ItemWorkflowRun {
+    use steve_store::workflow_runs as sw;
+    use steve_types as st;
+
+    let status = match snap.run.status {
+        sw::WfRunStatus::Running => st::ItemWorkflowRunStatus::Running,
+        sw::WfRunStatus::Paused => st::ItemWorkflowRunStatus::Paused,
+        sw::WfRunStatus::Completed => st::ItemWorkflowRunStatus::Completed,
+        sw::WfRunStatus::Failed => st::ItemWorkflowRunStatus::Failed,
+        sw::WfRunStatus::Cancelled => st::ItemWorkflowRunStatus::Cancelled,
+        sw::WfRunStatus::Superseded => st::ItemWorkflowRunStatus::Superseded,
+    };
+    let pause_reason = snap.run.pause_reason_code.map(|r| match r {
+        sw::WfPauseReason::ScriptFault => st::ItemWorkflowPauseReason::ScriptFault,
+        sw::WfPauseReason::InfrastructureFault => st::ItemWorkflowPauseReason::InfrastructureFault,
+        sw::WfPauseReason::NonDeterministicReplay => {
+            st::ItemWorkflowPauseReason::NonDeterministicReplay
+        }
+        sw::WfPauseReason::BudgetExhausted => st::ItemWorkflowPauseReason::BudgetExhausted,
+        sw::WfPauseReason::PlacementBlocked => st::ItemWorkflowPauseReason::PlacementBlocked,
+        sw::WfPauseReason::ReviewGateBlocked => st::ItemWorkflowPauseReason::ReviewGateBlocked,
+        sw::WfPauseReason::OwnerPaused => st::ItemWorkflowPauseReason::OwnerPaused,
+        sw::WfPauseReason::CoordinatorPaused => st::ItemWorkflowPauseReason::CoordinatorPaused,
+    });
+    let review_gate = match snap.review_gate {
+        sw::ReviewGateVerdict::NotRequired => st::ItemWorkflowReviewGate::NotRequired,
+        sw::ReviewGateVerdict::Verified { review_call_id } => {
+            st::ItemWorkflowReviewGate::Verified { review_call_id }
+        }
+        sw::ReviewGateVerdict::Blocked { reason } => st::ItemWorkflowReviewGate::Blocked {
+            reason: match reason {
+                sw::ReviewGateFailure::MissingReview => {
+                    st::ItemWorkflowReviewGateFailure::MissingReview
+                }
+                sw::ReviewGateFailure::NotApproved => {
+                    st::ItemWorkflowReviewGateFailure::NotApproved
+                }
+                sw::ReviewGateFailure::SameBotAsWorker { bot_id } => {
+                    st::ItemWorkflowReviewGateFailure::SameBotAsWorker { bot_id }
+                }
+                sw::ReviewGateFailure::StaleReview {
+                    review_dispatched_revision,
+                    latest_work_settled_revision,
+                } => st::ItemWorkflowReviewGateFailure::StaleReview {
+                    review_dispatched_revision,
+                    latest_work_settled_revision,
+                },
+                sw::ReviewGateFailure::ActiveWorkRemaining => {
+                    st::ItemWorkflowReviewGateFailure::ActiveWorkRemaining
+                }
+            },
+        },
+    };
+    let calls = snap
+        .calls
+        .into_iter()
+        .map(|c| st::ItemWorkflowCall {
+            id: c.id,
+            phase: c.phase,
+            title: c.title,
+            prompt_preview: clip_preview(&c.prompt, ITEM_WORKFLOW_PROMPT_PREVIEW_CHARS),
+            occurrence: c.occurrence,
+            is_review: c.is_review,
+            mutex_key: c.mutex_key,
+            status: match c.status {
+                sw::WfCallStatus::Queued => st::ItemWorkflowCallStatus::Queued,
+                sw::WfCallStatus::Dispatched => st::ItemWorkflowCallStatus::Dispatched,
+                sw::WfCallStatus::Completed => st::ItemWorkflowCallStatus::Completed,
+                sw::WfCallStatus::Failed => st::ItemWorkflowCallStatus::Failed,
+                sw::WfCallStatus::Cancelled => st::ItemWorkflowCallStatus::Cancelled,
+            },
+            git_head: c.git_head,
+            settled_at_revision: c.settled_at_revision,
+            created_at: c.created_at,
+            updated_at: c.updated_at,
+        })
+        .collect();
+    let attempts = snap
+        .attempts
+        .into_iter()
+        .map(|a| st::ItemWorkflowAttempt {
+            id: a.id,
+            call_id: a.call_id,
+            attempt_no: a.attempt_no,
+            child_item_id: a.child_item_id,
+            bot_id: a.bot_id,
+            harness: a.harness,
+            model: a.model,
+            status: match a.status {
+                sw::WfAttemptStatus::Blocked => st::ItemWorkflowAttemptStatus::Blocked,
+                sw::WfAttemptStatus::Dispatched => st::ItemWorkflowAttemptStatus::Dispatched,
+                sw::WfAttemptStatus::Closing => st::ItemWorkflowAttemptStatus::Closing,
+                sw::WfAttemptStatus::Succeeded => st::ItemWorkflowAttemptStatus::Succeeded,
+                sw::WfAttemptStatus::Failed => st::ItemWorkflowAttemptStatus::Failed,
+                sw::WfAttemptStatus::Cancelled => st::ItemWorkflowAttemptStatus::Cancelled,
+            },
+            error_code: a.error_code,
+            error_message: a.error_message,
+            created_at: a.created_at,
+            settled_at: a.settled_at,
+        })
+        .collect();
+
+    st::ItemWorkflowRun {
+        id: snap.run.id,
+        parent_item_id: snap.run.parent_item_id,
+        parent_cycle: snap.run.parent_cycle,
+        goal_version: snap.run.goal_version,
+        status,
+        pause_reason,
+        active_script_version: snap.run.active_script_version,
+        run_revision: snap.run.run_revision,
+        single_session_override: snap.run.single_session_override,
+        review_verified_call_id: snap.run.review_verified_call_id,
+        cycle_attempts_used: snap.cycle_attempts_used,
+        cycle_attempts_limit: snap.cycle_attempts_limit,
+        script_versions_used: snap.script_versions_used,
+        script_versions_limit: snap.script_versions_limit,
+        review_gate,
+        decision_id: snap.decision_id,
+        created_at: snap.run.created_at,
+        updated_at: snap.run.updated_at,
+        calls,
+        attempts,
+    }
+}
+
+pub async fn workflow(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path(id): Path<String>,
+) -> Result<axum::Json<steve_types::ItemWorkflowResponse>, ApiError> {
+    let t0 = std::time::Instant::now();
+    own_item(&st, &c.ws, &id).await?;
+    let res = st.domain.item_workflow_snapshot(&id).await;
+    match res {
+        Ok(snap) => {
+            let outcome = if snap.is_some() { "ok" } else { "empty" };
+            metrics::histogram!(
+                "steve_item_workbench_read_seconds",
+                "kind" => "workflow",
+                "outcome" => outcome
+            )
+            .record(t0.elapsed().as_secs_f64());
+            Ok(axum::Json(steve_types::ItemWorkflowResponse {
+                run: snap.map(map_wf_snapshot),
+            }))
+        }
+        Err(e) => {
+            metrics::histogram!(
+                "steve_item_workbench_read_seconds",
+                "kind" => "workflow",
+                "outcome" => "error"
+            )
+            .record(t0.elapsed().as_secs_f64());
+            Err(e.into())
+        }
+    }
+}
+
+pub async fn git(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path(id): Path<String>,
+) -> Result<axum::Json<steve_types::ItemGitResponse>, ApiError> {
+    let t0 = std::time::Instant::now();
+    let (item_id, ws_id) = (id.clone(), c.ws.clone());
+    let meta = st
+        .read(move |r| {
+            let i = own(r.item_get(&item_id)?, &ws_id, Noun::Item)?;
+            let opt = |k: &str| {
+                i.get(k)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            Ok(super::outputs::node::ItemGitMeta {
+                ws: ws_id,
+                branch: opt("branch"),
+                project_id: opt("project_id"),
+                worktree_hint: opt("cwd")
+                    .map(|p| super::outputs::home_tilde(std::path::Path::new(&p))),
+            })
+        })
+        .await?;
+    match super::outputs::node::item_git(&st, &id, meta).await {
+        Ok(resp) => {
+            let outcome = match resp.status {
+                steve_types::ItemGitStatus::Ready => "ok",
+                steve_types::ItemGitStatus::NoWorkspace
+                | steve_types::ItemGitStatus::NoRepo
+                | steve_types::ItemGitStatus::NoBranch => "empty",
+                steve_types::ItemGitStatus::Offline | steve_types::ItemGitStatus::Unavailable => {
+                    "degraded"
+                }
+            };
+            metrics::histogram!(
+                "steve_item_workbench_read_seconds",
+                "kind" => "git",
+                "outcome" => outcome
+            )
+            .record(t0.elapsed().as_secs_f64());
+            Ok(axum::Json(resp))
+        }
+        Err(e) => {
+            metrics::histogram!(
+                "steve_item_workbench_read_seconds",
+                "kind" => "git",
+                "outcome" => "error"
+            )
+            .record(t0.elapsed().as_secs_f64());
+            Err(e)
+        }
+    }
+}
+
 /// Routes mounted behind the shared API login and body-limit layers.
 pub(crate) fn routes() -> axum::Router<super::AppState> {
     use super::*;
@@ -1102,6 +1331,8 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
                 .patch(items::patch_one)
                 .delete(items::delete_one),
         )
+        .route("/items/{id}/workflow", get(items::workflow))
+        .route("/items/{id}/git", get(items::git))
         .route("/items/{id}/actions", post(items::actions))
         .route("/items/{id}/lifecycle", post(items::lifecycle))
         .route(

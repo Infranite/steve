@@ -20,6 +20,7 @@ import { SendRecovery } from "@/channels/send-recovery"
 import { outContext, type ROutContext } from "@/api/channels"
 import { t as tr, useT } from "@/i18n"
 import { FLOW_SUBJECTS, hasOptionIds, isModuleCard, isPeopleDecision, WITH_WORDS, WORDS_OPTIONS } from "@/decision-options"
+import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
 import { botName, channelAnswer, decide, dismiss, FAIL_CHOICE, optionLabel, decideCards, GITHUB_PR_MERGE, actOnItem, SNOOZE_KEYS, snooze, snoozeLabel, st, WT, type Item, type Wait } from "@/store"
 import { permissionCommand, Pill } from "@/ui"
 import { AlarmClockIcon, BanIcon, BellOffIcon, EllipsisIcon, SendIcon } from "lucide-react"
@@ -60,6 +61,7 @@ function TaskLink({ i, w }: { i: Item; w: Wait }) {
 /** the head's own controls: who waits since when, remind me later, withdraw the card or give up the item */
 export function CardTools({ i, w }: { i: Item; w: Wait }) {
   const t = useT(), busy = busyOf(w)
+  const [confirmDrop, setConfirmDrop] = useState<ItemConfirmAction | null>(null)
   return <span className="flex min-w-0 items-center gap-0.5 type-footnote text-muted-foreground">
     <span className="mr-1 max-w-48 truncate max-sm:hidden">{t("core:card.waited", { bot: botName(w.by === "steve" ? "steve" : w.by), since: w.since })}</span>
     {i.id && <DropdownMenu>
@@ -73,9 +75,16 @@ export function CardTools({ i, w }: { i: Item; w: Wait }) {
       <DropdownMenuContent align="end" className="min-w-52">
         {w.subject !== "session_start" && !(w.subject === "mail_draft" && w.options.includes("confirmed_not_sent")) && <DropdownMenuItem disabled={busy} onClick={() => void dismiss(i.id, w.decision)} data-dismiss={i.id}><BellOffIcon />{t(w.subject === "tool_call" ? "core:card.dismissTool" : "core:card.dismiss")}</DropdownMenuItem>}
         {i.id && <><DropdownMenuSeparator />
-        <DropdownMenuItem variant="destructive" disabled={busy} onClick={() => actOnItem(i.id, "drop")} data-drop-item={i.id}><BanIcon />{t("core:card.dropItem")}</DropdownMenuItem></>}
+        <DropdownMenuItem variant="destructive" disabled={busy} onClick={() => setConfirmDrop({ kind: "drop", itemId: i.id })} data-drop-item={i.id}><BanIcon />{t("core:card.dropItem")}</DropdownMenuItem></>}
       </DropdownMenuContent>
     </DropdownMenu>
+    <ItemActionConfirmDialog
+      action={confirmDrop}
+      onClose={() => setConfirmDrop(null)}
+      onConfirm={async (act) => {
+        if (act.kind === "drop") await actOnItem(act.itemId, "drop")
+      }}
+    />
   </span>
 }
 

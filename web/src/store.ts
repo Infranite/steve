@@ -1487,13 +1487,14 @@ export async function handoff(
     return undefined
   }
 }
-export function actOnItem(id: string, action: "pause" | "resume" | "drop") {
-  void itemCall(id, api.itemAction(id, action), t(({ pause: "core:toast.paused", drop: "core:toast.dropped", resume: "core:toast.resumed" } as const)[action]))
+export async function actOnItem(id: string, action: "pause" | "resume" | "drop"): Promise<boolean> {
+  return !!(await itemCall(id, api.itemAction(id, action), t(({ pause: "core:toast.paused", drop: "core:toast.dropped", resume: "core:toast.resumed" } as const)[action])))
 }
-export function startItemCycle(id: string) {
+export async function startItemCycle(id: string, goal?: string): Promise<boolean> {
   const item = itemView(id)
-  if (!item) return
-  void itemCall(id, api.itemLifecycle(id, "new_cycle", item.cycle, item.revision), t("core:toast.reopened"))
+  if (!item) return false
+  const trimmed = goal?.trim() || undefined
+  return !!(await itemCall(id, api.itemLifecycle(id, "new_cycle", item.cycle, item.revision, trimmed), t("core:toast.reopened")))
 }
 export async function markDone(id: string) {
   const item = itemView(id)

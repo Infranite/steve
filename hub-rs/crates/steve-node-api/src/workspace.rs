@@ -132,6 +132,8 @@ pub enum GitRead {
     RemoteTags { remote: String },
     /// The URL `remote` is configured with (`insteadOf` not applied), never with credentials.
     RemoteUrl { remote: String },
+    /// The repository's default branch name (`origin/HEAD`, `init.defaultBranch`, or `main`/`master`).
+    DefaultBranch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +221,11 @@ pub enum GitAnswer {
     RemoteUrl {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
+    },
+    /// The repository's resolved default branch (`trunk`, `main`, `origin/trunk`, …), or `None`.
+    DefaultBranch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
     },
 }
 

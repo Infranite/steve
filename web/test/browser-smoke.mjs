@@ -61,6 +61,7 @@ export const SMOKE = [
   "item-card",
   "item-feed",
   "item-rows",
+  "item-session-ux",
   "item-state",
   "knowledge",
   "local-harness-unify",

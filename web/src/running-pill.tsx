@@ -6,6 +6,7 @@ import { actOnItem, getItems, itemDisplayState, st, useShellSelector, type Item 
  * via itemDisplayState) sorted as the items page sorts it (item-lanes.ts). The trigger shows only running / paused /
  * idle counts so the sidebar Inbox badge stays the sole waiting-on-you counter; clicking opens the full popover. */
 import { RunningNow, type RunningTask } from "@/components/affect/running-now"
+import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
 import { resumable, RUN_ORDER, runStateOf, type RunState } from "@/item-lanes"
 import { permissionQuestion } from "@/permission-question"
 import { useT } from "@/i18n"
@@ -77,16 +78,29 @@ export const useWorkSummary = () => useSyncExternalStore(onWorkViews, workSummar
 export function RunningNowPill({ className, align = "start", quiet = false }: { className?: string; align?: "start" | "end"; quiet?: boolean }) {
   const t = useT()
   const [open, setOpen] = useState(false)
+  const [confirmAction, setConfirmAction] = useState<ItemConfirmAction | null>(null)
   const work = useWorkSummary()
   const bots = useShellSelector(() => st.bots)
   const tasks = useMemo(() => runningTasks(t), [work, bots, t])
   const leave = (h: string) => { setOpen(false); location.hash = h }
   if (quiet && !tasks.length) return null
   return (
-    <RunningNow className={className} tasks={tasks} align={align} hideWaitingTrigger open={open} onOpenChange={setOpen}
-      onPause={(id) => actOnItem(id, "pause")} onResume={(id) => actOnItem(id, "resume")} onOpen={(id) => leave("#/items/" + id)} onOpenAll={() => leave("#/items")}
-      labels={{ title: t("views:runningNow.title"), running: t("views:runningNow.running"), needsYou: t("views:runningNow.needsYou"), needsYouBadge: t("views:runningNow.needsYouBadge"),
-        paused: t("views:runningNow.paused"), pausedCount: t("views:runningNow.pausedCount"), done: t("views:runningNow.done"), pause: t("views:runningNow.pause"), resume: t("views:runningNow.resume"),
-        open: t("views:runningNow.open"), openAll: t("views:runningNow.openAll"), empty: t("views:runningNow.empty"), idle: t("views:runningNow.idle"), stepsOf: t("views:runningNow.stepsOf") }} />
+    <>
+      <RunningNow className={className} tasks={tasks} align={align} hideWaitingTrigger open={open} onOpenChange={setOpen}
+        onPause={(id) => { setOpen(false); setConfirmAction({ kind: "pause", itemId: id }) }}
+        onResume={(id) => { setOpen(false); setConfirmAction({ kind: "resume", itemId: id }) }}
+        onOpen={(id) => leave("#/items/" + id)} onOpenAll={() => leave("#/items")}
+        labels={{ title: t("views:runningNow.title"), running: t("views:runningNow.running"), needsYou: t("views:runningNow.needsYou"), needsYouBadge: t("views:runningNow.needsYouBadge"),
+          paused: t("views:runningNow.paused"), pausedCount: t("views:runningNow.pausedCount"), done: t("views:runningNow.done"), pause: t("views:runningNow.pause"), resume: t("views:runningNow.resume"),
+          open: t("views:runningNow.open"), openAll: t("views:runningNow.openAll"), empty: t("views:runningNow.empty"), idle: t("views:runningNow.idle"), stepsOf: t("views:runningNow.stepsOf") }} />
+      <ItemActionConfirmDialog
+        action={confirmAction}
+        onClose={() => setConfirmAction(null)}
+        onConfirm={async (act) => {
+          if (act.kind === "pause") await actOnItem(act.itemId, "pause")
+          else if (act.kind === "resume") await actOnItem(act.itemId, "resume")
+        }}
+      />
+    </>
   )
 }

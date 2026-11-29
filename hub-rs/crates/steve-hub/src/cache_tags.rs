@@ -40,9 +40,15 @@ pub fn tags(event: &BusEvent) -> Tags {
                 | ConfigEvent::Changeset { .. } => {}
             },
             DomainEvent::Work(event) => match event {
-                WorkEvent::Item { .. }
-                | WorkEvent::Decision { .. }
-                | WorkEvent::Session { .. }
+                WorkEvent::Item { id, .. } => {
+                    tags.push(Tag::of("item", id.as_str()));
+                }
+                WorkEvent::Session { item_id, .. } => {
+                    if let Some(Some(id)) = item_id {
+                        tags.push(Tag::of("item", id.as_str()));
+                    }
+                }
+                WorkEvent::Decision { .. }
                 | WorkEvent::Message { .. }
                 | WorkEvent::WorkflowRun { .. } => {}
             },
@@ -86,6 +92,7 @@ pub(crate) const SPACES: &[(&str, u8)] = &[
     crate::system::CACHE_SPEC,
     crate::api::stats::CACHE_SPEC,
     crate::api::NODE_CACHE_SPEC,
+    crate::api::outputs::node::ITEM_GIT_CACHE_SPEC,
     crate::wire::library_mcp::CACHE_SPECS[0],
     crate::wire::library_mcp::CACHE_SPECS[1],
     steve_github::CACHE_SPACES[0],
@@ -128,12 +135,13 @@ mod tests {
     #[test]
     fn all_spaces_register_from_the_startup_catalogue() {
         validate_spaces(SPACES).unwrap();
-        assert_eq!(SPACES.len(), 8);
+        assert_eq!(SPACES.len(), 9);
         let caches = std::sync::Arc::new(steve_runtime::cache::Caches::new(Default::default()));
         crate::access::register_cache_spaces(&caches);
         crate::system::register_cache_spaces(&caches);
         crate::api::stats::register_cache_spaces(&caches);
         crate::api::register_node_cache_spaces(&caches);
+        crate::api::outputs::node::register_cache_spaces(&caches);
         crate::wire::library_mcp::register_cache_spaces(&caches);
         steve_github::register_cache_spaces_for_test(caches);
         assert!(validate_spaces(&[("same", 1), ("same", 1)]).is_err());

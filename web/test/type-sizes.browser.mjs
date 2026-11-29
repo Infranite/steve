@@ -90,7 +90,7 @@ try {
       assert.equal(await cssVar(page, "--type-scale-meta"), profile.scales.meta)
       assert.equal(await cssVar(page, "--type-scale-code"), profile.scales.code)
       assert.ok(Math.abs(await fontPx(page, "[data-comment] .type-body") - 14 * profile.scales.body) < 0.1, `item body font size matches ${profile.name}`)
-      assert.ok(Math.abs(await fontPx(page, "[data-item-session-details]") - 12 * profile.scales.meta) < 0.1, `item meta font size matches ${profile.name}`)
+      assert.ok(Math.abs(await fontPx(page, "[data-comment] .type-footnote") - 12 * profile.scales.meta) < 0.1, `item meta font size matches ${profile.name}`)
       const overflow = await page.evaluate((vw) => document.documentElement.scrollWidth > vw, width)
       assert.equal(overflow, false, `item page ${profile.name} at ${width}px (${dark ? "dark" : "light"}): no horizontal overflow`)
       await ctx.close()

@@ -307,6 +307,46 @@ impl Git<'_> {
         Ok((stat, patch, truncated))
     }
 
+    /// The repository's default branch name (local branch name when present, else `origin/<name>`),
+    /// resolved deterministically from `origin/HEAD`, `init.defaultBranch`, or `main`/`master`.
+    fn default_branch(&self) -> ApiResult<Option<String>> {
+        let resolve_candidate = |name: &str| -> ApiResult<Option<String>> {
+            let trimmed = name.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                return Ok(None);
+            }
+            if self.commit(&format!("refs/heads/{trimmed}"))?.is_some() {
+                return Ok(Some(trimmed.to_string()));
+            }
+            if self
+                .commit(&format!("refs/remotes/origin/{trimmed}"))?
+                .is_some()
+            {
+                return Ok(Some(format!("origin/{trimmed}")));
+            }
+            Ok(None)
+        };
+        if let Some(sym) =
+            self.may(&["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"])?
+        {
+            let short = sym.strip_prefix("origin/").unwrap_or(&sym);
+            if let Some(found) = resolve_candidate(short)? {
+                return Ok(Some(found));
+            }
+        }
+        if let Some(cfg) = self.may(&["config", "--get", "init.defaultBranch"])?
+            && let Some(found) = resolve_candidate(&cfg)?
+        {
+            return Ok(Some(found));
+        }
+        for fallback in ["main", "master"] {
+            if let Some(found) = resolve_candidate(fallback)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
     fn answer(&self, r: &GitRead) -> ApiResult<(String, GitAnswer)> {
         Ok(match r {
             GitRead::Show {
@@ -382,6 +422,12 @@ impl Git<'_> {
                     .map(|u| no_credentials(&u));
                 (String::new(), GitAnswer::RemoteUrl { url })
             }
+            GitRead::DefaultBranch => (
+                String::new(),
+                GitAnswer::DefaultBranch {
+                    branch: self.default_branch()?,
+                },
+            ),
             GitRead::TrackedIgnored { .. } => {
                 return Err(Error::new(
                     Code::Unsupported,

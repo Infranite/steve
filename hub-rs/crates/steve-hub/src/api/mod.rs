@@ -56,6 +56,8 @@ pub struct Inner {
     pub cfg: Arc<Config>,
     pub caches: Arc<steve_runtime::cache::Caches>,
     pub origins: steve_runtime::cache::Cached<String, bool>,
+    pub(crate) item_git_cache:
+        steve_runtime::cache::Cached<outputs::node::ItemGitCacheKey, steve_types::ItemGitResponse>,
     pub deliveries: Option<crate::deliveries::Service>,
     pub backend: StoreBackend,
     pub domain: Arc<CoreDomain>,
@@ -107,6 +109,7 @@ impl AppState {
     pub fn new(cfg: Arc<Config>, backend: StoreBackend, domain: Arc<CoreDomain>, bus: Bus) -> Self {
         let caches = bus.caches().clone();
         let origins = caches.space(&crate::access::ORIGIN_SPACE);
+        let item_git_cache = caches.space(&outputs::node::ITEM_GIT_SPACE);
         let runtimes = Runtimes::from_reports(cfg.clone(), bus.reports());
         let node_harnesses = node_harnesses::Inventory::new(caches.clone());
         let catalog = crate::catalog::Catalog::of(&cfg);
@@ -123,6 +126,7 @@ impl AppState {
             harness_reports: Default::default(),
             caches,
             origins,
+            item_git_cache,
             dedupe: Default::default(),
             modules: None,
             optional_modules: Default::default(),

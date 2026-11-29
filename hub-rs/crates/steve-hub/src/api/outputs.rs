@@ -20,7 +20,7 @@ use crate::error::BackendError;
 use crate::error::{ApiError, json_response};
 use crate::files::disposition;
 
-mod node;
+pub(crate) mod node;
 
 /// Text shown inline; longer files are cut and say so.
 const TEXT_MAX: usize = 512 * 1024;
@@ -398,7 +398,7 @@ pub(crate) fn locate(o: &Out, sub: Option<&str>) -> Result<Found, String> {
     }
 }
 
-fn home_tilde(p: &FsPath) -> String {
+pub(crate) fn home_tilde(p: &FsPath) -> String {
     let s = p.to_string_lossy().into_owned();
     let home = home_dir().to_string_lossy().into_owned();
     match s.strip_prefix(&home) {

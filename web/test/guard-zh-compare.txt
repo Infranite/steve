@@ -51,10 +51,8 @@ src/version.tsx	"拒绝"	1
 src/view-shared.tsx	"高"	1
 src/views.tsx	"下周一"	1
 src/views.tsx	"中"	1
-src/views.tsx	"产出"	1
 src/views.tsx	"今天 18:00"	1
 src/views.tsx	"低"	1
-src/views.tsx	"动态"	1
 src/views.tsx	"周五"	1
 src/views.tsx	"无"	3
 src/views.tsx	"明天"	1

@@ -7,6 +7,8 @@ import type {
   EffortMode,
   FileAccessReport,
   InstallNodeHarnessResponse,
+  ItemGitResponse,
+  ItemWorkflowResponse,
   MissingCommandDiagnostic,
   NodeHarnessRefreshResponse,
   NodeHarnessReportView,
@@ -416,6 +418,8 @@ export const api = {
   readNotifications: (at?: number) => post<{ seen: number }>("/notifications/read", { at }),
   dismissNotice: (id: string) => post<{ ok: true }>(`/notifications/${encodeURIComponent(id)}/dismiss`, {}),
   item: (id: string, signal?: AbortSignal) => get<RItemDetail>("/items/" + id, signal),
+  itemWorkflow: (id: string, signal?: AbortSignal) => get<ItemWorkflowResponse>(`/items/${encodeURIComponent(id)}/workflow`, signal),
+  itemGit: (id: string, signal?: AbortSignal) => get<ItemGitResponse>(`/items/${encodeURIComponent(id)}/git`, signal),
   outPreview: (id: string, art: string, path?: string) => get<ROutPreview>(`/items/${encodeURIComponent(id)}/artifacts/${encodeURIComponent(art)}/preview${qs({ path })}`),
   delivery: (id: string) => get<Delivery>(`/file-deliveries/${encodeURIComponent(id)}`),
   /** "我的发布": the deliveries this user manages in the current workspace, newest first */
@@ -430,8 +434,8 @@ export const api = {
   /* one send per key: the same key again (a second click, a retry) is answered `again` and sends nothing */
   annSend: (id: string, ids: string[], key: string) => post<{ ok: boolean; again: boolean; pending?: boolean; sent: number; timeline_id?: number | null; warning?: string }>(`/items/${encodeURIComponent(id)}/annotations/send`, { ids, key }),
   newItem: (p: { goal: string; bot?: string; team?: string; project?: string | null; mode?: "start" | "propose"; client_id?: string; required_specialties?: string[] }) => post<{ id: string }>("/items", p),
-  itemLifecycle: (id: string, command: "finish" | "new_cycle", cycle: number, revision: number) =>
-    post(`/items/${id}/lifecycle`, { command, expected_cycle: cycle, expected_revision: revision }),
+  itemLifecycle: (id: string, command: "finish" | "new_cycle", cycle: number, revision: number, goal?: string) =>
+    post(`/items/${id}/lifecycle`, { command, expected_cycle: cycle, expected_revision: revision, ...(goal ? { goal } : {}) }),
   itemAction: (id: string, action: string) => post(`/items/${id}/actions`, { action }), bulk: (ids: string[], op: string) => post<{ n: number }>("/items/bulk", { ids, op }),
   goal: (id: string, text: string) => post(`/items/${id}/goal`, { text }),
   patchItem: (id: string, p: Partial<{ title: string; priority: string; due: string | null; star: boolean; accept_mode: string; project_id: string | null; tags: string[] }>) => patch(`/items/${id}`, p),

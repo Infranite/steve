@@ -78,10 +78,14 @@ const STEVE_APPEARANCE: MascotAppearance = { kind: "steve" }
 function LiveSteveMascot({
   appearance,
   size,
+  cue,
+  listenGlobalCue = true,
   className,
 }: {
   appearance: MascotAppearance
   size: number
+  cue?: HeroCue
+  listenGlobalCue?: boolean
   className?: string
 }) {
   const env = useSyncExternalStore(subscribeEnv, getEnvSnapshot, getServerEnvSnapshot)
@@ -124,10 +128,16 @@ function LiveSteveMascot({
   }, [env.reduced])
 
   useEffect(() => {
+    if (!cue) return
+    ctrlRef.current?.applyCue(cue)
+  }, [cue])
+
+  useEffect(() => {
+    if (!listenGlobalCue) return
     return onCue((c: HeroCue) => {
       ctrlRef.current?.applyCue(c)
     })
-  }, [])
+  }, [listenGlobalCue])
 
   return (
     <span
@@ -164,15 +174,25 @@ export function SteveMascot({
   appearance = STEVE_APPEARANCE,
   size = 24,
   live = false,
+  cue,
+  listenGlobalCue,
   className,
 }: {
   appearance?: MascotAppearance
   size?: number
   live?: boolean
+  cue?: HeroCue
+  listenGlobalCue?: boolean
   className?: string
 }) {
   return live ? (
-    <LiveSteveMascot appearance={appearance} size={size} className={className} />
+    <LiveSteveMascot
+      appearance={appearance}
+      size={size}
+      cue={cue}
+      listenGlobalCue={listenGlobalCue ?? cue === undefined}
+      className={className}
+    />
   ) : (
     <StaticSteveMascot appearance={appearance} size={size} className={className} />
   )
