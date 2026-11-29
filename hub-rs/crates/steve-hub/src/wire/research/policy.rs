@@ -133,7 +133,7 @@ pub struct ResearchOutcome {
     pub model: Option<String>,
     pub session: Option<String>,
     pub answer: String,
-    pub offer: Option<Offer>,
+    pub offers: Vec<Offer>,
     pub turns: u32,
     pub ms: u64,
     pub first_text_ms: Option<u64>,
@@ -224,17 +224,19 @@ pub fn present(
     raw: &str,
     question: &str,
     files_read: &[String],
-) -> (String, Option<Offer>, Vec<Citation>) {
-    let (mut text, mut offer) = answer::split_offer(raw);
+) -> (String, Vec<Offer>, Vec<Citation>) {
+    let (mut text, mut offers) = answer::split_offers(raw);
     match status {
         RunStatus::Stopped => text = answer::with_mark(&text, answer::MARK_STOPPED),
         RunStatus::Budget(_) => {
             text = answer::with_mark(&text, answer::MARK_BUDGET);
-            offer = offer.or_else(|| Some(answer::deeper_offer(question)));
+            if offers.is_empty() {
+                offers.push(answer::deeper_offer(question));
+            }
         }
         RunStatus::Violated(_) => text = answer::with_mark(&text, answer::MARK_VIOLATION),
         _ => {}
     }
     let citations = answer::citations(&text, files_read);
-    (text, offer, citations)
+    (text, offers, citations)
 }

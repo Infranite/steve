@@ -55,6 +55,33 @@ pub(crate) enum AutoDispatchOutcome {
     },
 }
 
+/// Normalize, deduplicate, and validate explicit Node tag requirements for an item.
+pub(crate) fn normalize_node_tags(tags: &[String]) -> Result<Vec<String>> {
+    let mut normalized = Vec::new();
+    for raw in tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tag = steve_store::nodes::tag_of(trimmed).ok_or_else(|| {
+            CoreError::Placement(steve_types::PlacementBlocked {
+                reason: steve_types::PlacementRejection::Tag,
+                rejected: vec![],
+            })
+        })?;
+        if !normalized.contains(&tag) {
+            normalized.push(tag);
+        }
+    }
+    if normalized.len() > crate::gateway::MAX_NODE_TAGS_PER_ITEM {
+        return Err(CoreError::Placement(steve_types::PlacementBlocked {
+            reason: steve_types::PlacementRejection::Tag,
+            rejected: vec![],
+        }));
+    }
+    Ok(normalized)
+}
+
 /// What to create (orchestrator `NewItem`).
 #[derive(Debug, Clone, Default)]
 pub struct CreateItem {
@@ -64,7 +91,7 @@ pub struct CreateItem {
     pub bot: Option<String>,
     pub team: Option<String>,
     pub node: Option<String>,
-    pub node_tag: Option<String>,
+    pub node_tags: Vec<String>,
     pub required_specialties: Vec<String>,
     /// `None`: not given (the bot's default project); `Some(None)`: explicitly no project.
     pub project: Option<Option<String>>,
@@ -1635,18 +1662,9 @@ impl Tx<'_> {
                         })?;
                 }
                 let team = steve_store::bot_dispatch::selected(w, ws, n.team.as_deref())?;
-                let required_nodes = n
-                    .node_tag
-                    .as_deref()
-                    .map(|tag| {
-                        let tag = steve_store::nodes::tag_of(tag).ok_or_else(|| {
-                            CoreError::Placement(steve_types::PlacementBlocked {
-                                reason: steve_types::PlacementRejection::Tag,
-                                rejected: vec![],
-                            })
-                        })?;
-                        Ok::<_, CoreError>(steve_store::nodes::with_tag(w, &tag)?)
-                    })
+                let node_tags = normalize_node_tags(&n.node_tags)?;
+                let required_nodes = (!node_tags.is_empty())
+                    .then(|| steve_store::nodes::with_all_tags(w, &node_tags))
                     .transpose()?;
                 let explicit_bot = n.bot.as_deref().filter(|b| !b.is_empty());
                 if explicit_bot.is_none()
@@ -1769,8 +1787,11 @@ impl Tx<'_> {
                         },
                     )?;
                 }
-                if n.node_tag.is_some() {
-                    steve_store::nodes::set_item_tag(w, &item.id, n.node_tag.as_deref())?;
+                if !node_tags.is_empty() && !steve_store::nodes::set_item_tags(w, &item.id, &node_tags)? {
+                    return Err(CoreError::Placement(steve_types::PlacementBlocked {
+                        reason: steve_types::PlacementRejection::Tag,
+                        rejected: vec![],
+                    }));
                 }
                 if let Some(placement) = &placement {
                     steve_store::bot_dispatch::record(w, ws, &item.id, None, Ok(placement))?;
@@ -2081,16 +2102,9 @@ impl Tx<'_> {
             .filter(|tag| tag.workspace_id == item.workspace_id)
             .map(|tag| tag.name)
             .collect();
-        let required_nodes = steve_store::nodes::item_tag(r, &item.id)?
-            .map(|tag| {
-                let tag = steve_store::nodes::tag_of(&tag).ok_or_else(|| {
-                    CoreError::Placement(steve_types::PlacementBlocked {
-                        reason: steve_types::PlacementRejection::Tag,
-                        rejected: vec![],
-                    })
-                })?;
-                Ok::<_, CoreError>(steve_store::nodes::with_tag(r, &tag)?)
-            })
+        let item_tags = steve_store::nodes::item_tags(r, &item.id)?;
+        let required_nodes = (!item_tags.is_empty())
+            .then(|| steve_store::nodes::with_all_tags(r, &item_tags))
             .transpose()?;
         Ok((team, goal, tags, required_nodes))
     }
@@ -6641,7 +6655,7 @@ impl Tx<'_> {
             files: vec![],
             team: None,
             node: None,
-            node_tag: None,
+            node_tags: vec![],
             required_specialties: vec![],
             ..Default::default()
         })?;

@@ -2,6 +2,7 @@ mod common;
 use common::*;
 use steve_store::StoreError;
 use steve_store::nodes::*;
+use steve_store::testkit::SqliteFixtures;
 
 fn node<'a>(id: &'a str, key: &'a [u8; 32], fp: &'a str) -> NewNode<'a> {
     NewNode {
@@ -156,4 +157,59 @@ fn a_nodes_own_choice_of_owner_context_overrides_the_hub_default() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn multi_tag_node_matching_and_active_session_count() {
+    let t = fresh();
+    let s = &t.store;
+    s.write::<_, StoreError>(|tx| {
+        set_tags(tx, "local", &["linux".into(), "gpu".into()])?;
+        set_tags(tx, "mbp", &["macos".into(), "build".into()])?;
+        set_tags(tx, "mini", &["macos".into(), "gpu".into(), "build".into()])?;
+        assert_eq!(
+            with_all_tags(tx, &["macos".into(), "build".into()])?,
+            vec!["mbp", "mini"]
+        );
+        assert_eq!(
+            with_all_tags(tx, &["gpu".into(), "macos".into()])?,
+            vec!["mini"]
+        );
+        assert!(with_all_tags(tx, &["linux".into(), "macos".into()])?.is_empty());
+
+        // Invalid tag rejects without wiping existing tags.
+        assert!(set_item_tags(
+            tx,
+            "ST-1",
+            &["macos".into(), "build".into()]
+        )?);
+        assert!(!set_item_tags(tx, "ST-1", &["bad tag!".into()])?);
+        assert_eq!(item_tags(tx, "ST-1")?, vec!["build", "macos"]);
+        assert_eq!(item_tag(tx, "ST-1")?.as_deref(), Some("build"));
+        Ok(())
+    })
+    .unwrap();
+
+    // Active sessions on a Node exclude ended sessions and released runtime rows.
+    t.store
+        .fixture_write(|c| {
+            c.execute_batch(
+                r#"INSERT INTO items(id, workspace_id, no, title, bot_id, phase, created, updated)
+                     VALUES ('ST-1', 'default', 1, 'Item', NULL, 'active', 1, 1);
+                   INSERT INTO sessions(id, workspace_id, item_id, no, bot_id, harness, cwd, source, device_id, status, created, updated)
+                     VALUES ('s_open', 'default', 'ST-1', 1, NULL, 'claude-code', '/tmp/1', 'Steve', 'hub', 'idle', 1, 1),
+                            ('s_rel', 'default', 'ST-1', 2, NULL, 'claude-code', '/tmp/2', 'Steve', 'hub', 'idle', 1, 1),
+                            ('s_end', 'default', 'ST-1', 3, NULL, 'claude-code', '/tmp/3', 'Steve', 'hub', 'ended', 1, 1);
+                   INSERT INTO runtime_sessions(session_id, node_id, workspace_ref, node_session_id, config_revision, phase, updated)
+                     VALUES ('s_open', 'mbp', '{}', 's_open', 'r', 'unopened', 1),
+                            ('s_rel', 'mbp', '{}', 's_rel', 'r', 'released', 1),
+                            ('s_end', 'mbp', '{}', 's_end', 'r', 'active', 1);"#,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let active = s
+        .read(|r| steve_store::runtime::active_sessions_on_node(r, "mbp"))
+        .unwrap();
+    assert_eq!(active, 1);
 }

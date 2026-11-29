@@ -467,9 +467,11 @@ impl ThinkTools {
 pub const DISPATCH_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Parsed result of Steve's async Bot-selection Think job.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DispatchChoice {
     pub bot: Option<String>,
+    pub node: Option<String>,
+    pub node_tags: Vec<String>,
     pub why: Option<String>,
 }
 
@@ -482,7 +484,7 @@ pub struct DispatchPromptInput<'a> {
     pub project_name: Option<&'a str>,
     pub team: Option<&'a steve_store::bot_dispatch::Team>,
     pub required_node: Option<&'a str>,
-    pub node_tag: Option<&'a str>,
+    pub node_tags: &'a [String],
     pub required_specialties: &'a [String],
 }
 
@@ -492,7 +494,7 @@ pub fn dispatch_prompt(input: &DispatchPromptInput<'_>) -> String {
         "你是 Steve，这个工作空间的协调者。现在有一个新建事项需要你思考并选出最合适的执行 Bot。\n",
         "1. 先调用只读工具 steve_bots_list 和 steve_nodes_list，查看各 Bot 的角色描述、专长、默认项目、所属 Team、绑定 Node、当前负载与最近成果，以及各 Node 的在线状态、已就绪 harness、权限档位和负载容量。\n",
         "2. 严格遵守下面给出的所有硬性约束（所属 Team、指定 Node、Node 标签、必需专长、项目、权限档位），不得选择主协调者 Bot（main=true）、已停用 Bot、不在 Team 里的 Bot，或所绑定 Node 离线 / harness 不可用的 Bot。\n",
-        "3. 结合任务目标、Bot 定位与当前负载做出真实判断，只输出一行 JSON，不要输出其他解释或 Markdown：\n",
+        "3. 结合任务目标、Bot 定位与当前负载做出真实判断；若未强制指定 Node 且确需指定特定 Node 或标签，可附带可选字段 \"node\" 或 \"node_tags\"，只输出一行 JSON，不要输出其他解释或 Markdown：\n",
         "   {\"bot\":\"<bot_id>\",\"why\":\"<一句话说明为什么选这个 Bot>\"}\n",
         "   如果核实后确实没有任何 Bot 满足条件，输出：{\"bot\":null,\"why\":\"<一句话原因>\"}"
     );
@@ -529,8 +531,8 @@ pub fn dispatch_prompt(input: &DispatchPromptInput<'_>) -> String {
     if let Some(node) = input.required_node {
         lines.push(format!("指定 Node：{node}"));
     }
-    if let Some(tag) = input.node_tag {
-        lines.push(format!("要求 Node 标签：{tag}"));
+    if !input.node_tags.is_empty() {
+        lines.push(format!("要求 Node 标签：{}", input.node_tags.join("、")));
     }
     if !input.required_specialties.is_empty() {
         lines.push(format!(
@@ -541,7 +543,7 @@ pub fn dispatch_prompt(input: &DispatchPromptInput<'_>) -> String {
     with_static(head, &lines.join("\n"))
 }
 
-/// Strictly parse Steve's JSON choice `{"bot": "<id>" | null, "why": "..."}` from Think output.
+/// Strictly parse Steve's JSON choice `{"bot": "<id>" | null, "node"?: "...", "node_tags"?: [...], "why": "..."}` from Think output.
 ///
 /// Requires a JSON object with an explicit `"bot"` key (`null` or non-empty trimmed string).
 /// Missing `"bot"`, empty strings, or wrong field types return `None` so callers fail honestly
@@ -561,6 +563,50 @@ pub fn parse_dispatch_choice(text: &str) -> Option<DispatchChoice> {
             }
             _ => return None,
         };
+        let node = match obj.get("node") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                Some(trimmed.to_owned())
+            }
+            Some(_) => return None,
+        };
+        let mut node_tags = Vec::new();
+        match obj.get("node_tags") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for item in items {
+                    let Value::String(raw) = item else {
+                        return None;
+                    };
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && !node_tags.iter().any(|t| t == trimmed) {
+                        node_tags.push(trimmed.to_owned());
+                    }
+                    if node_tags.len() >= MAX_NODE_TAGS_PER_ITEM {
+                        break;
+                    }
+                }
+            }
+            Some(_) => return None,
+        }
+        if node_tags.is_empty()
+            && let Some(raw) = obj.get("node_tag")
+        {
+            match raw {
+                Value::Null => {}
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        node_tags.push(trimmed.to_owned());
+                    }
+                }
+                _ => return None,
+            }
+        }
         let why = match obj.get("why") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => {
@@ -569,7 +615,12 @@ pub fn parse_dispatch_choice(text: &str) -> Option<DispatchChoice> {
             }
             Some(_) => return None,
         };
-        Some(DispatchChoice { bot, why })
+        Some(DispatchChoice {
+            bot,
+            node,
+            node_tags,
+            why,
+        })
     }
 
     let trimmed = text.trim();
@@ -1002,14 +1053,30 @@ pub struct NewTag {
 pub const MAX_OFFER_TITLE_CHARS: usize = 40;
 /// Maximum characters kept for Steve's one-sentence OFFER bot-selection rationale.
 pub const MAX_OFFER_WHY_CHARS: usize = 200;
+/// Maximum number of decomposed OFFER cards accepted in a single Steve reply.
+pub const MAX_OFFERS_PER_REPLY: usize = 12;
+/// Maximum number of required Node tags stored or parsed on one item or OFFER.
+pub const MAX_NODE_TAGS_PER_ITEM: usize = 8;
+/// Maximum characters kept for a symbolic sibling OFFER dependency key.
+pub const MAX_OFFER_KEY_CHARS: usize = 32;
 
 /// Work an answer or research run leads to; the user decides whether it becomes an item.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Offer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub title: String,
     pub goal: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
@@ -1019,8 +1086,7 @@ impl Offer {
         Self {
             title: title.into(),
             goal: goal.into(),
-            bot: None,
-            why: None,
+            ..Default::default()
         }
     }
 }
@@ -1035,7 +1101,7 @@ pub struct Route {
     /// a subset of [`SIGNALS`]
     pub signals: Vec<String>,
     /// work to offer after an answer or research
-    pub offer: Option<Offer>,
+    pub offers: Vec<Offer>,
     /// the item a supplement, status or reroute is about (checked to be of this workspace)
     pub item: Option<String>,
     /// choices of an `ask`
@@ -1063,7 +1129,7 @@ impl Default for Route {
             kind: "answer".into(),
             confidence: 0.5,
             signals: vec![],
-            offer: None,
+            offers: vec![],
             item: None,
             options: vec![],
             title: String::new(),
@@ -1321,7 +1387,8 @@ pub fn strip_tag_note(reply: &str) -> String {
     TAG_NOTE.replace_all(reply, "").trim().to_string()
 }
 
-/// An `{title, goal, bot?, why?}` object as an [`Offer`]; `None` without a title.
+/// An `{title, goal, bot?, node?, node_tags?, project?, deps?, key?, why?}` object as an [`Offer`];
+/// `None` without a title.
 pub fn offer_of(o: &Value) -> Option<Offer> {
     if !o.is_object() {
         return None;
@@ -1335,12 +1402,69 @@ pub fn offer_of(o: &Value) -> Option<Offer> {
         Some(g) if !g.trim().is_empty() => g.trim().to_string(),
         _ => title.to_string(),
     };
+    let key = o
+        .get("key")
+        .or_else(|| o.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| js_head(s, MAX_OFFER_KEY_CHARS).to_string());
     let bot = o
         .get("bot")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let node = o
+        .get("node")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut node_tags = Vec::new();
+    if let Some(arr) = o.get("node_tags").and_then(Value::as_array) {
+        for raw in arr.iter().filter_map(Value::as_str) {
+            if let Some(tag) = steve_store::nodes::tag_of(raw)
+                && !node_tags.contains(&tag)
+            {
+                node_tags.push(tag);
+                if node_tags.len() >= MAX_NODE_TAGS_PER_ITEM {
+                    break;
+                }
+            }
+        }
+    }
+    if node_tags.is_empty()
+        && let Some(raw) = o.get("node_tag").and_then(Value::as_str)
+        && let Some(tag) = steve_store::nodes::tag_of(raw)
+    {
+        node_tags.push(tag);
+    }
+    let project = match o.get("project") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                Some(Some(trimmed.to_owned()))
+            }
+        }
+        Some(_) => None,
+    };
+    let mut deps = Vec::new();
+    if let Some(arr) = o.get("deps").and_then(Value::as_array) {
+        for raw in arr.iter().filter_map(Value::as_str) {
+            let trimmed = js_head(raw.trim(), MAX_OFFER_KEY_CHARS).trim().to_string();
+            if !trimmed.is_empty() && !deps.contains(&trimmed) {
+                deps.push(trimmed);
+                if deps.len() >= MAX_OFFERS_PER_REPLY {
+                    break;
+                }
+            }
+        }
+    }
     let why = o
         .get("why")
         .and_then(Value::as_str)
@@ -1348,32 +1472,55 @@ pub fn offer_of(o: &Value) -> Option<Offer> {
         .filter(|s| !s.is_empty())
         .map(|s| js_head(s, MAX_OFFER_WHY_CHARS).to_string());
     Some(Offer {
+        key,
         title: js_head(title, MAX_OFFER_TITLE_CHARS).to_string(),
         goal,
         bot,
+        node,
+        node_tags,
+        project,
+        deps,
         why,
     })
 }
 
-/// Lift standalone `OFFER: {…}` JSON lines from an answer, returning the cleaned text and the
-/// last valid [`Offer`]. Non-JSON lines and inline mentions of `OFFER:` stay untouched.
-pub fn split_offer(text: &str) -> (String, Option<Offer>) {
-    let mut offer = None;
+/// Extract zero or more valid [`Offer`] entries from a JSON object or JSON array.
+pub fn offers_of(v: &Value) -> Vec<Offer> {
+    match v {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(offer_of)
+            .take(MAX_OFFERS_PER_REPLY)
+            .collect(),
+        Value::Object(_) => offer_of(v).into_iter().collect(),
+        _ => vec![],
+    }
+}
+
+/// Lift standalone `OFFER: {…}` or `OFFER: [{…}, …]` JSON lines from an answer, returning the
+/// cleaned text and every parsed [`Offer`] in order (up to [`MAX_OFFERS_PER_REPLY`]).
+/// Non-JSON lines and inline mentions of `OFFER:` stay untouched.
+pub fn split_offers(text: &str) -> (String, Vec<Offer>) {
+    let mut offers = Vec::new();
     let mut kept: Vec<&str> = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("OFFER:")
-            && let Some(parsed) = serde_json::from_str::<Value>(rest.trim())
-                .ok()
-                .as_ref()
-                .and_then(offer_of)
+            && let Ok(val) = serde_json::from_str::<Value>(rest.trim())
         {
-            offer = Some(parsed);
-            continue;
+            let parsed = offers_of(&val);
+            if !parsed.is_empty() {
+                for offer in parsed {
+                    if offers.len() < MAX_OFFERS_PER_REPLY {
+                        offers.push(offer);
+                    }
+                }
+                continue;
+            }
         }
         kept.push(line);
     }
-    (kept.join("\n").trim_end().to_string(), offer)
+    (kept.join("\n").trim_end().to_string(), offers)
 }
 
 /// Validate a router reply against what exists; `None` when it is unusable (the caller falls back).
@@ -1444,7 +1591,10 @@ fn parse_route_value(c: &RouteCtx, text: &str, r: &Value, promote: bool) -> Opti
         }
         _ => vec![],
     };
-    let offer = r.get("offer").and_then(offer_of);
+    let mut offers = r.get("offers").map(offers_of).unwrap_or_default();
+    if offers.is_empty() {
+        offers = r.get("offer").map(offers_of).unwrap_or_default();
+    }
     let options = match r.get("options") {
         Some(Value::Array(a)) => a
             .iter()
@@ -1460,7 +1610,7 @@ fn parse_route_value(c: &RouteCtx, text: &str, r: &Value, promote: bool) -> Opti
         kind: kind.into(),
         confidence,
         signals,
-        offer,
+        offers,
         item,
         options,
         title: js_head(&s_or("title"), 40).into(),
@@ -1699,7 +1849,7 @@ pub fn answer_prompt(
     // the bot and the reply format are the cached head; module context and the conversation change
     with_static(
         &format!(
-            "You are {}, the user's assistant. {} {}\nAnswer in the user's language, briefly. You answer in the conversation: you don't change anything, change settings or start work from this reply, so never claim you did. Steve can change its own settings when the user says the change itself in the conversation (e.g. “把免打扰改成 22:00 – 09:00”, “停用写作 Bot”, “加一个验收 Bot”): for supported settings, it drafts a card the user applies and can undo. Workspace permissions are changed only by the workspace owner in Settings or More; they cannot be set from chat. Asked whether or how settings can be changed, say so and give an example sentence; never claim it is impossible. When the user asks for a change or reports a problem, give a concrete plan right away; never ask whether to plan here or make it an item. If the answer leads to a change worth making, put it in \"offer\" (the user can make it a tracked item with one click); otherwise leave offer null.\n{}\nReply with ONLY one JSON object: {{\"thought\":\"2-4 short sentences in the user's language: what the user is asking and how you approach the answer\",\"answer\":\"the answer itself (markdown allowed)\",\"offer\":{{\"title\":\"<= 24 chars\",\"goal\":\"the work, self-contained\"}} or null}}",
+            "You are {}, the user's assistant. {} {}\nAnswer in the user's language, briefly. You answer in the conversation: you don't change anything, change settings or start work from this reply, so never claim you did. Steve can change its own settings when the user says the change itself in the conversation (e.g. “把免打扰改成 22:00 – 09:00”, “停用写作 Bot”, “加一个验收 Bot”): for supported settings, it drafts a card the user applies and can undo. Workspace permissions are changed only by the workspace owner in Settings or More; they cannot be set from chat. Asked whether or how settings can be changed, say so and give an example sentence; never claim it is impossible. When the user asks for a change or reports a problem, give a concrete plan right away; never ask whether to plan here or make it an item. If the answer leads to tracked changes worth making (single task or decomposed into multiple coordinated sub-tasks), put them in \"offers\" as an array of offer objects (or leave \"offers\" null / [] when no work should be created). Each offer object accepts: title (<= 24 chars), goal (self-contained), and optional key (for sibling deps), bot, node (leave unset unless pinned), node_tags ([\"...\"]), project (set null when targeting a remote Node because Hub-local projects only run locally), deps ([\"earlier_key\"]), and why.\n{}\nReply with ONLY one JSON object: {{\"thought\":\"2-4 short sentences in the user's language: what the user is asking and how you approach the answer\",\"answer\":\"the answer itself (markdown allowed)\",\"offers\":[{{\"key\":\"1\",\"title\":\"<= 24 chars\",\"goal\":\"the work, self-contained\"}}] or null}}",
             main.name,
             main.persona,
             main.rules,
@@ -1718,7 +1868,7 @@ pub struct Answer {
     pub text: String,
     pub thought: String,
     /// work the answer leads to
-    pub offer: Option<Offer>,
+    pub offers: Vec<Offer>,
     pub model: Option<String>,
     pub failed: bool,
     /// It failed because the question needs tools the answer does not have ([`steve_modules::gateway::GatewayError::NeedsTools`]).
@@ -1783,27 +1933,39 @@ pub async fn answer(
                         None | Some(Value::Null) => String::new(),
                         Some(v) => js_head(jstr(v).trim(), 1200).to_string(),
                     };
-                    let (text, line) = split_offer(a.trim());
-                    let offer = r
+                    let (text, line_offers) = split_offers(a.trim());
+                    let mut json_offers = r
                         .as_ref()
-                        .and_then(|r| r.get("offer"))
-                        .and_then(offer_of)
-                        .or(line);
+                        .and_then(|r| r.get("offers"))
+                        .map(offers_of)
+                        .unwrap_or_default();
+                    if json_offers.is_empty() {
+                        json_offers = r
+                            .as_ref()
+                            .and_then(|r| r.get("offer"))
+                            .map(offers_of)
+                            .unwrap_or_default();
+                    }
+                    let offers = if !json_offers.is_empty() {
+                        json_offers
+                    } else {
+                        line_offers
+                    };
                     Answer {
                         text,
                         thought,
-                        offer,
+                        offers,
                         model: Some(model),
                         failed: false,
                         needs_tools: false,
                     }
                 }
                 None => {
-                    let (text, offer) = split_offer(raw.trim());
+                    let (text, offers) = split_offers(raw.trim());
                     Answer {
                         text,
                         thought: String::new(),
-                        offer,
+                        offers,
                         model: Some(model),
                         failed: false,
                         needs_tools: false,
@@ -1814,7 +1976,7 @@ pub async fn answer(
         Err(CoreError::Gateway(GatewayError::LocalNodeUpdating)) => Answer {
             text: steve_i18n::t!("core.node.local_updating"),
             thought: String::new(),
-            offer: None,
+            offers: vec![],
             model: None,
             failed: true,
             needs_tools: false,
@@ -1822,7 +1984,7 @@ pub async fn answer(
         Err(e) => Answer {
             text: format!("（回答失败：{}）", js_head(&e.to_string(), 80)),
             thought: String::new(),
-            offer: None,
+            offers: vec![],
             model: None,
             failed: true,
             needs_tools: gateway_error(e).can_handoff(),
@@ -2616,7 +2778,7 @@ mod tests {
         assert_eq!(r.kind, "research");
         assert_eq!(r.confidence, 0.82);
         assert_eq!(r.signals, vec!["question", "lookup"]);
-        assert_eq!(r.offer, Some(Offer::new("修评论渲染", "修评论渲染")));
+        assert_eq!(r.offers, vec![Offer::new("修评论渲染", "修评论渲染")]);
         let r = parse_route(&c, "x", r#"{"kind":"answer"}"#, false).unwrap();
         assert_eq!((r.kind.as_str(), r.confidence), ("answer", 0.5));
         let r = parse_route(
@@ -2678,18 +2840,38 @@ mod tests {
 
     #[test]
     fn an_offer_line_is_taken_off_the_answer() {
-        let (t, o) = split_offer(
+        let (t, offers) = split_offers(
             "结论在前。\n\n细节。\nOFFER: {\"title\":\"修评论\",\"goal\":\"让评论支持 markdown\",\"bot\":\"dev\",\"why\":\"熟悉前端渲染\"}\n",
         );
         assert_eq!(t, "结论在前。\n\n细节。");
-        let o = o.unwrap();
+        assert_eq!(offers.len(), 1);
+        let o = &offers[0];
         assert_eq!(o.goal, "让评论支持 markdown");
         assert_eq!(o.bot.as_deref(), Some("dev"));
         assert_eq!(o.why.as_deref(), Some("熟悉前端渲染"));
-        let (t, o) = split_offer("说到 OFFER: 这个词");
-        assert_eq!((t.as_str(), o), ("说到 OFFER: 这个词", None));
-        let (t, o) = split_offer("答\nOFFER: 不是 JSON");
-        assert_eq!((t.as_str(), o), ("答\nOFFER: 不是 JSON", None));
+
+        // Multi-line OFFERs and JSON arrays preserve order, tags, project override, and sibling deps.
+        let (t2, multi) = split_offers(
+            "拆解如下：\nOFFER: {\"key\":\"api\",\"title\":\"后端接口\",\"goal\":\"写 API\",\"node_tags\":[\"Linux\",\"gpu\"],\"project\":null}\nOFFER: [{\"key\":\"ui\",\"title\":\"前端页面\",\"goal\":\"写 UI\",\"node\":\"macbook\",\"deps\":[\"api\"]}]\n",
+        );
+        assert_eq!(t2, "拆解如下：");
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].key.as_deref(), Some("api"));
+        assert_eq!(multi[0].node_tags, vec!["linux", "gpu"]);
+        assert_eq!(multi[0].project, Some(None));
+        assert_eq!(multi[1].node.as_deref(), Some("macbook"));
+        assert_eq!(multi[1].deps, vec!["api"]);
+
+        let (t, offers) = split_offers("说到 OFFER: 这个词");
+        assert_eq!(
+            (t.as_str(), offers.is_empty()),
+            ("说到 OFFER: 这个词", true)
+        );
+        let (t, offers) = split_offers("答\nOFFER: 不是 JSON");
+        assert_eq!(
+            (t.as_str(), offers.is_empty()),
+            ("答\nOFFER: 不是 JSON", true)
+        );
     }
 
     #[test]
@@ -2839,6 +3021,18 @@ mod tests {
             Some(DispatchChoice {
                 bot: Some("dev".into()),
                 why: Some("owns migrations".into()),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            parse_dispatch_choice(
+                r#"{"bot":"dev","node":"mini","node_tags":["macos","fast"],"why":"fit"}"#
+            ),
+            Some(DispatchChoice {
+                bot: Some("dev".into()),
+                node: Some("mini".into()),
+                node_tags: vec!["macos".into(), "fast".into()],
+                why: Some("fit".into()),
             })
         );
         assert_eq!(
@@ -2846,6 +3040,7 @@ mod tests {
             Some(DispatchChoice {
                 bot: None,
                 why: Some("all bots busy".into()),
+                ..Default::default()
             })
         );
         assert_eq!(
@@ -2855,6 +3050,7 @@ mod tests {
             Some(DispatchChoice {
                 bot: Some("dev".into()),
                 why: Some("fit".into()),
+                ..Default::default()
             })
         );
         for invalid in [
@@ -2865,6 +3061,8 @@ mod tests {
             r#"{"bot":"   "}"#,
             r#"{"bot":123}"#,
             r#"{"bot":"dev","why":123}"#,
+            r#"{"bot":"dev","node":42}"#,
+            r#"{"bot":"dev","node_tags":"bad"}"#,
             r#"Some prose ending in {"foo":"bar"}"#,
         ] {
             assert_eq!(
@@ -2892,6 +3090,7 @@ mod tests {
                 },
             ],
         };
+        let node_tags = vec!["macos".into(), "build".into()];
         let prompt = dispatch_prompt(&DispatchPromptInput {
             title: "Add index".into(),
             goal: "Add sqlite index".into(),
@@ -2900,11 +3099,12 @@ mod tests {
             project_name: None,
             team: Some(&team),
             required_node: None,
-            node_tag: None,
+            node_tags: &node_tags,
             required_specialties: &[],
         });
         assert!(prompt.contains("dev (nodes: local, node_b)"), "{prompt}");
         assert!(prompt.contains("blocked (nodes: none)"), "{prompt}");
         assert!(prompt.contains("review"), "{prompt}");
+        assert!(prompt.contains("要求 Node 标签：macos、build"), "{prompt}");
     }
 }

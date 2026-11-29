@@ -296,7 +296,7 @@ async fn work_from_a_chat_becomes_an_item_only_when_the_host_allows_it() {
     let ms = settle(&k, SPACE, 2).await;
     assert_eq!(k.db().items(WS).unwrap().len(), before);
     assert_eq!(ms[1].item_id, None);
-    assert_eq!(ms[1].meta["offer"]["title"], "修告警脚本");
+    assert_eq!(ms[1].meta["offers"][0]["title"], "修告警脚本");
     assert_eq!(ms[1].meta["steps"]["route"]["guard"], "guest");
 
     // an internal space: the item is made, its origin and announcement are in this conversation

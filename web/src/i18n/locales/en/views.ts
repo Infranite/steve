@@ -239,6 +239,7 @@ export default {
     goal: "What to do",
     goalPlaceholder: "e.g. Make the model list in Settings collapsible",
     bot: "Assign to",
+    node: "Execution Node",
     project: "Project",
     auto: "Let Steve decide",
     noProject: "No project",

@@ -16,7 +16,7 @@ mod reroute;
 pub mod research;
 
 pub use a2ui::{A2uiActed, A2uiAction};
-pub use offer::Handled;
+pub use offer::{Handled, OfferAction, OfferBatchItem, OfferOverride};
 pub use reroute::RerouteTo;
 pub use research::{
     RESUME_WINDOW, ResearchOutcome, ResearchRequest, ResearchSink, Researcher, ResumeFrom, RunEnd,
@@ -913,10 +913,10 @@ impl Core {
             .store()
             .store()
             .read(|r| -> steve_store::Result<Option<String>> {
-                if let Some(d) = thread::dispatch_by_origin(r, ws, origin, "create_item")? {
+                if let Some(d) = thread::applied_dispatch_by_origin(r, ws, origin, "create_item")? {
                     return Ok(Some(d.id));
                 }
-                if let Some(d) = thread::dispatch_by_origin(r, ws, origin, "append_item")? {
+                if let Some(d) = thread::applied_dispatch_by_origin(r, ws, origin, "append_item")? {
                     return Ok(Some(d.id));
                 }
                 if let Some(iid) = item_id
@@ -1274,9 +1274,14 @@ impl Core {
             .map(|m| {
                 let offer = m
                     .meta
-                    .get("offer")
-                    .filter(|o| o["state"] == "open")
-                    .map(|o| format!("\n（提议：{}）", gateway::jstr(&o["goal"])))
+                    .get("offers")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|o| o["state"] == "open")
+                            .map(|o| format!("\n（提议：{}）", gateway::jstr(&o["goal"])))
+                            .collect::<String>()
+                    })
                     .unwrap_or_default();
                 let files = m
                     .meta

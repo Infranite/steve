@@ -129,8 +129,8 @@ async fn a1_a_question_is_researched_in_the_conversation() {
     assert_eq!(a.meta["chat"], A1, "the answer can be made an item");
     assert_eq!(a.meta["origin"], json!(mid));
     /* rule 4 keeps what the model wanted as an offer */
-    assert_eq!(a.meta["offer"]["title"], "讲解知识系统");
-    assert_eq!(a.meta["offer"]["state"], "open");
+    assert_eq!(a.meta["offers"][0]["title"], "讲解知识系统");
+    assert_eq!(a.meta["offers"][0]["state"], "open");
     /* drafts went out before the reply was stored */
     let ev = k.events.lock().unwrap().clone();
     let stored = ev
@@ -208,7 +208,7 @@ async fn a1_a_question_is_researched_in_the_conversation() {
     assert_eq!(l.route_override, None);
     assert_eq!(l.route_outcome.as_deref(), Some("offer_taken"));
     assert_eq!(
-        k.db().message(&a.id).unwrap().unwrap().meta["offer"]["state"],
+        k.db().message(&a.id).unwrap().unwrap().meta["offers"][0]["state"],
         "taken"
     );
     let ti = k
@@ -238,7 +238,7 @@ async fn a4b_making_an_answer_an_item_is_a_correction_with_the_answer_as_context
     });
     let mid = k.core.say(WS, A1, &[]).unwrap();
     let ms = settle(&k, 2).await;
-    assert!(ms[1].meta.get("offer").is_none());
+    assert!(ms[1].meta.get("offers").is_none());
     let item = k.core.promote(WS, &ms[1].id, None).await.unwrap();
     let s = k.db().sessions_of_item(&item.id).unwrap().pop().unwrap();
     let opening = &k.rt.prompts_of(&s.id)[0];
@@ -314,8 +314,8 @@ async fn a3_an_unclear_request_is_planned_here_and_offered() {
     assert_eq!(items(&k), before, "no item");
     assert!(a.meta.get("suggest").is_none(), "no card asking first");
     assert!(a.text.starts_with("知识系统分三层"), "researched in place");
-    assert_eq!(a.meta["offer"]["title"], "事项页布局优化");
-    assert_eq!(a.meta["offer"]["state"], "open");
+    assert_eq!(a.meta["offers"][0]["title"], "事项页布局优化");
+    assert_eq!(a.meta["offers"][0]["state"], "open");
     let l = route_log(&k, &mid);
     assert_eq!(
         (l.route_kind.as_str(), l.route_guard.as_deref()),
@@ -649,13 +649,13 @@ async fn an_answer_with_an_offer_is_taken_by_a_confirmation() {
         .say(WS, "帮我确认评论对 markdown 的支持", &[])
         .unwrap();
     let ms = settle(&k, 2).await;
-    assert_eq!(ms[1].meta["offer"]["title"], "修评论渲染");
+    assert_eq!(ms[1].meta["offers"][0]["title"], "修评论渲染");
     let mid = k.core.say(WS, "好，改吧", &[]).unwrap();
     let ms = settle(&k, 4).await;
     let item = ms[3].item_id.clone().unwrap();
     assert_eq!(k.db().item(&item).unwrap().unwrap().title, "修评论渲染");
     assert_eq!(
-        k.db().message(&ms[1].id).unwrap().unwrap().meta["offer"]["state"],
+        k.db().message(&ms[1].id).unwrap().unwrap().meta["offers"][0]["state"],
         "taken"
     );
     let first = route_log(&k, &ms[0].id);
@@ -804,7 +804,7 @@ async fn a_named_but_unsure_supplement_answers_inline_with_offer() {
     let ms = settle(&k, 2).await;
     assert_eq!(route_log(&k, &mid).route_kind, "research");
     assert!(ms[1].meta.get("suggest").is_none());
-    assert_eq!(ms[1].meta["offer"]["state"], "open");
+    assert_eq!(ms[1].meta["offers"][0]["state"], "open");
     assert!(k.rt.prompts_of(&session).is_empty());
     let first = k.core.offer(WS, &ms[1].id, true, None, None).unwrap();
     let second = k.core.offer(WS, &ms[1].id, true, None, None).unwrap();
@@ -838,7 +838,7 @@ async fn a_closed_supplement_offers_separate_work_without_losing_the_request() {
             let card = &ms[1];
             assert!(card.meta.get("error").is_none());
             assert!(card.meta.get("suggest").is_none());
-            assert_eq!(card.meta["offer"]["state"], "open");
+            assert_eq!(card.meta["offers"][0]["state"], "open");
             let made = k
                 .core
                 .offer(WS, &card.id, true, None, None)
@@ -955,7 +955,7 @@ async fn a_supplement_target_closing_during_routing_is_checked_again() {
         .unwrap();
     let ms = settle(&k, 2).await;
     assert!(ms[1].meta.get("suggest").is_none());
-    assert_eq!(ms[1].meta["offer"]["state"], "open");
+    assert_eq!(ms[1].meta["offers"][0]["state"], "open");
     assert_eq!(ms[1].meta["steps"]["route"]["guard"], "closed");
     assert!(ms[1].meta.get("error").is_none());
 }
@@ -989,7 +989,7 @@ async fn status_and_supplement_and_unsure_supplement() {
     k.core.say(WS, "标题再短一点", &[]).unwrap();
     let ms = settle(&k, 6).await;
     assert!(ms[5].meta.get("suggest").is_none());
-    assert_eq!(ms[5].meta["offer"]["state"], "open");
+    assert_eq!(ms[5].meta["offers"][0]["state"], "open");
     /* the menu on a user message: send it to an item */
     let h = k
         .core
@@ -1876,12 +1876,13 @@ async fn offer_carries_route_tags_into_preview_and_item() {
         )
         .unwrap();
     let res = FakeResearch::new(vec![Step::Text("已梳理现状。")]);
-    *res.offer.lock().unwrap() = Some(crate::gateway::Offer {
+    *res.offers.lock().unwrap() = vec![crate::gateway::Offer {
         title: "更新说明".into(),
         goal: "整理本周变更".into(),
         bot: Some("bot_doc".into()),
         why: Some("文档 Bot 负责整理文档与变更说明".into()),
-    });
+        ..Default::default()
+    }];
     k.core.set_researcher(res);
     let tid = tag.id.clone();
     router(&k, move |_| {
@@ -1899,7 +1900,7 @@ async fn offer_carries_route_tags_into_preview_and_item() {
         .say(WS, "本周变更是不是得整理一下，你看看", &[])
         .unwrap();
     let ms = settle(&k, 2).await;
-    let offer = &ms[1].meta["offer"];
+    let offer = &ms[1].meta["offers"][0];
     assert_eq!(offer["state"], "open", "{offer}");
     assert_eq!(offer["tags"], json!([tag.id]), "{offer}");
     assert_eq!(offer["bot"], "bot_doc", "{offer}");
@@ -1948,12 +1949,13 @@ async fn offer_invalid_steve_choice_is_rejected_without_silent_swap() {
             .unwrap();
     }
     let res = FakeResearch::new(vec![Step::Text("建议交给 bot_off 处理。")]);
-    *res.offer.lock().unwrap() = Some(crate::gateway::Offer {
+    *res.offers.lock().unwrap() = vec![crate::gateway::Offer {
         title: "整理变更".into(),
         goal: "补齐本周文档".into(),
         bot: Some("bot_off".into()),
         why: Some("曾经做过类似任务".into()),
-    });
+        ..Default::default()
+    }];
     k.core.set_researcher(res);
     router(&k, |_| {
         json!({
@@ -1967,7 +1969,7 @@ async fn offer_invalid_steve_choice_is_rejected_without_silent_swap() {
     });
     k.core.say(WS, "你看看这份文档要怎么改", &[]).unwrap();
     let ms = settle(&k, 2).await;
-    let offer = &ms[1].meta["offer"];
+    let offer = &ms[1].meta["offers"][0];
     assert_eq!(offer["state"], "open", "{offer}");
     assert_eq!(offer["bot"], "bot_off", "{offer}");
     assert_eq!(offer["rejected"], "bot", "{offer}");
@@ -2042,14 +2044,14 @@ async fn offer_explicit_bot_override_and_failed_override_recovery() {
     let ms = settle(&k, 2).await;
     // With >=2 eligible Bots and no Steve selection, OFFER leaves bot unset instead of scoring.
     assert!(
-        ms[1].meta["offer"]["bot"].is_null(),
+        ms[1].meta["offers"][0]["bot"].is_null(),
         "{}",
-        ms[1].meta["offer"]
+        ms[1].meta["offers"][0]
     );
     assert!(
-        ms[1].meta["offer"].get("rejected").is_none(),
+        ms[1].meta["offers"][0].get("rejected").is_none(),
         "{}",
-        ms[1].meta["offer"]
+        ms[1].meta["offers"][0]
     );
 
     let err = k
@@ -2067,7 +2069,7 @@ async fn offer_explicit_bot_override_and_failed_override_recovery() {
         "{err}"
     );
     assert_eq!(
-        k.db().message(&ms[1].id).unwrap().unwrap().meta["offer"]["state"],
+        k.db().message(&ms[1].id).unwrap().unwrap().meta["offers"][0]["state"],
         "open"
     );
     assert_eq!(items(&k), 0);
@@ -2089,10 +2091,186 @@ async fn offer_explicit_bot_override_and_failed_override_recovery() {
         steve_types::PlacementReason::Explicit
     );
     let saved = k.db().message(&ms[1].id).unwrap().unwrap();
-    assert_eq!(saved.meta["offer"]["state"], "taken");
-    assert_eq!(saved.meta["offer"]["bot"], "bot_doc");
-    assert_eq!(saved.meta["offer"]["reason"], "explicit");
-    assert!(saved.meta["offer"].get("rejected").is_none());
+    assert_eq!(saved.meta["offers"][0]["state"], "taken");
+    assert_eq!(saved.meta["offers"][0]["bot"], "bot_doc");
+    assert_eq!(saved.meta["offers"][0]["reason"], "explicit");
+    assert!(saved.meta["offers"][0].get("rejected").is_none());
+}
+
+#[tokio::test]
+async fn multi_offer_decomposition_validates_atomically_and_wires_toposorted_deps() {
+    let k = Kit::new();
+    steve_store::testkit::hub::mutations::seed_users(db_store(&k)).unwrap();
+    db_store(&k)
+        .write::<_, steve_store::StoreError>(|tx| {
+            for id in ["mini", "mbp"] {
+                let code = format!("code-{id}");
+                steve_store::nodes::create_pairing_as(tx, &code, "u", 1, 9999, true)?;
+                steve_store::nodes::claim_pairing(
+                    tx,
+                    &code,
+                    &steve_store::nodes::NewNode {
+                        node_id: id,
+                        name: id,
+                        pubkey: &[0u8; 32],
+                        fingerprint: id,
+                    },
+                    2,
+                )?;
+            }
+            steve_store::bot_admin::set_bindings(tx, WS, "dev", &["mini".into(), "mbp".into()])?;
+            steve_store::nodes::set_tags(tx, "mini", &["macos".into()])?;
+            steve_store::nodes::set_tags(tx, "mbp", &["macos".into(), "fast".into()])?;
+            Ok(())
+        })
+        .unwrap();
+
+    let res = FakeResearch::new(vec![Step::Text("已拆解成先改接口再写 UI 两步。")]);
+    *res.offers.lock().unwrap() = vec![
+        crate::gateway::Offer {
+            key: Some("ui".into()),
+            title: "前端页面".into(),
+            goal: "接入新接口".into(),
+            node_tags: vec!["macos".into(), "fast".into()],
+            project: Some(None),
+            deps: vec!["api".into()],
+            ..Default::default()
+        },
+        crate::gateway::Offer {
+            key: Some("api".into()),
+            title: "后端接口".into(),
+            goal: "实现新 API".into(),
+            node: Some("mini".into()),
+            project: Some(None),
+            ..Default::default()
+        },
+        crate::gateway::Offer {
+            key: Some("skip".into()),
+            title: "顺手清理".into(),
+            goal: "无关清理".into(),
+            ..Default::default()
+        },
+    ];
+    k.core.set_researcher(res);
+    router(
+        &k,
+        |_| json!({"kind": "research", "confidence": 0.9, "signals": ["question"]}),
+    );
+    k.core.say(WS, "把这块重构拆一下怎么分工", &[]).unwrap();
+    let ms = settle(&k, 2).await;
+    let msg_id = ms[1].id.clone();
+    assert_eq!(ms[1].meta["offers"].as_array().unwrap().len(), 3);
+    assert_eq!(ms[1].meta["offers"][0]["deps"], json!(["api"]));
+
+    // Dismiss the optional third card alone without disturbing "ui" or "api".
+    let dismissed = k
+        .core
+        .offer_action(
+            WS,
+            &msg_id,
+            crate::thread::OfferAction::DismissOne {
+                offer_id: Some("skip".into()),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(!dismissed.already);
+    let mid_msg = k.db().message(&msg_id).unwrap().unwrap();
+    assert_eq!(mid_msg.meta["offers"][2]["state"], "dismissed");
+    assert_eq!(mid_msg.meta["offers"][0]["state"], "open");
+    assert_eq!(mid_msg.meta["offers"][1]["state"], "open");
+
+    // Cannot take dependent card "ui" alone while sibling "api" is still open.
+    let err = k
+        .core
+        .offer_action(
+            WS,
+            &msg_id,
+            crate::thread::OfferAction::TakeOne {
+                offer_id: Some("ui".into()),
+                overrides: Default::default(),
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, crate::CoreError::Status(400, _)), "{err}");
+    assert_eq!(items(&k), 0);
+
+    // Atomic batch pre-validation: invalid node on "ui" blocks the whole batch with zero items created.
+    let blocked_batch = k
+        .core
+        .offer_action(
+            WS,
+            &msg_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "api".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "ui".into(),
+                        overrides: crate::thread::OfferOverride {
+                            node: Some(Some("nonexistent-node".into())),
+                            ..Default::default()
+                        },
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(blocked_batch, crate::CoreError::Placement(_)),
+        "{blocked_batch}"
+    );
+    assert_eq!(items(&k), 0, "failed batch must leave zero partial items");
+
+    // Batch take succeeds in topological order ("api" created before "ui"), wiring dependency & nodes.
+    let batch = k
+        .core
+        .offer_action(
+            WS,
+            &msg_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "ui".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "api".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+    assert!(!batch.already);
+    assert_eq!(batch.items.len(), 2);
+    let api_item = &batch.items[0];
+    let ui_item = &batch.items[1];
+    assert_eq!(api_item.title, "后端接口");
+    assert_eq!(ui_item.title, "前端页面");
+
+    let api_place = db_store(&k)
+        .read(|r| steve_store::bot_dispatch::initial(r, &api_item.id))
+        .unwrap()
+        .unwrap();
+    let ui_place = db_store(&k)
+        .read(|r| steve_store::bot_dispatch::initial(r, &ui_item.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(api_place.node.as_str(), "mini");
+    assert_eq!(ui_place.node.as_str(), "mbp");
+
+    let ui_deps = db_store(&k).deps().of(&ui_item.id).unwrap();
+    assert_eq!(ui_deps, vec![api_item.id.clone()]);
+}
+
+fn db_store(k: &Kit) -> &steve_store::Store {
+    k.db().store()
 }
 
 #[tokio::test]

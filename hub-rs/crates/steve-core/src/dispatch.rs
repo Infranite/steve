@@ -424,14 +424,14 @@ impl Tx<'_> {
             });
             return Ok(None);
         }
-        let (team, goal, tags, node_tag, project_name) = db.store().read::<_, CoreError>(|r| {
+        let (team, goal, tags, node_tags, project_name) = db.store().read::<_, CoreError>(|r| {
             let (team, goal, tags, _) = Self::item_placement_inputs(r, &db, &item)?;
-            let node_tag = steve_store::nodes::item_tag(r, &item.id)?;
+            let node_tags = steve_store::nodes::item_tags(r, &item.id)?;
             let project_name = match item.project_id.as_deref() {
                 Some(pid) => db.project(Some(pid))?.map(|p| p.name),
                 None => None,
             };
-            Ok((team, goal, tags, node_tag, project_name))
+            Ok((team, goal, tags, node_tags, project_name))
         })?;
         let prompt = dispatch_prompt(&DispatchPromptInput {
             title: &item.title,
@@ -441,7 +441,7 @@ impl Tx<'_> {
             project_name: project_name.as_deref(),
             team: team.as_ref(),
             required_node: job.required_node.as_deref(),
-            node_tag: node_tag.as_deref(),
+            node_tags: &node_tags,
             required_specialties: &job.required_specialties,
         });
         Ok(Some(PreparedDispatch { prompt }))
@@ -489,6 +489,7 @@ impl Tx<'_> {
                 return Ok(PostAction::Stale);
             }
             let (team, _goal, _tags, required_nodes) = Self::item_placement_inputs(w, &db, &item)?;
+            let initial_item_tags = steve_store::nodes::item_tags(w, item_id)?;
             let project_opt = if !job.project_explicit && item.project_id.is_none() {
                 None
             } else {
@@ -518,7 +519,7 @@ impl Tx<'_> {
                         paused_wf,
                     })
                 }
-                DispatchEval::Selected(DispatchChoice { bot: None, why }) => {
+                DispatchEval::Selected(DispatchChoice { bot: None, why, .. }) => {
                     let blocked = PlacementBlocked {
                         reason: PlacementRejection::NoCandidates,
                         rejected: vec![],
@@ -623,31 +624,64 @@ impl Tx<'_> {
                 }
                 DispatchEval::Selected(DispatchChoice {
                     bot: Some(chosen),
+                    node: chosen_node,
+                    node_tags: chosen_node_tags,
                     why,
                 }) => {
-                    let validated = crate::placement::validate(
-                        &db,
-                        self.rt(),
-                        &crate::placement::DispatchRequest {
-                            workspace: ws,
-                            bot: Some(&chosen),
-                            harness: None,
-                            model: None,
-                            effort: None,
-                            team: team.as_ref(),
-                            project: &project_opt,
-                            required_specialties: &job.required_specialties,
-                            node: job.required_node.as_deref(),
-                            required_nodes: required_nodes.as_deref(),
-                            allow_main: false,
-                        },
-                        default_model,
-                        PlacementReason::SteveSelected,
-                        why.clone(),
-                    );
+                    let pin_node = job
+                        .required_node
+                        .as_deref()
+                        .or_else(|| chosen_node.as_deref().filter(|s| !s.is_empty()));
+                    let mut merged_node_tags = initial_item_tags.clone();
+                    let extra_tags = crate::orchestrator::normalize_node_tags(&chosen_node_tags);
+                    let validated = match extra_tags {
+                        Err(e) => Err(e),
+                        Ok(extra) => {
+                            for tag in extra {
+                                if !merged_node_tags.contains(&tag) {
+                                    merged_node_tags.push(tag);
+                                }
+                            }
+                            if merged_node_tags.len() > crate::gateway::MAX_NODE_TAGS_PER_ITEM {
+                                Err(CoreError::Placement(PlacementBlocked {
+                                    reason: PlacementRejection::Tag,
+                                    rejected: vec![],
+                                }))
+                            } else {
+                                let eff_required = if merged_node_tags == initial_item_tags {
+                                    required_nodes.clone()
+                                } else {
+                                    Some(steve_store::nodes::with_all_tags(w, &merged_node_tags)?)
+                                };
+                                crate::placement::validate(
+                                    &db,
+                                    self.rt(),
+                                    &crate::placement::DispatchRequest {
+                                        workspace: ws,
+                                        bot: Some(&chosen),
+                                        harness: None,
+                                        model: None,
+                                        effort: None,
+                                        team: team.as_ref(),
+                                        project: &project_opt,
+                                        required_specialties: &job.required_specialties,
+                                        node: pin_node,
+                                        required_nodes: eff_required.as_deref(),
+                                        allow_main: false,
+                                    },
+                                    default_model,
+                                    PlacementReason::SteveSelected,
+                                    why.clone(),
+                                )
+                            }
+                        }
+                    };
                     match validated {
                         Ok((placement, resolved_project)) => {
                             let bot_id = placement.explanation.bot.as_str().to_owned();
+                            if merged_node_tags != initial_item_tags {
+                                steve_store::nodes::set_item_tags(w, item_id, &merged_node_tags)?;
+                            }
                             if bot_dispatch::initial(w, item_id)?.is_none() {
                                 bot_dispatch::record(w, ws, item_id, None, Ok(&placement))?;
                             }
@@ -1406,21 +1440,23 @@ mod tests {
         let k = Kit::new();
         let meta = k
             .core
-            .offer_meta(
+            .offers_meta(
                 WS,
-                &crate::gateway::Offer {
+                &[crate::gateway::Offer {
                     title: "Fix bug".into(),
                     goal: "Fix the bug".into(),
                     bot: Some("steve".into()),
                     why: Some("picked coordinator".into()),
-                },
+                    ..Default::default()
+                }],
                 None,
                 &[],
             )
             .unwrap();
-        assert_eq!(meta["bot"], "steve");
-        assert_eq!(meta["rejected"], "outside_team");
-        assert!(meta.get("reason").is_none());
+        let offer = &meta[0];
+        assert_eq!(offer["bot"], "steve");
+        assert_eq!(offer["rejected"], "outside_team");
+        assert!(offer.get("reason").is_none());
     }
 
     #[tokio::test]

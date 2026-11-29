@@ -92,6 +92,11 @@ pub(super) fn describe() {
         Count,
         "Requests with no eligible placement. Counted once for each distinct reason. Label: reason."
     );
+    describe_counter!(
+        "steve_node_selection_total",
+        Count,
+        "Eligible execution Node chosen during placement. Labels: mode (balanced, tagged, pinned), eligible_nodes (single, multi)."
+    );
     describe_histogram!(
         "steve_dispatch_job_duration_seconds",
         Seconds,

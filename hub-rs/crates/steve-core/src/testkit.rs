@@ -91,6 +91,8 @@ pub struct FakeState {
     pub mode_states: HashMap<String, crate::runtime::ModeState>,
     /// Optional BotProposal returned by [`AgentRuntime::propose_bot`].
     pub bot_proposal: Option<steve_types::BotProposal>,
+    /// Simulated Node load snapshots keyed by `node_id` for placement tests.
+    pub node_loads: HashMap<String, crate::runtime::NodeLoadSnapshot>,
 }
 
 /// acp.ts in miniature: turns are tracked, prompts queue behind a running turn or the hold, and a test
@@ -210,6 +212,20 @@ impl AgentRuntime for FakeRuntime {
         _mode: &str,
     ) -> Result<Option<steve_types::PlacementRejection>> {
         Ok(self.st().placement_rejections.get(node).copied())
+    }
+
+    fn node_load(&self, node: &str) -> Result<crate::runtime::NodeLoadSnapshot> {
+        if let Some(snap) = self.st().node_loads.get(node).copied() {
+            return Ok(snap);
+        }
+        let active = self
+            .store
+            .store()
+            .read(|r| steve_store::runtime::active_sessions_on_node(r, node))?;
+        Ok(crate::runtime::NodeLoadSnapshot {
+            active_sessions: u32::try_from(active.max(0)).unwrap_or(u32::MAX),
+            ..Default::default()
+        })
     }
 
     fn can_run(&self, _item: &str, _bot: &str, _harness: &str) -> Result<()> {
@@ -801,7 +817,7 @@ pub enum Step {
 /// A research executor that plays a script.
 pub struct FakeResearch {
     pub script: Mutex<Vec<Step>>,
-    pub offer: Mutex<Option<crate::gateway::Offer>>,
+    pub offers: Mutex<Vec<crate::gateway::Offer>>,
     pub gate: tokio::sync::Semaphore,
     /// every request it got
     pub seen: Mutex<Vec<crate::thread::ResearchRequest>>,
@@ -811,7 +827,7 @@ impl FakeResearch {
     pub fn new(script: Vec<Step>) -> Arc<FakeResearch> {
         Arc::new(FakeResearch {
             script: Mutex::new(script),
-            offer: Mutex::new(None),
+            offers: Mutex::new(vec![]),
             gate: tokio::sync::Semaphore::new(0),
             seen: Mutex::new(vec![]),
         })
@@ -899,7 +915,7 @@ impl crate::thread::Researcher for FakeResearch {
         }
         crate::thread::ResearchOutcome {
             text,
-            offer: self.offer.lock().unwrap().clone(),
+            offers: self.offers.lock().unwrap().clone(),
             end,
             model: Some("fake-research".into()),
             session: Some("cs_1".into()),

@@ -148,6 +148,7 @@ export default {
     withdrawnToComposer: "已撤回，放回输入框了",
     queuedEdited: "已修改排队的消息",
     madeItem: "已做成 {{id}}",
+    madeItems: "已做成 {{count}} 个事项（{{ids}}）",
     sentTo: "已送到 {{id}}",
     answerHere: "改成在这里回答",
     changed: "已改",

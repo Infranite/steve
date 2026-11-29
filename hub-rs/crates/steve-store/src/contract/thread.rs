@@ -264,6 +264,7 @@ pub struct DispatchRef {
     pub state: String,
     pub created: i64,
     pub updated: i64,
+    pub dispatch_slot: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -471,7 +472,7 @@ fn receipt_select() -> sea_query::SelectStatement {
     q
 }
 
-const DISPATCH_COLS: [&str; 12] = [
+const DISPATCH_COLS: [&str; 13] = [
     "id",
     "workspace_id",
     "origin_message_id",
@@ -484,6 +485,7 @@ const DISPATCH_COLS: [&str; 12] = [
     "state",
     "created",
     "updated",
+    "dispatch_slot",
 ];
 
 fn decode_dispatch(r: &Row<'_>) -> Result<DispatchRef> {
@@ -500,6 +502,7 @@ fn decode_dispatch(r: &Row<'_>) -> Result<DispatchRef> {
         state: r.get(9)?,
         created: r.get(10)?,
         updated: r.get(11)?,
+        dispatch_slot: r.get(12)?,
     })
 }
 
@@ -1941,7 +1944,21 @@ pub fn claim_dispatch(
     from_question: bool,
     at: i64,
 ) -> Result<DispatchClaim> {
-    if let Some(existing) = dispatch_by_origin(w, ws, origin_message_id, effect_kind)? {
+    claim_dispatch_slot(w, ws, origin_message_id, effect_kind, "", from_question, at)
+}
+
+pub fn claim_dispatch_slot(
+    w: &mut W<'_>,
+    ws: &str,
+    origin_message_id: &str,
+    effect_kind: &str,
+    dispatch_slot: &str,
+    from_question: bool,
+    at: i64,
+) -> Result<DispatchClaim> {
+    if let Some(existing) =
+        dispatch_by_origin_slot(w, ws, origin_message_id, effect_kind, dispatch_slot)?
+    {
         return Ok(DispatchClaim::Existing(existing));
     }
     let id = uid("disp");
@@ -1953,6 +1970,7 @@ pub fn claim_dispatch(
                 "workspace_id",
                 "origin_message_id",
                 "effect_kind",
+                "dispatch_slot",
                 "from_question",
                 "follow",
                 "state",
@@ -1964,6 +1982,7 @@ pub fn claim_dispatch(
                 ws.into(),
                 origin_message_id.into(),
                 effect_kind.into(),
+                dispatch_slot.into(),
                 (from_question as i64).into(),
                 1_i64.into(),
                 "pending".into(),
@@ -1971,12 +1990,17 @@ pub fn claim_dispatch(
                 at.into(),
             ])
             .on_conflict(
-                OnConflict::columns(["workspace_id", "origin_message_id", "effect_kind"])
-                    .do_nothing()
-                    .to_owned(),
+                OnConflict::columns([
+                    "workspace_id",
+                    "origin_message_id",
+                    "effect_kind",
+                    "dispatch_slot",
+                ])
+                .do_nothing()
+                .to_owned(),
             ),
     )?;
-    let row = dispatch_by_origin(w, ws, origin_message_id, effect_kind)?
+    let row = dispatch_by_origin_slot(w, ws, origin_message_id, effect_kind, dispatch_slot)?
         .ok_or_else(|| StoreError::Storage("claimed dispatch ref missing".into()))?;
     if inserted > 0 {
         Ok(DispatchClaim::Claimed(row))
@@ -2054,7 +2078,52 @@ pub fn dispatch_by_origin(
             .from("thread_dispatch_refs")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("origin_message_id").eq(origin_message_id))
-            .and_where(Expr::col("effect_kind").eq(effect_kind)),
+            .and_where(Expr::col("effect_kind").eq(effect_kind))
+            .order_by("dispatch_slot", Order::Asc)
+            .order_by("created", Order::Asc)
+            .order_by("id", Order::Asc)
+            .limit(1),
+        decode_dispatch,
+    )
+}
+
+pub fn dispatch_by_origin_slot(
+    r: &mut impl Read,
+    ws: &str,
+    origin_message_id: &str,
+    effect_kind: &str,
+    dispatch_slot: &str,
+) -> Result<Option<DispatchRef>> {
+    r.one(
+        Query::select()
+            .columns(DISPATCH_COLS)
+            .from("thread_dispatch_refs")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("origin_message_id").eq(origin_message_id))
+            .and_where(Expr::col("effect_kind").eq(effect_kind))
+            .and_where(Expr::col("dispatch_slot").eq(dispatch_slot)),
+        decode_dispatch,
+    )
+}
+
+pub fn applied_dispatch_by_origin(
+    r: &mut impl Read,
+    ws: &str,
+    origin_message_id: &str,
+    effect_kind: &str,
+) -> Result<Option<DispatchRef>> {
+    r.one(
+        Query::select()
+            .columns(DISPATCH_COLS)
+            .from("thread_dispatch_refs")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("origin_message_id").eq(origin_message_id))
+            .and_where(Expr::col("effect_kind").eq(effect_kind))
+            .and_where(Expr::col("state").eq("applied"))
+            .order_by("dispatch_slot", Order::Asc)
+            .order_by("created", Order::Asc)
+            .order_by("id", Order::Asc)
+            .limit(1),
         decode_dispatch,
     )
 }

@@ -174,3 +174,7 @@ pub fn waiting_commands(w: &mut W<'_>, node: &str) -> Result<Vec<(String, Option
 pub fn session_room(w: &mut W<'_>, node: &str) -> Result<SessionRoom> {
     runtime::session_room_on(w.conn, node)
 }
+
+pub fn active_sessions_on_node(r: &mut impl crate::Read, node: &str) -> Result<i64> {
+    runtime::active_sessions_on_node(r, node)
+}

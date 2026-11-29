@@ -22,6 +22,10 @@ struct CreateBody {
     team: Option<String>,
     node: Option<String>,
     #[serde(default)]
+    node_tag: Option<String>,
+    #[serde(default)]
+    node_tags: Vec<String>,
+    #[serde(default)]
     required_specialties: Vec<String>,
     #[serde(default)]
     deps: Vec<String>,
@@ -139,6 +143,19 @@ pub async fn create(
     if req.node.as_deref().is_some_and(|n| !check_len(n, 1, 80)) {
         bad.push("node".into());
     }
+    let mut merged_node_tags = Vec::new();
+    for raw in req.node_tag.iter().chain(req.node_tags.iter()) {
+        let Some(tag) = steve_store::nodes::tag_of(raw) else {
+            bad.push("node_tags".into());
+            break;
+        };
+        if !merged_node_tags.contains(&tag) {
+            merged_node_tags.push(tag);
+        }
+    }
+    if merged_node_tags.len() > steve_core::gateway::MAX_NODE_TAGS_PER_ITEM {
+        bad.push("node_tags".into());
+    }
     if req.required_specialties.len() > 12
         || req
             .required_specialties
@@ -176,6 +193,7 @@ pub async fn create(
         client_id,
         ..
     } = req;
+    let node_tags = merged_node_tags;
     let project = project.into_option();
     // a retry of the same form (`client_id`) gets the item the first request made; the creation
     // runs on even if this request goes away, so it needs its own state
@@ -194,6 +212,7 @@ pub async fn create(
                 team,
                 deps,
                 node,
+                node_tags,
                 required_specialties,
             )
             .await
@@ -213,6 +232,7 @@ async fn create_now(
     team: Option<String>,
     deps: Vec<String>,
     node: Option<String>,
+    node_tags: Vec<String>,
     required_specialties: Vec<String>,
 ) -> Result<Value, ApiError> {
     for dep in &deps {
@@ -277,6 +297,7 @@ async fn create_now(
             bot,
             team,
             node,
+            node_tags,
             required_specialties,
             deps,
             project,

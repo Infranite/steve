@@ -11,8 +11,8 @@ pub struct Decision {
     pub kind: String,
     /// the rule that changed the kind: "1".."6"; `None` when the model's kind stands
     pub guard: Option<&'static str>,
-    /// work to offer after research or an answer (inline answer + clickable offer action)
-    pub offer: Option<Offer>,
+    /// work to offer after research or an answer (inline answer + clickable offer cards)
+    pub offers: Vec<Offer>,
 }
 
 /// A guest conversation (an IM space): what the turn may become there. Configuration,
@@ -21,34 +21,36 @@ pub struct Decision {
 /// when the host allows them — otherwise work is answered in place and offered to you instead
 /// (`guard = "guest"` when this changed the kind).
 pub fn for_guest(d: Decision, r: &Route, research: bool, items: bool) -> Decision {
-    let offer = || {
-        d.offer.clone().or_else(|| {
-            (!r.title.trim().is_empty()).then(|| {
-                Offer::new(
-                    r.title.clone(),
-                    if r.goal.trim().is_empty() {
-                        r.title.clone()
-                    } else {
-                        r.goal.clone()
-                    },
-                )
-            })
-        })
+    let fallback_offer = || {
+        if !d.offers.is_empty() {
+            d.offers.clone()
+        } else if !r.title.trim().is_empty() {
+            vec![Offer::new(
+                r.title.clone(),
+                if r.goal.trim().is_empty() {
+                    r.title.clone()
+                } else {
+                    r.goal.clone()
+                },
+            )]
+        } else {
+            vec![]
+        }
     };
     let inline = if research { "research" } else { "answer" };
-    let (kind, offer) = match d.kind.as_str() {
-        "config" | "supplement" | "status" | "reroute" => ("answer", d.offer.clone()),
+    let (kind, offers) = match d.kind.as_str() {
+        "config" | "supplement" | "status" | "reroute" => ("answer", d.offers.clone()),
         // the router's clarifying question (and its options) is Steve asking the chat: the host's
         // composer answers in its own words instead (it may still ask, as a sentence)
-        "ask" => ("answer", d.offer.clone()),
-        "research" if !research => ("answer", d.offer.clone()),
-        "item" if !items => (inline, offer()),
+        "ask" => ("answer", d.offers.clone()),
+        "research" if !research => ("answer", d.offers.clone()),
+        "item" if !items => (inline, fallback_offer()),
         _ => return d,
     };
     Decision {
         kind: kind.into(),
         guard: Some("guest"),
-        offer,
+        offers,
     }
 }
 
@@ -234,7 +236,7 @@ pub fn decide(r: &Route, text: &str, cx: DecideCtx) -> Decision {
     let d = |kind: &str, guard: Option<&'static str>| Decision {
         kind: kind.into(),
         guard: guard.filter(|_| kind != model),
-        offer: r.offer.clone(),
+        offers: r.offers.clone(),
     };
     let work = || {
         Offer::new(
@@ -246,10 +248,14 @@ pub fn decide(r: &Route, text: &str, cx: DecideCtx) -> Decision {
             },
         )
     };
-    let work_offer = || {
-        r.offer
-            .clone()
-            .or_else(|| (!r.title.trim().is_empty()).then(work))
+    let work_offers = || {
+        if !r.offers.is_empty() {
+            r.offers.clone()
+        } else if !r.title.trim().is_empty() {
+            vec![work()]
+        } else {
+            vec![]
+        }
     };
     /* 1: “@Bot …” names who does it */
     if cx.named_bot {
@@ -264,14 +270,18 @@ pub fn decide(r: &Route, text: &str, cx: DecideCtx) -> Decision {
         let worky = r.signals.iter().any(|s| WORK.contains(&s.as_str()));
         if !worky || r.confidence < 0.75 {
             return Decision {
-                offer: work_offer(),
+                offers: work_offers(),
                 ..d("research", Some("3"))
             };
         }
         /* 4: a pure question is answered here; the item the model saw becomes the offer */
         if pure_question(text) {
             return Decision {
-                offer: r.offer.clone().or_else(|| Some(work())),
+                offers: if !r.offers.is_empty() {
+                    r.offers.clone()
+                } else {
+                    vec![work()]
+                },
                 ..d("research", Some("4"))
             };
         }
@@ -279,7 +289,7 @@ pub fn decide(r: &Route, text: &str, cx: DecideCtx) -> Decision {
     /* 5: an unsure supplement stays inline with a clickable offer rather than popping a 2-choice card */
     if model == "supplement" && r.confidence < 0.8 {
         return Decision {
-            offer: work_offer(),
+            offers: work_offers(),
             ..d("research", Some("5"))
         };
     }
@@ -436,14 +446,14 @@ mod tests {
             DecideCtx::default(),
         );
         assert_eq!((d1.kind.as_str(), d1.guard), ("research", Some("3")));
-        assert_eq!(d1.offer, Some(Offer::new("标题", "目标")));
+        assert_eq!(d1.offers, vec![Offer::new("标题", "目标")]);
         let d2 = decide(
             &route("item", 0.6, &["change"]),
             "事项页面信息太散了",
             DecideCtx::default(),
         );
         assert_eq!((d2.kind.as_str(), d2.guard), ("research", Some("3")));
-        assert_eq!(d2.offer, Some(Offer::new("标题", "目标")));
+        assert_eq!(d2.offers, vec![Offer::new("标题", "目标")]);
         assert_eq!(
             go("item", 0.8, &["change"], "把菜单里的视觉规范页面删掉"),
             ("item".into(), None)
@@ -463,7 +473,7 @@ mod tests {
             DecideCtx::default(),
         );
         assert_eq!((d.kind.as_str(), d.guard), ("research", Some("4")));
-        assert_eq!(d.offer, Some(Offer::new("标题", "目标")));
+        assert_eq!(d.offers, vec![Offer::new("标题", "目标")]);
         for t in [
             "这对agent感知有影响吗？",
             "为什么这么慢",
@@ -501,7 +511,7 @@ mod tests {
             DecideCtx::default(),
         );
         assert_eq!((d.kind.as_str(), d.guard), ("research", Some("5")));
-        assert_eq!(d.offer, Some(Offer::new("标题", "目标")));
+        assert_eq!(d.offers, vec![Offer::new("标题", "目标")]);
         assert_eq!(
             go("supplement", 0.85, &[], "先别改列表页"),
             ("supplement".into(), None)
@@ -576,7 +586,7 @@ mod tests {
         let g = for_guest(d.clone(), &r, true, false);
         assert_eq!(g.kind, "research");
         assert_eq!(
-            g.offer.as_ref().map(|o| o.title.as_str()),
+            g.offers.first().map(|o| o.title.as_str()),
             Some("修评论排版")
         );
         let g = for_guest(d, &r, false, false);

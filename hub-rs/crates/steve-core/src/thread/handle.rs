@@ -3,7 +3,7 @@
 
 use super::decide::{self, DecideCtx};
 use super::handoff;
-use super::offer::{ThreadItem, confirms};
+use super::offer::{OfferAction, OfferOverride, ThreadItem, confirms};
 use super::research::SYSTEM;
 use super::{AT, Conv, SayTo, Steps, Stop, lock, route_step};
 use crate::Core;
@@ -76,7 +76,7 @@ pub(super) struct RouteInfo {
     pub ms: i64,
     pub project: Option<String>,
     pub tags: Vec<String>,
-    pub offer: Option<Offer>,
+    pub offers: Vec<Offer>,
     pub step_json: Option<Value>,
 }
 
@@ -92,7 +92,7 @@ impl Default for RouteInfo {
             ms: 0,
             project: None,
             tags: vec![],
-            offer: None,
+            offers: vec![],
             step_json: None,
         }
     }
@@ -634,7 +634,7 @@ impl Core {
             let d = decide::Decision {
                 kind: "item".into(),
                 guard: Some("1"),
-                offer: None,
+                offers: vec![],
             };
             let step = route_step(&r, Some(&d), 0);
             lock(steps).route = Some(step.clone());
@@ -667,7 +667,16 @@ impl Core {
         if confirms(text)
             && let Some(offer_msg) = self.open_offer_before(ws, mid)?
         {
-            let h = self.offer_as(ws, &offer_msg.id, true, conv.start, None, user)?;
+            let h = self.offer_action_as(
+                ws,
+                &offer_msg.id,
+                OfferAction::TakeOne {
+                    offer_id: None,
+                    overrides: OfferOverride::default(),
+                },
+                conv.start,
+                user,
+            )?;
             let (outcome, dispatch) = match h.dispatch_ref_id.as_deref() {
                 Some(id) => ("handed_off", ReceiptDispatch::Dispatched(id)),
                 None => ("answered", ReceiptDispatch::NoDispatch),
@@ -734,7 +743,7 @@ impl Core {
             let d = decide::Decision {
                 kind: "item".into(),
                 guard: Some("2"),
-                offer: None,
+                offers: vec![],
             };
             let step = route_step(&r, Some(&d), 0);
             lock(steps).route = Some(step.clone());
@@ -896,7 +905,7 @@ impl Core {
         {
             d.kind = "answer".into();
             d.guard = Some("closed");
-            if d.offer.is_none() {
+            if d.offers.is_empty() {
                 let title = if r.title.trim().is_empty() {
                     js_head(text, 24).to_string()
                 } else {
@@ -907,7 +916,7 @@ impl Core {
                 } else {
                     r.goal.clone()
                 };
-                d.offer = Some(crate::gateway::Offer::new(title, goal));
+                d.offers.push(crate::gateway::Offer::new(title, goal));
             }
         }
         if let Some(g) = det_guard {
@@ -925,7 +934,7 @@ impl Core {
             ms,
             project: r.project.clone(),
             tags: r.tag_ids.clone(),
-            offer: d.offer.clone(),
+            offers: d.offers.clone(),
             step_json: Some(step),
         };
 
@@ -1008,7 +1017,7 @@ impl Core {
                         step.insert("kind".into(), json!("answer"));
                         step.insert("guard".into(), json!("closed"));
                     }
-                    if info.offer.is_none() {
+                    if info.offers.is_empty() {
                         let title = if r.title.trim().is_empty() {
                             js_head(text, 24).to_string()
                         } else {
@@ -1019,7 +1028,7 @@ impl Core {
                         } else {
                             r.goal.clone()
                         };
-                        info.offer = Some(crate::gateway::Offer::new(title, goal));
+                        info.offers.push(crate::gateway::Offer::new(title, goal));
                     }
                     return self
                         .execute_inline(task, lease, stop, conv, text, &files, info, t0)
@@ -1077,13 +1086,17 @@ impl Core {
         match self.thread_item_once(ThreadItem {
             ws,
             origin: mid,
+            dispatch_slot: "",
             title: js_head(text, 24).to_string(),
             goal: text.to_string(),
             bot: None,
+            node: None,
+            node_tags: Vec::new(),
             placement_reason: None,
             placement_why: None,
             project: info.project.clone(),
             tags: vec![],
+            deps: Vec::new(),
             files: files.to_vec(),
             from_question: decide::pure_question(text),
             answer: None,
@@ -1427,13 +1440,17 @@ impl Core {
         let res = self.thread_item_once(ThreadItem {
             ws,
             origin: mid,
+            dispatch_slot: "",
             title: r.title.clone(),
             goal,
             bot,
+            node: None,
+            node_tags: Vec::new(),
             placement_reason: None,
             placement_why: None,
             project: r.project.clone(),
             tags: tag_ids.clone(),
+            deps: Vec::new(),
             files: files.to_vec(),
             from_question: r.signals.iter().any(|s| s == "question"),
             answer: None,

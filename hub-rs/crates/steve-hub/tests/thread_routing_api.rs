@@ -94,6 +94,16 @@ serve((head, rest) => {{
   if (!all.includes("排队") && all.includes("慢慢说")) {{
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000)
   }}
+  if (all.includes("拆解多张")) {{
+    return JSON.stringify({{
+      thought: "",
+      answer: "可以拆成两步推进。",
+      offers: [
+        {{key: "step1", title: "第一步", goal: "完成第一步", node_tags: ["fast"]}},
+        {{key: "step2", title: "第二步", goal: "完成第二步", deps: ["step1"], node: "local"}}
+      ]
+    }})
+  }}
   return JSON.stringify(reply)
 }}, {models})
 "#,
@@ -248,7 +258,7 @@ async fn a_finished_item_never_swallows_a_main_conversation_request() {
     let card = thread.last().unwrap();
     assert_eq!(card["meta"]["steps"]["route"]["guard"], "closed");
     assert!(card["meta"].get("suggest").is_none(), "{card}");
-    assert_eq!(card["meta"]["offer"]["state"], "open");
+    assert_eq!(card["meta"]["offers"][0]["state"], "open");
     assert!(card["meta"].get("error").is_none(), "{card}");
     let (s, v) = e
         .call(
@@ -341,7 +351,7 @@ async fn thread_routing_api() {
     .await;
     let t = e.settle(5).await;
     let ans = t[4].clone();
-    assert_eq!(ans["meta"]["offer"]["state"], "open", "{ans}");
+    assert_eq!(ans["meta"]["offers"][0]["state"], "open", "{ans}");
     let path = format!("/api/thread/{}/offer", ans["id"].as_str().unwrap());
     let (s, v) = e.call("POST", &path, Some(json!({"take": true}))).await;
     assert_eq!(s, 200, "{v}");
@@ -424,7 +434,7 @@ async fn take_offer_with_team_worker(enabled: bool) {
     let messages = e.settle(2).await;
     let offer = &messages[1];
     assert_eq!(
-        offer["meta"]["offer"]["bot"],
+        offer["meta"]["offers"][0]["bot"],
         json!(enabled.then_some(bot)),
         "{offer}"
     );
@@ -638,7 +648,7 @@ async fn taking_an_offer_allows_explicit_bot_override_and_validates_bot_input() 
     assert_eq!(s, 200, "{v}");
     let messages = e.settle(2).await;
     let offer = &messages[1];
-    assert_eq!(offer["meta"]["offer"]["state"], "open", "{offer}");
+    assert_eq!(offer["meta"]["offers"][0]["state"], "open", "{offer}");
     let path = format!("/api/thread/{}/offer", offer["id"].as_str().unwrap());
 
     let too_long = "b".repeat(129);
@@ -710,16 +720,16 @@ async fn taking_an_offer_allows_explicit_bot_override_and_validates_bot_input() 
         .and_then(|xs| xs.iter().find(|x| x["id"] == offer_id))
         .expect("offer message view");
     assert_eq!(
-        offer_view["meta"]["offer"]["state"], "taken",
+        offer_view["meta"]["offers"][0]["state"], "taken",
         "{offer_view}"
     );
     assert_eq!(
-        offer_view["meta"]["offer"]["bot"],
+        offer_view["meta"]["offers"][0]["bot"],
         json!(bot_b_id),
         "{offer_view}"
     );
     assert_eq!(
-        offer_view["meta"]["offer"]["reason"], "explicit",
+        offer_view["meta"]["offers"][0]["reason"], "explicit",
         "{offer_view}"
     );
 
@@ -1720,4 +1730,130 @@ async fn the_first_meeting_writes_through_its_own_tools() {
     assert_eq!(e.call("POST", "/api/onboard/start", None).await.0, 403);
     assert_eq!(e.call("POST", "/api/onboard/skip", None).await.0, 403);
     assert_eq!(e.call("GET", "/api/audit", None).await.0, 403);
+}
+
+#[tokio::test]
+async fn multi_offer_batch_dispatch_with_deps_and_node_overrides() {
+    let e = start().await;
+    let (s, nodes_before) = e.call("GET", "/api/dispatch-nodes", None).await;
+    assert_eq!(s, 200, "{nodes_before}");
+    assert!(
+        nodes_before["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["id"] == "local" && n["online"] == true),
+        "{nodes_before}"
+    );
+
+    let (s, tags_res) = e
+        .call(
+            "PUT",
+            "/api/node-tags/local",
+            Some(json!({"tags": ["fast", "macos"]})),
+        )
+        .await;
+    assert_eq!(s, 200, "{tags_res}");
+
+    let (s, nodes_after) = e.call("GET", "/api/dispatch-nodes", None).await;
+    assert_eq!(s, 200, "{nodes_after}");
+    let local_summary = nodes_after["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "local")
+        .expect("local node summary");
+    assert_eq!(local_summary["tags"], json!(["fast", "macos"]));
+    assert_eq!(nodes_after["tags"], json!(["fast", "macos"]));
+
+    let (s, bot_a) = e
+        .call(
+            "POST",
+            "/api/bots",
+            Some(json!({
+                "name": "Bot A", "harness": "claude-code", "perm_mode": "plan"
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{bot_a}");
+    let bot_a_id = bot_a["id"].as_str().unwrap().to_string();
+    let (s, bot_b) = e
+        .call(
+            "POST",
+            "/api/bots",
+            Some(json!({
+                "name": "Bot B", "harness": "claude-code", "perm_mode": "plan"
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{bot_b}");
+    let bot_b_id = bot_b["id"].as_str().unwrap().to_string();
+
+    let (s, v) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "帮我拆解多张卡片推进"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let messages = e.settle(2).await;
+    let card = &messages[1];
+    let offers = card["meta"]["offers"].as_array().expect("offers array");
+    assert_eq!(offers.len(), 2, "{card}");
+    assert_eq!(offers[0]["id"], "step1");
+    assert_eq!(offers[0]["state"], "open");
+    assert_eq!(offers[1]["id"], "step2");
+    assert_eq!(offers[1]["deps"], json!(["step1"]));
+
+    let offer_path = format!("/api/thread/{}/offer", card["id"].as_str().unwrap());
+
+    // Blocked pre-validation must keep both offers open atomically.
+    let (s, blocked) = e
+        .call(
+            "POST",
+            &offer_path,
+            Some(json!({
+                "take": true,
+                "items": [
+                    {"offer_id": "step1", "bot": bot_a_id, "node_tags": ["nonexistent"]},
+                    {"offer_id": "step2", "bot": bot_b_id, "node": "local"}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(s, 409, "{blocked}");
+    assert_eq!(blocked["placement"]["reason"], "tag", "{blocked}");
+
+    // Batch dispatch with dependency, per-card overrides, and project unbind (`project: null`).
+    let (s, taken) = e
+        .call(
+            "POST",
+            &offer_path,
+            Some(json!({
+                "take": true,
+                "items": [
+                    {"offer_id": "step1", "bot": bot_a_id, "node_tags": ["fast"], "project": null},
+                    {"offer_id": "step2", "bot": bot_b_id, "node": "local", "project": null}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{taken}");
+    let created = taken["items"].as_array().expect("created items");
+    assert_eq!(created.len(), 2, "{taken}");
+    let item1 = created[0]["id"].as_str().unwrap().to_string();
+    let item2 = created[1]["id"].as_str().unwrap().to_string();
+    assert_eq!(created[0]["bot_id"], json!(bot_a_id));
+    assert_eq!(created[1]["bot_id"], json!(bot_b_id));
+    assert_eq!(created[0]["project_id"], Value::Null);
+    assert_eq!(created[1]["project_id"], Value::Null);
+
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+    let item1_tags = store
+        .read(|r| steve_store::nodes::item_tags(r, &item1))
+        .unwrap();
+    assert_eq!(item1_tags, vec!["fast".to_string()]);
+    let deps_of_item2 = store.deps().of(&item2).unwrap();
+    assert_eq!(deps_of_item2, vec![item1]);
 }

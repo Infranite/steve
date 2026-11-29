@@ -138,6 +138,13 @@ export default {
     unassignedNotice: "No eligible Bot right now: {{reason}} Pick another Bot, or create it unassigned to resolve later.",
     take: "Make it an item: {{title}}",
     dismiss: "No thanks",
+    batchHeading: "Decomposed into {{count}} cards",
+    takeAll: "Dispatch all",
+    dismissAll: "Skip all",
+    takeOne: "Dispatch",
+    deps: "After: {{deps}}",
+    waitDepsHint: "Dispatch prerequisite cards first, or click “Dispatch all”",
+    unbindProject: "Unbind local project",
   },
   ask: {
     canReply: "They can reply: {{options}}",

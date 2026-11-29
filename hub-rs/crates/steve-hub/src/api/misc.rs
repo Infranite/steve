@@ -8,8 +8,8 @@ use axum::response::IntoResponse;
 use serde_json::{Value, json};
 
 use super::{
-    ApiResult, AppState, Ctx, Noun, body, check_file_ids, check_len, from_body, json_body, objs,
-    ok, ok_true, opt_obj, own, set_cookie, str_of,
+    ApiResult, AppState, Ctx, Noun, Patch, body, check_file_ids, check_len, from_body, json_body,
+    objs, ok, ok_true, opt_obj, own, set_cookie, str_of,
 };
 use crate::error::ApiError;
 use crate::wire::core::Tier;
@@ -52,10 +52,33 @@ struct RerouteBody {
 }
 
 #[derive(serde::Deserialize)]
+struct OfferItemBody {
+    offer_id: String,
+    #[serde(default)]
+    bot: Option<String>,
+    #[serde(default)]
+    node: Patch<String>,
+    #[serde(default)]
+    node_tags: Option<Vec<String>>,
+    #[serde(default)]
+    project: Patch<String>,
+}
+
+#[derive(serde::Deserialize)]
 struct OfferBody {
     take: bool,
     #[serde(default)]
+    offer_id: Option<String>,
+    #[serde(default)]
     bot: Option<String>,
+    #[serde(default)]
+    node: Patch<String>,
+    #[serde(default)]
+    node_tags: Option<Vec<String>>,
+    #[serde(default)]
+    project: Patch<String>,
+    #[serde(default)]
+    items: Vec<OfferItemBody>,
 }
 
 #[derive(serde::Deserialize)]
@@ -741,8 +764,90 @@ pub async fn thread_reroute(
 
 /// Maximum length of an explicit Bot identifier accepted by `POST /api/thread/:id/offer`.
 const MAX_OFFER_BOT_ID_LEN: usize = 128;
+/// Maximum length of an explicit Node or Project identifier accepted by `POST /api/thread/:id/offer`.
+const MAX_OFFER_NODE_ID_LEN: usize = 80;
+/// Maximum length of an offer id accepted by `POST /api/thread/:id/offer`.
+const MAX_OFFER_ID_LEN: usize = 64;
 
-/// `POST /api/thread/:id/offer {take: bool, bot?: string}`.
+fn validate_offer_override(
+    bot: Option<String>,
+    node: Patch<String>,
+    node_tags: Option<Vec<String>>,
+    project: Patch<String>,
+) -> Result<steve_core::thread::OfferOverride, ApiError> {
+    let mut bad = Vec::new();
+    let bot = bot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if bot
+        .as_deref()
+        .is_some_and(|b| !check_len(b, 1, MAX_OFFER_BOT_ID_LEN))
+    {
+        bad.push("bot".into());
+    }
+    let node_opt = match node.into_option() {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                if !check_len(&trimmed, 1, MAX_OFFER_NODE_ID_LEN) {
+                    bad.push("node".into());
+                }
+                Some(Some(trimmed))
+            }
+        }
+    };
+    let node_tags_opt = match node_tags {
+        None => None,
+        Some(raw_tags) => {
+            let mut parsed = Vec::new();
+            for raw in &raw_tags {
+                let Some(tag) = steve_store::nodes::tag_of(raw) else {
+                    bad.push("node_tags".into());
+                    break;
+                };
+                if !parsed.contains(&tag) {
+                    parsed.push(tag);
+                }
+            }
+            if parsed.len() > steve_core::gateway::MAX_NODE_TAGS_PER_ITEM {
+                bad.push("node_tags".into());
+            }
+            Some(parsed)
+        }
+    };
+    let project_opt = match project.into_option() {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                if !check_len(&trimmed, 1, MAX_OFFER_NODE_ID_LEN) {
+                    bad.push("project".into());
+                }
+                Some(Some(trimmed))
+            }
+        }
+    };
+    if !bad.is_empty() {
+        return Err(ApiError::Invalid(bad));
+    }
+    Ok(steve_core::thread::OfferOverride {
+        bot,
+        node: node_opt,
+        node_tags: node_tags_opt,
+        project: project_opt,
+    })
+}
+
+/// `POST /api/thread/:id/offer {take: bool, offer_id?, bot?, node?, node_tags?, project?, items?}`.
 pub async fn thread_offer(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
@@ -750,21 +855,51 @@ pub async fn thread_offer(
     b: Bytes,
 ) -> ApiResult {
     let req: OfferBody = json_body(&b)?;
-    let bot = req.bot.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    if bot.is_some_and(|b| !check_len(b, 1, MAX_OFFER_BOT_ID_LEN)) {
-        return Err(ApiError::Invalid(vec!["bot".into()]));
+    let offer_id = req
+        .offer_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if offer_id
+        .as_deref()
+        .is_some_and(|oid| !check_len(oid, 1, MAX_OFFER_ID_LEN))
+    {
+        return Err(ApiError::Invalid(vec!["offer_id".into()]));
     }
-    thread_result(
-        st.domain
-            .offer(
-                &c.ws,
-                &id,
-                req.take,
-                req.take.then_some(bot).flatten(),
-                &c.me,
-            )
-            .await?,
-    )
+    if req.items.len() > steve_core::gateway::MAX_OFFERS_PER_REPLY {
+        return Err(ApiError::Invalid(vec!["items".into()]));
+    }
+    let action = if !req.take {
+        match offer_id {
+            Some(oid) => steve_core::thread::OfferAction::DismissOne {
+                offer_id: Some(oid),
+            },
+            None => steve_core::thread::OfferAction::DismissAll,
+        }
+    } else if !req.items.is_empty() {
+        let mut items = Vec::with_capacity(req.items.len());
+        for entry in req.items {
+            let oid = entry.offer_id.trim().to_owned();
+            if !check_len(&oid, 1, MAX_OFFER_ID_LEN) {
+                return Err(ApiError::Invalid(vec!["items".into()]));
+            }
+            let overrides =
+                validate_offer_override(entry.bot, entry.node, entry.node_tags, entry.project)?;
+            items.push(steve_core::thread::OfferBatchItem {
+                offer_id: oid,
+                overrides,
+            });
+        }
+        steve_core::thread::OfferAction::TakeAll { items }
+    } else {
+        let overrides = validate_offer_override(req.bot, req.node, req.node_tags, req.project)?;
+        steve_core::thread::OfferAction::TakeOne {
+            offer_id,
+            overrides,
+        }
+    };
+    thread_result(st.domain.offer(&c.ws, &id, action, &c.me).await?)
 }
 
 /// `POST /api/thread/:id/a2ui` (ST-46): a button of an A2UI interface in Steve's reply. Answers the record

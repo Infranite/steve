@@ -274,7 +274,7 @@ struct ScriptedResearcher {
     ignore_stop: bool,
     outcome_end: RunEnd,
     outcome_text: &'static str,
-    outcome_offer: Option<crate::gateway::Offer>,
+    outcome_offers: Vec<crate::gateway::Offer>,
     outcome_error: Option<&'static str>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
@@ -290,7 +290,7 @@ impl ScriptedResearcher {
             ignore_stop: false,
             outcome_end: end,
             outcome_text: text,
-            outcome_offer: None,
+            outcome_offers: vec![],
             outcome_error: None,
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
@@ -359,7 +359,7 @@ impl Researcher for ScriptedResearcher {
         };
         ResearchOutcome {
             text: self.outcome_text.into(),
-            offer: self.outcome_offer.clone(),
+            offers: self.outcome_offers.clone(),
             end,
             model: Some("scripted-research".into()),
             session: Some("sess_1".into()),
@@ -1362,7 +1362,7 @@ async fn run_claim(report: &mut Report) {
                 "steve",
                 "可以修",
                 None,
-                Some(&json!({"origin": origin, "offer": {"title": "修评论", "goal": "支持markdown", "state": "open"}})),
+                Some(&json!({"origin": origin, "offers": [{"id": "1", "title": "修评论", "goal": "支持markdown", "state": "open"}]})),
             )
             .unwrap();
         let h1 = k.core.offer(WS, &reply, true, None, None).unwrap();
@@ -1395,7 +1395,7 @@ async fn run_claim(report: &mut Report) {
                 "steve",
                 "可以修",
                 None,
-                Some(&json!({"origin": origin, "offer": {"title": "修评论", "goal": "支持markdown", "state": "open"}})),
+                Some(&json!({"origin": origin, "offers": [{"id": "1", "title": "修评论", "goal": "支持markdown", "state": "open"}]})),
             )
             .unwrap();
         // Simulate a stale message snapshot where a second offer message exists for the same origin
@@ -1406,7 +1406,7 @@ async fn run_claim(report: &mut Report) {
                 "steve",
                 "重复提议",
                 None,
-                Some(&json!({"origin": origin, "offer": {"title": "修评论", "goal": "支持markdown", "state": "open"}})),
+                Some(&json!({"origin": origin, "offers": [{"id": "1", "title": "修评论", "goal": "支持markdown", "state": "open"}]})),
             )
             .unwrap();
         let c1 = k.reopened();
@@ -1543,7 +1543,7 @@ async fn run_claim(report: &mut Report) {
                 "steve",
                 "要改吗",
                 None,
-                Some(&json!({"origin": origin, "offer": {"title": "改", "goal": "改", "state": "open"}})),
+                Some(&json!({"origin": origin, "offers": [{"id": "1", "title": "改", "goal": "改", "state": "open"}]})),
             )
             .unwrap();
         let d1 = k.core.offer(WS, &reply, false, None, None).unwrap();
@@ -1669,7 +1669,7 @@ async fn run_acl(report: &mut Report) {
                 ("zero_items_created", k.db().items(WS).unwrap().is_empty()),
                 (
                     "has_offer_meta",
-                    replies[0].meta["offer"]["state"] == "open",
+                    replies[0].meta["offers"][0]["state"] == "open",
                 ),
             ],
             &[],
@@ -1947,7 +1947,7 @@ async fn run_acl(report: &mut Report) {
                 Some(&json!({
                     "origin": origin,
                     "chat": "秘密",
-                    "offer": {"title": "t", "goal": "g", "state": "open"},
+                    "offers": [{"id": "1", "title": "t", "goal": "g", "state": "open"}],
                 })),
             )
             .unwrap();
@@ -2192,7 +2192,7 @@ async fn run_cancel(report: &mut Report) {
             ignore_stop: true,
             outcome_end: RunEnd::Done,
             outcome_text: "迟到正文",
-            outcome_offer: None,
+            outcome_offers: vec![],
             outcome_error: None,
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
@@ -2233,7 +2233,7 @@ async fn run_cancel(report: &mut Report) {
             ignore_stop: true,
             outcome_end: RunEnd::Done,
             outcome_text: "迟到正文",
-            outcome_offer: Some(crate::gateway::Offer::new("迟到提议", "不该出现")),
+            outcome_offers: vec![crate::gateway::Offer::new("迟到提议", "不该出现")],
             outcome_error: None,
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
@@ -2245,7 +2245,7 @@ async fn run_cancel(report: &mut Report) {
         r.open();
         let replies = settle_replies(&k, WS, MAIN, &mid, 1).await;
         wait_idle_main(&k, WS).await;
-        let has_late_offer = replies[0].meta.get("offer").is_some();
+        let has_late_offer = replies[0].meta.get("offers").is_some();
         report.case(
             "core.cancel.07_stop_during_research_drops_late_offer",
             &[("stopped_no_late_offer", !has_late_offer)],
@@ -2264,7 +2264,7 @@ async fn run_cancel(report: &mut Report) {
             ignore_stop: true,
             outcome_end: RunEnd::Done,
             outcome_text: "访客迟到结果",
-            outcome_offer: None,
+            outcome_offers: vec![],
             outcome_error: None,
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
@@ -2536,7 +2536,7 @@ async fn run_stream(report: &mut Report) {
             ignore_stop: false,
             outcome_end: RunEnd::Failed,
             outcome_text: "读到一半的半截文字",
-            outcome_offer: None,
+            outcome_offers: vec![],
             outcome_error: Some("stream_eof"),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
@@ -2571,7 +2571,7 @@ async fn run_stream(report: &mut Report) {
             ignore_stop: false,
             outcome_end: RunEnd::Failed,
             outcome_text: "",
-            outcome_offer: None,
+            outcome_offers: vec![],
             outcome_error: Some("adapter_eof"),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
@@ -3508,7 +3508,7 @@ async fn run_spaces(report: &mut Report) {
                 "steve",
                 "要改吗？",
                 None,
-                Some(&json!({"origin": origin, "offer": {"title": "主线提议", "goal": "主线目标", "state": "open"}})),
+                Some(&json!({"origin": origin, "offers": [{"id": "1", "title": "主线提议", "goal": "主线目标", "state": "open"}]})),
             )
             .unwrap();
         set_scripted_gateway(
@@ -3526,12 +3526,11 @@ async fn run_spaces(report: &mut Report) {
         };
         let g = k.core.say_in(WS, conv, "好，改吧", &json!({})).unwrap();
         settle_replies(&k, WS, "chan:sp_offer", &g, 1).await;
-        let main_offer_still_open = k
-            .db()
-            .messages_in(WS, MAIN, 200)
-            .unwrap()
-            .iter()
-            .any(|m| m.meta["offer"]["state"] == "open");
+        let main_offer_still_open = k.db().messages_in(WS, MAIN, 200).unwrap().iter().any(|m| {
+            m.meta["offers"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|o| o["state"] == "open"))
+        });
         report.case(
             "core.spaces.08_guest_confirm_does_not_take_main_offer",
             &[

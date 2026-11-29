@@ -77,7 +77,11 @@ impl Core {
             RerouteTo::Item => {
                 self.fence_origin(ws, &origin, "reroute")?;
                 match reply {
-                    Some(r) if r.meta["offer"]["state"] == "open" => {
+                    Some(r)
+                        if r.meta["offers"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|o| o["state"] == "open")) =>
+                    {
                         self.offer(ws, &r.id, true, None, by)
                     }
                     Some(r) if r.item_id.is_some() => {
@@ -91,6 +95,7 @@ impl Core {
                         )?;
                         Ok(Handled {
                             message_id: r.id.clone(),
+                            items: item.iter().cloned().collect(),
                             item,
                             already: true,
                             dispatch_ref_id,
@@ -105,9 +110,14 @@ impl Core {
                                 .store()
                                 .store()
                                 .read(|rd| {
-                                    thread::dispatch_by_origin(rd, ws, &origin, "create_item")
+                                    thread::applied_dispatch_by_origin(
+                                        rd,
+                                        ws,
+                                        &origin,
+                                        "create_item",
+                                    )
                                 })?
-                                .is_some_and(|d| d.state == "applied");
+                                .is_some();
                         let item = self.promote(ws, &r.id, by).await?;
                         let dispatch_ref_id =
                             self.existing_dispatch_id(ws, &origin, Some(&item.id))?;
@@ -119,6 +129,7 @@ impl Core {
                             .unwrap_or_else(|| r.id.clone());
                         Ok(Handled {
                             message_id: id,
+                            items: vec![item.clone()],
                             item: Some(item),
                             already: existing_before,
                             dispatch_ref_id,
@@ -152,6 +163,7 @@ impl Core {
                 return Ok(Handled {
                     message_id: reply.id.clone(),
                     item: None,
+                    items: vec![],
                     already: true,
                     dispatch_ref_id: None,
                 });
@@ -167,6 +179,7 @@ impl Core {
         if item.is_closed() {
             return Ok(Handled {
                 message_id: reply.id.clone(),
+                items: vec![item.clone()],
                 item: Some(item),
                 already: true,
                 dispatch_ref_id: None,
@@ -202,6 +215,7 @@ impl Core {
             )?;
             return Ok(Handled {
                 message_id: id,
+                items: vec![item.clone()],
                 item: Some(item),
                 already: false,
                 dispatch_ref_id: None,
@@ -212,6 +226,7 @@ impl Core {
             .timeline_add(&item.id, "me", "me", "改在对话里回答", None)?;
         self.research_again(ws, &om, Some(&reply.id), item.project_id.clone(), by)
             .map(|h| Handled {
+                items: vec![dropped.clone()],
                 item: Some(dropped),
                 ..h
             })
@@ -290,6 +305,7 @@ impl Core {
         Ok(Handled {
             message_id: reply_to.unwrap_or(&om.id).into(),
             item: None,
+            items: vec![],
             already: false,
             dispatch_ref_id: None,
         })
@@ -328,6 +344,7 @@ impl Core {
         super::flowback::adopt_quiet(self.store(), &it.id, &id);
         Ok(Handled {
             message_id: id,
+            items: vec![it.clone()],
             item: Some(it),
             already: false,
             dispatch_ref_id: Some(disp_id),
@@ -344,13 +361,13 @@ impl Core {
         if let Some(existing) = self
             .store()
             .store()
-            .read(|r| thread::dispatch_by_origin(r, ws, origin, "create_item"))?
-            .filter(|d| d.state == "applied")
+            .read(|r| thread::applied_dispatch_by_origin(r, ws, origin, "create_item"))?
             && let Some(ref item_id) = existing.target_item_id
             && let Some(item) = self.store().item(item_id)?
         {
             return Ok(Handled {
                 message_id: existing.reply_message_id.unwrap_or_else(|| origin.into()),
+                items: vec![item.clone()],
                 item: Some(item),
                 already: true,
                 dispatch_ref_id: Some(existing.id),
@@ -399,10 +416,12 @@ impl Core {
             answer: None,
             start: true,
             by: by.map(String::from),
+            ..Default::default()
         })?;
         if already {
             return Ok(Handled {
                 message_id: origin.into(),
+                items: vec![item.clone()],
                 item: Some(item),
                 already: true,
                 dispatch_ref_id: Some(disp_id),
@@ -426,6 +445,7 @@ impl Core {
         let id = self.announce(ws, &item, origin, &text, Default::default())?;
         Ok(Handled {
             message_id: id,
+            items: vec![item.clone()],
             item: Some(item),
             already: false,
             dispatch_ref_id: Some(disp_id),
@@ -450,14 +470,16 @@ impl Core {
         if let Some(existing) = self
             .store()
             .store()
-            .read(|r| thread::dispatch_by_origin(r, ws, &origin, "create_item"))?
-            .filter(|d| d.state == "applied")
+            .read(|r| thread::applied_dispatch_by_origin(r, ws, &origin, "create_item"))?
             && let Some(ref item_id) = existing.target_item_id
             && let Some(item) = self.store().item(item_id)?
         {
             return Ok(item);
         }
-        if m.meta["offer"]["state"] == "open" {
+        if m.meta["offers"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|o| o["state"] == "open"))
+        {
             return self
                 .offer(ws, msg_id, true, None, by)?
                 .item
@@ -609,11 +631,15 @@ impl Core {
         let mut meta = meta_of(&m);
         meta.remove("chat");
         meta.insert("promoted".into(), json!(item.id));
-        if let Some(offer) = meta.get_mut("offer").and_then(|v| v.as_object_mut())
-            && offer.get("state").and_then(Value::as_str) == Some("open")
-        {
-            offer.insert("state".into(), json!("taken"));
-            offer.insert("item".into(), json!(item.id));
+        if let Some(Value::Array(offers)) = meta.get_mut("offers") {
+            for offer in offers {
+                if offer.get("state").and_then(Value::as_str) == Some("open")
+                    && let Some(obj) = offer.as_object_mut()
+                {
+                    obj.insert("state".into(), json!("taken"));
+                    obj.insert("item".into(), json!(item.id));
+                }
+            }
         }
         self.store()
             .message_patch_meta(&m.id, &Value::Object(meta))?;

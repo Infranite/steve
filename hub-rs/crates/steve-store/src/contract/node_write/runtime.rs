@@ -1072,6 +1072,20 @@ pub fn session_room(r: &mut impl crate::Read, node: &str) -> Result<SessionRoom>
     session_room_on(r.connection(), node)
 }
 
+/// Active (non-ended, non-released) sessions currently bound to `node`.
+pub fn active_sessions_on_node(r: &mut impl crate::Read, node: &str) -> Result<i64> {
+    Ok(r.connection().query_row(
+        "SELECT COUNT(*)
+           FROM runtime_sessions r
+           JOIN sessions s ON s.id = r.session_id
+          WHERE r.node_id = ?1
+            AND s.status <> 'ended'
+            AND r.phase <> 'released'",
+        [node],
+        |row| row.get(0),
+    )?)
+}
+
 pub fn session_limit(r: &mut impl crate::Read, node: &str) -> Result<i64> {
     session_limit_on(r.connection(), node)
 }

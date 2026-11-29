@@ -125,7 +125,7 @@ pub trait ResearchSink: Send + Sync {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResearchOutcome {
     pub text: String,
-    pub offer: Option<Offer>,
+    pub offers: Vec<Offer>,
     pub end: RunEnd,
     pub model: Option<String>,
     pub session: Option<String>,
@@ -785,7 +785,7 @@ impl Core {
                     text,
                     files,
                     &info,
-                    info.offer.as_ref(),
+                    &info.offers,
                     lock(&steps).json(now() - t0),
                 )?;
                 meta["error"] = json!(true);
@@ -834,7 +834,7 @@ impl Core {
         question: &str,
         files: &[FileRef],
         info: &RouteInfo,
-        offer: Option<&Offer>,
+        offers: &[Offer],
         steps: Value,
     ) -> Result<Value> {
         let mut m = serde_json::Map::new();
@@ -848,11 +848,11 @@ impl Core {
         if let Some(ref r) = task.reply_to_message_id {
             m.insert("reply_to".into(), json!(r));
         }
-        if let Some(o) = offer {
+        if !offers.is_empty() {
             let project = info.project.as_deref().or(task.project_id.as_deref());
             m.insert(
-                "offer".into(),
-                self.offer_meta(&task.workspace_id, o, project, &info.tags)?,
+                "offers".into(),
+                self.offers_meta(&task.workspace_id, offers, project, &info.tags)?,
             );
         }
         m.insert("steps".into(), steps);
@@ -866,7 +866,7 @@ impl Core {
         reply_id: &str,
         meta: &Value,
     ) -> Result<()> {
-        if meta.get("offer").is_some() {
+        if meta.get("offers").is_some() {
             self.fold_offers(ws, reply_id)?;
         }
         if let Some(ref to) = task.reply_to_message_id
@@ -916,7 +916,7 @@ impl Core {
                 text,
                 files,
                 &info,
-                info.offer.as_ref(),
+                &info.offers,
                 lock(&steps).json(now() - t0),
             )?;
             meta["error"] = json!(true);
@@ -1004,7 +1004,7 @@ impl Core {
                 text,
                 files,
                 &info,
-                None,
+                &[],
                 json!({"tools": [], "ms": now() - t0}),
             )?;
             meta["stopped"] = json!(true);
@@ -1051,19 +1051,15 @@ impl Core {
             ),
             ..Default::default()
         };
-        let offer = if a.failed {
-            None
+        let offers = if a.failed {
+            vec![]
+        } else if !info.offers.is_empty() {
+            info.offers.clone()
         } else {
-            info.offer.clone().or_else(|| a.offer.clone())
+            a.offers.clone()
         };
-        let mut meta = self.inline_meta(
-            task,
-            text,
-            files,
-            &info,
-            offer.as_ref(),
-            steps.json(now() - t0),
-        )?;
+        let mut meta =
+            self.inline_meta(task, text, files, &info, &offers, steps.json(now() - t0))?;
         let is_err = a.failed || a.needs_tools;
         if is_err {
             meta["error"] = json!(true);
@@ -1132,7 +1128,7 @@ impl Core {
                 text,
                 files,
                 &info,
-                None,
+                &[],
                 json!({"tools": [], "ms": now() - t0}),
             )?;
             meta["stopped"] = json!(true);
@@ -1187,7 +1183,7 @@ impl Core {
             text,
             files,
             &info,
-            if failed { None } else { info.offer.as_ref() },
+            if failed { &[] } else { &info.offers },
             steps.json(now() - t0),
         )?;
         if failed {
@@ -1392,14 +1388,16 @@ impl Core {
                 format!("{reply_text}\n\n{n}")
             };
         }
-        // Stopped runs NEVER attach a late offer.
-        let mut offer = if stop.is_stopped() || out.end == RunEnd::Stopped {
-            None
+        // Stopped runs NEVER attach late offers.
+        let mut offers = if stop.is_stopped() || out.end == RunEnd::Stopped {
+            vec![]
+        } else if !out.offers.is_empty() {
+            out.offers.clone()
         } else {
-            out.offer.clone().or_else(|| info.offer.clone())
+            info.offers.clone()
         };
-        if out.end == RunEnd::Budget && offer.is_none() {
-            offer = Some(Offer::new(js_head(&format!("继续深入：{text}"), 24), text));
+        if out.end == RunEnd::Budget && offers.is_empty() {
+            offers.push(Offer::new(js_head(&format!("继续深入：{text}"), 24), text));
         }
         let first = (*lock(&sink.first_text)).or(out.first_text_ms);
         drop(sink);
@@ -1457,7 +1455,7 @@ impl Core {
         }
         if stop.is_stopped() && out.end == RunEnd::Done {
             out.end = RunEnd::Stopped;
-            offer = None;
+            offers.clear();
             reply_text = format!("{raw}\n\n（已停下）");
             if space != super::MAIN {
                 host_reply = Some(
@@ -1474,7 +1472,7 @@ impl Core {
             text,
             files,
             &info,
-            offer.as_ref(),
+            &offers,
             lock(&steps).json(now() - t0),
         )?;
         if out.end == RunEnd::Stopped {

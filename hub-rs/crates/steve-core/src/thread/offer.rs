@@ -4,51 +4,20 @@
 use super::{lock, meta_of};
 use crate::Core;
 use crate::error::{CoreError, Result};
-use crate::gateway::Offer;
-use crate::orchestrator::CreateItem;
+use crate::gateway::{MAX_NODE_TAGS_PER_ITEM, MAX_OFFER_KEY_CHARS, MAX_OFFERS_PER_REPLY, Offer};
+use crate::orchestrator::{CreateItem, normalize_node_tags};
 use crate::repo::{BotExt, FileRef, Item, Message};
 use crate::util::{js_head, js_len, now};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::LazyLock;
 use steve_store::{DispatchClaim, ReceiptDispatch, thread};
-use steve_types::{PlacementBlocked, PlacementBlocker, PlacementReason, PlacementRejection};
-
-/// Typed lifecycle state stored in `messages.meta.offer.state`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum OfferState {
-    Open,
-    Taken,
-    Dismissed,
-}
-
-/// Typed contract for `messages.meta.offer` persisted on inline Steve answers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct OfferMeta {
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    goal: String,
-    #[serde(default)]
-    project: Option<String>,
-    #[serde(default)]
-    tags: Vec<String>,
-    #[serde(default)]
-    bot: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    why: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reason: Option<PlacementReason>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rejected: Option<PlacementRejection>,
-    state: OfferState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    item: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    folded: Option<bool>,
-}
+use steve_types::{
+    OfferState, PlacementBlocked, PlacementBlocker, PlacementReason, PlacementRejection,
+    ThreadOffer,
+};
 
 fn record_dispatch_invalid_choice(source: &'static str, reason: PlacementRejection) {
     let reason_code = reason.as_str();
@@ -85,6 +54,41 @@ fn record_offer_action(action: &'static str, bot_override: &'static str) {
     });
 }
 
+/// Optional placement/project override supplied when accepting an offer.
+#[derive(Debug, Clone, Default)]
+pub struct OfferOverride {
+    pub bot: Option<String>,
+    /// `None`: keep offer's node; `Some(None)`: clear to auto; `Some(Some(id))`: pin Node.
+    pub node: Option<Option<String>>,
+    /// `None`: keep offer's `node_tags`; `Some(tags)`: replace required Node tags.
+    pub node_tags: Option<Vec<String>>,
+    /// `None`: keep offer's project; `Some(None)`: unbind project; `Some(Some(id))`: set project.
+    pub project: Option<Option<String>>,
+}
+
+/// Per-offer override entry inside a batch dispatch (`TakeAll`).
+#[derive(Debug, Clone, Default)]
+pub struct OfferBatchItem {
+    pub offer_id: String,
+    pub overrides: OfferOverride,
+}
+
+/// Action requested against one or all offers carried by a Steve answer message.
+#[derive(Debug, Clone)]
+pub enum OfferAction {
+    TakeOne {
+        offer_id: Option<String>,
+        overrides: OfferOverride,
+    },
+    TakeAll {
+        items: Vec<OfferBatchItem>,
+    },
+    DismissOne {
+        offer_id: Option<String>,
+    },
+    DismissAll,
+}
+
 /// The result of a click on an offer, a suggestion card or a correction.
 #[derive(Debug, Clone, Serialize)]
 pub struct Handled {
@@ -92,6 +96,8 @@ pub struct Handled {
     pub message_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub item: Option<Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<Item>,
     /// it was handled before: nothing changed now (the API answers 409 with this result)
     #[serde(skip)]
     pub already: bool,
@@ -123,10 +129,13 @@ pub(crate) struct ThreadItem<'a> {
     pub title: String,
     pub goal: String,
     pub bot: Option<String>,
+    pub node: Option<String>,
+    pub node_tags: Vec<String>,
     pub placement_reason: Option<PlacementReason>,
     pub placement_why: Option<String>,
     pub project: Option<String>,
     pub tags: Vec<String>,
+    pub deps: Vec<String>,
     pub files: Vec<FileRef>,
     pub from_question: bool,
     /// the answer it grows out of: the conversation up to it goes into the opening
@@ -135,6 +144,33 @@ pub(crate) struct ThreadItem<'a> {
     pub start: bool,
     /// The member who said it (`None`: not known), whose access the item's runs use.
     pub by: Option<String>,
+    /// Stable per-offer dispatch slot inside `(ws, origin, "create_item")`.
+    pub dispatch_slot: &'a str,
+}
+
+impl Default for ThreadItem<'_> {
+    fn default() -> Self {
+        Self {
+            ws: "",
+            origin: "",
+            title: String::new(),
+            goal: String::new(),
+            bot: None,
+            node: None,
+            node_tags: Vec::new(),
+            placement_reason: None,
+            placement_why: None,
+            project: None,
+            tags: Vec::new(),
+            deps: Vec::new(),
+            files: Vec::new(),
+            from_question: false,
+            answer: None,
+            start: true,
+            by: None,
+            dispatch_slot: "",
+        }
+    }
 }
 
 fn hm(t: i64, zone: steve_runtime::tz::Zone) -> String {
@@ -164,85 +200,69 @@ impl Core {
         Ok((ids, names))
     }
 
-    fn validate_offer_bot(
+    fn assess_offer_placement(
         &self,
         ws: &str,
-        bot_id: &str,
+        bot_id: Option<&str>,
         project: Option<&str>,
-        reason: PlacementReason,
+        node: Option<&str>,
+        node_tags: &[String],
+        reason: Option<PlacementReason>,
         why: Option<String>,
-    ) -> Result<steve_types::BotPlacement> {
+        require_when_auto: bool,
+    ) -> std::result::Result<
+        (
+            Option<String>,
+            Option<String>,
+            Option<PlacementReason>,
+            Option<PlacementRejection>,
+        ),
+        CoreError,
+    > {
         let db = self.store();
-        let team = db
-            .store()
-            .read(|r| steve_store::bot_dispatch::selected(r, ws, None))?;
+        let norm_tags = normalize_node_tags(node_tags)?;
+        let (team, required_nodes) = db.store().read(|r| {
+            let team = steve_store::bot_dispatch::selected(r, ws, None)?;
+            let req = (!norm_tags.is_empty())
+                .then(|| steve_store::nodes::with_all_tags(r, &norm_tags))
+                .transpose()?;
+            Ok::<_, steve_store::StoreError>((team, req))
+        })?;
         let project_opt = Some(project.map(str::to_owned));
         let default_model = |rt_id: &str| self.models().agent_model(ws, rt_id);
-        let (placement, _) = crate::placement::check_bot(
-            db,
-            self.rt(),
-            &crate::placement::DispatchRequest {
-                workspace: ws,
-                bot: Some(bot_id),
-                harness: None,
-                model: None,
-                effort: None,
-                team: team.as_ref(),
-                project: &project_opt,
-                required_specialties: &[],
-                node: None,
-                required_nodes: None,
-                allow_main: reason != PlacementReason::SteveSelected,
-            },
-            default_model,
-            reason,
-            why,
-        )?;
-        Ok(placement)
-    }
 
-    /// `meta.offer` of an answer: validates Steve's chosen Bot without silently swapping, or fills
-    /// the sole eligible executor when Steve omitted `bot`.
-    pub(crate) fn offer_meta(
-        &self,
-        ws: &str,
-        o: &Offer,
-        project: Option<&str>,
-        tag_ids: &[String],
-    ) -> Result<Value> {
-        let (tags, _tag_names) = self.resolve_offer_tags(ws, tag_ids)?;
-        let (bot, why, reason, rejected) = if let Some(chosen) = o.bot.as_deref() {
-            match self.validate_offer_bot(
-                ws,
-                chosen,
-                project,
-                PlacementReason::SteveSelected,
-                o.why.clone(),
+        if let Some(chosen) = bot_id {
+            let use_reason = reason.unwrap_or(PlacementReason::SteveSelected);
+            match crate::placement::check_bot(
+                db,
+                self.rt(),
+                &crate::placement::DispatchRequest {
+                    workspace: ws,
+                    bot: Some(chosen),
+                    harness: None,
+                    model: None,
+                    effort: None,
+                    team: team.as_ref(),
+                    project: &project_opt,
+                    required_specialties: &[],
+                    node,
+                    required_nodes: required_nodes.as_deref(),
+                    allow_main: use_reason != PlacementReason::SteveSelected,
+                },
+                default_model,
+                use_reason,
+                why,
             ) {
-                Ok(placement) => (
+                Ok((placement, _)) => Ok((
                     Some(placement.explanation.bot.as_str().to_owned()),
                     placement.explanation.why,
-                    Some(PlacementReason::SteveSelected),
+                    Some(placement.explanation.reason),
                     None,
-                ),
-                Err(CoreError::Placement(blocked)) => {
-                    record_dispatch_invalid_choice("offer", blocked.reason);
-                    (
-                        Some(chosen.to_owned()),
-                        o.why.clone(),
-                        None,
-                        Some(blocked.reason),
-                    )
-                }
-                Err(e) => return Err(e),
+                )),
+                Err(CoreError::Placement(blocked)) => Err(CoreError::Placement(blocked)),
+                Err(e) => Err(e),
             }
         } else {
-            let db = self.store();
-            let team = db
-                .store()
-                .read(|r| steve_store::bot_dispatch::selected(r, ws, None))?;
-            let project_opt = Some(project.map(str::to_owned));
-            let default_model = |rt_id: &str| self.models().agent_model(ws, rt_id);
             let assessed = crate::placement::eligible(
                 db,
                 self.rt(),
@@ -255,13 +275,21 @@ impl Core {
                     team: team.as_ref(),
                     project: &project_opt,
                     required_specialties: &[],
-                    node: None,
-                    required_nodes: None,
+                    node,
+                    required_nodes: required_nodes.as_deref(),
                     allow_main: false,
                 },
                 default_model,
             )?;
-            match assessed.candidates.as_slice() {
+            if require_when_auto && assessed.candidates.is_empty() {
+                return Err(CoreError::Placement(PlacementBlocked {
+                    reason: assessed
+                        .primary_rejection
+                        .unwrap_or(PlacementRejection::NoCandidates),
+                    rejected: assessed.rejected,
+                }));
+            }
+            Ok(match assessed.candidates.as_slice() {
                 [] => (
                     None,
                     None,
@@ -279,42 +307,160 @@ impl Core {
                     None,
                 ),
                 _ => (None, None, None, None),
-            }
-        };
-        let offer = OfferMeta {
-            title: o.title.clone(),
-            goal: o.goal.clone(),
-            project: project.map(str::to_owned),
-            tags,
-            bot,
-            why,
-            reason,
-            rejected,
-            state: OfferState::Open,
-            item: None,
-            folded: None,
-        };
-        Ok(serde_json::to_value(offer)?)
+            })
+        }
     }
 
-    /// A new offer folds the older open ones (they stay clickable).
+    /// `meta.offers` of an answer: assigns stable ids, resolves sibling deps, validates
+    /// placement constraints without silently swapping explicit Bots/Nodes, and fills the sole
+    /// eligible executor when Steve omitted `bot`.
+    pub(crate) fn offers_meta(
+        &self,
+        ws: &str,
+        raw_offers: &[Offer],
+        default_project: Option<&str>,
+        tag_ids: &[String],
+    ) -> Result<Value> {
+        let (tags, _tag_names) = self.resolve_offer_tags(ws, tag_ids)?;
+        let capped: Vec<&Offer> = raw_offers.iter().take(MAX_OFFERS_PER_REPLY).collect();
+        let mut ids = Vec::with_capacity(capped.len());
+        let mut key_to_id: HashMap<String, String> = HashMap::new();
+        let mut used_ids: BTreeSet<String> = BTreeSet::new();
+        for (idx, o) in capped.iter().enumerate() {
+            let fallback_id = (idx + 1).to_string();
+            let candidate = o
+                .key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| js_head(s, MAX_OFFER_KEY_CHARS).to_string());
+            let id = match candidate {
+                Some(k) if used_ids.insert(k.clone()) => k,
+                _ => {
+                    let mut n = idx + 1;
+                    let mut gen_id = n.to_string();
+                    while !used_ids.insert(gen_id.clone()) {
+                        n += 1;
+                        gen_id = n.to_string();
+                    }
+                    gen_id
+                }
+            };
+            if let Some(k) = o.key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                key_to_id.entry(k.to_string()).or_insert_with(|| id.clone());
+            }
+            key_to_id.entry(fallback_id).or_insert_with(|| id.clone());
+            ids.push(id);
+        }
+
+        let mut out = Vec::with_capacity(capped.len());
+        for (idx, o) in capped.iter().enumerate() {
+            let own_id = ids[idx].clone();
+            let eff_project = match &o.project {
+                None => default_project.map(str::to_owned),
+                Some(None) => None,
+                Some(Some(p)) => Some(p.clone()),
+            };
+            let node_tags: Vec<String> = o
+                .node_tags
+                .iter()
+                .filter_map(|t| steve_store::nodes::tag_of(t))
+                .take(MAX_NODE_TAGS_PER_ITEM)
+                .collect();
+            let node = o
+                .node
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let mut deps = Vec::new();
+            for raw_dep in &o.deps {
+                let dep = raw_dep.trim();
+                if dep.is_empty() {
+                    continue;
+                }
+                let resolved = if let Some(sib) = key_to_id.get(dep) {
+                    (sib != &own_id).then(|| sib.clone())
+                } else {
+                    let upper = dep.trim_start_matches('#').to_uppercase();
+                    self.store()
+                        .item(&upper)?
+                        .filter(|i| i.workspace_id == ws && i.kind == "task")
+                        .map(|i| i.id)
+                };
+                if let Some(dep_id) = resolved
+                    && !deps.contains(&dep_id)
+                {
+                    deps.push(dep_id);
+                }
+            }
+            let (bot, why, reason, rejected) = match self.assess_offer_placement(
+                ws,
+                o.bot.as_deref(),
+                eff_project.as_deref(),
+                node.as_deref(),
+                &node_tags,
+                o.bot.as_ref().map(|_| PlacementReason::SteveSelected),
+                o.why.clone(),
+                false,
+            ) {
+                Ok(res) => res,
+                Err(CoreError::Placement(blocked)) => {
+                    record_dispatch_invalid_choice("offer", blocked.reason);
+                    (o.bot.clone(), o.why.clone(), None, Some(blocked.reason))
+                }
+                Err(e) => return Err(e),
+            };
+            out.push(ThreadOffer {
+                id: own_id,
+                title: o.title.clone(),
+                goal: o.goal.clone(),
+                project: eff_project,
+                tags: tags.clone(),
+                bot,
+                node,
+                node_tags,
+                deps,
+                why,
+                reason,
+                rejected,
+                state: OfferState::Open,
+                item: None,
+                folded: None,
+            });
+        }
+        Ok(serde_json::to_value(out)?)
+    }
+
+    /// A new offer folds older open offers in earlier replies (they stay clickable).
     pub(crate) fn fold_offers(&self, ws: &str, newest: &str) -> Result<()> {
         let space = self.conv_of(newest);
         if space.is_empty() {
             return Ok(());
         }
         for m in self.conv_messages(ws, &space)? {
-            if m.id != newest
-                && m.meta["offer"]["state"] == "open"
-                && m.meta["offer"].get("folded").is_none()
-            {
-                let mut meta = meta_of(&m);
-                if let Some(o) = meta.get_mut("offer") {
-                    o["folded"] = json!(true);
-                }
-                self.store()
-                    .message_patch_meta(&m.id, &Value::Object(meta))?;
+            if m.id == newest {
+                continue;
             }
+            let Some(arr) = m.meta.get("offers").and_then(Value::as_array) else {
+                continue;
+            };
+            let needs_fold = arr
+                .iter()
+                .any(|o| o["state"] == "open" && o.get("folded").is_none());
+            if !needs_fold {
+                continue;
+            }
+            let mut meta = meta_of(&m);
+            if let Some(Value::Array(items)) = meta.get_mut("offers") {
+                for o in items {
+                    if o["state"] == "open" && o.get("folded").is_none() {
+                        o["folded"] = json!(true);
+                    }
+                }
+            }
+            self.store()
+                .message_patch_meta(&m.id, &Value::Object(meta))?;
         }
         Ok(())
     }
@@ -448,11 +594,23 @@ impl Core {
         Ok(Some((opening, files)))
     }
 
-    /// Claim the single origin-level `create_item` dispatch slot and create (or return existing)
-    /// item. Returns `(item, already_existed)`.
+    /// Claim an origin-and-slot-scoped `create_item` dispatch slot and create (or return existing)
+    /// item. Returns `(item, already_existed, dispatch_ref_id)`.
     pub(crate) fn thread_item_once(&self, n: ThreadItem<'_>) -> Result<(Item, bool, String)> {
+        self.thread_item_once_slot(n)
+    }
+
+    pub(crate) fn thread_item_once_slot(&self, n: ThreadItem<'_>) -> Result<(Item, bool, String)> {
         let claim = self.store().store().write(|w| {
-            thread::claim_dispatch(w, n.ws, n.origin, "create_item", n.from_question, now())
+            thread::claim_dispatch_slot(
+                w,
+                n.ws,
+                n.origin,
+                "create_item",
+                n.dispatch_slot,
+                n.from_question,
+                now(),
+            )
         })?;
         match claim {
             DispatchClaim::Existing(mut existing) => {
@@ -463,11 +621,15 @@ impl Core {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
-                    if let Some(next) = self
-                        .store()
-                        .store()
-                        .read(|r| thread::dispatch_by_origin(r, n.ws, n.origin, "create_item"))?
-                    {
+                    if let Some(next) = self.store().store().read(|r| {
+                        thread::dispatch_by_origin_slot(
+                            r,
+                            n.ws,
+                            n.origin,
+                            "create_item",
+                            n.dispatch_slot,
+                        )
+                    })? {
                         existing = next;
                     } else {
                         break;
@@ -491,6 +653,8 @@ impl Core {
                     goal: n.goal,
                     title: n.title,
                     bot: n.bot,
+                    node: n.node,
+                    node_tags: n.node_tags,
                     placement_reason: n.placement_reason,
                     placement_why: n.placement_why,
                     project: Some(n.project),
@@ -500,6 +664,7 @@ impl Core {
                         ("对话里别人的提议".into(), "chat_proposal".into())
                     }),
                     tag_ids: n.tags,
+                    deps: n.deps,
                     opening,
                     files: n.files,
                     propose: !n.start,
@@ -607,7 +772,7 @@ impl Core {
             .unwrap_or_else(|| m.id.clone()))
     }
 
-    /// Take (`take: true`) or dismiss an offer on Steve's answer `msg_id` (`POST /api/thread/:id/offer`).
+    /// Take (`take: true`) or dismiss offers on Steve's answer `msg_id` (`POST /api/thread/:id/offer`).
     pub fn offer(
         &self,
         ws: &str,
@@ -616,16 +781,40 @@ impl Core {
         bot: Option<&str>,
         by: Option<&str>,
     ) -> Result<Handled> {
-        self.offer_as(ws, msg_id, take, true, bot, by)
+        let action = if take {
+            OfferAction::TakeOne {
+                offer_id: None,
+                overrides: OfferOverride {
+                    bot: bot
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    ..Default::default()
+                },
+            }
+        } else {
+            OfferAction::DismissAll
+        };
+        self.offer_action(ws, msg_id, action, by)
     }
 
-    pub(crate) fn offer_as(
+    /// Take or dismiss specific or batched offers on Steve's answer `msg_id`.
+    pub fn offer_action(
         &self,
         ws: &str,
         msg_id: &str,
-        take: bool,
+        action: OfferAction,
+        by: Option<&str>,
+    ) -> Result<Handled> {
+        self.offer_action_as(ws, msg_id, action, true, by)
+    }
+
+    pub(crate) fn offer_action_as(
+        &self,
+        ws: &str,
+        msg_id: &str,
+        action: OfferAction,
         start: bool,
-        bot: Option<&str>,
         by: Option<&str>,
     ) -> Result<Handled> {
         let _one = lock(&self.0.thread.acting);
@@ -634,117 +823,401 @@ impl Core {
             .message(msg_id)?
             .filter(|m| m.workspace_id == ws)
             .ok_or_else(not_found)?;
-        let Some(raw_offer) = m.meta.get("offer").filter(|o| o.is_object()).cloned() else {
+        let Some(raw_offers) = m.meta.get("offers").and_then(Value::as_array).cloned() else {
             return Err(CoreError::Status(
                 400,
                 steve_i18n::t!("core.message.no_offer"),
             ));
         };
-        let mut offer: OfferMeta = serde_json::from_value(raw_offer)
+        let mut offers: Vec<ThreadOffer> = raw_offers
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|_| CoreError::Status(400, steve_i18n::t!("core.message.no_offer")))?;
-        let bot_override = bot.map(str::trim).filter(|s| !s.is_empty());
-        let override_label = if take && bot_override.is_some() {
-            "explicit"
-        } else {
-            "auto"
+        if offers.is_empty() {
+            return Err(CoreError::Status(
+                400,
+                steve_i18n::t!("core.message.no_offer"),
+            ));
+        }
+
+        let origin = self.origin_of(ws, &m)?;
+        let mut meta = meta_of(&m);
+
+        let load_items = |ids: &[&str]| -> Vec<Item> {
+            ids.iter()
+                .filter_map(|id| self.store().item(id).ok().flatten())
+                .collect()
         };
-        if offer.state != OfferState::Open {
-            record_offer_action("already", override_label);
-            let origin = self.origin_of(ws, &m)?;
-            let item = offer
-                .item
-                .as_deref()
-                .and_then(|i| self.store().item(i).ok().flatten());
+
+        // 1. Dismiss single offer or all remaining open offers.
+        match &action {
+            OfferAction::DismissOne { offer_id } => {
+                let target_ids: Vec<String> = match offer_id.as_deref().map(str::trim) {
+                    Some(id) if !id.is_empty() => {
+                        if !offers.iter().any(|o| o.id == id) {
+                            return Err(CoreError::Status(
+                                400,
+                                steve_i18n::t!("core.message.no_offer"),
+                            ));
+                        }
+                        vec![id.to_owned()]
+                    }
+                    _ => offers.iter().map(|o| o.id.clone()).collect(),
+                };
+                let mut changed = false;
+                for o in &mut offers {
+                    if target_ids.contains(&o.id) && o.state == OfferState::Open {
+                        o.state = OfferState::Dismissed;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    record_offer_action("already", "auto");
+                    let existing_ids: Vec<&str> = offers
+                        .iter()
+                        .filter(|o| target_ids.contains(&o.id) && o.state == OfferState::Taken)
+                        .filter_map(|o| o.item.as_deref())
+                        .collect();
+                    let items = load_items(&existing_ids);
+                    let first = items.first().cloned();
+                    let dispatch_ref_id = self.existing_dispatch_id(
+                        ws,
+                        &origin,
+                        first.as_ref().map(|i| i.id.as_str()),
+                    )?;
+                    return Ok(Handled {
+                        message_id: msg_id.into(),
+                        item: first,
+                        items,
+                        already: true,
+                        dispatch_ref_id,
+                    });
+                }
+                meta.insert("offers".into(), serde_json::to_value(&offers)?);
+                self.store()
+                    .message_patch_meta(msg_id, &Value::Object(meta))?;
+                if offers.iter().all(|o| o.state == OfferState::Dismissed) {
+                    self.store().store().write(|w| {
+                        thread::update_receipt_outcome(
+                            w,
+                            &origin,
+                            "offer_dismissed",
+                            None,
+                            ReceiptDispatch::NoDispatch,
+                        )
+                    })?;
+                }
+                record_offer_action("dismiss", "auto");
+                return Ok(Handled {
+                    message_id: msg_id.into(),
+                    item: None,
+                    items: vec![],
+                    already: false,
+                    dispatch_ref_id: None,
+                });
+            }
+            OfferAction::DismissAll => {
+                let mut changed = false;
+                for o in &mut offers {
+                    if o.state == OfferState::Open {
+                        o.state = OfferState::Dismissed;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    record_offer_action("already", "auto");
+                    let existing_ids: Vec<&str> = offers
+                        .iter()
+                        .filter(|o| o.state == OfferState::Taken)
+                        .filter_map(|o| o.item.as_deref())
+                        .collect();
+                    let items = load_items(&existing_ids);
+                    let first = items.first().cloned();
+                    let dispatch_ref_id = self.existing_dispatch_id(
+                        ws,
+                        &origin,
+                        first.as_ref().map(|i| i.id.as_str()),
+                    )?;
+                    return Ok(Handled {
+                        message_id: msg_id.into(),
+                        item: first,
+                        items,
+                        already: true,
+                        dispatch_ref_id,
+                    });
+                }
+                meta.insert("offers".into(), serde_json::to_value(&offers)?);
+                self.store()
+                    .message_patch_meta(msg_id, &Value::Object(meta))?;
+                if !offers.iter().any(|o| o.state == OfferState::Taken) {
+                    self.store().store().write(|w| {
+                        thread::update_receipt_outcome(
+                            w,
+                            &origin,
+                            "offer_dismissed",
+                            None,
+                            ReceiptDispatch::NoDispatch,
+                        )
+                    })?;
+                }
+                record_offer_action("dismiss", "auto");
+                return Ok(Handled {
+                    message_id: msg_id.into(),
+                    item: None,
+                    items: vec![],
+                    already: false,
+                    dispatch_ref_id: None,
+                });
+            }
+            OfferAction::TakeOne { .. } | OfferAction::TakeAll { .. } => {}
+        }
+
+        // 2. Collect targeted offers + per-offer overrides for TakeOne / TakeAll.
+        let requested_pairs: Vec<(String, OfferOverride)> = match action {
+            OfferAction::TakeOne {
+                offer_id: Some(id),
+                overrides,
+            } => {
+                let id = id.trim().to_owned();
+                if !offers.iter().any(|o| o.id == id) {
+                    return Err(CoreError::Status(
+                        400,
+                        steve_i18n::t!("core.message.no_offer"),
+                    ));
+                }
+                vec![(id, overrides)]
+            }
+            OfferAction::TakeOne {
+                offer_id: None,
+                overrides,
+            } => {
+                let open_ids: Vec<String> = offers
+                    .iter()
+                    .filter(|o| o.state == OfferState::Open)
+                    .map(|o| o.id.clone())
+                    .collect();
+                if open_ids.is_empty() {
+                    offers
+                        .iter()
+                        .map(|o| (o.id.clone(), overrides.clone()))
+                        .collect()
+                } else {
+                    open_ids
+                        .into_iter()
+                        .map(|id| (id, overrides.clone()))
+                        .collect()
+                }
+            }
+            OfferAction::TakeAll { items } => {
+                if items.is_empty() {
+                    let open_ids: Vec<String> = offers
+                        .iter()
+                        .filter(|o| o.state == OfferState::Open)
+                        .map(|o| o.id.clone())
+                        .collect();
+                    if open_ids.is_empty() {
+                        offers
+                            .iter()
+                            .map(|o| (o.id.clone(), OfferOverride::default()))
+                            .collect()
+                    } else {
+                        open_ids
+                            .into_iter()
+                            .map(|id| (id, OfferOverride::default()))
+                            .collect()
+                    }
+                } else {
+                    let mut out = Vec::with_capacity(items.len());
+                    for entry in items {
+                        let id = entry.offer_id.trim().to_owned();
+                        if !offers.iter().any(|o| o.id == id) {
+                            return Err(CoreError::Status(
+                                400,
+                                steve_i18n::t!("core.message.no_offer"),
+                            ));
+                        }
+                        if !out.iter().any(|(seen, _)| seen == &id) {
+                            out.push((id, entry.overrides));
+                        }
+                    }
+                    out
+                }
+            }
+            OfferAction::DismissOne { .. } | OfferAction::DismissAll => unreachable!(),
+        };
+
+        let mut overrides_by_id: HashMap<String, OfferOverride> = HashMap::new();
+        let mut open_targets: Vec<String> = Vec::new();
+        for (id, ov) in requested_pairs {
+            if offers
+                .iter()
+                .any(|o| o.id == id && o.state == OfferState::Open)
+            {
+                overrides_by_id.insert(id.clone(), ov);
+                open_targets.push(id);
+            }
+        }
+
+        if open_targets.is_empty() {
+            record_offer_action("already", "auto");
+            let taken_ids: Vec<&str> = offers
+                .iter()
+                .filter(|o| o.state == OfferState::Taken)
+                .filter_map(|o| o.item.as_deref())
+                .collect();
+            let items = load_items(&taken_ids);
+            let first = items.first().cloned();
             let dispatch_ref_id =
-                self.existing_dispatch_id(ws, &origin, item.as_ref().map(|i| i.id.as_str()))?;
+                self.existing_dispatch_id(ws, &origin, first.as_ref().map(|i| i.id.as_str()))?;
             return Ok(Handled {
                 message_id: msg_id.into(),
-                item,
+                item: first,
+                items,
                 already: true,
                 dispatch_ref_id,
             });
         }
-        let origin = self.origin_of(ws, &m)?;
-        let mut meta = meta_of(&m);
-        if !take {
-            offer.state = OfferState::Dismissed;
-            meta.insert("offer".into(), serde_json::to_value(&offer)?);
-            self.store()
-                .message_patch_meta(msg_id, &Value::Object(meta))?;
-            self.store().store().write(|w| {
-                thread::update_receipt_outcome(
-                    w,
-                    &origin,
-                    "offer_dismissed",
+
+        // 3. Topological sort over targeted offers so sibling dependencies are created first.
+        let ordered_ids = toposort_offers(&open_targets, &offers)?;
+
+        // 4. Pre-validate every offer in the batch before creating any item (atomic all-or-nothing).
+        struct PlannedTake {
+            offer_idx: usize,
+            offer_id: String,
+            chosen_bot: Option<String>,
+            chosen_node: Option<String>,
+            chosen_node_tags: Vec<String>,
+            chosen_project: Option<String>,
+            chosen_reason: Option<PlacementReason>,
+            chosen_why: Option<String>,
+            tags: Vec<String>,
+            override_from: Option<&'static str>,
+            override_label: &'static str,
+        }
+        let mut plans = Vec::with_capacity(ordered_ids.len());
+        for offer_id in &ordered_ids {
+            let offer_idx = offers
+                .iter()
+                .position(|o| &o.id == offer_id)
+                .ok_or_else(|| CoreError::Status(400, steve_i18n::t!("core.message.no_offer")))?;
+            let offer = &offers[offer_idx];
+            let ov = overrides_by_id.get(offer_id).cloned().unwrap_or_default();
+            let (tags, _tag_names) = self.resolve_offer_tags(ws, &offer.tags)?;
+            let bot_override = ov.bot.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let node_override = ov.node.as_ref().map(|opt| {
+                opt.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+            let eff_node = match &node_override {
+                Some(n) => n.clone(),
+                None => offer.node.clone(),
+            };
+            let eff_node_tags = match &ov.node_tags {
+                Some(ts) => normalize_node_tags(ts)?,
+                None => normalize_node_tags(&offer.node_tags)?,
+            };
+            let eff_project = match &ov.project {
+                Some(opt) => opt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                None => offer.project.clone(),
+            };
+            let node_or_project_overridden =
+                ov.node.is_some() || ov.node_tags.is_some() || ov.project.is_some();
+            let override_label = if bot_override.is_some() || node_override.is_some() {
+                "explicit"
+            } else {
+                "auto"
+            };
+            let override_from = bot_override.map(|_| {
+                if offer.rejected.is_some() {
+                    "invalid"
+                } else if offer.bot.is_some() {
+                    "valid"
+                } else {
+                    "none"
+                }
+            });
+
+            let (chosen_bot, chosen_reason, chosen_why) = if let Some(explicit_bot) = bot_override {
+                let (_, _, reason, _) = self.assess_offer_placement(
+                    ws,
+                    Some(explicit_bot),
+                    eff_project.as_deref(),
+                    eff_node.as_deref(),
+                    &eff_node_tags,
+                    Some(PlacementReason::Explicit),
                     None,
-                    ReceiptDispatch::NoDispatch,
-                )
-            })?;
-            record_offer_action("dismiss", "auto");
-            return Ok(Handled {
-                message_id: msg_id.into(),
-                item: None,
-                already: false,
-                dispatch_ref_id: None,
+                    true,
+                )?;
+                (Some(explicit_bot.to_owned()), reason, None)
+            } else if offer.bot.is_some() && offer.rejected.is_some() && !node_or_project_overridden
+            {
+                // Never silently swap a rejected Steve choice: owner must pick Bot/Node/project.
+                let rej = offer.rejected.unwrap_or(PlacementRejection::NoCandidates);
+                let rejected = offer
+                    .bot
+                    .as_ref()
+                    .map(|b| PlacementBlocker {
+                        bot: Some(b.clone().into()),
+                        reason: rej,
+                    })
+                    .into_iter()
+                    .collect();
+                return Err(CoreError::Placement(PlacementBlocked {
+                    reason: rej,
+                    rejected,
+                }));
+            } else if let Some(selected_bot) = offer.bot.as_deref() {
+                let req_reason = offer.reason.unwrap_or(PlacementReason::SteveSelected);
+                let (bot, why, reason, _) = self.assess_offer_placement(
+                    ws,
+                    Some(selected_bot),
+                    eff_project.as_deref(),
+                    eff_node.as_deref(),
+                    &eff_node_tags,
+                    Some(req_reason),
+                    offer.why.clone(),
+                    true,
+                )?;
+                (bot, reason, why)
+            } else {
+                let require_when_auto = eff_node.is_some() || !eff_node_tags.is_empty();
+                self.assess_offer_placement(
+                    ws,
+                    None,
+                    eff_project.as_deref(),
+                    eff_node.as_deref(),
+                    &eff_node_tags,
+                    None,
+                    None,
+                    require_when_auto,
+                )?;
+                (None, None, None)
+            };
+
+            plans.push(PlannedTake {
+                offer_idx,
+                offer_id: offer_id.clone(),
+                chosen_bot,
+                chosen_node: eff_node,
+                chosen_node_tags: eff_node_tags,
+                chosen_project: eff_project,
+                chosen_reason,
+                chosen_why,
+                tags,
+                override_from,
+                override_label,
             });
         }
-        let (tags, _tag_names) = self.resolve_offer_tags(ws, &offer.tags)?;
-        let override_from = bot_override.map(|_| {
-            if offer.rejected.is_some() {
-                "invalid"
-            } else if offer.bot.is_some() {
-                "valid"
-            } else {
-                "none"
-            }
-        });
-        let (chosen_bot, chosen_reason, chosen_why) = if let Some(explicit_bot) = bot_override {
-            self.validate_offer_bot(
-                ws,
-                explicit_bot,
-                offer.project.as_deref(),
-                PlacementReason::Explicit,
-                None,
-            )?;
-            (
-                Some(explicit_bot.to_owned()),
-                Some(PlacementReason::Explicit),
-                None,
-            )
-        } else if let Some(rej) = offer.rejected
-            && offer.bot.is_some()
-        {
-            // Never silently swap a rejected Steve choice: owner must pick another Bot.
-            let rejected = offer
-                .bot
-                .as_ref()
-                .map(|b| PlacementBlocker {
-                    bot: Some(b.clone().into()),
-                    reason: rej,
-                })
-                .into_iter()
-                .collect();
-            return Err(CoreError::Placement(PlacementBlocked {
-                reason: rej,
-                rejected,
-            }));
-        } else if let Some(selected_bot) = offer.bot.as_deref() {
-            let reason = offer.reason.unwrap_or(PlacementReason::SteveSelected);
-            self.validate_offer_bot(
-                ws,
-                selected_bot,
-                offer.project.as_deref(),
-                reason,
-                offer.why.clone(),
-            )?;
-            (
-                Some(selected_bot.to_owned()),
-                Some(reason),
-                offer.why.clone(),
-            )
-        } else {
-            (None, None, None)
-        };
+
+        // 5. Execute all pre-validated creations in topological order.
         let from_question = self
             .store()
             .store()
@@ -757,86 +1230,177 @@ impl Core {
                     .map(|x| x.text)
                     .unwrap_or_default(),
             );
-        let (item, already, disp_id) = self.thread_item_once(ThreadItem {
-            ws,
-            origin: &origin,
-            title: offer.title.clone(),
-            goal: offer.goal.clone(),
-            bot: chosen_bot,
-            placement_reason: chosen_reason,
-            placement_why: chosen_why,
-            project: offer.project.clone(),
-            tags: tags.clone(),
-            files: m
-                .meta
-                .get("chatFiles")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default(),
-            from_question,
-            start,
-            answer: Some(&m),
-            by: by.map(String::from),
-        })?;
-        let initial = self
-            .store()
-            .store()
-            .read(|r| steve_store::bot_dispatch::initial(r, &item.id))?;
-        offer.state = OfferState::Taken;
-        offer.item = Some(item.id.clone());
-        offer.tags = tags;
-        offer.bot = item.bot_id.clone();
-        offer.reason = initial.as_ref().map(|p| p.explanation.reason);
-        offer.why = initial.as_ref().and_then(|p| p.explanation.why.clone());
-        offer.rejected = None;
-        meta.insert("offer".into(), serde_json::to_value(&offer)?);
-        meta.remove("chat");
-        meta.insert("promoted".into(), json!(item.id));
+        let chat_files: Vec<FileRef> = m
+            .meta
+            .get("chatFiles")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+
+        let mut created_id_by_offer: HashMap<String, String> = offers
+            .iter()
+            .filter_map(|o| {
+                (o.state == OfferState::Taken)
+                    .then(|| {
+                        o.item
+                            .as_ref()
+                            .map(|item_id| (o.id.clone(), item_id.clone()))
+                    })
+                    .flatten()
+            })
+            .collect();
+        let sibling_ids: BTreeSet<String> = offers.iter().map(|o| o.id.clone()).collect();
+
+        let mut created_items: Vec<Item> = Vec::with_capacity(plans.len());
+        let mut created_disp_ids: Vec<String> = Vec::with_capacity(plans.len());
+        let mut any_newly_created = false;
+
+        for plan in plans {
+            let mut deps = Vec::new();
+            for dep in &offers[plan.offer_idx].deps {
+                if let Some(created_sib) = created_id_by_offer.get(dep) {
+                    if !deps.contains(created_sib) {
+                        deps.push(created_sib.clone());
+                    }
+                } else if !sibling_ids.contains(dep) && !deps.contains(dep) {
+                    deps.push(dep.clone());
+                }
+            }
+            // Single offers use the default origin slot (`""`) so stale duplicate offer
+            // messages for the same origin cannot create a second item; multi-offer batches
+            // shard by offer ID without embedding `msg_id` for cross-replay idempotency.
+            let slot = if offers.len() == 1 {
+                String::new()
+            } else {
+                format!("offer:{}", plan.offer_id)
+            };
+            let title = offers[plan.offer_idx].title.clone();
+            let goal = offers[plan.offer_idx].goal.clone();
+            let (item, already_slot, disp_id) = self.thread_item_once_slot(ThreadItem {
+                ws,
+                origin: &origin,
+                title,
+                goal,
+                bot: plan.chosen_bot,
+                node: plan.chosen_node.clone(),
+                node_tags: plan.chosen_node_tags.clone(),
+                placement_reason: plan.chosen_reason,
+                placement_why: plan.chosen_why,
+                project: plan.chosen_project.clone(),
+                tags: plan.tags.clone(),
+                deps,
+                files: chat_files.clone(),
+                from_question,
+                start,
+                answer: Some(&m),
+                by: by.map(String::from),
+                dispatch_slot: &slot,
+            })?;
+            if !already_slot {
+                any_newly_created = true;
+                record_offer_action("take", plan.override_label);
+                if let Some(from) = plan.override_from {
+                    record_offer_bot_override(from);
+                }
+            }
+            let initial = self
+                .store()
+                .store()
+                .read(|r| steve_store::bot_dispatch::initial(r, &item.id))?;
+            created_id_by_offer.insert(plan.offer_id.clone(), item.id.clone());
+
+            let target = &mut offers[plan.offer_idx];
+            target.state = OfferState::Taken;
+            target.item = Some(item.id.clone());
+            target.project = plan.chosen_project;
+            target.tags = plan.tags;
+            target.bot = item.bot_id.clone();
+            target.node = initial
+                .as_ref()
+                .map(|p| p.node.to_string())
+                .or(plan.chosen_node);
+            target.node_tags = plan.chosen_node_tags;
+            target.reason = initial.as_ref().map(|p| p.explanation.reason);
+            target.why = initial.as_ref().and_then(|p| p.explanation.why.clone());
+            target.rejected = None;
+
+            created_items.push(item);
+            created_disp_ids.push(disp_id);
+        }
+
+        meta.insert("offers".into(), serde_json::to_value(&offers)?);
+        if !offers.iter().any(|o| o.state == OfferState::Open) {
+            meta.remove("chat");
+        }
+        if let Some(first_item) = created_items.first() {
+            meta.entry("promoted".to_string())
+                .or_insert_with(|| json!(first_item.id));
+        }
         self.store()
             .message_patch_meta(msg_id, &Value::Object(meta))?;
-        if already {
-            record_offer_action("already", override_label);
+
+        let first_item = created_items.first().cloned();
+        let first_disp = created_disp_ids.first().cloned();
+        if !any_newly_created {
+            record_offer_action("already", "auto");
             return Ok(Handled {
                 message_id: msg_id.into(),
-                item: Some(item),
+                item: first_item,
+                items: created_items,
                 already: true,
-                dispatch_ref_id: Some(disp_id),
+                dispatch_ref_id: first_disp,
             });
         }
-        record_offer_action("take", override_label);
-        if let Some(from) = override_from {
-            record_offer_bot_override(from);
+
+        if let (Some(item0), Some(disp0)) = (&first_item, &first_disp) {
+            self.store().store().write(|w| {
+                thread::update_receipt_outcome(
+                    w,
+                    &origin,
+                    "offer_taken",
+                    Some(&item0.id),
+                    ReceiptDispatch::Dispatched(disp0),
+                )
+            })?;
         }
-        self.store().store().write(|w| {
-            thread::update_receipt_outcome(
-                w,
-                &origin,
-                "offer_taken",
-                Some(&item.id),
-                ReceiptDispatch::Dispatched(&disp_id),
+        let announce_text = if created_items.len() == 1 {
+            let only = &created_items[0];
+            format!(
+                "好，做成事项 {} 交给 {} 了，对话内容作为上下文带入。",
+                only.id,
+                self.bot_name(only)
             )
-        })?;
-        let text = format!(
-            "好，做成事项 {} 交给 {} 了，对话内容作为上下文带入。",
-            item.id,
-            self.bot_name(&item)
-        );
-        let id = self.announce(
+        } else {
+            let summary = created_items
+                .iter()
+                .map(|it| format!("{}（{}）", it.id, self.bot_name(it)))
+                .collect::<Vec<_>>()
+                .join("、");
+            format!("已拆解并派发 {} 项任务：{}。", created_items.len(), summary)
+        };
+        let announce_id = self.announce(
             ws,
-            &item,
+            first_item.as_ref().expect("at least one created item"),
             &origin,
-            &text,
+            &announce_text,
             serde_json::Map::from_iter([("reply_to".to_string(), json!(msg_id))]),
         )?;
+        for extra in created_items.iter().skip(1) {
+            self.store()
+                .store()
+                .write(|w| thread::set_dispatch_reply(w, &extra.id, &announce_id))?;
+            super::flowback::adopt_quiet(self.store(), &extra.id, &announce_id);
+        }
         Ok(Handled {
-            message_id: id,
-            item: Some(item),
+            message_id: announce_id,
+            item: first_item,
+            items: created_items,
             already: false,
-            dispatch_ref_id: Some(disp_id),
+            dispatch_ref_id: first_disp,
         })
     }
 
-    /// The latest Steve message before `before` carrying an open offer, if it is the last Steve message.
+    /// The latest Steve message before `before` carrying an open offer, if within 24 hours.
     pub(crate) fn open_offer_before(&self, ws: &str, before: &str) -> Result<Option<Message>> {
         let space = self.conv_of(before);
         if space.is_empty() {
@@ -848,9 +1412,76 @@ impl Core {
             .iter()
             .rev()
             .find(|m| m.author == "steve" && m.item_id.is_none())
-            .filter(|m| m.meta["offer"]["state"] == "open" && now() - m.created < 24 * 3600 * 1000)
+            .filter(|m| {
+                m.meta["offers"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|o| o["state"] == "open"))
+                    && now() - m.created < 24 * 3600 * 1000
+            })
             .cloned())
     }
+}
+
+/// Topologically sort targeted open offer IDs so any sibling dependency runs before its dependents.
+fn toposort_offers(targeted_ids: &[String], all_offers: &[ThreadOffer]) -> Result<Vec<String>> {
+    let target_set: BTreeSet<&str> = targeted_ids.iter().map(String::as_str).collect();
+    let offer_by_id: HashMap<&str, &ThreadOffer> =
+        all_offers.iter().map(|o| (o.id.as_str(), o)).collect();
+    let mut indegree: HashMap<&str, usize> = targeted_ids
+        .iter()
+        .map(|id| (id.as_str(), 0usize))
+        .collect();
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+
+    for id in targeted_ids {
+        let Some(offer) = offer_by_id.get(id.as_str()) else {
+            continue;
+        };
+        for dep in &offer.deps {
+            let Some(sib) = offer_by_id.get(dep.as_str()) else {
+                continue;
+            };
+            if target_set.contains(dep.as_str()) {
+                dependents
+                    .entry(dep.as_str())
+                    .or_default()
+                    .push(id.as_str());
+                *indegree.entry(id.as_str()).or_insert(0) += 1;
+            } else if sib.state == OfferState::Open {
+                return Err(CoreError::Status(
+                    400,
+                    "前置提议尚未派发，请先派发前置任务或点击“全部派发”。".into(),
+                ));
+            }
+        }
+    }
+
+    let mut queue: VecDeque<&str> = targeted_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| indegree.get(id).copied().unwrap_or(0) == 0)
+        .collect();
+    let mut order = Vec::with_capacity(targeted_ids.len());
+    while let Some(id) = queue.pop_front() {
+        order.push(id.to_owned());
+        if let Some(children) = dependents.get(id) {
+            for child in children {
+                if let Some(deg) = indegree.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+    if order.len() != targeted_ids.len() {
+        return Err(CoreError::Status(
+            400,
+            "拆解任务存在循环依赖，无法按顺序派发。".into(),
+        ));
+    }
+    Ok(order)
 }
 
 #[cfg(test)]

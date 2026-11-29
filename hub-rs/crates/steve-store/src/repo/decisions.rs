@@ -331,12 +331,25 @@ impl Messages<'_> {
         })
     }
 
-    /// The answer an item was taken from (its offer, marked `promoted` with the item), if any.
+    /// The answer an item was taken from (its offer, marked `promoted` or listed in `meta.offers`), if any.
     pub fn promoted_to(&self, ws: &str, item: &str) -> Result<Option<Message>> {
         self.0.read_conn(|c| {
             one(
                 c,
-                "SELECT * FROM messages WHERE workspace_id = ? AND json_extract(meta, '$.promoted') = ? ORDER BY created LIMIT 1",
+                "SELECT * FROM messages
+                  WHERE workspace_id = ?1
+                    AND (
+                      json_extract(meta, '$.promoted') = ?2
+                      OR (
+                        json_valid(meta)
+                        AND json_type(meta, '$.offers') = 'array'
+                        AND EXISTS (
+                          SELECT 1 FROM json_each(meta, '$.offers')
+                           WHERE json_extract(value, '$.item') = ?2
+                        )
+                      )
+                    )
+                  ORDER BY created LIMIT 1",
                 params![ws, item],
                 Message::from_row,
             )

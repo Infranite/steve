@@ -15,9 +15,58 @@ use steve_types::{
     PlacementExplanation, PlacementReason, PlacementRejection as Rejection,
 };
 
-use crate::{AgentRuntime, CoreError, Result, repo::Db};
+use crate::{AgentRuntime, CoreError, Result, repo::Db, runtime::NodeLoadSnapshot};
 
-pub(crate) const RULE_VERSION: u32 = 3;
+pub(crate) const RULE_VERSION: u32 = 4;
+
+/// Fixed-point basis-points scale for session occupancy so load ordering is deterministic without floats.
+const NODE_OCCUPANCY_SCALE_BPS: u32 = 10_000;
+/// Threshold at or above which 1-minute load average per logical CPU indicates host CPU saturation.
+const HIGH_CPU_LOAD_PER_CPU: f64 = 1.0;
+/// Neutral milli-load score used when recent Node vitals are unavailable.
+const UNKNOWN_CPU_LOAD_MILLI: u32 = 500;
+/// Milli-unit multiplier for normalizing floating-point CPU load per core into integer keys.
+const NODE_LOAD_MILLI_SCALE: f64 = 1_000.0;
+
+/// Total-order ranking key for choosing the least-loaded eligible execution Node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NodeLoadKey {
+    pub at_capacity: bool,
+    pub cpu_saturated: bool,
+    pub occupancy_bps: u32,
+    pub effective_active: u32,
+    pub cpu_milli: u32,
+    pub priority: u32,
+}
+
+/// Convert a Node's live load snapshot and binding priority into a comparable placement key.
+pub fn node_load_key(load: NodeLoadSnapshot, priority: u32) -> NodeLoadKey {
+    let at_capacity = load.max_sessions > 0 && load.active_sessions >= load.max_sessions;
+    let cpu_saturated = load
+        .load_per_cpu
+        .is_some_and(|v| v.is_finite() && v >= HIGH_CPU_LOAD_PER_CPU);
+    let occupancy_bps = if load.max_sessions == 0 {
+        NODE_OCCUPANCY_SCALE_BPS
+    } else {
+        ((u64::from(load.active_sessions) * u64::from(NODE_OCCUPANCY_SCALE_BPS))
+            / u64::from(load.max_sessions))
+        .min(u64::from(u32::MAX)) as u32
+    };
+    let effective_active = load.active_sessions.saturating_add(load.waiting_turns);
+    let cpu_milli = load
+        .load_per_cpu
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| (v * NODE_LOAD_MILLI_SCALE).round().min(u32::MAX as f64) as u32)
+        .unwrap_or(UNKNOWN_CPU_LOAD_MILLI);
+    NodeLoadKey {
+        at_capacity,
+        cpu_saturated,
+        occupancy_bps,
+        effective_active,
+        cpu_milli,
+        priority,
+    }
+}
 
 pub(crate) struct DispatchRequest<'a> {
     pub workspace: &'a str,
@@ -44,6 +93,7 @@ pub(crate) struct EligibleBot {
     pub choice: HarnessChoice,
     pub node: String,
     pub priority: u32,
+    pub load_key: NodeLoadKey,
     pub skipped: Vec<Rejection>,
 }
 
@@ -165,6 +215,7 @@ fn assess_bot(
         effort,
     };
     let mut skipped = Vec::new();
+    let mut eligible_nodes = Vec::new();
     for (priority, node) in nodes
         .into_iter()
         .enumerate()
@@ -187,12 +238,22 @@ fn assess_bot(
             skipped.push(reason);
             continue;
         }
+        let load_key = node_load_key(rt.node_load(&node)?, priority as u32);
+        eligible_nodes.push((priority, node, load_key));
+    }
+    if let Some((priority, node, load_key)) = eligible_nodes
+        .iter()
+        .min_by_key(|(_, _, key)| *key)
+        .cloned()
+    {
+        record_node_selection_metrics(req, eligible_nodes.len());
         return Ok(Ok(EligibleBot {
             bot,
             project: found,
             choice,
             node,
             priority: priority as u32,
+            load_key,
             skipped,
         }));
     }
@@ -200,6 +261,39 @@ fn assess_bot(
         skipped.push(Rejection::NoBindings);
     }
     Ok(Err(skipped))
+}
+
+fn record_node_selection_metrics(req: &DispatchRequest<'_>, eligible_count: usize) {
+    thread_local! {
+        static NODE_SELECTION_TOTAL: std::cell::RefCell<
+            std::collections::HashMap<(&'static str, &'static str), metrics::Counter>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let mode = if req.node.is_some() {
+        "pinned"
+    } else if req.required_nodes.is_some() {
+        "tagged"
+    } else {
+        "balanced"
+    };
+    let eligible_nodes = if eligible_count > 1 {
+        "multi"
+    } else {
+        "single"
+    };
+    NODE_SELECTION_TOTAL.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry((mode, eligible_nodes))
+            .or_insert_with(|| {
+                metrics::counter!(
+                    "steve_node_selection_total",
+                    "mode" => mode,
+                    "eligible_nodes" => eligible_nodes,
+                )
+            })
+            .increment(1);
+    });
 }
 
 pub(crate) fn record_selection_metrics(
@@ -290,6 +384,11 @@ pub(crate) fn eligible(
             })),
         }
     }
+    candidates.sort_by(|a, b| {
+        a.load_key
+            .cmp(&b.load_key)
+            .then_with(|| a.bot.id.cmp(&b.bot.id))
+    });
     let primary_rejection = rejected
         .iter()
         .map(|b| b.reason)
@@ -760,5 +859,272 @@ mod tests {
         .unwrap();
         assert_eq!(placed_ws2.explanation.bot.as_str(), "cross");
         assert_eq!(db.bot_default_project("cross", &ws2.id).unwrap(), None);
+    }
+
+    #[test]
+    fn node_selection_load_balances_filters_tags_and_honors_explicit_pinning() {
+        let k = Kit::new();
+        let db = k.core.store();
+        steve_store::testkit::hub::mutations::seed_users(db.store()).unwrap();
+        db.store()
+            .write::<_, steve_store::StoreError>(|tx| {
+                for id in ["mini", "mbp", "linux-gpu"] {
+                    let code = format!("code-{id}");
+                    steve_store::nodes::create_pairing_as(tx, &code, "u", 1, 9999, true)?;
+                    steve_store::nodes::claim_pairing(
+                        tx,
+                        &code,
+                        &steve_store::nodes::NewNode {
+                            node_id: id,
+                            name: id,
+                            pubkey: &[0u8; 32],
+                            fingerprint: id,
+                        },
+                        2,
+                    )?;
+                }
+                steve_store::bot_admin::set_bindings(
+                    tx,
+                    WS,
+                    "dev",
+                    &["mini".into(), "mbp".into(), "linux-gpu".into()],
+                )?;
+                steve_store::nodes::set_tags(tx, "mini", &["macos".into(), "build".into()])?;
+                steve_store::nodes::set_tags(
+                    tx,
+                    "mbp",
+                    &["macos".into(), "build".into(), "fast".into()],
+                )?;
+                steve_store::nodes::set_tags(tx, "linux-gpu", &["linux".into(), "build".into()])?;
+                Ok(())
+            })
+            .unwrap();
+
+        let base = DispatchRequest {
+            workspace: WS,
+            bot: Some("dev"),
+            harness: None,
+            model: None,
+            effort: None,
+            team: None,
+            project: &Some(None),
+            required_specialties: &[],
+            node: None,
+            required_nodes: None,
+            allow_main: false,
+        };
+
+        // 1. Busy first node ("mini") yields to idle second node ("mbp").
+        {
+            let mut st = k.rt.st();
+            st.node_loads.insert(
+                "mini".into(),
+                crate::runtime::NodeLoadSnapshot {
+                    active_sessions: 4,
+                    waiting_turns: 0,
+                    max_sessions: 8,
+                    load_per_cpu: Some(0.2),
+                },
+            );
+            st.node_loads.insert(
+                "mbp".into(),
+                crate::runtime::NodeLoadSnapshot {
+                    active_sessions: 1,
+                    waiting_turns: 0,
+                    max_sessions: 8,
+                    load_per_cpu: Some(0.2),
+                },
+            );
+            st.node_loads.insert(
+                "linux-gpu".into(),
+                crate::runtime::NodeLoadSnapshot {
+                    active_sessions: 2,
+                    waiting_turns: 0,
+                    max_sessions: 8,
+                    load_per_cpu: Some(0.2),
+                },
+            );
+        }
+        let (placed, _) = validate(
+            db,
+            k.rt.as_ref(),
+            &base,
+            |_| None,
+            PlacementReason::SteveSelected,
+            None,
+        )
+        .unwrap();
+        assert_eq!(placed.node.as_str(), "mbp");
+
+        // 2. CPU saturation (>= 1.0 per CPU) is avoided even with fewer sessions.
+        {
+            let mut st = k.rt.st();
+            st.node_loads.insert(
+                "mini".into(),
+                crate::runtime::NodeLoadSnapshot {
+                    active_sessions: 0,
+                    waiting_turns: 0,
+                    max_sessions: 8,
+                    load_per_cpu: Some(1.4),
+                },
+            );
+            st.node_loads.insert(
+                "mbp".into(),
+                crate::runtime::NodeLoadSnapshot {
+                    active_sessions: 2,
+                    waiting_turns: 0,
+                    max_sessions: 8,
+                    load_per_cpu: Some(0.3),
+                },
+            );
+            st.node_loads.insert(
+                "linux-gpu".into(),
+                crate::runtime::NodeLoadSnapshot {
+                    active_sessions: 3,
+                    waiting_turns: 0,
+                    max_sessions: 8,
+                    load_per_cpu: Some(0.1),
+                },
+            );
+        }
+        let (placed, _) = validate(
+            db,
+            k.rt.as_ref(),
+            &base,
+            |_| None,
+            PlacementReason::SteveSelected,
+            None,
+        )
+        .unwrap();
+        assert_eq!(placed.node.as_str(), "mbp");
+
+        // 3. Full node (at max_sessions) is avoided in favor of a node with capacity.
+        {
+            let mut st = k.rt.st();
+            st.node_loads.insert(
+                "mini".into(),
+                crate::runtime::NodeLoadSnapshot {
+                    active_sessions: 4,
+                    waiting_turns: 0,
+                    max_sessions: 4,
+                    load_per_cpu: Some(0.1),
+                },
+            );
+            st.node_loads.insert(
+                "mbp".into(),
+                crate::runtime::NodeLoadSnapshot {
+                    active_sessions: 4,
+                    waiting_turns: 0,
+                    max_sessions: 8,
+                    load_per_cpu: Some(0.4),
+                },
+            );
+            st.node_loads.insert(
+                "linux-gpu".into(),
+                crate::runtime::NodeLoadSnapshot {
+                    active_sessions: 6,
+                    waiting_turns: 0,
+                    max_sessions: 8,
+                    load_per_cpu: Some(0.2),
+                },
+            );
+        }
+        let (placed, _) = validate(
+            db,
+            k.rt.as_ref(),
+            &base,
+            |_| None,
+            PlacementReason::SteveSelected,
+            None,
+        )
+        .unwrap();
+        assert_eq!(placed.node.as_str(), "mbp");
+
+        // 4. Multi-tag required_nodes restricts to nodes carrying all tags and load-balances inside it.
+        let mac_build = db
+            .store()
+            .read(|r| steve_store::nodes::with_all_tags(r, &["macos".into(), "build".into()]))
+            .unwrap();
+        {
+            let mut st = k.rt.st();
+            st.node_loads.insert(
+                "linux-gpu".into(),
+                crate::runtime::NodeLoadSnapshot {
+                    active_sessions: 0,
+                    waiting_turns: 0,
+                    max_sessions: 16,
+                    load_per_cpu: Some(0.05),
+                },
+            );
+            st.node_loads.insert(
+                "mini".into(),
+                crate::runtime::NodeLoadSnapshot {
+                    active_sessions: 1,
+                    waiting_turns: 0,
+                    max_sessions: 8,
+                    load_per_cpu: Some(0.2),
+                },
+            );
+            st.node_loads.insert(
+                "mbp".into(),
+                crate::runtime::NodeLoadSnapshot {
+                    active_sessions: 3,
+                    waiting_turns: 0,
+                    max_sessions: 8,
+                    load_per_cpu: Some(0.2),
+                },
+            );
+        }
+        let (placed, _) = validate(
+            db,
+            k.rt.as_ref(),
+            &DispatchRequest {
+                required_nodes: Some(&mac_build),
+                ..base
+            },
+            |_| None,
+            PlacementReason::SteveSelected,
+            None,
+        )
+        .unwrap();
+        assert_eq!(placed.node.as_str(), "mini");
+
+        // 5. Explicit pinning uses the requested node even if busier, and refuses fallback if blocked.
+        let (pinned, _) = validate(
+            db,
+            k.rt.as_ref(),
+            &DispatchRequest {
+                node: Some("mbp"),
+                ..base
+            },
+            |_| None,
+            PlacementReason::Explicit,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pinned.node.as_str(), "mbp");
+
+        k.rt.st()
+            .placement_rejections
+            .insert("mbp".into(), Rejection::Offline);
+        let pin_err = validate(
+            db,
+            k.rt.as_ref(),
+            &DispatchRequest {
+                node: Some("mbp"),
+                ..base
+            },
+            |_| None,
+            PlacementReason::Explicit,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            pin_err,
+            CoreError::Placement(PlacementBlocked {
+                reason: Rejection::Offline,
+                ..
+            })
+        ));
     }
 }

@@ -10,7 +10,7 @@ use steve_store::{
 };
 
 use super::{core::RoutedRuntime, node_binding};
-use crate::wire::core::{BotNodeCandidate, BotNodeCandidates, BotNodeState};
+use crate::wire::core::{BotNodeCandidate, BotNodeCandidates, BotNodeState, DispatchNodesResponse};
 
 use steve_types::{
     BotPlacement, Millis, PlacementBlocked, PlacementBlocker, PlacementExplanation,
@@ -129,8 +129,9 @@ fn item_node_blocker(
     session: Option<&str>,
     node: &str,
 ) -> steve_store::Result<Option<Reason>> {
-    if let Some(tag) = steve_store::nodes::item_tag(c, item)?
-        && !steve_store::nodes::with_tag(c, &tag)?
+    let tags = steve_store::nodes::item_tags(c, item)?;
+    if !tags.is_empty()
+        && !steve_store::nodes::with_all_tags(c, &tags)?
             .iter()
             .any(|n| n == node)
     {
@@ -183,7 +184,7 @@ fn blocks(reason: Option<Reason>) -> Option<Reason> {
 }
 
 impl RoutedRuntime {
-    fn dispatch_probe_target(&self, node: &str) -> Option<Option<u64>> {
+    pub(crate) fn dispatch_probe_target(&self, node: &str) -> Option<Option<u64>> {
         if node == "local" {
             self.node.as_ref().filter(|n| !n.is_stopped())?;
             if self.fleet.is_none() {
@@ -192,6 +193,84 @@ impl RoutedRuntime {
         }
         let id = NodeId::new(node.to_string()).ok()?;
         Some(Some(self.fleet.as_ref()?.remote(&id).ready_generation()?))
+    }
+
+    pub(crate) fn node_load_snapshot(
+        &self,
+        node: &str,
+    ) -> Result<steve_core::runtime::NodeLoadSnapshot> {
+        let (active, room) = self.store.read(|r| {
+            Ok::<_, StoreError>((
+                steve_store::runtime::active_sessions_on_node(r, node)?,
+                steve_store::runtime::session_room(r, node)?,
+            ))
+        })?;
+        let since = crate::nodes::now() - crate::wire::research_mcp::NODE_VITALS_MAX_AGE_MS;
+        let load_per_cpu =
+            crate::metrics::latest_node(node, since).and_then(|v| match (v.load, v.cpus) {
+                (Some(l), Some(c)) if c > 0 && l[0].is_finite() && l[0] >= 0.0 => {
+                    Some(l[0] / c as f64)
+                }
+                _ => None,
+            });
+        let running = u32::try_from(room.running.max(0)).unwrap_or(u32::MAX);
+        let active_sessions = u32::try_from(active.max(0))
+            .unwrap_or(u32::MAX)
+            .max(running);
+        let waiting_turns = u32::try_from(room.waiting.max(0)).unwrap_or(u32::MAX);
+        // Fallback concurrency cap matching the Hub's default per-Node session budget when
+        // a Node has not yet reported `max_sessions`.
+        const DEFAULT_NODE_MAX_SESSIONS: u32 = 32;
+        let max_sessions = if room.max > 0 {
+            u32::try_from(room.max).unwrap_or(DEFAULT_NODE_MAX_SESSIONS)
+        } else {
+            DEFAULT_NODE_MAX_SESSIONS
+        };
+        Ok(steve_core::runtime::NodeLoadSnapshot {
+            active_sessions,
+            waiting_turns,
+            max_sessions,
+            load_per_cpu,
+        })
+    }
+
+    pub(crate) fn dispatch_nodes(&self, ws: &str) -> Result<DispatchNodesResponse> {
+        let (visible, tags_by_node) = self.store.read(|r| {
+            let local_name = node_directory::name(r, "local")?.unwrap_or_else(|| "Hub".into());
+            let mut visible = vec![("local".to_string(), local_name, true)];
+            for n in node_directory::workspace_candidates(r, ws)? {
+                visible.push((n.id, n.name, false));
+            }
+            let tags_by_node = steve_store::nodes::all_tags(r)?;
+            Ok::<_, StoreError>((visible, tags_by_node))
+        })?;
+        let mut all_tags = std::collections::BTreeSet::new();
+        let mut nodes = Vec::with_capacity(visible.len());
+        for (id, name, local) in visible {
+            let online = self.dispatch_probe_target(&id).is_some()
+                || (local && self.node.as_ref().is_some_and(|n| !n.is_stopped()));
+            let mut tags = tags_by_node.get(&id).cloned().unwrap_or_default();
+            tags.sort();
+            tags.dedup();
+            for tag in &tags {
+                all_tags.insert(tag.clone());
+            }
+            let snap = self.node_load_snapshot(&id)?;
+            nodes.push(steve_types::DispatchNodeSummary {
+                id,
+                name,
+                local,
+                online,
+                tags,
+                active_sessions: snap.active_sessions,
+                max_sessions: snap.max_sessions,
+                load_per_cpu: snap.load_per_cpu,
+            });
+        }
+        Ok(DispatchNodesResponse {
+            nodes,
+            tags: all_tags.into_iter().collect(),
+        })
     }
 
     pub(super) fn report(
@@ -484,8 +563,21 @@ impl RoutedRuntime {
             choice: &choice,
             mode: mode.as_deref().unwrap_or("ask"),
         };
-        let mut rejected = Vec::new();
+        let initial_node = routes.initial.as_ref().map(|p| p.node.as_str());
+        let mut ranked = Vec::with_capacity(routes.nodes.len());
         for (priority, node) in &routes.nodes {
+            let tie_rank = if initial_node == Some(node.as_str()) {
+                0
+            } else {
+                (*priority as u32).saturating_add(1)
+            };
+            let load_key =
+                steve_core::runtime::node_load_key(self.node_load_snapshot(node)?, tie_rank);
+            ranked.push((*priority, node, load_key));
+        }
+        ranked.sort_by_key(|(_, _, key)| *key);
+        let mut rejected = Vec::new();
+        for (priority, node, _) in ranked {
             if let Some(why) = self.route_blocker(&target, node)? {
                 rejected.push(why);
                 continue;
@@ -518,7 +610,7 @@ impl RoutedRuntime {
                 rejected.push(Reason::BindFailed);
                 continue;
             }
-            let receipt = routes.placement(node, *priority, &choice, &rejected, explanation);
+            let receipt = routes.placement(node, priority, &choice, &rejected, explanation);
             match rt.bind_after_scoped(&plan, after, &receipt, system_context) {
                 Ok(()) => return Ok(()),
                 Err(e) => tracing::info!(session, node, "scoped binding refused: {e}"),

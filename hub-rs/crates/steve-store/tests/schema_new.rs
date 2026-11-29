@@ -2383,11 +2383,15 @@ fn migration_148_creates_dispatch_jobs_and_cleans_legacy_scoring_reasons() {
     );
 
     let msg1 = store.messages().get("msg_1").unwrap().unwrap();
-    assert_eq!(msg1.meta["offer"]["reason"], "existing_assignment");
-    assert!(msg1.meta["offer"].get("matched").is_none());
+    assert!(msg1.meta.get("offer").is_none());
+    assert_eq!(msg1.meta["offers"][0]["id"], "1");
+    assert_eq!(msg1.meta["offers"][0]["reason"], "existing_assignment");
+    assert!(msg1.meta["offers"][0].get("matched").is_none());
     let msg2 = store.messages().get("msg_2").unwrap().unwrap();
-    assert_eq!(msg2.meta["offer"]["reason"], "explicit");
-    assert!(msg2.meta["offer"].get("matched").is_none());
+    assert!(msg2.meta.get("offer").is_none());
+    assert_eq!(msg2.meta["offers"][0]["id"], "1");
+    assert_eq!(msg2.meta["offers"][0]["reason"], "explicit");
+    assert!(msg2.meta["offers"][0].get("matched").is_none());
 
     store
         .write(|w| {
@@ -3012,4 +3016,90 @@ fn migration_152_migrates_chinese_enums_and_adds_notice_code_columns() {
         .unwrap();
     assert_eq!(list[0].code.as_deref(), Some("hub.notice.outbox_dead"));
     assert_eq!(list[0].params, Some(serde_json::json!({ "group": "g1" })));
+}
+
+#[test]
+fn migration_153_supports_multi_tag_node_constraints_dispatch_slots_and_offers_array() {
+    let (_dir, path) = at_version(152);
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(
+        r#"INSERT INTO items(id, workspace_id, no, title, bot_id, phase, created, updated)
+             VALUES ('ST-10', 'default', 10, 'Legacy', NULL, 'active', 1, 1),
+                    ('ST-11', 'default', 11, 'Second', NULL, 'active', 1, 1);
+           INSERT INTO item_node_tags(item_id, tag) VALUES ('ST-10', 'gpu');
+           INSERT INTO thread_dispatch_refs(id, workspace_id, origin_message_id, effect_kind, target_item_id, from_question, follow, state, created, updated)
+             VALUES ('disp_1', 'default', 'msg_orig', 'create_item', 'ST-10', 0, 1, 'applied', 1, 1);
+           INSERT INTO messages(id, workspace_id, space, author, text, meta, created)
+             VALUES ('m_old', 'default', 'steve', 'steve', 'hi', '{"offer":{"title":"Do A","goal":"Goal A","bot":"dev","state":"open"}}', 1),
+                    ('m_keep_id', 'default', 'steve', 'steve', 'hi2', '{"offer":{"id":"custom","title":"Do B","goal":"Goal B","state":"taken","item":"ST-10"}}', 2);"#,
+    )
+    .unwrap();
+    drop(c);
+
+    let store = Store::open(&path, NoPublisher).unwrap();
+    db::migrate_file(&path).unwrap();
+
+    // 1. Legacy single item_node_tags row survived and multiple tags per item now work.
+    assert_eq!(
+        store
+            .read(|r| steve_store::nodes::item_tags(r, "ST-10"))
+            .unwrap(),
+        vec!["gpu"]
+    );
+    assert!(
+        store
+            .write(|w| steve_store::nodes::set_item_tags(
+                w,
+                "ST-10",
+                &["macos".into(), "gpu".into()]
+            ))
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .read(|r| steve_store::nodes::item_tags(r, "ST-10"))
+            .unwrap(),
+        vec!["gpu", "macos"]
+    );
+
+    // 2. Legacy thread_dispatch_refs got dispatch_slot = '' and multi-slot claims on the same origin do not collide.
+    let legacy_disp = store
+        .read(|r| steve_store::thread::dispatch_by_origin(r, "default", "msg_orig", "create_item"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_disp.dispatch_slot, "");
+    let slot_claim = store
+        .write(|w| {
+            steve_store::thread::claim_dispatch_slot(
+                w,
+                "default",
+                "msg_orig",
+                "create_item",
+                "offer:m:2",
+                false,
+                5,
+            )
+        })
+        .unwrap();
+    assert!(matches!(
+        slot_claim,
+        steve_store::DispatchClaim::Claimed(ref d) if d.dispatch_slot == "offer:m:2"
+    ));
+
+    // 3. messages.meta.offer migrated into messages.meta.offers and decision promoted_to matches it.
+    let m_old = store.messages().get("m_old").unwrap().unwrap();
+    assert!(m_old.meta.get("offer").is_none(), "{}", m_old.meta);
+    assert_eq!(m_old.meta["offers"][0]["id"], "1");
+    assert_eq!(m_old.meta["offers"][0]["title"], "Do A");
+    let m_keep = store.messages().get("m_keep_id").unwrap().unwrap();
+    assert!(m_keep.meta.get("offer").is_none(), "{}", m_keep.meta);
+    assert_eq!(m_keep.meta["offers"][0]["id"], "custom");
+    assert_eq!(
+        store
+            .messages()
+            .promoted_to("default", "ST-10")
+            .unwrap()
+            .map(|m| m.id),
+        Some("m_keep_id".into())
+    );
 }

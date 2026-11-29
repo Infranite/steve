@@ -129,6 +129,13 @@ export default {
     unassignedNotice: "当前没有可用的执行 Bot：{{reason}} 可在左侧改选，或直接建为待分配事项。",
     take: "做成事项：{{title}}",
     dismiss: "不用",
+    batchHeading: "拆解为 {{count}} 张卡片",
+    takeAll: "全部派发",
+    dismissAll: "全部不用",
+    takeOne: "派发",
+    deps: "前置：{{deps}}",
+    waitDepsHint: "请先派发前置卡片，或直接点击「全部派发」",
+    unbindProject: "不绑定本机项目",
   },
   ask: {
     canReply: "可以回复：{{options}}",

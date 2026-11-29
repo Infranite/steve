@@ -35,6 +35,16 @@ import { resumableStream } from "./stream-cursor"
 import { clientInfo, hello, hubBase, hubUrl, signedIn } from "./hub"
 import type { ItemDispatch } from "./bot-dispatch"
 import type { Delivery, DeliveryShare } from "./delivery"
+export type OfferOverrideReq = { bot?: string; node?: string | null; node_tags?: string[]; project?: string | null }
+export type OfferActionReq = {
+  take: boolean
+  offer_id?: string
+  bot?: string
+  node?: string | null
+  node_tags?: string[]
+  project?: string | null
+  items?: Array<{ offer_id: string } & OfferOverrideReq>
+}
 export type PlanStep = { step: string; done: boolean; left?: boolean }
 export type DependencyWait = {
   item_id: string; phase: string; cycle: number
@@ -410,7 +420,7 @@ export const api = {
   /* the first meeting (the instance owner's): Steve's welcome opens it in the main conversation; skip ends it or says there is none */
   onboardStart: () => post<{ message: string }>("/onboard/start"), onboardSkip: () => post("/onboard/skip"),
   /* thread routing (§3.4–3.5, §7.2): offers, corrections, research runs */
-  offer: (msg: string, take: boolean, bot?: string) => post<{ message_id: string; item?: { id: string } }>(`/thread/${msg}/offer`, bot ? { take, bot } : { take }),
+  offer: (msg: string, body: OfferActionReq) => post<{ message_id: string; item?: { id: string }; items?: { id: string }[] }>(`/thread/${msg}/offer`, body),
   /* an A2UI button in a reply (ST-46): the Hub keeps one submission per surface and says it in the conversation */
   a2ui: (msg: string, a: A2uiSubmit) => post<{ already: boolean; message_id?: string; action: A2uiRecord }>(`/thread/${msg}/a2ui`, a),
   reroute: (msg: string, to: string) => post<{ message_id: string; item?: { id: string } }>(`/thread/${msg}/reroute`, { to }),
@@ -440,7 +450,7 @@ export const api = {
   annRemove: (id: string, ann: string) => del<{ ok: boolean }>(`/items/${encodeURIComponent(id)}/annotations/${encodeURIComponent(ann)}`),
   /* one send per key: the same key again (a second click, a retry) is answered `again` and sends nothing */
   annSend: (id: string, ids: string[], key: string) => post<{ ok: boolean; again: boolean; pending?: boolean; sent: number; timeline_id?: number | null; warning?: string }>(`/items/${encodeURIComponent(id)}/annotations/send`, { ids, key }),
-  newItem: (p: { goal: string; bot?: string; team?: string; project?: string | null; mode?: "start" | "propose"; client_id?: string; required_specialties?: string[] }) => post<{ id: string }>("/items", p),
+  newItem: (p: { goal: string; bot?: string; team?: string; project?: string | null; node?: string; node_tags?: string[]; mode?: "start" | "propose"; client_id?: string; required_specialties?: string[] }) => post<{ id: string }>("/items", p),
   itemLifecycle: (id: string, command: "finish" | "new_cycle", cycle: number, revision: number, goal?: string) =>
     post(`/items/${id}/lifecycle`, { command, expected_cycle: cycle, expected_revision: revision, ...(goal ? { goal } : {}) }),
   itemAction: (id: string, action: string) => post(`/items/${id}/actions`, { action }), bulk: (ids: string[], op: string) => post<{ n: number }>("/items/bulk", { ids, op }),

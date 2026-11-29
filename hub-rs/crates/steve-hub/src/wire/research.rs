@@ -272,7 +272,7 @@ impl ResearchAdapter {
         };
         ResearchOutcome {
             text: out.answer,
-            offer: out.offer,
+            offers: out.offers,
             end,
             model: out.model,
             session: out.session,
@@ -888,7 +888,7 @@ impl OnNode<'_> {
             .filter(|text: &String| !text.is_empty())
             .unwrap_or_else(|| self.text.clone());
         let files_read = report.map(|j| j.files_read.clone()).unwrap_or_default();
-        let (mut answer, offer, _citations) = r::present(&status, &raw, question, &files_read);
+        let (mut answer, offers, _citations) = r::present(&status, &raw, question, &files_read);
         if self.unavailable && !answer.is_empty() {
             answer.push_str("\n\n（Node 连接中断，已请求停止，尚未确认执行结束。）");
         }
@@ -900,7 +900,7 @@ impl OnNode<'_> {
                 .and_then(|c| c.continuation.as_ref())
                 .map(|h| h.to_string()),
             answer,
-            offer,
+            offers,
             turns: report.map_or(0, |j| j.turns),
             ms,
             first_text_ms: self.first_text_ms,

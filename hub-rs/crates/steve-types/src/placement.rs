@@ -254,3 +254,73 @@ pub struct ConfirmBotProposal {
     pub harness: String,
     pub model: Option<String>,
 }
+
+/// Lifecycle state of a single proposal inside `messages.meta.offers`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum OfferState {
+    Open,
+    Taken,
+    Dismissed,
+}
+
+/// Typed contract for one proposal inside `messages.meta.offers` on inline Steve answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ThreadOffer {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub project: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub bot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub node: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub node_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub deps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub why: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub reason: Option<PlacementReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub rejected: Option<PlacementRejection>,
+    pub state: OfferState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub item: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub folded: Option<bool>,
+}
+
+/// Summary of an authorized execution Node and its current load for dispatch pickers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DispatchNodeSummary {
+    pub id: String,
+    pub name: String,
+    pub local: bool,
+    pub online: bool,
+    pub tags: Vec<String>,
+    pub active_sessions: u32,
+    pub max_sessions: u32,
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub load_per_cpu: Option<f64>,
+}

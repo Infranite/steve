@@ -231,6 +231,7 @@ export default {
     goal: "要做什么",
     goalPlaceholder: "例如：设置页的模型列表改成可折叠",
     bot: "交给",
+    node: "执行节点",
     project: "项目",
     auto: "由 Steve 判断",
     noProject: "不放进项目",
