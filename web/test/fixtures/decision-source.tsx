@@ -34,6 +34,13 @@ api.say = async (...args) => {
 }
 /* the Hub saying a chat message of the space changed, as its event stream would */
 window.addEventListener("fixture-reload", () => hubSubs.forEach((f) => f({ rev: 1, type: "chan_message", id: "cm_out", space_id: "sp1", ws: "default" })))
+window.addEventListener("fixture-push-draft", () => {
+  seedDecisions([fixtureWait({
+    decision: "dc1", type: "approve", subject: "chan_message", subjectId: "cm_out", space: "sp1",
+    q: "回复「示例 Agent 交流群」", draft: "这条消息看起来是发给林知远的，而且没写完，你是想让我帮忙处理吗？",
+    options: ["yes", "no"], by: "steve", tier: "draft",
+  })])
+})
 function Fixture() {
   useStore()
   return <SidebarProvider><main style={{ height: "100dvh", width: "100%", minWidth: 0 }}>{location.search.includes("main") ? <ChatView /> : <ImPage space="chan:sp1" />}</main></SidebarProvider>

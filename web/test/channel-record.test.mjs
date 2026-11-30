@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { handlingDetail, handlingWorthSaying, IM_RUN_GAP_MS, imMine, imTimeline, shownUpTo } from "../src/thread/channel-record.ts"
+import { isAttachmentPlaceholder, isRenderedMedia } from "../src/channels/attachment-placeholder.ts"
+import { answersOf, handlingDetail, handlingWorthSaying, IM_RUN_GAP_MS, imMine, imTimeline, outStatusText, shownUpTo } from "../src/thread/channel-record.ts"
 
 const rec = (id, created, direction = "in", turn = null, handling) => ({ id, created, direction, turn, handling })
 const msg = (id, created) => ({ id, created })
@@ -13,8 +14,8 @@ test("how far you have read is the newest message shown", () => {
 test("a failure says why; a skip what it was recorded with; an answer nothing more", () => {
   const h = (state, more = {}) => ({ state, label: "", reason: "", error: null, ...more })
   assert.equal(handlingDetail(h("failed", { error: "飞书暂时不可用", reason: "规则" })), "飞书暂时不可用")
-  assert.equal(handlingDetail(h("failed", { reason: "起草器：超时" })), "起草器：超时")
-  assert.equal(handlingDetail(h("skipped", { label: "不需要回复", reason: "起草器：只是寒暄" })), "不需要回复 · 起草器：只是寒暄")
+  assert.equal(handlingDetail(h("failed", { reason: "起草器：超时" })), "超时")
+  assert.equal(handlingDetail(h("skipped", { label: "不需要回复", reason: "起草器：只是寒暄" })), "不需要回复 · 只是寒暄")
   assert.equal(handlingDetail(h("answered", { label: "已回复" })), "")
 })
 
@@ -61,4 +62,75 @@ test("only what changes something for you is said under a message", () => {
   // you called Steve and it let the message pass: on your own message that is news, on someone else's it is not
   assert.equal(handlingWorthSaying("skipped", true), true)
   for (const s of ["answered", "recorded", "decided", "none", undefined]) assert.equal(handlingWorthSaying(s, true), false, String(s))
+})
+
+test("a proxy reply is marked as sent as you only after it was actually sent (#717 #9)", () => {
+  const items = imTimeline([
+    im("d1", DAY, "me", { direction: "out", on_behalf: "proxy", status: "draft", out: { status: "draft", decision: "dc1", error: null } }),
+    im("b1", DAY + 1000, "me", { direction: "out", on_behalf: "proxy", status: "sent", out: { status: "blocked", decision: "dc2", error: "refused" } }),
+    im("f1", DAY + 2000, "me", { direction: "out", on_behalf: "proxy", status: "failed", out: { status: "failed", decision: "dc3", error: "err" } }),
+    im("s1", DAY + 3000, "me", { direction: "out", on_behalf: "proxy", status: "sent", out: { status: "sent", decision: null, error: null } }),
+    im("s2", DAY + 4000, "me", { direction: "out", on_behalf: "proxy", status: "sent" }),
+  ], ME)
+  const asYou = Object.fromEntries(items.filter((x) => x.k === "msg").map((x) => [x.r.id, x.asYou]))
+  assert.deepEqual(asYou, { d1: false, b1: false, f1: false, s1: true, s2: true })
+})
+
+test("skip reason omits internal drafter prefix and avoids repeating identical text (#717 minor)", () => {
+  const h = (state, more = {}) => ({ state, label: "", reason: "", error: null, ...more })
+  assert.equal(handlingDetail(h("skipped", { label: "不需要回复：没有明确的请求", reason: "起草器：没有明确的请求" })), "不需要回复：没有明确的请求")
+  assert.equal(handlingDetail(h("skipped", { label: "不需要回复", reason: "起草器：只是寒暄" })), "不需要回复 · 只是寒暄")
+})
+
+test("only allowlisted attachment placeholders paired with a rendered attachment are hidden (#717 #3)", () => {
+  const img = [{ type: "image" }]
+  const file = [{ type: "file", kind: "file" }]
+  const audio = [{ type: "file", kind: "audio" }]
+  const video = [{ type: "file", kind: "video" }]
+  const sticker = [{ type: "file", kind: "sticker" }]
+  assert.equal(isAttachmentPlaceholder("[image]", img), true)
+  assert.equal(isAttachmentPlaceholder("[图片]", img), true)
+  assert.equal(isAttachmentPlaceholder("[file]", file), true)
+  assert.equal(isAttachmentPlaceholder("[文件]", file), true)
+  assert.equal(isAttachmentPlaceholder("[audio]", audio), true)
+  assert.equal(isAttachmentPlaceholder("[语音]", audio), true)
+  assert.equal(isAttachmentPlaceholder("[video]", video), true)
+  assert.equal(isAttachmentPlaceholder("[视频]", video), true)
+  assert.equal(isAttachmentPlaceholder("[表情包]", sticker), true)
+  // unrendered plugin media types or non-placeholder words must stay visible
+  assert.equal(isRenderedMedia({ type: "video" }), false)
+  assert.equal(isAttachmentPlaceholder("[video]", []), false)
+  assert.equal(isAttachmentPlaceholder("[语音]", []), false)
+  assert.equal(isAttachmentPlaceholder("[OK]", img), false)
+  assert.equal(isAttachmentPlaceholder("[TODO]", file), false)
+  assert.equal(isAttachmentPlaceholder("[image]", file), false)
+  assert.equal(isAttachmentPlaceholder("[file]", img), false)
+})
+
+test("answersOf attributes interleaved turns by origin instead of adjacent position (#717 #7)", () => {
+  const msgs = [
+    { id: "t1", k: "me" },
+    { id: "t2", k: "me" },
+    { id: "a1", k: "steve", origin: "t1", steps: { tools: [] } },
+    { id: "a2", k: "steve", origin: "t2", steps: { tools: [] } },
+  ]
+  const recs = [rec("r1", 10, "in", "t1"), rec("r2", 20, "in", "t2")]
+  const map = answersOf(msgs, recs)
+  assert.equal(map.get("r1")?.id, "a1")
+  assert.equal(map.get("r2")?.id, "a2")
+
+  // when the first answer arrived while the second question is still unanswered, r2 must not show a1
+  const partial = answersOf(msgs.slice(0, 3), recs)
+  assert.equal(partial.get("r1")?.id, "a1")
+  assert.equal(partial.has("r2"), false)
+
+  // rerun replaces earlier answer for the same origin
+  const rerun = answersOf([...msgs, { id: "a1_retry", k: "steve", origin: "t1", steps: { tools: [] } }], recs)
+  assert.equal(rerun.get("r1")?.id, "a1_retry")
+})
+
+test("outStatusText avoids duplicating the failure label when detail already contains it (#717 #8)", () => {
+  assert.equal(outStatusText("没有发出去", "发到「运维群」的消息没有发出去：飞书暂时不可用"), "发到「运维群」的消息没有发出去：飞书暂时不可用")
+  assert.equal(outStatusText("没有发出去", "飞书暂时不可用"), "没有发出去 · 飞书暂时不可用")
+  assert.equal(outStatusText("没有发出去", null), "没有发出去")
 })

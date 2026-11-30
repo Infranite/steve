@@ -298,12 +298,16 @@ function WorkspacePage({ a, b, c, d, workspace, session }: { a: string; b?: stri
     a === "stats" ? <StatsRoute b={b} c={c} /> :
     a === "contacts" ? (b === "me" ? <MeView /> : b ? <ContactView key={b} id={b} /> : <ContactsView />) : a === "orgs" ? (b ? <OrgView key={b} id={b} /> : <ContactsView />) : a === "teams" ? (b ? <TeamView key={b} id={b} /> : <ContactsView />) :
     a === "publications" ? <MyDeliveriesView /> :
-    a === "more" ? <MoreView /> : a === "c" && b ? <ImPage key={"c:" + b} space={decodeURIComponent(b)} /> : a === "im" ? <ImPage key={"im:" + (b ?? "")} connection={b ? decodeURIComponent(b) : undefined} /> : <ChatView />
+    a === "more" ? <MoreView /> :
+    (a === "c" && b) || a === "im"
+      ? <ImPage space={a === "c" && b ? decodeURIComponent(b) : undefined} connection={a === "im" ? (b ? decodeURIComponent(b) : "") : undefined} />
+      : <ChatView />
+  const insetRoute = (a === "c" && b) || a === "im" ? "im" : `${a}/${b ?? ""}/${c ?? ""}`
   return (
     <TooltipProvider delay={400}>
       <SidebarProvider className="h-[100dvh] min-h-0! bg-background text-foreground [--sidebar-width:15rem]">
         <Sidebar route={a} />
-        <SidebarInset className="relative min-w-0 overflow-hidden [view-transition-name:page]" key={currentHub() + "/" + workspace + "/" + a + "/" + (b ?? "") + "/" + (c ?? "")}><HubLostBanner /><HoldBanner /><LocalNodeBanner /><div className="min-h-0 flex-1">{view}</div></SidebarInset>
+        <SidebarInset className="relative min-w-0 overflow-hidden [view-transition-name:page]" key={currentHub() + "/" + workspace + "/" + insetRoute}><HubLostBanner /><HoldBanner /><LocalNodeBanner /><div className="min-h-0 flex-1">{view}</div></SidebarInset>
         <MobileTabs route={a} />
         {sh?.kind === "fork" && <ForkDialog k={sh.payload.k} at={sh.payload.at} />}
         {sh?.kind === "handoff" && <HandoffDialog item={sh.payload.item} session={sh.payload.session} />}

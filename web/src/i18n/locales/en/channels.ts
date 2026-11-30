@@ -228,6 +228,14 @@ export default {
     audio: "Audio",
     video: "Video",
     file: "Attachment",
+    placeholders: {
+      image: "image",
+      file: "file",
+      audio: "audio",
+      audioAlt: "voice",
+      video: "video",
+      sticker: "sticker",
+    },
   },
   unavailable: {
     purged: "Original is past its retention period",

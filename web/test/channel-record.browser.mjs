@@ -17,21 +17,41 @@ const chan = (id, created, direction, sender, text, more = {}) => ({ id, space_i
 const h = (state, more = {}) => ({ state, label: "", reason: "", error: null, item: null, decision: null, ...more })
 const page1 = [
   chan("cm_lunch", now - 50 * min, "in", "韩梅梅", "我先去吃饭", { handling: h("recorded", { label: "没有匹配的规则，只记录" }) }),
+  chan("cm_short", now - 45 * min, "in", "李雷", "在吗？", { turn: "t_short", handling: h("answered") }),
+  chan("cm_short_out", now - 44 * min, "out", "值班小运", "在的，有什么事？", { turn: "s_short", out: { status: "sent", decision: null, error: null } }),
   chan("cm_in1", now - 40 * min, "in", "李雷", "部署挂了怎么办", { turn: "t1", handling: h("answered") }),
   chan("cm_out1", now - 39 * min, "out", "值班小运", "先看部署日志，再按回滚手册处理。", { turn: "s1", out: { status: "sent", decision: null, error: null } }),
+  chan("cm_q1", now - 35 * min, "in", "李雷", "接口超时怎么查", { turn: "tq1", handling: h("answered") }),
+  chan("cm_q2", now - 34 * min, "in", "韩梅梅", "数据库连接池满了吗", { turn: "tq2", handling: h("answered") }),
+  chan("cm_a1_out", now - 33 * min, "out", "值班小运", "先看网关和上游延迟。", { turn: "sa1", out: { status: "sent", decision: null, error: null } }),
+  chan("cm_a2_out", now - 32 * min, "out", "值班小运", "连接池占用 60%，未满。", { turn: "sa2", out: { status: "sent", decision: null, error: null } }),
   chan("cm_ai", now - 20 * min, "in", "你", "/ai 看下我现在的磁盘情况", { handling: h("failed", { error: "会话没有启动：模型服务暂时不可用", main_turn: "tm_ai" }) }),
   chan("cm_item", now - 10 * min, "in", "李雷", "帮忙把回滚手册更新一下", { handling: h("item", { item: "ST-12" }) }),
   chan("cm_wait", now - 5 * min, "in", "韩梅梅", "明天的发布还按计划吗？", { handling: h("waiting", { decision: "dec_1" }) }),
   chan("cm_late", now - 2 * min, "out", "值班小运", "收到，稍后回复。", { out: { status: "failed", decision: "dec_2", error: "发到「运维群」的消息没有发出去：飞书暂时不可用" } }),
 ]
 const page0 = [chan("cm_old", now - 26 * 60 * min, "in", "李雷", "上周的值班表发一下", { handling: h("skipped", { label: "不需要回复", reason: "起草器：已经有人回答了" }) })]
+const stepOf = (why, toolDesc) => ({ ms: 1000, route: { kind: "answer", title: "", bot: "steve", project: null, tags: [], newTags: [], why, model: null, fallback: false, ms: 100 }, tools: [{ name: "Read", kind: "read", description: toolDesc, status: "ok", ms: 40 }] })
 const messages = [
-  { id: "t1", author: "me", text: "部署挂了怎么办", created: now - 40 * min + 1, space: "chan:sp_ops", meta: { chan: { message: "cm_in1", sender: "李雷", space: "sp_ops" } }, reaction: { state: "done", emoji: "DONE", as_user: false, error: null, updated: now }, channel_message: page1[1] },
+  { id: "t_short", author: "me", text: "在吗？", created: now - 45 * min + 1, space: "chan:sp_ops", meta: { chan: { message: "cm_short", sender: "李雷", space: "sp_ops" } } },
+  { id: "s_short", author: "steve", text: "在的，有什么事？", created: now - 44 * min - 1, space: "chan:sp_ops", meta: { origin: "t_short", chan_out: { message: "cm_short_out", status: "sent", decision: null }, steps: stepOf("确认值班在线", "查看值班状态") } },
+  { id: "t1", author: "me", text: "部署挂了怎么办", created: now - 40 * min + 1, space: "chan:sp_ops", meta: { chan: { message: "cm_in1", sender: "李雷", space: "sp_ops" } }, reaction: { state: "done", emoji: "DONE", as_user: false, error: null, updated: now }, channel_message: page1[3] },
   { id: "s1", author: "steve", text: "先看部署日志，再按回滚手册处理。", created: now - 39 * min - 1, space: "chan:sp_ops", meta: { origin: "t1", chan_out: { message: "cm_out1", status: "sent", decision: null } } },
+  { id: "tq1", author: "me", text: "接口超时怎么查", created: now - 35 * min + 1, space: "chan:sp_ops", meta: { chan: { message: "cm_q1", sender: "李雷", space: "sp_ops" } } },
+  { id: "tq2", author: "me", text: "数据库连接池满了吗", created: now - 34 * min + 1, space: "chan:sp_ops", meta: { chan: { message: "cm_q2", sender: "韩梅梅", space: "sp_ops" } } },
+  { id: "sa1", author: "steve", text: "先看网关和上游延迟。", created: now - 33 * min - 1, space: "chan:sp_ops", meta: { origin: "tq1", chan_out: { message: "cm_a1_out", status: "sent", decision: null }, steps: stepOf("排查接口超时", "检查网关延迟") } },
+  { id: "sa2", author: "steve", text: "连接池占用 60%，未满。", created: now - 32 * min - 1, space: "chan:sp_ops", meta: { origin: "tq2", chan_out: { message: "cm_a2_out", status: "sent", decision: null }, steps: stepOf("检查连接池", "读取连接池指标") } },
 ]
+const longBadge = { ...badge, space: "chan:sp_long", space_id: "sp_long", name: "长日志群" }
+const longText = Array.from({ length: 70 }, (_, i) => `第 ${i + 1} 行：日志摘要输出，用于验证展开长消息时视图停在当前阅读位置。`).join("\n")
+const longRecords = [
+  chan("cm_long_1", now - 10 * min, "in", "李雷", "日志在下面", { space_id: "sp_long" }),
+  chan("cm_long_big", now - 2 * min, "in", "韩梅梅", longText, { space_id: "sp_long" }),
+]
+const offBadge = { ...badge, space: "chan:sp_off", space_id: "sp_off", name: "已断开群", connection: null, open_url: null }
 const channels = [
   { connection: "con_bot", name: "值班小运", provider: "飞书", mode: "bot", status: "ok", conversations: 3, unread: 2 },
-  { connection: "con_me", name: "我的飞书", provider: "飞书", mode: "self", status: "ok", conversations: 12, unread: 0 },
+  { connection: "con_me", name: "我的飞书", provider: "飞书", mode: "self", status: "ok", conversations: 12, unread: 1 },
 ]
 const row = (space, name, more = {}) => ({ ...badge, space: "chan:" + space, space_id: space, name, count: 0, last: now - min, last_text: "最近一条", last_author: "me", closed: false, unread: 0, ...more })
 
@@ -53,11 +73,20 @@ try {
         const older = u.searchParams.get("before_id") === "cm_lunch"
         return route.fulfill({ json: older ? { records: page0, has_more: false, next: null } : { records: page1, has_more: true, next: { before: page1[0].created, before_id: "cm_lunch" } } })
       }
-      if (p === "/api/conversations/chan:sp_ops/read" && req.method() === "POST") { reads.push(req.postDataJSON().at); return route.fulfill({ json: { ok: true } }) }
+      if (p === "/api/conversations/chan:sp_long/messages") return route.fulfill({ json: { conversation: longBadge, messages: [] } })
+      if (p === "/api/conversations/chan:sp_long/record") return route.fulfill({ json: { records: longRecords, has_more: false, next: null } })
+      if (p === "/api/conversations/chan:sp_off/messages") return route.fulfill({ json: { conversation: offBadge, messages: [] } })
+      if (p === "/api/conversations/chan:sp_off/record") return route.fulfill({ json: { records: [chan("cm_off1", now - min, "in", "李雷", "断开前留存的消息", { space_id: "sp_off" })], has_more: false, next: null } })
+      if (p.endsWith("/read") && req.method() === "POST") { reads.push(req.postDataJSON().at); return route.fulfill({ json: { ok: true } }) }
       if (p === "/api/conversations") {
-        lists.push(u.searchParams.get("connection") ?? "")
-        const mine = u.searchParams.get("connection") === "con_me"
-        return route.fulfill({ json: { conversations: mine ? [row("sp_dm", "李雷", { dm: true, kind: "dm", mode: "self", connection: "con_me" })] : [row("sp_ops", "运维群", { unread: 2 }), row("sp_rel", "发布群", { unread: 120 })], total: mine ? 1 : 2, has_more: false, next_offset: null } })
+        const conn = u.searchParams.get("connection") ?? ""
+        lists.push(conn)
+        const data = conn === "con_me"
+          ? [row("sp_dm", "李雷", { dm: true, kind: "dm", mode: "self", connection: "con_me", unread: 1 }), row("sp_ops", "运维群", { unread: 0, connection: "con_bot" })]
+          : conn === "con_bot"
+            ? [row("sp_ops", "运维群", { unread: 2 }), row("sp_rel", "发布群", { unread: 120 })]
+            : [row("sp_ops", "运维群", { unread: 2 }), row("sp_off", "已断开群", { connection: null })]
+        return route.fulfill({ json: { conversations: data, total: data.length, has_more: false, next_offset: null } })
       }
       if (req.method() !== "GET") return route.fulfill({ status: 405, json: { error: "fixture forbids writes" } })
       return route.fulfill({ status: 404, json: { error: "fixture" } })
@@ -66,18 +95,30 @@ try {
     const shot = async (name) => { if (shots) await page.screenshot({ path: `${shots}/channel-record-${name}-${width}.png` }) }
     try {
       await page.goto(base + "/test/fixtures/chat-layout.html?conv=chan:sp_ops")
-      // the tabs: Steve, then one per platform named by the identity in use (both accounts are 飞书: one tab, an identity switch)
+      // the tabs: Steve, then one per platform named by the identity in use (both accounts are 飞书: one tab, an identity switch), plus All channels
       const tabs = page.locator("[data-channel-tabs]")
       await tabs.waitFor()
-      assert.deepEqual(await tabs.locator("[data-channel]").allInnerTexts(), ["Steve", "飞书 · 值班小运\n2"])
+      assert.deepEqual(await tabs.locator("[data-channel]").allInnerTexts(), ["Steve", "飞书 · 值班小运\n2", "全部渠道"])
       assert.equal(await tabs.locator('[data-channel="con_bot"]').getAttribute("aria-current"), "page")
       assert.equal(await tabs.locator('[data-channel="steve"]').getAttribute("href"), "#/")
+      assert.equal(await tabs.locator('[data-channel="all"]').getAttribute("href"), "#/im")
       // every message of the chat by time, each once, as the chat reads: no one here is you, so all on the left
       await page.locator('[data-record="in"][data-msg="cm_ai"]').waitFor()
+      // #4: cold opening #/c/chan:sp_ops never fires an unfiltered "" list request before badge.connection resolves
+      assert.ok(!lists.includes(""), `unexpected unfiltered list request on cold open: ${JSON.stringify(lists)}`)
+      // #2: short message's StepsBlock uses full row width instead of squishing to bubble width
+      const shortProc = page.locator('[data-msg="cm_short"] [data-im-process]')
+      await shortProc.waitFor()
+      const procBox = await shortProc.boundingBox()
+      assert.ok(procBox && procBox.width >= Math.min(260, width - 80), `short message process width=${procBox?.width} at ${width}`)
+      assert.ok(procBox.height <= 64, `short message process should not wrap vertically, height=${procBox.height}`)
+      // #7: interleaved questions match their own Steve answers by origin, not by position
+      await page.locator('[data-msg="cm_q1"] [data-steps="sa1"]').waitFor()
+      await page.locator('[data-msg="cm_q2"] [data-steps="sa2"]').waitFor()
       assert.equal(await page.getByText("部署挂了怎么办", { exact: true }).count(), 1, "a message shows once")
       assert.equal(await page.getByText("先看部署日志，再按回滚手册处理。", { exact: true }).count(), 1, "Steve's answer once")
       const order = await page.locator("[data-im-timeline] [data-msg]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-msg")))
-      assert.deepEqual(order, ["cm_lunch", "cm_in1", "cm_out1", "cm_ai", "cm_item", "cm_wait", "cm_late"])
+      assert.deepEqual(order, ["cm_lunch", "cm_short", "cm_short_out", "cm_in1", "cm_out1", "cm_q1", "cm_q2", "cm_a1_out", "cm_a2_out", "cm_ai", "cm_item", "cm_wait", "cm_late"])
       assert.deepEqual([...new Set(await page.locator("[data-im-timeline] [data-msg]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-im-side"))))], ["them"])
       // what Steve did, only where it changes something: the failed trigger word says why and leads to your conversation,
       // a handoff links its item, a card waits; recording a message and an answer given in the chat say nothing
@@ -88,7 +129,11 @@ try {
       assert.equal(await page.locator('[data-msg="cm_lunch"] [data-handling]').count(), 0, "only recorded: nothing said")
       assert.equal(await page.locator('[data-msg="cm_in1"] [data-handling]').count(), 0, "answered: the answer is the next message")
       await page.locator('[data-msg="cm_wait"] [data-handling-decision="dec_1"]').waitFor()
-      assert.match(await page.locator('[data-msg="cm_late"] [data-chan-out="failed"]').innerText(), /没有发出去.*飞书暂时不可用/s)
+      // #8: failed outbound message keeps its action button and does not duplicate "没有发出去"
+      const failText = await page.locator('[data-msg="cm_late"] [data-chan-out="failed"]').innerText()
+      assert.match(failText, /没有发出去.*飞书暂时不可用/s)
+      assert.equal(failText.split("没有发出去").length - 1, 1, `should not repeat 没有发出去: ${failText}`)
+      await page.locator('[data-msg="cm_late"] [data-chan-out-decision="dec_2"] [data-chan-out-review]').waitFor()
       // read up to the newest message shown
       for (let i = 0; i < 50 && !reads.length; i++) await page.waitForTimeout(20)
       assert.deepEqual(reads, [page1.at(-1).created])
@@ -112,11 +157,52 @@ try {
       await tabs.locator('[data-channel="con_bot"]').click()
       await page.waitForFunction(() => location.hash === "#/im/con_bot", undefined, { timeout: 3000 })
       await page.locator("[data-channel-identity]").click()
+      // identity dropdown shows each identity's own unread count
+      assert.equal(await page.locator('[data-channel-identity-option="con_me"] [data-channel-identity-unread="1"]').innerText(), "1")
       await page.locator('[data-channel-identity-option="con_me"]').click()
       await page.waitForFunction(() => location.hash === "#/im/con_me")
       await page.locator('[data-conversation-row="chan:sp_dm"]').waitFor()
       assert.equal(lists.at(-1), "con_me")
       assert.match(await page.locator('[data-channel-tabs] [aria-current="page"]').innerText(), /飞书 · 我的飞书/)
+      // #11: opening a shared group (whose primary connection is con_bot) from con_me's list keeps con_me active
+      const listLenBeforeOpen = lists.length
+      await page.locator('[data-conversation-row="chan:sp_ops"] button').first().click()
+      await page.waitForFunction(() => location.hash === "#/c/chan:sp_ops")
+      await page.locator('[data-msg="cm_short"]').waitFor()
+      assert.match(await page.locator('[data-channel-tabs] [aria-current="page"]').innerText(), /飞书 · 我的飞书/)
+      assert.equal(lists.length, listLenBeforeOpen, "opening shared group keeps con_me list without re-querying con_bot")
+      assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("steve.im.identity") ?? "{}")["飞书"]), "con_me")
+      if (width < 1024) {
+        await page.locator("[data-im-back]").click()
+        await page.waitForFunction(() => location.hash === "#/im/con_me")
+        await page.locator('[data-conversation-row="chan:sp_dm"]').waitFor()
+      }
+      // #12: All channels tab lists disconnected spaces too and stays active when opening one
+      await tabs.locator('[data-channel="all"]').click()
+      await page.waitForFunction(() => location.hash === "#/im")
+      await page.locator('[data-conversation-row="chan:sp_off"]').waitFor()
+      assert.equal(lists.at(-1), "")
+      await page.locator('[data-conversation-row="chan:sp_off"] button').first().click()
+      await page.waitForFunction(() => location.hash === "#/c/chan:sp_off")
+      await page.locator('[data-msg="cm_off1"]').waitFor()
+      assert.equal(await tabs.locator('[data-channel="all"]').getAttribute("aria-current"), "page")
+      // #6: expanding a folded long message at the bottom keeps the bubble top in view instead of scrolling to the end
+      await page.evaluate(() => { location.hash = "#/c/chan:sp_long" })
+      await page.locator('[data-msg="cm_long_big"] [data-im-fold]').waitFor()
+      const beforeExpand = await page.evaluate(() => {
+        const s = document.querySelector("[data-chat-scroll]").getBoundingClientRect()
+        const b = document.querySelector('[data-msg="cm_long_big"] [data-im-bubble]').getBoundingClientRect()
+        return { scrollerTop: s.top, bubbleTop: b.top }
+      })
+      assert.ok(beforeExpand.bubbleTop >= beforeExpand.scrollerTop - 4)
+      await page.locator('[data-msg="cm_long_big"] [data-im-fold]').click()
+      await page.waitForTimeout(150)
+      const afterExpand = await page.evaluate(() => {
+        const s = document.querySelector("[data-chat-scroll]").getBoundingClientRect()
+        const b = document.querySelector('[data-msg="cm_long_big"] [data-im-bubble]').getBoundingClientRect()
+        return { scrollerTop: s.top, bubbleTop: b.top }
+      })
+      assert.ok(afterExpand.bubbleTop >= afterExpand.scrollerTop - 4, `expanding long fold yanked top out of view: ${afterExpand.bubbleTop} < ${afterExpand.scrollerTop}`)
       await fits(); await shot("list")
       assert.deepEqual(errors, [])
       checks++

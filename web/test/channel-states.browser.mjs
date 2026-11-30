@@ -6,17 +6,25 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}) })
 const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5193"
 const now = Date.now(), min = 60_000
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64")
 const refusal = "ext_ws target_forbidden (-32016)"
 const badge = { space: "chan:sp_states", space_id: "sp_states", name: "我和李雷", provider: "飞书", dm: true, kind: "dm", system: "feishu", member_count: 2, mode: "self", has_external: false, connection: "con_me", open_url: null }
 const me = { name: "我", party_id: "p_me" }, lei = { name: "李雷", party_id: "p_lei" }
 const rec = (id, at, direction, sender, text, more = {}) => ({ id, space_id: "sp_states", direction, sender, persona_id: null, on_behalf: "none", text, attachments: [], mentions: [], status: direction === "in" ? "received" : "sent", thread_key: null, reply_to: null, event_id: null, work_item_id: null, decision_id: null, created: now - at * min, sent: null, purged: null, basis: null, history: null, open_url: null, turn: null, ...more })
 const h = (state, more = {}) => ({ state, label: "", reason: "", error: null, item: null, decision: null, ...more })
 const records = [
-  rec("in_skip_mine", 9, "in", me, "/bot synthetic skip", { handling: h("skipped", { reason: "No explicit request" }) }),
-  rec("in_skip_other", 8, "in", lei, "好的，收到", { handling: h("skipped", { label: "不需要回复", reason: "起草器：只是寒暄" }) }),
-  rec("in_draft", 7, "in", me, "/bot draft synthetic answer", { decision_id: "dec_draft", handling: h("drafted", { decision: "dec_draft" }) }),
-  rec("out_blocked", 6, "out", me, "这条发不出去", { on_behalf: "proxy", out: { status: "blocked", decision: null, error: refusal } }),
-  rec("out_unknown", 5, "out", me, "这条可能发出去了", { on_behalf: "proxy", out: { status: "unknown", decision: null, error: null } }),
+  rec("in_skip_mine", 16, "in", me, "/bot synthetic skip", { handling: h("skipped", { label: "不需要回复：没有明确的请求", reason: "起草器：没有明确的请求" }) }),
+  rec("in_skip_other", 15, "in", lei, "好的，收到", { handling: h("skipped", { label: "不需要回复", reason: "起草器：只是寒暄" }) }),
+  rec("in_video", 14, "in", lei, "[video]", { attachments: [{ type: "video", key: "v1" }] }),
+  rec("in_audio", 13, "in", lei, "[语音]", { attachments: [{ type: "audio", key: "a1" }] }),
+  rec("in_ok_img", 12, "in", lei, "[OK]", { attachments: [{ type: "image", name: "ok.png", url: "/api/chan-messages/in_ok_img/resources/0" }] }),
+  rec("in_todo_file", 11, "in", lei, "[TODO]", { attachments: [{ type: "file", name: "todo.txt", url: "/api/chan-messages/in_todo_file/resources/0" }] }),
+  rec("in_img_placeholder", 10, "in", lei, "[image]", { attachments: [{ type: "image", name: "photo.png", url: "/api/chan-messages/in_img_placeholder/resources/0" }] }),
+  rec("in_draft", 9, "in", me, "/bot draft synthetic answer", { decision_id: "dec_draft", handling: h("drafted", { decision: "dec_draft" }) }),
+  rec("in_esc_draft", 8, "in", lei, "下午变更窗口确认一下？", { decision_id: "dec_esc", handling: h("drafted", { decision: "dec_esc", out_message_id: "out_esc_draft" }) }),
+  rec("out_esc_draft", 7, "out", me, "确认，定在 15:00。", { on_behalf: "proxy", status: "draft", decision_id: "dec_esc", out: { status: "draft", decision: "dec_esc", error: null } }),
+  rec("out_blocked", 6, "out", me, "这条发不出去", { on_behalf: "proxy", out: { status: "blocked", decision: "dec_blk", error: refusal } }),
+  rec("out_unknown", 5, "out", me, "这条可能发出去了", { on_behalf: "proxy", out: { status: "unknown", decision: "dec_unk", error: null } }),
   rec("out_sent", 4, "out", me, "这条发出去了", { on_behalf: "proxy", out: { status: "sent", decision: null, error: null } }),
 ]
 const channels = [{ connection: "con_me", name: "我的飞书", provider: "飞书", mode: "self", status: "ok", conversations: 1, unread: 0 }]
@@ -36,6 +44,7 @@ try {
       if (p === "/api/conversations/chan:sp_states/messages") return route.fulfill({ json: { conversation: badge, messages: [] } })
       if (p === "/api/conversations/chan:sp_states/record") return route.fulfill({ json: { records, has_more: false, next: null } })
       if (p === "/api/conversations/chan:sp_states/read" && req.method() === "POST") return route.fulfill({ json: { ok: true } })
+      if (/^\/api\/chan-messages\/[^/]+\/resources\/0$/.test(p)) return route.fulfill({ status: 200, contentType: "image/png", body: PNG })
       if (p === "/api/conversations") return route.fulfill({ json: { conversations: [{ ...badge, count: records.length, last: now - 4 * min, last_text: "这条发出去了", last_author: "me", closed: false, unread: 0 }], total: 1, has_more: false, next_offset: null } })
       if (req.method() !== "GET") return route.fulfill({ status: 405, json: { error: "fixture forbids writes" } })
       return route.fulfill({ status: 404, json: { error: "fixture" } })
@@ -43,18 +52,38 @@ try {
     await page.goto(base + "/test/fixtures/channel-states.html")
     const msg = (id) => page.locator(`[data-msg="${id}"]`)
     await msg("out_sent").waitFor()
-    // your own trigger that Steve let pass says so and why; someone else's message that needed no answer says nothing
+    // your own trigger that Steve let pass says so and why (without duplicate phrase or internal "起草器"); someone else's says nothing
     assert.equal(await msg("in_skip_mine").getAttribute("data-im-side"), "me")
-    assert.match(await msg("in_skip_mine").locator('[data-handling="skipped"]').innerText(), /已跳过.*No explicit request/s)
+    const skipMineText = await msg("in_skip_mine").locator('[data-handling="skipped"]').innerText()
+    assert.match(skipMineText, /已跳过.*不需要回复：没有明确的请求/s)
+    assert.equal(skipMineText.includes("起草器"), false)
+    assert.equal(skipMineText.split("没有明确的请求").length - 1, 1)
     assert.equal(await msg("in_skip_other").getAttribute("data-im-side"), "them")
     assert.equal(await msg("in_skip_other").locator("[data-handling]").count(), 0)
-    // a draft waits for you, with the way to its card
+    // #3: keep bracketed text unless it is a known placeholder for a rendered attachment
+    assert.equal(await msg("in_video").locator("[data-im-bubble]").innerText(), "[video]")
+    assert.ok((await msg("in_video").locator("[data-im-bubble]").boundingBox()).height > 10)
+    assert.equal(await msg("in_audio").locator("[data-im-bubble]").innerText(), "[语音]")
+    assert.ok((await msg("in_audio").locator("[data-im-bubble]").boundingBox()).height > 10)
+    assert.ok((await msg("in_ok_img").locator("[data-im-bubble]").innerText()).includes("[OK]"))
+    assert.ok((await msg("in_todo_file").locator("[data-im-bubble]").innerText()).includes("[TODO]"))
+    assert.equal((await msg("in_img_placeholder").locator("[data-im-bubble]").innerText()).includes("[image]"), false)
+    // a draft without a visible outbound bubble waits on the source message
     assert.match(await msg("in_draft").locator('[data-handling="drafted"]').innerText(), /仅起草，未发送/)
     await msg("in_draft").locator('[data-handling-decision="dec_draft"]').waitFor()
-    // a send the channel refused says so with the refusal; one that may have gone out says it is being checked; a sent one says nothing
+    // #9: escalated draft with an outbound draft bubble does NOT duplicate on the source message and is NOT marked "Steve 以你的身份发出"
+    assert.equal(await msg("in_esc_draft").locator("[data-handling]").count(), 0)
+    assert.equal(await msg("out_esc_draft").locator("[data-im-as-you]").count(), 0)
+    await msg("out_esc_draft").locator('[data-chan-out-decision="dec_esc"] [data-chan-out-review]').waitFor()
+    // #8 & #9: refused / unconfirmed sends keep "去处理…" and do NOT show "Steve 以你的身份发出"; sent proxy reply DOES show it
     assert.match(await msg("out_blocked").locator('[data-chan-out="blocked"]').innerText(), /渠道限制，未发送.*target_forbidden \(-32016\)/s)
+    await msg("out_blocked").locator('[data-chan-out-decision="dec_blk"] [data-chan-out-review]').waitFor()
+    assert.equal(await msg("out_blocked").locator("[data-im-as-you]").count(), 0)
     assert.match(await msg("out_unknown").locator('[data-chan-out="unknown"]').innerText(), /可能已经发出，正在核对/)
+    await msg("out_unknown").locator('[data-chan-out-decision="dec_unk"] [data-chan-out-review]').waitFor()
+    assert.equal(await msg("out_unknown").locator("[data-im-as-you]").count(), 0)
     assert.equal(await msg("out_sent").locator("[data-chan-out]").count(), 0)
+    await msg("out_sent").locator("[data-im-as-you]").waitFor()
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     assert.deepEqual(errors, [])
     checks++

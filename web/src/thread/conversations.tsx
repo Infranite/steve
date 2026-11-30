@@ -43,7 +43,7 @@ export function useConversation(space: string | undefined) {
     if (marked.current.scope !== scope) marked.current = { scope, at: 0 }
     if (!at || at <= marked.current.at) return
     marked.current.at = at
-    conversationsApi.read(space, at).then(() => window.dispatchEvent(new Event(READ_EV)), () => {})
+    conversationsApi.read(space, at).then(() => window.dispatchEvent(new CustomEvent(READ_EV, { detail: { space } })), () => {})
   }, [space, scope])
   const load = useCallback(() => {
     const id = ++request.current
@@ -191,11 +191,10 @@ const HANDLING: Record<Exclude<Handling["state"], "none">, `thread:record.${stri
 }
 
 /** what Steve did with a received message (#243): its state as a badge, the reason after it, and the way to its item or
- *  to the card waiting for you, or to your own conversation when it was answered there. Nothing when nothing is known. `side`: where the message sits; `reacted`: a turn whose
- *  reaction chip already says it is being answered or was */
-export function HandlingLine({ h, side = "end", reacted = false }: { h?: Handling; side?: "start" | "end"; reacted?: boolean }) {
+ *  to the card waiting for you, or to your own conversation when it was answered there. Nothing when nothing is known. `side`: where the message sits */
+export function HandlingLine({ h, side = "end" }: { h?: Handling; side?: "start" | "end" }) {
   const t = useT()
-  if (!h || h.state === "none" || (reacted && h.state === "working")) return null
+  if (!h || h.state === "none") return null
   const tone = HANDLING_TONE[h.state] ?? "neutral", detail = handlingDetail(h)
   return (
     <div className={cn("flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 type-footnote", side === "end" ? "justify-end self-end text-right" : "self-start")} data-handling={h.state}>

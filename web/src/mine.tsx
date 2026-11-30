@@ -45,14 +45,20 @@ let asked: Promise<MemberIdentity | null> | null = null
 /** Unified identity of the signed-in user (display name & avatar come from their linked person). */
 export function useMe(): MemberIdentity | null {
   const fromShell = useStoreSelector(() => st.me)
+  const ready = useStoreSelector(() => st.ready)
+  const ws = useStoreSelector(() => st.workspace?.id)
   const [fallback, setFallback] = useState<MemberIdentity | null>(null)
   useEffect(() => {
     if (fromShell) return
     let on = true
-    asked ??= api.me().then((r) => toMember(r as { person?: MemberIdentity | null; user?: RawMeUser | null }), () => { asked = null; return null })
+    asked ??= api.me().then((r) => {
+      const m = toMember(r as { person?: MemberIdentity | null; user?: RawMeUser | null })
+      if (!m) asked = null
+      return m
+    }, () => { asked = null; return null })
     void asked.then((m) => { if (on) setFallback(m) })
     return () => { on = false }
-  }, [fromShell])
+  }, [fromShell, ready, ws])
   return fromShell ?? fallback
 }
 

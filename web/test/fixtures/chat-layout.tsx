@@ -60,12 +60,14 @@ function Fixture() {
     window.addEventListener("fixture-conversation", switchConv)
     return () => { window.removeEventListener("fixture-refresh", refresh); window.removeEventListener("fixture-scope", switchScope); window.removeEventListener("fixture-conversation", switchConv) }
   }, [])
-  /* a channel's page follows its own links (#/c/<space>, #/im/<connection>) as the app's router would */
+  /* a channel's page follows its own links (#/c/<space>, #/im, #/im/<connection>) without remounting */
   const [hash, setHash] = useState(location.hash)
   useEffect(() => { const sync = () => setHash(location.hash); window.addEventListener("hashchange", sync); return () => window.removeEventListener("hashchange", sync) }, [])
-  const routed = /^#\/(c|im)\/(.+)$/.exec(hash)
-  const page = routed ? (routed[1] === "c" ? <ImPage key={hash} space={decodeURIComponent(routed[2])} /> : <ImPage key={hash} connection={decodeURIComponent(routed[2])} />)
-    : conv ? <ImPage key={conv} space={conv} /> : <ChatView />
+  const c = /^#\/c\/(.+)$/.exec(hash)
+  const im = /^#\/im(?:\/(.*))?$/.exec(hash)
+  const page = c ? <ImPage space={decodeURIComponent(c[1])} />
+    : im ? <ImPage connection={decodeURIComponent(im[1] ?? "")} />
+    : conv ? <ImPage space={conv} /> : <ChatView />
   return <SidebarProvider><main style={{ height: "100dvh", width: "100%", minWidth: 0 }}>{page}</main></SidebarProvider>
 }
 createRoot(document.getElementById("root")!).render(<Fixture />)

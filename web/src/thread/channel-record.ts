@@ -1,7 +1,8 @@
 /* A channel conversation's record (#243, #706) as the IM page reads it: every message of the chat once, by time, on its
  * side, in runs under one name, and what Steve did with a message only where it changes something for you. Pure, so it
  * is tested without a page. */
-import type { ConvRecord, HandlingState } from "@/api/conversations"
+import type { ConvRecord, HandlingState } from "../api/conversations.ts"
+import { t as tr } from "../i18n/index.ts"
 
 /** what the read marker needs of a conversation message */
 type MsgLike = { id?: string; created?: number }
@@ -19,11 +20,80 @@ export const HANDLING_TONE: Record<HandlingState, "success" | "warning" | "dange
   answered: "success", drafted: "warning", blocked: "danger", unknown: "warning", recalled: "neutral", local: "neutral", waiting: "warning", item: "info", working: "info", failed: "danger", skipped: "neutral", decided: "neutral", recorded: "neutral", none: null,
 }
 
+function stripComposerPrefix(raw: string): string {
+  let s = raw.trim()
+  for (const lng of [undefined, "zh-CN"] as const) {
+    const prefix = tr("thread:record.composerPrefix", lng ? { lng } : undefined).trim()
+    if (prefix && s.startsWith(prefix)) {
+      s = s.slice(prefix.length).trim()
+      break
+    }
+  }
+  return s
+}
+
 /** the detail after a handling's name: the failure's reason, else what the event was recorded with */
 export function handlingDetail(h: { state: HandlingState; label: string; reason: string; error: string | null }): string {
-  if (h.state === "failed" || h.state === "blocked" || h.state === "unknown") return h.error || h.reason || h.label
-  if (h.state === "skipped" || h.state === "recorded" || h.state === "decided") return [h.label, h.reason].filter(Boolean).join(" · ")
+  const reason = stripComposerPrefix(h.reason)
+  const label = h.label.trim()
+  if (h.state === "failed" || h.state === "blocked" || h.state === "unknown") return h.error || reason || label
+  if (h.state === "skipped" || h.state === "recorded" || h.state === "decided") {
+    if (!label) return reason
+    if (!reason) return label
+    if (label.includes(reason)) return label
+    if (reason.includes(label)) return reason
+    return `${label} · ${reason}`
+  }
   return ""
+}
+
+/** outbound delivery line text: keeps detail without duplicating the status label when detail already states it */
+export function outStatusText(label: string, error?: string | null): string {
+  const detail = error?.trim()
+  if (!detail) return label
+  if (detail.toLowerCase().includes(label.toLowerCase())) return detail
+  return `${label} · ${detail}`
+}
+
+export type AnswerTurnLike = {
+  id?: string
+  k: string
+  origin?: string
+  replyTo?: string
+  steps?: unknown
+  stopped?: unknown
+}
+
+/** a received message's id -> Steve's turn that answered it, matched by `origin` / `replyTo` rather than adjacent position */
+export function answersOf<M extends AnswerTurnLike>(
+  msgs: readonly M[],
+  records: readonly { id: string; turn: string | null; direction: "in" | "out" }[],
+): Map<string, M> {
+  const out = new Map<string, M>()
+  const byOrigin = new Map<string, M>()
+  const at = new Map<string, number>()
+  msgs.forEach((m, i) => {
+    if (m.id) at.set(m.id, i)
+    if (m.k !== "steve" || (!m.steps && !m.stopped)) return
+    const ref = m.origin || m.replyTo
+    if (ref) byOrigin.set(ref, m)
+  })
+  for (const r of records) {
+    if (r.direction !== "in" || !r.turn) continue
+    const matched = byOrigin.get(r.turn)
+    if (matched) { out.set(r.id, matched); continue }
+    const i = at.get(r.turn)
+    if (i === undefined) continue
+    for (let j = i + 1; j < msgs.length; j++) {
+      const m = msgs[j]
+      if (m.k === "me") break
+      if (m.k === "steve" && !m.origin && !m.replyTo && (m.steps || m.stopped)) {
+        out.set(r.id, m)
+        break
+      }
+    }
+  }
+  return out
 }
 
 /** a channel conversation laid out as the chat itself (#706): a day's divider, a run of messages whose text is gone
@@ -60,7 +130,8 @@ export function imTimeline(records: readonly ConvRecord[], me: string | null | u
     }
     const mine = imMine(r, me), key = senderKey(r, mine)
     const head = !prev || prev.key !== key || r.created - prev.at > IM_RUN_GAP_MS
-    out.push({ k: "msg", r, mine, head, asYou: r.direction === "out" && r.on_behalf === "proxy" })
+    const sent = (r.out?.status ?? r.status) === "sent"
+    out.push({ k: "msg", r, mine, head, asYou: r.direction === "out" && r.on_behalf === "proxy" && sent })
     prev = { key, at: r.created }
   }
   return out
