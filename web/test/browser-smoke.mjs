@@ -63,6 +63,7 @@ export const SMOKE = [
   "harness-updates",
   "item-card",
   "item-feed",
+  "item-rename",
   "item-rows",
   "item-session-ux",
   "item-state",

@@ -281,6 +281,14 @@ pub enum OfferWarning {
     OffersTruncated { kept: u32, total: u32 },
 }
 
+/// Candidate project offered to the owner when a chat request cannot be mapped deterministically (#671).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct OfferProjectCandidate {
+    pub id: String,
+    pub name: String,
+}
+
 /// Typed contract for one proposal inside `messages.meta.offers` on inline Steve answers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -329,6 +337,15 @@ pub struct ThreadOffer {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(as = "Option<Vec<OfferWarning>>", optional))]
     pub warnings: Vec<OfferWarning>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub title_fallback: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub project_needed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<OfferProjectCandidate>>", optional))]
+    pub project_candidates: Vec<OfferProjectCandidate>,
     pub state: OfferState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]

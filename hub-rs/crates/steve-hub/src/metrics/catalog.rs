@@ -1540,4 +1540,19 @@ pub(super) fn describe() {
         Count,
         "GitHub repository resolution attempts for project/item workflows. Label: outcome (direct, repo_suggested, no_item_context, item_not_found, no_project, project_not_found, project_archived, not_git_project, repo_disabled, repo_connection_revoked, repo_bound_elsewhere, no_github_connection, origin_unavailable, repo_not_linked_visible, repo_not_accessible, storage_error)."
     );
+    describe_counter!(
+        "steve_thread_title_generations_total",
+        Count,
+        "Direct thread item title generation outcomes. Labels: outcome (generated, fallback_invalid, fallback_error, fallback_cancelled)."
+    );
+    describe_counter!(
+        "steve_thread_project_infer_total",
+        Count,
+        "Deterministic project inference outcomes before thread item creation. Labels: outcome (matched, ambiguous, explicit_none, none), reason."
+    );
+    describe_counter!(
+        "steve_thread_tag_guards_total",
+        Count,
+        "Conservative category tag guard strips on thread item creation. Labels: action (stripped_low_confidence, stripped_bug_on_design)."
+    );
 }

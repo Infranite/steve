@@ -217,6 +217,8 @@ export function researchLiveItems(l: LiveRun): TrailItem[] {
 
 /* ───────── offer · ask ───────── */
 const AUTO_OFFER_BOT = "__auto__"
+const PICK_OFFER_PROJECT = "__pick__"
+const NO_OFFER_PROJECT = "__none__"
 /** Minimum popover menu width in px so Bot descriptions and placement reasons remain readable. */
 const OFFER_BOT_MENU_MIN_WIDTH = 220
 
@@ -224,6 +226,7 @@ type OfferDraft = {
   bot: string
   node: string | null
   nodeTags: string[]
+  project: string
   unbindProject: boolean
 }
 
@@ -237,8 +240,11 @@ const defaultOfferDraft = (o: Offer): OfferDraft => ({
   bot: AUTO_OFFER_BOT,
   node: o.node ?? null,
   nodeTags: o.node_tags ?? [],
+  project: o.project_needed ? PICK_OFFER_PROJECT : (o.project ?? NO_OFFER_PROJECT),
   unbindProject: false,
 })
+
+const needsOfferProject = (o: Offer, d: OfferDraft) => Boolean(o.project_needed) && d.project === PICK_OFFER_PROJECT
 
 function buildOfferOverride(o: Offer, d: OfferDraft, enabledBots: string[]): OfferOverrideReq {
   const effectiveBot = d.bot === AUTO_OFFER_BOT || enabledBots.includes(d.bot) ? d.bot : AUTO_OFFER_BOT
@@ -253,7 +259,12 @@ function buildOfferOverride(o: Offer, d: OfferDraft, enabledBots: string[]): Off
         ? (o.node_tags ?? [])
         : d.nodeTags
   if (!sameTagList(effectiveTags, o.node_tags ?? [])) out.node_tags = effectiveTags
-  if (d.unbindProject && o.project) out.project = null
+  if (o.project_needed) {
+    if (d.project === NO_OFFER_PROJECT) out.project = null
+    else if (d.project !== PICK_OFFER_PROJECT) out.project = d.project
+  } else if (d.unbindProject && o.project) {
+    out.project = null
+  }
   return out
 }
 
@@ -323,9 +334,22 @@ function OfferItemControls({
     Boolean(o.node_tags?.length) ||
     Boolean(d.node) ||
     d.nodeTags.length > 0
-  const showUnbind = Boolean(o.project) && (o.rejected === "project" || (d.node !== null && d.node !== "local") || d.unbindProject)
+  const projectPool = o.project_candidates?.length
+    ? o.project_candidates
+    : st.projects.map((p) => ({ id: p.id, name: p.name }))
+  const projectOptions: SelectOption[] = [
+    ...projectPool.map((p) => ({ value: p.id, label: p.name })),
+    { value: NO_OFFER_PROJECT, label: t("thread:offer.projectNone") },
+  ]
+  const showUnbind = !o.project_needed && Boolean(o.project) && (o.rejected === "project" || (d.node !== null && d.node !== "local") || d.unbindProject)
   return (
     <>
+      {o.project_needed && (
+        <Select size="sm" value={d.project === PICK_OFFER_PROJECT ? null : d.project} placeholder={t("thread:offer.chooseProject")}
+          options={projectOptions} onChange={(project) => onPatch({ project })} disabled={busy}
+          aria-label={t("thread:offer.chooseProject")} align="start" listMinWidth={OFFER_BOT_MENU_MIN_WIDTH}
+          className="min-w-0 max-w-full" triggerClassName="max-w-full" data-offer-project={pickerId} />
+      )}
       {(enabledBots.length > 0 || meta.previewBot || o.rejected) && (
         <Select size="sm" value={meta.effectivePicked} options={meta.options}
           onChange={(bot) => onPatch({ bot })} disabled={busy}
@@ -385,11 +409,15 @@ function OfferItemNotice({
 }) {
   const t = useT()
   const warnings = o.warnings ?? []
+  const hasProjectHint = Boolean(o.project_needed)
   const hasRejected = Boolean(meta.usingAuto && o.rejected && meta.rejectedReason)
   const hasWhy = Boolean(meta.usingAuto && !o.rejected && o.why)
-  if (!hasRejected && !hasWhy && !warnings.length) return null
+  if (!hasProjectHint && !hasRejected && !hasWhy && !warnings.length) return null
   return (
     <>
+      {hasProjectHint && (
+        <p className="type-footnote text-muted-foreground" data-offer-project-hint={pickerId}>{t("thread:offer.projectHint")}</p>
+      )}
       {hasRejected && (
         <p className="type-footnote text-attention" data-offer-rejected={o.rejected}>
           {o.bot
@@ -479,6 +507,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
     const d = draftOf(o)
     const meta = botMetaForOffer(o, d.bot, enabledBots, t)
     const blocked = isOfferBlockedUnchanged(o, d, meta, enabledBots)
+    const missingProject = needsOfferProject(o, d)
     const pickerId = m.id ?? o.id
     const takeOne = () => runAction({ take: true, offer_id: o.id, ...buildOfferOverride(o, d, enabledBots) })
     const dismissOne = () => runAction({ take: false, offer_id: o.id })
@@ -486,12 +515,17 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
       <div className="mt-3 flex min-w-0 flex-col gap-1.5 anim-in" data-offer={m.id}>
         <div className="flex flex-wrap items-start gap-2">
           <span className="self-center type-callout text-muted-foreground">
-            {m.card ? t("thread:offer.deliveryQuestion") : t("thread:offer.question")}
+            {o.project_needed
+              ? t("thread:offer.questionProject")
+              : m.card
+                ? t("thread:offer.deliveryQuestion")
+                : t("thread:offer.question")}
           </span>
+          {o.title_fallback && <Pill tone="attention" data-title-fallback>{t("thread:offer.fallbackTitle")}</Pill>}
           <OfferItemControls pickerId={pickerId} offer={o} draft={d} meta={meta}
             nodes={nodes} availableTags={availableTags} busy={busy} enabledBots={enabledBots}
             onPatch={(patch) => updateDraft(o, patch)} />
-          <Button size="sm" variant="outline" className="max-w-full rounded-full" disabled={busy || blocked} onClick={() => void takeOne()} data-offer-take>
+          <Button size="sm" variant="outline" className="max-w-full rounded-full" disabled={busy || blocked || missingProject} onClick={() => void takeOne()} data-offer-take>
             <span className="truncate">{t("thread:offer.take", { title: o.title })}</span>
           </Button>
           <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void dismissOne()} data-offer-dismiss>
@@ -557,7 +591,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
     const anyBlocked = independent.some((o) => {
       const d = draftOf(o)
       const meta = botMetaForOffer(o, d.bot, enabledBots, t)
-      return isOfferBlockedUnchanged(o, d, meta, enabledBots)
+      return isOfferBlockedUnchanged(o, d, meta, enabledBots) || needsOfferProject(o, d)
     })
     const takeAll = () => runAction({
       take: true,
@@ -604,6 +638,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
             })
             const displayIdx = (indexById.get(o.id) ?? idx) + 1
             const blocked = isOfferBlockedUnchanged(o, d, meta, enabledBots)
+            const missingProject = needsOfferProject(o, d)
             const pickerId = `${m.id}:${o.id}`
             const takeSingle = () => runAction({ take: true, offer_id: o.id, ...buildOfferOverride(o, d, enabledBots) })
             const dismissSingle = () => runAction({ take: false, offer_id: o.id })
@@ -614,6 +649,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="type-footnote font-mono text-muted-foreground">#{displayIdx}</span>
                       <span className="type-callout font-medium [overflow-wrap:anywhere]">{o.title}</span>
+                      {o.title_fallback && <Pill tone="attention" data-title-fallback>{t("thread:offer.fallbackTitle")}</Pill>}
                       {depLabels.length > 0 && (
                         <span className="max-w-full rounded bg-muted px-1.5 py-0.5 type-footnote text-muted-foreground break-words [overflow-wrap:anywhere]" data-offer-deps={o.id}>
                           {t("thread:offer.deps", { deps: depLabels.join(" · ") })}
@@ -626,7 +662,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
                     <Button size="sm" variant="outline" className="rounded-full"
-                      disabled={busy || blocked || openDeps.length > 0}
+                      disabled={busy || blocked || missingProject || openDeps.length > 0}
                       aria-label={t("thread:offer.takeOneLabel", { title: o.title })}
                       title={openDeps.length > 0 ? t("thread:offer.waitDepsHint") : undefined}
                       onClick={() => void takeSingle()} data-offer-take={o.id}>
@@ -680,6 +716,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
         const sd = draftOf(selected)
         const smeta = botMetaForOffer(selected, sd.bot, enabledBots, t)
         const sblocked = isOfferBlockedUnchanged(selected, sd, smeta, enabledBots)
+        const smissingProject = needsOfferProject(selected, sd)
         const spickerId = `${m.id}:${selected.id}`
         const startSelected = () => runAction({
           take: true,
@@ -701,7 +738,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="type-callout font-medium">{t("thread:offer.exclusiveHeading")}</span>
               <div className="flex flex-wrap items-center gap-1.5">
-                <Button size="sm" variant="outline" className="rounded-full" disabled={busy || sblocked}
+                <Button size="sm" variant="outline" className="rounded-full" disabled={busy || sblocked || smissingProject}
                   onClick={() => void startSelected()} data-offer-take={selected.id}>
                   <span className="truncate">{t("thread:offer.startSelected", { title: selected.title })}</span>
                 </Button>
@@ -745,6 +782,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
                     <span className="min-w-0 flex-1">
                       <span className="flex flex-wrap items-center gap-1.5">
                         <span className="type-callout font-medium text-foreground [overflow-wrap:anywhere]">{o.title}</span>
+                        {o.title_fallback && <Pill tone="attention" data-title-fallback>{t("thread:offer.fallbackTitle")}</Pill>}
                         {o.recommended && (
                           <Badge tone="info" size="sm" data-offer-recommended={o.id}>
                             {t("thread:offer.recommended")}
@@ -1009,7 +1047,10 @@ export function ItemCard({ c }: { c: ItemCardState }) {
     <div className="mt-3 flex w-full max-w-[560px] flex-col gap-3.5 rounded-xl bg-card p-4 shadow-[var(--lift)] anim-in" data-item-card={i.id} data-card-state={look.tone}>
       <button type="button" onClick={() => go("#/items/" + i.id)} className="-m-1.5 flex min-w-0 items-start gap-2.5 rounded-lg p-1.5 text-left hover:bg-accent/70" data-item-ref={i.id}>
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className="truncate type-headline">{i.t}</span>
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 flex-1 truncate type-headline">{i.t}</span>
+            {i.titleFallback && <Pill tone="attention" data-title-fallback>{t("thread:offer.fallbackTitle")}</Pill>}
+          </span>
           <span className="truncate type-callout text-muted-foreground"><span className="font-mono type-footnote tabular-nums">{i.id}</span> · {botName(i.b)}{doing ? " · " + doing : ""}</span>
         </span>
         <Pill tone={look.tone} className="mt-0.5 h-auto max-w-[45%] py-0.5 leading-4" data-card-status>{look.tone === "done" && c.released ? <RocketIcon className="size-3.5 shrink-0" /> : look.tone === "run" ? <span className="dot-running size-1.5 shrink-0 rounded-full bg-current" aria-hidden /> : null}{look.label}{look.version && <span className="hidden min-w-0 max-w-32 truncate font-mono font-normal sm:inline">{look.version}</span>}</Pill>

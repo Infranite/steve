@@ -375,6 +375,8 @@ pub struct Item {
     pub closing: Option<steve_types::CloseRequest>,
     pub closed_at: Option<i64>,
     pub closed_reason: Option<String>,
+    /// True when `title` was produced by deterministic fallback rather than title generation (#671).
+    pub title_fallback: bool,
 }
 
 impl Item {
@@ -428,6 +430,7 @@ impl Item {
             closing: json_col(r, "closing", None)?,
             closed_at: r.get("closed_at")?,
             closed_reason: r.get("closed_reason")?,
+            title_fallback: bool_col(r, "title_fallback")?,
         })
     }
 }

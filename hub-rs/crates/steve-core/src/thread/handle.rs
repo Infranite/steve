@@ -5,8 +5,11 @@ use super::decide::{self, DecideCtx};
 use super::handoff;
 use super::offer::{
     OfferAction, OfferActionSource, OfferBatchItem, OfferOverride, ThreadItem, confirms,
+    open_offers_of,
 };
+use super::project_infer::{self, ProjectCandidate, ProjectMatch};
 use super::research::SYSTEM;
+use super::title;
 use super::{AT, Conv, SayTo, Steps, Stop, lock, route_step};
 use crate::Core;
 use crate::error::{CoreError, Result};
@@ -676,7 +679,7 @@ impl Core {
             }
         }
 
-        // 3. Explicit `@Bot` mention (Rule 1) -> 0 router calls!
+        // 3. Explicit `@Bot` mention (Rule 1) -> dedicated fast title + deterministic project inference.
         let named = if !guest || conv.items {
             self.named_bot(ws, text)?
         } else {
@@ -684,235 +687,222 @@ impl Core {
         };
         if let Some(bot) = named {
             let stripped = AT.replace(text, "").trim().to_string();
-            let goal = if stripped.is_empty() {
+            let cleaned = if stripped.is_empty() {
                 text.to_string()
             } else {
                 stripped
             };
-            let r = Route {
-                kind: "item".into(),
-                confidence: 1.0,
-                signals: vec!["explicit".into()],
-                title: js_head(&goal, 24).to_string(),
-                goal,
-                why: "显式 @Bot 指定".into(),
-                ..Route::default()
-            };
-            let d = decide::Decision {
-                kind: "item".into(),
-                guard: Some("1"),
-                offers: vec![],
-            };
-            let step = route_step(&r, Some(&d), 0);
-            lock(steps).route = Some(step.clone());
-            let info = RouteInfo {
-                kind: "item".into(),
-                model_kind: "item".into(),
-                guard: Some("1".into()),
-                confidence: Some(1.0),
-                signals: r.signals.clone(),
-                step_json: Some(step),
-                ..Default::default()
-            };
-            return self.execute_item(
-                task,
-                lease,
-                text,
-                &files,
-                user,
-                &mentions,
-                &r,
-                Some(bot),
-                conv.start,
-                &info,
-                steps,
-                t0,
-            );
-        }
-
-        // 4. Short confirmation of an open offer ("好，改吧") -> 0 router calls!
-        if confirms(text)
-            && let Some(offer_msg) = confirm_offer_msg.as_ref()
-        {
-            let open_offers = super::offer::open_offers_of(&offer_msg.meta);
-            if open_offers.len() > 1 {
-                let first_group = open_offers
-                    .first()
-                    .and_then(|o| o.group.as_deref().map(|g| (o.round.as_deref(), g)));
-                let all_same_group = first_group.is_some_and(|(round, g)| {
-                    !g.is_empty()
-                        && open_offers
-                            .iter()
-                            .all(|o| o.round.as_deref() == round && o.group.as_deref() == Some(g))
-                });
-                let (reply_text, meta) = if all_same_group {
-                    let options: Vec<String> = open_offers
-                        .iter()
-                        .map(|o| {
-                            if o.recommended {
-                                steve_i18n::t!(
-                                    "core.thread.offer_option_recommended",
-                                    title = o.title
-                                )
-                            } else {
-                                o.title.clone()
-                            }
-                        })
-                        .collect();
-                    (
-                        steve_i18n::t!("core.thread.offer_confirm_exclusive"),
-                        json!({
-                            "origin": mid,
-                            "reply_to": offer_msg.id,
-                            "offer_ref": offer_msg.id,
-                            "ask": {"options": options},
-                        }),
-                    )
-                } else {
-                    (
-                        steve_i18n::t!(
-                            "core.thread.offer_confirm_multiple",
-                            count = open_offers.len()
-                        ),
-                        json!({"origin": mid, "reply_to": offer_msg.id, "offer_ref": offer_msg.id}),
-                    )
-                };
-                let confirm_info = RouteInfo {
-                    kind: "answer".into(),
-                    model_kind: "answer".into(),
-                    guard: Some("offer".into()),
-                    confidence: Some(1.0),
-                    ..Default::default()
-                };
-                self.commit_simple(
+            return self
+                .prepare_and_execute_direct_item(
                     task,
                     lease,
-                    false,
-                    "answered",
-                    Some(&reply_text),
-                    None,
-                    meta,
-                    &confirm_info,
-                    None,
-                    None,
-                    ReceiptDispatch::NoDispatch,
-                    None,
-                    None,
-                )?;
-                return Ok(());
-            }
-            let target_offer_id = open_offers.into_iter().next().map(|o| o.id);
-            let h = self.offer_action_as_with_source(
-                ws,
-                &offer_msg.id,
-                OfferAction::TakeOne {
-                    offer_id: target_offer_id,
-                    overrides: OfferOverride::default(),
-                },
-                conv.start,
-                user,
-                OfferActionSource::Chat,
-            )?;
-            if h.already && h.item.is_none() && h.items.is_empty() {
-                let confirm_info = RouteInfo {
-                    kind: "answer".into(),
-                    model_kind: "answer".into(),
-                    guard: Some("offer".into()),
-                    confidence: Some(1.0),
-                    ..Default::default()
-                };
-                self.commit_offer_already_closed(
-                    task,
-                    lease,
-                    &offer_msg.id,
-                    &confirm_info,
+                    stop,
+                    &conv,
+                    text,
+                    &cleaned,
+                    &files,
+                    user,
+                    &mentions,
+                    Some(bot),
+                    "1",
+                    "显式 @Bot 指定",
                     steps,
                     t0,
-                )?;
-                return Ok(());
-            }
-            let (outcome, dispatch) = match h.dispatch_ref_id.as_deref() {
-                Some(id) => ("handed_off", ReceiptDispatch::Dispatched(id)),
-                None => ("answered", ReceiptDispatch::NoDispatch),
-            };
-            let _ = self.store().store().write(|w| {
-                thread::commit_reply(
-                    w,
-                    &CommitReplyInput {
-                        task_id: &task.id,
-                        lease_token: lease,
-                        expected_generation: task.generation,
-                        allow_cancelled_stop: false,
-                        outcome,
-                        reply_text: None,
-                        existing_reply_id: (!h.message_id.is_empty())
-                            .then_some(h.message_id.as_str()),
-                        reply_item_id: None,
-                        reply_meta: &Value::Null,
-                        error_code: None,
-                        route_kind: "item",
-                        model_kind: "item",
-                        route_guard: Some("offer"),
-                        route_model: None,
-                        route_confidence: Some(1.0),
-                        route_signals: &[],
-                        route_ms: 0,
-                        route_outcome: Some("offer_taken"),
-                        item_id: h.item.as_ref().map(|i| i.id.as_str()),
-                        dispatch,
-                        delivery_ref_id: None,
-                        model_call_id: None,
-                        user_id: task.user_id.as_deref(),
-                        project_id: task.project_id.as_deref(),
-                        answer_model: None,
-                        harness: None,
-                        harness_session: None,
-                        tools: 0,
-                        turns: 0,
-                        first_text_ms: None,
-                        error_detail: None,
-                        record_attention_commit: false,
-                    },
                 )
-            })?;
-            return Ok(());
+                .await;
         }
 
-        // 5. Explicit item phrase ("帮我建个事项：...") -> 0 router calls!
+        // 4. Open offer confirmation or project selection -> 0 router calls!
+        if let Some(offer_msg) = confirm_offer_msg.as_ref() {
+            let open_offers = open_offers_of(&offer_msg.meta);
+            if open_offers.len() == 1 && open_offers[0].project_needed {
+                let open = &open_offers[0];
+                let all_projects = db.projects(ws)?;
+                if let Some(choice) = project_infer::match_project_reply(
+                    text,
+                    &open.project_candidates,
+                    &all_projects,
+                ) {
+                    let h = self.offer_action_as_with_source(
+                        ws,
+                        &offer_msg.id,
+                        OfferAction::TakeOne {
+                            offer_id: Some(open.id.clone()),
+                            overrides: OfferOverride {
+                                project: Some(choice),
+                                ..Default::default()
+                            },
+                        },
+                        conv.start,
+                        user,
+                        OfferActionSource::Chat,
+                    )?;
+                    return self.finish_offer_reply(task, lease, &offer_msg.id, h, steps, t0);
+                } else if confirms(text) {
+                    if open.project_candidates.len() == 1 {
+                        let only = open.project_candidates[0].id.clone();
+                        let h = self.offer_action_as_with_source(
+                            ws,
+                            &offer_msg.id,
+                            OfferAction::TakeOne {
+                                offer_id: Some(open.id.clone()),
+                                overrides: OfferOverride {
+                                    project: Some(Some(only)),
+                                    ..Default::default()
+                                },
+                            },
+                            conv.start,
+                            user,
+                            OfferActionSource::Chat,
+                        )?;
+                        return self.finish_offer_reply(task, lease, &offer_msg.id, h, steps, t0);
+                    }
+                    let names: Vec<&str> = open
+                        .project_candidates
+                        .iter()
+                        .map(|c| c.name.as_str())
+                        .collect();
+                    let reminder = steve_i18n::t!(
+                        "core.thread.offer_pick_project_remind",
+                        projects = names.join(" / ")
+                    );
+                    let meta = json!({
+                        "origin": mid,
+                        "reply_to": offer_msg.id,
+                        "offer_ref": offer_msg.id,
+                        "steps": lock(steps).json(now() - t0),
+                    });
+                    self.commit_simple(
+                        task,
+                        lease,
+                        false,
+                        "answered",
+                        Some(&reminder),
+                        None,
+                        meta,
+                        &RouteInfo {
+                            kind: "answer".into(),
+                            model_kind: "answer".into(),
+                            guard: Some("offer_project".into()),
+                            confidence: Some(1.0),
+                            ..Default::default()
+                        },
+                        Some("offer_pick_project"),
+                        None,
+                        ReceiptDispatch::NoDispatch,
+                        None,
+                        None,
+                    )?;
+                    return Ok(());
+                }
+            } else if confirms(text) {
+                if open_offers.len() > 1 {
+                    let first_group = open_offers
+                        .first()
+                        .and_then(|o| o.group.as_deref().map(|g| (o.round.as_deref(), g)));
+                    let all_same_group = first_group.is_some_and(|(round, g)| {
+                        !g.is_empty()
+                            && open_offers.iter().all(|o| {
+                                o.round.as_deref() == round && o.group.as_deref() == Some(g)
+                            })
+                    });
+                    let (reply_text, meta) = if all_same_group {
+                        let options: Vec<String> = open_offers
+                            .iter()
+                            .map(|o| {
+                                if o.recommended {
+                                    steve_i18n::t!(
+                                        "core.thread.offer_option_recommended",
+                                        title = o.title
+                                    )
+                                } else {
+                                    o.title.clone()
+                                }
+                            })
+                            .collect();
+                        (
+                            steve_i18n::t!("core.thread.offer_confirm_exclusive"),
+                            json!({
+                                "origin": mid,
+                                "reply_to": offer_msg.id,
+                                "offer_ref": offer_msg.id,
+                                "ask": {"options": options},
+                            }),
+                        )
+                    } else {
+                        (
+                            steve_i18n::t!(
+                                "core.thread.offer_confirm_multiple",
+                                count = open_offers.len()
+                            ),
+                            json!({"origin": mid, "reply_to": offer_msg.id, "offer_ref": offer_msg.id}),
+                        )
+                    };
+                    let confirm_info = RouteInfo {
+                        kind: "answer".into(),
+                        model_kind: "answer".into(),
+                        guard: Some("offer".into()),
+                        confidence: Some(1.0),
+                        ..Default::default()
+                    };
+                    self.commit_simple(
+                        task,
+                        lease,
+                        false,
+                        "answered",
+                        Some(&reply_text),
+                        None,
+                        meta,
+                        &confirm_info,
+                        None,
+                        None,
+                        ReceiptDispatch::NoDispatch,
+                        None,
+                        None,
+                    )?;
+                    return Ok(());
+                }
+                let target_offer_id = open_offers.into_iter().next().map(|o| o.id);
+                let h = self.offer_action_as_with_source(
+                    ws,
+                    &offer_msg.id,
+                    OfferAction::TakeOne {
+                        offer_id: target_offer_id,
+                        overrides: OfferOverride::default(),
+                    },
+                    conv.start,
+                    user,
+                    OfferActionSource::Chat,
+                )?;
+                return self.finish_offer_reply(task, lease, &offer_msg.id, h, steps, t0);
+            }
+        }
+
+        // 5. Explicit item phrase ("帮我建个事项：...") -> dedicated fast title + deterministic project inference.
         if (!guest || conv.items)
             && decide::explicit_item(text)
             && !decide::is_config_phrase(text)
             && !TO_INLINE.is_match(text)
         {
-            let cleaned = strip_explicit_prefix(text);
-            let r = Route {
-                kind: "item".into(),
-                confidence: 1.0,
-                signals: vec!["explicit".into()],
-                title: js_head(&cleaned, 24).to_string(),
-                goal: text.to_string(),
-                why: "用户明确要求建事项".into(),
-                ..Route::default()
-            };
-            let d = decide::Decision {
-                kind: "item".into(),
-                guard: Some("2"),
-                offers: vec![],
-            };
-            let step = route_step(&r, Some(&d), 0);
-            lock(steps).route = Some(step.clone());
-            let info = RouteInfo {
-                kind: "item".into(),
-                model_kind: "item".into(),
-                guard: Some("2".into()),
-                confidence: Some(1.0),
-                signals: r.signals.clone(),
-                step_json: Some(step),
-                ..Default::default()
-            };
-            return self.execute_item(
-                task, lease, text, &files, user, &mentions, &r, None, conv.start, &info, steps, t0,
-            );
+            let cleaned = title::strip_direct_preamble(text);
+            return self
+                .prepare_and_execute_direct_item(
+                    task,
+                    lease,
+                    stop,
+                    &conv,
+                    text,
+                    &cleaned,
+                    &files,
+                    user,
+                    &mentions,
+                    None,
+                    "2",
+                    "用户明确要求建事项",
+                    steps,
+                    t0,
+                )
+                .await;
         }
 
         // 6. Tool-needing request preflight before any router or tool-less answer call (when
@@ -1058,6 +1048,7 @@ impl Core {
         if det_guard != Some("obvious") {
             d = decide::for_owner(d, conv.owner_only && conv.research);
         }
+        let mut r = r;
         if !guest
             && r.kind == "supplement"
             && matches!(d.kind.as_str(), "supplement" | "research")
@@ -1067,17 +1058,22 @@ impl Core {
             d.kind = "answer".into();
             d.guard = Some("closed");
             if d.offers.is_empty() {
-                let title = if r.title.trim().is_empty() {
-                    js_head(text, 24).to_string()
+                let (title, title_fallback) = if r.title.trim().is_empty() {
+                    (title::fallback_title(text), true)
                 } else {
-                    r.title.clone()
+                    (r.title.clone(), r.title_fallback)
                 };
                 let goal = if r.goal.trim().is_empty() {
                     text.to_string()
                 } else {
                     r.goal.clone()
                 };
-                d.offers.push(crate::gateway::Offer::new(title, goal));
+                d.offers.push(Offer {
+                    title,
+                    goal,
+                    title_fallback,
+                    ..Offer::default()
+                });
             }
         }
         if let Some(g) = det_guard {
@@ -1184,17 +1180,22 @@ impl Core {
                         step.insert("guard".into(), json!("closed"));
                     }
                     if info.offers.is_empty() {
-                        let title = if r.title.trim().is_empty() {
-                            js_head(text, 24).to_string()
+                        let (title, title_fallback) = if r.title.trim().is_empty() {
+                            (title::fallback_title(text), true)
                         } else {
-                            r.title.clone()
+                            (r.title.clone(), r.title_fallback)
                         };
                         let goal = if r.goal.trim().is_empty() {
                             text.to_string()
                         } else {
                             r.goal.clone()
                         };
-                        info.offers.push(crate::gateway::Offer::new(title, goal));
+                        info.offers.push(Offer {
+                            title,
+                            goal,
+                            title_fallback,
+                            ..Offer::default()
+                        });
                     }
                     return self
                         .execute_inline(task, lease, stop, conv, text, &files, info, t0)
@@ -1239,9 +1240,35 @@ impl Core {
                 self.execute_spoken_reroute(task, lease, text, &r, user, &info, steps, t0)
                     .await
             }
-            _ => self.execute_item(
-                task, lease, text, &files, user, &mentions, &r, None, conv.start, &info, steps, t0,
-            ),
+            _ => {
+                if let Some(candidates) =
+                    self.resolve_step8_project_or_offer(ws, text, &mut r, &mut info)?
+                {
+                    let goal = format_item_goal(&r.goal, text);
+                    let offer = Offer {
+                        title: r.title.clone(),
+                        goal,
+                        title_fallback: r.title_fallback,
+                        ..Offer::default()
+                    };
+                    return self.commit_project_offer(
+                        task,
+                        lease,
+                        text,
+                        &files,
+                        &offer,
+                        &r.tag_ids,
+                        &candidates,
+                        &info,
+                        steps,
+                        t0,
+                    );
+                }
+                self.execute_item(
+                    task, lease, text, &files, user, &mentions, &r, None, conv.start, &info, steps,
+                    t0,
+                )
+            }
         }
     }
 
@@ -1264,14 +1291,15 @@ impl Core {
             ws,
             origin: mid,
             dispatch_slot: "",
-            title: js_head(text, 24).to_string(),
+            title: title::fallback_title(text),
+            title_fallback: true,
             goal: text.to_string(),
             bot: None,
             node: None,
             node_tags: Vec::new(),
             placement_reason: None,
             placement_why: None,
-            project: info.project.clone(),
+            project: info.project.clone().map(Some),
             tags: vec![],
             deps: Vec::new(),
             files: files.to_vec(),
@@ -1589,10 +1617,8 @@ impl Core {
         }
         let goal = if named.is_some() {
             AT.replace(text, "").to_string()
-        } else if !r.goal.trim().is_empty() && r.goal.trim() != text.trim() {
-            format!("{}\n\n（用户原话：{text}）", r.goal.trim())
         } else {
-            text.to_string()
+            format_item_goal(&r.goal, text)
         };
         let mut made = vec![];
         for t in &r.new_tags {
@@ -1619,13 +1645,18 @@ impl Core {
             origin: mid,
             dispatch_slot: "",
             title: r.title.clone(),
+            title_fallback: r.title_fallback,
             goal,
             bot,
             node: None,
             node_tags: Vec::new(),
             placement_reason: None,
             placement_why: None,
-            project: r.project.clone(),
+            project: if r.explicit_no_project {
+                Some(None)
+            } else {
+                r.project.clone().map(Some)
+            },
             tags: tag_ids.clone(),
             deps: Vec::new(),
             files: files.to_vec(),
@@ -1703,7 +1734,6 @@ impl Core {
         )?;
         Ok(())
     }
-
     #[allow(clippy::too_many_arguments)]
     fn commit_offer_already_closed(
         &self,
@@ -1957,18 +1987,425 @@ impl Core {
             }
         }
     }
-}
 
-fn strip_explicit_prefix(text: &str) -> String {
-    let t = text.trim();
-    for sep in ['：', ':'] {
-        if let Some((_, rest)) = t.split_once(sep)
-            && !rest.trim().is_empty()
-        {
-            return rest.trim().to_string();
+    fn finish_offer_reply(
+        &self,
+        task: &ThreadTask,
+        lease: &str,
+        offer_msg_id: &str,
+        h: super::Handled,
+        steps: &Mutex<Steps>,
+        t0: i64,
+    ) -> Result<()> {
+        if h.already && h.item.is_none() && h.items.is_empty() {
+            let confirm_info = RouteInfo {
+                kind: "answer".into(),
+                model_kind: "answer".into(),
+                guard: Some("offer".into()),
+                confidence: Some(1.0),
+                ..Default::default()
+            };
+            return self.commit_offer_already_closed(
+                task,
+                lease,
+                offer_msg_id,
+                &confirm_info,
+                steps,
+                t0,
+            );
+        }
+        let (outcome, dispatch) = match h.dispatch_ref_id.as_deref() {
+            Some(id) => ("handed_off", ReceiptDispatch::Dispatched(id)),
+            None => ("answered", ReceiptDispatch::NoDispatch),
+        };
+        let _ = self.store().store().write(|w| {
+            thread::commit_reply(
+                w,
+                &CommitReplyInput {
+                    task_id: &task.id,
+                    lease_token: lease,
+                    expected_generation: task.generation,
+                    allow_cancelled_stop: false,
+                    outcome,
+                    reply_text: None,
+                    existing_reply_id: (!h.message_id.is_empty()).then_some(h.message_id.as_str()),
+                    reply_item_id: None,
+                    reply_meta: &Value::Null,
+                    error_code: None,
+                    route_kind: "item",
+                    model_kind: "item",
+                    route_guard: Some("offer"),
+                    route_model: None,
+                    route_confidence: Some(1.0),
+                    route_signals: &[],
+                    route_ms: 0,
+                    route_outcome: Some("offer_taken"),
+                    item_id: h.item.as_ref().map(|i| i.id.as_str()),
+                    dispatch,
+                    delivery_ref_id: None,
+                    model_call_id: None,
+                    user_id: task.user_id.as_deref(),
+                    project_id: task.project_id.as_deref(),
+                    answer_model: None,
+                    harness: None,
+                    harness_session: None,
+                    tools: 0,
+                    turns: 0,
+                    first_text_ms: None,
+                    error_detail: None,
+                    record_attention_commit: false,
+                },
+            )
+        })?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_and_execute_direct_item(
+        &self,
+        task: &ThreadTask,
+        lease: &str,
+        stop: &Stop,
+        conv: &Conv,
+        text: &str,
+        cleaned: &str,
+        files: &[FileRef],
+        user: Option<&str>,
+        mentions: &[Mention],
+        explicit_bot: Option<crate::repo::Bot>,
+        guard: &'static str,
+        why: &'static str,
+        steps: &Mutex<Steps>,
+        t0: i64,
+    ) -> Result<()> {
+        let ws = &task.workspace_id;
+        let space = task.space.as_str();
+        let r0 = now();
+        let inferred = self.infer_project(ws, text)?;
+        let ctx = self.route_ctx_in(ws, conv.guest())?;
+        let goal = if explicit_bot.is_some() {
+            cleaned.to_string()
+        } else {
+            text.to_string()
+        };
+
+        lock(&self.0.thread.running_phase).insert((ws.to_string(), space.to_string()), "route");
+        if !conv.guest() {
+            self.phase(ws, "route");
+        }
+        let gw_fut = crate::stats::tagged(
+            "title",
+            ws,
+            crate::gateway::name_item(self.gw(), &ctx, text),
+        );
+        let named = tokio::select! {
+            biased;
+            _ = stop.token.cancelled() => {
+                lock(&self.0.thread.running_phase).remove(&(ws.to_string(), space.to_string()));
+                metrics::counter!("steve_thread_title_generations_total", "outcome" => "fallback_cancelled").increment(1);
+                return self.commit_stopped(task, lease, steps, t0, &RouteInfo::default());
+            }
+            res = gw_fut => {
+                lock(&self.0.thread.running_phase).remove(&(ws.to_string(), space.to_string()));
+                match res {
+                    Ok(Some(n)) => {
+                        metrics::counter!("steve_thread_title_generations_total", "outcome" => "generated").increment(1);
+                        Some(n)
+                    }
+                    Ok(None) => {
+                        metrics::counter!("steve_thread_title_generations_total", "outcome" => "fallback_invalid").increment(1);
+                        None
+                    }
+                    Err(e) => {
+                        metrics::counter!("steve_thread_title_generations_total", "outcome" => "fallback_error").increment(1);
+                        tracing::warn!(ws, "name_item failed; using deterministic fallback title: {e}");
+                        None
+                    }
+                }
+            }
+        };
+        if stop.is_stopped() {
+            return self.commit_stopped(task, lease, steps, t0, &RouteInfo::default());
+        }
+
+        let (
+            title,
+            title_fallback,
+            tag_ids,
+            model_project,
+            model_project_needed,
+            model_explicit_no_project,
+        ) = match named {
+            Some(n) => (
+                n.title,
+                false,
+                n.tag_ids,
+                n.project,
+                n.project_needed,
+                n.explicit_no_project,
+            ),
+            None => (
+                title::fallback_title(cleaned),
+                true,
+                vec![],
+                None,
+                false,
+                false,
+            ),
+        };
+
+        let mut resolved_project: Option<String> = None;
+        let mut explicit_no_project = false;
+        let mut ask_candidates: Option<Vec<ProjectCandidate>> = None;
+        match inferred {
+            ProjectMatch::ExplicitNone => {
+                resolved_project = None;
+                explicit_no_project = true;
+            }
+            ProjectMatch::Matched { project_id, .. } => {
+                resolved_project = Some(project_id);
+            }
+            ProjectMatch::Ambiguous { candidates, .. } => {
+                ask_candidates = Some(candidates);
+            }
+            ProjectMatch::None => {
+                if model_explicit_no_project {
+                    resolved_project = None;
+                    explicit_no_project = true;
+                } else if model_project.is_some() {
+                    resolved_project = model_project;
+                } else if model_project_needed && !ctx.projects.is_empty() {
+                    ask_candidates = Some(
+                        ctx.projects
+                            .iter()
+                            .map(|p| ProjectCandidate {
+                                id: p.id.clone(),
+                                name: p.name.clone(),
+                            })
+                            .collect(),
+                    );
+                }
+            }
+        }
+
+        let ms = now() - r0;
+        let r = Route {
+            kind: "item".into(),
+            confidence: 1.0,
+            signals: vec!["explicit".into()],
+            title: title.clone(),
+            title_fallback,
+            goal: goal.clone(),
+            project: resolved_project.clone(),
+            project_needed: ask_candidates.is_some(),
+            explicit_no_project,
+            tag_ids: tag_ids.clone(),
+            why: why.into(),
+            ..Route::default()
+        };
+        let d = decide::Decision {
+            kind: "item".into(),
+            guard: Some(guard),
+            offers: vec![],
+        };
+        let step = route_step(&r, Some(&d), ms);
+        lock(steps).route = Some(step.clone());
+        let info = RouteInfo {
+            kind: if ask_candidates.is_some() {
+                "answer".into()
+            } else {
+                "item".into()
+            },
+            model_kind: "item".into(),
+            guard: Some(guard.into()),
+            confidence: Some(1.0),
+            signals: r.signals.clone(),
+            ms,
+            project: resolved_project,
+            tags: tag_ids.clone(),
+            step_json: Some(step),
+            ..Default::default()
+        };
+
+        if let Some(candidates) = ask_candidates {
+            let offer = Offer {
+                title,
+                goal,
+                bot: explicit_bot.as_ref().map(|b| b.id.clone()),
+                title_fallback,
+                ..Offer::default()
+            };
+            return self.commit_project_offer(
+                task,
+                lease,
+                text,
+                files,
+                &offer,
+                &tag_ids,
+                &candidates,
+                &info,
+                steps,
+                t0,
+            );
+        }
+
+        self.execute_item(
+            task,
+            lease,
+            text,
+            files,
+            user,
+            mentions,
+            &r,
+            explicit_bot,
+            conv.start,
+            &info,
+            steps,
+            t0,
+        )
+    }
+
+    fn resolve_step8_project_or_offer(
+        &self,
+        ws: &str,
+        text: &str,
+        r: &mut Route,
+        info: &mut RouteInfo,
+    ) -> Result<Option<Vec<ProjectCandidate>>> {
+        let inferred = self.infer_project(ws, text)?;
+        match inferred {
+            ProjectMatch::Matched { project_id, .. } => {
+                r.project = Some(project_id.clone());
+                info.project = Some(project_id);
+                if let Some(step) = info.step_json.as_mut().and_then(Value::as_object_mut) {
+                    step.insert("project".into(), json!(info.project));
+                }
+                Ok(None)
+            }
+            ProjectMatch::ExplicitNone => {
+                r.project = None;
+                r.explicit_no_project = true;
+                info.project = None;
+                if let Some(step) = info.step_json.as_mut().and_then(Value::as_object_mut) {
+                    step.insert("project".into(), Value::Null);
+                }
+                Ok(None)
+            }
+            ProjectMatch::Ambiguous { candidates, .. }
+                if r.project.is_none() && !r.explicit_no_project =>
+            {
+                info.kind = "answer".into();
+                info.guard = Some("project".into());
+                Ok(Some(candidates))
+            }
+            _ if r.project.is_none() && !r.explicit_no_project && r.project_needed => {
+                let candidates: Vec<ProjectCandidate> = self
+                    .store()
+                    .projects(ws)?
+                    .into_iter()
+                    .filter(|p| !p.archived)
+                    .map(|p| ProjectCandidate {
+                        id: p.id,
+                        name: p.name,
+                    })
+                    .collect();
+                if candidates.is_empty() {
+                    Ok(None)
+                } else {
+                    info.kind = "answer".into();
+                    info.guard = Some("project".into());
+                    Ok(Some(candidates))
+                }
+            }
+            _ => Ok(None),
         }
     }
-    t.to_string()
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_project_offer(
+        &self,
+        task: &ThreadTask,
+        lease: &str,
+        text: &str,
+        files: &[FileRef],
+        offer: &Offer,
+        tag_ids: &[String],
+        candidates: &[ProjectCandidate],
+        info: &RouteInfo,
+        steps: &Mutex<Steps>,
+        t0: i64,
+    ) -> Result<()> {
+        let ws = &task.workspace_id;
+        let mid = &task.origin_message_id;
+        let mut m = Map::new();
+        m.insert("chat".into(), json!(text));
+        if !files.is_empty() {
+            m.insert("chatFiles".into(), json!(files));
+        }
+        m.insert("origin".into(), json!(mid));
+        m.insert("run".into(), json!(task.id));
+        m.insert("run_receipt".into(), json!(true));
+        if let Some(ref r) = task.reply_to_message_id {
+            m.insert("reply_to".into(), json!(r));
+        }
+        m.insert(
+            "offers".into(),
+            self.offers_meta_with(
+                ws,
+                std::slice::from_ref(offer),
+                None,
+                tag_ids,
+                true,
+                candidates,
+            )?,
+        );
+        m.insert("steps".into(), lock(steps).json(now() - t0));
+        let meta = Value::Object(m);
+
+        let names: Vec<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
+        let reply_text = if names.is_empty() {
+            steve_i18n::t!("core.thread.offer_pick_project_empty", title = offer.title)
+        } else {
+            steve_i18n::t!(
+                "core.thread.offer_pick_project",
+                title = offer.title,
+                projects = names.join(" / ")
+            )
+        };
+
+        let committed = self.commit_simple(
+            task,
+            lease,
+            false,
+            "answered",
+            Some(&reply_text),
+            None,
+            meta.clone(),
+            info,
+            Some("offer_project"),
+            None,
+            ReceiptDispatch::NoDispatch,
+            None,
+            None,
+        )?;
+        if let CommitOutcome::Committed {
+            reply_message_id: Some(ref id),
+            ..
+        } = committed
+        {
+            self.after_inline_commit(ws, task, id, &meta)?;
+        }
+        Ok(())
+    }
+}
+
+fn format_item_goal(route_goal: &str, text: &str) -> String {
+    let trimmed = route_goal.trim();
+    if !trimmed.is_empty() && trimmed != text.trim() {
+        format!("{trimmed}\n\n（用户原话：{text}）")
+    } else {
+        text.to_string()
+    }
 }
 
 fn with_earlier(text: &str, history: &[Said]) -> String {

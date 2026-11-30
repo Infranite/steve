@@ -48,6 +48,9 @@ pub struct NewItem {
     /// a flow, a schedule (the workspace's service principal).
     #[serde(default)]
     pub requested_by: Option<String>,
+    /// True when `title` is a deterministic fallback and should be highlighted for renaming (#671).
+    #[serde(default)]
+    pub title_fallback: bool,
 }
 
 /// Editable item metadata. Cycle changes use the lifecycle repository.
@@ -105,6 +108,9 @@ pub struct ItemPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub snooze: Option<Option<Snooze>>,
+    /// Explicitly update or clear the fallback-title flag (`Some(false)` is also implied by `title`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_fallback: Option<bool>,
 }
 
 pub struct Items<'a>(&'a Store);
@@ -196,7 +202,7 @@ impl Items<'_> {
             };
             let parent = p.parent.as_ref().map(to_json).transpose()?;
             tx.run(
-                "INSERT INTO items (id, workspace_id, no, kind, title, phase, bot_id, project_id, priority, source, parent, created, updated, requested_by) VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, 'medium', ?, ?, ?, ?, ?)",
+                "INSERT INTO items (id, workspace_id, no, kind, title, phase, bot_id, project_id, priority, source, parent, created, updated, requested_by, title_fallback) VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, 'medium', ?, ?, ?, ?, ?, ?)",
                 params![
                     id,
                     ws,
@@ -210,7 +216,8 @@ impl Items<'_> {
                     parent,
                     t,
                     t,
-                    p.requested_by
+                    p.requested_by,
+                    p.title_fallback
                 ],
             )?;
             super::put_item_tags(tx, &id, &tags)?;
@@ -788,8 +795,10 @@ fn patch_on(c: &rusqlite::Connection, id: &str, p: &ItemPatch) -> Result<bool> {
         Some(None) => Some(None),
         Some(Some(s)) => Some(Some(to_json(s)?)),
     };
+    let title_fallback = p.title_fallback.or_else(|| p.title.as_ref().map(|_| false));
     let mut s = Sets::default();
     s.val("title", p.title.clone())
+        .val("title_fallback", title_fallback)
         .val("plan", plan)
         .null("cwd", p.cwd.clone())
         .null("branch", p.branch.clone())

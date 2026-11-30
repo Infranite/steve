@@ -2059,3 +2059,164 @@ async fn item_node_tags_require_array_reject_legacy_tag_and_enforce_workspace_au
         .unwrap();
     assert!(cleared_tags.is_empty());
 }
+
+#[tokio::test]
+async fn project_needed_offer_requires_project_and_rename_clears_title_fallback() {
+    let e = start().await;
+    let alpha_dir = e._home.path().join("alpha");
+    let beta_dir = e._home.path().join("beta");
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&beta_dir).unwrap();
+
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+    let alpha = store
+        .projects()
+        .create(
+            "default",
+            &steve_store::NewProject {
+                name: "alpha".into(),
+                description: "Alpha service".into(),
+                device_id: "hub".into(),
+                path: alpha_dir.to_string_lossy().into_owned(),
+                kind: "dir".into(),
+                worktree: false,
+                default_bot: None,
+                release: None,
+            },
+        )
+        .unwrap();
+    let alpha_id = alpha.id;
+    let _beta = store
+        .projects()
+        .create(
+            "default",
+            &steve_store::NewProject {
+                name: "beta".into(),
+                description: "Beta service".into(),
+                device_id: "hub".into(),
+                path: beta_dir.to_string_lossy().into_owned(),
+                kind: "dir".into(),
+                worktree: false,
+                default_bot: None,
+                release: None,
+            },
+        )
+        .unwrap();
+
+    // 1. Ambiguous project work routed via thread must open a pre-creation project_needed OFFER card.
+    let before = e.thread().await.len();
+    let (s, res) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "帮我把 GitHub #999 的冲突修了"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{res}");
+    let thread = e.settle(before + 2).await;
+    let card = thread.last().unwrap();
+    assert!(
+        card["item_id"].is_null(),
+        "no unplaced item before project selection: {card}"
+    );
+    assert_eq!(card["meta"]["offers"][0]["state"], "open");
+    assert_eq!(card["meta"]["offers"][0]["project_needed"], true);
+    let offer_msg_id = card["id"].as_str().unwrap();
+
+    // Missing project returns 400; unknown project returns 409 placement refusal without creating an item.
+    let (s, err) = e
+        .call(
+            "POST",
+            &format!("/api/thread/{offer_msg_id}/offer"),
+            Some(json!({"take": true})),
+        )
+        .await;
+    assert_eq!(s, 400, "{err}");
+    let (s, err2) = e
+        .call(
+            "POST",
+            &format!("/api/thread/{offer_msg_id}/offer"),
+            Some(json!({"take": true, "project": "nonexistent_proj"})),
+        )
+        .await;
+    assert_eq!(s, 409, "{err2}");
+    assert_eq!(err2["placement"]["reason"], "project", "{err2}");
+
+    // Selecting alpha creates the item on alpha cleanly.
+    let (s, taken) = e
+        .call(
+            "POST",
+            &format!("/api/thread/{offer_msg_id}/offer"),
+            Some(json!({"take": true, "project": alpha_id})),
+        )
+        .await;
+    assert_eq!(s, 200, "{taken}");
+    let created_id = taken["item"]["id"].as_str().unwrap().to_string();
+    let (s, got) = e
+        .call("GET", &format!("/api/items/{created_id}"), None)
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(got["project_id"], alpha_id);
+
+    // 2. Fallback-titled item is surfaced with title_fallback=true and clears on PATCH rename.
+    let (s, fb) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"goal": "先确认列表行信息密度再调整弹窗对齐，然后补全验收"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{fb}");
+    let fb_id = fb["id"].as_str().unwrap().to_string();
+    assert_eq!(fb["title_fallback"], json!(true), "{fb}");
+
+    let (s, views) = e
+        .call("GET", &format!("/api/views?kind=item&ids={fb_id}"), None)
+        .await;
+    assert_eq!(s, 200, "{views}");
+    let view = views["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == fb_id)
+        .expect("fallback item in views");
+    assert_eq!(view["title_fallback"], json!(true), "{view}");
+
+    // Blank rename is rejected; valid rename clears title_fallback to false.
+    let (s, bad) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{fb_id}"),
+            Some(json!({"title": "   "})),
+        )
+        .await;
+    assert_eq!(s, 400, "{bad}");
+
+    let (s, renamed) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{fb_id}"),
+            Some(json!({"title": "调整列表信息密度与弹窗对齐"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{renamed}");
+    let (s, got2) = e.call("GET", &format!("/api/items/{fb_id}"), None).await;
+    assert_eq!(s, 200);
+    assert_eq!(got2["title"], "调整列表信息密度与弹窗对齐");
+    assert_eq!(got2["title_fallback"], json!(false), "{got2}");
+
+    let (s, views2) = e
+        .call("GET", &format!("/api/views?kind=item&ids={fb_id}"), None)
+        .await;
+    assert_eq!(s, 200, "{views2}");
+    let view2 = views2["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == fb_id)
+        .unwrap();
+    assert!(
+        view2.get("title_fallback").is_none() || view2["title_fallback"] == json!(false),
+        "{view2}"
+    );
+}

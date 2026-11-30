@@ -191,7 +191,7 @@ fn item_json_shape() {
             "priority": "medium", "archived": false, "created": i.created, "updated": i.updated, "project_id": null, "star": false,
             "due": null, "snooze": null, "source": ["派生", "fork"], "parent": {"item": null, "session": "ses_1", "at": 12},
             "phase": "paused", "cycle": 1, "delivery_revision": 0, "cas_revision": i.cas_revision, "outcome": null, "acceptance": null, "closing": null,
-            "closed_at": null, "closed_reason": null, "design_gate": false
+            "closed_at": null, "closed_reason": null, "design_gate": false, "title_fallback": false
         })
     );
     s.fixture_write(|c| {

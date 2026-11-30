@@ -1702,10 +1702,12 @@ async fn item_creation_endpoints_succeed_with_goal_prefix_when_router_fails() {
         )
         .await;
     assert_eq!(status, 200, "{api_item}");
+    let expected_api_title = steve_core::thread::fallback_title(goal_api);
     assert_eq!(
         api_item["title"].as_str(),
-        Some(goal_api.chars().take(24).collect::<String>().as_str())
+        Some(expected_api_title.as_str())
     );
+    assert_eq!(api_item["title_fallback"], json!(true), "{api_item}");
     assert!(api_item["project_id"].is_null(), "{api_item}");
 
     // 2. Outside MCP steve_item_create without title succeeds when router fails.
@@ -1734,7 +1736,7 @@ async fn item_creation_endpoints_succeed_with_goal_prefix_when_router_fails() {
     let mcp_text = mcp_res["result"]["content"][0]["text"]
         .as_str()
         .expect("mcp text");
-    let expected_mcp_title: String = goal_mcp.chars().take(24).collect();
+    let expected_mcp_title = steve_core::thread::fallback_title(goal_mcp);
     assert!(mcp_text.contains(&expected_mcp_title), "{mcp_text}");
     let mcp_item = st
         .items()
@@ -1743,6 +1745,7 @@ async fn item_creation_endpoints_succeed_with_goal_prefix_when_router_fails() {
         .into_iter()
         .find(|i| i.title == expected_mcp_title)
         .expect("mcp item created");
+    assert!(mcp_item.title_fallback);
     assert_eq!(mcp_item.project_id, None);
 
     // 3. A2A message/send creates a task/item when router fails.
@@ -1769,9 +1772,7 @@ async fn item_creation_endpoints_succeed_with_goal_prefix_when_router_fails() {
     assert!(a2a_res.get("error").is_none(), "{a2a_res}");
     let task_id = a2a_res["result"]["id"].as_str().expect("a2a task id");
     let a2a_item = st.items().get(task_id).unwrap().expect("a2a item");
-    assert_eq!(
-        a2a_item.title,
-        goal_a2a.chars().take(24).collect::<String>()
-    );
+    assert_eq!(a2a_item.title, steve_core::thread::fallback_title(goal_a2a));
+    assert!(a2a_item.title_fallback);
     assert_eq!(a2a_item.project_id, None);
 }

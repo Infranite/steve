@@ -1,6 +1,9 @@
 {
   "core.thread.choose_execution_bot": "当前没有合格的执行 Bot，Steve 已在待处理中发卡询问如何处理。",
   "core.thread.dispatching_execution_bot": "已做成事项 %{id}，Steve 正在为你选择合适的执行 Bot。",
+  "core.thread.offer_pick_project": "建事项「%{title}」前请先选一下所属项目（%{projects}），也可以直接回复项目名称。",
+  "core.thread.offer_pick_project_empty": "建事项「%{title}」前请确认所属项目。",
+  "core.thread.offer_pick_project_remind": "请先选择这项工作关联的项目（%{projects}），再建事项。",
   "core.thread.offer_batch_announced": "已拆解并派发 %{count} 项任务：%{summary}。",
   "core.thread.offer_batch_item_placed": "%{id}（%{bot}）",
   "core.thread.offer_batch_item_dispatching": "%{id}（正在选 Bot）",

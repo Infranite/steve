@@ -1299,6 +1299,7 @@ mod tests {
             }),
             closed_at: None,
             closed_reason: None,
+            title_fallback: false,
         }
     }
 

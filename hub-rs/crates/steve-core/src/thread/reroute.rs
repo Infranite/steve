@@ -3,13 +3,14 @@
 //! so an in-flight worker can never commit a stale reply after an explicit reroute.
 
 use super::offer::{Handled, ThreadItem, not_found};
+use super::title;
 use super::{Conv, lock, meta_of, route_step};
 use crate::Core;
 use crate::error::{CoreError, Result};
 use crate::gateway::{self, Route, Said};
 use crate::orchestrator::ItemAction;
 use crate::repo::{FileRef, Item, Message};
-use crate::util::{js_head, now};
+use crate::util::now;
 use serde_json::{Value, json};
 use steve_store::{NewRevisionTask, ReceiptDispatch, thread};
 
@@ -465,12 +466,10 @@ impl Core {
             }
             Err(e) => return Err(e),
         };
-        let title = r
-            .as_ref()
-            .map(|r| r.title.trim())
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| js_head(&om.text, 24).to_string());
+        let (title, title_fallback) = match r.as_ref().filter(|r| !r.title.trim().is_empty()) {
+            Some(route) => (route.title.trim().to_string(), route.title_fallback),
+            None => (title::fallback_title(&om.text), true),
+        };
         let goal = r
             .as_ref()
             .map(|r| r.goal.trim())
@@ -484,11 +483,12 @@ impl Core {
             ws,
             origin,
             title,
+            title_fallback,
             goal,
             bot: self.named_bot(ws, &om.text)?.map(|b| b.id),
             placement_reason: None,
             placement_why: None,
-            project,
+            project: project.map(Some),
             tags,
             files: files_of(&om, "files"),
             from_question: super::decide::pure_question(&om.text),
@@ -641,12 +641,10 @@ impl Core {
             }
         };
         let t1 = now();
-        let title = r
-            .as_ref()
-            .map(|r| r.title.trim())
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| js_head(&q, 24).to_string());
+        let (title, title_fallback) = match r.as_ref().filter(|r| !r.title.trim().is_empty()) {
+            Some(route) => (route.title.trim().to_string(), route.title_fallback),
+            None => (title::fallback_title(&q), true),
+        };
         let goal = r
             .as_ref()
             .map(|r| r.goal.trim())
@@ -680,8 +678,9 @@ impl Core {
             ws: ws.into(),
             goal,
             title: title.clone(),
+            title_fallback,
             bot,
-            project: Some(project.clone()),
+            project: project.clone().map(Some),
             source: Some(("对话".into(), "chat".into())),
             tag_ids: tag_ids.clone(),
             opening,

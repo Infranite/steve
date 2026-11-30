@@ -221,6 +221,7 @@ fn seed_item(store: &Store, ws: &str, title: &str, goal: &str) -> String {
                 parent: None,
                 tags: vec![],
                 requested_by: None,
+                title_fallback: false,
             },
         )
         .expect("create item")
@@ -245,6 +246,7 @@ fn seed_task_item(store: &Store, ws: &str, title: &str, goal: &str) -> String {
                 parent: None,
                 tags: vec![tag],
                 requested_by: None,
+                title_fallback: false,
             },
         )
         .expect("create task item")
@@ -589,6 +591,7 @@ async fn item_git_and_diff_http_real_repo_cache_reuse_and_invalid_retry() {
                 parent: None,
                 tags: vec![],
                 requested_by: None,
+                title_fallback: false,
             },
         )
         .expect("create item")

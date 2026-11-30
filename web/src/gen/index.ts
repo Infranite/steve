@@ -150,6 +150,7 @@ export type { NodeVitalsDay } from "./NodeVitalsDay";
 export type { NodeVitalsLatest } from "./NodeVitalsLatest";
 export type { NodeVitalsPoint } from "./NodeVitalsPoint";
 export type { NotificationId } from "./NotificationId";
+export type { OfferProjectCandidate } from "./OfferProjectCandidate";
 export type { OfferState } from "./OfferState";
 export type { OfferWarning } from "./OfferWarning";
 export type { Op } from "./Op";

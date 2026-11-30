@@ -1083,6 +1083,8 @@ pub const MAX_NODE_TAGS_PER_ITEM: usize = 8;
 const MAX_NODE_TAGS_PARSE_RAW: usize = 32;
 /// Maximum characters kept for a symbolic sibling OFFER dependency key.
 pub const MAX_OFFER_KEY_CHARS: usize = 32;
+/// Time limit for the dedicated fast item-naming / tag-triage call (#671).
+pub const ITEM_NAME_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Work an answer, research run, or item delivery leads to; the user decides whether it becomes an item.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -1109,13 +1111,19 @@ pub struct Offer {
     pub rationale: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_fallback: bool,
 }
 
 impl Offer {
     pub fn new(title: impl Into<String>, goal: impl Into<String>) -> Self {
+        let title = title.into();
+        let goal = goal.into();
+        let (clean, title_fallback) = crate::thread::title::sanitize_offer_title(&title, &goal);
         Self {
-            title: title.into(),
-            goal: goal.into(),
+            title: clean,
+            goal,
+            title_fallback,
             ..Default::default()
         }
     }
@@ -1153,9 +1161,15 @@ pub struct Route {
     /// choices of an `ask`
     pub options: Vec<String>,
     pub title: String,
+    /// True when `title` fell back to deterministic truncation/sentence extraction (#671).
+    pub title_fallback: bool,
     /// The task for the bot, self-contained (a follow-up like “按建议” restated from Steve's reply).
     pub goal: String,
     pub project: Option<String>,
+    /// True when the router detects project-scoped work with multiple candidates and cannot tell which project owns it.
+    pub project_needed: bool,
+    /// True when the model explicitly determines the request asks for no project (scratch).
+    pub explicit_no_project: bool,
     pub tag_ids: Vec<String>,
     pub new_tags: Vec<NewTag>,
     /// one sentence for the user, without the tags (the code adds them once)
@@ -1180,8 +1194,11 @@ impl Default for Route {
             item: None,
             options: vec![],
             title: String::new(),
+            title_fallback: false,
             goal: String::new(),
             project: None,
+            project_needed: false,
+            explicit_no_project: false,
             tag_ids: vec![],
             new_tags: vec![],
             reply: String::new(),
@@ -1198,7 +1215,8 @@ impl Route {
         Route {
             kind: kind.into(),
             confidence: 1.0,
-            title: js_head(text, 24).into(),
+            title: crate::thread::title::fallback_title(text),
+            title_fallback: true,
             goal: text.into(),
             project,
             why: why.into(),
@@ -1433,7 +1451,7 @@ fn route_instructions(c: &RouteCtx) -> Vec<String> {
         .iter()
         .partition(|t| t.cat == steve_store::kinds::KIND_CAT);
     if !kinds.is_empty() {
-        head.push("Item category, required for an item: exactly ONE of these tag ids, first in tags, chosen by the item's main acceptance goal (a fix is bug, new or better behaviour is feat, a plan or explanation is doc, deploying or configuring is ops; chore only for upkeep, never as a default):".into());
+        head.push("Item tags (OPTIONAL; omit or return [] when uncertain — never guess a category tag; NEVER label new features, UI/UX/design/theme/styling changes, layout feedback, or refactors as 'bug'; only choose 'bug' when the request explicitly fixes a defect, crash, regression, or broken behavior):".into());
         head.extend(
             kinds
                 .iter()
@@ -1441,7 +1459,7 @@ fn route_instructions(c: &RouteCtx) -> Vec<String> {
         );
     }
     head.push(format!(
-        "Domain tags (id: name · category · description), for items only, added after the category. Choose existing tags that fit; only if none of the non-project tags fits, propose ONE new tag with category in {} and a concrete description:",
+        "Domain tags (id: name · category · description), for items only, added after any optional kind tag. Choose existing tags that fit; only if none fits and you are sure, propose ONE new tag with category in {} and a concrete description:",
         TAG_CATS.join("/")
     ));
     head.extend(
@@ -1449,8 +1467,8 @@ fn route_instructions(c: &RouteCtx) -> Vec<String> {
             .iter()
             .map(|t| format!("  {}: {} · {} · {}", t.id, t.name, t.cat, t.description)),
     );
-    head.push("goal: the task, self-contained, in the user language, written as short Markdown a person can scan: first one sentence saying what will be done and what counts as done; then only the sections that apply, each a few short bullets: **背景** (why, at most two lines), **要做**, **验收** (how to check it is done), **不做/约束**. Keep it under about 12 lines; never paste a wall of text, logs or file lists into it (the conversation keeps those). For a short ordinary message whose meaning is plain, the goal may be that one sentence. title: names the work concretely, never just “按建议” or “好的”.".into());
-    head.push("Reply with ONLY one JSON object: {\"kind\":\"answer\"|\"research\"|\"item\"|\"suggest\"|\"ask\"|\"supplement\"|\"status\"|\"config\"|\"reroute\"|\"offer\",\"confidence\":0.0-1.0,\"signals\":[\"explicit\"|\"change\"|\"deliverable\"|\"long\"|\"question\"|\"lookup\"|\"vague\"],\"offers\":[{\"key\":\"1\",\"title\":\"\",\"goal\":\"\"}] or null,\"offer_action\":{\"action\":\"take\"|\"dismiss\",\"offer_ids\":[\"\"]} or null,\"item\":\"<item id or null>\",\"options\":[\"\"],\"title\":\"<= 24 chars, user language\",\"goal\":\"\",\"project\":\"<project id or null>\",\"tags\":[\"<tag id>\"],\"newTags\":[{\"name\":\"\",\"cat\":\"\",\"description\":\"\"}],\"reply\":\"one short sentence in the user language, without tags\",\"why\":\"one short sentence in the user language: why this kind\"}".into());
+    head.push("goal: the task, self-contained, in the user language, written as short Markdown a person can scan: first one sentence saying what will be done and what counts as done; then only the sections that apply, each a few short bullets: **背景** (why, at most two lines), **要做**, **验收** (how to check it is done), **不做/约束**. Keep it under about 12 lines; never paste a wall of text, logs or file lists into it (the conversation keeps those). For a short ordinary message whose meaning is plain, the goal may be that one sentence. title: summarize concisely what this item does in <= 40 chars in the user language; never copy request wrappers ('create an item for...'), never leave unclosed brackets or half-sentences.".into());
+    head.push("Reply with ONLY one JSON object: {\"kind\":\"answer\"|\"research\"|\"item\"|\"suggest\"|\"ask\"|\"supplement\"|\"status\"|\"config\"|\"reroute\"|\"offer\",\"confidence\":0.0-1.0,\"signals\":[\"explicit\"|\"change\"|\"deliverable\"|\"long\"|\"question\"|\"lookup\"|\"vague\"],\"offers\":[{\"key\":\"1\",\"title\":\"\",\"goal\":\"\"}] or null,\"offer_action\":{\"action\":\"take\"|\"dismiss\",\"offer_ids\":[\"\"]} or null,\"item\":\"<item id or null>\",\"options\":[\"\"],\"title\":\"<= 40 chars concise complete title in user language\",\"goal\":\"\",\"project\":\"<project id or null>\",\"project_needed\":false,\"explicit_no_project\":false,\"is_defect_fix\":false,\"tags\":[\"<tag id>\"],\"newTags\":[{\"name\":\"\",\"cat\":\"\",\"description\":\"\"}],\"reply\":\"one short sentence in the user language, without tags\",\"why\":\"one short sentence in the user language: why this kind\"}".into());
     head
 }
 
@@ -1485,16 +1503,17 @@ pub fn offer_of(o: &Value) -> Option<Offer> {
     if !o.is_object() {
         return None;
     }
-    let title = o.get("title").map(jstr).unwrap_or_default();
-    let title = title.trim();
-    if title.is_empty() {
+    let raw_title = o.get("title").map(jstr).unwrap_or_default();
+    let raw_title = raw_title.trim();
+    if raw_title.is_empty() {
         return None;
     }
     let goal = match o.get("goal").map(jstr) {
         Some(g) if !g.trim().is_empty() => g.trim().to_string(),
-        _ => title.to_string(),
+        _ => raw_title.to_string(),
     };
     let key = o.get("key").and_then(offer_key_str);
+    let (title, title_fallback) = crate::thread::title::sanitize_offer_title(raw_title, &goal);
     let bot = o
         .get("bot")
         .and_then(Value::as_str)
@@ -1579,7 +1598,7 @@ pub fn offer_of(o: &Value) -> Option<Offer> {
         .map(|s| js_head(s, MAX_OFFER_WHY_CHARS).to_string());
     Some(Offer {
         key,
-        title: js_head(title, MAX_OFFER_TITLE_CHARS).to_string(),
+        title,
         goal,
         bot,
         node,
@@ -1590,6 +1609,7 @@ pub fn offer_of(o: &Value) -> Option<Offer> {
         recommended,
         rationale,
         why,
+        title_fallback,
     })
 }
 
@@ -1681,7 +1701,23 @@ fn parse_route_value(c: &RouteCtx, text: &str, r: &Value, promote: bool) -> Opti
         Some(v) if truthy(v) => jstr(v),
         _ => text.to_string(),
     };
-    let tag_ids = route_tag_ids(c, r.get("tags"))?;
+    let raw_tag_ids = route_tag_ids(c, r.get("tags"))?;
+    let explicit_tag_conf = r
+        .get("tag_confidence")
+        .or_else(|| r.get("confidence"))
+        .and_then(Value::as_f64)
+        .filter(|x| x.is_finite())
+        .map(|x| x.clamp(0.0, 1.0));
+    let is_defect_fix = r
+        .get("is_defect_fix")
+        .and_then(Value::as_bool)
+        .or_else(|| explicit_tag_conf.map(|_| false));
+    let tag_ids = crate::thread::tags::guard_item_tags(
+        raw_tag_ids,
+        &c.tags,
+        explicit_tag_conf,
+        is_defect_fix,
+    );
     let new_tags = route_new_tags(r.get("newTags"))?;
     let confidence = r
         .get("confidence")
@@ -1689,6 +1725,21 @@ fn parse_route_value(c: &RouteCtx, text: &str, r: &Value, promote: bool) -> Opti
         .filter(|x| x.is_finite())
         .map(|x| x.clamp(0.0, 1.0))
         .unwrap_or(0.5);
+    let (title, title_fallback) = match str_of("title") {
+        Some(raw_title) => match crate::thread::title::validate_generated_title(&raw_title) {
+            Some(clean) => (clean, false),
+            None => (crate::thread::title::fallback_title(text), true),
+        },
+        None => (crate::thread::title::fallback_title(text), true),
+    };
+    let project_needed = r
+        .get("project_needed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let explicit_no_project = r
+        .get("explicit_no_project")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let signals = match r.get("signals") {
         Some(Value::Array(a)) => {
             let mut v: Vec<String> = vec![];
@@ -1726,9 +1777,12 @@ fn parse_route_value(c: &RouteCtx, text: &str, r: &Value, promote: bool) -> Opti
         offer_reply,
         item,
         options,
-        title: js_head(&s_or("title"), 40).into(),
+        title,
+        title_fallback,
         goal: s_or("goal"),
         project,
+        project_needed,
+        explicit_no_project,
         tag_ids,
         new_tags,
         reply: match r.get("reply") {
@@ -1953,6 +2007,139 @@ fn received_route(
     }
     tracing::warn!("route unusable: {}", js_head(raw, 200));
     None
+}
+
+/// Structured output from [`name_item`] for direct `@Bot` and explicit item creation (#671).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedItem {
+    pub title: String,
+    pub tag_ids: Vec<String>,
+    pub project: Option<String>,
+    pub project_needed: bool,
+    pub explicit_no_project: bool,
+}
+
+/// Prompt for generating a concise, complete item title and conservative category tag for
+/// direct-created items.
+pub fn name_item_prompt(c: &RouteCtx, text: &str) -> String {
+    let mut head = vec![
+        "You name a single work item requested directly in chat and optionally classify its tag and workspace project.".to_string(),
+        "Rules for \"title\":".to_string(),
+        "- Write one concise, self-contained summary of what this item will do, in the user's language (<= 40 chars).".to_string(),
+        "- NEVER copy request phrasing like 'please create an item for ...' or its equivalent in the user's language, NEVER end mid-clause or with '…'/'...', and NEVER leave unclosed brackets or parentheses.".to_string(),
+        "Rules for \"tag\" and \"is_defect_fix\":".to_string(),
+        "- Set \"is_defect_fix\": true ONLY when the message explicitly asks to fix a bug, error, crash, failure, or regression. UI/UX changes, styling/theme/color changes, layout polish, new features, or feedback are NOT defect fixes (\"is_defect_fix\": false).".to_string(),
+        "- Set \"tag\" to null whenever uncertain (\"tag_confidence\" < 0.8); NEVER return \"bug\" unless \"is_defect_fix\" is true.".to_string(),
+    ];
+    if !c.projects.is_empty() {
+        head.push("Workspace projects (id: name — description):".to_string());
+        head.extend(
+            c.projects
+                .iter()
+                .map(|p| format!("  {}: {} — {}", p.id, p.name, p.description)),
+        );
+        head.push("Set \"explicit_no_project\": true if the user says not to attach any project. Set \"project\" to the matching project id, or null. Set \"project_needed\": true ONLY when it clearly targets a code/project task whose project is ambiguous across the list above.".to_string());
+    }
+    let kinds: Vec<&Tag> = c
+        .tags
+        .iter()
+        .filter(|t| t.cat == steve_store::kinds::KIND_CAT)
+        .collect();
+    if !kinds.is_empty() {
+        head.push("Optional item category tags (id: name · description):".to_string());
+        head.extend(
+            kinds
+                .iter()
+                .map(|t| format!("  {}: {} · {}", t.id, t.name, t.description)),
+        );
+    }
+    head.push("Reply with ONLY one JSON object: {\"title\":\"concise complete title\",\"tag\":\"<kind tag id or null>\",\"tag_confidence\":0.0-1.0,\"is_defect_fix\":false,\"project\":\"<project id or null>\",\"project_needed\":false,\"explicit_no_project\":false}".to_string());
+    let tail = format!("User message: {}", js_json(text));
+    with_static(&head.join("\n"), &tail)
+}
+
+/// Validates and sanitizes the JSON returned by [`name_item`]; returns `None` when unusable so
+/// callers deterministically fall back and mark `title_fallback = true`.
+pub fn parse_named_item(c: &RouteCtx, _text: &str, raw: &str) -> Option<NamedItem> {
+    let val = first_json(raw).ok()??;
+    let obj = val.as_object()?;
+    let raw_title = obj.get("title").map(jstr)?;
+    let title = crate::thread::title::validate_generated_title(&raw_title)?;
+
+    let mut raw_tags: Vec<String> = Vec::new();
+    if let Some(tag_val) = obj.get("tag").and_then(Value::as_str) {
+        let trimmed = tag_val.trim();
+        if !trimmed.is_empty()
+            && let Some(matched) = c.tags.iter().find(|t| {
+                t.id == trimmed || (t.cat == steve_store::kinds::KIND_CAT && t.name == trimmed)
+            })
+        {
+            raw_tags.push(matched.id.clone());
+        }
+    }
+    if let Some(arr) = route_tag_ids(c, obj.get("tags")) {
+        for id in arr {
+            if !raw_tags.contains(&id) {
+                raw_tags.push(id);
+            }
+        }
+    }
+
+    let tag_confidence = obj
+        .get("tag_confidence")
+        .and_then(Value::as_f64)
+        .filter(|x| x.is_finite())
+        .map(|x| x.clamp(0.0, 1.0))
+        .unwrap_or(0.0);
+    let is_defect_fix = obj
+        .get("is_defect_fix")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let tag_ids = crate::thread::tags::guard_item_tags(
+        raw_tags,
+        &c.tags,
+        Some(tag_confidence),
+        Some(is_defect_fix),
+    );
+
+    let project = obj
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|pid| c.projects.iter().any(|p| p.id == *pid))
+        .map(str::to_owned);
+    let project_needed = obj
+        .get("project_needed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let explicit_no_project = obj
+        .get("explicit_no_project")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    Some(NamedItem {
+        title,
+        tag_ids,
+        project,
+        project_needed,
+        explicit_no_project,
+    })
+}
+
+/// Calls the fast model to generate a concise title and conservative tag/project hint for
+/// direct `@Bot` and explicit-item requests. Callers should fall back cleanly on `Ok(None)` or `Err`.
+pub async fn name_item(
+    gw: &dyn ModelGateway,
+    c: &RouteCtx,
+    text: &str,
+) -> std::result::Result<Option<NamedItem>, RouteError> {
+    let prompt = name_item_prompt(c, text);
+    match gw
+        .call(&prompt, Tier::Fast, ITEM_NAME_TIMEOUT, &ThinkTools::None)
+        .await
+    {
+        Ok(Printed { text: raw, .. }) => Ok(parse_named_item(c, text, &raw)),
+        Err(e) => Err(route_call_error("name_item", e)),
+    }
 }
 
 /// Attachments of a chat message, as copied next to the print-mode run (its cwd is the scratch dir).
@@ -2967,11 +3154,13 @@ mod tests {
     fn deterministic_route_preserves_kind_project_and_title() {
         let r = Route::deterministic(
             "research",
-            "一二三四五六七八九十一二三四五六七八九十一二三四五六七八",
+            "先检查登录回调问题，再补充完整的端到端测试；最后顺便把日志里的冗余字段也清理掉",
             Some("prj_a".into()),
             "确定性规则",
         );
-        assert_eq!(r.title.chars().count(), 24);
+        assert!(r.title_fallback);
+        assert!(r.title.chars().count() <= crate::thread::title::MAX_FALLBACK_TITLE_CHARS);
+        assert_eq!(r.title, "先检查登录回调问题，再补充完整的端到端测试");
         assert_eq!(r.kind, "research");
         assert_eq!(r.project.as_deref(), Some("prj_a"));
         assert_eq!(r.why, "确定性规则");
@@ -3103,6 +3292,9 @@ mod tests {
                         item: None,
                         folded: None,
                         round: None,
+                        project_needed: false,
+                        project_candidates: vec![],
+                        title_fallback: false,
                     }],
                 });
                 let parsed = parse_route(
@@ -3166,6 +3358,9 @@ mod tests {
             item: None,
             folded: None,
             round: None,
+            project_needed: false,
+            project_candidates: vec![],
+            title_fallback: false,
         };
         c.active_offers = Some(ActiveOfferContext {
             message_id: "m_1".into(),

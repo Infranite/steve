@@ -115,6 +115,8 @@ pub struct CreateItem {
     pub placement_reason: Option<steve_types::PlacementReason>,
     /// Optional one-sentence rationale explaining why Steve chose `bot`.
     pub placement_why: Option<String>,
+    /// True when `title` came from deterministic fallback and should be highlighted for renaming (#671).
+    pub title_fallback: bool,
 }
 
 /// What [`Core::queued_send_now`] did with a queued message.
@@ -1779,6 +1781,7 @@ impl Tx<'_> {
                         parent: n.parent.clone(),
                         tags,
                         requested_by,
+                        title_fallback: n.title_fallback,
                     },
                 )?;
                 for dep in &n.deps {
@@ -6807,7 +6810,8 @@ impl Tx<'_> {
         let item = self.create_item(CreateItem {
             ws: ws.into(),
             goal: g.into(),
-            title: js_head(g, 24).into(),
+            title: crate::thread::fallback_title(g),
+            title_fallback: true,
             bot: Some(bot),
             project: Some(parent.as_ref().and_then(|p| p.project_id.clone())),
             source: Some(("派生".into(), "fork".into())),

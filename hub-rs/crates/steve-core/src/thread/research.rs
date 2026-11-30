@@ -859,7 +859,7 @@ impl Core {
         Ok(Value::Object(m))
     }
 
-    fn after_inline_commit(
+    pub(super) fn after_inline_commit(
         &self,
         ws: &str,
         task: &ThreadTask,
@@ -1397,7 +1397,13 @@ impl Core {
             info.offers.clone()
         };
         if out.end == RunEnd::Budget && offers.is_empty() {
-            offers.push(Offer::new(js_head(&format!("继续深入：{text}"), 24), text));
+            let topic = super::title::fallback_title(text);
+            offers.push(Offer {
+                title: format!("继续深入：{topic}"),
+                goal: text.into(),
+                title_fallback: true,
+                ..Offer::default()
+            });
         }
         let first = (*lock(&sink.first_text)).or(out.first_text_ms);
         drop(sink);
