@@ -265,12 +265,13 @@ fn chan_meta(ch: &Channels, plan: &Plan, command: bool) -> ChannelResult<Value> 
     ch.store().read(|r| {
         let space = steve_store::channel_spaces::rows::get(r, &plan.space_id)?
             .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
-        let provider = crate::spaces::provider_label(
-            r,
-            &space.workspace_id,
-            &space.system_id,
-            &space.connection_id,
-        )?;
+        let conn = if plan.connection_id.is_empty() {
+            space.connection_id.as_str()
+        } else {
+            plan.connection_id.as_str()
+        };
+        let provider =
+            crate::spaces::provider_label(r, &space.workspace_id, &space.system_id, conn)?;
         Ok(json!({
             "message": plan.message_id,
             "space": space.id,
@@ -1463,6 +1464,23 @@ pub fn list_page(
             return Err(steve_modules::ApiError::invalid("q"));
         }
         let conn = query.connection.as_deref().unwrap_or("").trim();
+        let all_systems = steve_store::Systems(r).all(ws)?;
+        let known_systems: Vec<String> = all_systems.iter().map(|s| s.id.clone()).collect();
+        let mut provider_systems = Vec::new();
+        if !q.is_empty() {
+            let ql = q.to_lowercase();
+            for sys in &all_systems {
+                let label = crate::spaces::system_provider_label(r, ws, &sys.id)?;
+                let base = sys.id.strip_suffix("_app").unwrap_or(&sys.id);
+                if (label.to_lowercase().contains(&ql)
+                    || sys.id.to_lowercase().contains(&ql)
+                    || base.to_lowercase().contains(&ql))
+                    && !provider_systems.contains(&sys.id)
+                {
+                    provider_systems.push(sys.id.clone());
+                }
+            }
+        }
         let page = repo::list(
             r,
             &repo::Filter {
@@ -1472,6 +1490,8 @@ pub fn list_page(
                 replied,
                 search: q,
                 connection: conn,
+                known_systems: &known_systems,
+                provider_systems: &provider_systems,
                 limit: query.limit,
                 offset,
             },

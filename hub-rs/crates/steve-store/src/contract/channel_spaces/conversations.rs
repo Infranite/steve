@@ -9,7 +9,7 @@ const LIST: &str =
           SELECT space, count(*) AS n, max(created) AS last FROM messages
           WHERE workspace_id = ?1 AND space LIKE 'chan:%' GROUP BY space
         ), base AS (
-          SELECT s.id, s.name, s.system_id, g.space AS conv, g.n, g.last AS conv_last,
+          SELECT s.id, s.name, s.system_id, s.connection_id, g.space AS conv, g.n, g.last AS conv_last,
             (SELECT m.id FROM chan_messages m WHERE m.space_id = s.id
               ORDER BY m.created DESC, m.id DESC LIMIT 1) AS chan_id
           FROM spaces s LEFT JOIN grouped g ON g.space = 'chan:' || s.id
@@ -26,13 +26,23 @@ const LIST: &str =
           SELECT b.*, cm.created AS chan_last, coalesce(cm.text, '') AS chan_text, cm.direction AS chan_dir
           FROM base b LEFT JOIN chan_messages cm ON cm.id = b.chan_id
           WHERE b.conv IS NOT NULL OR b.chan_id IS NOT NULL
+        ), resolved AS (
+          SELECT j.*,
+            CASE WHEN j.connection_id <> '' THEN coalesce(
+              CASE WHEN json_valid(cn.config) AND json_type(cn.config, '$.platform') = 'text'
+                THEN nullif(json_extract(cn.config, '$.platform'), '') END,
+              (SELECT si.platform FROM space_identities si
+                WHERE si.connection_id = j.connection_id AND si.platform IS NOT NULL LIMIT 1)
+            ) END AS known_platform
+          FROM joined j
+          LEFT JOIN connections cn ON cn.id = j.connection_id AND cn.workspace_id = ?1
         ), visible AS (
           SELECT j.id, 'chan:' || j.id AS space, coalesce(j.n, 0) AS n,
             max(coalesce(j.conv_last, 0), coalesce(j.chan_last, 0)) AS last,
-            coalesce(p.closed, 0) AS closed, p.read_up_to AS read_up_to, j.name, j.system_id,
-            coalesce((SELECT nullif(name, '') FROM systems WHERE id = CASE WHEN j.system_id LIKE '%_app'
-              THEN substr(j.system_id, 1, length(j.system_id)-4) ELSE j.system_id END),
-              (SELECT nullif(name, '') FROM systems WHERE id = j.system_id), j.system_id) AS provider,
+            coalesce(p.closed, 0) AS closed, p.read_up_to AS read_up_to, j.name,
+            CASE WHEN j.known_platform IS NOT NULL AND EXISTS (
+              SELECT 1 FROM json_each(?9) ks WHERE ks.value = j.known_platform
+            ) THEN j.known_platform ELSE j.system_id END AS eff_system,
             CASE WHEN coalesce(j.chan_last, 0) > coalesce(j.conv_last, 0) THEN j.chan_text
               ELSE (SELECT text FROM messages WHERE workspace_id = ?1 AND space = j.conv
                 ORDER BY created DESC, rowid DESC LIMIT 1) END AS last_text,
@@ -40,11 +50,19 @@ const LIST: &str =
               THEN CASE j.chan_dir WHEN 'out' THEN 'steve' ELSE 'me' END
               ELSE (SELECT author FROM messages WHERE workspace_id = ?1 AND space = j.conv
                 ORDER BY created DESC, rowid DESC LIMIT 1) END AS last_author
-          FROM joined j
+          FROM resolved j
           LEFT JOIN conversation_preferences p ON p.workspace_id = ?1 AND p.user_id = ?2 AND p.space_id = j.id
         ), filtered AS (
           SELECT * FROM visible WHERE (?3 = -1 OR closed = ?3)
-          AND (?4 = '' OR instr(lower(coalesce(name, '') || ' ' || system_id || ' ' || provider || ' ' || coalesce(last_text, '')), lower(?4)) > 0)
+          AND (
+            ?4 = ''
+            OR instr(lower(coalesce(name, '') || ' ' || coalesce(last_text, '')), lower(?4)) > 0
+            OR EXISTS (SELECT 1 FROM json_each(?10) ps WHERE ps.value = eff_system)
+            OR (
+              NOT EXISTS (SELECT 1 FROM json_each(?9) ks WHERE ks.value = eff_system)
+              AND instr(lower(eff_system), lower(?4)) > 0
+            )
+          )
         )";
 
 const ATTENTION: &str =
@@ -65,6 +83,8 @@ pub struct Filter<'a> {
     pub replied: bool,
     pub search: &'a str,
     pub connection: &'a str,
+    pub known_systems: &'a [String],
+    pub provider_systems: &'a [String],
     pub limit: Option<i64>,
     pub offset: i64,
 }
@@ -85,6 +105,8 @@ pub struct Page {
 }
 
 pub fn list(r: &mut impl Read, filter: &Filter<'_>) -> Result<Page> {
+    let known = serde_json::to_string(filter.known_systems).unwrap_or_else(|_| "[]".into());
+    let providers = serde_json::to_string(filter.provider_systems).unwrap_or_else(|_| "[]".into());
     let args = [
         filter.workspace.into(),
         filter.user.into(),
@@ -94,6 +116,8 @@ pub fn list(r: &mut impl Read, filter: &Filter<'_>) -> Result<Page> {
         filter.offset.into(),
         filter.connection.into(),
         i64::from(filter.replied).into(),
+        known.into(),
+        providers.into(),
     ];
     let mut total = 0;
     r.db().query(

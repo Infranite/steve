@@ -172,6 +172,20 @@ impl<C: Read> Systems<'_, C> {
         )
     }
 
+    /// Database-defined systems for `ws` plus any built-in systems not explicitly shadowed,
+    /// matching [`Self::get`] semantics even in workspaces where built-ins were not seeded into SQL.
+    pub fn all(&mut self, ws: &str) -> Result<Vec<System>> {
+        let mut out = self.list(ws)?;
+        for &(id, _, _, _) in &BUILTIN_SYSTEMS {
+            if !out.iter().any(|sys| sys.id == id)
+                && let Some(built) = builtin(id)
+            {
+                out.push(built);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn get(&mut self, ws: &str, id: &str) -> Result<Option<System>> {
         Ok(self
             .0
