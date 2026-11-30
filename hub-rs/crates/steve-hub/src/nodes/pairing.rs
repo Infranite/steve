@@ -478,6 +478,28 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
                 v["link_error"] = json!({ "at": at, "error": error });
             }
             let upgrade_only = protocol_view(&svc, &n.node_id, &mut v);
+            let caps = if linked && !upgrade_only {
+                NodeId::new(n.node_id.clone())
+                    .ok()
+                    .and_then(|id| svc.fleet.remote(&id).cached_capabilities())
+            } else {
+                None
+            };
+            v["exec_allowed"] = json!(if n.local {
+                Some(true)
+            } else {
+                caps.as_ref().map(|c| c.capacity.execs > 0)
+            });
+            v["project_ops"] = json!(if n.local {
+                Some(true)
+            } else {
+                caps.as_ref().map(|c| c.supports_project_ops())
+            });
+            v["remote_git"] = json!(if n.local {
+                Some(true)
+            } else {
+                caps.as_ref().map(|c| c.supports_remote_git_workspace())
+            });
             let node_version = if n.local {
                 local_node_version
                     .clone()

@@ -1175,7 +1175,7 @@ async fn project_setup_requires_owner_and_a_current_preview_and_registers_after_
     v["preview"] = preview["path"].clone();
     v["node"] = json!("remote");
     let (s, _) = e.call("POST", "/api/projects/setup", Some(v.clone())).await;
-    assert_eq!(s, 400);
+    assert_eq!(s, 404);
     assert!(!target.exists());
     v["node"] = json!("hub");
     let (s, answer) = e.call("POST", "/api/projects/setup", Some(v.clone())).await;

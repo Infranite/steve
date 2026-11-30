@@ -1,7 +1,8 @@
 //! `/api/projects*` and `/api/fs/browse`.
 //!
-//! All host directory browsing, existence checks, git detection, and README reads go through the
-//! colocated Node over `steve-node-api`; the Hub never touches project directories on disk.
+//! Host directory browsing, existence checks, git detection, README reads, and remote project
+//! root registration go through `steve-node-api` over the target Node (`hub` or a paired remote
+//! Node with execution permitted); the Hub never touches project directories on disk.
 
 use std::collections::HashMap;
 use std::path::Path as FsPath;
@@ -95,7 +96,126 @@ fn local_node(st: &AppState) -> Result<Arc<dyn na::Node>, ApiError> {
         .ok_or_else(offline)
 }
 
-fn map_node_err(e: na::Error) -> ApiError {
+pub(super) struct ProjectNodeTarget {
+    pub(super) device_id: String,
+    pub(super) node: Arc<dyn na::Node>,
+    pub(super) is_local: bool,
+}
+
+pub(super) async fn resolve_project_node(
+    st: &AppState,
+    c: &Ctx,
+    requested: Option<&str>,
+) -> Result<ProjectNodeTarget, ApiError> {
+    let trimmed = requested.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        None | Some("hub") | Some("local") => {
+            return Ok(ProjectNodeTarget {
+                device_id: "hub".into(),
+                node: local_node(st)?,
+                is_local: true,
+            });
+        }
+        Some(_) => {}
+    }
+    let raw = trimmed.expect("non-empty remote node id");
+    let node_id = na::NodeId::new(raw.to_string())
+        .map_err(|_| ApiError::Json(404, steve_i18n::t!("hub.project.node_not_found")))?;
+    let svc = st
+        .nodes
+        .as_ref()
+        .ok_or_else(|| ApiError::Json(404, steve_i18n::t!("hub.project.node_not_found")))?
+        .clone();
+    enum Admission {
+        Local,
+        RemoteOk,
+        NotFound,
+        Paused,
+        Forbidden(String),
+    }
+    let store = svc.store.clone();
+    let nid = node_id.to_string();
+    let ws = c.ws.clone();
+    let admission = tokio::task::spawn_blocking(move || {
+        store.read(|r| {
+            let Some(row) = steve_store::nodes::get(r, &nid)? else {
+                return Ok::<_, steve_store::StoreError>(Admission::NotFound);
+            };
+            if row.local {
+                return Ok(Admission::Local);
+            }
+            match row.state.as_str() {
+                "pending" | "revoked" => Ok(Admission::NotFound),
+                "paused" => Ok(Admission::Paused),
+                _ => match crate::wire::node_binding::remote_refusal(r, &nid, &ws)? {
+                    Some(why) => Ok(Admission::Forbidden(why.why())),
+                    None => Ok(Admission::RemoteOk),
+                },
+            }
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    match admission {
+        Admission::Local => {
+            return Ok(ProjectNodeTarget {
+                device_id: "hub".into(),
+                node: local_node(st)?,
+                is_local: true,
+            });
+        }
+        Admission::NotFound => {
+            return Err(ApiError::Json(
+                404,
+                steve_i18n::t!("hub.project.node_not_found"),
+            ));
+        }
+        Admission::Paused => {
+            return Err(ApiError::Json(
+                403,
+                steve_i18n::t!("hub.project.node_paused"),
+            ));
+        }
+        Admission::Forbidden(msg) => return Err(ApiError::Json(403, msg)),
+        Admission::RemoteOk => {}
+    }
+
+    let Some(conn) = svc.registry.conn(node_id.as_str()) else {
+        return Err(ApiError::Json(
+            503,
+            steve_i18n::t!("hub.project.node_offline"),
+        ));
+    };
+    if conn.is_upgrade() {
+        return Err(ApiError::Json(
+            409,
+            steve_i18n::t!("hub.project.node_upgrade_required"),
+        ));
+    }
+    let remote = svc.fleet.remote(&node_id);
+    let caps = {
+        use na::Discovery as _;
+        match remote.cached_capabilities() {
+            Some(c) => c,
+            None => remote.probe(false).await.map_err(map_node_err)?,
+        }
+    };
+    if !caps.supports_project_ops() {
+        return Err(ApiError::Json(
+            403,
+            steve_i18n::t!("hub.project.node_exec_disabled"),
+        ));
+    }
+    Ok(ProjectNodeTarget {
+        device_id: node_id.to_string(),
+        node: remote,
+        is_local: false,
+    })
+}
+
+pub(super) fn map_node_err(e: na::Error) -> ApiError {
     if e.reason
         .as_ref()
         .is_some_and(|r| r.is(na::NodeReason::LocalNodeUpdating))
@@ -112,7 +232,7 @@ fn map_node_err(e: na::Error) -> ApiError {
 
 #[derive(serde::Deserialize)]
 pub(super) struct Registration {
-    name: String,
+    pub(super) name: String,
     #[serde(default)]
     description: String,
     worktree: Option<bool>,
@@ -141,8 +261,11 @@ impl Registration {
         self,
         st: &AppState,
         c: Ctx,
+        device_id: String,
         path: String,
         git: bool,
+        remote_url: Option<String>,
+        default_branch: Option<String>,
     ) -> Result<Value, ApiError> {
         let Self {
             name,
@@ -151,7 +274,15 @@ impl Registration {
             default_bot,
         } = self;
         st.write(move |r| {
-            if r.project_by_path(&c.ws, &path)?.is_some() {
+            if let Some(ref remote) = remote_url
+                && r.project_by_remote(&c.ws, remote)?.is_some()
+            {
+                return Err(remote_exists());
+            }
+            if !path.is_empty()
+                && r.project_by_device_path(&c.ws, &device_id, &path)?
+                    .is_some()
+            {
                 return Err(already_project());
             }
             let x = r.project_create(
@@ -159,16 +290,24 @@ impl Registration {
                 &NewProject {
                     name,
                     description,
-                    device_id: "hub".into(),
+                    device_id: device_id.clone(),
                     path: path.clone(),
                     kind: if git { "git" } else { "dir" }.into(),
                     worktree: git && worktree.unwrap_or(true),
                     default_bot,
                     release: None,
+                    remote_url: remote_url.clone(),
+                    default_branch: default_branch.clone(),
                 },
             )?;
             let id = x.get("id").and_then(Value::as_str).unwrap_or_default();
-            r.audit(&c.me, "project.create", id, &json!({ "path": path }), &c.ws)?;
+            r.audit(
+                &c.me,
+                "project.create",
+                id,
+                &json!({ "device_id": device_id, "path": path, "remote_url": remote_url }),
+                &c.ws,
+            )?;
             Ok(Value::Object(x))
         })
         .await
@@ -177,6 +316,10 @@ impl Registration {
 
 pub(super) fn already_project() -> ApiError {
     ApiError::bad_request(steve_i18n::t!("hub.project.already_project"))
+}
+
+pub(super) fn remote_exists() -> ApiError {
+    ApiError::Json(409, steve_i18n::t!("hub.project.remote_exists"))
 }
 
 #[derive(serde::Deserialize)]
@@ -208,6 +351,8 @@ struct ReleaseIn {
 #[derive(serde::Deserialize)]
 struct DescribeBody {
     path: String,
+    #[serde(default)]
+    node: Option<String>,
 }
 
 pub async fn create(
@@ -229,10 +374,10 @@ pub async fn create(
         path: raw,
         node,
     } = req;
-    on_builtin_node(node.as_deref())?;
+    let target = resolve_project_node(&st, &c, node.as_deref()).await?;
     registration.validate(&st, &c).await?;
-    let local = local_node(&st)?;
-    let info = local
+    let info = target
+        .node
         .describe_dir(na::DescribeDirRequest {
             path: raw.clone(),
             with_readme: false,
@@ -245,12 +390,36 @@ pub async fn create(
             path = raw
         )));
     }
-    let path = if info.resolved_path.is_empty() {
+    let resolved = if info.resolved_path.is_empty() {
         expand(&raw)
     } else {
         info.resolved_path
     };
-    ok(registration.save(&st, c, path, info.git).await?)
+    let path = if target.is_local {
+        resolved
+    } else {
+        target
+            .node
+            .register_root(na::RegisterRootRequest {
+                path: resolved,
+                display: registration.name.clone(),
+            })
+            .await
+            .map_err(map_node_err)?
+            .canonical_path
+    };
+    let target_label = if target.is_local { "hub" } else { "remote" };
+    let saved = registration
+        .save(&st, c, target.device_id, path, info.git, None, None)
+        .await?;
+    metrics::counter!(
+        "steve_project_register_total",
+        "mode" => "existing",
+        "target" => target_label,
+        "outcome" => "ok"
+    )
+    .increment(1);
+    ok(saved)
 }
 
 pub async fn patch_one(
@@ -321,7 +490,7 @@ pub async fn patch_one(
     .await
 }
 
-/// Let Steve draft a description from what is in the directory (read on the colocated Node).
+/// Let Steve draft a description from what is in the directory (read on the target Node).
 pub async fn describe(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
@@ -332,10 +501,11 @@ pub async fn describe(
     if req.path.is_empty() {
         return Err(ApiError::Invalid(vec!["path".into()]));
     }
+    let target = resolve_project_node(&st, &c, req.node.as_deref()).await?;
     let raw = req.path;
     let missing = || ApiError::bad_request(steve_i18n::t!("hub.project.dir_missing", path = raw));
-    let local = local_node(&st)?;
-    let info = local
+    let info = target
+        .node
         .describe_dir(na::DescribeDirRequest {
             path: raw.clone(),
             with_readme: true,
@@ -375,17 +545,7 @@ pub async fn describe(
     )
 }
 
-/// The Node a project is being made on: only the Hub's built-in one runs sessions so far.
-pub(super) fn on_builtin_node(node: Option<&str>) -> Result<(), ApiError> {
-    match node {
-        None | Some("" | "hub") => Ok(()),
-        Some(_) => Err(ApiError::bad_request(steve_i18n::t!(
-            "hub.project.node_remote_unsupported"
-        ))),
-    }
-}
-
-/// The directory chooser of a new project: delegated to the colocated Node (`browse_dir` RPC),
+/// The directory chooser of a new project: delegated to the target Node (`browse_dir` RPC),
 /// for the instance owner only.
 pub async fn browse(
     State(st): State<AppState>,
@@ -393,10 +553,10 @@ pub async fn browse(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
     require_fs_owner(&c)?;
-    on_builtin_node(q.get("node").map(String::as_str))?;
+    let target = resolve_project_node(&st, &c, q.get("node").map(String::as_str)).await?;
     let raw = q.get("path").cloned().unwrap_or_default();
-    let local = local_node(&st)?;
-    let resp = local
+    let resp = target
+        .node
         .browse_dir(na::BrowseDirRequest { path: raw })
         .await
         .map_err(map_node_err)?;
@@ -444,17 +604,6 @@ mod tests {
             placement_error(PlacementError::LocalOff),
             ApiError::Json(503, "设备离线".into())
         );
-    }
-
-    #[test]
-    fn a_project_is_made_on_the_built_in_node_only() {
-        for node in [None, Some(""), Some("hub")] {
-            assert!(on_builtin_node(node).is_ok(), "{node:?}");
-        }
-        assert!(matches!(
-            on_builtin_node(Some("nod_laptop")),
-            Err(ApiError::Json(400, _))
-        ));
     }
 }
 

@@ -1880,7 +1880,7 @@ impl WorkspaceExecutor for FakeNode {
             let root = match &c.body.kind {
                 PrepareKind::Existing { dir } => Some(dir.root.clone()),
                 PrepareKind::Worktree { repository, .. } => Some(repository.root.clone()),
-                PrepareKind::Scratch => None,
+                PrepareKind::Scratch | PrepareKind::RemoteGit { .. } => None,
             };
             if let Some(r) = &root
                 && !st.roots.is_empty()
@@ -1905,7 +1905,8 @@ impl WorkspaceExecutor for FakeNode {
                 }
                 None => {
                     let branch = match &c.body.kind {
-                        PrepareKind::Worktree { branch, .. } => Some(branch.clone()),
+                        PrepareKind::Worktree { branch, .. }
+                        | PrepareKind::RemoteGit { branch, .. } => Some(branch.clone()),
                         _ => None,
                     };
                     let incarnation = Self::next(st);
@@ -2257,6 +2258,30 @@ impl WorkspaceExecutor for FakeNode {
             next,
             complete: last && !s.issues.iter().any(ScanIssue::hides_files),
             issues: if last { s.issues.clone() } else { vec![] },
+        })
+    }
+    async fn register_root(&self, q: RegisterRootRequest) -> ApiResult<RegisterRootResponse> {
+        let id = host_root_id(&q.path)
+            .ok_or_else(|| Error::new(Code::Invalid, "project root path must be absolute"))?;
+        let display = if q.display.trim().is_empty() {
+            q.path.clone()
+        } else {
+            q.display.trim().to_string()
+        };
+        let root = RootInfo {
+            id,
+            display,
+            access: RootAccess::ReadWrite,
+        };
+        let mut st = self.st();
+        if let Some(existing) = st.roots.iter_mut().find(|r| r.id == root.id) {
+            *existing = root.clone();
+        } else {
+            st.roots.push(root.clone());
+        }
+        Ok(RegisterRootResponse {
+            root,
+            canonical_path: q.path,
         })
     }
 }

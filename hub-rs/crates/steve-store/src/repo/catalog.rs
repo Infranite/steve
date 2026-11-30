@@ -38,6 +38,10 @@ pub struct NewProject {
     pub worktree: bool,
     pub default_bot: Option<String>,
     pub release: Option<Release>,
+    #[serde(default)]
+    pub remote_url: Option<String>,
+    #[serde(default)]
+    pub default_branch: Option<String>,
 }
 
 /// Fields of a project that may change; nullable columns use `Some(None)` for "set to null".
@@ -104,13 +108,35 @@ impl Projects<'_> {
         })
     }
 
+    pub fn by_device_path(&self, ws: &str, device_id: &str, path: &str) -> Result<Option<Project>> {
+        self.0.read_conn(|c| {
+            one(
+                c,
+                "SELECT * FROM projects WHERE workspace_id = ? AND device_id = ? AND path = ? AND archived = 0",
+                [ws, device_id, path],
+                Project::from_row,
+            )
+        })
+    }
+
+    pub fn by_remote(&self, ws: &str, remote_url: &str) -> Result<Option<Project>> {
+        self.0.read_conn(|c| {
+            one(
+                c,
+                "SELECT * FROM projects WHERE workspace_id = ? AND remote_url = ? AND archived = 0",
+                [ws, remote_url],
+                Project::from_row,
+            )
+        })
+    }
+
     pub fn create(&self, ws: &str, p: &NewProject) -> Result<Project> {
         self.0.write_conn(|w| {
             let (id, t) = (uid("prj"), now());
             let release = p.release.as_ref().map(to_json).transpose()?;
             w.c.run(
-                "INSERT INTO projects (id, workspace_id, name, description, device_id, path, kind, worktree, default_bot, release, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, ws, p.name, p.description, p.device_id, p.path, p.kind, p.worktree as i64, p.default_bot, release, t, t],
+                "INSERT INTO projects (id, workspace_id, name, description, device_id, path, kind, worktree, default_bot, release, remote_url, default_branch, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, ws, p.name, p.description, p.device_id, p.path, p.kind, p.worktree as i64, p.default_bot, release, p.remote_url, p.default_branch, t, t],
             )?;
             w.publish(steve_types::DomainEvent::from(
                 steve_types::ConfigEvent::Project {

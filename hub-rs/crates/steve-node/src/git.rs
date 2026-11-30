@@ -1785,7 +1785,7 @@ fn sha_ok(s: &str) -> bool {
 }
 
 /// The test guard's flag, as the Hub reads it: on only for `1`.
-fn forbid_real_hosts() -> bool {
+pub(crate) fn forbid_real_hosts() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| {
         std::env::var("STEVE_FORBID_REAL_HOSTS")

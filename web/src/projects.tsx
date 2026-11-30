@@ -1,7 +1,7 @@
-import { getItems, useDeviceInventory, useHubEvents, useShellStore } from "@/store"
+import { getItems, useDeviceInventory, useHubEvents, useNodeInventory, useShellStore } from "@/store"
 import { useViewKinds } from "@/data/sync"
 /* 工作空间与项目：工作空间是数据边界，切换后所有页面只显示这个空间的内容；一个工作空间管理多个项目，每个项目一个独立目录 */
-import { api, type CloneProgress, type RBrowse, type RNode, type RProject } from "@/api"
+import { api, type CloneProgress, type RBrowse, type RDevice, type RNode, type RProject } from "@/api"
 import { kb, type ProjectProposal } from "@/api/knowledge"
 import { SegmentedControl } from "@/components/affect/segmented-control-clean"
 import { stats, statsSeed } from "@/api/stats"
@@ -15,7 +15,7 @@ import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { AskSteve } from "@/config-ui"
-import { crumbs, emptyNote, lookUp, nameOf, narrowed, projectNodes } from "@/dir-browse"
+import { crumbs, emptyNote, lookUp, nameOf, narrowed, nodeOptionState, projectNodes, repoNameFromUrl } from "@/dir-browse"
 import { GitHubLine, Health, projectRepo, useProjectGitHub } from "@/github/index"
 import { itemDisplayStatus } from "@/store"
 import { useHubQuery } from "@/data/use-hub-query"
@@ -52,11 +52,47 @@ export function NewWorkspaceDialog() {
   )
 }
 
+function findBoundNode(deviceId: string, nodes: RNode[]): RNode | undefined {
+  if (!deviceId) return undefined
+  if (deviceId === "hub") return nodes.find((x) => x.local)
+  return nodes.find((x) => x.node_id === deviceId)
+}
+
+function nodeDisplayName(deviceId: string, nodes: RNode[], devices: RDevice[]): string {
+  const n = findBoundNode(deviceId, nodes)
+  if (n) return n.name
+  const d = devices.find((x) => x.id === deviceId)
+  if (d) return d.name
+  return deviceId === "hub" || !deviceId ? "Hub" : deviceId
+}
+
+function ProjectPlaceMeta({ p, nodes, devices }: { p: RProject; nodes: RNode[]; devices: RDevice[] }) {
+  const t = useT()
+  if (p.remote_url) {
+    return <>
+      <span className="font-mono">{p.remote_url}</span>
+      <span>{p.worktree ? t("pages:projects.gitWorktree") : t("pages:projects.portableGitLabel")}</span>
+      {p.device_id && <span>{t("pages:projects.initialCheckoutOn", { node: nodeDisplayName(p.device_id, nodes, devices) })}</span>}
+    </>
+  }
+  const nodeName = nodeDisplayName(p.device_id, nodes, devices)
+  const bound = findBoundNode(p.device_id, nodes)
+  const offline = !!bound && (!bound.linked || bound.state !== "active")
+  return <>
+    <span className="font-mono">{homeTilde(p.path)}</span>
+    <span>{nodeName}</span>
+    {offline && <span className="text-destructive" data-project-node-offline>{t("pages:projects.nodeStatusOffline")}</span>}
+    <span>{p.kind === "git" ? (p.worktree ? t("pages:projects.gitWorktree") : "git") : t("pages:projects.plainDir")}</span>
+  </>
+}
+
 /* ── 项目 ── */
 export function ProjectsView() {
   useShellStore()
   useViewKinds(["item", "session", "decision"])
   const t = useT()
+  const nodes = useNodeInventory(st.owner)
+  const devices = useDeviceInventory()
   const ps = st.projects, running = (id: string) => getItems().filter((i) => i.project === id && ["run", "wait", "block"].includes(itemDisplayStatus(i)) && !i.arch).length
   return (
     <Page title={t("pages:projects.title")} sub={t("pages:projects.sub", { space: st.workspace?.name })} max={720}
@@ -64,7 +100,7 @@ export function ProjectsView() {
       {ps.length ? <Group>{ps.map((p) => { const I = projectIcon(p.kind); return (
         <Row key={p.id} icon={<span className="flex size-9 items-center justify-center rounded-lg bg-muted text-muted-foreground"><I className="size-4.5" strokeWidth={1.5} /></span>} onClick={() => go("#/projects/" + p.id)} data-project-row={p.name}
           title={<span className="type-body font-medium">{p.name}</span>}
-          sub={<Meta><span className="font-mono">{homeTilde(p.path)}</span><span>{p.kind === "git" ? (p.worktree ? t("pages:projects.gitWorktree") : "git") : t("pages:projects.plainDir")}</span>{p.default_bot && <span>{t("pages:projects.defaultBotIs", { bot: botName(p.default_bot) })}</span>}<span>{t("pages:projects.running", { count: running(p.id) })}</span>{p.release && <span>{t("pages:projects.releasable")}</span>}</Meta>}>
+          sub={<Meta><ProjectPlaceMeta p={p} nodes={nodes} devices={devices} />{p.default_bot && <span>{t("pages:projects.defaultBotIs", { bot: botName(p.default_bot) })}</span>}<span>{t("pages:projects.running", { count: running(p.id) })}</span>{p.release && <span>{t("pages:projects.releasable")}</span>}</Meta>}>
           <ChevronRightIcon className="size-4 text-tertiary" /></Row>) })}</Group>
         : <Empty title={t("pages:projects.empty")} sub={t("pages:projects.emptySub")} />}
       <div className="mt-4 type-footnote text-tertiary">{t("pages:projects.hint")}</div>
@@ -218,14 +254,34 @@ function Recent({ p }: { p: RProject }) {
 function Where({ p, gh, ghError, onSettings }: Parts & { onSettings: () => void }) {
   const t = useT()
   const git = p.kind === "git"
-  const device = useDeviceInventory().find((x) => x.id === p.device_id)?.name ?? "Hub"
+  const nodes = useNodeInventory(st.owner)
+  const devices = useDeviceInventory()
+  const nodeName = nodeDisplayName(p.device_id, nodes, devices)
+  const boundNode = findBoundNode(p.device_id, nodes)
+  const boundOffline = !!boundNode && (!boundNode.linked || boundNode.state !== "active")
+  const portable = !!p.remote_url
+  const hasCheckout = !!p.path && !!p.device_id
   const repo = gh ? projectRepo(gh, p.id) : undefined
   const code = "font-mono text-[13px] break-all"
   const cmd = p.release?.cmd ? <span className={cn("mt-0.5 block text-muted-foreground", code)}>{homeTilde(p.release.cmd)}</span> : null
   const facts = [
-    <Fact key="dir" label={t("pages:projects.dir")} testId="dir">
+    portable ? <Fact key="dir" label={t("pages:projects.gitRemote")} testId="dir">
+      <span className={cn("block", code)} data-project-remote>{p.remote_url}</span>
+      <Meta className="mt-0.5">
+        <span>{p.worktree ? t("pages:projects.gitWorktree") : t("pages:projects.portableGitLabel")}</span>
+        {p.default_branch && <span className="font-mono">{p.default_branch}</span>}
+      </Meta>
+      <p className="type-footnote text-muted-foreground mt-1">{t("pages:projects.portableGitHint")}</p>
+      {hasCheckout && <p className="type-footnote text-muted-foreground mt-0.5">{t("pages:projects.initialCheckoutOn", { node: nodeName })} (<span className="font-mono">{homeTilde(p.path)}</span>)</p>}
+    </Fact> : <Fact key="dir" label={t("pages:projects.dir")} testId="dir">
       <span className={cn("block", code)}>{homeTilde(p.path)}</span>
-      <Meta className="mt-0.5"><span>{git ? (p.worktree ? t("pages:projects.gitWorktree") : t("pages:projects.gitRepo")) : t("pages:projects.plainDir")}</span><span>{t("pages:projects.onDevice", { device })}</span></Meta>
+      <Meta className="mt-0.5">
+        <span>{git ? (p.worktree ? t("pages:projects.gitWorktree") : t("pages:projects.gitRepo")) : t("pages:projects.plainDir")}</span>
+        <span>{t("pages:projects.onDevice", { device: nodeName })}</span>
+        {boundOffline && <span className="text-destructive font-medium" data-project-node-offline>{t("pages:projects.nodeStatusOffline")}</span>}
+      </Meta>
+      <p className="type-footnote text-muted-foreground mt-1">{t("pages:projects.boundNodeHint", { node: nodeName })}</p>
+      {boundOffline && <p className="type-footnote text-destructive mt-0.5" data-testid="bound-node-offline">{t("pages:projects.boundNodeOffline", { node: nodeName })}</p>}
     </Fact>,
     git && ghError && <Fact key="gh-error" label="GitHub" testId="github-error"><span role="alert" className="text-destructive">{ghError}</span></Fact>,
     git && gh && (repo
@@ -319,71 +375,114 @@ function DirBrowser({ path, node, onPick, onSeen }: { path: string; node: string
 type ProjectMode = "existing" | "empty" | "clone"
 type TargetCheck = { key: string; path: string } | { key: string; error: string }
 
+const NODE_STATUS_I18N = {
+  offline: "pages:projects.nodeStatusOffline",
+  execDisabled: "pages:projects.nodeStatusExecDisabled",
+  paused: "pages:projects.nodeStatusPaused",
+  pending: "pages:projects.nodeStatusPending",
+  upgradeOnly: "pages:projects.nodeStatusUpgradeOnly",
+  unsupported: "pages:projects.nodeStatusUnsupported",
+} as const
+
 export function NewProjectDialog() {
   const t = useT()
+  const [node, setNode] = useState("hub")
   const [path, setPath] = useState(""), [n, setN] = useState(""), [d, setD] = useState(""), [bot, setBot] = useState("none"), [seenGit, setSeenGit] = useState<boolean | null>(null), [wt, setWt] = useState(true)
   const [mode, setMode] = useState<ProjectMode>("existing")
   const [directory, setDirectory] = useState(""), [remoteUrl, setRemoteUrl] = useState(""), [branch, setBranch] = useState("")
   const [named, setNamed] = useState(false), [drafting, setDrafting] = useState(false), [submitting, setSubmitting] = useState(false)
-  const [nodes, setNodes] = useState<RNode[]>([]), [progress, setProgress] = useState<CloneProgress | null>(null)
+  const [progress, setProgress] = useState<CloneProgress | null>(null)
   const [check, setCheck] = useState<TargetCheck>(), [revision, recheck] = useState(0), [error, setError] = useState("")
   const locked = useRef(false), mounted = useRef(false)
-  const existing = mode === "existing", clone = mode === "clone", git = clone || (existing && seenGit)
+  const existing = mode === "existing", clone = mode === "clone", portableNoNode = clone && node === "none", git = clone || (existing && seenGit)
   const parent = path.trim(), dir = directory.trim()
-  const checkKey = JSON.stringify([parent, dir, revision])
+  const checkKey = JSON.stringify([node, parent, dir, revision])
   const target = check?.key === checkKey ? check : undefined
   const preview = target && "path" in target ? target.path : undefined
 
   // The Nodes are the owner's to list: anyone else is offered the Hub's own.
+  const nodes = useNodeInventory(st.owner)
   useEffect(() => {
     mounted.current = true
-    api.nodes().then((r) => setNodes(r.nodes)).catch((e) => console.warn("project dialog nodes load failed", e))
     return () => { mounted.current = false }
   }, [])
   useEffect(() => {
-    if (existing || !parent || !dir) return
+    if (existing || portableNoNode || !parent || !dir) return
     const abort = new AbortController()
     const timer = setTimeout(async () => {
       try {
-        const answer = await api.projectDestination({ parent, directory: dir, node: "hub" }, AbortSignal.any([abort.signal, AbortSignal.timeout(15_000)]))
+        const answer = await api.projectDestination({ parent, directory: dir, node }, AbortSignal.any([abort.signal, AbortSignal.timeout(15_000)]))
         if (!abort.signal.aborted) setCheck({ key: checkKey, path: answer.path })
       } catch (e) {
         if (!abort.signal.aborted) setCheck({ key: checkKey, error: (e as Error).message })
       }
     }, 180)
     return () => { clearTimeout(timer); abort.abort() }
-  }, [existing, parent, dir, checkKey])
+  }, [existing, portableNoNode, node, parent, dir, checkKey])
 
   const { local, remote } = projectNodes(nodes)
   const devices = useDeviceInventory(!local)
   const here = local?.name ?? t("pages:projects.nodeBuiltin", { name: devices.find((x) => x.roles.includes("Hub"))?.name ?? "Hub" })
-  const nodeOptions = [{ v: "hub", l: here }, ...remote.map((x) => ({ v: x.node_id, l: t("pages:projects.nodeRemoteSoon", { name: x.name }), disabled: true }))]
+  const hubState = local ? nodeOptionState(local) : { selectable: true, reasonKey: null }
+  const formatNodeOption = (value: string, baseName: string, state: ReturnType<typeof nodeOptionState>) => ({
+    v: value,
+    l: state.reasonKey ? t("pages:projects.nodeWithStatus", { name: baseName, status: t(NODE_STATUS_I18N[state.reasonKey]) }) : baseName,
+    disabled: !state.selectable,
+  })
+  const machineOptions = [
+    formatNodeOption("hub", here, hubState),
+    ...remote.map((x) => formatNodeOption(x.node_id, x.name, nodeOptionState(x))),
+  ]
+  const hasDisabledNode = machineOptions.some((o) => o.disabled)
+  const nodeOptions = clone ? [{ v: "none", l: t("pages:projects.nodePullOnDemand") }, ...machineOptions] : machineOptions
+
   const pick = (p: string) => {
     setPath(p); setSeenGit(null); setError("")
     if (existing && !named) setN(nameOf(p.replace(/\/+$/, "")))
   }
+  const changeNode = (next: string) => {
+    setNode(next)
+    setPath(""); setSeenGit(null); setCheck(undefined); setError("")
+    if (clone && next === "none" && !named) setN(repoNameFromUrl(remoteUrl))
+  }
   const changeMode = (m: ProjectMode) => {
     setMode(m); setError("")
-    if (!named) setN(m === "existing" ? nameOf(parent.replace(/\/+$/, "")) : dir.slice(0, 40))
+    const nextNode = m === "clone" && node === "hub" && !path.trim() && !directory.trim() ? "none" : m !== "clone" && node === "none" ? "hub" : node
+    if (nextNode !== node) { setNode(nextNode); setCheck(undefined) }
+    if (!named) {
+      if (m === "clone" && nextNode === "none") setN(repoNameFromUrl(remoteUrl))
+      else setN(m === "existing" ? nameOf(parent.replace(/\/+$/, "")) : dir.slice(0, 40))
+    }
   }
   const draft = async () => {
     if (!parent) return
     setDrafting(true)
-    try { const r = await api.describeProject(parent); if (!n) setN(r.name); setD(r.description); setSeenGit(r.git) } catch (e) { toast((e as Error).message) } finally { setDrafting(false) }
+    try { const r = await api.describeProject(parent, node); if (!n) setN(r.name); setD(r.description); setSeenGit(r.git) } catch (e) { toast((e as Error).message) } finally { setDrafting(false) }
   }
-  const ready = !!n.trim() && (existing ? !!parent : !!preview && (!clone || !!remoteUrl.trim()))
+  const ready = !!n.trim() && (existing ? !!parent : portableNoNode ? !!remoteUrl.trim() : !!preview && (!clone || !!remoteUrl.trim()))
   const submit = async () => {
     if (locked.current || !ready) return
     locked.current = true
     setSubmitting(true); setProgress(null); setError("")
     const fields = {
       name: n.trim(), description: d.trim(), worktree: wt, default_bot: bot === "none" ? null : bot,
-      node: "hub" as const,
+      node,
     }
     try {
       let id
       if (existing) {
         id = await newProject({ ...fields, path: parent })
+      } else if (portableNoNode) {
+        const result = await api.setupProject({
+          ...fields,
+          node: "none",
+          mode: "clone",
+          remote: remoteUrl.trim(),
+          branch: branch.trim() || undefined,
+        }, setProgress)
+        id = result.id
+        toast(t("core:toast.projectAdded", { name: result.name }))
+        await refresh()
       } else if (preview) {
         const dest = { ...fields, parent, directory: dir, preview }
         const result = await api.setupProject(clone
@@ -406,44 +505,45 @@ export function NewProjectDialog() {
       <DialogContent className="max-h-[92vh] gap-4 overflow-y-auto rounded-2xl sm:max-w-[560px]" showCloseButton={!submitting} data-new-project-dialog>
         <DialogHeader><DialogTitle className="type-headline">{t("pages:projects.newProject")}</DialogTitle><DialogDescription className="type-callout">{t("pages:projects.newProjectDesc")}</DialogDescription></DialogHeader>
         <FieldGroup className="gap-4" inert={submitting || drafting}>
-          <Field className="gap-1.5"><div className="flex items-center justify-between gap-3"><FieldLabel>{t("pages:projects.node")}</FieldLabel>
-            <Select align="end" testId="project-node" value="hub" onChange={() => {}} options={nodeOptions} /></div>
-            {nodeOptions.length > 1 && <FieldDescription className="type-footnote">{t("pages:projects.nodeHint")}</FieldDescription>}</Field>
-          <Field className="gap-1.5">
-            <FieldLabel id="pj-mode">{t("pages:projects.setupMode")}</FieldLabel>
+          <Field className="gap-1.5"><FieldLabel id="pj-mode">{t("pages:projects.setupMode")}</FieldLabel>
             <SegmentedControl aria-labelledby="pj-mode" variant="tray" fullWidth value={mode} onChange={changeMode} options={
               (["existing", "empty", "clone"] as const).map(value => ({ value, label: t(`pages:projects.setupModes.${value}`), disabled: value !== "existing" && !st.owner, data: { "data-project-mode": value } }))
             } />
             {!st.owner && <FieldDescription className="type-footnote">{t("pages:projects.setupOwnerOnly")}</FieldDescription>}
           </Field>
+          <Field className="gap-1.5"><div className="flex items-center justify-between gap-3"><FieldLabel>{t(clone ? "pages:projects.nodeCloneLabel" : "pages:projects.node")}</FieldLabel>
+            <Select align="end" testId="project-node" value={node} onChange={changeNode} options={nodeOptions} /></div>
+            {hasDisabledNode && <FieldDescription className="type-footnote" data-node-unavailable-hint>{t("pages:projects.nodeUnavailableExplain")}</FieldDescription>}</Field>
           {clone && <>
             <Field className="gap-1.5"><FieldLabel htmlFor="pj-remote">{t("pages:projects.cloneRemote")}</FieldLabel>
-              <Input id="pj-remote" className="rounded-lg type-code" autoComplete="off" autoCapitalize="off" spellCheck={false} value={remoteUrl} onChange={(e) => { setRemoteUrl(e.target.value); setError("") }} placeholder="https://example.com/org/repo.git" />
-              <FieldDescription className="type-footnote">{t("pages:projects.cloneHint")}</FieldDescription></Field>
+              <Input id="pj-remote" className="rounded-lg type-code" autoComplete="off" autoCapitalize="off" spellCheck={false} value={remoteUrl} onChange={(e) => { const v = e.target.value; setRemoteUrl(v); setError(""); if (portableNoNode && !named) setN(repoNameFromUrl(v)) }} placeholder="https://example.com/org/repo.git" />
+              <FieldDescription className="type-footnote">{t(portableNoNode ? "pages:projects.cloneHint" : "pages:projects.cloneHintWithNode")}</FieldDescription></Field>
             <Field className="gap-1.5"><FieldLabel htmlFor="pj-branch">{t("pages:projects.cloneBranch")}</FieldLabel>
               <Input id="pj-branch" className="rounded-lg type-code" value={branch} autoCapitalize="off" spellCheck={false} onChange={(e) => { setBranch(e.target.value); setError("") }} placeholder={t("pages:projects.cloneDefault")} /></Field>
           </>}
-          <Field className="gap-1.5"><FieldLabel htmlFor="pj-path">{t(existing ? "pages:projects.dir" : "pages:projects.setupParent")}</FieldLabel>
-            <Input id="pj-path" autoFocus className="rounded-lg type-code" value={path} onChange={(e) => pick(e.target.value)} placeholder={existing ? "~/code/my-project" : "~/code"} data-project-path />
-            <DirBrowser path={path} node="hub" onPick={pick} onSeen={setSeenGit} />
-            <FieldDescription className="type-footnote">{t(existing ? "pages:projects.browseHere" : "pages:projects.setupParentHint")}</FieldDescription>
-          </Field>
-          {!existing && <>
-            <Field className="gap-1.5"><FieldLabel htmlFor="pj-directory">{t("pages:projects.setupDirName")}</FieldLabel>
-              <Input id="pj-directory" className="rounded-lg type-code" value={directory} onChange={(e) => { setDirectory(e.target.value); setError(""); if (!named) setN(e.target.value.trim().slice(0, 40)) }} /></Field>
-            <Field className="gap-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <FieldLabel>{t("pages:projects.setupDestination")}</FieldLabel>
-                <Button type="button" size="xs" variant="ghost" disabled={!parent || !dir} onClick={() => { recheck(i => i + 1); setError("") }}>{t("pages:projects.setupRecheck")}</Button>
-              </div>
-              <div className="min-w-0 rounded-lg border border-border px-3 py-2 type-footnote" aria-live="polite">
-                {preview
-                  ? <span className="type-code break-all" data-project-preview>{preview}</span>
-                  : target && "error" in target
-                    ? <span className="text-destructive" data-project-preview-error>{target.error}</span>
-                    : <span className="text-muted-foreground">{t(parent && dir ? "pages:projects.setupChecking" : "pages:projects.setupNeedPath")}</span>}
-              </div>
+          {!portableNoNode && <>
+            <Field className="gap-1.5"><FieldLabel htmlFor="pj-path">{t(existing ? "pages:projects.dir" : "pages:projects.setupParent")}</FieldLabel>
+              <Input id="pj-path" autoFocus={existing} className="rounded-lg type-code" value={path} onChange={(e) => pick(e.target.value)} placeholder={existing ? "~/code/my-project" : "~/code"} data-project-path />
+              <DirBrowser key={node} path={path} node={node} onPick={pick} onSeen={setSeenGit} />
+              <FieldDescription className="type-footnote">{t(existing ? "pages:projects.browseHere" : "pages:projects.setupParentHint")}</FieldDescription>
             </Field>
+            {!existing && <>
+              <Field className="gap-1.5"><FieldLabel htmlFor="pj-directory">{t("pages:projects.setupDirName")}</FieldLabel>
+                <Input id="pj-directory" className="rounded-lg type-code" value={directory} onChange={(e) => { setDirectory(e.target.value); setError(""); if (!named) setN(e.target.value.trim().slice(0, 40)) }} /></Field>
+              <Field className="gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <FieldLabel>{t("pages:projects.setupDestination")}</FieldLabel>
+                  <Button type="button" size="xs" variant="ghost" disabled={!parent || !dir} onClick={() => { recheck(i => i + 1); setError("") }}>{t("pages:projects.setupRecheck")}</Button>
+                </div>
+                <div className="min-w-0 rounded-lg border border-border px-3 py-2 type-footnote" aria-live="polite">
+                  {preview
+                    ? <span className="type-code break-all" data-project-preview>{preview}</span>
+                    : target && "error" in target
+                      ? <span className="text-destructive" data-project-preview-error>{target.error}</span>
+                      : <span className="text-muted-foreground">{t(parent && dir ? "pages:projects.setupChecking" : "pages:projects.setupNeedPath")}</span>}
+                </div>
+              </Field>
+            </>}
           </>}
           <Field className="gap-1.5"><FieldLabel htmlFor="pj-n">{t("pages:projects.name")}</FieldLabel><Input id="pj-n" className="rounded-lg" value={n} maxLength={40} onChange={(e) => { setN(e.target.value); setNamed(true) }} placeholder={t("pages:projects.projectNamePh")} /></Field>
           <Field className="gap-1.5"><div className="flex items-center justify-between"><FieldLabel htmlFor="pj-d">{t("pages:projects.desc")}</FieldLabel>
@@ -460,7 +560,7 @@ export function NewProjectDialog() {
           {progress?.percent != null && <span className="tabular-nums">{progress.percent}%</span>}
         </div>}
         <DialogFooter className="gap-2"><Button variant="outline" disabled={submitting} onClick={closeSheet}>{t("common:action.cancel")}</Button>
-          <Button disabled={!ready || submitting || drafting} data-testid="project-go" onClick={() => void submit()}>{t(clone ? "pages:projects.cloneCreate" : "pages:projects.create")}</Button></DialogFooter>
+          <Button disabled={!ready || submitting || drafting} data-testid="project-go" onClick={() => void submit()}>{t(portableNoNode ? "pages:projects.cloneRegister" : clone ? "pages:projects.cloneCreate" : "pages:projects.create")}</Button></DialogFooter>
       </DialogContent>
     </Dialog>
   )

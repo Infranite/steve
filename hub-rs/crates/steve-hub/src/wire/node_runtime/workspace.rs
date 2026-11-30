@@ -66,6 +66,13 @@ fn workspace_id(resource: &str) -> String {
     derived_id("w", resource)
 }
 
+fn is_worktree_prepare(kind: &PrepareKind) -> bool {
+    matches!(
+        kind,
+        PrepareKind::Worktree { .. } | PrepareKind::RemoteGit { .. }
+    )
+}
+
 impl NodeRuntime {
     /// `session` is bound to this Node and works in a worktree the Node makes (and makes again
     /// after a tidy).
@@ -76,7 +83,7 @@ impl NodeRuntime {
                 return Ok(false);
             };
             Ok(worktree::last_prepare(r, node, &resource)?
-                .is_some_and(|p| matches!(p.body.kind, PrepareKind::Worktree { .. })))
+                .is_some_and(|p| is_worktree_prepare(&p.body.kind)))
         })
     }
 
@@ -92,7 +99,7 @@ impl NodeRuntime {
             let Some(last) = worktree::last_prepare(r, node, &resource)? else {
                 return Ok(false);
             };
-            if !matches!(last.body.kind, PrepareKind::Worktree { .. }) {
+            if !is_worktree_prepare(&last.body.kind) {
                 return Ok(false);
             }
             if last.state != "finished" || !last.success {
@@ -122,7 +129,7 @@ impl NodeRuntime {
             let Some(last) = worktree::last_prepare(r, node, &resource)? else {
                 return Ok(None);
             };
-            if !matches!(last.body.kind, PrepareKind::Worktree { .. }) {
+            if !is_worktree_prepare(&last.body.kind) {
                 return Ok(None);
             }
             let again = match last.state.as_str() {
@@ -189,9 +196,10 @@ impl NodeRuntime {
                 let Some(last) = worktree::last_prepare(r, node, &resource)? else {
                     return Ok(None);
                 };
-                let (true, Some(view), PrepareKind::Worktree { .. }) =
-                    (last.success, last.view, &last.body.kind)
-                else {
+                if !last.success || !is_worktree_prepare(&last.body.kind) {
+                    return Ok(None);
+                }
+                let Some(view) = last.view else {
                     return Ok(None);
                 };
                 let prior = worktree::tidy_since(r, node, &workspace_id(&resource), last.rowid)?;

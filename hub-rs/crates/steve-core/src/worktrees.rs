@@ -529,7 +529,8 @@ impl Tx<'_> {
         let Some(p) = self.db().project(item.project_id.as_deref())? else {
             return Ok(None);
         };
-        if p.device_id != "hub" || p.kind != "git" || !p.worktree {
+        if p.is_portable_git() || p.bound_node() != Some("local") || p.kind != "git" || !p.worktree
+        {
             return Ok(None);
         }
         Ok(Some((
@@ -663,7 +664,7 @@ impl Tx<'_> {
         let Some((s, i)) = self.current(session)? else {
             return Ok(());
         };
-        if i.cwd.as_deref() != Some(path) {
+        if !path.is_empty() && i.cwd.as_deref() != Some(path) {
             self.db().item_patch(&i.id, patch![cwd: path])?;
         }
         if let Some(b) = branch
@@ -671,7 +672,7 @@ impl Tx<'_> {
         {
             self.db().item_patch(&i.id, patch![branch: b])?;
         }
-        if s.cwd != path {
+        if !path.is_empty() && s.cwd != path {
             self.db().session_patch(&s.id, patch![cwd: path])?;
         }
         Ok(())

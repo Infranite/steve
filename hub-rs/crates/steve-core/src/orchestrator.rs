@@ -1534,7 +1534,20 @@ impl Tx<'_> {
             std::fs::create_dir_all(&dir)?;
             return Ok((dir.to_string_lossy().into(), None));
         };
-        Ok((p.path.clone(), item.branch.clone()))
+        let branch = if (p.kind == "git" || p.is_portable_git()) && p.worktree {
+            Some(
+                item.branch
+                    .clone()
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or_else(|| crate::worktrees::worktree_branch(item)),
+            )
+        } else {
+            item.branch.clone()
+        };
+        if p.is_portable_git() {
+            return Ok((String::new(), branch));
+        }
+        Ok((p.path.clone(), branch))
     }
 
     pub(crate) fn create_item(&mut self, n: CreateItem) -> Result<Item> {

@@ -12,7 +12,7 @@ import { toast as notify, type ToastOptions } from "./components/ui/toaster"
 import { promptNeedle, withDecisionNotes } from "./decision-notes"
 import { OPTION_IDS, optionKey } from "./decision-options"
 import { blockSlots, type FeedRow } from "./feed-order"
-import { api, setPageWorkspace, stream, Unauthenticated, BotPlacementError, type OfferActionReq, type Shell, type ConversationMessage, type RItemDetail, type RBot, type RExecutionSurface, type RProject, type Proposal, type LocalSession, type HubEvent, type RNotice, type RRuntime, type RDevice, type DecisionAnswer } from "./api"
+import { api, setPageWorkspace, stream, Unauthenticated, BotPlacementError, type OfferActionReq, type Shell, type ConversationMessage, type RItemDetail, type RBot, type RExecutionSurface, type RProject, type Proposal, type LocalSession, type HubEvent, type RNotice, type RRuntime, type RDevice, type RNode, type DecisionAnswer } from "./api"
 import { cue } from "./bus"
 import { newClientId } from "./composer-draft"
 import { elapsed, pastTime, span } from "./i18n/format"
@@ -222,6 +222,11 @@ const deviceKey = ["device-inventory"] as const
 const emptyDevices: RDevice[] = []
 export function useDeviceInventory(enabled = true) {
   return useQuery({ queryKey: deviceKey, queryFn: async () => (await api.devices()).devices, enabled }, qc).data ?? emptyDevices
+}
+const nodeInventoryKey = ["node-inventory"] as const
+const emptyNodes: RNode[] = []
+export function useNodeInventory(enabled = true) {
+  return useQuery({ queryKey: nodeInventoryKey, queryFn: async () => (await api.nodes()).nodes, enabled }, qc).data ?? emptyNodes
 }
 const noticeKey = () => ["notifications", scopeKey()] as const
 const noticeQuery = () => ({ queryKey: noticeKey(), queryFn: () => api.notifications() })
@@ -908,6 +913,7 @@ function onHub(e: HubEvent) {
   }
   if (e.type === "device" || e.type === "node") {
     void qc.invalidateQueries({ queryKey: deviceKey })
+    void qc.invalidateQueries({ queryKey: nodeInventoryKey })
     void qc.invalidateQueries({ queryKey: runtimeKey })
     return
   }

@@ -34,8 +34,27 @@ pub fn wire(node: Arc<dyn Node>, generation: u64) -> Wired {
     wire_with(node, generation, None)
 }
 
+/// As [`wire`], with `NodeServer::with_project_ops`.
+pub fn wire_project_ops(node: Arc<dyn Node>, generation: u64) -> Wired {
+    wire_server(
+        NodeServer::with_project_ops(node.clone()),
+        node,
+        generation,
+        None,
+    )
+}
+
 /// As [`wire`], the Hub side answering `secret.take` from `secrets`.
 pub fn wire_with(
+    node: Arc<dyn Node>,
+    generation: u64,
+    secrets: Option<Arc<dyn HubSecrets>>,
+) -> Wired {
+    wire_server(NodeServer::new(node.clone()), node, generation, secrets)
+}
+
+fn wire_server(
+    server: Arc<NodeServer<dyn Node>>,
     node: Arc<dyn Node>,
     generation: u64,
     secrets: Option<Arc<dyn HubSecrets>>,
@@ -55,13 +74,7 @@ pub fn wire_with(
         }),
         opts("h"),
     );
-    let node_conn = Conn::spawn(
-        n.sink,
-        n.stream,
-        generation,
-        NodeServer::new(node.clone()),
-        opts("n"),
-    );
+    let node_conn = Conn::spawn(n.sink, n.stream, generation, server, opts("n"));
     let remote = RemoteNode::new(node.id().clone());
     remote.attach(hub_conn.clone(), false);
     let link = HubLink::new();

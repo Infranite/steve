@@ -123,6 +123,7 @@ export const EXTENDED = [
   "notifications",
   "outputs",
   "page-followup",
+  "projects-remote",
   "reply-preview",
   "run-progress",
   "runtime-scope",

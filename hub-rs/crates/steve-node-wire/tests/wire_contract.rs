@@ -439,6 +439,7 @@ async fn remote_node_server_refuses_all_host_disk_and_mcp_rpcs() {
     for method in [
         methods::HOST_BROWSE_DIR,
         methods::HOST_DESCRIBE_DIR,
+        methods::HOST_REGISTER_ROOT,
         methods::HOST_PATH_CHECK,
         methods::HOST_PROJECT_SETUP_PREVIEW,
         methods::HOST_PROJECT_SETUP_START,
@@ -459,6 +460,42 @@ async fn remote_node_server_refuses_all_host_disk_and_mcp_rpcs() {
             Code::Forbidden,
             "{method} expected Forbidden, got {err}"
         );
+    }
+}
+
+/// A remote Node with `exec` enabled uses `NodeServer::with_project_ops`: it allows owner
+/// project RPCs while still refusing colocated-only `path_check`, disk-housekeeping, and stdio-MCP.
+#[tokio::test]
+async fn remote_node_with_project_ops_allows_project_rpcs_and_refuses_host_disk_mcp() {
+    let fake = FakeNode::new("n_remote_exec");
+    fake.set_features(vec![FEATURE_REMOTE_PROJECT_OPS.into()]);
+    let w = wire_project_ops(fake.clone(), 1);
+    let reg = w
+        .remote
+        .register_root(RegisterRootRequest {
+            path: "/srv/repos/demo".into(),
+            display: "demo".into(),
+        })
+        .await
+        .expect("project_ops server allows register_root when advertised");
+    assert_eq!(reg.canonical_path, "/srv/repos/demo");
+    assert_eq!(reg.root.access, RootAccess::ReadWrite);
+    for method in [
+        methods::HOST_PATH_CHECK,
+        methods::WORKSPACE_DISK_INSPECT,
+        methods::WORKSPACE_DISK_RECLAIM,
+        methods::MCP_STDIO_LIST,
+        methods::MCP_STDIO_CALL,
+        methods::MCP_STDIO_SWEEP,
+    ] {
+        let err = w
+            .hub_conn
+            .call(method, json!({}), None)
+            .await
+            .expect_err(&format!(
+                "{method} must stay Forbidden even with project_ops"
+            ));
+        assert_eq!(err.code, Code::Forbidden);
     }
 }
 

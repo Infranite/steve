@@ -41,6 +41,13 @@ An **Item** is the unit of tracked work.
 - **Pull request merging**: For git projects with a *merged* (or *merged and tagged*) completion rule, agents commit and open a pull request on the host but never push or merge the default branch. Steve never enables host auto-merge; after acceptance and a human merge approval bound to the exact repository, PR number, full head SHA, and item cycle, Steve merges once CI passes via `gh pr merge --match-head-commit`.
 - **Dependencies and forks**: Prerequisite graphs are cycle-checked and governed by durable `WaitContract` timeouts. Any point in a session transcript can be forked into a new session or child item and inspected in the relation graph.
 
+## Projects and Nodes
+
+Steve distinguishes two project registration models so Git workflows can scale across Nodes without losing strict host affinity for local directories:
+
+- **Portable Git projects** (**From Git** without a fixed host directory): Identified by repository `remote_url` (with optional `default_branch` and an optional initial checkout Node). Dispatch selects any online eligible Node matching Bot bindings and item `node_tags` (`linux`, `gpu`, etc.). Each execution Node fetches a bare mirror into its own state directory on demand and prepares an isolated `steve/<item>` worktree via `PrepareKind::RemoteGit`; if an optional initial checkout Node is offline, other eligible Nodes still execute the repository directly from `remote_url`.
+- **Directory-bound projects** (**Existing folder** / **Empty folder**): Bound strictly to `(Node, path)` on the Hub's Node or a paired remote Node with `"exec": true` in its `policy.json`. Directory browsing (`host.browse_dir`), inspection (`host.describe_dir`), setup (`host.project_setup_*`), and dynamic root persistence (`host.register_root` → `project-roots.json`) run over the Node link. Tracked items dispatch exclusively to that bound Node and wait visibly with offline diagnostics rather than silently falling back to another machine.
+
 ## Decisions (single entry)
 
 Every human action — reviews, approvals, agent questions, proposals, failures, and confirmations — lands in one place: **Decisions** (`#/inbox`, Chinese: **待我决定**).

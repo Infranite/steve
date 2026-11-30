@@ -477,6 +477,14 @@ impl Capabilities {
         self.has_feature(FEATURE_COLOCATED_HOST)
     }
 
+    pub fn supports_project_ops(&self) -> bool {
+        self.supports_colocated_host() || self.has_feature(FEATURE_REMOTE_PROJECT_OPS)
+    }
+
+    pub fn supports_remote_git_workspace(&self) -> bool {
+        self.has_feature(FEATURE_REMOTE_GIT_WORKSPACE)
+    }
+
     pub fn supports_resume_probe(&self) -> bool {
         self.has_feature(FEATURE_RESUME_PROBE)
     }
@@ -497,6 +505,13 @@ pub const FEATURE_SECRET_FILE: &str = "secret-file";
 /// `mcp.stdio_*`). Only `steve-node --local-node` sets this; remote Nodes never advertise or
 /// serve these methods.
 pub const FEATURE_COLOCATED_HOST: &str = "colocated-host-v1";
+/// The Node allows owner-authorized remote project directory browsing, inspection, root
+/// registration, and setup (`host.browse_dir`, `host.describe_dir`, `host.register_root`,
+/// `host.project_setup_*`), enabled when `exec` execution is permitted on the Node.
+pub const FEATURE_REMOTE_PROJECT_OPS: &str = "remote-project-ops-v1";
+/// The Node supports preparing isolated Git worktrees from a Node-local bare mirror of a Git
+/// remote URL (`PrepareKind::RemoteGit`).
+pub const FEATURE_REMOTE_GIT_WORKSPACE: &str = "remote-git-workspace-v1";
 /// The Node implements `history.resume_probe`.
 pub const FEATURE_RESUME_PROBE: &str = "resume-probe-v1";
 /// The Node has research job execution enabled (`JobKind::Research` on `job.start`).

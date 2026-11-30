@@ -103,6 +103,21 @@ fn compatible(
     None
 }
 
+fn project_node_ok(
+    workspace_matches: bool,
+    archived: bool,
+    portable_git: bool,
+    bound_node: Option<&str>,
+    path: &str,
+    node: &str,
+) -> bool {
+    workspace_matches
+        && !archived
+        && (portable_git
+            || (bound_node == Some(node)
+                && node_binding::root_id(std::path::Path::new(path)).is_some()))
+}
+
 /// Structural constraints shared by preflight and the binding transaction: authorization, the
 /// project's machine, the item's tag, and the Node the item's other sessions are bound to.
 fn node_blocker(
@@ -112,14 +127,20 @@ fn node_blocker(
     session: Option<&str>,
     node: &str,
 ) -> steve_store::Result<Option<Reason>> {
-    if node != "local" {
-        if !node_binding::node_takes(c, node, ws)? {
-            return Ok(Some(Reason::Unauthorized));
-        }
-        let project = bot_admin::project_attached(c, item, ws)?;
-        if project {
-            return Ok(Some(Reason::Project));
-        }
+    if node != "local" && !node_binding::node_takes(c, node, ws)? {
+        return Ok(Some(Reason::Unauthorized));
+    }
+    if let Some(p) = bot_admin::item_project(c, item, ws)?
+        && !project_node_ok(
+            p.workspace_id == ws,
+            p.archived,
+            p.is_portable_git(),
+            p.bound_node(),
+            &p.path,
+            node,
+        )
+    {
+        return Ok(Some(Reason::Project));
     }
     item_node_blocker(c, item, session, node)
 }
@@ -375,14 +396,27 @@ impl RoutedRuntime {
         if node != "local" && !self.store.read(|r| node_binding::node_takes(r, node, ws))? {
             return Ok(Some(Reason::Unauthorized));
         }
-        if project.is_some_and(|p| {
-            p.archived
-                || p.workspace_id != ws
-                || p.device_id != super::workspaces::HUB_DEVICE
-                || node != "local"
-                || node_binding::root_id(std::path::Path::new(&p.path)).is_none()
-        }) {
-            return Ok(Some(Reason::Project));
+        if let Some(p) = project {
+            if !project_node_ok(
+                p.workspace_id == ws,
+                p.archived,
+                p.is_portable_git(),
+                p.bound_node(),
+                &p.path,
+                node,
+            ) {
+                return Ok(Some(Reason::Project));
+            }
+            if node != "local"
+                && p.is_portable_git()
+                && p.checkout_node() != Some(node)
+                && let Some(id) = NodeId::new(node).ok()
+                && let Some(fleet) = self.fleet.as_ref()
+                && let Some(caps) = fleet.remote(&id).cached_capabilities()
+                && !caps.supports_remote_git_workspace()
+            {
+                return Ok(Some(Reason::Project));
+            }
         }
         let reason = self.report(node, choice, Some(mode)).0;
         // The Hub supervises its own Node. While its coordinator catches up, a binding is
@@ -598,15 +632,20 @@ impl RoutedRuntime {
                         .map_err(|_| Reason::Local)
                 })
             } else {
-                node_binding::scoped_remote_plan(&self.store, session, mode.as_deref())
-                    .ok_or(Reason::Project)
-                    .and_then(|plan| {
-                        NodeId::new((*node).clone())
-                            .ok()
-                            .and_then(|id| self.fleet.as_ref()?.start(&id))
-                            .map(|rt| (rt, plan))
-                            .ok_or(Reason::Offline)
-                    })
+                node_binding::scoped_remote_plan(
+                    &self.store,
+                    session,
+                    mode.as_deref(),
+                    node.as_str(),
+                )
+                .ok_or(Reason::Project)
+                .and_then(|plan| {
+                    NodeId::new((*node).clone())
+                        .ok()
+                        .and_then(|id| self.fleet.as_ref()?.start(&id))
+                        .map(|rt| (rt, plan))
+                        .ok_or(Reason::Offline)
+                })
             };
             let (rt, plan) = match planned {
                 Ok(p) => p,

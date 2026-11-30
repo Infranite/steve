@@ -34,3 +34,26 @@ export function projectNodes(nodes: RNode[]): { local: RNode | undefined; remote
   const each = [...new Map(nodes.map((x) => [x.node_id, x])).values()]
   return { local: each.find((x) => x.local), remote: each.filter((x) => !x.local && x.state !== "revoked") }
 }
+
+export type NodeOptionReason = "offline" | "execDisabled" | "paused" | "pending" | "upgradeOnly" | "unsupported"
+
+export function nodeOptionState(n: RNode): { selectable: boolean; reasonKey: NodeOptionReason | null } {
+  if (n.local) return n.linked ? { selectable: true, reasonKey: null } : { selectable: false, reasonKey: "offline" }
+  if (n.state === "pending") return { selectable: false, reasonKey: "pending" }
+  if (n.state === "paused") return { selectable: false, reasonKey: "paused" }
+  if (!n.linked) return { selectable: false, reasonKey: "offline" }
+  if (n.link_mode === "upgrade_only") return { selectable: false, reasonKey: "upgradeOnly" }
+  if (n.exec_allowed === false) return { selectable: false, reasonKey: "execDisabled" }
+  if (n.project_ops === false) return { selectable: false, reasonKey: "unsupported" }
+  return { selectable: true, reasonKey: null }
+}
+
+export function repoNameFromUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "").replace(/\.git$/i, "")
+  if (!trimmed) return ""
+  const afterScheme = trimmed.includes("://")
+    ? trimmed.slice(trimmed.indexOf("://") + 3).replace(/^[^/]*\/?/, "")
+    : trimmed
+  const seg = afterScheme.split(/[/:]/).filter(Boolean).pop() ?? ""
+  return seg.slice(0, 40)
+}

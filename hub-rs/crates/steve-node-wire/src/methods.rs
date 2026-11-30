@@ -114,6 +114,7 @@ rpc_table! {
     SCAN_PAGE = "scan.page": HubToNode Control Read false;
     HOST_BROWSE_DIR = "host.browse_dir": HubToNode Control Read false;
     HOST_DESCRIBE_DIR = "host.describe_dir": HubToNode Control Read false;
+    HOST_REGISTER_ROOT = "host.register_root": HubToNode Control Read false;
     HOST_PATH_CHECK = "host.path_check": HubToNode Control Read false;
     HOST_PROJECT_SETUP_PREVIEW = "host.project_setup_preview": HubToNode Control Read false;
     HOST_PROJECT_SETUP_START = "host.project_setup_start": HubToNode Control Command true;

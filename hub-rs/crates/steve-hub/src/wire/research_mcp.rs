@@ -1148,6 +1148,8 @@ mod tests {
                     worktree: true,
                     default_bot: None,
                     release: None,
+                    remote_url: None,
+                    default_branch: None,
                 },
             )
             .unwrap();

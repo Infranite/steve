@@ -2697,6 +2697,8 @@ mod tests {
             archived: false,
             created: 0,
             updated: 0,
+            remote_url: None,
+            default_branch: None,
         }
     }
     fn ctx() -> RouteCtx {

@@ -267,12 +267,21 @@ impl super::node_runtime::NodeDomain for HubHost {
         let Some(core) = self.core.get().cloned() else {
             return;
         };
-        // where a worktree the local Node made is on this machine (a remote Node's never is)
+        enum ResolvedDir {
+            Local(std::path::PathBuf),
+            Remote,
+        }
+        // Local Node worktrees have a filesystem path on this machine; remote Node worktrees live
+        // only on the remote host (still record branch readiness in Core).
         let dir = match &fact {
             WorkspaceFact::Prepared { view, .. } if view.branch.is_some() => {
-                match self.local_node.get().and_then(|n| n.local_dir(view)) {
-                    Some(d) => Some(d.path),
-                    None => return,
+                if view.workspace.node.as_str() == super::local_service::NODE_ID {
+                    match self.local_node.get().and_then(|n| n.local_dir(view)) {
+                        Some(d) => Some(ResolvedDir::Local(d.path)),
+                        None => return,
+                    }
+                } else {
+                    Some(ResolvedDir::Remote)
                 }
             }
             WorkspaceFact::Prepared { .. } => return,
@@ -281,8 +290,11 @@ impl super::node_runtime::NodeDomain for HubHost {
         let run = move || {
             let r = match fact {
                 WorkspaceFact::Prepared { session, view } => {
-                    let path = dir.unwrap_or_default();
-                    core.workspace_ready(&session, &path.to_string_lossy(), view.branch.as_deref())
+                    let path = match dir {
+                        Some(ResolvedDir::Local(p)) => p.to_string_lossy().into_owned(),
+                        Some(ResolvedDir::Remote) | None => String::new(),
+                    };
+                    core.workspace_ready(&session, &path, view.branch.as_deref())
                 }
                 WorkspaceFact::PrepareFailed { session, error } => {
                     let detail = error
@@ -680,22 +692,28 @@ impl steve_core::AgentRuntime for RoutedRuntime {
     fn makes_worktrees(&self) -> bool {
         self.node.is_some() && self.worktrees.is_some()
     }
-    /// Only the local Node makes worktrees; a remote one takes no item of a project.
+    /// True when the local Node's binding creates a worktree (`Worktree` or `RemoteGit`).
     fn would_make_workspace(&self, session_id: &str) -> bool {
         self.makes_worktrees()
-            && self
-                .local_binding(session_id)
-                .is_some_and(|b| matches!(b.prepare, steve_node_api::PrepareKind::Worktree { .. }))
+            && self.local_binding(session_id).is_some_and(|b| {
+                matches!(
+                    b.prepare,
+                    steve_node_api::PrepareKind::Worktree { .. }
+                        | steve_node_api::PrepareKind::RemoteGit { .. }
+                )
+            })
     }
     fn makes_workspace(&self, session_id: &str) -> bool {
-        let Some(n) = &self.node else { return false };
+        let Some(n) = self.node_for(session_id) else {
+            return false;
+        };
         n.makes_workspace(session_id).unwrap_or_else(|e| {
             tracing::error!("workspace of {session_id}: {e}");
             false
         })
     }
     fn tidy(&self, session_id: &str, keep_branch: bool) -> steve_core::Result<bool> {
-        let Some(n) = &self.node else {
+        let Some(n) = self.node_for(session_id) else {
             return Ok(false);
         };
         Ok(n.tidy_session_workspace(session_id, keep_branch)?)
@@ -931,11 +949,9 @@ impl steve_core::AgentRuntime for RoutedRuntime {
             .is_some_and(|n| n.is_uncertain(session_id))
     }
     fn cwd_usable(&self, session_id: &str, cwd: &str) -> bool {
-        if cwd.is_empty() {
-            return false;
-        }
         // Only check colocated local Node paths; remote Nodes verify workspace usability on
-        // open/turn without stalling the Core lock on WAN RTT.
+        // open/turn without stalling the Core lock on WAN RTT, and portable Git sessions do not
+        // track a local `cwd`.
         if let Some(node) = node_of(&self.store, session_id).filter(|n| !n.is_empty())
             && node != super::local_service::NODE_ID
         {
@@ -946,6 +962,9 @@ impl steve_core::AgentRuntime for RoutedRuntime {
             .is_some_and(|n| n.pending_workspace_prepare(session_id).unwrap_or(false))
         {
             return true;
+        }
+        if cwd.is_empty() {
+            return false;
         }
         // Never block Core's lock/transaction on a Node RPC: read the bounded TTL cache populated
         // asynchronously by `prefetch_cwd_usable` / `prefetch_queued_cwds`, and on a cold miss

@@ -511,6 +511,8 @@ async fn serve_with(
     let node_id = NodeId::new(p.node_id.clone()).map_err(|_| anyhow!("bad node id"))?;
     let server = if colocated {
         NodeServer::colocated(Arc::new(node.clone()))
+    } else if node.allows_project_ops() {
+        NodeServer::with_project_ops(Arc::new(node.clone()))
     } else {
         NodeServer::new(Arc::new(node.clone()))
     };

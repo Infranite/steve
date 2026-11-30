@@ -129,16 +129,60 @@ pub fn set_default(w: &mut W<'_>, ws: &str, team: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-pub fn project_attached(r: &mut impl Read, item: &str, ws: &str) -> Result<bool> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemProject {
+    pub workspace_id: String,
+    pub device_id: String,
+    pub path: String,
+    pub archived: bool,
+    pub remote_url: Option<String>,
+}
+
+impl ItemProject {
+    pub fn is_portable_git(&self) -> bool {
+        self.remote_url.as_deref().is_some_and(|u| !u.is_empty())
+    }
+
+    pub fn bound_node(&self) -> Option<&str> {
+        crate::types::project_bound_node(&self.device_id, self.remote_url.as_deref())
+    }
+}
+
+pub fn item_project(r: &mut impl Read, item: &str, ws: &str) -> Result<Option<ItemProject>> {
+    let project_id: Option<String> = r
+        .one(
+            Query::select()
+                .column("project_id")
+                .from("items")
+                .and_where(Expr::col("id").eq(item))
+                .and_where(Expr::col("workspace_id").eq(ws)),
+            |row| row.get(0),
+        )?
+        .ok_or(crate::StoreError::NotFound("Item"))?;
+    let Some(pid) = project_id.filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
     r.one(
         Query::select()
-            .expr(Expr::col("project_id").is_not_null())
-            .from("items")
-            .and_where(Expr::col("id").eq(item))
-            .and_where(Expr::col("workspace_id").eq(ws)),
-        |row| row.get(0),
-    )?
-    .ok_or(crate::StoreError::NotFound("Item"))
+            .columns([
+                "workspace_id",
+                "device_id",
+                "path",
+                "archived",
+                "remote_url",
+            ])
+            .from("projects")
+            .and_where(Expr::col("id").eq(&pid)),
+        |row| {
+            Ok(ItemProject {
+                workspace_id: row.get(0)?,
+                device_id: row.get(1)?,
+                path: row.get(2)?,
+                archived: row.get::<i64>(3)? != 0,
+                remote_url: row.get(4)?,
+            })
+        },
+    )
 }
 
 pub fn wrong_node(

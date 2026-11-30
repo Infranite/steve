@@ -498,11 +498,14 @@ fn hub_dir(path: &str) -> Option<At> {
     }))
 }
 
-/// A directory on a remote device, as `<root id>/<rel>` (its owner names its roots; an absolute
-/// path means nothing there).
+/// A directory on a remote device: registered project directories keep their canonical absolute
+/// path (`host_root_id`); explicit relative root selections keep `<root id>/<rel>`.
 fn remote_dir(path: &str) -> Option<At> {
-    if path.starts_with('/') {
+    if path.is_empty() {
         return None;
+    }
+    if path.starts_with('/') {
+        return hub_dir(path);
     }
     let (root, rel) = path.split_once('/').unwrap_or((path, ""));
     Some(At::Root(RootPath {
@@ -526,7 +529,7 @@ fn dir_on(device: String, path: &str) -> Found {
 fn project_in(c: &mut impl Read, id: &str) -> Result<Found, StoreError> {
     Ok(match placements::project(c, id)? {
         None => Found::Missing,
-        Some(p) if p.archived => Found::Nowhere,
+        Some(p) if p.archived || p.path.is_empty() || p.device.is_empty() => Found::Nowhere,
         Some(p) => dir_on(p.device, &p.path),
     })
 }

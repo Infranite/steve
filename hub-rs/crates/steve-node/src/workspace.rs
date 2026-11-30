@@ -827,6 +827,211 @@ pub(crate) fn add_worktree_above(
     add_worktree(commands, repo, path, &actual_branch, base)
 }
 
+/// Timeout for cloning or fetching a bare remote mirror for portable Git workspaces.
+const REMOTE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn remote_git_env(remote: &str) -> [(&'static str, &'static str); 6] {
+    let allow = if crate::git::forbid_real_hosts() && steve_node_api::git_remote_is_loopback(remote)
+    {
+        "https:ssh:http"
+    } else {
+        "https:ssh"
+    };
+    [
+        ("GIT_ALLOW_PROTOCOL", allow),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ASKPASS", ""),
+        ("SSH_ASKPASS_REQUIRE", "never"),
+        ("LC_ALL", "C"),
+        ("GIT_LFS_SKIP_SMUDGE", "1"),
+    ]
+}
+
+fn run_remote_git(
+    commands: &Commands,
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> ApiResult<String> {
+    let r = commands
+        .write_with(dir, args, env, REMOTE_GIT_TIMEOUT)
+        .map_err(|e| Error::new(Code::Internal, format!("git remote: {}", String::from(e))))?;
+    match r.code {
+        Some(0) => Ok(String::from_utf8_lossy(&r.stdout).trim().to_string()),
+        Some(_) => Err(Error::new(
+            Code::Invalid,
+            if r.stderr.is_empty() {
+                "git remote operation failed".into()
+            } else {
+                r.stderr
+            },
+        )),
+        None => Err(Error::new(
+            Code::Unavailable,
+            "git remote operation timed out",
+        )),
+    }
+}
+
+/// Ensure a bare mirror for `remote` exists at `mirror` and is up to date, then create (or adopt)
+/// the isolated item worktree at `worktree_path` on `branch`.
+pub(crate) fn ensure_remote_mirror(
+    commands: &Commands,
+    mirror: &Path,
+    remote: &str,
+    worktree_path: &Path,
+    branch: &str,
+    base: Option<&str>,
+    floor: Option<(u64, FreeBytes)>,
+) -> ApiResult<String> {
+    if crate::git::forbid_real_hosts() && !crate::git::target_allowed(true, remote) {
+        return Err(Error::new(
+            Code::Forbidden,
+            "remote host forbidden by STEVE_FORBID_REAL_HOSTS",
+        ));
+    }
+    if let Some((min_bytes, ref free)) = floor
+        && !worktree_path.exists()
+        && let Some(bytes) = free()
+        && bytes < min_bytes
+    {
+        return Err(Error::new(
+            Code::Exhausted,
+            format!("disk low: {bytes} bytes free, the floor is {min_bytes}"),
+        ));
+    }
+    let env = remote_git_env(remote);
+    if !mirror.join("HEAD").exists() {
+        let parent = mirror
+            .parent()
+            .ok_or_else(|| Error::new(Code::Internal, "invalid mirror path"))?;
+        std::fs::create_dir_all(parent).map_err(|e| Error::new(Code::Internal, e.to_string()))?;
+        let tmp = parent.join(format!(".mirror-tmp-{}", commands.op.as_str()));
+        if tmp.exists() {
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+        let tmp_str = tmp.to_string_lossy().into_owned();
+        let clone_res = (|| -> ApiResult<()> {
+            run_remote_git(
+                commands,
+                parent,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "http.followRedirects=false",
+                    "clone",
+                    "--bare",
+                    "--no-recurse-submodules",
+                    "--template=",
+                    "--",
+                    remote,
+                    &tmp_str,
+                ],
+                &env,
+            )?;
+            run_remote_git(
+                commands,
+                &tmp,
+                &[
+                    "config",
+                    "remote.origin.fetch",
+                    "+refs/heads/*:refs/remotes/origin/*",
+                ],
+                &env,
+            )?;
+            run_remote_git(
+                commands,
+                &tmp,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "http.followRedirects=false",
+                    "fetch",
+                    "--prune",
+                    "origin",
+                    "+refs/heads/*:refs/remotes/origin/*",
+                ],
+                &env,
+            )?;
+            if !mirror.join("HEAD").exists() {
+                if mirror.exists() {
+                    let _ = std::fs::remove_dir_all(mirror);
+                }
+                std::fs::rename(&tmp, mirror)
+                    .map_err(|e| Error::new(Code::Internal, format!("publish mirror: {e}")))?;
+            } else {
+                let _ = std::fs::remove_dir_all(&tmp);
+            }
+            Ok(())
+        })();
+        if let Err(e) = clone_res {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+    } else {
+        run_remote_git(
+            commands,
+            mirror,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "http.followRedirects=false",
+                "fetch",
+                "--prune",
+                "origin",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+            &env,
+        )?;
+    }
+
+    let start_ref = if let Some(b) = base.filter(|b| !b.is_empty()) {
+        let remote_ref = format!("refs/remotes/origin/{b}");
+        let local_ref = format!("refs/heads/{b}");
+        if commands
+            .git(mirror, &["rev-parse", "--verify", "--quiet", &remote_ref])
+            .is_ok()
+        {
+            remote_ref
+        } else if commands
+            .git(mirror, &["rev-parse", "--verify", "--quiet", &local_ref])
+            .is_ok()
+        {
+            local_ref
+        } else {
+            return Err(Error::new(Code::Invalid, format!("branch not found: {b}")));
+        }
+    } else if let Ok(head_ref) = commands.git(mirror, &["symbolic-ref", "HEAD"]) {
+        if let Some(def) = head_ref.strip_prefix("refs/heads/") {
+            let remote_ref = format!("refs/remotes/origin/{def}");
+            if commands
+                .git(mirror, &["rev-parse", "--verify", "--quiet", &remote_ref])
+                .is_ok()
+            {
+                remote_ref
+            } else {
+                head_ref
+            }
+        } else {
+            head_ref
+        }
+    } else {
+        "HEAD".to_string()
+    };
+
+    add_worktree_above(
+        commands,
+        mirror,
+        worktree_path,
+        branch,
+        Some(&start_ref),
+        floor,
+    )
+}
+
 /// `path` is a worktree of `repo` with `branch` checked out.
 pub(crate) fn check_worktree(
     commands: &Commands,
@@ -883,7 +1088,7 @@ pub(crate) fn remove(
             }
             Ok(None)
         }
-        PrepareKind::Worktree { .. } => {
+        PrepareKind::Worktree { .. } | PrepareKind::RemoteGit { .. } => {
             let repo = repo.ok_or("no repository")?;
             if path.exists() {
                 commands.git(repo, &["worktree", "remove", &path.to_string_lossy()])?;

@@ -159,7 +159,7 @@ pub fn roots(r: &mut impl Read) -> Result<(Vec<String>, Vec<String>)> {
          UNION SELECT s.cwd FROM sessions s LEFT JOIN items i ON i.id=s.item_id LEFT JOIN projects p ON p.id=i.project_id
           WHERE s.status<>'ended' AND s.readonly=0 AND s.source='Steve' AND s.device_id='hub' AND (p.id IS NULL OR p.archived=0)
          UNION SELECT i.cwd FROM items i LEFT JOIN projects p ON p.id=i.project_id
-          WHERE i.cwd IS NOT NULL AND (p.id IS NULL OR p.archived=0)",
+          WHERE i.cwd IS NOT NULL AND i.cwd <> '' AND (p.id IS NULL OR (p.archived=0 AND p.device_id='hub'))",
         &Values(vec![]),
         &mut |row| { rw.push(row.get(0)?); Ok(()) },
     )?;

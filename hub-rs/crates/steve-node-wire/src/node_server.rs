@@ -15,26 +15,43 @@ use crate::methods::*;
 
 pub struct NodeServer<N: Node + ?Sized> {
     node: Arc<N>,
-    /// True only for the colocated `--local-node` transport; remote Nodes refuse all host,
-    /// disk-housekeeping, project-setup, and stdio-MCP RPCs before decoding or dispatching.
+    /// True only for the colocated `--local-node` transport; remote Nodes refuse colocated-only
+    /// host (`path_check`), disk-housekeeping, and stdio-MCP RPCs before decoding or dispatching.
     allow_host_ops: bool,
+    /// True when the Node allows owner-authorized project directory browsing, inspection, root
+    /// registration, and setup (`host.browse_dir`, `host.describe_dir`, `host.register_root`,
+    /// `host.project_setup_*`), enabled for colocated `--local-node` and remote Nodes with
+    /// execution enabled (`policy.json` `exec: true`).
+    allow_project_ops: bool,
 }
 
 impl<N: Node + ?Sized> NodeServer<N> {
-    /// Server for a remote paired Node: refuses colocated host/disk/MCP RPCs.
+    /// Server for a remote paired Node with `exec` disabled: refuses all host, project, disk, and MCP RPCs.
     pub fn new(node: Arc<N>) -> Arc<Self> {
         Arc::new(NodeServer {
             node,
             allow_host_ops: false,
+            allow_project_ops: false,
         })
     }
 
-    /// Server for the Hub's colocated `--local-node`: allows host/disk/MCP RPCs to reach the
-    /// Node (which still enforces its own opt-in, ceiling, and sandbox checks).
+    /// Server for a remote paired Node with `exec` enabled: allows owner project ops while still
+    /// refusing colocated-only `path_check`, disk-housekeeping, and stdio-MCP RPCs.
+    pub fn with_project_ops(node: Arc<N>) -> Arc<Self> {
+        Arc::new(NodeServer {
+            node,
+            allow_host_ops: false,
+            allow_project_ops: true,
+        })
+    }
+
+    /// Server for the Hub's colocated `--local-node`: allows host/disk/MCP and project RPCs to
+    /// reach the Node (which still enforces its own opt-in, ceiling, and sandbox checks).
     pub fn colocated(node: Arc<N>) -> Arc<Self> {
         Arc::new(NodeServer {
             node,
             allow_host_ops: true,
+            allow_project_ops: true,
         })
     }
 
@@ -51,6 +68,22 @@ impl<N: Node + ?Sized> NodeServer<N> {
         Err(Error::new(
             Code::Forbidden,
             "host operations are disabled on remote nodes",
+        ))
+    }
+
+    fn require_project_ops(&self, method: &str) -> ApiResult<()> {
+        if self.allow_host_ops || self.allow_project_ops {
+            return Ok(());
+        }
+        metrics::counter!(
+            "steve_security_refusals_total",
+            "boundary" => "node_server",
+            "method" => method.to_owned()
+        )
+        .increment(1);
+        Err(Error::new(
+            Code::Forbidden,
+            "project operations require exec permission on this node",
         ))
     }
 }
@@ -107,27 +140,31 @@ impl<N: Node + ?Sized + 'static> Handler for NodeServer<N> {
                 en(&n.scan_page(a.operation, a.page).await?)
             }
             HOST_BROWSE_DIR => {
-                self.require_host_ops(method)?;
+                self.require_project_ops(method)?;
                 en(&n.browse_dir(de(p)?).await?)
             }
             HOST_DESCRIBE_DIR => {
-                self.require_host_ops(method)?;
+                self.require_project_ops(method)?;
                 en(&n.describe_dir(de(p)?).await?)
+            }
+            HOST_REGISTER_ROOT => {
+                self.require_project_ops(method)?;
+                en(&n.register_root(de(p)?).await?)
             }
             HOST_PATH_CHECK => {
                 self.require_host_ops(method)?;
                 en(&n.path_check(de(p)?).await?)
             }
             HOST_PROJECT_SETUP_PREVIEW => {
-                self.require_host_ops(method)?;
+                self.require_project_ops(method)?;
                 en(&n.project_setup_preview(de(p)?).await?)
             }
             HOST_PROJECT_SETUP_START => {
-                self.require_host_ops(method)?;
+                self.require_project_ops(method)?;
                 en(&n.project_setup_start(de(p)?).await?)
             }
             HOST_PROJECT_SETUP_STATUS => {
-                self.require_host_ops(method)?;
+                self.require_project_ops(method)?;
                 en(&n.project_setup_status(de(p)?).await?)
             }
             WORKSPACE_DISK_INSPECT => {

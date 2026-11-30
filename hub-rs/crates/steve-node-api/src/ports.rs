@@ -122,11 +122,18 @@ pub trait WorkspaceExecutor: Send + Sync {
             "host directory browsing unsupported",
         ))
     }
-    /// Inspect a directory on the colocated Node (existence, git status, top-level files, READMEs).
+    /// Inspect a directory on the target Node (existence, git status, top-level files, READMEs).
     async fn describe_dir(&self, _q: DescribeDirRequest) -> ApiResult<DescribeDirResponse> {
         Err(Error::new(
             Code::Unsupported,
             "host directory inspection unsupported",
+        ))
+    }
+    /// Register an existing project directory as a persistent read-write root on this Node.
+    async fn register_root(&self, _q: RegisterRootRequest) -> ApiResult<RegisterRootResponse> {
+        Err(Error::new(
+            Code::Unsupported,
+            "host project root registration unsupported",
         ))
     }
     /// Canonicalize and check whether a path is a directory on the colocated Node.

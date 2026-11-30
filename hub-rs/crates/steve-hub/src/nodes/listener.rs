@@ -426,10 +426,11 @@ async fn learn_capabilities(
     let generation = conn.generation();
     match tokio::time::timeout(CAPABILITIES_PROBE_TIMEOUT, remote.probe(false)).await {
         Ok(Ok(_)) => {
-            if node.as_str() == crate::wire::local_service::NODE_ID
-                && svc.registry.current(node.as_str()) == Some(generation)
-            {
-                svc.local_status.wake();
+            if svc.registry.current(node.as_str()) == Some(generation) {
+                super::tell(&svc.store, node.as_str()).await;
+                if node.as_str() == crate::wire::local_service::NODE_ID {
+                    svc.local_status.wake();
+                }
             }
         }
         Ok(Err(e)) => {

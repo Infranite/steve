@@ -542,50 +542,7 @@ pub struct Remote(String);
 
 impl Remote {
     pub fn new(raw: String) -> Result<Self, SetupError> {
-        // No userinfo for HTTPS, no password for SSH, no URL token parameters. SSH usernames
-        // are routing information, not credentials. Keep Git's SCP syntax for SSH aliases.
-        if raw.is_empty()
-            || raw.starts_with('-')
-            || raw.contains(['\\', '?', '#'])
-            || raw.chars().any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(SetupError::Remote);
-        }
-        let atom = |s: &str| {
-            !s.starts_with('-')
-                && !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-        };
-        let valid = if let Some((scheme, rest)) = raw.split_once("://") {
-            let authority = rest.split('/').next().unwrap_or_default();
-            !authority.is_empty()
-                && url::Url::parse(&raw).is_ok_and(|u| {
-                    u.has_host()
-                        && u.path().len() > 1
-                        && match scheme {
-                            "https" => !authority.contains('@'),
-                            "ssh" => {
-                                u.password().is_none()
-                                    && !authority.starts_with('@')
-                                    && (u.username().is_empty() || atom(u.username()))
-                                    && u.host_str().is_some_and(|h| !h.starts_with('-'))
-                            }
-                            _ => false,
-                        }
-                })
-        } else {
-            raw.split_once(':').is_some_and(|(addr, path)| {
-                !path.is_empty()
-                    && !path.starts_with(':')
-                    && !path.contains('@')
-                    && match addr.split_once('@') {
-                        Some((user, host)) => atom(user) && atom(host),
-                        None => atom(addr),
-                    }
-            })
-        };
-        valid.then_some(Self(raw)).ok_or(SetupError::Remote)
+        steve_node_api::validate_git_remote(&raw, crate::git::forbid_real_hosts()).map(Self)
     }
 }
 
@@ -593,24 +550,7 @@ pub struct Branch(String);
 
 impl Branch {
     pub fn new(raw: String) -> Result<Self, SetupError> {
-        // A literal branch name, not a revision, option, tag, or wildcard.
-        if raw.is_empty()
-            || raw.starts_with('-')
-            || raw == "HEAD"
-            || raw.len() > 255
-            || raw.contains("..")
-            || raw.contains("@{")
-            || raw.ends_with('.')
-            || raw
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c))
-            || raw
-                .split('/')
-                .any(|p| p.is_empty() || p.starts_with('.') || p.ends_with(".lock"))
-        {
-            return Err(SetupError::Branch);
-        }
-        Ok(Self(raw))
+        steve_node_api::validate_git_branch(&raw).map(Self)
     }
 }
 
@@ -674,6 +614,9 @@ impl Staging {
         branch: Option<Branch>,
         progress: impl FnMut(&'static str, u8),
     ) -> Result<(), SetupError> {
+        if crate::git::forbid_real_hosts() && !crate::git::target_allowed(true, &remote.0) {
+            return Err(SetupError::Network);
+        }
         let mut cmd = self.clone_command(&remote, branch.as_ref());
         let mut child = cmd.spawn().map_err(|_| SetupError::Git)?;
         let mut group = CloneGroup(child.id());
@@ -730,7 +673,16 @@ impl Staging {
             .env("GIT_DIR", self.tmp.path().join("unused-git-dir"))
             .env("GIT_CONFIG_PARAMETERS", "")
             .env("GIT_CONFIG_COUNT", "0")
-            .env("GIT_ALLOW_PROTOCOL", "https:ssh")
+            .env(
+                "GIT_ALLOW_PROTOCOL",
+                if crate::git::forbid_real_hosts()
+                    && steve_node_api::git_remote_is_loopback(&remote.0)
+                {
+                    "https:ssh:http"
+                } else {
+                    "https:ssh"
+                },
+            )
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "")
             .env("SSH_ASKPASS_REQUIRE", "never")

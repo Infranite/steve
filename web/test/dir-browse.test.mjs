@@ -81,3 +81,25 @@ test("the Hub's own Node is apart from the others, each listed once and a revoke
   assert.deepEqual(remote.map((x) => x.node_id), ["nod_a", "nod_c"])
   assert.deepEqual(m.projectNodes([]), { local: undefined, remote: [] })
 })
+
+test("nodeOptionState classifies selectable vs disabled reasons consistently", () => {
+  const node = (more = {}) => ({ node_id: "n1", name: "N1", fingerprint: "", state: "active", linked: true, local: false, exec_allowed: true, project_ops: true, ...more })
+  assert.deepEqual(m.nodeOptionState(node({ local: true })), { selectable: true, reasonKey: null })
+  assert.deepEqual(m.nodeOptionState(node({ local: true, linked: false })), { selectable: false, reasonKey: "offline" })
+  assert.deepEqual(m.nodeOptionState(node()), { selectable: true, reasonKey: null })
+  assert.deepEqual(m.nodeOptionState(node({ state: "pending" })), { selectable: false, reasonKey: "pending" })
+  assert.deepEqual(m.nodeOptionState(node({ state: "paused" })), { selectable: false, reasonKey: "paused" })
+  assert.deepEqual(m.nodeOptionState(node({ linked: false })), { selectable: false, reasonKey: "offline" })
+  assert.deepEqual(m.nodeOptionState(node({ link_mode: "upgrade_only" })), { selectable: false, reasonKey: "upgradeOnly" })
+  assert.deepEqual(m.nodeOptionState(node({ exec_allowed: false })), { selectable: false, reasonKey: "execDisabled" })
+  assert.deepEqual(m.nodeOptionState(node({ project_ops: false })), { selectable: false, reasonKey: "unsupported" })
+})
+
+test("repoNameFromUrl derives repository names from HTTPS and SSH URLs", () => {
+  assert.equal(m.repoNameFromUrl("https://github.com/Infranite/steve.git"), "steve")
+  assert.equal(m.repoNameFromUrl("https://github.com/Infranite/steve/"), "steve")
+  assert.equal(m.repoNameFromUrl("git@github.com:Infranite/steve-ui.git"), "steve-ui")
+  assert.equal(m.repoNameFromUrl("http://127.0.0.1:8080/app-one.git"), "app-one")
+  assert.equal(m.repoNameFromUrl("https://github.com"), "")
+  assert.equal(m.repoNameFromUrl(""), "")
+})

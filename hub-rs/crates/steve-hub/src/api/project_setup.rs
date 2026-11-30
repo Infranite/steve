@@ -1,9 +1,8 @@
-//! Preview and provision a project directory on the colocated Node via `steve-node-api` RPCs.
-//! Unlike registering an existing directory, setup creates something on the host and is limited
-//! to the instance owner. The Hub never touches the host filesystem or runs `git clone` directly.
+//! Preview and provision a project directory on the target Node (Hub or remote) via
+//! `steve-node-api` RPCs, or register a portable Git repository directly without an initial clone.
+//! The Hub never touches project directories on disk or runs `git clone` directly.
 
 use std::convert::Infallible;
-use std::sync::Arc;
 use std::time::Duration;
 
 use axum::response::{
@@ -11,21 +10,25 @@ use axum::response::{
     sse::{Event, KeepAlive},
 };
 use axum::{Extension, body::Bytes, extract::State};
+use futures::stream;
 use serde_json::{Value, json};
 use steve_node_api as na;
 use tokio::sync::mpsc;
 
-use super::projects::{Registration, already_project, offline, on_builtin_node, require_fs_owner};
+use super::projects::{
+    Registration, already_project, offline, remote_exists, require_fs_owner, resolve_project_node,
+};
 use super::{ApiResult, AppState, Ctx, check_len, json_body, ok};
 use crate::error::ApiError;
 
-/// How often the Hub polls the colocated Node for `git clone` progress while streaming SSE.
+/// How often the Hub polls the target Node for `git clone` progress while streaming SSE.
 const SETUP_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(serde::Deserialize)]
 struct PreviewBody {
     parent: String,
     directory: String,
+    #[serde(default)]
     node: Option<String>,
 }
 
@@ -33,12 +36,18 @@ struct PreviewBody {
 struct SetupBody {
     #[serde(flatten)]
     registration: Registration,
+    #[serde(default)]
     node: Option<String>,
-    parent: String,
-    directory: String,
-    preview: String,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    directory: Option<String>,
+    #[serde(default)]
+    preview: Option<String>,
     mode: String,
+    #[serde(default)]
     remote: Option<String>,
+    #[serde(default)]
     branch: Option<String>,
 }
 
@@ -70,6 +79,7 @@ fn node_rpc_error(e: na::Error) -> ApiError {
     }
     match e.code {
         na::Code::Unavailable => offline(),
+        na::Code::Forbidden => ApiError::Json(403, e.safe_detail),
         na::Code::Busy => ApiError::Json(503, steve_i18n::t!("hub.project.setup_busy")),
         na::Code::Conflict => {
             ApiError::Json(409, steve_i18n::t!("hub.project.setup_preview_changed"))
@@ -79,17 +89,11 @@ fn node_rpc_error(e: na::Error) -> ApiError {
     }
 }
 
-fn local_node(st: &AppState) -> Result<Arc<dyn na::Node>, ApiError> {
-    st.workspaces
-        .as_ref()
-        .and_then(|ws| ws.local_node())
-        .ok_or_else(offline)
-}
-
 async fn setup_target(
     st: &AppState,
     c: &Ctx,
     node: &dyn na::Node,
+    device_id: &str,
     parent: String,
     directory: String,
 ) -> Result<String, ApiError> {
@@ -101,9 +105,9 @@ async fn setup_target(
         na::ProjectSetupPreview::Ready { path } => path,
         na::ProjectSetupPreview::Failed { error } => return Err(setup_error(error)),
     };
-    let (lookup, ws) = (target.clone(), c.ws.clone());
+    let (lookup, dev, ws) = (target.clone(), device_id.to_string(), c.ws.clone());
     if st
-        .read(move |r| Ok(r.project_by_path(&ws, &lookup)?.is_some()))
+        .read(move |r| Ok(r.project_by_device_path(&ws, &dev, &lookup)?.is_some()))
         .await?
     {
         return Err(already_project());
@@ -128,9 +132,16 @@ pub async fn setup_preview(
     if !bad.is_empty() {
         return Err(ApiError::Invalid(bad));
     }
-    on_builtin_node(req.node.as_deref())?;
-    let node = local_node(&st)?;
-    let path = setup_target(&st, &c, node.as_ref(), req.parent, req.directory).await?;
+    let target = resolve_project_node(&st, &c, req.node.as_deref()).await?;
+    let path = setup_target(
+        &st,
+        &c,
+        target.node.as_ref(),
+        &target.device_id,
+        req.parent,
+        req.directory,
+    )
+    .await?;
     ok(json!({ "path": path }))
 }
 
@@ -143,32 +154,6 @@ pub async fn setup(
     let req: SetupBody = json_body(&b)?;
     let mut bad = Vec::new();
     req.registration.check(&mut bad);
-    if !check_len(&req.parent, 1, 4096) {
-        bad.push("parent".into());
-    }
-    if !check_len(&req.directory, 1, 255) {
-        bad.push("directory".into());
-    }
-    if !check_len(&req.preview, 1, 8192) {
-        bad.push("preview".into());
-    }
-    if req
-        .remote
-        .as_deref()
-        .is_some_and(|r| !check_len(r, 1, 4096))
-    {
-        bad.push("remote".into());
-    }
-    if req
-        .branch
-        .as_deref()
-        .is_some_and(|br| !check_len(br, 0, 255))
-    {
-        bad.push("branch".into());
-    }
-    if !bad.is_empty() {
-        return Err(ApiError::Invalid(bad));
-    }
     let SetupBody {
         registration,
         node: node_arg,
@@ -179,11 +164,56 @@ pub async fn setup(
         remote,
         branch,
     } = req;
-    let branch = branch.filter(|b| !b.is_empty());
-    on_builtin_node(node_arg.as_deref())?;
-    let setup_mode = match (mode.as_str(), remote, branch) {
-        ("empty", None, None) => na::ProjectSetupMode::Empty,
-        ("clone", Some(remote), branch) => na::ProjectSetupMode::Clone { remote, branch },
+    let branch = branch
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty());
+    let node_trimmed = node_arg.as_deref().map(str::trim);
+    let portable_no_node =
+        mode == "clone" && matches!(node_trimmed, None | Some("") | Some("none"));
+
+    if !portable_no_node {
+        if node_trimmed == Some("none") {
+            bad.push("node".into());
+        }
+        if !parent.as_deref().is_some_and(|p| check_len(p, 1, 4096)) {
+            bad.push("parent".into());
+        }
+        if !directory.as_deref().is_some_and(|d| check_len(d, 1, 255)) {
+            bad.push("directory".into());
+        }
+        if !preview.as_deref().is_some_and(|p| check_len(p, 1, 8192)) {
+            bad.push("preview".into());
+        }
+    }
+    if remote.as_deref().is_some_and(|r| !check_len(r, 1, 4096)) {
+        bad.push("remote".into());
+    }
+    if branch.as_deref().is_some_and(|br| !check_len(br, 1, 255)) {
+        bad.push("branch".into());
+    }
+    if !bad.is_empty() {
+        return Err(ApiError::Invalid(bad));
+    }
+
+    let (git, canonical_remote, validated_branch) = match (mode.as_str(), remote) {
+        ("empty", None) if branch.is_none() => (false, None, None),
+        ("clone", Some(raw_remote)) => {
+            let valid_remote =
+                na::validate_git_remote(&raw_remote, steve_modules::net::forbid_real_hosts())
+                    .map_err(setup_error)?;
+            let valid_branch = branch
+                .map(|b| na::validate_git_branch(&b))
+                .transpose()
+                .map_err(setup_error)?;
+            let (ws, lookup) = (c.ws.clone(), valid_remote.clone());
+            if st
+                .read(move |r| Ok(r.project_by_remote(&ws, &lookup)?.is_some()))
+                .await?
+            {
+                return Err(remote_exists());
+            }
+            (true, Some(valid_remote), valid_branch)
+        }
         _ => {
             return Err(ApiError::Invalid(vec![
                 "mode".into(),
@@ -192,17 +222,65 @@ pub async fn setup(
             ]));
         }
     };
-    let git = matches!(setup_mode, na::ProjectSetupMode::Clone { .. });
+
     registration.validate(&st, &c).await?;
-    let node = local_node(&st)?;
-    let target = setup_target(&st, &c, node.as_ref(), parent.clone(), directory.clone()).await?;
-    if target != preview {
+
+    if portable_no_node {
+        let project = registration
+            .save(
+                &st,
+                c,
+                String::new(),
+                String::new(),
+                true,
+                canonical_remote,
+                validated_branch,
+            )
+            .await?;
+        metrics::counter!(
+            "steve_project_register_total",
+            "mode" => "clone",
+            "target" => "portable",
+            "outcome" => "ok"
+        )
+        .increment(1);
+        let events = stream::once(async move {
+            Ok::<_, Infallible>(Event::default().data(json!({ "project": project }).to_string()))
+        });
+        return Ok((
+            [("x-accel-buffering", "no")],
+            Sse::new(events).keep_alive(KeepAlive::default()),
+        )
+            .into_response());
+    }
+
+    let parent = parent.expect("validated above");
+    let directory = directory.expect("validated above");
+    let preview = preview.expect("validated above");
+    let target = resolve_project_node(&st, &c, node_arg.as_deref()).await?;
+    let resolved_target = setup_target(
+        &st,
+        &c,
+        target.node.as_ref(),
+        &target.device_id,
+        parent.clone(),
+        directory.clone(),
+    )
+    .await?;
+    if resolved_target != preview {
         return Err(ApiError::Json(
             409,
             steve_i18n::t!("hub.project.setup_preview_changed"),
         ));
     }
 
+    let setup_mode = match canonical_remote.clone() {
+        Some(remote) => na::ProjectSetupMode::Clone {
+            remote,
+            branch: validated_branch.clone(),
+        },
+        None => na::ProjectSetupMode::Empty,
+    };
     let now = steve_store::now();
     let op = na::OperationId::new(format!("op_setup_{}", uuid::Uuid::new_v4().simple()))
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -218,7 +296,8 @@ pub async fn setup(
             mode: setup_mode,
         },
     };
-    let initial = node
+    let initial = target
+        .node
         .project_setup_start(cmd)
         .await
         .map_err(node_rpc_error)?;
@@ -226,13 +305,15 @@ pub async fn setup(
     // A lost client connection isn't a rollback signal. In particular it must not interrupt the
     // transition from a complete directory to a registered project.
     let (tx, rx) = mpsc::channel::<Value>(32);
+    let mode_label = if git { "clone" } else { "empty" };
+    let target_label = if target.is_local { "hub" } else { "remote" };
     tokio::spawn(steve_i18n::bind(async move {
         let mut status = initial;
         let mut last_event: Option<(String, Option<u8>)> = None;
         let final_result: Result<String, ApiError> = loop {
             if status.is_terminal() {
                 if status.phase == "done" {
-                    break Ok(status.path.unwrap_or(target));
+                    break Ok(status.path.unwrap_or(resolved_target));
                 }
                 let err = status
                     .error
@@ -252,26 +333,89 @@ pub async fn setup(
                 }
             }
             tokio::time::sleep(SETUP_POLL_INTERVAL).await;
-            match node.project_setup_status(op.clone()).await {
+            match target.node.project_setup_status(op.clone()).await {
                 Ok(next) => status = next,
                 Err(e) => break Err(node_rpc_error(e)),
             }
         };
         let result = match final_result {
-            Err(e) => json!({ "error": e.to_string() }),
+            Err(e) => {
+                metrics::counter!(
+                    "steve_project_register_total",
+                    "mode" => mode_label,
+                    "target" => target_label,
+                    "outcome" => "setup_failed"
+                )
+                .increment(1);
+                json!({ "error": e.to_string() })
+            }
             Ok(resolved) => {
                 if git {
                     let _ = tx.try_send(json!({ "phase": "registering" }));
                 }
-                match registration.save(&st, c, resolved, git).await {
-                    Ok(project) => json!({ "project": project }),
-                    Err(_) => json!({ "error": steve_i18n::t!("hub.project.setup_registration") }),
+                let registered_path = if target.is_local {
+                    Ok(resolved)
+                } else {
+                    target
+                        .node
+                        .register_root(na::RegisterRootRequest {
+                            path: resolved,
+                            display: registration.name.clone(),
+                        })
+                        .await
+                        .map(|r| r.canonical_path)
+                        .map_err(node_rpc_error)
+                };
+                match registered_path {
+                    Ok(final_path) => match registration
+                        .save(
+                            &st,
+                            c,
+                            target.device_id,
+                            final_path,
+                            git,
+                            canonical_remote,
+                            validated_branch,
+                        )
+                        .await
+                    {
+                        Ok(project) => {
+                            metrics::counter!(
+                                "steve_project_register_total",
+                                "mode" => mode_label,
+                                "target" => target_label,
+                                "outcome" => "ok"
+                            )
+                            .increment(1);
+                            json!({ "project": project })
+                        }
+                        Err(_) => {
+                            metrics::counter!(
+                                "steve_project_register_total",
+                                "mode" => mode_label,
+                                "target" => target_label,
+                                "outcome" => "registration_failed"
+                            )
+                            .increment(1);
+                            json!({ "error": steve_i18n::t!("hub.project.setup_registration") })
+                        }
+                    },
+                    Err(_) => {
+                        metrics::counter!(
+                            "steve_project_register_total",
+                            "mode" => mode_label,
+                            "target" => target_label,
+                            "outcome" => "root_registration_failed"
+                        )
+                        .increment(1);
+                        json!({ "error": steve_i18n::t!("hub.project.setup_registration") })
+                    }
                 }
             }
         };
         let _ = tx.send(result).await;
     }));
-    let events = futures::stream::unfold(rx, |mut rx| async move {
+    let events = stream::unfold(rx, |mut rx| async move {
         let value = rx.recv().await?;
         Some((
             Ok::<_, Infallible>(Event::default().data(value.to_string())),

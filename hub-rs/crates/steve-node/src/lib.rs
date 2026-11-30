@@ -476,6 +476,8 @@ pub(crate) struct Inner {
     /// A file the Hub on this machine writes the roots to, and when it was read last
     /// ([`LocalNode::follow_roots_file`]).
     roots_file: Mutex<Option<(PathBuf, Option<std::time::SystemTime>)>>,
+    /// Project directories registered dynamically via `register_root`, persisted in `project-roots.json`.
+    project_roots: Mutex<Vec<Root>>,
     j: Journal,
     incarnation: u64,
     _lock: HomeLock,
@@ -574,7 +576,22 @@ impl Inner {
                 }
             }
         }
-        self.roots.read().unwrap().clone()
+        let configured = self.roots.read().unwrap().clone();
+        let extra = self.project_roots.lock().unwrap();
+        if extra.is_empty() {
+            return configured;
+        }
+        let mut merged = (*configured).clone();
+        for r in extra.iter() {
+            if let Some(pos) = merged.iter().position(|x| x.id == r.id) {
+                if merged[pos].access == RootAccess::ReadOnly && r.access == RootAccess::ReadWrite {
+                    merged[pos] = r.clone();
+                }
+            } else {
+                merged.push(r.clone());
+            }
+        }
+        Arc::new(merged)
     }
     pub(crate) fn fault(&self) {
         self.j.fault();
@@ -1601,10 +1618,12 @@ impl LocalNode {
                 metrics::gauge!("steve_node_confined").set(0.0);
             }
         }
+        let project_roots = load_project_roots(&cfg.home);
         let node = LocalNode(Arc::new_cyclic(|weak| Inner {
             confine,
             roots: std::sync::RwLock::new(Arc::new(cfg.roots.clone())),
             roots_file: Mutex::new(None),
+            project_roots: Mutex::new(project_roots),
             discovery: std::sync::RwLock::new(None),
             probes: Default::default(),
             adapter_probes: Default::default(),
@@ -1939,6 +1958,13 @@ impl LocalNode {
         self.0.host_ops.store(true, Ordering::Release);
     }
 
+    /// True when this Node permits owner project operations (`host.browse_dir`, `host.describe_dir`,
+    /// `host.register_root`, `host.project_setup_*`, and `PrepareKind::RemoteGit`). Enabled for the
+    /// colocated `--local-node` and for remote Nodes whose `policy.json` sets `"exec": true`.
+    pub fn allows_project_ops(&self) -> bool {
+        self.0.host_ops.load(Ordering::Acquire) || self.0.cfg.ceiling.exec
+    }
+
     fn require_host_ops(&self, op: &'static str) -> ApiResult<()> {
         if self.0.host_ops.load(Ordering::Acquire) {
             return Ok(());
@@ -1952,6 +1978,22 @@ impl LocalNode {
         Err(Error::new(
             Code::Forbidden,
             "host operations require a colocated local node",
+        ))
+    }
+
+    fn require_project_ops(&self, op: &'static str) -> ApiResult<()> {
+        if self.allows_project_ops() {
+            return Ok(());
+        }
+        metrics::counter!(
+            "steve_security_refusals_total",
+            "boundary" => "node_project_ops",
+            "reason" => op
+        )
+        .increment(1);
+        Err(Error::new(
+            Code::Forbidden,
+            "project operations require exec permission on this node",
         ))
     }
 
@@ -3587,6 +3629,27 @@ impl WorkspaceExecutor for LocalNode {
                         workspace::target(&self.0.roots(), at)?;
                     }
                 }
+                PrepareKind::RemoteGit {
+                    remote,
+                    branch,
+                    base,
+                } => {
+                    self.require_project_ops("remote_git")?;
+                    steve_node_api::validate_git_remote(remote, git::forbid_real_hosts())
+                        .map_err(|_| Error::new(Code::Invalid, "invalid git remote URL"))?;
+                    steve_node_api::validate_git_branch(branch)
+                        .map_err(|_| Error::new(Code::Invalid, "invalid git branch name"))?;
+                    if let Some(b) = base.as_deref().filter(|b| !b.is_empty()) {
+                        steve_node_api::validate_git_branch(b)
+                            .map_err(|_| Error::new(Code::Invalid, "invalid base branch name"))?;
+                    }
+                    if git::forbid_real_hosts() && !git::target_allowed(true, remote) {
+                        return Err(Error::new(
+                            Code::Forbidden,
+                            "remote host forbidden by STEVE_FORBID_REAL_HOSTS",
+                        ));
+                    }
+                }
                 PrepareKind::Scratch => {}
             }
             t.reserve(&c.body.resource, &c.id)?;
@@ -3649,6 +3712,47 @@ impl WorkspaceExecutor for LocalNode {
                         }
                         (Err(e), _) | (_, Err(e)) => Err(e),
                     }
+                }
+                PrepareKind::RemoteGit {
+                    remote,
+                    branch,
+                    base,
+                } => {
+                    use sha2::Digest as _;
+                    let mirror_hash = hex::encode(sha2::Sha256::digest(remote.as_bytes()));
+                    let mirror = home
+                        .join("mirrors")
+                        .join(format!("{}.git", &mirror_hash[..24]));
+                    let p = home.join("worktrees").join(&name);
+                    let lock = me.repo_lock(&mirror);
+                    let _g = lock.lock().await;
+                    let (m2, p2, r2, b2, base2) = (
+                        mirror.clone(),
+                        p.clone(),
+                        remote.clone(),
+                        branch.clone(),
+                        base.clone(),
+                    );
+                    let commands = workspace::Commands {
+                        inner: me.0.clone(),
+                        op: op.clone(),
+                    };
+                    let floor = me.worktree_floor(&p);
+                    tokio::task::spawn_blocking(move || {
+                        workspace::ensure_remote_mirror(
+                            &commands,
+                            &m2,
+                            &r2,
+                            &p2,
+                            &b2,
+                            base2.as_deref(),
+                            floor,
+                        )
+                    })
+                    .await
+                    .map_err(|e| Error::new(Code::Internal, e.to_string()))
+                    .and_then(|r| r)
+                    .map(|actual_branch| (p, Some(mirror), Some(actual_branch)))
                 }
             };
             let resource = body.resource.clone();
@@ -4460,13 +4564,19 @@ impl WorkspaceExecutor for LocalNode {
     }
 
     async fn browse_dir(&self, q: BrowseDirRequest) -> ApiResult<BrowseDirResponse> {
-        self.require_host_ops("browse_dir")?;
+        self.require_project_ops("browse_dir")?;
         blocking(move || Ok(project_setup::browse_dir(&q.path))).await
     }
 
     async fn describe_dir(&self, q: DescribeDirRequest) -> ApiResult<DescribeDirResponse> {
-        self.require_host_ops("describe_dir")?;
+        self.require_project_ops("describe_dir")?;
         blocking(move || project_setup::describe_dir(&q.path, q.with_readme)).await
+    }
+
+    async fn register_root(&self, q: RegisterRootRequest) -> ApiResult<RegisterRootResponse> {
+        self.require_project_ops("register_root")?;
+        let inner = self.0.clone();
+        blocking(move || register_project_root(&inner, q)).await
     }
 
     async fn path_check(&self, q: PathCheckRequest) -> ApiResult<PathCheckResponse> {
@@ -4478,7 +4588,7 @@ impl WorkspaceExecutor for LocalNode {
         &self,
         q: ProjectSetupPreviewRequest,
     ) -> ApiResult<ProjectSetupPreview> {
-        self.require_host_ops("project_setup_preview")?;
+        self.require_project_ops("project_setup_preview")?;
         let mgr = self.0.setup_mgr.clone();
         blocking(move || Ok(mgr.preview(&q))).await
     }
@@ -4487,14 +4597,14 @@ impl WorkspaceExecutor for LocalNode {
         &self,
         c: Command<ProjectSetupRequest>,
     ) -> ApiResult<ProjectSetupStatus> {
-        self.require_host_ops("project_setup_start")?;
+        self.require_project_ops("project_setup_start")?;
         self.0.ceiling().check_exec()?;
         c.check_window()?;
         self.0.setup_mgr.start(c.id, c.body).await
     }
 
     async fn project_setup_status(&self, op: OperationId) -> ApiResult<ProjectSetupStatus> {
-        self.require_host_ops("project_setup_status")?;
+        self.require_project_ops("project_setup_status")?;
         self.0.setup_mgr.status(&op)
     }
 
@@ -4550,6 +4660,90 @@ impl Drop for ScanPlace {
 }
 
 /// Filesystem work off the async threads.
+const PROJECT_ROOTS_FILE: &str = "project-roots.json";
+
+fn load_project_roots(home: &Path) -> Vec<Root> {
+    let path = home.join(PROJECT_ROOTS_FILE);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    match serde_json::from_slice::<Vec<Root>>(&bytes) {
+        Ok(roots) => roots,
+        Err(e) => {
+            tracing::warn!("project roots file {}: {e}", path.display());
+            Vec::new()
+        }
+    }
+}
+
+fn save_project_roots(home: &Path, roots: &[Root]) -> ApiResult<()> {
+    let path = home.join(PROJECT_ROOTS_FILE);
+    let tmp = home.join(format!("{PROJECT_ROOTS_FILE}.tmp"));
+    let data = serde_json::to_vec_pretty(roots).map_err(internal)?;
+    std::fs::write(&tmp, &data)
+        .map_err(|e| Error::new(Code::Internal, format!("write project roots: {e}")))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| Error::new(Code::Internal, format!("persist project roots: {e}")))?;
+    Ok(())
+}
+
+fn register_project_root(inner: &Inner, q: RegisterRootRequest) -> ApiResult<RegisterRootResponse> {
+    let raw = project_setup::expand(q.path.trim());
+    let path = PathBuf::from(&raw);
+    if !path.is_absolute() {
+        return Err(Error::new(
+            Code::Invalid,
+            "project root path must be absolute",
+        ));
+    }
+    let canon = std::fs::canonicalize(&path)
+        .map_err(|e| Error::new(Code::Invalid, format!("project directory unavailable: {e}")))?;
+    if !canon.is_dir() {
+        return Err(Error::new(Code::Invalid, "project path is not a directory"));
+    }
+    if canon == Path::new("/") {
+        return Err(Error::new(
+            Code::Invalid,
+            "cannot register filesystem root as a project root",
+        ));
+    }
+    let canonical_path = canon
+        .to_str()
+        .ok_or_else(|| Error::new(Code::Invalid, "project path must be valid UTF-8"))?
+        .to_string();
+    let root_id = host_root_id(&canonical_path)
+        .ok_or_else(|| Error::new(Code::Invalid, "project root path must be absolute"))?;
+    let display = {
+        let d = q.display.trim();
+        if d.is_empty() {
+            canonical_path.clone()
+        } else {
+            d.to_string()
+        }
+    };
+    let entry = Root {
+        id: root_id.clone(),
+        path: canon,
+        display: display.clone(),
+        access: RootAccess::ReadWrite,
+    };
+    let mut guard = inner.project_roots.lock().unwrap();
+    if let Some(existing) = guard.iter_mut().find(|r| r.id == entry.id) {
+        *existing = entry;
+    } else {
+        guard.push(entry);
+    }
+    save_project_roots(&inner.cfg.home, &guard)?;
+    Ok(RegisterRootResponse {
+        root: RootInfo {
+            id: root_id,
+            display,
+            access: RootAccess::ReadWrite,
+        },
+        canonical_path,
+    })
+}
+
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> ApiResult<T> + Send + 'static,
 ) -> ApiResult<T> {
@@ -4919,6 +5113,10 @@ impl Discovery for LocalNode {
                 }
                 if self.0.host_ops.load(Ordering::Acquire) {
                     f.push(FEATURE_COLOCATED_HOST.into());
+                }
+                if self.allows_project_ops() {
+                    f.push(FEATURE_REMOTE_PROJECT_OPS.into());
+                    f.push(FEATURE_REMOTE_GIT_WORKSPACE.into());
                 }
                 if self.0.research.is_enabled() && jobs_cap > 0 {
                     f.push(FEATURE_RESEARCH_JOBS.into());
@@ -5500,11 +5698,13 @@ mod fit_tests {
             },
         };
 
-        // 1. Default (remote) LocalNode without enable_host_ops refuses all 11 host/disk/MCP RPCs
-        //    and does not advertise FEATURE_COLOCATED_HOST.
-        let remote = make_node("n_remote_sec", PolicyCeiling::unlimited());
+        // 1. Default (remote) LocalNode with exec=false refuses all host, project, disk, and MCP
+        //    RPCs and does not advertise colocated-host or remote-project features.
+        let remote = make_node("n_remote_sec", PolicyCeiling::default());
         let caps = remote.probe(false).await.unwrap();
         assert!(!caps.supports_colocated_host());
+        assert!(!caps.supports_project_ops());
+        assert!(!caps.supports_remote_git_workspace());
         assert!(caps.supports_resume_probe());
         assert!(caps.supports_git_bounded_diff());
         assert_eq!(
@@ -5522,6 +5722,17 @@ mod fit_tests {
                 .describe_dir(DescribeDirRequest {
                     path: dir.path().to_string_lossy().into_owned(),
                     with_readme: false
+                })
+                .await
+                .unwrap_err()
+                .code,
+            Code::Forbidden
+        );
+        assert_eq!(
+            remote
+                .register_root(RegisterRootRequest {
+                    path: dir.path().to_string_lossy().into_owned(),
+                    display: "proj".into(),
                 })
                 .await
                 .unwrap_err()
@@ -5622,6 +5833,54 @@ mod fit_tests {
         );
         remote.shutdown().await;
 
+        // 1b. Remote LocalNode with ceiling exec=true (no enable_host_ops) advertises remote
+        //     project ops & remote git workspaces, allows browse/describe/register/setup, and still
+        //     refuses colocated-only path_check, disk-housekeeping, and stdio-MCP RPCs.
+        let remote_exec = make_node("n_remote_exec_sec", PolicyCeiling::unlimited());
+        let caps = remote_exec.probe(false).await.unwrap();
+        assert!(!caps.supports_colocated_host());
+        assert!(caps.supports_project_ops());
+        assert!(caps.supports_remote_git_workspace());
+        assert!(
+            remote_exec
+                .browse_dir(BrowseDirRequest {
+                    path: dir.path().to_string_lossy().into_owned()
+                })
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            remote_exec
+                .path_check(PathCheckRequest {
+                    path: dir.path().to_string_lossy().into_owned()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            Code::Forbidden
+        );
+        assert_eq!(
+            remote_exec
+                .disk_inspect(DiskInspectRequest {
+                    worktrees_root: dir.path().to_string_lossy().into_owned(),
+                    entries: vec![],
+                    scratch: vec![]
+                })
+                .await
+                .unwrap_err()
+                .code,
+            Code::Forbidden
+        );
+        assert_eq!(
+            remote_exec
+                .mcp_stdio_list(mcp_server.clone())
+                .await
+                .unwrap_err()
+                .code,
+            Code::Forbidden
+        );
+        remote_exec.shutdown().await;
+
         // 2. Even with host_ops enabled, a ceiling with exec=false refuses mutating/exec host RPCs.
         let no_exec = make_node("n_no_exec_sec", PolicyCeiling::default());
         no_exec.enable_host_ops();
@@ -5702,6 +5961,75 @@ mod fit_tests {
         };
         assert_eq!(host.confinement, Some(expected));
         unsandboxed.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn register_root_persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("work/my-repo");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let node_home = dir.path().join("node/local");
+        let make = || {
+            LocalNode::open(NodeConfig {
+                node: NodeId::new("n_reg_root").unwrap(),
+                home: node_home.clone(),
+                acp: AcpConfig {
+                    adapters: Default::default(),
+                    declared: Default::default(),
+                    node: PathBuf::from("/usr/bin/false"),
+                    claude_executable: PathBuf::from("/usr/bin/false"),
+                    claude_config_dir: None,
+                    steve_home: dir.path().to_path_buf(),
+                    codex_home: dir.path().join("codex"),
+                    user_home: dir.path().to_path_buf(),
+                    version: "0.14.0".into(),
+                },
+                roots: vec![],
+                capacity: Capacity {
+                    sessions: 2,
+                    jobs: 0,
+                    execs: 1,
+                },
+                storage: Storage::default(),
+                ceiling: PolicyCeiling::unlimited(),
+            })
+        };
+        let node = make().unwrap();
+        assert_eq!(
+            node.register_root(RegisterRootRequest {
+                path: "/".into(),
+                display: "root".into(),
+            })
+            .await
+            .unwrap_err()
+            .code,
+            Code::Invalid
+        );
+        let reg = node
+            .register_root(RegisterRootRequest {
+                path: project_dir.to_string_lossy().into_owned(),
+                display: "my-repo".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reg.root.access, RootAccess::ReadWrite);
+        assert!(node_home.join(PROJECT_ROOTS_FILE).exists());
+        node.shutdown().await;
+        drop(node);
+
+        let t0 = std::time::Instant::now();
+        let reopened = loop {
+            match make() {
+                Ok(n) => break n,
+                Err(e) if e.code == Code::Conflict && t0.elapsed() < Duration::from_secs(10) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("reopen node failed: {e:?}"),
+            }
+        };
+        let caps = reopened.probe(false).await.unwrap();
+        assert!(caps.roots.iter().any(|r| r.id == reg.root.id));
+        reopened.shutdown().await;
     }
 
     #[tokio::test]

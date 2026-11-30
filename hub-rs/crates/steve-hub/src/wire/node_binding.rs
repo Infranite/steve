@@ -7,10 +7,14 @@ use steve_node_api::*;
 use steve_store::{Store, StoreError};
 
 pub(crate) fn root_id(path: &Path) -> Option<RootId> {
-    if !path.is_absolute() {
-        return None;
-    }
-    RootId::new(derived_id("host-root", path.to_str()?)).ok()
+    steve_node_api::host_root_id(path.to_str()?)
+}
+
+fn project_branch(item: &steve_store::Item) -> String {
+    item.branch
+        .clone()
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| format!("steve/{}", item.id.to_lowercase()))
 }
 fn at(path: &str) -> Option<RootPath> {
     Some(RootPath {
@@ -111,16 +115,23 @@ pub fn plan(
     if item.workspace_id != s.workspace_id {
         return Err(NoItem);
     }
-    // an archived project's directories are no roots any more ([`roots`]), its items' included
-    if let Some(pid) = &item.project_id
-        && store
-            .projects()
-            .get(pid)
-            .map_err(|_| Unreadable)?
-            .is_some_and(|p| p.archived)
-    {
-        return Err(Archived);
-    }
+    let project = match &item.project_id {
+        Some(pid) => {
+            let p = store
+                .projects()
+                .get(pid)
+                .map_err(|_| Unreadable)?
+                .ok_or(NoItem)?;
+            if p.archived {
+                return Err(Archived);
+            }
+            if p.workspace_id != s.workspace_id {
+                return Err(NotHere);
+            }
+            Some(p)
+        }
+        None => None,
+    };
     let bot = match s.bot_id.as_deref() {
         Some(id) => Some(store.bots().get(id).map_err(|_| Unreadable)?.ok_or(Bot)?),
         None => None,
@@ -144,10 +155,17 @@ pub fn plan(
     }
     let mode = perm.unwrap_or(PermissionMode::Ask.as_str());
     let permissions = PermissionMode::parse(mode).ok_or_else(|| Mode(mode.to_string()))?;
-    let cwd = if !s.cwd.is_empty() {
-        Some(s.cwd.as_str())
+    let allow_cwd = project
+        .as_ref()
+        .is_none_or(|p| p.checkout_node() == Some("local") && !p.path.is_empty());
+    let cwd = if allow_cwd {
+        if !s.cwd.is_empty() {
+            Some(s.cwd.as_str())
+        } else {
+            item.cwd.as_deref().filter(|p| !p.is_empty())
+        }
     } else {
-        item.cwd.as_deref().filter(|p| !p.is_empty())
+        None
     };
     let resource = format!("item:{}", item.id);
     let original = prepared_as(store, &resource).map_err(|_| Unreadable)?;
@@ -169,34 +187,55 @@ pub fn plan(
             Some(wt) if original.as_ref().is_none_or(|k| *k != existing) => wt,
             _ => existing,
         }
-    } else if let Some(pid) = &item.project_id {
-        let p = store
-            .projects()
-            .get(pid)
-            .map_err(|_| Unreadable)?
-            .ok_or(NoItem)?;
-        if p.workspace_id != s.workspace_id || p.device_id != "hub" {
-            return Err(NotHere);
-        }
-        if p.archived {
-            return Err(Archived);
-        }
-        if p.kind == "git" && p.worktree {
-            PrepareKind::Worktree {
-                repository: at(&p.path).ok_or(OutsideRoots)?,
-                branch: format!("steve/{}", item.id.to_lowercase()),
-                base: None,
-                at: match worktrees {
-                    Some(w) => Some(RootPath {
-                        root: root_id(w).ok_or(OutsideRoots)?,
-                        rel: RelPath::new(item.id.clone()).map_err(|_| Unreadable)?,
-                    }),
-                    None => None,
-                },
+    } else if let Some(p) = &project {
+        if p.is_portable_git() {
+            if p.checkout_node() == Some("local") && !p.path.is_empty() {
+                if p.worktree {
+                    PrepareKind::Worktree {
+                        repository: at(&p.path).ok_or(OutsideRoots)?,
+                        branch: project_branch(&item),
+                        base: p.default_branch.clone(),
+                        at: match worktrees {
+                            Some(w) => Some(RootPath {
+                                root: root_id(w).ok_or(OutsideRoots)?,
+                                rel: RelPath::new(item.id.clone()).map_err(|_| Unreadable)?,
+                            }),
+                            None => None,
+                        },
+                    }
+                } else {
+                    PrepareKind::Existing {
+                        dir: at(&p.path).ok_or(OutsideRoots)?,
+                    }
+                }
+            } else {
+                PrepareKind::RemoteGit {
+                    remote: p.remote_url.clone().ok_or(NotHere)?,
+                    branch: project_branch(&item),
+                    base: p.default_branch.clone(),
+                }
             }
         } else {
-            PrepareKind::Existing {
-                dir: at(&p.path).ok_or(OutsideRoots)?,
+            if p.bound_node() != Some("local") {
+                return Err(NotHere);
+            }
+            if p.kind == "git" && p.worktree {
+                PrepareKind::Worktree {
+                    repository: at(&p.path).ok_or(OutsideRoots)?,
+                    branch: project_branch(&item),
+                    base: None,
+                    at: match worktrees {
+                        Some(w) => Some(RootPath {
+                            root: root_id(w).ok_or(OutsideRoots)?,
+                            rel: RelPath::new(item.id.clone()).map_err(|_| Unreadable)?,
+                        }),
+                        None => None,
+                    },
+                }
+            } else {
+                PrepareKind::Existing {
+                    dir: at(&p.path).ok_or(OutsideRoots)?,
+                }
             }
         }
     } else {
@@ -208,7 +247,7 @@ pub fn plan(
                 return Err(OutsideRoots);
             }
         }
-        PrepareKind::Scratch => {}
+        PrepareKind::Scratch | PrepareKind::RemoteGit { .. } => {}
     }
     // A resource is immutable on the Node. A project/directory change gets a deterministic
     // identity of its own; retries use the same identity and never rewrite the old workspace.
@@ -286,15 +325,103 @@ fn workspace_resource(
 }
 
 /// The strict router already checked ownership, tag, project and item affinity, and checks
-/// them once more in the bind transaction. Remote projects are never mapped to scratch.
+/// them once more in the bind transaction. Maps remote items to their project's directory/worktree,
+/// portable Git mirror, or an isolated scratch directory on `node`.
 pub(super) fn scoped_remote_plan(
     store: &Store,
     session: &str,
     perm: Option<&str>,
+    node: &str,
 ) -> Option<Binding> {
-    let mut plan = binding_for(store, session, perm, &|_| true)?;
-    plan.prepare = PrepareKind::Scratch;
-    Some(plan)
+    let s = store.sessions().get(session).ok()??;
+    if s.status == "ended" || s.readonly != 0 || s.source != "Steve" {
+        return None;
+    }
+    let item = store.items().get(s.item_id.as_deref()?).ok()??;
+    if item.workspace_id != s.workspace_id {
+        return None;
+    }
+    let bot = match s.bot_id.as_deref() {
+        Some(id) => Some(store.bots().get(id).ok()??),
+        None => None,
+    };
+    if let Some(b) = &bot {
+        if !b.enabled || !store.bots().in_workspace(&b.id, &s.workspace_id).ok()? {
+            return None;
+        }
+        if !b.perm_mode.is_empty() && PermissionMode::parse(&b.perm_mode).is_none() {
+            return None;
+        }
+    }
+    let mode = perm.unwrap_or(PermissionMode::Ask.as_str());
+    let permissions = PermissionMode::parse(mode)?;
+    let prepare = if let Some(pid) = &item.project_id {
+        let p = store.projects().get(pid).ok()??;
+        if p.archived || p.workspace_id != s.workspace_id {
+            return None;
+        }
+        let branch = project_branch(&item);
+        if p.is_portable_git() {
+            if p.checkout_node() == Some(node) && !p.path.is_empty() {
+                if p.worktree {
+                    PrepareKind::Worktree {
+                        repository: at(&p.path)?,
+                        branch,
+                        base: p.default_branch.clone(),
+                        at: None,
+                    }
+                } else {
+                    PrepareKind::Existing { dir: at(&p.path)? }
+                }
+            } else {
+                PrepareKind::RemoteGit {
+                    remote: p.remote_url.clone()?,
+                    branch,
+                    base: p.default_branch.clone(),
+                }
+            }
+        } else {
+            if p.bound_node() != Some(node) {
+                return None;
+            }
+            if p.kind == "git" && p.worktree {
+                PrepareKind::Worktree {
+                    repository: at(&p.path)?,
+                    branch,
+                    base: None,
+                    at: None,
+                }
+            } else {
+                PrepareKind::Existing { dir: at(&p.path)? }
+            }
+        }
+    } else {
+        PrepareKind::Scratch
+    };
+    let base_resource = format!("item:{}", item.id);
+    let original = store
+        .read(|r| steve_store::node_sessions::worktree::first_prepare(r, node, &base_resource))
+        .ok()?;
+    let resource = workspace_resource(&base_resource, original.as_ref(), &prepare).ok()?;
+    Some(Binding {
+        session: s.id,
+        resource,
+        prepare,
+        choice: HarnessChoice {
+            harness: s.harness,
+            model: s.model,
+            effort: s.reasoning_effort.non_default(),
+        },
+        policy: ExecutionPolicy {
+            revision: Revision::new(format!("host-{}", bot.as_ref().map_or(0, |b| b.revision)))
+                .ok()?,
+            permissions,
+            sandbox: SandboxRequirement::None,
+            readable: vec![],
+            network: NetworkScope::Unrestricted,
+            tools: GrantId::new("hub").ok()?,
+        },
+    })
 }
 
 /// Why a paired remote Node may not get a workspace's work ([`remote_refusal`]).

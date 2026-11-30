@@ -184,6 +184,8 @@ pub struct Project {
     pub archived: bool,
     pub created: i64,
     pub updated: i64,
+    pub remote_url: Option<String>,
+    pub default_branch: Option<String>,
 }
 
 impl Project {
@@ -202,7 +204,44 @@ impl Project {
             archived: bool_col(r, "archived")?,
             created: r.get("created")?,
             updated: r.get("updated")?,
+            remote_url: r.get("remote_url")?,
+            default_branch: r.get("default_branch")?,
         })
+    }
+
+    /// True when this project is identified by its Git remote URL and portable across eligible Nodes.
+    pub fn is_portable_git(&self) -> bool {
+        self.remote_url.as_deref().is_some_and(|u| !u.is_empty())
+    }
+
+    /// Execution Node ID that holds an explicit initial/local checkout for this project, if any
+    /// (`"hub"` maps to `"local"`, empty string for unplaced portable Git returns `None`).
+    pub fn checkout_node(&self) -> Option<&str> {
+        project_checkout_node(&self.device_id)
+    }
+
+    /// Strict Node binding for directory-registered projects; portable Git projects return `None`
+    /// because any eligible Node can clone/fetch them on demand.
+    pub fn bound_node(&self) -> Option<&str> {
+        project_bound_node(&self.device_id, self.remote_url.as_deref())
+    }
+}
+
+/// Normalize a persisted `projects.device_id` into an execution Node ID (`"hub"` -> `"local"`).
+pub fn project_checkout_node(device_id: &str) -> Option<&str> {
+    match device_id {
+        "" => None,
+        "hub" => Some("local"),
+        other => Some(other),
+    }
+}
+
+/// Return the strictly bound execution Node ID for directory projects, or `None` for portable Git.
+pub fn project_bound_node<'a>(device_id: &'a str, remote_url: Option<&str>) -> Option<&'a str> {
+    if remote_url.is_some_and(|u| !u.is_empty()) {
+        None
+    } else {
+        project_checkout_node(device_id)
     }
 }
 
