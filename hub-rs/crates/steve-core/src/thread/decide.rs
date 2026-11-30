@@ -45,6 +45,11 @@ pub fn for_guest(d: Decision, r: &Route, research: bool, items: bool) -> Decisio
         "ask" => ("answer", d.offers.clone()),
         "research" if !research => ("answer", d.offers.clone()),
         "item" if !items => (inline, fallback_offer()),
+        "offer"
+            if !items && matches!(r.offer_reply, Some(crate::gateway::OfferReply::Take { .. })) =>
+        {
+            (inline, d.offers.clone())
+        }
         _ => return d,
     };
     Decision {

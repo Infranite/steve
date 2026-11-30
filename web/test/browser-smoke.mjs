@@ -47,6 +47,7 @@ export const SMOKE = [
   "debug",
   "decision-source",
   "delivery-isolation",
+  "delivery-offers",
   "devices",
   "devices-install",
   "devices-map",

@@ -128,6 +128,21 @@ pub(super) fn describe() {
         "Invalid or broken intra-batch OFFER dependency references or cycles sanitized during offer parsing. Label: reason."
     );
     describe_counter!(
+        "steve_offer_exclusive_pick_total",
+        Count,
+        "Mutually exclusive OFFER options started by the user. Label: source (card, chat)."
+    );
+    describe_counter!(
+        "steve_delivery_offer_total",
+        Count,
+        "Delivery flow-back follow-up OFFER extraction outcomes. Label: outcome (generated, empty, duplicate, stale, already, failed)."
+    );
+    describe_histogram!(
+        "steve_delivery_offer_duration_seconds",
+        Seconds,
+        "Latency of delivery flow-back follow-up OFFER extraction calls. Label: outcome (generated, empty, stale, already, failed)."
+    );
+    describe_counter!(
         "steve_dispatch_no_executor_total",
         Count,
         "Automatic dispatch requests where no eligible non-main Bot could execute. Labels: policy (ask, steve), reason."

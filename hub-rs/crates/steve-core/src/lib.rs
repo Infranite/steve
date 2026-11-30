@@ -133,6 +133,10 @@ pub(crate) struct Inner {
     dispatch_permits: Arc<tokio::sync::Semaphore>,
     /// In-flight cancellation signals keyed by `item_id` -> `(attempt_id, notify)`.
     dispatch_cancels: Mutex<HashMap<String, (String, Arc<tokio::sync::Notify>)>>,
+    /// Concurrency cap across simultaneous delivery-offer LLM extraction calls.
+    delivery_offer_permits: Arc<tokio::sync::Semaphore>,
+    /// Keys of in-flight delivery-offer extractions (`item_id:cycle:delivery_revision`) for single-flight dedup.
+    delivery_offer_inflight: Mutex<std::collections::HashSet<String>>,
 }
 
 /// What a session's last Steve tool call left behind, consumed at its turn end.
@@ -196,6 +200,8 @@ pub(crate) struct State {
     evaluating_closing_cycles: bool,
     /// Script-workflow `run_id`s whose next replay step should run asynchronously after the lock drops.
     wf_step_wakeups: Vec<String>,
+    /// Deferred delivery follow-up offer extraction jobs to spawn when the write lock drops.
+    delivery_offer_jobs: Vec<thread::flowback::DeliveryOfferJob>,
 }
 
 /// One critical section: the core plus the held state lock.
@@ -241,6 +247,10 @@ impl Core {
                 dispatch::MAX_CONCURRENT_DISPATCHES,
             )),
             dispatch_cancels: Default::default(),
+            delivery_offer_permits: Arc::new(tokio::sync::Semaphore::new(
+                thread::flowback::MAX_CONCURRENT_DELIVERY_OFFERS,
+            )),
+            delivery_offer_inflight: Default::default(),
         }))
     }
 

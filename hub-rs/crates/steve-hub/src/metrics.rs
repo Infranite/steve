@@ -2216,6 +2216,11 @@ mod tests {
                 "bot_override" => "explicit"
             )
             .increment(1);
+            metrics::counter!("steve_offer_exclusive_pick_total", "source" => "card").increment(1);
+            metrics::counter!("steve_offer_exclusive_pick_total", "source" => "chat").increment(1);
+            metrics::counter!("steve_delivery_offer_total", "outcome" => "generated").increment(1);
+            metrics::histogram!("steve_delivery_offer_duration_seconds", "outcome" => "generated")
+                .record(0.25);
         });
         let text = handle.render();
         for line in [
@@ -2227,6 +2232,9 @@ mod tests {
             "# HELP steve_dispatch_invalid_choice_total ",
             "# HELP steve_offer_bot_override_total ",
             "# HELP steve_offer_action_total ",
+            "# HELP steve_offer_exclusive_pick_total ",
+            "# HELP steve_delivery_offer_total ",
+            "# HELP steve_delivery_offer_duration_seconds ",
             "steve_bot_selection_total{reason=\"steve_selected\"} 1",
             "steve_dispatch_job_total{outcome=\"selected\"} 1",
             "steve_dispatch_job_total{outcome=\"cancelled\"} 1",
@@ -2235,6 +2243,10 @@ mod tests {
             "steve_dispatch_invalid_choice_total{source=\"offer\",reason=\"offline\"} 1",
             "steve_offer_bot_override_total{from=\"valid\"} 1",
             "steve_offer_action_total{action=\"take\",bot_override=\"explicit\"} 1",
+            "steve_offer_exclusive_pick_total{source=\"card\"} 1",
+            "steve_offer_exclusive_pick_total{source=\"chat\"} 1",
+            "steve_delivery_offer_total{outcome=\"generated\"} 1",
+            "steve_delivery_offer_duration_seconds_count{outcome=\"generated\"} 1",
         ] {
             assert!(text.contains(line), "missing `{line}` in:\n{text}");
         }

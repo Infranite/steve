@@ -275,6 +275,7 @@ pub enum OfferWarning {
     UnknownDep { dep: String },
     BeyondCapDep { dep: String },
     CycleBroken { dep: String },
+    ExclusiveGroupDep { dep: String },
     DuplicateKey { key: String },
     InvalidNodeTags,
     OffersTruncated { kept: u32, total: u32 },
@@ -309,6 +310,15 @@ pub struct ThreadOffer {
     pub deps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub recommended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
     pub why: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
@@ -326,6 +336,11 @@ pub struct ThreadOffer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub folded: Option<bool>,
+    /// Delivery round identifier (`{item_id}:{cycle}:{delivery_revision}`) isolating
+    /// offers across multiple deliveries that reuse the same flow-back host message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub round: Option<String>,
 }
 
 /// Summary of an authorized execution Node and its current load for dispatch pickers.

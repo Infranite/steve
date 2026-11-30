@@ -45,6 +45,7 @@ impl Tx<'_> {
         let hooks = self.st.hooks.len();
         let cancels = self.st.cancels.len();
         let wf_wakeups = self.st.wf_step_wakeups.len();
+        let delivery_offer_jobs = self.st.delivery_offer_jobs.len();
         let store = self.db().store().clone();
         let result = store.write(|w| {
             let i = self.item(item_id)?;
@@ -86,6 +87,7 @@ impl Tx<'_> {
             self.st.hooks.truncate(hooks);
             self.st.cancels.truncate(cancels);
             self.st.wf_step_wakeups.truncate(wf_wakeups);
+            self.st.delivery_offer_jobs.truncate(delivery_offer_jobs);
             match before {
                 Some(m) => {
                     self.st.pending.insert(s.id.clone(), m);

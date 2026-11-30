@@ -23,6 +23,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { clip as clipPlain } from "@/thread/topics"
 import { GITHUB_PR_MERGE, STEVE_TOOL, st, tm, emit, chatSend, takeOffer, cancelQueued, clearFocus, focusItem, quoteMsg, decisionDraft, decide, botName, alertClosed, closeAlerts, useShellStore, type Msg, type Offer, type Steps, type Update, type Item, type ItemCardState, type LiveRun } from "@/store"
 import { Select, type SelectOption } from "@/components/affect/select-clean"
+import { Badge } from "@/components/affect/badge-clean"
 import { ItemRef, ItemNo, AlertClose, go, Pill } from "@/ui"
 import { jumpToMsg, threadMessages, threadMsg, useThreadIds, useThreadMessage } from "@/thread/history"
 import { Trans } from "react-i18next"
@@ -360,6 +361,8 @@ function offerWarningText(w: OfferWarning, t: ReturnType<typeof useT>): string {
       return t("thread:offer.warning.beyondCapDep", { dep: w.dep })
     case "cycle_broken":
       return t("thread:offer.warning.cycleBroken", { dep: w.dep })
+    case "exclusive_group_dep":
+      return t("thread:offer.warning.exclusiveGroupDep", { dep: w.dep })
     case "duplicate_key":
       return t("thread:offer.warning.duplicateKey", { key: w.key })
     case "invalid_node_tags":
@@ -436,6 +439,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
   const [busy, setBusy] = useState(false)
   const [unfolded, setUnfolded] = useState(false)
   const [drafts, setDrafts] = useState<Record<string, OfferDraft>>({})
+  const [selectedByGroup, setSelectedByGroup] = useState<Record<string, string>>({})
   const [placementError, setPlacementError] = useState<BotPlacementError>()
 
   const enabledBots = Object.keys(st.bots)
@@ -459,7 +463,10 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
     }
   }
 
-  if (allOffers.length === 1) {
+  const activeRound = offers.find((o) => o.round)?.round
+  const roundAllOffers = activeRound ? allOffers.filter((o) => o.round === activeRound) : allOffers
+
+  if (roundAllOffers.length === 1 && offers.length === 1) {
     const o = offers[0]
     if (o.folded && !unfolded) {
       return (
@@ -478,7 +485,9 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
     return (
       <div className="mt-3 flex min-w-0 flex-col gap-1.5 anim-in" data-offer={m.id}>
         <div className="flex flex-wrap items-start gap-2">
-          <span className="self-center type-callout text-muted-foreground">{t("thread:offer.question")}</span>
+          <span className="self-center type-callout text-muted-foreground">
+            {m.card ? t("thread:offer.deliveryQuestion") : t("thread:offer.question")}
+          </span>
           <OfferItemControls pickerId={pickerId} offer={o} draft={d} meta={meta}
             nodes={nodes} availableTags={availableTags} busy={busy} enabledBots={enabledBots}
             onPatch={(patch) => updateDraft(o, patch)} />
@@ -495,112 +504,284 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
     )
   }
 
+  const byGroup = new Map<string, Offer[]>()
+  for (const o of offers) {
+    const g = o.group?.trim()
+    if (!g) continue
+    const list = byGroup.get(g) ?? []
+    list.push(o)
+    byGroup.set(g, list)
+  }
+  const groups: Array<{ key: string; offers: Offer[] }> = []
+  const independent: Offer[] = []
+  const seenGroups = new Set<string>()
+  for (const o of offers) {
+    const g = o.group?.trim()
+    if (g && (byGroup.get(g)?.length ?? 0) >= 2) {
+      if (!seenGroups.has(g)) {
+        seenGroups.add(g)
+        groups.push({ key: g, offers: byGroup.get(g)! })
+      }
+    } else {
+      independent.push(o)
+    }
+  }
+
   if (offers.every((o) => o.folded) && !unfolded) {
+    const firstGroupLead = groups[0]?.offers.find((o) => o.recommended) ?? groups[0]?.offers[0]
     return (
       <button type="button" className="mt-2 self-start type-callout text-muted-foreground hover:text-foreground"
         onClick={() => setUnfolded(true)} data-offer-folded={m.id}>
-        {t("thread:offer.foldedBatch", { count: offers.length, first: offers[0]?.title ?? "" })}
+        {groups.length > 0 && independent.length === 0
+          ? t("thread:offer.foldedExclusive", { count: offers.length, first: firstGroupLead?.title ?? "" })
+          : t("thread:offer.foldedBatch", { count: offers.length, first: offers[0]?.title ?? "" })}
       </button>
     )
   }
 
   const openIds = new Set(offers.map((o) => o.id))
-  const allById = new Map(allOffers.map((o) => [o.id, o]))
-  const indexById = new Map(allOffers.map((o, idx) => [o.id, idx]))
-  const heading = offers.length < allOffers.length
-    ? t("thread:offer.batchHeadingRemaining", { open: offers.length, total: allOffers.length })
-    : t("thread:offer.batchHeading", { count: offers.length })
-  const anyBlocked = offers.some((o) => {
-    const d = draftOf(o)
-    const meta = botMetaForOffer(o, d.bot, enabledBots, t)
-    return isOfferBlockedUnchanged(o, d, meta, enabledBots)
-  })
-  const takeAll = () => runAction({
-    take: true,
-    items: offers.map((o) => ({ offer_id: o.id, ...buildOfferOverride(o, draftOf(o), enabledBots) })),
-  })
-  const dismissAll = () => runAction({ take: false })
+  const allById = new Map([
+    ...allOffers.map((o) => [o.id, o] as const),
+    ...roundAllOffers.map((o) => [o.id, o] as const),
+  ])
+  const indexById = new Map(roundAllOffers.map((o, idx) => [o.id, idx]))
   const unmappedError = placementError && (!placementError.offerId || !openIds.has(placementError.offerId))
 
-  return (
-    <div className="mt-3 flex min-w-0 flex-col gap-2.5 rounded-xl border border-border/70 bg-muted/30 p-3 anim-in" data-offer={m.id} data-offer-batch={m.id}>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="type-callout font-medium">{heading}</span>
-        {offers.length > 1 && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Button size="sm" variant="outline" className="rounded-full" disabled={busy || anyBlocked} onClick={() => void takeAll()} data-offer-take-all>
-              {t("thread:offer.takeAll")}
-            </Button>
-            <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void dismissAll()} data-offer-dismiss-all>
-              {t("thread:offer.dismissAll")}
-            </Button>
+  const renderIndependentBatch = (withOfferAttr: boolean) => {
+    if (!independent.length) return null
+    const heading = independent.length < roundAllOffers.length
+      ? t("thread:offer.batchHeadingRemaining", { open: independent.length, total: roundAllOffers.length })
+      : m.card
+        ? t("thread:offer.deliveryBatchHeading", { count: independent.length })
+        : t("thread:offer.batchHeading", { count: independent.length })
+    const anyBlocked = independent.some((o) => {
+      const d = draftOf(o)
+      const meta = botMetaForOffer(o, d.bot, enabledBots, t)
+      return isOfferBlockedUnchanged(o, d, meta, enabledBots)
+    })
+    const takeAll = () => runAction({
+      take: true,
+      items: independent.map((o) => ({ offer_id: o.id, ...buildOfferOverride(o, draftOf(o), enabledBots) })),
+    })
+    const dismissAll = () => runAction(
+      groups.length > 0
+        ? { take: false, items: independent.map((o) => ({ offer_id: o.id })) }
+        : { take: false },
+    )
+    return (
+      <div
+        className={cn(
+          "flex min-w-0 flex-col gap-2.5 rounded-xl border border-border/70 bg-muted/30 p-3",
+          withOfferAttr && "mt-3 anim-in",
+        )}
+        data-offer={withOfferAttr ? m.id : undefined}
+        data-offer-batch={m.id}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="type-callout font-medium">{heading}</span>
+          {independent.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button size="sm" variant="outline" className="rounded-full" disabled={busy || anyBlocked} onClick={() => void takeAll()} data-offer-take-all>
+                {t("thread:offer.takeAll")}
+              </Button>
+              <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void dismissAll()} data-offer-dismiss-all>
+                {t("thread:offer.dismissAll")}
+              </Button>
+            </div>
+          )}
+        </div>
+        <ul className="flex flex-col gap-2">
+          {independent.map((o, idx) => {
+            const d = draftOf(o)
+            const meta = botMetaForOffer(o, d.bot, enabledBots, t)
+            const openDeps = (o.deps ?? []).filter((dep) => openIds.has(dep))
+            const depLabels = (o.deps ?? []).map((dep) => {
+              const target = allById.get(dep)
+              if (!target) return dep
+              return target.state === "dismissed"
+                ? t("thread:offer.depDismissed", { title: target.title })
+                : target.title
+            })
+            const displayIdx = (indexById.get(o.id) ?? idx) + 1
+            const blocked = isOfferBlockedUnchanged(o, d, meta, enabledBots)
+            const pickerId = `${m.id}:${o.id}`
+            const takeSingle = () => runAction({ take: true, offer_id: o.id, ...buildOfferOverride(o, d, enabledBots) })
+            const dismissSingle = () => runAction({ take: false, offer_id: o.id })
+            return (
+              <li key={o.id} data-offer-item={o.id} className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-border/60 bg-background/80 p-2.5">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="type-footnote font-mono text-muted-foreground">#{displayIdx}</span>
+                      <span className="type-callout font-medium [overflow-wrap:anywhere]">{o.title}</span>
+                      {depLabels.length > 0 && (
+                        <span className="max-w-full rounded bg-muted px-1.5 py-0.5 type-footnote text-muted-foreground break-words [overflow-wrap:anywhere]" data-offer-deps={o.id}>
+                          {t("thread:offer.deps", { deps: depLabels.join(" · ") })}
+                        </span>
+                      )}
+                    </div>
+                    {o.goal && o.goal !== o.title && (
+                      <p className="mt-0.5 line-clamp-2 type-footnote text-muted-foreground [overflow-wrap:anywhere]">{o.goal}</p>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Button size="sm" variant="outline" className="rounded-full"
+                      disabled={busy || blocked || openDeps.length > 0}
+                      aria-label={t("thread:offer.takeOneLabel", { title: o.title })}
+                      title={openDeps.length > 0 ? t("thread:offer.waitDepsHint") : undefined}
+                      onClick={() => void takeSingle()} data-offer-take={o.id}>
+                      {t("thread:offer.takeOne")}
+                    </Button>
+                    <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy}
+                      aria-label={t("thread:offer.dismissOneLabel", { title: o.title })}
+                      onClick={() => void dismissSingle()} data-offer-dismiss={o.id}>
+                      {t("thread:offer.dismiss")}
+                    </Button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-start gap-2">
+                  <OfferItemControls pickerId={pickerId} offer={o} draft={d} meta={meta}
+                    nodes={nodes} availableTags={availableTags} busy={busy} enabledBots={enabledBots}
+                    onPatch={(patch) => updateDraft(o, patch)} />
+                </div>
+                <OfferItemNotice pickerId={pickerId} offer={o} meta={meta} />
+                {placementError && placementError.offerId === o.id && (
+                  <div className="flex flex-col gap-1" data-offer-error={m.id} data-offer-error-id={placementError.offerId}>
+                    <BlockedPlacement blocked={placementError.blocked} />
+                  </div>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+        {withOfferAttr && unmappedError && placementError && (
+          <div className="flex flex-col gap-1" data-offer-error={m.id} data-offer-error-id={placementError.offerId}>
+            {placementError.offerId && allById.has(placementError.offerId) && (
+              <p className="type-footnote font-medium text-attention">{placementError.message}</p>
+            )}
+            <BlockedPlacement blocked={placementError.blocked} />
           </div>
         )}
       </div>
-      <ul className="flex flex-col gap-2">
-        {offers.map((o, idx) => {
-          const d = draftOf(o)
-          const meta = botMetaForOffer(o, d.bot, enabledBots, t)
-          const openDeps = (o.deps ?? []).filter((dep) => openIds.has(dep))
-          const depLabels = (o.deps ?? []).map((dep) => {
-            const target = allById.get(dep)
-            if (!target) return dep
-            return target.state === "dismissed"
-              ? t("thread:offer.depDismissed", { title: target.title })
-              : target.title
-          })
-          const displayIdx = (indexById.get(o.id) ?? idx) + 1
-          const blocked = isOfferBlockedUnchanged(o, d, meta, enabledBots)
-          const pickerId = `${m.id}:${o.id}`
-          const takeSingle = () => runAction({ take: true, offer_id: o.id, ...buildOfferOverride(o, d, enabledBots) })
-          const dismissSingle = () => runAction({ take: false, offer_id: o.id })
-          return (
-            <li key={o.id} data-offer-item={o.id} className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-border/60 bg-background/80 p-2.5">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="type-footnote font-mono text-muted-foreground">#{displayIdx}</span>
-                    <span className="type-callout font-medium [overflow-wrap:anywhere]">{o.title}</span>
-                    {depLabels.length > 0 && (
-                      <span className="max-w-full rounded bg-muted px-1.5 py-0.5 type-footnote text-muted-foreground break-words [overflow-wrap:anywhere]" data-offer-deps={o.id}>
-                        {t("thread:offer.deps", { deps: depLabels.join(" · ") })}
-                      </span>
+    )
+  }
+
+  if (groups.length === 0) {
+    return renderIndependentBatch(true)
+  }
+
+  return (
+    <div className="mt-3 flex min-w-0 flex-col gap-2.5 anim-in" data-offer={m.id}>
+      {groups.map(({ key: groupKey, offers: groupOffers }) => {
+        const groupStateKey = `${activeRound ?? ""}:${groupKey}`
+        const defaultOpt = groupOffers.find((o) => o.recommended) ?? groupOffers[0]
+        const selected = groupOffers.find((o) => o.id === selectedByGroup[groupStateKey]) ?? defaultOpt
+        const groupIds = new Set(groupOffers.map((o) => o.id))
+        const sd = draftOf(selected)
+        const smeta = botMetaForOffer(selected, sd.bot, enabledBots, t)
+        const sblocked = isOfferBlockedUnchanged(selected, sd, smeta, enabledBots)
+        const spickerId = `${m.id}:${selected.id}`
+        const startSelected = () => runAction({
+          take: true,
+          offer_id: selected.id,
+          ...buildOfferOverride(selected, sd, enabledBots),
+        })
+        const dismissGroup = () => runAction(
+          groups.length === 1 && independent.length === 0
+            ? { take: false }
+            : { take: false, items: groupOffers.map((o) => ({ offer_id: o.id })) },
+        )
+        const groupError = placementError && placementError.offerId && groupIds.has(placementError.offerId)
+        return (
+          <div
+            key={groupKey}
+            data-offer-group={groupKey}
+            className="flex min-w-0 flex-col gap-2.5 rounded-xl border border-border/70 bg-muted/30 p-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="type-callout font-medium">{t("thread:offer.exclusiveHeading")}</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button size="sm" variant="outline" className="rounded-full" disabled={busy || sblocked}
+                  onClick={() => void startSelected()} data-offer-take={selected.id}>
+                  <span className="truncate">{t("thread:offer.startSelected", { title: selected.title })}</span>
+                </Button>
+                <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy}
+                  onClick={() => void dismissGroup()} data-offer-dismiss data-offer-group-dismiss={groupKey}>
+                  {t("thread:offer.dismiss")}
+                </Button>
+              </div>
+            </div>
+            <div role="radiogroup" aria-label={t("thread:offer.exclusiveHeading")} className="flex flex-col gap-1.5">
+              {groupOffers.map((o) => {
+                const isSelected = o.id === selected.id
+                return (
+                  <button
+                    key={o.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    disabled={busy}
+                    data-offer-option={o.id}
+                    onClick={() => {
+                      setPlacementError(undefined)
+                      setSelectedByGroup((prev) => ({ ...prev, [groupStateKey]: o.id }))
+                    }}
+                    className={cn(
+                      "flex w-full min-w-0 items-start gap-2.5 rounded-lg border p-2.5 text-left transition-colors",
+                      isSelected
+                        ? "border-primary/60 bg-primary/5"
+                        : "border-border/60 bg-background/80 hover:border-border",
                     )}
-                  </div>
-                  {o.goal && o.goal !== o.title && (
-                    <p className="mt-0.5 line-clamp-2 type-footnote text-muted-foreground [overflow-wrap:anywhere]">{o.goal}</p>
-                  )}
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  <Button size="sm" variant="outline" className="rounded-full"
-                    disabled={busy || blocked || openDeps.length > 0}
-                    aria-label={t("thread:offer.takeOneLabel", { title: o.title })}
-                    title={openDeps.length > 0 ? t("thread:offer.waitDepsHint") : undefined}
-                    onClick={() => void takeSingle()} data-offer-take={o.id}>
-                    {t("thread:offer.takeOne")}
-                  </Button>
-                  <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy}
-                    aria-label={t("thread:offer.dismissOneLabel", { title: o.title })}
-                    onClick={() => void dismissSingle()} data-offer-dismiss={o.id}>
-                    {t("thread:offer.dismiss")}
-                  </Button>
-                </div>
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
+                        isSelected ? "border-primary" : "border-muted-foreground/45",
+                      )}
+                    >
+                      {isSelected && <span className="size-2 rounded-full bg-primary" />}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        <span className="type-callout font-medium text-foreground [overflow-wrap:anywhere]">{o.title}</span>
+                        {o.recommended && (
+                          <Badge tone="info" size="sm" data-offer-recommended={o.id}>
+                            {t("thread:offer.recommended")}
+                          </Badge>
+                        )}
+                      </span>
+                      {o.rationale ? (
+                        <span className="mt-0.5 block type-footnote text-muted-foreground [overflow-wrap:anywhere]" data-offer-rationale={o.id}>
+                          {o.rationale}
+                        </span>
+                      ) : (
+                        o.goal && o.goal !== o.title && (
+                          <span className="mt-0.5 line-clamp-2 block type-footnote text-muted-foreground [overflow-wrap:anywhere]">
+                            {o.goal}
+                          </span>
+                        )
+                      )}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+            <div className="flex flex-wrap items-start gap-2">
+              <OfferItemControls pickerId={spickerId} offer={selected} draft={sd} meta={smeta}
+                nodes={nodes} availableTags={availableTags} busy={busy} enabledBots={enabledBots}
+                onPatch={(patch) => updateDraft(selected, patch)} />
+            </div>
+            <OfferItemNotice pickerId={spickerId} offer={selected} meta={smeta} />
+            {groupError && placementError && (
+              <div className="flex flex-col gap-1" data-offer-error={m.id} data-offer-error-id={placementError.offerId}>
+                <BlockedPlacement blocked={placementError.blocked} />
               </div>
-              <div className="flex flex-wrap items-start gap-2">
-                <OfferItemControls pickerId={pickerId} offer={o} draft={d} meta={meta}
-                  nodes={nodes} availableTags={availableTags} busy={busy} enabledBots={enabledBots}
-                  onPatch={(patch) => updateDraft(o, patch)} />
-              </div>
-              <OfferItemNotice pickerId={pickerId} offer={o} meta={meta} />
-              {placementError && placementError.offerId === o.id && (
-                <div className="flex flex-col gap-1" data-offer-error={m.id} data-offer-error-id={placementError.offerId}>
-                  <BlockedPlacement blocked={placementError.blocked} />
-                </div>
-              )}
-            </li>
-          )
-        })}
-      </ul>
+            )}
+          </div>
+        )
+      })}
+      {renderIndependentBatch(false)}
       {unmappedError && placementError && (
         <div className="flex flex-col gap-1" data-offer-error={m.id} data-offer-error-id={placementError.offerId}>
           {placementError.offerId && allById.has(placementError.offerId) && (
