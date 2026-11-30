@@ -233,6 +233,7 @@ impl AppState {
                         harnesses.invalidate(node_id);
                         reports.invalidate(node_id);
                     }));
+                    let _ = svc.public_urls.set(inner.cfg.public_urls.clone());
                 }
                 inner.nodes = nodes;
                 AppState(Arc::new(inner))

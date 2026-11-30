@@ -2,14 +2,20 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use steve_acp::AcpConfig;
 use steve_node::{LocalNode, NodeConfig, PolicyCeiling, PolicyNotifier, Root};
 use steve_node_api::testkit::RecordingSink;
 use steve_node_api::testkit::build::{choice, cmd, limits, policy};
 use steve_node_api::*;
+use webauthn_authenticator_rs::WebauthnAuthenticator;
+use webauthn_authenticator_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
+use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+use webauthn_rs::prelude::Url;
 
 struct TestEnv {
     _dir: tempfile::TempDir,
@@ -118,11 +124,19 @@ impl TestEnv {
 #[derive(Default)]
 struct RecordingNotifier {
     events: Mutex<Vec<NodePolicyRequestView>>,
+    passkey_enrollments: Mutex<Vec<NodePolicyPasskeyEnrollmentView>>,
+    applied: Mutex<Vec<NodePolicyAuditEntry>>,
 }
 
 impl PolicyNotifier for RecordingNotifier {
     fn notify_request(&self, req: &NodePolicyRequestView) {
         self.events.lock().unwrap().push(req.clone());
+    }
+    fn notify_passkey_enrollment(&self, req: &NodePolicyPasskeyEnrollmentView) {
+        self.passkey_enrollments.lock().unwrap().push(req.clone());
+    }
+    fn notify_applied(&self, entry: &NodePolicyAuditEntry) {
+        self.applied.lock().unwrap().push(entry.clone());
     }
 }
 
@@ -570,6 +584,653 @@ async fn local_approval_writes_policy_and_enables_exec_and_full_access_without_r
     ))
     .await
     .unwrap();
+
+    n.shutdown().await;
+}
+
+const TEST_RP_ID: &str = "steve.example.dev";
+const TEST_ORIGIN: &str = "https://steve.example.dev";
+
+async fn start_and_finish_passkey_enroll(
+    n: &LocalNode,
+    key: &mut SoftPasskey,
+    label: &str,
+    origin: &str,
+    rp_id: &str,
+) -> (NodePolicyState, String) {
+    let chal = n
+        .start_policy_passkey_register(NodePolicyPasskeyRegisterStartRequest {
+            label: label.into(),
+            rp_id: rp_id.into(),
+            origin: origin.into(),
+            user_id: "u1".into(),
+            user_display: "Owner".into(),
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap();
+    let ccr: CreationChallengeResponse = serde_json::from_str(chal.options.as_str()).unwrap();
+    let cred = key
+        .do_registration(Url::parse(origin).unwrap(), ccr)
+        .unwrap();
+    let raw_cred = RawJson::from_str(&serde_json::to_string(&cred).unwrap()).unwrap();
+    let state = n
+        .finish_policy_passkey_register(NodePolicyPasskeyRegisterFinishRequest {
+            challenge_id: chal.challenge_id,
+            origin: origin.into(),
+            credential: raw_cred,
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap();
+    let req_id = state
+        .pending_passkey_enrollments
+        .iter()
+        .find(|p| p.key_id == chal.key_id)
+        .expect("pending enrollment")
+        .request_id
+        .clone();
+    (state, req_id)
+}
+
+async fn enroll_and_approve(
+    n: &LocalNode,
+    key: &mut SoftPasskey,
+    label: &str,
+) -> NodePolicyPasskeyView {
+    let (_state, req_id) =
+        start_and_finish_passkey_enroll(n, key, label, TEST_ORIGIN, TEST_RP_ID).await;
+    let done = n
+        .approve_policy_request_local(Some(&req_id), false)
+        .unwrap();
+    done.state
+        .passkeys
+        .into_iter()
+        .find(|k| k.label == label)
+        .expect("approved passkey")
+}
+
+async fn start_and_sign_relax(
+    n: &LocalNode,
+    key: &mut SoftPasskey,
+    change: NodePolicyChange,
+    origin: &str,
+) -> (NodePolicyRelaxChallenge, RawJson) {
+    let chal = n
+        .start_policy_relax(NodePolicyRelaxStartRequest {
+            change,
+            origin: origin.into(),
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap();
+    let rcr: RequestChallengeResponse = serde_json::from_str(chal.options.as_str()).unwrap();
+    let assertion = key
+        .do_authentication(Url::parse(origin).unwrap(), rcr)
+        .unwrap();
+    let raw_assertion = RawJson::from_str(&serde_json::to_string(&assertion).unwrap()).unwrap();
+    (chal, raw_assertion)
+}
+
+#[tokio::test]
+async fn passkey_enrollment_requires_host_confirmation_and_unlocks_multi_key_and_revoke() {
+    let t = TestEnv::new();
+    let notifier = Arc::new(RecordingNotifier::default());
+    let n = t.open_node(PolicyCeiling::default(), Some(notifier.clone()));
+
+    let mut key1 = SoftPasskey::new(true);
+    let mut key2 = SoftPasskey::new(true);
+
+    // 1. Register key1 -> creates pending `pke_*`, notifies host, NEVER activates before host approve.
+    let (queued, pke1) =
+        start_and_finish_passkey_enroll(&n, &mut key1, "MacBook Touch ID", TEST_ORIGIN, TEST_RP_ID)
+            .await;
+    assert!(pke1.starts_with("pke_"));
+    assert!(queued.passkeys.is_empty());
+    assert_eq!(queued.pending_passkey_enrollments.len(), 1);
+    assert_eq!(notifier.passkey_enrollments.lock().unwrap().len(), 1);
+    assert_eq!(
+        notifier.passkey_enrollments.lock().unwrap()[0].request_id,
+        pke1
+    );
+
+    // Cannot relax while key1 is still unapproved.
+    let err = n
+        .start_policy_relax(NodePolicyRelaxStartRequest {
+            change: NodePolicyChange::Exec(true),
+            origin: TEST_ORIGIN.into(),
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Forbidden);
+
+    // 2. Host approves `pke_*` -> persisted with 0600, audited as HostApprove + PasskeyEnroll.
+    let approved = n.approve_policy_request_local(Some(&pke1), false).unwrap();
+    assert_eq!(approved.resolved_passkeys.len(), 1);
+    assert_eq!(approved.state.passkeys.len(), 1);
+    let key1_id = approved.state.passkeys[0].id.clone();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(t.home.join(NODE_POLICY_PASSKEYS_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Rejecting another enrollment discards it without activating it.
+    let (_s2, pke_reject) =
+        start_and_finish_passkey_enroll(&n, &mut key2, "Reject Me", TEST_ORIGIN, TEST_RP_ID).await;
+    let rejected = n
+        .reject_policy_request_local(Some(&pke_reject), false)
+        .unwrap();
+    assert_eq!(rejected.state.passkeys.len(), 1);
+    assert!(rejected.state.pending_passkey_enrollments.is_empty());
+
+    // 3. Enroll & approve a second passkey -> multi-key works.
+    let k1_chal = n
+        .start_policy_relax(NodePolicyRelaxStartRequest {
+            change: NodePolicyChange::Exec(true),
+            origin: TEST_ORIGIN.into(),
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap();
+    let k1_rcr: RequestChallengeResponse = serde_json::from_str(k1_chal.options.as_str()).unwrap();
+    let k1_allow = k1_rcr.public_key.allow_credentials;
+
+    let key2_meta = enroll_and_approve(&n, &mut key2, "YubiKey Backup").await;
+    assert_eq!(n.policy_state().passkeys.len(), 2);
+
+    // Revoking key1 via Web/RPC leaves key2 usable and audits revocation.
+    let after_revoke1 = n
+        .revoke_policy_passkey(NodePolicyPasskeyRevokeRequest {
+            key_id: key1_id.clone(),
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_revoke1.passkeys.len(), 1);
+    assert_eq!(after_revoke1.passkeys[0].id, key2_meta.id);
+    assert_eq!(
+        after_revoke1.recent_audit[0].action,
+        NodePolicyAuditAction::PasskeyRevoke
+    );
+    assert_eq!(
+        after_revoke1.recent_audit[0].path,
+        NodePolicyAuditPath::WebDirect
+    );
+
+    // key1 signature on a post-revocation challenge is refused; key2 still unlocks relaxation.
+    let chal_revoked = n
+        .start_policy_relax(NodePolicyRelaxStartRequest {
+            change: NodePolicyChange::Exec(true),
+            origin: TEST_ORIGIN.into(),
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap();
+    let mut rcr_revoked: RequestChallengeResponse =
+        serde_json::from_str(chal_revoked.options.as_str()).unwrap();
+    rcr_revoked.public_key.allow_credentials = k1_allow;
+    let assertion_k1 = RawJson::from_str(
+        &serde_json::to_string(
+            &key1
+                .do_authentication(Url::parse(TEST_ORIGIN).unwrap(), rcr_revoked)
+                .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let err = n
+        .finish_policy_relax(NodePolicyRelaxFinishRequest {
+            challenge_id: chal_revoked.challenge_id,
+            change: NodePolicyChange::Exec(true),
+            origin: TEST_ORIGIN.into(),
+            assertion: assertion_k1,
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Forbidden);
+
+    let (chal_k2, assertion_k2) =
+        start_and_sign_relax(&n, &mut key2, NodePolicyChange::Exec(true), TEST_ORIGIN).await;
+    let relaxed = n
+        .finish_policy_relax(NodePolicyRelaxFinishRequest {
+            challenge_id: chal_k2.challenge_id,
+            change: NodePolicyChange::Exec(true),
+            origin: TEST_ORIGIN.into(),
+            assertion: assertion_k2,
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap();
+    assert!(relaxed.policy.exec);
+
+    // Host CLI revocation works too (`revoke_policy_passkey_local`).
+    let local_revoke = n.revoke_policy_passkey_local(None, true).unwrap();
+    assert_eq!(local_revoke.revoked_passkeys.len(), 1);
+    assert!(local_revoke.state.passkeys.is_empty());
+    assert_eq!(
+        local_revoke.state.recent_audit[0].path,
+        NodePolicyAuditPath::HostCli
+    );
+
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn valid_passkey_relaxation_updates_policy_audit_and_host_notification() {
+    let t = TestEnv::new();
+    let notifier = Arc::new(RecordingNotifier::default());
+    let n = t.open_node(PolicyCeiling::default(), Some(notifier.clone()));
+
+    let mut key = SoftPasskey::new(true);
+    let enrolled = enroll_and_approve(&n, &mut key, "Owner Mac").await;
+
+    let (chal, assertion) =
+        start_and_sign_relax(&n, &mut key, NodePolicyChange::Exec(true), TEST_ORIGIN).await;
+    assert_eq!(chal.summary.key, NodePolicyKey::Exec);
+    assert_eq!(chal.summary.from_value, "off");
+    assert_eq!(chal.summary.to_value, "on");
+
+    let state = n
+        .finish_policy_relax(NodePolicyRelaxFinishRequest {
+            challenge_id: chal.challenge_id,
+            change: NodePolicyChange::Exec(true),
+            origin: TEST_ORIGIN.into(),
+            assertion,
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap();
+    assert!(state.policy.exec);
+    assert!(state.passkeys[0].last_used_at.is_some());
+
+    // Persisted policy.json & audit.json (0600) reflect exact change + metadata.
+    let disk: NodePolicyFile =
+        serde_json::from_slice(&std::fs::read(t.home.join(NODE_POLICY_FILE)).unwrap()).unwrap();
+    assert!(disk.exec);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(t.home.join(NODE_POLICY_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(t.home.join(NODE_POLICY_AUDIT_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    let top = &state.recent_audit[0];
+    assert_eq!(top.action, NodePolicyAuditAction::Relax);
+    assert_eq!(top.path, NodePolicyAuditPath::WebPasskey);
+    assert_eq!(top.actor.as_deref(), Some("u1"));
+    assert_eq!(top.passkey_id.as_deref(), Some(enrolled.id.as_str()));
+    assert_eq!(top.passkey_label.as_deref(), Some("Owner Mac"));
+    assert_eq!(
+        top.passkey_fingerprint.as_deref(),
+        Some(enrolled.fingerprint.as_str())
+    );
+    assert_eq!(top.key, Some(NodePolicyKey::Exec));
+    assert_eq!(top.from_value.as_deref(), Some("off"));
+    assert_eq!(top.to_value.as_deref(), Some("on"));
+
+    // Post-apply host echo notification receives the real applied entry.
+    let applied_notes = notifier.applied.lock().unwrap();
+    assert_eq!(applied_notes.len(), 1);
+    assert_eq!(applied_notes[0].id, top.id);
+    assert_eq!(applied_notes[0].to_value.as_deref(), Some("on"));
+
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn forged_replay_counter_regression_expired_mismatch_and_unregistered_all_rejected() {
+    let t = TestEnv::new();
+    let clock_ms = Arc::new(AtomicI64::new(1_700_000_000_000));
+    let clock_ref = clock_ms.clone();
+    let n = t.open_node(PolicyCeiling::default(), None);
+    n.set_policy_clock_for_test(Arc::new(move || clock_ref.load(Ordering::SeqCst)));
+
+    let mut enrolled_key = SoftPasskey::new(true);
+    let _meta = enroll_and_approve(&n, &mut enrolled_key, "Owner Key").await;
+
+    // 1. Forged signature -> Forbidden, policy unchanged, AND single-use challenge cannot be retried.
+    let (chal_forged, raw_valid) = start_and_sign_relax(
+        &n,
+        &mut enrolled_key,
+        NodePolicyChange::Exec(true),
+        TEST_ORIGIN,
+    )
+    .await;
+    let mut forged_val: serde_json::Value = serde_json::from_str(raw_valid.as_str()).unwrap();
+    let mut sig_bytes = URL_SAFE_NO_PAD
+        .decode(forged_val["response"]["signature"].as_str().unwrap())
+        .unwrap();
+    sig_bytes[0] ^= 0xff;
+    forged_val["response"]["signature"] = serde_json::json!(URL_SAFE_NO_PAD.encode(sig_bytes));
+    let forged_raw = RawJson::from_str(&forged_val.to_string()).unwrap();
+
+    let err = n
+        .finish_policy_relax(NodePolicyRelaxFinishRequest {
+            challenge_id: chal_forged.challenge_id.clone(),
+            change: NodePolicyChange::Exec(true),
+            origin: TEST_ORIGIN.into(),
+            assertion: forged_raw,
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Forbidden);
+    assert!(!n.policy_state().policy.exec);
+
+    // Retry even with the uncorrupted assertion on that consumed challenge_id -> Stale.
+    let err = n
+        .finish_policy_relax(NodePolicyRelaxFinishRequest {
+            challenge_id: chal_forged.challenge_id,
+            change: NodePolicyChange::Exec(true),
+            origin: TEST_ORIGIN.into(),
+            assertion: raw_valid,
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Stale);
+
+    // 2. Counter regression: sign chal_old (counter=2), complete chal_newer (counter=3), then submit chal_old -> Forbidden.
+    let (chal_old, assertion_old) = start_and_sign_relax(
+        &n,
+        &mut enrolled_key,
+        NodePolicyChange::Exec(true),
+        TEST_ORIGIN,
+    )
+    .await;
+    let (chal_newer, assertion_newer) = start_and_sign_relax(
+        &n,
+        &mut enrolled_key,
+        NodePolicyChange::Jobs(true),
+        TEST_ORIGIN,
+    )
+    .await;
+    let jobs_ok = n
+        .finish_policy_relax(NodePolicyRelaxFinishRequest {
+            challenge_id: chal_newer.challenge_id.clone(),
+            change: NodePolicyChange::Jobs(true),
+            origin: TEST_ORIGIN.into(),
+            assertion: assertion_newer.clone(),
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap();
+    assert!(jobs_ok.policy.jobs);
+
+    // Replaying `chal_newer` after success -> Stale.
+    let err = n
+        .finish_policy_relax(NodePolicyRelaxFinishRequest {
+            challenge_id: chal_newer.challenge_id,
+            change: NodePolicyChange::Jobs(true),
+            origin: TEST_ORIGIN.into(),
+            assertion: assertion_newer,
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Stale);
+
+    // Submitting `chal_old` whose counter (2) is <= stored live counter (3) -> Forbidden!
+    let err = n
+        .finish_policy_relax(NodePolicyRelaxFinishRequest {
+            challenge_id: chal_old.challenge_id,
+            change: NodePolicyChange::Exec(true),
+            origin: TEST_ORIGIN.into(),
+            assertion: assertion_old,
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Forbidden);
+    assert!(!n.policy_state().policy.exec);
+
+    // 3. Expired challenge -> Stale.
+    let (chal_exp, assertion_exp) = start_and_sign_relax(
+        &n,
+        &mut enrolled_key,
+        NodePolicyChange::Exec(true),
+        TEST_ORIGIN,
+    )
+    .await;
+    clock_ms.fetch_add(NODE_POLICY_CHALLENGE_TTL_MS + 1, Ordering::SeqCst);
+    let err = n
+        .finish_policy_relax(NodePolicyRelaxFinishRequest {
+            challenge_id: chal_exp.challenge_id,
+            change: NodePolicyChange::Exec(true),
+            origin: TEST_ORIGIN.into(),
+            assertion: assertion_exp,
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Stale);
+    assert!(!n.policy_state().policy.exec);
+
+    // 4. Change mismatch (`finish` asks for MaxPermissions(FullAccess) using challenge issued for Exec(true)) -> Forbidden.
+    let (chal_mis, assertion_mis) = start_and_sign_relax(
+        &n,
+        &mut enrolled_key,
+        NodePolicyChange::Exec(true),
+        TEST_ORIGIN,
+    )
+    .await;
+    let err = n
+        .finish_policy_relax(NodePolicyRelaxFinishRequest {
+            challenge_id: chal_mis.challenge_id,
+            change: NodePolicyChange::MaxPermissions(NodePolicyPermission::FullAccess),
+            origin: TEST_ORIGIN.into(),
+            assertion: assertion_mis,
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Forbidden);
+
+    // 5. Wrong origin on finish -> Forbidden.
+    let (chal_orig, assertion_orig) = start_and_sign_relax(
+        &n,
+        &mut enrolled_key,
+        NodePolicyChange::Exec(true),
+        TEST_ORIGIN,
+    )
+    .await;
+    let err = n
+        .finish_policy_relax(NodePolicyRelaxFinishRequest {
+            challenge_id: chal_orig.challenge_id,
+            change: NodePolicyChange::Exec(true),
+            origin: "https://evil.example.dev".into(),
+            assertion: assertion_orig,
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Forbidden);
+
+    // 6. Underlying policy.json changed mid-flight -> Conflict.
+    let (chal_race, assertion_race) = start_and_sign_relax(
+        &n,
+        &mut enrolled_key,
+        NodePolicyChange::MaxPermissions(NodePolicyPermission::FullAccess),
+        TEST_ORIGIN,
+    )
+    .await;
+    n.tighten_policy(NodePolicyTightenRequest {
+        change: NodePolicyChange::MaxPermissions(NodePolicyPermission::Ask),
+        requested_by: Some("u1".into()),
+    })
+    .await
+    .unwrap();
+    let err = n
+        .finish_policy_relax(NodePolicyRelaxFinishRequest {
+            challenge_id: chal_race.challenge_id,
+            change: NodePolicyChange::MaxPermissions(NodePolicyPermission::FullAccess),
+            origin: TEST_ORIGIN.into(),
+            assertion: assertion_race,
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Conflict);
+
+    // 7. Unregistered key signing a challenge -> Forbidden.
+    let mut rogue_key = SoftPasskey::new(true);
+    // Populate `rogue_key` with a valid credential for `TEST_RP_ID` using a separate throwaway Node.
+    let t_rogue = TestEnv::new();
+    let n_rogue = t_rogue.open_node(PolicyCeiling::default(), None);
+    let _ = enroll_and_approve(&n_rogue, &mut rogue_key, "Rogue Key").await;
+    let rogue_chal = n_rogue
+        .start_policy_relax(NodePolicyRelaxStartRequest {
+            change: NodePolicyChange::Exec(true),
+            origin: TEST_ORIGIN.into(),
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap();
+    let rogue_rcr: RequestChallengeResponse =
+        serde_json::from_str(rogue_chal.options.as_str()).unwrap();
+    let rogue_allow = rogue_rcr.public_key.allow_credentials;
+    n_rogue.shutdown().await;
+
+    let chal_for_owner = n
+        .start_policy_relax(NodePolicyRelaxStartRequest {
+            change: NodePolicyChange::Exec(true),
+            origin: TEST_ORIGIN.into(),
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap();
+    let rcr: RequestChallengeResponse =
+        serde_json::from_str(chal_for_owner.options.as_str()).unwrap();
+    let mut rcr_any = rcr.clone();
+    rcr_any.public_key.allow_credentials = rogue_allow;
+    let rogue_assertion = rogue_key
+        .do_authentication(Url::parse(TEST_ORIGIN).unwrap(), rcr_any)
+        .unwrap();
+    let rogue_raw = RawJson::from_str(&serde_json::to_string(&rogue_assertion).unwrap()).unwrap();
+    let err = n
+        .finish_policy_relax(NodePolicyRelaxFinishRequest {
+            challenge_id: chal_for_owner.challenge_id,
+            change: NodePolicyChange::Exec(true),
+            origin: TEST_ORIGIN.into(),
+            assertion: rogue_raw,
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Forbidden);
+    assert!(!n.policy_state().policy.exec);
+
+    // 8. Key revoked mid-flight between start and finish -> Stale/Forbidden, policy unchanged.
+    let (chal_inflight, assertion_inflight) = start_and_sign_relax(
+        &n,
+        &mut enrolled_key,
+        NodePolicyChange::Exec(true),
+        TEST_ORIGIN,
+    )
+    .await;
+    n.revoke_policy_passkey_local(None, true).unwrap();
+    let err = n
+        .finish_policy_relax(NodePolicyRelaxFinishRequest {
+            challenge_id: chal_inflight.challenge_id,
+            change: NodePolicyChange::Exec(true),
+            origin: TEST_ORIGIN.into(),
+            assertion: assertion_inflight,
+            requested_by: Some("u1".into()),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.code == Code::Stale || err.code == Code::Forbidden);
+    assert!(!n.policy_state().policy.exec);
+
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn tighten_policy_applies_immediately_without_passkey_and_rejects_widening() {
+    let t = TestEnv::new();
+    let n = t.open_node(PolicyCeiling::default(), None);
+
+    // Seed permissive policy on disk & approve/reload.
+    std::fs::write(
+        t.home.join(NODE_POLICY_FILE),
+        serde_json::to_vec(&NodePolicyFile {
+            max_permissions: NodePolicyPermission::FullAccess,
+            full_network: true,
+            exec: true,
+            jobs: true,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let initial = n.reload_policy_now();
+    assert!(initial.policy.exec && initial.policy.jobs && initial.policy.full_network);
+
+    // All 4 safe-direction tightenings apply immediately with NO passkey & NO host approval.
+    for change in [
+        NodePolicyChange::Exec(false),
+        NodePolicyChange::MaxPermissions(NodePolicyPermission::Auto),
+        NodePolicyChange::FullNetwork(false),
+        NodePolicyChange::Jobs(false),
+    ] {
+        let state = n
+            .tighten_policy(NodePolicyTightenRequest {
+                change,
+                requested_by: Some("u1".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.recent_audit[0].action, NodePolicyAuditAction::Tighten);
+        assert_eq!(state.recent_audit[0].path, NodePolicyAuditPath::WebDirect);
+        assert_eq!(state.recent_audit[0].actor.as_deref(), Some("u1"));
+    }
+
+    let final_state = n.policy_state();
+    assert!(!final_state.policy.exec);
+    assert_eq!(
+        final_state.policy.max_permissions,
+        NodePolicyPermission::Auto
+    );
+    assert!(!final_state.policy.full_network);
+    assert!(!final_state.policy.jobs);
+
+    // Widening through tighten_policy must fail with Forbidden.
+    for widen in [
+        NodePolicyChange::Exec(true),
+        NodePolicyChange::MaxPermissions(NodePolicyPermission::FullAccess),
+        NodePolicyChange::FullNetwork(true),
+        NodePolicyChange::Jobs(true),
+    ] {
+        let err = n
+            .tighten_policy(NodePolicyTightenRequest {
+                change: widen,
+                requested_by: Some("u1".into()),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Code::Forbidden);
+    }
 
     n.shutdown().await;
 }

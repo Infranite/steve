@@ -39,6 +39,7 @@ import { Chip, DCard, DRow, StatusBadge } from "@/devices-ui"
 import { NodeFigures, NodeResources, NodeTrends } from "@/devices-vitals"
 import { NodeUpgradeHistory, NodeVersion, UpgradeSteps } from "@/devices-upgrade"
 import { NodeExecutionPolicySection } from "@/devices-policy"
+import { NodeMaintenanceLog } from "@/devices-maintenance-log"
 import { RunningCard, deviceGroups } from "@/devices-work"
 import { TakeWork } from "@/devices-config"
 import { NodeContext } from "@/devices-context"
@@ -527,6 +528,7 @@ function AccessNodeTab({
       )}
       <NodeFileAccess v={v} actions={actions} />
       <NodeSandbox v={v} actions={actions} />
+      <NodeMaintenanceLog v={v} />
       <NodeContext v={v} editable={v.local || actions.pairable} />
       <Projects v={v} />
       {actions.pairable && <LeaveCard onUnpair={onUnpair} onRemove={onRemove} />}

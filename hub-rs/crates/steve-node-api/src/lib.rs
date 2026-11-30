@@ -46,16 +46,26 @@ pub use steve_types::devices::{
     LOCAL_SERVICE_PID_FILE, LOGIN_SHELL_PROBE_TIMEOUT_SECS, LocalPolicyDecisionOutcome,
     LocalPolicyRpc, LocalPolicyRpcResponse, LocalServiceLink, LocalServicePid,
     MissingCommandDiagnostic, MissingCommandKind, NODE_BOOT_SERVICE_ENV, NODE_FILE_ACCESS_SOCKET,
-    NODE_POLICY_DIR, NODE_POLICY_FILE, NODE_POLICY_MAX_PENDING_REQUESTS,
-    NODE_POLICY_REQUEST_TTL_MS, NODE_POLICY_REQUESTS_FILE, NODE_POLICY_SOCKET, NodePolicyChange,
+    NODE_POLICY_AUDIT_FILE, NODE_POLICY_AUDIT_MAX_ENTRIES, NODE_POLICY_CHALLENGE_TTL_MS,
+    NODE_POLICY_DIR, NODE_POLICY_FILE, NODE_POLICY_MAX_PASSKEYS,
+    NODE_POLICY_MAX_PENDING_CHALLENGES, NODE_POLICY_MAX_PENDING_REQUESTS,
+    NODE_POLICY_PASSKEY_LABEL_MAX_CHARS, NODE_POLICY_PASSKEY_REQUESTS_FILE,
+    NODE_POLICY_PASSKEYS_FILE, NODE_POLICY_REQUEST_TTL_MS, NODE_POLICY_REQUESTS_FILE,
+    NODE_POLICY_SOCKET, NodePolicyAuditAction, NodePolicyAuditEntry, NodePolicyAuditPath,
+    NodePolicyChallengeSummary, NodePolicyChange, NodePolicyChangeDirection,
     NodePolicyChangeRequest, NodePolicyFile, NodePolicyKey, NodePolicyParseError,
-    NodePolicyPermission, NodePolicyRequestStatus, NodePolicyRequestView, NodePolicyState,
-    NodePolicyView, ProtectedAccess, ProtectedLocation, extract_login_shell_path,
-    login_shell_path_script, shell_supports_interactive_login,
+    NodePolicyPasskeyEnrollmentView, NodePolicyPasskeyRegisterChallenge,
+    NodePolicyPasskeyRegisterFinishRequest, NodePolicyPasskeyRegisterStartRequest,
+    NodePolicyPasskeyRevokeRequest, NodePolicyPasskeyView, NodePolicyPermission,
+    NodePolicyRelaxChallenge, NodePolicyRelaxFinishRequest, NodePolicyRelaxStartRequest,
+    NodePolicyRequestStatus, NodePolicyRequestView, NodePolicyState, NodePolicyTightenRequest,
+    NodePolicyView, ProtectedAccess, ProtectedLocation, StoredNodePolicyPasskey,
+    StoredPendingPasskeyEnrollment, extract_login_shell_path, login_shell_path_script,
+    shell_supports_interactive_login,
 };
 pub use steve_types::gateway::{GatewayFailure, TimeoutPhase};
 pub use steve_types::{
-    Code, EffortMapping, EffortMode, EffortStrategy, Error, ReasoningEffort, Retry,
+    Code, EffortMapping, EffortMode, EffortStrategy, Error, RawJson, ReasoningEffort, Retry,
     devices::{NodeReason, SessionOpenReason},
 };
 pub use stop::*;

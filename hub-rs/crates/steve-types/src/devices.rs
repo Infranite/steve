@@ -1123,6 +1123,22 @@ pub const NODE_POLICY_REQUESTS_FILE: &str = "node/policy/requests.json";
 pub const NODE_POLICY_REQUEST_TTL_MS: i64 = 15 * 60 * 1000;
 /// Maximum number of concurrent pending host-confirmation policy requests stored on a Node.
 pub const NODE_POLICY_MAX_PENDING_REQUESTS: usize = 16;
+/// Enrolled WebAuthn passkeys authorized for policy relaxation on this Node, relative to `$STEVE_HOME`.
+pub const NODE_POLICY_PASSKEYS_FILE: &str = "node/policy/passkeys.json";
+/// Pending host-confirmation passkey enrollment requests relative to `$STEVE_HOME`.
+pub const NODE_POLICY_PASSKEY_REQUESTS_FILE: &str = "node/policy/passkey_requests.json";
+/// Authoritative local policy & passkey audit trail relative to `$STEVE_HOME`.
+pub const NODE_POLICY_AUDIT_FILE: &str = "node/policy/audit.json";
+/// Expiration window for a Node-issued WebAuthn registration or relaxation challenge (60 seconds).
+pub const NODE_POLICY_CHALLENGE_TTL_MS: i64 = 60_000;
+/// Maximum number of enrolled passkeys (plus pending enrollments) on a single Node.
+pub const NODE_POLICY_MAX_PASSKEYS: usize = 16;
+/// Maximum number of concurrent in-memory policy relaxation challenges on a single Node.
+pub const NODE_POLICY_MAX_PENDING_CHALLENGES: usize = 32;
+/// Maximum number of local policy audit entries retained in `node/policy/audit.json` and `HostInfo`.
+pub const NODE_POLICY_AUDIT_MAX_ENTRIES: usize = 200;
+/// Maximum character length of a passkey label.
+pub const NODE_POLICY_PASSKEY_LABEL_MAX_CHARS: usize = 60;
 
 fn default_policy_true() -> bool {
     true
@@ -1176,6 +1192,16 @@ impl NodePolicyPermission {
             _ => None,
         }
     }
+}
+
+/// Direction of a single-field policy change relative to the active ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodePolicyChangeDirection {
+    NoOp,
+    Tighten,
+    Widen,
 }
 
 /// Typed identifier of one field in `policy.json`.
@@ -1349,6 +1375,32 @@ impl NodePolicyChange {
             Self::Jobs(v) => current.jobs == v,
         }
     }
+
+    /// Classify whether applying this change tightens (safe direction) or widens `current`.
+    pub fn direction_from(&self, current: &NodePolicyView) -> NodePolicyChangeDirection {
+        match *self {
+            Self::MaxPermissions(target) => match target.cmp(&current.max_permissions) {
+                std::cmp::Ordering::Less => NodePolicyChangeDirection::Tighten,
+                std::cmp::Ordering::Equal => NodePolicyChangeDirection::NoOp,
+                std::cmp::Ordering::Greater => NodePolicyChangeDirection::Widen,
+            },
+            Self::FullNetwork(v) => match (current.full_network, v) {
+                (true, false) => NodePolicyChangeDirection::Tighten,
+                (false, true) => NodePolicyChangeDirection::Widen,
+                _ => NodePolicyChangeDirection::NoOp,
+            },
+            Self::Exec(v) => match (current.exec, v) {
+                (true, false) => NodePolicyChangeDirection::Tighten,
+                (false, true) => NodePolicyChangeDirection::Widen,
+                _ => NodePolicyChangeDirection::NoOp,
+            },
+            Self::Jobs(v) => match (current.jobs, v) {
+                (true, false) => NodePolicyChangeDirection::Tighten,
+                (false, true) => NodePolicyChangeDirection::Widen,
+                _ => NodePolicyChangeDirection::NoOp,
+            },
+        }
+    }
 }
 
 /// Forward-compatible read-only representation of a Node's active `policy.json` ceiling.
@@ -1383,6 +1435,33 @@ impl NodePolicyView {
             full_network: true,
             exec: true,
             jobs: true,
+        }
+    }
+
+    pub const fn value_str(&self, key: NodePolicyKey) -> &'static str {
+        match key {
+            NodePolicyKey::MaxPermissions => self.max_permissions.as_str(),
+            NodePolicyKey::FullNetwork => {
+                if self.full_network {
+                    "on"
+                } else {
+                    "off"
+                }
+            }
+            NodePolicyKey::Exec => {
+                if self.exec {
+                    "on"
+                } else {
+                    "off"
+                }
+            }
+            NodePolicyKey::Jobs => {
+                if self.jobs {
+                    "on"
+                } else {
+                    "off"
+                }
+            }
         }
     }
 }
@@ -1465,7 +1544,174 @@ pub struct NodePolicyRequestView {
     pub resolved_at: Option<i64>,
 }
 
-/// Current policy ceiling, pending local-confirmation requests, and reload status reported by a Node.
+/// Metadata for one WebAuthn passkey enrolled on a Node for policy relaxation (no secret key material).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodePolicyPasskeyView {
+    pub id: String,
+    pub label: String,
+    pub rp_id: String,
+    pub origin: String,
+    pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub enrolled_by: Option<String>,
+    pub enrolled_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub last_used_at: Option<i64>,
+}
+
+/// Pending host-confirmation passkey enrollment visible on the Node host and Devices UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodePolicyPasskeyEnrollmentView {
+    pub request_id: String,
+    pub key_id: String,
+    pub label: String,
+    pub rp_id: String,
+    pub origin: String,
+    pub fingerprint: String,
+    pub status: NodePolicyRequestStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub requested_by: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub resolved_at: Option<i64>,
+}
+
+/// On-disk record of an enrolled passkey stored inside `<STEVE_HOME>/node/policy/passkeys.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct StoredNodePolicyPasskey {
+    pub meta: NodePolicyPasskeyView,
+    pub passkey_json: String,
+}
+
+/// On-disk record of a pending passkey enrollment stored inside `<STEVE_HOME>/node/policy/passkey_requests.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct StoredPendingPasskeyEnrollment {
+    pub view: NodePolicyPasskeyEnrollmentView,
+    pub passkey_json: String,
+}
+
+/// Kind of event recorded in `<STEVE_HOME>/node/policy/audit.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodePolicyAuditAction {
+    Relax,
+    Tighten,
+    PasskeyEnroll,
+    PasskeyRevoke,
+}
+
+/// Execution path taken for a policy or passkey audit event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodePolicyAuditPath {
+    WebPasskey,
+    WebDirect,
+    HostApprove,
+    HostCli,
+}
+
+/// Structured audit record emitted by a Node for every policy change, passkey enrollment, or revocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodePolicyAuditEntry {
+    pub id: String,
+    pub at: i64,
+    pub action: NodePolicyAuditAction,
+    pub path: NodePolicyAuditPath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub passkey_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub passkey_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub passkey_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub key: Option<NodePolicyKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub from_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub to_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub summary: Option<String>,
+}
+
+/// One entry in `GET /api/nodes/{id}/maintenance-log` ("维护与自动记录").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodeMaintenanceLogEntry {
+    pub id: String,
+    pub at: i64,
+    pub what: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub actor_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub policy: Option<NodePolicyAuditEntry>,
+}
+
+/// Response body of `GET /api/nodes/{id}/maintenance-log`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodeMaintenanceLogResponse {
+    pub entries: Vec<NodeMaintenanceLogEntry>,
+}
+
+/// Exact policy change summary cryptographically bound into a Node-issued WebAuthn challenge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodePolicyChallengeSummary {
+    pub version: u32,
+    pub node_id: String,
+    pub key: NodePolicyKey,
+    pub from_value: String,
+    pub to_value: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub nonce: String,
+}
+
+impl NodePolicyChallengeSummary {
+    /// Deterministic newline-delimited payload whose SHA-256 digest becomes the WebAuthn challenge.
+    pub fn canonical_payload(&self) -> String {
+        format!(
+            "steve-node-policy-challenge-v1\nnode_id={}\nkey={}\nfrom={}\nto={}\nissued_at={}\nexpires_at={}\nnonce={}",
+            self.node_id,
+            self.key.as_str(),
+            self.from_value,
+            self.to_value,
+            self.issued_at,
+            self.expires_at,
+            self.nonce
+        )
+    }
+}
+
+/// Current policy ceiling, pending local-confirmation requests, passkeys, and audit trail reported by a Node.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct NodePolicyState {
@@ -1478,6 +1724,14 @@ pub struct NodePolicyState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub reload_error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passkey_supported: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passkeys: Vec<NodePolicyPasskeyView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_passkey_enrollments: Vec<NodePolicyPasskeyEnrollmentView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_audit: Vec<NodePolicyAuditEntry>,
 }
 
 /// Request body of `POST /api/nodes/{id}/policy-requests`.
@@ -1485,6 +1739,44 @@ pub struct NodePolicyState {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct CreateNodePolicyRequest {
     pub change: NodePolicyChange,
+}
+
+/// Request body of `POST /api/nodes/{id}/policy/tighten`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct TightenNodePolicyRequest {
+    pub change: NodePolicyChange,
+}
+
+/// Request body of `POST /api/nodes/{id}/policy/relax/start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct RelaxNodePolicyStartRequest {
+    pub change: NodePolicyChange,
+}
+
+/// Request body of `POST /api/nodes/{id}/policy/relax/finish`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct RelaxNodePolicyFinishRequest {
+    pub challenge_id: String,
+    pub change: NodePolicyChange,
+    pub assertion: RawJson,
+}
+
+/// Request body of `POST /api/nodes/{id}/policy/passkeys/register/start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct RegisterNodePasskeyStartRequest {
+    pub label: String,
+}
+
+/// Request body of `POST /api/nodes/{id}/policy/passkeys/register/finish`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct RegisterNodePasskeyFinishRequest {
+    pub challenge_id: String,
+    pub credential: RawJson,
 }
 
 /// Wire payload sent from Hub to Node for `node.policy_request`.
@@ -1495,12 +1787,94 @@ pub struct NodePolicyChangeRequest {
     pub requested_by: Option<String>,
 }
 
-/// Outcome of approving or rejecting pending policy requests locally on the Node host.
+/// Wire payload sent from Hub to Node for `node.policy_tighten`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct NodePolicyTightenRequest {
+    pub change: NodePolicyChange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+}
+
+/// Wire payload sent from Hub to Node for `node.policy_relax_start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct NodePolicyRelaxStartRequest {
+    pub change: NodePolicyChange,
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+}
+
+/// Node-generated WebAuthn assertion challenge bound to a specific policy relaxation summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodePolicyRelaxChallenge {
+    pub challenge_id: String,
+    pub summary: NodePolicyChallengeSummary,
+    pub options: RawJson,
+    pub expires_at: i64,
+}
+
+/// Wire payload sent from Hub to Node for `node.policy_relax_finish`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct NodePolicyRelaxFinishRequest {
+    pub challenge_id: String,
+    pub change: NodePolicyChange,
+    pub origin: String,
+    pub assertion: RawJson,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+}
+
+/// Wire payload sent from Hub to Node for `node.policy_passkey_register_start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct NodePolicyPasskeyRegisterStartRequest {
+    pub label: String,
+    pub rp_id: String,
+    pub origin: String,
+    pub user_id: String,
+    pub user_display: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+}
+
+/// Node-generated WebAuthn registration challenge for enrolling a policy passkey.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodePolicyPasskeyRegisterChallenge {
+    pub challenge_id: String,
+    pub key_id: String,
+    pub options: RawJson,
+    pub expires_at: i64,
+}
+
+/// Wire payload sent from Hub to Node for `node.policy_passkey_register_finish`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct NodePolicyPasskeyRegisterFinishRequest {
+    pub challenge_id: String,
+    pub origin: String,
+    pub credential: RawJson,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+}
+
+/// Wire payload sent from Hub to Node for `node.policy_passkey_revoke`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct NodePolicyPasskeyRevokeRequest {
+    pub key_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+}
+
+/// Outcome of approving or rejecting pending policy/passkey requests or revoking passkeys locally on the Node host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct LocalPolicyDecisionOutcome {
     pub state: NodePolicyState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved: Vec<NodePolicyRequestView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_passkeys: Vec<NodePolicyPasskeyEnrollmentView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_passkeys: Vec<NodePolicyPasskeyView>,
 }
 
 /// Typed IPC request over `<STEVE_HOME>/node/policy/policy.sock` between local CLI and running Node.
@@ -1521,6 +1895,12 @@ pub enum LocalPolicyRpc {
         #[serde(default)]
         all: bool,
     },
+    RevokePasskey {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_id: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
 }
 
 /// Typed IPC response over `<STEVE_HOME>/node/policy/policy.sock`.
@@ -1531,6 +1911,10 @@ pub enum LocalPolicyRpcResponse {
         state: NodePolicyState,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         resolved: Vec<NodePolicyRequestView>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        resolved_passkeys: Vec<NodePolicyPasskeyEnrollmentView>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        revoked_passkeys: Vec<NodePolicyPasskeyView>,
     },
     Error {
         code: Code,
@@ -1692,5 +2076,63 @@ mod login_shell_path_tests {
         assert_eq!(wire.max_permissions, NodePolicyPermission::Auto);
         assert!(wire.full_network);
         assert!(!wire.jobs);
+    }
+
+    #[test]
+    fn node_policy_direction_and_challenge_summary() {
+        let cur = NodePolicyView {
+            max_permissions: NodePolicyPermission::Auto,
+            full_network: true,
+            exec: false,
+            jobs: true,
+        };
+        assert_eq!(
+            NodePolicyChange::Exec(true).direction_from(&cur),
+            NodePolicyChangeDirection::Widen
+        );
+        assert_eq!(
+            NodePolicyChange::Exec(false).direction_from(&cur),
+            NodePolicyChangeDirection::NoOp
+        );
+        assert_eq!(
+            NodePolicyChange::FullNetwork(false).direction_from(&cur),
+            NodePolicyChangeDirection::Tighten
+        );
+        assert_eq!(
+            NodePolicyChange::Jobs(false).direction_from(&cur),
+            NodePolicyChangeDirection::Tighten
+        );
+        assert_eq!(
+            NodePolicyChange::MaxPermissions(NodePolicyPermission::FullAccess).direction_from(&cur),
+            NodePolicyChangeDirection::Widen
+        );
+        assert_eq!(
+            NodePolicyChange::MaxPermissions(NodePolicyPermission::AcceptEdits)
+                .direction_from(&cur),
+            NodePolicyChangeDirection::Tighten
+        );
+        assert_eq!(
+            NodePolicyChange::MaxPermissions(NodePolicyPermission::Plan).direction_from(&cur),
+            NodePolicyChangeDirection::Tighten
+        );
+        assert_eq!(
+            NodePolicyChange::MaxPermissions(NodePolicyPermission::Auto).direction_from(&cur),
+            NodePolicyChangeDirection::NoOp
+        );
+
+        let summary = NodePolicyChallengeSummary {
+            version: 1,
+            node_id: "n-1".into(),
+            key: NodePolicyKey::Exec,
+            from_value: cur.value_str(NodePolicyKey::Exec).into(),
+            to_value: "on".into(),
+            issued_at: 1000,
+            expires_at: 61_000,
+            nonce: "abc".into(),
+        };
+        assert_eq!(
+            summary.canonical_payload(),
+            "steve-node-policy-challenge-v1\nnode_id=n-1\nkey=exec\nfrom=off\nto=on\nissued_at=1000\nexpires_at=61000\nnonce=abc"
+        );
     }
 }

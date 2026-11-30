@@ -20,7 +20,12 @@ use crate::ids::*;
 use crate::run::*;
 use crate::tools::*;
 use crate::workspace::*;
-use crate::{NodePolicyChangeRequest, NodePolicyState};
+use crate::{
+    NodePolicyChangeRequest, NodePolicyPasskeyRegisterChallenge,
+    NodePolicyPasskeyRegisterFinishRequest, NodePolicyPasskeyRegisterStartRequest,
+    NodePolicyPasskeyRevokeRequest, NodePolicyRelaxChallenge, NodePolicyRelaxFinishRequest,
+    NodePolicyRelaxStartRequest, NodePolicyState, NodePolicyTightenRequest,
+};
 
 #[async_trait]
 pub trait SessionExecutor: Send + Sync {
@@ -331,6 +336,63 @@ pub trait Discovery: Send + Sync {
         Err(Error::new(
             Code::Unsupported,
             "remote policy change requests unsupported",
+        ))
+    }
+    /// Immediately apply a safe-direction (tightening) single-field policy change without host confirmation or passkey.
+    async fn tighten_policy(&self, _req: NodePolicyTightenRequest) -> ApiResult<NodePolicyState> {
+        Err(Error::new(
+            Code::Unsupported,
+            "remote policy tightening unsupported",
+        ))
+    }
+    /// Issue a single-use Node WebAuthn challenge bound to a widening policy change summary.
+    async fn start_policy_relax(
+        &self,
+        _req: NodePolicyRelaxStartRequest,
+    ) -> ApiResult<NodePolicyRelaxChallenge> {
+        Err(Error::new(
+            Code::Unsupported,
+            "passkey policy relaxation unsupported",
+        ))
+    }
+    /// Verify a WebAuthn assertion on the Node against enrolled passkey public keys and apply the widening change.
+    async fn finish_policy_relax(
+        &self,
+        _req: NodePolicyRelaxFinishRequest,
+    ) -> ApiResult<NodePolicyState> {
+        Err(Error::new(
+            Code::Unsupported,
+            "passkey policy relaxation unsupported",
+        ))
+    }
+    /// Issue a WebAuthn registration challenge to enroll a passkey for this Node (requires local host confirmation on finish).
+    async fn start_policy_passkey_register(
+        &self,
+        _req: NodePolicyPasskeyRegisterStartRequest,
+    ) -> ApiResult<NodePolicyPasskeyRegisterChallenge> {
+        Err(Error::new(
+            Code::Unsupported,
+            "passkey policy enrollment unsupported",
+        ))
+    }
+    /// Verify a WebAuthn registration credential on the Node and queue it for local host confirmation.
+    async fn finish_policy_passkey_register(
+        &self,
+        _req: NodePolicyPasskeyRegisterFinishRequest,
+    ) -> ApiResult<NodePolicyState> {
+        Err(Error::new(
+            Code::Unsupported,
+            "passkey policy enrollment unsupported",
+        ))
+    }
+    /// Revoke an enrolled policy passkey on this Node immediately.
+    async fn revoke_policy_passkey(
+        &self,
+        _req: NodePolicyPasskeyRevokeRequest,
+    ) -> ApiResult<NodePolicyState> {
+        Err(Error::new(
+            Code::Unsupported,
+            "passkey policy revocation unsupported",
         ))
     }
 }

@@ -32,6 +32,8 @@ tokio = { version = "=1.54.1", features = ["rt", "io-util", "sync", "time", "mac
 tracing = "=0.1.44"
 url = "=2.5.8"
 uuid = { version = "=1.29.0", features = ["v4"] }
+webauthn-rs = { version = "=0.6.2", features = ["danger-allow-state-serialisation", "danger-credential-internals"] }
+webauthn-rs-core = "=0.6.2"
 zeroize = "=1.9.1"
 tempfile = "=3.27.0"
 
@@ -45,3 +47,4 @@ steve-knowledge = { path = "../steve-knowledge" }
 async-trait = "=0.1.92"
 tempfile = "=3.27.0"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+webauthn-authenticator-rs = { version = "=0.6.2", features = ["softpasskey"] }

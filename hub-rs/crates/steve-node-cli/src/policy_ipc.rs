@@ -13,7 +13,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use steve_node::{LocalNode, PolicyNotifier};
 use steve_node_api::{
-    Code, LocalPolicyRpc, LocalPolicyRpcResponse, NODE_POLICY_SOCKET, NodePolicyRequestView,
+    Code, LocalPolicyRpc, LocalPolicyRpcResponse, NODE_POLICY_SOCKET, NodePolicyAuditAction,
+    NodePolicyAuditEntry, NodePolicyAuditPath, NodePolicyPasskeyEnrollmentView,
+    NodePolicyRequestView,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -152,43 +154,45 @@ async fn handle_client(mut stream: UnixStream, node: LocalNode) {
 }
 
 fn dispatch(node: &LocalNode, req: LocalPolicyRpc) -> LocalPolicyRpcResponse {
+    let from_done = |done: steve_node_api::LocalPolicyDecisionOutcome| LocalPolicyRpcResponse::Ok {
+        state: done.state,
+        resolved: done.resolved,
+        resolved_passkeys: done.resolved_passkeys,
+        revoked_passkeys: done.revoked_passkeys,
+    };
+    let from_err = |e: steve_node_api::Error| LocalPolicyRpcResponse::Error {
+        code: e.code,
+        message: e.safe_detail,
+    };
     match req {
         LocalPolicyRpc::Show => LocalPolicyRpcResponse::Ok {
             state: node.policy_state(),
             resolved: Vec::new(),
+            resolved_passkeys: Vec::new(),
+            revoked_passkeys: Vec::new(),
         },
         LocalPolicyRpc::Reload => LocalPolicyRpcResponse::Ok {
             state: node.reload_policy_now(),
             resolved: Vec::new(),
+            resolved_passkeys: Vec::new(),
+            revoked_passkeys: Vec::new(),
         },
-        LocalPolicyRpc::Approve { request_id, all } => {
-            match node.approve_policy_request_local(request_id.as_deref(), all) {
-                Ok(done) => LocalPolicyRpcResponse::Ok {
-                    state: done.state,
-                    resolved: done.resolved,
-                },
-                Err(e) => LocalPolicyRpcResponse::Error {
-                    code: e.code,
-                    message: e.safe_detail,
-                },
-            }
-        }
-        LocalPolicyRpc::Reject { request_id, all } => {
-            match node.reject_policy_request_local(request_id.as_deref(), all) {
-                Ok(done) => LocalPolicyRpcResponse::Ok {
-                    state: done.state,
-                    resolved: done.resolved,
-                },
-                Err(e) => LocalPolicyRpcResponse::Error {
-                    code: e.code,
-                    message: e.safe_detail,
-                },
-            }
-        }
+        LocalPolicyRpc::Approve { request_id, all } => node
+            .approve_policy_request_local(request_id.as_deref(), all)
+            .map(from_done)
+            .unwrap_or_else(from_err),
+        LocalPolicyRpc::Reject { request_id, all } => node
+            .reject_policy_request_local(request_id.as_deref(), all)
+            .map(from_done)
+            .unwrap_or_else(from_err),
+        LocalPolicyRpc::RevokePasskey { key_id, all } => node
+            .revoke_policy_passkey_local(key_id.as_deref(), all)
+            .map(from_done)
+            .unwrap_or_else(from_err),
     }
 }
 
-/// Returns the platform default best-effort policy request notifier for `steve-node run`.
+/// Returns the platform default policy notifier for `steve-node run`.
 pub fn default_notifier() -> Option<Arc<dyn PolicyNotifier>> {
     #[cfg(target_os = "macos")]
     {
@@ -196,7 +200,41 @@ pub fn default_notifier() -> Option<Arc<dyn PolicyNotifier>> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        None
+        Some(Arc::new(LogPolicyNotifier))
+    }
+}
+
+fn log_applied_change(entry: &NodePolicyAuditEntry) {
+    if entry.action == NodePolicyAuditAction::Relax && entry.path == NodePolicyAuditPath::WebPasskey
+    {
+        let key = entry.key.map(|k| k.as_str()).unwrap_or("unknown");
+        let from_v = entry.from_value.as_deref().unwrap_or("?");
+        let to_v = entry.to_value.as_deref().unwrap_or("?");
+        let passkey = entry.passkey_label.as_deref().unwrap_or("unknown");
+        let fp = entry.passkey_fingerprint.as_deref().unwrap_or("-");
+        let actor = entry.actor.as_deref().unwrap_or("-");
+        tracing::warn!(
+            actor,
+            key,
+            from = from_v,
+            to = to_v,
+            passkey,
+            fingerprint = fp,
+            revert = %format!("steve node policy set {key}={from_v}"),
+            "execution policy relaxed via WebAuthn passkey"
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub struct LogPolicyNotifier;
+
+#[cfg(not(target_os = "macos"))]
+impl PolicyNotifier for LogPolicyNotifier {
+    fn notify_request(&self, _req: &NodePolicyRequestView) {}
+
+    fn notify_applied(&self, entry: &NodePolicyAuditEntry) {
+        log_applied_change(entry);
     }
 }
 
@@ -221,43 +259,82 @@ fn console_owned_by_current_user() -> bool {
 }
 
 #[cfg(target_os = "macos")]
+fn send_macos_notification(title: &str, subtitle: &str, body: &str) {
+    if std::env::var("STEVE_NODE_NOTIFY").as_deref() == Ok("0") || !console_owned_by_current_user()
+    {
+        return;
+    }
+    let title = sanitize_notification_text(title, 80);
+    let subtitle = sanitize_notification_text(subtitle, 100);
+    let body = sanitize_notification_text(body, 160);
+    let run = move || {
+        let mut cmd = std::process::Command::new("/usr/bin/osascript");
+        cmd.args([
+            "-e",
+            "on run argv\n  display notification (item 2 of argv) with title (item 1 of argv) subtitle (item 3 of argv)\nend run",
+            "--",
+            &title,
+            &body,
+            &subtitle,
+        ]);
+        let _ = steve_runtime::process::run_bounded(
+            &mut cmd,
+            "osascript",
+            steve_runtime::process::BoundedOptions::capture("policy_notify", NOTIFY_TIMEOUT),
+        );
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(run);
+    } else {
+        run();
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl PolicyNotifier for MacOsPolicyNotifier {
     fn notify_request(&self, req: &NodePolicyRequestView) {
-        if std::env::var("STEVE_NODE_NOTIFY").as_deref() == Ok("0")
-            || !console_owned_by_current_user()
-        {
-            return;
-        }
-        let title = sanitize_notification_text("Steve Node 执行策略变更申请", 80);
-        let subtitle =
-            sanitize_notification_text(&format!("申请变更: {}", req.change.cli_assignment()), 100);
-        let body = sanitize_notification_text(
+        send_macos_notification(
+            "Steve Node 执行策略变更申请",
+            &format!("申请变更: {}", req.change.cli_assignment()),
             &format!(
                 "请在宿主机运行: steve node policy approve {}",
                 req.request_id
             ),
-            160,
         );
-        let run = move || {
-            let mut cmd = std::process::Command::new("/usr/bin/osascript");
-            cmd.args([
-                "-e",
-                "on run argv\n  display notification (item 2 of argv) with title (item 1 of argv) subtitle (item 3 of argv)\nend run",
-                "--",
-                &title,
-                &body,
-                &subtitle,
-            ]);
-            let _ = steve_runtime::process::run_bounded(
-                &mut cmd,
-                "osascript",
-                steve_runtime::process::BoundedOptions::capture("policy_notify", NOTIFY_TIMEOUT),
+    }
+
+    fn notify_passkey_enrollment(&self, req: &NodePolicyPasskeyEnrollmentView) {
+        send_macos_notification(
+            "Steve Node 通行密钥登记申请",
+            &format!("密钥: {} ({})", req.label, req.fingerprint),
+            &format!(
+                "请在宿主机运行: steve node policy approve {}",
+                req.request_id
+            ),
+        );
+    }
+
+    fn notify_applied(&self, entry: &NodePolicyAuditEntry) {
+        log_applied_change(entry);
+        if entry.action == NodePolicyAuditAction::Relax
+            && entry.path == NodePolicyAuditPath::WebPasskey
+            && let (Some(key), Some(from_v), Some(to_v)) = (
+                entry.key,
+                entry.from_value.as_deref(),
+                entry.to_value.as_deref(),
+            )
+        {
+            let passkey = entry.passkey_label.as_deref().unwrap_or("通行密钥");
+            send_macos_notification(
+                "Steve Node 执行策略已放开",
+                &format!("实际改动: {} {} -> {}", key.as_str(), from_v, to_v),
+                &format!(
+                    "验证密钥: {} · 如非本人操作请执行: steve node policy set {}={}",
+                    passkey,
+                    key.as_str(),
+                    from_v
+                ),
             );
-        };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(run);
-        } else {
-            run();
         }
     }
 }

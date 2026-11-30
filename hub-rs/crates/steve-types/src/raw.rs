@@ -15,6 +15,11 @@ impl RawJson {
     pub fn from_str(text: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(text)
     }
+
+    /// Borrow the validated raw JSON text without parsing into a tree.
+    pub fn as_str(&self) -> &str {
+        self.0.get()
+    }
 }
 
 impl std::str::FromStr for RawJson {

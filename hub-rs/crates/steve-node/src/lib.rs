@@ -36,6 +36,7 @@ mod job;
 mod journal;
 mod library_mcp;
 mod policy;
+mod policy_passkey;
 mod procs;
 pub mod project_setup;
 mod research;
@@ -4913,6 +4914,7 @@ impl Discovery for LocalNode {
                 ];
                 if self.0.policy.is_configurable() {
                     f.push(FEATURE_POLICY_CONTROL.into());
+                    f.push(FEATURE_POLICY_PASSKEY.into());
                 }
                 if self.0.host_ops.load(Ordering::Acquire) {
                     f.push(FEATURE_COLOCATED_HOST.into());
@@ -5103,6 +5105,39 @@ impl Discovery for LocalNode {
     }
     async fn cancel_policy_change(&self, request_id: String) -> ApiResult<NodePolicyState> {
         self.cancel_policy_change_impl(request_id).await
+    }
+    async fn tighten_policy(&self, req: NodePolicyTightenRequest) -> ApiResult<NodePolicyState> {
+        self.tighten_policy_impl(req).await
+    }
+    async fn start_policy_relax(
+        &self,
+        req: NodePolicyRelaxStartRequest,
+    ) -> ApiResult<NodePolicyRelaxChallenge> {
+        self.start_policy_relax_impl(req).await
+    }
+    async fn finish_policy_relax(
+        &self,
+        req: NodePolicyRelaxFinishRequest,
+    ) -> ApiResult<NodePolicyState> {
+        self.finish_policy_relax_impl(req).await
+    }
+    async fn start_policy_passkey_register(
+        &self,
+        req: NodePolicyPasskeyRegisterStartRequest,
+    ) -> ApiResult<NodePolicyPasskeyRegisterChallenge> {
+        self.start_policy_passkey_register_impl(req).await
+    }
+    async fn finish_policy_passkey_register(
+        &self,
+        req: NodePolicyPasskeyRegisterFinishRequest,
+    ) -> ApiResult<NodePolicyState> {
+        self.finish_policy_passkey_register_impl(req).await
+    }
+    async fn revoke_policy_passkey(
+        &self,
+        req: NodePolicyPasskeyRevokeRequest,
+    ) -> ApiResult<NodePolicyState> {
+        self.revoke_policy_passkey_impl(req).await
     }
 }
 

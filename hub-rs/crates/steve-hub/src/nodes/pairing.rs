@@ -460,6 +460,9 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
                 if let Some(policy) = host.policy.as_mut() {
                     let now_ms = now();
                     policy.pending_requests.retain(|r| r.expires_at > now_ms);
+                    policy
+                        .pending_passkey_enrollments
+                        .retain(|r| r.expires_at > now_ms);
                 }
                 Some(host)
             }));

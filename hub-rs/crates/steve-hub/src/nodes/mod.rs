@@ -102,6 +102,8 @@ pub struct NodeService {
     pub removals: std::sync::OnceLock<Arc<removal::Removals>>,
     /// Optional Hub cache invalidation hook invoked when a Node's `policy.json` or pending requests change.
     pub policy_refresh: std::sync::OnceLock<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// Configured Hub public origins used to select WebAuthn relying parties for policy passkeys.
+    pub public_urls: std::sync::OnceLock<Vec<String>>,
 }
 
 const HUB_ID_KEY: &str = "node.hub_id";
@@ -207,6 +209,7 @@ impl NodeService {
             upgrades: std::sync::OnceLock::new(),
             removals: std::sync::OnceLock::new(),
             policy_refresh: std::sync::OnceLock::new(),
+            public_urls: std::sync::OnceLock::new(),
         }))
     }
 }
@@ -282,6 +285,25 @@ pub fn api_router(svc: Arc<NodeService>) -> Router {
             "/nodes/{id}/policy-requests/{request_id}",
             delete(policy::cancel_request),
         )
+        .route("/nodes/{id}/policy/tighten", post(policy::tighten))
+        .route("/nodes/{id}/policy/relax/start", post(policy::relax_start))
+        .route(
+            "/nodes/{id}/policy/relax/finish",
+            post(policy::relax_finish),
+        )
+        .route(
+            "/nodes/{id}/policy/passkeys/register/start",
+            post(policy::passkey_register_start),
+        )
+        .route(
+            "/nodes/{id}/policy/passkeys/register/finish",
+            post(policy::passkey_register_finish),
+        )
+        .route(
+            "/nodes/{id}/policy/passkeys/{key_id}",
+            delete(policy::passkey_revoke),
+        )
+        .route("/nodes/{id}/maintenance-log", get(policy::maintenance_log))
         .route("/nodes/{id}/{action}", post(pairing::act))
         .with_state(svc)
 }

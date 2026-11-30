@@ -488,6 +488,10 @@ impl Capabilities {
     pub fn supports_policy_control(&self) -> bool {
         self.has_feature(FEATURE_POLICY_CONTROL)
     }
+
+    pub fn supports_policy_passkey(&self) -> bool {
+        self.has_feature(FEATURE_POLICY_PASSKEY)
+    }
 }
 
 /// The Node writes a secret to a temporary file for a command ([`crate::SecretDelivery::File`]).
@@ -510,6 +514,9 @@ pub const FEATURE_GIT_BOUNDED_DIFF: &str = "git-bounded-diff-v1";
 /// The Node supports live policy inspection, hot reload, and Hub-proposed policy change requests
 /// requiring local host confirmation.
 pub const FEATURE_POLICY_CONTROL: &str = "policy-control-v1";
+/// The Node supports immediate safe-direction tightening, host-confirmed passkey enrollment, and
+/// Node-verified WebAuthn passkey relaxation of `policy.json`.
+pub const FEATURE_POLICY_PASSKEY: &str = "policy-passkey-v1";
 /// Stage a release on the Node (H→N upgrade-v1 `upgrade_stage`), under `operation`: the Node pulls the archive
 /// `artifact` from the Hub over its link (`blob.fetch`, [`crate::FileAccess::Operation`]), checks
 /// its size and SHA256 and the build identity of what it unpacks, and keeps it next to its current

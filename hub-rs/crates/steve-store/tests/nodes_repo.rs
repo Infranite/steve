@@ -212,3 +212,99 @@ fn multi_tag_node_matching_and_active_session_count() {
         .unwrap();
     assert_eq!(active, 1);
 }
+
+#[test]
+fn policy_audit_ingest_is_idempotent_and_lists_newest_first() {
+    use steve_types::devices::{
+        NodePolicyAuditAction, NodePolicyAuditEntry, NodePolicyAuditPath, NodePolicyKey,
+    };
+
+    let t = fresh();
+    let s = &t.store;
+    let first = NodePolicyAuditEntry {
+        id: "pa_first".into(),
+        at: 1000,
+        action: NodePolicyAuditAction::PasskeyEnroll,
+        path: NodePolicyAuditPath::HostApprove,
+        actor: Some("u1".into()),
+        passkey_id: Some("npk_1".into()),
+        passkey_label: Some("MacBook".into()),
+        passkey_fingerprint: Some("sha256:abcd".into()),
+        key: None,
+        from_value: None,
+        to_value: None,
+        summary: Some("MacBook (steve.example.dev)".into()),
+    };
+    let second = NodePolicyAuditEntry {
+        id: "pa_second".into(),
+        at: 2000,
+        action: NodePolicyAuditAction::Relax,
+        path: NodePolicyAuditPath::WebPasskey,
+        actor: Some("u1".into()),
+        passkey_id: Some("npk_1".into()),
+        passkey_label: Some("MacBook".into()),
+        passkey_fingerprint: Some("sha256:abcd".into()),
+        key: Some(NodePolicyKey::Exec),
+        from_value: Some("false".into()),
+        to_value: Some("true".into()),
+        summary: Some("exec=on".into()),
+    };
+    let third = NodePolicyAuditEntry {
+        id: "pa_third".into(),
+        at: 3000,
+        action: NodePolicyAuditAction::Tighten,
+        path: NodePolicyAuditPath::WebDirect,
+        actor: Some("u1".into()),
+        passkey_id: None,
+        passkey_label: None,
+        passkey_fingerprint: None,
+        key: Some(NodePolicyKey::Exec),
+        from_value: Some("true".into()),
+        to_value: Some("false".into()),
+        summary: Some("exec=off".into()),
+    };
+
+    s.write::<_, StoreError>(|tx| {
+        assert!(audit_policy_entry_if_absent(tx, "n1", &first)?);
+        // Re-ingesting the same entry id must be an idempotent no-op.
+        assert!(!audit_policy_entry_if_absent(tx, "n1", &first)?);
+        assert!(audit_policy_entry_if_absent(tx, "n1", &second)?);
+        assert!(audit_policy_entry_if_absent(tx, "n1", &third)?);
+        assert!(!audit_policy_entry_if_absent(tx, "n1", &second)?);
+        Ok(())
+    })
+    .unwrap();
+
+    let all = s.read(|r| list_audit(r, "n1", 10)).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].at, 3000);
+    assert_eq!(all[0].what, "policy_tighten");
+    assert_eq!(all[1].at, 2000);
+    assert_eq!(all[1].what, "policy_relax");
+    assert_eq!(all[2].at, 1000);
+    assert_eq!(all[2].what, "policy_passkey_enroll");
+
+    // Same timestamp collision with distinct entry ids is still preserved without deduplicating away.
+    let same_ts = NodePolicyAuditEntry {
+        id: "pa_third_b".into(),
+        at: 3000,
+        action: NodePolicyAuditAction::PasskeyRevoke,
+        path: NodePolicyAuditPath::WebDirect,
+        actor: Some("u1".into()),
+        passkey_id: Some("npk_1".into()),
+        passkey_label: Some("MacBook".into()),
+        passkey_fingerprint: Some("sha256:abcd".into()),
+        key: None,
+        from_value: None,
+        to_value: None,
+        summary: Some("MacBook".into()),
+    };
+    s.write::<_, StoreError>(|tx| {
+        assert!(audit_policy_entry_if_absent(tx, "n1", &same_ts)?);
+        Ok(())
+    })
+    .unwrap();
+
+    let limited = s.read(|r| list_audit(r, "n1", 2)).unwrap();
+    assert_eq!(limited.len(), 2);
+}

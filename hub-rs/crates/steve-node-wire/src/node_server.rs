@@ -171,9 +171,15 @@ impl<N: Node + ?Sized + 'static> Handler for NodeServer<N> {
             NODE_VITALS => en(&n.vitals().await?),
             NODE_HOST => en(&n.host().await?),
             NODE_SESSION_CAPACITY => en(&n.set_session_capacity(de(p)?).await?),
-            // Security invariant: only proposal/cancel cross the wire; host approval/set stay local.
+            // Security invariant: only proposal/cancel, tighten, and passkey-verified ceremonies cross the wire; host approval/set stay local.
             NODE_POLICY_REQUEST => en(&n.request_policy_change(de(p)?).await?),
             NODE_POLICY_CANCEL => en(&n.cancel_policy_change(de(p)?).await?),
+            NODE_POLICY_TIGHTEN => en(&n.tighten_policy(de(p)?).await?),
+            NODE_POLICY_RELAX_START => en(&n.start_policy_relax(de(p)?).await?),
+            NODE_POLICY_RELAX_FINISH => en(&n.finish_policy_relax(de(p)?).await?),
+            NODE_POLICY_PASSKEY_REG_START => en(&n.start_policy_passkey_register(de(p)?).await?),
+            NODE_POLICY_PASSKEY_REG_FINISH => en(&n.finish_policy_passkey_register(de(p)?).await?),
+            NODE_POLICY_PASSKEY_REVOKE => en(&n.revoke_policy_passkey(de(p)?).await?),
             NODE_REMOVE => en(&n.remove_begin(de(p)?).await?),
             NODE_REMOVE_COMMIT => en(&n.remove_commit(de(p)?).await?),
             NODE_REMOVE_STATUS => en(&n.remove_status(de(p)?).await?),

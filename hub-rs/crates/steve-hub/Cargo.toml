@@ -102,3 +102,5 @@ syn = { version = "=2.0.119", features = ["full", "visit"] }
 steve-mail = { path = "../steve-mail", features = ["fake"] }
 steve-vault = { path = "../steve-vault" }
 steve-channels = { path = "../steve-channels", features = ["fake"] }
+webauthn-rs = "=0.6.2"
+webauthn-authenticator-rs = { version = "=0.6.2", features = ["softpasskey"] }

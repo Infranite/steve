@@ -358,3 +358,392 @@ async fn hub_request_local_socket_approve_hot_reloads_and_pushes_to_hub_without_
 
     fix.node.shutdown().await;
 }
+
+async fn post_host(
+    hub: &Hub,
+    user: &str,
+    host: &str,
+    path: &str,
+    body: Value,
+) -> (u16, Value, bool) {
+    let r = reqwest::Client::new()
+        .post(format!("{}{path}", hub.url()))
+        .header("x-test-user", user)
+        .header("host", host)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let s = r.status().as_u16();
+    let no_store = r
+        .headers()
+        .get("cache-control")
+        .is_some_and(|v| v == "no-store");
+    (s, r.json().await.unwrap_or(Value::Null), no_store)
+}
+
+async fn delete_host(hub: &Hub, user: &str, host: &str, path: &str) -> (u16, Value) {
+    let r = reqwest::Client::new()
+        .delete(format!("{}{path}", hub.url()))
+        .header("x-test-user", user)
+        .header("host", host)
+        .send()
+        .await
+        .unwrap();
+    let s = r.status().as_u16();
+    (s, r.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hub_passkey_enroll_relax_tighten_revoke_and_maintenance_log_end_to_end() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use webauthn_authenticator_rs::WebauthnAuthenticator;
+    use webauthn_authenticator_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
+    use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+    use webauthn_rs::prelude::Url;
+
+    const RP_HOST: &str = "steve.example.dev";
+    const RP_ORIGIN: &str = "https://steve.example.dev";
+
+    let (h, _events) = watched_hub().await;
+    let (identity, node_id) = h.paired("u1").await;
+    let fix = RemoteNodeFixture::open(&h.dir.path().join("w_pk"), &node_id);
+    let linked = dial(&h, &identity, &node_id, Arc::new(fix.node.clone()), 1)
+        .await
+        .unwrap();
+    let _forwarder = spawn_policy_forwarder(fix.node.clone(), linked.link.clone());
+
+    steve_runtime::testkit::eventually("node attached for passkey e2e", || async {
+        let (s, v) = get_json(&h, "u1", "/api/nodes").await;
+        s == 200 && find_node(&v, node_id.as_str())["host"]["policy"]["passkey_supported"] == true
+    })
+    .await;
+
+    // 1. Even before public_urls is configured, non-owner always gets 404 on every new endpoint.
+    for (method, suffix) in [
+        ("POST", "policy/tighten"),
+        ("POST", "policy/relax/start"),
+        ("POST", "policy/relax/finish"),
+        ("POST", "policy/passkeys/register/start"),
+        ("POST", "policy/passkeys/register/finish"),
+        ("DELETE", "policy/passkeys/npk_missing"),
+        ("GET", "maintenance-log"),
+    ] {
+        let url = format!("{}/api/nodes/{node_id}/{suffix}", h.url());
+        let client = reqwest::Client::new();
+        let req = match method {
+            "GET" => client.get(url),
+            "DELETE" => client.delete(url),
+            _ => client.post(url).json(&json!({ "change": { "key": "exec", "value": true }, "label": "k", "challenge_id": "c", "credential": {}, "assertion": {} })),
+        };
+        let resp = req
+            .header("x-test-user", "u2")
+            .header("host", RP_HOST)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            404,
+            "{method} {suffix} for non-owner"
+        );
+    }
+
+    // Without STEVE_PUBLIC_URLS (or non-HTTPS RP), owner gets 400 on passkey routes.
+    let (s, _, _) = post_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/passkeys/register/start"),
+        json!({ "label": "MacBook" }),
+    )
+    .await;
+    assert_eq!(s, 400);
+
+    // Configure Hub public_urls for HTTPS WebAuthn RP.
+    let _ = h.svc.public_urls.set(vec![RP_ORIGIN.into()]);
+
+    // 2. Enroll passkey via Hub HTTP -> Wire -> Node.
+    let mut key = SoftPasskey::new(true);
+    let (s, reg_start, no_store) = post_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/passkeys/register/start"),
+        json!({ "label": "MacBook Touch ID" }),
+    )
+    .await;
+    assert_eq!(s, 200, "{reg_start}");
+    assert!(no_store);
+    let ccr: CreationChallengeResponse =
+        serde_json::from_value(reg_start["options"].clone()).unwrap();
+    let cred = key
+        .do_registration(Url::parse(RP_ORIGIN).unwrap(), ccr)
+        .unwrap();
+
+    let (s, reg_finish, _) = post_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/passkeys/register/finish"),
+        json!({ "challenge_id": reg_start["challenge_id"], "credential": cred }),
+    )
+    .await;
+    assert_eq!(s, 200, "{reg_finish}");
+    let pke_id = reg_finish["policy"]["pending_passkey_enrollments"][0]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(pke_id.starts_with("pke_"));
+    assert!(
+        reg_finish["policy"]
+            .get("passkeys")
+            .and_then(|p| p.as_array())
+            .is_none_or(|a| a.is_empty())
+    );
+
+    // Before host approval, relaxation must be rejected with 403.
+    let (s, _, _) = post_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/relax/start"),
+        json!({ "change": { "key": "exec", "value": true } }),
+    )
+    .await;
+    assert_eq!(s, 403);
+
+    // 3. Local host approves enrollment -> key becomes active on Node & pushed to Hub.
+    let home_for_cli = fix.home.clone();
+    let pke_for_cli = pke_id.clone();
+    let code = tokio::task::spawn_blocking(move || {
+        steve_install::policy::run_command(
+            &home_for_cli,
+            vec!["approve".into(), pke_for_cli, "--json".into()],
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(code, 0);
+
+    steve_runtime::testkit::eventually("approved passkey visible in GET /api/nodes", || async {
+        let (s, v) = get_json(&h, "u1", "/api/nodes").await;
+        s == 200
+            && find_node(&v, node_id.as_str())["host"]["policy"]["passkeys"]
+                .as_array()
+                .is_some_and(|arr| arr.len() == 1)
+    })
+    .await;
+    let (s, v) = get_json(&h, "u1", "/api/nodes").await;
+    assert_eq!(s, 200);
+    let enrolled_key_id = find_node(&v, node_id.as_str())["host"]["policy"]["passkeys"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 4. Forged signature -> 403; consuming challenge -> replay -> 409.
+    let (s, relax_forged, no_store) = post_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/relax/start"),
+        json!({ "change": { "key": "exec", "value": true } }),
+    )
+    .await;
+    assert_eq!(s, 200, "{relax_forged}");
+    assert!(no_store);
+    let rcr: RequestChallengeResponse =
+        serde_json::from_value(relax_forged["options"].clone()).unwrap();
+    let mut forged = serde_json::to_value(
+        key.do_authentication(Url::parse(RP_ORIGIN).unwrap(), rcr)
+            .unwrap(),
+    )
+    .unwrap();
+    let mut sig = URL_SAFE_NO_PAD
+        .decode(forged["response"]["signature"].as_str().unwrap())
+        .unwrap();
+    sig[0] ^= 0xff;
+    forged["response"]["signature"] = json!(URL_SAFE_NO_PAD.encode(sig));
+
+    let (s, _, _) = post_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/relax/finish"),
+        json!({
+            "challenge_id": relax_forged["challenge_id"],
+            "change": { "key": "exec", "value": true },
+            "assertion": forged
+        }),
+    )
+    .await;
+    assert_eq!(s, 403);
+
+    // Replay same challenge -> 409.
+    let (s, _, _) = post_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/relax/finish"),
+        json!({
+            "challenge_id": relax_forged["challenge_id"],
+            "change": { "key": "exec", "value": true },
+            "assertion": forged
+        }),
+    )
+    .await;
+    assert_eq!(s, 409);
+
+    // 5. Change/challenge mismatch -> 403.
+    let (s, relax_mis, _) = post_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/relax/start"),
+        json!({ "change": { "key": "exec", "value": true } }),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let rcr_mis: RequestChallengeResponse =
+        serde_json::from_value(relax_mis["options"].clone()).unwrap();
+    let assertion_mis = key
+        .do_authentication(Url::parse(RP_ORIGIN).unwrap(), rcr_mis)
+        .unwrap();
+    let (s, _, _) = post_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/relax/finish"),
+        json!({
+            "challenge_id": relax_mis["challenge_id"],
+            "change": { "key": "jobs", "value": true },
+            "assertion": assertion_mis
+        }),
+    )
+    .await;
+    assert_eq!(s, 403);
+
+    // 6. Valid passkey relaxation succeeds -> 200, exec=true on disk & in Hub.
+    let (s, relax_ok, _) = post_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/relax/start"),
+        json!({ "change": { "key": "exec", "value": true } }),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(relax_ok["summary"]["key"], "exec");
+    assert_eq!(relax_ok["summary"]["from_value"], "off");
+    assert_eq!(relax_ok["summary"]["to_value"], "on");
+    let rcr_ok: RequestChallengeResponse =
+        serde_json::from_value(relax_ok["options"].clone()).unwrap();
+    let assertion_ok = key
+        .do_authentication(Url::parse(RP_ORIGIN).unwrap(), rcr_ok)
+        .unwrap();
+    let (s, relaxed_resp, _) = post_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/relax/finish"),
+        json!({
+            "challenge_id": relax_ok["challenge_id"],
+            "change": { "key": "exec", "value": true },
+            "assertion": assertion_ok
+        }),
+    )
+    .await;
+    assert_eq!(s, 200, "{relaxed_resp}");
+    assert_eq!(relaxed_resp["policy"]["policy"]["exec"], true);
+
+    // 7. Immediate tightening -> 200 (no passkey or host confirmation); widening via tighten -> 403.
+    let (s, _, _) = post_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/tighten"),
+        json!({ "change": { "key": "jobs", "value": true } }),
+    )
+    .await;
+    assert_eq!(s, 403);
+
+    let (s, tightened, _) = post_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/tighten"),
+        json!({ "change": { "key": "exec", "value": false } }),
+    )
+    .await;
+    assert_eq!(s, 200, "{tightened}");
+    assert_eq!(tightened["policy"]["policy"]["exec"], false);
+
+    // 8. Revoke enrolled passkey -> 200, further relax/start refused with 403.
+    let (s, revoked) = delete_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/passkeys/{enrolled_key_id}"),
+    )
+    .await;
+    assert_eq!(s, 200, "{revoked}");
+    assert!(
+        revoked["policy"]
+            .get("passkeys")
+            .and_then(|p| p.as_array())
+            .is_none_or(|a| a.is_empty())
+    );
+
+    let (s, _, _) = post_host(
+        &h,
+        "u1",
+        RP_HOST,
+        &format!("/api/nodes/{node_id}/policy/relax/start"),
+        json!({ "change": { "key": "exec", "value": true } }),
+    )
+    .await;
+    assert_eq!(s, 403);
+
+    // 9. Maintenance & audit log returns structured entries newest first.
+    let (s, log_resp) = get_json(&h, "u1", &format!("/api/nodes/{node_id}/maintenance-log")).await;
+    assert_eq!(s, 200, "{log_resp}");
+    let entries = log_resp["entries"].as_array().unwrap();
+    let actions: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e["policy"]["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"passkey_enroll"), "{entries:?}");
+    assert!(actions.contains(&"relax"), "{entries:?}");
+    assert!(actions.contains(&"tighten"), "{entries:?}");
+    assert!(actions.contains(&"passkey_revoke"), "{entries:?}");
+
+    fix.node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_node_without_policy_passkey_capability_returns_501() {
+    let h = Hub::start().await;
+    let _ = h
+        .svc
+        .public_urls
+        .set(vec!["https://steve.example.dev".into()]);
+    let (identity, node_id) = h.paired("u1").await;
+    let stub = steve_node_api::testkit::FakeNode::new(node_id.as_str());
+    stub.set_features(vec![FEATURE_POLICY_CONTROL.into()]);
+    let _linked = dial(&h, &identity, &node_id, stub, 1).await.unwrap();
+    steve_runtime::testkit::eventually("legacy stub attached", || async {
+        h.fleet.remote(&node_id).generation().is_some()
+    })
+    .await;
+
+    let (s, _, _) = post_host(
+        &h,
+        "u1",
+        "steve.example.dev",
+        &format!("/api/nodes/{node_id}/policy/tighten"),
+        json!({ "change": { "key": "exec", "value": false } }),
+    )
+    .await;
+    assert_eq!(s, 501);
+}

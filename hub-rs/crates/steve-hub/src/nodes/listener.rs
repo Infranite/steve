@@ -463,9 +463,20 @@ pub(super) async fn learn_host(
         return None;
     }
     let text = serde_json::to_string(&host).ok()?;
+    let recent_audit = host
+        .policy
+        .as_ref()
+        .map(|p| p.recent_audit.clone())
+        .unwrap_or_default();
     let (store, id) = (svc.store.clone(), node.to_string());
     let r = tokio::task::spawn_blocking(move || {
-        store.write(|w| steve_store::node_directory::set_host(w, &id, generation as i64, &text))
+        store.write(|w| {
+            let saved = steve_store::node_directory::set_host(w, &id, generation as i64, &text)?;
+            for entry in recent_audit.iter().rev() {
+                steve_store::nodes::audit_policy_entry_if_absent(w, &id, entry)?;
+            }
+            Ok::<_, StoreError>(saved)
+        })
     })
     .await;
     if !matches!(r, Ok(Ok(_))) {

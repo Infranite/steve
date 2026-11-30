@@ -745,6 +745,59 @@ impl Discovery for RemoteNode {
         }
         self.go(NODE_POLICY_CANCEL, &request_id, None, false).await
     }
+    async fn tighten_policy(&self, req: NodePolicyTightenRequest) -> ApiResult<NodePolicyState> {
+        if !self.ensure_capabilities().await?.supports_policy_passkey() {
+            return Err(self.capability_unavailable("node.policy_tighten"));
+        }
+        self.go(NODE_POLICY_TIGHTEN, &req, None, false).await
+    }
+    async fn start_policy_relax(
+        &self,
+        req: NodePolicyRelaxStartRequest,
+    ) -> ApiResult<NodePolicyRelaxChallenge> {
+        if !self.ensure_capabilities().await?.supports_policy_passkey() {
+            return Err(self.capability_unavailable("node.policy_relax_start"));
+        }
+        self.go(NODE_POLICY_RELAX_START, &req, None, false).await
+    }
+    async fn finish_policy_relax(
+        &self,
+        req: NodePolicyRelaxFinishRequest,
+    ) -> ApiResult<NodePolicyState> {
+        if !self.ensure_capabilities().await?.supports_policy_passkey() {
+            return Err(self.capability_unavailable("node.policy_relax_finish"));
+        }
+        self.go(NODE_POLICY_RELAX_FINISH, &req, None, false).await
+    }
+    async fn start_policy_passkey_register(
+        &self,
+        req: NodePolicyPasskeyRegisterStartRequest,
+    ) -> ApiResult<NodePolicyPasskeyRegisterChallenge> {
+        if !self.ensure_capabilities().await?.supports_policy_passkey() {
+            return Err(self.capability_unavailable("node.policy_passkey_register_start"));
+        }
+        self.go(NODE_POLICY_PASSKEY_REG_START, &req, None, false)
+            .await
+    }
+    async fn finish_policy_passkey_register(
+        &self,
+        req: NodePolicyPasskeyRegisterFinishRequest,
+    ) -> ApiResult<NodePolicyState> {
+        if !self.ensure_capabilities().await?.supports_policy_passkey() {
+            return Err(self.capability_unavailable("node.policy_passkey_register_finish"));
+        }
+        self.go(NODE_POLICY_PASSKEY_REG_FINISH, &req, None, false)
+            .await
+    }
+    async fn revoke_policy_passkey(
+        &self,
+        req: NodePolicyPasskeyRevokeRequest,
+    ) -> ApiResult<NodePolicyState> {
+        if !self.ensure_capabilities().await?.supports_policy_passkey() {
+            return Err(self.capability_unavailable("node.policy_passkey_revoke"));
+        }
+        self.go(NODE_POLICY_PASSKEY_REVOKE, &req, None, false).await
+    }
 }
 
 impl Node for RemoteNode {
