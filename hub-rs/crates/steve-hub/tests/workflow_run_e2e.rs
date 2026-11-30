@@ -585,6 +585,7 @@ impl Env {
             home: env.mcp.home,
             public_url: "http://127.0.0.1:18701".into(),
             workspaces,
+            card_retries: Default::default(),
         };
         Self {
             dir: env.dir,
@@ -667,6 +668,7 @@ impl Env {
             home,
             public_url: "http://127.0.0.1:18701".into(),
             workspaces,
+            card_retries: Default::default(),
         };
         Self {
             dir,

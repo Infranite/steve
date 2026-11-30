@@ -170,6 +170,10 @@ pub struct NewDecision {
     /// bounded contract from the workspace's named wait settings.
     #[serde(default)]
     pub wait: Option<steve_types::WaitContract>,
+    /// Optional pre-validated structured owner card payload; [`crate::DecisionRows::open_in`]
+    /// enforces validation and synthesizes a deterministic structured card when omitted or invalid.
+    #[serde(default)]
+    pub card: Option<steve_types::DecisionCard>,
 }
 
 pub struct Decisions<'a>(&'a Store);

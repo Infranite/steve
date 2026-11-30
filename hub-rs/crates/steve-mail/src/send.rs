@@ -853,6 +853,33 @@ impl Mail {
             &d.id,
             "fail",
         )?;
+        let draft_text = drafts::decision_text(d);
+        let opts = UNKNOWN_OPTIONS.map(String::from);
+        let synth = steve_store::card_fallback::synthesize_card(
+            "fail",
+            SUBJECT_TYPE,
+            &d.id,
+            d.item_id.as_deref(),
+            d.session_id.as_deref(),
+            "邮件发送结果不明，请核实",
+            None,
+            &draft_text,
+            &opts,
+            false,
+        );
+        let unknown_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+            title: "邮件结果不明，要重试吗？".into(),
+            impact: "重试可能再次发信（谨慎避免重复），放弃不会撤回已发出的邮件".into(),
+            body: format!(
+                "- **邮件主题**：{}\n- **注意**：投递结果未知，请先确认收件方是否已收到\n\n{}",
+                d.subject, synth.body
+            ),
+            sources: synth.sources,
+            options: synth.options,
+            terms: synth.terms,
+            allow_free_text: false,
+            fallback_used: false,
+        });
         let decision = steve_store::DecisionRows(tx).open(&NewDecision {
             workspace_id: d.workspace_id.clone(),
             kind: "fail".into(),
@@ -864,8 +891,8 @@ impl Mail {
                 "邮件「{}」发送结果不明，请核实。重试可能重复发送；放弃待办不会撤回邮件。",
                 d.subject
             ),
-            draft: Some(drafts::decision_text(d)),
-            options: Some(UNKNOWN_OPTIONS.map(String::from).to_vec()),
+            draft: Some(draft_text),
+            options: Some(opts.to_vec()),
             requested_by: "steve".into(),
             question_template: None,
             source: Some(steve_store::DecisionSource::MailDraft {
@@ -873,6 +900,7 @@ impl Mail {
                 content_hash: format!("unknown:{}:{settled}", d.content_hash),
             }),
             wait: None,
+            card: Some(unknown_card),
         })?;
         repo::set_draft_decision(tx, &d.id, Some(&decision.id), &d.content_hash)?;
         Ok(())
@@ -940,6 +968,33 @@ impl Mail {
                 &d.id,
                 "fail",
             )?;
+            let draft_text = drafts::decision_text(d);
+            let fail_opts = FAIL_OPTIONS.map(String::from);
+            let synth = steve_store::card_fallback::synthesize_card(
+                "fail",
+                SUBJECT_TYPE,
+                &d.id,
+                d.item_id.as_deref(),
+                d.session_id.as_deref(),
+                "邮件没有发出去",
+                None,
+                &draft_text,
+                &fail_opts,
+                false,
+            );
+            let fail_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+                title: "邮件发送失败，要重试吗？".into(),
+                impact: "选择重试将再次投递这封邮件，选择放弃则会废弃草稿".into(),
+                body: format!(
+                    "- **邮件主题**：{}\n- **失败原因**：{error}\n\n{}",
+                    d.subject, synth.body
+                ),
+                sources: synth.sources,
+                options: synth.options,
+                terms: synth.terms,
+                allow_free_text: false,
+                fallback_used: false,
+            });
             steve_store::DecisionRows(tx).open(&NewDecision {
                 workspace_id: d.workspace_id.clone(),
                 kind: "fail".into(),
@@ -948,8 +1003,8 @@ impl Mail {
                 item_id: d.item_id.clone(),
                 session_id: d.session_id.clone(),
                 question: format!("邮件「{}」没有发出去：{error}", d.subject),
-                draft: Some(drafts::decision_text(d)),
-                options: Some(FAIL_OPTIONS.map(String::from).to_vec()),
+                draft: Some(draft_text),
+                options: Some(fail_opts.to_vec()),
                 requested_by: "steve".into(),
                 question_template: None,
                 source: Some(steve_store::DecisionSource::MailDraft {
@@ -957,6 +1012,7 @@ impl Mail {
                     content_hash: format!("fail:{}:{settled}", d.content_hash),
                 }),
                 wait: None,
+                card: Some(fail_card),
             })?;
             tx.audit(
                 &d.workspace_id,

@@ -103,7 +103,7 @@ pub fn delivery_summary(c: &mut impl Read, item: &str) -> Result<Option<String>>
     )
 }
 
-pub(crate) const COLUMNS: [&str; 24] = [
+pub(crate) const COLUMNS: [&str; 25] = [
     "id",
     "workspace_id",
     "kind",
@@ -128,6 +128,7 @@ pub(crate) const COLUMNS: [&str; 24] = [
     "wait_deadline",
     "wait_on_timeout",
     "resolved_by",
+    "card",
 ];
 pub(crate) fn decode(r: &Row<'_>) -> Result<Decision> {
     let wait = crate::wait_repo::decode_contract(r.get(19)?, r.get(20)?, r.get(21)?, r.get(22)?)?;
@@ -161,6 +162,9 @@ pub(crate) fn decode(r: &Row<'_>) -> Result<Decision> {
             .map(|value| value.0),
         resolved_by: r.get(23)?,
         wait,
+        card: r
+            .get::<Option<Json<steve_types::DecisionCard>>>(24)?
+            .map(|value| value.0),
     })
 }
 
@@ -263,6 +267,7 @@ impl DecisionRows<'_, W<'_>> {
                 .and_where(Expr::col("status").eq("open")),
         )?;
         if updated != 0 {
+            self.resync_card(id)?;
             let d = crate::repo::must(self.get(id)?)?;
             emit(self.0, &d);
         }
@@ -281,6 +286,8 @@ impl DecisionRows<'_, W<'_>> {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let card = crate::card_fallback::ensure_valid_card(d);
+        let card_json = serde_json::to_string(&card)?;
         let started = std::time::Instant::now();
         let id = uid("dec");
         let created = now();
@@ -310,6 +317,7 @@ impl DecisionRows<'_, W<'_>> {
                 "wait_started_at",
                 "wait_deadline",
                 "wait_on_timeout",
+                "card",
             ])
             .values_panic([
                 id.as_str().into(),
@@ -331,6 +339,7 @@ impl DecisionRows<'_, W<'_>> {
                 wait.started_at.0.into(),
                 wait.deadline.0.into(),
                 wait.on_timeout.as_str().into(),
+                card_json.into(),
             ]);
         if source.is_some() {
             insert.on_conflict(
@@ -369,7 +378,7 @@ impl DecisionRows<'_, W<'_>> {
         Ok((d, true))
     }
 
-    /// Updates the structured prompt template and options of an open decision in place.
+    /// Updates the structured prompt template, options, and card payload of an open decision in place.
     pub fn update_template(
         &mut self,
         id: &str,
@@ -386,10 +395,52 @@ impl DecisionRows<'_, W<'_>> {
                 .and_where(Expr::col("status").eq("open")),
         )?;
         if updated != 0 {
+            self.resync_card(id)?;
             let d = crate::repo::must(self.get(id)?)?;
             emit(self.0, &d);
         }
         Ok(updated != 0)
+    }
+
+    /// Updates the structured [`steve_types::DecisionCard`] stored on an open decision in place.
+    pub fn update_card(&mut self, id: &str, card: &steve_types::DecisionCard) -> Result<bool> {
+        let updated = self.0.exec(
+            Query::update()
+                .table("decisions")
+                .value("card", serde_json::to_string(card)?)
+                .and_where(Expr::col("id").eq(id))
+                .and_where(Expr::col("status").eq("open")),
+        )?;
+        if updated != 0 {
+            let d = crate::repo::must(self.get(id)?)?;
+            emit(self.0, &d);
+        }
+        Ok(updated != 0)
+    }
+
+    fn resync_card(&mut self, id: &str) -> Result<()> {
+        let Some(cur) = self.get(id)? else {
+            return Ok(());
+        };
+        let card = crate::card_fallback::synthesize_card(
+            &cur.kind,
+            &cur.subject_type,
+            &cur.subject_id,
+            cur.item_id.as_deref(),
+            cur.session_id.as_deref(),
+            &cur.question,
+            cur.question_template.as_ref(),
+            &cur.draft,
+            &cur.options,
+            false,
+        );
+        self.0.exec(
+            Query::update()
+                .table("decisions")
+                .value("card", serde_json::to_string(&card)?)
+                .and_where(Expr::col("id").eq(id)),
+        )?;
+        Ok(())
     }
 
     /// Writes the card shown to the user in the same transaction as the checked draft.
@@ -400,7 +451,7 @@ impl DecisionRows<'_, W<'_>> {
         draft: Option<&str>,
         options: Option<&[String]>,
     ) -> Result<()> {
-        self.update_card(id, question.map(Expr::val), draft, options)
+        self.update_card_fields(id, question.map(Expr::val), draft, options)
     }
 
     /// Replaces a rendered annotation after the caller has settled its disclosure check.
@@ -417,10 +468,10 @@ impl DecisionRows<'_, W<'_>> {
             Expr::val(pending),
             Expr::val(settled),
         ]);
-        self.update_card(id, Some(question.into()), draft, options)
+        self.update_card_fields(id, Some(question.into()), draft, options)
     }
 
-    fn update_card(
+    fn update_card_fields(
         &mut self,
         id: &str,
         question: Option<Expr>,
@@ -439,6 +490,7 @@ impl DecisionRows<'_, W<'_>> {
             update.value("options", serde_json::to_string(options)?);
         }
         self.0.exec(&update)?;
+        self.resync_card(id)?;
         Ok(())
     }
 

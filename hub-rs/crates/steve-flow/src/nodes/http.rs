@@ -435,6 +435,45 @@ fn secret_gate(
         .map(|t| format!("「{t}」"))
         .collect::<Vec<_>>()
         .join("、");
+    let opts = crate::engine::gate_options(!grants.is_empty());
+    let mut sources = vec![steve_types::CardSource {
+        kind: steve_types::CardSourceKind::Flow,
+        label: format!("流程：{flow_name}"),
+        href: Some(format!("#/flows/{}", cx.run.flow_id)),
+    }];
+    if let Some(item_id) = cx.run.work_item_id.as_deref() {
+        sources.push(steve_types::CardSource {
+            kind: steve_types::CardSourceKind::Item,
+            label: format!("事项 {item_id}"),
+            href: Some(format!("#/items/{item_id}")),
+        });
+    }
+    let synth = steve_store::card_fallback::synthesize_card(
+        "approve",
+        super::approve::SUBJECT,
+        &cx.run.id,
+        cx.run.work_item_id.as_deref(),
+        None,
+        "",
+        None,
+        "",
+        &opts,
+        false,
+    );
+    let body = format!(
+        "- **执行流程**：{flow_name}\n- **步骤名称**：{}\n- **申请机密**：{names}\n\n{draft}",
+        cx.node.name()
+    );
+    let card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+        title: "允许流程使用保险箱密钥？".into(),
+        impact: "同意后，当前自动化步骤将使用所列密钥发送外部请求".into(),
+        body,
+        sources,
+        options: synth.options,
+        terms: synth.terms,
+        allow_free_text: false,
+        fallback_used: false,
+    });
     WaitSpec {
         mode: "decision",
         until: None,
@@ -446,16 +485,14 @@ fn secret_gate(
             subject_id: String::new(),
             item_id: cx.run.work_item_id.clone(),
             session_id: None,
-            question: format!(
-                "「{flow_name}」的「{}」要用保险箱里的{names}。要执行吗？",
-                cx.node.name()
-            ),
+            question: card.title.clone(),
             draft: Some(draft),
-            options: Some(crate::engine::gate_options(!grants.is_empty())),
+            options: Some(opts),
             requested_by: "steve".into(),
             question_template: None,
             source: None,
             wait: None,
+            card: Some(card),
         }),
         output: json!({ "waiting": "approval" }),
     }

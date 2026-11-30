@@ -937,6 +937,47 @@ pub(crate) async fn comment_draft(
         // bot commands just because the user approved sharing a report.
         let body = format!("{prefix}{}", literal_report(&report));
         let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body.as_bytes()));
+        let mut terms = Vec::new();
+        if adapter == crate::adapters::github_pat::ID {
+            terms.push(steve_types::CardTerm {
+                term: "PAT".into(),
+                plain: "个人访问令牌：代表你本人身份操作 GitHub 的授权凭证".into(),
+            });
+        }
+        let auto_card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+            title: "发送 GitHub 自动分析评论？".into(),
+            impact: "同意后，将把这份自动分析报告公开发布在对应的 PR 或议题下".into(),
+            body: body.clone(),
+            sources: vec![
+                steve_types::CardSource {
+                    kind: steve_types::CardSourceKind::Item,
+                    label: format!("事项 {item}"),
+                    href: Some(format!("#/items/{item}")),
+                },
+                steve_types::CardSource {
+                    kind: steve_types::CardSourceKind::PullRequest,
+                    label: target.repo.full_name.clone(),
+                    href: Some(format!("https://github.com/{}", target.repo.full_name)),
+                },
+            ],
+            options: vec![
+                steve_types::CardOption {
+                    id: "yes".into(),
+                    label: "批准发布报告".into(),
+                    effect: "公开将该分析结论作为 GitHub 评论发出".into(),
+                    recommended: true,
+                },
+                steve_types::CardOption {
+                    id: "no".into(),
+                    label: "不发送".into(),
+                    effect: "保留分析在本地，不向 GitHub 发送公开评论".into(),
+                    recommended: false,
+                },
+            ],
+            terms,
+            allow_free_text: false,
+            fallback_used: false,
+        });
         let decision = steve_store::DecisionRows(tx).open(&steve_store::NewDecision {
             workspace_id: ws.clone(),
             kind: "approve".into(),
@@ -953,6 +994,7 @@ pub(crate) async fn comment_draft(
                 revision: format!("automation:{item}:{digest}"),
             }),
             wait: None,
+            card: Some(auto_card),
         })?;
         crate::events::emit(tx, ws, &decision.subject_id);
         Ok::<_, ApiError>(decision)

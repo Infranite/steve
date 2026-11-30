@@ -483,7 +483,35 @@ pub fn restore(m: &Modules, who: &Caller, id: &str) -> ApiResult<Value> {
             });
         let now = steve_store::now();
         let decision_id = if let Some(d) = previous {
-            let mut spec = decisions::confirm(&who.ws, SUBJECT, id, &d.question, &d.requested_by);
+            let body = if d.draft.trim().is_empty() {
+                "- 请确认是否将这条记忆写入长期档案".to_owned()
+            } else {
+                d.draft.clone()
+            };
+            let card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+                title: "记下这条长期记忆？".into(),
+                impact: "同意后，这条记忆会写入长期档案并在后续对话生效".into(),
+                body,
+                sources: vec![],
+                options: vec![
+                    steve_types::CardOption {
+                        id: "yes".into(),
+                        label: "确认记住".into(),
+                        effect: "写入长期记忆档案，后续同类任务自动参考".into(),
+                        recommended: true,
+                    },
+                    steve_types::CardOption {
+                        id: "no".into(),
+                        label: "不用".into(),
+                        effect: "忽略这条候选记录，不写入长期档案".into(),
+                        recommended: false,
+                    },
+                ],
+                terms: vec![],
+                allow_free_text: false,
+                fallback_used: false,
+            });
+            let mut spec = decisions::confirm(&who.ws, SUBJECT, id, &card.title, &d.requested_by);
             spec.draft = Some(d.draft);
             spec.session_id = d.session_id;
             spec.source = Some(steve_store::DecisionSource::Revision { revision: d.id });
@@ -494,6 +522,7 @@ pub fn restore(m: &Modules, who: &Caller, id: &str) -> ApiResult<Value> {
                 steve_types::WaitTimeoutAction::Close,
             )
             .ok();
+            spec.card = Some(card);
             Some(DecisionRows(tx).open(&spec)?.id)
         } else {
             None

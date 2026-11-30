@@ -304,6 +304,44 @@ impl DependencyWaits<'_> {
                     },
                 ));
             } else {
+                let goal: String = one(
+                    tx,
+                    "SELECT text FROM item_goals WHERE item_id=? ORDER BY version DESC LIMIT 1",
+                    [item],
+                    |r| r.get(0),
+                )?
+                .unwrap_or_default();
+                let mut body = "- **状态**：所有前置依赖事项均已完成".to_owned();
+                if !goal.trim().is_empty() {
+                    body.push_str(&format!("\n- **目标**：{}", steve_types::clip_display_chars(&goal, 120)));
+                }
+                let card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+                    title: "前置事项已完成，现在开始？".into(),
+                    impact: "同意后将立即为这个事项派发 Bot 开始执行".into(),
+                    body,
+                    sources: vec![steve_types::CardSource {
+                        kind: steve_types::CardSourceKind::Item,
+                        label: format!("事项 {item}"),
+                        href: Some(format!("#/items/{item}")),
+                    }],
+                    options: vec![
+                        steve_types::CardOption {
+                            id: "yes".into(),
+                            label: "现在开始".into(),
+                            effect: "立即解除等待并派发执行".into(),
+                            recommended: true,
+                        },
+                        steve_types::CardOption {
+                            id: "no".into(),
+                            label: "暂不开始".into(),
+                            effect: "继续保持待开始状态，不派发 Bot".into(),
+                            recommended: false,
+                        },
+                    ],
+                    terms: vec![],
+                    allow_free_text: false,
+                    fallback_used: false,
+                });
                 crate::DecisionRows(w).open(&NewDecision {
                     workspace_id:i.workspace_id.clone(),kind:"propose".into(),subject_type:"item".into(),
                     subject_id:item.into(),item_id:Some(item.into()),question:"前置事项都已完成，现在开始？".into(),
@@ -311,6 +349,7 @@ impl DependencyWaits<'_> {
                     source: Some(crate::DecisionSource::Revision {
                         revision: format!("deps:{}:{}", wait.cycle, wait.updated),
                     }),
+                    card: Some(card),
                     ..Default::default()
                 })?;
             }

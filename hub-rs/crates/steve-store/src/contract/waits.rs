@@ -423,6 +423,7 @@ pub fn expire_dependency_waits(w: &mut W<'_>, now: i64, limit: u64) -> Result<us
                     revision: format!("wait_timeout:dep:{cycle}:{deadline}"),
                 }),
                 wait: None,
+                card: None,
             })?;
         }
         w.audit(
@@ -535,6 +536,7 @@ pub fn expire_item_operations(w: &mut W<'_>, now: i64, limit: u64) -> Result<usi
                     revision: format!("wait_timeout:op:{op_id}:{deadline}"),
                 }),
                 wait: None,
+                card: None,
             })?;
         }
         w.audit(
@@ -637,6 +639,7 @@ pub fn expire_gh_effects(w: &mut W<'_>, now: i64, limit: u64) -> Result<usize> {
                     revision: format!("wait_timeout:gh:{id}:{deadline}"),
                 }),
                 wait: None,
+                card: None,
             })?;
         }
         w.audit(
@@ -729,6 +732,7 @@ pub fn expire_mail_drafts(w: &mut W<'_>, now: i64, limit: u64) -> Result<usize> 
                         revision: format!("wait_timeout:mail:{id}:{deadline}"),
                     }),
                     wait: None,
+                    card: None,
                 })?;
                 w.exec(
                     Query::update()

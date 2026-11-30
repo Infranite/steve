@@ -841,6 +841,9 @@ fn expected_migration_changes(path: &Path, v_before: i64) -> MigrationChanges {
         changes.create_table("delegated_approval_ledger", 0);
     }
 
+    // 155: Persist validated structured owner decision card JSON in `decisions.card` (nullable
+    // additive column; no table or row-count change).
+
     changes
 }
 

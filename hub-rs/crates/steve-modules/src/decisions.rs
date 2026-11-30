@@ -97,6 +97,7 @@ pub fn confirm(
         question_template: None,
         source: None,
         wait: None,
+        card: None,
     }
 }
 

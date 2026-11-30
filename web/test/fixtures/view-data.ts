@@ -119,6 +119,7 @@ export function decisionFixture(w: Wait): DecisionView {
     space_id: w.space ?? null,
     tier: w.tier ?? "decide",
     folded: w.folded ?? null,
+    card: w.card,
   })
 }
 
@@ -166,7 +167,7 @@ export function seedItems(items: (Pick<Item, "id" | "t" | "st" | "b"> & Partial<
         id, kind: w.type ?? "ask", item_id: i.id, session_id: w.session ?? null,
         subject_type: w.subject ?? "item", subject_id: w.subjectId ?? i.id,
         question: { kind: "raw", text: w.q ?? "" }, draft: w.draft ?? "", options: w.options ?? [],
-        requested_by: w.by ?? i.b, tier: w.tier ?? "decide",
+        requested_by: w.by ?? i.b, tier: w.tier ?? "decide", card: w.card,
       }) })
     }
     if (i.outs?.length || i.progress) {

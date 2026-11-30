@@ -505,6 +505,18 @@ impl Tx<'_> {
             opts.push("look".into());
             opts.push("drop".into());
 
+            let card = steve_store::card_fallback::synthesize_card(
+                "fail",
+                HANDOFF_UNAVAILABLE_SUBJECT,
+                &item.id,
+                Some(&item.id),
+                Some(&session.id),
+                "当前 Bot 不可用，怎么继续？",
+                None,
+                &format!("- **不可用说明**：{why}"),
+                &opts,
+                false,
+            );
             let d = self.db().decision_create(NewDecision {
                 workspace_id: i.workspace_id.clone(),
                 kind: "fail".into(),
@@ -515,6 +527,7 @@ impl Tx<'_> {
                 question: why.clone(),
                 options: Some(opts),
                 requested_by: "steve".into(),
+                card: Some(card),
                 ..Default::default()
             })?;
             self.mark_fail(
