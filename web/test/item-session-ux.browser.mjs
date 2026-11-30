@@ -38,9 +38,11 @@ const devices = [
 function buildState() {
   const items = new Map([
     ["ST-40", itemView({ id: "ST-40", title: "补齐错误码枚举定义", state: { kind: "closed", outcome: "finished", by: "owner" }, bot_id: "dev", created: now - 7200_000, updated: now - 3600_000, goals: 1, detail_stamp: 1 })],
-    ["ST-42", itemView({ id: "ST-42", title: "重构导出任务的异步队列与重试退避", state: { kind: "active" }, bot_id: "dev", deps: ["ST-40"], created: now - 3600_000, updated: now, goals: 2, detail_stamp: 2, has_branch: true })],
+    ["ST-42", itemView({ id: "ST-42", title: "重构导出任务的异步队列与重试退避", state: { kind: "active" }, bot_id: "dev", deps: ["ST-40"], source: "script", parent: { item: "ST-WF" }, created: now - 3600_000, updated: now, goals: 2, detail_stamp: 2, has_branch: true })],
     ["ST-45", itemView({ id: "ST-45", title: "切换前端导出监控大盘数据源", state: { kind: "active" }, waits: ["prerequisite"], deps: ["ST-42"], bot_id: "qa", created: now - 1800_000, updated: now, goals: 1, detail_stamp: 1 })],
-    ["ST-WF", itemView({ id: "ST-WF", title: "并行编排导出模块改造与独立终审", state: { kind: "active" }, bot_id: "steve", created: now - 1800_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
+    ["ST-WF", itemView({ id: "ST-WF", title: "并行编排导出模块改造与独立终审", state: { kind: "active" }, waits: ["workflow"], bot_id: "steve", created: now - 1800_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
+    ["ST-WF-REJECTED", itemView({ id: "ST-WF-REJECTED", title: "复核未通过待调整", state: { kind: "active" }, bot_id: "steve", created: now - 3600_000, updated: now - 60_000, goals: 1, detail_stamp: 1 })],
+    ["ST-WF-DONE", itemView({ id: "ST-WF-DONE", title: "已完成：并行调研与独立终审收口", state: { kind: "closed", outcome: "finished", by: "owner" }, bot_id: "steve", created: now - 5400_000, updated: now - 300_000, goals: 1, detail_stamp: 1 })],
     ["ST-DEC", itemView({ id: "ST-DEC", title: "确认数据库迁移停机窗口", state: { kind: "active" }, waits: ["decision"], bot_id: "dev", created: now - 1500_000, updated: now, goals: 1, detail_stamp: 1 })],
     ["ST-CLEAN", itemView({ id: "ST-CLEAN", title: "干净分支无差异验证", state: { kind: "active" }, bot_id: "dev", created: now - 1400_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
     ["ST-GITERR", itemView({ id: "ST-GITERR", title: "Git 查询异常提示验证", state: { kind: "active" }, bot_id: "dev", created: now - 1300_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
@@ -161,24 +163,61 @@ function buildState() {
   const wfActive = {
     run: {
       id: "wf_run_1",
-      item_id: "ST-WF",
-      cycle: 1,
+      parent_item_id: "ST-WF",
+      parent_cycle: 1,
+      goal_version: 1,
       status: "running",
-      pause_reason: null,
       active_script_version: 2,
       run_revision: 4,
+      single_session_override: false,
       cycle_attempts_used: 3,
       cycle_attempts_limit: 8,
+      script_versions_used: 2,
+      script_versions_limit: 4,
       review_gate: { status: "blocked", reason: { code: "missing_review" } },
+      created_at: now - 600_000,
+      updated_at: now,
       calls: [
-        { id: "c_impl", key: "impl", is_review: false, status: "completed", title: "实现异步队列", prompt_preview: "实现有界退避与结构化日志", active_attempt: 1, created_at: now - 600_000, updated_at: now - 300_000 },
-        { id: "c_test", key: "test", is_review: false, status: "dispatched", title: "边界压力测试", prompt_preview: "验证 1000 并发导出取消语义", active_attempt: 2, created_at: now - 300_000, updated_at: now },
-        { id: "c_rev", key: "review", is_review: true, status: "queued", title: "独立终审门禁", prompt_preview: "由复核 Bot 独立审查 diff", active_attempt: 0, created_at: now - 100_000, updated_at: now },
+        { id: "c_impl", phase: "build", title: "实现异步队列与重试退避", prompt_preview: "实现有界退避与结构化日志", occurrence: 1, is_review: false, status: "completed", result_preview: "已补齐有界退避 worker 与单元测试", created_at: now - 600_000, updated_at: now - 300_000 },
+        { id: "c_test", phase: "verify", title: "边界压力测试", prompt_preview: "验证 1000 并发导出取消语义", occurrence: 1, is_review: false, status: "dispatched", created_at: now - 300_000, updated_at: now },
+        { id: "c_wait", phase: "gate", title: "等待审批迁移方案", prompt_preview: "等待主人确认数据库迁移方案", occurrence: 1, is_review: false, status: "dispatched", created_at: now - 150_000, updated_at: now },
+        { id: "c_rev", phase: "review", title: "独立终审门禁", prompt_preview: "由复核 Bot 独立审查 diff", occurrence: 1, is_review: true, status: "queued", created_at: now - 100_000, updated_at: now },
       ],
       attempts: [
-        { call_id: "c_impl", attempt: 1, child_item_id: "ST-42", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "completed", error_code: null, error_message: null, created_at: now - 600_000, settled_at: now - 300_000 },
-        { call_id: "c_test", attempt: 1, child_item_id: "ST-45", bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "failed", error_code: "timeout", error_message: "首次压测超时，调整连接池重试", created_at: now - 280_000, settled_at: now - 180_000 },
-        { call_id: "c_test", attempt: 2, child_item_id: "ST-45", bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "dispatched", error_code: null, error_message: null, created_at: now - 170_000, settled_at: null },
+        { id: "att_1", call_id: "c_impl", attempt_no: 1, child_item_id: "ST-42", child_title: "重构导出任务的异步队列与重试退避", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "succeeded", created_at: now - 600_000, settled_at: now - 300_000 },
+        { id: "att_2", call_id: "c_test", attempt_no: 1, child_item_id: "ST-45", bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "failed", error_code: "timeout", error_message: "首次压测超时，调整连接池重试", created_at: now - 280_000, settled_at: now - 180_000 },
+        { id: "att_3", call_id: "c_test", attempt_no: 2, child_item_id: "ST-45", child_title: "切换前端导出监控大盘数据源", child_progress: "正在压测 1000 并发取消语义", child_plan_done: 2, child_plan_total: 3, bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "dispatched", created_at: now - 170_000 },
+        { id: "att_4", call_id: "c_wait", attempt_no: 1, child_item_id: "ST-DEC", child_title: "确认数据库迁移停机窗口", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "blocked", created_at: now - 140_000 },
+      ],
+    },
+  }
+
+  const wfCompleted = {
+    run: {
+      id: "wf_run_done",
+      parent_item_id: "ST-WF-DONE",
+      parent_cycle: 1,
+      goal_version: 1,
+      status: "completed",
+      active_script_version: 1,
+      run_revision: 3,
+      single_session_override: false,
+      review_verified_call_id: "c_done_rev",
+      cycle_attempts_used: 2,
+      cycle_attempts_limit: 8,
+      script_versions_used: 1,
+      script_versions_limit: 4,
+      review_gate: { status: "verified", review_call_id: "c_done_rev" },
+      result_preview: "队列与监控双模块均通过独立复核",
+      created_at: now - 4800_000,
+      updated_at: now - 300_000,
+      calls: [
+        { id: "c_done_1", phase: "work", title: "后端实现与单测", prompt_preview: "实现异步队列核心逻辑", occurrence: 1, is_review: false, status: "completed", result_preview: "队列核心逻辑与单测通过", created_at: now - 4800_000, updated_at: now - 1800_000 },
+        { id: "c_done_rev", phase: "review", title: "独立终审", prompt_preview: "核对改动与验证", occurrence: 1, is_review: true, status: "completed", result_preview: "边界检查完备，允许合入", review_approved: true, created_at: now - 1700_000, updated_at: now - 300_000 },
+      ],
+      attempts: [
+        { id: "att_d1", call_id: "c_done_1", attempt_no: 1, child_item_id: "ST-42", child_title: "后端实现与单测", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "succeeded", created_at: now - 4800_000, settled_at: now - 1800_000 },
+        { id: "att_d2", call_id: "c_done_rev", attempt_no: 1, child_item_id: "ST-40", child_title: "独立终审", bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "succeeded", created_at: now - 1700_000, settled_at: now - 300_000 },
       ],
     },
   }
@@ -197,6 +236,35 @@ function buildState() {
     }),
   ]
 
+  const wfRejected = {
+    run: {
+      id: "wf_run_rej",
+      parent_item_id: "ST-WF-REJECTED",
+      parent_cycle: 1,
+      goal_version: 1,
+      status: "paused",
+      pause_reason: "review_gate_blocked",
+      active_script_version: 1,
+      run_revision: 2,
+      single_session_override: false,
+      cycle_attempts_used: 2,
+      cycle_attempts_limit: 8,
+      script_versions_used: 1,
+      script_versions_limit: 4,
+      review_gate: { status: "blocked", reason: { code: "not_approved" } },
+      created_at: now - 3600_000,
+      updated_at: now - 60_000,
+      calls: [
+        { id: "c_rej_w", phase: "work", title: "限流策略实现", prompt_preview: "实现令牌桶限流", occurrence: 1, is_review: false, status: "completed", result_preview: "核心逻辑已提交", created_at: now - 3600_000, updated_at: now - 1800_000 },
+        { id: "c_rej_r", phase: "review", title: "独立终审", prompt_preview: "复核限流实现", occurrence: 1, is_review: true, status: "completed", result_preview: "发现 2 处阻断问题：未校验空队列边界", review_approved: false, created_at: now - 1700_000, updated_at: now - 60_000 },
+      ],
+      attempts: [
+        { id: "att_r1", call_id: "c_rej_w", attempt_no: 1, child_item_id: "ST-42", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "succeeded", created_at: now - 3600_000, settled_at: now - 1800_000 },
+        { id: "att_r2", call_id: "c_rej_r", attempt_no: 1, child_item_id: "ST-40", bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "succeeded", created_at: now - 1700_000, settled_at: now - 60_000 },
+      ],
+    },
+  }
+
   return {
     rev: 1,
     items,
@@ -206,6 +274,9 @@ function buildState() {
     gitReady,
     gitFileDiffs,
     wfActive,
+    wfRejected,
+    wfCompleted,
+    wfRequests: 0,
     gitRequests: [],
     gitRefreshRequests: [],
     gitDiffRequests: [],
@@ -215,12 +286,34 @@ function buildState() {
   }
 }
 
-async function mountRoute(page, state, calls, theme = "light") {
-  await page.addInitScript((t) => {
+async function mountRoute(page, state, calls, theme = "light", { mockSse = false } = {}) {
+  await page.addInitScript(({ t, enableSse }) => {
     localStorage.setItem("steve-lang", "zh-CN")
     localStorage.setItem("steve-onboarded", "1")
     localStorage.setItem("steve-theme", t)
-  }, theme)
+    if (enableSse) {
+      const sources = []
+      window.__mockSseSources = sources
+      window.__emitSse = (payload) => {
+        const data = JSON.stringify(payload)
+        for (const s of sources) s.onmessage?.({ data, lastEventId: "" })
+      }
+      window.EventSource = class MockEventSource {
+        constructor(url) {
+          this.url = url
+          this.readyState = 1
+          this.onopen = null
+          this.onmessage = null
+          this.onerror = null
+          sources.push(this)
+          queueMicrotask(() => this.onopen?.(new Event("open")))
+        }
+        addEventListener() {}
+        removeEventListener() {}
+        close() { this.readyState = 2 }
+      }
+    }
+  }, { t: theme, enableSse: mockSse })
 
   await page.route("**/*", async (route) => {
     const req = route.request(), u = new URL(req.url()), p = u.pathname
@@ -301,8 +394,13 @@ async function mountRoute(page, state, calls, theme = "light") {
     const wfMatch = /^\/api\/items\/([^/]+)\/workflow$/.exec(p)
     if (wfMatch) {
       const id = decodeURIComponent(wfMatch[1])
-      if (id === "ST-WF" && state.wfHold) await state.wfHold
-      return route.fulfill({ json: id === "ST-WF" ? state.wfActive : { run: null } })
+      if (id === "ST-WF") {
+        state.wfRequests += 1
+        if (state.wfHold) await state.wfHold
+      }
+      return route.fulfill({
+        json: id === "ST-WF" ? state.wfActive : id === "ST-WF-REJECTED" ? state.wfRejected : id === "ST-WF-DONE" ? state.wfCompleted : { run: null },
+      })
     }
 
     const gitDiffMatch = /^\/api\/items\/([^/]+)\/git\/diff$/.exec(p)
@@ -450,7 +548,7 @@ async function mountRoute(page, state, calls, theme = "light") {
         return route.fulfill({
           json: {
             id,
-            source: ["对话", "chat"],
+            source: v.source === "script" ? ["workflow", "script"] : ["对话", "chat"],
             cwd: "/workspace/acme-export",
             branch:
               id === "ST-42" || id === "ST-WF"
@@ -704,6 +802,93 @@ try {
     assert.equal(b1After.sameNode, true, "B1: auto-opening workbench must NOT remount the scroll container")
     assert.ok(b1After.top > 300, `B1: auto-opening workbench must preserve scrollTop (got ${b1After.top})`)
     assert.equal(b1After.draft, "B1 保留草稿验证", "B1: auto-opening workbench must preserve composer draft")
+
+    // Workflow subtasks visible directly on parent item page (waitingSubtasks headline, quiet UI, waiting, queued, title legibility, live child SSE, click-through + child back-link)
+    const wfSubtasks = page.locator('[data-wf-subtasks="wf_run_1"]')
+    await wfSubtasks.waitFor()
+    const stageText = await page.locator('[data-now]').innerText()
+    assert.ok(stageText.includes("等子任务完成"), `parent stage must show 等子任务完成 instead of idle, got: ${stageText}`)
+    assert.ok(!stageText.includes("没有在运行") && !stageText.includes("它停下了"), `parent stage must NOT say stopped/idle while subtasks run: ${stageText}`)
+    assert.equal(await page.locator('[data-wf-subtasks="wf_run_1"] .ui-pac__model').count(), 0, "subtask rows must hide permanent model names per Quiet UI rule 4")
+    assert.equal(await page.locator('[data-wf-review-gate]').count(), 1, "review gate must appear only once when workbench workflow tab is open")
+    const wfSubtasksText = await wfSubtasks.innerText()
+    assert.ok(wfSubtasksText.includes("开发 Bot"), "parent item subtasks must show worker bot name")
+    assert.ok(wfSubtasksText.includes("复核 Bot"), "parent item subtasks must show reviewer/qa bot name")
+    assert.ok(wfSubtasksText.includes("已补齐有界退避 worker 与单元测试"), "completed subtask must show result summary")
+    assert.ok(wfSubtasksText.includes("正在压测 1000 并发取消语义"), "running subtask must show live progress")
+    assert.ok(!wfSubtasksText.includes("计划 0/3"), "running child with 2/3 plan must never regress to 0/3")
+
+    // Waiting subtask shows 等待中 (not 执行中)
+    const waitRow = page.locator('[data-wf-subtask="c_wait"]')
+    await waitRow.waitFor()
+    assert.equal(await waitRow.getAttribute("data-wf-subtask-state"), "waiting")
+    const waitText = await waitRow.innerText()
+    assert.ok(waitText.includes("等待中"), `waiting row must display 等待中, got: ${waitText}`)
+    assert.ok(!waitText.includes("执行中"), `waiting row must not display 执行中, got: ${waitText}`)
+
+    // Queued subtask shows 排队中 at most once and omits redundant 待派发
+    const queuedRowText = await page.locator('[data-wf-subtask="c_rev"]').innerText()
+    assert.equal(queuedRowText.split("排队中").length - 1, 1, `queued row must not repeat 排队中 twice: ${queuedRowText}`)
+    assert.ok(!queuedRowText.includes("待派发"), `queued row must not repeat 待派发 beside 排队中: ${queuedRowText}`)
+
+    // At 1440px with workbench open, long subtask titles stay readable (not clipped to ~5 chars)
+    const implTitleBox = await page.locator('[data-wf-subtask="c_impl"] .ui-pac__name-text').boundingBox()
+    assert.ok(implTitleBox && implTitleBox.width >= 90, `subtask title should stay legible at 1440px with workbench open (width=${implTitleBox?.width})`)
+
+    await page.locator('[data-wf-subtask-child="ST-42"]').click()
+    await page.waitForFunction(() => location.hash.startsWith("#/items/ST-42"))
+    await page.locator('[data-parent-item="ST-WF"]').waitFor()
+    assert.match(await page.locator('[data-parent-item="ST-WF"]').innerText(), /ST-WF/)
+    await page.locator('[data-parent-item="ST-WF"]').click()
+    await page.waitForFunction(() => location.hash.startsWith("#/items/ST-WF"))
+    await page.locator('[data-wf-subtasks="wf_run_1"]').waitFor()
+
+    // Child-item SSE event triggers live /workflow refetch on the parent item page
+    const childSsePage = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 900 }, colorScheme: "light", reducedMotion: "reduce" })
+    childSsePage.setDefaultTimeout(10000)
+    childSsePage.on("pageerror", (e) => errors.push(`child-sse: ${e.message}`))
+    const sseState = buildState()
+    await mountRoute(childSsePage, sseState, calls, "light", { mockSse: true })
+    await childSsePage.goto(`${base}/#/items/ST-WF`)
+    await childSsePage.locator('[data-wf-subtask="c_test"]').waitFor()
+    const wfReqBefore = sseState.wfRequests
+    sseState.wfActive = structuredClone(sseState.wfActive)
+    sseState.wfActive.run.attempts[2].child_progress = "SSE 实时推进：第 3/3 项基准完成"
+    await childSsePage.evaluate(() => {
+      window.__emitSse({
+        type: "patch",
+        rev: 2,
+        ops: [{ type: "item", id: "ST-45" }],
+      })
+    })
+    await childSsePage.waitForFunction((prev) => document.body.innerText.includes("SSE 实时推进：第 3/3 项基准完成"), wfReqBefore)
+    assert.ok(sseState.wfRequests > wfReqBefore, "child item SSE event must refetch /api/items/ST-WF/workflow")
+    await childSsePage.close()
+
+    // Rejected review subtask shows 未通过 with rejected state (NOT 已完成), and uses attempt.bot_id ("复核 Bot")
+    await page.goto(`${base}/#/items/ST-WF-REJECTED`)
+    await page.locator('[data-wf-subtasks="wf_run_rej"]').waitFor()
+    const rejRow = page.locator('[data-wf-subtask="c_rej_r"]')
+    assert.equal(await rejRow.getAttribute("data-wf-subtask-state"), "rejected")
+    const rejRowText = await rejRow.innerText()
+    assert.ok(rejRowText.includes("未通过"), `rejected review must display 未通过: ${rejRowText}`)
+    assert.ok(!rejRowText.includes("已完成"), `rejected review must not display 已完成: ${rejRowText}`)
+    assert.ok(rejRowText.includes("复核 Bot"), `rejected review must display attempt reviewer bot name: ${rejRowText}`)
+    assert.ok(rejRowText.includes("发现 2 处阻断问题"), `rejected review must display summary: ${rejRowText}`)
+
+    // Completed workflow stays visible on parent item page even when workbench stays collapsed
+    await page.goto(`${base}/#/items/ST-WF-DONE`)
+    await page.locator('[data-summary-rail]').waitFor()
+    await page.locator('[data-wf-subtasks="wf_run_done"]').waitFor()
+    const wfDoneText = await page.locator('[data-wf-subtasks="wf_run_done"]').innerText()
+    assert.ok(wfDoneText.includes("已通过"), "completed review subtask must display approved badge")
+    assert.ok(wfDoneText.includes("复核 Bot"), "completed review subtask must display reviewer bot name even when child item bot differs")
+    assert.ok(wfDoneText.includes("边界检查完备，允许合入"), "completed review subtask must display summary")
+    await page.locator('[data-wf-run-result]').waitFor()
+
+    // Return to ST-WF for Done confirmation check
+    await page.goto(`${base}/#/items/ST-WF`)
+    await page.locator('[data-workbench-workflow="wf_run_1"]').waitFor()
 
     // Done confirmation: Cancel -> 0 calls; Confirm -> executes finish (tested on ST-WF)
     const beforeDone = calls.length

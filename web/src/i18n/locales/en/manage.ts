@@ -81,6 +81,7 @@ export default {
       invalid_choice: "The Bot Steve selected did not pass hard eligibility validation.",
 
       "outside_team": "This Bot is not an enabled member of this Team.",
+      "excluded": "This Bot participated in or coordinated the current workflow and cannot serve as independent reviewer.",
       "no_bindings": "No bound Node in the allowed scope. Check the Bot and Team settings.",
       "offline": "The Node is offline or reconnecting.",
       "permission": "The Node does not offer the required permission mode.",

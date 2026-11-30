@@ -21,6 +21,7 @@ pub(crate) fn text(reason: Reason) -> String {
     match reason {
         Reason::NoCandidates => steve_i18n::t!("hub.dispatch.no_candidates"),
         Reason::OutsideTeam => steve_i18n::t!("hub.dispatch.outside_team"),
+        Reason::Excluded => steve_i18n::t!("hub.dispatch.excluded"),
         Reason::Bot => steve_i18n::t!("hub.dispatch.bot"),
         Reason::Specialty => steve_i18n::t!("hub.dispatch.specialty"),
         Reason::NoBindings => steve_i18n::t!("hub.dispatch.no_bindings"),

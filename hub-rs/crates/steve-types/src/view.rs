@@ -233,6 +233,7 @@ pub enum ItemWait {
     Delivery,
     Operation,
     Dispatching,
+    Workflow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

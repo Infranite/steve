@@ -1,6 +1,7 @@
-use crate::contract::Q;
+use crate::contract::{Json, Q};
 use crate::{Read, Result, W};
-use sea_query::{Expr, ExprTrait, Order, Query};
+use sea_query::{Expr, ExprTrait, Func, Order, Query};
+use std::collections::{HashMap, HashSet};
 
 /// `(title, phase)` of an item in a workspace.
 pub fn item_brief(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<(String, String)>> {
@@ -433,4 +434,121 @@ pub fn dependency_management(r: &mut impl Read, item: Option<&str>) -> Result<bo
         },
     )?;
     Ok(allowed)
+}
+
+/// Compact read-only projection of a workflow child item for `GET /api/items/{id}/workflow`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowChildSummary {
+    pub title: String,
+    pub progress: Option<String>,
+    pub plan_done: Option<u32>,
+    pub plan_total: Option<u32>,
+}
+
+/// Batch read-only summary of workflow child items scoped to `ws` using two queries (zero writes).
+pub fn workflow_child_summaries(
+    r: &mut impl Read,
+    ws: &str,
+    ids: &[String],
+) -> Result<HashMap<String, WorkflowChildSummary>> {
+    let mut seen = HashSet::new();
+    let mut unique_ids = Vec::with_capacity(ids.len());
+    for id in ids {
+        if !id.is_empty() && seen.insert(id.as_str()) {
+            unique_ids.push(id.clone());
+        }
+    }
+    if unique_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    struct ItemRow {
+        id: String,
+        title: String,
+        phase: String,
+        plan: Vec<crate::PlanStep>,
+        closed_reason: Option<String>,
+    }
+
+    let id_array = r.db().dialect().text_array(&unique_ids)?;
+    let items: Vec<ItemRow> = r.all(
+        Query::select()
+            .columns(["id", "title", "phase", "plan", "closed_reason"])
+            .from("items")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("id").in_subquery(id_array)),
+        |row| {
+            Ok(ItemRow {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                phase: row.get(2)?,
+                plan: row
+                    .get::<Json<Vec<crate::PlanStep>>>(3)
+                    .map(|p| p.0)
+                    .unwrap_or_default(),
+                closed_reason: row.get(4)?,
+            })
+        },
+    )?;
+    if items.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let scoped_ids: Vec<String> = items.iter().map(|it| it.id.clone()).collect();
+    let scoped_array = r.db().dialect().text_array(&scoped_ids)?;
+    let latest_progress_ids = Query::select()
+        .expr(Func::max(Expr::col("id")))
+        .from("timeline")
+        .and_where(Expr::col("kind").eq("progress"))
+        .and_where(Expr::col("item_id").in_subquery(scoped_array))
+        .and_where(Expr::cust("TRIM(text) <> ''"))
+        .group_by_col("item_id")
+        .to_owned();
+    let progress_rows: Vec<(String, String)> = r.all(
+        Query::select()
+            .columns(["item_id", "text"])
+            .from("timeline")
+            .and_where(Expr::col("id").in_subquery(latest_progress_ids)),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut progress_by_item: HashMap<String, String> = HashMap::with_capacity(progress_rows.len());
+    for (item_id, text) in progress_rows {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            progress_by_item.insert(item_id, trimmed.to_owned());
+        }
+    }
+
+    let mut out = HashMap::with_capacity(items.len());
+    for item in items {
+        let (plan_done, plan_total) = if item.plan.is_empty() {
+            (None, None)
+        } else {
+            let done = item.plan.iter().filter(|p| p.done).count() as u32;
+            let total = item.plan.len() as u32;
+            (Some(done), Some(total))
+        };
+        let latest_progress = progress_by_item.remove(&item.id);
+        let progress = if item.phase == "closed" {
+            latest_progress.or_else(|| {
+                item.closed_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        } else {
+            latest_progress
+        };
+        out.insert(
+            item.id,
+            WorkflowChildSummary {
+                title: item.title,
+                progress,
+                plan_done,
+                plan_total,
+            },
+        );
+    }
+    Ok(out)
 }

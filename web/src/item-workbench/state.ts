@@ -54,22 +54,44 @@ function eventMatchesItem(e: HubEvent | ModuleEvent, itemId: string): boolean {
   return false
 }
 
+function eventMatchesChildIds(e: HubEvent | ModuleEvent, childIds: Set<string>): boolean {
+  if (childIds.size === 0) return false
+  if (e.type === "item") return childIds.has(e.id)
+  if (e.type === "patch") {
+    return e.ops.some((op) => op.type === "item" && childIds.has(op.id))
+  }
+  return false
+}
+
 const WORKFLOW_EVENTS = ["workflow.run", "item", "patch"] as const
 const GIT_EVENTS = ["item", "session", "patch"] as const
 
-/** Read `GET /api/items/{id}/workflow` with abort support, item-scoped SSE filtering, visibility gating, and explicit errors. */
+/** Read `GET /api/items/{id}/workflow` with abort support, parent+child SSE filtering, visibility gating, and explicit errors. */
 export function useItemWorkflow(itemId: string | null | undefined, revisionKey?: unknown, enabled = true) {
   const visible = usePageVisible()
-  return useHubQuery<ItemWorkflowResponse | null>(
+  const childIdsRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    childIdsRef.current = new Set()
+  }, [itemId])
+
+  const q = useHubQuery<ItemWorkflowResponse | null>(
     ["item-workflow", itemId ?? null, revisionKey ?? 0],
     (signal) => (itemId ? api.itemWorkflow(itemId, signal) : Promise.resolve(null)),
     {
       enabled: enabled && !!itemId && visible,
       events: WORKFLOW_EVENTS,
-      filter: (e) => !!itemId && eventMatchesItem(e, itemId),
+      filter: (e) =>
+        !!itemId && (eventMatchesItem(e, itemId) || eventMatchesChildIds(e, childIdsRef.current)),
       debounceMs: WORKFLOW_QUERY_DEBOUNCE_MS,
     },
   )
+
+  const nextChildIds = new Set<string>()
+  for (const att of q.data?.run?.attempts ?? []) {
+    if (att.child_item_id) nextChildIds.add(att.child_item_id)
+  }
+  childIdsRef.current = nextChildIds
+  return q
 }
 
 /** Read `GET /api/items/{id}/git` only when Git/diff is visible, with stable queryKey so `up` ticks revalidate without clearing loaded data. */

@@ -47,6 +47,9 @@ pub struct SummaryFacts {
     pub devices_total: usize,
 }
 
+/// Compact read-only projection of a workflow child item for `GET /api/items/{id}/workflow`.
+pub use steve_store::item_repo::WorkflowChildSummary;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BotExtras {
     pub workspaces: HashMap<String, Vec<String>>,
@@ -548,6 +551,16 @@ impl StoreBackend {
     }
     pub fn item_goal(&self, id: &str) -> BResult<String> {
         self.0.items().goal(id).map_err(err)
+    }
+    /// Batch read-only summary of workflow child items scoped to `ws` using two queries (zero writes).
+    pub fn workflow_child_summaries(
+        &self,
+        ws: &str,
+        ids: &[String],
+    ) -> BResult<HashMap<String, WorkflowChildSummary>> {
+        self.0
+            .read(|r| steve_store::item_repo::workflow_child_summaries(r, ws, ids))
+            .map_err(err)
     }
     pub fn deps_of(&self, item: &str) -> BResult<Vec<String>> {
         self.0.deps().of(item).map_err(err)

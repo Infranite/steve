@@ -239,9 +239,7 @@ impl Drop for Tx<'_> {
             for run_id in wf_wakeups {
                 let core = self.c.clone();
                 rt.spawn(async move {
-                    if let Err(e) = core.step_workflow_run(&run_id).await {
-                        tracing::warn!(run_id = %run_id, "async workflow step failed: {e}");
-                    }
+                    core.step_workflow_run_or_pause(&run_id).await;
                 });
             }
         }

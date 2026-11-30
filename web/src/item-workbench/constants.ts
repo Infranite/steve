@@ -53,6 +53,7 @@ export const ITEM_GIT_DIFF_STALE_TIME_MS = 30_000
 /** Character limits keeping affectUI diagram nodes legible without overflowing compact panes. */
 export const WORKFLOW_CALL_LABEL_MAX_CHARS = 26
 export const WORKFLOW_CALL_LABEL_CLIP_CHARS = 25
+export const WORKFLOW_SUBTASK_TITLE_MAX_CHARS = 64
 export const METRO_STATION_LABEL_MAX_CHARS = 10
 export const SWIMLANE_ROLE_MAX_CHARS = 12
 export const SWIMLANE_TASK_TITLE_MAX_CHARS = 18

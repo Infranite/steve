@@ -97,6 +97,20 @@ Steve tracks subagents, background tasks, and harness-native workflows through s
 - Verified runtime adapters (`Claude Code`, `Codex`, `Antigravity CLI`, `Kimi Code`, `Pi`) surface live status, step counts, elapsed time, and adapter-reported token/cost figures without fabricating unreported fields.
 - Active subtasks appear in the session header's running capsule and expose per-subtask **Cancel** whenever the adapter advertises `can_cancel`.
 
+## Script workflows (`steve_workflow_run`)
+
+When a tracked item has multiple modules, independent fixes, or requires an independent review gate, the parent item's agent can submit a sandboxed QuickJS ES module through the core tool `steve_workflow_run` (`agent`, `all`, `race`, `phase`, `state`, `log`). Each `agent(...)` call launches a tracked child item under the parent item:
+
+- **Parent waiting and wake-up**: While a workflow run is active, the parent item enters the **Waiting for subtasks** view state (`ItemWait::Workflow` / **Wait**). The parent wakes automatically when the workflow finishes or when an owner decision resolves; if the parent already has an open owner question or approval card, the workflow wake-up is stored in `wf_deferred_wakeups` and delivered (alongside any remaining context) as soon as the last open card closes, or cleared if the cycle closes or the goal is superseded.
+- **Call option IDs and fault pausing**: Call options `bot`, `team`, `project`, and `node` take **IDs** rather than display names (omit `bot` to use workspace placement). Deterministic dispatch errors (unknown ID, disabled Bot, missing project/team) pause the run (`script_fault` / `WfPauseReason::ScriptFault`) and open a `wf_run` fail card in **Decisions** instead of staying stuck in `running`. Repeated step failures likewise pause after `3` consecutive errors (`infrastructure_fault` / `WfPauseReason::InfrastructureFault`) with a `wf_run` fail card.
+- **Independent review gate and `excluded`**: Calls marked `{ review: true }` exclude both the parent item's assigned Bot and every non-review worker Bot that ran in the workflow so reviewers cannot review their own work or act as a rubber stamp. Placement records skipped Bots under reason `excluded`. In a workspace with only two eligible Bots (the parent item's Bot plus one worker Bot), a `{ review: true }` call can have no eligible reviewer left and open a `no_executor` card; the owner can enable a third worker Bot, explicitly assign an uninvolved Bot on the card, or choose `single_session` / `cancel` on a `wf_run` card to proceed without an automated independent reviewer.
+- **`wf_run` decision card options**:
+  - `retry` — retry failed or placement-blocked calls on the current script without discarding completed child work.
+  - `revise` — keep the run paused and wake the parent agent to submit an updated script version (`vN+1`).
+  - `add_budget` — raise the run's call/review/revision budget and resume execution.
+  - `single_session` — cancel remaining child work and return execution to the parent item's own session (`single_session_override`) so it can finish and deliver directly.
+  - `cancel` — abort the workflow run while keeping the workflow delivery gate closed (delivery remains blocked until the parent submits a new script or the owner grants `single_session`).
+
 ## Identity, avatars, and navigation
 
 - **Avatar as identity**: Every actor resolves to one of five kinds (`person`, `bot`, `system`, `org`, `team`) rendered through a single `ActorAvatar` component. People show circular photos or deterministic initials; Bots show distinct customizable robot avatars; harnesses and model makers are shown separately via `HarnessMark` and `ModelMark` inside `SessionIdentity` (`Bot · Harness · Model · Node · Status`).

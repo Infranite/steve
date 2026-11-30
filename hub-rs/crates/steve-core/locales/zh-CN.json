@@ -14,6 +14,7 @@
   "core.thread.offer_blocked": "卡片「%{title}」无法派发：%{reason}",
   "core.placement.no_candidates": "所选范围内没有可承接此请求的已启用 Bot。",
   "core.placement.outside_team": "这个 Bot 不在所选 Team 的启用成员中。",
+  "core.placement.excluded": "这个 Bot 参与了当前工作流的执行或协调，不能作为独立复核者。",
   "core.placement.bot": "Bot 已停用或不再属于当前工作空间。",
   "core.placement.specialty": "这个 Bot 缺少必需的专长。",
   "core.placement.no_bindings": "该 Bot 和 Team 的范围内没有已绑定的执行节点。",

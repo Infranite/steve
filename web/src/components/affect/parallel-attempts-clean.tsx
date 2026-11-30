@@ -16,7 +16,7 @@ import { useId, useState, type CSSProperties, type ReactNode } from "react";
  * The styles are injected below, so no extra files are needed.
  */
 
-export type AttemptStatus = "running" | "done" | "failed" | "waiting" | "queued" | "stopped";
+export type AttemptStatus = "running" | "done" | "failed" | "waiting" | "queued" | "stopped" | "rejected";
 
 export type Attempt = {
   id: string;
@@ -73,10 +73,10 @@ export type ParallelAttemptsProps = {
   labels?: Partial<PacLabels>;
 };
 
-export type PacLabels = { working: string; status: Record<AttemptStatus, string>; best: string; use: string; inUse: string; bestOf: (n: string) => string; done: (n: string, of: string) => ReactNode; list: string };
-const LABELS: PacLabels = {
+export type PacLabels = { working: string; status: Partial<Record<AttemptStatus, string>>; best: string; use: string; inUse: string; bestOf: (n: string) => string; done: (n: string, of: string) => ReactNode; list: string };
+const LABELS: { working: string; status: Record<AttemptStatus, string>; best: string; use: string; inUse: string; bestOf: (n: string) => string; done: (n: string, of: string) => ReactNode; list: string } = {
   working: "Working…",
-  status: { running: "Running", done: "Done", failed: "Failed", waiting: "Waiting", queued: "Queued", stopped: "Stopped" },
+  status: { running: "Running", done: "Done", failed: "Failed", waiting: "Waiting", queued: "Queued", stopped: "Stopped", rejected: "Changes requested" },
   best: "Best", use: "Use this one", inUse: "In use",
   bestOf: (n) => `Best of ${n}`,
   done: (n, of) => <><b>{n}</b> of {of} done</>,
@@ -174,7 +174,19 @@ export function ParallelAttempts({ attempts, task, picked: pickedProp, onPick, f
           const isBest = settled && a.id === best?.id;
           const isPicked = a.id === picked;
           const line = a.status === "running" ? a.step ?? L.working : a.note ?? L.status[a.status];
-          const progress = a.status === "done" ? 1 : a.status === "queued" ? 0 : Math.max(0.03, Math.min(1, num(a.progress) ?? 0));
+          const rawProgress = num(a.progress);
+          const indeterminate = !pickable && rawProgress === undefined && a.status === "running";
+          const noProgress = !pickable && rawProgress === undefined && a.status !== "running";
+          const progress =
+            a.status === "done"
+              ? 1
+              : a.status === "queued"
+                ? 0
+                : rawProgress !== undefined
+                  ? Math.max(pickable ? 0.03 : 0, Math.min(1, rawProgress))
+                  : pickable
+                    ? 0.03
+                    : 0;
           const score = num(a.score);
           const meta = [num(a.took) !== undefined ? took(a.took!) : undefined, num(a.cost) !== undefined ? formatCost(a.cost!) : undefined].filter(Boolean).join(" · ");
           const click = onSelect ? () => onSelect(a) : undefined;
@@ -215,7 +227,12 @@ export function ParallelAttempts({ attempts, task, picked: pickedProp, onPick, f
                 </span>
               </div>
 
-              <div className="ui-pac__lane" aria-hidden="true">
+              <div
+                className="ui-pac__lane"
+                data-indeterminate={indeterminate ? "" : undefined}
+                data-no-progress={noProgress ? "" : undefined}
+                aria-hidden="true"
+              >
                 <span className="ui-pac__fill" />
               </div>
 
@@ -352,9 +369,9 @@ const css = /* css */ `
 /* Two lines, always the same height */
 .ui-pac__who { display: grid; min-width: 0; }
 .ui-pac__name { display: flex; align-items: baseline; gap: 6px; min-width: 0; font-weight: 500; line-height: 20px; color: var(--ui-pac-ink); white-space: nowrap; }
-.ui-pac__model { flex: 0 10 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 400; color: var(--ui-pac-muted); }
-.ui-pac__name-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.ui-pac__approach { flex: 0 100 auto; min-width: 0; overflow: hidden; font-weight: 400; color: var(--ui-pac-muted); text-overflow: ellipsis; }
+.ui-pac__model { flex: 0 2 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 400; color: var(--ui-pac-muted); }
+.ui-pac__name-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ui-pac__approach { flex: 0 100 auto; max-width: 45%; min-width: 0; overflow: hidden; font-weight: 400; color: var(--ui-pac-muted); text-overflow: ellipsis; }
 .ui-pac__approach::before { content: "·"; margin-right: 6px; color: var(--ui-pac-faint); }
 .ui-pac__line { overflow: hidden; font-size: calc(12px * var(--type-scale, 1)); line-height: 18px; color: var(--ui-pac-text); white-space: nowrap; text-overflow: ellipsis; animation: ui-pac-fade 320ms ease both; }
 .ui-pac__row[data-status="running"] .ui-pac__line { color: var(--k-ink); }
@@ -412,16 +429,19 @@ const css = /* css */ `
 .ui-pac[data-steps] .ui-pac__icon { width: 24px; height: 24px; background: transparent; box-shadow: none; }
 .ui-pac[data-steps] .ui-pac__lane { height: 4px; border-radius: 2px; }
 .ui-pac[data-steps] .ui-pac__fill { border-radius: 2px; box-shadow: none; }
-.ui-pac[data-steps] .ui-pac__row[data-status="done"] .ui-pac__lane { visibility: hidden; }
+.ui-pac[data-steps] .ui-pac__row[data-status="done"] .ui-pac__lane,
+.ui-pac__lane[data-no-progress] { visibility: hidden; }
+.ui-pac__row[data-status="running"] .ui-pac__lane[data-indeterminate] .ui-pac__fill { width: 100%; opacity: 0.45; }
 .ui-pac[data-steps] .ui-pac__name { font-size: calc(13px * var(--type-scale, 1)); }
 @media (hover: hover) {
   .ui-pac[data-steps] .ui-pac__act { opacity: 0; transition: opacity 120ms ease; }
   .ui-pac[data-steps] .ui-pac__row:hover .ui-pac__act, .ui-pac[data-steps] .ui-pac__row:focus-within .ui-pac__act, .ui-pac[data-steps] .ui-pac__row[data-selected] .ui-pac__act { opacity: 1; }
   .ui-pac[data-steps] .ui-pac__row:not([data-status="done"]) .ui-pac__act { opacity: 1; }
 }
-.ui-pac [data-status="waiting"] { --k-bg: var(--ui-pac-waiting-bg); --k-edge: var(--ui-pac-waiting-edge); --k-ink: var(--ui-pac-waiting-ink); }
+.ui-pac [data-status="waiting"], .ui-pac [data-status="rejected"] { --k-bg: var(--ui-pac-waiting-bg); --k-edge: var(--ui-pac-waiting-edge); --k-ink: var(--ui-pac-waiting-ink); }
 .ui-pac [data-status="queued"], .ui-pac [data-status="stopped"] { --k-bg: var(--ui-pac-fill); --k-edge: transparent; --k-ink: var(--ui-pac-muted); }
 .ui-pac__row[data-status="waiting"] .ui-pac__line { color: var(--ui-pac-waiting-ink); }
+.ui-pac[data-steps] .ui-pac__row[data-status] .ui-pac__line { color: var(--ui-pac-text); }
 .ui-pac__row[data-status="stopped"] .ui-pac__name-text { color: var(--ui-pac-text); }
 
 /* ----- Narrow: the bar under the name, the score beside it ----- */
@@ -437,14 +457,18 @@ const css = /* css */ `
   .ui-pac__line { display: -webkit-box; min-height: 36px; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 }
 
-@container ui-pac (max-width: 560px) {
+@container ui-pac (max-width: 720px) {
   .ui-pac[data-steps] .ui-pac__row { grid-template-columns: 28px minmax(0, 1fr) minmax(max-content, auto); grid-template-areas: "icon who end" "lane lane act"; row-gap: 8px; column-gap: 10px; padding: 10px 12px; }
   .ui-pac[data-steps] .ui-pac__row:has(.ui-pac__act:empty) { grid-template-areas: "icon who end" "lane lane lane"; }
+  .ui-pac[data-steps] .ui-pac__icon { grid-area: icon; }
+  .ui-pac[data-steps] .ui-pac__who { grid-area: who; }
+  .ui-pac[data-steps] .ui-pac__end { grid-area: end; }
+  .ui-pac[data-steps] .ui-pac__row > .ui-pac__lane { grid-area: lane; margin-left: 0; }
   .ui-pac[data-steps] .ui-pac__line { display: block; min-height: 0; white-space: nowrap; }
   /* who ran the step stays: on its own line under the step's name */
   .ui-pac[data-steps] .ui-pac__name { flex-wrap: wrap; row-gap: 0; }
-  .ui-pac[data-steps] .ui-pac__name-text { flex: 1 1 100%; }
-  .ui-pac[data-steps] .ui-pac__approach { display: block; flex: 1 1 100%; font-size: calc(12px * var(--type-scale, 1)); line-height: 16px; white-space: nowrap; }
+  .ui-pac[data-steps] .ui-pac__name-text { flex: 1 1 auto; min-width: min(16ch, 100%); max-width: 100%; }
+  .ui-pac[data-steps] .ui-pac__approach { display: block; flex: 1 1 100%; max-width: 100%; font-size: calc(12px * var(--type-scale, 1)); line-height: 16px; white-space: nowrap; }
   .ui-pac[data-steps] .ui-pac__approach::before { content: none; }
   .ui-pac__act { grid-area: act; }
   .ui-pac__act:empty { display: none; }

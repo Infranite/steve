@@ -25,6 +25,7 @@ macro_rules! placement_reasons {
 placement_reasons! {
     NoCandidates => "no_candidates",
     OutsideTeam => "outside_team",
+    Excluded => "excluded",
     Bot => "bot",
     Specialty => "specialty",
     NoBindings => "no_bindings",

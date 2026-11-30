@@ -81,6 +81,7 @@ export default {
       invalid_choice: "Steve 选择的 Bot 未通过硬校验。",
 
       "outside_team": "该 Bot 不在 Team 的启用成员中。",
+      "excluded": "该 Bot 参与了当前工作流的执行或协调，不能作为独立复核者。",
       "no_bindings": "范围内没有已绑定的执行节点，请检查 Bot 和 Team 设置。",
       "offline": "节点离线或正在重连。",
       "permission": "节点不支持要求的权限模式。",

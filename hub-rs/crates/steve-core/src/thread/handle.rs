@@ -40,6 +40,7 @@ fn placement_rejection_text(reason: steve_types::PlacementRejection) -> String {
     match reason {
         R::NoCandidates => steve_i18n::t!("core.placement.no_candidates"),
         R::OutsideTeam => steve_i18n::t!("core.placement.outside_team"),
+        R::Excluded => steve_i18n::t!("core.placement.excluded"),
         R::Bot => steve_i18n::t!("core.placement.bot"),
         R::Specialty => steve_i18n::t!("core.placement.specialty"),
         R::NoBindings => steve_i18n::t!("core.placement.no_bindings"),

@@ -12,6 +12,7 @@ test("the board's column, the page's counts and the pill's row follow the list's
   assert.deepEqual(at({ st: "block" }), ["paused", "paused", false], "waiting for its prerequisites is neither running nor yours")
   assert.deepEqual(at({ st: "run" }, true), ["running", "running", false], "working")
   assert.deepEqual(at({ st: "run", q: [{}] }), ["running", "running", false], "your message queued")
+  assert.deepEqual(at({ st: "run", waitingSubtasks: true }), ["running", "running", false], "waiting for workflow subtasks")
   assert.deepEqual(at({ st: "run" }), ["running", "running", false], "open with nothing asked")
   assert.deepEqual(at({ st: "done" }), ["done", null, false])
   assert.deepEqual(at({ st: "fail" }), [null, null, false], "failed is closed: not on the board")

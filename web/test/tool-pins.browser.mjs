@@ -5,7 +5,7 @@ const browser = await chromium.launch({ headless: true, executablePath: process.
 const base = process.env.STEVE_TEST_WEB || 'http://127.0.0.1:5199'
 const shots = process.env.STEVE_TEST_SHOTS
 if (shots) mkdirSync(shots, { recursive: true })
-const core = ['steve_update', 'steve_ask', 'steve_request_approval', 'steve_deliver', 'steve_items_search', 'steve_knowledge_search', 'steve_tools_search', 'steve_tool_call']
+const core = ['steve_update', 'steve_ask', 'steve_request_approval', 'steve_deliver', 'steve_workflow_run', 'steve_items_search', 'steve_knowledge_search', 'steve_tools_search', 'steve_tool_call']
 try {
   for (const scheme of ['light', 'dark']) for (const width of [1440, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 960 }, colorScheme: scheme, reducedMotion: 'reduce' })
@@ -42,7 +42,7 @@ try {
     }
     await open()
     assert.match(await page.locator('[data-tool-pins]').innerText(), /钉住不是授权/)
-    assert.match(await page.locator('[data-tool-pin-count]').innerText(), /8 个核心工具.*0 \/ 32/)
+    assert.match(await page.locator('[data-tool-pin-count]').innerText(), /9 个核心工具.*0 \/ 32/)
     assert.equal(await page.locator('[data-tool-pin="tool:steve_update"]').count(), 0)
     const search = page.locator('[data-tool-pin-search]')
     await search.fill('memory')
