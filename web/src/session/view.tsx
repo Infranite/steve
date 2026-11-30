@@ -81,8 +81,9 @@ function SessionSubtasksPill({ k, run, ro }: { k: string; run: boolean; ro?: boo
     total: 0,
     state: subtask.status === "needs_you" ? "needs-you" : subtask.status === "queued" ? "paused" : "running",
     resumable: false,
+    pausable: !!subtask.can_cancel,
   }))
-  const allCancellable = activeSubtasks.every(({ subtask }) => !!subtask.can_cancel)
+  const anyCancellable = activeSubtasks.some(({ subtask }) => !!subtask.can_cancel)
   const focusSubtask = (id: string) => {
     const el = document.querySelector(`[data-subtask-id="${CSS.escape(id)}"]`)
     el?.scrollIntoView({ behavior: "smooth", block: "center" })
@@ -94,7 +95,7 @@ function SessionSubtasksPill({ k, run, ro }: { k: string; run: boolean; ro?: boo
   /* the bar's quiet count of subtasks under way: flat (no lifted button), and on a phone left to the transcript's
    * subtask list (which can cancel them too). The wrapper hides it: the component's own unlayered display rule would
    * win over a utility on it */
-  return <span className="max-sm:hidden"><RunningNow className="steve-rn-flat" tasks={runningTasks} align="end" onOpen={focusSubtask} onPause={allCancellable ? cancelSubtask : undefined} labels={{ title: t("core:subtask.runningTitle"), pause: t("core:subtask.cancel") }} /></span>
+  return <span className="max-sm:hidden"><RunningNow className="steve-rn-flat" tasks={runningTasks} align="end" onOpen={focusSubtask} onPause={anyCancellable ? cancelSubtask : undefined} labels={{ title: t("core:subtask.runningTitle"), pause: t("core:subtask.cancel") }} /></span>
 }
 
 function autoModeWarningEqual(a: AutoModeClassifierWarning | null, b: AutoModeClassifierWarning | null): boolean {

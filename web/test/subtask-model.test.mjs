@@ -4,6 +4,12 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { runInNewContext } from "node:vm"
 import ts from "typescript"
+import {
+  COMPLETED_SUBTASKS_VISIBLE_MAX,
+  formatSubtaskUsageItems,
+  hasReportedSubtaskUsage,
+  partitionFoldableSubtasks,
+} from "../src/components/subtask-display.ts"
 
 const root = new URL("..", import.meta.url).pathname
 const srcPath = join(root, "src/data/transcript-model.ts")
@@ -25,6 +31,7 @@ const {
   activeSubtasksOf,
   mapTurns,
   partitionWork,
+  sessionSubtasksOf,
   subtaskOf,
   subtaskTimes,
   toolDurationMs,
@@ -76,6 +83,122 @@ test("subtask events update in place, preserve timestamps, nest child tools, and
   assert.equal(active.length, 1)
   assert.equal(active[0].subtask.id, "bg-1")
   assert.equal(active[0].subtask.can_cancel, false)
+})
+
+test("activeSubtasksOf clears after turn_end even when an earlier subtask stayed running (#223)", () => {
+  const closedTurnEvents = [
+    ev(1, 1000, "user", { text: "inspect repo", via: "me" }),
+    ev(2, 1100, "subtask", { subtask: { id: "sub-stale", origin: "subagent", status: "running", title: "researcher" } }),
+    ev(3, 1200, "text", { role: "assistant", text: "finished" }),
+    ev(4, 1300, "turn_end", { stopReason: "end_turn" }),
+  ]
+  const closedTurns = mapTurns(closedTurnEvents)
+  assert.deepEqual([...activeSubtasksOf({ turns: closedTurns, oldest: null, newest: 4 })], [])
+
+  const resumedTurnEvents = [
+    ...closedTurnEvents,
+    ev(5, 1400, "subtask", { subtask: { id: "sub-fresh", origin: "subagent", status: "running", title: "verifier", can_cancel: true } }),
+  ]
+  const resumedTurns = mapTurns(resumedTurnEvents)
+  const freshActive = activeSubtasksOf({ turns: resumedTurns, oldest: null, newest: 5 })
+  assert.equal(freshActive.length, 1)
+  assert.equal(freshActive[0].subtask.id, "sub-fresh")
+})
+
+test("sessionSubtasksOf deduplicates by id, keeps earliest started_at, preserves reported usage, and avoids inventing unreported usage", () => {
+  const events = [
+    ev(1, 1000, "user", { text: "run checks", via: "me" }),
+    ev(2, 1100, "subtask", {
+      subtask: {
+        id: "sub-u",
+        origin: "subagent",
+        status: "running",
+        title: "Security audit",
+        actor: "reviewer",
+        usage: { input: 1200, output: 300, reasoning: 150, cost: { decimal: "0.0125", currency: "USD" } },
+      },
+    }),
+    ev(3, 1500, "subtask", {
+      subtask: {
+        id: "sub-u",
+        origin: "subagent",
+        status: "done",
+        title: "Security audit",
+        summary: "Clean",
+        duration_ms: 400,
+      },
+    }),
+    ev(4, 1550, "turn_end", { stopReason: "end_turn" }),
+    ev(5, 1560, "user", { text: "continue", via: "me" }),
+    ev(6, 1570, "subtask", {
+      subtask: {
+        id: "sub-u",
+        origin: "subagent",
+        status: "done",
+        title: "Subagent",
+        duration_ms: 0,
+      },
+    }),
+    ev(7, 1600, "subtask", {
+      subtask: {
+        id: "sub-no-usage",
+        origin: "background_task",
+        status: "done",
+        title: "Run tests",
+      },
+    }),
+  ]
+  const turns = mapTurns(events)
+  const summary = sessionSubtasksOf({ turns, oldest: null, newest: 7 })
+  assert.equal(summary.length, 2)
+  assert.equal(summary[0].id, "sub-u")
+  assert.equal(summary[0].status, "done")
+  assert.equal(summary[0].title, "Security audit")
+  assert.equal(summary[0].actor, "reviewer")
+  assert.equal(summary[0].summary, "Clean")
+  assert.equal(summary[0].started_at, 1100)
+  assert.equal(summary[0].duration_ms, 400)
+  assert.equal(summary[0].usage?.input, 1200)
+  assert.equal(summary[0].usage?.cost?.decimal, "0.0125")
+  assert.equal(summary[1].id, "sub-no-usage")
+  assert.equal(summary[1].usage, undefined)
+})
+
+test("partitionFoldableSubtasks folds completed beyond 3 while keeping active and failed visible, and usage helpers omit unreported data", () => {
+  const items = [
+    { id: "d1", status: "done" },
+    { id: "r1", status: "running" },
+    { id: "d2", status: "done" },
+    { id: "f1", status: "failed" },
+    { id: "d3", status: "cancelled" },
+    { id: "d4", status: "done" },
+    { id: "w1", status: "needs_you" },
+  ]
+  assert.equal(COMPLETED_SUBTASKS_VISIBLE_MAX, 3)
+  const collapsed = partitionFoldableSubtasks(items, (x) => x.status, false)
+  assert.equal(collapsed.hiddenCount, 1)
+  assert.equal(collapsed.totalFoldable, 4)
+  assert.deepEqual(collapsed.visible.map((x) => x.id), ["r1", "d2", "f1", "d3", "d4", "w1"])
+
+  const expanded = partitionFoldableSubtasks(items, (x) => x.status, true)
+  assert.equal(expanded.hiddenCount, 0)
+  assert.equal(expanded.visible.length, items.length)
+
+  assert.equal(hasReportedSubtaskUsage(undefined), false)
+  assert.equal(hasReportedSubtaskUsage({}), false)
+  assert.deepEqual(formatSubtaskUsageItems(undefined), [])
+  assert.deepEqual(formatSubtaskUsageItems({}), [])
+
+  assert.equal(hasReportedSubtaskUsage({ input: 1500, output: 200, cost: { decimal: "0.004", currency: "USD" } }), true)
+  assert.deepEqual(
+    formatSubtaskUsageItems({ input: 1500, output: 200, reasoning: 50, cost: { decimal: "0.004", currency: "USD" } }),
+    [
+      { kind: "inTokens", n: "1.5K" },
+      { kind: "outTokens", n: "200" },
+      { kind: "reasoningTokens", n: "50" },
+      { kind: "cost", text: "$0.0040" },
+    ],
+  )
 })
 
 test("web transcript and turn-trace contain no hardcoded Task/Agent subagent detection", () => {

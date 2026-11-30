@@ -62,6 +62,16 @@ pub(super) fn describe() {
         Seconds,
         "Latency of item workbench read endpoints (workflow snapshot, bounded git summary, and single-file diff). Labels: kind (workflow, git, git_diff), outcome (ok, empty, degraded, error), status."
     );
+    describe_histogram!(
+        "steve_item_session_subtasks_read_seconds",
+        Seconds,
+        "Latency of batch reading persisted session-layer subtasks for an item view. Labels: outcome (ok, empty)."
+    );
+    describe_counter!(
+        "steve_item_session_subtasks_queries_total",
+        Count,
+        "Item-page session-layer subtask batch lookups by outcome (ok, empty)."
+    );
     describe_counter!(
         "steve_worktree_cleanup_total",
         Count,

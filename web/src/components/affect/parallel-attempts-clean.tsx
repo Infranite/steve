@@ -2,6 +2,7 @@
 "use client";
 
 import { useId, useState, type CSSProperties, type ReactNode } from "react";
+import { Tooltip } from "@/components/affect/tooltip-clean";
 
 /*
  * Parallel Attempts – an agent tries the same task several ways at once and the best one wins, in a single
@@ -47,6 +48,10 @@ export type Attempt = {
   action?: ReactNode;
   /** Steve: attributes on the row (data-* for tests and styling) */
   attrs?: Record<string, string | number | undefined>;
+  /** Steve: optional hover tooltip content shown for this row (e.g. reported subtask usage) */
+  hover?: ReactNode;
+  /** Steve: optional nested content rendered quietly underneath this row */
+  children?: ReactNode;
 };
 
 export type ParallelAttemptsProps = {
@@ -62,6 +67,8 @@ export type ParallelAttemptsProps = {
   className?: string;
   /** Steve: false for a list of steps, not a race – no best, no score, no pick; every row's figures on its right */
   pickable?: boolean;
+  /** Steve: compact indented variant for nested subagent/session lists */
+  nested?: boolean;
   /** Steve: in place of the title bar (null for none) */
   header?: ReactNode;
   /** Steve: under the rows – e.g. "Show 3 more" */
@@ -124,7 +131,7 @@ const Tick = () => (
   </svg>
 );
 
-export function ParallelAttempts({ attempts, task, picked: pickedProp, onPick, formatCost = dollars, title, className, pickable = true, header, footer, selected, onSelect, labels: labelsIn }: ParallelAttemptsProps) {
+export function ParallelAttempts({ attempts, task, picked: pickedProp, onPick, formatCost = dollars, title, className, pickable = true, nested = false, header, footer, selected, onSelect, labels: labelsIn }: ParallelAttemptsProps) {
   const [own, setOwn] = useState<string | null>(null);
   const label = useId();
   const L = { ...LABELS, ...labelsIn, status: { ...LABELS.status, ...labelsIn?.status } };
@@ -142,7 +149,7 @@ export function ParallelAttempts({ attempts, task, picked: pickedProp, onPick, f
   };
 
   return (
-    <div className={["ui-pac", className].filter(Boolean).join(" ")} data-steps={pickable ? undefined : ""}>
+    <div className={["ui-pac", className].filter(Boolean).join(" ")} data-steps={pickable ? undefined : ""} data-nested={nested ? "" : undefined}>
       <style href="ui-parallel-attempts-clean" precedence="default">
         {css}
       </style>
@@ -190,9 +197,9 @@ export function ParallelAttempts({ attempts, task, picked: pickedProp, onPick, f
           const score = num(a.score);
           const meta = [num(a.took) !== undefined ? took(a.took!) : undefined, num(a.cost) !== undefined ? formatCost(a.cost!) : undefined].filter(Boolean).join(" · ");
           const click = onSelect ? () => onSelect(a) : undefined;
-          return (
+          const row = (
             <div
-              key={a.id}
+              key={a.children || a.hover ? undefined : a.id}
               className="ui-pac__row"
               data-status={a.status}
               data-best={isBest ? "" : undefined}
@@ -283,6 +290,20 @@ export function ParallelAttempts({ attempts, task, picked: pickedProp, onPick, f
               </div>
               )}
               {!pickable && <span className="ui-pac__act">{a.action}</span>}
+            </div>
+          );
+          const interactiveRow = a.hover ? (
+            <Tooltip key={a.children ? undefined : a.id} content={a.hover} side="top" delay={250}>
+              {row}
+            </Tooltip>
+          ) : (
+            row
+          );
+          if (!a.children) return interactiveRow;
+          return (
+            <div key={a.id} className="ui-pac__item">
+              {interactiveRow}
+              <div className="ui-pac__nested">{a.children}</div>
             </div>
           );
         })}
@@ -433,6 +454,14 @@ const css = /* css */ `
 .ui-pac__lane[data-no-progress] { visibility: hidden; }
 .ui-pac__row[data-status="running"] .ui-pac__lane[data-indeterminate] .ui-pac__fill { width: 100%; opacity: 0.45; }
 .ui-pac[data-steps] .ui-pac__name { font-size: calc(13px * var(--type-scale, 1)); }
+.ui-pac__item { display: grid; gap: 2px; min-width: 0; }
+.ui-pac__nested { margin: 2px 0 6px 20px; padding-left: 10px; border-left: 1px solid var(--ui-pac-line); }
+.ui-pac[data-nested] .ui-pac__row { padding: 5px 8px; }
+.ui-pac[data-nested] .ui-pac__icon { width: 20px; height: 20px; }
+.ui-pac[data-nested] .ui-pac__name { font-size: calc(12px * var(--type-scale, 1)); font-weight: 500; }
+.ui-pac[data-nested] .ui-pac__line { font-size: calc(11px * var(--type-scale, 1)); }
+.ui-pac[data-nested] .ui-pac__fig,
+.ui-pac[data-nested] .ui-pac__meta { font-size: calc(11px * var(--type-scale, 1)); }
 @media (hover: hover) {
   .ui-pac[data-steps] .ui-pac__act { opacity: 0; transition: opacity 120ms ease; }
   .ui-pac[data-steps] .ui-pac__row:hover .ui-pac__act, .ui-pac[data-steps] .ui-pac__row:focus-within .ui-pac__act, .ui-pac[data-steps] .ui-pac__row[data-selected] .ui-pac__act { opacity: 1; }

@@ -362,6 +362,38 @@ pub async fn get_one(
         );
         out.insert("dependents".into(), json!(r.deps_dependents(&id)?));
         out.insert("thread".into(), r.thread_item(&id)?.unwrap_or(Value::Null));
+        let session_ids: Vec<String> = out
+            .get("sessionIds")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let t0 = std::time::Instant::now();
+        let session_subtasks = r.session_subtasks_summaries(&session_ids)?;
+        let outcome = if session_subtasks.values().any(|list| !list.is_empty()) {
+            "ok"
+        } else {
+            "empty"
+        };
+        metrics::histogram!(
+            "steve_item_session_subtasks_read_seconds",
+            "outcome" => outcome
+        )
+        .record(t0.elapsed().as_secs_f64());
+        metrics::counter!(
+            "steve_item_session_subtasks_queries_total",
+            "outcome" => outcome
+        )
+        .increment(1);
+        out.insert(
+            "sessionSubtasks".into(),
+            serde_json::to_value(&session_subtasks)
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+        );
         ok(Value::Object(out))
     })
     .await
@@ -1410,6 +1442,9 @@ fn map_wf_snapshot(
                 error_message: a.error_message,
                 created_at: a.created_at,
                 settled_at: a.settled_at,
+                child_sessions: child
+                    .map(|ch| ch.child_sessions.clone())
+                    .unwrap_or_default(),
             }
         })
         .collect();

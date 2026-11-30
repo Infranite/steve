@@ -129,9 +129,15 @@ fn the_catalog_preserves_the_pre_extraction_registry() {
             entry["properties"]["nested_sandbox"] = json!(true);
         }
         // ST-241 enables native approval on Kimi Code (verified against Kimi CLI v2.8.1:
-        // `yolo` = Ask When Needed, `auto` = Never Ask).
+        // `yolo` = Ask When Needed, `auto` = Never Ask). ST-280 adds its OAuth login paths so
+        // STEVE_PRINCIPAL_STATE=on links sign-in credentials across principal sessions.
         if id == "kimi-code" {
             entry["properties"]["native_approval"] = json!("ask_owner");
+            entry["properties"]["state"]["import"] =
+                json!(["config.toml", "tui.toml", "device_id", "region"]);
+            entry["properties"]["state"]["login"] = json!({
+                "files": ["credentials", "oauth"],
+            });
         }
         entry["env"]
             .as_array_mut()
