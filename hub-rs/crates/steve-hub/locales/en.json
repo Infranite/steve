@@ -40,6 +40,7 @@
   "hub.not_found.file": "No such attachment",
   "hub.not_found.project": "No such project",
   "hub.not_found.bot": "No such bot",
+  "hub.not_found.skill": "No such skill",
   "hub.tag.duplicate": "A tag with this name already exists",
   "hub.thread.already_handled": "Already handled",
   "hub.workspace.gone": "The space this page belongs to is no longer available. Please refresh the page.",

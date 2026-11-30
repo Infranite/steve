@@ -100,6 +100,7 @@ impl steve_flow::Core for FlowCore {
                     node_tags: req.node_tag.into_iter().collect(),
                     required_specialties: vec![],
                     project: req.project.map(Some),
+                    branch: req.branch,
                     source: Some(req.source),
                     parent: None,
                     tag_ids: req.tag_ids,
@@ -196,6 +197,78 @@ impl steve_flow::Core for FlowCore {
             }
             c.supplement(&id, &text, mode, &[], "steve")
                 .map_err(|e| e.to_string())
+        })
+        .await
+    }
+    async fn item_info(
+        &self,
+        ws: &str,
+        item_id: &str,
+    ) -> Result<Option<steve_flow::ItemSummary>, String> {
+        let (store, ws, id) = (
+            self.core.store().store().clone(),
+            ws.to_string(),
+            item_id.to_string(),
+        );
+        blocking(move || {
+            let Some(item) = store.items().get(&id).map_err(|e| e.to_string())? else {
+                return Ok(None);
+            };
+            if item.workspace_id != ws {
+                return Ok(None);
+            }
+            let payload = store
+                .read(|r| steve_store::item_delivery::payload(r, &id))
+                .map_err(|e| e.to_string())?;
+            let decision_summary = if payload.is_none() {
+                store
+                    .read(|r| steve_store::decision_repo::delivery_summary(r, &id))
+                    .map_err(|e| e.to_string())?
+            } else {
+                None
+            };
+            let latest_session_harness = store
+                .sessions()
+                .of_item(&id)
+                .ok()
+                .and_then(|v| v.into_iter().last())
+                .map(|s| s.harness);
+            Ok(Some(steve_flow::ItemSummary {
+                id: item.id,
+                workspace_id: item.workspace_id,
+                title: item.title,
+                phase: item.phase.as_str().into(),
+                outcome: item.outcome,
+                bot_id: item.bot_id,
+                project_id: item.project_id,
+                branch: item.branch,
+                source_code: item.source.1,
+                latest_session_harness,
+                delivery_summary: payload
+                    .as_ref()
+                    .map(|p| p.summary.clone())
+                    .or(decision_summary),
+                delivery_result: payload.and_then(|p| p.result),
+            }))
+        })
+        .await
+    }
+    async fn open_escalation_decision(
+        &self,
+        req: steve_flow::EscalationDecisionRequest,
+    ) -> Result<String, String> {
+        let c = self.core.clone();
+        blocking(move || {
+            c.open_flow_escalation_decision(
+                &req.ws,
+                &req.subject_type,
+                &req.subject_id,
+                req.item_id.as_deref(),
+                &req.question,
+                &req.draft,
+                req.options,
+            )
+            .map_err(|e| e.to_string())
         })
         .await
     }

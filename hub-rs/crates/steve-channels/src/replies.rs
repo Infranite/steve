@@ -656,6 +656,7 @@ fn prepare_item_request(
             bot,
             node_tag: None,
             project: d["project_id"].as_str().map(String::from),
+            branch: None,
             tag_ids: compose::str_list(&d["tags"]),
             source: (space_name, LINK_SOURCE.into()),
             propose: mode == ItemMode::Propose,

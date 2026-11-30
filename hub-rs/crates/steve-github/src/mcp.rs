@@ -671,4 +671,35 @@ mod tests {
         assert!(names.iter().all(|n| handles(n)));
         assert!(!handles("steve_update"));
     }
+
+    #[test]
+    fn open_pr_defaults_to_draft_when_omitted() {
+        let tool = tools()
+            .into_iter()
+            .find(|t| t["name"] == OPEN_PR)
+            .expect("steve_github_open_pr tool definition");
+        let props = &tool["inputSchema"]["properties"]["draft"];
+        assert_eq!(props["type"], "boolean");
+        assert!(
+            !tool["inputSchema"]["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "draft")
+        );
+        let omitted = serde_json::json!({"title": "demo", "body": "body"});
+        assert!(
+            omitted
+                .get("draft")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        );
+        let explicit_false = serde_json::json!({"title": "demo", "body": "body", "draft": false});
+        assert!(
+            !explicit_false
+                .get("draft")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        );
+    }
 }

@@ -2,6 +2,8 @@ import { getItems, useDeviceInventory, useHubEvents, useShellStore } from "@/sto
 import { useViewKinds } from "@/data/sync"
 /* 工作空间与项目：工作空间是数据边界，切换后所有页面只显示这个空间的内容；一个工作空间管理多个项目，每个项目一个独立目录 */
 import { api, type CloneProgress, type RBrowse, type RNode, type RProject } from "@/api"
+import { capsApi } from "@/api/caps"
+import type { PreMergeCheckRule } from "@/gen"
 import { kb, type ProjectProposal } from "@/api/knowledge"
 import { SegmentedControl } from "@/components/affect/segmented-control-clean"
 import { stats, statsSeed } from "@/api/stats"
@@ -26,7 +28,7 @@ import { botName, closedSt, kindOf, newProject, newWorkspace, patchProject, refr
 import { Blank, BotName, Card, closeSheet, DiscChevron, DISC_TRIGGER, Empty, Fact, Figure, go, Group, Loading, Meta, openSheet, Page, Panel, Pill, Row, Section, Segmented } from "@/ui"
 import { itemShowsPlan, ItemRowExport as ItemRow, Select } from "@/view-shared"
 import { cn } from "cn"
-import { ArchiveIcon, ChevronRightIcon, CornerLeftUpIcon, FolderGit2Icon, FolderIcon, PlusIcon, SparklesIcon } from "lucide-react"
+import { ArchiveIcon, ChevronRightIcon, CornerLeftUpIcon, FolderGit2Icon, FolderIcon, PlusIcon, SparklesIcon, Trash2Icon } from "lucide-react"
 import { Fragment, useCallback, useEffect, useRef, useState } from "react"
 import { homeTilde } from "@/lib/path"
 import { useT } from "@/i18n"
@@ -242,11 +244,102 @@ function Where({ p, gh, ghError, onSettings }: Parts & { onSettings: () => void 
   )
 }
 
+function PreMergeChecksEditor({ p }: { p: RProject }) {
+  const t = useT()
+  const rules = p.pre_merge_checks ?? []
+  const [kind, setKind] = useState<PreMergeCheckRule["kind"]>("monotonic_lock_file")
+  const [name, setName] = useState("")
+  const [path, setPath] = useState("")
+  const [lineRegex, setLineRegex] = useState("^(\\d+)\\.sql\\b")
+  const [globs, setGlobs] = useState("")
+  const [instruction, setInstruction] = useState("")
+
+  const add = () => {
+    const trimmedName = name.trim()
+    if (!trimmedName) return
+    const nextRule: PreMergeCheckRule | null =
+      kind === "monotonic_lock_file"
+        ? (path.trim() && lineRegex.trim()
+            ? { kind: "monotonic_lock_file", name: trimmedName, path: path.trim(), line_regex: lineRegex.trim() }
+            : null)
+        : (instruction.trim()
+            ? {
+                kind: "review_requirement",
+                name: trimmedName,
+                path_globs: globs.split(/[,\uFF0C]/).map((s) => s.trim()).filter(Boolean),
+                instruction: instruction.trim(),
+              }
+            : null)
+    if (!nextRule) return
+    const next = [...rules.filter((r) => r.name !== trimmedName), nextRule]
+    patchProject(p.id, { pre_merge_checks: next })
+    setName(""); setPath(""); setGlobs(""); setInstruction("")
+  }
+
+  return (
+    <div className="flex flex-col gap-3 px-4 py-3" data-proj-pre-merge>
+      <div>
+        <div className="type-callout">{t("pages:projects.preMergeChecks")}</div>
+        <div className="type-footnote text-muted-foreground">{t("pages:projects.preMergeChecksHint")}</div>
+      </div>
+      {rules.length === 0 ? (
+        <div className="type-footnote text-muted-foreground">{t("pages:projects.preMergeEmpty")}</div>
+      ) : (
+        <ul className="flex flex-col divide-y divide-border/70 border-y border-border/70">
+          {rules.map((r) => (
+            <li key={r.name} className="flex items-start justify-between gap-3 py-2 text-xs">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono font-medium text-foreground">{r.name}</span>
+                  <span className="text-muted-foreground">
+                    {r.kind === "monotonic_lock_file" ? t("pages:projects.preMergeKindLock") : t("pages:projects.preMergeKindReq")}
+                  </span>
+                </div>
+                <div className="mt-0.5 break-all font-mono text-muted-foreground">
+                  {r.kind === "monotonic_lock_file" ? `${r.path} · ${r.line_regex}` : `${r.path_globs.join(", ") || "*"} · ${r.instruction}`}
+                </div>
+              </div>
+              <Button size="icon-xs" variant="ghost" className="text-muted-foreground hover:text-destructive" aria-label={t("pages:projects.preMergeRemove")}
+                onClick={() => patchProject(p.id, { pre_merge_checks: rules.filter((x) => x.name !== r.name) })}>
+                <Trash2Icon />
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="flex flex-col gap-2 pt-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <Segmented size="sm" value={kind} onChange={(k) => setKind(k)} options={[["monotonic_lock_file", t("pages:projects.preMergeAddLock")], ["review_requirement", t("pages:projects.preMergeAddReq")]] as const} />
+          <Input className="h-8 min-w-40 flex-1 font-mono text-xs" value={name} onChange={(e) => setName(e.target.value)} placeholder={t("pages:projects.preMergeNamePh")} data-pre-merge-name />
+        </div>
+        {kind === "monotonic_lock_file" ? (
+          <div className="flex flex-wrap gap-2">
+            <Input className="h-8 min-w-48 flex-1 font-mono text-xs" value={path} onChange={(e) => setPath(e.target.value)} placeholder={t("pages:projects.preMergePathPh")} data-pre-merge-path />
+            <Input className="h-8 min-w-44 flex-1 font-mono text-xs" value={lineRegex} onChange={(e) => setLineRegex(e.target.value)} placeholder={t("pages:projects.preMergeRegexPh")} data-pre-merge-regex />
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2">
+            <Input className="h-8 font-mono text-xs" value={globs} onChange={(e) => setGlobs(e.target.value)} placeholder={t("pages:projects.preMergeGlobsPh")} data-pre-merge-globs />
+            <Input className="h-8 text-xs" value={instruction} onChange={(e) => setInstruction(e.target.value)} placeholder={t("pages:projects.preMergeInstrPh")} data-pre-merge-instr />
+          </div>
+        )}
+        <div>
+          <Button size="xs" variant="outline" onClick={add} disabled={!name.trim() || (kind === "monotonic_lock_file" ? !path.trim() || !lineRegex.trim() : !instruction.trim())} data-pre-merge-add>
+            <PlusIcon />{t("pages:projects.preMergeAdd")}
+          </Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => void }) {
   const t = useT()
   const [n, setN] = useState(p.name), [d, setD] = useState(p.description)
   useEffect(() => { setN(p.name); setD(p.description) }, [p.updated])
   const dirty = n.trim() !== p.name || d.trim() !== p.description
+  const skillsQ = useHubQuery(["caps", "skills"], () => capsApi.skills.list())
+  const skills = skillsQ.data ?? []
   return (
     <div className="flex flex-col gap-8 anim-in" data-proj-settings>
       <AskSteve key={p.id} ctx={{ kind: "project", id: p.id }} placeholder={t("pages:projects.askPh")} />
@@ -264,6 +357,15 @@ function Settings({ p, gh, ghError, onGh }: Parts & { onGh: (v: GhOverview) => v
           {p.kind === "git" && <Row title={t("pages:projects.worktree")} sub={t("pages:projects.worktreeSub")}><Switch checked={p.worktree} onCheckedChange={(v) => patchProject(p.id, { worktree: v })} data-proj-worktree /></Row>}
         </Panel>
       </Section>
+      {p.kind === "git" && <Section label={t("pages:projects.reviewSection")}>
+        <Panel>
+          <Row title={t("pages:projects.reviewSkill")} sub={t("pages:projects.reviewSkillHint")}>
+            <Select align="end" testId="proj-review-skill" value={p.review_skill_id ?? "default"} onChange={(v) => patchProject(p.id, { review_skill_id: v === "default" ? null : v })}
+              options={[{ v: "default", l: t("pages:projects.reviewSkillDefault") }, ...skills.map((s) => ({ v: s.id, l: s.name }))]} />
+          </Row>
+          <PreMergeChecksEditor p={p} />
+        </Panel>
+      </Section>}
       {p.kind === "git" && <Section label="GitHub">
         {ghError ? <p role="alert" className="type-callout text-destructive">{ghError}</p> : gh ? <Panel><GitHubLine project={p.id} ov={gh} onOv={onGh} /></Panel> : <Loading />}
       </Section>}

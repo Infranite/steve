@@ -254,3 +254,68 @@ pub fn unsettled_github_writes(c: &mut impl Read, item: &str) -> Result<bool> {
     )?
     .is_some())
 }
+
+/// Persisted delivery text & optional structured JSON result for an item's latest delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryPayload {
+    pub item_id: String,
+    pub cycle: i64,
+    pub summary: String,
+    pub result: Option<serde_json::Value>,
+    pub updated: i64,
+}
+
+/// Records the full delivery `summary` and optional structured `result` so downstream consumers
+/// (including `accept_mode = auto` items) can inspect them reliably.
+pub fn record_payload(
+    w: &mut W<'_>,
+    item_id: &str,
+    cycle: i64,
+    summary: &str,
+    result: Option<&serde_json::Value>,
+    updated: i64,
+) -> Result<()> {
+    let result_json = result.map(serde_json::to_string).transpose()?;
+    w.exec(
+        Query::insert()
+            .into_table("item_delivery_payloads")
+            .columns(["item_id", "cycle", "summary", "result", "updated"])
+            .values_panic([
+                item_id.into(),
+                cycle.into(),
+                summary.into(),
+                result_json.into(),
+                updated.into(),
+            ])
+            .on_conflict(
+                OnConflict::column("item_id")
+                    .update_columns(["cycle", "summary", "result", "updated"])
+                    .to_owned(),
+            ),
+    )?;
+    Ok(())
+}
+
+/// Reads the latest persisted delivery payload for `item_id`, if any.
+pub fn payload(c: &mut impl Read, item_id: &str) -> Result<Option<DeliveryPayload>> {
+    c.one(
+        Query::select()
+            .columns(["item_id", "cycle", "summary", "result", "updated"])
+            .from("item_delivery_payloads")
+            .and_where(Expr::col("item_id").eq(item_id)),
+        |r| {
+            let raw_result: Option<String> = r.get(3)?;
+            let result = raw_result
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+            Ok(DeliveryPayload {
+                item_id: r.get(0)?,
+                cycle: r.get(1)?,
+                summary: r.get(2)?,
+                result,
+                updated: r.get(4)?,
+            })
+        },
+    )
+}

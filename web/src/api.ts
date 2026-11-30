@@ -19,6 +19,7 @@ import type {
   NodeOffline,
   NodeProtocolOlder,
   Params,
+  PreMergeCheckRule,
   Reason,
   ReasoningEffort,
   ResumeCapability,
@@ -71,7 +72,7 @@ export type RExecutionSurface = { harness: string; model?: string | null; reason
 export type RBot = { selection_validation?: "supported" | "unsupported" | "unknown" | "default"; id: string; owner?: string | null; name: string; role: string; specialties?: string[]; main: boolean; harness: string; model: string | null; reasoning_effort?: ReasoningEffort | null; fallback_surfaces?: RExecutionSurface[]; rules: string; persona: string; proactive: number; accept_mode: string; perm_mode: string; avatar: { color?: string; round?: number; accessory?: BotAccessory | null }; default_project: string | null; prompt: string | null; device: string | null; enabled: boolean; revision: number; updated: number; workspaces: string[] }
 /** GET /sessions/:id/resume: the harness's own session, how to resume it there, and whether its transcript is on the Hub's machine */
 export type RResume = { harness: string; id: string | null; cwd: string; cwd_exists: boolean; command: string | null; fork_command?: string | null; transcript_checked?: boolean; transcript: { path: string; updated: number | null; id: string | null; cwd: string | null; matches: boolean } | null }
-export type RProject = { id: string; workspace_id: string; name: string; description: string; device_id: string; path: string; kind: "git" | "dir"; worktree: boolean; default_bot: string | null; release: { kind: string; cmd: string } | null; archived: boolean; created: number; updated: number }
+export type RProject = { id: string; workspace_id: string; name: string; description: string; device_id: string; path: string; kind: "git" | "dir"; worktree: boolean; default_bot: string | null; release: { kind: string; cmd: string } | null; review_skill_id?: string | null; pre_merge_checks?: PreMergeCheckRule[]; archived: boolean; created: number; updated: number }
 export type NewProjectInput = { name: string; path: string; description?: string; worktree?: boolean; default_bot?: string | null; node?: string }
 export type ProjectDestination = { parent: string; directory: string; node: "hub" }
 export type ProjectSetup = Omit<NewProjectInput, "path"> & ProjectDestination & { preview: string } & (

@@ -40,6 +40,7 @@
   "hub.not_found.file": "没有这个附件",
   "hub.not_found.project": "没有这个项目",
   "hub.not_found.bot": "没有这个 Bot",
+  "hub.not_found.skill": "没有这个技能",
   "hub.tag.duplicate": "已有同名标签",
   "hub.thread.already_handled": "已经处理过了",
   "hub.workspace.gone": "这个页面所在的空间已经不可用了，请刷新页面",

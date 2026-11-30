@@ -298,6 +298,12 @@ export default {
     ignore: "忽略",
     replyAs: "回复",
     sendToSpace: "发到群里",
+    crAdmit: "检查准入与认领提交",
+    crStartReview: "派发独立评审",
+    crCollectVerdict: "汇总结论并评论",
+    crMerge: "门禁复核并合并",
+    crRework: "下发返工轮次",
+    crEscalate: "升级给主人拍板",
   },
   palette: {
     filter: "按字段判断，走不同分支",

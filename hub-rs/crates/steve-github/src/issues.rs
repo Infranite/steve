@@ -121,6 +121,7 @@ impl GitHub {
                 bot: p.bot,
                 node_tag: None,
                 project: r.project_id.clone(),
+                branch: None,
                 tag_ids: Vec::new(),
                 source: ("GitHub".into(), "sig".into()),
                 propose,

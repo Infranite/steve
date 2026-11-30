@@ -85,3 +85,37 @@ pub fn active_names(c: &mut impl Read, ws: &str) -> Result<Vec<(String, String)>
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectReviewSettings {
+    pub review_skill_id: Option<String>,
+    pub pre_merge_checks: Vec<steve_types::PreMergeCheckRule>,
+}
+
+/// Review skill override and declarative pre-merge checks configured for `id`.
+pub fn review_settings(
+    c: &mut impl Read,
+    ws: &str,
+    id: &str,
+) -> Result<Option<ProjectReviewSettings>> {
+    c.one(
+        Query::select()
+            .columns(["review_skill_id", "pre_merge_checks"])
+            .from("projects")
+            .and_where(Expr::col("id").eq(id))
+            .and_where(Expr::col("workspace_id").eq(ws)),
+        |r| {
+            let review_skill_id: Option<String> = r.get(0)?;
+            let raw_checks: String = r.get(1)?;
+            let pre_merge_checks = if raw_checks.trim().is_empty() {
+                Vec::new()
+            } else {
+                serde_json::from_str(&raw_checks).unwrap_or_default()
+            };
+            Ok(ProjectReviewSettings {
+                review_skill_id: review_skill_id.filter(|s| !s.trim().is_empty()),
+                pre_merge_checks,
+            })
+        },
+    )
+}

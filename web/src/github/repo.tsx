@@ -1,14 +1,16 @@
 /* #/github/:repo —— 一个关联的仓库：设置（github.md §3.4）、PR、Issue、投递记录 */
 import { useRef, useState, type ReactNode } from "react"
-import { ExternalLinkIcon, RefreshCwIcon, UnlinkIcon } from "lucide-react"
+import { ChevronDownIcon, ChevronUpIcon, ExternalLinkIcon, RefreshCwIcon, UnlinkIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/affect/badge-clean"
+import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Spinner } from "@/components/ui/spinner"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { st, tm, toast } from "@/store"
-import { go, Page, Group, Row, SectionLabel, Meta, Empty, StatusDot, ItemNo, Segmented, Chips } from "@/ui"
+import { BotName, go, Page, Group, Row, SectionLabel, Meta, Empty, StatusDot, ItemNo, Segmented, Chips } from "@/ui"
 import { Select } from "@/view-shared"
+import type { ChangeRequestStage } from "@/gen"
 import { gh, type GhRepo, type GhPr, type GhIssue, type GhDelivery, type GhRun, type GhTrace, type GhSettings } from "@/api/github"
 import { useHubQuery, type HubQuery } from "@/data/use-hub-query"
 import { useOverview, Health, Loading, Failed, errMsg } from "@/github/index"
@@ -37,6 +39,7 @@ function Repo({ r: r0, reload }: { r: GhRepo; reload: () => void }) {
   const t = useT()
   const [r, setR] = useState(r0), [tab, setTab] = useState<"prs" | "issues" | "deliveries">("prs"), [syncing, setSyncing] = useState(false), [unlink, setUnlink] = useState(false)
   const saving = useRef(false), [settingsBusy, setSettingsBusy] = useState(false)
+  const [reqCheck, setReqCheck] = useState(r.settings.required_check ?? "")
   const save = async (p: { project_id?: string | null; settings?: Partial<GhSettings>; enabled?: boolean }) => {
     if (saving.current) return
     saving.current = true
@@ -47,6 +50,7 @@ function Repo({ r: r0, reload }: { r: GhRepo; reload: () => void }) {
   const set = <K extends keyof GhSettings>(k: K) => (v: GhSettings[K]) => void save({ settings: { [k]: v } as Partial<GhSettings> })
   const sync = async () => { setSyncing(true); try { await gh.sync(r.id); toast(t("github:repo.syncStarted")); setTimeout(reload, 2500) } catch (e) { toast(errMsg(e)) } finally { setSyncing(false) } }
   const s = r.settings
+  const activeBots = Object.keys(st.bots).filter((k) => st.bots[k].on)
   return (
     <Page title={r.full_name} back={["#/github", "GitHub"]} max={760}
       sub={<Meta><span>{r.private ? t("github:repo.private") : t("github:repo.public")}</span><span><Trans t={t} i18nKey="github:repo.defaultBranch" values={{ branch: r.default_branch }} components={{ mono: <span className="font-mono" /> }} /></span><span>{t(r.connection.kind === "app" ? "github:repo.viaApp" : "github:repo.viaPat", { account: r.connection.account })}</span><Health r={r} />{r.last_delivery ? <span>{t("github:repo.lastDelivery", { time: tm(r.last_delivery) })}</span> : null}</Meta>}
@@ -70,6 +74,40 @@ function Repo({ r: r0, reload }: { r: GhRepo; reload: () => void }) {
         <section>
           <SectionLabel>{t("github:automation.title")}</SectionLabel>
           <Group>
+            <Row title={t("github:automation.auto_review_merge")} sub={t("github:automation.autoReviewMergeHint")}>
+              <Switch checked={s.auto_review_merge ?? false} disabled={!r.enabled || settingsBusy} onCheckedChange={set("auto_review_merge")} aria-label={t("github:automation.auto_review_merge")} data-gh-auto-review-merge />
+            </Row>
+            {(s.auto_review_merge ?? false) && <>
+              <Row title={t("github:automation.requiredCheck")} sub={t("github:automation.requiredCheckHint")}>
+                <Input
+                  className="h-8 w-44 font-mono text-xs"
+                  value={reqCheck}
+                  disabled={!r.enabled || settingsBusy}
+                  placeholder={t("github:automation.requiredCheckPh")}
+                  onChange={(e) => setReqCheck(e.target.value)}
+                  onBlur={() => {
+                    const trimmed = reqCheck.trim() || null
+                    if (trimmed !== (s.required_check ?? null)) set("required_check")(trimmed)
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      const trimmed = reqCheck.trim() || null
+                      if (trimmed !== (s.required_check ?? null)) set("required_check")(trimmed)
+                    }
+                  }}
+                  data-gh-required-check
+                />
+              </Row>
+              <Row title={t("github:automation.reviewerBot")} sub={t("github:automation.reviewerBotHint")}>
+                <Select
+                  align="end"
+                  testId="gh-reviewer-bot"
+                  value={s.reviewer_bot_id ?? "auto"}
+                  onChange={(v) => set("reviewer_bot_id")(v === "auto" ? null : v)}
+                  options={[{ v: "auto", l: t("github:automation.reviewerAuto") }, ...activeBots.map((k) => ({ v: k, l: <BotName k={k} /> }))]}
+                />
+              </Row>
+            </>}
             <Row title={t("github:automation.pr_review")} sub={t("github:automation.prHint")}>
               <Switch checked={s.pr_review ?? false} disabled={!r.enabled || settingsBusy} onCheckedChange={set("pr_review")} aria-label={t("github:automation.pr_review")} data-gh-pr-review />
             </Row>
@@ -77,7 +115,10 @@ function Repo({ r: r0, reload }: { r: GhRepo; reload: () => void }) {
               <Switch checked={s.issue_triage ?? false} disabled={!r.enabled || settingsBusy} onCheckedChange={set("issue_triage")} aria-label={t("github:automation.issue_triage")} data-gh-issue-triage />
             </Row>
           </Group>
-          <p className="mt-2 type-footnote text-muted-foreground">{t("github:automation.hint")}</p>
+          <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 type-footnote text-muted-foreground">
+            <span>{t("github:automation.hint")}</span>
+            <a href="#/auto/rules" className="text-blue hover:underline" data-gh-global-flow-link>{t("github:automation.globalFlowLink")}</a>
+          </p>
         </section>
         <section>
           <div className="mb-3"><Segmented value={tab} onChange={setTab} options={[["prs", t("github:repo.tabPrs", { n: r.open_prs })], ["issues", t("github:repo.tabIssues", { n: r.open_issues })], ["deliveries", t("github:repo.tabDeliveries")]] as const} /></div>
@@ -114,35 +155,112 @@ function StateChips({ value, onChange }: { value: "open" | "all"; onChange: (v: 
   return <Chips className="mb-2" value={value === "all" ? all : open} onChange={(l) => onChange(l === all ? "all" : "open")} options={[open, all]} />
 }
 
+const stageTone = (s: ChangeRequestStage): { tone: "neutral" | "info" | "success" | "danger"; live: boolean } => {
+  switch (s) {
+    case "reviewing":
+    case "updating_branch":
+    case "reworking":
+      return { tone: "info", live: true }
+    case "merged":
+      return { tone: "success", live: false }
+    case "escalated":
+      return { tone: "danger", live: false }
+    default:
+      return { tone: "neutral", live: false }
+  }
+}
+
+function PrTimeline({ prId }: { prId: string }) {
+  const t = useT()
+  const v = useHubQuery(["gh", "pr-timeline", prId], () => gh.prTimeline(prId), { events: ["gh", "run"], debounceMs: 300 })
+  if (v.loading) return <div className="py-1.5 pl-3 text-xs text-muted-foreground"><Spinner className="inline size-3.5" /></div>
+  if (v.error) return <div className="py-1.5 pl-3 text-xs text-destructive">{v.error.message}</div>
+  const entries = v.data?.timeline ?? []
+  if (!entries.length) return <div className="py-1 pl-3 type-footnote text-muted-foreground">{t("github:pr.timelineEmpty")}</div>
+  return (
+    <ul className="mt-2 flex flex-col gap-1.5 border-l border-border pl-3" data-gh-pr-timeline={prId}>
+      {entries.map((entry) => {
+        const meta = stageTone(entry.stage)
+        return (
+          <li key={entry.id} className="flex flex-col gap-0.5 text-xs">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-muted-foreground">
+              <Badge dot live={false} tone={meta.tone}>{t(`github:pr.stage.${entry.stage}`, { defaultValue: entry.stage })}</Badge>
+              <span className="tabular-nums">{tm(entry.created)}</span>
+              {entry.head_sha && <span className="font-mono">{entry.head_sha.slice(0, 8)}</span>}
+              <span>{entry.actor}</span>
+            </div>
+            <span className="text-foreground/90">{entry.summary}</span>
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
+function PrRowItem({ p }: { p: GhPr }) {
+  const t = useT()
+  const [openTimeline, setOpenTimeline] = useState(false)
+  const [dot, label] = checks(p.checks_state), rv = review(p.review_state), sep = t("github:shared.listSep")
+  const failed = p.checks.filter((c) => c.state === "fail").map((c) => c.name)
+  const pl = p.pipeline ?? null
+  const stMeta = pl ? stageTone(pl.stage) : null
+  const stageText = pl
+    ? (pl.stage === "reworking"
+        ? t("github:pr.stage.reworkingRound", { round: pl.rework_rounds, max: pl.max_rework_rounds })
+        : t(`github:pr.stage.${pl.stage}`, { defaultValue: pl.stage }))
+    : null
+  return (
+    <Row key={p.id} data-gh-pr={p.number}
+      title={<span className="flex min-w-0 items-baseline gap-2"><span className="shrink-0 font-mono tabular-nums text-muted-foreground">#{p.number}</span><span className="truncate">{p.title}</span></span>}
+      sub={<div className="flex min-w-0 flex-col gap-1">
+        <Meta>
+          {p.state !== "open" ? <span>{p.state === "merged" ? t("github:pr.merged") : t("github:pr.closed")}</span> : p.draft ? <span>{t("github:pr.draft")}</span> : null}
+          {pl && stMeta && stageText && (
+            <Badge dot live={stMeta.live} tone={stMeta.tone} data-gh-pr-stage={pl.stage}>{stageText}</Badge>
+          )}
+          <span className="inline-flex items-center gap-1.5" title={failed.length ? t("github:checks.failedTitle", { names: failed.join(sep) }) : undefined}><StatusDot s={dot} />{failed.length ? t("github:checks.withNames", { label, names: failed.slice(0, 3).join(sep) }) : label}</span>
+          {rv && <span>{rv}</span>}
+          {p.mergeable === "dirty" && <span className="text-destructive">{t("github:pr.conflict")}</span>}
+          <span className="font-mono">{p.head_ref}</span>
+          {p.opened_by === "steve" && <span>{t("github:pr.bySteve")}</span>}
+          <ItemLink item={p.item} />
+          {pl?.review_item_id && pl.stage === "reviewing" && (
+            <a href={"#/items/" + pl.review_item_id} className="inline-flex items-center gap-1 hover:text-foreground" data-gh-review-item={pl.review_item_id}>
+              <span>{t("github:pr.reviewItem")}</span>
+              <ItemNo id={pl.review_item_id} />
+            </a>
+          )}
+          {pl?.active_rework_item_id && pl.active_rework_item_id !== p.item?.id && (
+            <a href={"#/items/" + pl.active_rework_item_id} className="inline-flex items-center gap-1 hover:text-foreground" data-gh-rework-item={pl.active_rework_item_id}>
+              <span>{t("github:pr.reworkItem")}</span>
+              <ItemNo id={pl.active_rework_item_id} />
+            </a>
+          )}
+          <span className="tabular-nums">{tm(p.updated)}</span>
+        </Meta>
+        {pl?.last_error && <p className="type-footnote text-destructive">{pl.last_error}</p>}
+        {openTimeline && <PrTimeline prId={p.id} />}
+      </div>}>
+      <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => setOpenTimeline((o) => !o)} data-gh-pr-timeline-toggle={p.id}>
+        {openTimeline ? <ChevronUpIcon /> : <ChevronDownIcon />}
+        <span>{openTimeline ? t("github:pr.hideTimeline") : t("github:pr.timeline")}</span>
+      </Button>
+      {st.owner && p.state === "open" && !p.draft && p.checks_state === "success" && p.mergeable === "clean" && p.review_state !== "changes_requested" &&
+        <Button size="sm" variant="ghost" onClick={() => void gh.requestMerge(p.id, p.head_sha).then(
+          () => toast(t("github:pr.mergeRequested")), (e) => toast(errMsg(e)),
+        )}>{t("github:pr.requestMerge")}</Button>}
+      <Ext href={p.url} label={t("github:pr.open", { number: p.number })} />
+    </Row>
+  )
+}
+
 function Prs({ repo }: { repo: string }) {
   const t = useT()
   const [state, setState] = useState<"open" | "all">("open")
   const v = useHubQuery(["gh", "prs", repo, state], () => gh.prs(repo, state), { events: ["gh"], debounceMs: 300 })
   return (<>
     <StateChips value={state} onChange={setState} />
-    <ListOf v={v} empty={[t("github:pr.empty"), t("github:pr.emptySub")]} row={(p: GhPr) => {
-      const [dot, label] = checks(p.checks_state), rv = review(p.review_state), sep = t("github:shared.listSep")
-      const failed = p.checks.filter((c) => c.state === "fail").map((c) => c.name)
-      return (
-        <Row key={p.id} data-gh-pr={p.number}
-          title={<span className="flex min-w-0 items-baseline gap-2"><span className="shrink-0 font-mono tabular-nums text-muted-foreground">#{p.number}</span><span className="truncate">{p.title}</span></span>}
-          sub={<Meta>
-            {p.state !== "open" ? <span>{p.state === "merged" ? t("github:pr.merged") : t("github:pr.closed")}</span> : p.draft ? <span>{t("github:pr.draft")}</span> : null}
-            <span className="inline-flex items-center gap-1.5" title={failed.length ? t("github:checks.failedTitle", { names: failed.join(sep) }) : undefined}><StatusDot s={dot} />{failed.length ? t("github:checks.withNames", { label, names: failed.slice(0, 3).join(sep) }) : label}</span>
-            {rv && <span>{rv}</span>}
-            {p.mergeable === "dirty" && <span className="text-destructive">{t("github:pr.conflict")}</span>}
-            <span className="font-mono">{p.head_ref}</span>
-            {p.opened_by === "steve" && <span>{t("github:pr.bySteve")}</span>}
-            <ItemLink item={p.item} />
-            <span className="tabular-nums">{tm(p.updated)}</span>
-          </Meta>}>
-          {st.owner && p.state === "open" && !p.draft && p.checks_state === "success" && p.mergeable === "clean" && p.review_state !== "changes_requested" &&
-            <Button size="sm" variant="ghost" onClick={() => void gh.requestMerge(p.id, p.head_sha).then(
-              () => toast(t("github:pr.mergeRequested")), (e) => toast(errMsg(e)),
-            )}>{t("github:pr.requestMerge")}</Button>}
-          <Ext href={p.url} label={t("github:pr.open", { number: p.number })} />
-        </Row>)
-    }} />
+    <ListOf v={v} empty={[t("github:pr.empty"), t("github:pr.emptySub")]} row={(p: GhPr) => <PrRowItem key={p.id} p={p} />} />
   </>)
 }
 

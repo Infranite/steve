@@ -211,6 +211,7 @@ pub async fn to_item(cx: &FlowCx, ws: &str, event_id: &str) -> FlowResult<String
             bot,
             node_tag: None,
             project: None,
+            branch: None,
             tag_ids: Vec::new(),
             source: (label, "sig".into()),
             propose: false,

@@ -44,6 +44,7 @@ impl EventSink for FlowSink {
             ev.summary,
         );
         raw.thread_key = ev.thread_key;
+        raw.also = ev.also;
         raw.group_key = ev.group_key;
         raw.scope_ext_id = ev.scope_ext_id;
         raw.actor = ev.actor.map(|a| ActorRef::Handle {
@@ -237,9 +238,13 @@ impl GitHub {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+}
 
-    /// Installs “PR 检查失败” (enabled, `origin=template:github`) unless the workspace ever had it
-    /// (a deleted template stays deleted). Returns the new flow's id.
+pub const REVIEW_MERGE_FLOW: &str = "plugin:github:pr-review-merge";
+
+impl GitHub {
+    /// Installs “PR 检查失败” (enabled, `origin=template:github`) and plugin review/triage
+    /// flows unless the workspace ever had them (a deleted template stays deleted).
     pub fn install_template(&self, ws: &str, actor: &str) -> Result<Option<String>, ApiError> {
         use crate::automation as auto;
         let checks = self.install_one(
@@ -266,7 +271,15 @@ impl GitHub {
             "在仓库启用初筛后，由无工具 Bot 判断新 Issue 并保存内部事项。",
             auto::graph(auto::ISSUE_TYPE, "初筛新 Issue"),
         )?;
-        Ok(checks.or(review).or(issues))
+        let review_merge = self.install_one(
+            ws,
+            actor,
+            REVIEW_MERGE_FLOW,
+            "PR 自动评审与合并",
+            "PR 在当前 head 上 CI 通过后，自动分派独立评审 Bot 评审，通过并在门禁绿灯时自动合并，不通过则评论并在上限内自动返工。",
+            steve_flow::change_request::review_merge_graph(),
+        )?;
+        Ok(checks.or(review).or(issues).or(review_merge))
     }
 
     /// One template, unless the workspace ever had it (a deleted template stays deleted).

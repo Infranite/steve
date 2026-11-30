@@ -2297,6 +2297,8 @@ async fn reroute_to_item_and_promote_succeed_when_router_fails() {
                 worktree: false,
                 default_bot: None,
                 release: None,
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )
         .unwrap();

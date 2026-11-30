@@ -1,7 +1,17 @@
 /** GitHub installations, repositories, and their activity. */
 import { modReq as req, qs as q } from "@/api"
+import type { ChangeRequestPipelineView, ChangeRequestTimelineEntry } from "@/gen"
 
-export type GhSettings = { merge_method: "squash" | "merge" | "rebase"; delete_branch: boolean; ci_fail: "supplement" | "signal"; pr_review?: boolean; issue_triage?: boolean }
+export type GhSettings = {
+  merge_method: "squash" | "merge" | "rebase"
+  delete_branch: boolean
+  ci_fail: "supplement" | "signal"
+  pr_review?: boolean
+  issue_triage?: boolean
+  auto_review_merge?: boolean
+  required_check?: string | null
+  reviewer_bot_id?: string | null
+}
 export type GhConnection = { id: string; kind: "app" | "pat"; account: string; status: string }
 export type GhRepo = {
   id: string; full_name: string; private: boolean; default_branch: string; connection: { id: string; kind: "app" | "pat"; account: string }
@@ -13,7 +23,9 @@ export type GhCheck = { name: string; state: "ok" | "fail" | "pending" | "skippe
 export type GhPr = {
   id: string; repo: string; number: number; title: string; url: string; state: "open" | "closed" | "merged"; draft: boolean; head_ref: string; head_sha: string
   checks_state: "none" | "pending" | "success" | "failure"; checks: GhCheck[]; review_state: string; mergeable: string | null; item: GhItemRef; link_source: string | null; opened_by: string; updated: number
+  pipeline?: ChangeRequestPipelineView | null
 }
+export type GhPrTimelineResponse = { state: ChangeRequestPipelineView | null; timeline: ChangeRequestTimelineEntry[] }
 export type GhIssue = { id: string; repo_id: string; number: number; title: string; state: string; labels: string[]; url: string; item: GhItemRef }
 export type GhRun = {
   id: string; flow_id: string; flow_name: string; flow_deleted: boolean; status: string
@@ -38,6 +50,7 @@ export const gh = {
   sync: (id: string) => req<unknown>("POST", `/github/repos/${encodeURIComponent(id)}/sync`, {}),
   requestMerge: (id: string, head: string) => req<string>("POST", `/github/prs/${encodeURIComponent(id)}/merge`, { head }),
   prs: (repo: string, state: "open" | "all") => req<GhPr[]>("GET", "/github/prs" + q({ repo, state })),
+  prTimeline: (id: string) => req<GhPrTimelineResponse>("GET", `/github/prs/${encodeURIComponent(id)}/timeline`),
   issues: (repo: string, state: "open" | "all") => req<GhIssue[]>("GET", "/github/issues" + q({ repo, state })),
   deliveries: (repo: string, limit = 50, automation?: "only") => req<GhDelivery[]>("GET", "/github/deliveries" + q({ repo, limit, automation })),
   commentDraft: (item: string) => req<{ id: string }>("POST", `/github/analysis/${encodeURIComponent(item)}/comment-draft`, {}),

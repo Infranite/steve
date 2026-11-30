@@ -310,6 +310,12 @@ export default {
     ignore: "Ignore",
     replyAs: "Reply",
     sendToSpace: "Send to group",
+    crAdmit: "Admit & claim commit",
+    crStartReview: "Dispatch independent review",
+    crCollectVerdict: "Publish review comment",
+    crMerge: "Verify gates & merge",
+    crRework: "Dispatch rework round",
+    crEscalate: "Escalate to owner",
   },
   palette: {
     filter: "Check fields and branch",
