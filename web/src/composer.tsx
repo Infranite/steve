@@ -127,7 +127,14 @@ function ComposerInput({ placeholder, onSend, model, modelIcon, left, autoFocus,
       if (sent === false) return
       if (clearSentDraft(draftKey, sentDraft)) { setV(""); up.clear(); men.clear(); setMenu(null) }
     } catch { /* the action reports its error; keep the draft for retry */ }
-    finally { inFlight.current = false; setSending(false); requestAnimationFrame(() => ta.current?.focus()) }
+    finally {
+      inFlight.current = false; setSending(false)
+      requestAnimationFrame(() => {
+        const el = ta.current, active = document.activeElement
+        if (!el) return
+        if (!active || active === document.body || active === document.documentElement || active === el || el.closest("[data-composer]")?.contains(active)) el.focus()
+      })
+    }
   }
   const takeFiles = (fs: FileList | File[] | null | undefined) => { if (!disabled && !inFlight.current && fs && fs.length) { up.add(fs); return true } return false }
   const isFileDrag = (e: React.DragEvent) => [...(e.dataTransfer?.types ?? [])].includes("Files")

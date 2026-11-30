@@ -86,6 +86,27 @@ try {
     await field.press("Enter")
     await page.waitForFunction(() => window.log.length === 1)
     assert.deepEqual(await log(page), ["send:idle:新的一轮"])
+    /* post-send rAF focus restore keeps focus when it stays in the sending composer,
+     * and must not steal focus back when focus has already moved to another composer */
+    const stayedOnSession = await page.evaluate(() => new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve(document.activeElement?.closest("[data-composer]")?.getAttribute("data-composer") ?? null)))
+    }))
+    assert.equal(stayedOnSession, "session", "post-send focus restore keeps focus in the sending composer when focus did not move")
+    await field.fill("切焦点前发送")
+    await sess.locator("[data-send]:not([disabled])").waitFor()
+    const activeAfterRaf = await page.evaluate(() => new Promise((resolve) => {
+      const sessTa = document.querySelector('[data-composer="session"] textarea')
+      const chatTa = document.querySelector('[data-composer="chat"] textarea')
+      sessTa.focus()
+      sessTa.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+      queueMicrotask(() => {
+        chatTa.focus()
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(document.activeElement?.closest("[data-composer]")?.getAttribute("data-composer") ?? null)))
+      })
+    }))
+    assert.equal(activeAfterRaf, "chat", "post-send focus restore must not steal focus moved to another composer")
+    await page.waitForFunction(() => window.log.length === 1)
+    assert.deepEqual(await log(page), ["send:idle:切焦点前发送"])
 
     /* the conversation while Steve answers: what is typed only queues */
     const chat = page.locator('[data-fixture="chat"]'), chatField = chat.locator('[data-composer="chat"] textarea')
@@ -151,5 +172,5 @@ try {
     await page.close()
   }
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["1440/390 × light/dark", "stop only while empty", "steer on Enter, queue on ⌥ Enter and the button", "Esc stops, stopping state", "idle send", "chat queues", "plus menu commands and # reference", "queue in the card", "queued edit box fills its row", "item toggle"] }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["1440/390 × light/dark", "stop only while empty", "steer on Enter, queue on ⌥ Enter and the button", "Esc stops, stopping state", "idle send", "post-send focus does not steal moved focus", "chat queues", "plus menu commands and # reference", "queue in the card", "queued edit box fills its row", "item toggle"] }))
 } finally { await browser.close() }
