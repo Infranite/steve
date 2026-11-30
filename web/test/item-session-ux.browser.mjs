@@ -41,6 +41,7 @@ function buildState() {
     ["ST-42", itemView({ id: "ST-42", title: "重构导出任务的异步队列与重试退避", state: { kind: "active" }, bot_id: "dev", deps: ["ST-40"], source: "script", parent: { item: "ST-WF" }, created: now - 3600_000, updated: now, goals: 2, detail_stamp: 2, has_branch: true })],
     ["ST-45", itemView({ id: "ST-45", title: "切换前端导出监控大盘数据源", state: { kind: "active" }, waits: ["prerequisite"], deps: ["ST-42"], bot_id: "qa", created: now - 1800_000, updated: now, goals: 1, detail_stamp: 1 })],
     ["ST-WF", itemView({ id: "ST-WF", title: "并行编排导出模块改造与独立终审", state: { kind: "active" }, waits: ["workflow"], bot_id: "steve", created: now - 1800_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
+    ["ST-PERM", itemView({ id: "ST-PERM", title: "推送 PR #719 变基分支并核对权限状态", state: { kind: "active" }, waits: ["decision"], bot_id: "dev", created: now - 1600_000, updated: now - 10_000, goals: 1, detail_stamp: 1, has_branch: true })],
     ["ST-WF-REJECTED", itemView({ id: "ST-WF-REJECTED", title: "复核未通过待调整", state: { kind: "active" }, bot_id: "steve", created: now - 3600_000, updated: now - 60_000, goals: 1, detail_stamp: 1 })],
     ["ST-WF-DONE", itemView({ id: "ST-WF-DONE", title: "已完成：并行调研与独立终审收口", state: { kind: "closed", outcome: "finished", by: "owner" }, bot_id: "steve", created: now - 5400_000, updated: now - 300_000, goals: 1, detail_stamp: 1 })],
     ["ST-DEC", itemView({ id: "ST-DEC", title: "确认数据库迁移停机窗口", state: { kind: "active" }, waits: ["decision"], bot_id: "dev", created: now - 1500_000, updated: now, goals: 1, detail_stamp: 1 })],
@@ -60,6 +61,8 @@ function buildState() {
   const sessions = [
     sessionView({ id: "ses_1", ws: "default", item_id: "ST-42", no: 1, bot_id: "dev", title: "拆分异步队列契约与初版重试", harness: "claude-code", model: "claude-opus-4-6", device_id: "hub", node_id: "local", status: "ended", readonly: false, cwd: "/workspace/acme-export", source: "Steve", created: now - 3000_000, updated: now - 1200_000 }),
     sessionView({ id: "ses_2", ws: "default", item_id: "ST-42", no: 2, bot_id: "dev", title: "补齐超时结构化日志并跑回归测试", harness: "claude-code", model: "claude-opus-4-6", device_id: "hub", node_id: "local", status: "running", readonly: false, cwd: "/workspace/acme-export", source: "Steve", created: now - 900_000, updated: now }),
+    sessionView({ id: "ses_wf", ws: "default", item_id: "ST-WF", no: 1, bot_id: "steve", title: "提交工作流并等待子任务", harness: "claude-code", model: "claude-opus-4-6", device_id: "hub", node_id: "local", status: "idle", readonly: false, cwd: "/workspace/acme-export", source: "Steve", created: now - 1800_000, updated: now - 600_000 }),
+    sessionView({ id: "ses_perm", ws: "default", item_id: "ST-PERM", no: 1, bot_id: "dev", title: "推送 steve/st-263 分支", harness: "claude-code", model: "claude-opus-4-6", device_id: "hub", node_id: "local", status: "running", busy: true, readonly: false, cwd: "/workspace/acme-export", source: "Steve", created: now - 300_000, updated: now }),
     sessionView({ id: "ses_fb", ws: "default", item_id: "ST-FALLBACK", no: 1, bot_id: "dev", title: "离线回退编辑记录会话", harness: "claude-code", model: "claude-opus-4-6", device_id: "hub", node_id: "local", status: "ended", readonly: false, cwd: "/workspace/acme-export", source: "Steve", created: now - 900_000, updated: now }),
   ]
 
@@ -234,6 +237,19 @@ function buildState() {
       requested_by: "dev",
       created: now - 120_000,
     }),
+    decisionView({
+      id: "dec_perm",
+      item_id: "ST-PERM",
+      session_id: "ses_perm",
+      kind: "approve",
+      subject_type: "tool_call",
+      subject_id: "tool_perm_push",
+      question: { kind: "raw", text: "允许执行：git push origin steve/st-263 --token [REDACTED]" },
+      draft: JSON.stringify({ command: "git push origin steve/st-263 --token [REDACTED]" }),
+      options: ["allow_once|允许这一次|allow_once", "allow_always|始终允许|allow_always"],
+      requested_by: "dev",
+      created: now - 20_000,
+    }),
   ]
 
   const wfRejected = {
@@ -282,6 +298,7 @@ function buildState() {
     gitDiffRequests: [],
     unavailRecovered: false,
     outdatedRecovered: false,
+    permResolved: false,
     wfHold: null,
   }
 }
@@ -346,6 +363,19 @@ async function mountRoute(page, state, calls, theme = "light", { mockSse = false
     if (p === "/api/bot-teams") return route.fulfill({ json: { default: null, editable: true, teams: [] } })
     if (p === "/api/stream") return route.abort("blockedbyclient")
     if (p === "/api/kb/uses") return route.fulfill({ json: { hits: [] } })
+
+    const decMatch = /^\/api\/decisions\/([^/]+)$/.exec(p)
+    if (decMatch && req.method() === "POST") {
+      const decId = decodeURIComponent(decMatch[1])
+      const body = req.postDataJSON()
+      calls.push({ kind: "decision", id: decId, body })
+      state.permResolved = true
+      state.decisions = state.decisions.filter((d) => d.id !== decId)
+      const permItem = state.items.get("ST-PERM")
+      if (permItem) state.items.set("ST-PERM", { ...permItem, waits: [], revision: permItem.revision + 1, updated: Date.now() })
+      state.rev += 1
+      return route.fulfill({ json: { ok: true }, headers: { "x-steve-rev": String(state.rev) } })
+    }
 
     const actionMatch = /^\/api\/items\/([^/]+)\/actions$/.exec(p)
     if (actionMatch && req.method() === "POST") {
@@ -618,12 +648,51 @@ async function mountRoute(page, state, calls, theme = "light", { mockSse = false
         },
       })
     }
+    if (p.startsWith("/api/sessions/ses_wf/events")) {
+      return route.fulfill({
+        json: {
+          events: [
+            { seq: 1, kind: "user", ts: now - 1200_000, data: { text: "拆分工作流子任务", via: "me" } },
+            { seq: 2, kind: "tool", ts: now - 900_000, data: { tool: { id: "tool_wf", origin: "steve", name: "mcp__steve__steve_workflow_run", category: "steve", phase: "succeeded", action: { type: "tool", args: { action: "submit" } } } } },
+            { seq: 3, kind: "turn_end", ts: now - 600_000, data: { stopReason: "end_turn" } },
+          ],
+          next: null,
+        },
+      })
+    }
+    if (p.startsWith("/api/sessions/ses_perm/events")) {
+      const redactedPostCmd = 'curl -H "Authorization: Bearer [REDACTED]" "https://api.example.com/status?api_key=[REDACTED]"'
+      const permCmd = "git push origin steve/st-263 --token [REDACTED]"
+      const evs = [
+        { seq: 1, kind: "user", ts: now - 120_000, data: { text: "推送变基分支", via: "me" } },
+        { seq: 2, kind: "tool", ts: now - 30_000, data: { tool: { id: "tool_perm_push", origin: "harness", name: "Bash", category: "exec", title: redactedPostCmd, target: redactedPostCmd, phase: "running", action: { type: "exec", command: redactedPostCmd } } } },
+      ]
+      if (!state.permResolved) evs.push({ seq: 3, kind: "permission", ts: now - 20_000, data: { decision: "dec_perm", title: permCmd } })
+      return route.fulfill({ json: { events: evs, next: null } })
+    }
     if (p.startsWith("/api/sessions/") && p.endsWith("/events")) {
       return route.fulfill({
         json: {
           events: [
             { seq: 1, kind: "user", ts: now - 600_000, data: { text: "按复核意见补齐超时结构化日志，并修复重入取消时的重试计数。", via: "me" } },
-            { seq: 2, kind: "text", ts: now - 400_000, data: { role: "answer", text: "已补齐 `MAX_RETRY_MS` 退避常量与取消守卫，并新增 `retries_stop_on_cancel` 回归测试，全部通过。" } },
+            { seq: 2, kind: "text", ts: now - 400_000, data: { role: "thought", text: "检查队列重试取消后的状态复位。" } },
+            {
+              seq: 3,
+              kind: "tool",
+              ts: now - 30_000,
+              data: {
+                tool: {
+                  id: "tool_live_cargo",
+                  origin: "harness",
+                  name: "Bash",
+                  category: "exec",
+                  title: "cargo test --package export_worker -- --nocapture",
+                  target: "cargo test --package export_worker -- --nocapture",
+                  phase: "running",
+                  action: { type: "exec", command: "cargo test --package export_worker -- --nocapture" },
+                },
+              },
+            },
           ],
           next: null,
         },
@@ -663,6 +732,24 @@ try {
     await page.goto(`${base}/#/items/ST-42`)
     await page.locator('[data-muse-stage="item"]').waitFor()
     await page.locator('[data-summary-rail]').waitFor()
+    await page.locator('[data-muse-live-bar] [data-runbar="run"]').waitFor()
+    assert.equal((await page.locator('[data-muse-live-bar] [data-runbar-state]').innerText()).trim(), "正在执行")
+    await page.waitForFunction(() => /运行 cargo test/.test(document.querySelector('[data-muse-live-bar] [data-doing]')?.textContent ?? ""))
+    assert.equal((await page.locator('[data-goal-heading]').innerText()).trim(), "目标")
+    assert.equal((await page.locator('[data-activity-heading]').innerText()).trim(), "活动")
+    const itemBounds = await page.evaluate(() => {
+      const pageBg = getComputedStyle(document.body).backgroundColor
+      const goal = document.querySelector('[data-goal]')
+      const rail = document.querySelector('[data-summary-rail]')
+      const footer = document.querySelector('[data-item-footer]')
+      return {
+        goalBgDifferent: !!goal && getComputedStyle(goal).backgroundColor !== pageBg,
+        railBgDifferent: !!rail && getComputedStyle(rail).backgroundColor !== pageBg,
+        railBorder: !!rail && parseFloat(getComputedStyle(rail).borderLeftWidth) >= 1,
+        footerBorder: !!footer && parseFloat(getComputedStyle(footer).borderTopWidth) >= 1,
+      }
+    })
+    assert.deepEqual(itemBounds, { goalBgDifferent: true, railBgDifferent: true, railBorder: true, footerBorder: true })
     await noOverflow(page, "item desktop light")
     assert.equal(state.gitRequests.filter((id) => id === "ST-42").length, 0, "Git endpoint must NOT fire while summary rail is collapsed")
     if (shots) { await settle(page); await page.screenshot({ path: `${shots}/item-running-desktop-light.png` }) }
@@ -809,6 +896,8 @@ try {
     const stageText = await page.locator('[data-now]').innerText()
     assert.ok(stageText.includes("等子任务完成"), `parent stage must show 等子任务完成 instead of idle, got: ${stageText}`)
     assert.ok(!stageText.includes("没有在运行") && !stageText.includes("它停下了"), `parent stage must NOT say stopped/idle while subtasks run: ${stageText}`)
+    assert.equal(await page.locator('[data-muse-stage="item"] .dot-running').count(), 1, "waitingSubtasks headline must render breathing running dot")
+    assert.equal(await page.locator('[data-muse-live-bar] [data-runbar]').count(), 0, "waitingSubtasks with idle parent session must NOT render RunBar (e.g. 本回合已完成)")
     assert.equal(await page.locator('[data-wf-subtasks="wf_run_1"] .ui-pac__model').count(), 0, "subtask rows must hide permanent model names per Quiet UI rule 4")
     assert.equal(await page.locator('[data-wf-review-gate]').count(), 1, "review gate must appear only once when workbench workflow tab is open")
     const wfSubtasksText = await wfSubtasks.innerText()
@@ -864,6 +953,60 @@ try {
     await childSsePage.waitForFunction((prev) => document.body.innerText.includes("SSE 实时推进：第 3/3 项基准完成"), wfReqBefore)
     assert.ok(sseState.wfRequests > wfReqBefore, "child item SSE event must refetch /api/items/ST-WF/workflow")
     await childSsePage.close()
+
+    // Pending tool-call permission on running session shows amber 等你批准 + Hub-redacted command (not 正在执行), then switches to 正在执行 after approval
+    const permPage = await browser.newPage({ locale: "zh-CN", viewport: { width: 1440, height: 900 }, colorScheme: "light", reducedMotion: "reduce" })
+    permPage.setDefaultTimeout(10000)
+    permPage.on("pageerror", (e) => errors.push(`perm-page: ${e.message}`))
+    const permState = buildState()
+    await mountRoute(permPage, permState, calls, "light", { mockSse: true })
+    await permPage.goto(`${base}/#/items/ST-PERM`)
+    const itemPermBar = permPage.locator('[data-muse-live-bar] [data-runbar="wait"][data-runbar-wait-kind="permission"]')
+    await itemPermBar.waitFor()
+    assert.equal(await permPage.locator('[data-muse-live-bar] [data-runbar="run"]').count(), 0)
+    assert.equal((await itemPermBar.locator("[data-runbar-state]").innerText()).trim(), "等你批准")
+    const itemPermCmd = await itemPermBar.locator("[data-doing]").innerText()
+    const itemPermTitle = (await itemPermBar.locator("[data-doing]").getAttribute("title")) ?? ""
+    assert.match(itemPermCmd, /git push origin steve\/st-263 --token \[REDACTED\]/)
+    assert.match(itemPermTitle, /git push origin steve\/st-263 --token \[REDACTED\]/)
+
+    await permPage.goto(`${base}/#/sessions/ses_perm`)
+    const sessPermBar = permPage.locator('[data-session-footer] [data-runbar="wait"][data-runbar-wait-kind="permission"]')
+    await sessPermBar.waitFor()
+    assert.equal((await sessPermBar.locator("[data-runbar-state]").innerText()).trim(), "等你批准")
+    const sessPermCmd = await sessPermBar.locator("[data-doing]").innerText()
+    assert.match(sessPermCmd, /git push origin steve\/st-263 --token \[REDACTED\]/)
+
+    await permPage.goto(`${base}/#/items/ST-PERM`)
+    await itemPermBar.waitFor()
+    const permDecideResp = permPage.waitForResponse(
+      (res) => res.url().endsWith("/api/decisions/dec_perm") && res.request().method() === "POST" && res.status() === 200,
+    )
+    await permPage.locator('[data-decision-id="dec_perm"] [data-allow]').click()
+    await permDecideResp
+    assert.equal(permState.permResolved, true)
+    const permItemUpdated = permState.items.get("ST-PERM")
+    await permPage.evaluate(({ rev, item }) => {
+      window.__emitSse({
+        type: "patch",
+        rev,
+        ops: [
+          { type: "decision", op: "remove", id: "dec_perm" },
+          { type: "item", op: "upsert", id: "ST-PERM", view: item },
+        ],
+      })
+    }, { rev: permState.rev + 1, item: permItemUpdated })
+    await permPage.locator('[data-decision-id="dec_perm"]').waitFor({ state: "detached" })
+    assert.equal(await permPage.locator('[data-decision-id="dec_perm"]').count(), 0)
+    const itemExecAfter = permPage.locator('[data-muse-live-bar] [data-runbar="run"]')
+    await itemExecAfter.waitFor()
+    assert.equal((await itemExecAfter.locator("[data-runbar-state]").innerText()).trim(), "正在执行")
+    await permPage.waitForFunction(() => (document.querySelector('[data-muse-live-bar] [data-doing]')?.textContent ?? "").includes("[REDACTED]"))
+    const execText = await itemExecAfter.locator("[data-doing]").innerText()
+    const execTitle = (await itemExecAfter.locator("[data-doing]").getAttribute("title")) ?? ""
+    assert.match(execText, /Bearer \[REDACTED\].*api_key=\[REDACTED\]/)
+    assert.match(execTitle, /Bearer \[REDACTED\].*api_key=\[REDACTED\]/)
+    await permPage.close()
 
     // Rejected review subtask shows 未通过 with rejected state (NOT 已完成), and uses attempt.bot_id ("复核 Bot")
     await page.goto(`${base}/#/items/ST-WF-REJECTED`)
@@ -1017,6 +1160,10 @@ try {
     await page.locator('[data-item-session="ses_2"] a').click()
     await page.locator('[data-session-muse-header]').waitFor()
     await page.locator('[data-session-panel]').waitFor()
+    await page.locator('[data-session-footer] [data-runbar="run"]').waitFor()
+    assert.equal((await page.locator('[data-session-footer] [data-runbar-state]').innerText()).trim(), "正在执行")
+    await page.waitForFunction(() => /运行 cargo test/.test(document.querySelector('[data-session-footer] [data-doing]')?.textContent ?? ""))
+    assert.equal(await page.evaluate(() => { const el = document.querySelector('[data-session-footer]'); return !!el && parseFloat(getComputedStyle(el).borderTopWidth) >= 1 }), true, "SessionView footer keeps visible top hairline boundary")
     assert.equal(await page.locator('[data-muse-mascot="session"]').count(), 1, "SessionView renders exactly ONE live mascot header")
     assert.equal(await page.locator('[data-transcript] [data-muse-mascot]').count(), 0, "Transcript renders ZERO duplicate mascots")
     assert.equal(await page.locator('[data-session-panel-body] .bg-card, [data-session-panel-body] .shadow-\\[var\\(--lift\\)\\]').count(), 0, "SessionPanel keeps zero cards")

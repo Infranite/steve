@@ -171,7 +171,7 @@ function SessionMuseHeader({
 
   return (
     <div
-      className="mb-5 flex flex-col gap-3 border-b border-border/55 pb-4"
+      className="mb-5 flex flex-col gap-3 border-b border-border pb-4"
       data-session-muse-header
     >
       {item && (
@@ -211,7 +211,7 @@ function SessionMuseHeader({
             <div className="flex flex-wrap items-baseline gap-2">
               <span className="type-headline text-foreground">{botName(botId)}</span>
               {s.n > 0 && <span className="type-footnote tabular-nums text-tertiary">#{s.n}</span>}
-              <Status s={s.st} sess className="type-footnote" />
+              <Status s={s.st} sess pill className="type-footnote" />
             </div>
             {pokeMsg && (
               <p className="mt-0.5 type-callout text-foreground/85 anim-in" data-muse-speech>
@@ -367,56 +367,59 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
         {menu}
       </>}
       footer={
-        /* the transcript's column, centred as it is: the composer and the transcript share both edges */
-        <div className="mx-auto w-full max-w-[824px] shrink-0 px-4 pb-[76px] sm:px-8 lg:pb-5"><div>
-          {/* where it runs and what it may do, in one quiet line; the reasoning effort, an unreported context and why it
-            *  was placed there open under 运行细节 (the panel has the rest). The Bot is the header's */}
-          <Collapsible data-session-runtime-wrap>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 type-footnote text-tertiary" data-session-runtime>
-              {s.ro && <span data-runtime-harness><SessionIdentity session={s} showNode={false} showStatus={false} /></span>}
-              {device
-                ? <a href={"#/devices/nodes/" + encodeURIComponent(device.id)} className="hover:text-foreground" data-runtime-device>{t("views:session.runsOn", { device: device.name })}</a>
-                : s.node ? <span data-runtime-device>{t("views:session.runsOn", { device: s.node })}</span> : null}
-              <SessionPermission id={k} showApplied={false} />
+        /* full-width quiet dock boundary separating the transcript from runtime + RunBar + composer, while keeping the
+         * inner reading column aligned and centered with the transcript */
+        <div className="w-full shrink-0 border-t border-border bg-sidebar/95 backdrop-blur-xl" data-session-footer>
+          <div className="mx-auto w-full max-w-[824px] px-4 pb-[76px] pt-2 sm:px-8 lg:pb-5"><div>
+            {/* where it runs and what it may do, in one quiet line; the reasoning effort, an unreported context and why it
+              *  was placed there open under 运行细节 (the panel has the rest). The Bot is the header's */}
+            <Collapsible data-session-runtime-wrap>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 type-footnote text-tertiary" data-session-runtime>
+                {s.ro && <span data-runtime-harness><SessionIdentity session={s} showNode={false} showStatus={false} /></span>}
+                {device
+                  ? <a href={"#/devices/nodes/" + encodeURIComponent(device.id)} className="hover:text-foreground" data-runtime-device>{t("views:session.runsOn", { device: device.name })}</a>
+                  : s.node ? <span data-runtime-device>{t("views:session.runsOn", { device: s.node })}</span> : null}
+                <SessionPermission id={k} showApplied={false} />
+                {!s.ro && (
+                  <CollapsibleTrigger className="group/rt inline-flex cursor-pointer items-center gap-0.5 hover:text-foreground" data-session-runtime-more>
+                    {t("views:session.runtimeMore")}<ChevronRightIcon className="size-3 transition-transform duration-180 group-data-[panel-open]/rt:rotate-90" />
+                  </CollapsibleTrigger>
+                )}
+                {composerRef && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-foreground/85" data-composer-ref>
+                    <span className="max-w-48 truncate">{t("views:item.workbench.refAttach.label", { title: composerRef.label })}</span>
+                    <button type="button" aria-label={t("views:item.workbench.refAttach.clear")} onClick={() => setComposerRef(null)} className="cursor-pointer rounded hover:bg-accent"><XIcon className="size-3" /></button>
+                  </span>
+                )}
+              </div>
               {!s.ro && (
-                <CollapsibleTrigger className="group/rt inline-flex cursor-pointer items-center gap-0.5 hover:text-foreground" data-session-runtime-more>
-                  {t("views:session.runtimeMore")}<ChevronRightIcon className="size-3 transition-transform duration-180 group-data-[panel-open]/rt:rotate-90" />
-                </CollapsibleTrigger>
+                <CollapsibleContent>
+                  <div className="mb-2 flex flex-col gap-1 border-l border-border/60 pl-2 type-footnote text-tertiary" data-session-runtime-details>
+                    <span>{t("views:session.effortLabel")} <span className="text-muted-foreground" data-session-effort-mapping>{formatEffortMapping(t, s.effortMapping, s.h, s.reasoningEffort)}</span></span>
+                    {!s.contextKnown && <span data-session-ctx-unreported>{t("views:session.ctxLabel")} <span className="text-muted-foreground">{t("views:session.unreported")}</span></span>}
+                    {s.placement && <PlacementWhy value={s.placement} />}
+                  </div>
+                </CollapsibleContent>
               )}
-              {composerRef && (
-                <span className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-foreground/85" data-composer-ref>
-                  <span className="max-w-48 truncate">{t("views:item.workbench.refAttach.label", { title: composerRef.label })}</span>
-                  <button type="button" aria-label={t("views:item.workbench.refAttach.clear")} onClick={() => setComposerRef(null)} className="cursor-pointer rounded hover:bg-accent"><XIcon className="size-3" /></button>
-                </span>
-              )}
-            </div>
-            {!s.ro && (
-              <CollapsibleContent>
-                <div className="mb-2 flex flex-col gap-1 border-l border-border/60 pl-2 type-footnote text-tertiary" data-session-runtime-details>
-                  <span>{t("views:session.effortLabel")} <span className="text-muted-foreground" data-session-effort-mapping>{formatEffortMapping(t, s.effortMapping, s.h, s.reasoningEffort)}</span></span>
-                  {!s.contextKnown && <span data-session-ctx-unreported>{t("views:session.ctxLabel")} <span className="text-muted-foreground">{t("views:session.unreported")}</span></span>}
-                  {s.placement && <PlacementWhy value={s.placement} />}
-                </div>
-              </CollapsibleContent>
-            )}
-          </Collapsible>
-          {!s.ro && <SessionAutoModeWarning k={k} harness={s.h} />}
-          <RunBar k={k} />
-          {s.ro ? (
-            <div className="flex flex-wrap items-center gap-3 rounded-xl bg-muted/60 px-4 py-3" data-readonly>
-              <LockIcon className="size-4 text-muted-foreground" /><span className="min-w-0 flex-1 type-callout text-muted-foreground">{t("views:session.readOnlyNote", { src: s.h ? t("views:session.srcLocal", { h: s.h }) : s.src })}</span>
-              <Button size="sm" variant="outline" onClick={() => openSheet("fork", { k })}>{t("views:session.toItem")}</Button>
-            </div>
-          ) : <Composer key={k} draftKey={draftKey(st.workspace?.id, "session", k)} handle={composer} testId="session" model={hm(s)} modelIcon={<HarnessMark harness={s.harness ?? s.h} />} placeholder={s.st === "ended" ? t("views:session.endedPlaceholder") : t("views:session.placeholder")}
-            /* while a turn runs Enter steers it (插话) and ⌥ Enter queues (排队); Stop and Esc interrupt it */
-            busy={run} steers onStop={() => interrupt(k)} onSend={(text, files, _refs, _mentions, _id, how) => {
-              const body = composerRef ? `[${composerRef.label}] ${text}`.trim() : text
-              setComposerRef(null)
-              return sessSend(k, body, how, files)
-            }}
-            queue={<QueueStrip sid={k} rows={s.queue} note={queueNote(s)} starting={s.starting} composer={composer} />}
-            context={s.contextKnown ? { value: s.ctx / 100, title: t("views:session.ctxUsed", { pct: s.ctx }) } : undefined} />}
-        </div></div>
+            </Collapsible>
+            {!s.ro && <SessionAutoModeWarning k={k} harness={s.h} />}
+            <RunBar k={k} />
+            {s.ro ? (
+              <div className="flex flex-wrap items-center gap-3 rounded-xl bg-muted/60 px-4 py-3" data-readonly>
+                <LockIcon className="size-4 text-muted-foreground" /><span className="min-w-0 flex-1 type-callout text-muted-foreground">{t("views:session.readOnlyNote", { src: s.h ? t("views:session.srcLocal", { h: s.h }) : s.src })}</span>
+                <Button size="sm" variant="outline" onClick={() => openSheet("fork", { k })}>{t("views:session.toItem")}</Button>
+              </div>
+            ) : <Composer key={k} draftKey={draftKey(st.workspace?.id, "session", k)} handle={composer} testId="session" model={hm(s)} modelIcon={<HarnessMark harness={s.harness ?? s.h} />} placeholder={s.st === "ended" ? t("views:session.endedPlaceholder") : t("views:session.placeholder")}
+              /* while a turn runs Enter steers it (插话) and ⌥ Enter queues (排队); Stop and Esc interrupt it */
+              busy={run} steers onStop={() => interrupt(k)} onSend={(text, files, _refs, _mentions, _id, how) => {
+                const body = composerRef ? `[${composerRef.label}] ${text}`.trim() : text
+                setComposerRef(null)
+                return sessSend(k, body, how, files)
+              }}
+              queue={<QueueStrip sid={k} rows={s.queue} note={queueNote(s)} starting={s.starting} composer={composer} />}
+              context={s.contextKnown ? { value: s.ctx / 100, title: t("views:session.ctxUsed", { pct: s.ctx }) } : undefined} />}
+          </div></div>
+        </div>
       }>
       <div className="pt-5">
         <SessionMuseHeader s={s} item={i} siblingIds={siblingIds} phone={phone} />
@@ -465,7 +468,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
           maxSize={WORKBENCH_PANE_MAX_PCT}
           className={cn(
             "min-h-0 min-w-0",
-            !wideXl ? "hidden" : !wb.workbenchOpen && "flex flex-col border-l border-sidebar-border bg-sidebar",
+            !wideXl ? "hidden" : !wb.workbenchOpen && "flex flex-col border-l border-border bg-sidebar",
           )}
           style={!wideXl ? { flex: "0 0 0px" } : !wb.workbenchOpen ? { flex: `0 0 ${SESSION_RAIL_WIDTH_PX}px` } : undefined}
           data-session-panel={wideXl ? "" : undefined}
@@ -499,7 +502,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
               />
             ) : (
               <>
-                <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-sidebar-border px-4" data-session-panel-head>
+                <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-4" data-session-panel-head>
                   <div className="flex min-w-0 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]" role="tablist">
                     <button
                       type="button"

@@ -149,7 +149,7 @@ export function seedItems(items: (Pick<Item, "id" | "t" | "st" | "b"> & Partial<
     const view: ItemView = itemView({
       id: i.id, title: i.t, bot_id: i.b,
       state: fixtureState(i.st, i.phase), cycle: i.cycle ?? 1,
-      waits: i.st === "block" ? ["prerequisite"] : [],
+      waits: [...(i.st === "block" ? ["prerequisite" as const] : []), ...(i.waitingSubtasks ? ["workflow" as const] : [])],
       priority: i.pri ?? "medium", star: !!i.star, archived: !!i.arch, design_gate: !!i.designGate,
       parent: parent ? { item: parent.item, session: parent.s, at: parent.at } : undefined,
       accept_mode: i.acc, project_id: i.project ?? undefined, source: i.src?.[1] ?? "", due: i.due ?? undefined,
@@ -204,6 +204,7 @@ export function seedSessionViews(views: SessionView[]) {
 
 // These fixtures render components directly and seed all their rows above.
 api.itemSessions = async () => ({ rev, views: [], missing: [] })
+api.transcript = async () => ({ events: [], next: null })
 
 let seededMessages = new Set<string>()
 export function seedMessages(messages: (Msg | ConversationMessage)[], replace = true) {

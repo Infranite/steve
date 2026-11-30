@@ -233,6 +233,7 @@ export function WorkflowSubtasks({
         )}
       >
         <ParallelAttempts
+          className="ui-pac--workflow"
           pickable={false}
           header={null}
           attempts={attempts}

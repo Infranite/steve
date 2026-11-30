@@ -197,9 +197,9 @@ export function RightWorkbench({
   }, [activeOpenTab, onCloseTab])
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-sidebar/55" data-workbench={view}>
+    <div className="flex h-full min-h-0 flex-col bg-sidebar" data-workbench={view}>
       {/* Top tab strip */}
-      <div className="flex h-12 shrink-0 items-center gap-1 border-b border-sidebar-border bg-background/85 px-2">
+      <div className="flex h-12 shrink-0 items-center gap-1 border-b border-border bg-background/90 px-2">
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-1 [scrollbar-width:none]" role="tablist">
           {pinnedTabs.map((tab) => {
             const on = activeTab === tab.id

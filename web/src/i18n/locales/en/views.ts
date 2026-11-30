@@ -279,6 +279,9 @@ export default {
   },
   item: {
     title: "Item",
+    sectionGoal: "Goal",
+    sectionActivity: "Activity",
+    listRunning: "Running",
     addMore: "+ Add",
     addNone: "None · Add",
     tagSearch: "Search name, category or description",

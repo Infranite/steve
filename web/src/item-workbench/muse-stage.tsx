@@ -1,18 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { cn } from "cn"
-import { ArchiveIcon, ChevronLeftIcon, ChevronRightIcon } from "lucide-react"
+import { ArchiveIcon, ChevronLeftIcon, ChevronRightIcon, CircleAlertIcon, CircleSlashIcon } from "lucide-react"
 import type { HeroCue } from "@/bus"
 import { BlockedPlacement, PlacementWhy } from "@/bot-dispatch"
 import { DependencyWaitPanel } from "@/dependency-wait-panel"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
-import { decisionView, useOpenDecisions } from "@/data/sync"
+import { decisionsForSession, decisionView, useOpenDecisions } from "@/data/sync"
 import { useT } from "@/i18n"
-import { itemStateSublabel, type ItemState } from "@/item-state"
+import { isClosedItemState, itemStateSublabel, type ItemState, type StateKind } from "@/item-state"
+import { permissionCommand } from "@/permission-question"
 import { Robot } from "@/robot"
 import { archive, botName, closeRel, decideCards, getSession, type Item } from "@/store"
 import { DecisionCard } from "@/thread/decision-card"
 import { clip } from "@/thread/topics"
+import { RunBar } from "@/thread/transcript"
 import { RelNote, StatusDot } from "@/ui"
 import { MUSE_MASCOT_PHONE_PX, MUSE_MASCOT_PX, MUSE_POKE_DISMISS_MS } from "./constants"
 
@@ -20,6 +22,34 @@ import { MUSE_MASCOT_PHONE_PX, MUSE_MASCOT_PX, MUSE_POKE_DISMISS_MS } from "./co
 const STATE_INK: Record<ItemState["tone"], string> = {
   run: "text-foreground", wait: "text-attention", pause: "text-muted-foreground",
   done: "text-foreground", fail: "text-destructive", neutral: "text-muted-foreground",
+}
+
+const oneLine = (s: unknown) => String(s ?? "").replace(/\s+/g, " ").trim()
+
+function stageDotStatus(kind: StateKind): string {
+  switch (kind) {
+    case "working":
+    case "dispatching":
+    case "waitingSubtasks":
+    case "closing":
+      return "run"
+    case "asking":
+    case "proposed":
+      return "wait"
+    case "failed":
+      return "fail"
+    case "done":
+      return "done"
+    case "paused":
+      return "pause"
+    case "blocked":
+      return "block"
+    case "queued":
+      return "prop"
+    case "idle":
+    case "dropped":
+      return "idle"
+  }
 }
 
 function stateToHeroCue(kind: ItemState["kind"]): HeroCue {
@@ -139,10 +169,120 @@ export function MuseItemStage({
   const mascotSize = phone ? MUSE_MASCOT_PHONE_PX : MUSE_MASCOT_PX
   const detail = state.detail && !(item.waits.length > 0 && state.detail === item.waits[0].q) ? state.detail : null
 
-  /* The page's one answer to "what is happening": the live mascot, the state in a word, the latest thing the Bot said it
-   * is doing, and the way into the session. No card, no command line, no dispatch reasoning (that is in the activity
-   * below and on the session page); what needs the owner (a blocked placement, a decision, a release, a prerequisite)
-   * follows and is the only emphasis. */
+  const liveSlot = (() => {
+    if (state.kind === "waitingSubtasks") {
+      return null
+    }
+    if (state.kind === "asking" || state.kind === "proposed") {
+      const sessionOpenDecs = selectedSessionId ? decisionsForSession(selectedSessionId) : []
+      if (selectedSessionId && (selectedSession?.st === "run" || selectedSession?.st === "wait") && sessionOpenDecs.length > 0) {
+        return <RunBar k={selectedSessionId} className="mb-0" />
+      }
+      const permWait = item.waits.find((w) => w.type === "approve" && w.subject === "tool_call")
+      if (permWait) {
+        const permCmd = oneLine(permissionCommand(permWait.q))
+        return (
+          <div
+            role="status"
+            aria-live="polite"
+            data-runbar="wait"
+            data-runbar-wait-kind="permission"
+            data-muse-status-strip={state.kind}
+            className="flex min-h-10 items-center gap-2.5 rounded-xl border border-attention/25 bg-attention/[0.08] px-3.5 py-2 type-callout"
+          >
+            <span className="inline-flex shrink-0 items-center gap-1.5 font-medium text-attention" data-runbar-state>
+              <StatusDot s="wait" />
+              <span>{t("core:runBar.awaitingApproval")}</span>
+            </span>
+            {permCmd && (
+              <>
+                <span className="h-3.5 w-px shrink-0 bg-attention/30" aria-hidden />
+                <span className="min-w-0 flex-1 truncate text-foreground" data-doing title={permCmd}>{permCmd}</span>
+              </>
+            )}
+          </div>
+        )
+      }
+      const waitText = hasWaitCards ? "" : oneLine(item.waits[0]?.q || t("views:itemState.proposed"))
+      return (
+        <div
+          role="status"
+          aria-live="polite"
+          data-runbar="wait"
+          data-muse-status-strip={state.kind}
+          className="flex min-h-10 items-center gap-2.5 rounded-xl border border-attention/25 bg-attention/[0.08] px-3.5 py-2 type-callout"
+        >
+          <StatusDot s="wait" className="mx-0.5" />
+          <span className="shrink-0 font-medium text-attention" data-runbar-state>{t("core:runBar.wait")}</span>
+          {waitText && <span className="min-w-0 flex-1 truncate text-muted-foreground" data-doing title={waitText}>{waitText}</span>}
+        </div>
+      )
+    }
+    if (selectedSessionId && selectedSession?.st === "run") {
+      return <RunBar k={selectedSessionId} className="mb-0" />
+    }
+    if (state.kind === "dispatching") {
+      return (
+        <div
+          role="status"
+          aria-live="polite"
+          data-runbar="run"
+          data-muse-status-strip="dispatching"
+          className="flex min-h-10 items-center gap-2.5 rounded-xl border border-blue/20 bg-blue/[0.07] px-3.5 py-2 type-callout dark:border-blue/25 dark:bg-blue/[0.11]"
+        >
+          <span className="inline-flex shrink-0 items-center gap-1.5 font-medium text-blue" data-runbar-state>
+            <StatusDot s="run" />
+            <span>{t("core:runBar.executing")}</span>
+          </span>
+          <span className="h-3.5 w-px shrink-0 bg-blue/25" aria-hidden />
+          <span className="min-w-0 flex-1 truncate text-foreground" data-doing>{t("views:itemState.dispatching")}</span>
+        </div>
+      )
+    }
+    if (selectedSessionId && selectedSession?.st === "wait") {
+      return <RunBar k={selectedSessionId} className="mb-0" />
+    }
+    if (state.kind === "failed") {
+      const failDetail = state.detail ? oneLine(state.detail) : ""
+      return (
+        <div
+          role="status"
+          aria-live="polite"
+          data-runbar="fail"
+          data-muse-status-strip="failed"
+          className="flex min-h-10 items-center gap-2.5 rounded-xl border border-destructive/25 bg-destructive/[0.07] px-3.5 py-2 type-callout"
+        >
+          <CircleAlertIcon className="size-4 shrink-0 text-destructive" strokeWidth={1.75} />
+          <span className="shrink-0 font-medium text-destructive" data-runbar-state>{t("core:runBar.fail")}</span>
+          {failDetail && <span className="min-w-0 flex-1 truncate text-muted-foreground" data-doing title={failDetail}>{failDetail}</span>}
+        </div>
+      )
+    }
+    if (selectedSessionId && selectedSession && !isClosedItemState(state)) {
+      const idleFallback = state.kind === "paused" || state.kind === "idle" || state.kind === "blocked"
+        ? { label: t(`views:itemState.${state.kind}`), kind: state.kind }
+        : undefined
+      return <RunBar k={selectedSessionId} className="mb-0" idleFallback={idleFallback} />
+    }
+    if (state.kind === "paused" || state.kind === "idle" || state.kind === "blocked") {
+      return (
+        <div
+          role="status"
+          aria-live="polite"
+          data-runbar="stop"
+          data-muse-status-strip={state.kind}
+          className="flex min-h-9 items-center gap-2.5 rounded-xl border border-border/80 bg-muted/45 px-3.5 py-1.5 type-callout"
+        >
+          <CircleSlashIcon className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} />
+          <span className="shrink-0 font-medium text-foreground/85" data-runbar-state>{t(`views:itemState.${state.kind}`)}</span>
+        </div>
+      )
+    }
+    return null
+  })()
+
+  /* The page's one answer to "what is happening": the live mascot, the state in a word, the latest progress, and the
+   * current live step bar in a fixed position. Historical details stay folded below; what needs the owner follows. */
   return (
     <section className="anim-in relative" data-now data-state={state.kind} data-muse-stage="item">
       <div className="flex items-start gap-3">
@@ -159,7 +299,8 @@ export function MuseItemStage({
         </button>
 
         <div className={cn("min-w-0 flex-1", !detail && !speechText && "self-center")}>
-          <div className="flex min-w-0 items-baseline gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+            <StatusDot s={stageDotStatus(state.kind)} />
             <h2 className={cn("type-headline", STATE_INK[state.tone])} data-state-title>
               {t(`views:itemState.${state.kind}`)}
             </h2>
@@ -227,6 +368,11 @@ export function MuseItemStage({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Fixed live execution / state bar: keeps current command/tool or state change visible at a glance */}
+      <div className="mt-3 empty:hidden" data-muse-live-bar>
+        {liveSlot}
       </div>
 
       {/* a placement is said on this line only when it is out of the ordinary: none could be made (below), or Steve took

@@ -51,7 +51,7 @@ export function CollapsedSummaryRail({
 
   return (
     <aside
-      className="flex h-full w-full flex-col gap-6 overflow-y-auto border-l border-sidebar-border bg-sidebar/60 px-5 py-5"
+      className="flex h-full w-full flex-col divide-y divide-border/75 overflow-y-auto border-l border-border bg-sidebar px-5 py-5"
       data-item-side
       data-summary-rail
     >
@@ -166,7 +166,7 @@ function RailSection({ label, aside, launch, onLaunch, attention, children, ...r
   </>
   const ink = attention ? "text-attention" : "text-tertiary"
   return (
-    <section className="flex flex-col gap-2" {...rest}>
+    <section className="flex flex-col gap-2.5 py-4 first:pt-0 last:pb-0" {...rest}>
       {launch && onLaunch ? (
         <button type="button" onClick={() => onLaunch(launch)} data-workbench-launch={launch}
           className={cn("group/launch flex cursor-pointer items-center gap-1.5 self-stretch type-label hover:text-foreground", ink)}>

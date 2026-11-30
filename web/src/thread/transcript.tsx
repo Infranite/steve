@@ -4,8 +4,8 @@ import { clockDur } from "@/i18n/format"
 import { t, useT } from "@/i18n"
 import type { SessionWaiting } from "@/gen"
 import {
-  ArrowUpRightIcon, ChevronDownIcon, CircleCheckIcon, CircleSlashIcon, CornerDownRightIcon, FileDiffIcon,
-  FileTextIcon, GitForkIcon, GlobeIcon, InboxIcon, InfoIcon, PencilIcon, SearchIcon, SquareTerminalIcon, TerminalIcon, WrenchIcon,
+  ArrowUpRightIcon, ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, CircleSlashIcon, CornerDownRightIcon, FileDiffIcon,
+  FileTextIcon, GitForkIcon, InboxIcon, InfoIcon, SquareTerminalIcon, TerminalIcon,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Trail, SubSteps, type TrailItem, type Chip } from "@/components/work-trail"
@@ -18,13 +18,15 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Markdown } from "@/components/markdown"
 import { PermissionRecord } from "@/components/permission"
 import { getSession, permissionDecision, botName, type Reply, useDeviceInventory } from "@/store"
-import { useDecisionView, useSettledVersion } from "@/data/sync"
+import { useDecisionView, useSessionOpenDecisions, useSettledVersion } from "@/data/sync"
+import { decisionText } from "@/i18n/decision"
+import { permissionCommand } from "@/permission-question"
 import { Brief } from "@/thread/brief"
+import { doing, faultedTextOf, isFailedStopReason, stepView } from "@/thread/live-activity"
 import { toolShort } from "@/thread/tools"
 import { Files } from "@/attach"
 import { useTurnUsage } from "@/session/turn-usage"
 import { fmtUsageCost, fmtUsage } from "@/stats/format"
-import { steveToolIcon } from "@/tool-icons"
 import { Notice, Segmented, Status, StatusDot, go, openSheet } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 
@@ -69,21 +71,6 @@ export function StartingLine({ since, room }: { since?: number; room?: SessionWa
     {t("core:transcript.starting")}{waited >= 10_000 && <span className="ml-1.5 tabular-nums">{clock(waited)}</span>}
     {slow && <div className="mt-1 type-footnote text-attention" data-starting-slow>{t("core:transcript.startingSlow")}</div>}
   </div>
-}
-type StepView = { I: any; verb: string; subj: string; mono: boolean; full?: string }
-/** icon, verb and subject of one tool call, chosen by unified tool category rather than harness-specific tool names */
-function stepView(e: any[]): StepView {
-  const tool = String(e[9] ?? ""), file = e[3] && e[3] !== "Steve" ? String(e[3]) : ""
-  if (e[1] === "steve") return { I: steveToolIcon(tool) ?? WrenchIcon, verb: e[2], subj: e[10] ?? "", mono: false }
-  if (e[1] === "read") return { I: FileTextIcon, verb: t("core:transcript.read"), subj: base(file) || e[2], mono: true, full: file }
-  if (e[1] === "edit") return { I: PencilIcon, verb: t("core:transcript.edit"), subj: base(file) || e[2], mono: true, full: file }
-  if (e[1] === "fetch") return { I: GlobeIcon, verb: t("core:transcript.webSearch"), subj: e[11] ?? e[3] ?? "", mono: false, full: e[11] }
-  if (e[1] === "search") return { I: SearchIcon, verb: t("core:transcript.search"), subj: e[11] ?? e[3] ?? "", mono: true, full: e[11] }
-  if (e[1] === "run") {
-    const cmd = String(e[11] ?? [e[2], e[3]].filter(Boolean).join(" "))
-    return { I: TerminalIcon, verb: e[10] || t("core:transcript.run"), subj: cmd.split("\n")[0], mono: true, full: cmd }
-  }
-  return { I: WrenchIcon, verb: (tool || String(e[2] ?? "")).replace(/^mcp__[^_]+__/, ""), subj: e[10] ?? e[11] ?? e[3] ?? "", mono: !e[10] && !!e[11] }
 }
 /** "运行 14 条命令 · 读取 3 个文件 · 编辑 2 个文件 · 思考 1 次" */
 function workStats(evs: any[]) {
@@ -213,19 +200,6 @@ function trailOf(k: string, evs: any[], ts: number[], t1: number | undefined, li
   }
   flushSubs()
   return out
-}
-/** what the agent is doing right now, in a few words: "运行 npm test", "正在思考" */
-function doing(evs: any[]) {
-  const runSub = evs.findLast((e) => { const s = subtaskOf(e); return s && isActiveSubtaskStatus(s.status) })
-  const run = evs.findLast((e) => e[0] === "tool" && e[5] === 1 && !e[16])
-  if (run) { const v = stepView(run); return v.subj ? `${v.verb} ${v.subj}` : v.verb }
-  if (runSub) {
-    const s = subtaskOf(runSub)!
-    const origin = t(`core:subtask.origin.${s.origin}`)
-    return s.title ? `${origin} · ${s.title}` : origin
-  }
-  const last = evs[evs.length - 1]
-  return t(!last ? "core:transcript.preparing" : last[0] === "th" ? "core:transcript.thinking" : last[0] === "a" ? "core:transcript.replying" : last[0] === "ask" ? "core:transcript.awaitingApproval" : "core:transcript.processing")
 }
 /* a folded block stays as the reader left it, across re-renders and remounts */
 const workOpen = new Map<string, boolean>(), workView = new Map<string, "steps" | "timeline">()
@@ -476,6 +450,8 @@ function RunBarClock({ run, t0, endAt }: { run: boolean; t0?: number; endAt: num
   return <span className="ml-auto shrink-0 type-footnote tabular-nums text-muted-foreground">{run ? clock(now - start) : endAt && t0 ? t("core:runBar.took", { dur: fmtDur(endAt - t0) }) : ""}</span>
 }
 
+const oneLine = (s: unknown) => String(s ?? "").replace(/\s+/g, " ").trim()
+
 type RunBarSlice = {
   hasData: boolean
   newest: number
@@ -483,26 +459,30 @@ type RunBarSlice = {
   t0: number
   endAt: number
   endStop: string
+  failNote: string
   stats: string[]
   doingText: string
+  pendingAskId: string
+  pendingAskTitle: string
 }
 
 function runBarSliceEqual(a: RunBarSlice, b: RunBarSlice): boolean {
   return a.hasData === b.hasData && a.newest === b.newest && a.hasLatest === b.hasLatest
-    && a.t0 === b.t0 && a.endAt === b.endAt && a.endStop === b.endStop && a.doingText === b.doingText
+    && a.t0 === b.t0 && a.endAt === b.endAt && a.endStop === b.endStop && a.failNote === b.failNote && a.doingText === b.doingText
+    && a.pendingAskId === b.pendingAskId && a.pendingAskTitle === b.pendingAskTitle
     && a.stats.length === b.stats.length && a.stats.every((x, i) => x === b.stats[i])
 }
 
-/** the session's state at a glance, above the composer: running and doing what, waiting on you, or done and how it went.
- *  Only a running or waiting turn keeps its tinted box; a finished one (done, stopped, ended) is one quiet line. On a
- *  phone the bar keeps the state and the time, not the step summary. Stopping the turn is the composer's (its Stop and Esc). */
-export function RunBar({ k }: { k: string }) {
+/** the session's state at a glance, above the composer and on the item stage: running and doing what, waiting on you,
+ *  failed, stopped, or done and how long it took. Current execution stays legible; stopping is the composer's. */
+export function RunBar({ k, className, idleFallback }: { k: string; className?: string; idleFallback?: { label: string; kind: string } }) {
   const t = useT()
   const s = getSession(k), run = s?.st === "run"
   const slice = useTranscriptSelector<RunBarSlice>(k, (data) => {
     const latest = data?.turns.at(-1)
     const turn = latest?.ev ?? []
     const endIndex = turn.findLastIndex((e) => e[0] === "end")
+    const askEv = run || s?.st === "wait" ? turn.findLast((e) => e[0] === "ask") : undefined
     return {
       hasData: !!data,
       newest: data?.newest ? 1 : 0,
@@ -510,36 +490,116 @@ export function RunBar({ k }: { k: string }) {
       t0: latest?.events[0]?.ts || 0,
       endAt: latest?.ts[endIndex] ?? 0,
       endStop: endIndex >= 0 ? String(turn[endIndex][1] ?? "") : "",
+      failNote: latest && !run ? faultedTextOf(turn) : "",
       stats: latest && !run ? workStats(turn).map((x) => x[1]) : [],
       doingText: latest && run ? doing(turn) : "",
+      pendingAskId: askEv && typeof askEv[2] === "string" ? askEv[2] : "",
+      pendingAskTitle: askEv ? String(askEv[1] ?? "") : "",
     }
   }, runBarSliceEqual, run)
-  if (!s || !slice.hasData || (!slice.newest && !run)) return null
-  const starting = run && !!s.starting && !slice.hasLatest
+  const sessionDecisions = useSessionOpenDecisions(k)
+  const askDecision = useDecisionView((run || s?.st === "wait") && slice.pendingAskId ? slice.pendingAskId : undefined)
+  if (!s) return null
+  if (!run && s.st !== "wait" && s.st !== "ended" && (!slice.hasData || !slice.newest)) {
+    if (!idleFallback) return null
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        data-runbar="stop"
+        data-muse-status-strip={idleFallback.kind}
+        className={cn("mb-2 flex min-h-9 items-center gap-2.5 rounded-xl border border-border/80 bg-muted/45 px-3.5 py-1.5 type-callout", className)}
+      >
+        <CircleSlashIcon className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} />
+        <span className="shrink-0 font-medium text-foreground/85" data-runbar-state>{idleFallback.label}</span>
+      </div>
+    )
+  }
+  const activeDec = run || s.st === "wait"
+    ? sessionDecisions.find((d) => d.kind === "approve" && d.subject_type === "tool_call") ??
+      (askDecision?.status === "open" && askDecision.kind === "approve" && askDecision.subject_type === "tool_call" ? askDecision : undefined)
+    : undefined
+  const otherOpenDec = run && !activeDec
+    ? sessionDecisions[0] ?? (askDecision?.status === "open" ? askDecision : undefined)
+    : undefined
+  const waitingPermission = !!activeDec
+  const waitingOther = !!otherOpenDec
+  const isExecuting = run && !waitingPermission && !waitingOther
+
+  const starting = isExecuting && !!s.starting && !slice.hasLatest
   const t0 = (starting && s.since) || slice.t0 || 0
   const stalled = slice.endStop === "turn_stall_no_progress" || slice.endStop === "turn_stall_repeated_failure"
-  const tone = run ? "run" : s.st === "wait" ? "wait" : slice.endStop === "cancelled" || stalled ? "stop" : s.st === "ended" ? "ended" : "done"
-  const label = run && s.room
+  const failed = !run && s.st !== "wait" && !stalled && (isFailedStopReason(slice.endStop) || !!slice.failNote)
+  const tone = isExecuting ? "run" : waitingPermission || waitingOther || s.st === "wait" ? "wait" : failed ? "fail" : slice.endStop === "cancelled" || stalled ? "stop" : s.st === "ended" ? "ended" : "done"
+  const stepText = s.room
     ? roomLine(s.room)
-    : starting
+    : starting || !slice.hasData
       ? t("core:transcript.startingShort")
+      : slice.doingText || t("core:transcript.processing")
+  const label = waitingPermission
+    ? t("core:runBar.awaitingApproval")
+    : waitingOther
+      ? t("core:runBar.wait")
       : !run && s.st !== "wait" && stalled
         ? t(slice.endStop === "turn_stall_repeated_failure" ? "core:runBar.stalledRepeatedFailure" : "core:runBar.stalledNoProgress")
         : t(`core:runBar.${tone}`)
-  /* a finished turn says that it finished and how long it took; what it did, counted, is on hover (the turn's work
-   * block in the transcript has the breakdown) */
-  const what = tone === "wait" ? t("core:runBar.waitWhat") : null
+  const permCmd = activeDec
+    ? oneLine(permissionCommand(decisionText(activeDec.question)) || slice.pendingAskTitle)
+    : ""
+  const what = waitingPermission
+    ? permCmd || null
+    : waitingOther || tone === "wait"
+      ? t("core:runBar.waitWhat")
+      : tone === "fail"
+        ? (slice.failNote || null)
+        : null
+  const surface =
+    tone === "run" ? "min-h-10 border-blue/20 bg-blue/[0.07] px-3.5 py-2 dark:border-blue/25 dark:bg-blue/[0.11]"
+      : tone === "wait" ? "min-h-10 border-attention/25 bg-attention/[0.08] px-3.5 py-2"
+        : tone === "fail" ? "min-h-10 border-destructive/25 bg-destructive/[0.07] px-3.5 py-2"
+          : tone === "stop" ? "min-h-9 border-border/80 bg-muted/45 px-3.5 py-1.5"
+            : "min-h-9 border-border/70 bg-muted/30 px-3.5 py-1.5"
   return (
     /* running, the Thinking Loader inside is the live region that speaks each step; the bar itself would say it twice */
-    <div role={run ? undefined : "status"} aria-live={run ? undefined : "polite"} data-runbar={tone} title={!run && slice.stats.length ? slice.stats.join(" · ") : undefined}
-      className={cn("mb-2 flex items-center gap-2.5 rounded-xl type-callout transition-colors duration-180 ease-(--ease-out)",
-        tone === "run" ? "min-h-10 bg-muted/70 px-3.5 py-2" : tone === "wait" ? "min-h-10 bg-attention/10 px-3.5 py-2" : "min-h-8 py-1")}>
-      {/* running: a Thinking Loader whose label is the step under way, rolling over as the steps change */}
-      {run ? <span className="flex min-w-0 flex-1 items-center" data-doing><ThinkingLoader variant="plain" size="sm" phases={[starting || s.room ? label : slice.doingText]} phase={0} className="min-w-0 [--ui-tlc-accent:var(--blue)]! [--ui-tlc-ink:var(--foreground)]!" /></span>
-        : tone === "wait" ? <StatusDot s="wait" className="mx-1" /> : tone === "done" ? <CircleCheckIcon className="size-4 shrink-0 text-success" strokeWidth={1.75} /> : tone === "stop" ? <CircleSlashIcon className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} /> : <StatusDot s="ended" className="mx-1" />}
-      {!run && <span className={cn("shrink-0 font-medium", tone === "wait" ? "text-attention" : "text-foreground/85")}>{label}</span>}
-      {/* plain text in its own box: a flex row cuts text off without the ellipsis */}
-      {what && <span className="flex min-w-0 items-baseline gap-1.5 truncate text-muted-foreground max-sm:hidden" data-doing><span className="min-w-0 truncate">{what}</span></span>}
+    <div role={isExecuting ? undefined : "status"} aria-live={isExecuting ? undefined : "polite"} data-runbar={tone} data-runbar-wait-kind={waitingPermission ? "permission" : undefined} title={!run && slice.stats.length ? slice.stats.join(" · ") : undefined}
+      className={cn("mb-2 flex items-center gap-2.5 rounded-xl border type-callout transition-colors duration-180 ease-(--ease-out)", surface, className)}>
+      {isExecuting ? (
+        <>
+          <span className="inline-flex shrink-0 items-center gap-1.5 font-medium text-blue" data-runbar-state>
+            <StatusDot s="run" />
+            <span>{t("core:runBar.executing")}</span>
+          </span>
+          <span className="h-3.5 w-px shrink-0 bg-blue/25" aria-hidden />
+          {/* Thinking Loader rolls over step text cleanly; hide its extra spinner so StatusDot remains the sole breathing indicator */}
+          <span className="flex min-w-0 flex-1 items-center" data-doing title={stepText}>
+            <ThinkingLoader variant="plain" size="sm" showIcon={false} phases={[stepText]} phase={0}
+              className="min-w-0 [--ui-tlc-accent:var(--blue)]! [--ui-tlc-text:var(--foreground)]! [--ui-tlc-ink:var(--foreground)]!" />
+          </span>
+        </>
+      ) : waitingPermission ? (
+        <>
+          <span className="inline-flex shrink-0 items-center gap-1.5 font-medium text-attention" data-runbar-state>
+            <StatusDot s="wait" />
+            <span>{label}</span>
+          </span>
+          {what && (
+            <>
+              <span className="h-3.5 w-px shrink-0 bg-attention/30" aria-hidden />
+              <span className="min-w-0 flex-1 truncate text-foreground" data-doing title={what}>{what}</span>
+            </>
+          )}
+        </>
+      ) : (
+        <>
+          {tone === "wait" ? <StatusDot s="wait" className="mx-0.5" />
+            : tone === "fail" ? <CircleAlertIcon className="size-4 shrink-0 text-destructive" strokeWidth={1.75} />
+              : tone === "done" ? <CircleCheckIcon className="size-4 shrink-0 text-success" strokeWidth={1.75} />
+                : tone === "stop" ? <CircleSlashIcon className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.75} />
+                  : <StatusDot s="ended" className="mx-0.5" />}
+          <span className={cn("shrink-0 font-medium", tone === "wait" ? "text-attention" : tone === "fail" ? "text-destructive" : "text-foreground/85")} data-runbar-state>{label}</span>
+          {what && <span className="flex min-w-0 items-baseline gap-1.5 truncate text-muted-foreground max-sm:hidden" data-doing title={what}><span className="min-w-0 truncate">{what}</span></span>}
+        </>
+      )}
       <RunBarClock run={run} t0={t0} endAt={slice.endAt} />
     </div>
   )

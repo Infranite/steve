@@ -361,7 +361,7 @@ export function SessionPanel({
   )
   if (!s) return null
   return (
-    <div className="flex flex-col gap-8" data-session-panel-body>
+    <div className="flex flex-col divide-y divide-border/75 [&>*]:py-5 [&>*:first-child]:pt-0 [&>*:last-child]:pb-0" data-session-panel-body>
       <div className="flex flex-col gap-6">
         <Head s={s} />
         <LiveFigures k={k} s={s} tot={tot} />

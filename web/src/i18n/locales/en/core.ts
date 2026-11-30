@@ -621,8 +621,11 @@ export default {
     failedText: "The tool call failed.",
   },
   runBar: {
+    executing: "Executing",
     run: "Running",
     wait: "Needs you",
+    awaitingApproval: "Awaiting approval",
+    fail: "Run failed",
     stop: "Interrupted",
     stalledNoProgress: "Stopped (no progress)",
     stalledRepeatedFailure: "Stopped (repeated failure)",

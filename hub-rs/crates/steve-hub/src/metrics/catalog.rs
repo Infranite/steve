@@ -1105,7 +1105,7 @@ pub(super) fn describe() {
     describe_counter!(
         "steve_thread_progress_redactions_total",
         Count,
-        "Main-thread progress fields where credential patterns were redacted before live publication or persistence."
+        "Thread progress, session event, and approval display fields where credential patterns were redacted before live publication or persistence."
     );
     describe_counter!(
         "steve_thread_live_hydrations_total",

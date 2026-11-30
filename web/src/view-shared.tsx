@@ -1,5 +1,9 @@
 import { SessionIdentity } from "@/components/session-identity"
-import { botName, closedSt, closeRel, depsOpen, getItem, isKind, itemDisplayStatus, kindOf, st, tag, tagLabel, useItemRuntime, WACT, waitLine, type Item } from "@/store"
+import { useItemState } from "@/data/sync"
+import { useTranscriptSelector } from "@/data/transcript"
+import { botName, closedSt, closeRel, depsOpen, getItem, getSession, isKind, itemDisplayStatus, kindOf, st, tag, tagLabel, useItemRuntime, WACT, waitLine, type Item, type Sess } from "@/store"
+import { doingStep } from "@/thread/live-activity"
+import { roomLine } from "@/thread/transcript"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Field, FieldContent, FieldDescription, FieldLabel, FieldTitle } from "@/components/ui/field"
@@ -67,6 +71,47 @@ export function PlanBar({ i, warn, className }: { i: Item; warn?: boolean; class
   )
 }
 
+type ListStepSlice = { text: string; concrete: boolean }
+const listStepEqual = (a: ListStepSlice, b: ListStepSlice) => a.text === b.text && a.concrete === b.concrete
+
+function RunningStepPill({ step }: { step?: string }) {
+  const t = useT()
+  const badge = t("views:item.listRunning")
+  return (
+    <span
+      className="inline-flex min-w-0 items-center gap-1.5 overflow-hidden type-callout"
+      title={step ? `${badge} · ${step}` : badge}
+      data-item-now
+      data-item-live-step
+    >
+      <StatusDot s="run" className="size-1.5" />
+      <span className="shrink-0 whitespace-nowrap font-medium text-blue">{badge}</span>
+      {step ? <span className="min-w-0 truncate text-foreground/80">· {step}</span> : null}
+    </span>
+  )
+}
+
+function RunningSessionStep({ sid, sess, fallback }: { sid: string; sess: Sess; fallback?: string }) {
+  const t = useT()
+  const slice = useTranscriptSelector<ListStepSlice>(
+    sid,
+    (data) => {
+      const turn = data?.turns.at(-1)?.ev
+      if (!turn) return { text: "", concrete: false }
+      const step = doingStep(turn)
+      return { text: step.text, concrete: step.concrete }
+    },
+    listStepEqual,
+    true,
+  )
+  const step = (sess.room ? roomLine(sess.room) : "")
+    || (slice.concrete ? slice.text : "")
+    || fallback
+    || (sess.starting ? t("core:transcript.startingShort") : "")
+    || slice.text
+  return <RunningStepPill step={step} />
+}
+
 /** one item in a list. Open items take two lines: the title with aligned metadata columns on the right (kind, project,
  *  plan, execution, time), then what it is doing now (plus due date and dependency chips). Finished and dropped items
  *  fold into one line, their outcome after the title. `proj` / `bot` / `kind` / `plan` off: omit that fixed column
@@ -75,6 +120,14 @@ export const ItemRow = memo(function ItemRow({ i, pick, proj = true, bot = true,
   const t = useT()
   const on = selected.has(i.id), closed = closedSt(i.st), w = i.wait
   const executions = useItemRuntime(i.id)
+  const work = useItemState(i.id)
+  const displayStatus = itemDisplayStatus(i)
+  const activeSessView = work.active
+  const runningSess = (activeSessView?.status === "running" || activeSessView?.status === "starting")
+    ? getSession(activeSessView.id)
+    : i.ss.map(getSession).find((s) => s?.st === "run")
+  const waitingSubtasks = !!i.waitingSubtasks && i.st !== "pause" && i.st !== "block" && i.st !== "prop"
+  const activelyRunning = !closed && (work.running || !!i.dispatching || waitingSubtasks || i.phase === "closing")
   const hasPlan = itemShowsPlan(i)
   const dueChip = !closed && i.due ? <span className={cn("shrink-0 whitespace-nowrap", /今天/.test(i.due) && "text-foreground/80")} data-item-due>{t("shell:item.due", { due: dueLabel(i.due) })}</span> : null
   const extra = [
@@ -123,10 +176,10 @@ export const ItemRow = memo(function ItemRow({ i, pick, proj = true, bot = true,
     </span>
   )
   return (
-    <div role="button" tabIndex={0} onClick={() => (pick ? pick() : go("#/items/" + i.id))} onKeyDown={(e) => e.key === "Enter" && go("#/items/" + i.id)} data-item-row={i.id} data-item-status={itemDisplayStatus(i)} data-dense={closed || undefined}
+    <div role="button" tabIndex={0} onClick={() => (pick ? pick() : go("#/items/" + i.id))} onKeyDown={(e) => e.key === "Enter" && go("#/items/" + i.id)} data-item-row={i.id} data-item-status={displayStatus} data-item-running={activelyRunning || undefined} data-dense={closed || undefined}
       className={cn("group relative grid w-full cursor-pointer grid-cols-[auto_auto_minmax(0,1fr)_auto] items-center gap-x-2.5 rounded-lg px-2 transition-colors duration-120 hover:bg-accent", closed ? "py-1.5" : "py-2.5", pick && on && "bg-blue/10 hover:bg-blue/10")}>
       <span className="col-start-1 row-start-1 flex h-[calc(22px*var(--type-scale))] items-center justify-center" data-row-indicator>
-        {pick ? <Checkbox checked={on} aria-label={t("shell:item.select", { id: i.id })} data-pick={i.id} /> : <StatusDot s={itemDisplayStatus(i)} />}
+        {pick ? <Checkbox checked={on} aria-label={t("shell:item.select", { id: i.id })} data-pick={i.id} /> : <StatusDot s={displayStatus === "run" && !activelyRunning ? "prop" : displayStatus} />}
       </span>
       <ItemNo id={i.id} className="col-start-2 row-start-1 inline-flex h-[calc(22px*var(--type-scale))] min-w-[7.5ch] items-center" />
       <div className="col-start-3 row-start-1 flex min-h-[calc(22px*var(--type-scale))] min-w-0 items-center gap-2">
@@ -144,9 +197,15 @@ export const ItemRow = memo(function ItemRow({ i, pick, proj = true, bot = true,
           {!pick && <Button size="xs" variant="outline" className="shrink-0" onClick={(e) => { e.stopPropagation(); go("#/items/" + i.id) }} data-item-wait-go={i.id}>{t("shell:item.goAct", { act: WACT[w.type] ?? t("shell:item.handle") })}</Button>}
         </div>
       )}
-      {!closed && !w && (i.progress || dueChip || extra.length > 0) && (
+      {!closed && !w && (activelyRunning || i.progress || dueChip || extra.length > 0) && (
         <Meta one className="col-span-2 col-start-3 mt-0.5">
-          {i.progress && <span className="min-w-0 truncate type-callout" data-item-now>{i.progress}</span>}
+          {activelyRunning ? (
+            runningSess
+              ? <RunningSessionStep sid={runningSess.id} sess={runningSess} fallback={i.progress} />
+              : <RunningStepPill step={i.dispatching ? t("views:itemState.dispatching") : waitingSubtasks ? t("views:itemState.waitingSubtasks") : i.progress} />
+          ) : (
+            i.progress && <span className="min-w-0 truncate type-callout" data-item-now>{i.progress}</span>
+          )}
           {dueChip}
           {extra}
         </Meta>

@@ -6,7 +6,10 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}) })
 const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5189"
 const errors = []
-const W = { "zh-CN": { stopped: "已中断", think: "思考", run: /^运行 cargo test/, read: /读取 cycle\.rs/ }, en: { stopped: "Interrupted", think: "Thinking", run: /^Run cargo test/i, read: /Read cycle\.rs/ } }
+const W = {
+  "zh-CN": { executing: "正在执行", awaitingApproval: "等你批准", stopped: "已中断", failed: "执行失败", think: "思考", run: /^运行 cargo test/, read: /读取 cycle\.rs/ },
+  en: { executing: "Executing", awaitingApproval: "Awaiting approval", stopped: "Interrupted", failed: "Run failed", think: "Thinking", run: /^Run cargo test/i, read: /Read cycle\.rs/ },
+}
 try {
   for (const [width, dark, lang] of [[1440, false, "zh-CN"], [1440, true, "en"], [390, false, "en"], [390, true, "zh-CN"]]) {
     const w = W[lang]
@@ -20,9 +23,13 @@ try {
     const bar = page.locator('[data-runbar="run"]')
     await bar.waitFor()
     await page.waitForFunction((l) => document.documentElement.lang === l, lang)
+    assert.equal((await bar.locator("[data-runbar-state]").innerText()).trim(), w.executing)
+    assert.equal(await bar.locator(".dot-running").count(), 1, "running RunBar shows one breathing dot")
     const label = bar.locator(".ui-tlc__label:not(.ui-tlc__label--out)")
     await page.waitForFunction((re) => new RegExp(re, "i").test(document.querySelector('[data-runbar="run"] .ui-tlc__label:not(.ui-tlc__label--out)')?.textContent ?? ""), w.run.source)
     assert.match(await label.textContent(), w.run)
+    const contrast = await label.evaluate((x) => ({ label: getComputedStyle(x).color, body: getComputedStyle(document.body).color }))
+    assert.equal(contrast.label, contrast.body, `running command keeps full foreground contrast in ${dark ? "dark" : "light"} mode`)
     const cut = await label.evaluate((x) => ({ over: x.scrollWidth > x.clientWidth, ellipsis: getComputedStyle(x).textOverflow, right: x.getBoundingClientRect().right }))
     assert.equal(cut.over, true, "a long command overflows its label")
     assert.equal(cut.ellipsis, "ellipsis")
@@ -30,6 +37,25 @@ try {
     assert.equal(await bar.locator('[aria-live]').count(), 1)
     assert.equal(await bar.getAttribute("aria-live"), null)
     assert.equal(await bar.locator("button").count(), 0, "stopping the turn is the composer's (composer-run.browser.mjs), not the bar's")
+
+    /* stopped and failed RunBars render explicit non-running states in the same slot */
+    const stoppedBar = page.locator('[data-fixture="stopped"] [data-runbar="stop"]')
+    await stoppedBar.waitFor()
+    assert.equal((await stoppedBar.locator("[data-runbar-state]").innerText()).trim(), w.stopped)
+    const failedBar = page.locator('[data-fixture="failed"] [data-runbar="fail"]')
+    await failedBar.waitFor()
+    assert.equal((await failedBar.locator("[data-runbar-state]").innerText()).trim(), w.failed)
+    if (width >= 640) assert.match(await failedBar.locator("[data-doing]").innerText(), /Worker node disconnected/)
+
+    /* pending tool-call permission on a running session switches RunBar to amber awaiting-approval and renders Hub-redacted command */
+    const permBar = page.locator('[data-fixture="permission"] [data-runbar="wait"][data-runbar-wait-kind="permission"]')
+    await permBar.waitFor()
+    assert.equal((await permBar.locator("[data-runbar-state]").innerText()).trim(), w.awaitingApproval)
+    const permDoing = permBar.locator("[data-doing]")
+    const permText = await permDoing.innerText()
+    const permTitle = (await permDoing.getAttribute("title")) ?? ""
+    assert.match(permText, /git push origin steve\/st-263 --token \[REDACTED\]/)
+    assert.match(permTitle, /git push origin steve\/st-263 --token \[REDACTED\]/)
 
     /* interrupted: the steps say so, and so does the timeline – never a green "Done" */
     const work = page.locator('[data-fixture="stopped"] [data-work="done"]')

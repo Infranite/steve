@@ -14,10 +14,32 @@ try {
     // waiting for your word without a card: the summary is the reason, no button to a card that isn't there
     assert.equal(await row("ST-49").locator("[data-item-now]").innerText(), "新周期，等你说要做什么")
     assert.equal(await row("ST-49").locator("[data-item-wait-go]").count(), 0)
-    // running: what it does now
+    assert.equal(await row("ST-49").getAttribute("data-item-running"), null)
+    assert.equal(await row("ST-49").locator("[data-row-indicator] .dot-running").count(), 0, "idle items never pulse")
+    // open item with no running session keeps its summary and does not pulse
     assert.equal(await row("ST-48").locator("[data-item-now]").innerText(), "新周期，收到新消息，开始处理")
+    assert.equal(await row("ST-48").getAttribute("data-item-running"), null)
     assert.equal(await row("ST-10").getAttribute("data-item-status"), "pause")
+    // actively running items with a running session pulse and show "执行中 · <step>"
     assert.equal(await row("ST-44").getAttribute("data-item-status"), "run")
+    assert.equal(await row("ST-44").getAttribute("data-item-running"), "true")
+    assert.equal(await row("ST-44").locator("[data-row-indicator] .dot-running").count(), 1)
+    assert.match(await row("ST-44").locator("[data-item-live-step]").innerText(), /^执行中\s*·\s*正在补齐测试$/)
+    assert.equal(await row("ST-239").getAttribute("data-item-running"), "true")
+    assert.match(await row("ST-239").locator("[data-item-live-step]").innerText(), /^执行中\s*·\s*正在验证守护进程退出清理$/)
+    // workflow parent item waiting on subtasks stays actively running in list and displays waiting-subtasks copy
+    assert.equal(await row("ST-240").getAttribute("data-item-status"), "run")
+    assert.equal(await row("ST-240").getAttribute("data-item-running"), "true")
+    assert.equal(await row("ST-240").locator("[data-row-indicator] .dot-running").count(), 1)
+    assert.match(await row("ST-240").locator("[data-item-live-step]").innerText(), /^执行中\s*·\s*等子任务完成$/)
+    // running list row displays Hub-redacted live command and hover title without leaking or overflowing
+    const secStep = row("ST-241").locator("[data-item-live-step]")
+    await secStep.waitFor()
+    await page.waitForFunction(() => (document.querySelector('[data-item-row="ST-241"] [data-item-live-step]')?.textContent ?? "").includes("[REDACTED]"))
+    const secText = await secStep.innerText()
+    const secTitle = (await secStep.getAttribute("title")) ?? ""
+    assert.match(secText, /Bearer \[REDACTED\].*api_key=\[REDACTED\]/)
+    assert.match(secTitle, /Bearer \[REDACTED\].*api_key=\[REDACTED\]/)
     assert.equal(await row("ST-43").getAttribute("data-dense"), "true", "an item closed as failed folds like other closed ones")
     // a real wait: what the card asks and the way to it, not the stale summary
     const r = row("ST-52")
@@ -26,7 +48,7 @@ try {
     assert.equal((await r.locator("[data-item-wait-go]").innerText()).trim(), "去审批")
     assert.equal((await row("ST-53").locator("[data-item-wait-go]").innerText()).trim(), "去回答")
     // nothing reaches past the row
-    for (const id of ["ST-49", "ST-48", "ST-52", "ST-53", "ST-5", "ST-44", "ST-28", "ST-9999", "ST-239", "ST-235", "ST-231", "ST-238"]) {
+    for (const id of ["ST-49", "ST-48", "ST-52", "ST-53", "ST-5", "ST-44", "ST-28", "ST-9999", "ST-239", "ST-240", "ST-241", "ST-235", "ST-231", "ST-238"]) {
       const over = await row(id).evaluate(el => { const b = el.getBoundingClientRect(); return [...el.querySelectorAll("*")].filter(e => e.getBoundingClientRect().right > b.right + 1).map(e => e.outerHTML.slice(0, 80)) })
       assert.deepEqual(over, [], `${id} overflows at ${width}px`)
     }
