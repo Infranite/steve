@@ -255,8 +255,8 @@ try {
   await piDiagCard.locator('[data-harness-attention-action="copy_adapter_install"][data-harness-install-copy="pi"]').waitFor()
   // Single clear exec_denied explanation (not duplicated) with policy.json detail and clickable Access entry
   assert.equal(await piDiagCard.locator('[data-harness-blocked-reason="exec_denied"]').count(), 1)
-  assert.match(await piDiagCard.locator('[data-harness-blocked-reason="exec_denied"]').innerText(), /policy\.json/)
-  assert.match(await piDiagCard.locator('[data-harness-blocked-reason="exec_denied"]').innerText(), /steve node restart/)
+  assert.match(await piDiagCard.locator('[data-harness-blocked-reason="exec_denied"]').innerText(), /steve node policy set exec=on/)
+  assert.doesNotMatch(await piDiagCard.locator('[data-harness-blocked-reason="exec_denied"]').innerText(), /steve node restart/)
 
   // Antigravity: command missing from service PATH -> refresh-env
   await diagRoot.locator('[data-node-harness-id="antigravity"] [data-node-harness-reason="command_not_in_service_path"]').waitFor()
@@ -273,8 +273,8 @@ try {
   await page.waitForFunction((id) => location.hash === `#/devices/nodes/${id}/access`, DIAG_DENIED_NODE_ID)
   const policySection = page.locator('[data-node-execution-policy="denied"]')
   await policySection.waitFor()
-  assert.match(await policySection.innerText(), /policy\.json/)
-  assert.match(await policySection.innerText(), /steve node restart/)
+  assert.match(await policySection.innerText(), /steve node policy set exec=on/)
+  assert.doesNotMatch(await policySection.innerText(), /steve node restart/)
 
   // Remote Node with exec allowed: Pi shows one-click Install ACP adapter button and posts to /api/node-harnesses/{id}/pi/install
   await page.goto(`${base}/test/fixtures/devices.html?strict#/devices/nodes/${DIAG_ALLOWED_NODE_ID}/harness`)
@@ -305,7 +305,7 @@ try {
   const enDiag = enPage.locator(`[data-node-harnesses="${DIAG_DENIED_NODE_ID}"]`)
   await enDiag.locator('[data-node-harness-id="pi"]').getByText("ACP adapter not installed").waitFor()
   await enDiag.locator('[data-node-harness-id="pi"]').getByText("Pi's ACP adapter (@openma/pi-acp) is not installed", { exact: false }).waitFor()
-  await enDiag.locator('[data-node-harness-id="pi"] [data-open-access-policy]').getByText("View execution policy in Access").waitFor()
+  await enDiag.locator('[data-node-harness-id="pi"] [data-open-access-policy]').getByText("Open Access to request or copy CLI command").waitFor()
   await enDiag.locator('[data-node-harness-id="codex"]').getByText("Startup failed").waitFor()
   await enPage.close()
 

@@ -38,6 +38,7 @@ import { useDevices, useNodeVitals } from "@/devices-data"
 import { Chip, DCard, DRow, StatusBadge } from "@/devices-ui"
 import { NodeFigures, NodeResources, NodeTrends } from "@/devices-vitals"
 import { NodeUpgradeHistory, NodeVersion, UpgradeSteps } from "@/devices-upgrade"
+import { NodeExecutionPolicySection } from "@/devices-policy"
 import { RunningCard, deviceGroups } from "@/devices-work"
 import { TakeWork } from "@/devices-config"
 import { NodeContext } from "@/devices-context"
@@ -656,19 +657,8 @@ function NodeFileAccess({ v, actions }: { v: NodeView; actions: NodeActions }) {
 }
 
 function NodeSandbox({ v, actions }: { v: NodeView; actions: NodeActions }) {
-  const t = useT(), { harnesses } = useDevices()
-  const report = harnesses?.[v.id]
+  const t = useT()
   const confinement = v.node?.host?.confinement ?? null
-  const execAllowed: boolean | null = v.local
-    ? true
-    : report?.exec_allowed != null
-      ? report.exec_allowed
-      : actions.harnessUpdates.data?.report?.harnesses.some((h) => h.blocked_reason === "exec_denied")
-        ? false
-        : null
-  const policyState = execAllowed === true ? "allowed" : execAllowed === false ? "denied" : "unknown"
-  const enableCmd =
-    '# ~/.steve-node/policy.json\n{"max_permissions":"auto","full_network":true,"exec":true,"jobs":false}\n# Then restart the Node service:\nsteve node restart'
 
   return (
     <DCard
@@ -705,33 +695,7 @@ function NodeSandbox({ v, actions }: { v: NodeView; actions: NodeActions }) {
                 : t("devices:sandbox.confinementUnknownDesc")}
           </p>
         </div>
-        <div className="flex flex-col gap-2 border-t border-border/70 px-5 py-3.5" data-node-execution-policy={policyState}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="type-callout font-medium text-foreground">{t("devices:sandbox.execPolicyTitle")}</span>
-            <Badge
-              tone={policyState === "allowed" ? "success" : policyState === "denied" ? "warning" : "neutral"}
-              size="sm"
-              dot={policyState !== "unknown"}
-            >
-              {t(`devices:sandbox.execPolicyState.${policyState}`)}
-            </Badge>
-          </div>
-          <p className="type-footnote text-muted-foreground">
-            {t(
-              v.local
-                ? "devices:sandbox.execPolicyLocalDesc"
-                : policyState === "denied"
-                  ? "devices:sandbox.execPolicyDeniedDesc"
-                  : "devices:sandbox.execPolicyRemoteDesc",
-            )}
-          </p>
-          {!v.local && (
-            <div className="flex flex-col gap-1.5 pt-0.5">
-              <p className="type-footnote text-muted-foreground">{t("devices:sandbox.execPolicyHowTo")}</p>
-              <CodeBlock code={enableCmd} language="bash" />
-            </div>
-          )}
-        </div>
+        <NodeExecutionPolicySection v={v} actions={actions} />
       </div>
     </DCard>
   )

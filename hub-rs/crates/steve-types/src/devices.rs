@@ -1111,6 +1111,433 @@ pub struct UpgradeHarnessResponse {
     pub receipt: HarnessUpgradeReceipt,
 }
 
+/// Filename of a Node's owner-controlled execution policy ceiling inside `$STEVE_HOME`.
+pub const NODE_POLICY_FILE: &str = "policy.json";
+/// Subdirectory inside `$STEVE_HOME` holding the Node's policy IPC socket and pending requests.
+pub const NODE_POLICY_DIR: &str = "node/policy";
+/// Unix domain socket path relative to `$STEVE_HOME` for local CLI policy queries/approvals.
+pub const NODE_POLICY_SOCKET: &str = "node/policy/policy.sock";
+/// Persisted pending host-confirmation requests relative to `$STEVE_HOME`.
+pub const NODE_POLICY_REQUESTS_FILE: &str = "node/policy/requests.json";
+/// Default expiration window for a Hub-initiated policy change proposal (15 minutes).
+pub const NODE_POLICY_REQUEST_TTL_MS: i64 = 15 * 60 * 1000;
+/// Maximum number of concurrent pending host-confirmation policy requests stored on a Node.
+pub const NODE_POLICY_MAX_PENDING_REQUESTS: usize = 16;
+
+fn default_policy_true() -> bool {
+    true
+}
+
+/// Maximum permission mode allowed by a Node's `policy.json` ceiling.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodePolicyPermission {
+    Plan,
+    Ask,
+    AcceptEdits,
+    #[default]
+    Auto,
+    FullAccess,
+}
+
+impl NodePolicyPermission {
+    pub const ALL: [Self; 5] = [
+        Self::Plan,
+        Self::Ask,
+        Self::AcceptEdits,
+        Self::Auto,
+        Self::FullAccess,
+    ];
+
+    pub const fn default_ceiling() -> Self {
+        Self::Auto
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Ask => "ask",
+            Self::AcceptEdits => "accept_edits",
+            Self::Auto => "auto",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "plan" => Some(Self::Plan),
+            "ask" => Some(Self::Ask),
+            "accept_edits" => Some(Self::AcceptEdits),
+            "auto" => Some(Self::Auto),
+            "full_access" => Some(Self::FullAccess),
+            _ => None,
+        }
+    }
+}
+
+/// Typed identifier of one field in `policy.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodePolicyKey {
+    MaxPermissions,
+    FullNetwork,
+    Exec,
+    Jobs,
+}
+
+impl NodePolicyKey {
+    pub const ALL: [Self; 4] = [
+        Self::MaxPermissions,
+        Self::FullNetwork,
+        Self::Exec,
+        Self::Jobs,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MaxPermissions => "max_permissions",
+            Self::FullNetwork => "full_network",
+            Self::Exec => "exec",
+            Self::Jobs => "jobs",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "max_permissions" => Some(Self::MaxPermissions),
+            "full_network" => Some(Self::FullNetwork),
+            "exec" => Some(Self::Exec),
+            "jobs" => Some(Self::Jobs),
+            _ => None,
+        }
+    }
+}
+
+/// Clear validation error when parsing `key=value` assignments for `steve node policy set`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodePolicyParseError {
+    MissingEquals(String),
+    UnknownKey { key: String },
+    InvalidBool { key: NodePolicyKey, value: String },
+    InvalidPermission { value: String },
+}
+
+impl std::fmt::Display for NodePolicyParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingEquals(raw) => write!(
+                f,
+                "invalid assignment `{raw}`: expected <key>=<value> (for example `exec=on` or `max_permissions=auto`)"
+            ),
+            Self::UnknownKey { key } => write!(
+                f,
+                "unknown policy key `{key}`: valid keys are max_permissions, full_network, exec, jobs"
+            ),
+            Self::InvalidBool { key, value } => write!(
+                f,
+                "invalid value `{value}` for `{}`: expected on, off, true, or false",
+                key.as_str()
+            ),
+            Self::InvalidPermission { value } => write!(
+                f,
+                "invalid value `{value}` for `max_permissions`: valid values are plan, ask, accept_edits, auto, full_access"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NodePolicyParseError {}
+
+/// Single-field change to `policy.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(tag = "key", content = "value", rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodePolicyChange {
+    MaxPermissions(NodePolicyPermission),
+    FullNetwork(bool),
+    Exec(bool),
+    Jobs(bool),
+}
+
+fn parse_policy_bool(key: NodePolicyKey, raw: &str) -> Result<bool, NodePolicyParseError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" => Ok(true),
+        "off" | "false" => Ok(false),
+        _ => Err(NodePolicyParseError::InvalidBool {
+            key,
+            value: raw.trim().to_owned(),
+        }),
+    }
+}
+
+impl NodePolicyChange {
+    /// Parse a CLI `<key>=<value>` assignment with strict key and value validation.
+    pub fn parse_assignment(raw: &str) -> Result<Self, NodePolicyParseError> {
+        let Some((k, v)) = raw.split_once('=') else {
+            return Err(NodePolicyParseError::MissingEquals(raw.to_owned()));
+        };
+        let key_trimmed = k.trim();
+        let Some(key) = NodePolicyKey::parse(key_trimmed) else {
+            return Err(NodePolicyParseError::UnknownKey {
+                key: key_trimmed.to_owned(),
+            });
+        };
+        let val_trimmed = v.trim();
+        match key {
+            NodePolicyKey::MaxPermissions => NodePolicyPermission::parse(val_trimmed)
+                .map(Self::MaxPermissions)
+                .ok_or_else(|| NodePolicyParseError::InvalidPermission {
+                    value: val_trimmed.to_owned(),
+                }),
+            NodePolicyKey::FullNetwork => {
+                parse_policy_bool(key, val_trimmed).map(Self::FullNetwork)
+            }
+            NodePolicyKey::Exec => parse_policy_bool(key, val_trimmed).map(Self::Exec),
+            NodePolicyKey::Jobs => parse_policy_bool(key, val_trimmed).map(Self::Jobs),
+        }
+    }
+
+    pub const fn key(self) -> NodePolicyKey {
+        match self {
+            Self::MaxPermissions(_) => NodePolicyKey::MaxPermissions,
+            Self::FullNetwork(_) => NodePolicyKey::FullNetwork,
+            Self::Exec(_) => NodePolicyKey::Exec,
+            Self::Jobs(_) => NodePolicyKey::Jobs,
+        }
+    }
+
+    pub const fn cli_value(self) -> &'static str {
+        match self {
+            Self::MaxPermissions(mode) => mode.as_str(),
+            Self::FullNetwork(v) | Self::Exec(v) | Self::Jobs(v) => {
+                if v {
+                    "on"
+                } else {
+                    "off"
+                }
+            }
+        }
+    }
+
+    pub fn cli_assignment(self) -> String {
+        format!("{}={}", self.key().as_str(), self.cli_value())
+    }
+
+    pub fn cli_command(self) -> String {
+        format!("steve node policy set {}", self.cli_assignment())
+    }
+
+    /// Update ONLY the field targeted by this change without touching any other field.
+    pub fn apply(&self, target: &mut NodePolicyView) {
+        match *self {
+            Self::MaxPermissions(mode) => target.max_permissions = mode,
+            Self::FullNetwork(v) => target.full_network = v,
+            Self::Exec(v) => target.exec = v,
+            Self::Jobs(v) => target.jobs = v,
+        }
+    }
+
+    pub fn matches(&self, current: &NodePolicyView) -> bool {
+        match *self {
+            Self::MaxPermissions(mode) => current.max_permissions == mode,
+            Self::FullNetwork(v) => current.full_network == v,
+            Self::Exec(v) => current.exec == v,
+            Self::Jobs(v) => current.jobs == v,
+        }
+    }
+}
+
+/// Forward-compatible read-only representation of a Node's active `policy.json` ceiling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodePolicyView {
+    #[serde(default = "NodePolicyPermission::default_ceiling")]
+    pub max_permissions: NodePolicyPermission,
+    #[serde(default = "default_policy_true")]
+    pub full_network: bool,
+    #[serde(default)]
+    pub exec: bool,
+    #[serde(default)]
+    pub jobs: bool,
+}
+
+impl Default for NodePolicyView {
+    fn default() -> Self {
+        Self {
+            max_permissions: NodePolicyPermission::default_ceiling(),
+            full_network: true,
+            exec: false,
+            jobs: false,
+        }
+    }
+}
+
+impl NodePolicyView {
+    pub fn unlimited() -> Self {
+        Self {
+            max_permissions: NodePolicyPermission::FullAccess,
+            full_network: true,
+            exec: true,
+            jobs: true,
+        }
+    }
+}
+
+/// Strict on-disk representation of `policy.json`: rejects unknown fields or typos instead of
+/// silently reverting to defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodePolicyFile {
+    #[serde(default = "NodePolicyPermission::default_ceiling")]
+    pub max_permissions: NodePolicyPermission,
+    #[serde(default = "default_policy_true")]
+    pub full_network: bool,
+    #[serde(default)]
+    pub exec: bool,
+    #[serde(default)]
+    pub jobs: bool,
+}
+
+impl Default for NodePolicyFile {
+    fn default() -> Self {
+        NodePolicyView::default().into()
+    }
+}
+
+impl NodePolicyFile {
+    pub fn unlimited() -> Self {
+        NodePolicyView::unlimited().into()
+    }
+}
+
+impl From<NodePolicyFile> for NodePolicyView {
+    fn from(f: NodePolicyFile) -> Self {
+        Self {
+            max_permissions: f.max_permissions,
+            full_network: f.full_network,
+            exec: f.exec,
+            jobs: f.jobs,
+        }
+    }
+}
+
+impl From<NodePolicyView> for NodePolicyFile {
+    fn from(v: NodePolicyView) -> Self {
+        Self {
+            max_permissions: v.max_permissions,
+            full_network: v.full_network,
+            exec: v.exec,
+            jobs: v.jobs,
+        }
+    }
+}
+
+/// Lifecycle state of a Hub-proposed policy change awaiting local host confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum NodePolicyRequestStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Expired,
+    Cancelled,
+}
+
+/// Pending or resolved policy change proposal visible on the Node host and Devices UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodePolicyRequestView {
+    pub request_id: String,
+    pub change: NodePolicyChange,
+    pub status: NodePolicyRequestStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub requested_by: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub resolved_at: Option<i64>,
+}
+
+/// Current policy ceiling, pending local-confirmation requests, and reload status reported by a Node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodePolicyState {
+    #[serde(default)]
+    pub policy: NodePolicyView,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_requests: Vec<NodePolicyRequestView>,
+    #[serde(default)]
+    pub configurable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub reload_error: Option<String>,
+}
+
+/// Request body of `POST /api/nodes/{id}/policy-requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct CreateNodePolicyRequest {
+    pub change: NodePolicyChange,
+}
+
+/// Wire payload sent from Hub to Node for `node.policy_request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct NodePolicyChangeRequest {
+    pub change: NodePolicyChange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+}
+
+/// Outcome of approving or rejecting pending policy requests locally on the Node host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct LocalPolicyDecisionOutcome {
+    pub state: NodePolicyState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved: Vec<NodePolicyRequestView>,
+}
+
+/// Typed IPC request over `<STEVE_HOME>/node/policy/policy.sock` between local CLI and running Node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum LocalPolicyRpc {
+    Show,
+    Reload,
+    Approve {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
+    Reject {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
+}
+
+/// Typed IPC response over `<STEVE_HOME>/node/policy/policy.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LocalPolicyRpcResponse {
+    Ok {
+        state: NodePolicyState,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        resolved: Vec<NodePolicyRequestView>,
+    },
+    Error {
+        code: Code,
+        message: String,
+    },
+}
+
 #[cfg(test)]
 mod login_shell_path_tests {
     use super::*;
@@ -1193,5 +1620,77 @@ mod login_shell_path_tests {
         );
         assert_eq!(LocalServicePid::parse("0\n0.14.0\n"), None);
         assert_eq!(LocalServicePid::parse(""), None);
+    }
+
+    #[test]
+    fn node_policy_parsing_single_field_apply_and_strict_vs_wire() {
+        assert_eq!(
+            NodePolicyChange::parse_assignment("exec=on").unwrap(),
+            NodePolicyChange::Exec(true)
+        );
+        assert_eq!(
+            NodePolicyChange::parse_assignment("exec = false ").unwrap(),
+            NodePolicyChange::Exec(false)
+        );
+        assert_eq!(
+            NodePolicyChange::parse_assignment("max_permissions=full_access").unwrap(),
+            NodePolicyChange::MaxPermissions(NodePolicyPermission::FullAccess)
+        );
+        assert_eq!(
+            NodePolicyChange::parse_assignment("full_network=off").unwrap(),
+            NodePolicyChange::FullNetwork(false)
+        );
+        assert_eq!(
+            NodePolicyChange::parse_assignment("jobs=true").unwrap(),
+            NodePolicyChange::Jobs(true)
+        );
+
+        assert!(matches!(
+            NodePolicyChange::parse_assignment("exec"),
+            Err(NodePolicyParseError::MissingEquals(_))
+        ));
+        assert!(matches!(
+            NodePolicyChange::parse_assignment("bogus=on"),
+            Err(NodePolicyParseError::UnknownKey { .. })
+        ));
+        assert!(matches!(
+            NodePolicyChange::parse_assignment("exec=maybe"),
+            Err(NodePolicyParseError::InvalidBool {
+                key: NodePolicyKey::Exec,
+                ..
+            })
+        ));
+        assert!(matches!(
+            NodePolicyChange::parse_assignment("max_permissions=bypassPermissions"),
+            Err(NodePolicyParseError::InvalidPermission { .. })
+        ));
+
+        let mut view = NodePolicyView {
+            max_permissions: NodePolicyPermission::Ask,
+            full_network: false,
+            exec: false,
+            jobs: true,
+        };
+        NodePolicyChange::Exec(true).apply(&mut view);
+        assert_eq!(
+            view,
+            NodePolicyView {
+                max_permissions: NodePolicyPermission::Ask,
+                full_network: false,
+                exec: true,
+                jobs: true,
+            }
+        );
+
+        assert!(
+            serde_json::from_str::<NodePolicyFile>(r#"{"max_permission":"auto"}"#).is_err(),
+            "disk file must reject unknown keys"
+        );
+        let wire: NodePolicyView = serde_json::from_str(r#"{"exec":true,"__future":123}"#)
+            .expect("wire view ignores unknown fields");
+        assert!(wire.exec);
+        assert_eq!(wire.max_permissions, NodePolicyPermission::Auto);
+        assert!(wire.full_network);
+        assert!(!wire.jobs);
     }
 }

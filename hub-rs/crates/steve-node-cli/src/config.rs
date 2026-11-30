@@ -267,7 +267,11 @@ impl Home {
             capacity: steve_node_api::Capacity {
                 sessions: steve_node_api::Capacity::SESSIONS_DEFAULT,
                 jobs: 0,
-                execs: if ceiling.exec { 4 } else { 0 },
+                execs: if ceiling.exec {
+                    steve_node::REMOTE_EXEC_CAPACITY
+                } else {
+                    0
+                },
             },
             storage: steve_node::Storage::default(),
             ceiling,

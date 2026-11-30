@@ -2326,6 +2326,7 @@ impl Discovery for FakeNode {
             mem_total: Some(16 << 30),
             file_access: self.st().file_access.clone(),
             confinement: None,
+            policy: None,
         })
     }
     async fn probe(&self, _fresh: bool) -> ApiResult<Capabilities> {

@@ -13,6 +13,7 @@ pub mod install;
 pub mod link;
 pub mod listener;
 pub mod pairing;
+pub mod policy;
 pub mod registry;
 pub mod removal;
 pub mod tailcat;
@@ -24,7 +25,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use steve_store::{Store, StoreError};
 
 pub use fleet::NodeFleet;
@@ -99,6 +100,8 @@ pub struct NodeService {
     pub upgrades: std::sync::OnceLock<Arc<upgrade::Upgrades>>,
     /// Removing paired Nodes from their machines (set once at boot).
     pub removals: std::sync::OnceLock<Arc<removal::Removals>>,
+    /// Optional Hub cache invalidation hook invoked when a Node's `policy.json` or pending requests change.
+    pub policy_refresh: std::sync::OnceLock<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 const HUB_ID_KEY: &str = "node.hub_id";
@@ -203,6 +206,7 @@ impl NodeService {
             installs: std::sync::OnceLock::new(),
             upgrades: std::sync::OnceLock::new(),
             removals: std::sync::OnceLock::new(),
+            policy_refresh: std::sync::OnceLock::new(),
         }))
     }
 }
@@ -272,6 +276,11 @@ pub fn api_router(svc: Arc<NodeService>) -> Router {
         .route(
             "/nodes/{id}/file-access",
             post(pairing::recheck_file_access),
+        )
+        .route("/nodes/{id}/policy-requests", post(policy::create_request))
+        .route(
+            "/nodes/{id}/policy-requests/{request_id}",
+            delete(policy::cancel_request),
         )
         .route("/nodes/{id}/{action}", post(pairing::act))
         .with_state(svc)

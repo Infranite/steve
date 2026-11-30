@@ -138,6 +138,10 @@ fn service_command(command: &str, mut args: Vec<String>) -> Result<i32> {
         bail!("{}", t!("install.cli.service_action_missing"));
     }
     let action = args.remove(0);
+    if command == "node" && action == "policy" {
+        let home = role_home(&command, option(&mut args, "--home")?)?;
+        return steve_install::policy::run_command(&home, args);
+    }
     if ![
         "install",
         "enable-boot",
