@@ -1,5 +1,5 @@
 /* Isolated HTTP fixture for delivery browser checks. No installed Hub, Node or user data is accessed. */
-import { createServer } from "node:http"
+import { createTestHttpServer, drainRequest } from "./http-server.ts"
 import type { ServerResponse } from "node:http"
 import { randomUUID } from "node:crypto"
 import { crc32 } from "node:zlib"
@@ -83,7 +83,7 @@ export async function deliveryFixture() {
     ],
   }
   const json = (res: ServerResponse, value: unknown, status = 200) => { res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" }); res.end(JSON.stringify(value)) }
-  const server = createServer(async (req, res) => {
+  const server = createTestHttpServer(async (req, res) => {
     const origin = `http://${req.headers.host}`, u = new URL(req.url ?? "/", origin), path = u.pathname
     requests.push({ method: req.method, path, ws: req.headers["x-steve-ws"], query: u.search, cookie: req.headers.cookie })
     if (path === "/auth/hello") return json(res, { name: "steve", version: "fixture", api: 2, login: { token: false, oidc: true } })
@@ -100,6 +100,7 @@ export async function deliveryFixture() {
     if (deliveryPath && ws !== "fixture") return json(res, { error: "Delivery not found" }, 404)
     const switchTo = /^\/api\/workspaces\/([^/]+)\/switch$/.exec(path)?.[1]
     if (switchTo && req.method === "POST") {
+      await drainRequest(req)
       if (!memberships.has(switchTo)) return json(res, { error: "Workspace membership required" }, 409)
       res.setHeader("set-cookie", `fixture-workspace=${switchTo}; HttpOnly; SameSite=Lax; Path=/`)
       return json(res, { ok: true })

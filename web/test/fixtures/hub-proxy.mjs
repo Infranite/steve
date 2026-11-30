@@ -2,7 +2,8 @@
  * Routes `/api/*` and `/auth/*` to `hubUrl` and forwards web/Vite requests to the shared
  * `STEVE_TEST_WEB` Vite dev server, so concurrent tests never compete over `node_modules/.vite`.
  * Falls back to a private Vite server with an isolated temp cacheDir when run standalone. */
-import { createServer as createHttp, request as httpRequest } from "node:http"
+import { request as httpRequest } from "node:http"
+import { createTestHttpServer } from "./http-server.ts"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -33,7 +34,7 @@ export async function createWebProxy({ hubUrl = null, onRequest = null, response
   }
   const viteTarget = new URL(viteBase)
   const hubTarget = hubUrl ? new URL(hubUrl) : null
-  const server = createHttp((req, res) => {
+  const server = createTestHttpServer((req, res) => {
     if (onRequest && onRequest(req, res) === true) return
     const path = (req.url || "/").split("?")[0]
     const toHub = hubTarget && (path.startsWith("/api/") || path.startsWith("/auth/") || path === "/healthz")
