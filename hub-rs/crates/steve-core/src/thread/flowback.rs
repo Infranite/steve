@@ -18,10 +18,28 @@
 //! touched, never the core lock.
 
 use super::hidden;
+use crate::Core;
 use crate::error::Result;
 use crate::repo::{Db, Message};
 use crate::util::{js_head, now};
 use serde_json::{Map, Value, json};
+use steve_types::{OfferState, ThreadOffer};
+
+/// Maximum concurrent background delivery follow-up offer extractions across workspaces.
+pub const MAX_CONCURRENT_DELIVERY_OFFERS: usize = 4;
+
+/// Background request to extract optional follow-up offers from a delivered item flow-back.
+#[derive(Debug, Clone)]
+pub struct DeliveryOfferJob {
+    pub ws: String,
+    pub item_id: String,
+    pub cycle: i64,
+    pub delivery_revision: i64,
+    pub message_id: String,
+    pub summary: String,
+    pub outputs: Vec<crate::runtime::Output>,
+    pub checks: Vec<crate::runtime::Check>,
+}
 
 /// Kinds that go back even when the user turned following off.
 const ALWAYS: [&str; 3] = ["ask", "deliver", "fail"];
@@ -216,9 +234,13 @@ pub fn flow(db: &Db, item: &str, u: Update<'_>) -> Result<Option<String>> {
 }
 
 /// [`flow`] that only logs a failure: flow-back never breaks the item operation it hangs off.
-pub fn flow_quiet(db: &Db, item: &str, u: Update<'_>) {
-    if let Err(e) = flow(db, item, u) {
-        tracing::warn!(item, "thread flow-back: {e}");
+pub fn flow_quiet(db: &Db, item: &str, u: Update<'_>) -> Option<String> {
+    match flow(db, item, u) {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!(item, "thread flow-back: {e}");
+            None
+        }
     }
 }
 
@@ -327,4 +349,221 @@ pub fn delivery(db: &Db, item: &str, summary: &str) -> Result<(String, bool)> {
     } else {
         (first_paragraph(summary), false)
     })
+}
+
+fn delivery_offer_key(item_id: &str, cycle: i64, delivery_revision: i64) -> String {
+    format!("{item_id}:{cycle}:{delivery_revision}")
+}
+
+struct DeliveryInflightGuard {
+    core: Core,
+    key: String,
+}
+
+impl Drop for DeliveryInflightGuard {
+    fn drop(&mut self) {
+        super::lock(&self.core.0.delivery_offer_inflight).remove(&self.key);
+    }
+}
+
+enum DeliveryHostCheck {
+    Stale,
+    Already,
+    Ready(Box<(crate::repo::Item, Message)>),
+}
+
+fn record_delivery_offer_outcome(outcome: &'static str, elapsed_secs: Option<f64>) {
+    metrics::counter!("steve_delivery_offer_total", "outcome" => outcome).increment(1);
+    if let Some(secs) = elapsed_secs {
+        metrics::histogram!("steve_delivery_offer_duration_seconds", "outcome" => outcome)
+            .record(secs);
+    }
+}
+
+fn find_delivery_host(
+    db: &Db,
+    item: &crate::repo::Item,
+    hint_msg_id: &str,
+) -> Result<Option<Message>> {
+    if let Some(m) = db.message(hint_msg_id)?
+        && m.workspace_id == item.workspace_id
+        && !hidden(&m)
+        && card_of(&m).is_some_and(|c| c["item"] == item.id)
+    {
+        return Ok(Some(m));
+    }
+    let Some(ti) = db
+        .store()
+        .read(|r| steve_store::thread::dispatch_by_item(r, &item.id))?
+    else {
+        return Ok(None);
+    };
+    let space = conv_of(db, &ti.origin_message_id);
+    let messages = db.messages_in(&ti.workspace_id, &space, 200)?;
+    Ok(messages
+        .into_iter()
+        .rev()
+        .find(|m| !hidden(m) && card_of(m).is_some_and(|c| c["item"] == item.id)))
+}
+
+fn assess_delivery_host(
+    core: &Core,
+    job: &DeliveryOfferJob,
+    key: &str,
+) -> Result<DeliveryHostCheck> {
+    let Some(item) = core.store().item(&job.item_id)? else {
+        return Ok(DeliveryHostCheck::Stale);
+    };
+    if item.workspace_id != job.ws
+        || item.cycle != job.cycle
+        || item.delivery_revision != job.delivery_revision
+        || matches!(
+            item.outcome.as_deref(),
+            Some("cancelled" | "failed" | "superseded")
+        )
+    {
+        return Ok(DeliveryHostCheck::Stale);
+    }
+    let Some(host) = find_delivery_host(core.store(), &item, &job.message_id)? else {
+        return Ok(DeliveryHostCheck::Stale);
+    };
+    let already_stamped = host.meta.get("delivery_offer_key").and_then(Value::as_str) == Some(key)
+        || host
+            .meta
+            .get("card")
+            .and_then(|c| c.get("offer_delivery_key"))
+            .and_then(Value::as_str)
+            == Some(key);
+    if already_stamped {
+        return Ok(DeliveryHostCheck::Already);
+    }
+    Ok(DeliveryHostCheck::Ready(Box::new((item, host))))
+}
+
+impl Core {
+    /// Run the standard "answer -> offer" extraction on an item's delivery flow-back, attaching
+    /// any actionable follow-up offers (including exclusive option groups) onto the flow-back host
+    /// message at most once per `(item, cycle, delivery_revision)`.
+    pub async fn evaluate_delivery_offers(
+        &self,
+        job: DeliveryOfferJob,
+    ) -> Result<Vec<ThreadOffer>> {
+        let key = delivery_offer_key(&job.item_id, job.cycle, job.delivery_revision);
+        let _inflight = {
+            let mut set = super::lock(&self.0.delivery_offer_inflight);
+            if !set.insert(key.clone()) {
+                record_delivery_offer_outcome("duplicate", None);
+                return Ok(vec![]);
+            }
+            DeliveryInflightGuard {
+                core: self.clone(),
+                key: key.clone(),
+            }
+        };
+        let Ok(_permit) = self.0.delivery_offer_permits.clone().acquire_owned().await else {
+            return Ok(vec![]);
+        };
+        let (item, _host) = match assess_delivery_host(self, &job, &key)? {
+            DeliveryHostCheck::Stale => {
+                record_delivery_offer_outcome("stale", None);
+                return Ok(vec![]);
+            }
+            DeliveryHostCheck::Already => {
+                record_delivery_offer_outcome("already", None);
+                return Ok(vec![]);
+            }
+            DeliveryHostCheck::Ready(pair) => *pair,
+        };
+        let goal = self.store().goal(&job.item_id).unwrap_or_default();
+        let started = std::time::Instant::now();
+        let raw_offers = match crate::stats::tagged(
+            "chat",
+            &job.ws,
+            crate::gateway::delivery_offers(
+                self.gw(),
+                &crate::gateway::DeliveryOfferInput {
+                    item_id: &item.id,
+                    item_title: &item.title,
+                    item_goal: &goal,
+                    summary: &job.summary,
+                    outputs: &job.outputs,
+                    checks: &job.checks,
+                    project: item.project_id.as_deref(),
+                },
+            ),
+        )
+        .await
+        {
+            Ok(offers) => offers,
+            Err(e) => {
+                record_delivery_offer_outcome("failed", Some(started.elapsed().as_secs_f64()));
+                return Err(e);
+            }
+        };
+
+        let _acting = super::lock(&self.0.thread.acting);
+        let (item, host) = match assess_delivery_host(self, &job, &key)? {
+            DeliveryHostCheck::Stale => {
+                record_delivery_offer_outcome("stale", Some(started.elapsed().as_secs_f64()));
+                return Ok(vec![]);
+            }
+            DeliveryHostCheck::Already => {
+                record_delivery_offer_outcome("already", Some(started.elapsed().as_secs_f64()));
+                return Ok(vec![]);
+            }
+            DeliveryHostCheck::Ready(pair) => *pair,
+        };
+
+        let mut meta = super::meta_of(&host);
+        meta.insert("delivery_offer_key".into(), json!(key));
+        if let Some(card) = meta.get_mut("card").and_then(Value::as_object_mut) {
+            card.insert("offer_delivery_key".into(), json!(key));
+        }
+
+        let taken_offers: Vec<ThreadOffer> = super::offer::parse_offers(&host.meta)
+            .into_iter()
+            .filter(|o| o.state == OfferState::Taken)
+            .collect();
+
+        if raw_offers.is_empty() {
+            if taken_offers.is_empty() {
+                meta.remove("offers");
+                meta.remove("offers_at");
+            } else {
+                meta.insert("offers".into(), serde_json::to_value(&taken_offers)?);
+            }
+            self.store()
+                .message_patch_meta(&host.id, &Value::Object(meta))?;
+            record_delivery_offer_outcome("empty", Some(started.elapsed().as_secs_f64()));
+            return Ok(vec![]);
+        }
+
+        let normalized = self.offers_meta(&job.ws, &raw_offers, item.project_id.as_deref(), &[])?;
+        let new_offers: Vec<ThreadOffer> = serde_json::from_value(normalized)?;
+        let mut combined = taken_offers;
+        let mut seen_ids: std::collections::BTreeSet<String> =
+            combined.iter().map(|o| o.id.clone()).collect();
+        for mut offer in new_offers.clone() {
+            if !seen_ids.insert(offer.id.clone()) {
+                let mut n = 1usize;
+                loop {
+                    let cand = format!("{}-r{}-{}", offer.id, job.delivery_revision, n);
+                    if seen_ids.insert(cand.clone()) {
+                        offer.id = cand;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            combined.push(offer);
+        }
+        meta.insert("offers".into(), serde_json::to_value(&combined)?);
+        meta.insert("offers_at".into(), json!(now()));
+        meta.insert("offer_source_item".into(), json!(item.id));
+        self.store()
+            .message_patch_meta(&host.id, &Value::Object(meta))?;
+        self.fold_offers(&job.ws, &host.id)?;
+        record_delivery_offer_outcome("generated", Some(started.elapsed().as_secs_f64()));
+        Ok(new_offers)
+    }
 }

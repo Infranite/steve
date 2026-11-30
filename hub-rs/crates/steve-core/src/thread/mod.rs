@@ -1051,6 +1051,7 @@ impl Core {
             pending: vec![],
             debug: self.config().debug_route,
             operator: !guest,
+            active_offers: None,
         })
     }
 
@@ -1122,8 +1123,28 @@ impl Core {
         promote: bool,
         guest: bool,
     ) -> Result<Route> {
-        self.route_for_team(ws, text, history, promote, guest, None)
+        self.route_in_with_offers(ws, text, history, promote, guest, None)
             .await
+    }
+
+    pub(crate) async fn route_in_with_offers(
+        &self,
+        ws: &str,
+        text: &str,
+        history: &[Said],
+        promote: bool,
+        guest: bool,
+        active_offers: Option<gateway::ActiveOfferContext>,
+    ) -> Result<Route> {
+        let mut c = self.route_ctx_for_team(ws, guest, None)?;
+        c.active_offers = active_offers;
+        let route = crate::stats::tagged(
+            "route",
+            ws,
+            gateway::route(self.gw(), &c, text, history, promote),
+        )
+        .await?;
+        Ok(route)
     }
 
     pub async fn route_for_team(

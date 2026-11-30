@@ -274,6 +274,7 @@ pub enum OfferWarning {
     UnknownDep { dep: String },
     BeyondCapDep { dep: String },
     CycleBroken { dep: String },
+    ExclusiveGroupDep { dep: String },
     DuplicateKey { key: String },
     InvalidNodeTags,
     OffersTruncated { kept: u32, total: u32 },
@@ -306,6 +307,15 @@ pub struct ThreadOffer {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub deps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub recommended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub rationale: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional = nullable))]
     pub why: Option<String>,

@@ -1018,7 +1018,7 @@ pub fn partial_str(t: &str, key: &str) -> Option<String> {
 pub const TAG_CATS: [&str; 4] = ["project", "domain", "client", "topic"];
 
 /// The routing results.
-pub const KINDS: [&str; 8] = [
+pub const KINDS: [&str; 9] = [
     "answer",
     "research",
     "item",
@@ -1027,6 +1027,7 @@ pub const KINDS: [&str; 8] = [
     "status",
     "config",
     "reroute",
+    "offer",
 ];
 
 /// Why the router chose what it chose; the guards in `thread::decide` read them.
@@ -1051,6 +1052,12 @@ pub struct NewTag {
 pub const MAX_OFFER_TITLE_CHARS: usize = 40;
 /// Maximum characters kept for Steve's one-sentence OFFER bot-selection rationale.
 pub const MAX_OFFER_WHY_CHARS: usize = 200;
+/// Maximum characters kept for an exclusive OFFER group identifier.
+pub const MAX_OFFER_GROUP_CHARS: usize = 32;
+/// Maximum characters kept for an OFFER trade-off / recommendation rationale.
+pub const MAX_OFFER_RATIONALE_CHARS: usize = 240;
+/// Time limit for extracting follow-up OFFERs from an item delivery flow-back.
+pub const DELIVERY_OFFER_TIMEOUT: Duration = Duration::from_secs(45);
 /// Maximum number of decomposed OFFER cards accepted in a single Steve reply.
 pub const MAX_OFFERS_PER_REPLY: usize = 12;
 /// Upper bound on raw parsed OFFER entries preserved so `offers_meta` can warn on >12 truncation and dependencies beyond the cap.
@@ -1062,7 +1069,7 @@ const MAX_NODE_TAGS_PARSE_RAW: usize = 32;
 /// Maximum characters kept for a symbolic sibling OFFER dependency key.
 pub const MAX_OFFER_KEY_CHARS: usize = 32;
 
-/// Work an answer or research run leads to; the user decides whether it becomes an item.
+/// Work an answer, research run, or item delivery leads to; the user decides whether it becomes an item.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Offer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1080,6 +1087,12 @@ pub struct Offer {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recommended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
 
@@ -1093,6 +1106,20 @@ impl Offer {
     }
 }
 
+/// Active open offers in the conversation that a user reply may answer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ActiveOfferContext {
+    pub message_id: String,
+    pub offers: Vec<steve_types::ThreadOffer>,
+}
+
+/// Typed offer action chosen by the user in chat (`kind = "offer"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfferReply {
+    Take { offer_ids: Vec<String> },
+    Dismiss { offer_ids: Vec<String> },
+}
+
 /// The router's decision for a message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Route {
@@ -1104,6 +1131,8 @@ pub struct Route {
     pub signals: Vec<String>,
     /// work to offer after an answer or research
     pub offers: Vec<Offer>,
+    /// response to an active open offer card when `kind == "offer"`
+    pub offer_reply: Option<OfferReply>,
     /// the item a supplement, status or reroute is about (checked to be of this workspace)
     pub item: Option<String>,
     /// choices of an `ask`
@@ -1132,6 +1161,7 @@ impl Default for Route {
             confidence: 0.5,
             signals: vec![],
             offers: vec![],
+            offer_reply: None,
             item: None,
             options: vec![],
             title: String::new(),
@@ -1190,6 +1220,8 @@ pub struct RouteCtx {
     pub steve_project: Option<String>,
     /// the conversation's open items, most recent first (≤3)
     pub focus: Vec<FocusItem>,
+    /// active open offer card in this conversation, if any
+    pub active_offers: Option<ActiveOfferContext>,
     /// ids of the workspace's items: an `item` the router names must be one of them
     pub items: Vec<String>,
     /// Finished items remain valid context for status/research, but cannot receive supplements.
@@ -1281,6 +1313,32 @@ pub fn route_prompt_for(c: &RouteCtx, texts: &[String], history: &[Said], promot
                 js_json(js_head(&f.origin, 80))
             )
         }));
+    }
+    if let Some(active) = &c.active_offers
+        && !active.offers.is_empty()
+    {
+        lines.push(
+            "Active open offer card in this conversation (id · group · recommended · title · rationale):"
+                .into(),
+        );
+        lines.extend(active.offers.iter().map(|o| {
+            let group = o
+                .group
+                .as_deref()
+                .map(|g| format!("group={g}"))
+                .unwrap_or_else(|| "independent".to_string());
+            let rec = if o.recommended { "recommended" } else { "-" };
+            let rationale = o
+                .rationale
+                .as_deref()
+                .map(|r| format!(" · {}", js_json(r)))
+                .unwrap_or_default();
+            format!("  {}: {} · {} · {}{rationale}", o.id, group, rec, o.title)
+        }));
+        lines.push(
+            "If the user responds to this active offer card — picking an option (\"做 B\", \"选方案 B\", \"按推荐来\", \"第一个\"), dispatching independent items (\"都修了吧\", \"修 1 和 3\"), or declining (\"不用\", \"算了\", \"先不做\") — set kind to \"offer\" and \"offer_action\":{\"action\":\"take\"|\"dismiss\",\"offer_ids\":[\"<exact id>\"]}. For \"按推荐来\", pick the id marked recommended. For an exclusive group, pick AT MOST ONE id from that group. If the user says yes (\"要/做吧\") without naming which option in a multi-option exclusive group, set kind to \"ask\" with the options in \"options\" (marking the recommended one). For declining the whole card (\"不用\"), use {\"action\":\"dismiss\",\"offer_ids\":[]}. If unrelated, ignore the active offer card and route normally."
+                .into(),
+        );
     }
     if c.researching {
         lines.push("Steve is reading for an earlier question right now. What the user says meanwhile does not become an item unless they explicitly ask for one.".into());
@@ -1377,7 +1435,7 @@ fn route_instructions(c: &RouteCtx) -> Vec<String> {
             .map(|t| format!("  {}: {} · {} · {}", t.id, t.name, t.cat, t.description)),
     );
     head.push("goal: the task, self-contained, in the user language, written as short Markdown a person can scan: first one sentence saying what will be done and what counts as done; then only the sections that apply, each a few short bullets: **背景** (why, at most two lines), **要做**, **验收** (how to check it is done), **不做/约束**. Keep it under about 12 lines; never paste a wall of text, logs or file lists into it (the conversation keeps those). For a short ordinary message whose meaning is plain, the goal may be that one sentence. title: names the work concretely, never just “按建议” or “好的”.".into());
-    head.push("Reply with ONLY one JSON object: {\"kind\":\"answer\"|\"research\"|\"item\"|\"suggest\"|\"ask\"|\"supplement\"|\"status\"|\"config\"|\"reroute\",\"confidence\":0.0-1.0,\"signals\":[\"explicit\"|\"change\"|\"deliverable\"|\"long\"|\"question\"|\"lookup\"|\"vague\"],\"offers\":[{\"key\":\"1\",\"title\":\"\",\"goal\":\"\"}] or null,\"item\":\"<item id or null>\",\"options\":[\"\"],\"title\":\"<= 24 chars, user language\",\"goal\":\"\",\"project\":\"<project id or null>\",\"tags\":[\"<tag id>\"],\"newTags\":[{\"name\":\"\",\"cat\":\"\",\"description\":\"\"}],\"reply\":\"one short sentence in the user language, without tags\",\"why\":\"one short sentence in the user language: why this kind\"}".into());
+    head.push("Reply with ONLY one JSON object: {\"kind\":\"answer\"|\"research\"|\"item\"|\"suggest\"|\"ask\"|\"supplement\"|\"status\"|\"config\"|\"reroute\"|\"offer\",\"confidence\":0.0-1.0,\"signals\":[\"explicit\"|\"change\"|\"deliverable\"|\"long\"|\"question\"|\"lookup\"|\"vague\"],\"offers\":[{\"key\":\"1\",\"title\":\"\",\"goal\":\"\"}] or null,\"offer_action\":{\"action\":\"take\"|\"dismiss\",\"offer_ids\":[\"\"]} or null,\"item\":\"<item id or null>\",\"options\":[\"\"],\"title\":\"<= 24 chars, user language\",\"goal\":\"\",\"project\":\"<project id or null>\",\"tags\":[\"<tag id>\"],\"newTags\":[{\"name\":\"\",\"cat\":\"\",\"description\":\"\"}],\"reply\":\"one short sentence in the user language, without tags\",\"why\":\"one short sentence in the user language: why this kind\"}".into());
     head
 }
 
@@ -1406,7 +1464,7 @@ fn offer_key_str(v: &Value) -> Option<String> {
     }
 }
 
-/// An `{title, goal, bot?, node?, node_tags?, project?, deps?, key?, why?}` object as an [`Offer`];
+/// An `{title, goal, bot?, node?, node_tags?, project?, deps?, group?, recommended?, rationale?, key?, why?}` object as an [`Offer`];
 /// `None` without a title.
 pub fn offer_of(o: &Value) -> Option<Offer> {
     if !o.is_object() {
@@ -1483,6 +1541,21 @@ pub fn offer_of(o: &Value) -> Option<Offer> {
             }
         }
     }
+    let group = o
+        .get("group")
+        .and_then(offer_key_str)
+        .map(|g| js_head(&g, MAX_OFFER_GROUP_CHARS).trim().to_owned())
+        .filter(|g| !g.is_empty());
+    let recommended = o
+        .get("recommended")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let rationale = o
+        .get("rationale")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| js_head(s, MAX_OFFER_RATIONALE_CHARS).to_string());
     let why = o
         .get("why")
         .and_then(Value::as_str)
@@ -1498,6 +1571,9 @@ pub fn offer_of(o: &Value) -> Option<Offer> {
         node_tags,
         project,
         deps,
+        group,
+        recommended,
+        rationale,
         why,
     })
 }
@@ -1611,6 +1687,11 @@ fn parse_route_value(c: &RouteCtx, text: &str, r: &Value, promote: bool) -> Opti
         _ => vec![],
     };
     let offers = r.get("offers").map(offers_of).unwrap_or_default();
+    let offer_reply = if kind == "offer" {
+        Some(parse_route_offer_reply(c, r)?)
+    } else {
+        None
+    };
     let options = match r.get("options") {
         Some(Value::Array(a)) => a
             .iter()
@@ -1627,6 +1708,7 @@ fn parse_route_value(c: &RouteCtx, text: &str, r: &Value, promote: bool) -> Opti
         confidence,
         signals,
         offers,
+        offer_reply,
         item,
         options,
         title: js_head(&s_or("title"), 40).into(),
@@ -1649,6 +1731,59 @@ fn parse_route_value(c: &RouteCtx, text: &str, r: &Value, promote: bool) -> Opti
             .and_then(Value::as_bool)
             .unwrap_or(!c.pending.is_empty()),
     })
+}
+
+fn parse_route_offer_reply(c: &RouteCtx, r: &Value) -> Option<OfferReply> {
+    let active = c.active_offers.as_ref().filter(|a| !a.offers.is_empty())?;
+    let obj = r.get("offer_action")?.as_object()?;
+    let action = obj.get("action")?.as_str()?;
+    let mut resolved = Vec::new();
+    match obj.get("offer_ids") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            for entry in arr {
+                let raw = offer_key_str(entry)?;
+                let matched = active
+                    .offers
+                    .iter()
+                    .find(|o| o.id.eq_ignore_ascii_case(&raw))?;
+                if !resolved.contains(&matched.id) {
+                    resolved.push(matched.id.clone());
+                }
+            }
+        }
+        Some(_) => return None,
+    }
+    match action {
+        "take" => {
+            if resolved.is_empty() {
+                if active.offers.len() == 1 {
+                    resolved.push(active.offers[0].id.clone());
+                } else {
+                    return None;
+                }
+            }
+            let mut groups = std::collections::BTreeSet::new();
+            for id in &resolved {
+                if let Some(group) = active
+                    .offers
+                    .iter()
+                    .find(|o| &o.id == id)
+                    .and_then(|o| o.group.as_deref())
+                    && !groups.insert(group)
+                {
+                    return None;
+                }
+            }
+            Some(OfferReply::Take {
+                offer_ids: resolved,
+            })
+        }
+        "dismiss" => Some(OfferReply::Dismiss {
+            offer_ids: resolved,
+        }),
+        _ => None,
+    }
 }
 
 /// Validate and normalize the router's tags list using its original ordering rules.
@@ -1865,7 +2000,7 @@ pub fn answer_prompt(
     // the bot and the reply format are the cached head; module context and the conversation change
     with_static(
         &format!(
-            "You are {}, the user's assistant. {} {}\nAnswer in the user's language, briefly. You answer in the conversation: you don't change anything, change settings or start work from this reply, so never claim you did. Steve can change its own settings when the user says the change itself in the conversation (e.g. “把免打扰改成 22:00 – 09:00”, “停用写作 Bot”, “加一个验收 Bot”): for supported settings, it drafts a card the user applies and can undo. Workspace permissions are changed only by the workspace owner in Settings or More; they cannot be set from chat. Asked whether or how settings can be changed, say so and give an example sentence; never claim it is impossible. When the user asks for a change or reports a problem, give a concrete plan right away; never ask whether to plan here or make it an item. If the answer leads to tracked changes worth making (single task or decomposed into multiple coordinated sub-tasks), put them in \"offers\" as an array of offer objects (or leave \"offers\" null / [] when no work should be created). Each offer object accepts: title (<= 24 chars), goal (self-contained), and optional key (for sibling deps), bot, node (leave unset unless pinned), node_tags ([\"...\"]), project (set null when targeting a remote Node because Hub-local projects only run locally), deps ([\"earlier_key\"]), and why.\n{}\nReply with ONLY one JSON object: {{\"thought\":\"2-4 short sentences in the user's language: what the user is asking and how you approach the answer\",\"answer\":\"the answer itself (markdown allowed)\",\"offers\":[{{\"key\":\"1\",\"title\":\"<= 24 chars\",\"goal\":\"the work, self-contained\"}}] or null}}",
+            "You are {}, the user's assistant. {} {}\nAnswer in the user's language, briefly. You answer in the conversation: you don't change anything, change settings or start work from this reply, so never claim you did. Steve can change its own settings when the user says the change itself in the conversation (e.g. “把免打扰改成 22:00 – 09:00”, “停用写作 Bot”, “加一个验收 Bot”): for supported settings, it drafts a card the user applies and can undo. Workspace permissions are changed only by the workspace owner in Settings or More; they cannot be set from chat. Asked whether or how settings can be changed, say so and give an example sentence; never claim it is impossible. When the user asks for a change or reports a problem, give a concrete plan right away; never ask whether to plan here or make it an item. If the answer leads to tracked changes worth making (single task, decomposed into multiple coordinated sub-tasks, or mutually exclusive alternative plans), put them in \"offers\" as an array of offer objects (or leave \"offers\" null / [] when no work should be created). Each offer object accepts: title (<= 24 chars), goal (self-contained), and optional key (for sibling deps or short option keys like \"A\"/\"B\"), bot, node (leave unset unless pinned), node_tags ([\"...\"]), project (set null when targeting a remote Node because Hub-local projects only run locally), deps ([\"earlier_key\"]), group (shared string when options are mutually exclusive alternatives to pick one from), recommended (true on at most one option in a group), rationale (one short trade-off/recommendation sentence), and why.\n{}\nReply with ONLY one JSON object: {{\"thought\":\"2-4 short sentences in the user's language: what the user is asking and how you approach the answer\",\"answer\":\"the answer itself (markdown allowed)\",\"offers\":[{{\"key\":\"1\",\"title\":\"<= 24 chars\",\"goal\":\"the work, self-contained\"}}] or null}}",
             main.name,
             main.persona,
             main.rules,
@@ -1876,6 +2011,114 @@ pub fn answer_prompt(
             files.note
         ),
     )
+}
+
+/// Input from a delivered item flow-back for Steve's standard "answer -> offer" extraction.
+pub struct DeliveryOfferInput<'a> {
+    pub item_id: &'a str,
+    pub item_title: &'a str,
+    pub item_goal: &'a str,
+    pub summary: &'a str,
+    pub outputs: &'a [crate::runtime::Output],
+    pub checks: &'a [crate::runtime::Check],
+    pub project: Option<&'a str>,
+}
+
+/// Prompt for extracting optional follow-up [`Offer`] cards from a delivered item's flow-back.
+pub fn delivery_offers_prompt(input: &DeliveryOfferInput<'_>) -> String {
+    let head = concat!(
+        "You are Steve, the user's assistant. An item has just delivered its result back into the conversation. Treat the delivered content like a research/answer outcome and extract follow-up work into \"offers\" ONLY if there is concrete, actionable follow-up work the user should decide whether to start next (for example: implementing a delivered design/report/plan, fixing actionable issues found in a review, or executing recommended follow-up changes).\n",
+        "Rules:\n",
+        "- Judge purely from the delivery content, outputs, and checks — never assume based on labels or item categories.\n",
+        "- Return {\"offers\":[]} when no actionable follow-up remains: e.g. code/fix is already implemented and PR is merged/ready, a pure operational task finished cleanly, or a failed PR review is already handled by an automated PR review/rework loop.\n",
+        "- If the delivery proposes 2 or more mutually exclusive alternative plans/approaches, emit one offer per option with short \"key\" (\"A\", \"B\", ...), the SAME \"group\" identifier (e.g. \"plan\"), \"recommended\": true on the single recommended option (when one is recommended), and a concise \"rationale\" explaining its trade-offs and recommendation.\n",
+        "- If the delivery identifies multiple independent actionable items (e.g. several fixable issues from a review), emit one offer per actionable item with NO \"group\" field (use \"deps\" only when strictly ordered).\n",
+        "- If the delivery leads to one clear follow-up implementation, emit 1 offer with NO \"group\".\n",
+        "- Each offer's \"title\" must be <= 24 chars in the user's language; \"goal\" must be self-contained, reference the source item id (e.g. ",
+        "ST-N), and summarize what to implement or fix without pasting walls of text.\n",
+        "Reply with ONLY one JSON object: {\"offers\":[{\"key\":\"...\",\"title\":\"...\",\"goal\":\"...\",\"group\":\"...\",\"recommended\":false,\"rationale\":\"...\"}] or []}"
+    );
+    let mut lines = vec![
+        format!(
+            "Delivered item: {} — {}",
+            input.item_id,
+            input.item_title.trim()
+        ),
+        format!("Original goal: {}", js_head(input.item_goal.trim(), 1500)),
+        format!("Delivery summary:\n{}", js_head(input.summary.trim(), 6000)),
+    ];
+    if let Some(project) = input.project.filter(|p| !p.trim().is_empty()) {
+        lines.push(format!("Item project: {project}"));
+    }
+    if !input.outputs.is_empty() {
+        let out_lines: Vec<String> = input
+            .outputs
+            .iter()
+            .take(12)
+            .map(|o| {
+                let loc = o
+                    .location
+                    .as_deref()
+                    .map(|l| format!(" @ {l}"))
+                    .unwrap_or_default();
+                let role = o
+                    .role
+                    .as_deref()
+                    .map(|r| format!(" [{r}]"))
+                    .unwrap_or_default();
+                format!("  - {} · {}{}{}", o.kind, o.title, loc, role)
+            })
+            .collect();
+        lines.push(format!("Delivered outputs:\n{}", out_lines.join("\n")));
+    }
+    if !input.checks.is_empty() {
+        let chk_lines: Vec<String> = input
+            .checks
+            .iter()
+            .take(12)
+            .map(|c| {
+                format!(
+                    "  - {} (passed={}, scope={}, operated={})",
+                    c.name,
+                    c.passed,
+                    c.effective_scope(),
+                    c.operated
+                )
+            })
+            .collect();
+        lines.push(format!("Reported checks:\n{}", chk_lines.join("\n")));
+    }
+    with_static(head, &lines.join("\n"))
+}
+
+/// Parse follow-up [`Offer`]s from `delivery_offers` model output.
+pub fn parse_delivery_offers(raw: &str) -> Vec<Offer> {
+    if let Ok(Some(val)) = first_json(raw) {
+        if let Some(offers) = val.get("offers") {
+            return offers_of(offers);
+        }
+        if val.is_object() && val.get("title").is_some() {
+            return offers_of(&val);
+        }
+    }
+    split_offers(raw).1
+}
+
+/// Extract optional follow-up [`Offer`]s from a delivered item's flow-back.
+pub async fn delivery_offers(
+    gw: &dyn ModelGateway,
+    input: &DeliveryOfferInput<'_>,
+) -> Result<Vec<Offer>> {
+    let prompt = delivery_offers_prompt(input);
+    let printed = gw
+        .call(
+            &prompt,
+            Tier::Smart,
+            DELIVERY_OFFER_TIMEOUT,
+            &ThinkTools::None,
+        )
+        .await?;
+    Ok(parse_delivery_offers(&printed.text))
 }
 
 /// A direct answer, with a short account of how Steve got there (shown folded above the answer).
@@ -2814,16 +3057,172 @@ mod tests {
         .unwrap();
         assert_eq!(r.options, vec!["对话页", "事项页", "设置页"]);
         for k in KINDS {
-            assert!(
-                parse_route(
-                    &c,
-                    "x",
-                    &format!(r#"{{"kind":"{k}","item":"ST-3"}}"#),
-                    false
+            if k == "offer" {
+                let mut oc = c.clone();
+                oc.active_offers = Some(ActiveOfferContext {
+                    message_id: "m_1".into(),
+                    offers: vec![steve_types::ThreadOffer {
+                        id: "B".into(),
+                        title: "方案 B".into(),
+                        goal: "实现 B".into(),
+                        project: None,
+                        tags: vec![],
+                        bot: None,
+                        node: None,
+                        node_tags: vec![],
+                        deps: vec![],
+                        group: Some("plan".into()),
+                        recommended: false,
+                        rationale: None,
+                        why: None,
+                        reason: None,
+                        rejected: None,
+                        warnings: vec![],
+                        state: steve_types::OfferState::Open,
+                        item: None,
+                        folded: None,
+                    }],
+                });
+                let parsed = parse_route(
+                    &oc,
+                    "做 B",
+                    r#"{"kind":"offer","offer_action":{"action":"take","offer_ids":["b"]}}"#,
+                    false,
                 )
-                .is_some()
-            );
+                .unwrap();
+                assert_eq!(
+                    parsed.offer_reply,
+                    Some(OfferReply::Take {
+                        offer_ids: vec!["B".into()]
+                    })
+                );
+            } else {
+                assert!(
+                    parse_route(
+                        &c,
+                        "x",
+                        &format!(r#"{{"kind":"{k}","item":"ST-3"}}"#),
+                        false
+                    )
+                    .is_some()
+                );
+            }
         }
+    }
+
+    #[test]
+    fn route_offer_rejects_missing_context_and_same_group_multi_take() {
+        let mut c = ctx();
+        // Without active_offers, kind="offer" is unusable.
+        assert!(
+            parse_route(
+                &c,
+                "做 B",
+                r#"{"kind":"offer","offer_action":{"action":"take","offer_ids":["B"]}}"#,
+                false
+            )
+            .is_none()
+        );
+        let mk = |id: &str, group: Option<&str>, recommended: bool| steve_types::ThreadOffer {
+            id: id.into(),
+            title: format!("方案 {id}"),
+            goal: format!("做 {id}"),
+            project: None,
+            tags: vec![],
+            bot: None,
+            node: None,
+            node_tags: vec![],
+            deps: vec![],
+            group: group.map(String::from),
+            recommended,
+            rationale: Some("对比取舍".into()),
+            why: None,
+            reason: None,
+            rejected: None,
+            warnings: vec![],
+            state: steve_types::OfferState::Open,
+            item: None,
+            folded: None,
+        };
+        c.active_offers = Some(ActiveOfferContext {
+            message_id: "m_1".into(),
+            offers: vec![
+                mk("A", Some("plan"), true),
+                mk("B", Some("plan"), false),
+                mk("C", None, false),
+            ],
+        });
+        // Reject picking two from the same exclusive group.
+        assert!(
+            parse_route(
+                &c,
+                "A 和 B 都做",
+                r#"{"kind":"offer","offer_action":{"action":"take","offer_ids":["A","B"]}}"#,
+                false
+            )
+            .is_none()
+        );
+        // Allow picking one from the group + an independent offer.
+        let mixed = parse_route(
+            &c,
+            "选 A 和 C",
+            r#"{"kind":"offer","offer_action":{"action":"take","offer_ids":["a","c"]}}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            mixed.offer_reply,
+            Some(OfferReply::Take {
+                offer_ids: vec!["A".into(), "C".into()]
+            })
+        );
+        // Dismiss all when offer_ids is empty.
+        let dismiss = parse_route(
+            &c,
+            "不用",
+            r#"{"kind":"offer","offer_action":{"action":"dismiss","offer_ids":[]}}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            dismiss.offer_reply,
+            Some(OfferReply::Dismiss { offer_ids: vec![] })
+        );
+    }
+
+    #[test]
+    fn parse_delivery_offers_and_prompt_cover_groups_and_empty_deliveries() {
+        let prompt = delivery_offers_prompt(&DeliveryOfferInput {
+            item_id: "ST-269",
+            item_title: "方案报告",
+            item_goal: "评估两种接入方案",
+            summary: "建议优先采用方案 A。",
+            outputs: &[crate::runtime::Output {
+                kind: "report".into(),
+                title: "设计报告".into(),
+                location: Some("outputs/report.md".into()),
+                role: None,
+            }],
+            checks: &[crate::runtime::Check {
+                name: "review".into(),
+                passed: true,
+                operated: false,
+                scope: Some("unit".into()),
+            }],
+            project: Some("prj_a"),
+        });
+        assert!(prompt.contains("Delivered item: ST-269 — 方案报告"));
+        assert!(prompt.contains("outputs/report.md"));
+
+        let parsed = parse_delivery_offers(
+            r#"{"offers":[{"key":"A","title":"方案 A","goal":"实现 A","group":"plan","recommended":true,"rationale":"改动小"},{"key":"B","title":"方案 B","goal":"实现 B","group":"plan","rationale":"长期更稳"}]}"#,
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].group.as_deref(), Some("plan"));
+        assert!(parsed[0].recommended);
+        assert_eq!(parsed[0].rationale.as_deref(), Some("改动小"));
+        assert!(!parsed[1].recommended);
+        assert!(parse_delivery_offers(r#"{"offers":[]}"#).is_empty());
     }
 
     #[test]

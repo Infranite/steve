@@ -8,4 +8,4 @@ import type { PlacementRejection } from "./PlacementRejection";
 /**
  * Typed contract for one proposal inside `messages.meta.offers` on inline Steve answers.
  */
-export type ThreadOffer = { id: string, title: string, goal: string, project?: string | null, tags?: Array<string>, bot?: string | null, node?: string | null, node_tags?: Array<string>, deps?: Array<string>, why?: string | null, reason?: PlacementReason | null, rejected?: PlacementRejection | null, warnings?: Array<OfferWarning>, state: OfferState, item?: string, folded?: boolean, };
+export type ThreadOffer = { id: string, title: string, goal: string, project?: string | null, tags?: Array<string>, bot?: string | null, node?: string | null, node_tags?: Array<string>, deps?: Array<string>, group?: string | null, recommended?: boolean, rationale?: string | null, why?: string | null, reason?: PlacementReason | null, rejected?: PlacementRejection | null, warnings?: Array<OfferWarning>, state: OfferState, item?: string, folded?: boolean, };

@@ -245,6 +245,23 @@ impl Drop for Tx<'_> {
                 });
             }
         }
+        /* delivery offer extractions: run asynchronously outside the lock unless held */
+        let delivery_offer_jobs = std::mem::take(&mut self.st.delivery_offer_jobs);
+        if !delivery_offer_jobs.is_empty()
+            && !self.holding()
+            && !self.db().store().maintenance()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            for job in delivery_offer_jobs {
+                let core = self.c.clone();
+                let item_id = job.item_id.clone();
+                rt.spawn(async move {
+                    if let Err(e) = core.evaluate_delivery_offers(job).await {
+                        tracing::warn!(item = %item_id, "delivery offer extraction failed: {e}");
+                    }
+                });
+            }
+        }
         if self.st.hooks.is_empty() {
             return;
         }

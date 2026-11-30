@@ -1492,7 +1492,7 @@ impl Tx<'_> {
             "- steve_update: record a short plan first, and update it whenever your step or plan changes. Write `now` in Chinese.",
             "- steve_ask: send questions that need the owner as a decision card, not as plain text. After calling it, end your turn.",
             "- External effects: use scoped Steve tools for sends, Git host writes, payments and vault access. Do not use shell credentials as a substitute; ask the owner when there is no appropriate tool or authorization.",
-            "- steve_deliver: deliver the result and the checks you actually ran. Mark finished steps with steve_update first and list deliberately open steps in `unfinished`. Then end your turn.",
+            "- steve_deliver: deliver the result and the checks you actually ran. Mark finished steps with steve_update first and list deliberately open steps in `unfinished`. When presenting multiple plans or options, clearly state each option's trade-offs and your recommended choice. Then end your turn.",
         ].map(String::from));
         let proof = self.proof_line(item)?;
         if p.as_ref().is_some_and(|p| p.release.is_some())
@@ -3440,7 +3440,7 @@ impl Tx<'_> {
         if policy == crate::cycle::ClosePolicy::Waived
             || (policy == crate::cycle::ClosePolicy::Automatic && clean_for_auto)
         {
-            flow_quiet(
+            let flow_msg_id = flow_quiet(
                 self.db(),
                 item_id,
                 Update {
@@ -3459,7 +3459,29 @@ impl Tx<'_> {
             self.db()
                 .timeline_add(item_id, "steve", "sys", line, None)?;
             /* the request returns at once; the close waits for this very turn and anything required */
-            self.request_delivery_close(item_id, &Self::by(s), policy, true, line, None, evidence)?;
+            let updated = self.request_delivery_close(
+                item_id,
+                &Self::by(s),
+                policy,
+                true,
+                line,
+                None,
+                evidence,
+            )?;
+            if let Some(message_id) = flow_msg_id {
+                self.st
+                    .delivery_offer_jobs
+                    .push(crate::thread::flowback::DeliveryOfferJob {
+                        ws: item.workspace_id.clone(),
+                        item_id: item_id.into(),
+                        cycle: updated.cycle,
+                        delivery_revision: updated.delivery_revision,
+                        message_id,
+                        summary: summary.to_string(),
+                        outputs: outputs.to_vec(),
+                        checks: checks.to_vec(),
+                    });
+            }
             return Ok(());
         }
         if policy == crate::cycle::ClosePolicy::Automatic {
@@ -3498,7 +3520,7 @@ impl Tx<'_> {
             wait: None,
         })?;
         self.mark_deliver(&item.workspace_id, item_id, &Self::by(s), Some(&d.id)); // stats (ST3)
-        self.request_delivery_close(
+        let updated = self.request_delivery_close(
             item_id,
             &Self::by(s),
             crate::cycle::ClosePolicy::Human,
@@ -3507,7 +3529,7 @@ impl Tx<'_> {
             Some(d.id.clone()),
             evidence,
         )?;
-        flow_quiet(
+        let flow_msg_id = flow_quiet(
             self.db(),
             item_id,
             Update {
@@ -3518,6 +3540,20 @@ impl Tx<'_> {
                 ..Default::default()
             },
         );
+        if let Some(message_id) = flow_msg_id {
+            self.st
+                .delivery_offer_jobs
+                .push(crate::thread::flowback::DeliveryOfferJob {
+                    ws: item.workspace_id.clone(),
+                    item_id: item_id.into(),
+                    cycle: updated.cycle,
+                    delivery_revision: updated.delivery_revision,
+                    message_id,
+                    summary: summary.to_string(),
+                    outputs: outputs.to_vec(),
+                    checks: checks.to_vec(),
+                });
+        }
         Ok(())
     }
 

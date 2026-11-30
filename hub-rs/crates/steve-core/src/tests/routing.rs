@@ -3273,6 +3273,7 @@ async fn batch_reroute_inline_protects_delivered_items_scopes_to_card_and_rerese
             project: Some(None),
             deps: vec![],
             why: None,
+            ..Default::default()
         },
         crate::gateway::Offer {
             key: Some("b".into()),
@@ -3284,6 +3285,7 @@ async fn batch_reroute_inline_protects_delivered_items_scopes_to_card_and_rerese
             project: Some(None),
             deps: vec![],
             why: None,
+            ..Default::default()
         },
     ];
     k.core.set_researcher(fr);
@@ -3700,5 +3702,555 @@ async fn batch_offer_edge_cases_truncate_warning_partial_confirm_and_localized_e
         err_msg.text.contains("坏项目卡片") && !err_msg.text.ends_with("：project）"),
         "blocked confirm error must include localized title and reason, got: {}",
         err_msg.text
+    );
+}
+
+#[tokio::test]
+async fn delivery_report_with_exclusive_plans_proposes_once_routes_picks_and_respects_dismiss() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use steve_types::{OfferState, ThreadOffer};
+
+    let k = Kit::new();
+    k.manual_acceptance();
+    let delivery_calls = Arc::new(AtomicUsize::new(0));
+    let delivery_calls_cb = delivery_calls.clone();
+    k.gw.set(move |p, _| {
+        if p.starts_with("You are the router") {
+            let m = p
+                .lines()
+                .rfind(|l| l.starts_with("User message: "))
+                .and_then(|l| serde_json::from_str::<String>(&l["User message: ".len()..]).ok())
+                .unwrap_or_default();
+            if p.contains("Active open offer card in this conversation") {
+                if m == "做 B" {
+                    return Ok(json!({
+                        "kind": "offer",
+                        "confidence": 0.96,
+                        "offer_action": {"action": "take", "offer_ids": ["B"]},
+                        "reply": "好的，按方案 B 开工。"
+                    })
+                    .to_string());
+                }
+                if m == "按推荐来" {
+                    return Ok(json!({
+                        "kind": "offer",
+                        "confidence": 0.96,
+                        "offer_action": {"action": "take", "offer_ids": ["A"]},
+                        "reply": "好的，按推荐方案 A 开工。"
+                    })
+                    .to_string());
+                }
+                if m == "不用" {
+                    return Ok(json!({
+                        "kind": "offer",
+                        "confidence": 0.96,
+                        "offer_action": {"action": "dismiss", "offer_ids": []},
+                        "reply": "好的，已收起。"
+                    })
+                    .to_string());
+                }
+            }
+            return Ok(json!({
+                "kind": "item",
+                "confidence": 0.95,
+                "signals": ["explicit", "deliverable"],
+                "title": "缓存方案对比调研",
+                "goal": "调研两种缓存方案并给出推荐与取舍",
+                "project": null
+            })
+            .to_string());
+        }
+        if p.contains("follow-up work into \"offers\"") {
+            delivery_calls_cb.fetch_add(1, Ordering::SeqCst);
+            return Ok(json!({
+                "offers": [
+                    {
+                        "key": "A",
+                        "title": "采用方案 A",
+                        "goal": "按方案 A 接入本地缓存",
+                        "group": "plan",
+                        "recommended": true,
+                        "rationale": "改动最小、复用现有缓存（推荐）",
+                        "bot": "dev",
+                        "project": null
+                    },
+                    {
+                        "key": "B",
+                        "title": "采用方案 B",
+                        "goal": "按方案 B 搭建独立缓存层",
+                        "group": "plan",
+                        "recommended": false,
+                        "rationale": "吞吐上限更高，但引入新运维节点",
+                        "bot": "dev",
+                        "project": null
+                    }
+                ]
+            })
+            .to_string());
+        }
+        Err(msg("unexpected prompt"))
+    });
+
+    // 1. Start report item from conversation and verify Bot prompt includes option trade-off instruction.
+    let origin1 = k.core.say(WS, "帮忙对比两种缓存方案", &[]).unwrap();
+    let ms1 = settle(&k, 2).await;
+    let id1 = ms1[1].item_id.clone().expect("first report item");
+    let s1 = k.db().sessions_of_item(&id1).unwrap().pop().unwrap();
+    let prompt1 = k.rt.prompts_of(&s1.id)[0].clone();
+    assert!(
+        prompt1.contains("When presenting multiple plans or options, clearly state each option's trade-offs and your recommended choice."),
+        "Bot steve_deliver prompt must remind Bots to explain trade-offs & recommendations"
+    );
+
+    k.core
+        .tool_deliver(
+            &s1,
+            "报告对比了方案 A 与方案 B。\n\n方案 A 改动小（推荐），方案 B 长期吞吐高。",
+            &[crate::runtime::Output {
+                kind: "report".into(),
+                title: "缓存对比报告".into(),
+                location: Some("outputs/cache-report.md".into()),
+                role: None,
+            }],
+            &[],
+            &[],
+        )
+        .unwrap();
+    k.rt.end_turn(&k.core, &s1.id, "end_turn", None);
+
+    // Wait for async "answer -> offer" extraction on flow-back host.
+    let expected_key1 = format!("{id1}:1:1");
+    steve_runtime::testkit::eventually("delivery offers attach to report flow-back", || async {
+        k.db()
+            .message(&ms1[1].id)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.meta["delivery_offer_key"] == json!(expected_key1))
+    })
+    .await;
+    assert_eq!(delivery_calls.load(Ordering::SeqCst), 1);
+
+    let host1 = k.db().message(&ms1[1].id).unwrap().unwrap();
+    let offers1: Vec<ThreadOffer> = serde_json::from_value(host1.meta["offers"].clone()).unwrap();
+    assert_eq!(offers1.len(), 2);
+    assert_eq!(offers1[0].group.as_deref(), Some("plan"));
+    assert!(offers1[0].recommended);
+    assert_eq!(offers1[1].group.as_deref(), Some("plan"));
+    assert!(!offers1[1].recommended);
+
+    // Cannot dispatch both mutually exclusive options in one TakeAll.
+    let multi_err = k
+        .core
+        .offer_action(
+            WS,
+            &host1.id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "A".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "B".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(multi_err, crate::error::CoreError::Status(400, _)),
+        "TakeAll within an exclusive group must return 400, got: {multi_err:?}"
+    );
+
+    // 2. Bare "好" when a single exclusive group has multiple open plans asks which plan to implement.
+    let before_ask = k.db().messages(WS).unwrap().len();
+    k.core.say(WS, "好", &[]).unwrap();
+    let after_ask = settle(&k, before_ask + 2).await;
+    let ask_msg = after_ask.last().unwrap();
+    assert_eq!(ask_msg.meta["offer_ref"], json!(host1.id));
+    assert_eq!(
+        ask_msg.meta["ask"]["options"],
+        json!(["采用方案 A（推荐）", "采用方案 B"])
+    );
+    assert_eq!(items(&k), 1, "bare confirm must not start either option");
+
+    // 3. Conversational "做 B" routes via kind="offer", starts Plan B, auto-dismisses A, keeps parent card intact.
+    let before_b = after_ask.len();
+    k.core.say(WS, "做 B", &[]).unwrap();
+    let after_b = settle(&k, before_b + 2).await;
+    assert_eq!(items(&k), 2);
+    let host1_after = k.db().message(&host1.id).unwrap().unwrap();
+    let offers1_after: Vec<ThreadOffer> =
+        serde_json::from_value(host1_after.meta["offers"].clone()).unwrap();
+    let offer_a = offers1_after.iter().find(|o| o.id == "A").unwrap();
+    let offer_b = offers1_after.iter().find(|o| o.id == "B").unwrap();
+    assert_eq!(offer_a.state, OfferState::Dismissed);
+    assert_eq!(offer_b.state, OfferState::Taken);
+    let child_b_id = offer_b.item.clone().expect("Plan B item id");
+    assert_eq!(host1_after.meta["card"]["item"], json!(id1));
+    assert!(
+        host1_after.meta.get("promoted").is_none(),
+        "flow-back host must stay owned by parent item, never overwritten by promoted child"
+    );
+    let origin1_receipt = route_log(&k, &origin1);
+    assert_eq!(
+        origin1_receipt.item_id.as_deref(),
+        Some(id1.as_str()),
+        "parent item receipt must stay untouched"
+    );
+    assert_ne!(child_b_id, id1);
+    assert!(
+        after_b
+            .iter()
+            .any(|m| m.item_id.as_deref() == Some(child_b_id.as_str()))
+    );
+
+    // 4. Conversational "按推荐来" on a second exclusive report picks the recommended option (A) and auto-dismisses B.
+    let before_r2 = after_b.len();
+    k.core.say(WS, "再对比两个索引方案", &[]).unwrap();
+    let ms2 = settle(&k, before_r2 + 2).await;
+    let id2 = ms2.last().unwrap().item_id.clone().expect("report 2 item");
+    let s2 = k.db().sessions_of_item(&id2).unwrap().pop().unwrap();
+    let expected_key2 = format!("{id2}:1:1");
+    k.core
+        .tool_deliver(&s2, "建议方案 A（推荐）或方案 B。", &[], &[], &[])
+        .unwrap();
+    k.rt.end_turn(&k.core, &s2.id, "end_turn", None);
+    let host2_id = ms2.last().unwrap().id.clone();
+    steve_runtime::testkit::eventually("report 2 delivery offers attached", || async {
+        k.db()
+            .message(&host2_id)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.meta["delivery_offer_key"] == json!(expected_key2))
+    })
+    .await;
+
+    let before_rec = k.db().messages(WS).unwrap().len();
+    k.core.say(WS, "按推荐来", &[]).unwrap();
+    let _after_rec = settle(&k, before_rec + 2).await;
+    let host2_after = k.db().message(&host2_id).unwrap().unwrap();
+    let offers2_after: Vec<ThreadOffer> =
+        serde_json::from_value(host2_after.meta["offers"].clone()).unwrap();
+    assert_eq!(
+        offers2_after.iter().find(|o| o.id == "A").unwrap().state,
+        OfferState::Taken
+    );
+    assert_eq!(
+        offers2_after.iter().find(|o| o.id == "B").unwrap().state,
+        OfferState::Dismissed
+    );
+
+    // 5. User says "不用" -> dismisses permanently, survives done transition & repeated extraction with 0 extra calls.
+    let before_r3 = k.db().messages(WS).unwrap().len();
+    k.core.say(WS, "对比第三组设计方案", &[]).unwrap();
+    let ms3 = settle(&k, before_r3 + 2).await;
+    let id3 = ms3.last().unwrap().item_id.clone().expect("report 3 item");
+    let s3 = k.db().sessions_of_item(&id3).unwrap().pop().unwrap();
+    let expected_key3 = format!("{id3}:1:1");
+    k.core
+        .tool_deliver(&s3, "提供方案 A 与方案 B 备选。", &[], &[], &[])
+        .unwrap();
+    k.rt.end_turn(&k.core, &s3.id, "end_turn", None);
+    let host3_id = ms3.last().unwrap().id.clone();
+    steve_runtime::testkit::eventually("report 3 delivery offers attached", || async {
+        k.db()
+            .message(&host3_id)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.meta["delivery_offer_key"] == json!(expected_key3))
+    })
+    .await;
+
+    let items_before_dismiss = items(&k);
+    let before_no = k.db().messages(WS).unwrap().len();
+    let dismiss_origin = k.core.say(WS, "不用", &[]).unwrap();
+    let after_no = settle(&k, before_no + 2).await;
+    assert_eq!(items(&k), items_before_dismiss);
+    assert_eq!(
+        route_log(&k, &dismiss_origin).route_outcome.as_deref(),
+        Some("offer_dismissed")
+    );
+    assert!(after_no.last().unwrap().text.contains("收起"));
+
+    // Accept the report delivery (transitions card state -> done) and verify offers stay dismissed.
+    let host3_dismissed = k.db().message(&host3_id).unwrap().unwrap();
+    let dec3 = host3_dismissed.meta["card"]["decision"]
+        .as_str()
+        .expect("accept decision")
+        .to_string();
+    k.core.resolve(&dec3, "pass", "", "me").unwrap();
+
+    let calls_before_recheck = delivery_calls.load(Ordering::SeqCst);
+    let item3 = k.db().item(&id3).unwrap().unwrap();
+    let repeated = k
+        .core
+        .evaluate_delivery_offers(crate::thread::flowback::DeliveryOfferJob {
+            ws: WS.into(),
+            item_id: id3.clone(),
+            cycle: item3.cycle,
+            delivery_revision: item3.delivery_revision,
+            message_id: host3_id.clone(),
+            summary: "提供方案 A 与方案 B 备选。".into(),
+            outputs: vec![],
+            checks: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(repeated.is_empty());
+    assert_eq!(
+        delivery_calls.load(Ordering::SeqCst),
+        calls_before_recheck,
+        "idempotency guard must skip model calls for already-processed (item, cycle, delivery_revision)"
+    );
+    let host3_final = k.db().message(&host3_id).unwrap().unwrap();
+    assert_eq!(host3_final.meta["card"]["state"], "done");
+    let offers3_final: Vec<ThreadOffer> =
+        serde_json::from_value(host3_final.meta["offers"].clone()).unwrap();
+    assert!(
+        offers3_final
+            .iter()
+            .all(|o| o.state == OfferState::Dismissed)
+    );
+}
+
+#[tokio::test]
+async fn delivery_review_issues_and_merged_pr_and_group_normalization() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use steve_types::{OfferState, OfferWarning, ThreadOffer};
+
+    let k = Kit::new();
+    let delivery_calls = Arc::new(AtomicUsize::new(0));
+    let delivery_calls_cb = delivery_calls.clone();
+    k.gw.set(move |p, _| {
+        if p.starts_with("You are the router") {
+            let m = p
+                .lines()
+                .rfind(|l| l.starts_with("User message: "))
+                .and_then(|l| serde_json::from_str::<String>(&l["User message: ".len()..]).ok())
+                .unwrap_or_default();
+            let title = if m.contains("评审") {
+                "评审支付模块改动"
+            } else {
+                "修复登录崩溃并合入"
+            };
+            return Ok(json!({
+                "kind": "item",
+                "confidence": 0.95,
+                "signals": ["explicit", "deliverable"],
+                "title": title,
+                "goal": m,
+                "project": null
+            })
+            .to_string());
+        }
+        if p.contains("follow-up work into \"offers\"") {
+            let n = delivery_calls_cb.fetch_add(1, Ordering::SeqCst);
+            if p.contains("发现 3 处可修问题") {
+                return Ok(json!({
+                    "offers": [
+                        {"key": "f1", "title": "补全幂等校验", "goal": "给支付接口补全幂等键检查", "bot": "dev", "project": null},
+                        {"key": "f2", "title": "超时释放锁", "goal": "异常退出时释放分布式锁", "bot": "dev", "project": null},
+                        {"key": "f3", "title": "透传错误码", "goal": "透传网关原始错误码", "bot": "dev", "project": null}
+                    ]
+                })
+                .to_string());
+            }
+            if n >= 1 && p.contains("PR #401 已合入") {
+                return Ok(json!({"offers": []}).to_string());
+            }
+            return Ok(json!({"offers": []}).to_string());
+        }
+        Err(msg("unexpected prompt"))
+    });
+
+    // 1. Review report with 3 fixable issues -> 3 independent offers (no exclusive group), all takeable via TakeAll.
+    k.core.say(WS, "帮我评审支付模块改动", &[]).unwrap();
+    let ms1 = settle(&k, 2).await;
+    let rev_item = ms1[1].item_id.clone().expect("review item");
+    let rev_sess = k.db().sessions_of_item(&rev_item).unwrap().pop().unwrap();
+    k.core
+        .tool_deliver(
+            &rev_sess,
+            "评审完成，发现 3 处可修问题：幂等校验缺失、锁超时未释放、错误码吞掉。",
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+    k.rt.end_turn(&k.core, &rev_sess.id, "end_turn", None);
+    let rev_key = format!("{rev_item}:1:1");
+    steve_runtime::testkit::eventually("3 independent review offers attached", || async {
+        k.db()
+            .message(&ms1[1].id)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.meta["delivery_offer_key"] == json!(rev_key))
+    })
+    .await;
+    let rev_host = k.db().message(&ms1[1].id).unwrap().unwrap();
+    let rev_offers: Vec<ThreadOffer> =
+        serde_json::from_value(rev_host.meta["offers"].clone()).unwrap();
+    assert_eq!(rev_offers.len(), 3);
+    assert!(
+        rev_offers
+            .iter()
+            .all(|o| o.group.is_none() && !o.recommended)
+    );
+    let taken_all = k
+        .core
+        .offer_action(
+            WS,
+            &rev_host.id,
+            crate::thread::OfferAction::TakeAll { items: vec![] },
+            None,
+        )
+        .unwrap();
+    assert_eq!(taken_all.items.len(), 3);
+
+    // 2. Merged PR pure code delivery -> no follow-up offers attached.
+    let before_code = k.db().messages(WS).unwrap().len();
+    k.core.say(WS, "修一下登录崩溃并合入", &[]).unwrap();
+    let ms2 = settle(&k, before_code + 2).await;
+    let code_host_id = ms2.last().unwrap().id.clone();
+    let code_item = ms2.last().unwrap().item_id.clone().expect("code item");
+    let code_sess = k.db().sessions_of_item(&code_item).unwrap().pop().unwrap();
+    k.core
+        .tool_deliver(
+            &code_sess,
+            "已完成登录空指针修复，PR #401 已合入 main，CI 全绿。",
+            &[],
+            &[crate::runtime::Check {
+                name: "CI gate".into(),
+                passed: true,
+                operated: false,
+                scope: Some("unit".into()),
+            }],
+            &[],
+        )
+        .unwrap();
+    k.rt.end_turn(&k.core, &code_sess.id, "end_turn", None);
+    let code_key = format!("{code_item}:1:1");
+    steve_runtime::testkit::eventually(
+        "merged PR delivery stamps offer key without offers",
+        || async {
+            k.db()
+                .message(&code_host_id)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.meta["delivery_offer_key"] == json!(code_key))
+        },
+    )
+    .await;
+    let code_host = k.db().message(&code_host_id).unwrap().unwrap();
+    assert!(
+        code_host.meta.get("offers").is_none(),
+        "merged PR pure code delivery must not generate offer cards: {:?}",
+        code_host.meta
+    );
+
+    // 3. Normalization rules: singleton group cleared, duplicate recommended keeps first,
+    // intra-group deps stripped with warning, and mixed group + independent item executes cleanly.
+    let raw = vec![
+        crate::gateway::Offer {
+            key: Some("A".into()),
+            title: "互斥 A".into(),
+            goal: "做 A".into(),
+            bot: Some("dev".into()),
+            project: Some(None),
+            group: Some("g1".into()),
+            recommended: true,
+            ..Default::default()
+        },
+        crate::gateway::Offer {
+            key: Some("B".into()),
+            title: "互斥 B".into(),
+            goal: "做 B".into(),
+            bot: Some("dev".into()),
+            project: Some(None),
+            group: Some("g1".into()),
+            recommended: true,
+            deps: vec!["A".into()],
+            ..Default::default()
+        },
+        crate::gateway::Offer {
+            key: Some("C".into()),
+            title: "单成员分组清空".into(),
+            goal: "做 C".into(),
+            bot: Some("dev".into()),
+            project: Some(None),
+            group: Some("solo".into()),
+            recommended: true,
+            ..Default::default()
+        },
+    ];
+    let normalized_val = k.core.offers_meta(WS, &raw, None, &[]).unwrap();
+    let norm: Vec<ThreadOffer> = serde_json::from_value(normalized_val).unwrap();
+    assert_eq!(norm[0].group.as_deref(), Some("g1"));
+    assert!(norm[0].recommended);
+    assert_eq!(norm[1].group.as_deref(), Some("g1"));
+    assert!(
+        !norm[1].recommended,
+        "only the first recommended option in an exclusive group stays recommended"
+    );
+    assert!(norm[1].deps.is_empty());
+    assert!(
+        norm[1]
+            .warnings
+            .contains(&OfferWarning::ExclusiveGroupDep { dep: "A".into() })
+    );
+    assert!(
+        norm[2].group.is_none() && !norm[2].recommended,
+        "singleton group (<2 offers) must normalize back to independent offer"
+    );
+
+    let msg_id = k
+        .db()
+        .message_add_in(
+            WS,
+            "steve",
+            "steve",
+            "混合方案测试",
+            None,
+            &json!({"offers": serde_json::to_value(&norm).unwrap()}),
+        )
+        .unwrap();
+    let mixed_take = k
+        .core
+        .offer_action(
+            WS,
+            &msg_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "B".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "C".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(mixed_take.items.len(), 2);
+    let after_mixed: Vec<ThreadOffer> =
+        serde_json::from_value(k.db().message(&msg_id).unwrap().unwrap().meta["offers"].clone())
+            .unwrap();
+    assert_eq!(
+        after_mixed.iter().find(|o| o.id == "A").unwrap().state,
+        OfferState::Dismissed
+    );
+    assert_eq!(
+        after_mixed.iter().find(|o| o.id == "B").unwrap().state,
+        OfferState::Taken
+    );
+    assert_eq!(
+        after_mixed.iter().find(|o| o.id == "C").unwrap().state,
+        OfferState::Taken
     );
 }

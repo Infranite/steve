@@ -3,12 +3,12 @@
 
 use super::decide::{self, DecideCtx};
 use super::handoff;
-use super::offer::{OfferAction, OfferOverride, ThreadItem, confirms};
+use super::offer::{OfferAction, OfferBatchItem, OfferOverride, ThreadItem, confirms};
 use super::research::SYSTEM;
 use super::{AT, Conv, SayTo, Steps, Stop, lock, route_step};
 use crate::Core;
 use crate::error::{CoreError, Result};
-use crate::gateway::{Offer, Route, Said};
+use crate::gateway::{ActiveOfferContext, Offer, OfferReply, Route, Said};
 use crate::repo::FileRef;
 use crate::util::{js_head, now};
 use regex::Regex;
@@ -582,11 +582,23 @@ impl Core {
             return Ok(());
         }
 
+        let confirm_offer_msg = self.open_offer_for_confirm(ws, mid, to.reply_to.as_deref())?;
+        let active_offer_msg = self.active_open_offer(ws, mid, to.reply_to.as_deref())?;
+
         // 2. Fixed rule: explicit SayTo (focus bar or quoting an item's message) in MAIN (0 model calls).
-        let target = match (&to.item, &to.reply_to) {
-            (Some(i), _) => Some(i.clone()),
-            (None, Some(r)) => db.message(r)?.and_then(|m| m.item_id),
-            _ => None,
+        let skip_say_to_for_offer = to.item.is_none()
+            && to
+                .reply_to
+                .as_deref()
+                .is_some_and(|rid| active_offer_msg.as_ref().is_some_and(|m| m.id == rid));
+        let target = if skip_say_to_for_offer {
+            None
+        } else {
+            match (&to.item, &to.reply_to) {
+                (Some(i), _) => Some(i.clone()),
+                (None, Some(r)) => db.message(r)?.and_then(|m| m.item_id),
+                _ => None,
+            }
         };
         if let Some(id) = target.filter(|_| !guest)
             && db
@@ -717,14 +729,46 @@ impl Core {
 
         // 4. Short confirmation of an open offer ("好，改吧") -> 0 router calls!
         if confirms(text)
-            && let Some(offer_msg) = self.open_offer_before(ws, mid)?
+            && let Some(offer_msg) = confirm_offer_msg.as_ref()
         {
             let open_offers = super::offer::open_offers_of(&offer_msg.meta);
             if open_offers.len() > 1 {
-                let reply_text = steve_i18n::t!(
-                    "core.thread.offer_confirm_multiple",
-                    count = open_offers.len()
-                );
+                let first_group = open_offers.first().and_then(|o| o.group.as_deref());
+                let all_same_group = first_group.is_some_and(|g| {
+                    !g.is_empty() && open_offers.iter().all(|o| o.group.as_deref() == Some(g))
+                });
+                let (reply_text, meta) = if all_same_group {
+                    let options: Vec<String> = open_offers
+                        .iter()
+                        .map(|o| {
+                            if o.recommended {
+                                steve_i18n::t!(
+                                    "core.thread.offer_option_recommended",
+                                    title = o.title
+                                )
+                            } else {
+                                o.title.clone()
+                            }
+                        })
+                        .collect();
+                    (
+                        steve_i18n::t!("core.thread.offer_confirm_exclusive"),
+                        json!({
+                            "origin": mid,
+                            "reply_to": offer_msg.id,
+                            "offer_ref": offer_msg.id,
+                            "ask": {"options": options},
+                        }),
+                    )
+                } else {
+                    (
+                        steve_i18n::t!(
+                            "core.thread.offer_confirm_multiple",
+                            count = open_offers.len()
+                        ),
+                        json!({"origin": mid, "reply_to": offer_msg.id, "offer_ref": offer_msg.id}),
+                    )
+                };
                 let confirm_info = RouteInfo {
                     kind: "answer".into(),
                     model_kind: "answer".into(),
@@ -739,7 +783,7 @@ impl Core {
                     "answered",
                     Some(&reply_text),
                     None,
-                    json!({"origin": mid, "reply_to": offer_msg.id}),
+                    meta,
                     &confirm_info,
                     None,
                     None,
@@ -750,7 +794,7 @@ impl Core {
                 return Ok(());
             }
             let target_offer_id = open_offers.into_iter().next().map(|o| o.id);
-            let h = self.offer_action_as(
+            let h = self.offer_action_as_with_source(
                 ws,
                 &offer_msg.id,
                 OfferAction::TakeOne {
@@ -759,6 +803,7 @@ impl Core {
                 },
                 conv.start,
                 user,
+                "chat",
             )?;
             let (outcome, dispatch) = match h.dispatch_ref_id.as_deref() {
                 Some(id) => ("handed_off", ReceiptDispatch::Dispatched(id)),
@@ -878,7 +923,7 @@ impl Core {
                 Route::deterministic("research", text, None, "初次见面，没有问路由"),
                 "meet",
             ))
-        } else if decide::obvious_reply(text, !files.is_empty()) {
+        } else if decide::obvious_reply(text, !files.is_empty()) && active_offer_msg.is_none() {
             Some((
                 Route::deterministic("answer", text, None, "简短寒暄或致谢，直接回复"),
                 "obvious",
@@ -916,10 +961,17 @@ impl Core {
                     self.phase(ws, "route");
                 }
                 let routed = super::routed_text(text, &files);
+                let active_offers = active_offer_msg
+                    .as_ref()
+                    .map(|m| ActiveOfferContext {
+                        message_id: m.id.clone(),
+                        offers: super::offer::open_offers_of(&m.meta),
+                    })
+                    .filter(|c| !c.offers.is_empty());
                 let mut unusable_retries = 0u32;
                 let r = loop {
                     let attempt = tokio::select! {
-                        res = self.route_in(ws, &routed, &history, false, guest) => RouteAttempt::Routed(res),
+                        res = self.route_in_with_offers(ws, &routed, &history, false, guest, active_offers.clone()) => RouteAttempt::Routed(res),
                         _ = stop.stopped() => RouteAttempt::Stopped,
                     };
                     if stop.is_stopped() {
@@ -1037,11 +1089,16 @@ impl Core {
                 } else {
                     r.reply.trim().to_string()
                 };
-                let meta = json!({
+                let mut meta = json!({
                     "origin": mid,
                     "ask": {"options": r.options},
                     "steps": lock(steps).json(now() - t0),
                 });
+                if let Some(ref om) = active_offer_msg
+                    && let Some(obj) = meta.as_object_mut()
+                {
+                    obj.insert("offer_ref".into(), json!(om.id));
+                }
                 self.commit_simple(
                     task,
                     lease,
@@ -1141,6 +1198,17 @@ impl Core {
                 )?;
                 Ok(())
             }
+            "offer" => self.execute_offer_reply(
+                task,
+                lease,
+                conv,
+                user,
+                &r,
+                active_offer_msg.as_ref(),
+                &info,
+                steps,
+                t0,
+            ),
             "reroute" => {
                 self.execute_spoken_reroute(task, lease, text, &r, user, &info, steps, t0)
                     .await
@@ -1608,6 +1676,216 @@ impl Core {
             None,
         )?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_offer_reply(
+        &self,
+        task: &ThreadTask,
+        lease: &str,
+        conv: &Conv,
+        user: Option<&str>,
+        r: &Route,
+        offer_msg: Option<&crate::repo::Message>,
+        info: &RouteInfo,
+        steps: &Mutex<Steps>,
+        t0: i64,
+    ) -> Result<()> {
+        let ws = &task.workspace_id;
+        let mid = &task.origin_message_id;
+        let reply_hint = || {
+            let trimmed = r.reply.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let format_offer_err = |e: &CoreError| match e {
+            CoreError::Status(_, msg) => msg.clone(),
+            other => format_thread_error(other),
+        };
+        let (Some(offer_msg), Some(offer_reply)) = (offer_msg, r.offer_reply.as_ref()) else {
+            let fallback = reply_hint().unwrap_or_else(|| steve_i18n::t!("core.message.no_offer"));
+            let meta = json!({"origin": mid, "steps": lock(steps).json(now() - t0)});
+            self.commit_simple(
+                task,
+                lease,
+                false,
+                "answered",
+                Some(&fallback),
+                None,
+                meta,
+                info,
+                None,
+                None,
+                ReceiptDispatch::NoDispatch,
+                None,
+                None,
+            )?;
+            return Ok(());
+        };
+        match offer_reply {
+            OfferReply::Dismiss { offer_ids } => {
+                match self.offer_action_as_with_source(
+                    ws,
+                    &offer_msg.id,
+                    OfferAction::Dismiss {
+                        offer_ids: offer_ids.clone(),
+                    },
+                    conv.start,
+                    user,
+                    "chat",
+                ) {
+                    Ok(_) => {
+                        let text = reply_hint()
+                            .unwrap_or_else(|| steve_i18n::t!("core.thread.offer_dismissed_reply"));
+                        let meta = json!({
+                            "origin": mid,
+                            "reply_to": offer_msg.id,
+                            "steps": lock(steps).json(now() - t0),
+                        });
+                        self.commit_simple(
+                            task,
+                            lease,
+                            false,
+                            "answered",
+                            Some(&text),
+                            None,
+                            meta,
+                            info,
+                            Some("offer_dismissed"),
+                            None,
+                            ReceiptDispatch::NoDispatch,
+                            None,
+                            None,
+                        )?;
+                    }
+                    Err(ref e @ (CoreError::OfferPlacement { .. } | CoreError::Status(400, _))) => {
+                        let text = format_offer_err(e);
+                        let meta = json!({
+                            "origin": mid,
+                            "reply_to": offer_msg.id,
+                            "steps": lock(steps).json(now() - t0),
+                        });
+                        self.commit_simple(
+                            task,
+                            lease,
+                            false,
+                            "answered",
+                            Some(&text),
+                            None,
+                            meta,
+                            info,
+                            None,
+                            None,
+                            ReceiptDispatch::NoDispatch,
+                            None,
+                            None,
+                        )?;
+                    }
+                    Err(e) => return Err(e),
+                }
+                Ok(())
+            }
+            OfferReply::Take { offer_ids } => {
+                let action = match offer_ids.as_slice() {
+                    [] => OfferAction::TakeOne {
+                        offer_id: None,
+                        overrides: OfferOverride::default(),
+                    },
+                    [id] => OfferAction::TakeOne {
+                        offer_id: Some(id.clone()),
+                        overrides: OfferOverride::default(),
+                    },
+                    ids => OfferAction::TakeAll {
+                        items: ids
+                            .iter()
+                            .map(|id| OfferBatchItem {
+                                offer_id: id.clone(),
+                                overrides: OfferOverride::default(),
+                            })
+                            .collect(),
+                    },
+                };
+                match self.offer_action_as_with_source(
+                    ws,
+                    &offer_msg.id,
+                    action,
+                    conv.start,
+                    user,
+                    "chat",
+                ) {
+                    Ok(h) => {
+                        let (outcome, dispatch) = match h.dispatch_ref_id.as_deref() {
+                            Some(id) => ("handed_off", ReceiptDispatch::Dispatched(id)),
+                            None => ("answered", ReceiptDispatch::NoDispatch),
+                        };
+                        let _ = self.store().store().write(|w| {
+                            thread::commit_reply(
+                                w,
+                                &CommitReplyInput {
+                                    task_id: &task.id,
+                                    lease_token: lease,
+                                    expected_generation: task.generation,
+                                    allow_cancelled_stop: false,
+                                    outcome,
+                                    reply_text: None,
+                                    existing_reply_id: (!h.message_id.is_empty())
+                                        .then_some(h.message_id.as_str()),
+                                    reply_item_id: None,
+                                    reply_meta: &Value::Null,
+                                    error_code: None,
+                                    route_kind: &info.kind,
+                                    model_kind: &info.model_kind,
+                                    route_guard: info.guard.as_deref(),
+                                    route_model: info.model.as_deref(),
+                                    route_confidence: info.confidence,
+                                    route_signals: &info.signals,
+                                    route_ms: info.ms,
+                                    route_outcome: Some("offer_taken"),
+                                    item_id: h.item.as_ref().map(|i| i.id.as_str()),
+                                    dispatch,
+                                    delivery_ref_id: None,
+                                    model_call_id: None,
+                                    user_id: task.user_id.as_deref(),
+                                    project_id: task.project_id.as_deref(),
+                                    answer_model: None,
+                                    harness: None,
+                                    harness_session: None,
+                                    tools: 0,
+                                    turns: 0,
+                                    first_text_ms: None,
+                                    error_detail: None,
+                                    record_attention_commit: false,
+                                },
+                            )
+                        })?;
+                    }
+                    Err(ref e @ (CoreError::OfferPlacement { .. } | CoreError::Status(400, _))) => {
+                        let text = format_offer_err(e);
+                        let meta = json!({
+                            "origin": mid,
+                            "reply_to": offer_msg.id,
+                            "steps": lock(steps).json(now() - t0),
+                        });
+                        self.commit_simple(
+                            task,
+                            lease,
+                            false,
+                            "answered",
+                            Some(&text),
+                            None,
+                            meta,
+                            info,
+                            None,
+                            None,
+                            ReceiptDispatch::NoDispatch,
+                            None,
+                            None,
+                        )?;
+                    }
+                    Err(e) => return Err(e),
+                }
+                Ok(())
+            }
+        }
     }
 }
 
