@@ -26,7 +26,7 @@ pub const REFUSED: &str = "This tool is not available in a read-only research ru
 /// Maximum recent completed or failed items reported per Bot by `steve_bots_list`.
 const MAX_RECENT_ITEMS_PER_BOT: usize = 5;
 /// Maximum age for Node vitals snapshots reported by `steve_nodes_list`.
-const NODE_VITALS_MAX_AGE_MS: i64 = 5 * 60 * 1000;
+pub(crate) const NODE_VITALS_MAX_AGE_MS: i64 = 5 * 60 * 1000;
 
 /// Live Hub facts read by `steve_nodes_list` (no extra store queries or network probes).
 #[derive(Clone)]

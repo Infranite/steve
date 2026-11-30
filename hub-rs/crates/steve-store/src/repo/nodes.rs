@@ -802,52 +802,75 @@ pub fn set_tags(tx: &mut W<'_>, node_id: &str, tags: &[String]) -> Result<Vec<St
     Ok(kept)
 }
 
-/// The Nodes that carry `tag`.
-pub(crate) fn with_tag_on(c: &Connection, tag: &str) -> Result<Vec<String>> {
-    let mut st = c.prepare("SELECT node_id FROM node_tags WHERE tag = ? ORDER BY node_id")?;
+/// All Node tags `item_id` requires (sorted, deduplicated).
+pub(crate) fn item_tags_on(c: &Connection, item_id: &str) -> Result<Vec<String>> {
+    let mut st = c.prepare("SELECT tag FROM item_node_tags WHERE item_id = ? ORDER BY tag")?;
     let v = st
-        .query_map([tag], |r| r.get(0))?
+        .query_map([item_id], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
     Ok(v)
 }
 
-/// The tag `item_id` asks of the Node its sessions run on.
-pub(crate) fn item_tag_on(c: &Connection, item_id: &str) -> Result<Option<String>> {
-    Ok(c.query_row(
-        "SELECT tag FROM item_node_tags WHERE item_id = ?",
-        [item_id],
-        |r| r.get(0),
-    )
-    .optional()?)
+/// The Nodes that carry ALL of `tags` (AND semantics). Empty input returns an empty vec.
+pub(crate) fn with_all_tags_on(c: &Connection, tags: &[String]) -> Result<Vec<String>> {
+    let mut normalized: Vec<String> = Vec::with_capacity(tags.len());
+    for raw in tags {
+        let Some(tag) = tag_of(raw) else {
+            return Ok(Vec::new());
+        };
+        if !normalized.contains(&tag) {
+            normalized.push(tag);
+        }
+    }
+    if normalized.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = std::iter::repeat_n("?", normalized.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT node_id FROM node_tags WHERE tag IN ({placeholders}) GROUP BY node_id HAVING COUNT(DISTINCT tag) = ? ORDER BY node_id"
+    );
+    let mut st = c.prepare(&sql)?;
+    let mut params: Vec<rusqlite::types::Value> = normalized
+        .iter()
+        .map(|t| rusqlite::types::Value::Text(t.clone()))
+        .collect();
+    params.push(rusqlite::types::Value::Integer(normalized.len() as i64));
+    let v = st
+        .query_map(rusqlite::params_from_iter(params), |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(v)
 }
 
-/// Sets (`Some`) or clears (`None`) the tag `item_id` asks for; `false` for an invalid tag.
-pub fn set_item_tag(w: &mut crate::W<'_>, item_id: &str, tag: Option<&str>) -> Result<bool> {
-    use sea_query::{Expr, ExprTrait, OnConflict, Query};
-    match tag {
-        None => {
-            w.exec(
-                Query::delete()
-                    .from_table("item_node_tags")
-                    .and_where(Expr::col("item_id").eq(item_id)),
-            )?;
+/// Replaces all required Node tags for `item_id`; returns `false` without mutating if any
+/// non-empty tag is invalid.
+pub fn set_item_tags(w: &mut crate::W<'_>, item_id: &str, tags: &[String]) -> Result<bool> {
+    use sea_query::{Expr, ExprTrait, Query};
+    let mut kept = Vec::with_capacity(tags.len());
+    for raw in tags {
+        if raw.trim().is_empty() {
+            continue;
         }
-        Some(raw) => {
-            let Some(tag) = tag_of(raw) else {
-                return Ok(false);
-            };
-            w.exec(
-                Query::insert()
-                    .into_table("item_node_tags")
-                    .columns(["item_id", "tag"])
-                    .values_panic([item_id.into(), tag.into()])
-                    .on_conflict(
-                        OnConflict::column("item_id")
-                            .update_column("tag")
-                            .to_owned(),
-                    ),
-            )?;
-        }
+        let Some(tag) = tag_of(raw) else {
+            return Ok(false);
+        };
+        kept.push(tag);
+    }
+    kept.sort();
+    kept.dedup();
+    w.exec(
+        Query::delete()
+            .from_table("item_node_tags")
+            .and_where(Expr::col("item_id").eq(item_id)),
+    )?;
+    for tag in &kept {
+        w.exec(
+            Query::insert()
+                .into_table("item_node_tags")
+                .columns(["item_id", "tag"])
+                .values_panic([item_id.into(), tag.into()]),
+        )?;
     }
     Ok(true)
 }
@@ -866,12 +889,12 @@ pub fn owner_context_default(r: &mut impl crate::Read) -> Result<bool> {
     owner_context_default_on(r.connection())
 }
 
-pub fn item_tag(r: &mut impl crate::Read, item_id: &str) -> Result<Option<String>> {
-    item_tag_on(r.connection(), item_id)
+pub fn item_tags(r: &mut impl crate::Read, item_id: &str) -> Result<Vec<String>> {
+    item_tags_on(r.connection(), item_id)
 }
 
-pub fn with_tag(r: &mut impl crate::Read, tag: &str) -> Result<Vec<String>> {
-    with_tag_on(r.connection(), tag)
+pub fn with_all_tags(r: &mut impl crate::Read, tags: &[String]) -> Result<Vec<String>> {
+    with_all_tags_on(r.connection(), tags)
 }
 
 pub fn get(r: &mut impl crate::Read, node_id: &str) -> Result<Option<NodeRow>> {

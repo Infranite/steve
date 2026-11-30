@@ -1001,10 +1001,10 @@ impl Tx<'_> {
                     .and_then(|p| p.required_node)
                     .map(|n| n.to_string());
                 let bound_node = steve_store::bot_admin::bound_node(r, &item.id)?;
-                let required_nodes = match steve_store::nodes::item_tag(r, &item.id)? {
-                    Some(tag) => Some(steve_store::nodes::with_tag(r, &tag)?),
-                    None => None,
-                };
+                let item_tags = steve_store::nodes::item_tags(r, &item.id)?;
+                let required_nodes = (!item_tags.is_empty())
+                    .then(|| steve_store::nodes::with_all_tags(r, &item_tags))
+                    .transpose()?;
                 let prev_placement = steve_store::bot_dispatch::for_session(r, &prev.id)?;
                 Ok::<_, steve_store::StoreError>((
                     team,

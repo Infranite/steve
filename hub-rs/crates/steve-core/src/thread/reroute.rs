@@ -71,13 +71,14 @@ impl Core {
         } else {
             (self.origin_of(ws, &m)?, Some(m.clone()))
         };
+        let targeted_item = (m.author != "me").then(|| m.item_id.as_deref()).flatten();
         match to {
-            RerouteTo::Inline => self.to_inline(ws, &origin, reply.as_ref(), by),
+            RerouteTo::Inline => self.to_inline(ws, &origin, reply.as_ref(), targeted_item, by),
             RerouteTo::Supplement(item) => self.to_supplement(ws, &origin, &item),
             RerouteTo::Item => {
                 self.fence_origin(ws, &origin, "reroute")?;
                 match reply {
-                    Some(r) if r.meta["offer"]["state"] == "open" => {
+                    Some(r) if super::offer::has_open_offers(&r.meta) => {
                         self.offer(ws, &r.id, true, None, by)
                     }
                     Some(r) if r.item_id.is_some() => {
@@ -91,6 +92,7 @@ impl Core {
                         )?;
                         Ok(Handled {
                             message_id: r.id.clone(),
+                            items: item.iter().cloned().collect(),
                             item,
                             already: true,
                             dispatch_ref_id,
@@ -105,9 +107,14 @@ impl Core {
                                 .store()
                                 .store()
                                 .read(|rd| {
-                                    thread::dispatch_by_origin(rd, ws, &origin, "create_item")
+                                    thread::applied_dispatch_by_origin(
+                                        rd,
+                                        ws,
+                                        &origin,
+                                        "create_item",
+                                    )
                                 })?
-                                .is_some_and(|d| d.state == "applied");
+                                .is_some();
                         let item = self.promote(ws, &r.id, by).await?;
                         let dispatch_ref_id =
                             self.existing_dispatch_id(ws, &origin, Some(&item.id))?;
@@ -119,6 +126,7 @@ impl Core {
                             .unwrap_or_else(|| r.id.clone());
                         Ok(Handled {
                             message_id: id,
+                            items: vec![item.clone()],
                             item: Some(item),
                             already: existing_before,
                             dispatch_ref_id,
@@ -130,67 +138,125 @@ impl Core {
         }
     }
 
-    /// “改成在这里回答”: drop an undelivered item and enqueue a durable inline research revision.
+    /// “改成在这里回答”: drop undelivered item(s) and enqueue a durable inline research revision.
     fn to_inline(
         &self,
         ws: &str,
         origin: &str,
         reply: Option<&Message>,
+        targeted_item: Option<&str>,
         by: Option<&str>,
     ) -> Result<Handled> {
         let _one = lock(&self.0.thread.acting);
         let om = self.store().message(origin)?.ok_or_else(not_found)?;
-        let item = match reply.and_then(|r| r.item_id.clone()) {
-            Some(i) => self.store().item(&i)?,
-            None => None,
+        let item_ids: Vec<String> = if let Some(only_id) = targeted_item {
+            vec![only_id.to_owned()]
+        } else {
+            let mut ids: Vec<String> = self
+                .store()
+                .store()
+                .read(|r| thread::dispatches_by_origin(r, ws, origin, "create_item"))?
+                .into_iter()
+                .filter(|d| d.state == "applied")
+                .filter_map(|d| d.target_item_id)
+                .collect();
+            if let Some(rid) = reply.and_then(|r| r.item_id.as_ref())
+                && !ids.contains(rid)
+            {
+                ids.push(rid.clone());
+            }
+            ids
         };
-        let Some(reply) = reply else {
-            return self.research_again(ws, &om, None, None, by);
-        };
-        let Some(item) = item else {
+        let mut items = Vec::with_capacity(item_ids.len());
+        for id in &item_ids {
+            if let Some(it) = self.store().item(id)? {
+                items.push(it);
+            }
+        }
+        if items.is_empty() {
+            let Some(reply) = reply else {
+                return self.research_again(ws, &om, None, None, by);
+            };
             if reply.meta.get("chat").is_some() || reply.meta.get("answer").is_some() {
                 return Ok(Handled {
                     message_id: reply.id.clone(),
                     item: None,
+                    items: vec![],
                     already: true,
                     dispatch_ref_id: None,
                 });
             }
             return self.research_again(ws, &om, Some(&reply.id), None, by);
-        };
-        if item.is_completed() {
+        }
+        if items.iter().any(Item::is_completed) {
             return Err(CoreError::Status(
                 409,
                 steve_i18n::t!("core.thread.accepted_no_chat"),
             ));
         }
-        if item.is_closed() {
+        let reply_id = reply.map(|r| r.id.as_str());
+        let open_items: Vec<Item> = items.iter().filter(|it| !it.is_closed()).cloned().collect();
+        if open_items.is_empty() {
             return Ok(Handled {
-                message_id: reply.id.clone(),
-                item: Some(item),
+                message_id: reply_id.unwrap_or(origin).into(),
+                item: items.first().cloned(),
+                items,
                 already: true,
                 dispatch_ref_id: None,
             });
         }
-        self.store().store().write(|w| {
-            thread::update_receipt_override(
-                w,
-                origin,
-                "to_inline",
-                Some(&item.id),
-                ReceiptDispatch::NoDispatch,
-                now(),
-            )
-        })?;
-        let delivered = self
-            .store()
-            .decisions_of_item(&item.id)?
-            .into_iter()
-            .rfind(|d| d.kind == "accept" && d.status == steve_types::DecisionStatus::Open);
-        if let Some(d) = delivered {
+        let mut delivered_accepts = Vec::new();
+        for it in &open_items {
+            if let Some(d) = self
+                .store()
+                .decisions_of_item(&it.id)?
+                .into_iter()
+                .rfind(|d| d.kind == "accept" && d.status == steve_types::DecisionStatus::Open)
+            {
+                delivered_accepts.push((it.id.clone(), d));
+            }
+        }
+        if open_items.len() > 1 && !delivered_accepts.is_empty() {
+            let ids = delivered_accepts
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>()
+                .join(&steve_i18n::t!("core.blocker.list_sep"));
+            return Err(CoreError::Status(
+                409,
+                steve_i18n::t!("core.thread.delivered_no_chat", ids = ids),
+            ));
+        }
+        if open_items.len() == 1
+            && let Some((_, d)) = delivered_accepts.into_iter().next()
+        {
+            let item = &open_items[0];
+            let has_other_applied = self
+                .store()
+                .store()
+                .read(|r| thread::dispatches_by_origin(r, ws, origin, "create_item"))?
+                .into_iter()
+                .any(|disp| {
+                    disp.state == "applied"
+                        && disp.target_item_id.as_deref() != Some(item.id.as_str())
+                });
+            if !has_other_applied {
+                self.store().store().write(|w| {
+                    thread::update_receipt_override(
+                        w,
+                        origin,
+                        "to_inline",
+                        Some(item.id.as_str()),
+                        ReceiptDispatch::NoDispatch,
+                        now(),
+                    )
+                })?;
+            }
+            let target_space = reply.map(|r| r.space.as_str()).unwrap_or(&om.space);
+            let target_reply_to = reply.map(|r| r.id.as_str()).unwrap_or(origin);
             let id = self.store().message_add_in(
                 ws,
-                &reply.space,
+                target_space,
                 "steve",
                 if d.draft.trim().is_empty() {
                     "（没有交付摘要）"
@@ -198,21 +264,49 @@ impl Core {
                     &d.draft
                 },
                 Some(&item.id),
-                &json!({"origin": origin, "reply_to": reply.id, "update": {"kind": "deliver", "item": item.id}}),
+                &json!({"origin": origin, "reply_to": target_reply_to, "update": {"kind": "deliver", "item": item.id}}),
             )?;
             return Ok(Handled {
                 message_id: id,
-                item: Some(item),
+                items: vec![item.clone()],
+                item: Some(item.clone()),
                 already: false,
                 dispatch_ref_id: None,
             });
         }
-        let dropped = self.item_action(&item.id, ItemAction::Drop, "me")?;
-        self.store()
-            .timeline_add(&item.id, "me", "me", "改在对话里回答", None)?;
-        self.research_again(ws, &om, Some(&reply.id), item.project_id.clone(), by)
+        let first_project = open_items.iter().find_map(|it| it.project_id.clone());
+        let mut dropped_items = Vec::with_capacity(open_items.len());
+        for it in &open_items {
+            let dropped = self.item_action(&it.id, ItemAction::Drop, "me")?;
+            self.store()
+                .timeline_add(&it.id, "me", "me", "改在对话里回答", None)?;
+            self.store()
+                .store()
+                .write(|w| thread::release_dispatch_for_item(w, &it.id, now()))?;
+            dropped_items.push(dropped);
+        }
+        let remaining_applied = self
+            .store()
+            .store()
+            .read(|r| thread::dispatches_by_origin(r, ws, origin, "create_item"))?
+            .into_iter()
+            .any(|disp| disp.state == "applied");
+        if !remaining_applied {
+            self.store().store().write(|w| {
+                thread::update_receipt_override(
+                    w,
+                    origin,
+                    "to_inline",
+                    open_items.first().map(|it| it.id.as_str()),
+                    ReceiptDispatch::NoDispatch,
+                    now(),
+                )
+            })?;
+        }
+        self.research_again(ws, &om, reply_id, first_project, by)
             .map(|h| Handled {
-                item: Some(dropped),
+                item: dropped_items.first().cloned(),
+                items: dropped_items,
                 ..h
             })
     }
@@ -290,6 +384,7 @@ impl Core {
         Ok(Handled {
             message_id: reply_to.unwrap_or(&om.id).into(),
             item: None,
+            items: vec![],
             already: false,
             dispatch_ref_id: None,
         })
@@ -328,6 +423,7 @@ impl Core {
         super::flowback::adopt_quiet(self.store(), &it.id, &id);
         Ok(Handled {
             message_id: id,
+            items: vec![it.clone()],
             item: Some(it),
             already: false,
             dispatch_ref_id: Some(disp_id),
@@ -344,13 +440,13 @@ impl Core {
         if let Some(existing) = self
             .store()
             .store()
-            .read(|r| thread::dispatch_by_origin(r, ws, origin, "create_item"))?
-            .filter(|d| d.state == "applied")
+            .read(|r| thread::applied_dispatch_by_origin(r, ws, origin, "create_item"))?
             && let Some(ref item_id) = existing.target_item_id
             && let Some(item) = self.store().item(item_id)?
         {
             return Ok(Handled {
                 message_id: existing.reply_message_id.unwrap_or_else(|| origin.into()),
+                items: vec![item.clone()],
                 item: Some(item),
                 already: true,
                 dispatch_ref_id: Some(existing.id),
@@ -399,10 +495,12 @@ impl Core {
             answer: None,
             start: true,
             by: by.map(String::from),
+            ..Default::default()
         })?;
         if already {
             return Ok(Handled {
                 message_id: origin.into(),
+                items: vec![item.clone()],
                 item: Some(item),
                 already: true,
                 dispatch_ref_id: Some(disp_id),
@@ -426,6 +524,7 @@ impl Core {
         let id = self.announce(ws, &item, origin, &text, Default::default())?;
         Ok(Handled {
             message_id: id,
+            items: vec![item.clone()],
             item: Some(item),
             already: false,
             dispatch_ref_id: Some(disp_id),
@@ -450,14 +549,13 @@ impl Core {
         if let Some(existing) = self
             .store()
             .store()
-            .read(|r| thread::dispatch_by_origin(r, ws, &origin, "create_item"))?
-            .filter(|d| d.state == "applied")
+            .read(|r| thread::applied_dispatch_by_origin(r, ws, &origin, "create_item"))?
             && let Some(ref item_id) = existing.target_item_id
             && let Some(item) = self.store().item(item_id)?
         {
             return Ok(item);
         }
-        if m.meta["offer"]["state"] == "open" {
+        if super::offer::has_open_offers(&m.meta) {
             return self
                 .offer(ws, msg_id, true, None, by)?
                 .item
@@ -609,11 +707,15 @@ impl Core {
         let mut meta = meta_of(&m);
         meta.remove("chat");
         meta.insert("promoted".into(), json!(item.id));
-        if let Some(offer) = meta.get_mut("offer").and_then(|v| v.as_object_mut())
-            && offer.get("state").and_then(Value::as_str) == Some("open")
-        {
-            offer.insert("state".into(), json!("taken"));
-            offer.insert("item".into(), json!(item.id));
+        let mut offers = super::offer::parse_offers(&m.meta);
+        if !offers.is_empty() {
+            for offer in &mut offers {
+                if offer.state == steve_types::OfferState::Open {
+                    offer.state = steve_types::OfferState::Taken;
+                    offer.item = Some(item.id.clone());
+                }
+            }
+            meta.insert("offers".into(), serde_json::to_value(&offers)?);
         }
         self.store()
             .message_patch_meta(&m.id, &Value::Object(meta))?;

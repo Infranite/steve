@@ -19,7 +19,7 @@ pub(crate) mod misc;
 mod node_context;
 mod node_env;
 mod node_harnesses;
-mod node_tags;
+pub(crate) mod node_tags;
 pub(crate) mod outputs;
 mod project_setup;
 mod projects;

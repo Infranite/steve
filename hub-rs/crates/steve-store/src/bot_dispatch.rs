@@ -621,6 +621,47 @@ pub fn clear_wait(w: &mut W<'_>, item: &str) -> Result<bool> {
     )? > 0)
 }
 
+pub fn item_wait(r: &mut impl Read, item_id: &str) -> Result<Option<PlacementWait>> {
+    r.one(
+        Query::select()
+            .columns([
+                ("w", "item_id"),
+                ("i", "title"),
+                ("w", "blocked"),
+                ("w", "proposal_id"),
+                ("w", "required_node"),
+                ("w", "required_specialties"),
+                ("w", "project_explicit"),
+                ("w", "created"),
+            ])
+            .from_as("item_placement_waits", "w")
+            .join_as(
+                JoinType::InnerJoin,
+                "items",
+                "i",
+                Expr::col(("i", "id")).eq(Expr::col(("w", "item_id"))),
+            )
+            .and_where(Expr::col(("w", "item_id")).eq(item_id)),
+        |row| {
+            let spec_json: String = row.get(5)?;
+            let required_specialties: Vec<String> =
+                serde_json::from_str(&spec_json).unwrap_or_default();
+            Ok(PlacementWait {
+                item_id: row.get(0)?,
+                title: row.get(1)?,
+                blocked: row.get::<Json<PlacementBlocked>>(2)?.0,
+                proposal_id: row.get(3)?,
+                constraints: DispatchConstraints {
+                    required_node: row.get(4)?,
+                    required_specialties,
+                    project_explicit: row.get::<i64>(6)? != 0,
+                },
+                created: row.get(7)?,
+            })
+        },
+    )
+}
+
 pub fn waiting_items(r: &mut impl Read, ws: &str) -> Result<Vec<PlacementWait>> {
     r.all(
         Query::select()

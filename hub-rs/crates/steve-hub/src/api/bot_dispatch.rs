@@ -82,6 +82,14 @@ pub async fn list(State(st): State<AppState>, Extension(cx): Extension<Ctx>) -> 
     .await
 }
 
+pub async fn dispatch_nodes(
+    State(st): State<AppState>,
+    Extension(cx): Extension<Ctx>,
+) -> ApiResult {
+    let list = st.domain.dispatch_nodes(&cx.ws).await?;
+    Ok(Json(list).into_response())
+}
+
 pub async fn candidates(
     State(st): State<AppState>,
     Extension(cx): Extension<Ctx>,
@@ -408,6 +416,7 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         )
         .route("/bot-teams/default", put(bot_dispatch::set_default))
         .route("/bot-teams/{id}", put(bot_dispatch::update))
+        .route("/dispatch-nodes", get(bot_dispatch::dispatch_nodes))
         .route(
             "/bots/{id}/execution-nodes",
             get(bot_dispatch::candidates).put(bot_dispatch::set_bindings),

@@ -424,14 +424,14 @@ impl Tx<'_> {
             });
             return Ok(None);
         }
-        let (team, goal, tags, node_tag, project_name) = db.store().read::<_, CoreError>(|r| {
+        let (team, goal, tags, node_tags, project_name) = db.store().read::<_, CoreError>(|r| {
             let (team, goal, tags, _) = Self::item_placement_inputs(r, &db, &item)?;
-            let node_tag = steve_store::nodes::item_tag(r, &item.id)?;
+            let node_tags = steve_store::nodes::item_tags(r, &item.id)?;
             let project_name = match item.project_id.as_deref() {
                 Some(pid) => db.project(Some(pid))?.map(|p| p.name),
                 None => None,
             };
-            Ok((team, goal, tags, node_tag, project_name))
+            Ok((team, goal, tags, node_tags, project_name))
         })?;
         let prompt = dispatch_prompt(&DispatchPromptInput {
             title: &item.title,
@@ -441,7 +441,7 @@ impl Tx<'_> {
             project_name: project_name.as_deref(),
             team: team.as_ref(),
             required_node: job.required_node.as_deref(),
-            node_tag: node_tag.as_deref(),
+            node_tags: &node_tags,
             required_specialties: &job.required_specialties,
         });
         Ok(Some(PreparedDispatch { prompt }))
@@ -489,6 +489,7 @@ impl Tx<'_> {
                 return Ok(PostAction::Stale);
             }
             let (team, _goal, _tags, required_nodes) = Self::item_placement_inputs(w, &db, &item)?;
+            let initial_item_tags = steve_store::nodes::item_tags(w, item_id)?;
             let project_opt = if !job.project_explicit && item.project_id.is_none() {
                 None
             } else {
@@ -518,7 +519,7 @@ impl Tx<'_> {
                         paused_wf,
                     })
                 }
-                DispatchEval::Selected(DispatchChoice { bot: None, why }) => {
+                DispatchEval::Selected(DispatchChoice { bot: None, why, .. }) => {
                     let blocked = PlacementBlocked {
                         reason: PlacementRejection::NoCandidates,
                         rejected: vec![],
@@ -623,28 +624,135 @@ impl Tx<'_> {
                 }
                 DispatchEval::Selected(DispatchChoice {
                     bot: Some(chosen),
+                    node: chosen_node,
+                    node_tags: chosen_node_tags,
                     why,
                 }) => {
-                    let validated = crate::placement::validate(
-                        &db,
-                        self.rt(),
-                        &crate::placement::DispatchRequest {
-                            workspace: ws,
-                            bot: Some(&chosen),
-                            harness: None,
-                            model: None,
-                            effort: None,
-                            team: team.as_ref(),
-                            project: &project_opt,
-                            required_specialties: &job.required_specialties,
-                            node: job.required_node.as_deref(),
-                            required_nodes: required_nodes.as_deref(),
-                            allow_main: false,
-                        },
-                        default_model,
-                        PlacementReason::SteveSelected,
-                        why.clone(),
-                    );
+                    let hard_node = job.required_node.as_deref();
+                    let hard_required = required_nodes.as_deref();
+                    let pref_node = hard_node
+                        .is_none()
+                        .then(|| {
+                            chosen_node
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .flatten();
+                    let mut pref_tags = Vec::new();
+                    for raw in &chosen_node_tags {
+                        let Some(tag) = steve_store::nodes::tag_of(raw) else {
+                            tracing::warn!(item = item_id, raw_tag = %raw, "ignoring invalid dispatch node_tag suggestion");
+                            continue;
+                        };
+                        if initial_item_tags.contains(&tag) || pref_tags.contains(&tag) {
+                            continue;
+                        }
+                        if initial_item_tags.len() + pref_tags.len()
+                            >= crate::gateway::MAX_NODE_TAGS_PER_ITEM
+                        {
+                            tracing::warn!(
+                                item = item_id,
+                                "ignoring excess dispatch node_tag suggestion beyond cap"
+                            );
+                            break;
+                        }
+                        pref_tags.push(tag);
+                    }
+                    let combined_nodes = if pref_tags.is_empty() {
+                        None
+                    } else {
+                        let mut merged = initial_item_tags.clone();
+                        merged.extend(pref_tags.iter().cloned());
+                        Some(steve_store::nodes::with_all_tags(w, &merged)?)
+                    };
+                    let started = std::time::Instant::now();
+                    let mut validated: Option<Result<(steve_types::BotPlacement, Option<crate::repo::Project>)>> =
+                        None;
+                    let mut pref_attempts: Vec<(Option<&str>, Option<&[String]>)> = Vec::new();
+                    if let (Some(pn), Some(cn)) = (pref_node, combined_nodes.as_deref()) {
+                        pref_attempts.push((Some(pn), Some(cn)));
+                    }
+                    if let Some(pn) = pref_node {
+                        pref_attempts.push((Some(pn), hard_required));
+                    }
+                    if let Some(cn) = combined_nodes.as_deref() {
+                        pref_attempts.push((hard_node, Some(cn)));
+                    }
+                    for (try_node, try_required) in pref_attempts {
+                        match crate::placement::check_bot_with_count(
+                            &db,
+                            self.rt(),
+                            &crate::placement::DispatchRequest {
+                                workspace: ws,
+                                bot: Some(&chosen),
+                                harness: None,
+                                model: None,
+                                effort: None,
+                                team: team.as_ref(),
+                                project: &project_opt,
+                                required_specialties: &job.required_specialties,
+                                node: try_node,
+                                required_nodes: try_required,
+                                allow_main: false,
+                            },
+                            default_model,
+                            PlacementReason::SteveSelected,
+                            why.clone(),
+                        ) {
+                            Ok((mut placement, resolved_project, count)) => {
+                                // Model suggestions never become hard pins on the item.
+                                placement.required_node = hard_node.map(Into::into);
+                                let result = Ok((placement, resolved_project));
+                                crate::placement::record_selection_metrics(started, &result);
+                                crate::placement::record_node_selection(
+                                    crate::placement::NodeSelectionStage::Placement,
+                                    crate::placement::node_selection_mode(
+                                        hard_node,
+                                        hard_required.is_some(),
+                                    ),
+                                    count,
+                                );
+                                validated = Some(result);
+                                break;
+                            }
+                            Err(CoreError::Placement(blocked)) => {
+                                tracing::info!(
+                                    item = item_id,
+                                    bot = %chosen,
+                                    reason = blocked.reason.as_str(),
+                                    "ignoring ineligible dispatch model node/node_tags preference"
+                                );
+                            }
+                            Err(e) => {
+                                validated = Some(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                    let validated = match validated {
+                        Some(res) => res,
+                        None => crate::placement::validate(
+                            &db,
+                            self.rt(),
+                            &crate::placement::DispatchRequest {
+                                workspace: ws,
+                                bot: Some(&chosen),
+                                harness: None,
+                                model: None,
+                                effort: None,
+                                team: team.as_ref(),
+                                project: &project_opt,
+                                required_specialties: &job.required_specialties,
+                                node: hard_node,
+                                required_nodes: hard_required,
+                                allow_main: false,
+                            },
+                            default_model,
+                            PlacementReason::SteveSelected,
+                            why.clone(),
+                        ),
+                    };
                     match validated {
                         Ok((placement, resolved_project)) => {
                             let bot_id = placement.explanation.bot.as_str().to_owned();
@@ -1406,21 +1514,23 @@ mod tests {
         let k = Kit::new();
         let meta = k
             .core
-            .offer_meta(
+            .offers_meta(
                 WS,
-                &crate::gateway::Offer {
+                &[crate::gateway::Offer {
                     title: "Fix bug".into(),
                     goal: "Fix the bug".into(),
                     bot: Some("steve".into()),
                     why: Some("picked coordinator".into()),
-                },
+                    ..Default::default()
+                }],
                 None,
                 &[],
             )
             .unwrap();
-        assert_eq!(meta["bot"], "steve");
-        assert_eq!(meta["rejected"], "outside_team");
-        assert!(meta.get("reason").is_none());
+        let offer = &meta[0];
+        assert_eq!(offer["bot"], "steve");
+        assert_eq!(offer["rejected"], "outside_team");
+        assert!(offer.get("reason").is_none());
     }
 
     #[tokio::test]
@@ -1531,5 +1641,150 @@ mod tests {
             dep_files.iter().any(|id| id == "fil_dep_supp"),
             "deferred supplement attachment must reach check_blocked session: {dep_files:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_model_node_and_tag_preferences_never_mutate_hard_constraints_and_fallback() {
+        let k = Kit::new();
+        seed_extra_bot(&k, "review", "Review", true);
+        steve_store::testkit::hub::mutations::seed_users(k.db().store()).unwrap();
+        k.db()
+            .store()
+            .write::<_, steve_store::StoreError>(|tx| {
+                for id in ["mini", "mbp"] {
+                    let code = format!("code-{id}");
+                    steve_store::nodes::create_pairing_as(tx, &code, "u", 1, 9999, true)?;
+                    steve_store::nodes::claim_pairing(
+                        tx,
+                        &code,
+                        &steve_store::nodes::NewNode {
+                            node_id: id,
+                            name: id,
+                            pubkey: &[0u8; 32],
+                            fingerprint: id,
+                        },
+                        2,
+                    )?;
+                }
+                for bot_id in ["dev", "review"] {
+                    steve_store::bot_admin::set_bindings(
+                        tx,
+                        WS,
+                        bot_id,
+                        &["mini".into(), "mbp".into()],
+                    )?;
+                }
+                steve_store::nodes::set_tags(tx, "mini", &["macos".into()])?;
+                steve_store::nodes::set_tags(tx, "mbp", &["macos".into(), "gpu".into()])?;
+                Ok(())
+            })
+            .unwrap();
+
+        // 1. Model returns an ineligible Node and an invalid tag: dispatch falls back to hard item
+        //    constraints and never mutates item required_node or item_node_tags.
+        let item1 = k
+            .core
+            .create_item(CreateItem {
+                ws: WS.into(),
+                title: "Pref fallback".into(),
+                goal: "Fallback when preference is invalid".into(),
+                project: Some(None),
+                ..Default::default()
+            })
+            .unwrap();
+        let job1 = k
+            .db()
+            .store()
+            .write(|w| bot_dispatch::claim_next_dispatch(w, "dsp_pref_fallback"))
+            .unwrap()
+            .expect("claimed job1");
+        k.gw.set(|_, _| {
+            Ok(r#"{"bot":"review","node":"nonexistent-node","node_tags":["BAD TAG","gpu"],"why":"soft pref"}"#.into())
+        });
+        k.core.run_dispatch_job(job1).await;
+        let item1_after = k.db().item(&item1.id).unwrap().unwrap();
+        assert_eq!(item1_after.bot_id.as_deref(), Some("review"));
+        let init1 = k
+            .db()
+            .store()
+            .read(|r| bot_dispatch::initial(r, &item1.id))
+            .unwrap()
+            .expect("initial placement");
+        assert_eq!(
+            init1.required_node, None,
+            "model node preference must never harden into required_node"
+        );
+        let tags1 = k
+            .db()
+            .store()
+            .read(|r| steve_store::nodes::item_tags(r, &item1.id))
+            .unwrap();
+        assert!(
+            tags1.is_empty(),
+            "model node_tags preference must never persist onto item_node_tags: {tags1:?}"
+        );
+
+        // 2. Model returns a valid Node+tag soft preference ("mbp" + "gpu"): that pass wins "mbp",
+        //    while initial placement still leaves required_node = None and item_node_tags empty.
+        let item2 = k
+            .core
+            .create_item(CreateItem {
+                ws: WS.into(),
+                title: "Pref honor".into(),
+                goal: "Use valid preference softly".into(),
+                project: Some(None),
+                ..Default::default()
+            })
+            .unwrap();
+        let job2 = k
+            .db()
+            .store()
+            .write(|w| bot_dispatch::claim_next_dispatch(w, "dsp_pref_honor"))
+            .unwrap()
+            .expect("claimed job2");
+        k.gw.set(|_, _| {
+            Ok(r#"{"bot":"review","node":"mbp","node_tags":["gpu"],"why":"soft match"}"#.into())
+        });
+        k.core.run_dispatch_job(job2).await;
+        let init2 = k
+            .db()
+            .store()
+            .read(|r| bot_dispatch::initial(r, &item2.id))
+            .unwrap()
+            .expect("initial placement2");
+        assert_eq!(init2.node.as_str(), "mbp");
+        assert_eq!(
+            init2.required_node, None,
+            "soft preference must stay unpinned in bot_placements"
+        );
+        let tags2 = k
+            .db()
+            .store()
+            .read(|r| steve_store::nodes::item_tags(r, &item2.id))
+            .unwrap();
+        assert!(tags2.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatch_model_malformed_optional_fields_still_places_valid_bot() {
+        let k = Kit::new();
+        seed_extra_bot(&k, "review", "Review", true);
+        k.gw.set(|_, _| Ok(r#"{"bot":"review","node":"","node_tags":"gpu","why":99}"#.into()));
+
+        let item = k
+            .core
+            .create_item(CreateItem {
+                ws: WS.into(),
+                title: "Tolerate malformed optional dispatch metadata".into(),
+                goal: "Check lenient parse".into(),
+                project: Some(None),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(k.core.drain_dispatch_once().await.unwrap());
+
+        let after = k.db().item(&item.id).unwrap().unwrap();
+        assert_eq!(after.bot_id.as_deref(), Some("review"));
+        assert_eq!(k.db().sessions_of_item(&item.id).unwrap().len(), 1);
     }
 }

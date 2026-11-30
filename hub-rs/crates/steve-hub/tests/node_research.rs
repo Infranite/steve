@@ -483,7 +483,7 @@ async fn a_run_on_the_node_answers_falls_back_and_continues() {
     assert!(w.prompt().contains("说重点。"));
     assert!(out.first_text_ms.is_some());
     assert_eq!(out.text, "add 什么都不做。");
-    assert_eq!(out.offer.as_ref().unwrap().title, "实现 add");
+    assert_eq!(out.offers[0].title, "实现 add");
     assert_eq!(out.session.as_deref(), Some("sess-1"));
     assert_eq!(out.model.as_deref(), Some("m1"));
     assert_eq!(out.turns, 2);

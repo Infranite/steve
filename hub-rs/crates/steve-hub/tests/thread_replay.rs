@@ -1064,7 +1064,7 @@ async fn w34_thread_replay_hub() {
                 "steve",
                 "要我改吗？",
                 None,
-                &json!({"origin": origin, "offer": {"title": "改排版", "goal": "改markdown", "state": "open"}}),
+                &json!({"origin": origin, "offers": [{"id": "1", "title": "改排版", "goal": "改markdown", "state": "open"}]}),
                 "steve",
             )
             .unwrap();
@@ -1259,7 +1259,7 @@ async fn w34_thread_replay_hub() {
                 "steve",
                 "要做成事项吗？",
                 None,
-                &json!({"origin": origin, "offer": {"title": "新功能", "goal": "做新功能", "state": "open"}}),
+                &json!({"origin": origin, "offers": [{"id": "1", "title": "新功能", "goal": "做新功能", "state": "open"}]}),
                 "steve",
             )
             .unwrap();

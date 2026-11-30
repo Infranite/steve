@@ -132,6 +132,7 @@ export default {
     withdrawnToComposer: "Withdrawn and put back in the composer",
     queuedEdited: "Queued message updated",
     madeItem: "Made {{id}}",
+    madeItems: "Made {{count}} items ({{ids}})",
     sentTo: "Sent to {{id}}",
     answerHere: "Answering here instead",
     changed: "Changed",

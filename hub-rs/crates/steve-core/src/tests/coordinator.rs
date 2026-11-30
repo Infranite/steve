@@ -666,3 +666,97 @@ fn manual_reassign_and_archive_reconcile_open_no_executor_card_and_emit_metrics(
         "{snap:?}"
     );
 }
+
+#[test]
+fn assign_bot_and_unassigned_reassign_preserve_item_wait_required_node() {
+    let k = Kit::new();
+    let (owner, _) = seed_owner(&k);
+    k.db()
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            for id in ["mini", "mbp"] {
+                let code = format!("code-{id}");
+                steve_store::nodes::create_pairing_as(tx, &code, "u", 1, 9999, true)?;
+                steve_store::nodes::claim_pairing(
+                    tx,
+                    &code,
+                    &steve_store::nodes::NewNode {
+                        node_id: id,
+                        name: id,
+                        pubkey: &[0u8; 32],
+                        fingerprint: id,
+                    },
+                    2,
+                )?;
+            }
+            bot_admin::set_bindings(tx, WS, "dev", &["mini".into(), "mbp".into()])?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Disable `dev` so pinned items enter NoExecutor wait while storing `constraints.required_node`.
+    set_enabled(&k, "dev", false);
+    let a = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            title: "Assign preserves pin".into(),
+            goal: "Assign via decision card".into(),
+            node: Some("mbp".into()),
+            project: Some(None),
+            ..Default::default()
+        })
+        .unwrap();
+    let card = open_no_executor_cards(&k).pop().expect("no executor card");
+
+    set_enabled(&k, "dev", true);
+    k.core
+        .decision_command(
+            &owner,
+            &card.id,
+            Some(card.revision),
+            DecisionCommand::Resolve {
+                choice: "assign_bot".into(),
+                text: "dev".into(),
+            },
+        )
+        .unwrap();
+    let init_a = k
+        .db()
+        .store()
+        .read(|r| bot_dispatch::initial(r, &a.id))
+        .unwrap()
+        .expect("initial placement a");
+    assert_eq!(init_a.node.as_str(), "mbp");
+    assert_eq!(
+        init_a.required_node.as_ref().map(|n| n.as_str()),
+        Some("mbp")
+    );
+
+    // Repeat with direct owner reassign from unassigned wait.
+    set_enabled(&k, "dev", false);
+    let b = k
+        .core
+        .create_item(CreateItem {
+            ws: WS.into(),
+            title: "Reassign preserves pin".into(),
+            goal: "Reassign unassigned item".into(),
+            node: Some("mbp".into()),
+            project: Some(None),
+            ..Default::default()
+        })
+        .unwrap();
+    set_enabled(&k, "dev", true);
+    k.core.reassign(&b.id, "dev", "u").unwrap();
+    let init_b = k
+        .db()
+        .store()
+        .read(|r| bot_dispatch::initial(r, &b.id))
+        .unwrap()
+        .expect("initial placement b");
+    assert_eq!(init_b.node.as_str(), "mbp");
+    assert_eq!(
+        init_b.required_node.as_ref().map(|n| n.as_str()),
+        Some("mbp")
+    );
+}

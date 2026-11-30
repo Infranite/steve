@@ -185,6 +185,33 @@ pub struct TurnEnd {
     pub error: Option<String>,
 }
 
+/// Default per-Node concurrent turn budget when a Node has not reported `max_sessions`.
+pub const DEFAULT_NODE_MAX_SESSIONS: u32 = steve_store::runtime::SESSIONS_DEFAULT as u32;
+
+/// Point-in-time turn occupancy, bound sessions, and host CPU load of one execution Node for placement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NodeLoadSnapshot {
+    pub running_turns: u32,
+    pub waiting_turns: u32,
+    pub bound_sessions: u32,
+    pub max_sessions: u32,
+    pub load_per_cpu: Option<f64>,
+}
+
+pub use crate::placement::{NodeLoadKey, node_load_key};
+
+impl Default for NodeLoadSnapshot {
+    fn default() -> Self {
+        Self {
+            running_turns: 0,
+            waiting_turns: 0,
+            bound_sessions: 0,
+            max_sessions: DEFAULT_NODE_MAX_SESSIONS,
+            load_per_cpu: None,
+        }
+    }
+}
+
 /// Where sessions run (the Hub routes them to their Nodes): per-session harnesses, the prompt
 /// queue, permissions, and the release hold.
 pub trait AgentRuntime: Send + Sync {
@@ -198,6 +225,11 @@ pub trait AgentRuntime: Send + Sync {
         _mode: &str,
     ) -> Result<Option<steve_types::PlacementRejection>> {
         Ok(None)
+    }
+
+    /// Snapshot current active sessions, waiting turns, capacity, and host CPU load of a Node.
+    fn node_load(&self, _node: &str) -> Result<NodeLoadSnapshot> {
+        Ok(NodeLoadSnapshot::default())
     }
 
     /// Propose a new Bot on a verified route when automatic placement found no eligible executor.

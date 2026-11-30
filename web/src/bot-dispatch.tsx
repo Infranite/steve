@@ -1,17 +1,19 @@
 /* Bot Team configuration and per-Bot execution grants, scoped to the workspace they were loaded in. */
 import { useId, useState, type ReactNode } from "react"
 import { ArrowDownIcon, ArrowUpIcon, PlusIcon, RefreshCwIcon } from "lucide-react"
+import { cn } from "cn"
 import { type ModuleScope, type RItemDetail } from "@/api"
-import { botDispatchApi, type BotTeam, type CandidateNode as Candidate, type ItemDispatch, type NodeList, type TeamList, type TeamMember } from "@/api/bot-dispatch"
+import { botDispatchApi, type BotTeam, type CandidateNode as Candidate, type DispatchNodeList, type ItemDispatch, type NodeList, type TeamList, type TeamMember } from "@/api/bot-dispatch"
 import { modelsApi } from "@/api/models"
 import { useHubQuery } from "@/data/use-hub-query"
-import type { BotProposal, DispatchEvent, PlacementBlocked, PlacementExplanation, PlacementRejection } from "@/gen"
+import type { BotProposal, DispatchEvent, DispatchNodeSummary, PlacementBlocked, PlacementExplanation, PlacementRejection } from "@/gen"
 import { decisionView } from "@/data/sync"
 import { hubBase } from "@/hub"
 import { useT } from "@/i18n"
 import { botName, refresh, setSetting, st, type Wait } from "@/store"
 import { Badge } from "@/components/affect/badge-clean"
 import { Checkbox } from "@/components/affect/checkbox-clean"
+import { Select, type SelectOption } from "@/components/affect/select-clean"
 import { Textarea } from "@/components/ui/textarea"
 import { TextField } from "@/components/affect/text-field-clean"
 import { Button } from "@/components/ui/button"
@@ -63,6 +65,121 @@ export function formatDispatchTimeline(raw: string, t: ReturnType<typeof useT>):
   return raw
 }
 
+const DISPATCH_NODES_POLL_MS = 15000
+const AUTO_NODE = "__auto__"
+const NODE_MENU_MIN_WIDTH = 220
+
+export function useDispatchNodes() {
+  const scope = activeScope()
+  return useHubQuery<DispatchNodeList>(
+    ["dispatch-nodes", scope.workspace, scope.hub],
+    (signal) => botDispatchApi.dispatchNodes(scope, signal),
+    { pollMs: DISPATCH_NODES_POLL_MS },
+  )
+}
+
+const summaryNodeLabel = (t: ReturnType<typeof useT>, n: DispatchNodeSummary) =>
+  n.name || (n.local || n.id === "local" ? t("manage:dispatch.local") : n.id)
+
+export function NodeTargetPicker({
+  node,
+  tags,
+  onChange,
+  nodes,
+  availableTags,
+  stickyTags,
+  disabled,
+  compact,
+  testId,
+}: {
+  node: string | null
+  tags: string[]
+  onChange: (next: { node: string | null; tags: string[] }) => void
+  nodes: DispatchNodeSummary[]
+  availableTags: string[]
+  stickyTags?: string[]
+  disabled?: boolean
+  compact?: boolean
+  testId?: string
+}) {
+  const t = useT()
+  const selectedValue = node ?? AUTO_NODE
+  const mergedTags = [...new Set([...availableTags, ...(stickyTags ?? []), ...tags])].sort()
+  const showSelect = nodes.length > 1 || node !== null
+  const showTags = node === null && mergedTags.length > 0
+  if (!showSelect && !showTags) return null
+  const options: SelectOption[] = [
+    {
+      value: AUTO_NODE,
+      label: t("manage:dispatch.nodeAuto"),
+      description: t("manage:dispatch.nodeAutoHint"),
+    },
+    ...nodes.map((n) => {
+      const status = n.online ? t("manage:dispatch.nodeOnline") : t("manage:dispatch.nodeOffline")
+      const load = t("manage:dispatch.nodeSessions", { active: n.active_sessions, max: n.max_sessions })
+      const tagText = n.tags.length ? n.tags.map((tag) => `#${tag}`).join(" ") : undefined
+      return {
+        value: n.id,
+        label: summaryNodeLabel(t, n),
+        description: [status, load, tagText].filter(Boolean).join(" · "),
+      }
+    }),
+    ...(node && !nodes.some((n) => n.id === node)
+      ? [{ value: node, label: node === "local" ? t("manage:dispatch.local") : node }]
+      : []),
+  ]
+  const toggleTag = (tag: string) => {
+    const has = tags.includes(tag)
+    const nextTags = has ? tags.filter((x) => x !== tag) : [...tags, tag]
+    onChange({ node: null, tags: nextTags })
+  }
+  return (
+    <div className="flex min-w-0 max-w-full flex-col gap-1.5" data-node-picker={testId}>
+      {showSelect && (
+        <Select
+          size={compact ? "sm" : "md"}
+          value={selectedValue}
+          options={options}
+          onChange={(v) => onChange(v === AUTO_NODE ? { node: null, tags } : { node: v, tags })}
+          disabled={disabled}
+          aria-label={t("manage:dispatch.chooseNode")}
+          align="start"
+          listMinWidth={NODE_MENU_MIN_WIDTH}
+          className="min-w-0 max-w-full"
+          triggerClassName="max-w-full"
+          data-offer-node={testId}
+        />
+      )}
+      {showTags && (
+        <div className="flex flex-wrap items-center gap-1" role="group" aria-label={t("manage:dispatch.nodeTags")}>
+          {mergedTags.map((tag) => {
+            const active = tags.includes(tag)
+            return (
+              <button
+                key={tag}
+                type="button"
+                disabled={disabled}
+                aria-pressed={active}
+                data-node-tag-chip={tag}
+                onClick={() => toggleTag(tag)}
+                className={cn(
+                  "inline-flex items-center rounded-full border px-2 py-0.5 type-footnote transition-colors",
+                  active
+                    ? "border-primary/40 bg-primary/10 text-foreground font-medium"
+                    : "border-border/70 bg-muted/40 text-muted-foreground hover:text-foreground",
+                  disabled && "opacity-50 pointer-events-none",
+                )}
+              >
+                #{tag}
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function useBotTeams() {
   const scope = activeScope()
   const q = useHubQuery<TeamList>(["bot-teams", scope.workspace, scope.hub], (signal) => botDispatchApi.teams(scope, signal))
@@ -73,6 +190,7 @@ const nodeLabel = (t: ReturnType<typeof useT>, n: Candidate) => n.name || (n.id 
 export function ExecutionNodes({ bot }: { bot: string }) {
   const scope = activeScope()
   const load = useHubQuery<NodeList>(["bot-execution-nodes", bot, scope.workspace, scope.hub], (signal) => botDispatchApi.executionNodes(bot, scope, signal), { pollMs: 12000 })
+  const { data: nodeSummary } = useDispatchNodes()
   const t = useT()
   const [draft, setDraft] = useState<string[]>()
   const [busy, setBusy] = useState(false)
@@ -111,13 +229,15 @@ export function ExecutionNodes({ bot }: { bot: string }) {
       <ul className="flex flex-col gap-2">
         {ordered.map(n => {
           const at = ids.indexOf(n.id), name = nodeLabel(t, n)
+          const summaryTags = nodeSummary?.nodes.find(x => x.id === n.id)?.tags ?? []
           return <li key={n.id} data-execution-node={n.id} className="flex flex-wrap items-center gap-2 border-t pt-2">
             <div className="min-w-0 flex-1 basis-40">
               <Checkbox checked={at >= 0} disabled={!value.editable || busy || at < 0 && n.state !== "candidate"}
                 label={name} data-bind-node={n.id} onChange={e => change(e.currentTarget.checked ? [...ids, n.id] : ids.filter(id => id !== n.id))} />
             </div>
             <Badge tone={n.state === "candidate" ? "success" : n.state === "pending" ? "warning" : "neutral"}>{t(`manage:dispatch.${n.state}`)}</Badge>
-            {at >= 0 && <Badge tone="info">{at === 0 ? t("manage:dispatch.preferred") : t("manage:dispatch.backup", { n: at })}</Badge>}
+            {at >= 0 && <Badge tone="info">{t("manage:dispatch.tieBreakOrder", { n: at + 1 })}</Badge>}
+            {summaryTags.map(tag => <Badge key={tag} tone="neutral">#{tag}</Badge>)}
             {value.editable && at >= 0 && <div className="flex gap-1">
               <Button size="icon-xs" variant="ghost" disabled={busy || at === 0} onClick={() => move(n.id, -1)} aria-label={t("manage:dispatch.moveUp", { name })}><ArrowUpIcon /></Button>
               <Button size="icon-xs" variant="ghost" disabled={busy || at === ids.length - 1} onClick={() => move(n.id, 1)} aria-label={t("manage:dispatch.moveDown", { name })}><ArrowDownIcon /></Button>
@@ -352,7 +472,7 @@ export function BlockedPlacement({ blocked }: { blocked: PlacementBlocked }) {
   const t = useT()
   const reasons = [...new Set(blocked.rejected.map(b => b.reason))].filter(reason => reason !== blocked.reason)
   const botSetup: PlacementRejection[] = ["bot", "no_bindings", "no_candidates", "outside_team", "unauthorized"]
-  const deviceSetup: PlacementRejection[] = ["offline", "harness", "model", "permission", "signin", "session_probe", "pending", "effort"]
+  const deviceSetup: PlacementRejection[] = ["offline", "harness", "model", "permission", "signin", "session_probe", "pending", "effort", "tag"]
   const fix = botSetup.includes(blocked.reason) ? "bots" : deviceSetup.includes(blocked.reason) ? "devices" : undefined
   return <div role="alert" className="rounded-lg bg-muted p-3 type-footnote" data-placement-blocked={blocked.reason}>
     <p>{reasonLabel(t, blocked.reason)}</p>

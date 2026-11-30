@@ -53,7 +53,7 @@ fn router(
                 .unwrap_or_default();
             Ok(f(&m).to_string())
         } else if p.starts_with("You are Steve") {
-            Ok(r#"{"thought":"想","answer":"主线的回答","offer":null}"#.into())
+            Ok(r#"{"thought":"想","answer":"主线的回答","offers":null}"#.into())
         } else {
             Err(msg("unexpected prompt"))
         }
@@ -296,7 +296,7 @@ async fn work_from_a_chat_becomes_an_item_only_when_the_host_allows_it() {
     let ms = settle(&k, SPACE, 2).await;
     assert_eq!(k.db().items(WS).unwrap().len(), before);
     assert_eq!(ms[1].item_id, None);
-    assert_eq!(ms[1].meta["offer"]["title"], "修告警脚本");
+    assert_eq!(ms[1].meta["offers"][0]["title"], "修告警脚本");
     assert_eq!(ms[1].meta["steps"]["route"]["guard"], "guest");
 
     // an internal space: the item is made, its origin and announcement are in this conversation

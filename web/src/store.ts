@@ -12,7 +12,7 @@ import { toast as notify, type ToastOptions } from "./components/ui/toaster"
 import { promptNeedle, withDecisionNotes } from "./decision-notes"
 import { OPTION_IDS, optionKey } from "./decision-options"
 import { blockSlots, type FeedRow } from "./feed-order"
-import { api, setPageWorkspace, stream, Unauthenticated, BotPlacementError, type Shell, type ConversationMessage, type RItemDetail, type RBot, type RExecutionSurface, type RProject, type Proposal, type LocalSession, type HubEvent, type RNotice, type RRuntime, type RDevice, type DecisionAnswer } from "./api"
+import { api, setPageWorkspace, stream, Unauthenticated, BotPlacementError, type OfferActionReq, type Shell, type ConversationMessage, type RItemDetail, type RBot, type RExecutionSurface, type RProject, type Proposal, type LocalSession, type HubEvent, type RNotice, type RRuntime, type RDevice, type DecisionAnswer } from "./api"
 import { cue } from "./bus"
 import { newClientId } from "./composer-draft"
 import { elapsed, pastTime, span } from "./i18n/format"
@@ -23,7 +23,7 @@ import type { Cite } from "./api/knowledge"
 import { applyLook } from "./lib/motion"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
-import type { BotAccessory, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, PlacementReason, PlacementRejection, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ViewKind } from "./gen"
+import type { BotAccessory, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadOffer, ViewKind } from "./gen"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, updateChat } from "./data/live"
 import { itemDisplayStatusOf, itemState } from "./item-state"
@@ -78,7 +78,7 @@ export type Msg = { id?: string; clientId?: string; k: "me" | "steve" | "thinkin
   meet?: boolean
   /* thread routing (§3.4, §5.2): the offer under an answer, ask options, a user message waiting in the
    * queue, the message this one answers or quotes, flow-back from an item, a research cut off by a restart */
-  offer?: Offer; ask?: { options: string[] }; queued?: { run?: string | null }; replyTo?: string; origin?: string; answer?: string
+  offers?: Offer[]; batchItems?: string[]; ask?: { options: string[] }; queued?: { run?: string | null }; replyTo?: string; origin?: string; answer?: string
   /* said while Steve was on a turn: waits in the queue above the composer (editable, withdrawable) until the turn ends;
    * `stopped`: a reply the user stopped */
   held?: boolean; stopped?: boolean
@@ -93,11 +93,7 @@ export type ItemCardState = { item: string; state: string; at?: number; text?: s
   delivery?: { text: string; full?: boolean; decision?: string; at?: number }; reply?: { text: string; ref?: string; at?: number }; released?: { version?: string; at?: number }
   /** a Release build that failed after the item was done */
   build?: { text: string; at?: number } }
-export type Offer = {
-  title: string; goal: string; project?: string | null; bot?: string | null
-  why?: string | null; reason?: PlacementReason | null; rejected?: PlacementRejection | null; tags?: string[]
-  state: "open" | "taken" | "dismissed"; item?: string; folded?: boolean
-}
+export type Offer = ThreadOffer
 /** a key moment of an item made from the conversation, posted back to it (§5.2) */
 export type Update = { kind: "ask" | "reply" | "deliver" | "done" | "drop" | "fail"; item: string; text?: string; decision?: string; full?: boolean; ref?: string }
 /** what Steve did for one message (hub meta.steps): routing, the reasoning behind a direct answer, a research run, tools; times in ms */
@@ -620,7 +616,7 @@ export function msgOf(m: ConversationMessage): Msg {
   const cfgs = ps.map((p) => proposalOf(p, x.cfg_state?.[p.id] ?? (x.applied ? "applied" : x.dropped ? "dropped" : "draft")))
   return { id: m.id, k: m.author, t: m.text, item: m.item_id ?? undefined, chat: x.chat, files: x.files, created: m.created, steps: stepsOf(x.steps), notice: x.notice, cites: x.cites, cfgs: cfgs.length ? cfgs : undefined,
     held: !!x.held || undefined, stopped: !!x.stopped || undefined, meet: x.onboard === true || undefined,
-    offer: x.offer ?? undefined, ask: x.ask ?? undefined, queued: x.queued ?? undefined, replyTo: x.reply_to ?? undefined, origin: x.origin ?? undefined, answer: x.answer ?? undefined,
+    offers: Array.isArray(x.offers) && x.offers.length ? x.offers : undefined, batchItems: Array.isArray(x.batch_items) ? x.batch_items : undefined, ask: x.ask ?? undefined, queued: x.queued ?? undefined, replyTo: x.reply_to ?? undefined, origin: x.origin ?? undefined, answer: x.answer ?? undefined,
     update: x.update ?? undefined, updates: Array.isArray(x.updates) ? x.updates : undefined, rerun: x.rerun ?? undefined,
     card: x.card?.item ? x.card : undefined, cardOnly: !!x.card_only, wasCard: !!x.was_card,
     a2ui: x.a2ui && typeof x.a2ui === "object" ? x.a2ui : undefined, a2uiAction: x.a2ui_action?.name ? x.a2ui_action : undefined }
@@ -1247,7 +1243,26 @@ export function quoteMsg(id: string | null) { st.quote = id; emit(); requestAnim
 export function clearFocus() { st.focus = null; emit() }
 export const focusItem = () => (st.focus && st.focus.until > Date.now() && !closedSt(it(st.focus.item)?.st) ? st.focus.item : null)
 /* thread routing actions: a 409 (already handled) comes back as its message */
-export async function takeOffer(m: Msg, take: boolean, bot?: string) { if (!m.id) return; const r = await call(api.offer(m.id, take, take ? bot : undefined)); if (r?.item) toast(t("core:toast.madeItem", { id: r.item.id })) }
+export async function takeOffer(
+  m: Msg,
+  body: OfferActionReq,
+  options?: { blocked?: (error: BotPlacementError) => void },
+) {
+  if (!m.id) return
+  try {
+    const r = await api.offer(m.id, body)
+    if (r.items && r.items.length > 1) {
+      toast(t("core:toast.madeItems", { count: r.items.length, ids: r.items.map((x) => x.id).join(", ") }))
+    } else if (r.item) {
+      toast(t("core:toast.madeItem", { id: r.item.id }))
+    }
+    return r
+  } catch (error) {
+    if (error instanceof BotPlacementError && options?.blocked) options.blocked(error)
+    else fail(error)
+    return undefined
+  }
+}
 /** an A2UI button pressed in a reply: `already` when this surface had been submitted (another tab, a double click that got through) */
 export async function a2uiSubmit(msg: string, a: A2uiSubmit): Promise<{ already: boolean }> {
   const r = await api.a2ui(msg, a)
@@ -1431,10 +1446,22 @@ export function done(): Done[] {
 /** `clientId`: the same for every retry of one unchanged form, so a retry does not make a second item */
 export async function newItem(goal: string, bot?: string, project?: string | null, mode: "start" | "propose" = "start", clientId = newClientId(), team?: string, options?: {
   requiredSpecialties?: string[]
+  node?: string | null
+  nodeTags?: string[]
   blocked?: (error: BotPlacementError) => void
 }) {
   try {
-    const r = await api.newItem({ goal, bot, project, mode, client_id: clientId, team, required_specialties: options?.requiredSpecialties })
+    const r = await api.newItem({
+      goal,
+      bot,
+      project,
+      mode,
+      client_id: clientId,
+      team,
+      required_specialties: options?.requiredSpecialties,
+      node: options?.node ?? undefined,
+      node_tags: options?.nodeTags?.length ? options.nodeTags : undefined,
+    })
     await settle(r, "item", [r.id])
     return r.id
   } catch (error) {

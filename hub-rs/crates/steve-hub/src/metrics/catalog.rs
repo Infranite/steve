@@ -92,6 +92,11 @@ pub(super) fn describe() {
         Count,
         "Requests with no eligible placement. Counted once for each distinct reason. Label: reason."
     );
+    describe_counter!(
+        "steve_node_selection_total",
+        Count,
+        "Eligible execution Node chosen during placement or binding. Labels: stage (placement, bind), mode (balanced, tagged, pinned), eligible_nodes (single, multi)."
+    );
     describe_histogram!(
         "steve_dispatch_job_duration_seconds",
         Seconds,
@@ -116,6 +121,11 @@ pub(super) fn describe() {
         "steve_offer_action_total",
         Count,
         "OFFER card user actions handled. Labels: action (take, dismiss, already), bot_override (explicit, auto)."
+    );
+    describe_counter!(
+        "steve_offer_dep_invalid_total",
+        Count,
+        "Invalid or broken intra-batch OFFER dependency references or cycles sanitized during offer parsing. Label: reason."
     );
     describe_counter!(
         "steve_dispatch_no_executor_total",

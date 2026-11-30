@@ -346,6 +346,7 @@ async fn create_task(
             bot: None,
             team: None,
             node: None,
+            node_tags: vec![],
             required_specialties: vec![],
             deps: vec![],
             project: Some(r.as_ref().and_then(|r| r.project.clone())),

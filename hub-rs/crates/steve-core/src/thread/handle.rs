@@ -3,11 +3,11 @@
 
 use super::decide::{self, DecideCtx};
 use super::handoff;
-use super::offer::{ThreadItem, confirms};
+use super::offer::{OfferAction, OfferOverride, ThreadItem, confirms};
 use super::research::SYSTEM;
 use super::{AT, Conv, SayTo, Steps, Stop, lock, route_step};
 use crate::Core;
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::gateway::{Offer, Route, Said};
 use crate::repo::FileRef;
 use crate::util::{js_head, now};
@@ -33,6 +33,58 @@ const REROUTE_WINDOW: i64 = 10 * 60 * 1000;
 /// Maximum retries when the thread router returns unusable (malformed/invalid) output.
 /// One retry recovers occasional bad JSON without hiding persistent failures or stalling turns.
 const ROUTE_UNUSABLE_OUTPUT_MAX_RETRIES: u32 = 1;
+
+/// Localized text for one placement rejection reason in inline thread error replies.
+fn placement_rejection_text(reason: steve_types::PlacementRejection) -> String {
+    use steve_types::PlacementRejection as R;
+    match reason {
+        R::NoCandidates => steve_i18n::t!("core.placement.no_candidates"),
+        R::OutsideTeam => steve_i18n::t!("core.placement.outside_team"),
+        R::Bot => steve_i18n::t!("core.placement.bot"),
+        R::Specialty => steve_i18n::t!("core.placement.specialty"),
+        R::NoBindings => steve_i18n::t!("core.placement.no_bindings"),
+        R::Unauthorized => steve_i18n::t!("core.placement.unauthorized"),
+        R::Project => steve_i18n::t!("core.placement.project"),
+        R::Affinity => steve_i18n::t!("core.placement.affinity"),
+        R::Tag => steve_i18n::t!("core.placement.tag"),
+        R::Offline => steve_i18n::t!("core.placement.offline"),
+        R::Harness => steve_i18n::t!("core.placement.harness"),
+        R::SignIn => steve_i18n::t!("core.placement.signin"),
+        R::SessionProbe => steve_i18n::t!("core.placement.session_probe"),
+        R::Model => steve_i18n::t!("core.placement.model"),
+        R::Effort => steve_i18n::t!("core.placement.effort"),
+        R::Permission => steve_i18n::t!("core.placement.permission"),
+        R::Pending => steve_i18n::t!("core.placement.pending"),
+        R::Local => steve_i18n::t!("core.placement.local"),
+        R::BindFailed => steve_i18n::t!("core.placement.bind_failed"),
+        R::DispatchFailed => steve_i18n::t!("core.placement.dispatch_failed"),
+        R::InvalidChoice => steve_i18n::t!("core.placement.invalid_choice"),
+    }
+}
+
+/// Format a [`CoreError`] for user-visible inline thread replies instead of dumping raw enum codes.
+fn format_thread_error(e: &CoreError) -> String {
+    match e {
+        CoreError::OfferPlacement {
+            offer_title,
+            blocked,
+            ..
+        } => {
+            let reason = placement_rejection_text(blocked.reason);
+            if offer_title.is_empty() {
+                reason
+            } else {
+                steve_i18n::t!(
+                    "core.thread.offer_blocked",
+                    title = offer_title,
+                    reason = reason
+                )
+            }
+        }
+        CoreError::Placement(blocked) => placement_rejection_text(blocked.reason),
+        other => other.to_string(),
+    }
+}
 
 /// Publishes `steve.thinking = false` when the task exits (even on early return or error).
 struct ThinkingGuard<'a> {
@@ -76,7 +128,7 @@ pub(super) struct RouteInfo {
     pub ms: i64,
     pub project: Option<String>,
     pub tags: Vec<String>,
-    pub offer: Option<Offer>,
+    pub offers: Vec<Offer>,
     pub step_json: Option<Value>,
 }
 
@@ -92,7 +144,7 @@ impl Default for RouteInfo {
             ms: 0,
             project: None,
             tags: vec![],
-            offer: None,
+            offers: vec![],
             step_json: None,
         }
     }
@@ -179,7 +231,7 @@ impl Core {
             .await
         {
             tracing::error!(task = %task.id, ws, space, "thread task failed: {e}");
-            let text = format!("（出错了：{}）", js_head(&e.to_string(), 120));
+            let text = format!("（出错了：{}）", js_head(&format_thread_error(&e), 120));
             let mut meta = Map::new();
             meta.insert("origin".into(), json!(task.origin_message_id));
             meta.insert("error".into(), json!(true));
@@ -634,7 +686,7 @@ impl Core {
             let d = decide::Decision {
                 kind: "item".into(),
                 guard: Some("1"),
-                offer: None,
+                offers: vec![],
             };
             let step = route_step(&r, Some(&d), 0);
             lock(steps).route = Some(step.clone());
@@ -667,7 +719,47 @@ impl Core {
         if confirms(text)
             && let Some(offer_msg) = self.open_offer_before(ws, mid)?
         {
-            let h = self.offer_as(ws, &offer_msg.id, true, conv.start, None, user)?;
+            let open_offers = super::offer::open_offers_of(&offer_msg.meta);
+            if open_offers.len() > 1 {
+                let reply_text = steve_i18n::t!(
+                    "core.thread.offer_confirm_multiple",
+                    count = open_offers.len()
+                );
+                let confirm_info = RouteInfo {
+                    kind: "answer".into(),
+                    model_kind: "answer".into(),
+                    guard: Some("offer".into()),
+                    confidence: Some(1.0),
+                    ..Default::default()
+                };
+                self.commit_simple(
+                    task,
+                    lease,
+                    false,
+                    "answered",
+                    Some(&reply_text),
+                    None,
+                    json!({"origin": mid, "reply_to": offer_msg.id}),
+                    &confirm_info,
+                    None,
+                    None,
+                    ReceiptDispatch::NoDispatch,
+                    None,
+                    None,
+                )?;
+                return Ok(());
+            }
+            let target_offer_id = open_offers.into_iter().next().map(|o| o.id);
+            let h = self.offer_action_as(
+                ws,
+                &offer_msg.id,
+                OfferAction::TakeOne {
+                    offer_id: target_offer_id,
+                    overrides: OfferOverride::default(),
+                },
+                conv.start,
+                user,
+            )?;
             let (outcome, dispatch) = match h.dispatch_ref_id.as_deref() {
                 Some(id) => ("handed_off", ReceiptDispatch::Dispatched(id)),
                 None => ("answered", ReceiptDispatch::NoDispatch),
@@ -734,7 +826,7 @@ impl Core {
             let d = decide::Decision {
                 kind: "item".into(),
                 guard: Some("2"),
-                offer: None,
+                offers: vec![],
             };
             let step = route_step(&r, Some(&d), 0);
             lock(steps).route = Some(step.clone());
@@ -896,7 +988,7 @@ impl Core {
         {
             d.kind = "answer".into();
             d.guard = Some("closed");
-            if d.offer.is_none() {
+            if d.offers.is_empty() {
                 let title = if r.title.trim().is_empty() {
                     js_head(text, 24).to_string()
                 } else {
@@ -907,7 +999,7 @@ impl Core {
                 } else {
                     r.goal.clone()
                 };
-                d.offer = Some(crate::gateway::Offer::new(title, goal));
+                d.offers.push(crate::gateway::Offer::new(title, goal));
             }
         }
         if let Some(g) = det_guard {
@@ -925,7 +1017,7 @@ impl Core {
             ms,
             project: r.project.clone(),
             tags: r.tag_ids.clone(),
-            offer: d.offer.clone(),
+            offers: d.offers.clone(),
             step_json: Some(step),
         };
 
@@ -1008,7 +1100,7 @@ impl Core {
                         step.insert("kind".into(), json!("answer"));
                         step.insert("guard".into(), json!("closed"));
                     }
-                    if info.offer.is_none() {
+                    if info.offers.is_empty() {
                         let title = if r.title.trim().is_empty() {
                             js_head(text, 24).to_string()
                         } else {
@@ -1019,7 +1111,7 @@ impl Core {
                         } else {
                             r.goal.clone()
                         };
-                        info.offer = Some(crate::gateway::Offer::new(title, goal));
+                        info.offers.push(crate::gateway::Offer::new(title, goal));
                     }
                     return self
                         .execute_inline(task, lease, stop, conv, text, &files, info, t0)
@@ -1077,13 +1169,17 @@ impl Core {
         match self.thread_item_once(ThreadItem {
             ws,
             origin: mid,
+            dispatch_slot: "",
             title: js_head(text, 24).to_string(),
             goal: text.to_string(),
             bot: None,
+            node: None,
+            node_tags: Vec::new(),
             placement_reason: None,
             placement_why: None,
             project: info.project.clone(),
             tags: vec![],
+            deps: Vec::new(),
             files: files.to_vec(),
             from_question: decide::pure_question(text),
             answer: None,
@@ -1427,13 +1523,17 @@ impl Core {
         let res = self.thread_item_once(ThreadItem {
             ws,
             origin: mid,
+            dispatch_slot: "",
             title: r.title.clone(),
             goal,
             bot,
+            node: None,
+            node_tags: Vec::new(),
             placement_reason: None,
             placement_why: None,
             project: r.project.clone(),
             tags: tag_ids.clone(),
+            deps: Vec::new(),
             files: files.to_vec(),
             from_question: r.signals.iter().any(|s| s == "question"),
             answer: None,

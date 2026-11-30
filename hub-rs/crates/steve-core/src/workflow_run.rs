@@ -2860,7 +2860,7 @@ impl Tx<'_> {
                 .map(str::to_owned),
             team: options.team.clone(),
             node: options.node.clone(),
-            node_tag: options.node_tag.clone(),
+            node_tags: options.node_tag.clone().into_iter().collect(),
             required_specialties: options.specialties.clone().unwrap_or_default(),
             project: project_opt,
             source: Some(("workflow".into(), "script".into())),

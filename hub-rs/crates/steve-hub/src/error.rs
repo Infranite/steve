@@ -46,10 +46,12 @@ pub enum ApiError {
     Invalid(Vec<String>),
     #[error(transparent)]
     Contract(#[from] steve_types::Error),
-    #[error("{}", crate::wire::bot_dispatch::text(.blocked.reason))]
+    #[error("{}", placement_message(.blocked, .offer_title))]
     Placement {
         blocked: steve_types::PlacementBlocked,
         proposal: Option<steve_types::BotProposal>,
+        offer_id: Option<String>,
+        offer_title: Option<String>,
     },
     /// `{"error": msg}` with a status (explicit `c.json({error}, n)`, `own()` 404s, thrown errors as 500).
     #[error("{1}")]
@@ -57,6 +59,19 @@ pub enum ApiError {
     /// A plain-text response (`404 Not Found`, `Internal Server Error`).
     #[error("{1}")]
     Text(u16, String),
+}
+
+pub fn placement_message(
+    blocked: &steve_types::PlacementBlocked,
+    offer_title: &Option<String>,
+) -> String {
+    let reason = crate::wire::bot_dispatch::text(blocked.reason);
+    match offer_title {
+        Some(title) if !title.is_empty() => {
+            steve_i18n::t!("hub.dispatch.offer_blocked", title = title, reason = reason)
+        }
+        _ => reason,
+    }
 }
 
 impl ApiError {
@@ -125,6 +140,8 @@ impl IntoResponse for ApiError {
             ApiError::Placement {
                 ref blocked,
                 ref proposal,
+                ref offer_id,
+                offer_title: _,
             } => {
                 #[derive(serde::Serialize)]
                 struct Body<'a> {
@@ -132,6 +149,8 @@ impl IntoResponse for ApiError {
                     placement: &'a steve_types::PlacementBlocked,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     proposal: Option<&'a steve_types::BotProposal>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    offer_id: Option<&'a str>,
                 }
                 (
                     StatusCode::CONFLICT,
@@ -139,6 +158,7 @@ impl IntoResponse for ApiError {
                         error: self.to_string(),
                         placement: blocked,
                         proposal: proposal.as_ref(),
+                        offer_id: offer_id.as_deref(),
                     }),
                 )
                     .into_response()

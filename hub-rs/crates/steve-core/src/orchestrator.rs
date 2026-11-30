@@ -55,6 +55,33 @@ pub(crate) enum AutoDispatchOutcome {
     },
 }
 
+/// Normalize, deduplicate, and validate explicit Node tag requirements for an item.
+pub(crate) fn normalize_node_tags(tags: &[String]) -> Result<Vec<String>> {
+    if tags.len() > crate::gateway::MAX_NODE_TAGS_PER_ITEM {
+        return Err(CoreError::Placement(steve_types::PlacementBlocked {
+            reason: steve_types::PlacementRejection::Tag,
+            rejected: vec![],
+        }));
+    }
+    let mut normalized = Vec::new();
+    for raw in tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tag = steve_store::nodes::tag_of(trimmed).ok_or_else(|| {
+            CoreError::Placement(steve_types::PlacementBlocked {
+                reason: steve_types::PlacementRejection::Tag,
+                rejected: vec![],
+            })
+        })?;
+        if !normalized.contains(&tag) {
+            normalized.push(tag);
+        }
+    }
+    Ok(normalized)
+}
+
 /// What to create (orchestrator `NewItem`).
 #[derive(Debug, Clone, Default)]
 pub struct CreateItem {
@@ -64,7 +91,7 @@ pub struct CreateItem {
     pub bot: Option<String>,
     pub team: Option<String>,
     pub node: Option<String>,
-    pub node_tag: Option<String>,
+    pub node_tags: Vec<String>,
     pub required_specialties: Vec<String>,
     /// `None`: not given (the bot's default project); `Some(None)`: explicitly no project.
     pub project: Option<Option<String>>,
@@ -1578,6 +1605,7 @@ impl Tx<'_> {
             1 => {
                 let only = assessed.candidates.into_iter().next().expect("1 candidate");
                 let bot = only.bot.clone();
+                let eligible_node_count = only.eligible_node_count;
                 let (placement, project) = only.into_placement(
                     req.node,
                     steve_types::PlacementReason::OnlyEligible,
@@ -1588,6 +1616,11 @@ impl Tx<'_> {
                 );
                 let result = Ok((placement.clone(), project.clone()));
                 crate::placement::record_selection_metrics(started, &result);
+                crate::placement::record_node_selection(
+                    crate::placement::NodeSelectionStage::Placement,
+                    crate::placement::node_selection_mode(req.node, req.required_nodes.is_some()),
+                    eligible_node_count,
+                );
                 metrics::counter!(
                     "steve_model_calls_avoided_total",
                     "purpose" => "dispatch",
@@ -1635,18 +1668,9 @@ impl Tx<'_> {
                         })?;
                 }
                 let team = steve_store::bot_dispatch::selected(w, ws, n.team.as_deref())?;
-                let required_nodes = n
-                    .node_tag
-                    .as_deref()
-                    .map(|tag| {
-                        let tag = steve_store::nodes::tag_of(tag).ok_or_else(|| {
-                            CoreError::Placement(steve_types::PlacementBlocked {
-                                reason: steve_types::PlacementRejection::Tag,
-                                rejected: vec![],
-                            })
-                        })?;
-                        Ok::<_, CoreError>(steve_store::nodes::with_tag(w, &tag)?)
-                    })
+                let node_tags = normalize_node_tags(&n.node_tags)?;
+                let required_nodes = (!node_tags.is_empty())
+                    .then(|| steve_store::nodes::with_all_tags(w, &node_tags))
                     .transpose()?;
                 let explicit_bot = n.bot.as_deref().filter(|b| !b.is_empty());
                 if explicit_bot.is_none()
@@ -1769,8 +1793,11 @@ impl Tx<'_> {
                         },
                     )?;
                 }
-                if n.node_tag.is_some() {
-                    steve_store::nodes::set_item_tag(w, &item.id, n.node_tag.as_deref())?;
+                if !node_tags.is_empty() && !steve_store::nodes::set_item_tags(w, &item.id, &node_tags)? {
+                    return Err(CoreError::Placement(steve_types::PlacementBlocked {
+                        reason: steve_types::PlacementRejection::Tag,
+                        rejected: vec![],
+                    }));
                 }
                 if let Some(placement) = &placement {
                     steve_store::bot_dispatch::record(w, ws, &item.id, None, Ok(placement))?;
@@ -2081,16 +2108,9 @@ impl Tx<'_> {
             .filter(|tag| tag.workspace_id == item.workspace_id)
             .map(|tag| tag.name)
             .collect();
-        let required_nodes = steve_store::nodes::item_tag(r, &item.id)?
-            .map(|tag| {
-                let tag = steve_store::nodes::tag_of(&tag).ok_or_else(|| {
-                    CoreError::Placement(steve_types::PlacementBlocked {
-                        reason: steve_types::PlacementRejection::Tag,
-                        rejected: vec![],
-                    })
-                })?;
-                Ok::<_, CoreError>(steve_store::nodes::with_tag(r, &tag)?)
-            })
+        let item_tags = steve_store::nodes::item_tags(r, &item.id)?;
+        let required_nodes = (!item_tags.is_empty())
+            .then(|| steve_store::nodes::with_all_tags(r, &item_tags))
             .transpose()?;
         Ok((team, goal, tags, required_nodes))
     }
@@ -2178,6 +2198,8 @@ impl Tx<'_> {
                             let item = self.item(&wait.item_id)?;
                             let (team, _goal, _tags, required_nodes) =
                                 Self::item_placement_inputs(w, &db, &item)?;
+                            let (wf_node, _) = Self::wf_child_dispatch_constraints_in(w, &item.id)?;
+                            let req_node = wait.constraints.required_node.clone().or(wf_node);
                             let project_opt = Some(item.project_id.clone());
                             let (placement, _) = crate::placement::validate(
                                 &db,
@@ -2191,7 +2213,7 @@ impl Tx<'_> {
                                     team: team.as_ref(),
                                     project: &project_opt,
                                     required_specialties: &[],
-                                    node: None,
+                                    node: req_node.as_deref(),
                                     required_nodes: required_nodes.as_deref(),
                                     allow_main: true,
                                 },
@@ -2289,6 +2311,8 @@ impl Tx<'_> {
                             let item = self.item(&wait.item_id)?;
                             let (team, _goal, _tags, required_nodes) =
                                 Self::item_placement_inputs(w, &db, &item)?;
+                            let (wf_node, _) = Self::wf_child_dispatch_constraints_in(w, &item.id)?;
+                            let req_node = wait.constraints.required_node.clone().or(wf_node);
                             let project_opt = Some(item.project_id.clone());
                             let (placement, _) = crate::placement::validate(
                                 &db,
@@ -2302,7 +2326,7 @@ impl Tx<'_> {
                                     team: team.as_ref(),
                                     project: &project_opt,
                                     required_specialties: &[],
-                                    node: None,
+                                    node: req_node.as_deref(),
                                     required_nodes: required_nodes.as_deref(),
                                     allow_main: false,
                                 },
@@ -2542,6 +2566,8 @@ impl Tx<'_> {
                             let item = self.item(&wait.item_id)?;
                             let (team, _goal, _tags, required_nodes) =
                                 Self::item_placement_inputs(w, &db, &item)?;
+                            let (wf_node, _) = Self::wf_child_dispatch_constraints_in(w, &item.id)?;
+                            let req_node = wait.constraints.required_node.clone().or(wf_node);
                             let project_opt = Some(item.project_id.clone());
                             let (placement, _) = crate::placement::validate_coordinator(
                                 &db,
@@ -2555,7 +2581,7 @@ impl Tx<'_> {
                                     team: team.as_ref(),
                                     project: &project_opt,
                                     required_specialties: &[],
-                                    node: None,
+                                    node: req_node.as_deref(),
                                     required_nodes: required_nodes.as_deref(),
                                     allow_main: true,
                                 },
@@ -6162,6 +6188,10 @@ impl Tx<'_> {
             let default_model = |rt_id: &str| self.c.models().agent_model(ws, rt_id);
             let (cleared, wf_wakeup) = db.store().write::<_, CoreError>(|w| {
                 let (team, _goal, _tags, required_nodes) = Self::item_placement_inputs(w, &db, &i)?;
+                let wait_node = steve_store::bot_dispatch::item_wait(w, id)?
+                    .and_then(|wait| wait.constraints.required_node);
+                let (wf_node, _) = Self::wf_child_dispatch_constraints_in(w, id)?;
+                let req_node = wait_node.or(wf_node);
                 let project_opt = Some(i.project_id.clone());
                 let (placement, _) = crate::placement::validate(
                     &db,
@@ -6175,7 +6205,7 @@ impl Tx<'_> {
                         team: team.as_ref(),
                         project: &project_opt,
                         required_specialties: &[],
-                        node: None,
+                        node: req_node.as_deref(),
                         required_nodes: required_nodes.as_deref(),
                         allow_main: true,
                     },
@@ -6641,7 +6671,7 @@ impl Tx<'_> {
             files: vec![],
             team: None,
             node: None,
-            node_tag: None,
+            node_tags: vec![],
             required_specialties: vec![],
             ..Default::default()
         })?;

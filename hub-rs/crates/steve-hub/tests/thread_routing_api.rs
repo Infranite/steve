@@ -29,11 +29,35 @@ struct Env {
 
 impl Env {
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        self.call_headers(method, path, &[], body).await
+    }
+
+    async fn call_ws(
+        &self,
+        method: &str,
+        path: &str,
+        ws: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        self.call_headers(method, path, &[("x-steve-ws", ws)], body)
+            .await
+    }
+
+    async fn call_headers(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (u16, Value) {
         let m = reqwest::Method::from_bytes(method.as_bytes()).expect("method");
         let mut req = self
             .http
             .request(m, format!("{}{path}", self.base))
             .header("cookie", &self.cookie);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -81,7 +105,7 @@ fn fake_adapter(dir: &Path) -> std::path::PathBuf {
 import {{ serve }} from "{stub}"
 const item = {{kind: "item", confidence: 0.95, signals: ["change"], title: "改按钮", goal: "把 X 改成 Y", bot: "steve"}}
 const answer = {{kind: "answer", confidence: 0.9}}
-const reply = {{thought: "", answer: "评论是纯文本。", offer: {{title: "修评论", goal: "让评论支持 markdown"}}}}
+const reply = {{thought: "", answer: "评论是纯文本。", offers: [{{title: "修评论", goal: "让评论支持 markdown"}}]}}
 serve((head, rest) => {{
   const all = head + "\n" + rest
   if (all.includes("You are the router")) {{
@@ -93,6 +117,16 @@ serve((head, rest) => {{
   }}
   if (!all.includes("排队") && all.includes("慢慢说")) {{
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000)
+  }}
+  if (all.includes("拆解多张")) {{
+    return JSON.stringify({{
+      thought: "",
+      answer: "可以拆成两步推进。",
+      offers: [
+        {{key: "step1", title: "第一步", goal: "完成第一步", node_tags: ["fast"]}},
+        {{key: "step2", title: "第二步", goal: "完成第二步", deps: ["step1"], node: "local"}}
+      ]
+    }})
   }}
   return JSON.stringify(reply)
 }}, {models})
@@ -248,7 +282,7 @@ async fn a_finished_item_never_swallows_a_main_conversation_request() {
     let card = thread.last().unwrap();
     assert_eq!(card["meta"]["steps"]["route"]["guard"], "closed");
     assert!(card["meta"].get("suggest").is_none(), "{card}");
-    assert_eq!(card["meta"]["offer"]["state"], "open");
+    assert_eq!(card["meta"]["offers"][0]["state"], "open");
     assert!(card["meta"].get("error").is_none(), "{card}");
     let (s, v) = e
         .call(
@@ -341,7 +375,7 @@ async fn thread_routing_api() {
     .await;
     let t = e.settle(5).await;
     let ans = t[4].clone();
-    assert_eq!(ans["meta"]["offer"]["state"], "open", "{ans}");
+    assert_eq!(ans["meta"]["offers"][0]["state"], "open", "{ans}");
     let path = format!("/api/thread/{}/offer", ans["id"].as_str().unwrap());
     let (s, v) = e.call("POST", &path, Some(json!({"take": true}))).await;
     assert_eq!(s, 200, "{v}");
@@ -424,7 +458,7 @@ async fn take_offer_with_team_worker(enabled: bool) {
     let messages = e.settle(2).await;
     let offer = &messages[1];
     assert_eq!(
-        offer["meta"]["offer"]["bot"],
+        offer["meta"]["offers"][0]["bot"],
         json!(enabled.then_some(bot)),
         "{offer}"
     );
@@ -638,7 +672,7 @@ async fn taking_an_offer_allows_explicit_bot_override_and_validates_bot_input() 
     assert_eq!(s, 200, "{v}");
     let messages = e.settle(2).await;
     let offer = &messages[1];
-    assert_eq!(offer["meta"]["offer"]["state"], "open", "{offer}");
+    assert_eq!(offer["meta"]["offers"][0]["state"], "open", "{offer}");
     let path = format!("/api/thread/{}/offer", offer["id"].as_str().unwrap());
 
     let too_long = "b".repeat(129);
@@ -710,16 +744,16 @@ async fn taking_an_offer_allows_explicit_bot_override_and_validates_bot_input() 
         .and_then(|xs| xs.iter().find(|x| x["id"] == offer_id))
         .expect("offer message view");
     assert_eq!(
-        offer_view["meta"]["offer"]["state"], "taken",
+        offer_view["meta"]["offers"][0]["state"], "taken",
         "{offer_view}"
     );
     assert_eq!(
-        offer_view["meta"]["offer"]["bot"],
+        offer_view["meta"]["offers"][0]["bot"],
         json!(bot_b_id),
         "{offer_view}"
     );
     assert_eq!(
-        offer_view["meta"]["offer"]["reason"], "explicit",
+        offer_view["meta"]["offers"][0]["reason"], "explicit",
         "{offer_view}"
     );
 
@@ -1720,4 +1754,308 @@ async fn the_first_meeting_writes_through_its_own_tools() {
     assert_eq!(e.call("POST", "/api/onboard/start", None).await.0, 403);
     assert_eq!(e.call("POST", "/api/onboard/skip", None).await.0, 403);
     assert_eq!(e.call("GET", "/api/audit", None).await.0, 403);
+}
+
+#[tokio::test]
+async fn multi_offer_batch_dispatch_with_deps_and_node_overrides() {
+    let e = start().await;
+    let (s, nodes_before) = e.call("GET", "/api/dispatch-nodes", None).await;
+    assert_eq!(s, 200, "{nodes_before}");
+    assert!(
+        nodes_before["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["id"] == "local" && n["online"] == true),
+        "{nodes_before}"
+    );
+
+    let (s, tags_res) = e
+        .call(
+            "PUT",
+            "/api/node-tags/local",
+            Some(json!({"tags": ["fast", "macos"]})),
+        )
+        .await;
+    assert_eq!(s, 200, "{tags_res}");
+
+    let (s, nodes_after) = e.call("GET", "/api/dispatch-nodes", None).await;
+    assert_eq!(s, 200, "{nodes_after}");
+    let local_summary = nodes_after["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "local")
+        .expect("local node summary");
+    assert_eq!(local_summary["tags"], json!(["fast", "macos"]));
+    assert_eq!(nodes_after["tags"], json!(["fast", "macos"]));
+
+    let (s, bot_a) = e
+        .call(
+            "POST",
+            "/api/bots",
+            Some(json!({
+                "name": "Bot A", "harness": "claude-code", "perm_mode": "plan"
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{bot_a}");
+    let bot_a_id = bot_a["id"].as_str().unwrap().to_string();
+    let (s, bot_b) = e
+        .call(
+            "POST",
+            "/api/bots",
+            Some(json!({
+                "name": "Bot B", "harness": "claude-code", "perm_mode": "plan"
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{bot_b}");
+    let bot_b_id = bot_b["id"].as_str().unwrap().to_string();
+
+    let (s, v) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "帮我拆解多张卡片推进"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let messages = e.settle(2).await;
+    let card = &messages[1];
+    let offers = card["meta"]["offers"].as_array().expect("offers array");
+    assert_eq!(offers.len(), 2, "{card}");
+    assert_eq!(offers[0]["id"], "step1");
+    assert_eq!(offers[0]["state"], "open");
+    assert_eq!(offers[1]["id"], "step2");
+    assert_eq!(offers[1]["deps"], json!(["step1"]));
+
+    let offer_path = format!("/api/thread/{}/offer", card["id"].as_str().unwrap());
+
+    // Blocked pre-validation must keep both offers open atomically, including when a later card fails.
+    let (s, blocked) = e
+        .call(
+            "POST",
+            &offer_path,
+            Some(json!({
+                "take": true,
+                "items": [
+                    {"offer_id": "step1", "bot": bot_a_id, "node_tags": ["fast"]},
+                    {"offer_id": "step2", "bot": bot_b_id, "node_tags": ["nonexistent"]}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(s, 409, "{blocked}");
+    assert_eq!(blocked["placement"]["reason"], "tag", "{blocked}");
+    assert_eq!(blocked["offer_id"], "step2", "{blocked}");
+    assert!(
+        blocked["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("第二步")),
+        "409 error must identify the failing card: {blocked}"
+    );
+    let (snap_s, snap_after_blocked) = e.call("GET", "/api/snapshot?kinds=item", None).await;
+    assert_eq!(snap_s, 200, "{snap_after_blocked}");
+    assert_eq!(
+        snap_after_blocked["views"]["item"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "pre-validation failure on card 2 must create 0 items: {snap_after_blocked}"
+    );
+
+    // Oversized `node_tags` (> 8) is rejected with 400 Invalid.
+    let nine_tags: Vec<String> = (0..9).map(|i| format!("tag{i}")).collect();
+    let (s, too_many) = e
+        .call(
+            "POST",
+            &offer_path,
+            Some(json!({
+                "take": true,
+                "offer_id": "step1",
+                "bot": bot_a_id,
+                "node_tags": nine_tags
+            })),
+        )
+        .await;
+    assert_eq!(s, 400, "{too_many}");
+
+    // Batch dispatch with dependency, per-card overrides, and project unbind (`project: null`).
+    let (s, taken) = e
+        .call(
+            "POST",
+            &offer_path,
+            Some(json!({
+                "take": true,
+                "items": [
+                    {"offer_id": "step1", "bot": bot_a_id, "node_tags": ["fast"], "project": null},
+                    {"offer_id": "step2", "bot": bot_b_id, "node": "local", "project": null}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{taken}");
+    let created = taken["items"].as_array().expect("created items");
+    assert_eq!(created.len(), 2, "{taken}");
+    let item1 = created[0]["id"].as_str().unwrap().to_string();
+    let item2 = created[1]["id"].as_str().unwrap().to_string();
+    assert_eq!(created[0]["bot_id"], json!(bot_a_id));
+    assert_eq!(created[1]["bot_id"], json!(bot_b_id));
+    assert_eq!(created[0]["project_id"], Value::Null);
+    assert_eq!(created[1]["project_id"], Value::Null);
+
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+    let item1_tags = store
+        .read(|r| steve_store::nodes::item_tags(r, &item1))
+        .unwrap();
+    assert_eq!(item1_tags, vec!["fast".to_string()]);
+    let deps_of_item2 = store.deps().of(&item2).unwrap();
+    assert_eq!(deps_of_item2, vec![item1]);
+
+    // Separate batch message: test partial single dismiss (`take:false, items:[...]`) and pinning clearing inherited `node_tags`.
+    let before_v2 = e.thread().await.len();
+    assert_eq!(
+        before_v2,
+        messages.len() + 3,
+        "batch take must post 1 summary message + 2 per-item card messages"
+    );
+    let (s, v2) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "再拆解多张卡片测试局部不用与固定节点清标签"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{v2}");
+    let messages2 = e.settle(before_v2 + 2).await;
+    let card2 = messages2
+        .iter()
+        .rfind(|m| m["meta"]["offers"].as_array().is_some())
+        .expect("second offer card");
+    assert_ne!(card2["id"], card["id"]);
+    let offer_path2 = format!("/api/thread/{}/offer", card2["id"].as_str().unwrap());
+
+    let (s, dis_step2) = e
+        .call(
+            "POST",
+            &offer_path2,
+            Some(json!({
+                "take": false,
+                "items": [{"offer_id": "step2"}]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{dis_step2}");
+    let after_partial_dismiss = store
+        .messages()
+        .get(card2["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_partial_dismiss.meta["offers"][0]["state"], "open");
+    assert_eq!(
+        after_partial_dismiss.meta["offers"][1]["state"],
+        "dismissed"
+    );
+
+    // Taking step1 with an explicit node pin (`node: "local"`) clears inherited `node_tags: ["fast"]`.
+    let (s, pinned_take) = e
+        .call(
+            "POST",
+            &offer_path2,
+            Some(json!({
+                "take": true,
+                "offer_id": "step1",
+                "bot": bot_a_id,
+                "node": "local",
+                "project": null
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{pinned_take}");
+    let pinned_id = pinned_take["item"]["id"].as_str().unwrap().to_string();
+    let pinned_tags = store
+        .read(|r| steve_store::nodes::item_tags(r, &pinned_id))
+        .unwrap();
+    assert!(
+        pinned_tags.is_empty(),
+        "explicit node pin must clear inherited node_tags unless explicitly re-supplied: {pinned_tags:?}"
+    );
+}
+
+#[tokio::test]
+async fn item_node_tags_require_array_reject_legacy_tag_and_enforce_workspace_auth() {
+    let e = start().await;
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+
+    let (s, created) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({
+                "goal": "验证 node-tag 严格契约与工作空间鉴权",
+                "project": null,
+                "node_tags": ["gpu"]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{created}");
+    let item_id = created["id"].as_str().expect("item id").to_string();
+    let tag_path = format!("/api/items/{item_id}/node-tag");
+
+    // 1. Legacy `tag`, missing `tags`, `tags: null`, and non-string array entries must all return 400 and preserve ["gpu"].
+    let (s, legacy_err) = e.call("PUT", &tag_path, Some(json!({"tag": "fast"}))).await;
+    assert_eq!(s, 400, "{legacy_err}");
+    assert!(
+        legacy_err["error"]
+            .as_str()
+            .is_some_and(|m| m.contains("tags")),
+        "error should direct callers to `tags`: {legacy_err}"
+    );
+
+    for bad_body in [
+        json!({}),
+        json!({"tags": null}),
+        json!({"tags": ["fast", 123]}),
+    ] {
+        let (s, err) = e.call("PUT", &tag_path, Some(bad_body.clone())).await;
+        assert_eq!(s, 400, "expected 400 for {bad_body}, got {err}");
+    }
+    let still_gpu = store
+        .read(|r| steve_store::nodes::item_tags(r, &item_id))
+        .unwrap();
+    assert_eq!(still_gpu, vec!["gpu".to_string()]);
+
+    // 2. Cross-workspace and nonexistent item requests must return 404 without mutating tags.
+    let (s, ws2) = e
+        .call("POST", "/api/workspaces", Some(json!({"name": "Other WS"})))
+        .await;
+    assert_eq!(s, 200, "{ws2}");
+    let ws2_id = ws2["id"].as_str().expect("ws2 id");
+
+    let (s, cross_err) = e
+        .call_ws("PUT", &tag_path, ws2_id, Some(json!({"tags": ["fast"]})))
+        .await;
+    assert_eq!(s, 404, "{cross_err}");
+    let (s, missing_err) = e
+        .call(
+            "PUT",
+            "/api/items/ST-99999/node-tag",
+            Some(json!({"tags": ["fast"]})),
+        )
+        .await;
+    assert_eq!(s, 404, "{missing_err}");
+    let still_gpu_after_404 = store
+        .read(|r| steve_store::nodes::item_tags(r, &item_id))
+        .unwrap();
+    assert_eq!(still_gpu_after_404, vec!["gpu".to_string()]);
+
+    // 3. Explicit empty `tags: []` clears required tags in the owning workspace.
+    let (s, cleared_res) = e.call("PUT", &tag_path, Some(json!({"tags": []}))).await;
+    assert_eq!(s, 200, "{cleared_res}");
+    let cleared_tags = store
+        .read(|r| steve_store::nodes::item_tags(r, &item_id))
+        .unwrap();
+    assert!(cleared_tags.is_empty());
 }

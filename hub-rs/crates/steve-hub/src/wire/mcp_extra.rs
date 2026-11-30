@@ -60,12 +60,12 @@ pub const DEVICES: &str = "steve_devices";
 fn devices_tool() -> Value {
     json!({
         "name": DEVICES,
-        "description": "List the devices (Nodes) Steve can run work on, with their tags and whether they are online; the Hub's own machine is `local`. With action `require` and a tag, this item's next sessions go to a device with that tag (a continuation in a new session, a handed-over item); `require` with no tag clears it.",
+        "description": "List the devices (Nodes) Steve can run work on, with their tags and whether they are online; the Hub's own machine is `local`. With action `require`, `tags` (an array of strings) is required and adds all supplied tags to any tags already required on this item (AND match across continuations and handoffs); pass `tags: []` explicitly to clear required tags.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["list", "require"]},
-                "tag": {"type": "string"}
+                "tags": {"type": "array", "items": {"type": "string"}}
             },
             "required": ["action"],
             "additionalProperties": false
@@ -73,21 +73,45 @@ fn devices_tool() -> Value {
     })
 }
 
-/// `steve_devices`: list, or require a tag for the item of `cx`.
+/// `steve_devices`: list, or require tags for the item of `cx`.
 fn devices(store: &Store, cx: &mcp::McpCx, args: &Value) -> Result<String, String> {
     match args["action"].as_str() {
         Some("require") => {
             let item = cx.item_id.as_deref().ok_or("这个会话不属于任何事项")?;
-            let tag = args["tag"].as_str().filter(|t| !t.trim().is_empty());
-            let ok = store
-                .write(|w| steve_store::nodes::set_item_tag(w, item, tag))
+            let raw_tags = crate::api::node_tags::parse_required_tags_value(args)?;
+            let merged = store
+                .write::<_, steve_store::StoreError>(|w| {
+                    let next = if raw_tags.is_empty() {
+                        Vec::new()
+                    } else {
+                        let mut existing = steve_store::nodes::item_tags(w, item)?;
+                        for tag in raw_tags {
+                            if !existing.contains(&tag) {
+                                existing.push(tag);
+                            }
+                        }
+                        if existing.len() > steve_core::gateway::MAX_NODE_TAGS_PER_ITEM {
+                            return Ok(None);
+                        }
+                        existing
+                    };
+                    if steve_store::nodes::set_item_tags(w, item, &next)? {
+                        Ok(Some(next))
+                    } else {
+                        Ok(None)
+                    }
+                })
                 .map_err(|e| e.to_string())?;
-            if !ok {
+            let Some(tags) = merged else {
                 return Err(steve_i18n::t!("hub.node.tag_bad"));
-            }
-            Ok(match tag {
-                Some(t) => format!("{item} 之后的会话会安排到带标签「{t}」的设备上"),
-                None => format!("{item} 不再要求设备标签"),
+            };
+            Ok(if tags.is_empty() {
+                format!("{item} 不再要求设备标签")
+            } else {
+                format!(
+                    "{item} 之后的会话会安排到带标签「{}」的设备上",
+                    tags.join("、")
+                )
             })
         }
         _ => {
@@ -805,6 +829,134 @@ mod session_identity_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod devices_tests {
+    use super::*;
+    use steve_modules::testkit::{ME, TestEnv, WS};
+
+    #[test]
+    fn steve_devices_require_merges_tags_additively_rejects_bad_and_clears_when_empty() {
+        let e = TestEnv::new(|_| {});
+        steve_store::testkit::hub::authority::seed_digest_identity_bot(e.store(), WS).unwrap();
+        let feat_tag = e
+            .store()
+            .tags()
+            .kinds(WS)
+            .unwrap()
+            .into_iter()
+            .find(|tag| tag.name == "feat")
+            .unwrap()
+            .id;
+        let item = e
+            .store()
+            .items()
+            .create(
+                WS,
+                &steve_store::NewItem {
+                    tags: vec![feat_tag],
+                    title: "Device tag test".into(),
+                    bot_id: "steve".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let cx = mcp::McpCx {
+            ws: WS.into(),
+            user: ME.into(),
+            bot_id: "steve".into(),
+            item_id: Some(item.id.clone()),
+            session_id: None,
+        };
+        let schema = devices_tool();
+        assert_eq!(schema["inputSchema"]["properties"]["tags"]["type"], "array");
+        assert!(schema["inputSchema"]["properties"]["tag"].is_null());
+
+        // 1. Add first batch of tags (normalizes casing and deduplicates).
+        let res1 = devices(
+            e.store(),
+            &cx,
+            &json!({"action": "require", "tags": ["GPU", "linux", "gpu"]}),
+        )
+        .unwrap();
+        assert!(res1.contains("gpu") && res1.contains("linux"), "{res1}");
+        let stored1 = e
+            .store()
+            .read(|r| steve_store::nodes::item_tags(r, &item.id))
+            .unwrap();
+        assert_eq!(stored1, vec!["gpu".to_string(), "linux".to_string()]);
+
+        // 2. Subsequent `require` appends additively without dropping existing tags.
+        let res2 = devices(
+            e.store(),
+            &cx,
+            &json!({"action": "require", "tags": ["fast", "linux"]}),
+        )
+        .unwrap();
+        assert!(res2.contains("fast"), "{res2}");
+        let stored2 = e
+            .store()
+            .read(|r| steve_store::nodes::item_tags(r, &item.id))
+            .unwrap();
+        assert_eq!(
+            stored2,
+            vec!["fast".to_string(), "gpu".to_string(), "linux".to_string()]
+        );
+
+        // 3. Invalid or overflowing tags fail cleanly without mutating stored tags.
+        assert!(
+            devices(
+                e.store(),
+                &cx,
+                &json!({"action": "require", "tags": ["not ok!"]})
+            )
+            .is_err()
+        );
+        let too_many: Vec<String> = (0..=steve_core::gateway::MAX_NODE_TAGS_PER_ITEM)
+            .map(|i| format!("t{i}"))
+            .collect();
+        assert!(
+            devices(
+                e.store(),
+                &cx,
+                &json!({"action": "require", "tags": too_many})
+            )
+            .is_err()
+        );
+        let after_err = e
+            .store()
+            .read(|r| steve_store::nodes::item_tags(r, &item.id))
+            .unwrap();
+        assert_eq!(after_err, stored2);
+
+        // 3b. Legacy `tag`, missing `tags`, and `tags: null` must be rejected without clearing existing tags.
+        for bad_args in [
+            json!({"action": "require", "tag": "extra"}),
+            json!({"action": "require"}),
+            json!({"action": "require", "tags": null}),
+        ] {
+            let err = devices(e.store(), &cx, &bad_args).unwrap_err();
+            assert!(
+                err.contains("tags"),
+                "error should mention `tags` for {bad_args}: {err}"
+            );
+        }
+        let after_legacy = e
+            .store()
+            .read(|r| steve_store::nodes::item_tags(r, &item.id))
+            .unwrap();
+        assert_eq!(after_legacy, stored2);
+
+        // 4. Explicit empty `tags` clears required tags.
+        devices(e.store(), &cx, &json!({"action": "require", "tags": []})).unwrap();
+        let cleared = e
+            .store()
+            .read(|r| steve_store::nodes::item_tags(r, &item.id))
+            .unwrap();
+        assert!(cleared.is_empty());
     }
 }
 

@@ -1,12 +1,12 @@
-//! Turning the model's raw answer into what the thread shows: the `OFFER:` line lifted via
-//! [`steve_core::gateway::split_offer`], `path:line` citations collected, and the end mark of a
+//! Turning the model's raw answer into what the thread shows: `OFFER:` proposals lifted via
+//! [`steve_core::gateway::split_offers`], `path:line` citations collected, and the end mark of a
 //! run that did not finish.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
-pub use steve_core::gateway::{Offer, split_offer};
+pub use steve_core::gateway::{Offer, split_offers};
 
 pub const MARK_STOPPED: &str = "（已停下）";
 pub const MARK_BUDGET: &str = "（没读完就停了）";

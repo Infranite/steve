@@ -7,7 +7,7 @@ import { getItem, getItems, getSession, itemDisplayStatus } from "@/store"
 import { VirtualList } from "@/components/virtual-list"
 import { itemState } from "@/item-state"
 import { clip } from "@/thread/topics"
-import { BlockedPlacement, BotProposalCard, DispatchDetails, PlacementWhy, NO_TEAM, formatDispatchTimeline, useBotTeams } from "@/bot-dispatch"
+import { BlockedPlacement, BotProposalCard, DispatchDetails, NodeTargetPicker, PlacementWhy, NO_TEAM, formatDispatchTimeline, useBotTeams, useDispatchNodes } from "@/bot-dispatch"
 import { SetSelect } from "@/settings-controls"
 import { ItemDebugDialog } from "@/debug-panel"
 import { Files } from "@/attach"
@@ -193,12 +193,15 @@ export function NewItemDialog({ project: pre, bot: preBot }: { project?: string;
   const t = useT()
   const [g, setG] = useState(""), [mode, setMode] = useState<"start" | "propose">("start"), [bot, setBot] = useState(preBot ?? "auto"), [proj, setProj] = useState(pre ?? "auto"), [busy, setBusy] = useState(false)
   const { data: teams } = useBotTeams()
+  const { data: dispatchNodes } = useDispatchNodes()
   const [placementError, setPlacementError] = useState<BotPlacementError>()
+  const [node, setNode] = useState<string | null>(null)
+  const [nodeTags, setNodeTags] = useState<string[]>([])
   const [specialties, setSpecialties] = useState("")
   const requiredSpecialties = specialties.split(/[,\uFF0C]/u).map(tag => tag.trim()).filter(Boolean)
   const validTags = requiredSpecialties.length <= 12 && requiredSpecialties.every(tag => tag.length <= 48)
   const [team, setTeam] = useState("")
-  useEffect(() => setPlacementError(undefined), [g, bot, proj, mode, team, specialties])
+  useEffect(() => setPlacementError(undefined), [g, bot, proj, mode, team, specialties, node, nodeTags])
   const activeTeam = teams?.teams.find(v => v.id === (team || teams.default))
   const teamMembers = Object.keys(st.bots).filter(k => !st.bots[k].main && st.bots[k].on && (!activeTeam || activeTeam.members.some(m => m.bot === k)))
   const allowed = Object.keys(st.bots).filter(k => st.bots[k].on && (st.bots[k].main || !activeTeam || activeTeam.members.some(m => m.bot === k)))
@@ -210,7 +213,7 @@ export function NewItemDialog({ project: pre, bot: preBot }: { project?: string;
   /* one send idempotency key while the form stays the same: a retry after a lost answer makes no second item */
   const sendKey = useRef<{ form: string; id: string } | null>(null)
   const clientId = () => {
-    const form = JSON.stringify([g.trim(), target, proj, mode, team, requiredSpecialties])
+    const form = JSON.stringify([g.trim(), target, proj, mode, team, requiredSpecialties, node, nodeTags])
     if (sendKey.current?.form !== form) sendKey.current = { form, id: newClientId() }
     return sendKey.current.id
   }
@@ -218,7 +221,7 @@ export function NewItemDialog({ project: pre, bot: preBot }: { project?: string;
     <Modal open title={t("views:newItem.title")} desc={t("views:newItem.desc")}
       footer={<><Button variant="outline" onClick={closeSheet}>{t("common:action.cancel")}</Button><Button data-testid="new-go" disabled={!g.trim() || busy || !canSubmit} onClick={async () => {
         setPlacementError(undefined)
-        setBusy(true); const id = await newItem(g.trim(), target === "auto" ? undefined : target, proj === "auto" ? undefined : proj === "none" ? null : proj, mode, clientId(), team || undefined, { requiredSpecialties, blocked: setPlacementError })
+        setBusy(true); const id = await newItem(g.trim(), target === "auto" ? undefined : target, proj === "auto" ? undefined : proj === "none" ? null : proj, mode, clientId(), team || undefined, { requiredSpecialties, node, nodeTags: node ? [] : nodeTags, blocked: setPlacementError })
         setBusy(false); if (id) { closeSheet(); go("#/items/" + id) } }}>{busy && <Spinner className="size-3.5" />}{t("views:newItem.create")}</Button></>}>
       <FieldGroup className="gap-4">
         <Field><FieldLabel htmlFor="new-goal">{t("views:newItem.goal")}</FieldLabel><Textarea id="new-goal" autoFocus className="min-h-24 rounded-lg" placeholder={t("views:newItem.goalPlaceholder")} value={g} onChange={(e) => setG(e.target.value)} /></Field>
@@ -230,6 +233,20 @@ export function NewItemDialog({ project: pre, bot: preBot }: { project?: string;
           <Field><FieldLabel>{t("views:newItem.bot")}</FieldLabel><Select testId="new-bot" value={target} onChange={setBot} options={[{ v: "auto", l: t("views:newItem.auto") }, ...[...new Set([...allowed, ...(selected ? [target] : [])])].map((k) => ({ v: k, l: <span><BotName k={k} />{st.bots[k].main ? ` · ${t("manage:dispatch.coordinator")}` : ""} · {runtimeName(st.bots[k].harness) ?? st.bots[k].harness}</span> }))]} /></Field>
           <Field><FieldLabel>{t("views:newItem.project")}</FieldLabel><Select testId="new-project" value={proj} onChange={setProj} options={[{ v: "auto", l: t("views:newItem.auto") }, ...st.projects.map((p) => ({ v: p.id, l: p.name })), { v: "none", l: t("views:newItem.noProject") }]} /></Field>
         </div>
+        {((dispatchNodes?.nodes.length ?? 0) > 1 || (dispatchNodes?.tags.length ?? 0) > 0 || node !== null || nodeTags.length > 0) ? (
+          <Field>
+            <FieldLabel>{t("views:newItem.node")}</FieldLabel>
+            <NodeTargetPicker
+              node={node}
+              tags={nodeTags}
+              onChange={(next) => { setNode(next.node); setNodeTags(next.tags) }}
+              nodes={dispatchNodes?.nodes ?? []}
+              availableTags={dispatchNodes?.tags ?? []}
+              disabled={busy}
+              testId="new-item"
+            />
+          </Field>
+        ) : null}
         <Field><FieldLabel htmlFor="new-specialties">{t("manage:dispatch.requiredSpecialties")}</FieldLabel><Input id="new-specialties" value={specialties} onChange={e => setSpecialties(e.target.value)} placeholder={t("manage:dispatch.specialtyPlaceholder")} /></Field>
         {placementError && <BlockedPlacement blocked={placementError.blocked} />}
         {placementError?.proposal && <BotProposalCard key={placementError.proposal.id} proposal={placementError.proposal} onClose={() => setPlacementError(undefined)} />}

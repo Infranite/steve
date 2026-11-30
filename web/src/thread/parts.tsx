@@ -6,20 +6,22 @@ import { lazy, Suspense, useEffect, useId, useLayoutEffect, useRef, useState, ty
 import { itemDisplayState } from "@/store"
 import { cn } from "cn"
 import { CornerDownRightIcon, FileTextIcon, LibraryIcon, RotateCcwIcon, SearchIcon, XIcon, CircleCheckIcon, BanIcon, CircleAlertIcon, MessageSquareReplyIcon, CheckIcon, ChevronDownIcon, RocketIcon, TerminalIcon, PencilIcon, GlobeIcon } from "lucide-react"
-import type { ThreadPlanEntry, ThreadSubtask } from "@/gen"
+import type { DispatchNodeSummary, OfferWarning, ThreadPlanEntry, ThreadSubtask } from "@/gen"
 import { SubtaskList, type SubtaskEntry } from "@/components/subtask-list"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { type StepState, type ToolStep, type TrailItem } from "@/components/work-trail"
 import { recoveredCalls } from "@/thread/chat-progress"
 import { SteveModelControl } from "@/steve-model"
+import type { BotPlacementError, OfferActionReq, OfferOverrideReq } from "@/api"
 import { api } from "@/api"
+import { BlockedPlacement, NodeTargetPicker, useDispatchNodes } from "@/bot-dispatch"
 import { newClientId } from "@/composer-draft"
 import { chatBusy, refresh } from "@/store"
 import { Markdown } from "@/components/markdown"
 import { Textarea } from "@/components/ui/textarea"
 import { clip as clipPlain } from "@/thread/topics"
-import { GITHUB_PR_MERGE, STEVE_TOOL, st, tm, emit, chatSend, takeOffer, cancelQueued, clearFocus, focusItem, quoteMsg, decisionDraft, decide, botName, alertClosed, closeAlerts, useShellStore, type Msg, type Steps, type Update, type Item, type ItemCardState, type LiveRun } from "@/store"
+import { GITHUB_PR_MERGE, STEVE_TOOL, st, tm, emit, chatSend, takeOffer, cancelQueued, clearFocus, focusItem, quoteMsg, decisionDraft, decide, botName, alertClosed, closeAlerts, useShellStore, type Msg, type Offer, type Steps, type Update, type Item, type ItemCardState, type LiveRun } from "@/store"
 import { Select, type SelectOption } from "@/components/affect/select-clean"
 import { ItemRef, ItemNo, AlertClose, go, Pill } from "@/ui"
 import { jumpToMsg, threadMessages, threadMsg, useThreadIds, useThreadMessage } from "@/thread/history"
@@ -217,23 +219,48 @@ const AUTO_OFFER_BOT = "__auto__"
 /** Minimum popover menu width in px so Bot descriptions and placement reasons remain readable. */
 const OFFER_BOT_MENU_MIN_WIDTH = 220
 
-/** "要我改吗？ [执行 Bot] [做成事项：…] [不用]" under an answer */
-export function OfferLine({ m }: { m: Msg }) {
-  const o = m.offer
-  if (!o || o.state === "dismissed") return null
-  if (o.state === "taken") return o.item ? (threadMessages().some((x) => x.card?.item === o.item) ? <CardLink id={o.item} from={m.id} /> : <ItemRef id={o.item} />) : null
-  return <OpenOfferLine m={m} o={o} />
+type OfferDraft = {
+  bot: string
+  node: string | null
+  nodeTags: string[]
+  unbindProject: boolean
 }
 
-function OpenOfferLine({ m, o }: { m: Msg; o: NonNullable<Msg["offer"]> }) {
-  useShellStore()
-  const [busy, setBusy] = useState(false), [open, setOpen] = useState(false), [picked, setPicked] = useState(AUTO_OFFER_BOT), t = useT()
+const sameTagList = (a: string[], b: string[]) => {
+  const sa = [...new Set(a)].sort()
+  const sb = [...new Set(b)].sort()
+  return sa.length === sb.length && sa.every((x, i) => x === sb[i])
+}
+
+const defaultOfferDraft = (o: Offer): OfferDraft => ({
+  bot: AUTO_OFFER_BOT,
+  node: o.node ?? null,
+  nodeTags: o.node_tags ?? [],
+  unbindProject: false,
+})
+
+function buildOfferOverride(o: Offer, d: OfferDraft, enabledBots: string[]): OfferOverrideReq {
+  const effectiveBot = d.bot === AUTO_OFFER_BOT || enabledBots.includes(d.bot) ? d.bot : AUTO_OFFER_BOT
+  const out: OfferOverrideReq = {}
+  if (effectiveBot !== AUTO_OFFER_BOT) out.bot = effectiveBot
+  if (d.node !== (o.node ?? null)) out.node = d.node
+  // Pinning a Node overrides inherited card tags cleanly without discarding the draft tags needed if switched back to Auto.
+  const effectiveTags =
+    d.node !== null && d.node !== (o.node ?? null)
+      ? []
+      : d.node !== null
+        ? (o.node_tags ?? [])
+        : d.nodeTags
+  if (!sameTagList(effectiveTags, o.node_tags ?? [])) out.node_tags = effectiveTags
+  if (d.unbindProject && o.project) out.project = null
+  return out
+}
+
+function botMetaForOffer(o: Offer, picked: string, enabledBots: string[], t: ReturnType<typeof useT>) {
   const rejectedReason = o.rejected ? t(`manage:dispatch.reason.${o.rejected}`, { defaultValue: t("manage:dispatch.reason.bind_failed") }) : undefined
   const previewBot = !o.rejected && o.bot && st.bots[o.bot]?.on ? o.bot : undefined
-  const enabledBots = Object.keys(st.bots)
-    .filter((k) => st.bots[k].on)
-    .sort((a, b) => Number(!!st.bots[a].main) - Number(!!st.bots[b].main) || botName(a).localeCompare(botName(b)))
   const effectivePicked = picked === AUTO_OFFER_BOT || enabledBots.includes(picked) ? picked : AUTO_OFFER_BOT
+  const usingAuto = effectivePicked === AUTO_OFFER_BOT
   const autoLabel = o.rejected
     ? o.bot
       ? t("thread:offer.botRejected", { bot: botName(o.bot) })
@@ -256,37 +283,331 @@ function OpenOfferLine({ m, o }: { m: Msg; o: NonNullable<Msg["offer"]> }) {
       description: st.bots[k].role || undefined,
     })),
   ]
-  const usingAuto = effectivePicked === AUTO_OFFER_BOT
-  const act = async (take: boolean) => {
+  return { effectivePicked, usingAuto, rejectedReason, previewBot, options }
+}
+
+const isOfferBlockedUnchanged = (o: Offer, d: OfferDraft, meta: ReturnType<typeof botMetaForOffer>, enabledBots: string[]) => {
+  if (!o.rejected || !meta.usingAuto) return false
+  const botOnly = o.rejected === "bot" || o.rejected === "no_candidates" || o.rejected === "outside_team" || o.rejected === "specialty"
+  if (botOnly) return Boolean(o.bot)
+  return Object.keys(buildOfferOverride(o, d, enabledBots)).length === 0
+}
+
+function OfferItemControls({
+  pickerId,
+  offer: o,
+  draft: d,
+  meta,
+  nodes,
+  availableTags,
+  busy,
+  enabledBots,
+  onPatch,
+}: {
+  pickerId: string
+  offer: Offer
+  draft: OfferDraft
+  meta: ReturnType<typeof botMetaForOffer>
+  nodes: DispatchNodeSummary[]
+  availableTags: string[]
+  busy: boolean
+  enabledBots: string[]
+  onPatch: (patch: Partial<OfferDraft>) => void
+}) {
+  const t = useT()
+  const showNodes =
+    nodes.length > 1 ||
+    availableTags.length > 0 ||
+    Boolean(o.node) ||
+    Boolean(o.node_tags?.length) ||
+    Boolean(d.node) ||
+    d.nodeTags.length > 0
+  const showUnbind = Boolean(o.project) && (o.rejected === "project" || (d.node !== null && d.node !== "local") || d.unbindProject)
+  return (
+    <>
+      {(enabledBots.length > 0 || meta.previewBot || o.rejected) && (
+        <Select size="sm" value={meta.effectivePicked} options={meta.options}
+          onChange={(bot) => onPatch({ bot })} disabled={busy}
+          aria-label={t("thread:offer.chooseBot")} align="start" listMinWidth={OFFER_BOT_MENU_MIN_WIDTH}
+          className="min-w-0 max-w-full" triggerClassName="max-w-full" data-offer-bot={pickerId} />
+      )}
+      {showNodes && (
+        <NodeTargetPicker compact node={d.node} tags={d.nodeTags} stickyTags={o.node_tags ?? []}
+          nodes={nodes} availableTags={availableTags} disabled={busy} testId={pickerId}
+          onChange={(next) => onPatch({ node: next.node, nodeTags: next.tags })} />
+      )}
+      {showUnbind && (
+        <button type="button" disabled={busy} aria-pressed={d.unbindProject} data-offer-unbind-project={o.id}
+          onClick={() => onPatch({ unbindProject: !d.unbindProject })}
+          className={cn(
+            "inline-flex items-center rounded-full border px-2.5 py-1 type-footnote transition-colors",
+            d.unbindProject ? "border-primary/40 bg-primary/10 text-foreground font-medium" : "border-border/70 text-muted-foreground hover:text-foreground",
+          )}>
+          {t("thread:offer.unbindProject")}
+        </button>
+      )}
+    </>
+  )
+}
+
+function offerWarningText(w: OfferWarning, t: ReturnType<typeof useT>): string {
+  switch (w.kind) {
+    case "self_dep":
+      return t("thread:offer.warning.selfDep", { dep: w.dep })
+    case "unknown_dep":
+      return t("thread:offer.warning.unknownDep", { dep: w.dep })
+    case "beyond_cap_dep":
+      return t("thread:offer.warning.beyondCapDep", { dep: w.dep })
+    case "cycle_broken":
+      return t("thread:offer.warning.cycleBroken", { dep: w.dep })
+    case "duplicate_key":
+      return t("thread:offer.warning.duplicateKey", { key: w.key })
+    case "invalid_node_tags":
+      return t("thread:offer.warning.invalidNodeTags")
+    case "offers_truncated":
+      return t("thread:offer.warning.offersTruncated", { kept: w.kept, total: w.total })
+    default:
+      return t("thread:offer.warning.unknown")
+  }
+}
+
+function OfferItemNotice({
+  pickerId,
+  offer: o,
+  meta,
+}: {
+  pickerId: string
+  offer: Offer
+  meta: ReturnType<typeof botMetaForOffer>
+}) {
+  const t = useT()
+  const warnings = o.warnings ?? []
+  const hasRejected = Boolean(meta.usingAuto && o.rejected && meta.rejectedReason)
+  const hasWhy = Boolean(meta.usingAuto && !o.rejected && o.why)
+  if (!hasRejected && !hasWhy && !warnings.length) return null
+  return (
+    <>
+      {hasRejected && (
+        <p className="type-footnote text-attention" data-offer-rejected={o.rejected}>
+          {o.bot
+            ? t("thread:offer.rejectedNotice", { bot: botName(o.bot), reason: meta.rejectedReason })
+            : t("thread:offer.unassignedNotice", { reason: meta.rejectedReason })}
+        </p>
+      )}
+      {hasWhy && <p className="type-footnote text-muted-foreground" data-offer-why={pickerId}>{o.why}</p>}
+      {warnings.map((w, idx) => (
+        <p key={`${w.kind}:${idx}`} className="type-footnote text-attention" data-offer-warning={w.kind}>
+          {offerWarningText(w, t)}
+        </p>
+      ))}
+    </>
+  )
+}
+
+/** "要我改吗？ [执行 Bot] [执行节点] [做成事项：…] [不用]" under an answer, single or multi-card batch. */
+export function OfferLine({ m }: { m: Msg }) {
+  const offers = m.offers ?? []
+  if (!offers.length) return null
+  const thread = threadMessages()
+  const hasThreadCardFor = (id: string) =>
+    thread.some((x) => x.card?.item === id || x.item === id || x.batchItems?.includes(id))
+  const taken = offers.filter((o) =>
+    o.state === "taken" && o.item && !(offers.length > 1 && hasThreadCardFor(o.item)),
+  )
+  const open = offers.filter((o) => o.state === "open")
+  const takenLinks = taken.map((o) => (
+    <div key={o.id}>
+      {thread.some((x) => x.card?.item === o.item) ? <CardLink id={o.item!} from={m.id} /> : <ItemRef id={o.item!} />}
+    </div>
+  ))
+  if (!open.length) return takenLinks.length ? <>{takenLinks}</> : null
+  return (
+    <>
+      {takenLinks}
+      <OpenOffers m={m} offers={open} allOffers={offers} />
+    </>
+  )
+}
+
+function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffers: Offer[] }) {
+  useShellStore()
+  const t = useT()
+  const { data: dispatchNodes } = useDispatchNodes()
+  const [busy, setBusy] = useState(false)
+  const [unfolded, setUnfolded] = useState(false)
+  const [drafts, setDrafts] = useState<Record<string, OfferDraft>>({})
+  const [placementError, setPlacementError] = useState<BotPlacementError>()
+
+  const enabledBots = Object.keys(st.bots)
+    .filter((k) => st.bots[k].on)
+    .sort((a, b) => Number(!!st.bots[a].main) - Number(!!st.bots[b].main) || botName(a).localeCompare(botName(b)))
+  const nodes = dispatchNodes?.nodes ?? []
+  const availableTags = dispatchNodes?.tags ?? []
+  const draftOf = (o: Offer) => drafts[o.id] ?? defaultOfferDraft(o)
+  const updateDraft = (o: Offer, patch: Partial<OfferDraft>) => {
+    setPlacementError(undefined)
+    setDrafts((prev) => ({ ...prev, [o.id]: { ...(prev[o.id] ?? defaultOfferDraft(o)), ...patch } }))
+  }
+
+  const runAction = async (body: OfferActionReq) => {
+    setPlacementError(undefined)
     setBusy(true)
     try {
-      await takeOffer(m, take, take && !usingAuto ? effectivePicked : undefined)
+      await takeOffer(m, body, { blocked: setPlacementError })
     } finally {
       setBusy(false)
     }
   }
-  if (o.folded && !open) return <button type="button" className="mt-2 self-start type-callout text-muted-foreground hover:text-foreground" onClick={() => setOpen(true)} data-offer-folded={m.id}>{t("thread:offer.folded", { title: o.title })}</button>
-  return (
-    <div className="mt-3 flex flex-col gap-1.5 anim-in" data-offer={m.id}>
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="type-callout text-muted-foreground">{t("thread:offer.question")}</span>
-        {(enabledBots.length > 0 || previewBot || o.rejected) && (
-          <Select size="sm" value={effectivePicked} options={options} onChange={setPicked} disabled={busy}
-            aria-label={t("thread:offer.chooseBot")} align="start" listMinWidth={OFFER_BOT_MENU_MIN_WIDTH}
-            className="min-w-0 max-w-full" triggerClassName="max-w-full" data-offer-bot={m.id} />
-        )}
-        <Button size="sm" variant="outline" className="max-w-full rounded-full" disabled={busy || (Boolean(o.rejected && o.bot) && usingAuto)} onClick={() => void act(true)} data-offer-take><span className="truncate">{t("thread:offer.take", { title: o.title })}</span></Button>
-        <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void act(false)} data-offer-dismiss>{t("thread:offer.dismiss")}</Button>
+
+  if (allOffers.length === 1) {
+    const o = offers[0]
+    if (o.folded && !unfolded) {
+      return (
+        <button type="button" className="mt-2 self-start type-callout text-muted-foreground hover:text-foreground"
+          onClick={() => setUnfolded(true)} data-offer-folded={m.id}>
+          {t("thread:offer.folded", { title: o.title })}
+        </button>
+      )
+    }
+    const d = draftOf(o)
+    const meta = botMetaForOffer(o, d.bot, enabledBots, t)
+    const blocked = isOfferBlockedUnchanged(o, d, meta, enabledBots)
+    const pickerId = m.id ?? o.id
+    const takeOne = () => runAction({ take: true, offer_id: o.id, ...buildOfferOverride(o, d, enabledBots) })
+    const dismissOne = () => runAction({ take: false, offer_id: o.id })
+    return (
+      <div className="mt-3 flex min-w-0 flex-col gap-1.5 anim-in" data-offer={m.id}>
+        <div className="flex flex-wrap items-start gap-2">
+          <span className="self-center type-callout text-muted-foreground">{t("thread:offer.question")}</span>
+          <OfferItemControls pickerId={pickerId} offer={o} draft={d} meta={meta}
+            nodes={nodes} availableTags={availableTags} busy={busy} enabledBots={enabledBots}
+            onPatch={(patch) => updateDraft(o, patch)} />
+          <Button size="sm" variant="outline" className="max-w-full rounded-full" disabled={busy || blocked} onClick={() => void takeOne()} data-offer-take>
+            <span className="truncate">{t("thread:offer.take", { title: o.title })}</span>
+          </Button>
+          <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void dismissOne()} data-offer-dismiss>
+            {t("thread:offer.dismiss")}
+          </Button>
+        </div>
+        <OfferItemNotice pickerId={pickerId} offer={o} meta={meta} />
+        {placementError && <div data-offer-error={m.id} data-offer-error-id={placementError.offerId}><BlockedPlacement blocked={placementError.blocked} /></div>}
       </div>
-      {usingAuto && o.rejected && rejectedReason && (
-        <p className="type-footnote text-attention" data-offer-rejected={o.rejected}>
-          {o.bot
-            ? t("thread:offer.rejectedNotice", { bot: botName(o.bot), reason: rejectedReason })
-            : t("thread:offer.unassignedNotice", { reason: rejectedReason })}
-        </p>
-      )}
-      {usingAuto && !o.rejected && o.why && (
-        <p className="type-footnote text-muted-foreground" data-offer-why={m.id}>{o.why}</p>
+    )
+  }
+
+  if (offers.every((o) => o.folded) && !unfolded) {
+    return (
+      <button type="button" className="mt-2 self-start type-callout text-muted-foreground hover:text-foreground"
+        onClick={() => setUnfolded(true)} data-offer-folded={m.id}>
+        {t("thread:offer.foldedBatch", { count: offers.length, first: offers[0]?.title ?? "" })}
+      </button>
+    )
+  }
+
+  const openIds = new Set(offers.map((o) => o.id))
+  const allById = new Map(allOffers.map((o) => [o.id, o]))
+  const indexById = new Map(allOffers.map((o, idx) => [o.id, idx]))
+  const heading = offers.length < allOffers.length
+    ? t("thread:offer.batchHeadingRemaining", { open: offers.length, total: allOffers.length })
+    : t("thread:offer.batchHeading", { count: offers.length })
+  const anyBlocked = offers.some((o) => {
+    const d = draftOf(o)
+    const meta = botMetaForOffer(o, d.bot, enabledBots, t)
+    return isOfferBlockedUnchanged(o, d, meta, enabledBots)
+  })
+  const takeAll = () => runAction({
+    take: true,
+    items: offers.map((o) => ({ offer_id: o.id, ...buildOfferOverride(o, draftOf(o), enabledBots) })),
+  })
+  const dismissAll = () => runAction({ take: false })
+  const unmappedError = placementError && (!placementError.offerId || !openIds.has(placementError.offerId))
+
+  return (
+    <div className="mt-3 flex min-w-0 flex-col gap-2.5 rounded-xl border border-border/70 bg-muted/30 p-3 anim-in" data-offer={m.id} data-offer-batch={m.id}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="type-callout font-medium">{heading}</span>
+        {offers.length > 1 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button size="sm" variant="outline" className="rounded-full" disabled={busy || anyBlocked} onClick={() => void takeAll()} data-offer-take-all>
+              {t("thread:offer.takeAll")}
+            </Button>
+            <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void dismissAll()} data-offer-dismiss-all>
+              {t("thread:offer.dismissAll")}
+            </Button>
+          </div>
+        )}
+      </div>
+      <ul className="flex flex-col gap-2">
+        {offers.map((o, idx) => {
+          const d = draftOf(o)
+          const meta = botMetaForOffer(o, d.bot, enabledBots, t)
+          const openDeps = (o.deps ?? []).filter((dep) => openIds.has(dep))
+          const depLabels = (o.deps ?? []).map((dep) => {
+            const target = allById.get(dep)
+            if (!target) return dep
+            return target.state === "dismissed"
+              ? t("thread:offer.depDismissed", { title: target.title })
+              : target.title
+          })
+          const displayIdx = (indexById.get(o.id) ?? idx) + 1
+          const blocked = isOfferBlockedUnchanged(o, d, meta, enabledBots)
+          const pickerId = `${m.id}:${o.id}`
+          const takeSingle = () => runAction({ take: true, offer_id: o.id, ...buildOfferOverride(o, d, enabledBots) })
+          const dismissSingle = () => runAction({ take: false, offer_id: o.id })
+          return (
+            <li key={o.id} data-offer-item={o.id} className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-border/60 bg-background/80 p-2.5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="type-footnote font-mono text-muted-foreground">#{displayIdx}</span>
+                    <span className="type-callout font-medium [overflow-wrap:anywhere]">{o.title}</span>
+                    {depLabels.length > 0 && (
+                      <span className="max-w-full rounded bg-muted px-1.5 py-0.5 type-footnote text-muted-foreground break-words [overflow-wrap:anywhere]" data-offer-deps={o.id}>
+                        {t("thread:offer.deps", { deps: depLabels.join(" · ") })}
+                      </span>
+                    )}
+                  </div>
+                  {o.goal && o.goal !== o.title && (
+                    <p className="mt-0.5 line-clamp-2 type-footnote text-muted-foreground [overflow-wrap:anywhere]">{o.goal}</p>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <Button size="sm" variant="outline" className="rounded-full"
+                    disabled={busy || blocked || openDeps.length > 0}
+                    aria-label={t("thread:offer.takeOneLabel", { title: o.title })}
+                    title={openDeps.length > 0 ? t("thread:offer.waitDepsHint") : undefined}
+                    onClick={() => void takeSingle()} data-offer-take={o.id}>
+                    {t("thread:offer.takeOne")}
+                  </Button>
+                  <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy}
+                    aria-label={t("thread:offer.dismissOneLabel", { title: o.title })}
+                    onClick={() => void dismissSingle()} data-offer-dismiss={o.id}>
+                    {t("thread:offer.dismiss")}
+                  </Button>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-start gap-2">
+                <OfferItemControls pickerId={pickerId} offer={o} draft={d} meta={meta}
+                  nodes={nodes} availableTags={availableTags} busy={busy} enabledBots={enabledBots}
+                  onPatch={(patch) => updateDraft(o, patch)} />
+              </div>
+              <OfferItemNotice pickerId={pickerId} offer={o} meta={meta} />
+              {placementError && placementError.offerId === o.id && (
+                <div className="flex flex-col gap-1" data-offer-error={m.id} data-offer-error-id={placementError.offerId}>
+                  <BlockedPlacement blocked={placementError.blocked} />
+                </div>
+              )}
+            </li>
+          )
+        })}
+      </ul>
+      {unmappedError && placementError && (
+        <div className="flex flex-col gap-1" data-offer-error={m.id} data-offer-error-id={placementError.offerId}>
+          {placementError.offerId && allById.has(placementError.offerId) && (
+            <p className="type-footnote font-medium text-attention">{placementError.message}</p>
+          )}
+          <BlockedPlacement blocked={placementError.blocked} />
+        </div>
       )}
     </div>
   )
@@ -528,8 +849,11 @@ export function ItemCard({ c }: { c: ItemCardState }) {
   )
 }
 
-/* the items a Steve message links to (its own or a taken offer's) */
-const linksOf = (m: Msg) => [m.item, m.offer?.state === "taken" ? m.offer.item : undefined].filter(Boolean)
+/* the items a Steve message links to (its own or taken offers) */
+const linksOf = (m: Msg) => [
+  m.item,
+  ...(m.offers ?? []).filter((o) => o.state === "taken").map((o) => o.item),
+].filter(Boolean)
 /** whether a Steve message before `from`, since you last spoke, already links to `id`: the way to its card is said once per answer */
 function linkedAbove(from: string | undefined, id: string) {
   const messages = threadMessages()

@@ -30,6 +30,7 @@ pub struct CreateItem {
     pub bot: Option<String>,
     pub team: Option<String>,
     pub node: Option<String>,
+    pub node_tags: Vec<String>,
     pub required_specialties: Vec<String>,
     pub deps: Vec<String>,
     /// `None` → the bot's default project; `Some(None)` → explicitly no project.
@@ -73,6 +74,12 @@ pub struct BotNodeCandidates {
     pub bindings: Vec<String>,
     pub unavailable_bindings: usize,
     pub candidates: Vec<BotNodeCandidate>,
+}
+
+#[derive(serde::Serialize)]
+pub struct DispatchNodesResponse {
+    pub nodes: Vec<steve_types::DispatchNodeSummary>,
+    pub tags: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -139,6 +146,18 @@ fn cerr(e: CoreError) -> BackendError {
         CoreError::Placement(blocked) => BackendError {
             status: 409,
             message: super::bot_dispatch::text(blocked.reason),
+        },
+        CoreError::OfferPlacement {
+            offer_title,
+            blocked,
+            ..
+        } => BackendError {
+            status: 409,
+            message: steve_i18n::t!(
+                "hub.dispatch.offer_blocked",
+                title = offer_title,
+                reason = super::bot_dispatch::text(blocked.reason)
+            ),
         },
         // the store refused a write that contradicts the lifecycle: the user's conflict, not a crash
         CoreError::Store(steve_store::StoreError::Conflict(message)) => BackendError {
@@ -622,6 +641,9 @@ impl steve_core::AgentRuntime for RoutedRuntime {
         mode: &str,
     ) -> steve_core::Result<Option<steve_types::PlacementRejection>> {
         self.assess_node(workspace, project, node, choice, mode)
+    }
+    fn node_load(&self, node: &str) -> steve_core::Result<steve_core::runtime::NodeLoadSnapshot> {
+        self.node_load_snapshot(node)
     }
     fn can_run(&self, item_id: &str, bot_id: &str, _harness: &str) -> steve_core::Result<()> {
         self.check_dispatch(item_id, bot_id)
@@ -1271,7 +1293,7 @@ impl CoreDomain {
             bot: p.bot,
             team: p.team,
             node: p.node,
-            node_tag: None,
+            node_tags: p.node_tags,
             required_specialties: p.required_specialties,
             deps: p.deps,
             project: p.project,
@@ -1295,7 +1317,12 @@ impl CoreDomain {
                             tracing::warn!("Bot proposal unavailable: {e}");
                             None
                         });
-                        crate::error::ApiError::Placement { blocked, proposal }
+                        crate::error::ApiError::Placement {
+                            blocked,
+                            proposal,
+                            offer_id: None,
+                            offer_title: None,
+                        }
                     }
                     other => cerr(other).into(),
                 })
@@ -1519,6 +1546,18 @@ impl CoreDomain {
                         CoreError::Placement(blocked) => crate::error::ApiError::Placement {
                             blocked,
                             proposal: None,
+                            offer_id: None,
+                            offer_title: None,
+                        },
+                        CoreError::OfferPlacement {
+                            offer_id,
+                            offer_title,
+                            blocked,
+                        } => crate::error::ApiError::Placement {
+                            blocked,
+                            proposal: None,
+                            offer_id: Some(offer_id),
+                            offer_title: Some(offer_title),
                         },
                         other => cerr(other).into(),
                     })
@@ -1549,6 +1588,18 @@ impl CoreDomain {
                         CoreError::Placement(blocked) => crate::error::ApiError::Placement {
                             blocked,
                             proposal: None,
+                            offer_id: None,
+                            offer_title: None,
+                        },
+                        CoreError::OfferPlacement {
+                            offer_id,
+                            offer_title,
+                            blocked,
+                        } => crate::error::ApiError::Placement {
+                            blocked,
+                            proposal: None,
+                            offer_id: Some(offer_id),
+                            offer_title: Some(offer_title),
                         },
                         other => cerr(other).into(),
                     })
@@ -1871,24 +1922,34 @@ impl CoreDomain {
         &self,
         ws: &str,
         message: &str,
-        take: bool,
-        bot: Option<&str>,
+        action: steve_core::thread::OfferAction,
         by: &str,
     ) -> Result<(Obj, bool), crate::error::ApiError> {
-        let (c, ws, m, bot, by) = (
+        let (c, ws, m, by) = (
             self.core.clone(),
             ws.to_string(),
             message.to_string(),
-            bot.map(str::to_owned),
             by.to_string(),
         );
         let result =
             tokio::task::spawn_blocking(crate::metrics::carry(steve_i18n::carry(move || {
-                c.offer(&ws, &m, take, bot.as_deref(), Some(&by))
+                c.offer_action(&ws, &m, action, Some(&by))
                     .map_err(|error| match error {
                         CoreError::Placement(blocked) => crate::error::ApiError::Placement {
                             blocked,
                             proposal: None,
+                            offer_id: None,
+                            offer_title: None,
+                        },
+                        CoreError::OfferPlacement {
+                            offer_id,
+                            offer_title,
+                            blocked,
+                        } => crate::error::ApiError::Placement {
+                            blocked,
+                            proposal: None,
+                            offer_id: Some(offer_id),
+                            offer_title: Some(offer_title),
                         },
                         other => cerr(other).into(),
                     })
@@ -1973,6 +2034,11 @@ impl CoreDomain {
     pub async fn bot_nodes(&self, ws: &str, bot: &str) -> BResult<BotNodeCandidates> {
         let (rt, ws, bot) = (self.routed.clone(), ws.to_string(), bot.to_string());
         blocking(move || rt.bot_candidates(&ws, &bot)).await
+    }
+
+    pub async fn dispatch_nodes(&self, ws: &str) -> BResult<DispatchNodesResponse> {
+        let (rt, ws) = (self.routed.clone(), ws.to_string());
+        blocking(move || rt.dispatch_nodes(&ws)).await
     }
 
     pub async fn bot_harnesses(

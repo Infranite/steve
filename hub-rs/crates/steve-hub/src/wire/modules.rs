@@ -97,7 +97,7 @@ impl steve_flow::Core for FlowCore {
                     bot: req.bot,
                     team: None,
                     node: None,
-                    node_tag: req.node_tag,
+                    node_tags: req.node_tag.into_iter().collect(),
                     required_specialties: vec![],
                     project: req.project.map(Some),
                     source: Some(req.source),

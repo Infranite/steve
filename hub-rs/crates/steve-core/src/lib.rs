@@ -37,7 +37,7 @@ pub mod node_git;
 mod occupancy;
 mod orchestrator;
 pub mod outbox_work;
-mod placement;
+pub mod placement;
 pub mod proof;
 mod quota;
 pub mod release;

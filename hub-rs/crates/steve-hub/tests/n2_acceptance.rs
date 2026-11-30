@@ -1270,3 +1270,262 @@ async fn bot_teams_keep_discovery_separate_from_authorized_dispatch() {
     assert_eq!(refused["placement"]["reason"], "unauthorized");
     assert_eq!(a.got("must-not-share"), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn load_balanced_tag_aware_and_pinned_node_dispatch() {
+    let h = Home::new();
+    let _hub = spawn_hub(&h);
+    serving(&h).await;
+    let c = Client::login(&h).await;
+    let (_, bot) = c
+        .call(
+            "POST",
+            "/api/bots",
+            Some(json!({
+                "name": "Balanced worker", "harness": "claude-code",
+                "model": "kiro/claude-opus-5-5", "perm_mode": "ask"
+            })),
+        )
+        .await;
+    let bot = bot["id"].as_str().expect("Bot created").to_string();
+    let path = format!("/api/bots/{bot}/execution-nodes");
+    let a = NodeHome::new();
+    let b = NodeHome::new();
+    for home in [&a, &b] {
+        let p = home.path().join("adapter.sh");
+        let plain = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(
+            &p,
+            plain.replace("exec node", "export FAKE_ACP_SHAPE=claude099\nexec node"),
+        )
+        .unwrap();
+    }
+    let id_a = a.pair(&h, &c.code().await);
+    let id_b = b.pair(&h, &c.code().await);
+    c.confirm(&id_a).await;
+    c.confirm(&id_b).await;
+    let _proc_a = a.run();
+    let mut proc_b = b.run();
+    eventually_sync(
+        "Both test Nodes complete their live link generations.",
+        || {
+            [&id_a, &id_b]
+                .iter()
+                .all(|id| node_process::node_generation_by_node_id(&h.db_path(), id).unwrap() > 0)
+        },
+    )
+    .await;
+    eventually("Both test Nodes become candidates.", || async {
+        c.candidates_ready(&path, &[id_a.as_str(), id_b.as_str()])
+            .await
+    })
+    .await;
+
+    // Bind id_a first, then id_b: legacy first-bound dispatch would send everything to id_a.
+    let (st, v) = c
+        .call("PUT", &path, Some(json!({"nodes": [id_a, id_b]})))
+        .await;
+    assert_eq!(st, 200, "{v}");
+
+    let (st, v) = c
+        .call(
+            "PUT",
+            &format!("/api/node-tags/{id_a}"),
+            Some(json!({"tags": ["macos", "heavy"]})),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = c
+        .call(
+            "PUT",
+            &format!("/api/node-tags/{id_b}"),
+            Some(json!({"tags": ["macos", "fast"]})),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+
+    async fn session_of(c: &Client, item: &str) -> Value {
+        let (status, view) = c
+            .call(
+                "GET",
+                &format!("/api/views?kind=session&items={item}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, 200, "{view}");
+        assert_eq!(view["views"].as_array().unwrap().len(), 1, "{view}");
+        view["views"][0].clone()
+    }
+
+    // 1. Load-balanced selection across id_a and id_b.
+    let (st, first) = c
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({
+                "title": "LB 1", "bot": bot, "project": null,
+                "goal": "@sleep 6000 @say lb-one"
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{first}");
+    let first_node = session_of(&c, first["id"].as_str().unwrap()).await["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(first_node == id_a || first_node == id_b, "{first_node}");
+    eventually(
+        "The first Node reflects its active session in dispatch-nodes.",
+        || async {
+            let (st, v) = c.call("GET", "/api/dispatch-nodes", None).await;
+            st == 200
+                && v["nodes"].as_array().is_some_and(|ns| {
+                    ns.iter().any(|n| {
+                        n["id"] == first_node.as_str()
+                            && n["active_sessions"].as_i64().unwrap_or(0) >= 1
+                    })
+                })
+        },
+    )
+    .await;
+
+    let (st, second) = c
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({
+                "title": "LB 2", "bot": bot, "project": null, "goal": "@say lb-two"
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{second}");
+    let second_node = session_of(&c, second["id"].as_str().unwrap()).await["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        second_node, first_node,
+        "load balancing should choose the idle Node instead of piling on the active one"
+    );
+    let other_home = if second_node == id_a { &a } else { &b };
+    eventually_sync("Idle Node runs the second item.", || {
+        other_home.got("lb-two") == 1
+    })
+    .await;
+
+    // 2. Multi-tag AND matching: only id_b carries both "macos" and "fast".
+    let (st, tagged) = c
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({
+                "title": "Tag AND", "bot": bot, "project": null,
+                "node_tags": ["macos", "fast"],
+                "goal": "@say tag-fast"
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{tagged}");
+    assert_eq!(
+        session_of(&c, tagged["id"].as_str().unwrap()).await["node_id"],
+        id_b
+    );
+    eventually_sync("Node B executes the multi-tag item.", || {
+        b.got("tag-fast") == 1
+    })
+    .await;
+
+    let (st, missing_tag) = c
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({
+                "title": "Missing tag", "bot": bot, "project": null,
+                "node_tags": ["macos", "nonexistent"],
+                "goal": "@say never-tag"
+            })),
+        )
+        .await;
+    assert_eq!(st, 409, "{missing_tag}");
+    assert_eq!(missing_tag["placement"]["reason"], "tag");
+
+    // 3. Explicit Node pinning: strictly uses specified Node even when loaded, and never falls back silently.
+    let (st, pin_busy) = c
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({
+                "title": "Busy A", "bot": bot, "project": null,
+                "node": id_a, "goal": "@sleep 6000 @say busy-pin-a"
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{pin_busy}");
+    eventually(
+        "Node A shows active turn load before positive pin check.",
+        || async {
+            let (st, v) = c.call("GET", "/api/dispatch-nodes", None).await;
+            st == 200
+                && v["nodes"].as_array().is_some_and(|ns| {
+                    ns.iter().any(|n| {
+                        n["id"] == id_a.as_str() && n["active_sessions"].as_i64().unwrap_or(0) >= 1
+                    })
+                })
+        },
+    )
+    .await;
+
+    let (st, pinned) = c
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({
+                "title": "Pinned A", "bot": bot, "project": null,
+                "node": id_a, "goal": "@say pinned-a"
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{pinned}");
+    let pinned_id = pinned["id"].as_str().unwrap();
+    let pinned_sess = session_of(&c, pinned_id).await;
+    assert_eq!(pinned_sess["node_id"], id_a);
+    assert_eq!(pinned_sess["placement"]["reason"], "explicit");
+    let store = steve_store::Store::open(&h.db_path(), steve_store::NoPublisher).unwrap();
+    let pinned_initial = store
+        .read(|r| steve_store::bot_dispatch::initial(r, pinned_id))
+        .unwrap()
+        .expect("initial bot placement");
+    assert_eq!(
+        pinned_initial.required_node.as_ref().map(|n| n.as_str()),
+        Some(id_a.as_str())
+    );
+    eventually_sync(
+        "Node A runs the explicitly pinned item even while busy.",
+        || a.got("pinned-a") == 1,
+    )
+    .await;
+
+    proc_b.kill();
+    eventually("Node B becomes offline.", || async {
+        let (_, v) = c.call("GET", &path, None).await;
+        v["candidates"].as_array().is_some_and(|ns| {
+            ns.iter()
+                .any(|n| n["id"] == id_b && n["reason"] == "offline")
+        })
+    })
+    .await;
+
+    let (st, pinned_offline) = c
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({
+                "title": "Pinned offline B", "bot": bot, "project": null,
+                "node": id_b, "goal": "@say must-not-fallback-a"
+            })),
+        )
+        .await;
+    assert_eq!(st, 409, "{pinned_offline}");
+    assert_eq!(pinned_offline["placement"]["reason"], "offline");
+    assert_eq!(a.got("must-not-fallback-a"), 0);
+}

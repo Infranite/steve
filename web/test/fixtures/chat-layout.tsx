@@ -28,7 +28,7 @@ const rich: Msg[] = [...short,
   { id: "card", k: "steve", t: "交给开发 Bot 处理。", item: "ST-47", created: now - 90000, card: { item: "ST-47", state: "done", delivery: { text: "构建记录：" + url, at: now - 60000 }, released: { version: "v0.2.29", at: now - 50000 } } },
   { id: "upd", k: "steve", t: "ST-48 有进展。", item: "ST-48", created: now - 40000, updates: [{ kind: "reply", item: "ST-48", text: "ST-48 · Steve 开发 Bot · 定位外层进度条与 Bot 执行过程两处状态摘要的渲染代码 " + url }] },
   { id: "note", k: "steve", t: "ST-48 的 Release 构建失败：" + url, item: "ST-48", created: now - 30000, notice: { kind: "build", level: "error", ref: "n1" } },
-  { id: "offer", k: "steve", t: "路径 `hub-rs/crates/steve-store/migrations/../../../web/src/components/ui/message-scroller.tsx` 里没有用到。", created: now - 20000, offer: { title: "把对话页里没用到的消息滚动组件和它的样式一起删掉，顺便整理滚动条", goal: "", state: "open" } },
+  { id: "offer", k: "steve", t: "路径 `hub-rs/crates/steve-store/migrations/../../../web/src/components/ui/message-scroller.tsx` 里没有用到。", created: now - 20000, offers: [{ id: "o1", title: "把对话页里没用到的消息滚动组件和它的样式一起删掉，顺便整理滚动条", goal: "", state: "open" }] },
 ]
 /* quoting the long reply: the quote line shows its words, not its Markdown */
 /* (a quote of the message right above is not shown: one message sits between them) */
