@@ -294,13 +294,13 @@ impl Hub {
                 acp: steve_acp::AcpConfig {
                     declared: HashMap::from([(
                         id.clone(),
-                        serde_json::from_value(json!({"properties": {"nested_sandbox": false}}))
+                        serde_json::from_value(json!({"properties": {"nested_sandbox": false, "usage_fallback": "none"}}))
                             .unwrap(),
                     )]),
                     adapters: HashMap::from([(id, w.adapter.clone())]),
                     node: "node".into(),
                     claude_executable: "claude".into(),
-                    claude_config_dir: None,
+                    claude_config_dir: Some(base.join("claude-config")),
                     steve_home: base.join("steve"),
                     codex_home: base.join("codex-home"),
                     user_home: w.root.clone(),

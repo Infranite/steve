@@ -8,7 +8,7 @@ import { settle } from "./settle.mjs"
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const fixture = await deliveryFixture()
-const web = await createWebProxy({ hubUrl: fixture.url })
+const web = await createWebProxy({ hubUrl: fixture.url, cacheAssets: true })
 const base = web.url
 const browser = await chromium.launch({ headless: true,
   ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}),
@@ -91,7 +91,7 @@ try {
   await page.locator("[data-share-url]").waitFor()
   const expiringUrl = await page.locator("[data-share-url]").getAttribute("href")
   const expiringToken = new URL(expiringUrl).pathname.split("/").pop()
-  fixture.shares.get(expiringToken).expires_at = Date.now() + 3500
+  fixture.shares.get(expiringToken).expire_after_read_ms = 2500
   await publicPage.goto(expiringUrl)
   await publicPage.locator("[data-out-md]").waitFor()
   await publicPage.locator("[data-delivery-error]").waitFor({ timeout: 10_000 })

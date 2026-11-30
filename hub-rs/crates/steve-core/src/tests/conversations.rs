@@ -16,6 +16,44 @@ const SPACE: &str = "chan:spc_ops";
 struct Host {
     answered: Mutex<Vec<String>>,
     said: Mutex<Vec<(String, String)>>,
+    said_notify: tokio::sync::Notify,
+}
+
+async fn wait_said(
+    said: &Mutex<Vec<(String, String)>>,
+    notify: &tokio::sync::Notify,
+    space: &str,
+    id: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if said
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(s, m)| s == space && m == id)
+            {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for host.said({space}, {id}); got {:?}",
+            said.lock().unwrap()
+        )
+    });
+}
+
+impl Host {
+    async fn wait_said(&self, space: &str, id: &str) {
+        wait_said(&self.said, &self.said_notify, space, id).await;
+    }
 }
 
 #[async_trait::async_trait]
@@ -34,6 +72,7 @@ impl ConvHost for Host {
     }
     fn said(&self, _ws: &str, space: &str, id: &str) {
         self.said.lock().unwrap().push((space.into(), id.into()));
+        self.said_notify.notify_waiters();
     }
 }
 
@@ -125,13 +164,9 @@ async fn main_channel_turns_report_outcomes_without_using_the_hosts_voice() {
     let ms = settle(&k, crate::thread::MAIN, 2).await;
     assert_eq!(ms[1].text, "主线的回答");
     assert_eq!(ms[1].meta["origin"], origin);
-    steve_runtime::testkit::eventually_sync(
-        "The host receives the main conversation reply.",
-        || !host.said.lock().unwrap().is_empty(),
-    )
-    .await;
+    host.wait_said(crate::thread::MAIN, &ms[1].id).await;
     let mut expected = vec![(crate::thread::MAIN.to_string(), ms[1].id.clone())];
-    assert_eq!(*host.said.lock().unwrap(), expected);
+    assert_eq!(host.said.lock().unwrap().clone(), expected);
     assert!(host.answered.lock().unwrap().is_empty());
 
     // The same hook handles failure and stop receipts, including system messages.
@@ -144,7 +179,7 @@ async fn main_channel_turns_report_outcomes_without_using_the_hosts_voice() {
             .unwrap();
         expected.push((crate::thread::MAIN.into(), id));
     }
-    assert_eq!(*host.said.lock().unwrap(), expected);
+    assert_eq!(host.said.lock().unwrap().clone(), expected);
 
     // Ordinary main-conversation turns and an unscoped note never reach the host.
     let ordinary = k
@@ -160,7 +195,7 @@ async fn main_channel_turns_report_outcomes_without_using_the_hosts_voice() {
             .post(WS, crate::thread::MAIN, "你好", None, Some(&meta))
             .unwrap();
     }
-    assert_eq!(*host.said.lock().unwrap(), expected);
+    assert_eq!(host.said.lock().unwrap().clone(), expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -214,15 +249,16 @@ async fn stopping_a_main_channel_turn_during_routing_or_queueing_reports_its_ori
         let ms = settle(&k, crate::thread::MAIN, 2).await;
         assert_eq!(ms[1].meta["origin"], origin);
         assert_eq!(ms[1].meta["stopped"], true);
-        assert_eq!(
-            *host.said.lock().unwrap(),
-            [(crate::thread::MAIN.into(), ms[1].id.clone())]
-        );
+        host.wait_said(crate::thread::MAIN, &ms[1].id).await;
+        let said = host.said.lock().unwrap().clone();
+        assert_eq!(said, [(crate::thread::MAIN.into(), ms[1].id.clone())]);
         k.db().store().maintenance_set(false).unwrap();
         steve_runtime::testkit::eventually_sync("The main conversation is no longer busy.", || {
             !k.core.main_busy(WS).unwrap()
         })
         .await;
+        let said = host.said.lock().unwrap().clone();
+        assert_eq!(said, [(crate::thread::MAIN.into(), ms[1].id.clone())]);
         assert_eq!(k.db().messages(WS).unwrap().len(), 2, "one stop receipt");
     }
 }
@@ -250,10 +286,9 @@ async fn guest_turns_are_routed_and_answered_in_their_own_conversation() {
     );
     assert_eq!(ms[1].meta["origin"], json!(a));
     assert_eq!(*host.answered.lock().unwrap(), std::slice::from_ref(&a));
-    assert_eq!(
-        *host.said.lock().unwrap(),
-        [(SPACE.to_string(), ms[1].id.clone())]
-    );
+    host.wait_said(SPACE, &ms[1].id).await;
+    let said = host.said.lock().unwrap().clone();
+    assert_eq!(said, [(SPACE.to_string(), ms[1].id.clone())]);
     assert!(
         k.db().messages(WS).unwrap().is_empty(),
         "the web conversation is untouched"
@@ -386,13 +421,9 @@ async fn work_from_a_chat_becomes_an_item_only_when_the_host_allows_it() {
         mine
     );
     assert_eq!(ti.reply_message_id.as_deref(), Some(ms[3].id.as_str()));
-    assert!(
-        host.said
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(s, m)| s == SPACE && *m == ms[3].id)
-    );
+    host.wait_said(SPACE, &ms[3].id).await;
+    let said = host.said.lock().unwrap().clone();
+    assert!(said.iter().any(|(s, m)| s == SPACE && *m == ms[3].id));
     // flow-back goes to the chat's conversation, not the web's
     crate::thread::flowback::flow(
         k.db(),
@@ -568,6 +599,13 @@ async fn only_the_owner_alone_gets_a_run_with_their_own_access() {
 struct NeedsTools {
     answered: Mutex<usize>,
     said: Mutex<Vec<(String, String)>>,
+    said_notify: tokio::sync::Notify,
+}
+
+impl NeedsTools {
+    async fn wait_said(&self, space: &str, id: &str) {
+        wait_said(&self.said, &self.said_notify, space, id).await;
+    }
 }
 
 #[async_trait::async_trait]
@@ -586,6 +624,7 @@ impl ConvHost for NeedsTools {
     }
     fn said(&self, _ws: &str, space: &str, id: &str) {
         self.said.lock().unwrap().push((space.into(), id.into()));
+        self.said_notify.notify_waiters();
     }
 }
 
@@ -660,21 +699,9 @@ async fn an_answer_that_needs_tools_is_handed_to_an_item_once() {
     assert_eq!(log.route_outcome.as_deref(), Some("needs_tools"));
     assert_eq!(log.item_id.as_deref(), Some(id.as_str()));
     // the announcement reaches the chat through the host, like any item made there
-    steve_runtime::testkit::eventually_sync("The host receives the handoff announcement.", || {
-        host.said
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, m)| m == &ms[1].id)
-    })
-    .await;
-    assert!(
-        host.said
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, m)| m == &ms[1].id)
-    );
+    host.wait_said(SPACE, &ms[1].id).await;
+    let said = host.said.lock().unwrap().clone();
+    assert!(said.iter().any(|(s, m)| s == SPACE && m == &ms[1].id));
 
     // once: durable dispatch ref prevents creating a second item for the same origin
     let existing = k
@@ -719,13 +746,9 @@ async fn an_answer_that_needs_tools_where_no_item_may_be_made_says_why() {
     assert_eq!(ms[1].item_id, None);
     assert_eq!(ms[1].text, crate::thread::handoff::NEEDS_TOOLS_HERE);
     assert_eq!(ms[1].meta["error"], true);
-    assert!(
-        host.said
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, m)| m == &ms[1].id)
-    );
+    host.wait_said(SPACE, &ms[1].id).await;
+    let said = host.said.lock().unwrap().clone();
+    assert!(said.iter().any(|(s, m)| s == SPACE && m == &ms[1].id));
 }
 
 /// A turn that is not a trigger word on the owner's account (a Bot's chat, where items are

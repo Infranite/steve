@@ -1,14 +1,11 @@
 // Actual App + isolated HTTP fixture, injected native bridge, headless browser only. No installed Hub or user data.
 import assert from "node:assert/strict"
-import { fileURLToPath } from "node:url"
-import { createServer } from "vite"
 import { deliveryFixture } from "./fixtures/delivery-api.ts"
+import { createWebProxy } from "./fixtures/hub-proxy.mjs"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const fixture = await deliveryFixture()
-const root = fileURLToPath(new URL("..", import.meta.url))
-const vite = await createServer({ root, configFile: root + "/vite.config.ts", server: { host: "127.0.0.1", port: 0, proxy: Object.fromEntries(["/api", "/auth", "/healthz"].map((p) => [p, { target: fixture.url }])) } })
-await vite.listen()
-const base = `http://127.0.0.1:${vite.httpServer.address().port}`
+const web = await createWebProxy({ hubUrl: fixture.url, cacheAssets: true })
+const base = web.url
 const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_EXECUTABLE } : {}) })
 const errors = [], results = []
 const check = (name) => results.push(name)
@@ -223,4 +220,4 @@ try {
   } finally { await visibilityFixture.close() }
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({ passed: true, scenarios: results }, null, 2))
-} finally { await browser.close(); await vite.close(); await fixture.close() }
+} finally { await browser.close(); await web.close(); await fixture.close() }

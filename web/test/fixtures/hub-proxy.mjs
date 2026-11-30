@@ -25,7 +25,8 @@ export async function createWebProxy({ hubUrl = null, onRequest = null, response
     tempCache = mkdtempSync(join(tmpdir(), "steve-vite-"))
     ownVite = await createServer({
       root, configFile: join(root, "vite.config.ts"), cacheDir: tempCache, logLevel: "silent",
-      server: { host: "127.0.0.1", port: 0, strictPort: true, hmr: false, forwardConsole: false },
+      optimizeDeps: { holdUntilCrawlEnd: false },
+      server: { host: "127.0.0.1", port: 0, strictPort: true, hmr: false, forwardConsole: false, watch: null },
     })
     await ownVite.listen()
     viteBase = `http://127.0.0.1:${ownVite.httpServer.address().port}`
@@ -35,7 +36,7 @@ export async function createWebProxy({ hubUrl = null, onRequest = null, response
   const server = createHttp((req, res) => {
     if (onRequest && onRequest(req, res) === true) return
     const path = (req.url || "/").split("?")[0]
-    const toHub = hubTarget && (path.startsWith("/api/") || path.startsWith("/auth/"))
+    const toHub = hubTarget && (path.startsWith("/api/") || path.startsWith("/auth/") || path === "/healthz")
     const target = toHub ? hubTarget : viteTarget
     const upstream = httpRequest({
       hostname: target.hostname,

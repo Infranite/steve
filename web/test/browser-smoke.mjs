@@ -10,10 +10,10 @@
 //   node web/test/browser-smoke.mjs [name…]                  # run named *.browser.mjs tests
 // Needs Playwright with Chromium (`npx playwright install --only-shell chromium`, or PLAYWRIGHT_MODULE/_EXECUTABLE).
 // Concurrency defaults to min(4, availableParallelism()); set STEVE_BROWSER_JOBS=1 to run serially.
-import { spawn } from "node:child_process"
 import { availableParallelism } from "node:os"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { createWebServerSupervisor, runBrowserSuite, TEST_LIMIT_MS } from "./support/web-server-supervisor.mjs"
 
 /**
  * CI-measured per-test duration ceiling (seconds) for SMOKE.
@@ -132,8 +132,6 @@ export const EXTENDED = [
   "updates",
 ]
 
-const LIMIT_MS = 180_000
-
 export function parseShard(spec) {
   const m = /^(\d+)\/(\d+)$/.exec(spec)
   if (!m) throw new Error(`invalid --shard value "${spec}" (expected k/N, e.g. 1/2)`)
@@ -197,40 +195,42 @@ async function main() {
 
   const jobs = Math.max(1, Math.min(names.length, Number(process.env.STEVE_BROWSER_JOBS) || Math.min(4, availableParallelism())))
   const web = fileURLToPath(new URL("..", import.meta.url))
-  process.env.STEVE_HUB = "http://127.0.0.1:9"
-  const { createServer } = await import("vite")
-  const server = await createServer({ root: web, configFile: web + "vite.config.ts", logLevel: "silent", server: { host: "127.0.0.1", port: 0, strictPort: true, hmr: false, forwardConsole: false } })
-  await server.listen()
-  const base = `http://127.0.0.1:${server.httpServer.address().port}`
+  const supervisor = createWebServerSupervisor({ webRoot: web })
 
-  const run = (name) => new Promise((resolveRun) => {
-    const start = Date.now()
-    const child = spawn(process.execPath, [fileURLToPath(new URL(`${name}.browser.mjs`, import.meta.url))], {
-      env: { ...process.env, STEVE_TEST_WEB: base, STEVE_TEST_SHOTS: "" }, stdio: ["ignore", "pipe", "pipe"],
-    })
-    let out = ""
-    child.stdout.on("data", (d) => { out += d }); child.stderr.on("data", (d) => { out += d })
-    const timer = setTimeout(() => { out += `\nstopped after ${LIMIT_MS / 1000} s`; child.kill("SIGKILL") }, LIMIT_MS)
-    child.on("close", (code) => { clearTimeout(timer); resolveRun({ name, ok: code === 0, s: ((Date.now() - start) / 1000).toFixed(1), out }) })
-  })
+  const handleSignal = (signal) => {
+    console.log(`${label}: interrupted by ${signal}, shutting down web server`)
+    void supervisor.close().finally(() => process.exit(1))
+  }
+  process.once("SIGINT", () => handleSignal("SIGINT"))
+  process.once("SIGTERM", () => handleSignal("SIGTERM"))
 
-  const started = Date.now()
-  const failed = []
-  let next = 0
+  let result
   try {
-    await Promise.all(Array.from({ length: jobs }, async () => {
-      while (next < names.length) {
-        const name = names[next++]
-        const r = await run(name)
-        console.log(`${r.ok ? "ok  " : "FAIL"} ${r.name} (${r.s} s)`)
-        if (!r.ok) { failed.push(name); console.log(r.out.trimEnd().replace(/^/gm, "    ")) }
-      }
-    }))
-  } finally { await server.close() }
+    await supervisor.start()
+    result = await runBrowserSuite({
+      names,
+      jobs,
+      testFileFor: (name) => fileURLToPath(new URL(`${name}.browser.mjs`, import.meta.url)),
+      supervisor,
+      testLimitMs: TEST_LIMIT_MS,
+    })
+  } finally {
+    await supervisor.close()
+  }
 
-  const total = ((Date.now() - started) / 1000).toFixed(1)
-  if (failed.length) {
-    console.log(`${label}: ${failed.length}/${names.length} failed in ${total} s: ${failed.join(", ")}`)
+  if (result.restarts.length > 0) {
+    console.log(`[web-server] summary: ${result.restarts.length} restart(s) occurred during this run:`)
+    for (const r of result.restarts) {
+      console.log(`  #${r.attempt} at ${r.at}: port ${r.oldPort ?? "none"} -> ${r.newPort} (reason: ${r.reason})`)
+    }
+  }
+
+  const total = (result.totalMs / 1000).toFixed(1)
+  if (result.fatalServerError) {
+    console.log(`${label}: aborted due to web server failure: ${result.fatalServerError}`)
+  }
+  if (result.failed.length || result.fatalServerError) {
+    console.log(`${label}: ${result.failed.length}/${names.length} failed in ${total} s: ${result.failed.join(", ") || "none"}`)
     process.exit(1)
   }
   console.log(`${label}: ok (${names.length} tests in ${total} s, jobs=${jobs})`)

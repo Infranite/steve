@@ -39,7 +39,7 @@ struct Env {
     _home: tempfile::TempDir,
     home_path: PathBuf,
     app: Router,
-    jobs: Arc<steve_hub::jobs::Tasks>,
+    state: AppState,
     owner_cookie: String,
     owner_id: String,
     store: Store,
@@ -52,16 +52,7 @@ async fn send_oneshot(app: &Router, mut req: Request<Body>) -> axum::response::R
     app.clone().oneshot(req).await.unwrap()
 }
 
-async fn boot_on(
-    home_path: PathBuf,
-) -> (
-    Router,
-    Arc<steve_hub::jobs::Tasks>,
-    String,
-    String,
-    Store,
-    Arc<Projection>,
-) {
+async fn boot_on(home_path: PathBuf) -> (Router, AppState, String, String, Store, Arc<Projection>) {
     steve_modules::net::forbid_in_this_process();
     let port: u16 = 18701;
     let mut vars: HashMap<String, String> = HashMap::new();
@@ -109,7 +100,7 @@ async fn boot_on(
     for job in w.jobs {
         job.start(&st.jobs);
     }
-    let jobs = st.jobs.clone();
+    let state = st.clone();
     let projection = st.projection.clone().expect("projection");
     let app = steve_hub::app::app(st, w.auth, w.mcp, w.module_routes, w.root_routes);
     let dev_req = Request::builder()
@@ -134,20 +125,20 @@ async fn boot_on(
             )
         });
     let owner_id = store.access().owner().unwrap().expect("owner").id;
-    (app, jobs, owner_cookie, owner_id, store, projection)
+    (app, state, owner_cookie, owner_id, store, projection)
 }
 
 impl Env {
     async fn start() -> Self {
         let home = tempfile::tempdir().expect("tmp");
         let home_path = home.path().to_path_buf();
-        let (app, jobs, owner_cookie, owner_id, store, projection) =
+        let (app, state, owner_cookie, owner_id, store, projection) =
             boot_on(home_path.clone()).await;
         Self {
             _home: home,
             home_path,
             app,
-            jobs,
+            state,
             owner_cookie,
             owner_id,
             store,
@@ -155,15 +146,19 @@ impl Env {
         }
     }
 
+    async fn close(self) {
+        self.state.shutdown().await;
+    }
+
     async fn restart(&mut self) {
-        self.jobs.stop().await;
+        self.state.shutdown().await;
         let run_dir = self.home_path.join("steve/run");
         let _ = std::fs::remove_dir_all(&run_dir);
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let (app, jobs, owner_cookie, owner_id, store, projection) =
+        let (app, state, owner_cookie, owner_id, store, projection) =
             boot_on(self.home_path.clone()).await;
         self.app = app;
-        self.jobs = jobs;
+        self.state = state;
         self.owner_cookie = owner_cookie;
         self.owner_id = owner_id;
         self.store = store;
@@ -394,6 +389,7 @@ impl Env {
             )
             .await;
         if st != 200 {
+            eprintln!("snapshot_messages_match_store: status={st} body={snap}");
             return false;
         }
         let proj_msgs: BTreeMap<String, Value> = snap["views"]["message"]["views"]
@@ -410,7 +406,27 @@ impl Env {
             .filter(|v| v.ws.as_str() == ws)
             .map(|v| (v.id.to_string(), serde_json::to_value(v).unwrap()))
             .collect();
-        proj_msgs == store_msgs
+        if proj_msgs != store_msgs {
+            let proj_keys: Vec<_> = proj_msgs.keys().collect();
+            let store_keys: Vec<_> = store_msgs.keys().collect();
+            eprintln!(
+                "snapshot_messages_match_store: diff proj_len={} store_len={} proj_keys={:?} store_keys={:?}",
+                proj_msgs.len(),
+                store_msgs.len(),
+                proj_keys,
+                store_keys
+            );
+            for (k, sv) in &store_msgs {
+                if proj_msgs.get(k) != Some(sv) {
+                    eprintln!(
+                        "snapshot_messages_match_store: msg {k} proj={:?} store={sv}",
+                        proj_msgs.get(k)
+                    );
+                }
+            }
+            return false;
+        }
+        true
     }
 }
 
@@ -448,6 +464,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 02: Same client_id + DIFFERENT payload must return 409 Conflict!
@@ -480,6 +497,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 03: Same client_id across Hub restart must NOT duplicate message or reply!
@@ -513,6 +531,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 04: Withdraw queued message, restart Hub, retry old client_id -> tombstone must prevent resurrection!
@@ -561,6 +580,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 05: Same client_id across different users does NOT collide
@@ -590,6 +610,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 06: Empty and overlong text rejected with 400 and 0 messages stored
@@ -623,6 +644,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 07: Unauthenticated requests to thread endpoints rejected with 401 and 0 writes
@@ -668,6 +690,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 08: Non-member accessing foreign workspace thread & snapshot fails closed (0 writes, 0 leak)
@@ -723,6 +746,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 09: Cross-workspace attachment reference rejected with 404 and 0 messages stored
@@ -769,6 +793,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 10: Attention replies isolates users, guests, notices, and uncommitted drafts
@@ -852,6 +877,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 11: Attention read_replies is monotonic and stale/duplicate commit on same task adds 0 unread
@@ -962,6 +988,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 12: POST /api/thread (/汇报) -> x-steve-rev present, snapshot == page == store, reconcile == 0
@@ -1000,6 +1027,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 13: Queued edit & withdraw over HTTP keep S2 message projection at 0 diff
@@ -1046,6 +1074,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 14: POST /api/thread/:id/offer take updates message + item + session projections (0 diffs) & 2nd is 409
@@ -1103,6 +1132,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 16: Notice post + dismiss invalidates MessageView host projection (0 diffs!)
@@ -1157,6 +1187,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     // 17: Flowback update + hiding old card_only host keeps S2 projection at 0 diffs
@@ -1177,6 +1208,11 @@ async fn w34_thread_replay_hub() {
             )
             .unwrap()
             .unwrap();
+        let _ = e
+            .projection
+            .snapshot(WS)
+            .await
+            .expect("item projection warm before record_dispatch");
         let origin = e
             .store
             .messages()
@@ -1241,6 +1277,7 @@ async fn w34_thread_replay_hub() {
             &[("s2_projection_zero_diff", diffs == 0 && snap_eq)],
             &[],
         );
+        e.close().await;
     }
 
     // 18: Linked decision dismiss + thread item/session/message snapshot matches store with 0 diffs
@@ -1322,6 +1359,7 @@ async fn w34_thread_replay_hub() {
             ],
             &[],
         );
+        e.close().await;
     }
 
     report.finish(17);
@@ -1334,7 +1372,7 @@ async fn failing_thread_recovery_is_reported_and_hub_still_serves_in_process() {
     let db_path = home_path.join("steve/data/steve.sqlite3");
     let cookie = e.owner_cookie.clone();
     let _home = e._home;
-    e.jobs.stop().await;
+    e.state.shutdown().await;
     drop(e.app);
     drop(e.projection);
     drop(e.store);
@@ -1387,7 +1425,7 @@ async fn failing_thread_recovery_is_reported_and_hub_still_serves_in_process() {
         .ready()
         .await
         .expect("ready records failure without aborting");
-    let jobs = st.jobs.clone();
+    let state = st.clone();
     let app = steve_hub::app::app(st, w.auth, w.mcp, w.module_routes, w.root_routes);
 
     let health_resp = send_oneshot(
@@ -1417,5 +1455,5 @@ async fn failing_thread_recovery_is_reported_and_hub_still_serves_in_process() {
     )
     .await;
     assert_eq!(shell_resp.status().as_u16(), 200);
-    jobs.stop().await;
+    state.shutdown().await;
 }

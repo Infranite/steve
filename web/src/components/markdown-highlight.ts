@@ -10,6 +10,11 @@ const pending = new Map<number, (result: HighlightResult) => void>()
 let worker: Worker | null | undefined
 let requestId = 0
 
+type HighlightState = "loading" | "ready" | "failed"
+const setHighlightState = (state: HighlightState) => {
+  if (typeof document !== "undefined") document.documentElement.dataset.mdHighlight = state
+}
+
 function getWorker() {
   if (worker !== undefined) return worker
   try {
@@ -18,15 +23,18 @@ function getWorker() {
       instance.terminate()
       pending.clear()
       worker = null
+      setHighlightState("failed")
     }
     instance.onmessage = ({ data: { id, result } }: MessageEvent<ColorReply>) => {
       const resolve = pending.get(id)
       pending.delete(id)
+      if (pending.size === 0) setHighlightState("ready")
       resolve?.(result)
     }
     instance.onerror = instance.onmessageerror = fail
     return worker = instance
   } catch {
+    setHighlightState("failed")
     return worker = null
   }
 }
@@ -45,10 +53,12 @@ export const code: CodeHighlighterPlugin = {
     if (!target) return null
     const id = ++requestId
     pending.set(id, callback)
+    setHighlightState("loading")
     try {
       target.postMessage({ id, options } satisfies ColorRequest)
     } catch {
       pending.delete(id)
+      if (pending.size === 0) setHighlightState("failed")
     }
     return null
   },
