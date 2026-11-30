@@ -397,7 +397,8 @@ async fn npm_failure_and_false_success_are_failed_receipts_without_secret_output
                 ..
             }
         ));
-        assert_eq!(f.installs(), 2);
+        // 1) failed upgrade, 2) automatic rollback to previous managed version, 3) explicit retry
+        assert_eq!(f.installs(), 3);
         n.shutdown().await;
     }
 }
@@ -1067,6 +1068,71 @@ async fn fresh_check_during_inflight_sweep_queues_follow_up_pass() {
             .iter()
             .all(|c| c.latest.as_deref() == Some("3.0.0")),
         "queued fresh check must observe latest 3.0.0 after in-flight sweep completes: {report:?}"
+    );
+    n.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_managed_npm_upgrade_rolls_back_to_previous_version() {
+    let f = Fixture::new("rollback", "1.0.0", "1.0.0", "2.0.0");
+    let pkg = steve_harness_spec::components("pi")[0].package;
+    let pkg_json = managed::root(&f.home).join(pkg).join("package.json");
+    let calls_log = f.dir.path().join("npm-calls.log");
+    fixture::executable(
+        &f.dir.path().join("npm"),
+        &format!(
+            r#"#!/bin/sh
+echo "$*" >> '{}'
+case "$1" in
+  view)
+    printf '"2.0.0"\n'
+    ;;
+  install)
+    case "$*" in
+      *@2.0.0*)
+        # Write wrong version so post-upgrade verification fails and triggers rollback
+        printf '{{"name":"%s","version":"1.9.9"}}' '{}' > '{}'
+        ;;
+      *@1.0.0*)
+        printf '{{"name":"%s","version":"1.0.0"}}' '{}' > '{}'
+        ;;
+    esac
+    ;;
+esac
+"#,
+            calls_log.display(),
+            pkg,
+            pkg_json.display(),
+            pkg,
+            pkg_json.display(),
+        ),
+    );
+    let n = f.node();
+    checked(&n).await;
+    let cmd = f.command("rollback_op", "2.0.0");
+    n.upgrade_harness(cmd.clone()).await.unwrap();
+    let obs = finished(&n, cmd.id).await;
+    match obs.state {
+        Observed::Finished {
+            outcome: Outcome::Failed,
+            error: Some(err),
+            ..
+        } => {
+            assert!(
+                err.safe_detail.contains("rolled back to previous version"),
+                "expected rollback confirmation in error detail: {}",
+                err.safe_detail
+            );
+        }
+        other => panic!("expected failed upgrade with rollback note, got {other:?}"),
+    }
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pkg_json).unwrap()).unwrap();
+    assert_eq!(after["version"], "1.0.0");
+    let log = std::fs::read_to_string(&calls_log).unwrap();
+    assert!(
+        log.contains(&format!("{pkg}@2.0.0")) && log.contains(&format!("{pkg}@1.0.0")),
+        "expected upgrade followed by rollback npm install call:\n{log}"
     );
     n.shutdown().await;
 }

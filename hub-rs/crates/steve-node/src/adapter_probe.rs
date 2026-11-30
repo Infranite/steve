@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use steve_acp::AcpConfig;
 use steve_acp::adapters::{Probe, ProbeStatus};
 use steve_node_api::{
-    AdapterAuth, AdapterInfo, AdapterStatus, HarnessCapability, LOGIN_SHELL_PROBE_TIMEOUT_SECS,
-    MissingCommandDiagnostic, MissingCommandKind, extract_login_shell_path,
-    login_shell_path_script, shell_supports_interactive_login,
+    AdapterAuth, AdapterInfo, AdapterStatus, DefaultModelSource, HarnessCapability,
+    LOGIN_SHELL_PROBE_TIMEOUT_SECS, MissingCommandDiagnostic, MissingCommandKind,
+    extract_login_shell_path, login_shell_path_script, shell_supports_interactive_login,
 };
 
 /// Cache TTL for adapter discovery probes (30 minutes) unless the Hub requests a fresh probe.
@@ -467,6 +467,7 @@ pub(crate) fn info(
                 })
                 .collect(),
             default_model: o.default_model.clone(),
+            default_model_source: detect_default_model_source(cfg, id, o.default_model.as_deref()),
             efforts: o.efforts.clone(),
             variant_models: o.variant_models.clone(),
         }),
@@ -494,7 +495,7 @@ pub(crate) fn apply(
     if p.status == ProbeStatus::Ready {
         h.images = p.image;
         h.resume = p.load_session;
-        if h.version.is_empty() {
+        if h.version.is_empty() && !steve_harness_spec::has_separate_adapter_component(&h.name) {
             h.version = p.version.clone().unwrap_or_default();
         }
         if let Some(o) = &p.session
@@ -511,6 +512,180 @@ pub(crate) fn apply(
         login_env,
         refresh_command,
     ));
+}
+
+fn is_gateway_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "base_url"
+            | "api_base"
+            | "chatgpt_base_url"
+            | "openai_base_url"
+            | "model_provider"
+            | "defaultprovider"
+            | "model_providers"
+    ) || lower.ends_with("_base_url")
+        || lower.ends_with("_api_base")
+        || lower.ends_with("_gateway_url")
+}
+
+fn env_pattern_matches(pattern: &str, candidate: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => candidate.starts_with(prefix),
+        None => pattern == candidate,
+    }
+}
+
+fn json_has_gateway(v: &serde_json::Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    for (k, val) in obj {
+        if is_gateway_key(k) {
+            let non_empty = match val {
+                serde_json::Value::String(s) => !s.trim().is_empty(),
+                serde_json::Value::Object(m) => !m.is_empty(),
+                _ => false,
+            };
+            if non_empty {
+                return true;
+            }
+        }
+        if k == "env"
+            && let Some(env_obj) = val.as_object()
+            && env_obj.iter().any(|(ek, ev)| {
+                is_gateway_key(ek) && ev.as_str().is_some_and(|s| !s.trim().is_empty())
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn json_has_model(v: &serde_json::Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    ["model", "defaultModel", "default_model"].iter().any(|k| {
+        obj.get(*k)
+            .and_then(|val| val.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
+fn toml_has_gateway(t: &toml::Table) -> bool {
+    for (k, val) in t {
+        if is_gateway_key(k) {
+            let non_empty = match val {
+                toml::Value::String(s) => !s.trim().is_empty(),
+                toml::Value::Table(m) => !m.is_empty(),
+                _ => false,
+            };
+            if non_empty {
+                return true;
+            }
+        }
+        if k == "env"
+            && let Some(env_tbl) = val.as_table()
+            && env_tbl.iter().any(|(ek, ev)| {
+                is_gateway_key(ek) && ev.as_str().is_some_and(|s| !s.trim().is_empty())
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn toml_has_model(t: &toml::Table) -> bool {
+    ["model", "defaultModel", "default_model"].iter().any(|k| {
+        t.get(*k)
+            .and_then(|val| val.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
+/// Deterministically classifies whether a harness's default model comes from a gateway override,
+/// local config file, or adapter built-in default.
+pub(crate) fn detect_default_model_source(
+    cfg: &AcpConfig,
+    id: &str,
+    default_model: Option<&str>,
+) -> Option<DefaultModelSource> {
+    default_model.filter(|m| !m.trim().is_empty())?;
+    let spec = cfg.adapter_spec(id);
+    if let Some(state) = &spec.properties.state {
+        let env_patterns: Vec<&str> = state
+            .login
+            .entries
+            .iter()
+            .filter_map(|e| e.strip_prefix("env."))
+            .collect();
+        if !env_patterns.is_empty()
+            && std::env::vars().any(|(k, v)| {
+                !v.trim().is_empty()
+                    && is_gateway_key(&k)
+                    && env_patterns.iter().any(|p| env_pattern_matches(p, &k))
+            })
+        {
+            return Some(DefaultModelSource::Gateway);
+        }
+
+        let state_dir = cfg.discovery_state_dirs().remove(id).or_else(|| {
+            (!state.env.is_empty())
+                .then(|| {
+                    std::env::var_os(&state.env)
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                })
+                .flatten()
+                .or_else(|| Some(cfg.user_home.join(&state.default)))
+        });
+
+        if let Some(dir) = state_dir {
+            let mut candidates: Vec<&str> = Vec::new();
+            if !state.login.settings.is_empty() {
+                candidates.push(state.login.settings.as_str());
+            }
+            for item in &state.import {
+                if !candidates.contains(&item.as_str()) {
+                    candidates.push(item.as_str());
+                }
+            }
+            let mut saw_local_model = false;
+            for rel in candidates {
+                let path = dir.join(rel);
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                if rel.ends_with(".json")
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                {
+                    if json_has_gateway(&v) {
+                        return Some(DefaultModelSource::Gateway);
+                    }
+                    if json_has_model(&v) {
+                        saw_local_model = true;
+                    }
+                } else if rel.ends_with(".toml")
+                    && let Ok(t) = toml::from_str::<toml::Table>(&raw)
+                {
+                    if toml_has_gateway(&t) {
+                        return Some(DefaultModelSource::Gateway);
+                    }
+                    if toml_has_model(&t) {
+                        saw_local_model = true;
+                    }
+                }
+            }
+            if saw_local_model {
+                return Some(DefaultModelSource::LocalConfig);
+            }
+        }
+    }
+    Some(DefaultModelSource::AdapterDefault)
 }
 
 #[cfg(test)]
@@ -1225,6 +1400,75 @@ exec /bin/sh -c "$script"
         assert!(
             !node_home.exists(),
             "probe_adapters must not recreate missing node_home"
+        );
+    }
+
+    #[test]
+    fn split_package_harnesses_do_not_borrow_adapter_version_as_cli_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cfg_with_antigravity(dir.path(), dir.path().join("adapter"));
+        let mut probe = Probe::from_initialize(&serde_json::json!({}));
+        probe.status = ProbeStatus::Ready;
+        probe.version = Some("0.108.0".into());
+
+        let mut claude = HarnessCapability {
+            name: "claude-code".into(),
+            version: String::new(),
+            sessions: true,
+            jobs: false,
+            models: vec![],
+            resume: true,
+            cancel: true,
+            permissions: true,
+            images: true,
+            read_attached: true,
+            enforcement: vec![],
+            adapter: None,
+            setup: None,
+        };
+        apply(&cfg, &mut claude, Some(&probe), "", None, "");
+        assert_eq!(claude.version, "");
+        assert_eq!(
+            claude.adapter.as_ref().and_then(|a| a.version.as_deref()),
+            Some("0.108.0")
+        );
+
+        let mut gemini = HarnessCapability {
+            name: "gemini".into(),
+            ..claude.clone()
+        };
+        apply(&cfg, &mut gemini, Some(&probe), "", None, "");
+        assert_eq!(gemini.version, "0.108.0");
+    }
+
+    #[test]
+    fn detect_default_model_source_classifies_gateway_local_and_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("claude-state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut cfg = cfg_with_antigravity(dir.path(), dir.path().join("adapter"));
+        cfg.claude_config_dir = Some(state_dir.clone());
+
+        assert_eq!(detect_default_model_source(&cfg, "claude-code", None), None);
+        assert_eq!(
+            detect_default_model_source(&cfg, "claude-code", Some("sonnet")),
+            Some(DefaultModelSource::AdapterDefault)
+        );
+
+        std::fs::write(state_dir.join("settings.json"), r#"{"model":"opus"}"#).unwrap();
+        assert_eq!(
+            detect_default_model_source(&cfg, "claude-code", Some("opus")),
+            Some(DefaultModelSource::LocalConfig)
+        );
+
+        std::fs::write(
+            state_dir.join("settings.json"),
+            r#"{"model":"opus","env":{"ANTHROPIC_BASE_URL":"https://gw.example.com"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_default_model_source(&cfg, "claude-code", Some("opus")),
+            Some(DefaultModelSource::Gateway)
         );
     }
 }

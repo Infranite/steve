@@ -13,7 +13,7 @@ const local = { ...node("fixture-local", "Studio Mac", { local: true, max_sessio
 const three = () => [local,
   node("n-build", "build-linux-01", { running: 1, max_sessions: 4, upgrade: up("0.2.109"), link: link("public", "direct", true) }),
   node("n-mbp", "Studio MacBook Pro", { running: 2, link: link("loopback", "tailcat") }),
-  node("n-imac", "studio-imac", { linked: false, last_seen: NOW - 3 * 3600_000, link_error: { at: NOW - 3 * 3600_000, error: "connection refused: tcp connect" } }),
+  node("n-imac", "studio-imac", { linked: false, waiting: 1, queued_sessions: 1, last_seen: NOW - 3 * 3600_000, link_error: { at: NOW - 3 * 3600_000, error: "connection refused: tcp connect" } }),
 ]
 const client = (id, name, kind, extra = {}) => ({ id, kind, name, platform: "macOS", version: "0.2.112", origin: null, created: NOW - 90 * 86400_000, last_seen: NOW - 60_000, last_route: "lan", last_ip: null, revoked: null, online: false, streams: 0, connected_since: null, ...extra })
 const clients = [client("c1", "This browser", "web", { online: true, streams: 1 }), client("c2", "Phone", "ios", { online: true, streams: 1 }), client("c3", "Old laptop", "mac", { last_seen: NOW - 20 * 86400_000 }),
@@ -36,6 +36,10 @@ await page.route("**/*", async (route) => {
     return json(route, act === "upgrade" ? { operation: "nup" } : { ok: true }, act === "upgrade" ? 202 : 200)
   }
   if (url.pathname === "/api/nodes") return json(route, { nodes })
+  if (url.pathname === "/api/node-harnesses") return json(route, { nodes: {} })
+  if (url.pathname === "/api/nodes/maintenance-log") return json(route, { entries: [] })
+  if (/^\/api\/nodes\/[^/]+\/dispatch$/.test(url.pathname)) return json(route, { node_id: url.pathname.split("/")[3], bots: [] })
+  if (url.pathname.startsWith("/api/node-harness-updates/")) return json(route, { report: null, runs: {}, auto_failed: {}, retryable_unknown: [], auto_upgrade: { enabled: true, harnesses: {} }, at: NOW, error: null, code: null })
   if (url.pathname === "/api/vitals") return json(route, { nodes: { local: { latest: { at: NOW, cpus: 14, load: [5.9, 5, 4], mem_total: 64 * GIB, mem_available: 38 * GIB }, series: [] } } })
   if (url.pathname === "/api/nodes/upgrade-default") return json(route, { policy: "notify", hub: { version: "0.2.112", commit: "abc", target: "x" }, drain_secs: 1800, health_secs: 180 })
   if (url.pathname === "/api/node-context") return json(route, { owner_context: "on" })
@@ -64,13 +68,10 @@ try {
   await map.locator('[data-map-card="hub"]').waitFor()
   await map.locator('[data-map-node="n-build"]').waitFor()
 
-  // what wants you: the failed link first words, an outdated Node with its upgrade; the four numbers
-  await page.locator('[data-attention-row="n-imac"]').getByText(/studio-imac · 离线 · 3 小时前/).waitFor()
-  await page.locator('[data-attention-row="n-imac"]').getByText("（connection refused）", { exact: true }).waitFor()
-  await page.locator('[data-attention-upgrade="n-build"]').click()
-  for (let i = 0; i < 60 && !writes.includes("POST /api/nodes/n-build/upgrade"); i++) await page.waitForTimeout(50)
-  assert.ok(writes.includes("POST /api/nodes/n-build/upgrade"), "Upgrade on the line starts that Node's upgrade")
-  assert.match(await page.locator('[data-stat="clients"]').innerText(), /在线客户端\s*2\s*5 个已登录/, "online: the Hub's word and this client; one per client, signed-out ones left out")
+  // what wants you: the failed link first words, the four summary stats; upgrade on n-build Settings starts its upgrade
+  await page.locator('[data-attention-row="n-imac:offline"]').getByText(/studio-imac · 离线 · 3 小时前/).waitFor()
+  await page.locator('[data-attention-row="n-imac:offline"]').getByText("（connection refused）", { exact: true }).waitFor()
+  assert.match(await page.locator('[data-stat="nodes"]').innerText(), /3\s*\/ 4[\s\S]*1 台离线/, "online count excludes offline Node")
   assert.match(await page.locator('[data-stat="sessions"]').innerText(), /6\s*\/ 42/, "an offline Node's capacity is not counted")
 
   // the map: the Hub and its own Node in one frame, remote Nodes by what needs you, edges in their status, routes at their ends
@@ -115,6 +116,10 @@ try {
   assert.match(await page.locator('[data-client="c2"]').innerText(), /现在/)
   await page.locator("[data-clients-note]").getByText(/「在线」= 此刻和 Hub 保持着实时连接/).waitFor()
   assert.match(await page.locator("[data-devices-sub]").innerText(), /2 个客户端在线/)
+  await page.goto(base + "/test/fixtures/devices.html#/devices/nodes/n-build/settings")
+  await page.locator("[data-node-upgrade-start]").click()
+  for (let i = 0; i < 60 && !writes.includes("POST /api/nodes/n-build/upgrade"); i++) await page.waitForTimeout(50)
+  assert.ok(writes.includes("POST /api/nodes/n-build/upgrade"), "Upgrade on n-build Settings starts that Node's upgrade")
   await page.goto(base + "/test/fixtures/devices.html#/devices")
 
   // "Show clients" off: two columns, remembered on this client

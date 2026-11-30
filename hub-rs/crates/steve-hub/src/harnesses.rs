@@ -739,6 +739,7 @@ pub(crate) async fn ready_locally(harnesses: &[&str], models: &[&str]) -> Arc<Hu
                     default_model: Some("default".into()),
                     efforts: vec![],
                     variant_models: vec![],
+                    ..Default::default()
                 }),
                 session_error: None,
                 session_auth_required: None,
@@ -936,6 +937,7 @@ mod tests {
             default_model: Some("m-1".into()),
             efforts: vec!["low".into()],
             variant_models: vec![],
+            ..Default::default()
         };
         let h = merge("mine", None, Some(&reported("mine", Some(offer))));
         assert_eq!(h.name, "Mine (adapter)");
@@ -967,6 +969,7 @@ mod tests {
             default_model: None,
             efforts: vec![],
             variant_models: vec![],
+            ..Default::default()
         };
         let h = merge(
             "claude-code",
@@ -1069,6 +1072,7 @@ mod tests {
             default_model: Some(model.into()),
             efforts: vec![],
             variant_models: vec![],
+            ..Default::default()
         };
         hs.update(vec![reported("claude-code", Some(offer("local-model")))])
             .await;
@@ -1140,6 +1144,7 @@ mod tests {
             default_model: Some("default".into()),
             efforts: vec![],
             variant_models: vec![],
+            ..Default::default()
         };
         hs.update(vec![reported("claude-code", Some(offer))]).await;
         assert_eq!(

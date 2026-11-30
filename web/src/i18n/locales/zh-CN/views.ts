@@ -729,6 +729,8 @@ export default {
     effortDefault: "由模型自己决定",
     effortModelDecides: "由模型自己决定",
     runsOn: "运行在 {{device}}",
+    runsOnTip: "会话按 Bot 绑定关系与工具可用状态派发到这台机器。",
+    openDevice: "打开机器页",
     readOnly: "只读",
     ctxLabel: "上下文",
     nativeId: "会话 ID",

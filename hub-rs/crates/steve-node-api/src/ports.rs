@@ -314,6 +314,33 @@ pub trait Discovery: Send + Sync {
     async fn host(&self) -> ApiResult<HostInfo> {
         Err(Error::new(Code::Unsupported, "host"))
     }
+    /// Starts an official CLI Device Flow login for a harness on this Node when permitted.
+    async fn start_harness_login(&self, _req: HarnessLoginStart) -> ApiResult<HarnessLoginSession> {
+        Err(Error::new(
+            Code::Unsupported,
+            "interactive harness login is unsupported by this node",
+        ))
+    }
+    /// Reads the latest Device Flow URL/code or terminal state of a started login operation.
+    async fn harness_login_status(
+        &self,
+        _operation: OperationId,
+    ) -> ApiResult<HarnessLoginSession> {
+        Err(Error::new(
+            Code::Unsupported,
+            "interactive harness login is unsupported by this node",
+        ))
+    }
+    /// Cancels an active Device Flow login operation on this Node.
+    async fn cancel_harness_login(
+        &self,
+        _operation: OperationId,
+    ) -> ApiResult<HarnessLoginSession> {
+        Err(Error::new(
+            Code::Unsupported,
+            "interactive harness login is unsupported by this node",
+        ))
+    }
 }
 
 /// All faces of one Node.

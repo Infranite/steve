@@ -26,6 +26,7 @@ mod file_access;
 pub mod git;
 mod harness_context;
 mod harness_login;
+mod harness_login_flow;
 mod harness_settings;
 mod harness_updates;
 pub mod history;
@@ -523,6 +524,7 @@ pub(crate) struct Inner {
     /// harness upgrades. Held only while inspecting/reserving work, never across an await.
     adapter_maintenance: Mutex<Option<String>>,
     harness_updates: harness_updates::Updates,
+    harness_logins: harness_login_flow::LoginFlowManager,
     node_upgrading: AtomicBool,
     adapter_io: tokio::sync::RwLock<()>,
     imports: history::Imports,
@@ -1602,6 +1604,7 @@ impl LocalNode {
             file_access: Arc::new(tokio::sync::Semaphore::new(1)),
             adapter_maintenance: Mutex::new(None),
             harness_updates: Default::default(),
+            harness_logins: Default::default(),
             node_upgrading: AtomicBool::new(false),
             adapter_io: tokio::sync::RwLock::new(()),
             imports: Default::default(),
@@ -4912,6 +4915,9 @@ impl Discovery for LocalNode {
                 if self.0.remover.get().is_some() {
                     f.push(FEATURE_NODE_REMOVE.into());
                 }
+                if self.0.cfg.ceiling.exec {
+                    f.push(FEATURE_HARNESS_LOGIN.into());
+                }
                 f
             },
         })
@@ -5080,6 +5086,15 @@ impl Discovery for LocalNode {
         };
         let declared = self.0.cfg.acp.declared.clone();
         blocking(move || Ok(history::resume_probe(&homes, &declared, &req))).await
+    }
+    async fn start_harness_login(&self, req: HarnessLoginStart) -> ApiResult<HarnessLoginSession> {
+        harness_login_flow::start(&self.0, &req.harness).await
+    }
+    async fn harness_login_status(&self, operation: OperationId) -> ApiResult<HarnessLoginSession> {
+        self.0.harness_logins.status(&operation)
+    }
+    async fn cancel_harness_login(&self, operation: OperationId) -> ApiResult<HarnessLoginSession> {
+        self.0.harness_logins.cancel(&operation)
     }
 }
 

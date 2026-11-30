@@ -1,9 +1,8 @@
-/* Shared interactive actions for a Node's detail page.
- * Overview's pinned "needs your attention" cards and each tab's full controls call this exact hook,
- * so there is only one implementation of pairing confirmation, file-access recheck, harness probing,
- * Node upgrades, and work settings (pause / resume / session limit). */
+/* Shared interactive actions for a Node's 3-tab detail page:
+ * pairing confirm, file-access recheck, harness probing, one-step login trigger,
+ * harness upgrades, Node software upgrades, and work/capacity controls. */
 import { useState } from "react"
-import { ArrowUpCircleIcon, ChevronRightIcon, DownloadIcon, RefreshCwIcon, RotateCcwIcon, ShieldCheckIcon } from "lucide-react"
+import { ArrowUpCircleIcon, ChevronRightIcon, DownloadIcon, KeyRoundIcon, RefreshCwIcon, RotateCcwIcon, ShieldCheckIcon } from "lucide-react"
 import { api, type RUpgradePolicy } from "@/api"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
@@ -124,16 +123,18 @@ export function useNodeActions(v: NodeView) {
 
 export type NodeActions = ReturnType<typeof useNodeActions>
 
-/** Renders the shared primary button for a NodeActionItem plus an optional link to its owning tab. */
+/** Shared primary action button for a `NodeActionItem`, plus optional tab jump link. */
 export function NodeActionControls({
   item,
   actions,
   onOpenTab,
+  onStartLogin,
   showTabLink = true,
 }: {
   item: NodeActionItem
   actions: NodeActions
   onOpenTab: (tab: NodeTab) => void
+  onStartLogin?: (toolId: string, toolName: string) => void
   showTabLink?: boolean
 }) {
   const t = useT()
@@ -155,6 +156,22 @@ export function NodeActionControls({
         return (
           <Button size="xs" variant="outline" disabled={actions.harnessBusy} onClick={() => void actions.probeHarnesses()} data-node-action-run="refreshHarnesses">
             {actions.harnessBusy ? <Spinner className="size-3" /> : <RefreshCwIcon />}{t("devices:harness.refresh")}
+          </Button>
+        )
+      case "loginDeviceFlow":
+        return (
+          <Button
+            size="xs"
+            onClick={() => {
+              if (item.harnessId && onStartLogin) {
+                onStartLogin(item.harnessId, item.names?.[0] ?? item.harnessId)
+              } else {
+                onOpenTab("harness")
+              }
+            }}
+            data-node-action-run="loginDeviceFlow"
+          >
+            <KeyRoundIcon />{t("devices:harness.action.oneStepLogin")}
           </Button>
         )
       case "upgradeHarnesses": {

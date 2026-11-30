@@ -1364,6 +1364,7 @@ mod tests {
                     default_model: Some("gpt-5".into()),
                     efforts: vec![],
                     variant_models: vec![],
+                    ..Default::default()
                 }),
                 session_error: None,
                 session_auth_required: Some(false),

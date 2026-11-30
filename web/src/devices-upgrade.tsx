@@ -96,8 +96,8 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
           <UpgradeSteps className="px-5" steps={c.kind === "running" ? c.steps : c.steps!} from={c.kind === "failed" ? c.run.from_version : null} />
         )}
         {c.kind === "running" && (
-          <div className="mx-5 flex gap-2.5 rounded-lg bg-blue/8 px-3.5 py-2.5 type-callout text-foreground" data-upgrade-drain>
-            <ActivityIcon className="mt-0.5 size-4 shrink-0 text-blue" aria-hidden />
+          <div className="mx-5 flex gap-2.5 rounded-lg bg-muted/60 px-3.5 py-2.5 type-callout text-foreground" data-upgrade-drain>
+            <ActivityIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
             <span className="flex flex-col gap-0.5">
               <span>{["staged", "draining"].includes(c.run.phase) && running > 0 ? t("devices:upgrade.drainNote", { count: running }) : t(`device:upgrade.phase.${c.run.phase as "draining"}`, { defaultValue: c.run.phase })}</span>
               {health ? <span className="type-footnote text-muted-foreground">{t("devices:upgrade.healthNote", { health: span(health * 1000), from: c.run.from_version ?? "?" })}</span> : null}
@@ -125,7 +125,7 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
                 })}
               </span>
             </div>
-            <CodeBlock code={manualUpdateCommand(v, effectiveHub)} language="bash" />
+            <CodeBlock wrap code={manualUpdateCommand(v, effectiveHub)} language="bash" />
           </div>
         )}
         <div className="border-t border-border/70">

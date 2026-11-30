@@ -1332,6 +1332,7 @@ mod tests {
                     default_model: Some("m1".into()),
                     efforts: vec![],
                     variant_models: vec![],
+                    ..Default::default()
                 }),
                 session_error: None,
                 session_auth_required: None,

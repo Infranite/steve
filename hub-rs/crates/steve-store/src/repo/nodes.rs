@@ -947,3 +947,409 @@ pub fn session_tokens(
 ) -> Result<std::collections::BTreeMap<String, (i64, i64)>> {
     session_tokens_on(r.connection(), workspace, today, minute_day, minute, now)
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessOverrideState {
+    Enabled,
+    Disabled,
+}
+
+impl HarnessOverrideState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "enabled" => Some(Self::Enabled),
+            "disabled" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessOverrideRow {
+    pub node_id: String,
+    pub harness_id: String,
+    pub state: HarnessOverrideState,
+    pub updated_at: i64,
+    pub undo_until: Option<i64>,
+}
+
+pub fn list_harness_overrides(
+    r: &mut impl crate::Read,
+    node_id: &str,
+) -> Result<std::collections::BTreeMap<String, HarnessOverrideRow>> {
+    let mut stmt = r.connection().prepare(
+        "SELECT node_id, harness_id, override_state, updated_at, undo_until
+         FROM node_harness_state WHERE node_id = ?1",
+    )?;
+    let rows = stmt.query_map([node_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+        ))
+    })?;
+    let mut out = std::collections::BTreeMap::new();
+    for item in rows {
+        let (node_id, harness_id, raw_state, updated_at, undo_until) = item?;
+        if let Some(state) = HarnessOverrideState::parse(&raw_state) {
+            out.insert(
+                harness_id.clone(),
+                HarnessOverrideRow {
+                    node_id,
+                    harness_id,
+                    state,
+                    updated_at,
+                    undo_until,
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+pub fn list_all_harness_overrides(
+    r: &mut impl crate::Read,
+) -> Result<std::collections::BTreeMap<(String, String), HarnessOverrideRow>> {
+    let mut stmt = r.connection().prepare(
+        "SELECT node_id, harness_id, override_state, updated_at, undo_until FROM node_harness_state",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+        ))
+    })?;
+    let mut out = std::collections::BTreeMap::new();
+    for item in rows {
+        let (node_id, harness_id, raw_state, updated_at, undo_until) = item?;
+        if let Some(state) = HarnessOverrideState::parse(&raw_state) {
+            out.insert(
+                (node_id.clone(), harness_id.clone()),
+                HarnessOverrideRow {
+                    node_id,
+                    harness_id,
+                    state,
+                    updated_at,
+                    undo_until,
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+pub fn set_harness_override(
+    tx: &mut W<'_>,
+    node_id: &str,
+    harness_id: &str,
+    state: HarnessOverrideState,
+    now: i64,
+    undo_until: Option<i64>,
+) -> Result<()> {
+    tx.conn.execute(
+        "INSERT INTO node_harness_state (node_id, harness_id, override_state, updated_at, undo_until)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(node_id, harness_id) DO UPDATE SET
+           override_state = excluded.override_state,
+           updated_at = excluded.updated_at,
+           undo_until = excluded.undo_until",
+        params![node_id, harness_id, state.as_str(), now, undo_until],
+    )?;
+    changed(tx, node_id)?;
+    Ok(())
+}
+
+pub fn clear_harness_override(tx: &mut W<'_>, node_id: &str, harness_id: &str) -> Result<bool> {
+    let n = tx.conn.execute(
+        "DELETE FROM node_harness_state WHERE node_id = ?1 AND harness_id = ?2",
+        params![node_id, harness_id],
+    )?;
+    told(tx, node_id, n)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewMaintenanceLog<'a> {
+    pub at: i64,
+    pub node_id: &'a str,
+    pub actor: &'a str,
+    pub category: &'a str,
+    pub action: &'a str,
+    pub target: Option<&'a str>,
+    pub outcome: &'a str,
+    pub summary: &'a str,
+    pub detail: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaintenanceLogRow {
+    pub id: i64,
+    pub at: i64,
+    pub node_id: String,
+    pub node_name: String,
+    pub actor: String,
+    pub category: String,
+    pub action: String,
+    pub target: Option<String>,
+    pub outcome: String,
+    pub summary: String,
+    pub detail: Option<String>,
+}
+
+pub fn append_maintenance_log(tx: &mut W<'_>, entry: NewMaintenanceLog<'_>) -> Result<i64> {
+    tx.conn.execute(
+        "INSERT INTO node_maintenance_log (at, node_id, actor, category, action, target, outcome, summary, detail)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            entry.at,
+            entry.node_id,
+            entry.actor,
+            entry.category,
+            entry.action,
+            entry.target,
+            entry.outcome,
+            entry.summary,
+            entry.detail,
+        ],
+    )?;
+    Ok(tx.conn.last_insert_rowid())
+}
+
+pub fn list_maintenance_log(
+    r: &mut impl crate::Read,
+    node_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<MaintenanceLogRow>> {
+    let cap = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
+    let mut stmt = r.connection().prepare(
+        "SELECT id, at, node_id, node_name, actor, category, action, target, outcome, summary, detail
+         FROM (
+           SELECT m.id AS id,
+                  m.at AS at,
+                  m.node_id AS node_id,
+                  COALESCE(n.name, m.node_id) AS node_name,
+                  m.actor AS actor,
+                  m.category AS category,
+                  m.action AS action,
+                  m.target AS target,
+                  m.outcome AS outcome,
+                  m.summary AS summary,
+                  m.detail AS detail
+           FROM node_maintenance_log m
+           LEFT JOIN nodes n ON n.node_id = m.node_id
+           WHERE (?1 IS NULL OR m.node_id = ?1)
+           UNION ALL
+           SELECT -a.rowid AS id,
+                  a.at AS at,
+                  COALESCE(a.node_id, '') AS node_id,
+                  COALESCE(n.name, a.node_id, '') AS node_name,
+                  COALESCE(a.actor, 'system') AS actor,
+                  'node' AS category,
+                  a.what AS action,
+                  a.node_id AS target,
+                  'recorded' AS outcome,
+                  COALESCE(a.safe_detail, a.what) AS summary,
+                  a.safe_detail AS detail
+           FROM node_audit a
+           LEFT JOIN nodes n ON n.node_id = a.node_id
+           WHERE (?1 IS NULL OR a.node_id = ?1)
+             AND a.node_id IS NOT NULL
+         )
+         ORDER BY at DESC, id DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![node_id, cap], |row| {
+        Ok(MaintenanceLogRow {
+            id: row.get(0)?,
+            at: row.get(1)?,
+            node_id: row.get(2)?,
+            node_name: row.get(3)?,
+            actor: row.get(4)?,
+            category: row.get(5)?,
+            action: row.get(6)?,
+            target: row.get(7)?,
+            outcome: row.get(8)?,
+            summary: row.get(9)?,
+            detail: row.get(10)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Distinct 30-day session counts per Node and per `(Node, Harness)` via one batched query.
+pub fn session_counts_30d(
+    r: &mut impl crate::Read,
+    since_ms: i64,
+) -> Result<(
+    std::collections::BTreeMap<String, u32>,
+    std::collections::BTreeMap<(String, String), u32>,
+)> {
+    let mut stmt = r.connection().prepare(
+        "SELECT r.node_id, COALESCE(s.harness, ''), COUNT(DISTINCT r.session_id)
+         FROM runtime_sessions r
+         JOIN sessions s ON s.id = r.session_id
+         WHERE s.created >= ?1 OR s.updated >= ?1
+         GROUP BY r.node_id, COALESCE(s.harness, '')",
+    )?;
+    let rows = stmt.query_map([since_ms], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut by_node = std::collections::BTreeMap::new();
+    let mut by_node_harness = std::collections::BTreeMap::new();
+    for row in rows {
+        let (node_id, harness, count) = row?;
+        let c = u32::try_from(count.max(0)).unwrap_or(u32::MAX);
+        *by_node.entry(node_id.clone()).or_insert(0) += c;
+        if !harness.is_empty() {
+            by_node_harness.insert((node_id, harness), c);
+        }
+    }
+    Ok((by_node, by_node_harness))
+}
+
+/// Queued/waiting turns or messages currently targeting each Node, in one batched query.
+pub fn queued_sessions_by_node(
+    r: &mut impl crate::Read,
+) -> Result<std::collections::BTreeMap<String, u32>> {
+    let mut stmt = r.connection().prepare(
+        "SELECT r.node_id, COUNT(DISTINCT q.session_id)
+         FROM queued q
+         JOIN runtime_sessions r ON r.session_id = q.session_id
+         GROUP BY r.node_id",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut out = std::collections::BTreeMap::new();
+    for row in rows {
+        let (node_id, count) = row?;
+        out.insert(node_id, u32::try_from(count.max(0)).unwrap_or(u32::MAX));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod node_redesign_store_tests {
+    use super::*;
+    use crate::{NoPublisher, Store};
+
+    #[test]
+    fn harness_overrides_maintenance_log_and_session_counts_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.sqlite3"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let ws = "default";
+
+        store
+            .write(|w| {
+                w.conn.execute(
+                    "INSERT INTO nodes(node_id, owner, name, pubkey, fingerprint, state, created) VALUES ('n1', 'u1', 'mac-studio', zeroblob(32), 'fp1', 'active', 1000)",
+                    [],
+                )?;
+                set_harness_override(
+                    w,
+                    "n1",
+                    "kimi-code",
+                    HarnessOverrideState::Disabled,
+                    2000,
+                    Some(2000 + 86_400_000),
+                )?;
+                set_harness_override(
+                    w,
+                    "n1",
+                    "codex",
+                    HarnessOverrideState::Enabled,
+                    2100,
+                    None,
+                )?;
+                audit(w, Some("n1"), Some("owner"), "confirm", Some("confirmed node"), 2200)?;
+                append_maintenance_log(
+                    w,
+                    NewMaintenanceLog {
+                        at: 2300,
+                        node_id: "n1",
+                        actor: "system",
+                        category: "upgrade",
+                        action: "auto_upgrade",
+                        target: Some("codex"),
+                        outcome: "succeeded",
+                        summary: "upgraded codex",
+                        detail: None,
+                    },
+                )?;
+                w.conn.execute(
+                    "INSERT INTO sessions(id, workspace_id, cwd, harness, status, created, updated) VALUES
+                     ('s_recent', ?1, '.', 'codex', 'ready', 9000, 9500),
+                     ('s_old', ?1, '.', 'claude-code', 'ready', 100, 200)",
+                    [ws],
+                )?;
+                w.conn.execute(
+                    "INSERT INTO runtime_sessions(session_id, node_id, workspace_ref, node_session_id, config_revision, phase, updated) VALUES
+                     ('s_recent', 'n1', '{}', 'ns1', 'r1', 'ready', 9500),
+                     ('s_old', 'n1', '{}', 'ns2', 'r1', 'ready', 200)",
+                    [],
+                )?;
+                w.conn.execute(
+                    "INSERT INTO queued(id, session_id, text, via, created) VALUES ('q1', 's_recent', 'hi', 'web', 9600)",
+                    [],
+                )?;
+                Ok::<(), crate::StoreError>(())
+            })
+            .unwrap();
+
+        let (by_node, all_overrides, log_entries, counts, queued) = store
+            .read(|r| {
+                let by_node = list_harness_overrides(r, "n1")?;
+                let all_overrides = list_all_harness_overrides(r)?;
+                let log_entries = list_maintenance_log(r, Some("n1"), 20)?;
+                let counts = session_counts_30d(r, 5000)?;
+                let queued = queued_sessions_by_node(r)?;
+                Ok::<_, crate::StoreError>((by_node, all_overrides, log_entries, counts, queued))
+            })
+            .unwrap();
+
+        assert_eq!(by_node["kimi-code"].state, HarnessOverrideState::Disabled);
+        assert_eq!(by_node["kimi-code"].undo_until, Some(2000 + 86_400_000));
+        assert_eq!(by_node["codex"].state, HarnessOverrideState::Enabled);
+        assert_eq!(all_overrides.len(), 2);
+
+        assert_eq!(log_entries.len(), 2);
+        assert_eq!(log_entries[0].action, "auto_upgrade");
+        assert_eq!(log_entries[0].node_name, "mac-studio");
+        assert_eq!(log_entries[1].action, "confirm");
+        assert!(log_entries[1].id < 0);
+
+        assert_eq!(counts.0.get("n1").copied(), Some(1));
+        assert_eq!(
+            counts.1.get(&("n1".into(), "codex".into())).copied(),
+            Some(1)
+        );
+        assert_eq!(queued.get("n1").copied(), Some(1));
+
+        store
+            .write(|w| {
+                assert!(clear_harness_override(w, "n1", "kimi-code")?);
+                assert!(!clear_harness_override(w, "n1", "kimi-code")?);
+                Ok::<(), crate::StoreError>(())
+            })
+            .unwrap();
+        let after = store.read(|r| list_harness_overrides(r, "n1")).unwrap();
+        assert!(!after.contains_key("kimi-code"));
+        assert!(after.contains_key("codex"));
+    }
+}

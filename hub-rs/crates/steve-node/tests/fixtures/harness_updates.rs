@@ -29,7 +29,32 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let node = dir.path().join("node");
-        executable(&node, "#!/bin/sh\necho v26.0.0\n");
+        executable(
+            &node,
+            r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if not args or args[0] in ("-v", "--version"):
+    print("v26.0.0")
+    sys.exit(0)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {"mcpCapabilities": {"http": True}}, "agentInfo": {"name": "pi", "version": "1.1.0"}}
+    elif method == "session/new":
+        result = {"sessionId": "s1", "modes": {"currentModeId": "default", "availableModes": [{"id": "default"}]}}
+    else:
+        result = {}
+    if mid is not None:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+        sys.stdout.flush()
+"#,
+        );
         let base = serde_json::to_string(&dir.path()).unwrap();
         let mut entries: BTreeMap<_, _> = steve_harness_spec::components("pi")
             .iter()

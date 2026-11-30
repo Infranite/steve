@@ -141,41 +141,112 @@
   [data-hub-management] .ui-fldc__count { align-self: flex-end; }
 }
 
-/* Node Harness tab: collapsible section headers, compact cards, and structured model chips */
+/* Neutral ink-black underlined links: never use blue links on device pages */
+.devices-link {
+  color: var(--foreground);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, var(--foreground) 34%, transparent);
+  transition: text-decoration-color 140ms var(--ease-out), opacity 140ms var(--ease-out);
+  cursor: pointer;
+}
+.devices-link:hover, .devices-link:focus-visible {
+  text-decoration-color: var(--foreground);
+  outline: none;
+}
+
+/* 8px rhythm flat surface: hairline border + subtle lift, never card-inside-card */
+.devices-surface {
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border) 88%, transparent);
+}
+.dark .devices-surface {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 12%, transparent);
+}
+
+/* Strictly 2-line clickable Node row/card */
+.devices-node-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border) 88%, transparent);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
+}
+.dark .devices-node-row {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 12%, transparent);
+}
+.devices-node-row:hover {
+  background: color-mix(in srgb, var(--muted) 42%, var(--card));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 22%, transparent);
+}
+.devices-node-row:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--ring), 0 0 0 2px color-mix(in srgb, var(--ring) 25%, transparent);
+}
+
+/* Quiet compact CPU / Memory meter bar */
+.devices-meter-track {
+  display: inline-flex;
+  width: 28px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--foreground) 12%, transparent);
+  flex: none;
+}
+.dark .devices-meter-track {
+  background: color-mix(in srgb, var(--foreground) 18%, transparent);
+}
+.devices-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--foreground) 68%, transparent);
+  transition: width 180ms var(--ease-out);
+}
+.devices-meter-fill[data-tone="warn"] { background: var(--attention); }
+.devices-meter-fill[data-tone="bad"] { background: var(--destructive); }
+
+/* Collapsible harness sections with flat 8px cadence */
 .harness-sec-toggle {
   display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0;
-  padding: 6px 10px; border: 0; border-radius: 8px; background: color-mix(in srgb, var(--muted) 55%, transparent);
+  padding: 8px 12px; border: 0; border-radius: 8px; background: color-mix(in srgb, var(--muted) 52%, transparent);
   text-align: left; cursor: pointer; transition: background-color 140ms var(--ease-out);
 }
-.harness-sec-toggle:hover { background: color-mix(in srgb, var(--muted) 90%, transparent); }
+.harness-sec-toggle:hover { background: color-mix(in srgb, var(--muted) 88%, transparent); }
 .harness-sec-toggle:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 
-.harness-card--compact .ui-isc__head { padding: 12px 14px; }
-.harness-card--compact .ui-isc__logo { width: 34px; height: 34px; }
-.harness-card--compact .ui-isc__section { padding: 10px 14px; }
-.harness-card--attention {
-  box-shadow: var(--aui-shadow-card), inset 3px 0 0 var(--attention);
+.harness-tool-list {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border) 88%, transparent);
 }
-.harness-card--attention .ui-isc__head { padding: 12px 14px; }
-.harness-card--attention .ui-isc__logo { width: 34px; height: 34px; }
-.harness-card--attention .ui-isc__section { padding: 10px 14px; }
-
-.harness-model-chip {
-  display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-width: 0;
-  padding: 2px 8px; border-radius: 6px; font-size: 11.5px; line-height: 18px;
-  color: var(--foreground); background: color-mix(in srgb, var(--muted) 75%, transparent);
-  box-shadow: inset 0 0 0 0.5px var(--border);
+.dark .harness-tool-list {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 12%, transparent);
 }
-.harness-chip-source {
-  flex: none; padding: 0 4px; border-radius: 4px; font-size: 10px; line-height: 15px; font-weight: 500;
-  color: var(--muted-foreground); background: color-mix(in srgb, var(--foreground) 7%, transparent);
+.harness-tool-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
 }
-.harness-chip-count {
-  flex: none; font-size: 10.5px; font-variant-numeric: tabular-nums; color: var(--muted-foreground);
+.harness-tool-row + .harness-tool-row {
+  border-top: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
 }
-.harness-snap-toggle {
-  flex: none; padding: 0 6px; border: 0; border-radius: 4px; cursor: pointer;
-  font-size: 11px; line-height: 18px; color: var(--muted-foreground);
-  background: color-mix(in srgb, var(--muted) 85%, transparent);
+.harness-tool-row[data-attention-row="true"] {
+  box-shadow: inset 3px 0 0 var(--attention);
 }
-.harness-snap-toggle:hover { color: var(--foreground); }
+.harness-tool-row[data-attention-tone="bad"] {
+  box-shadow: inset 3px 0 0 var(--destructive);
+}

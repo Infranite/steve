@@ -46,8 +46,8 @@ export function DRow({ icon, title, sub, children, onClick, className, ...rest }
 }
 
 /** a small label beside a title ("Hub 内置", "你") */
-export const Chip = ({ children, tone = "neutral" }: { children: ReactNode; tone?: "neutral" | "info" | "warning" }) =>
-  <Badge tone={tone} size="sm" className="font-normal">{children}</Badge>
+export const Chip = ({ children, tone = "neutral", className }: { children: ReactNode; tone?: "neutral" | "info" | "warning"; className?: string }) =>
+  <Badge tone={tone} size="sm" className={cn("shrink-0 font-normal", className)}>{children}</Badge>
 
 const BADGE: Record<NodeStatus["tone"], "success" | "warning" | "danger" | "info" | "neutral"> = { ok: "success", warn: "warning", bad: "danger", info: "info", off: "neutral", neutral: "neutral" }
 /** the one state of a Node, as a badge; `quiet`: an online Node shows nothing */

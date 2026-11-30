@@ -467,6 +467,18 @@ pub enum LaunchExtra {
     None,
 }
 
+/// Login CLI instructions declared by a built-in harness for OS-accurate operator recovery and
+/// optional non-TTY Device Flow login over an authenticated Node channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginCliSpec {
+    /// Manual CLI command operators can run on their machine when automated login cannot run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub manual_command: String,
+    /// Non-TTY official Device Flow arguments passed to the harness CLI when `exec` is enabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_flow_args: Vec<String>,
+}
+
 /// Some ACP adapters use `modes` for reasoning, and do not enforce tool permissions at all.
 /// Such an adapter must never silently stand in for a narrower Steve permission mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -749,6 +761,8 @@ adapter_properties! {
     /// user's own `CLAUDE.md` / `AGENTS.md`. `None`: delivered in the opening protocol under
     /// `## User Context`.
     append_system_context: Option<AppendSystemContext> = None => Option<AppendSystemContext>, "Option::is_none", state;
+    /// Official CLI login metadata (manual command + optional non-TTY Device Flow arguments).
+    login_cli: Option<LoginCliSpec> = None => Option<LoginCliSpec>, "Option::is_none", state;
 }
 /// What a manifest declares about an adapter besides its command.
 /// Environment variables are never accepted from custom manifests (harness credentials and

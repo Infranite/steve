@@ -1017,16 +1017,20 @@ async fn run_planned_upgrade(
     let prefix = _lease.optional_prefix();
     let _io = inner.adapter_io.write().await;
     let process_key = SessionId::new("maintenance_adapters").expect("static id");
+    let rollback_targets = previous_managed_versions(&inner.cfg.acp, &plan);
     let task_inner = inner.clone();
     let task_plan = plan.clone();
+    let npm_for_exec = npm.clone();
+    let prefix_for_exec = prefix.clone();
+    let exec_key = process_key.clone();
     let exec_result = tokio::task::spawn_blocking(move || {
         execute_plan(
             &task_inner,
             &task_plan,
-            npm.as_deref(),
+            npm_for_exec.as_deref(),
             brew.as_deref(),
-            prefix.as_deref(),
-            &process_key,
+            prefix_for_exec.as_deref(),
+            &exec_key,
         )
     })
     .await
@@ -1039,11 +1043,38 @@ async fn run_planned_upgrade(
     };
     let state = match verified {
         Ok(()) => succeeded(),
-        Err(e) => Observed::Finished {
-            outcome: Outcome::Failed,
-            result: None,
-            error: Some(Error::new(Code::Internal, e)),
-        },
+        Err(mut err) => {
+            if !rollback_targets.is_empty()
+                && let (Some(npm_bin), Some(prefix_lock)) = (npm.clone(), prefix.clone())
+            {
+                let rb_inner = inner.clone();
+                let rb_targets = rollback_targets.clone();
+                let rb_key = process_key.clone();
+                let rb_res = tokio::task::spawn_blocking(move || {
+                    let specs: Vec<(&str, &str)> = rb_targets
+                        .iter()
+                        .map(|(pkg, ver)| (pkg.as_str(), ver.as_str()))
+                        .collect();
+                    run_managed_npm(&rb_inner, &npm_bin, &specs, &prefix_lock, &rb_key)
+                })
+                .await
+                .map_err(|_| "rollback task interrupted".to_string())
+                .and_then(|r| r);
+                match rb_res {
+                    Ok(()) => {
+                        err.push_str(" (rolled back to previous version)");
+                    }
+                    Err(_) => {
+                        err.push_str(" (automatic rollback failed)");
+                    }
+                }
+            }
+            Observed::Finished {
+                outcome: Outcome::Failed,
+                result: None,
+                error: Some(Error::new(Code::Internal, err)),
+            }
+        }
     };
     if inner.j.tx(|t| t.set_state(&op, &state)).is_err() {
         inner.fault();
@@ -1052,6 +1083,20 @@ async fn run_planned_upgrade(
     inner.adapter_probes.forget().await;
     inner.probes.forget().await;
     inner.wake.notify_one();
+}
+
+fn previous_managed_versions(cfg: &AcpConfig, plan: &UpgradePlan) -> Vec<(String, String)> {
+    let specs = adapters::update_components(cfg, &plan.harness);
+    let mut out = Vec::new();
+    for item in &plan.items {
+        if let UpgradeAction::SteveManagedNpm { package } = &item.action
+            && let Some(spec) = specs.iter().find(|s| s.id == item.component_id)
+            && let Some(prev) = installed_npm_version(spec)
+        {
+            out.push(((*package).to_owned(), prev));
+        }
+    }
+    out
 }
 
 /// Validate the selected components against this Node's resolved install sources and checked versions.

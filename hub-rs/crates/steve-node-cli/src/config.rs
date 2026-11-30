@@ -230,7 +230,7 @@ impl Home {
             .unwrap_or_else(|| "node".into());
         let claude_executable = var("CLAUDE_CODE_EXECUTABLE")
             .or(h.claude_executable)
-            .or_else(|| steve_acp::default_claude_executable(path_env))
+            .or_else(|| steve_acp::default_claude_executable_for_home(&user_home, path_env))
             .unwrap_or_default();
         let claude_config_dir = var("CLAUDE_CONFIG_DIR");
         let codex_home = var("CODEX_HOME").unwrap_or_else(|| user_home.join(".codex"));

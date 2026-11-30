@@ -723,6 +723,21 @@ pub(super) fn describe() {
         "Owner updates to per-Node or per-harness automatic upgrade policy."
     );
     describe_counter!(
+        "steve_hub_harness_state_changes_total",
+        Count,
+        "Owner updates to per-Node harness takeover overrides."
+    );
+    describe_counter!(
+        "steve_hub_harness_login_attempts_total",
+        Count,
+        "Device Flow harness sign-in attempts started or rejected. Label: outcome (started, rejected)."
+    );
+    describe_counter!(
+        "steve_hub_node_dispatch_bindings_total",
+        Count,
+        "Per-Node Bot dispatch binding toggles. Label: outcome (bound, unbound)."
+    );
+    describe_counter!(
         "steve_update_check_total",
         Count,
         "GitHub release update checks finished. Label: result (available, up_to_date, ahead, unknown_current, no_release, unsupported_platform, unavailable, error)."

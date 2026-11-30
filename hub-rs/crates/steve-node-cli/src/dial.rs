@@ -228,7 +228,10 @@ pub async fn run(home: &Home) -> Result<()> {
         #[cfg(not(unix))]
         tokio::signal::ctrl_c().await.context("waiting for Ctrl-C")
     };
-    let node = LocalNode::open(home.node_config(node_id)?).map_err(|e| anyhow!("{e}"))?;
+    let node_cfg = home.node_config(node_id)?;
+    let discovery = crate::local_node::discovery_config(&home.0, &node_cfg.acp);
+    let node = LocalNode::open(node_cfg).map_err(|e| anyhow!("{e}"))?;
+    node.set_discovery(discovery);
     if let Some(build) = crate::upgrade::own_build() {
         node.set_build(build);
     }
