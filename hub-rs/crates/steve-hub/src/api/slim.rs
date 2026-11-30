@@ -19,7 +19,8 @@ fn cut(s: &mut String) {
 }
 
 fn redact_field(s: &mut String) {
-    *s = redact_and_bound(s, MAX);
+    *s = redact_and_bound(s, usize::MAX);
+    cut(s);
 }
 
 fn slim_tool(tool: &mut ToolView) {
@@ -491,5 +492,35 @@ mod tests {
             final_count >= 12,
             "expected multiple redactions, got {final_count}"
         );
+    }
+
+    #[test]
+    fn redact_field_enforces_utf16_bound_on_surrogate_pairs() {
+        let tool = sample_tool(
+            vec![Part::Text {
+                text: format!("token=xyz_999  {}", "😀".repeat(2500)),
+            }],
+            Some(Action::Tool {
+                name: "steve_update".into(),
+                args: json!({
+                    "now": "😀".repeat(2500),
+                    "secret": "token=abc_123"
+                }),
+            }),
+        );
+
+        let out = ev_out("tool", tool);
+        assert_eq!(
+            out["tool"]["action"]["args"]["now"],
+            json!(format!("{}…", "😀".repeat(2000)))
+        );
+        assert_eq!(
+            out["tool"]["action"]["args"]["secret"],
+            json!("token=[REDACTED]")
+        );
+        let text = out["tool"]["result"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("xyz_999"), "{text}");
+        assert_eq!(text, format!("token=[REDACTED]  {}…", "😀".repeat(1991)));
+        assert_eq!(utf16_len(text), MAX + 1);
     }
 }
