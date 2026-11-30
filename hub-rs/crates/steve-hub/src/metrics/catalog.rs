@@ -1430,4 +1430,19 @@ pub(super) fn describe() {
         Count,
         "Owner updates to workspace delegated approval policy. Labels: enabled (true, false)."
     );
+    describe_counter!(
+        "steve_auto_accept_blocked_total",
+        Count,
+        "Automatic acceptances blocked or converted to manual review by deterministic branch/PR verification. Labels: reason (unpushed_without_pr, unpushed_ahead_of_pr, verification_unavailable)."
+    );
+    describe_histogram!(
+        "steve_closed_unsubmitted_scan_seconds",
+        Seconds,
+        "Duration of closed-item unpushed/dirty workspace inventory scans."
+    );
+    describe_counter!(
+        "steve_closed_unsubmitted_scan_items_total",
+        Count,
+        "Closed items flagged by unsubmitted inventory scans. Labels: kind (unpushed_branch, dirty_worktree, both)."
+    );
 }

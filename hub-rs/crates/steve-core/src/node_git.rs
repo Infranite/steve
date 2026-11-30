@@ -95,6 +95,29 @@ pub(crate) struct Want {
     pub branch: Option<String>,
 }
 
+/// Maximum commits fetched inside [`GitRead::BranchUnpushed`] for decision card formatting.
+pub(crate) const UNPUSHED_CARD_MAX_COMMITS: u32 = 5;
+
+/// Deterministic unpushed-commit and PR-check summary gathered from a Node for an item's branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BranchUnpushedFacts {
+    pub branch: String,
+    pub branch_exists: bool,
+    pub head_sha: Option<String>,
+    pub has_remotes: bool,
+    pub unpushed_commits: u32,
+    pub landed_on_default: bool,
+    pub default_branch: Option<String>,
+    pub commits: Vec<na::CommitInfo>,
+    pub files_changed: u32,
+    pub insertions: u64,
+    pub deletions: u64,
+    pub changed_files: Vec<String>,
+}
+
+pub(crate) type BranchUnpushedResult = std::result::Result<BranchUnpushedFacts, String>;
+pub(crate) type BranchUnpushedSlots = HashMap<String, (String, BranchUnpushedResult)>;
+
 /// What a gathering found in a git workspace.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Seen {
@@ -109,6 +132,8 @@ pub(crate) struct Seen {
     pub changes: Option<bool>,
     /// The worktree has changes not committed (tracked or untracked), as `print` was taken.
     pub dirty: bool,
+    /// Deterministic unpushed-branch facts for `want.branch`, gathered in the same Node read when supported.
+    pub branch_unpushed: Option<BranchUnpushedResult>,
 }
 
 /// A gathering's result: `Ok(None)` is no git checkout there; `Err` is can't tell now (the Node
@@ -148,33 +173,297 @@ pub(crate) fn block_on<F: std::future::Future>(f: F) -> Option<F::Output> {
     }
 }
 
-fn first_answer(f: &na::GitFacts) -> Option<&na::GitAnswer> {
-    f.reads.first().map(|r| &r.answer)
+#[derive(Clone, Copy)]
+enum BranchFactsTarget<'a> {
+    Item(&'a str),
+    Project(&'a str),
+}
+
+async fn query_branch_target(
+    port: &dyn NodeGit,
+    target: BranchFactsTarget<'_>,
+    ask: Ask,
+) -> na::ApiResult<na::GitFacts> {
+    match target {
+        BranchFactsTarget::Item(id) => port.facts(id, ask).await,
+        BranchFactsTarget::Project(pid) => port.project_facts(pid, ask).await,
+    }
+}
+
+async fn fetch_branch_unpushed_legacy(
+    port: &dyn NodeGit,
+    target: BranchFactsTarget<'_>,
+    branch: &str,
+) -> BranchUnpushedResult {
+    let head_ref = format!("refs/heads/{branch}");
+    let remote_ref = format!("refs/remotes/origin/{branch}");
+    let facts = query_branch_target(
+        port,
+        target,
+        Ask {
+            refs: vec![head_ref.clone(), remote_ref.clone()],
+            ranges: vec![],
+            fetch: false,
+            reads: vec![
+                na::GitRead::RemoteUrl {
+                    remote: "origin".into(),
+                },
+                na::GitRead::DefaultBranch,
+            ],
+            heads_only: true,
+        },
+    )
+    .await
+    .map_err(|e| format!("legacy branch verification failed: {}", e.safe_detail))?;
+
+    let head_sha = facts
+        .refs
+        .iter()
+        .find(|(name, _)| name == &head_ref)
+        .and_then(|(_, sha)| sha.clone());
+    let Some(head_sha) = head_sha else {
+        return Ok(BranchUnpushedFacts {
+            branch: branch.to_string(),
+            branch_exists: false,
+            head_sha: None,
+            has_remotes: false,
+            unpushed_commits: 0,
+            landed_on_default: false,
+            default_branch: None,
+            commits: vec![],
+            files_changed: 0,
+            insertions: 0,
+            deletions: 0,
+            changed_files: vec![],
+        });
+    };
+
+    let remote_sha = facts
+        .refs
+        .iter()
+        .find(|(name, _)| name == &remote_ref)
+        .and_then(|(_, sha)| sha.clone());
+    let has_remotes = matches!(
+        facts.reads.first().map(|r| &r.answer),
+        Some(na::GitAnswer::RemoteUrl { url: Some(_) })
+    ) || remote_sha.is_some();
+
+    if !has_remotes {
+        return Ok(BranchUnpushedFacts {
+            branch: branch.to_string(),
+            branch_exists: true,
+            head_sha: Some(head_sha),
+            has_remotes: false,
+            unpushed_commits: 0,
+            landed_on_default: false,
+            default_branch: None,
+            commits: vec![],
+            files_changed: 0,
+            insertions: 0,
+            deletions: 0,
+            changed_files: vec![],
+        });
+    }
+
+    let default_branch = match facts.reads.get(1).map(|r| &r.answer) {
+        Some(na::GitAnswer::DefaultBranch { branch: b }) => b.clone(),
+        _ => None,
+    };
+
+    if remote_sha.as_deref() == Some(head_sha.as_str()) {
+        return Ok(BranchUnpushedFacts {
+            branch: branch.to_string(),
+            branch_exists: true,
+            head_sha: Some(head_sha),
+            has_remotes: true,
+            unpushed_commits: 0,
+            landed_on_default: false,
+            default_branch: default_branch.map(|b| format!("origin/{b}")),
+            commits: vec![],
+            files_changed: 0,
+            insertions: 0,
+            deletions: 0,
+            changed_files: vec![],
+        });
+    }
+
+    let Some(db) = default_branch else {
+        return Err("legacy Node lacks git-unpushed-v1 and has no default branch".into());
+    };
+    let origin_default_ref = format!("refs/remotes/origin/{db}");
+    let mut ranges = vec![(origin_default_ref.clone(), head_ref.clone())];
+    if remote_sha.is_some() {
+        ranges.push((remote_ref.clone(), head_ref.clone()));
+    }
+    let follow = query_branch_target(
+        port,
+        target,
+        Ask {
+            refs: vec![origin_default_ref.clone()],
+            ranges,
+            fetch: false,
+            reads: vec![na::GitRead::Landed {
+                commit: head_sha.clone(),
+                onto: origin_default_ref.clone(),
+            }],
+            heads_only: true,
+        },
+    )
+    .await
+    .map_err(|e| format!("legacy branch verification failed: {}", e.safe_detail))?;
+
+    let origin_default_exists = follow
+        .refs
+        .iter()
+        .any(|(name, sha)| name == &origin_default_ref && sha.is_some());
+    if !origin_default_exists {
+        return Err("legacy Node lacks git-unpushed-v1 and origin default ref is absent".into());
+    }
+
+    let unpushed_commits = if let Some(remote_range) = follow.ranges.get(1) {
+        remote_range.ahead
+    } else if let Some(def_range) = follow.ranges.first() {
+        def_range.ahead
+    } else {
+        return Err("legacy Node returned no range facts".into());
+    };
+    let landed_on_default = matches!(
+        follow.reads.first().map(|r| &r.answer),
+        Some(na::GitAnswer::Landed { commit: Some(_) })
+    ) || follow
+        .ranges
+        .first()
+        .is_some_and(|r| r.ahead == 0 && r.merge_base.as_deref() == Some(head_sha.as_str()));
+
+    Ok(BranchUnpushedFacts {
+        branch: branch.to_string(),
+        branch_exists: true,
+        head_sha: Some(head_sha),
+        has_remotes: true,
+        unpushed_commits,
+        landed_on_default,
+        default_branch: Some(format!("origin/{db}")),
+        commits: vec![],
+        files_changed: 0,
+        insertions: 0,
+        deletions: 0,
+        changed_files: vec![],
+    })
+}
+
+fn parse_branch_unpushed_answer(branch: &str, f: &na::GitFacts) -> BranchUnpushedResult {
+    for r in &f.reads {
+        if let na::GitAnswer::BranchUnpushed {
+            branch_exists,
+            head_sha,
+            has_remotes,
+            unpushed_commits,
+            landed_on_default,
+            default_branch,
+            commits,
+            files_changed,
+            insertions,
+            deletions,
+            changed_files,
+        } = &r.answer
+        {
+            return Ok(BranchUnpushedFacts {
+                branch: branch.to_string(),
+                branch_exists: *branch_exists,
+                head_sha: head_sha.clone(),
+                has_remotes: *has_remotes,
+                unpushed_commits: *unpushed_commits,
+                landed_on_default: *landed_on_default,
+                default_branch: default_branch.clone(),
+                commits: commits.clone(),
+                files_changed: *files_changed,
+                insertions: *insertions,
+                deletions: *deletions,
+                changed_files: changed_files.clone(),
+            });
+        }
+    }
+    Err("Node returned unexpected answer to GitRead::BranchUnpushed".into())
+}
+
+async fn fetch_branch_unpushed(
+    port: &dyn NodeGit,
+    target: BranchFactsTarget<'_>,
+    branch: &str,
+) -> BranchUnpushedResult {
+    let ask = Ask {
+        refs: vec![],
+        ranges: vec![],
+        fetch: false,
+        reads: vec![na::GitRead::BranchUnpushed {
+            branch: branch.to_string(),
+            max_commits: UNPUSHED_CARD_MAX_COMMITS,
+        }],
+        heads_only: true,
+    };
+    match query_branch_target(port, target, ask).await {
+        Ok(f) => parse_branch_unpushed_answer(branch, &f),
+        Err(e) if e.code == na::Code::Unsupported => {
+            fetch_branch_unpushed_legacy(port, target, branch).await
+        }
+        Err(e) => Err(e.safe_detail),
+    }
 }
 
 /// Gathers `want` for `item` through `port`.
 pub(crate) async fn gather(port: &dyn NodeGit, item: &str, want: Want) -> Gathered {
     let mut refs = vec!["main".to_string()];
+    let mut reads = vec![na::GitRead::Fingerprint];
     if let Some(b) = &want.branch {
         refs.push(format!("refs/heads/{b}"));
+        reads.push(na::GitRead::BranchUnpushed {
+            branch: b.clone(),
+            max_commits: UNPUSHED_CARD_MAX_COMMITS,
+        });
     }
-    let f = match port
-        .facts(
-            item,
-            Ask {
-                refs,
-                reads: vec![na::GitRead::Fingerprint],
-                ..Default::default()
-            },
-        )
-        .await
-    {
-        Ok(f) => f,
+    let ask = Ask {
+        refs: refs.clone(),
+        reads,
+        ..Default::default()
+    };
+    let (f, branch_unpushed) = match port.facts(item, ask).await {
+        Ok(f) => {
+            let unpushed = want
+                .branch
+                .as_deref()
+                .map(|b| parse_branch_unpushed_answer(b, &f));
+            (f, unpushed)
+        }
         // a workspace that is no git checkout with a commit
         Err(e) if e.code == na::Code::Invalid => return Ok(None),
+        Err(e) if e.code == na::Code::Unsupported && want.branch.is_some() => {
+            let f = match port
+                .facts(
+                    item,
+                    Ask {
+                        refs,
+                        reads: vec![na::GitRead::Fingerprint],
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(f) => f,
+                Err(e) if e.code == na::Code::Invalid => return Ok(None),
+                Err(e) => return Err(e.safe_detail),
+            };
+            let branch = want.branch.as_deref().expect("checked is_some");
+            let unpushed = Some(
+                fetch_branch_unpushed_legacy(port, BranchFactsTarget::Item(item), branch).await,
+            );
+            (f, unpushed)
+        }
         Err(e) => return Err(e.safe_detail),
     };
-    let Some(na::GitAnswer::Fingerprint { tree, own }) = first_answer(&f) else {
+    let Some((tree, own)) = f.reads.iter().find_map(|r| match &r.answer {
+        na::GitAnswer::Fingerprint { tree, own } => Some((tree, own)),
+        _ => None,
+    }) else {
         return Err("the Node gave no fingerprint".into());
     };
     let print = match own {
@@ -190,6 +479,7 @@ pub(crate) async fn gather(port: &dyn NodeGit, item: &str, want: Want) -> Gather
         moved,
         changes,
         dirty: f.dirty,
+        branch_unpushed,
     }))
 }
 
@@ -383,43 +673,87 @@ impl Core {
         let Some(port) = self.node_git() else {
             return;
         };
-        if !port.on_node(item) {
-            return;
-        }
-        let (ask, want) = {
+        let mut need_project_fallback = !port.on_node(item);
+        if !need_project_fallback {
+            let (ask, want) = {
+                let mut t = self.tx();
+                let Ok(Some(i)) = t.db().item(item) else {
+                    return;
+                };
+                let want = t.git_want(&i);
+                let s = t.st.git.entry(item.into()).or_default();
+                s.asked += 1;
+                s.running = Some((s.asked, now(), want.clone()));
+                (s.asked, want)
+            };
+            let Some(got) = block_on(async {
+                tokio::time::timeout(GATHER_DEADLINE, gather(&*port, item, want.clone()))
+                    .await
+                    .unwrap_or_else(|_| Err("timed out".into()))
+            }) else {
+                let mut t = self.tx();
+                if let Some(s) = t.st.git.get_mut(item)
+                    && s.running.as_ref().is_some_and(|(a, _, _)| *a == ask)
+                {
+                    s.running = None;
+                }
+                return;
+            };
+            if matches!(got, Ok(None)) {
+                need_project_fallback = true;
+            }
             let mut t = self.tx();
+            let s = t.st.git.entry(item.into()).or_default();
+            if s.running.as_ref().is_some_and(|(a, _, _)| *a == ask) {
+                s.running = None;
+            }
+            /* only the newest ask makes them fresh; a gathering of an older one still running stays */
+            if s.asked == ask {
+                if matches!(got, Ok(Some(ref seen)) if seen.branch_unpushed.is_some()) {
+                    t.st.branch_unpushed.remove(item);
+                }
+                t.st.git.entry(item.into()).or_default().last = Some((want, got));
+                t.st.git.entry(item.into()).or_default().fresh = true;
+            }
+        }
+        if need_project_fallback {
+            self.gather_branch_unpushed_for_project(&*port, item);
+        }
+    }
+
+    fn gather_branch_unpushed_for_project(&self, port: &dyn NodeGit, item: &str) {
+        let (project_id, branch) = {
+            let t = self.tx();
             let Ok(Some(i)) = t.db().item(item) else {
                 return;
             };
-            let want = t.git_want(&i);
-            let s = t.st.git.entry(item.into()).or_default();
-            s.asked += 1;
-            s.running = Some((s.asked, now(), want.clone()));
-            (s.asked, want)
-        };
-        let Some(got) = block_on(async {
-            tokio::time::timeout(GATHER_DEADLINE, gather(&*port, item, want.clone()))
-                .await
-                .unwrap_or_else(|_| Err("timed out".into()))
-        }) else {
-            let mut t = self.tx();
-            if let Some(s) = t.st.git.get_mut(item)
-                && s.running.as_ref().is_some_and(|(a, _, _)| *a == ask)
-            {
-                s.running = None;
+            let Some(branch) = i.branch.as_deref().map(str::trim).filter(|b| !b.is_empty()) else {
+                return;
+            };
+            let Ok(Some(p)) = t.db().project(i.project_id.as_deref()) else {
+                return;
+            };
+            if p.kind != "git" {
+                return;
             }
+            (p.id, branch.to_string())
+        };
+        let Some(res) = block_on(async {
+            tokio::time::timeout(
+                GATHER_DEADLINE,
+                fetch_branch_unpushed(port, BranchFactsTarget::Project(&project_id), &branch),
+            )
+            .await
+            .unwrap_or_else(|_| Err("timed out".into()))
+        }) else {
             return;
         };
         let mut t = self.tx();
-        let s = t.st.git.entry(item.into()).or_default();
-        if s.running.as_ref().is_some_and(|(a, _, _)| *a == ask) {
-            s.running = None;
+        if let Some(slot) = t.st.git.get_mut(item) {
+            slot.last = None;
+            slot.fresh = false;
         }
-        /* only the newest ask makes them fresh; a gathering of an older one still running stays */
-        if s.asked == ask {
-            s.last = Some((want, got));
-            s.fresh = true;
-        }
+        t.st.branch_unpushed.insert(item.into(), (branch, res));
     }
 
     /// A gathering came back: kept, and the closing it was for is checked again (with the
@@ -485,6 +819,44 @@ impl Tx<'_> {
                 s.asked += 1;
             }
         }
+        self.st.branch_unpushed.remove(item);
+    }
+
+    pub(crate) fn branch_unpushed_seen<'a>(
+        &'a self,
+        item: &Item,
+        seen: Option<&'a Seen>,
+    ) -> Option<std::result::Result<&'a BranchUnpushedFacts, &'a str>> {
+        let want_branch = item
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty());
+        if let Some(res) = seen.and_then(|s| s.branch_unpushed.as_ref())
+            && seen.and_then(|s| s.want.branch.as_deref()) == want_branch
+        {
+            return Some(res.as_ref().map_err(String::as_str));
+        }
+        if let Some(slot) = self.st.git.get(&item.id)
+            && let Some((want, got)) = &slot.last
+            && want.branch.as_deref() == want_branch
+        {
+            match got {
+                Ok(Some(s)) => {
+                    if let Some(res) = s.branch_unpushed.as_ref() {
+                        return Some(res.as_ref().map_err(String::as_str));
+                    }
+                }
+                Err(e) => return Some(Err(e.as_str())),
+                Ok(None) => {}
+            }
+        }
+        if let Some((b, res)) = self.st.branch_unpushed.get(&item.id)
+            && Some(b.as_str()) == want_branch
+        {
+            return Some(res.as_ref().map_err(String::as_str));
+        }
+        None
     }
 
     /// Starts a gathering for `i` (one at a time; one asked for while it runs runs after it).

@@ -58,6 +58,8 @@ pub mod void {
     pub const REWORK: &str = "rework";
     /// You said it was done after all: accepted again.
     pub const REACCEPT: &str = "reaccept";
+    /// Automatic acceptance was blocked due to unpushed commits without a covering PR.
+    pub const UNPUSHED_COMMITS: &str = "unpushed_commits";
 }
 
 pub const READY: ItemPhase = ItemPhase::Ready;
@@ -975,6 +977,96 @@ impl Tx<'_> {
         }
         if !g.clear() {
             return Ok(false);
+        }
+        if !verified_manifest
+            && c.kind == CloseKind::Complete
+            && c.policy == Some(ClosePolicy::Automatic)
+        {
+            let guard =
+                self.branch_delivery_guard_with_seen(&i, seen.as_ref().and_then(|s| s.as_ref()))?;
+            if guard.is_blocked() {
+                metrics::counter!(
+                    "steve_auto_accept_blocked_total",
+                    "reason" => guard.reason_label()
+                )
+                .increment(1);
+                self.invalidate_delivery(
+                    item_id,
+                    void::UNPUSHED_COMMITS,
+                    "检测到本地分支存在未推送提交或未验证状态，已阻止自动验收",
+                )?;
+                let has_open_pr = self.has_open_gh_pr_open_decision(&i)?;
+                if matches!(
+                    guard,
+                    crate::unpushed_guard::BranchDeliveryGuard::UnpushedWithoutPr(_)
+                        | crate::unpushed_guard::BranchDeliveryGuard::UnpushedAheadOfPr { .. }
+                ) && !has_open_pr
+                {
+                    if !self.has_open_unpushed_commits_decision(&i)? {
+                        let d = self.open_unpushed_commits_decision(&i, None, &c.by, "", &guard)?;
+                        let _ = self.db().timeline_add(
+                            item_id,
+                            "steve",
+                            "sys",
+                            "自动验收已阻止：分支存在未推送提交且无对应 PR，请决定是否开 PR 或放弃",
+                            None,
+                        );
+                        self.mark_deliver(&i.workspace_id, item_id, &c.by, Some(&d.id));
+                    }
+                } else {
+                    let has_open_accept = self
+                        .db()
+                        .decisions_open(&i.workspace_id)?
+                        .into_iter()
+                        .any(|d| {
+                            d.status == steve_types::DecisionStatus::Open
+                                && d.kind == "accept"
+                                && d.item_id.as_deref() == Some(item_id)
+                        });
+                    if !has_open_accept {
+                        let warning = crate::unpushed_guard::format_manual_accept_warning(
+                            &guard,
+                            has_open_pr,
+                        )
+                        .unwrap_or_default();
+                        let d = self.db().decision_create(steve_store::NewDecision {
+                            workspace_id: i.workspace_id.clone(),
+                            kind: "accept".into(),
+                            subject_type: "item".into(),
+                            subject_id: item_id.into(),
+                            item_id: Some(item_id.into()),
+                            session_id: None,
+                            question: "做完了，请验收".into(),
+                            question_template: None,
+                            draft: Some(warning.trim_start().to_string()),
+                            options: Some(vec!["pass".into(), "rework".into()]),
+                            requested_by: c.by.clone(),
+                            source: Some(steve_store::DecisionSource::Delivery {
+                                cycle: i.cycle,
+                                revision: self
+                                    .db()
+                                    .item(item_id)?
+                                    .map(|it| it.delivery_revision)
+                                    .unwrap_or(i.delivery_revision)
+                                    + 1,
+                            }),
+                            wait: None,
+                        })?;
+                        self.mark_deliver(&i.workspace_id, item_id, &c.by, Some(&d.id));
+                        self.request_delivery_close_in(
+                            item_id,
+                            &c.by,
+                            ClosePolicy::Human,
+                            false,
+                            "交付，等你验收",
+                            Some(d.id),
+                            c.evidence.clone(),
+                            |_, _| Ok(()),
+                        )?;
+                    }
+                }
+                return Ok(false);
+            }
         }
         self.commit_cycle(&i, &c, None, proof)
     }

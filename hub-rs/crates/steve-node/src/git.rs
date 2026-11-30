@@ -69,6 +69,14 @@ const READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 /// that branch (distinguishing a fast-forward merge of branch commits from an untouched branch
 /// fast-forwarded onto mainline).
 const BRANCH_REFLOG_SCAN_LIMIT: usize = 64;
+/// Maximum changed file paths included in one [`GitAnswer::BranchUnpushed`] summary.
+pub(crate) const UNPUSHED_CHANGED_FILES_CAP: usize = 20;
+/// Maximum commits ahead of default branch for which `merge-tree` is checked for landing.
+pub(crate) const MAX_MERGE_TREE_LANDED_COMMITS: u32 = 64;
+/// Maximum commits scanned in `<mb>..onto` when matching rebased commit subjects.
+pub(crate) const MAX_LANDED_SUBJECT_SCAN_COMMITS: u32 = 2000;
+/// Maximum commit subjects returned per entry by `housekeeping::disk_inspect`.
+pub(crate) const INSPECT_UNPUSHED_SUBJECTS_CAP: usize = 5;
 
 /// The refs a branch may have started from, most authoritative first (as the Hub's own git has
 /// always looked for them).
@@ -599,6 +607,10 @@ impl Git<'_> {
                     branch: self.default_branch()?,
                 },
             ),
+            GitRead::BranchUnpushed {
+                branch,
+                max_commits,
+            } => self.answer_branch_unpushed(branch, *max_commits)?,
             GitRead::TrackedIgnored { .. } => {
                 return Err(Error::new(
                     Code::Unsupported,
@@ -679,23 +691,7 @@ impl Git<'_> {
             "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ct",
             &span,
         ])?;
-        let mut commits: Vec<CommitInfo> = log
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(|l| {
-                let f: Vec<&str> = l.splitn(5, '\u{1f}').collect();
-                CommitInfo {
-                    sha: f.first().copied().unwrap_or_default().to_string(),
-                    abbrev: f.get(1).map(|h| h.to_string()),
-                    subject: f.get(2).copied().unwrap_or_default().to_string(),
-                    author: f.get(3).copied().unwrap_or_default().to_string(),
-                    time: Timestamp(
-                        f.get(4).and_then(|t| t.parse::<i64>().ok()).unwrap_or(0) * 1000,
-                    ),
-                    body: None,
-                }
-            })
-            .collect();
+        let mut commits = parse_log_commits(&log);
         let truncated = commits.len() > eff_max as usize;
         commits.truncate(eff_max as usize);
         let total = Some(if truncated {
@@ -980,6 +976,415 @@ impl Git<'_> {
             conflicts,
         })
     }
+
+    fn remote_default_branch(&self) -> ApiResult<Option<(String, String)>> {
+        if let Some(sym) =
+            self.may(&["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"])?
+        {
+            let short = sym.strip_prefix("origin/").unwrap_or(&sym);
+            let full = format!("refs/remotes/origin/{short}");
+            if self.commit(&full)?.is_some() {
+                return Ok(Some((format!("origin/{short}"), full)));
+            }
+        }
+        for candidate in ["origin/main", "origin/master"] {
+            let full = format!("refs/remotes/{candidate}");
+            if self.commit(&full)?.is_some() {
+                return Ok(Some((candidate.to_string(), full)));
+            }
+        }
+        let (out, _) = self.out(
+            &["for-each-ref", "--format=%(refname:short)", "refs/remotes/"],
+            OUT_CAP,
+        )?;
+        let list = String::from_utf8_lossy(&out);
+        for line in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Some(remote) = line.strip_suffix("/HEAD")
+                && let Some(sym) = self.may(&[
+                    "symbolic-ref",
+                    "--short",
+                    "-q",
+                    &format!("refs/remotes/{remote}/HEAD"),
+                ])?
+            {
+                let full = format!("refs/remotes/{sym}");
+                if self.commit(&full)?.is_some() {
+                    return Ok(Some((sym, full)));
+                }
+            }
+        }
+        for line in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if (line.ends_with("/main") || line.ends_with("/master")) && !line.ends_with("/HEAD") {
+                let full = format!("refs/remotes/{line}");
+                if self.commit(&full)?.is_some() {
+                    return Ok(Some((line.to_string(), full)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn branch_landed_on(&self, branch: &str, head_sha: &str, onto_ref: &str) -> ApiResult<bool> {
+        // 1. Direct ancestor (fast-forward or merge commit).
+        if self.test(&["merge-base", "--is-ancestor", head_sha, onto_ref])? {
+            return Ok(true);
+        }
+        let mb = self.merge_base(head_sha, onto_ref)?;
+        // 2. Zero non-merge commits ahead of `onto_ref`.
+        if mb.is_some() {
+            let span = format!("{onto_ref}..{head_sha}");
+            if self
+                .line(&["rev-list", "--count", "--no-merges", &span])?
+                .trim()
+                .parse::<u32>()
+                .ok()
+                == Some(0)
+            {
+                return Ok(true);
+            }
+        }
+        // 3. Patch-id equivalence (`git cherry` all `-`, or squashed single diff-tree patch).
+        match self.landed(head_sha, onto_ref) {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => {}
+            Err(e) if e.code == Code::Invalid => {}
+            Err(e) => return Err(e),
+        }
+        let cherry = self.line(&["cherry", onto_ref, head_sha])?;
+        if !cherry.is_empty() && cherry.lines().all(|l| l.starts_with('-')) {
+            return Ok(true);
+        }
+        // 4. Clean `merge-tree` leaving `onto_ref`'s tree untouched (for bounded branch depth).
+        let onto_count = self.count(&format!("{onto_ref}..{head_sha}"))?;
+        if onto_count <= MAX_MERGE_TREE_LANDED_COMMITS {
+            let mt = self.ran(
+                &[
+                    "merge-tree",
+                    "--write-tree",
+                    "--no-messages",
+                    "-z",
+                    onto_ref,
+                    head_sha,
+                ],
+                &[],
+                &[],
+                OUT_CAP,
+                READ_DEADLINE,
+            )?;
+            if mt.code == Some(0)
+                && let Some(onto_tree) = self.may(&[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{onto_ref}^{{tree}}"),
+                ])?
+            {
+                let merged_tree = mt
+                    .stdout
+                    .split(|b| *b == 0)
+                    .next()
+                    .map(|b| String::from_utf8_lossy(b).trim().to_string())
+                    .unwrap_or_default();
+                if !merged_tree.is_empty() && merged_tree == onto_tree {
+                    return Ok(true);
+                }
+            }
+        }
+        // 5. Rebased/merged PR where all branch subjects already exist in `mb..onto_ref`
+        //    AND either `cherry` matched at least one commit or a merge commit mentions `branch`.
+        if let Some(mb) = mb {
+            let branch_subjs_raw = self.line(&[
+                "log",
+                "--no-merges",
+                "--format=%s",
+                &format!("{onto_ref}..{head_sha}"),
+            ])?;
+            let branch_subjs: Vec<&str> = branch_subjs_raw
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !branch_subjs.is_empty() {
+                let limit = MAX_LANDED_SUBJECT_SCAN_COMMITS.to_string();
+                let up_span = format!("{mb}..{onto_ref}");
+                let (up_out, _) =
+                    self.out(&["log", "-n", &limit, "--format=%s", &up_span], OUT_CAP)?;
+                let up_text = String::from_utf8_lossy(&up_out);
+                let up_subjs: std::collections::HashSet<&str> = up_text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if branch_subjs.iter().all(|s| up_subjs.contains(s)) {
+                    let has_cherry_match = cherry.lines().any(|l| l.starts_with('-'));
+                    let has_merge_mention = if has_cherry_match {
+                        true
+                    } else {
+                        let (merges_out, _) = self.out(
+                            &["log", "--merges", "-n", &limit, "--format=%s", &up_span],
+                            OUT_CAP,
+                        )?;
+                        String::from_utf8_lossy(&merges_out)
+                            .lines()
+                            .any(|s| merge_commit_mentions_branch(s.trim(), branch))
+                    };
+                    if has_merge_mention {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn answer_branch_unpushed(
+        &self,
+        branch: &str,
+        max_commits: u32,
+    ) -> ApiResult<(String, GitAnswer)> {
+        let branch = rev(branch)?;
+        let head_ref = format!("refs/heads/{branch}");
+        let Some(head_sha) = self.commit(&head_ref)? else {
+            return Ok((
+                String::new(),
+                GitAnswer::BranchUnpushed {
+                    branch_exists: false,
+                    head_sha: None,
+                    has_remotes: false,
+                    unpushed_commits: 0,
+                    landed_on_default: false,
+                    default_branch: None,
+                    commits: vec![],
+                    files_changed: 0,
+                    insertions: 0,
+                    deletions: 0,
+                    changed_files: vec![],
+                },
+            ));
+        };
+        let has_remotes = !self.line(&["remote"])?.is_empty();
+        let has_remote_refs = has_remotes
+            && !self
+                .line(&["for-each-ref", "--count=1", "refs/remotes/"])?
+                .is_empty();
+        let (default_branch, default_ref) = if has_remotes {
+            match self.remote_default_branch()? {
+                Some((disp, full)) => (Some(disp), Some(full)),
+                None => match self.default_branch()? {
+                    Some(b) => {
+                        let rref = format!("refs/heads/{b}");
+                        let resolved = self.commit(&rref)?.map(|_| rref);
+                        (Some(b), resolved)
+                    }
+                    None => (None, None),
+                },
+            }
+        } else {
+            match self.default_branch()? {
+                Some(b) => {
+                    let rref = format!("refs/heads/{b}");
+                    let resolved = self.commit(&rref)?.map(|_| rref);
+                    (Some(b), resolved)
+                }
+                None => (None, None),
+            }
+        };
+        let unpushed_commits = if !has_remotes {
+            0
+        } else if has_remote_refs {
+            self.line(&["rev-list", "--count", &head_ref, "--not", "--remotes"])?
+                .parse::<u32>()
+                .map_err(|_| invalid("rev-list printed no count"))?
+        } else if let Some(dref) = &default_ref {
+            self.count(&format!("{dref}..{head_sha}"))?
+        } else {
+            self.count(&head_sha)?
+        };
+        let landed_on_default = if unpushed_commits > 0 {
+            match &default_ref {
+                Some(dref) => self.branch_landed_on(branch, &head_sha, dref)?,
+                None => false,
+            }
+        } else if let Some(dref) = &default_ref {
+            self.test(&["merge-base", "--is-ancestor", &head_sha, dref])?
+        } else {
+            false
+        };
+
+        let mut commits = vec![];
+        let mut files_changed = 0u32;
+        let mut insertions = 0u64;
+        let mut deletions = 0u64;
+        let mut changed_files = vec![];
+
+        if unpushed_commits > 0 && !landed_on_default {
+            let eff_max = max_commits.min(GIT_LOG_MAX_COMMITS);
+            if eff_max > 0 {
+                let n = eff_max.to_string();
+                let log = if has_remote_refs {
+                    self.line(&[
+                        "log",
+                        "--no-color",
+                        "-n",
+                        &n,
+                        "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ct",
+                        &head_ref,
+                        "--not",
+                        "--remotes",
+                    ])?
+                } else if let Some(dref) = &default_ref {
+                    self.line(&[
+                        "log",
+                        "--no-color",
+                        "-n",
+                        &n,
+                        "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ct",
+                        &format!("{dref}..{head_sha}"),
+                    ])?
+                } else {
+                    self.line(&[
+                        "log",
+                        "--no-color",
+                        "-n",
+                        &n,
+                        "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ct",
+                        &head_sha,
+                    ])?
+                };
+                commits = parse_log_commits(&log);
+            }
+
+            let remote_branch_ref = format!("refs/remotes/origin/{branch}");
+            let remote_branch_base = if has_remote_refs
+                && let Some(rsha) = self.commit(&remote_branch_ref)?
+                && self.test(&["merge-base", "--is-ancestor", &rsha, &head_sha])?
+            {
+                Some(rsha)
+            } else {
+                None
+            };
+            let diff_base = if let Some(rb) = remote_branch_base {
+                Some(rb)
+            } else if let Some(dref) = &default_ref
+                && let Some(mb) = self.merge_base(&head_sha, dref)?
+            {
+                Some(mb)
+            } else {
+                let rev_args: Vec<&str> = if has_remote_refs {
+                    vec!["rev-list", "--reverse", &head_ref, "--not", "--remotes"]
+                } else {
+                    vec!["rev-list", "--reverse", &head_sha]
+                };
+                if let Some(oldest) = self
+                    .may(&rev_args)?
+                    .and_then(|s| s.lines().next().map(str::trim).map(str::to_string))
+                    .filter(|s| !s.is_empty())
+                {
+                    self.commit(&format!("{oldest}^"))?
+                } else {
+                    None
+                }
+            };
+
+            if let Some(base) = diff_base {
+                let span = format!("{base}..{head_sha}");
+                let short = self.ran(
+                    &["-c", "core.quotePath=false", "diff", "--shortstat", &span],
+                    &[("LC_ALL", "C")],
+                    &[],
+                    SHORTSTAT_OUT_CAP,
+                    READ_DEADLINE,
+                )?;
+                if short.code == Some(0)
+                    && let Some((f, a, d)) =
+                        parse_shortstat(&String::from_utf8_lossy(&short.stdout))
+                {
+                    files_changed = f;
+                    insertions = a;
+                    deletions = d;
+                }
+                let (paths_out, _) = self.out(
+                    &[
+                        "-c",
+                        "core.quotePath=false",
+                        "diff",
+                        "--name-only",
+                        "-z",
+                        &span,
+                    ],
+                    OUT_CAP,
+                )?;
+                changed_files = paths_out
+                    .split(|b| *b == 0)
+                    .filter(|p| !p.is_empty())
+                    .take(UNPUSHED_CHANGED_FILES_CAP)
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .collect();
+            } else {
+                let short = self.ran(
+                    &[
+                        "-c",
+                        "core.quotePath=false",
+                        "diff-tree",
+                        "--root",
+                        "--no-commit-id",
+                        "-r",
+                        "--shortstat",
+                        &head_sha,
+                    ],
+                    &[("LC_ALL", "C")],
+                    &[],
+                    SHORTSTAT_OUT_CAP,
+                    READ_DEADLINE,
+                )?;
+                if short.code == Some(0)
+                    && let Some((f, a, d)) =
+                        parse_shortstat(&String::from_utf8_lossy(&short.stdout))
+                {
+                    files_changed = f;
+                    insertions = a;
+                    deletions = d;
+                }
+                let (paths_out, _) = self.out(
+                    &[
+                        "-c",
+                        "core.quotePath=false",
+                        "diff-tree",
+                        "--root",
+                        "--no-commit-id",
+                        "-r",
+                        "--name-only",
+                        "-z",
+                        &head_sha,
+                    ],
+                    OUT_CAP,
+                )?;
+                changed_files = paths_out
+                    .split(|b| *b == 0)
+                    .filter(|p| !p.is_empty())
+                    .take(UNPUSHED_CHANGED_FILES_CAP)
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .collect();
+            }
+        }
+
+        Ok((
+            head_sha.clone(),
+            GitAnswer::BranchUnpushed {
+                branch_exists: true,
+                head_sha: Some(head_sha),
+                has_remotes,
+                unpushed_commits,
+                landed_on_default,
+                default_branch,
+                commits,
+                files_changed,
+                insertions,
+                deletions,
+                changed_files,
+            },
+        ))
+    }
 }
 
 fn not_found() -> GitAnswer {
@@ -1001,25 +1406,85 @@ fn names(bytes: &[u8]) -> Vec<RelPath> {
         .collect()
 }
 
-/// `status --porcelain -z` as entries: a rename's or copy's old path (the field after it) is
-/// skipped, a directory's trailing `/` dropped; a path that is no relative path is left out.
-fn porcelain(out: &[u8]) -> Vec<StatusEntry> {
-    let mut entries = vec![];
+/// Walk `git status --porcelain -z` entries, invoking `f(code, path)` and properly skipping the
+/// secondary path token on renames/copies.
+fn walk_porcelain_z(out: &[u8], mut f_cb: impl FnMut(&str, &str)) {
     let mut fields = out.split(|b| *b == 0).filter(|f| !f.is_empty());
     while let Some(f) = fields.next() {
         if f.len() < 4 {
             continue;
         }
-        let code = String::from_utf8_lossy(&f[..2]).to_string();
+        let code = String::from_utf8_lossy(&f[..2]);
         let path = String::from_utf8_lossy(&f[3..]);
         if code.contains('R') || code.contains('C') {
             fields.next();
         }
-        if let Ok(path) = RelPath::new(path.trim_end_matches('/')) {
-            entries.push(StatusEntry { path, code });
-        }
+        f_cb(&code, &path);
     }
+}
+
+/// `status --porcelain -z` as entries: a rename's or copy's old path (the field after it) is
+/// skipped, a directory's trailing `/` dropped; a path that is no relative path is left out.
+fn porcelain(out: &[u8]) -> Vec<StatusEntry> {
+    let mut entries = vec![];
+    walk_porcelain_z(out, |code, path| {
+        if let Ok(path) = RelPath::new(path.trim_end_matches('/')) {
+            entries.push(StatusEntry {
+                path,
+                code: code.to_string(),
+            });
+        }
+    });
     entries
+}
+
+/// Count `(tracked, untracked)` entries from `git status --porcelain -z`.
+pub(crate) fn parse_porcelain_dirty_counts(out: &[u8]) -> (u32, u32) {
+    let mut tracked = 0u32;
+    let mut untracked = 0u32;
+    walk_porcelain_z(out, |code, _| {
+        if code == "??" {
+            untracked = untracked.saturating_add(1);
+        } else if code != "!!" {
+            tracked = tracked.saturating_add(1);
+        }
+    });
+    (tracked, untracked)
+}
+
+/// Parse `%H\x1f%h\x1f%s\x1f%an\x1f%ct` commit log lines.
+fn parse_log_commits(out: &str) -> Vec<CommitInfo> {
+    out.lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let f: Vec<&str> = l.splitn(5, '\u{1f}').collect();
+            CommitInfo {
+                sha: f.first().copied().unwrap_or_default().to_string(),
+                abbrev: f.get(1).map(|h| h.to_string()),
+                subject: f.get(2).copied().unwrap_or_default().to_string(),
+                author: f.get(3).copied().unwrap_or_default().to_string(),
+                time: Timestamp(f.get(4).and_then(|t| t.parse::<i64>().ok()).unwrap_or(0) * 1000),
+                body: None,
+            }
+        })
+        .collect()
+}
+
+/// Whether a merge commit subject explicitly references `branch` without prefix false positives
+/// (e.g. `steve/st-2` will not match `steve/st-20`).
+pub(crate) fn merge_commit_mentions_branch(subject: &str, branch: &str) -> bool {
+    if branch.is_empty() {
+        return false;
+    }
+    let slash = format!("/{branch}");
+    if subject.ends_with(&slash)
+        || subject.contains(&format!("{slash} "))
+        || subject.contains(&format!("{slash}'"))
+        || subject.contains(&format!("{slash}\""))
+    {
+        return true;
+    }
+    subject.contains(&format!("'{branch}'")) || subject.ends_with(&format!(" {branch}"))
 }
 
 /// `ls-remote --tags` as `(name, commit)`: the peeled line (`^{}`) of an annotated tag names its
@@ -1135,7 +1600,7 @@ pub(crate) fn facts(c: &Commands, dir: &Path, q: &GitQuery) -> ApiResult<GitFact
 }
 
 /// Parses `LC_ALL=C git diff --shortstat` summary lines (`N file(s) changed[, X insertion(s)(+)][, Y deletion(s)(-)]`).
-fn parse_shortstat(line: &str) -> Option<(u32, u64, u64)> {
+pub(crate) fn parse_shortstat(line: &str) -> Option<(u32, u64, u64)> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -1344,6 +1809,20 @@ fn shrinkable_weight(answer: &GitAnswer) -> usize {
             .iter()
             .map(|e| e.path.as_str().len() + STATUS_ENTRY_JSON_OVERHEAD)
             .sum(),
+        GitAnswer::BranchUnpushed {
+            commits,
+            changed_files,
+            ..
+        } if !commits.is_empty() || !changed_files.is_empty() => {
+            commits
+                .iter()
+                .map(|c| LOG_COMMIT_JSON_OVERHEAD + c.sha.len() + c.subject.len() + c.author.len())
+                .sum::<usize>()
+                + changed_files
+                    .iter()
+                    .map(|p| p.len() + CHANGED_PATH_JSON_OVERHEAD)
+                    .sum::<usize>()
+        }
         _ => 0,
     }
 }
@@ -1475,6 +1954,21 @@ fn shrink_answer(answer: &mut GitAnswer) -> bool {
             entries.truncate(entries.len() / 2);
             *truncated = true;
             true
+        }
+        GitAnswer::BranchUnpushed {
+            commits,
+            changed_files,
+            ..
+        } => {
+            if commits.len() > 1 {
+                commits.truncate(commits.len() / 2);
+                return true;
+            }
+            if !changed_files.is_empty() {
+                changed_files.truncate(changed_files.len() / 2);
+                return true;
+            }
+            false
         }
         _ => false,
     }
@@ -2870,5 +3364,248 @@ mod tests {
                 .unwrap(),
             "branch whose own rebased commit was fast-forwarded into origin/main must be marked merged"
         );
+    }
+
+    #[test]
+    fn branch_unpushed_reports_pushed_unpushed_landed_and_local_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let seed = tmp.path().join("seed");
+        let repo = tmp.path().join("repo");
+
+        std::fs::create_dir_all(&bare).unwrap();
+        test_git(&bare, &["init", "--bare", "-q"]);
+        test_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+        std::fs::create_dir_all(&seed).unwrap();
+        test_git(&seed, &["init", "-q", "-b", "main"]);
+        test_git(&seed, &["config", "user.name", "Test"]);
+        test_git(&seed, &["config", "user.email", "test@example.invalid"]);
+        std::fs::write(seed.join("README.md"), "m0\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(&seed, &["commit", "-q", "-m", "m0"]);
+        test_git(&seed, &["remote", "add", "origin", &bare.to_string_lossy()]);
+        test_git(&seed, &["push", "-q", "-u", "origin", "main"]);
+
+        let clone = std::process::Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                &bare.to_string_lossy(),
+                &repo.to_string_lossy(),
+            ])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("clone repo");
+        assert!(clone.status.success());
+        test_git(&repo, &["config", "user.name", "Test"]);
+        test_git(&repo, &["config", "user.email", "test@example.invalid"]);
+
+        let (_node, commands) = test_commands(tmp.path());
+        let g = Git {
+            c: &commands,
+            dir: &repo,
+        };
+
+        // 1. Unpushed commits on a branch with remote -> reported with diff stats & commits.
+        test_git(&repo, &["checkout", "-q", "-b", "steve/st-unpushed"]);
+        std::fs::write(repo.join("a.txt"), "line1\nline2\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "feat: first part"]);
+        std::fs::write(repo.join("b.txt"), "b1\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "fix: second part"]);
+        let unpushed_head = test_git(&repo, &["rev-parse", "HEAD"]);
+
+        let (_, ans) = g.answer_branch_unpushed("steve/st-unpushed", 5).unwrap();
+        match ans {
+            GitAnswer::BranchUnpushed {
+                branch_exists,
+                head_sha,
+                has_remotes,
+                unpushed_commits,
+                landed_on_default,
+                default_branch,
+                commits,
+                files_changed,
+                insertions,
+                deletions,
+                changed_files,
+            } => {
+                assert!(branch_exists);
+                assert_eq!(head_sha.as_deref(), Some(unpushed_head.as_str()));
+                assert!(has_remotes);
+                assert_eq!(unpushed_commits, 2);
+                assert!(!landed_on_default);
+                assert_eq!(default_branch.as_deref(), Some("origin/main"));
+                assert_eq!(commits.len(), 2);
+                assert_eq!(files_changed, 2);
+                assert_eq!(insertions, 3);
+                assert_eq!(deletions, 0);
+                assert_eq!(changed_files, vec!["a.txt", "b.txt"]);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        // 2. After pushing the branch, unpushed_commits drops to 0.
+        test_git(&repo, &["push", "-q", "-u", "origin", "steve/st-unpushed"]);
+        let (_, ans_pushed) = g.answer_branch_unpushed("steve/st-unpushed", 5).unwrap();
+        match ans_pushed {
+            GitAnswer::BranchUnpushed {
+                unpushed_commits,
+                landed_on_default,
+                ..
+            } => {
+                assert_eq!(unpushed_commits, 0);
+                assert!(!landed_on_default);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        // 3. Rebased branch whose commit was cherry-picked onto a moved origin/main -> landed_on_default = true.
+        test_git(&repo, &["checkout", "-q", "main"]);
+        test_git(&repo, &["checkout", "-q", "-b", "steve/st-rebased"]);
+        std::fs::write(repo.join("rebase.txt"), "rebased payload\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "feat: rebased payload"]);
+        let rebase_sha = test_git(&repo, &["rev-parse", "HEAD"]);
+
+        std::fs::write(seed.join("other.txt"), "upstream move\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(&seed, &["commit", "-q", "-m", "chore: upstream move"]);
+        test_git(
+            &seed,
+            &["fetch", "-q", &repo.to_string_lossy(), &rebase_sha],
+        );
+        test_git(&seed, &["cherry-pick", &rebase_sha]);
+        test_git(&seed, &["push", "-q", "origin", "main"]);
+        test_git(&repo, &["fetch", "-q", "origin"]);
+
+        let (_, ans_rebased) = g.answer_branch_unpushed("steve/st-rebased", 5).unwrap();
+        match ans_rebased {
+            GitAnswer::BranchUnpushed {
+                unpushed_commits,
+                landed_on_default,
+                commits,
+                ..
+            } => {
+                assert_eq!(unpushed_commits, 1);
+                assert!(landed_on_default);
+                assert!(commits.is_empty());
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        // 4. Squashed branch merged into origin/main -> landed_on_default = true.
+        test_git(
+            &repo,
+            &["checkout", "-q", "-b", "steve/st-squashed", "origin/main"],
+        );
+        std::fs::write(repo.join("sq1.txt"), "one\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "wip 1"]);
+        std::fs::write(repo.join("sq2.txt"), "two\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "wip 2"]);
+        let sq_head = test_git(&repo, &["rev-parse", "HEAD"]);
+
+        test_git(&seed, &["pull", "-q", "--ff-only", "origin", "main"]);
+        test_git(&seed, &["fetch", "-q", &repo.to_string_lossy(), &sq_head]);
+        test_git(&seed, &["merge", "-q", "--squash", "FETCH_HEAD"]);
+        test_git(&seed, &["commit", "-q", "-m", "feat: squashed landing"]);
+        test_git(&seed, &["push", "-q", "origin", "main"]);
+        test_git(&repo, &["fetch", "-q", "origin"]);
+
+        let (_, ans_sq) = g.answer_branch_unpushed("steve/st-squashed", 5).unwrap();
+        match ans_sq {
+            GitAnswer::BranchUnpushed {
+                unpushed_commits,
+                landed_on_default,
+                ..
+            } => {
+                assert_eq!(unpushed_commits, 2);
+                assert!(landed_on_default);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        // 5. Rebased/tweaked PR merged via merge commit mentioning the branch -> landed_on_default = true.
+        test_git(
+            &repo,
+            &["checkout", "-q", "-b", "steve/st-merge", "origin/main"],
+        );
+        std::fs::write(repo.join("pr.txt"), "initial\n").unwrap();
+        test_git(&repo, &["add", "."]);
+        test_git(&repo, &["commit", "-q", "-m", "fix: tweaked commit"]);
+
+        test_git(&seed, &["pull", "-q", "--ff-only", "origin", "main"]);
+        test_git(&seed, &["checkout", "-q", "-b", "pr-head"]);
+        std::fs::write(seed.join("pr.txt"), "initial\ntweaked\n").unwrap();
+        test_git(&seed, &["add", "."]);
+        test_git(&seed, &["commit", "-q", "-m", "fix: tweaked commit"]);
+        test_git(&seed, &["checkout", "-q", "main"]);
+        test_git(
+            &seed,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "pr-head",
+                "-m",
+                "Merge pull request #99 from org/steve/st-merge",
+            ],
+        );
+        test_git(&seed, &["push", "-q", "origin", "main"]);
+        test_git(&repo, &["fetch", "-q", "origin"]);
+
+        let (_, ans_merge) = g.answer_branch_unpushed("steve/st-merge", 5).unwrap();
+        match ans_merge {
+            GitAnswer::BranchUnpushed {
+                unpushed_commits,
+                landed_on_default,
+                ..
+            } => {
+                assert_eq!(unpushed_commits, 1);
+                assert!(landed_on_default);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
+
+        // 6. Local-only repo without remotes -> has_remotes = false, unpushed_commits = 0.
+        let local_repo = tmp.path().join("local-only");
+        std::fs::create_dir_all(&local_repo).unwrap();
+        test_git(&local_repo, &["init", "-q", "-b", "main"]);
+        test_git(&local_repo, &["config", "user.name", "Test"]);
+        test_git(
+            &local_repo,
+            &["config", "user.email", "test@example.invalid"],
+        );
+        std::fs::write(local_repo.join("README.md"), "local\n").unwrap();
+        test_git(&local_repo, &["add", "."]);
+        test_git(&local_repo, &["commit", "-q", "-m", "init"]);
+        test_git(&local_repo, &["checkout", "-q", "-b", "steve/st-local"]);
+        std::fs::write(local_repo.join("w.txt"), "work\n").unwrap();
+        test_git(&local_repo, &["add", "."]);
+        test_git(&local_repo, &["commit", "-q", "-m", "local work"]);
+
+        let g_local = Git {
+            c: &commands,
+            dir: &local_repo,
+        };
+        let (_, ans_local) = g_local.answer_branch_unpushed("steve/st-local", 5).unwrap();
+        match ans_local {
+            GitAnswer::BranchUnpushed {
+                branch_exists,
+                has_remotes,
+                unpushed_commits,
+                ..
+            } => {
+                assert!(branch_exists);
+                assert!(!has_remotes);
+                assert_eq!(unpushed_commits, 0);
+            }
+            other => panic!("unexpected answer: {other:?}"),
+        }
     }
 }

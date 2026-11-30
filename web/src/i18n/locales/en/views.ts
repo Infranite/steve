@@ -31,6 +31,8 @@ export default {
     workflowBudgetExhausted: "Workflow cycle budget exhausted ({{scope}}: {{used}}/{{limit}}). Choose whether to add budget, cancel, or take over in a single session.",
     workflowReviewBlocked: "Workflow did not pass independent final review ({{reason}}). Run an independent review or decide how to proceed.",
     workflowSingleSessionOverride: "Confirm skipping the workflow and switching to single-session delivery?",
+    unpushedCommits_one: "Branch {{branch}} has {{count}} unpushed commit without a PR ({{files}} files, +{{insertions}} / -{{deletions}} lines). How should Steve proceed?",
+    unpushedCommits_other: "Branch {{branch}} has {{count}} unpushed commits without a PR ({{files}} files, +{{insertions}} / -{{deletions}} lines). How should Steve proceed?",
   },
   feed: {
     viewItem: "View item",

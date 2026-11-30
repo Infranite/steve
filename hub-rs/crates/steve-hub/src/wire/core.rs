@@ -1353,6 +1353,11 @@ impl CoreDomain {
         let r = blocking(move || c.disk_report()).await?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
     }
+    pub async fn closed_unsubmitted_report(&self) -> BResult<Value> {
+        let c = self.core.clone();
+        let r = blocking(move || c.closed_unsubmitted_report()).await?;
+        serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
+    }
     pub async fn reclaim_workspaces(&self) -> BResult<Value> {
         let c = self.core.clone();
         let r = blocking(move || c.reclaim_workspaces()).await?;

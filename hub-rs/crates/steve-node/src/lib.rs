@@ -4893,6 +4893,7 @@ impl Discovery for LocalNode {
                     FEATURE_SECRET_FILE.into(),
                     FEATURE_RESUME_PROBE.into(),
                     FEATURE_GIT_BOUNDED_DIFF.into(),
+                    FEATURE_GIT_UNPUSHED.into(),
                 ];
                 if self.0.host_ops.load(Ordering::Acquire) {
                     f.push(FEATURE_COLOCATED_HOST.into());
@@ -5544,7 +5545,8 @@ mod fit_tests {
                 .disk_inspect(DiskInspectRequest {
                     worktrees_root: dir.path().to_string_lossy().into_owned(),
                     entries: vec![],
-                    scratch: vec![]
+                    scratch: vec![],
+                    inspect_unsubmitted: false,
                 })
                 .await
                 .unwrap_err()

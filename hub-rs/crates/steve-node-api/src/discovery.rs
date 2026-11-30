@@ -482,6 +482,10 @@ impl Capabilities {
     pub fn supports_git_bounded_diff(&self) -> bool {
         self.has_feature(FEATURE_GIT_BOUNDED_DIFF)
     }
+
+    pub fn supports_git_unpushed(&self) -> bool {
+        self.has_feature(FEATURE_GIT_UNPUSHED)
+    }
 }
 
 /// The Node writes a secret to a temporary file for a command ([`crate::SecretDelivery::File`]).
@@ -501,6 +505,8 @@ pub const FEATURE_THINK_STEVE_TOOLS: &str = "think-steve-tools-v1";
 /// The Node supports bounded Git summary and single-file diff reads
 /// (`GitRead::DiffSummary` and `GitRead::FileDiff`).
 pub const FEATURE_GIT_BOUNDED_DIFF: &str = "git-bounded-diff-v1";
+/// The Node supports deterministic unpushed-branch inspection (`GitRead::BranchUnpushed`).
+pub const FEATURE_GIT_UNPUSHED: &str = "git-unpushed-v1";
 /// Stage a release on the Node (H→N upgrade-v1 `upgrade_stage`), under `operation`: the Node pulls the archive
 /// `artifact` from the Hub over its link (`blob.fetch`, [`crate::FileAccess::Operation`]), checks
 /// its size and SHA256 and the build identity of what it unpacks, and keeps it next to its current

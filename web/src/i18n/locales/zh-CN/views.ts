@@ -28,6 +28,7 @@ export default {
     workflowBudgetExhausted: "工作流周期预算已耗尽（{{scope}}：{{used}}/{{limit}}），请选择增额、中止或单会话接管。",
     workflowReviewBlocked: "工作流未通过独立终审校验（{{reason}}），请安排独立复核或由你决定是否接管。",
     workflowSingleSessionOverride: "确认跳过工作流并切换为单会话直接交付？",
+    unpushedCommits_other: "分支 {{branch}} 有 {{count}} 个未推送提交且无对应 PR（改动 {{files}} 个文件，+{{insertions}} / -{{deletions}} 行），怎么处理？",
   },
   feed: {
     viewItem: "查看事项",

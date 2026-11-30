@@ -625,3 +625,211 @@ fn shared_disposable_predicate_preserves_reclaimer_depth_and_never_follows_links
         "only the workspace root's build namespace is reclaimed"
     );
 }
+
+#[test]
+fn closed_unsubmitted_report_lists_unpushed_and_dirty_and_excludes_landed_and_waived() {
+    let k = Kit::new();
+    let _ng = k.wire_node_git();
+    steve_store::testkit::hub::mutations::seed_users(k.db().store()).unwrap();
+    let owner = steve_modules::Caller {
+        ws: WS.into(),
+        me: "u".into(),
+    };
+    k.db()
+        .settings_set(
+            WS,
+            serde_json::json!({"accDefault": "auto"})
+                .as_object()
+                .unwrap(),
+            "owner",
+        )
+        .unwrap();
+
+    let base = k.home().join("unsubmitted-origin");
+    let bare = base.join("origin.git");
+    let seed = base.join("seed");
+    let local = base.join("repo");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+    g(&bare, &["init", "--bare", "-q"]);
+    g(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    g(&seed, &["init", "-q", "-b", "main"]);
+    g(&seed, &["config", "user.email", "t@t"]);
+    g(&seed, &["config", "user.name", "t"]);
+    g(&seed, &["config", "commit.gpgsign", "false"]);
+    fs::write(seed.join("README.md"), "m0\n").unwrap();
+    g(&seed, &["add", "."]);
+    g(&seed, &["commit", "-q", "-m", "m0"]);
+    g(&seed, &["remote", "add", "origin", &bare.to_string_lossy()]);
+    g(&seed, &["push", "-q", "-u", "origin", "main"]);
+    let out = std::process::Command::new("git")
+        .args([
+            "clone",
+            "-q",
+            &bare.to_string_lossy(),
+            &local.to_string_lossy(),
+        ])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    g(&local, &["config", "user.email", "t@t"]);
+    g(&local, &["config", "user.name", "t"]);
+    g(&local, &["config", "commit.gpgsign", "false"]);
+
+    let proj = k
+        .db()
+        .project_create(
+            WS,
+            "Inv",
+            "",
+            &local.to_string_lossy(),
+            "git",
+            true,
+            Some("dev"),
+            None,
+        )
+        .unwrap();
+
+    let mk = |status: &str, tag: &str| {
+        let id = k.item(
+            status,
+            if status == "run" { "执行" } else { "收尾" },
+            Some(&proj.id),
+        );
+        let branch = format!("steve/{}-{}", id.to_lowercase(), tag);
+        let wt = k.core.config().worktrees.join(&id);
+        g(
+            &local,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &branch,
+                &wt.to_string_lossy(),
+                "main",
+            ],
+        );
+        g(&wt, &["config", "user.email", "t@t"]);
+        g(&wt, &["config", "user.name", "t"]);
+        g(&wt, &["config", "commit.gpgsign", "false"]);
+        k.db()
+            .item_patch(
+                &id,
+                patch![cwd: wt.to_string_lossy().to_string(), branch: branch.as_str()],
+            )
+            .unwrap();
+        (id, branch, wt)
+    };
+
+    // 1. Closed item with an unpushed commit and no PR -> must be reported.
+    let (id_unpushed, br_unpushed, wt_unpushed) = mk("done", "unpushed");
+    fs::write(wt_unpushed.join("a.txt"), "a\n").unwrap();
+    g(&wt_unpushed, &["add", "."]);
+    g(&wt_unpushed, &["commit", "-q", "-m", "feat: keep me"]);
+
+    // 2. Closed item whose branch is pushed, but worktree has uncommitted edits -> reported as DirtyWorktree.
+    let (id_dirty, br_dirty, wt_dirty) = mk("done", "dirty");
+    fs::write(wt_dirty.join("d.txt"), "d\n").unwrap();
+    g(&wt_dirty, &["add", "."]);
+    g(&wt_dirty, &["commit", "-q", "-m", "chore: pushed base"]);
+    g(&wt_dirty, &["push", "-q", "-u", "origin", &br_dirty]);
+    fs::write(wt_dirty.join("scratch.txt"), "dirty\n").unwrap();
+
+    // 3. Closed item whose commit landed on moved origin/main -> excluded_landed.
+    let (_id_landed, _br_landed, wt_landed) = mk("done", "landed");
+    fs::write(wt_landed.join("l.txt"), "l\n").unwrap();
+    g(&wt_landed, &["add", "."]);
+    g(&wt_landed, &["commit", "-q", "-m", "fix: landed upstream"]);
+    let landed_sha = g(&wt_landed, &["rev-parse", "HEAD"]);
+    fs::write(seed.join("advance.txt"), "adv\n").unwrap();
+    g(&seed, &["add", "."]);
+    g(&seed, &["commit", "-q", "-m", "chore: advance main"]);
+    g(
+        &seed,
+        &["fetch", "-q", &local.to_string_lossy(), &landed_sha],
+    );
+    g(&seed, &["cherry-pick", &landed_sha]);
+    g(&seed, &["push", "-q", "origin", "main"]);
+    g(&local, &["fetch", "-q", "origin"]);
+
+    // 4. Item waived via owner `"discard"` on the exact head SHA -> excluded_waived.
+    let (id_waived, _br_waived, wt_waived) = mk("run", "waived");
+    let sid_waived = k.session(&id_waived, "idle");
+    fs::write(wt_waived.join("w.txt"), "w\n").unwrap();
+    g(&wt_waived, &["add", "."]);
+    g(&wt_waived, &["commit", "-q", "-m", "wip: discard"]);
+    let sess_waived = k.db().session(&sid_waived).unwrap().unwrap();
+    let check = crate::runtime::Check {
+        name: "unit".into(),
+        passed: true,
+        operated: false,
+        scope: None,
+    };
+    k.core
+        .tool_deliver(&sess_waived, "waived item", &[], &[check], &[])
+        .unwrap();
+    let card = k
+        .db()
+        .decisions_of_item(&id_waived)
+        .unwrap()
+        .into_iter()
+        .find(|d| {
+            d.status == steve_types::DecisionStatus::Open
+                && d.subject_type == steve_types::UNPUSHED_COMMITS
+        })
+        .expect("unpushed decision card");
+    k.core
+        .decision_command(
+            &owner,
+            &card.id,
+            Some(card.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "discard".into(),
+                text: "已废弃方案".into(),
+            },
+        )
+        .unwrap();
+    steve_runtime::testkit::eventually_blocking("discard closes waived item", || {
+        k.phase(&id_waived) == "closed"
+    });
+    assert_eq!(k.phase(&id_waived), "closed");
+
+    // 5. Active item with unpushed commit -> must NOT be in closed scan.
+    let (id_active, _br_active, wt_active) = mk("run", "active");
+    fs::write(wt_active.join("act.txt"), "act\n").unwrap();
+    g(&wt_active, &["add", "."]);
+    g(&wt_active, &["commit", "-q", "-m", "wip: still working"]);
+
+    let rep = k.core.closed_unsubmitted_report().unwrap();
+    assert_eq!(rep.scanned_items, 4, "{rep:?}");
+    assert_eq!(rep.excluded_landed, 1, "{rep:?}");
+    assert_eq!(rep.excluded_waived, 1, "{rep:?}");
+    assert_eq!(rep.entries.len(), 2, "{rep:?}");
+
+    let e_unpushed = rep
+        .entries
+        .iter()
+        .find(|e| e.item == id_unpushed)
+        .expect("unpushed entry");
+    assert_eq!(
+        e_unpushed.reason,
+        workspace::ClosedUnsubmittedReason::UnpushedBranch
+    );
+    assert_eq!(e_unpushed.branch.as_deref(), Some(br_unpushed.as_str()));
+    assert_eq!(e_unpushed.unpushed_commits, 1);
+
+    let e_dirty = rep
+        .entries
+        .iter()
+        .find(|e| e.item == id_dirty)
+        .expect("dirty entry");
+    assert_eq!(
+        e_dirty.reason,
+        workspace::ClosedUnsubmittedReason::DirtyWorktree
+    );
+    assert_eq!(e_dirty.dirty_untracked, 1);
+    assert!(rep.entries.iter().all(|e| e.item != id_active));
+}

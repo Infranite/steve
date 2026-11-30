@@ -84,3 +84,25 @@ test("every WfDecisionChoice in workflow_run.rs has a label in zh-CN and en", ()
     }
   }
 })
+
+test("every UnpushedCommitsChoice in item_delivery.rs has a label in zh-CN and en", () => {
+  const src = readFileSync(new URL("../../hub-rs/crates/steve-types/src/item_delivery.rs", import.meta.url), "utf8")
+  const block = /impl UnpushedCommitsChoice \{[\s\S]*?pub const fn as_str\(self\) -> &'static str \{([\s\S]*?)\n    \}/.exec(src)
+  assert.ok(block, "found UnpushedCommitsChoice::as_str")
+  const ids = [...block[1].matchAll(/Self::\w+\s*=>\s*"([^"]+)"/g)].map((m) => m[1])
+  assert.deepEqual(ids, ["open_pr", "discard"])
+  assert.deepEqual(WORDS_OPTIONS.unpushed_commits, ["discard"])
+  for (const id of ids) {
+    const key = optionKey("unpushed_commits", id)
+    assert.ok(key, `unpushed_commits option "${id}" is listed in decision-options.ts`)
+    for (const [lang, l] of [["zh-CN", zh], ["en", en]]) {
+      const s = label(l, key)
+      assert.equal(typeof s, "string", `${lang} ${key}`)
+      assert.ok(s.trim() && s !== id, `${lang} ${key} is words, not the id: ${s}`)
+      const decidedKey = `core:decided.unpushed_commits.${id}`
+      const decidedStr = label(l, decidedKey)
+      assert.equal(typeof decidedStr, "string", `${lang} ${decidedKey}`)
+      assert.ok(decidedStr.trim(), `${lang} ${decidedKey}`)
+    }
+  }
+})
