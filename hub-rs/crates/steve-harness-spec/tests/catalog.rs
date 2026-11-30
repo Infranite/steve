@@ -129,9 +129,16 @@ fn the_catalog_preserves_the_pre_extraction_registry() {
             entry["properties"]["nested_sandbox"] = json!(true);
         }
         // ST-241 enables native approval on Kimi Code (verified against Kimi CLI v2.8.1:
-        // `yolo` = Ask When Needed, `auto` = Never Ask).
+        // `yolo` = Ask When Needed, `auto` = Never Ask). ST-280 / ST-291 add its OAuth login
+        // directories so STEVE_PRINCIPAL_STATE=on precreates and links credentials/oauth across
+        // principal sessions.
         if id == "kimi-code" {
             entry["properties"]["native_approval"] = json!("ask_owner");
+            entry["properties"]["state"]["import"] =
+                json!(["config.toml", "tui.toml", "device_id", "region"]);
+            entry["properties"]["state"]["login"] = json!({
+                "dirs": ["credentials", "oauth"],
+            });
         }
         entry["env"]
             .as_array_mut()
@@ -248,7 +255,7 @@ fn every_builtin_catalog_key_is_known() {
             if let Some(login) = state.get("login") {
                 known_keys(
                     login,
-                    &["files", "renew", "store_env", "settings", "entries"],
+                    &["files", "dirs", "renew", "store_env", "settings", "entries"],
                     &format!("{id}.properties.state.login"),
                 );
             }
@@ -625,4 +632,25 @@ fn codex_declares_nested_sandbox_without_self_read_only() {
         codex.properties.native_approval(),
         Some(NativeApprovalFallback::AskOwner)
     );
+}
+
+#[test]
+fn kimi_login_declares_credential_and_oauth_dirs() {
+    let kimi = builtin("kimi-code").unwrap();
+    let login = &kimi.properties.state.as_ref().unwrap().login;
+    assert_eq!(login.dirs, vec!["credentials", "oauth"]);
+    assert!(login.files.is_empty());
+    assert_eq!(login.store_names(), vec!["credentials", "oauth"]);
+    assert!(login.subdirs_only());
+
+    for id in ["codex", "pi", "claude-code"] {
+        let other = &builtin(id)
+            .unwrap()
+            .properties
+            .state
+            .as_ref()
+            .unwrap()
+            .login;
+        assert!(!other.subdirs_only(), "{id} should not be subdirs_only");
+    }
 }

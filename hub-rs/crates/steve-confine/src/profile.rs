@@ -1,6 +1,6 @@
 //! One policy renderer for seatbelt, and one for bubblewrap. Differences between a regular
 //! run, a read-only run and a control-plane fragment are inputs, not separate implementations.
-use super::{BwrapPlan, LoginStore, Places};
+use super::{BwrapPlan, LoginStore, LoginStoreScope, Places};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -143,6 +143,12 @@ enum RootAccess<'a> {
     Writable,
     Places(&'a Places),
 }
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoginExposure {
+    #[default]
+    HideOthers,
+    ReadOnlyOthers,
+}
 #[derive(Default)]
 struct BwrapPolicy<'a> {
     root: RootAccess<'a>,
@@ -150,6 +156,7 @@ struct BwrapPolicy<'a> {
     readonly_runs: bool,
     hidden: &'a [PathBuf],
     login: Option<&'a LoginStore>,
+    login_exposure: LoginExposure,
     readable: &'a [PathBuf],
     writable: &'a [PathBuf],
     cwd: Option<&'a Path>,
@@ -197,9 +204,12 @@ fn render_bwrap(policy: BwrapPolicy<'_>, program: PathBuf, args: Vec<OsString>) 
             a.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
         }
     }
-    let _ = bwrap_hide_cli(&mut a, policy.hidden);
-    if let Some(login) = policy.login {
-        bwrap_login(&mut a, login);
+    let masked = bwrap_hide_cli(&mut a, policy.hidden);
+    if let Some(login) = policy.login
+        && (policy.login_exposure == LoginExposure::HideOthers
+            || !matches!(policy.root, RootAccess::Writable))
+    {
+        bwrap_login(&mut a, login, policy.login_exposure, &masked);
     }
     for path in policy.readable {
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
@@ -222,6 +232,7 @@ fn render_bwrap(policy: BwrapPolicy<'_>, program: PathBuf, args: Vec<OsString>) 
     a.extend(args);
     a
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn bwrap_run(
     plan: &BwrapPlan,
     writes: Option<&Places>,
@@ -230,6 +241,7 @@ pub(super) fn bwrap_run(
     writable: &[PathBuf],
     cwd: Option<&Path>,
     login: Option<&LoginStore>,
+    hide_cli_creds: bool,
     program: PathBuf,
     args: Vec<OsString>,
 ) -> Vec<OsString> {
@@ -244,6 +256,11 @@ pub(super) fn bwrap_run(
             writable,
             cwd,
             login,
+            login_exposure: if hide_cli_creds {
+                LoginExposure::HideOthers
+            } else {
+                LoginExposure::ReadOnlyOthers
+            },
             ..Default::default()
         },
         program,
@@ -515,34 +532,100 @@ pub(super) fn seatbelt_login(l: &LoginStore) -> String {
     s
 }
 
-/// Bubblewrap: the store's own directory (it renames into it), with everything in it but those
-/// names hidden again.
-pub(super) fn bwrap_login(a: &mut Vec<OsString>, l: &LoginStore) {
+/// Bubblewrap: opens the Node's sign-in store to a confined session.
+///
+/// For `SubdirsOnly` (such as Kimi Code's `credentials` and `oauth`), only the declared
+/// subdirectories are bound read-write; under `HideOthers`, the store root is masked with an
+/// empty `tmpfs` (if not already masked by `bwrap_hide_cli`) so siblings cannot be read, whereas
+/// under `ReadOnlyOthers`, the store root is bound read-only before opening those subdirectories.
+///
+/// For `DirectoryEntries` (such as Codex, Pi, and Claude Code), the store directory itself is
+/// bound read-write so locks and temporary rename siblings can be created, while every other
+/// entry inside it is masked (`HideOthers`) or bound read-only (`ReadOnlyOthers`).
+pub(super) fn bwrap_login(
+    a: &mut Vec<OsString>,
+    l: &LoginStore,
+    exposure: LoginExposure,
+    masked: &[PathBuf],
+) {
     let Ok(dir) = std::fs::canonicalize(&l.dir) else {
         return;
     };
     if !dir.is_dir() || l.names.is_empty() {
         return;
     }
+    if l.scope == LoginStoreScope::SubdirsOnly {
+        match exposure {
+            LoginExposure::HideOthers => {
+                if !masked.iter().any(|m| dir == *m || dir.starts_with(m)) {
+                    a.extend(["--tmpfs".into(), dir.clone().into()]);
+                }
+            }
+            LoginExposure::ReadOnlyOthers => {
+                a.extend(["--ro-bind".into(), dir.clone().into(), dir.clone().into()]);
+            }
+        }
+        for name in &l.names {
+            if name.contains(['*', '/']) {
+                continue;
+            }
+            let sub = dir.join(name);
+            let Ok(real) = std::fs::canonicalize(&sub) else {
+                continue;
+            };
+            if !real.is_dir() {
+                continue;
+            }
+            let mount_dst = match exposure {
+                LoginExposure::HideOthers => sub,
+                LoginExposure::ReadOnlyOthers => real.clone(),
+            };
+            a.extend(["--bind".into(), real.into(), mount_dst.into()]);
+        }
+        return;
+    }
+
     a.extend(["--bind".into(), dir.clone().into(), dir.clone().into()]);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
-    for e in entries.flatten() {
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    let mut seen_real = std::collections::HashSet::new();
+    for e in entries {
         if l.admits(&e.file_name().to_string_lossy()) {
             continue;
         }
-        // what a link in it leads to is hidden only when it is in the directory too
+        // what a link in it leads to is hidden/protected only when it is in the directory too
         let Ok(real) = std::fs::canonicalize(e.path()) else {
             continue;
         };
         if !real.starts_with(&dir) {
             continue;
         }
-        if real.is_dir() {
-            a.extend(["--tmpfs".into(), real.into()]);
-        } else if real.is_file() {
-            a.extend(["--ro-bind".into(), "/dev/null".into(), real.into()]);
+        if let Ok(rel) = real.strip_prefix(&dir)
+            && let Some(first) = rel.components().next()
+            && l.admits(&first.as_os_str().to_string_lossy())
+        {
+            continue;
+        }
+        if !seen_real.insert(real.clone()) {
+            continue;
+        }
+        let is_dir = real.is_dir();
+        if !is_dir && !real.is_file() {
+            continue;
+        }
+        match exposure {
+            LoginExposure::HideOthers if is_dir => {
+                a.extend(["--tmpfs".into(), real.into()]);
+            }
+            LoginExposure::HideOthers => {
+                a.extend(["--ro-bind".into(), "/dev/null".into(), real.into()]);
+            }
+            LoginExposure::ReadOnlyOthers => {
+                a.extend(["--ro-bind".into(), real.clone().into(), real.into()]);
+            }
         }
     }
 }

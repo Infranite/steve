@@ -49,6 +49,7 @@ fn try_backend(backend: &Backend, full: bool) -> Result<(), String> {
                 &[],
                 None,
                 None,
+                false,
                 "/usr/bin/true".into(),
                 vec![],
             );

@@ -2623,7 +2623,12 @@ fn node_login_store(
         Some((_, _, dir)) => dir,
         None => sd.owner_source(&inner.cfg.acp.user_home)?,
     };
-    Some(crate::confine::LoginStore { dir, names })
+    let scope = if sd.login.subdirs_only() {
+        crate::confine::LoginStoreScope::SubdirsOnly
+    } else {
+        crate::confine::LoginStoreScope::DirectoryEntries
+    };
+    Some(crate::confine::LoginStore { dir, names, scope })
 }
 
 /// The environment a session's harness gets over the Node's: the principal's own variables
@@ -3264,6 +3269,71 @@ mod state_import_tests {
         assert_eq!(owner_state_root(&sd, home), Some(home.join(".gemini")));
         sd.extra_dirs.clear();
         assert_eq!(owner_state_root(&sd, home), Some(home.join(".gemini")));
+    }
+
+    #[test]
+    fn node_login_store_sets_subdirs_only_for_kimi_and_directory_entries_for_codex() {
+        use crate::{LocalNode, NodeConfig, PolicyCeiling, Storage};
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = LocalNode::open(NodeConfig {
+            node: NodeId::new("hub").unwrap(),
+            home: dir.path().join("node"),
+            acp: steve_acp::AcpConfig {
+                declared: Default::default(),
+                adapters: Default::default(),
+                node: "node".into(),
+                claude_executable: "claude".into(),
+                claude_config_dir: None,
+                steve_home: dir.path().join("steve"),
+                codex_home: dir.path().join("codex"),
+                user_home: dir.path().to_path_buf(),
+                version: "test".into(),
+            },
+            roots: vec![],
+            capacity: Capacity {
+                sessions: 1,
+                jobs: 0,
+                execs: 0,
+            },
+            storage: Storage::default(),
+            ceiling: PolicyCeiling::unlimited(),
+        })
+        .unwrap();
+
+        let expected_dir = |var: &str, default_rel: &str| {
+            std::env::var_os(var)
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| dir.path().join(default_rel))
+        };
+
+        let kimi_sd = steve_harness_spec::builtin("kimi-code")
+            .unwrap()
+            .properties
+            .state
+            .clone()
+            .unwrap();
+        let kimi_store = node_login_store(&node.0, "kimi-code", &kimi_sd).unwrap();
+        assert_eq!(kimi_store.dir, expected_dir("KIMI_CODE_HOME", ".kimi-code"));
+        assert_eq!(kimi_store.names, vec!["credentials", "oauth"]);
+        assert_eq!(
+            kimi_store.scope,
+            crate::confine::LoginStoreScope::SubdirsOnly
+        );
+
+        let codex_sd = steve_harness_spec::builtin("codex")
+            .unwrap()
+            .properties
+            .state
+            .clone()
+            .unwrap();
+        let codex_store = node_login_store(&node.0, "codex", &codex_sd).unwrap();
+        assert_eq!(codex_store.dir, expected_dir("CODEX_HOME", ".codex"));
+        assert_eq!(
+            codex_store.scope,
+            crate::confine::LoginStoreScope::DirectoryEntries
+        );
     }
 }
 

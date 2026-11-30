@@ -452,6 +452,7 @@ const RUN_SANDBOX_INTERNALS: &[&str] = &[
     "bwrap_readonly_standalone",
     "Places",
     "LoginStore",
+    "LoginStoreScope",
 ];
 
 fn hub_run_sandbox_internals(sources: &[Source]) -> Vec<Site> {
