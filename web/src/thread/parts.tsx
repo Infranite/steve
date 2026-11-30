@@ -463,7 +463,10 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
     }
   }
 
-  if (allOffers.length === 1) {
+  const activeRound = offers.find((o) => o.round)?.round
+  const roundAllOffers = activeRound ? allOffers.filter((o) => o.round === activeRound) : allOffers
+
+  if (roundAllOffers.length === 1 && offers.length === 1) {
     const o = offers[0]
     if (o.folded && !unfolded) {
       return (
@@ -537,14 +540,17 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
   }
 
   const openIds = new Set(offers.map((o) => o.id))
-  const allById = new Map(allOffers.map((o) => [o.id, o]))
-  const indexById = new Map(allOffers.map((o, idx) => [o.id, idx]))
+  const allById = new Map([
+    ...allOffers.map((o) => [o.id, o] as const),
+    ...roundAllOffers.map((o) => [o.id, o] as const),
+  ])
+  const indexById = new Map(roundAllOffers.map((o, idx) => [o.id, idx]))
   const unmappedError = placementError && (!placementError.offerId || !openIds.has(placementError.offerId))
 
   const renderIndependentBatch = (withOfferAttr: boolean) => {
     if (!independent.length) return null
-    const heading = independent.length < allOffers.length
-      ? t("thread:offer.batchHeadingRemaining", { open: independent.length, total: allOffers.length })
+    const heading = independent.length < roundAllOffers.length
+      ? t("thread:offer.batchHeadingRemaining", { open: independent.length, total: roundAllOffers.length })
       : m.card
         ? t("thread:offer.deliveryBatchHeading", { count: independent.length })
         : t("thread:offer.batchHeading", { count: independent.length })
@@ -667,8 +673,9 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
   return (
     <div className="mt-3 flex min-w-0 flex-col gap-2.5 anim-in" data-offer={m.id}>
       {groups.map(({ key: groupKey, offers: groupOffers }) => {
+        const groupStateKey = `${activeRound ?? ""}:${groupKey}`
         const defaultOpt = groupOffers.find((o) => o.recommended) ?? groupOffers[0]
-        const selected = groupOffers.find((o) => o.id === selectedByGroup[groupKey]) ?? defaultOpt
+        const selected = groupOffers.find((o) => o.id === selectedByGroup[groupStateKey]) ?? defaultOpt
         const groupIds = new Set(groupOffers.map((o) => o.id))
         const sd = draftOf(selected)
         const smeta = botMetaForOffer(selected, sd.bot, enabledBots, t)
@@ -717,7 +724,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
                     data-offer-option={o.id}
                     onClick={() => {
                       setPlacementError(undefined)
-                      setSelectedByGroup((prev) => ({ ...prev, [groupKey]: o.id }))
+                      setSelectedByGroup((prev) => ({ ...prev, [groupStateKey]: o.id }))
                     }}
                     className={cn(
                       "flex w-full min-w-0 items-start gap-2.5 rounded-lg border p-2.5 text-left transition-colors",

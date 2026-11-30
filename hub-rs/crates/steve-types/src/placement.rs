@@ -335,6 +335,11 @@ pub struct ThreadOffer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub folded: Option<bool>,
+    /// Delivery round identifier (`{item_id}:{cycle}:{delivery_revision}`) isolating
+    /// offers across multiple deliveries that reuse the same flow-back host message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
+    pub round: Option<String>,
 }
 
 /// Summary of an authorized execution Node and its current load for dispatch pickers.

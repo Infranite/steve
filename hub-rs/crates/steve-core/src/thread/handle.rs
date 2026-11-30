@@ -3,7 +3,9 @@
 
 use super::decide::{self, DecideCtx};
 use super::handoff;
-use super::offer::{OfferAction, OfferBatchItem, OfferOverride, ThreadItem, confirms};
+use super::offer::{
+    OfferAction, OfferActionSource, OfferBatchItem, OfferOverride, ThreadItem, confirms,
+};
 use super::research::SYSTEM;
 use super::{AT, Conv, SayTo, Steps, Stop, lock, route_step};
 use crate::Core;
@@ -733,9 +735,14 @@ impl Core {
         {
             let open_offers = super::offer::open_offers_of(&offer_msg.meta);
             if open_offers.len() > 1 {
-                let first_group = open_offers.first().and_then(|o| o.group.as_deref());
-                let all_same_group = first_group.is_some_and(|g| {
-                    !g.is_empty() && open_offers.iter().all(|o| o.group.as_deref() == Some(g))
+                let first_group = open_offers
+                    .first()
+                    .and_then(|o| o.group.as_deref().map(|g| (o.round.as_deref(), g)));
+                let all_same_group = first_group.is_some_and(|(round, g)| {
+                    !g.is_empty()
+                        && open_offers
+                            .iter()
+                            .all(|o| o.round.as_deref() == round && o.group.as_deref() == Some(g))
                 });
                 let (reply_text, meta) = if all_same_group {
                     let options: Vec<String> = open_offers
@@ -803,8 +810,26 @@ impl Core {
                 },
                 conv.start,
                 user,
-                "chat",
+                OfferActionSource::Chat,
             )?;
+            if h.already && h.item.is_none() && h.items.is_empty() {
+                let confirm_info = RouteInfo {
+                    kind: "answer".into(),
+                    model_kind: "answer".into(),
+                    guard: Some("offer".into()),
+                    confidence: Some(1.0),
+                    ..Default::default()
+                };
+                self.commit_offer_already_closed(
+                    task,
+                    lease,
+                    &offer_msg.id,
+                    &confirm_info,
+                    steps,
+                    t0,
+                )?;
+                return Ok(());
+            }
             let (outcome, dispatch) = match h.dispatch_ref_id.as_deref() {
                 Some(id) => ("handed_off", ReceiptDispatch::Dispatched(id)),
                 None => ("answered", ReceiptDispatch::NoDispatch),
@@ -1679,6 +1704,40 @@ impl Core {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn commit_offer_already_closed(
+        &self,
+        task: &ThreadTask,
+        lease: &str,
+        offer_msg_id: &str,
+        info: &RouteInfo,
+        steps: &Mutex<Steps>,
+        t0: i64,
+    ) -> Result<()> {
+        let closed_text = steve_i18n::t!("core.thread.offer_already_closed");
+        let meta = json!({
+            "origin": task.origin_message_id,
+            "reply_to": offer_msg_id,
+            "steps": lock(steps).json(now() - t0),
+        });
+        self.commit_simple(
+            task,
+            lease,
+            false,
+            "answered",
+            Some(&closed_text),
+            None,
+            meta,
+            info,
+            None,
+            None,
+            ReceiptDispatch::NoDispatch,
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute_offer_reply(
         &self,
         task: &ThreadTask,
@@ -1731,7 +1790,7 @@ impl Core {
                     },
                     conv.start,
                     user,
-                    "chat",
+                    OfferActionSource::Chat,
                 ) {
                     Ok(_) => {
                         let text = reply_hint()
@@ -1810,9 +1869,19 @@ impl Core {
                     action,
                     conv.start,
                     user,
-                    "chat",
+                    OfferActionSource::Chat,
                 ) {
                     Ok(h) => {
+                        if h.already && h.item.is_none() && h.items.is_empty() {
+                            return self.commit_offer_already_closed(
+                                task,
+                                lease,
+                                &offer_msg.id,
+                                info,
+                                steps,
+                                t0,
+                            );
+                        }
                         let (outcome, dispatch) = match h.dispatch_ref_id.as_deref() {
                             Some(id) => ("handed_off", ReceiptDispatch::Dispatched(id)),
                             None => ("answered", ReceiptDispatch::NoDispatch),

@@ -1058,6 +1058,14 @@ pub const MAX_OFFER_GROUP_CHARS: usize = 32;
 pub const MAX_OFFER_RATIONALE_CHARS: usize = 240;
 /// Time limit for extracting follow-up OFFERs from an item delivery flow-back.
 pub const DELIVERY_OFFER_TIMEOUT: Duration = Duration::from_secs(45);
+/// Bounded prefix of an item's goal passed to follow-up OFFER extraction so prompt budget stays dominated by the delivery itself.
+const MAX_DELIVERY_OFFER_GOAL_CHARS: usize = 1500;
+/// Bounded prefix of a delivery summary passed to follow-up OFFER extraction to keep fast-turn latency and context bounded.
+const MAX_DELIVERY_OFFER_SUMMARY_CHARS: usize = 6000;
+/// Maximum number of delivered output descriptors included in the follow-up OFFER extraction prompt.
+const MAX_DELIVERY_OFFER_OUTPUTS: usize = 12;
+/// Maximum number of delivery check descriptors included in the follow-up OFFER extraction prompt.
+const MAX_DELIVERY_OFFER_CHECKS: usize = 12;
 /// Maximum number of decomposed OFFER cards accepted in a single Steve reply.
 pub const MAX_OFFERS_PER_REPLY: usize = 12;
 /// Upper bound on raw parsed OFFER entries preserved so `offers_meta` can warn on >12 truncation and dependencies beyond the cap.
@@ -2044,8 +2052,14 @@ pub fn delivery_offers_prompt(input: &DeliveryOfferInput<'_>) -> String {
             input.item_id,
             input.item_title.trim()
         ),
-        format!("Original goal: {}", js_head(input.item_goal.trim(), 1500)),
-        format!("Delivery summary:\n{}", js_head(input.summary.trim(), 6000)),
+        format!(
+            "Original goal: {}",
+            js_head(input.item_goal.trim(), MAX_DELIVERY_OFFER_GOAL_CHARS)
+        ),
+        format!(
+            "Delivery summary:\n{}",
+            js_head(input.summary.trim(), MAX_DELIVERY_OFFER_SUMMARY_CHARS)
+        ),
     ];
     if let Some(project) = input.project.filter(|p| !p.trim().is_empty()) {
         lines.push(format!("Item project: {project}"));
@@ -2054,7 +2068,7 @@ pub fn delivery_offers_prompt(input: &DeliveryOfferInput<'_>) -> String {
         let out_lines: Vec<String> = input
             .outputs
             .iter()
-            .take(12)
+            .take(MAX_DELIVERY_OFFER_OUTPUTS)
             .map(|o| {
                 let loc = o
                     .location
@@ -2075,7 +2089,7 @@ pub fn delivery_offers_prompt(input: &DeliveryOfferInput<'_>) -> String {
         let chk_lines: Vec<String> = input
             .checks
             .iter()
-            .take(12)
+            .take(MAX_DELIVERY_OFFER_CHECKS)
             .map(|c| {
                 format!(
                     "  - {} (passed={}, scope={}, operated={})",
@@ -3081,6 +3095,7 @@ mod tests {
                         state: steve_types::OfferState::Open,
                         item: None,
                         folded: None,
+                        round: None,
                     }],
                 });
                 let parsed = parse_route(
@@ -3143,6 +3158,7 @@ mod tests {
             state: steve_types::OfferState::Open,
             item: None,
             folded: None,
+            round: None,
         };
         c.active_offers = Some(ActiveOfferContext {
             message_id: "m_1".into(),

@@ -92,6 +92,55 @@ pub enum OfferAction {
     },
 }
 
+/// Minimum number of options needed to form a mutually exclusive OFFER group; singleton groups collapse into ordinary independent offers.
+const MIN_EXCLUSIVE_GROUP_OPTIONS: usize = 2;
+/// Maximum delivery summary characters embedded in an item opening so recent chat turns stay within the 6000-char opening budget.
+const MAX_OPENING_DELIVERY_SUMMARY_CHARS: usize = 2000;
+/// Lookback window (24 hours in ms) during which an un-acted offer card remains eligible for natural-language confirmation/routing.
+const ACTIVE_OFFER_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Surface from which the user started an OFFER (card UI click vs. conversational chat reply).
+#[derive(Clone, Copy)]
+pub(crate) enum OfferActionSource {
+    Card,
+    Chat,
+}
+
+impl OfferActionSource {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Card => "card",
+            Self::Chat => "chat",
+        }
+    }
+}
+
+/// Exclusive group key scoped by `(delivery_round, group)` so rework re-deliveries never collide with prior rounds.
+type ExclusiveGroupKey = (Option<String>, String);
+
+fn exclusive_group_key(offer: &ThreadOffer) -> Option<ExclusiveGroupKey> {
+    offer
+        .group
+        .as_ref()
+        .map(|g| (offer.round.clone(), g.clone()))
+}
+
+fn active_round_offers<'a>(
+    offers: &'a [ThreadOffer],
+    meta: &serde_json::Map<String, Value>,
+) -> Vec<&'a ThreadOffer> {
+    if let Some(round) = meta.get("delivery_offer_key").and_then(Value::as_str) {
+        let scoped: Vec<&ThreadOffer> = offers
+            .iter()
+            .filter(|o| o.round.as_deref() == Some(round))
+            .collect();
+        if !scoped.is_empty() {
+            return scoped;
+        }
+    }
+    offers.iter().collect()
+}
+
 /// Parse typed [`ThreadOffer`] entries from a message's `meta.offers` array.
 pub(crate) fn parse_offers(meta: &Value) -> Vec<ThreadOffer> {
     meta.get("offers")
@@ -491,7 +540,9 @@ impl Core {
         for (idx, o) in capped.iter().enumerate() {
             let group = raw_groups[idx]
                 .as_ref()
-                .filter(|g| group_counts.get(*g).copied().unwrap_or(0) >= 2)
+                .filter(|g| {
+                    group_counts.get(*g).copied().unwrap_or(0) >= MIN_EXCLUSIVE_GROUP_OPTIONS
+                })
                 .cloned();
             let recommended = if let Some(ref g) = group {
                 o.recommended && recommended_seen.insert(g.clone())
@@ -661,6 +712,7 @@ impl Core {
                 state: OfferState::Open,
                 item: None,
                 folded: None,
+                round: None,
             });
         }
         Ok(serde_json::to_value(out)?)
@@ -776,7 +828,10 @@ impl Core {
                 .map(str::trim)
                 .filter(|d| !d.is_empty() && !m.text.contains(*d))
             {
-                s.push_str(&format!("\n    交付摘要：{}", js_head(delivery, 2000)));
+                s.push_str(&format!(
+                    "\n    交付摘要：{}",
+                    js_head(delivery, MAX_OPENING_DELIVERY_SUMMARY_CHARS)
+                ));
             }
             s
         };
@@ -1157,7 +1212,7 @@ impl Core {
         start: bool,
         by: Option<&str>,
     ) -> Result<Handled> {
-        self.offer_action_as_with_source(ws, msg_id, action, start, by, "click")
+        self.offer_action_as_with_source(ws, msg_id, action, start, by, OfferActionSource::Card)
     }
 
     pub(crate) fn offer_action_as_with_source(
@@ -1167,7 +1222,7 @@ impl Core {
         action: OfferAction,
         start: bool,
         by: Option<&str>,
-        source: &'static str,
+        source: OfferActionSource,
     ) -> Result<Handled> {
         let _one = lock(&self.0.thread.acting);
         let m = self
@@ -1228,8 +1283,13 @@ impl Core {
             }
             if !changed {
                 record_offer_action("already", "auto");
-                let existing_ids: Vec<&str> = offers
-                    .iter()
+                let scope: Vec<&ThreadOffer> = if offer_ids.is_empty() {
+                    active_round_offers(&offers, &meta)
+                } else {
+                    offers.iter().collect()
+                };
+                let existing_ids: Vec<&str> = scope
+                    .into_iter()
                     .filter(|o| target_ids.contains(&o.id) && o.state == OfferState::Taken)
                     .filter_map(|o| o.item.as_deref())
                     .collect();
@@ -1300,8 +1360,8 @@ impl Core {
                     ));
                 }
                 if open_ids.is_empty() {
-                    offers
-                        .iter()
+                    active_round_offers(&offers, &meta)
+                        .into_iter()
                         .map(|o| (o.id.clone(), overrides.clone()))
                         .collect()
                 } else {
@@ -1313,10 +1373,10 @@ impl Core {
             }
             OfferAction::TakeAll { items } => {
                 if items.is_empty() {
-                    let mut open_groups: HashMap<&str, usize> = HashMap::new();
+                    let mut open_groups: HashMap<ExclusiveGroupKey, usize> = HashMap::new();
                     for o in offers.iter().filter(|o| o.state == OfferState::Open) {
-                        if let Some(g) = o.group.as_deref() {
-                            *open_groups.entry(g).or_insert(0) += 1;
+                        if let Some(gk) = exclusive_group_key(o) {
+                            *open_groups.entry(gk).or_insert(0) += 1;
                         }
                     }
                     if open_groups.values().any(|&cnt| cnt > 1) {
@@ -1331,8 +1391,8 @@ impl Core {
                         .map(|o| o.id.clone())
                         .collect();
                     if open_ids.is_empty() {
-                        offers
-                            .iter()
+                        active_round_offers(&offers, &meta)
+                            .into_iter()
                             .map(|o| (o.id.clone(), OfferOverride::default()))
                             .collect()
                     } else {
@@ -1361,30 +1421,28 @@ impl Core {
             OfferAction::Dismiss { .. } => unreachable!(),
         };
 
-        let taken_groups: HashMap<String, String> = offers
+        let taken_groups: HashMap<ExclusiveGroupKey, String> = offers
             .iter()
             .filter(|o| o.state == OfferState::Taken)
             .filter_map(|o| {
-                o.group
-                    .as_ref()
-                    .and_then(|g| o.item.as_ref().map(|it| (g.clone(), it.clone())))
+                exclusive_group_key(o).and_then(|gk| o.item.as_ref().map(|it| (gk, it.clone())))
             })
             .collect();
         let requested_id_set: BTreeSet<String> =
             requested_pairs.iter().map(|(id, _)| id.clone()).collect();
         let mut overrides_by_id: HashMap<String, OfferOverride> = HashMap::new();
         let mut open_targets: Vec<String> = Vec::new();
-        let mut targeted_groups: BTreeSet<String> = BTreeSet::new();
+        let mut targeted_groups: BTreeSet<ExclusiveGroupKey> = BTreeSet::new();
         for (id, ov) in requested_pairs {
             if let Some(o) = offers
                 .iter()
                 .find(|o| o.id == id && o.state == OfferState::Open)
             {
-                if let Some(ref g) = o.group {
-                    if taken_groups.contains_key(g) {
+                if let Some(gk) = exclusive_group_key(o) {
+                    if taken_groups.contains_key(&gk) {
                         continue;
                     }
-                    if !targeted_groups.insert(g.clone()) {
+                    if !targeted_groups.insert(gk) {
                         return Err(CoreError::Status(
                             400,
                             steve_i18n::t!("core.thread.offer_exclusive_conflict"),
@@ -1405,8 +1463,8 @@ impl Core {
                 .collect();
             for o in offers.iter().filter(|o| requested_id_set.contains(&o.id)) {
                 if o.state != OfferState::Taken
-                    && let Some(ref g) = o.group
-                    && let Some(item_id) = taken_groups.get(g)
+                    && let Some(gk) = exclusive_group_key(o)
+                    && let Some(item_id) = taken_groups.get(&gk)
                     && !taken_ids.contains(&item_id.as_str())
                 {
                     taken_ids.push(item_id.as_str());
@@ -1666,9 +1724,12 @@ impl Core {
             }
             // Single offers use the default origin slot (`""`) so stale duplicate offer
             // messages for the same origin cannot create a second item; multi-offer batches and
-            // flow-back hosted offers shard by `(msg_id, offer_id)` so rerouting or parent items stay isolated.
+            // flow-back hosted offers shard by `(msg_id, round, offer_id)` so rerouting,
+            // parent items, and multiple delivery rounds stay isolated.
             let slot = if offers.len() == 1 && !is_flowback_host {
                 String::new()
+            } else if let Some(ref round) = offers[plan.offer_idx].round {
+                format!("offer:{msg_id}:{round}:{}", plan.offer_id)
             } else {
                 format!("offer:{msg_id}:{}", plan.offer_id)
             };
@@ -1744,19 +1805,22 @@ impl Core {
             target.reason = initial.as_ref().map(|p| p.explanation.reason);
             target.why = initial.as_ref().and_then(|p| p.explanation.why.clone());
             target.rejected = None;
-            let chosen_group = target.group.clone();
+            let chosen_group_key = exclusive_group_key(target);
             let chosen_id = target.id.clone();
-            if let Some(ref group_id) = chosen_group {
+            if let Some(ref group_key) = chosen_group_key {
                 for sib in &mut offers {
-                    if sib.group.as_deref() == Some(group_id.as_str())
+                    if exclusive_group_key(sib).as_ref() == Some(group_key)
                         && sib.id != chosen_id
                         && sib.state == OfferState::Open
                     {
                         sib.state = OfferState::Dismissed;
                     }
                 }
-                metrics::counter!("steve_offer_exclusive_pick_total", "source" => source)
-                    .increment(1);
+                metrics::counter!(
+                    "steve_offer_exclusive_pick_total",
+                    "source" => source.as_str()
+                )
+                .increment(1);
             }
 
             meta.insert("offers".into(), serde_json::to_value(&offers)?);
@@ -1864,7 +1928,7 @@ impl Core {
         else {
             return Ok(None);
         };
-        let cutoff = 24 * 3600 * 1000;
+        let cutoff = ACTIVE_OFFER_WINDOW_MS;
         if has_open_offers(&latest.meta) && now() - Self::offer_effective_at(latest) < cutoff {
             return Ok(Some(latest.clone()));
         }
@@ -1895,7 +1959,7 @@ impl Core {
         }
         let all = self.conv_messages(ws, &space)?;
         let at = all.iter().position(|m| m.id == before).unwrap_or(all.len());
-        let cutoff = 24 * 3600 * 1000;
+        let cutoff = ACTIVE_OFFER_WINDOW_MS;
         Ok(all[..at]
             .iter()
             .filter(|m| {

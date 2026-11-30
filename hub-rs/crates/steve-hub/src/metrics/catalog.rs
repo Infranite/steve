@@ -135,7 +135,7 @@ pub(super) fn describe() {
     describe_counter!(
         "steve_delivery_offer_total",
         Count,
-        "Delivery flow-back follow-up OFFER extraction outcomes. Label: outcome (generated, empty, skipped, duplicate, stale, already, failed)."
+        "Delivery flow-back follow-up OFFER extraction outcomes. Label: outcome (generated, empty, duplicate, stale, already, failed)."
     );
     describe_histogram!(
         "steve_delivery_offer_duration_seconds",

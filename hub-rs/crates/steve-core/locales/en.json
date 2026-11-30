@@ -13,6 +13,7 @@
   "core.thread.offer_confirm_exclusive": "There are multiple alternative plans here — which one should we implement?",
   "core.thread.offer_option_recommended": "%{title} (Recommended)",
   "core.thread.offer_dismissed_reply": "Okay, dismissed.",
+  "core.thread.offer_already_closed": "This proposal was already dismissed, so no new item was created.",
   "core.thread.offer_dep_missing": "Prerequisite item %{dep} does not exist or does not belong to this workspace.",
   "core.thread.delivered_no_chat": "%{ids} already delivered and awaiting acceptance, so this batch cannot switch back to inline reply; accept it first or reroute individual undelivered items.",
   "core.thread.offer_blocked": "Proposal \"%{title}\" cannot be dispatched: %{reason}",

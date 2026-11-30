@@ -4254,3 +4254,457 @@ async fn delivery_review_issues_and_merged_pr_and_group_normalization() {
         OfferState::Taken
     );
 }
+
+#[tokio::test]
+async fn delivery_rework_isolates_same_group_offers_and_rewrites_colliding_dep_ids() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use steve_types::{OfferState, ThreadOffer};
+
+    let k = Kit::new();
+    k.manual_acceptance();
+    let round_counter = Arc::new(AtomicUsize::new(0));
+    let round_counter_cb = round_counter.clone();
+    k.gw.set(move |p, _| {
+        if p.starts_with("You are the router") {
+            return Ok(json!({
+                "kind": "item",
+                "confidence": 0.95,
+                "signals": ["explicit", "deliverable"],
+                "title": "设计接入方案",
+                "goal": "调研并给出可切换的接入方案",
+                "project": null
+            })
+            .to_string());
+        }
+        if p.contains("follow-up work into \"offers\"") {
+            let n = round_counter_cb.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return Ok(json!({
+                    "offers": [
+                        {
+                            "key": "A",
+                            "title": "方案 A",
+                            "goal": "第一轮方案 A",
+                            "group": "plan",
+                            "recommended": true,
+                            "rationale": "第一轮推荐",
+                            "bot": "dev",
+                            "project": null
+                        },
+                        {
+                            "key": "B",
+                            "title": "方案 B",
+                            "goal": "第一轮方案 B",
+                            "group": "plan",
+                            "recommended": false,
+                            "rationale": "第一轮备选",
+                            "bot": "dev",
+                            "project": null
+                        }
+                    ]
+                })
+                .to_string());
+            }
+            return Ok(json!({
+                "offers": [
+                    {
+                        "key": "X",
+                        "title": "方案 X",
+                        "goal": "第二轮方案 X",
+                        "group": "plan",
+                        "recommended": true,
+                        "rationale": "第二轮推荐",
+                        "bot": "dev",
+                        "project": null
+                    },
+                    {
+                        "key": "Y",
+                        "title": "方案 Y",
+                        "goal": "第二轮方案 Y",
+                        "group": "plan",
+                        "recommended": false,
+                        "rationale": "第二轮备选",
+                        "bot": "dev",
+                        "project": null
+                    },
+                    {
+                        "key": "A",
+                        "title": "第二轮前置任务",
+                        "goal": "实现第二轮前置任务",
+                        "bot": "dev",
+                        "project": null
+                    },
+                    {
+                        "key": "C",
+                        "title": "第二轮后续任务",
+                        "goal": "依赖第二轮前置任务",
+                        "deps": ["A"],
+                        "bot": "dev",
+                        "project": null
+                    }
+                ]
+            })
+            .to_string());
+        }
+        Err(msg("unexpected prompt"))
+    });
+
+    // 1. Deliver rev-1 with exclusive group "plan" (A, B) and take A -> item_r1.
+    k.core.say(WS, "帮忙调研接入方案", &[]).unwrap();
+    let ms1 = settle(&k, 2).await;
+    let host_id = ms1[1].id.clone();
+    let item_id = ms1[1].item_id.clone().expect("parent item");
+    let s1 = k.db().sessions_of_item(&item_id).unwrap().pop().unwrap();
+    k.core
+        .tool_deliver(&s1, "第一轮对比方案 A 与方案 B。", &[], &[], &[])
+        .unwrap();
+    k.rt.end_turn(&k.core, &s1.id, "end_turn", None);
+
+    let key1 = format!("{item_id}:1:1");
+    steve_runtime::testkit::eventually("rev-1 delivery offers attached", || async {
+        k.db()
+            .message(&host_id)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.meta["delivery_offer_key"] == json!(key1))
+    })
+    .await;
+
+    let taken_a = k
+        .core
+        .offer_action(
+            WS,
+            &host_id,
+            crate::thread::OfferAction::TakeOne {
+                offer_id: Some("A".into()),
+                overrides: Default::default(),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(!taken_a.already);
+    let item_r1 = taken_a.item.expect("rev-1 item A").id;
+
+    // 2. Request rework on the parent item and deliver rev-2 reusing the same host message.
+    let host_r1 = k.db().message(&host_id).unwrap().unwrap();
+    let dec1 = host_r1.meta["card"]["decision"]
+        .as_str()
+        .expect("rev-1 accept decision")
+        .to_string();
+    k.core
+        .resolve(&dec1, "rework", "补充方案 X/Y", "me")
+        .unwrap();
+
+    steve_runtime::testkit::eventually("rework starts second session or resumes", || async {
+        k.db()
+            .sessions_of_item(&item_id)
+            .unwrap_or_default()
+            .into_iter()
+            .any(|s| s.status != "ended")
+    })
+    .await;
+    let s2 = k
+        .db()
+        .sessions_of_item(&item_id)
+        .unwrap()
+        .into_iter()
+        .rfind(|s| s.status != "ended")
+        .expect("active rework session");
+    k.core
+        .tool_deliver(
+            &s2,
+            "第二轮补充方案 X 与方案 Y，并新增前置/后续任务。",
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+    k.rt.end_turn(&k.core, &s2.id, "end_turn", None);
+
+    let key2 = format!("{item_id}:1:2");
+    steve_runtime::testkit::eventually("rev-2 delivery offers attached to same host", || async {
+        k.db()
+            .message(&host_id)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.meta["delivery_offer_key"] == json!(key2))
+    })
+    .await;
+
+    let host_r2 = k.db().message(&host_id).unwrap().unwrap();
+    let offers_r2: Vec<ThreadOffer> =
+        serde_json::from_value(host_r2.meta["offers"].clone()).unwrap();
+    let offer_a_r1 = offers_r2
+        .iter()
+        .find(|o| o.id == "A")
+        .expect("rev-1 offer A");
+    assert_eq!(offer_a_r1.round.as_deref(), Some(key1.as_str()));
+    assert_eq!(
+        offers_r2
+            .iter()
+            .find(|o| o.id == "X")
+            .and_then(|o| o.round.as_deref()),
+        Some(key2.as_str())
+    );
+    assert_eq!(
+        offers_r2
+            .iter()
+            .find(|o| o.id == "Y")
+            .and_then(|o| o.round.as_deref()),
+        Some(key2.as_str())
+    );
+    let offer_a_r2 = offers_r2
+        .iter()
+        .find(|o| o.id == "A-r2-1")
+        .expect("colliding rev-2 offer A must be renamed to A-r2-1");
+    assert_eq!(offer_a_r2.state, OfferState::Open);
+    assert_eq!(offer_a_r2.round.as_deref(), Some(key2.as_str()));
+    let offer_c_r2 = offers_r2
+        .iter()
+        .find(|o| o.id == "C")
+        .expect("rev-2 offer C");
+    assert_eq!(offer_c_r2.round.as_deref(), Some(key2.as_str()));
+    assert_eq!(
+        offer_c_r2.deps,
+        vec!["A-r2-1".to_string()],
+        "colliding offer rename must rewrite sibling deps in the same batch: {offers_r2:?}"
+    );
+
+    // 3. Picking rev-2 exclusive plan X (same group: "plan" as rev-1 A) must create a brand-new item!
+    let taken_x = k
+        .core
+        .offer_action(
+            WS,
+            &host_id,
+            crate::thread::OfferAction::TakeOne {
+                offer_id: Some("X".into()),
+                overrides: Default::default(),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(
+        !taken_x.already,
+        "rev-2 exclusive group `plan` must not be locked out by rev-1 taken `plan`: {taken_x:?}"
+    );
+    let item_r2 = taken_x.item.expect("rev-2 item X").id;
+    assert_ne!(item_r2, item_r1);
+
+    let after_x: Vec<ThreadOffer> =
+        serde_json::from_value(k.db().message(&host_id).unwrap().unwrap().meta["offers"].clone())
+            .unwrap();
+    assert_eq!(
+        after_x.iter().find(|o| o.id == "A").unwrap().state,
+        OfferState::Taken
+    );
+    assert_eq!(
+        after_x
+            .iter()
+            .find(|o| o.id == "A")
+            .unwrap()
+            .item
+            .as_deref(),
+        Some(item_r1.as_str())
+    );
+    assert_eq!(
+        after_x.iter().find(|o| o.id == "X").unwrap().state,
+        OfferState::Taken
+    );
+    assert_eq!(
+        after_x
+            .iter()
+            .find(|o| o.id == "X")
+            .unwrap()
+            .item
+            .as_deref(),
+        Some(item_r2.as_str())
+    );
+    assert_eq!(
+        after_x.iter().find(|o| o.id == "Y").unwrap().state,
+        OfferState::Dismissed
+    );
+
+    // Retrying dismissed rev-2 sibling Y points to item_r2 (not rev-1 item_r1).
+    let retry_y = k
+        .core
+        .offer_action(
+            WS,
+            &host_id,
+            crate::thread::OfferAction::TakeOne {
+                offer_id: Some("Y".into()),
+                overrides: Default::default(),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(retry_y.already);
+    assert_eq!(
+        retry_y.item.as_ref().map(|i| i.id.as_str()),
+        Some(item_r2.as_str())
+    );
+
+    // 4. Taking A-r2-1 + C creates two new items where C depends on A-r2-1's new item (not item_r1).
+    let taken_ac = k
+        .core
+        .offer_action(
+            WS,
+            &host_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "A-r2-1".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "C".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+    assert!(!taken_ac.already);
+    assert_eq!(taken_ac.items.len(), 2);
+    let item_a_r2 = &taken_ac.items[0].id;
+    let item_c_r2 = &taken_ac.items[1].id;
+    assert_ne!(item_a_r2, &item_r1);
+    let c_deps = k.db().store().deps().of(item_c_r2).unwrap();
+    assert_eq!(c_deps, vec![item_a_r2.clone()]);
+
+    // 5. Direct evaluate_delivery_offers call returns renamed IDs and rewritten deps when colliding.
+    let standalone_id = k.item("active", "", None);
+    let direct_msg = k
+        .db()
+        .message_add_in(
+            WS,
+            "steve",
+            "steve",
+            "直接返回值检查",
+            Some(&standalone_id),
+            &json!({
+                "card": {"item": standalone_id, "state": "deliver"},
+                "offers": [
+                    {
+                        "id": "A",
+                        "title": "旧前置",
+                        "goal": "旧",
+                        "project": null,
+                        "tags": [],
+                        "deps": [],
+                        "state": "taken",
+                        "item": item_r1,
+                        "round": format!("{standalone_id}:1:0")
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+    let standalone = k.db().item(&standalone_id).unwrap().unwrap();
+    let returned = k
+        .core
+        .evaluate_delivery_offers(crate::thread::flowback::DeliveryOfferJob {
+            ws: WS.into(),
+            item_id: standalone_id.clone(),
+            cycle: standalone.cycle,
+            delivery_revision: standalone.delivery_revision,
+            message_id: direct_msg,
+            summary: "独立交付返回值检查。".into(),
+            outputs: vec![],
+            checks: vec![],
+        })
+        .await
+        .unwrap();
+    let expected_direct_round = format!(
+        "{standalone_id}:{}:{}",
+        standalone.cycle, standalone.delivery_revision
+    );
+    let ret_a = returned
+        .iter()
+        .find(|o| o.title == "第二轮前置任务")
+        .unwrap();
+    assert_eq!(ret_a.id, format!("A-r{}-1", standalone.delivery_revision));
+    assert_eq!(ret_a.round.as_deref(), Some(expected_direct_round.as_str()));
+    let ret_c = returned.iter().find(|o| o.id == "C").unwrap();
+    assert_eq!(ret_c.deps, vec![ret_a.id.clone()]);
+}
+
+#[tokio::test]
+async fn chat_offer_take_after_concurrent_ui_dismiss_does_not_record_offer_taken() {
+    let k = Kit::new();
+    let offer_msg_id = k
+        .db()
+        .message_add_in(
+            WS,
+            "steve",
+            "steve",
+            "请选择后续方案",
+            None,
+            &json!({
+                "offers": [
+                    {
+                        "id": "A",
+                        "title": "方案 A",
+                        "goal": "做 A",
+                        "project": null,
+                        "tags": [],
+                        "bot": "dev",
+                        "deps": [],
+                        "group": "plan",
+                        "recommended": true,
+                        "state": "open"
+                    },
+                    {
+                        "id": "B",
+                        "title": "方案 B",
+                        "goal": "做 B",
+                        "project": null,
+                        "tags": [],
+                        "bot": "dev",
+                        "deps": [],
+                        "group": "plan",
+                        "recommended": false,
+                        "state": "open"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+    let core_cb = k.core.clone();
+    let msg_cb = offer_msg_id.clone();
+    k.gw.set(move |p, _| {
+        if p.starts_with("You are the router") {
+            core_cb
+                .offer_action(
+                    WS,
+                    &msg_cb,
+                    crate::thread::OfferAction::Dismiss { offer_ids: vec![] },
+                    Some("me"),
+                )
+                .unwrap();
+            return Ok(json!({
+                "kind": "offer",
+                "confidence": 0.96,
+                "offer_action": {"action": "take", "offer_ids": ["B"]},
+                "reply": "好的，做 B。"
+            })
+            .to_string());
+        }
+        Err(msg("unexpected prompt"))
+    });
+
+    let before_items = items(&k);
+    let before_msgs = k.db().messages(WS).unwrap().len();
+    let origin = k.core.say(WS, "做 B", &[]).unwrap();
+    let ms = settle(&k, before_msgs + 2).await;
+    assert_eq!(items(&k), before_items);
+    let log = route_log(&k, &origin);
+    assert_eq!(log.route_outcome, None);
+    let reply = ms.last().unwrap();
+    assert_ne!(reply.id, offer_msg_id);
+    assert_eq!(reply.meta["reply_to"], json!(offer_msg_id));
+    assert_eq!(
+        reply.text,
+        steve_i18n::t!("core.thread.offer_already_closed")
+    );
+}
