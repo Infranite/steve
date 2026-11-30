@@ -342,6 +342,15 @@ pub struct NamedNode {
     pub name: String,
 }
 
+pub struct InspectNode {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub host: Option<String>,
+    pub link: Option<String>,
+    pub last_seen: Option<i64>,
+}
+
 pub fn workspace_candidates(r: &mut impl Read, ws: &str) -> Result<Vec<NamedNode>> {
     let (owner, shared) = workspace_access(ws);
     r.all(
@@ -358,6 +367,38 @@ pub fn workspace_candidates(r: &mut impl Read, ws: &str) -> Result<Vec<NamedNode
             Ok(NamedNode {
                 id: row.get(0)?,
                 name: row.get(1)?,
+            })
+        },
+    )
+}
+
+pub fn workspace_nodes_for_inspection(r: &mut impl Read, ws: &str) -> Result<Vec<InspectNode>> {
+    let (owner, shared) = workspace_access(ws);
+    r.all(
+        Query::select()
+            .columns([
+                ("n", "node_id"),
+                ("n", "name"),
+                ("n", "state"),
+                ("n", "host"),
+                ("n", "link"),
+                ("n", "last_seen"),
+            ])
+            .from_as("nodes", "n")
+            .and_where(Expr::col(("n", "local")).eq(false))
+            .and_where(Expr::col(("n", "state")).is_in(["active", "paused", "pending"]))
+            .and_where(owner)
+            .and_where(shared.not())
+            .order_by(("n", "name"), sea_query::Order::Asc)
+            .order_by(("n", "node_id"), sea_query::Order::Asc),
+        |row| {
+            Ok(InspectNode {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                state: row.get(2)?,
+                host: row.get(3)?,
+                link: row.get(4)?,
+                last_seen: row.get(5)?,
             })
         },
     )

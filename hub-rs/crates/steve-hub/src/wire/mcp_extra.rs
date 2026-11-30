@@ -60,7 +60,7 @@ pub const DEVICES: &str = "steve_devices";
 fn devices_tool() -> Value {
     json!({
         "name": DEVICES,
-        "description": "List the devices (Nodes) Steve can run work on, with their tags and whether they are online; the Hub's own machine is `local`. With action `require`, `tags` (an array of strings) is required and adds all supplied tags to any tags already required on this item (AND match across continuations and handoffs); pass `tags: []` explicitly to clear required tags.",
+        "description": "List the devices (Nodes) Steve can run work on over the Steve Node channel (remote machines always run through the Node channel, never SSH; tailcat SSH is only for initial remote Node installation), with their tags and whether they are online; the Hub's own machine is `local`. With action `require`, `tags` (an array of strings) is required and adds all supplied tags to any tags already required on this item (AND match across continuations and handoffs); pass `tags: []` explicitly to clear required tags.",
         "inputSchema": {
             "type": "object",
             "properties": {

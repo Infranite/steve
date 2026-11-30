@@ -815,6 +815,22 @@ impl Core {
             && !TO_INLINE.is_match(text)
         {
             let cleaned = strip_explicit_prefix(text);
+            if !guest
+                && conv.items
+                && space == super::MAIN
+                && self.try_remote_node_preflight(
+                    task,
+                    lease,
+                    conv,
+                    text,
+                    Some(&cleaned),
+                    &files,
+                    steps,
+                    t0,
+                )?
+            {
+                return Ok(());
+            }
             let r = Route {
                 kind: "item".into(),
                 confidence: 1.0,
@@ -843,6 +859,16 @@ impl Core {
             return self.execute_item(
                 task, lease, text, &files, user, &mentions, &r, None, conv.start, &info, steps, t0,
             );
+        }
+
+        // 5.5 Remote Node channel preflight before local hands-on or SSH fallback: inspect live
+        //     Node connectivity, exec_allowed, harnesses, and workspace Bots on the Node channel.
+        if !guest
+            && conv.items
+            && space == super::MAIN
+            && self.try_remote_node_preflight(task, lease, conv, text, None, &files, steps, t0)?
+        {
+            return Ok(());
         }
 
         // 6. Tool-needing request preflight before any router or tool-less answer call (when
@@ -1153,32 +1179,131 @@ impl Core {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn preflight_hands_on_item(
+    #[allow(clippy::too_many_arguments)]
+    fn try_remote_node_preflight(
         &self,
         task: &ThreadTask,
         lease: &str,
         conv: &Conv,
         text: &str,
+        explicit_title: Option<&str>,
+        files: &[FileRef],
+        steps: &Mutex<Steps>,
+        t0: i64,
+    ) -> Result<bool> {
+        use super::remote_node::{
+            RemoteNodeVerdict, diagnose_remote_node, format_remote_node_diagnostic,
+            match_target_remote_node, wants_remote_node_work,
+        };
+        let ws = &task.workspace_id;
+        let mid = &task.origin_message_id;
+        let nodes = self.rt().inspect_remote_nodes(ws)?;
+        let Some(target) = match_target_remote_node(text, &nodes) else {
+            return Ok(false);
+        };
+        let verdict = diagnose_remote_node(target);
+        if verdict != RemoteNodeVerdict::Ready {
+            metrics::counter!(
+                "steve_remote_node_preflight_total",
+                "outcome" => verdict.as_str()
+            )
+            .increment(1);
+            let reply_text = format_remote_node_diagnostic(target, verdict);
+            let info = RouteInfo {
+                kind: "answer".into(),
+                model_kind: "answer".into(),
+                guard: Some("remote_node".into()),
+                confidence: Some(1.0),
+                ..Default::default()
+            };
+            let meta = json!({
+                "origin": mid,
+                "remote_node": target.id,
+                "verdict": verdict.as_str(),
+                "steps": lock(steps).json(now() - t0),
+            });
+            self.commit_simple(
+                task,
+                lease,
+                false,
+                "answered",
+                Some(&reply_text),
+                None,
+                meta,
+                &info,
+                None,
+                None,
+                ReceiptDispatch::NoDispatch,
+                None,
+                None,
+            )?;
+            return Ok(true);
+        }
+        if explicit_title.is_none() && !wants_remote_node_work(text) {
+            return Ok(false);
+        }
+        metrics::counter!(
+            "steve_remote_node_preflight_total",
+            "outcome" => "ready_dispatch"
+        )
+        .increment(1);
+        let title_src = explicit_title.unwrap_or(text);
+        let info = RouteInfo {
+            kind: "item".into(),
+            model_kind: "item".into(),
+            guard: Some("remote_node".into()),
+            confidence: Some(1.0),
+            ..Default::default()
+        };
+        self.commit_preflight_item(
+            task,
+            lease,
+            conv,
+            title_src,
+            text,
+            files,
+            &info,
+            Some(target),
+            steps,
+            t0,
+        )?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_preflight_item(
+        &self,
+        task: &ThreadTask,
+        lease: &str,
+        conv: &Conv,
+        title_src: &str,
+        text: &str,
         files: &[FileRef],
         info: &RouteInfo,
+        remote_target: Option<&crate::runtime::RemoteNodeSnapshot>,
         steps: &Mutex<Steps>,
         t0: i64,
     ) -> Result<()> {
         let ws = &task.workspace_id;
         let mid = &task.origin_message_id;
         let _one = lock(&self.0.thread.acting);
+        let project = if remote_target.is_some() {
+            None
+        } else {
+            info.project.clone()
+        };
         match self.thread_item_once(ThreadItem {
             ws,
             origin: mid,
             dispatch_slot: "",
-            title: js_head(text, 24).to_string(),
+            title: js_head(title_src, 24).to_string(),
             goal: text.to_string(),
             bot: None,
-            node: None,
+            node: remote_target.map(|n| n.id.clone()),
             node_tags: Vec::new(),
             placement_reason: None,
             placement_why: None,
-            project: info.project.clone(),
+            project,
             tags: vec![],
             deps: Vec::new(),
             files: files.to_vec(),
@@ -1207,18 +1332,27 @@ impl Core {
                     return Ok(());
                 }
                 metrics::counter!("steve_gateway_handoffs_total").increment(1);
-                let reply_text = self.unplaced_reply(&item).unwrap_or_else(|| {
-                    handoff::handed_off(
-                        &item.id,
-                        &self.bot_name(&item),
-                        item.phase == crate::cycle::READY,
-                    )
-                });
-                let meta = json!({
+                let reply_text = if let (None, Some(target)) = (&item.bot_id, remote_target) {
+                    super::remote_node::format_remote_node_no_bot_reply(target, &item.id)
+                } else {
+                    self.unplaced_reply(&item).unwrap_or_else(|| {
+                        handoff::handed_off(
+                            &item.id,
+                            &self.bot_name(&item),
+                            item.phase == crate::cycle::READY,
+                        )
+                    })
+                };
+                let mut meta = json!({
                     "origin": mid,
                     "steps": lock(steps).json(now() - t0),
                     "handoff": {"why": handoff::NEEDS_TOOLS_OUTCOME, "item": item.id},
                 });
+                if let Some(target) = remote_target
+                    && let Some(obj) = meta.as_object_mut()
+                {
+                    obj.insert("remote_node".into(), json!(target.id));
+                }
                 self.commit_simple(
                     task,
                     lease,
@@ -1239,12 +1373,17 @@ impl Core {
             Err(e) => {
                 tracing::warn!(origin = mid, "preflight hand-off failed: {e}");
                 let reply_text = handoff::not_handed_off(&e.to_string());
-                let meta = json!({
+                let mut meta = json!({
                     "origin": mid,
                     "error": true,
                     SYSTEM: true,
                     "steps": lock(steps).json(now() - t0),
                 });
+                if let Some(target) = remote_target
+                    && let Some(obj) = meta.as_object_mut()
+                {
+                    obj.insert("remote_node".into(), json!(target.id));
+                }
                 self.commit_simple(
                     task,
                     lease,
@@ -1263,6 +1402,20 @@ impl Core {
                 Ok(())
             }
         }
+    }
+
+    pub(super) fn preflight_hands_on_item(
+        &self,
+        task: &ThreadTask,
+        lease: &str,
+        conv: &Conv,
+        text: &str,
+        files: &[FileRef],
+        info: &RouteInfo,
+        steps: &Mutex<Steps>,
+        t0: i64,
+    ) -> Result<()> {
+        self.commit_preflight_item(task, lease, conv, text, text, files, info, None, steps, t0)
     }
 
     #[allow(clippy::too_many_arguments)]

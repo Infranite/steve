@@ -26,11 +26,11 @@ impl RoutedRuntime {
         n: &CreateItem,
         blocked: &PlacementBlocked,
     ) -> steve_store::Result<Option<BotProposal>> {
-        let Some(actor) = n.actor.as_deref().or(n.requester.as_deref()) else {
-            return Ok(None);
-        };
         if n.bot.as_deref().is_some_and(|id| !id.is_empty())
-            || !matches!(blocked.reason, Reason::NoCandidates | Reason::Specialty)
+            || !matches!(
+                blocked.reason,
+                Reason::NoCandidates | Reason::Specialty | Reason::NoBindings | Reason::OutsideTeam
+            )
         {
             return Ok(None);
         }
@@ -38,9 +38,19 @@ impl RoutedRuntime {
             return Ok(None);
         };
         self.store.write(|w| {
-            if !owns(w, &n.ws, actor)? {
-                return Ok(None);
-            }
+            let actor = match n.actor.as_deref().or(n.requester.as_deref()) {
+                Some(a) => {
+                    if !owns(w, &n.ws, a)? {
+                        return Ok(None);
+                    }
+                    a.to_owned()
+                }
+                None if !n.propose => match Members::new(w).owner(&n.ws)? {
+                    Some(owner) => owner,
+                    None => return Ok(None),
+                },
+                None => return Ok(None),
+            };
             let node = n.node.as_deref().unwrap_or("local");
             let project_id = n.project.as_ref().and_then(|p| p.as_deref());
             let project = project_id
@@ -50,7 +60,7 @@ impl RoutedRuntime {
             if project_id.is_some() && project.is_none() {
                 return Ok(None);
             }
-            // A proposal starts in Ask mode. Only a current positive report may support it.
+            // A proposal defaults to Ask mode; only a current positive report may support it.
             let mut options = harnesses.for_node(node);
             options.sort_unstable_by(|a, b| a.id.cmp(&b.id));
             let Some(choice) = options
@@ -62,32 +72,63 @@ impl RoutedRuntime {
                         .filter(|id| h.models.iter().any(|m| &m.id == id)),
                     effort: None,
                 })
-                .find(|choice| self.verified_proposal_route(&n.ws, project.as_ref(), node, choice))
+                .find(|choice| {
+                    self.verified_proposal_route(
+                        &n.ws,
+                        project.as_ref(),
+                        node,
+                        choice,
+                        PermissionMode::Ask,
+                    )
+                })
             else {
                 return Ok(None);
             };
+            let supports_plan = self.verified_proposal_route(
+                &n.ws,
+                project.as_ref(),
+                node,
+                &choice,
+                PermissionMode::Plan,
+            );
+            let mut supported_perm_modes = vec![PermissionMode::Ask.as_str().to_string()];
+            if supports_plan {
+                supported_perm_modes.push(PermissionMode::Plan.as_str().to_string());
+            }
+            let recommended_perm_mode =
+                (steve_core::thread::remote_node::is_readonly_task(&n.title, &n.goal)
+                    && supports_plan)
+                    .then(|| PermissionMode::Plan.as_str().to_string());
+            let node_name = (node != "local")
+                .then(|| steve_store::node_directory::name(w, node))
+                .transpose()?
+                .flatten();
             let team = bot_dispatch::selected(w, &n.ws, n.team.as_deref())?.map(|t| ProposalTeam {
                 id: t.id,
                 name: t.name,
             });
+            let default_name = n
+                .required_specialties
+                .first()
+                .cloned()
+                .or_else(|| node_name.as_ref().map(|nn| format!("{nn} Bot")))
+                .unwrap_or_else(|| n.title.clone());
             let draft = BotProposal {
                 id: steve_store::uid("bp"),
                 revision: 1,
-                name: n
-                    .required_specialties
-                    .first()
-                    .unwrap_or(&n.title)
-                    .chars()
-                    .take(40)
-                    .collect(),
+                name: default_name.chars().take(40).collect(),
                 role: n.title.chars().take(200).collect(),
                 specialties: bot_dispatch::specialties(n.required_specialties.clone()),
                 harness: choice.harness,
                 model: choice.model,
                 node: node.into(),
+                node_name,
+                perm_mode: Some(PermissionMode::Ask.as_str().into()),
+                recommended_perm_mode,
+                supported_perm_modes,
                 team,
             };
-            bot_dispatch::save_proposal(w, &n.ws, actor, project_id, &draft)?;
+            bot_dispatch::save_proposal(w, &n.ws, &actor, project_id, &draft)?;
             Ok(Some(draft))
         })
     }
@@ -98,8 +139,9 @@ impl RoutedRuntime {
         project: Option<&steve_store::Project>,
         node: &str,
         choice: &HarnessChoice,
+        mode: PermissionMode,
     ) -> bool {
-        let mode = PermissionMode::Ask.as_str();
+        let mode = mode.as_str();
         matches!(self.assess_node(ws, project, node, choice, mode), Ok(None))
             && self.report(node, choice, Some(mode)).0.is_none()
     }
@@ -157,9 +199,24 @@ impl RoutedRuntime {
                     model: edit.model,
                     effort: None,
                 };
+                let raw_mode = edit
+                    .perm_mode
+                    .as_deref()
+                    .or(draft.perm_mode.as_deref())
+                    .unwrap_or(PermissionMode::Ask.as_str());
+                let mode = match raw_mode {
+                    "ask" => PermissionMode::Ask,
+                    "plan" => PermissionMode::Plan,
+                    _ => {
+                        return Err(ConfirmError::Api(ApiError::Json(
+                            409,
+                            steve_i18n::t!("hub.dispatch.not_candidate"),
+                        )));
+                    }
+                };
                 let node = draft.node.as_str();
                 if (proposal.project.is_some() && project.is_none())
-                    || !self.verified_proposal_route(ws, project.as_ref(), node, &choice)
+                    || !self.verified_proposal_route(ws, project.as_ref(), node, &choice, mode)
                 {
                     return Err(ConfirmError::Api(ApiError::Json(
                         409,
@@ -175,7 +232,7 @@ impl RoutedRuntime {
                         specialties: Some(bot_dispatch::specialties(edit.specialties)),
                         harness: choice.harness,
                         model: choice.model,
-                        perm_mode: Some(PermissionMode::Ask.as_str().into()),
+                        perm_mode: Some(mode.as_str().into()),
                         ..Default::default()
                     },
                     actor,
@@ -218,6 +275,7 @@ impl From<StoreError> for ConfirmError {
 mod tests {
     use std::{path::Path, sync::Arc, time::Duration};
 
+    use super::{CreateItem, PlacementBlocked, Reason};
     use steve_core::{Core, CoreConfig};
     use steve_node_api::{
         NodeId,
@@ -400,6 +458,7 @@ mod tests {
             specialties: draft.specialties.clone(),
             harness: draft.harness.clone(),
             model: draft.model.clone(),
+            perm_mode: None,
         };
         assert!(
             f.routed
@@ -464,6 +523,77 @@ mod tests {
             f.core.create_item(request).unwrap().bot_id.as_deref(),
             Some(opened.as_str())
         );
+        f.routed.node.as_ref().unwrap().stop("test complete");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn readonly_proposal_defaults_to_ask_recommends_plan_and_blocks_auto_escalation() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = Fixture::new(dir.path());
+        steve_store::testkit::hub::mutations::seed_users(&f.store).unwrap();
+        let blocked = PlacementBlocked {
+            reason: Reason::NoCandidates,
+            rejected: vec![],
+        };
+        let req = CreateItem {
+            ws: WS.into(),
+            actor: None,
+            title: "读开发机上的会话记录".into(),
+            goal: "查看仓库分支和最近会话历史".into(),
+            project: Some(None),
+            required_specialties: vec!["readonly-inspect".into()],
+            propose: false,
+            ..Default::default()
+        };
+        let draft = f
+            .routed
+            .propose_bot(&req, &blocked)
+            .unwrap()
+            .expect("readonly proposal created");
+        assert_eq!(draft.perm_mode.as_deref(), Some("ask"));
+        assert_eq!(draft.recommended_perm_mode.as_deref(), Some("plan"));
+        assert_eq!(draft.supported_perm_modes, vec!["ask", "plan"]);
+
+        // Escalating beyond Ask/Plan (e.g. "auto") must be rejected at confirm time.
+        let mut escalated = ConfirmBotProposal {
+            expected_revision: draft.revision,
+            name: "Inspector".into(),
+            role: draft.role.clone(),
+            specialties: draft.specialties.clone(),
+            harness: draft.harness.clone(),
+            model: draft.model.clone(),
+            perm_mode: Some("auto".into()),
+        };
+        assert!(
+            f.routed
+                .confirm_bot_proposal(WS, "u", &draft.id, escalated.clone())
+                .is_err()
+        );
+
+        // Selecting recommended "plan" creates the Bot in plan mode.
+        escalated.perm_mode = Some("plan".into());
+        let bot_id = f
+            .routed
+            .confirm_bot_proposal(WS, "u", &draft.id, escalated)
+            .unwrap();
+        let bot = f.store.bots().get(&bot_id).unwrap().expect("created bot");
+        assert_eq!(bot.perm_mode, "plan");
+
+        // Mutating task keeps ask default without plan recommendation.
+        let mutating = CreateItem {
+            title: "修复构建失败".into(),
+            goal: "修改脚本并提交修复".into(),
+            required_specialties: vec!["build-fix".into()],
+            ..req
+        };
+        let mut_draft = f
+            .routed
+            .propose_bot(&mutating, &blocked)
+            .unwrap()
+            .expect("mutating proposal created");
+        assert_eq!(mut_draft.perm_mode.as_deref(), Some("ask"));
+        assert_eq!(mut_draft.recommended_perm_mode, None);
+
         f.routed.node.as_ref().unwrap().stop("test complete");
     }
 }

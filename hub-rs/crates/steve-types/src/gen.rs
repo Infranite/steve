@@ -93,6 +93,7 @@ fn bindings_match() {
         OfferWarning,
         ThreadOffer,
         DispatchNodeSummary,
+        JoinableBotCandidate,
         BotProposal,
         ProposalTeam,
         Param,

@@ -88,10 +88,26 @@ pub struct BotInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JoinableBotInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    pub harness: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub perm_mode: String,
+    pub workspaces: Vec<String>,
+    pub bound_nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BotsListResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_default_team: Option<NamedRef>,
     pub bots: Vec<BotInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joinable_bots: Vec<JoinableBotInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -103,6 +119,12 @@ pub struct NodeHarnessInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
     pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeUnavailableHarnessInfo {
+    pub name: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -138,8 +160,24 @@ pub struct NodeInfo {
     pub id: String,
     pub name: String,
     pub online: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_mode: Option<steve_types::devices::NodeLinkMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_reason: Option<steve_types::devices::NodeOfflineReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exec_allowed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confinement: Option<steve_node_api::ConfinementStatus>,
     pub tags: Vec<String>,
     pub harnesses: Vec<NodeHarnessInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_harnesses: Vec<NodeUnavailableHarnessInfo>,
     pub load: NodeLoadInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity: Option<NodeCapacityInfo>,
@@ -159,12 +197,12 @@ fn dispatch_tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": BOTS_LIST,
-            "description": "List this workspace's Bots with their id, name, role, specialties, harness, model, reasoning effort, permission mode, Teams (with per-Team allowed_nodes restrictions when set), default project, bound execution Nodes, current load (active items and running sessions), and up to 5 recent completed or failed items. Use this before choosing a Bot to dispatch work.",
+            "description": "List this workspace's Bots (id, name, role, specialties, harness, model, reasoning effort, permission mode, Teams with per-Team allowed_nodes, default project, bound execution Nodes, load, and recent items), plus `joinable_bots` owned by the workspace owner in other workspaces (a Bot can belong to multiple workspaces). Remote machines run via the Steve Node channel, never SSH. Call this with steve_nodes_list before choosing or explaining Bot dispatch.",
             "inputSchema": schema(json!({}), &[]),
         }),
         json!({
             "name": NODES_LIST,
-            "description": "List execution Nodes visible in this workspace with online status, tags, ready harnesses (version, supported permission modes, default model, and available models), current load, capacity limits (when online), and disk free/total space. Use this with steve_bots_list to verify which Bots can run right now.",
+            "description": "List execution Nodes visible in this workspace with online status, paused state, link_mode (`normal` or `upgrade_only`), transport (`local`, `tailcat`, `direct`, `proxy`), rtt_ms, offline_reason, exec_allowed (from Node execution policy), OS confinement (`bubblewrap` / `seatbelt` / `unconfined`), tags, ready harnesses (version, supported permission modes, default model, models), unavailable_harnesses with reasons, load, capacity limits, and disk space. Remote machines are operated through the Steve Node channel (Bot sessions / Node operations), NEVER SSH (tailcat SSH is only for initial remote Node installation). Use this with steve_bots_list whenever a user mentions a machine or Node to check connectivity, policy, harnesses, and workspace Bot readiness.",
             "inputSchema": schema(json!({}), &[]),
         }),
     ]
@@ -355,8 +393,18 @@ pub fn sessions_list(store: &Store, ws: &str, all: bool) -> Result<String, Strin
 
 /// `steve_bots_list`: strongly-typed workspace Bot facts for Steve's dispatch judgment.
 pub fn bots_list(store: &Store, ws: &str) -> Result<BotsListResponse, String> {
-    let mut facts = store
-        .read(|r| steve_store::bot_dispatch::workspace_bot_facts(r, ws, MAX_RECENT_ITEMS_PER_BOT))
+    let (mut facts, joinable_rows) = store
+        .read(|r| {
+            let facts =
+                steve_store::bot_dispatch::workspace_bot_facts(r, ws, MAX_RECENT_ITEMS_PER_BOT)?;
+            let joinable = match steve_store::Members::new(r).owner(ws)? {
+                Some(owner_id) => {
+                    steve_store::bot_dispatch::joinable_bots_for_workspace(r, ws, &owner_id)?
+                }
+                None => Vec::new(),
+            };
+            Ok::<_, steve_store::StoreError>((facts, joinable))
+        })
         .map_err(|e| e.to_string())?;
     let bots = facts
         .bots
@@ -427,12 +475,30 @@ pub fn bots_list(store: &Store, ws: &str) -> Result<BotsListResponse, String> {
             }
         })
         .collect();
+    let joinable_bots = joinable_rows
+        .into_iter()
+        .map(|row| JoinableBotInfo {
+            id: row.bot.id,
+            name: row.bot.name,
+            role: row.bot.role,
+            harness: row.bot.harness,
+            model: row.bot.model,
+            perm_mode: row.bot.perm_mode,
+            workspaces: row
+                .workspaces
+                .into_iter()
+                .map(|(id, name)| if name.is_empty() { id } else { name })
+                .collect(),
+            bound_nodes: row.bound_nodes,
+        })
+        .collect();
     Ok(BotsListResponse {
         workspace_default_team: facts.default_team.map(|t| NamedRef {
             id: t.id,
             name: t.name,
         }),
         bots,
+        joinable_bots,
     })
 }
 
@@ -488,19 +554,257 @@ fn ready_harness_info(cap: &HarnessCapability) -> Option<NodeHarnessInfo> {
     })
 }
 
+fn unavailable_harness_reason(cap: &HarnessCapability) -> Option<String> {
+    if let Some(setup) = cap.setup.as_ref() {
+        match setup.state {
+            SetupState::NotInstalled => return Some("not_installed".into()),
+            SetupState::Installing => return Some("installing".into()),
+            SetupState::Unavailable | SetupState::Unknown => return Some("unavailable".into()),
+            SetupState::Ready => {}
+        }
+    }
+    let Some(adapter) = cap.adapter.as_ref() else {
+        return Some("unavailable".into());
+    };
+    if adapter.session_auth_required == Some(true) {
+        return Some("signin".into());
+    }
+    match adapter.status {
+        AdapterStatus::AdapterMissing => return Some("not_installed".into()),
+        AdapterStatus::InitializeFailed => return Some("initialize_failed".into()),
+        AdapterStatus::Ready => {}
+    }
+    if adapter.session.is_none() {
+        return Some(if adapter.session_error.is_some() {
+            "session_probe".into()
+        } else {
+            "unavailable".into()
+        });
+    }
+    None
+}
+
+fn parse_transport(raw_link: Option<&str>) -> Option<String> {
+    let raw = raw_link?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    val.get("via")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_confinement(raw_host: Option<&str>) -> Option<steve_node_api::ConfinementStatus> {
+    let raw = raw_host?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let host: steve_node_api::HostInfo = serde_json::from_str(raw).ok()?;
+    host.confinement
+}
+
+fn classify_offline_reason(
+    state: &str,
+    failure: Option<&str>,
+    last_seen: Option<i64>,
+) -> steve_types::devices::NodeOfflineReason {
+    use steve_types::devices::NodeOfflineReason::*;
+    match (state, failure, last_seen) {
+        ("pending", _, _) => AwaitingConfirmation,
+        ("revoked", _, _) => Revoked,
+        (_, Some(why), _) if why.starts_with("incompatible:") => ProtocolMismatch,
+        (_, Some(_), _) => HandshakeFailed,
+        (_, None, None) => NeverConnected,
+        _ => Unreachable,
+    }
+}
+
+struct RemoteFacts {
+    online: bool,
+    paused: bool,
+    upgrade_only: bool,
+    offline_reason: Option<steve_types::devices::NodeOfflineReason>,
+    transport: Option<String>,
+    rtt_ms: Option<i64>,
+    exec_allowed: Option<bool>,
+    confinement: Option<steve_node_api::ConfinementStatus>,
+    harnesses: Vec<NodeHarnessInfo>,
+    unavailable_harnesses: Vec<NodeUnavailableHarnessInfo>,
+    capacity: Option<NodeCapacityInfo>,
+}
+
+fn extract_node_harnesses(
+    raw_caps: &[HarnessCapability],
+) -> (Vec<NodeHarnessInfo>, Vec<NodeUnavailableHarnessInfo>) {
+    let mut ready = Vec::new();
+    let mut unavailable = Vec::new();
+    for cap in raw_caps {
+        if let Some(info) = ready_harness_info(cap) {
+            ready.push(info);
+        } else if let Some(reason) = unavailable_harness_reason(cap) {
+            unavailable.push(NodeUnavailableHarnessInfo {
+                name: cap.name.clone(),
+                reason,
+            });
+        }
+    }
+    ready.sort_by(|a, b| a.name.cmp(&b.name));
+    unavailable.sort_by(|a, b| a.name.cmp(&b.name));
+    (ready, unavailable)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_remote_node_facts(
+    id: &str,
+    state: &str,
+    host: Option<&str>,
+    link: Option<&str>,
+    last_seen: Option<i64>,
+    fleet: Option<&crate::nodes::NodeFleet>,
+    raw_rtt_ms: Option<i64>,
+    harnesses_svc: Option<&crate::harnesses::HubHarnesses>,
+) -> RemoteFacts {
+    let paused = state == "paused";
+    let (online, upgrade_only, generation, cached_caps, link_failure) =
+        match (fleet, NodeId::new(id.to_owned()).ok()) {
+            (Some(fleet), Some(nid)) => {
+                let remote = fleet.remote(&nid);
+                let upgrade = remote.is_upgrade();
+                let link_gen = (!upgrade).then(|| remote.ready_generation()).flatten();
+                let cached = remote.cached_capabilities();
+                let online = link_gen.is_some();
+                let fail = fleet.link_failure(id).map(|(_, w)| w);
+                (online, upgrade, link_gen, cached, fail)
+            }
+            _ => (false, false, None, None, None),
+        };
+    let rtt_ms = raw_rtt_ms.filter(|_| online);
+    let transport = parse_transport(link);
+    let offline_reason = (!online && !upgrade_only)
+        .then(|| classify_offline_reason(state, link_failure.as_deref(), last_seen));
+    let (harnesses, unavailable_harnesses) = if online {
+        let raw_caps = harnesses_svc
+            .and_then(|h| h.node_report(id, generation))
+            .or_else(|| cached_caps.as_ref().map(|c| c.harnesses.clone()))
+            .unwrap_or_default();
+        extract_node_harnesses(&raw_caps)
+    } else {
+        (vec![], vec![])
+    };
+    let (exec_allowed, capacity) = if online {
+        let exec_allowed = cached_caps.as_ref().map(|c| c.capacity.execs > 0);
+        let capacity = cached_caps.map(|c| NodeCapacityInfo {
+            sessions: c.capacity.sessions,
+            jobs: c.capacity.jobs,
+            execs: c.capacity.execs,
+        });
+        (exec_allowed, capacity)
+    } else {
+        (None, None)
+    };
+    let confinement = parse_confinement(host);
+    RemoteFacts {
+        online,
+        paused,
+        upgrade_only,
+        offline_reason,
+        transport,
+        rtt_ms,
+        exec_allowed,
+        confinement,
+        harnesses,
+        unavailable_harnesses,
+        capacity,
+    }
+}
+
+/// Snapshot non-local remote Nodes visible in `ws` for thread Node-channel preflight.
+pub(crate) fn inspect_remote_nodes(
+    store: &Store,
+    fleet: Option<&crate::nodes::NodeFleet>,
+    harnesses: Option<&crate::harnesses::HubHarnesses>,
+    ws: &str,
+) -> steve_store::Result<Vec<steve_core::runtime::RemoteNodeSnapshot>> {
+    let entries =
+        store.read(|r| steve_store::node_directory::workspace_nodes_for_inspection(r, ws))?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| {
+            let facts = inspect_remote_node_facts(
+                &entry.id,
+                &entry.state,
+                entry.host.as_deref(),
+                entry.link.as_deref(),
+                entry.last_seen,
+                fleet,
+                None,
+                harnesses,
+            );
+            steve_core::runtime::RemoteNodeSnapshot {
+                id: entry.id,
+                name: entry.name,
+                online: facts.online,
+                paused: facts.paused,
+                upgrade_only: facts.upgrade_only,
+                offline_reason: facts.offline_reason,
+                transport: facts.transport,
+                rtt_ms: facts.rtt_ms,
+                exec_allowed: facts.exec_allowed,
+                confinement: facts.confinement,
+                ready_harnesses: facts.harnesses.into_iter().map(|h| h.name).collect(),
+                unavailable_harnesses: facts
+                    .unavailable_harnesses
+                    .into_iter()
+                    .map(|u| format!("{} ({})", u.name, u.reason))
+                    .collect(),
+            }
+        })
+        .collect())
+}
+
 /// `steve_nodes_list`: strongly-typed workspace-visible Node facts for Steve's dispatch judgment.
 pub fn nodes_list(
     store: &Store,
     facts: Option<&DispatchFacts>,
     ws: &str,
 ) -> Result<NodesListResponse, String> {
+    struct VisibleNodeEntry {
+        id: String,
+        name: String,
+        local: bool,
+        state: String,
+        host: Option<String>,
+        link: Option<String>,
+        last_seen: Option<i64>,
+    }
+
     let (visible, tags_by_node) = store
         .read(|r| {
             let local_name =
                 steve_store::node_directory::name(r, "local")?.unwrap_or_else(|| "Hub".to_string());
-            let mut list = vec![("local".to_string(), local_name)];
-            for n in steve_store::node_directory::workspace_candidates(r, ws)? {
-                list.push((n.id, n.name));
+            let local_host = steve_store::node_directory::host(r, "local")?;
+            let mut list = vec![VisibleNodeEntry {
+                id: "local".to_string(),
+                name: local_name,
+                local: true,
+                state: "active".to_string(),
+                host: local_host,
+                link: None,
+                last_seen: None,
+            }];
+            for n in steve_store::node_directory::workspace_nodes_for_inspection(r, ws)? {
+                list.push(VisibleNodeEntry {
+                    id: n.id,
+                    name: n.name,
+                    local: false,
+                    state: n.state,
+                    host: n.host,
+                    link: n.link,
+                    last_seen: n.last_seen,
+                });
             }
             let tags = steve_store::nodes::all_tags(r)?;
             Ok::<_, steve_store::StoreError>((list, tags))
@@ -509,53 +813,9 @@ pub fn nodes_list(
     let since = crate::nodes::now() - NODE_VITALS_MAX_AGE_MS;
     let nodes = visible
         .into_iter()
-        .map(|(id, name)| {
-            let (online, generation, cached_caps) = match facts {
-                Some(f) if id == "local" => {
-                    let ln = f.local_node.as_ref().filter(|n| !n.is_upgrade_only());
-                    let cached = ln.and_then(|n| n.cached_capabilities());
-                    match (ln, &f.nodes) {
-                        (None, _) => (false, None, None),
-                        (Some(_), Some(svc)) => {
-                            let link_gen = NodeId::new("local")
-                                .ok()
-                                .and_then(|nid| svc.fleet.remote(&nid).ready_generation());
-                            if let Some(g) = link_gen {
-                                (true, Some(g), cached)
-                            } else if f.harnesses.node_report("local", None).is_some() {
-                                (true, None, cached)
-                            } else {
-                                (false, None, cached)
-                            }
-                        }
-                        (Some(_), None) => (true, None, cached),
-                    }
-                }
-                Some(f) => match (&f.nodes, NodeId::new(id.clone()).ok()) {
-                    (Some(svc), Some(nid)) => {
-                        let remote = svc.fleet.remote(&nid);
-                        let link_gen = (!remote.is_upgrade())
-                            .then(|| remote.ready_generation())
-                            .flatten();
-                        let cached = remote.cached_capabilities();
-                        (link_gen.is_some(), link_gen, cached)
-                    }
-                    _ => (false, None, None),
-                },
-                None => (false, None, None),
-            };
-            let harnesses = if online {
-                let raw_caps = facts
-                    .and_then(|f| f.harnesses.node_report(&id, generation))
-                    .or_else(|| cached_caps.as_ref().map(|c| c.harnesses.clone()))
-                    .unwrap_or_default();
-                let mut list: Vec<NodeHarnessInfo> =
-                    raw_caps.iter().filter_map(ready_harness_info).collect();
-                list.sort_by(|a, b| a.name.cmp(&b.name));
-                list
-            } else {
-                vec![]
-            };
+        .map(|entry| {
+            let id = entry.id;
+            let name = entry.name;
             let vitals = crate::metrics::latest_node(&id, since);
             let (load, disk) = match vitals {
                 Some(v) => (
@@ -586,12 +846,92 @@ pub fn nodes_list(
                     vec![],
                 ),
             };
-            let capacity = if online {
-                cached_caps.map(|c| NodeCapacityInfo {
-                    sessions: c.capacity.sessions,
-                    jobs: c.capacity.jobs,
-                    execs: c.capacity.execs,
-                })
+            let remote = if entry.local {
+                let (online, upgrade_only, generation, cached_caps, rtt_ms, link_failure) =
+                    match facts {
+                        Some(f) => {
+                            let ln = f.local_node.as_ref();
+                            let upgrade = ln.is_some_and(|n| n.is_upgrade_only());
+                            let cached = ln.and_then(|n| n.cached_capabilities());
+                            match (ln, &f.nodes) {
+                                (None, _) => (false, false, None, None, None, None),
+                                (Some(_), Some(svc)) => {
+                                    let link_gen = NodeId::new("local")
+                                        .ok()
+                                        .and_then(|nid| svc.fleet.remote(&nid).ready_generation());
+                                    let online = !upgrade
+                                        && (link_gen.is_some()
+                                            || f.harnesses.node_report("local", None).is_some());
+                                    let rtt =
+                                        svc.registry.rtt("local").filter(|_| online).map(|r| r.0);
+                                    let fail = svc.fleet.link_failure("local").map(|(_, w)| w);
+                                    (online, upgrade, link_gen, cached, rtt, fail)
+                                }
+                                (Some(_), None) => (!upgrade, upgrade, None, cached, None, None),
+                            }
+                        }
+                        None => (false, false, None, None, None, None),
+                    };
+                let (harnesses, unavailable_harnesses) = if online {
+                    let raw_caps = facts
+                        .and_then(|f| f.harnesses.node_report(&id, generation))
+                        .or_else(|| cached_caps.as_ref().map(|c| c.harnesses.clone()))
+                        .unwrap_or_default();
+                    extract_node_harnesses(&raw_caps)
+                } else {
+                    (vec![], vec![])
+                };
+                let (exec_allowed, capacity) = if online {
+                    let exec_allowed = cached_caps.as_ref().map(|c| c.capacity.execs > 0);
+                    let capacity = cached_caps.map(|c| NodeCapacityInfo {
+                        sessions: c.capacity.sessions,
+                        jobs: c.capacity.jobs,
+                        execs: c.capacity.execs,
+                    });
+                    (exec_allowed, capacity)
+                } else {
+                    (None, None)
+                };
+                RemoteFacts {
+                    online,
+                    paused: false,
+                    upgrade_only,
+                    offline_reason: (!online && !upgrade_only).then(|| {
+                        classify_offline_reason(
+                            &entry.state,
+                            link_failure.as_deref(),
+                            entry.last_seen,
+                        )
+                    }),
+                    transport: Some("local".to_string()),
+                    rtt_ms,
+                    exec_allowed,
+                    confinement: parse_confinement(entry.host.as_deref()),
+                    harnesses,
+                    unavailable_harnesses,
+                    capacity,
+                }
+            } else {
+                let fleet = facts.and_then(|f| f.nodes.as_ref().map(|svc| svc.fleet.as_ref()));
+                let rtt = facts
+                    .and_then(|f| f.nodes.as_ref())
+                    .and_then(|svc| svc.registry.rtt(&id).map(|r| r.0));
+                let harnesses_svc = facts.map(|f| f.harnesses.as_ref());
+                inspect_remote_node_facts(
+                    &id,
+                    &entry.state,
+                    entry.host.as_deref(),
+                    entry.link.as_deref(),
+                    entry.last_seen,
+                    fleet,
+                    rtt,
+                    harnesses_svc,
+                )
+            };
+            let link_mode = if remote.upgrade_only {
+                Some(steve_types::devices::NodeLinkMode::UpgradeOnly)
+            } else if remote.online {
+                Some(steve_types::devices::NodeLinkMode::Normal)
             } else {
                 None
             };
@@ -599,10 +939,18 @@ pub fn nodes_list(
                 tags: tags_by_node.get(&id).cloned().unwrap_or_default(),
                 id,
                 name,
-                online,
-                harnesses,
+                online: remote.online,
+                paused: remote.paused,
+                link_mode,
+                transport: remote.transport,
+                rtt_ms: remote.rtt_ms,
+                offline_reason: remote.offline_reason,
+                exec_allowed: remote.exec_allowed,
+                confinement: remote.confinement,
+                harnesses: remote.harnesses,
+                unavailable_harnesses: remote.unavailable_harnesses,
                 load,
-                capacity,
+                capacity: remote.capacity,
                 disk,
             }
         })
@@ -1170,6 +1518,17 @@ mod tests {
                 ws,
             )
             .unwrap();
+        let stranger_ws = store
+            .workspaces()
+            .create(
+                &steve_store::NewWorkspace {
+                    name: "Stranger".into(),
+                    description: None,
+                    item_prefix: None,
+                },
+                &other_id,
+            )
+            .unwrap();
         store
             .bots()
             .seed(
@@ -1181,6 +1540,19 @@ mod tests {
                     ..Default::default()
                 },
                 &shared_ws.id,
+            )
+            .unwrap();
+        store
+            .bots()
+            .seed(
+                "stranger_bot",
+                false,
+                &steve_store::NewBot {
+                    name: "Stranger".into(),
+                    harness: "codex".into(),
+                    ..Default::default()
+                },
+                &stranger_ws.id,
             )
             .unwrap();
         let team_id = store
@@ -1284,6 +1656,14 @@ mod tests {
             })
         );
         assert!(bots.bots.iter().all(|b| b.id != "other_bot"));
+        assert_eq!(
+            bots.joinable_bots
+                .iter()
+                .map(|b| b.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["other_bot"]
+        );
+        assert!(bots.joinable_bots.iter().all(|b| b.id != "stranger_bot"));
         let dev = bots.bots.iter().find(|b| b.id == "dev").expect("dev bot");
         assert_eq!(dev.role, "Rust & frontend");
         assert_eq!(dev.specialties, vec!["rust", "ui"]);
@@ -1460,8 +1840,22 @@ mod tests {
         );
         let local = &resp.nodes[0];
         assert!(local.online);
+        assert!(!local.paused);
+        assert_eq!(
+            local.link_mode,
+            Some(steve_types::devices::NodeLinkMode::Normal)
+        );
+        assert_eq!(local.transport.as_deref(), Some("local"));
+        assert_eq!(local.exec_allowed, Some(true));
         assert_eq!(local.tags, vec!["gpu"]);
         assert_eq!(local.harnesses.len(), 1);
+        assert_eq!(
+            local.unavailable_harnesses,
+            vec![NodeUnavailableHarnessInfo {
+                name: "claude-code".into(),
+                reason: "not_installed".into(),
+            }]
+        );
         assert_eq!(local.harnesses[0].name, "codex");
         assert_eq!(local.harnesses[0].version.as_deref(), Some("1.2.3"));
         assert_eq!(local.harnesses[0].permission_modes, vec!["plan", "ask"]);
@@ -1478,9 +1872,30 @@ mod tests {
         );
         let remote = &resp.nodes[1];
         assert!(!remote.online);
+        assert!(!remote.paused);
+        assert_eq!(remote.link_mode, None);
+        assert_eq!(
+            remote.offline_reason,
+            Some(steve_types::devices::NodeOfflineReason::NeverConnected)
+        );
         assert!(remote.harnesses.is_empty());
         assert_eq!(remote.capacity, None);
         assert_eq!(remote.load.running_sessions, None);
         assert_eq!(remote.tags, vec!["linux"]);
+
+        // Paused remote Node explicitly reports `paused = true`.
+        let transitioned = store
+            .write(|w| {
+                steve_store::nodes::set_state(w, "node_remote", &owner_id, "active", "paused")
+            })
+            .unwrap();
+        assert!(transitioned);
+        let paused_resp = nodes_list(&store, Some(&facts), ws).unwrap();
+        let paused_remote = paused_resp
+            .nodes
+            .iter()
+            .find(|n| n.id == "node_remote")
+            .unwrap();
+        assert!(paused_remote.paused);
     }
 }

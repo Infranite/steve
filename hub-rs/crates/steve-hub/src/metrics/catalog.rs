@@ -140,7 +140,12 @@ pub(super) fn describe() {
     describe_counter!(
         "steve_no_executor_decisions_settled_total",
         Count,
-        "Workspace-scoped no-executor decision cards settled. Label: choice (assign_bot, confirm_proposal, retry_dispatch, later, dismiss, supersede)."
+        "Workspace-scoped no-executor decision cards settled. Label: choice (assign_bot, join_bot, confirm_proposal, retry_dispatch, later, dismiss, supersede)."
+    );
+    describe_counter!(
+        "steve_remote_node_preflight_total",
+        Count,
+        "Thread remote-Node preflight evaluations over the Node channel. Label: outcome (ready_dispatch, offline, paused, upgrade_only, exec_disabled, no_harness)."
     );
     describe_counter!(
         "steve_coordinator_self_executions_total",
