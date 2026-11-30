@@ -62,7 +62,7 @@ export function OutContext({ id, context }: { id?: string; context?: OutContextP
         <div data-out-reply-to><OriginalMessage sender={shown.reply_to.sender} text={shown.reply_to.text} /></div>
         {shown.before.length > 0 && (open
           ? <div className="flex flex-col gap-1 border-l-2 pl-2.5 type-footnote text-muted-foreground anim-in" data-out-before>{shown.before.map((b, n) => <div key={n} className="whitespace-pre-wrap [overflow-wrap:anywhere]"><span className="font-medium">{t("channels:out.sender", { name: b.sender })}</span>{b.text ?? t("channels:out.cleaned")}</div>)}</div>
-          : <button type="button" className="self-start type-footnote text-blue hover:underline" onClick={() => setOpen(true)}>{t("channels:out.before", { count: shown.before.length })}</button>)}
+          : <button type="button" className="self-start type-footnote steve-link" onClick={() => setOpen(true)}>{t("channels:out.before", { count: shown.before.length })}</button>)}
       </> : <div className="type-footnote text-muted-foreground">{t(`channels:out.direct.${known(kind) ? kind : "other"}`)}</div>}
     </div>
   )

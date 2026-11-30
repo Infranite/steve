@@ -111,7 +111,7 @@ export function Files({ files, align = "start", className }: { files?: RFile[] |
           <DialogTitle className="sr-only">{zoom?.name}</DialogTitle>
           {zoom && <img src={fileUrl(zoom.id)} alt={zoom.name} className="max-h-[80vh] max-w-[88vw] rounded-lg object-contain" />}
           {zoom && <div className="flex items-center justify-between gap-3 px-1 type-footnote text-muted-foreground"><span className="min-w-0 truncate">{zoom.name} · {size(zoom.size)}</span>
-            <a href={fileUrl(zoom.id, true)} download={zoom.name} className="inline-flex items-center gap-1 text-blue hover:underline"><DownloadIcon className="size-3.5" />{t("shell:attach.download")}</a></div>}
+            <a href={fileUrl(zoom.id, true)} download={zoom.name} className="group inline-flex items-center gap-1 text-blue"><DownloadIcon className="size-3.5" /><span className="steve-link">{t("shell:attach.download")}</span></a></div>}
         </DialogContent>
       </Dialog>
     </div>

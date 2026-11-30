@@ -151,7 +151,7 @@ export function NodesGrid({ action = true }: { action?: boolean }) {
       </header>
       {nodesError && <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 type-callout text-destructive" data-node-error>{t("devices:nodes.unavailable")} · {nodesError}</p>}
       {!nodesRead && !nodesError && !live.length ? <Loading className="py-8" /> : <div className="grid gap-4 lg:grid-cols-2">{live.map((v) => <NodeCard key={v.id} v={v} />)}</div>}
-      {upgradeDefault && <p className="type-footnote text-muted-foreground" data-nodes-policy>{t("devices:nodes.policyNote", { policy: t(`device:upgrade.policy.${upgradeDefault.policy}`) })} <a className="text-blue hover:underline" href="#/devices/hub">{t("devices:tab.hub")}</a></p>}
+      {upgradeDefault && <p className="type-footnote text-muted-foreground" data-nodes-policy>{t("devices:nodes.policyNote", { policy: t(`device:upgrade.policy.${upgradeDefault.policy}`) })} <a className="steve-link" href="#/devices/hub">{t("devices:tab.hub")}</a></p>}
       {gone.length > 0 && <details className="rounded-xl px-1 py-1" data-nodes-revoked>
         <summary className="cursor-pointer py-1.5 type-footnote text-muted-foreground hover:text-foreground">{t("devices:nodes.revokedN", { count: gone.length })}</summary>
         <div className="mt-2 flex flex-col gap-1 opacity-70">{gone.map((v) => <button key={v.id} type="button" className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-left type-callout hover:bg-accent/60" onClick={() => go(nodeHref(v.id))} data-node-row={v.id}>

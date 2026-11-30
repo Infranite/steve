@@ -33,7 +33,7 @@ export function PermissionRecord({ title, decision, id }: { title: string; decis
     <CollapsibleContent>
       <div className="px-3.5 pb-3">
         <PermissionDetails title={title} input={decision?.draft} className="-mx-3.5 rounded-none bg-transparent" />
-        {status.pending && id && <a href="#/inbox" className="mt-2 inline-flex min-h-8 items-center type-callout font-medium text-blue hover:underline">{t("misc:permission.goInbox")}</a>}
+        {status.pending && id && <a href="#/inbox" className="group mt-2 inline-flex min-h-8 items-center type-callout font-medium text-blue"><span className="steve-link">{t("misc:permission.goInbox")}</span></a>}
       </div>
     </CollapsibleContent>
   </Collapsible>

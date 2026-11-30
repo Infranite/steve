@@ -31,8 +31,16 @@ try {
     const page = await open(ctx)
     await go(page, theme)
     const before = await css(page, "--primary")
-    assert.equal(before, "#3e63dd", `${theme}: indigo is the default`)
-    assert.equal(await page.locator('[data-appearance="accent"] [aria-checked="true"]').getAttribute("data-choice"), "indigo")
+    assert.equal(before, theme === "dark" ? "#edeef0" : "#1c2024", `${theme}: ink is the default`)
+    assert.equal(await page.locator('[data-appearance="accent"] [aria-checked="true"]').getAttribute("data-choice"), "ink")
+    const previewLink = await page.evaluate(() => {
+      const resolve = (v) => { const s = document.createElement("span"); s.style.color = `var(${v})`; document.body.appendChild(s); const c = getComputedStyle(s).color; s.remove(); return c }
+      const el = document.querySelector('[data-appearance-preview] [data-preview-kind="body"] span')
+      return { color: getComputedStyle(el).color, deco: getComputedStyle(el).textDecorationLine, blue: resolve("--blue"), fg: resolve("--foreground") }
+    })
+    assert.equal(previewLink.color, previewLink.blue, `${theme}: preview link uses --blue`)
+    assert.notEqual(previewLink.color, previewLink.fg, `${theme}: preview link differs from body text`)
+    assert.equal(previewLink.deco, "underline", `${theme}: preview link is underlined`)
 
     /* pick violet: --primary changes now, without a reload */
     await page.locator('[data-appearance="accent"] [data-choice="violet"]').click()
@@ -102,13 +110,32 @@ try {
     assert.equal(await css(page, "--primary"), "#0b5e8a", "a registered accent applies like a built-in")
     assert.equal(await page.locator('[data-appearance="accent"] [data-choice="plugin.ocean"]').getAttribute("title"), "海洋")
 
+    /* a primary-only plugin accent keeps readable white text even in dark mode */
+    await page.evaluate(() => {
+      window.steveThemes.registerTheme({
+        id: "plugin.primaryonly", name: "Primary Only", kind: "accent",
+        tokens: { light: { primary: "#0b5e8a" }, dark: { primary: "#0b5e8a" } },
+      })
+    })
+    await page.locator('[data-appearance="accent"] [data-choice="plugin.primaryonly"]').click()
+    assert.equal(await css(page, "--primary"), "#0b5e8a")
+    assert.equal(await css(page, "--primary-foreground"), "#ffffff", `${theme}: primary-only plugin keeps readable white primary-foreground`)
+
     /* 恢复默认 */
     await page.locator("[data-appearance-reset]").click()
-    assert.equal(await css(page, "--primary"), "#3e63dd")
+    assert.equal(await css(page, "--primary"), theme === "dark" ? "#edeef0" : "#1c2024")
     assert.equal(await css(page, "--radius-xl"), "12px")
     assert.equal(await page.evaluate(() => localStorage.getItem("steve-appearance")), null)
     assert.equal(await page.evaluate(() => document.getElementById("steve-appearance")?.textContent), "", "the defaults add no CSS")
     await page.locator("[data-appearance-reset]").waitFor({ state: "detached" })
+
+    /* a stored retired accent ID (like old graphite) falls back cleanly without keeping Reset visible */
+    await page.evaluate(() => localStorage.setItem("steve-appearance", JSON.stringify({ accent: "graphite" })))
+    await page.reload()
+    await page.locator("[data-appearance-section]").waitFor()
+    assert.equal(await page.locator('[data-appearance="accent"] [aria-checked="true"]').getAttribute("data-choice"), "ink")
+    assert.equal(await page.locator("[data-appearance-reset]").count(), 0, `${theme}: retired accent falls back without showing Reset`)
+    await page.evaluate(() => localStorage.removeItem("steve-appearance"))
 
     /* a phone wraps the swatches inside the card */
     const phone = await open(ctx, { width: 390 })

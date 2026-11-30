@@ -82,7 +82,7 @@ export function InstallationCard({ inst, p, chans, onChange }: { inst: IInstalla
         <span className="inline-flex items-center gap-1"><StatusDot s={dot} />{s}</span>
         <span className="text-tertiary">·</span><span>{service ? t("integrations:inst.viaService") : feishu ? (app?.domain === "lark" ? t("integrations:inst.larkApp") : t("integrations:inst.feishuApp")) : p.name}</span>
         {app && <><span className="text-tertiary">·</span><span className="font-mono">{app.app_id}</span></>}</span>}
-      aside={app && <a className="hidden shrink-0 items-center gap-1 rounded-md type-callout text-blue hover:underline sm:inline-flex" href={app.console_url} target="_blank" rel="noreferrer noopener">{t("integrations:inst.console")}<ExternalLinkIcon className="size-3" /></a>}
+      aside={app && <a className="group hidden shrink-0 items-center gap-1 rounded-md type-callout text-blue sm:inline-flex" href={app.console_url} target="_blank" rel="noreferrer noopener"><span className="steve-link">{t("integrations:inst.console")}</span><ExternalLinkIcon className="size-3" /></a>}
       footer={<div className="flex w-full flex-wrap items-center justify-between gap-2 px-1">
         <Tech inst={inst} p={p} />
         {inst.identities.length > 1 && <Button size="sm" variant="ghost" className="text-destructive" onClick={() => setLeave({ title: t(feishu ? "integrations:inst.disconnectAllFeishu" : "integrations:inst.disconnectAllOther", { name: inst.name }), leaving: all })} data-disconnect-installation>{feishu ? t("integrations:inst.disconnectAllApp") : t("integrations:inst.disconnectAllConn")}</Button>}
@@ -270,7 +270,7 @@ function BotPermissions({ c, app }: { c: IConnection; app?: FeishuAppDetail }) {
             {grant ? <Button size="sm" nativeButton={false} render={<a href={grant} target="_blank" rel="noreferrer noopener" data-grant-link={app?.grant?.from ?? "steve"} />}><ExternalLinkIcon />{t("integrations:inst.grant")}</Button> : <span className="text-muted-foreground">{t("integrations:inst.grantManual")}</span>}
             <span className="type-footnote text-muted-foreground">{t("integrations:inst.grantNote")}</span></li>
           <li className="flex flex-wrap items-center gap-2"><span className="text-muted-foreground">2.</span>
-            {app ? <a className="inline-flex items-center gap-1 text-blue hover:underline" href={app.publish_url} target="_blank" rel="noreferrer noopener" data-publish-link>{t("integrations:inst.publish")}<ExternalLinkIcon className="size-3" /></a> : <span>{t("integrations:inst.publish")}</span>}
+            {app ? <a className="group inline-flex items-center gap-1 text-blue" href={app.publish_url} target="_blank" rel="noreferrer noopener" data-publish-link><span className="steve-link">{t("integrations:inst.publish")}</span><ExternalLinkIcon className="size-3" /></a> : <span>{t("integrations:inst.publish")}</span>}
             <span className="type-footnote text-muted-foreground">{t("integrations:inst.publishNote")}</span></li>
           <li className="flex flex-wrap items-center gap-2"><span className="text-muted-foreground">3.</span>
             <Button size="sm" variant="outline" disabled={busy} onClick={() => void check()} data-recheck>{busy ? <Spinner /> : <RefreshCwIcon />}{t("integrations:inst.recheckDone")}</Button></li>
@@ -296,7 +296,7 @@ function UserPermissions({ c, app, appConn, side }: { c: IConnection; app?: Feis
         <SelfButtons app={via ?? ""} disabled={!via} label={t("integrations:inst.reauth")} scopes={rows.map((x) => x.scope)} reauthOf={c.id} side={side} />
         <span className="type-footnote text-muted-foreground">{rows.length ? t("integrations:inst.reauthMissing") : t("integrations:inst.reauthToken")}</span>
       </div>
-      {rows.length > 0 && app && <div className="type-footnote text-muted-foreground"><Trans t={t} i18nKey="integrations:inst.consoleHint" components={{ a: <a className="text-blue hover:underline" href={feishuGrantUrl(app.domain, app.app_id, rows.map((x) => x.scope), false)} target="_blank" rel="noreferrer noopener" data-user-grant-link /> }} /></div>}
+      {rows.length > 0 && app && <div className="type-footnote text-muted-foreground"><Trans t={t} i18nKey="integrations:inst.consoleHint" components={{ a: <a className="steve-link" href={feishuGrantUrl(app.domain, app.app_id, rows.map((x) => x.scope), false)} target="_blank" rel="noreferrer noopener" data-user-grant-link /> }} /></div>}
     </div>
   )
 }
@@ -314,7 +314,7 @@ function VoiceRule({ bot, me }: { bot: ChannelAccount | null; me: ChannelAccount
         <div className="font-medium">{t("integrations:inst.voiceTitle")}</div>
         <div className="text-muted-foreground">{t("integrations:inst.voiceBody")}</div>
         {shared.length > 0 && <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 type-footnote text-muted-foreground"><span>{t("integrations:inst.sharedGroups")}</span>
-          {shared.slice(0, 6).map((s) => <a key={s.id} className="text-blue hover:underline" href={"#/channels/space/" + s.id} data-shared-group>{s.name}</a>)}
+          {shared.slice(0, 6).map((s) => <a key={s.id} className="steve-link" href={"#/channels/space/" + s.id} data-shared-group>{s.name}</a>)}
           {shared.length > 6 && <span>{t("integrations:inst.andMore", { count: shared.length })}</span>}</div>}
       </div>
     </div>

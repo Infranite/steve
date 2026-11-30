@@ -92,7 +92,7 @@ function IndexView() {
       <div className="flex flex-col gap-8">
         {/* note.error is the Hub's message in the browser's language (a redirect from GitHub carries no UI language);
             a known note.errorCode is rendered from the web's own catalog instead */}
-        {note?.error && <div role="alert" className="rounded-xl bg-destructive/8 px-4 py-3 type-callout anim-in" data-gh-error><div className="type-headline text-destructive">{t("github:index.notDone")}</div><div className="mt-0.5 text-muted-foreground">{note.errorCode === "vault_needed" ? t("github:index.vaultNeeded") : note.error}</div>{note.errorCode === "vault_needed" && <a href="#/vault" className="mt-1 inline-block text-blue hover:underline">{t("github:index.enableVault")}</a>}</div>}
+        {note?.error && <div role="alert" className="rounded-xl bg-destructive/8 px-4 py-3 type-callout anim-in" data-gh-error><div className="type-headline text-destructive">{t("github:index.notDone")}</div><div className="mt-0.5 text-muted-foreground">{note.errorCode === "vault_needed" ? t("github:index.vaultNeeded") : note.error}</div>{note.errorCode === "vault_needed" && <a href="#/vault" className="mt-1 inline-block steve-link">{t("github:index.enableVault")}</a>}</div>}
         {note?.app === "created" && !appConn && <div role="status" className="rounded-xl bg-muted/60 px-4 py-3 type-callout anim-in" data-gh-created><div className="type-headline">{t("github:index.appCreated")}</div><div className="mt-0.5 text-muted-foreground">{t("github:index.appCreatedSub")}</div></div>}
         {ov.s === "loading" ? <Loading /> : ov.s === "error" ? <Failed msg={ov.msg} retry={load} /> : v && <>
           {!connected && !v.apps.length && <ConnectCard onPat={() => setPat(true)} />}

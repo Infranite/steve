@@ -126,11 +126,11 @@ export function RuleView({ id }: { id: string }) {
           <Button size="sm" variant="ghost" onClick={() => { setWork(undo.g); setUndo(null); setRev((x) => x + 1); setDirty(JSON.stringify(undo.g) !== JSON.stringify(f.graph)) }}>{t("auto:rule.undo")}</Button>
         </div>
       )}
-      {dirty && !undo && <div className="mb-4 flex items-center gap-2 type-footnote text-muted-foreground" data-dirty><StatusDot s="wait" />{t("auto:rule.dirty", { v: f.version + 1 })}<button type="button" className="text-blue hover:underline" onClick={discard}>{t("auto:rule.discard")}</button></div>}
+      {dirty && !undo && <div className="mb-4 flex items-center gap-2 type-footnote text-muted-foreground" data-dirty><StatusDot s="wait" />{t("auto:rule.dirty", { v: f.version + 1 })}<button type="button" className="steve-link" onClick={discard}>{t("auto:rule.discard")}</button></div>}
       <div className="flex min-w-0 flex-col gap-4">
         <div className="flex flex-wrap items-center gap-2">
           <Segmented size="sm" value={view} onChange={setView} options={[["canvas", t("auto:rule.viewCanvas")], ["code", t("auto:rule.viewCode")]] as const} />
-          {trace && <span className="inline-flex flex-wrap items-center gap-1.5 type-footnote text-muted-foreground" data-trace-banner><StatusDot s={trace.run.status === "failed" ? "fail" : "done"} />{t(trace.run.dry_run ? "auto:rule.traceDry" : "auto:rule.traceRun", { count: trace.path.length, label: trace.label })}<button type="button" className="text-blue hover:underline" onClick={() => setTrace(null)}>{t("auto:rule.clear")}</button></span>}
+          {trace && <span className="inline-flex flex-wrap items-center gap-1.5 type-footnote text-muted-foreground" data-trace-banner><StatusDot s={trace.run.status === "failed" ? "fail" : "done"} />{t(trace.run.dry_run ? "auto:rule.traceDry" : "auto:rule.traceRun", { count: trace.path.length, label: trace.label })}<button type="button" className="steve-link" onClick={() => setTrace(null)}>{t("auto:rule.clear")}</button></span>}
         </div>
         {warnings.length + lost.length > 0 && <ul className="flex flex-col gap-1.5 rounded-xl bg-attention/10 px-4 py-3 type-callout anim-in" data-branch-warnings>
           {lost.map((nid) => <li key={"lost" + nid} className="flex items-start gap-2" data-branch-warning="strong" data-unreachable={nid}>
@@ -173,7 +173,7 @@ export function RuleView({ id }: { id: string }) {
                 <Button size="xs" variant="ghost" onClick={async () => { const res = await copyText(JSON.stringify(work, null, 2)); if (!res.ok) { console.warn("flow json copy failed", res.error); toast(t("common:action.copyFailed")); return } toast(t("auto:rule.copiedJson")) }}><CopyIcon />{t("auto:rule.copyJson")}</Button></div>
             </div>}
         <Composer placeholder={t("auto:rule.composer")} onSend={(x) => void steve(x)} testId="rule" disabled={busy === "steve"} />
-        <div className="px-1 type-footnote text-muted-foreground">{t("auto:rule.footer")} <a href="#/signals" className="text-blue hover:underline">{t("auto:rule.viewInSignals")}</a></div>
+        <div className="px-1 type-footnote text-muted-foreground">{t("auto:rule.footer")} <a href="#/signals" className="steve-link">{t("auto:rule.viewInSignals")}</a></div>
         <section data-versions>
           <SectionLabel>{t("auto:rule.versions")}</SectionLabel>
           <Panel>{(allVersions ? f.versions : f.versions.slice(0, 3)).map((v) => (

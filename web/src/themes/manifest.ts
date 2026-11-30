@@ -164,12 +164,25 @@ export const RADII: Record<string, number> = { "radius-sm": 6, "radius-md": 6, "
 export function radiusVars(scale: number): Record<string, string> {
   return Object.fromEntries(Object.entries(RADII).map(([k, px]) => [k, `${Math.round(px * scale)}px`]))
 }
+/** default text colour on `primary` when a manifest sets `primary` without `primary-foreground` */
+export function fallbackPrimaryForeground(primary: string, mode: Mode): string {
+  const v = primary.trim()
+  if (v === "var(--foreground)") return mode === "dark" ? "var(--background)" : "var(--card)"
+  if (HEX.test(v)) return contrast("#ffffff", v) >= contrast("#111113", v) ? "#ffffff" : "var(--background)"
+  return "#ffffff"
+}
+
 export type Resolved = { common: Record<string, string>; light: Record<string, string>; dark: Record<string, string> }
 /** lays the manifests over each other in order (later wins): variables for both modes, and per mode */
 export function combine(ms: readonly Manifest[]): Resolved {
   const r: Resolved = { common: {}, light: {}, dark: {} }
   for (const m of ms) {
-    for (const mode of ["light", "dark"] as const) Object.assign(r[mode], m.tokens?.[mode] ?? {})
+    for (const mode of ["light", "dark"] as const) {
+      const t = m.tokens?.[mode]
+      if (!t) continue
+      Object.assign(r[mode], t)
+      if (t.primary && !t["primary-foreground"]) r[mode]["primary-foreground"] = fallbackPrimaryForeground(t.primary, mode)
+    }
     if (m.fonts?.sans) { r.common["font-sans"] = m.fonts.sans; r.common["font-heading"] = m.fonts.sans }
     if (m.fonts?.mono) r.common["font-mono"] = m.fonts.mono
     if (m.radius !== undefined) Object.assign(r.common, radiusVars(m.radius))

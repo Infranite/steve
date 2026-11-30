@@ -162,9 +162,9 @@ function Link({ href, children, node: _n, target: _t, rel: _r, ...rest }: Compon
   /* a file the reply names but Steve did not keep: the name stays as text, why it cannot open is on hover — not a
    * sentence after every such name in the answer */
   if (reason) return <span data-md-file-unavailable={reason} title={t(`misc:markdown.fileUnavailable.${reason}`)} className="break-words underline decoration-dotted decoration-tertiary underline-offset-2">{children}</span>
-  if (href?.startsWith("#/")) return <a {...rest} href={href} onClick={(e) => e.stopPropagation()} className="font-medium tabular-nums text-blue hover:underline" data-ref={/^#\/items\/(.+)/.exec(href)?.[1]}>{children}</a>
+  if (href?.startsWith("#/")) return <a {...rest} href={href} onClick={(e) => e.stopPropagation()} className="font-medium tabular-nums steve-link" data-ref={/^#\/items\/(.+)/.exec(href)?.[1]}>{children}</a>
   const delivery = replyDeliveryUrl(href, currentHub())
-  if (delivery) return <a {...rest} href={delivery} onClick={(e) => e.stopPropagation()} className="font-medium text-blue underline underline-offset-2" data-reply-delivery>{children}</a>
+  if (delivery) return <a {...rest} href={delivery} onClick={(e) => e.stopPropagation()} className="font-medium steve-link" data-reply-delivery>{children}</a>
   return <defaultComponents.a {...rest} href={href}>{children}</defaultComponents.a>
 }
 

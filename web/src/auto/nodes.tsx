@@ -184,7 +184,7 @@ function TriggerEditor({ c, set, sources }: Ed & { sources: Source[] }) {
         {known.map((y) => <label key={y.key} className="flex items-center justify-between gap-2 type-callout">{y.label}<Switch checked={types.includes(y.key)} onCheckedChange={(v) => set((x) => { x.types = v ? [...types, y.key] : types.filter((k) => k !== y.key) })} aria-label={y.label} /></label>)}
       </fieldset>
     ) : <F label={t("auto:trigger.types")}><Input className="type-code" defaultValue={types.join(", ")} onBlur={(e) => set((x) => { x.types = list(e.target.value) })} placeholder={src + ".new"} /></F>)}
-    {src !== "time" && src !== "manual" && <div className="type-footnote text-muted-foreground"><Trans t={t} i18nKey="auto:trigger.scopeHint" components={{ page: <a className="text-blue hover:underline" href={"#/auto/source/" + (sources.find((s) => s.source === src)?.adapter ?? src)} /> }} /></div>}
+    {src !== "time" && src !== "manual" && <div className="type-footnote text-muted-foreground"><Trans t={t} i18nKey="auto:trigger.scopeHint" components={{ page: <a className="steve-link" href={"#/auto/source/" + (sources.find((s) => s.source === src)?.adapter ?? src)} /> }} /></div>}
   </>)
 }
 

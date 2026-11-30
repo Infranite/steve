@@ -178,7 +178,7 @@ function Bio({ text, empty, onEdit }: { text: string; empty: string; onEdit: () 
   return (
     <div className="flex flex-col items-start gap-1">
       <div ref={ref} className={cn("type-body whitespace-pre-wrap text-foreground/85", !open && "line-clamp-3")} data-bio>{text}</div>
-      {(over || open) && <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="type-callout text-primary hover:underline" data-bio-toggle>{open ? t("people:contact.bioLess") : t("people:contact.bioMore")}</button>}
+      {(over || open) && <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="type-callout steve-link" data-bio-toggle>{open ? t("people:contact.bioLess") : t("people:contact.bioMore")}</button>}
     </div>
   )
 }
@@ -408,7 +408,7 @@ export function MemSection({ party, mems, label: heading, editable = true, hideE
           <LevelSel v={m.level} on={(l: Level) => void act(people.patchMem(m.id, { level: l }))} />
           {m.status !== "candidate" && <Button variant="ghost" size="icon-xs" aria-label={t("people:mem.del")} className="text-muted-foreground" onClick={() => void act(people.deleteMem(m.id))}><XIcon /></Button>}</Row>))}</Panel>
         : <Empty title={t("people:mem.empty")} sub={t("people:mem.emptySub")} />}
-      {mems && fold && mems.length > fold && <button type="button" onClick={() => setAll(!all)} aria-expanded={all} className="mt-1 px-1 type-callout text-primary hover:underline" data-mems-toggle>{all ? t("people:contact.bioLess") : t("people:contact.memsMore", { count: mems.length - fold })}</button>}
+      {mems && fold && mems.length > fold && <button type="button" onClick={() => setAll(!all)} aria-expanded={all} className="mt-1 px-1 type-callout steve-link" data-mems-toggle>{all ? t("people:contact.bioLess") : t("people:contact.memsMore", { count: mems.length - fold })}</button>}
     </Section>
   )
 }

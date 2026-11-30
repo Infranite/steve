@@ -5,7 +5,10 @@ import { st, useStore } from "../../src/store"
 import { Sidebar } from "../../src/shell"
 document.documentElement.classList.toggle("dark", matchMedia("(prefers-color-scheme: dark)").matches)
 /* the Hub runs another build than this page: both are named at the bottom of the sidebar (ST-21) */
+const q = new URLSearchParams(location.search)
 st.ready = true
-st.version = new URLSearchParams(location.search).get("hub") ?? "0.2.53"
+st.version = q.get("hub") ?? "0.2.53"
+if (q.get("web")) st.webVersion = q.get("web")!
+if (q.get("update")) st.update = { version: q.get("update")!, owner: true }
 function App() { useStore(); return <SidebarProvider><Sidebar route="chat" /><main className="w-full p-6">正文</main></SidebarProvider> }
 createRoot(document.getElementById("root")!).render(<App />)

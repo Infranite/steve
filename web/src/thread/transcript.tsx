@@ -371,7 +371,7 @@ const SegView = memo(function SegView({ k, g, live }: { k: string; g: Seg; live:
   if (g.t === "hi") return <div className="flex gap-2.5 rounded-xl bg-muted/60 px-3.5 py-2.5 type-callout text-muted-foreground anim-in" data-handoff><CornerDownRightIcon className="mt-0.5 size-4 shrink-0" strokeWidth={1.5} /><div className="min-w-0 flex-1"><Brief text={e[3] ?? e[1]} label={t("core:transcript.steveBrief")} /><Files files={e[2]} className="mt-1.5" /></div></div>
   if (g.t === "ho") return (
     <div className="flex items-center gap-3 type-footnote text-muted-foreground"><span className="h-px flex-1 bg-border" />
-      <button type="button" onClick={() => go("#/sessions/" + e[2])} className="inline-flex items-center gap-1 text-blue hover:underline">{e[1]}<ArrowUpRightIcon className="size-3" /></button><span className="h-px flex-1 bg-border" /></div>
+      <button type="button" onClick={() => go("#/sessions/" + e[2])} className="group inline-flex items-center gap-1 text-blue"><span className="steve-link">{e[1]}</span><ArrowUpRightIcon className="size-3" /></button><span className="h-px flex-1 bg-border" /></div>
   )
   if (g.t === "ask") return <TranscriptPermission e={e} />
   if (g.t === "away") return <div className="flex items-center gap-2 type-footnote text-muted-foreground" data-away><CornerDownRightIcon className="size-3.5 shrink-0" strokeWidth={1.5} />{t("core:transcript.away")}</div>

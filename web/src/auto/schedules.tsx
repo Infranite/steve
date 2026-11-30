@@ -84,7 +84,7 @@ function ScheduleDetail({ s, busy, onRun, onEdit, onDelete }: { s: Schedule; bus
   ]
   return (
     <div className="flex flex-col gap-4 px-3 pb-4 sm:pl-14" data-schedule-detail={s.id}>
-      {s.enabled && s.blocked && <Notice tone="attention" data-schedule-blocked-reason action={<a href={runtimeSetupHref} className="whitespace-nowrap text-blue hover:underline">{t("auto:schedule.blockedFix")}</a>}>{s.blocked}</Notice>}
+      {s.enabled && s.blocked && <Notice tone="attention" data-schedule-blocked-reason action={<a href={runtimeSetupHref} className="whitespace-nowrap steve-link">{t("auto:schedule.blockedFix")}</a>}>{s.blocked}</Notice>}
       {s.last?.status === "failed" && s.last.text && <Notice tone="destructive" data-schedule-error><Clamp text={s.last.text} /></Notice>}
       <div className="grid gap-x-6 gap-y-4 sm:grid-cols-2">
         <dl className="grid grid-cols-[64px_1fr] content-start gap-x-3 gap-y-2 type-callout">
@@ -94,7 +94,7 @@ function ScheduleDetail({ s, busy, onRun, onEdit, onDelete }: { s: Schedule; bus
           <div className="mb-1.5 flex items-center gap-1.5 type-label text-tertiary"><HistoryIcon className="size-3.5" aria-hidden />{t("auto:schedule.runs")}</div>
           {!runs ? <div className="type-footnote text-muted-foreground">{t("auto:loading")}</div> : !runs.length ? <div className="type-footnote text-muted-foreground">{t("auto:noRuns")}</div> : <ul className="flex max-h-64 flex-col overflow-y-auto" data-schedule-runs>
             {runs.map((r) => <RunRow key={r.id} r={r} />)}
-            {more && <li><button type="button" className="px-1 py-1 type-footnote text-blue hover:underline" onClick={() => void load(runs[runs.length - 1]?.started)}>{t("auto:schedule.earlier")}</button></li>}
+            {more && <li><button type="button" className="px-1 py-1 type-footnote steve-link" onClick={() => void load(runs[runs.length - 1]?.started)}>{t("auto:schedule.earlier")}</button></li>}
           </ul>}
         </div>
       </div>

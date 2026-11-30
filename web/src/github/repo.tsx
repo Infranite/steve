@@ -178,15 +178,15 @@ function RunTrace({ run }: { run: GhRun }) {
   return <li className="flex min-w-0 flex-col gap-1 border-l border-border pl-3" data-gh-run={status}>
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
       <Badge dot live={status === "running"} tone={status === "failed" ? "danger" : status === "running" ? "info" : status === "done" ? "success" : "neutral"}>{t(`github:automation.run.${status}`, { defaultValue: status })}</Badge>
-      {run.flow_deleted ? <span>{run.flow_name}</span> : <a className="text-blue hover:underline" href={`#/auto/rule/${run.flow_id}?run=${encodeURIComponent(run.id)}`}>{run.flow_name}</a>}
-      {report && <a className="text-blue hover:underline" href={"#/items/" + report} data-gh-analysis-item={report}><ItemNo id={report} /></a>}
+      {run.flow_deleted ? <span>{run.flow_name}</span> : <a className="steve-link" href={`#/auto/rule/${run.flow_id}?run=${encodeURIComponent(run.id)}`}>{run.flow_name}</a>}
+      {report && <a className="steve-link" href={"#/items/" + report} data-gh-analysis-item={report}><ItemNo id={report} /></a>}
     </div>
     {(run.error || run.label) && <span className={run.error ? "break-words text-destructive" : "break-words"}>{run.error || run.label}</span>}
     {publish && <div className="flex flex-wrap items-center gap-x-3 gap-y-1" data-gh-publication={publish.state}>
       {publish.state === "available" ? <Button size="xs" variant="outline" disabled={busy} onClick={() => void draft()}>{t("github:automation.prepareComment")}</Button>
         : <span>{t(`github:automation.publish.${publish.state}`, { defaultValue: publish.state })}</span>}
       {publish.error && <span className="break-words text-destructive">{publish.error}</span>}
-      {publish.url?.startsWith("https://github.com/") && <a className="text-blue hover:underline" href={publish.url} target="_blank" rel="noreferrer">{t("github:automation.openComment")}</a>}
+      {publish.url?.startsWith("https://github.com/") && <a className="steve-link" href={publish.url} target="_blank" rel="noreferrer">{t("github:automation.openComment")}</a>}
     </div>}
   </li>
 }

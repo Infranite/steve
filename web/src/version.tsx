@@ -189,7 +189,7 @@ export function UpgradeSettings() {
             {checkReason(check) && <p className="mt-0.5 type-footnote text-muted-foreground">{checkReason(check)}</p>}
             <p className="mt-0.5 type-footnote text-muted-foreground">{checked}</p>
           </div>
-          {releaseURL && <a className="shrink-0 pt-0.5 type-footnote text-blue hover:underline" href={releaseURL} target="_blank" rel="noopener noreferrer">{t("pages:upgrade.releaseNotes")}</a>}
+          {releaseURL && <a className="shrink-0 pt-0.5 type-footnote steve-link" href={releaseURL} target="_blank" rel="noopener noreferrer">{t("pages:upgrade.releaseNotes")}</a>}
         </div>
         {check.error && <Fold label={t("pages:upgrade.details")} quiet>
           <p className="type-code type-footnote break-all text-muted-foreground" data-upgrade-check-details>{check.error}</p>
@@ -320,7 +320,7 @@ function UpgradeProgress({ phase, verified }: { phase: string; verified: boolean
     {upgradeStages.map((s, n) => {
       const state = n < at ? "done" : n === at ? "current" : "pending"
       return <li key={s.key} className={cn("flex items-center gap-2 type-footnote", state === "pending" && "text-muted-foreground")} data-stage={state}>
-        {state === "done" ? <CheckIcon className="size-3.5 text-success" /> : state === "current" ? <Spinner className="size-3.5 text-primary" aria-hidden /> : <span className="size-3.5 flex items-center justify-center"><span className="size-1.5 rounded-full bg-muted-foreground/40" /></span>}
+        {state === "done" ? <CheckIcon className="size-3.5 text-success" /> : state === "current" ? <Spinner className="size-3.5 text-blue" aria-hidden /> : <span className="size-3.5 flex items-center justify-center"><span className="size-1.5 rounded-full bg-muted-foreground/40" /></span>}
         {stageLabel(s.key)}
       </li>
     })}

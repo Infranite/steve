@@ -63,7 +63,7 @@ function Blocks({ blocks, app, depth = 0 }: { blocks: CardBlock[]; app: string; 
 }
 
 /* the card's template colour, mapped onto the system's few: the accent or a status, never the provider's palette */
-const HEADER_TONE: Record<string, string> = { blue: "before:bg-primary", green: "before:bg-success", red: "before:bg-destructive", orange: "before:bg-attention", yellow: "before:bg-attention", purple: "before:bg-tertiary", grey: "before:bg-tertiary" }
+const HEADER_TONE: Record<string, string> = { blue: "before:bg-blue", green: "before:bg-success", red: "before:bg-destructive", orange: "before:bg-attention", yellow: "before:bg-attention", purple: "before:bg-tertiary", grey: "before:bg-tertiary" }
 function Card({ card, text, app }: { card: CardAttachment; text: string | null; app: string }) {
   const t = useT()
   const tone = HEADER_TONE[card.template ?? ""]

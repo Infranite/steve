@@ -68,7 +68,7 @@ export function EventBody({ id, tz, now, colors }: { id: string; tz: string; now
         {e.deleted ? <Notice tone="destructive" className="mt-2">{t("calendar:detail.deleted")}</Notice> : e.status === "cancelled" ? <Notice tone="destructive" className="mt-2">{t("calendar:detail.cancelled")}</Notice> : null}
       </div>
       <div className="flex flex-col gap-2.5">
-        <Fact k="when" icon={<ClockIcon />}>{when}{e.all_day && <span className="text-muted-foreground"> · {t("calendar:grid.allDay")}</span>}{until && <span className="text-primary"> · {until}</span>}</Fact>
+        <Fact k="when" icon={<ClockIcon />}>{when}{e.all_day && <span className="text-muted-foreground"> · {t("calendar:grid.allDay")}</span>}{until && <span className="font-medium text-blue" data-cal-detail-until> · {until}</span>}</Fact>
         <Fact k="calendar" icon={<CalendarIcon />}>
           <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-full" style={{ backgroundColor: color }} aria-hidden />{e.calendar.name}</span>
           {e.organizer?.me ? <span className="text-muted-foreground"> · {t("calendar:detail.organizerMe")}</span> : e.organizer ? <span className="text-muted-foreground"> · {t("calendar:detail.organizer", { name: e.organizer.name || e.organizer.email })}</span> : null}

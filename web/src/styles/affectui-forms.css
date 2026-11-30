@@ -16,9 +16,9 @@
   /* attention: consent to something with reach (full access) – the attention hue, never the accent */
   .ui-buttonc[data-steve-variant="attention"] { --ui-btnc-solid: var(--attention); --ui-btnc-on-solid: #fff; --ui-btnc-solid-hover: color-mix(in oklch, var(--attention), black 9%); }
   .dark .ui-buttonc[data-steve-variant="attention"] { --ui-btnc-on-solid: rgb(0 0 0 / 0.85); --ui-btnc-solid-hover: color-mix(in oklch, var(--attention), white 8%); }
-  /* link: text in the accent, underlined on hover */
-  .ui-buttonc[data-steve-variant="link"] { height: auto; padding: 0; background: transparent; color: var(--primary); }
-  .ui-buttonc[data-steve-variant="link"]:hover:not(:disabled) { background: transparent; color: var(--primary); text-decoration: underline; text-underline-offset: 4px; }
+  /* link: text in the secondary link hue with subtle underline, full underline on hover */
+  .ui-buttonc[data-steve-variant="link"] { height: auto; padding: 0; background: transparent; color: var(--blue); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 4px; }
+  .ui-buttonc[data-steve-variant="link"]:hover:not(:disabled) { background: transparent; color: var(--blue); text-decoration: underline; text-decoration-color: currentColor; text-underline-offset: 4px; }
   /* A menu or popover the button opens stays marked while it is open */
   .ui-buttonc:is([data-variant="ghost"], [data-variant="secondary"])[aria-expanded="true"] { background: var(--accent); }
 

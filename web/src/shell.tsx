@@ -54,7 +54,7 @@ const NAV_ICON: Record<SidebarNavKey, any> = {
   stats: ChartNoAxesColumnIcon,
 }
 const NAV = SIDEBAR_NAV.map((x) => ({ ...x, I: NAV_ICON[x.l] }))
-/** a sidebar row, App Shell's: 30px, the name in the body colour, the open one on a quiet fill with its icon in indigo */
+/** a sidebar row, App Shell's: 30px, the name in the body colour, the open one on a quiet fill with its icon in the accent colour */
 const ROW = "h-[30px] gap-2 rounded-lg px-1.5! type-callout text-foreground/80 hover:text-foreground data-active:font-medium data-active:text-foreground data-active:[&>svg]:text-primary"
 
 /** folds the sidebar to its rail and back (⌘B does the same); in the rail it waits under Steve's mark until hovered */
@@ -190,7 +190,7 @@ export function Sidebar({ route: full }: { route: string }) {
         {/* ST-21: this page's frontend and the Hub's backend; the full numbers are in 设置 · 关于 */}
         <a href="#/settings/about" title={t("core:sidebar.versions", { web: LOADED_WEB_VERSION, hub: st.version || t("pages:version.fetching") })} className="block truncate rounded-lg px-1.5 py-0.5 type-footnote tabular-nums text-muted-foreground hover:bg-sidebar-accent hover:text-foreground group-data-[collapsible=icon]:hidden" data-sidebar-versions>{t("core:sidebar.versions", { web: shortVersion(LOADED_WEB_VERSION), hub: st.version ? shortVersion(st.version) : t("core:sidebar.versionUnknown") })}</a>
         <HubUpdateNotice />
-        {!!st.webVersion && st.webVersion !== LOADED_WEB_VERSION && <a href="#/settings/about" className="block rounded-lg px-1.5 py-1 type-footnote text-primary hover:bg-sidebar-accent group-data-[collapsible=icon]:hidden" data-sidebar-web-update>{t("core:sidebar.webUpdate")}</a>}
+        {!!st.webVersion && st.webVersion !== LOADED_WEB_VERSION && <a href="#/settings/about" className="block rounded-lg px-1.5 py-1 type-footnote font-medium steve-link hover:bg-sidebar-accent group-data-[collapsible=icon]:hidden" data-sidebar-web-update>{t("core:sidebar.webUpdate")}</a>}
       </SidebarFooter>
       <SidebarRail />
     </UISidebar>
@@ -201,8 +201,8 @@ export function HubUpdateNotice() {
   const t = useT()
   const update = useShellSelector(() => st.update)
   if (!update) return null
-  return <a href="#/settings/about" className="flex items-center gap-2 rounded-lg px-1.5 py-1 type-footnote text-primary hover:bg-sidebar-accent group-data-[collapsible=icon]:hidden" data-sidebar-hub-update={update.version}>
-    <span className="size-1.5 shrink-0 rounded-full bg-attention" aria-hidden />{t("core:sidebar.hubUpdate", { version: update.version })}
+  return <a href="#/settings/about" className="group flex items-center gap-2 rounded-lg px-1.5 py-1 type-footnote font-medium text-blue hover:bg-sidebar-accent group-data-[collapsible=icon]:hidden" data-sidebar-hub-update={update.version}>
+    <span className="size-1.5 shrink-0 rounded-full bg-attention" aria-hidden /><span className="steve-link">{t("core:sidebar.hubUpdate", { version: update.version })}</span>
   </a>
 }
 /** a phone's tab bar: 对话, 待我决定 with its count, 事项, 日历, 我的待办. 我的 (every other place) is the avatar at the top left

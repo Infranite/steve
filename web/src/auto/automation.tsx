@@ -157,7 +157,7 @@ function SourceList({ L }: { L: HubQuery<Source[]> }) {
   /* connected ones first: a source without an account has nothing to show yet */
   const xs = realSources(L.data).sort((a, b) => Number(b.connections.length > 0) - Number(a.connections.length > 0))
   return (
-    <Section note={<Trans t={t} i18nKey="auto:sources.footer" components={{ accounts: <a href="#/accounts" className="text-blue hover:underline" />, channels: <a href="#/channels" className="text-blue hover:underline" /> }} />}>
+    <Section note={<Trans t={t} i18nKey="auto:sources.footer" components={{ accounts: <a href="#/accounts" className="steve-link" />, channels: <a href="#/channels" className="steve-link" /> }} />}>
       {xs.length ? <Panel>{xs.map((s) => {
         const bad = s.connections.filter((c) => c.status !== "ok").length, n24 = s.types.filter((x) => x.on).reduce((n, x) => n + x.n24, 0)
         const on = s.connections.length > 0

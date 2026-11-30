@@ -98,7 +98,7 @@ export function NavUsageSection() {
                     <tr key={row.item} data-nav-usage-row={row.item}>
                       <td className="py-2.5 pr-3">
                         {meta ? (
-                          <a href={meta.href} className="font-medium text-foreground underline-offset-2 hover:text-primary hover:underline">{label}</a>
+                          <a href={meta.href} className="font-medium text-foreground underline-offset-2 hover:text-blue hover:underline">{label}</a>
                         ) : (
                           <span className="font-medium text-foreground">{label}</span>
                         )}

@@ -41,7 +41,7 @@ export function Loading({ title, back }: { title: string; back?: [string, string
 }
 export function Failed({ title, back, msg, retry }: { title: string; back?: [string, string]; msg: string; retry?: () => void }) {
   const t = useT()
-  return <Page title={title} back={back}><Empty title={t("auto:loadFailed")} sub={msg} />{retry && <div className="flex justify-center"><button type="button" className="type-callout text-blue hover:underline" onClick={retry}>{t("common:action.retry")}</button></div>}</Page>
+  return <Page title={title} back={back}><Empty title={t("auto:loadFailed")} sub={msg} />{retry && <div className="flex justify-center"><button type="button" className="type-callout steve-link" onClick={retry}>{t("common:action.retry")}</button></div>}</Page>
 }
 
 /** bots of this workspace, the main one first */

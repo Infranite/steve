@@ -350,7 +350,7 @@ export function DesignShowroom() {
         </Exhibit>
         <FormControls />
 
-        <a href="#/design" className="inline-flex items-center gap-1.5 self-start type-callout text-blue hover:underline"><ArrowLeftIcon className="size-4" />{t("views:design.title")}</a>
+        <a href="#/design" className="group inline-flex items-center gap-1.5 self-start type-callout text-blue"><ArrowLeftIcon className="size-4" /><span className="steve-link">{t("views:design.title")}</span></a>
       </div>
     </Page>
   )

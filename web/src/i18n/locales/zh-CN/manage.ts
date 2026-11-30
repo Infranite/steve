@@ -543,7 +543,7 @@ export default {
     reset: "恢复默认",
     preview: "预览",
     accent: "强调色",
-    accentSub: "按钮、链接、选中和进行中的颜色",
+    accentSub: "主按钮、勾选控件和焦点框的颜色",
     neutral: "底色调",
     neutralSub: "页面、卡片、分隔线和文字的灰",
     font: "字体",
@@ -554,7 +554,7 @@ export default {
     skinSub: "来自插件的整套外观，盖在上面的选择之上",
     skinNone: "不用",
     names: {
-      indigo: "靛蓝", blue: "蓝", violet: "紫", green: "绿", orange: "橙", rose: "玫红", graphite: "石墨",
+      ink: "墨黑", indigo: "靛蓝", blue: "蓝", violet: "紫", green: "绿", orange: "橙", rose: "玫红",
       slate: "冷灰", gray: "中性灰", sand: "暖灰",
       geist: "Geist", system: "系统字体", pingfang: "苹方优先", "geist-mono": "Geist Mono", "system-mono": "系统等宽",
       compact: "紧凑", standard: "标准", rounded: "圆润",

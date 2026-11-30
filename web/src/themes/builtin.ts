@@ -2,9 +2,10 @@
  * The first of each kind is Steve's default and holds exactly what index.css holds (web/test/themes.test.mjs keeps
  * them equal); the default is never applied as an override, the stylesheet already is it.
  *
- * Accents: the light primary carries white text at WCAG AA (4.5:1) or better and doubles as the link/running blue on
- * every neutral; in dark the primary keeps the same fill (white text again) and the blue and ring are lighter so they
- * read on near-black. Neutrals are Radix slate, gray and sand, mapped step for step onto Steve's slate tokens. */
+ * Accents: the default ink accent carries high-contrast ink in both modes (dark ink on light, light ink on dark)
+ * with a quiet slate-blue (--blue) for links and running markers; colored accents keep white text at WCAG AA (4.5:1)
+ * or better and double as link/running blue in light mode with lighter dark-mode variants. Neutrals are Radix slate,
+ * gray and sand, mapped step for step onto Steve's slate tokens. */
 import type { Manifest } from "./manifest.ts"
 import zh from "../i18n/locales/zh-CN/manage.ts"
 import en from "../i18n/locales/en/manage.ts"
@@ -21,20 +22,20 @@ const accent = (id: Id, light: string, dark: { ring: string; blue: string }): Ma
   },
 })
 export const ACCENTS: Manifest[] = [
+  /* ink (default): the primary is the neutral's ink (inverted in dark); links and running keep a quiet slate blue */
+  {
+    ...named("ink"), kind: "accent",
+    tokens: {
+      light: { primary: "var(--foreground)", "primary-foreground": "var(--card)", ring: "var(--foreground)", blue: "#3b66c4", "chart-1": "#3b66c4", "sidebar-ring": "var(--foreground)" },
+      dark: { primary: "var(--foreground)", "primary-foreground": "var(--background)", ring: "var(--foreground)", blue: "#6486dc", "chart-1": "#6486dc", "sidebar-ring": "var(--foreground)" },
+    },
+  },
   accent("indigo", "#3e63dd", { ring: "#5472e4", blue: "#6683ec" }),
   accent("blue", "#0b6bc0", { ring: "#2a86dc", blue: "#4ba1f5" }),
   accent("violet", "#6e56cf", { ring: "#8270e0", blue: "#9b8af0" }),
   accent("green", "#00786e", { ring: "#14a093", blue: "#34c6b8" }),
   accent("orange", "#b9440c", { ring: "#e0662a", blue: "#f2884a" }),
   accent("rose", "#cb1d63", { ring: "#e23d7d", blue: "#f07aa3" }),
-  /* graphite: the primary is the ink itself, so it follows the neutral; links and running keep a quiet steel blue */
-  {
-    ...named("graphite"), kind: "accent",
-    tokens: {
-      light: { primary: "var(--foreground)", "primary-foreground": "var(--card)", ring: "var(--muted-foreground)", blue: "#4c5b78", "chart-1": "#4c5b78", "sidebar-ring": "var(--muted-foreground)" },
-      dark: { primary: "var(--foreground)", "primary-foreground": "var(--card)", ring: "var(--muted-foreground)", blue: "#9aa8c4", "chart-1": "#9aa8c4", "sidebar-ring": "var(--muted-foreground)" },
-    },
-  },
 ]
 
 /** light-mode elevation in the neutral's own ink (dark mode's shadows are black for every neutral) */

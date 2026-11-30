@@ -304,11 +304,11 @@ export function ExecDeniedNotice({
           <Button
             size="xs"
             variant="ghost"
-            className="h-auto px-0 py-0.5 text-blue hover:bg-transparent hover:underline"
+            className="group h-auto px-0 py-0.5 text-blue hover:bg-transparent"
             onClick={() => onOpenTab("access")}
             data-open-access-policy
           >
-            {t("devices:harnessUpdates.execDenied.openAccess")}
+            <span className="steve-link">{t("devices:harnessUpdates.execDenied.openAccess")}</span>
             <ChevronRightIcon className="size-3.5" aria-hidden />
           </Button>
         </div>

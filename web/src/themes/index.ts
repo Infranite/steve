@@ -25,7 +25,7 @@ export type Slot = "accent" | "neutral" | "sans" | "mono" | "radius" | "skin"
 export type Appearance = Record<Slot, string> & { typeSizes: TypeSizes }
 export type AppearancePatch = Partial<Record<Slot, string>> & { typeSizes?: Partial<TypeSizes> }
 export const DEFAULT_APPEARANCE: Appearance = {
-  accent: "indigo", neutral: "slate", sans: "geist", mono: "geist-mono", radius: "standard", skin: "",
+  accent: "ink", neutral: "slate", sans: "geist", mono: "geist-mono", radius: "standard", skin: "",
   typeSizes: { ...DEFAULT_TYPE_SIZES },
 }
 /** the kind of manifest each choice takes */
@@ -93,7 +93,7 @@ export function applyAppearance() {
 }
 
 export const getAppearance = (): Appearance => ({ ...current, typeSizes: { ...current.typeSizes } })
-export const isDefaultAppearance = (a: Appearance = current) => ORDER.every((s) => a[s] === DEFAULT_APPEARANCE[s]) && !hasCustomTypeSizes(a.typeSizes)
+export const isDefaultAppearance = (a: Appearance = current) => ORDER.every((s) => (chosen(s, a)?.id ?? "") === DEFAULT_APPEARANCE[s]) && !hasCustomTypeSizes(a.typeSizes)
 /** changes some of the choice on this device and shows it at once */
 export function setAppearance(p: AppearancePatch) {
   const nextSizes: TypeSizes = { ...current.typeSizes }

@@ -547,7 +547,7 @@ export default {
     reset: "Reset to default",
     preview: "Preview",
     accent: "Accent",
-    accentSub: "Buttons, links, selection and work in progress",
+    accentSub: "Primary buttons, checked controls and focus rings",
     neutral: "Neutrals",
     neutralSub: "The greys of the page, cards, hairlines and text",
     font: "Font",
@@ -558,7 +558,7 @@ export default {
     skinSub: "A whole look from a plugin, laid over the choices above",
     skinNone: "None",
     names: {
-      indigo: "Indigo", blue: "Blue", violet: "Violet", green: "Green", orange: "Orange", rose: "Rose", graphite: "Graphite",
+      ink: "Ink", indigo: "Indigo", blue: "Blue", violet: "Violet", green: "Green", orange: "Orange", rose: "Rose",
       slate: "Slate", gray: "Gray", sand: "Sand",
       geist: "Geist", system: "System", pingfang: "PingFang first", "geist-mono": "Geist Mono", "system-mono": "System mono",
       compact: "Compact", standard: "Standard", rounded: "Rounded",

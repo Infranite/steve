@@ -1560,8 +1560,8 @@ For GitHub projects, an agent commits locally and uses `steve_github_open_pr` to
 
 ## Appearance and themes
 
-Settings → Appearance chooses, per device, light or dark, an accent (Indigo, Blue, Violet, Green, Orange, Rose,
-Graphite), the neutrals (Slate, Gray, Sand), the text font (Geist, System, PingFang first), the monospace font
+Settings → Appearance chooses, per device, light or dark, an accent (Ink by default, plus Indigo, Blue, Violet, Green,
+Orange, Rose), the neutrals (Slate, Gray, Sand), the text font (Geist, System, PingFang first), the monospace font
 (Geist Mono, System mono) and the corner radius (Compact, Standard, Rounded). The choice is kept in the browser's
 `localStorage` under `steve-appearance` (light/dark under `steve-theme`); nothing of it is stored on the Hub, so the
 "tell Steve" box on that page, which drafts Hub settings, does not change it. Font size and Reduce motion on the same
@@ -1595,11 +1595,14 @@ manifest overrides a whitelist of the design tokens in `web/src/index.css`, sepa
   - `full`: a skin, laid over the other choices; it may set every token above, the status colors (`destructive`,
     `attention`, `success`, `danger-icon`, `chart-5`, `series-1`…`series-5`), `fonts` and `radius`.
 - Token names are written without `--`. A color is `#hex`, `rgb()`, `hsl()`, `oklch()`, `oklab()`, `lab()`, `lch()`,
-  `transparent`, or `var(--token)` naming another whitelisted color token (Graphite uses `var(--foreground)` so it
+  `transparent`, or `var(--token)` naming another whitelisted color token (Ink uses `var(--foreground)` so it
   follows the neutral). A shadow is a `box-shadow` list of such colors.
 
-Only the light text on `primary` and the `blue` text on the page and cards need WCAG AA (4.5:1); the built-ins are
-tested for it on every neutral in both modes (`web/test/themes.test.mjs`).
+Text on `primary` (`primary-foreground`) and `blue` text on the page and cards meet WCAG AA (4.5:1), `primary` and
+`ring` against the page and cards meet 3:1, and for `ink` the link `blue` against `foreground` body text also meets
+3:1; the built-ins are tested for all of these on every neutral in both modes (`web/test/themes.test.mjs`). If a
+manifest sets `primary` without `primary-foreground`, Steve chooses `#ffffff` for dark accents or `var(--background)` /
+`var(--card)` for light fills and `var(--foreground)` so button labels stay readable in dark mode as well.
 
 A [theme plugin](#plugins) installed on the Hub is registered this way for everyone on it. Themes from elsewhere are added in the web client with `registerTheme(manifest)` from
 `web/src/themes` (also `window.steveThemes.registerTheme` for a script that is not bundled with the client). It

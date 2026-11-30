@@ -84,7 +84,7 @@ export function NextCard({ e, now, tz, nav, colors }: { e: CalEvent; now: number
     <Section label={t("calendar:next.head")}>
       <Card className="relative flex flex-col gap-1.5" data-cal-next={e.id}>
         <a href={nav.event(e.id)} className="absolute inset-0 rounded-[inherit]" aria-label={title(e)} />
-        <div className="flex items-center gap-1.5 type-footnote text-primary"><ClockIcon className="size-3.5" aria-hidden />{until ? t("calendar:next.when", { until, time: hmIn(e.start_ms, tz) }) : hmIn(e.start_ms, tz)}</div>
+        <div className="flex items-center gap-1.5 type-footnote font-medium text-blue"><ClockIcon className="size-3.5" aria-hidden />{until ? t("calendar:next.when", { until, time: hmIn(e.start_ms, tz) }) : hmIn(e.start_ms, tz)}</div>
         <div className="flex min-w-0 items-center gap-2"><span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: color }} aria-hidden /><span className="truncate type-headline">{title(e)}</span></div>
         <div className="flex flex-wrap items-center gap-x-1.5 type-footnote text-muted-foreground">
           <span>{hmIn(e.start_ms, tz)}–{hmIn(e.end_ms, tz)}</span><span aria-hidden>·</span><span className="truncate">{e.calendar.name}</span>

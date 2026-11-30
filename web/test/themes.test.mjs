@@ -64,13 +64,15 @@ test("a manifest with anything outside the whitelist or the syntax is refused, w
 })
 
 test("the chosen manifests lay over each other in order, per mode, onto <html>", () => {
-  const r = combine([NEUTRALS[2], ACCENTS[3], SANS[1], RADIUS[1]])
+  const green = ACCENTS.find((a) => a.id === "green")
+  const blue = ACCENTS.find((a) => a.id === "blue")
+  const r = combine([NEUTRALS[2], green, SANS[1], RADIUS[1]])
   assert.equal(r.light.background, "#fcfcfb")
   assert.equal(r.dark.primary, "#00786e")
   assert.equal(r.common["font-sans"], SANS[1].fonts.sans)
   assert.equal(r.common["font-heading"], SANS[1].fonts.sans)
   assert.equal(r.common["radius-xl"], "8px")
-  const later = combine([ACCENTS[1], { id: "x", name: "x", kind: "full", tokens: { light: { primary: "#111111" } } }])
+  const later = combine([blue, { id: "x", name: "x", kind: "full", tokens: { light: { primary: "#111111" } } }])
   assert.equal(later.light.primary, "#111111", "a later layer wins")
   assert.equal(later.dark.primary, "#0b6bc0", "and only in the mode it sets")
   const out = toCss(r)
@@ -89,9 +91,46 @@ test("every accent on every neutral meets WCAG AA in both modes", () => {
       assert.ok(contrast(v("blue"), v(s)) >= 4.5, `blue text on ${s}, ${at}: ${contrast(v("blue"), v(s)).toFixed(2)}`)
       assert.ok(contrast(v("foreground"), v(s)) >= 7, `ink on ${s}, ${at}`)
       assert.ok(contrast(v("muted-foreground"), v(s)) >= 4.5, `secondary text on ${s}, ${at}`)
+      assert.ok(contrast(v("primary"), v(s)) >= 3, `primary against ${s}, ${at}: ${contrast(v("primary"), v(s)).toFixed(2)}`)
+      assert.ok(contrast(v("ring"), v(s)) >= 3, `focus ring against ${s}, ${at}: ${contrast(v("ring"), v(s)).toFixed(2)}`)
     }
-    assert.ok(contrast(v("primary"), v("background")) >= 3, `primary against the page (a control's edge), ${at}`)
+    if (a.id === "ink") {
+      assert.ok(contrast(v("blue"), v("foreground")) >= 3, `ink blue link against body text, ${at}: ${contrast(v("blue"), v("foreground")).toFixed(2)}`)
+    }
   }
+})
+
+test("primary-only third-party accent keeps readable primary-foreground in dark mode", () => {
+  const ocean = { id: "plugin.primaryonly", name: "Primary Only", kind: "accent", tokens: { light: { primary: "#0b5e8a" }, dark: { primary: "#0b5e8a" } } }
+  const lightInk = { id: "plugin.lightink", name: "Light Ink", kind: "accent", tokens: { dark: { primary: "#edeef0" } } }
+  const varInk = { id: "plugin.varink", name: "Var Ink", kind: "accent", tokens: { light: { primary: "var(--foreground)" }, dark: { primary: "var(--foreground)" } } }
+  for (const n of NEUTRALS) {
+    const rOcean = combine([n, ocean])
+    for (const mode of ["light", "dark"]) {
+      const v = (k) => tokenValue(k, mode, rOcean, base)
+      assert.ok(contrast(v("primary-foreground"), v("primary")) >= 4.5, `primary-only dark/light contrast on ${n.id} (${mode}): ${contrast(v("primary-foreground"), v("primary")).toFixed(2)}`)
+    }
+    const rLight = combine([n, lightInk])
+    const vLight = (k) => tokenValue(k, "dark", rLight, base)
+    assert.ok(contrast(vLight("primary-foreground"), vLight("primary")) >= 4.5, `light hex primary in dark on ${n.id}: ${contrast(vLight("primary-foreground"), vLight("primary")).toFixed(2)}`)
+    const rVar = combine([n, varInk])
+    for (const mode of ["light", "dark"]) {
+      const v = (k) => tokenValue(k, mode, rVar, base)
+      assert.ok(contrast(v("primary-foreground"), v("primary")) >= 4.5, `var(--foreground) primary on ${n.id} (${mode}): ${contrast(v("primary-foreground"), v("primary")).toFixed(2)}`)
+    }
+  }
+})
+
+test("links and non-action surfaces never hijack text-primary or before:bg-primary", () => {
+  const read = (rel) => readFileSync(new URL(`../src/${rel}`, import.meta.url), "utf8")
+  for (const rel of ["feed.tsx", "caps/steve.tsx", "caps/bot.tsx", "people/contact.tsx", "notification-settings.tsx", "components/ui/badge.tsx"]) {
+    assert.doesNotMatch(read(rel), /\btext-primary(?!-)\b/, `${rel} must not use text-primary for links or badges`)
+  }
+  const shell = read("shell.tsx")
+  assert.doesNotMatch(shell, /data-sidebar-web-update[^>]*text-primary|text-primary[^>]*data-sidebar-web-update/)
+  assert.doesNotMatch(shell, /data-sidebar-hub-update[^>]*text-primary|text-primary[^>]*data-sidebar-hub-update/)
+  assert.match(shell, /data-sidebar-web-update/)
+  assert.doesNotMatch(read("channels/message-body.tsx"), /blue:\s*"before:bg-primary"/, "blue card header tone should use bg-blue")
 })
 
 test("themes from elsewhere register through a check and never break what is chosen", async () => {
@@ -112,7 +151,7 @@ test("themes from elsewhere register through a check and never break what is cho
     T.setAppearance({ accent: "plugin.ocean" })
     assert.match(T.appearanceCss(), /--primary: #0b5e8a/)
     T.unregisterTheme("plugin.ocean")
-    assert.equal(T.chosen("accent").id, "indigo")
+    assert.equal(T.chosen("accent").id, "ink")
     assert.equal(T.appearanceCss(), "", "the defaults add nothing")
     T.registerTheme(ocean)
     assert.equal(T.chosen("accent").id, "plugin.ocean")
@@ -122,6 +161,12 @@ test("themes from elsewhere register through a check and never break what is cho
     T.resetAppearance()
     assert.deepEqual(T.getAppearance(), T.DEFAULT_APPEARANCE)
     assert.equal(T.isDefaultAppearance(), true)
+    /* a removed/retired accent ID (like old graphite) falls back cleanly and does not mark appearance customized */
+    T.setAppearance({ accent: "graphite" })
+    assert.equal(T.chosen("accent").id, "ink")
+    assert.equal(T.isDefaultAppearance(), true)
+    assert.equal(T.appearanceCss(), "")
+    T.resetAppearance()
 
     /* per-text-kind sizes compose with theme overrides and reset cleanly */
     T.setTypeSize("heading", "xl")
