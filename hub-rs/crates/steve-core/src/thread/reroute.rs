@@ -96,6 +96,7 @@ impl Core {
                             item,
                             already: true,
                             dispatch_ref_id,
+                            ..Default::default()
                         })
                     }
                     Some(r)
@@ -130,6 +131,7 @@ impl Core {
                             item: Some(item),
                             already: existing_before,
                             dispatch_ref_id,
+                            ..Default::default()
                         })
                     }
                     _ => self.user_message_to_item(ws, &origin, by).await,
@@ -184,6 +186,7 @@ impl Core {
                     items: vec![],
                     already: true,
                     dispatch_ref_id: None,
+                    ..Default::default()
                 });
             }
             return self.research_again(ws, &om, Some(&reply.id), None, by);
@@ -203,6 +206,7 @@ impl Core {
                 items,
                 already: true,
                 dispatch_ref_id: None,
+                ..Default::default()
             });
         }
         let mut delivered_accepts = Vec::new();
@@ -272,6 +276,7 @@ impl Core {
                 item: Some(item.clone()),
                 already: false,
                 dispatch_ref_id: None,
+                ..Default::default()
             });
         }
         let first_project = open_items.iter().find_map(|it| it.project_id.clone());
@@ -387,6 +392,7 @@ impl Core {
             items: vec![],
             already: false,
             dispatch_ref_id: None,
+            ..Default::default()
         })
     }
 
@@ -427,6 +433,7 @@ impl Core {
             item: Some(it),
             already: false,
             dispatch_ref_id: Some(disp_id),
+            ..Default::default()
         })
     }
 
@@ -450,6 +457,7 @@ impl Core {
                 item: Some(item),
                 already: true,
                 dispatch_ref_id: Some(existing.id),
+                ..Default::default()
             });
         }
         let history = self.history_before(ws, origin)?;
@@ -504,6 +512,7 @@ impl Core {
                 item: Some(item),
                 already: true,
                 dispatch_ref_id: Some(disp_id),
+                ..Default::default()
             });
         }
         self.store().store().write(|w| {
@@ -528,6 +537,7 @@ impl Core {
             item: Some(item),
             already: false,
             dispatch_ref_id: Some(disp_id),
+            ..Default::default()
         })
     }
 

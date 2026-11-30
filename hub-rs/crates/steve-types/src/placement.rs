@@ -264,6 +264,7 @@ pub enum OfferState {
     Open,
     Taken,
     Dismissed,
+    Parked,
 }
 
 /// Non-fatal normalization or dependency validation warning attached to a [`ThreadOffer`].
@@ -323,6 +324,9 @@ pub struct ThreadOffer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub item: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub proposal_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub folded: Option<bool>,

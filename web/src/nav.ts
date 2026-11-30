@@ -8,7 +8,7 @@ export type NavGroup = (typeof NAV_GROUPS)[number]
 export const SIDEBAR_SCROLL_GROUPS = ["primary", "schedule", "messages", "library", "automate"] as const
 
 export type SidebarNavKey =
-  | "chat" | "inbox" | "items" | "projects"
+  | "chat" | "inbox" | "items" | "proposals" | "projects"
   | "calendar" | "todos"
   | "feed" | "channels" | "mail" | "contacts"
   | "knowledge" | "integrations"
@@ -26,6 +26,7 @@ export const SIDEBAR_NAV: readonly SidebarNavEntry[] = [
   { h: "", l: "chat", group: "primary" },
   { h: "inbox", l: "inbox", group: "primary" },
   { h: "items", l: "items", group: "primary" },
+  { h: "proposals", l: "proposals", group: "primary" },
   { h: "projects", l: "projects", group: "primary" },
   { h: "calendar", l: "calendar", group: "schedule" },
   { h: "todos", l: "todos", group: "schedule" },

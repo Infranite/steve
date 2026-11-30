@@ -43,6 +43,9 @@ pub fn tags(event: &BusEvent) -> Tags {
                 WorkEvent::Item { id, .. } => {
                     tags.push(Tag::of("item", id.as_str()));
                 }
+                WorkEvent::Proposal { id, .. } => {
+                    tags.push(Tag::of("proposal", id.as_str()));
+                }
                 WorkEvent::Session { item_id, .. } => {
                     if let Some(Some(id)) = item_id {
                         tags.push(Tag::of("item", id.as_str()));

@@ -17,6 +17,7 @@ import knowledge from "./knowledge.ts"
 import caps from "./caps.ts"
 import mail from "./mail.ts"
 import people from "./people.ts"
+import proposals from "./proposals.ts"
 import stats from "./stats.ts"
 import thread from "./thread.ts"
 import vault from "./vault.ts"
@@ -26,4 +27,4 @@ import calendar from "./calendar.ts"
 import reason from "./reason.ts"
 import common from "./common.ts"
 
-export default { hub, device, devices, accounts, api, views, manage, core, pages, shell, auto, channels, github, integrations, knowledge, caps, mail, people, stats, thread, vault, misc, todos, calendar, reason, common }
+export default { hub, device, devices, accounts, api, views, manage, core, pages, shell, auto, channels, github, integrations, knowledge, caps, mail, people, proposals, stats, thread, vault, misc, todos, calendar, reason, common }

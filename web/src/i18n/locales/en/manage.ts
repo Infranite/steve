@@ -417,6 +417,8 @@ export default {
     catWorkspaceSub: "Name, description, number prefix",
     catItems: "Items and acceptance",
     catItemsSub: "Acceptance, dependencies, handoff, archive",
+    catProposals: "Proposal Pool",
+    catProposalsSub: "Weekly auto-ingest cap, digest, archive & filter rules",
     catTags: "Tags",
     catTagsSub: "Item tags: name, category, description",
     catNotify: "Notifications",

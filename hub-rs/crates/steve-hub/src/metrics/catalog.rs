@@ -1430,4 +1430,19 @@ pub(super) fn describe() {
         Count,
         "Owner updates to workspace delegated approval policy. Labels: enabled (true, false)."
     );
+    describe_counter!(
+        "steve_proposals_ingest_total",
+        Count,
+        "Proposals ingested into the Proposal Pool by source and outcome. Labels: source_kind, outcome."
+    );
+    describe_counter!(
+        "steve_proposals_action_total",
+        Count,
+        "Owner or workflow actions applied to Proposal Pool entries. Labels: action."
+    );
+    describe_histogram!(
+        "steve_proposals_api_seconds",
+        Seconds,
+        "Latency of Proposal Pool API handlers. Labels: endpoint, outcome."
+    );
 }

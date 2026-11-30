@@ -59,6 +59,7 @@ export default {
     tabProfile: "Profile",
     tabAssets: "Accounts & assets",
     tabActivity: "Activity & notes",
+    proposals: "Related proposals ({{n}})",
     notFound: "Contact not found",
     loadFailed: "Couldn't load the contact",
     goneSub: "It may have been deleted or merged.",

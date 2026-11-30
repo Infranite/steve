@@ -52,6 +52,16 @@ Every human action — reviews, approvals, agent questions, proposals, failures,
   - `folded`: Collapsed one-line entries (already replied, expired, or unsendable) expandable in place.
 - Decisions support **Snooze** and a **Handled** tab covering the last 7 days with 24-hour undo where reversible.
 
+## Proposal Pool (`#/proposals`)
+
+**Proposals** are a first-class workspace object (separate from tracked **Items** and immediate **Decisions**) for ideas, non-urgent requests, and work/life/code improvements that can wait or that the owner chooses to park (*"先放着"*).
+
+- **Existing-exit capture**: Captures parked chat offers (`park: true`), delivery report follow-ups, non-urgent channel or mail requests, deferred page feedback annotations (`#/items/{id}` *"我再想想"*), post-merge review follow-ups, flow `item.create` `mode=propose` suggestions, Steve-discovered issues, and manual notes. Pure maintenance changes are skipped and logged to the Proposal audit log (`#/proposals/audit`).
+- **Deterministic + model-assisted linking & dedupe**: First links by deterministic clues (same person, channel thread, mail thread, project, or related item) and uses model judgment only for ambiguous cases, storing explicit `link_reason`. Repeated mentions increment `occurrences` rather than creating duplicates and wake the proposal once `repetition_wake_threshold` is reached. Proposals are indexed under **Records** (`steve_proposals_search`) and never mixed into Personal Knowledge.
+- **Triage, wake-up, and weekly cap**: The main page shows **Needs Attention** (capped at 5 initially with capability cue), single-line stale/observing hints, and collapsible **Resting** groups toggleable between **By project** (default) and **By tag**. **Settings → Proposal Pool** (`#/settings/proposals`) supports two weekly auto-ingest cap modes — **Unlimited** or **Limited** (`5–200`, default `35`, overflowing into `observing`) — with two-step confirmation showing before/after diff and undoable audit logging.
+- **Single-project synthesis into parent items**: Within one project group, selecting multiple proposals merges their structured quotes, options, and linked people deterministically into a parent synthesis **Item**, marks the source proposals `started`, runs `steve_workflow_run` child tasks, allows returning individual unsplit or declined proposals to `resting`, marks source proposals `done` when the parent finishes, and returns them to `resting` if dropped.
+- **Optional external sync plugins**: Core works standalone with zero external dependencies; optional plugins (such as GitHub issues or Feishu tasks) mirror status changes bidirectionally when enabled.
+
 ## Permissions
 
 Steve does not simulate automatic approvals or rewrite your harness configuration files. Each workspace has a three-level **Permissions** setting (`ApprovalMode`: `ask`, `auto`, `full_access`), controlled only by the workspace owner and defaulting to **Ask**.
@@ -114,7 +124,7 @@ When a tracked item has multiple modules, independent fixes, or requires an inde
 ## Identity, avatars, and navigation
 
 - **Avatar as identity**: Every actor resolves to one of five kinds (`person`, `bot`, `system`, `org`, `team`) rendered through a single `ActorAvatar` component. People show circular photos or deterministic initials; Bots show distinct customizable robot avatars; harnesses and model makers are shown separately via `HarnessMark` and `ModelMark` inside `SessionIdentity` (`Bot · Harness · Model · Node · Status`).
-- **Menu information architecture**: The desktop sidebar organizes workspaces into five scannable groups — Primary (`Chat`, `Decisions`, `Items`, `Projects`), Schedule (`Calendar` with next meeting time, `My todos` with due count), Messages & people (`Feed`, `Chats`, `Mail`, `Contacts`), Library (`Knowledge`, `Connections`), and Bots & automation (`Bots`, `Conversations`, `Automation`, `Capabilities`, `Signals`) — with **Stats** pinned in the footer alongside the **Account** menu (`Me`, `Devices`, `Accounts`, `Settings`, `Sign out`) and theme toggle. On phones, a five-tab bottom bar (`Chat`, `Decisions`, `Items`, `Calendar`, `My todos`) pairs with a top-left **Me** hub.
+- **Menu information architecture**: The desktop sidebar organizes workspaces into five scannable groups — Primary (`Chat`, `Decisions`, `Items`, `Proposals`, `Projects`), Schedule (`Calendar` with next meeting time, `My todos` with due count), Messages & people (`Feed`, `Chats`, `Mail`, `Contacts`), Library (`Knowledge`, `Connections`), and Bots & automation (`Bots`, `Conversations`, `Automation`, `Capabilities`, `Signals`) — with **Stats** pinned in the footer alongside the **Account** menu (`Me`, `Devices`, `Accounts`, `Settings`, `Sign out`) and theme toggle. On phones, a five-tab bottom bar (`Chat`, `Decisions`, `Items`, `Calendar`, `My todos`) pairs with a top-left **Me** hub.
 
 ## Knowledge, digest, and people
 

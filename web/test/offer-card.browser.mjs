@@ -644,6 +644,21 @@ try {
       if (p === "/api/conversations/channels") return route.fulfill({ json: { channels: [] } })
       if (p === "/api/conversations") return route.fulfill({ json: { conversations: [], has_more: false, next_offset: null, total: 0 } })
       if (p === "/api/plugins/themes") return route.fulfill({ json: { themes: [] } })
+      const parkMatch = /^\/api\/thread\/([^/]+)\/offer$/.exec(p)
+      if (parkMatch && route.request().method() === "POST") {
+        const msgId = decodeURIComponent(parkMatch[1])
+        const body = route.request().postDataJSON()
+        assert.deepEqual(body, { take: false, park: true, offer_id: "o1" })
+        const updated = messageView({
+          ...singleNodeMessages[1],
+          meta: {
+            ...singleNodeMessages[1].meta,
+            offers: [{ ...singleNodeMessages[1].meta.offers[0], state: "parked", proposal_id: "prop_parked_1" }],
+          },
+        })
+        publish(patchFrame([{ type: "message", op: "upsert", id: msgId, view: updated }], 2))
+        return route.fulfill({ json: { proposal_ids: ["prop_parked_1"] } })
+      }
       return route.fulfill({ status: 200, json: {} })
     })
     await page.addInitScript(() => {
@@ -654,6 +669,11 @@ try {
     await page.goto(base + "/")
     await page.locator('[data-offer="m_offer_single"]').waitFor()
     assert.equal(await page.locator('[data-offer="m_offer_single"] [data-node-picker]').count(), 0, "single-node setup without tags must hide redundant Node picker")
+    const parkReq = page.waitForResponse((r) => r.url().endsWith("/api/thread/m_offer_single/offer") && r.request().method() === "POST")
+    await page.locator('[data-offer="m_offer_single"] [data-offer-park]').click()
+    await parkReq
+    await page.locator('[data-offer-parked="o1"]').waitFor()
+    assert.equal(await page.locator('[data-offer-parked="o1"] a').getAttribute("href"), "#/proposals/prop_parked_1")
     await page.close()
   }
   assert.deepEqual(errors, [])

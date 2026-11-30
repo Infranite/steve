@@ -323,6 +323,7 @@ export default {
     chat: "Chat",
     inbox: "Decisions",
     items: "Items",
+    proposals: "Proposals",
     projects: "Projects",
     sessions: "Conversations",
     stats: "Stats",

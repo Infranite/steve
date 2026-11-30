@@ -889,8 +889,8 @@ async fn module_draft_kinds_are_reachable() {
     );
 }
 
-/// D2: a GitHub workspace has the "新 issue" flow; a new issue becomes a suggestion (a proposed item
-/// the user starts), and installing again adds nothing.
+/// D2: a GitHub workspace has the "新 issue" flow; a new issue creates a Proposal Pool entry
+/// (via `item.create mode=propose`), leaving work-item creation until the user starts it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_issue_becomes_a_suggestion() {
     let e = start_with_model(&[], true).await;
@@ -938,8 +938,11 @@ async fn a_new_issue_becomes_a_suggestion() {
         .await
         .expect("github ingest");
     eventually(
-        "The incoming issue creates exactly one suggested work item.",
-        || async { store_fixture::issue_item_count(&e.db).is_some_and(|n| n == 1) },
+        "The incoming issue creates exactly one proposal in the Proposal Pool.",
+        || async {
+            store_fixture::issue_proposal_count(&e.db).is_some_and(|n| n == 1)
+                && store_fixture::issue_item_count(&e.db).is_some_and(|n| n == 0)
+        },
     )
     .await;
 }

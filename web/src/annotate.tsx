@@ -1,4 +1,5 @@
 import { api, outRawUrl, type RAnchor, type RAnnotation } from "@/api"
+import { proposalsApi } from "@/api/proposals"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { NumberField } from "@/components/ui/pickers"
@@ -145,7 +146,7 @@ export function AnnBar({ item, art, path, notes, allDrafts, pending, setPending,
 }) {
   const [text, setText] = useState(""), [page, setPage] = useState<number | null>(1), [busy, setBusy] = useState(false)
   const [edit, setEdit] = useState<{ id: string; text: string } | null>(null)
-  const [sendBusy, setSendBusy] = useState(false), t = useT()
+  const [sendBusy, setSendBusy] = useState(false), [parkBusy, setParkBusy] = useState(false), t = useT()
   useEffect(() => { setText("") }, [pending])
   const drafts = notes.filter((x) => x.a.status !== "sent"), sent = notes.filter((x) => x.a.status === "sent")
   const elsewhere = allDrafts.filter((a) => !notes.some((x) => x.a.id === a.id)).length
@@ -198,7 +199,8 @@ export function AnnBar({ item, art, path, notes, allDrafts, pending, setPending,
       </ol>}
       {allDrafts.length > 0 && <div className="flex flex-wrap items-center justify-end gap-2" data-ann-send-row>
         <span className="mr-auto type-footnote text-muted-foreground">{elsewhere > 0 ? t("shell:ann.sendNoteElsewhere", { item, count: elsewhere }) : t("shell:ann.sendNote", { item })}</span>
-        <Button size="sm" disabled={sendBusy} onClick={() => { setSendBusy(true); void sendDrafts(item, allDrafts).finally(() => setSendBusy(false)) }} data-ann-send><SendIcon />{sendBusy ? t("shell:ann.sending") : t("shell:ann.sendN", { count: allDrafts.length })}</Button>
+        <Button size="sm" variant="ghost" disabled={sendBusy || parkBusy} onClick={() => { setParkBusy(true); void proposalsApi.parkAnnotations(item, allDrafts.map((d) => d.id)).then(() => { toast(t("shell:ann.parked")); void loadItem(item, true) }).catch((e) => toast(t("shell:ann.parkFailed", { error: (e as Error).message }))).finally(() => setParkBusy(false)) }} data-ann-park>{t("shell:ann.park")}</Button>
+        <Button size="sm" disabled={sendBusy || parkBusy} onClick={() => { setSendBusy(true); void sendDrafts(item, allDrafts).finally(() => setSendBusy(false)) }} data-ann-send><SendIcon />{sendBusy ? t("shell:ann.sending") : t("shell:ann.sendN", { count: allDrafts.length })}</Button>
       </div>}
     </div>
   )

@@ -83,6 +83,7 @@ export const SMOKE = [
   "person-avatar",
   "personal-triggers",
   "plugins",
+  "proposals",
   "queued-comments",
   "run-bar",
   "running-pill",

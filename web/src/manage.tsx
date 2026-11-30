@@ -9,7 +9,7 @@ import { HubData } from "@/backup-settings"
 import { OutboxDead } from "@/outbox-settings"
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
 import { cn } from "cn"
-import { ChevronRightIcon, PlusIcon, LayoutTemplateIcon, FilePlusIcon, MoreHorizontalIcon, CopyIcon, TrashIcon, SparklesIcon, SlidersHorizontalIcon, ListChecksIcon, TagIcon, BellIcon, SunMoonIcon, DatabaseIcon, InfoIcon, PencilIcon, CheckIcon, LayersIcon, FolderIcon, BotIcon, ListTodoIcon, ClockIcon, EyeIcon, HandIcon, ShieldOffIcon, ShieldAlertIcon, UserCheckIcon, CheckCheckIcon, ArrowUpIcon, ArrowDownIcon } from "lucide-react"
+import { ChevronRightIcon, PlusIcon, LayoutTemplateIcon, FilePlusIcon, MoreHorizontalIcon, CopyIcon, TrashIcon, SparklesIcon, SlidersHorizontalIcon, ListChecksIcon, LightbulbIcon, TagIcon, BellIcon, SunMoonIcon, DatabaseIcon, InfoIcon, PencilIcon, CheckIcon, LayersIcon, FolderIcon, BotIcon, ListTodoIcon, ClockIcon, EyeIcon, HandIcon, ShieldOffIcon, ShieldAlertIcon, UserCheckIcon, CheckCheckIcon, ArrowUpIcon, ArrowDownIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
@@ -46,6 +46,7 @@ import { STATS_CAT, StatsSettingsPane } from "@/stats/prices"
 import { AUDIT_CAT, AuditSettingsPane } from "@/audit-settings"
 import { MODELS_CAT, ModelsSettingsPane, SteveJudges } from "@/models-settings"
 import { PLUGINS_CAT, PluginsSettingsPane } from "@/plugins"
+import { ProposalsSettingsPane } from "@/proposals/settings-pane"
 import { ModelPicker } from "@/model-picker"
 import { EffortPicker, effortShortLabel, normalizeEffort } from "@/effort-picker"
 import { SetSelect, SetSwitch } from "@/settings-controls"
@@ -499,6 +500,7 @@ const cats = (t: T): [string, string, any, string][] => [
   ["general", t("manage:settings.catGeneral"), SlidersHorizontalIcon, t("manage:settings.catGeneralSub")],
   ["workspace", t("manage:settings.catWorkspace"), LayersIcon, t("manage:settings.catWorkspaceSub")],
   ["items", t("manage:settings.catItems"), ListChecksIcon, t("manage:settings.catItemsSub")],
+  ["proposals", t("manage:settings.catProposals"), LightbulbIcon, t("manage:settings.catProposalsSub")],
   ["tags", t("manage:settings.catTags"), TagIcon, t("manage:settings.catTagsSub")],
   ["notify", t("manage:settings.catNotify"), BellIcon, t("manage:settings.catNotifySub")],
   ["look", t("manage:settings.catLook"), SunMoonIcon, t("manage:settings.catLookSub")],
@@ -569,6 +571,7 @@ function BotSchedules({ k }: { k: string }) {
 function Pane({ id }: { id: string }) {
   const t = useT()
   const c = st.settings
+  if (id === "proposals") return <ProposalsSettingsPane />
   if (id === "tags") return <TagsPane />
   if (id === "workspace") return <WorkspacePane />
   if (id === "vault") return <VaultSettingsPane />
