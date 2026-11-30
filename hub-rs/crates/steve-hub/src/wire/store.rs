@@ -740,10 +740,13 @@ impl StoreBackend {
         item: &str,
     ) -> BResult<Vec<steve_types::DecisionView>> {
         use s::Views;
-        let ds = self
+        let mut ds = self
             .0
             .read(|r| r.decision_views().of_item(ws, item))
             .map_err(err)?;
+        for d in &mut ds {
+            crate::api::slim::redact_decision_view(d);
+        }
         Ok(ds)
     }
     pub fn messages_in(&self, ws: &str, space: &str, limit: i64) -> BResult<Vec<Obj>> {

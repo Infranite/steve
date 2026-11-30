@@ -41,16 +41,12 @@ runInNewContext(transpile("../src/data/transcript-model.ts"), {
   },
 })
 
-const redactExports = {}
-runInNewContext(transpile("../src/lib/redact.ts"), { exports: redactExports })
-
 const laExports = {}
 runInNewContext(transpile("../src/thread/live-activity.ts"), {
   exports: laExports,
   require: (id) => {
     if (id === "../data/transcript-model") return tmExports
     if (id === "../i18n") return i18nStub
-    if (id === "../lib/redact") return redactExports
     if (id === "../tool-icons") return { __esModule: true, steveToolIcon: () => "SteveIcon" }
     if (id === "lucide-react") {
       return {
@@ -160,25 +156,21 @@ test("isFailedStopReason and faultedTextOf classify failure accurately", () => {
   assert.equal(faultedTextOf([["sys", "normal"]]), "")
 })
 
-test("stepView, doingStep, and faultedTextOf redact credentials in displayed step and tooltip", () => {
-  const secretCmd = 'curl -H "Authorization: Bearer ghp_liveToken123456789" "https://alice:pw123@api.example.com/v1?key=secretKey456&env=prod" --password cli_secret'
+test("stepView, doingStep, and faultedTextOf preserve Hub-redacted text across display and tooltip", () => {
+  const redactedCmd = 'curl -H "Authorization: Bearer [REDACTED]"\n  "https://api.example.com/v1?api_key=[REDACTED]&env=prod"'
   const runEv = toolTuple({
     id: "c-sec",
     origin: "harness",
     name: "Bash",
     category: "exec",
     phase: "running",
-    action: { type: "exec", command: secretCmd },
+    action: { type: "exec", command: redactedCmd },
   })
   const sv = stepView(runEv)
-  for (const rawSecret of ["ghp_liveToken123456789", "pw123", "secretKey456", "cli_secret"]) {
-    assert.equal(sv.subj.includes(rawSecret), false, `subj leaked ${rawSecret}`)
-    assert.equal((sv.full ?? "").includes(rawSecret), false, `full leaked ${rawSecret}`)
-    assert.equal(doing([runEv]).includes(rawSecret), false, `doing leaked ${rawSecret}`)
-  }
-  assert.equal(sv.subj.includes("[REDACTED]"), true)
-  assert.equal((sv.full ?? "").includes("[REDACTED]"), true)
+  assert.equal(sv.subj, 'curl -H "Authorization: Bearer [REDACTED]" "https://api.example.com/v1?api_key=[REDACTED]&env=prod"')
+  assert.equal(sv.full, redactedCmd)
+  assert.equal(doing([runEv]), '运行 curl -H "Authorization: Bearer [REDACTED]" "https://api.example.com/v1?api_key=[REDACTED]&env=prod"')
 
-  const faultOut = faultedTextOf([["sys", "auth failed with token=secret_abc_999", "faulted"]])
+  const faultOut = faultedTextOf([["sys", "auth failed with\n  token=[REDACTED]", "faulted"]])
   assert.equal(faultOut, "auth failed with token=[REDACTED]")
 })

@@ -9,7 +9,6 @@ import { Textarea } from "@/components/ui/textarea"
 import { decisionsForSession, decisionView, useOpenDecisions } from "@/data/sync"
 import { useT } from "@/i18n"
 import { isClosedItemState, itemStateSublabel, type ItemState, type StateKind } from "@/item-state"
-import { redactSecrets } from "@/lib/redact"
 import { permissionCommand } from "@/permission-question"
 import { Robot } from "@/robot"
 import { archive, botName, closeRel, decideCards, getSession, type Item } from "@/store"
@@ -181,7 +180,7 @@ export function MuseItemStage({
       }
       const permWait = item.waits.find((w) => w.type === "approve" && w.subject === "tool_call")
       if (permWait) {
-        const permCmd = redactSecrets(oneLine(permissionCommand(permWait.q)))
+        const permCmd = oneLine(permissionCommand(permWait.q))
         return (
           <div
             role="status"
@@ -204,7 +203,7 @@ export function MuseItemStage({
           </div>
         )
       }
-      const waitText = hasWaitCards ? "" : redactSecrets(oneLine(item.waits[0]?.q || t("views:itemState.proposed")))
+      const waitText = hasWaitCards ? "" : oneLine(item.waits[0]?.q || t("views:itemState.proposed"))
       return (
         <div
           role="status"
@@ -244,7 +243,7 @@ export function MuseItemStage({
       return <RunBar k={selectedSessionId} className="mb-0" />
     }
     if (state.kind === "failed") {
-      const failDetail = state.detail ? redactSecrets(oneLine(state.detail)) : ""
+      const failDetail = state.detail ? oneLine(state.detail) : ""
       return (
         <div
           role="status"

@@ -32,15 +32,14 @@ try {
     assert.equal(await row("ST-240").getAttribute("data-item-running"), "true")
     assert.equal(await row("ST-240").locator("[data-row-indicator] .dot-running").count(), 1)
     assert.match(await row("ST-240").locator("[data-item-live-step]").innerText(), /^执行中\s*·\s*等子任务完成$/)
-    // running list row redacts credentials from live command and hover title
+    // running list row displays Hub-redacted live command and hover title without leaking or overflowing
     const secStep = row("ST-241").locator("[data-item-live-step]")
     await secStep.waitFor()
     await page.waitForFunction(() => (document.querySelector('[data-item-row="ST-241"] [data-item-live-step]')?.textContent ?? "").includes("[REDACTED]"))
     const secText = await secStep.innerText()
     const secTitle = (await secStep.getAttribute("title")) ?? ""
-    assert.equal(secText.includes("ghp_listSecretToken12345") || secText.includes("list_key_999"), false, `list row text leaked secret: ${secText}`)
-    assert.equal(secTitle.includes("ghp_listSecretToken12345") || secTitle.includes("list_key_999"), false, `list row title leaked secret: ${secTitle}`)
-    assert.equal(secText.includes("[REDACTED]") && secTitle.includes("[REDACTED]"), true)
+    assert.match(secText, /Bearer \[REDACTED\].*api_key=\[REDACTED\]/)
+    assert.match(secTitle, /Bearer \[REDACTED\].*api_key=\[REDACTED\]/)
     assert.equal(await row("ST-43").getAttribute("data-dense"), "true", "an item closed as failed folds like other closed ones")
     // a real wait: what the card asks and the way to it, not the stale summary
     const r = row("ST-52")

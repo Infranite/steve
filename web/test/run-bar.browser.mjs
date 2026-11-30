@@ -47,16 +47,15 @@ try {
     assert.equal((await failedBar.locator("[data-runbar-state]").innerText()).trim(), w.failed)
     if (width >= 640) assert.match(await failedBar.locator("[data-doing]").innerText(), /Worker node disconnected/)
 
-    /* pending tool-call permission on a running session switches RunBar to amber awaiting-approval and redacts credentials */
+    /* pending tool-call permission on a running session switches RunBar to amber awaiting-approval and renders Hub-redacted command */
     const permBar = page.locator('[data-fixture="permission"] [data-runbar="wait"][data-runbar-wait-kind="permission"]')
     await permBar.waitFor()
     assert.equal((await permBar.locator("[data-runbar-state]").innerText()).trim(), w.awaitingApproval)
     const permDoing = permBar.locator("[data-doing]")
     const permText = await permDoing.innerText()
     const permTitle = (await permDoing.getAttribute("title")) ?? ""
-    assert.equal(permText.includes("secret_xyz_12345"), false, `permission bar leaked token: ${permText}`)
-    assert.equal(permTitle.includes("secret_xyz_12345"), false, `permission title leaked token: ${permTitle}`)
     assert.match(permText, /git push origin steve\/st-263 --token \[REDACTED\]/)
+    assert.match(permTitle, /git push origin steve\/st-263 --token \[REDACTED\]/)
 
     /* interrupted: the steps say so, and so does the timeline – never a green "Done" */
     const work = page.locator('[data-fixture="stopped"] [data-work="done"]')

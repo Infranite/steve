@@ -17,6 +17,7 @@ pub mod research;
 
 pub use a2ui::{A2uiActed, A2uiAction};
 pub use offer::{Handled, OfferAction, OfferBatchItem, OfferOverride};
+pub use progress::redact_and_bound;
 pub use reroute::RerouteTo;
 pub use research::{
     RESUME_WINDOW, ResearchOutcome, ResearchRequest, ResearchSink, Researcher, ResumeFrom, RunEnd,

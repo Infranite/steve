@@ -572,3 +572,349 @@ async fn item_and_session_patches_preserve_recorded_identity_and_join_history() 
     assert!(snapshot["views"]["item"].as_array().unwrap().is_empty());
     assert_eq!(snapshot["views"]["session"][0]["id"], first.id);
 }
+
+fn metrics_handle() -> &'static metrics_exporter_prometheus::PrometheusHandle {
+    static HANDLE: std::sync::OnceLock<metrics_exporter_prometheus::PrometheusHandle> =
+        std::sync::OnceLock::new();
+    HANDLE.get_or_init(|| {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _ = metrics::set_global_recorder(recorder);
+        handle
+    })
+}
+
+fn redaction_metric_count(handle: &metrics_exporter_prometheus::PrometheusHandle) -> u64 {
+    handle
+        .render()
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("steve_thread_progress_redactions_total ")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_events_and_decisions_are_redacted_server_side_and_counted() {
+    use steve_node_api::{
+        Action, CallId, NetworkScope, SubtaskOrigin, SubtaskStatus, SubtaskView, ToolCategory,
+        ToolOrigin, ToolPhase, ToolView,
+    };
+    use steve_store::{NewDecision, NewItem, NewSession};
+
+    let handle = metrics_handle();
+    let e = start().await;
+    let ws = "default";
+    let item = e
+        .store
+        .items()
+        .create(
+            ws,
+            &NewItem {
+                title: "Verify server-side redaction".into(),
+                goal: "Ensure secrets never reach HTTP or SSE responses".into(),
+                bot_id: "steve".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let sess = e
+        .store
+        .sessions()
+        .create(&NewSession {
+            workspace_id: ws.into(),
+            item_id: Some(item.id.clone()),
+            bot_id: Some("dev".into()),
+            harness: "claude-code".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let tool = ToolView {
+        id: CallId::new("t_sec_1").unwrap(),
+        parent: None,
+        origin: ToolOrigin::Harness,
+        name: "Bash".into(),
+        category: ToolCategory::Exec,
+        title: "curl token=raw_tool_title_secret".into(),
+        description: Some("Run authenticated check".into()),
+        target: Some("curl -H \"Authorization: Bearer ghp_rawTargetSecret1234\"".into()),
+        phase: ToolPhase::Running,
+        action: Some(Action::Exec {
+            command: "curl -H \"Authorization: Bearer ghp_rawExecSecret1234\" \"https://api.example.com?api_key=raw_api_key_99\"".into(),
+            cwd: None,
+            network: NetworkScope::Unrestricted,
+        }),
+        evidence: None,
+        result: vec![],
+        error: None,
+        duration_ms: None,
+    };
+    let subtask = SubtaskView {
+        id: CallId::new("sub_sec_1").unwrap(),
+        parent: None,
+        external_id: None,
+        origin: SubtaskOrigin::Subagent,
+        status: SubtaskStatus::Running,
+        title: "Inspect token=raw_subtask_title".into(),
+        actor: None,
+        model: None,
+        progress: Some("password=raw_subtask_progress".into()),
+        summary: None,
+        error: None,
+        can_cancel: false,
+        duration_ms: None,
+        usage: None,
+    };
+    e.store
+        .events()
+        .add(&sess.id, "tool", serde_json::json!({ "tool": tool }))
+        .unwrap();
+    e.store
+        .events()
+        .add(
+            &sess.id,
+            "subtask",
+            serde_json::json!({ "subtask": subtask }),
+        )
+        .unwrap();
+    e.store
+        .events()
+        .add(
+            &sess.id,
+            "permission",
+            serde_json::json!({
+                "decision": "dec_perm_http",
+                "title": "git push token=raw_perm_ev_secret"
+            }),
+        )
+        .unwrap();
+    e.store
+        .events()
+        .add(
+            &sess.id,
+            "system",
+            serde_json::json!({
+                "text": "Node faulted with token=raw_system_fault_secret",
+                "faulted": true
+            }),
+        )
+        .unwrap();
+
+    let dec = e
+        .store
+        .decisions()
+        .create(&NewDecision {
+            workspace_id: ws.into(),
+            kind: "approve".into(),
+            subject_type: "tool_call".into(),
+            subject_id: "call_sec_1".into(),
+            item_id: Some(item.id.clone()),
+            session_id: Some(sess.id.clone()),
+            question: "允许执行：curl -H \"Authorization: Bearer ghp_rawDecQuestion123\"".into(),
+            draft: Some("{\n  \"command\": \"curl token=raw_dec_draft_secret\"\n}".into()),
+            options: Some(vec!["allow_once|允许一次|allow_once".into()]),
+            requested_by: "dev".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+
+    let before_count = redaction_metric_count(handle);
+
+    // 1. Session transcript events endpoint redacts tool, subtask, permission, and system events.
+    let ev_body = e
+        .get(&format!("/api/sessions/{}/events", sess.id))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(ev_body.contains("[REDACTED]"), "{ev_body}");
+    for leaked in [
+        "raw_tool_title_secret",
+        "ghp_rawTargetSecret1234",
+        "ghp_rawExecSecret1234",
+        "raw_api_key_99",
+        "raw_subtask_title",
+        "raw_subtask_progress",
+        "raw_perm_ev_secret",
+        "raw_system_fault_secret",
+    ] {
+        assert!(!ev_body.contains(leaked), "leaked {leaked} in {ev_body}");
+    }
+
+    // 2. Snapshot, views?kind=decision, and /api/items/{id} redact decision question & draft.
+    let (_, snap) = e.snapshot().await;
+    let cursor = snap["cursor"].as_str().unwrap().to_string();
+    let snap_str = snap.to_string();
+    assert!(snap_str.contains("[REDACTED]"), "{snap_str}");
+    assert!(!snap_str.contains("ghp_rawDecQuestion123"), "{snap_str}");
+    assert!(!snap_str.contains("raw_dec_draft_secret"), "{snap_str}");
+
+    let by_id = e
+        .get(&format!("/api/views?kind=decision&ids={}", dec.id))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(by_id.contains("[REDACTED]"), "{by_id}");
+    assert!(!by_id.contains("ghp_rawDecQuestion123"), "{by_id}");
+    assert!(!by_id.contains("raw_dec_draft_secret"), "{by_id}");
+
+    let item_body = e
+        .get(&format!("/api/items/{}", item.id))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(item_body.contains("[REDACTED]"), "{item_body}");
+    assert!(!item_body.contains("ghp_rawDecQuestion123"), "{item_body}");
+    assert!(!item_body.contains("raw_dec_draft_secret"), "{item_body}");
+
+    // 3. Live SSE stream redacts newly appended tool events and decision patches.
+    let (ready, opened) = tokio::sync::oneshot::channel();
+    let stream = async { e.frames(&cursor, 1500, Some(ready)).await };
+    let produce = async {
+        opened.await.unwrap();
+        let live_tool = ToolView {
+            id: CallId::new("t_sec_live").unwrap(),
+            parent: None,
+            origin: ToolOrigin::Harness,
+            name: "Bash".into(),
+            category: ToolCategory::Exec,
+            title: "echo sk-liveSseSecret123456789".into(),
+            description: None,
+            target: None,
+            phase: ToolPhase::Running,
+            action: Some(Action::Exec {
+                command: "echo sk-liveSseSecret123456789".into(),
+                cwd: None,
+                network: NetworkScope::Unrestricted,
+            }),
+            evidence: None,
+            result: vec![],
+            error: None,
+            duration_ms: None,
+        };
+        e.store
+            .events()
+            .add(&sess.id, "tool", serde_json::json!({ "tool": live_tool }))
+            .unwrap();
+        let dec2 = e
+            .store
+            .decisions()
+            .create(&NewDecision {
+                workspace_id: ws.into(),
+                kind: "approve".into(),
+                subject_type: "tool_call".into(),
+                subject_id: "call_sec_2".into(),
+                item_id: Some(item.id.clone()),
+                session_id: Some(sess.id.clone()),
+                question: "允许执行：psql password=live_sse_pw_secret".into(),
+                draft: Some("{\"command\":\"psql password=live_sse_pw_secret\"}".into()),
+                options: Some(vec!["allow_once|允许一次|allow_once".into()]),
+                requested_by: "dev".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        dec2.id
+    };
+    let (frames, dec2_id) = tokio::join!(stream, produce);
+    let sse_json: String = frames
+        .iter()
+        .map(|(_, f)| f.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(sse_json.contains("t_sec_live"), "{sse_json}");
+    assert!(sse_json.contains(&dec2_id), "{sse_json}");
+    assert!(sse_json.contains("[REDACTED]"), "{sse_json}");
+    assert!(
+        !sse_json.contains("sk-liveSseSecret123456789"),
+        "{sse_json}"
+    );
+    assert!(!sse_json.contains("live_sse_pw_secret"), "{sse_json}");
+
+    // 4. Settling and reading settled decision pages also stay redacted.
+    let dismiss_body = e
+        .http
+        .post(format!("{}/api/decisions/{}/dismiss", e.base, dec.id))
+        .header("cookie", &e.cookie)
+        .header("x-steve-ws", ws)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(dismiss_body.contains("[REDACTED]"), "{dismiss_body}");
+    assert!(
+        !dismiss_body.contains("ghp_rawDecQuestion123"),
+        "{dismiss_body}"
+    );
+    assert!(
+        !dismiss_body.contains("raw_dec_draft_secret"),
+        "{dismiss_body}"
+    );
+
+    let settled_body = e
+        .get("/api/views/page?kind=decision&status=settled&since=0")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(settled_body.contains("[REDACTED]"), "{settled_body}");
+    assert!(
+        !settled_body.contains("ghp_rawDecQuestion123"),
+        "{settled_body}"
+    );
+    assert!(
+        !settled_body.contains("raw_dec_draft_secret"),
+        "{settled_body}"
+    );
+
+    let post_dismiss_item = e
+        .get(&format!("/api/items/{}", item.id))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        post_dismiss_item.contains("[REDACTED]"),
+        "{post_dismiss_item}"
+    );
+    assert!(
+        !post_dismiss_item.contains("ghp_rawDecQuestion123"),
+        "{post_dismiss_item}"
+    );
+
+    let after_count = redaction_metric_count(handle);
+    assert!(
+        after_count > before_count,
+        "expected steve_thread_progress_redactions_total to increment ({before_count} -> {after_count})"
+    );
+}

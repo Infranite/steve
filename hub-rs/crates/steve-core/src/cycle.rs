@@ -1480,8 +1480,11 @@ impl Tx<'_> {
     }
 }
 
+/// Max characters kept for a redacted decision question summary in an item lifecycle blocker.
+const BLOCKER_QUESTION_MAX_CHARS: usize = 60;
+
 fn decision_blocker(d: &crate::repo::Decision) -> (&'static str, String) {
-    let q = crate::util::js_head(&d.question, 60).to_string();
+    let q = crate::thread::redact_and_bound(&d.question, BLOCKER_QUESTION_MAX_CHARS);
     match (d.kind.as_str(), d.subject_type.as_str()) {
         ("accept", _) => (
             "acceptance",

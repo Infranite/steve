@@ -731,6 +731,64 @@ async fn a_permission_is_a_card_and_its_answer_goes_to_the_very_request() {
 }
 
 #[tokio::test]
+async fn permission_card_redacts_secrets_while_preserving_digest_binding() {
+    let h = hub();
+    h.bind();
+    h.rt.prompt(S, "hello", "user", &[]).unwrap();
+    eventually_sync("started", || h.methods().contains(&"start_turn")).await;
+    let exec = h.attempts()[0].clone();
+    let req = perm(
+        "p-secret",
+        exec.clone(),
+        "git push origin steve/st-263 token=secret_123456 ghp_testSecret123456",
+    );
+    h.node.ask_permission(req.clone()).await.unwrap();
+    eventually_sync("card", || {
+        node_checks::decision_count_tool_call_open(&h.store).unwrap() == 1
+    })
+    .await;
+    let d_id: String = node_checks::decision_id_by_subject_type(&h.store, "tool_call").unwrap();
+    let dec = h.store.decisions().get(&d_id).unwrap().unwrap();
+    assert_eq!(
+        dec.question,
+        "允许执行：git push origin steve/st-263 token=[REDACTED] [REDACTED]"
+    );
+    assert!(!dec.draft.contains("secret_123456"), "{}", dec.draft);
+    assert!(!dec.draft.contains("ghp_testSecret123456"), "{}", dec.draft);
+    assert!(dec.draft.contains("[REDACTED]"), "{}", dec.draft);
+
+    let events = h.store.events().after(S, 0, 100).unwrap();
+    let perm_ev = events
+        .iter()
+        .find(|e| e.kind == "permission")
+        .expect("permission event");
+    let perm_title = perm_ev.data["title"].as_str().unwrap();
+    assert!(!perm_title.contains("secret_123456"), "{perm_title}");
+    assert!(!perm_title.contains("ghp_testSecret123456"), "{perm_title}");
+    assert!(perm_title.contains("[REDACTED]"), "{perm_title}");
+
+    assert!(
+        h.rt.answer_permission(steve_core::PermissionAnswer::resolve(
+            &d_id,
+            1,
+            "owner",
+            "allow_once",
+            ""
+        ))
+        .unwrap()
+    );
+    eventually_sync("answered", || h.methods().contains(&"resolve_permission")).await;
+    eventually_sync("card settled", || {
+        node_checks::decision_status_by_id(&h.store, &d_id).unwrap() == "resolved"
+    })
+    .await;
+    let sent = h.seen.seen.lock().unwrap();
+    assert!(!sent.is_empty());
+    let commands = h.methods();
+    assert!(commands.contains(&"resolve_permission"));
+}
+
+#[tokio::test]
 async fn a_card_expires_with_its_attempt() {
     let h = hub();
     h.bind();

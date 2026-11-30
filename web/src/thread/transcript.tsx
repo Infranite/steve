@@ -20,7 +20,6 @@ import { PermissionRecord } from "@/components/permission"
 import { getSession, permissionDecision, botName, type Reply, useDeviceInventory } from "@/store"
 import { useDecisionView, useSessionOpenDecisions, useSettledVersion } from "@/data/sync"
 import { decisionText } from "@/i18n/decision"
-import { redactSecrets } from "@/lib/redact"
 import { permissionCommand } from "@/permission-question"
 import { Brief } from "@/thread/brief"
 import { doing, faultedTextOf, isFailedStopReason, stepView } from "@/thread/live-activity"
@@ -532,13 +531,11 @@ export function RunBar({ k, className, idleFallback }: { k: string; className?: 
   const stalled = slice.endStop === "turn_stall_no_progress" || slice.endStop === "turn_stall_repeated_failure"
   const failed = !run && s.st !== "wait" && !stalled && (isFailedStopReason(slice.endStop) || !!slice.failNote)
   const tone = isExecuting ? "run" : waitingPermission || waitingOther || s.st === "wait" ? "wait" : failed ? "fail" : slice.endStop === "cancelled" || stalled ? "stop" : s.st === "ended" ? "ended" : "done"
-  const stepText = redactSecrets(
-    s.room
-      ? roomLine(s.room)
-      : starting || !slice.hasData
-        ? t("core:transcript.startingShort")
-        : slice.doingText || t("core:transcript.processing"),
-  )
+  const stepText = s.room
+    ? roomLine(s.room)
+    : starting || !slice.hasData
+      ? t("core:transcript.startingShort")
+      : slice.doingText || t("core:transcript.processing")
   const label = waitingPermission
     ? t("core:runBar.awaitingApproval")
     : waitingOther
@@ -547,14 +544,14 @@ export function RunBar({ k, className, idleFallback }: { k: string; className?: 
         ? t(slice.endStop === "turn_stall_repeated_failure" ? "core:runBar.stalledRepeatedFailure" : "core:runBar.stalledNoProgress")
         : t(`core:runBar.${tone}`)
   const permCmd = activeDec
-    ? redactSecrets(oneLine(permissionCommand(decisionText(activeDec.question)) || slice.pendingAskTitle))
+    ? oneLine(permissionCommand(decisionText(activeDec.question)) || slice.pendingAskTitle)
     : ""
   const what = waitingPermission
     ? permCmd || null
     : waitingOther || tone === "wait"
       ? t("core:runBar.waitWhat")
       : tone === "fail"
-        ? (slice.failNote ? redactSecrets(slice.failNote) : null)
+        ? (slice.failNote || null)
         : null
   const surface =
     tone === "run" ? "min-h-10 border-blue/20 bg-blue/[0.07] px-3.5 py-2 dark:border-blue/25 dark:bg-blue/[0.11]"

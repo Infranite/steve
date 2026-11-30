@@ -84,12 +84,12 @@ seedSessions({
   s238a: { item: "ST-238", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "ended", since: now - 3_000, at: tsOlder },
   s238b: { item: "ST-238", b: "rev", h: "Claude Code", harness: "claude-code", m: "claude-opus-5-5", st: "ended", since: now - 6_000, at: tsOlder },
 })
-const secretListCmd = 'curl -H "Authorization: Bearer ghp_listSecretToken12345" "https://api.example.com/v1?key=list_key_999&env=prod"'
+const redactedListCmd = 'curl -H "Authorization: Bearer [REDACTED]" "https://api.example.com/v1?api_key=[REDACTED]&env=prod"'
 api.transcript = async (sid) => sid === "s241a"
   ? {
       events: [
         { seq: 1, ts: now - 5_000, kind: "user", data: { text: "核对接口", via: "me" } },
-        { seq: 2, ts: now - 2_000, kind: "tool", data: { tool: { id: "t-sec", origin: "harness", name: "Bash", category: "exec", phase: "running", title: secretListCmd, target: secretListCmd, action: { type: "exec", command: secretListCmd } } } },
+        { seq: 2, ts: now - 2_000, kind: "tool", data: { tool: { id: "t-sec", origin: "harness", name: "Bash", category: "exec", phase: "running", title: redactedListCmd, target: redactedListCmd, action: { type: "exec", command: redactedListCmd } } } },
       ],
       next: null,
     }

@@ -2,7 +2,6 @@ import { SessionIdentity } from "@/components/session-identity"
 import { useItemState } from "@/data/sync"
 import { useTranscriptSelector } from "@/data/transcript"
 import { botName, closedSt, closeRel, depsOpen, getItem, getSession, isKind, itemDisplayStatus, kindOf, st, tag, tagLabel, useItemRuntime, WACT, waitLine, type Item, type Sess } from "@/store"
-import { redactSecrets } from "@/lib/redact"
 import { doingStep } from "@/thread/live-activity"
 import { roomLine } from "@/thread/transcript"
 import { Button } from "@/components/ui/button"
@@ -78,17 +77,16 @@ const listStepEqual = (a: ListStepSlice, b: ListStepSlice) => a.text === b.text 
 function RunningStepPill({ step }: { step?: string }) {
   const t = useT()
   const badge = t("views:item.listRunning")
-  const safeStep = step ? redactSecrets(step) : undefined
   return (
     <span
       className="inline-flex min-w-0 items-center gap-1.5 overflow-hidden type-callout"
-      title={safeStep ? `${badge} · ${safeStep}` : badge}
+      title={step ? `${badge} · ${step}` : badge}
       data-item-now
       data-item-live-step
     >
       <StatusDot s="run" className="size-1.5" />
       <span className="shrink-0 whitespace-nowrap font-medium text-blue">{badge}</span>
-      {safeStep ? <span className="min-w-0 truncate text-foreground/80">· {safeStep}</span> : null}
+      {step ? <span className="min-w-0 truncate text-foreground/80">· {step}</span> : null}
     </span>
   )
 }
@@ -195,7 +193,7 @@ export const ItemRow = memo(function ItemRow({ i, pick, proj = true, bot = true,
       {/* a card waiting on you says what it asks and takes you to it; otherwise the row says what is going on now */}
       {!closed && w && (
         <div className="col-span-2 col-start-3 mt-0.5 flex min-w-0 items-center gap-2">
-          <Meta one className="min-w-0 flex-1 overflow-hidden [&>*:first-child]:min-w-0 [&>*:first-child]:truncate"><span className="type-callout text-foreground/80" data-item-wait={w.type}>{redactSecrets(waitLine(w))}{i.waits.length > 1 && <span className="text-muted-foreground">{t("shell:item.andMore", { count: i.waits.length })}</span>}</span>{dueChip}{extra}</Meta>
+          <Meta one className="min-w-0 flex-1 overflow-hidden [&>*:first-child]:min-w-0 [&>*:first-child]:truncate"><span className="type-callout text-foreground/80" data-item-wait={w.type}>{waitLine(w)}{i.waits.length > 1 && <span className="text-muted-foreground">{t("shell:item.andMore", { count: i.waits.length })}</span>}</span>{dueChip}{extra}</Meta>
           {!pick && <Button size="xs" variant="outline" className="shrink-0" onClick={(e) => { e.stopPropagation(); go("#/items/" + i.id) }} data-item-wait-go={i.id}>{t("shell:item.goAct", { act: WACT[w.type] ?? t("shell:item.handle") })}</Button>}
         </div>
       )}

@@ -50,7 +50,7 @@ static KV_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Redact credential patterns from `raw`, trim outer whitespace, and clip cleanly to `max_chars`.
-pub(crate) fn redact_and_bound(raw: &str, max_chars: usize) -> String {
+pub fn redact_and_bound(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || max_chars == 0 {
         return String::new();
@@ -60,9 +60,14 @@ pub(crate) fn redact_and_bound(raw: &str, max_chars: usize) -> String {
     let stage3 = TOKEN_PREFIX_RE.replace_all(&stage2, REDACTED);
     let stage4 = KV_SECRET_RE.replace_all(&stage3, |caps: &regex::Captures<'_>| {
         let value = &caps[3];
+        let already_redacted = value == REDACTED
+            || (value == "[REDACTED"
+                && caps
+                    .get(0)
+                    .is_some_and(|m| stage3[m.end()..].starts_with(']')));
         if value.eq_ignore_ascii_case("bearer")
             || value.eq_ignore_ascii_case("basic")
-            || value == REDACTED
+            || already_redacted
         {
             caps[0].to_string()
         } else {
@@ -119,5 +124,15 @@ mod tests {
         assert_eq!(out, "正在读取主线代码…");
         assert_eq!(redact_and_bound("   ", 20), "");
         assert_eq!(redact_and_bound("short", 20), "short");
+    }
+
+    #[test]
+    fn redaction_is_idempotent_on_redacted_placeholders() {
+        let raw = "Authorization: Bearer abc.def.ghi\nAuthorization: Basic dXNlcjpwYXNz\ntoken=secret_123\napi_key=my_secret_value_123\npassword=super_secret_pw\nghp_0123456789abcdef\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY-----";
+        let once = redact_and_bound(raw, 500);
+        let twice = redact_and_bound(&once, 500);
+        assert_eq!(twice, once);
+        assert!(twice.contains("token=[REDACTED]"), "{twice}");
+        assert!(!twice.contains("[REDACTED]]"), "{twice}");
     }
 }
