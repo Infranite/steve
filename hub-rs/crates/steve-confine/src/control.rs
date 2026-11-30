@@ -39,10 +39,11 @@ pub const NODE_PROTECTED: [&str; 6] = [
 ];
 
 /// A remote Node's own files, relative to its `$STEVE_HOME` (`~/.steve-node`): its identity, its
-/// pairing and its owner's policy, roots and harness settings.
-pub const NODE_FILES: [&str; 5] = [
+/// pairing, its local policy IPC/requests, and its owner's policy, roots and harness settings.
+pub const NODE_FILES: [&str; 6] = [
     "node/identity.key",
     "node/node.json",
+    "node/policy/",
     "policy.json",
     "roots.json",
     "harness.json",

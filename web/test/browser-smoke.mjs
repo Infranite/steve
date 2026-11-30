@@ -75,6 +75,7 @@ export const SMOKE = [
   "models-settings",
   "no-executor",
   "node-harnesses",
+  "node-policy",
   "node-tabs",
   "offer-card",
   "onboarding",

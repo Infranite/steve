@@ -305,7 +305,7 @@ pub(crate) fn setup(
     } else {
         None
     };
-    let blocked_reason = if !inner.cfg.ceiling.exec {
+    let blocked_reason = if !inner.ceiling().exec {
         Some(HarnessUpgradeBlockReason::ExecDenied)
     } else if inner.node_upgrade_pending() {
         Some(HarnessUpgradeBlockReason::NodeUpgradeInProgress)

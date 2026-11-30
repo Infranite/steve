@@ -440,6 +440,8 @@ pub struct HostInfo {
     pub file_access: Option<crate::FileAccessReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confinement: Option<ConfinementStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::NodePolicyState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,6 +484,10 @@ impl Capabilities {
     pub fn supports_git_bounded_diff(&self) -> bool {
         self.has_feature(FEATURE_GIT_BOUNDED_DIFF)
     }
+
+    pub fn supports_policy_control(&self) -> bool {
+        self.has_feature(FEATURE_POLICY_CONTROL)
+    }
 }
 
 /// The Node writes a secret to a temporary file for a command ([`crate::SecretDelivery::File`]).
@@ -501,6 +507,9 @@ pub const FEATURE_THINK_STEVE_TOOLS: &str = "think-steve-tools-v1";
 /// The Node supports bounded Git summary and single-file diff reads
 /// (`GitRead::DiffSummary` and `GitRead::FileDiff`).
 pub const FEATURE_GIT_BOUNDED_DIFF: &str = "git-bounded-diff-v1";
+/// The Node supports live policy inspection, hot reload, and Hub-proposed policy change requests
+/// requiring local host confirmation.
+pub const FEATURE_POLICY_CONTROL: &str = "policy-control-v1";
 /// Stage a release on the Node (H→N upgrade-v1 `upgrade_stage`), under `operation`: the Node pulls the archive
 /// `artifact` from the Hub over its link (`blob.fetch`, [`crate::FileAccess::Operation`]), checks
 /// its size and SHA256 and the build identity of what it unpacks, and keeps it next to its current

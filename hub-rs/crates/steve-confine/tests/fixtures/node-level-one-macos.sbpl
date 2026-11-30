@@ -95,6 +95,7 @@
   (subpath "/fixture/steve/node/identity.key")
   (literal "/fixture/steve/node/node.json")
   (subpath "/fixture/steve/node/node.json")
+  (subpath "/fixture/steve/node/policy")
   (literal "/fixture/steve/policy.json")
   (subpath "/fixture/steve/policy.json")
   (literal "/fixture/steve/roots.json")

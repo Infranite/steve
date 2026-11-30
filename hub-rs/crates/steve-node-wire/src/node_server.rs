@@ -171,6 +171,9 @@ impl<N: Node + ?Sized + 'static> Handler for NodeServer<N> {
             NODE_VITALS => en(&n.vitals().await?),
             NODE_HOST => en(&n.host().await?),
             NODE_SESSION_CAPACITY => en(&n.set_session_capacity(de(p)?).await?),
+            // Security invariant: only proposal/cancel cross the wire; host approval/set stay local.
+            NODE_POLICY_REQUEST => en(&n.request_policy_change(de(p)?).await?),
+            NODE_POLICY_CANCEL => en(&n.cancel_policy_change(de(p)?).await?),
             NODE_REMOVE => en(&n.remove_begin(de(p)?).await?),
             NODE_REMOVE_COMMIT => en(&n.remove_commit(de(p)?).await?),
             NODE_REMOVE_STATUS => en(&n.remove_status(de(p)?).await?),

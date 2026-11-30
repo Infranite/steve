@@ -28,6 +28,7 @@ fn read() -> HostInfo {
         mem_total: crate::vitals::memory().0,
         file_access: None,
         confinement: None,
+        policy: None,
     }
 }
 

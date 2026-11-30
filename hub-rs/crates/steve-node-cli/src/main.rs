@@ -14,7 +14,7 @@ use steve_node_wire::{Identity, identity};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: steve-node pair <hub-url> [--pin sha256:…] [--name NAME] | run | rotate | status | adapters [status|install] | forget | --build-info | --version\n\
+        "usage: steve-node pair <hub-url> [--pin sha256:…] [--name NAME] | run | rotate | status | policy <show|set|pending|approve|reject> | adapters [status|install] | forget | --build-info | --version\n\
          The pairing code is read from STEVE_PAIR_CODE or stdin, never from the command line."
     );
     std::process::exit(2)
@@ -112,6 +112,12 @@ async fn main() -> Result<()> {
             );
         }
         Some("status") => print_status(&home)?,
+        Some("policy") => {
+            let code = steve_install::policy::run_command(&home.0, args[1..].to_vec())?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Some("adapters") => {
             let h = home.harness()?;
             let code = steve_acp::managed::cli(&home.0, h.node.as_deref(), &args[1..]);

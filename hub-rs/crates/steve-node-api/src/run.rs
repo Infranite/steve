@@ -156,6 +156,30 @@ impl PermissionMode {
     }
 }
 
+impl From<steve_types::devices::NodePolicyPermission> for PermissionMode {
+    fn from(p: steve_types::devices::NodePolicyPermission) -> Self {
+        match p {
+            steve_types::devices::NodePolicyPermission::Plan => Self::Plan,
+            steve_types::devices::NodePolicyPermission::Ask => Self::Ask,
+            steve_types::devices::NodePolicyPermission::AcceptEdits => Self::AcceptEdits,
+            steve_types::devices::NodePolicyPermission::Auto => Self::Auto,
+            steve_types::devices::NodePolicyPermission::FullAccess => Self::FullAccess,
+        }
+    }
+}
+
+impl From<PermissionMode> for steve_types::devices::NodePolicyPermission {
+    fn from(p: PermissionMode) -> Self {
+        match p {
+            PermissionMode::Plan => Self::Plan,
+            PermissionMode::Ask => Self::Ask,
+            PermissionMode::AcceptEdits => Self::AcceptEdits,
+            PermissionMode::Auto => Self::Auto,
+            PermissionMode::FullAccess => Self::FullAccess,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NetworkScope {
