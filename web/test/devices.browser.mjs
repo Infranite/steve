@@ -74,6 +74,10 @@ await page.route("**/*", async route => {
     return json(route, status === 200 ? { nodes } : { error: "fixture: node list unavailable" }, status)
   }
   if (url.pathname === "/api/vitals") return json(route, { nodes: vitals })
+  if (url.pathname === "/api/node-harnesses") return json(route, { nodes: {} })
+  if (url.pathname === "/api/nodes/maintenance-log") return json(route, { entries: [] })
+  if (/^\/api\/nodes\/[^/]+\/dispatch$/.test(url.pathname)) return json(route, { node_id: url.pathname.split("/")[3], bots: [] })
+  if (url.pathname.startsWith("/api/node-harness-updates/")) return json(route, { report: null, runs: {}, auto_failed: {}, retryable_unknown: [], auto_upgrade: { enabled: true, harnesses: {} }, at: Date.now(), error: null, code: null })
   if (url.pathname === "/api/nodes/upgrade-default") return json(route, { policy: "notify", hub: { version: "0.2.112", commit: "abc", target: "x" }, drain_secs: 1800, health_secs: 180 })
   if (url.pathname === "/api/node-context") return json(route, { owner_context: "off" })
   if (url.pathname === "/api/access") return json(route, { tokens: [], clients: [{ id: "c1", kind: "web", name: "This browser", platform: "macOS", version: "x", origin: null, created: 0, last_seen: Date.now(), last_route: "lan", last_ip: null, revoked: null }], current: "c1", route: "lan", hub: { version: "0.2.112" } })
@@ -95,13 +99,13 @@ try {
   await page.locator('[data-seg="nodes"][data-warn]').waitFor()
   await row().locator("[data-node-status=queued]").getByText("排队 2", { exact: true }).waitFor()
   assert.equal(await page.getByText("全部在 Hub", { exact: true }).count(), 0)
-  // a card: its machine as the Node reported it, CPU load over its cores, network throughput and session token counts
-  await row().locator("[data-node-host]").getByText("macOS 26.1 · arm64 · 12 核 · 36 GB", { exact: true }).waitFor()
+  // 2-line NodeCard: sessions + CPU/Memory meters, plus bound Bots & 30d sessions on line 2
+  await row().locator('[data-node-agents="32"]').waitFor()
   await row().locator('[data-metric="cpu"]').getByText("50%", { exact: true }).waitFor()
-  assert.match(await row().locator('[data-metric="network"]').innerText(), /1 MB\/s[\s\S]*64 KB\/s/)
-  assert.equal(await row().locator('[data-network] path').count(), 2)
-  assert.match(await row().locator('[data-metric="tokens"]').innerText(), /13万\/分钟[\s\S]*今日 4690万/)
-  assert.equal(await row().locator('[data-metric="rtt"], [data-metric="sessions"]').count(), 0)
+  await row().locator('[data-metric="memory"]').getByText("50%", { exact: true }).waitFor()
+  await row().locator('[data-node-bound-bots="0"]').waitFor()
+  await row().locator('[data-node-sessions-30d="0"]').waitFor()
+  assert.equal(await row().locator('[data-metric="network"], [data-metric="tokens"], [data-metric="rtt"], [data-node-host]').count(), 0)
   assert.equal(await row().locator("[data-node-alert]").count(), 0, "a Node with nothing to do shows no alert line")
 
   await row().click()
@@ -113,17 +117,21 @@ try {
   assert.match((await detail.locator('[data-vital="disk-written"]').innerText()).replace(/\s+/g, " "), /磁盘写入 60 MB/)
   assert.match((await detail.locator('[data-vital="cost"]').innerText()).replace(/\s+/g, " "), /累计费用 \$42\.50 · 今日 \$6\.25/)
   await detail.locator('[data-node-action="fileAccess"]').waitFor()
-  // Diagnostics tab holds identity & fingerprint
-  await detail.locator('[data-node-tab="diagnostics"]').click()
+  // Overview holds 24h trends, resources, and per-session resource table
+  await detail.locator("[data-node-trends]").waitFor()
+  assert.match((await detail.locator('[data-resource="disk-written"]').innerText()).replace(/\s+/g, " "), /60 MB.*进程 10 MB · 活跃会话 50 MB/)
+  assert.match((await detail.locator('[data-resource="cost"]').innerText()).replace(/\s+/g, " "), /\$42\.50.*今日 \$6\.25/)
+  const svRow = detail.locator('[data-node-session-vitals] [data-node-session-vital="ses_demo"]')
+  await svRow.waitFor()
+  assert.match((await svRow.innerText()).replace(/\s+/g, " "), /ses_demo 12\.5 s 256 MB 50 MB/)
+
+  // Settings tab holds identity & fingerprint, upgrade, personal config, file access & capacity limit
+  await detail.locator('[data-node-tab="settings"]').click()
   await detail.locator(`[data-node-fingerprint="${remote.fingerprint}"]`).getByText("9e3f 5a07 c21b 84d6 0f9a 77e3 b10c 4d52", { exact: true }).waitFor()
   await detail.getByText("最近连接", { exact: true }).waitFor()
   assert.equal(await detail.getByText("Hub-only harness", { exact: true }).count(), 0)
   assert.equal(await detail.locator("[data-owner-chip]").count(), 0)
-  // Version tab holds current/upgrade status
-  await detail.locator('[data-node-tab="version"]').click()
   await detail.locator('[data-node-upgrade="current"]').getByText("与 Hub 一致", { exact: true }).waitFor()
-  // Access tab holds personal config & file access
-  await detail.locator('[data-node-tab="access"]').click()
   await detail.locator('[data-node-owner-context="inherit"]').getByText("跟随 Hub 默认（不加载）", { exact: true }).waitFor()
   assert.deepEqual(writes, [], "inventory and identity inspection never mutate pairing or permissions")
   const fileAccess = detail.locator('[data-node-file-access="missing"]')
@@ -133,14 +141,6 @@ try {
   await fileAccess.locator("[data-node-file-access-recheck]").click()
   await detail.locator('[data-node-file-access="granted"] [data-file-access-location="documents"]').getByText("已确认可访问", { exact: true }).waitFor()
   assert.deepEqual(writes, ["POST /api/nodes/fixture-remote/file-access"])
-  // Work & Resources tab holds 24h trends, disk writes, cost, per-session resource table & capacity limit
-  await detail.locator('[data-node-tab="work"]').click()
-  await detail.locator("[data-node-trends]").waitFor()
-  assert.match((await detail.locator('[data-resource="disk-written"]').innerText()).replace(/\s+/g, " "), /60 MB.*进程 10 MB · 活跃会话 50 MB/)
-  assert.match((await detail.locator('[data-resource="cost"]').innerText()).replace(/\s+/g, " "), /\$42\.50.*今日 \$6\.25/)
-  const svRow = detail.locator('[data-node-session-vitals] [data-node-session-vital="ses_demo"]')
-  await svRow.waitFor()
-  assert.match((await svRow.innerText()).replace(/\s+/g, " "), /ses_demo 12\.5 s 256 MB 50 MB/)
   // Capacity changes are explicit saves, not new pairing or execution approvals.
   const capacity = detail.locator("[data-session-limit-input]")
   assert.equal(await capacity.getAttribute("aria-valuenow"), "32")
@@ -172,7 +172,7 @@ try {
   // an upgrade waiting for running sessions: "switch now" asks that upgrade to stop waiting, never starts a second one
   const draining = { operation_id: "nup_fixture", version: "0.2.113", from_version: "0.2.112", phase: "draining", error: null, requested_by: "owner", force: false, created: Date.now() - 60_000, updated: Date.now() - 10_000 }
   nodes = nodes.map(n => n.node_id === remote.node_id ? { ...n, upgrade: { ...n.upgrade, can: false, reason: "busy", latest: draining } } : n)
-  await detail.locator('[data-node-tab="version"]').click()
+  await detail.locator('[data-node-tab="settings"]').click()
   await reread()
   await detail.locator('[data-node-upgrade="running"] [data-upgrade-drain]').waitFor()
   await detail.locator("[data-node-upgrade-switch]").getByText("立即切换（中断 32 个会话）", { exact: true }).click()
@@ -186,7 +186,7 @@ try {
   await page.locator("[data-node-pause=paused]").waitFor()
   assert.deepEqual(writes.slice(-1), ["POST /api/nodes/fixture-remote/pause"], "stopping new work is the owner's explicit action")
   await page.locator("[data-back]").click()
-  await page.waitForFunction(() => location.hash === "#/devices/nodes")
+  await page.waitForFunction(() => location.hash === "#/devices")
   await row().locator("[data-node-status=paused]").getByText("已暂停接收", { exact: true }).waitFor()
 
   // Local macOS Node shows the same real FileAccessReport and recheck path instead of skipping with localNote
@@ -194,7 +194,7 @@ try {
   await page.waitForFunction(() => location.hash === "#/devices/nodes/local")
   const localDetail = page.locator("[data-node-detail]")
   await localDetail.locator('[data-node-action="fileAccess"]').waitFor()
-  await localDetail.locator('[data-node-tab="access"]').click()
+  await localDetail.locator('[data-node-tab="settings"]').click()
   const localAccess = localDetail.locator('[data-node-file-access="missing"]')
   await localAccess.locator('[data-file-access-location="documents"]').getByText("/Users/example/Documents", { exact: true }).waitFor()
   await localAccess.locator("[data-file-access-executable]").getByText("/Users/example/.steve-node/services/node-boot-runner", { exact: true }).waitFor()
@@ -203,7 +203,7 @@ try {
   await localDetail.locator('[data-node-file-access="granted"] [data-file-access-location="documents"]').getByText("已确认可访问", { exact: true }).waitFor()
   assert.deepEqual(writes.slice(-1), ["POST /api/nodes/local/file-access"])
   await page.locator("[data-back]").click()
-  await page.waitForFunction(() => location.hash === "#/devices/nodes")
+  await page.waitForFunction(() => location.hash === "#/devices")
 
   for (const [change, kind, words] of [[{ state: "active", linked: false }, "offline", "离线 · 1 分钟前"], [{ state: "pending" }, "pending", "待确认指纹"], [{ state: "active", waiting: 0, linked: true }, "online", "在线"]]) {
     nodes = nodes.map(n => n.node_id === remote.node_id ? { ...n, ...change } : n)
@@ -230,12 +230,12 @@ try {
     reason: "unreachable", since: Date.now() - 3 * 3_600_000, duration_ms: 3 * 3_600_000,
   } } : n)
   await reread()
-  const attention = page.locator('[data-attention-row="fixture-remote"]')
+  const attention = page.locator('[data-attention-row="fixture-remote:offline"]')
   await attention.getByText(/已离线 3 小时/).waitFor()
   await attention.getByText(/Hub 未收到在线连接/).waitFor()
   await attention.locator("[data-attention-open]").click()
   await page.locator('[data-node-offline-reason="unreachable"]').getByText(/Hub 未收到在线连接/).waitFor()
-  await page.locator("[data-node-offline]").getByText(/已离线 3 小时/).waitFor()
+  await page.locator('[data-tab-action="offline"]').getByText(/已离线 3 小时/).waitFor()
   await page.setViewportSize({ width: 390, height: 844 })
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "mobile has no horizontal overflow")
   if (process.env.STEVE_TEST_SHOTS) await page.screenshot({ path: process.env.STEVE_TEST_SHOTS + "/devices-mobile.png", fullPage: true, animations: "disabled" })

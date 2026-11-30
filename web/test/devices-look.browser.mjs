@@ -75,7 +75,7 @@ const screens = [
     /* the Hub's own addresses, each with its kind, not only the one this client uses */
     assert.deepEqual(await page.locator("[data-hub-addresses]").evaluateAll((xs) => xs.map((x) => x.dataset.hubAddresses)), ["public", "lan"])
   } },
-  { name: "node-limit-tip", scene: "normal", hash: "#/devices/nodes/n-mbp/work", ready: "[data-limit-how]", then: async (page) => {
+  { name: "node-limit-tip", scene: "normal", hash: "#/devices/nodes/n-mbp/settings", ready: "[data-limit-how]", then: async (page) => {
     /* what changing the limit does opens on a tap (390 px is a touch screen here) or a click, not only on hover or focus */
     const how = page.locator("[data-limit-how]")
     if (page.viewportSize().width < 600) await how.tap(); else await how.click()
@@ -175,6 +175,8 @@ async function hub(page, scene, state) {
   await page.route(`${base}/api/**`, async (route) => {
     const request = route.request(), url = new URL(request.url()), path = url.pathname, get = request.method() === "GET"
     if (path === "/api/nodes") return json(route, { nodes })
+    if (path === "/api/nodes/maintenance-log") return json(route, { entries: [] })
+    if (/^\/api\/nodes\/[^/]+\/dispatch$/.test(path)) return json(route, { node_id: path.split("/")[3], bots: [] })
     if (path === "/api/node-harnesses") return json(route, { nodes: {} })
     if (path.startsWith("/api/node-harness-updates/")) return json(route, { report: { node: path.split("/")[3], checking: false, harnesses: [] }, runs: {}, at: NOW, error: null })
     if (path === "/api/vitals") return json(route, { nodes: vitals(nodes) })

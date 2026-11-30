@@ -124,7 +124,7 @@ fn read_pid(home: &Path) -> Option<u32> {
     LocalServicePid::parse(&text).map(|p| p.pid)
 }
 
-fn discovery_config(
+pub(crate) fn discovery_config(
     steve_home: &Path,
     acp: &steve_acp::AcpConfig,
 ) -> steve_node::history::DiscoveryConfig {

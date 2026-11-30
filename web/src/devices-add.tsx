@@ -17,11 +17,13 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
-import { Switch } from "@/components/ui/switch"
 import { CodeBlock } from "@/components/ui/code-block"
 import { OtpInput } from "@/components/affect/otp-input-clean"
 import { StepperForm, StepperSuccess, type Step, type StepperLabels } from "@/components/affect/stepper-form-clean"
 import { api, type RInstall, type RNode, type RPairing, type RTailcat } from "@/api"
+import { ActorAvatar } from "@/components/actor-avatar"
+import { Switch } from "@/components/affect/switch-clean"
+import type { NodeBotEligibility } from "@/gen"
 import { PairContent } from "@/devices-client-pair"
 import { closeSheet, go } from "@/ui"
 import { st, toast } from "@/store"
@@ -218,6 +220,7 @@ export function AddDeviceDialog(payload: { kind?: Kind; node?: string; ask?: boo
             closeSheet()
           }}
           success={() => <StepperSuccess title={t("devices:add.confirmed", { name: confirmed?.name ?? "" })} description={t("devices:add.confirmedSub")}>
+            {confirmed && <PostPairBotChecklist nodeId={confirmed.node_id} />}
             <div className="flex flex-wrap justify-center gap-2 pt-2">
               {confirmed && <Button size="sm" variant="outline" onClick={() => { closeSheet(); go(nodeHref(confirmed.node_id)) }} data-add-open-node>{t("devices:add.openNode")}</Button>}
               <Button size="sm" onClick={() => closeSheet()} data-add-done>{t("devices:add.done")}</Button>
@@ -279,7 +282,7 @@ function TailcatSwitch({ s, onChange }: { s: RTailcat | null; onChange: (s: RTai
   }
   return <div className="flex flex-col gap-2 rounded-xl bg-muted/60 px-4 py-3 type-callout" data-tailcat>
     {s.enabled && !s.running ? <p className="text-muted-foreground">{s.error ? <span className="text-destructive">{s.error}</span> : t("devices:add.tailcatStarting")}</p>
-      : st.owner ? <label className="flex items-center justify-between gap-3"><span>{t("devices:add.tailcatEnable")}</span><Switch checked={s.enabled} disabled={busy} onCheckedChange={() => void turnOn()} data-tailcat-switch /></label>
+      : st.owner ? <label className="flex items-center justify-between gap-3"><span>{t("devices:add.tailcatEnable")}</span><Switch size="sm" checked={s.enabled} disabled={busy} onChange={() => void turnOn()} data-tailcat-switch /></label>
       : <p className="text-muted-foreground">{t("devices:add.tailcatNeedsOwner")}</p>}
     {error && <p role="alert" className="text-destructive">{error}</p>}
   </div>
@@ -290,6 +293,62 @@ function TailcatSwitch({ s, onChange }: { s: RTailcat | null; onChange: (s: RTai
  * Each step shows how far it is (bytes and speed while fetching and sending, the setup's phase on the target) and how
  * long it took, all kept by the Hub: the dialog opened again picks up the install that runs (or the last one that
  * failed, to retry it). A failure says at which step and why. */
+/** Quick Bot binding checklist rendered directly inside the pairing-complete confirmation step (Bug #5). */
+function PostPairBotChecklist({ nodeId }: { nodeId: string }) {
+  const t = useT()
+  const [bots, setBots] = useState<NodeBotEligibility[] | null>(null)
+  const [saving, setSaving] = useState<string | null>(null)
+
+  useEffect(() => {
+    let live = true
+    void api.nodeDispatch(nodeId).then((res) => { if (live) setBots(res.bots) }, () => { if (live) setBots([]) })
+    return () => { live = false }
+  }, [nodeId])
+
+  const toggle = async (bot: NodeBotEligibility, bound: boolean) => {
+    setSaving(bot.bot_id)
+    try {
+      const updated = await api.setNodeBotBinding(nodeId, bot.bot_id, { bound })
+      setBots(updated.bots)
+    } catch (e) {
+      toast((e as Error).message)
+    } finally {
+      setSaving(null)
+    }
+  }
+
+  if (bots === null) {
+    return <div className="flex justify-center py-2"><Spinner className="size-4 text-muted-foreground" /></div>
+  }
+  if (!bots.length) return null
+
+  return (
+    <div className="mx-auto mt-3 flex w-full max-w-md flex-col divide-y divide-border/60 rounded-xl border border-border/70 bg-muted/30 text-left" data-add-bot-checklist={nodeId}>
+      {bots.map((bot) => (
+        <div key={bot.bot_id} className="flex items-center gap-2.5 px-3 py-2" data-add-bot={bot.bot_id}>
+          <ActorAvatar actorId={bot.bot_id} name={bot.name} size={22} tooltip={false} />
+          <div className="min-w-0 flex-1">
+            <div className="truncate type-callout font-medium text-foreground">{bot.name}</div>
+            <div className="truncate type-footnote text-muted-foreground">
+              {t(`devices:dispatch.reason.${bot.reason_code}`, { defaultValue: t("devices:dispatch.reason.unavailable"), detail: bot.reason_detail ?? "", harness: bot.harness })}
+            </div>
+          </div>
+          {bot.can_toggle_bind && (
+            <Switch
+              size="sm"
+              checked={bot.bound}
+              disabled={saving === bot.bot_id}
+              onChange={(e) => void toggle(bot, e.currentTarget.checked)}
+              aria-label={t("devices:dispatch.bindAria", { bot: bot.name })}
+              data-add-bot-bind={bot.bot_id}
+            />
+          )}
+        </div>
+      ))}
+    </div>
+  )
+}
+
 function RemoteInstall({ op, onChange }: { op: RInstall | null; onChange: (op: RInstall) => void }) {
   const t = useT()
   const [address, setAddress] = useState("")

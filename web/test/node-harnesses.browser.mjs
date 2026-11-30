@@ -8,11 +8,11 @@ const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1360, h
 const errors = [], writes = []
 page.on("pageerror", e => errors.push(e.message))
 const node = (id, extra = {}) => ({ node_id: id, name: id, fingerprint: "1234", state: "active", linked: true, local: id === "local", max_sessions: 4, running: 0, waiting: 0, ...extra })
-const h = (version, model, extra = {}) => ({ id: "fixture-adapter", name: "Fixture adapter", available: true, version, adapter_version: "adapter-2", models: [model], degraded_reason: null, installed: true, setup: null, error: null, ...extra })
+const h = (version, model, extra = {}) => ({ id: "fixture-adapter", name: "Fixture adapter", available: true, version, adapter_version: "adapter-2", models: model ? [model] : [], ...(model ? { default_model: model } : {}), degraded_reason: null, installed: true, setup: null, error: null, ...extra })
 const r = (harnesses = [], extra = {}) => ({ state: "reported", checked_at: Date.now(), attempted_at: Date.now(), stale: false, refreshing: false, error: null, harnesses, ...extra })
 let nodes = [node("local"), node("remote"), node("empty"), node("old"), node("offline", { linked: false }), node("failed"), node("pending-report")]
 let reports = {
-  local: r([h("local-cli", "local/model")]), remote: r([h("remote-cli", "remote/model"), h("auth-cli", "", { id: "auth", name: "Auth adapter", available: false, installed: true, models: [], degraded_reason: "authentication_required" }), h("", "", { id: "path-mismatch", name: "Path mismatch adapter", available: false, installed: true, models: [], degraded_reason: "command_not_in_service_path", missing_command: { kind: "command_not_in_service_path", command: "agy", service_path: "/usr/bin:/bin:/usr/sbin:/sbin", login_shell_path: "/Users/example/.local/bin/agy", login_shell: "/bin/zsh", refresh_command: "steve node refresh-env" } }), h("", "", { id: "absent", name: "Absent adapter", available: false, installed: false, models: [], setup: { state: "not_installed", components: [{ id: "cli", name: "CLI", package: "fixture", status: "missing" }], can_install: false, reason: "fixture missing binary" } })]),
+  local: r([h("local-cli", "local/model")]), remote: r([h("remote-cli", "remote/model"), h("auth-cli", "", { id: "auth", name: "Auth adapter", available: false, installed: true, models: [], degraded_reason: "authentication_required", takeover: "managed" }), h("", "", { id: "path-mismatch", name: "Path mismatch adapter", available: false, installed: true, models: [], degraded_reason: "command_not_in_service_path", takeover: "managed", missing_command: { kind: "command_not_in_service_path", command: "agy", service_path: "/usr/bin:/bin:/usr/sbin:/sbin", login_shell_path: "/Users/example/.local/bin/agy", login_shell: "/bin/zsh", refresh_command: "steve node refresh-env" } }), h("", "", { id: "absent", name: "Absent adapter", available: false, installed: false, models: [], setup: { state: "not_installed", components: [{ id: "cli", name: "CLI", package: "fixture", status: "missing" }], can_install: false, reason: "fixture missing binary" } })]),
   empty: r(), old: r([], { state: "unsupported", checked_at: null, error: "fixture unsupported method" }),
   offline: r([h("cached-cli", "cached/model")], { state: "offline", stale: true }),
   failed: r([h("last-cli", "last/model")], { state: "failed", stale: true, error: "fixture probe failed" }),
@@ -26,6 +26,9 @@ await page.route("**/*", async route => {
   if (!url.pathname.startsWith("/api/")) return route.continue()
   if (req.method() !== "GET") writes.push(req.method() + " " + url.pathname)
   if (url.pathname === "/api/nodes") return json(route, { nodes })
+  if (url.pathname === "/api/nodes/maintenance-log") return json(route, { entries: [] })
+  if (/^\/api\/nodes\/[^/]+\/dispatch$/.test(url.pathname)) return json(route, { node_id: url.pathname.split("/")[3], bots: [] })
+  if (url.pathname.startsWith("/api/node-harness-updates/")) return json(route, { report: null, runs: {}, auto_failed: {}, retryable_unknown: [], auto_upgrade: { enabled: true, harnesses: {} }, at: 0, error: null, code: null })
   if (url.pathname === "/api/devices") return json(route, { devices: [], runtimes: [] })
   if (url.pathname === "/api/node-harnesses") return failedRead ? json(route, { error: "fixture report unavailable" }, 503) : json(route, { nodes: reports })
   if (url.pathname === "/api/node-harnesses/remote") {
@@ -45,11 +48,11 @@ const reread = () => page.evaluate(() => document.dispatchEvent(new Event("visib
 const summary = id => page.locator(`[data-node-row="${id}"] [data-node-harness]`)
 try {
   await page.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes")
-  await summary("remote").getByText("可用：Fixture adapter remote-cli", { exact: true }).waitFor()
-  assert.equal(await summary("local").innerText(), "可用：Fixture adapter local-cli")
+  await summary("remote").getByText(/在用：.*Auth adapter/).waitFor()
+  assert.equal(await summary("local").innerText(), "可用：1 个工具")
   assert.match(await summary("empty").innerText(), /没有可用/)
-  assert.equal(await summary("old").innerText(), "此 Node 不支持 harness 探测")
-  assert.match(await summary("offline").innerText(), /离线.*过期/)
+  assert.equal(await summary("old").innerText(), "此 Node 不支持 AI 工具探测")
+  assert.match(await summary("offline").innerText(), /离线.*上次工具报告/)
   assert.match(await summary("failed").innerText(), /探测失败.*上次/)
   assert.match(await summary("pending-report").innerText(), /尚未报告/)
   if (process.env.STEVE_TEST_SHOTS) {
@@ -63,11 +66,14 @@ try {
   const detail = page.locator('[data-node-harnesses="remote"]')
   await detail.locator('[data-node-harness-models]').getByText("remote/model", { exact: true }).waitFor()
   assert.doesNotMatch(await detail.innerText(), /local-cli|local\/model|Hub-only harness/)
-  assert.match(await detail.locator("[data-node-harness-versions]").first().innerText(), /CLI remote-cli[\s\S]*ACP adapter-2/)
+  const fixtureVersions = detail.locator('[data-node-harness-id="fixture-adapter"] [data-node-harness-versions]')
+  await detail.locator('[data-node-harness-id="fixture-adapter"] [data-node-harness-details] summary').click()
+  await fixtureVersions.waitFor()
+  assert.match(await fixtureVersions.innerText(), /CLI remote-cli[\s\S]*ACP adapter-2/)
   await detail.locator('[data-node-harness-id="auth"] [data-node-harness-degraded]').waitFor()
   const auth = detail.locator('[data-node-harness-id="auth"]')
-  await auth.getByText("需要身份验证", { exact: true }).waitFor()
-  assert.match(await auth.locator("[data-node-harness-degraded]").innerText(), /非交互凭据/)
+  await auth.getByText("需要登录", { exact: true }).waitFor()
+  assert.match(await auth.locator("[data-node-harness-degraded]").innerText(), /重新登录|身份验证/)
   const pathMismatch = detail.locator('[data-node-harness-id="path-mismatch"]')
   await pathMismatch.locator("[data-node-harness-missing-command]").waitFor()
   assert.match(await pathMismatch.locator("[data-node-harness-degraded]").innerText(), /服务 PATH 中找不到该命令/)
@@ -75,9 +81,9 @@ try {
   assert.equal(await pathMismatch.locator("[data-missing-command-service-path]").innerText(), "/usr/bin:/bin:/usr/sbin:/sbin")
   assert.equal(await pathMismatch.locator("[data-missing-command-refresh]").innerText(), "steve node refresh-env")
   await pathMismatch.locator('[data-harness-refresh-env-copy="path-mismatch"]').waitFor()
-  // Uninstalled harnesses stay folded in the Not installed section until expanded.
+  // Uninstalled harnesses stay folded in the Collapsed section until expanded.
   assert.equal(await detail.locator('[data-node-harness-id="absent"]').count(), 0)
-  await detail.locator('[data-harness-section-toggle="not_installed"]').click()
+  await detail.locator('[data-harness-section-toggle="collapsed"]').click()
   await detail.locator('[data-node-harness-id="absent"][data-node-harness-state="not_installed"]').waitFor()
   assert.equal(await detail.locator("[data-node-harness-manage]").count(), 0, "remote inspection has no local maintenance actions")
   assert.equal(await detail.getByText("fixture missing binary", { exact: true }).isVisible(), false)
@@ -90,16 +96,19 @@ try {
   release()
   await detail.getByText("new/model", { exact: true }).waitFor()
   assert.equal(refreshes, 1)
+  const fixtureDetails = detail.locator('[data-node-harness-id="fixture-adapter"] [data-node-harness-details]')
+  if (!(await fixtureDetails.evaluate(el => el.open))) await fixtureDetails.locator("summary").click()
+  await detail.locator('[data-node-harness-id="fixture-adapter"] [data-node-harness-versions]').waitFor()
   assert.match(await detail.innerText(), /refreshed-cli/)
   if (process.env.STEVE_TEST_SHOTS) await page.screenshot({ path: process.env.STEVE_TEST_SHOTS + "/node-harnesses-detail.png", fullPage: true, animations: "disabled" })
   // Losing the connection retains evidence, marked as an old report; stale models tuck into Details.
   nodes = nodes.map(n => n.node_id === "remote" ? { ...n, linked: false } : n)
   reports.remote = { ...reports.remote, state: "offline", stale: true }
   await reread()
-  await detail.getByText("Node 离线，harness 数据可能过期", { exact: true }).waitFor()
-  await detail.locator('[data-node-harness-state="stale"]').waitFor()
+  await detail.getByText("Node 离线，显示上次工具报告", { exact: true }).waitFor()
+  await page.locator('[data-node-harnesses="remote"][data-node-harness-state="stale"]').waitFor()
   assert.equal(await refresh.isDisabled(), true)
-  await detail.locator('[data-node-harness-id="fixture-adapter"] [data-node-harness-details] summary').click()
+  if (!(await fixtureDetails.evaluate(el => el.open))) await fixtureDetails.locator("summary").click()
   await detail.locator('[data-node-harness-reported-models]').waitFor()
   assert.match(await detail.locator('[data-node-harness-reported-models]').innerText(), /上次报告的模型/)
   assert.match(await detail.locator('[data-node-harness-reported-models]').innerText(), /new\/model/)

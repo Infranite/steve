@@ -93,8 +93,6 @@ export default {
     notForPurpose: "The backend has not listed this runtime as an option for this purpose yet.",
     unsupportedMode: "{{name}} does not support the permission mode “{{mode}}”. Supported: {{modes}}. Explicitly select a supported mode in Bot settings; permissions are never relaxed automatically.",
     noModes: "No usable permission modes reported",
-    start: "Start a conversation",
-    configureBot: "Choose or configure a Bot",
     chooseBot: "Choose a ready runtime for a Bot, then start a conversation with that Bot.",
   },
   devices: {
@@ -114,7 +112,6 @@ export default {
     runtimes: "Runtimes",
     available: "Available",
     unavailable: "Unavailable",
-    noRuntimes: "No harness found",
     harness: {
       builtin: "Built-in",
       custom: "Custom",

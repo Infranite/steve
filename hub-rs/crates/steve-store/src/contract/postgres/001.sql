@@ -393,3 +393,27 @@ CREATE TABLE wf_deferred_wakeups (
     updated_at BIGINT NOT NULL,
     PRIMARY KEY (parent_item_id, parent_cycle)
 );
+
+CREATE TABLE node_harness_state (
+    node_id TEXT NOT NULL,
+    harness_id TEXT NOT NULL,
+    override_state TEXT NOT NULL CHECK (override_state IN ('enabled', 'disabled')),
+    updated_at BIGINT NOT NULL,
+    undo_until BIGINT,
+    PRIMARY KEY (node_id, harness_id)
+);
+
+CREATE TABLE node_maintenance_log (
+    id BIGSERIAL PRIMARY KEY,
+    at BIGINT NOT NULL,
+    node_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    category TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT,
+    outcome TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    detail TEXT
+);
+CREATE INDEX idx_node_maintenance_log_node_at ON node_maintenance_log(node_id, at DESC);
+CREATE INDEX idx_node_maintenance_log_at ON node_maintenance_log(at DESC);

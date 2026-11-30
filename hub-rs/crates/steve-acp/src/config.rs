@@ -200,7 +200,23 @@ pub fn which_in(name: &str, path_env: Option<&std::ffi::OsStr>) -> Option<PathBu
 }
 
 pub fn default_claude_executable(path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    which_in("claude", path_env)
+    default_claude_executable_for_home(&home_dir(), path_env)
+}
+
+/// Resolves the `claude` CLI executable from `PATH`, then native user/Homebrew locations.
+pub fn default_claude_executable_for_home(
+    user_home: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    which_in("claude", path_env).or_else(|| {
+        [
+            user_home.join(".local/bin/claude"),
+            PathBuf::from("/opt/homebrew/bin/claude"),
+            PathBuf::from("/usr/local/bin/claude"),
+        ]
+        .into_iter()
+        .find(|candidate| is_executable_file(candidate))
+    })
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -304,8 +320,8 @@ impl AcpConfig {
                 .or_else(|| which("node"))
                 .unwrap_or_else(|| PathBuf::from("node")),
             claude_executable: var("CLAUDE_CODE_EXECUTABLE")
-                .or_else(|| which("claude"))
-                .unwrap_or_else(|| PathBuf::from("/opt/homebrew/bin/claude")),
+                .or_else(|| default_claude_executable_for_home(&home, path_env.as_deref()))
+                .unwrap_or_default(),
             claude_config_dir: var("CLAUDE_CONFIG_DIR"),
             steve_home,
             codex_home: var("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),

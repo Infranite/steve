@@ -89,8 +89,6 @@ export default {
     notForPurpose: "当前后端尚未将此运行环境列为该用途可选项。",
     unsupportedMode: "{{name}} 不支持权限模式「{{mode}}」。支持：{{modes}}。请在 Bot 设置中明确选择受支持的模式；不会自动放宽权限。",
     noModes: "未提供可用权限模式",
-    start: "启动会话",
-    configureBot: "选择或配置 Bot",
     chooseBot: "先为 Bot 选择就绪的运行环境，再用该 Bot 启动会话。",
   },
   devices: {
@@ -109,7 +107,6 @@ export default {
     runtimes: "运行环境",
     available: "可用",
     unavailable: "不可用",
-    noRuntimes: "没有检测到 harness",
     harness: {
       builtin: "内置",
       custom: "自定义",

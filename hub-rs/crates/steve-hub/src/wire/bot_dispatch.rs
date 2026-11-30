@@ -12,6 +12,7 @@ use steve_store::{
 use super::{core::RoutedRuntime, node_binding};
 use crate::wire::core::{BotNodeCandidate, BotNodeCandidates, BotNodeState, DispatchNodesResponse};
 
+use steve_types::devices::{NodeBotEligibility, NodeDispatchEligibilityView};
 use steve_types::{
     BotPlacement, Millis, PlacementBlocked, PlacementBlocker, PlacementExplanation,
     PlacementReason, PlacementRejection as Reason,
@@ -358,6 +359,149 @@ impl RoutedRuntime {
             unavailable_bindings: bindings.len() - configured.len(),
             bindings: configured,
             candidates,
+        })
+    }
+
+    pub(crate) fn node_dispatch(
+        &self,
+        ws: &str,
+        node_id: &str,
+    ) -> Result<NodeDispatchEligibilityView> {
+        let node_row = self.store.read(|r| steve_store::nodes::get(r, node_id))?;
+        let exists_for_ws = node_id == "local"
+            || self.store.read(|r| {
+                Ok::<_, StoreError>(
+                    node_directory::owner_if_connectable(r, node_id)?.is_some()
+                        || node_row.as_ref().is_some_and(|n| n.state == "paused"),
+                )
+            })?;
+        if !exists_for_ws {
+            return Err(StoreError::NotFound("Node not found").into());
+        }
+        let bots = self.store.bots().list(Some(ws))?;
+        let default_projects = self.store.bots().default_projects_in(ws)?;
+        let mut out = Vec::new();
+        for bot in bots.into_iter().filter(|b| b.enabled && !b.main) {
+            let bound = self
+                .store
+                .read(|r| bot_dispatch::bindings(r, ws, &bot.id))?
+                .iter()
+                .any(|n| n == node_id);
+            let choice = self.bot_choice(ws, &bot);
+            let follows_default = bot.model.as_deref().is_none_or(|m| m.trim().is_empty());
+            let model_display = bot
+                .model
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .or_else(|| choice.model.clone());
+            let paused = node_row.as_ref().is_some_and(|n| n.state == "paused");
+            let project = default_projects
+                .get(&bot.id)
+                .map(|id| self.store.projects().get(id))
+                .transpose()?
+                .flatten();
+            let assess = if paused {
+                Some(Reason::Offline)
+            } else {
+                self.assess_node(ws, project.as_ref(), node_id, &choice, &bot.perm_mode)?
+            };
+            let (eligible, reason_code, reason_detail, can_toggle_bind, action_kind, action_target) =
+                if paused {
+                    (
+                        false,
+                        "paused".to_owned(),
+                        None,
+                        bound,
+                        "resume_node".to_owned(),
+                        Some(node_id.to_owned()),
+                    )
+                } else {
+                    match assess {
+                        None => (true, "ok".to_owned(), None, true, "none".to_owned(), None),
+                        Some(Reason::Project) => (
+                            false,
+                            "needs_repo".to_owned(),
+                            project.map(|p| p.name),
+                            bound,
+                            "link_repo".to_owned(),
+                            Some(bot.id.clone()),
+                        ),
+                        Some(Reason::Tag) => (
+                            false,
+                            "tag_mismatch".to_owned(),
+                            None,
+                            bound,
+                            "edit_tags".to_owned(),
+                            Some(node_id.to_owned()),
+                        ),
+                        Some(Reason::SignIn) => (
+                            false,
+                            "sign_in".to_owned(),
+                            Some(bot.harness.clone()),
+                            bound,
+                            "fix_harness".to_owned(),
+                            Some(bot.harness.clone()),
+                        ),
+                        Some(Reason::Model) => (
+                            false,
+                            "model_unavailable".to_owned(),
+                            model_display.clone(),
+                            bound,
+                            "fix_harness".to_owned(),
+                            Some(bot.harness.clone()),
+                        ),
+                        Some(Reason::Harness | Reason::SessionProbe) => (
+                            false,
+                            "harness_unavailable".to_owned(),
+                            Some(bot.harness.clone()),
+                            bound,
+                            "fix_harness".to_owned(),
+                            Some(bot.harness.clone()),
+                        ),
+                        Some(Reason::Offline) => (
+                            false,
+                            "node_offline".to_owned(),
+                            None,
+                            bound,
+                            "none".to_owned(),
+                            None,
+                        ),
+                        Some(Reason::Unauthorized | Reason::Permission) => (
+                            false,
+                            "permission".to_owned(),
+                            None,
+                            bound,
+                            "none".to_owned(),
+                            None,
+                        ),
+                        Some(_) => (
+                            false,
+                            "unavailable".to_owned(),
+                            None,
+                            bound,
+                            "none".to_owned(),
+                            None,
+                        ),
+                    }
+                };
+            out.push(NodeBotEligibility {
+                bot_id: bot.id,
+                name: bot.name,
+                harness: bot.harness,
+                model: model_display,
+                follows_default,
+                eligible,
+                reason_code,
+                reason_detail,
+                bound,
+                can_toggle_bind,
+                action_kind,
+                action_target,
+            });
+        }
+        Ok(NodeDispatchEligibilityView {
+            node_id: node_id.to_owned(),
+            bots: out,
         })
     }
 

@@ -18,13 +18,15 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { go, openSheet } from "@/ui"
 import { deviceWorkEvidence, st, useStore } from "@/store"
 import type { AccessClient } from "@/api/access"
-import { agoText, clientKind, hostLine, hostOf, linkRoute, loadPct, memPct, nodeStatus, offlineReason, one, routeLabel, rttOf, statusText, CLIENT_STALE_MS, LOCAL_NODE, type ClientKind, type NodeView } from "@/device-model"
+import { agoText, clientKind, hostLine, hostOf, linkRoute, loadPct, memPct, nodeStatus, offlineReason, one, routeLabel, rttOf, statusText, CLIENT_STALE_MS, LOCAL_NODE, type ClientKind, type HostKind, type NodeView } from "@/device-model"
 import { clientOnline, edgeFlows, SELF_CLIENT, edgeOf, edgeWidth, keepOrder, mapClients, mapNodes, narrowEdges, wideEdges, MAP_COMPACT_FROM, MAP_MAX_NODES, type Box, type EdgeKind, type MapLabel } from "@/device-map-model"
 import { useDevices } from "@/devices-data"
 import { deviceGroups } from "@/devices-work"
-import { hostIcon, nodeHref } from "@/devices-nodes"
+import { nodeHref } from "@/devices-nodes"
 import { Chip, DCard, StatusBadge, StatusDot } from "@/devices-ui"
 import { cn } from "cn"
+
+const hostIcon = (k: HostKind) => (k === "mac" ? <LaptopIcon /> : k === "linux" ? <ServerIcon /> : <MonitorIcon />)
 
 /* the wide map's columns and their smallest widths, in px: the CSS draws the grid from these (as --dmap-* variables), and
  * the map turns into a vertical tree whenever its own width (not the window's) is less than they add up to, so a column

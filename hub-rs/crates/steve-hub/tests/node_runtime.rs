@@ -4833,6 +4833,7 @@ async fn startup_preflight_uses_the_actual_node_offer_and_preserves_defaults() {
             default_model: None,
             efforts: vec![],
             variant_models: vec![],
+            ..Default::default()
         }),
     });
     h.node.set_harnesses(caps);

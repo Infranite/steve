@@ -169,8 +169,8 @@ pub struct AdapterInfo {
 }
 
 pub use steve_types::devices::{
-    AdapterCapabilities, BackgroundTaskCapability, ResumeCapability, SubagentCapability,
-    UpgradeCapability, UsageAttribution,
+    AdapterCapabilities, BackgroundTaskCapability, DefaultModelSource, HarnessLoginState,
+    ResumeCapability, SubagentCapability, UpgradeCapability, UsageAttribution,
 };
 
 /// The permission modes, models and efforts an adapter offers (harness parity S4, S8).
@@ -184,6 +184,9 @@ pub struct AdapterOffer {
     /// What it runs when no model is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    /// Where the harness's default model comes from when no override is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model_source: Option<DefaultModelSource>,
     /// Native reasoning effort option ids reported for the session's default model.
     #[serde(default)]
     pub efforts: Vec<String>,
@@ -482,6 +485,10 @@ impl Capabilities {
     pub fn supports_git_bounded_diff(&self) -> bool {
         self.has_feature(FEATURE_GIT_BOUNDED_DIFF)
     }
+
+    pub fn supports_harness_login(&self) -> bool {
+        self.has_feature(FEATURE_HARNESS_LOGIN)
+    }
 }
 
 /// The Node writes a secret to a temporary file for a command ([`crate::SecretDelivery::File`]).
@@ -501,6 +508,31 @@ pub const FEATURE_THINK_STEVE_TOOLS: &str = "think-steve-tools-v1";
 /// The Node supports bounded Git summary and single-file diff reads
 /// (`GitRead::DiffSummary` and `GitRead::FileDiff`).
 pub const FEATURE_GIT_BOUNDED_DIFF: &str = "git-bounded-diff-v1";
+/// The Node supports starting and polling official CLI Device Flow logins over the Node channel
+/// (`harness.login.start|status|cancel`, bounded by its `exec` policy ceiling).
+pub const FEATURE_HARNESS_LOGIN: &str = "harness-login-v1";
+
+/// Request to start an interactive official CLI Device Flow login for `harness` on a Node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessLoginStart {
+    pub harness: String,
+}
+
+/// Snapshot of a CLI Device Flow login running or recently completed on a Node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessLoginSession {
+    pub operation: OperationId,
+    pub harness: String,
+    pub state: HarnessLoginState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
 /// Stage a release on the Node (H→N upgrade-v1 `upgrade_stage`), under `operation`: the Node pulls the archive
 /// `artifact` from the Hub over its link (`blob.fetch`, [`crate::FileAccess::Operation`]), checks
 /// its size and SHA256 and the build identity of what it unpacks, and keeps it next to its current

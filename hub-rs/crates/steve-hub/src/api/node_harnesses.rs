@@ -2,7 +2,7 @@
 //! particular machine. Calls use the target Node's existing probe/cache, without changing its
 //! provider or login. Cached failures retain the last success for display, never for admission.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,15 +12,17 @@ use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 use steve_modules::Caller;
 use steve_node_api::{
-    AdapterStatus, Code, Command, ComponentStatus, GrantId, HarnessCapability, HarnessSetup,
-    InstallHarness, MissingCommandKind, Node, NodeId, OperationId, SetupState, Timestamp,
+    AdapterStatus, Code, Command, ComponentStatus, GrantId, HarnessCapability, HarnessLoginStart,
+    HarnessSetup, InstallHarness, MissingCommandKind, Node, NodeId, OperationId, SetupState,
+    Timestamp,
 };
-use steve_store::{Read, UserRows, node_directory};
+use steve_store::{Read, UserRows, WS, bot_dispatch, node_directory};
 use steve_types::devices::{
-    HarnessDegradedReason, InstallNodeHarnessResponse, NodeHarnessComponentStatus,
-    NodeHarnessComponentView, NodeHarnessDetectedView, NodeHarnessRefreshResponse,
-    NodeHarnessReportState, NodeHarnessReportView, NodeHarnessSetupState, NodeHarnessSetupView,
-    NodeHarnessView, NodeHarnessesResponse, NodeReason,
+    DevicesEvent, HarnessDegradedReason, HarnessLoginView, HarnessServingBot, HarnessTakeoverState,
+    InstallNodeHarnessResponse, NodeHarnessComponentStatus, NodeHarnessComponentView,
+    NodeHarnessDetectedView, NodeHarnessRefreshResponse, NodeHarnessReportState,
+    NodeHarnessReportView, NodeHarnessSetupState, NodeHarnessSetupView, NodeHarnessView,
+    NodeHarnessesResponse, NodeReason, SetNodeHarnessState,
 };
 
 use super::AppState;
@@ -32,6 +34,11 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 const INSTALL_ACCEPT_WINDOW_MS: i64 = 30_000;
 /// Timeout for submitting `harness.install` to a Node and receiving its initial receipt.
 const INSTALL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Soft duration during which an owner's explicit "Disable tool" toggle shows an inline undo pill.
+const DISABLE_UNDO_WINDOW_MS: i64 = 86_400_000;
+/// Timeout for Node Device Flow start/status/cancel RPCs.
+const LOGIN_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const THIRTY_DAYS_MS: i64 = 30 * 86_400_000;
 
 pub type Report = NodeHarnessReportView;
 
@@ -40,10 +47,12 @@ struct ProbedReport {
     report: Report,
     connection: Option<u64>,
     fresh: bool,
+    supports_harness_login: bool,
 }
 pub struct Inventory {
     cache: steve_runtime::cache::Cached<String, ProbedReport>,
     caches: Arc<steve_runtime::cache::Caches>,
+    logged_logins: tokio::sync::Mutex<HashSet<String>>,
 }
 static INVENTORY_SPACE: steve_runtime::cache::CacheSpace<String, ProbedReport> =
     steve_runtime::cache::CacheSpace {
@@ -67,12 +76,25 @@ impl Inventory {
         Self {
             cache: caches.space(&INVENTORY_SPACE),
             caches,
+            logged_logins: tokio::sync::Mutex::new(HashSet::new()),
         }
     }
 
     pub fn invalidate(&self, node: &str) {
         let tag = steve_runtime::cache::Tag::of("node-inventory", node);
         self.caches.invalidate(std::slice::from_ref(&tag));
+    }
+
+    async fn record_terminal_login_once(&self, op: &str) -> bool {
+        let mut set = self.logged_logins.lock().await;
+        if set.contains(op) {
+            return false;
+        }
+        if set.len() > 256 {
+            set.clear();
+        }
+        set.insert(op.to_owned());
+        true
     }
 }
 
@@ -241,6 +263,7 @@ fn harness(c: HarnessCapability) -> NodeHarnessView {
     };
     let session = a.and_then(|a| a.session.as_ref());
     let default_model = session.and_then(|s| s.default_model.clone());
+    let default_model_source = session.and_then(|s| s.default_model_source);
     let models: Vec<String> = match session {
         Some(s) => s.models.iter().map(|m| m.id.clone()).collect(),
         None => c.models,
@@ -253,6 +276,10 @@ fn harness(c: HarnessCapability) -> NodeHarnessView {
                 .map(|b| b.install_hint.to_owned())
                 .filter(|hint| !hint.trim().is_empty())
         });
+    let manual_login_command = steve_harness_spec::builtin(&c.name)
+        .and_then(|b| b.properties.login_cli.as_ref())
+        .map(|l| l.manual_command.clone())
+        .filter(|s| !s.is_empty());
     NodeHarnessView {
         name: a
             .map(|a| a.title.as_str())
@@ -264,6 +291,7 @@ fn harness(c: HarnessCapability) -> NodeHarnessView {
         version: c.version,
         adapter_version: a.and_then(|a| a.version.clone()),
         default_model,
+        default_model_source,
         models,
         degraded_reason,
         install_hint,
@@ -277,6 +305,17 @@ fn harness(c: HarnessCapability) -> NodeHarnessView {
         missing_command: a.and_then(|a| a.missing_command.clone()),
         setup: c.setup.map(setup_view),
         capabilities: a.and_then(|a| a.capabilities.clone()),
+        takeover: if available == Some(true) {
+            HarnessTakeoverState::Standby
+        } else {
+            HarnessTakeoverState::Unmanaged
+        },
+        serving_bots: Vec::new(),
+        sessions_30d: 0,
+        manual_login_command,
+        device_flow_supported: false,
+        disabled_undo_until: None,
+        override_state: None,
     }
 }
 
@@ -334,6 +373,8 @@ impl Inventory {
                 .cache
                 .get_or_load(t.id.clone(), || async {
                     let mut report = old.as_ref().map(|v| v.report.clone()).unwrap_or_default();
+                    let mut supports_harness_login =
+                        old.as_ref().is_some_and(|v| v.supports_harness_login);
                     let result = tokio::time::timeout(PROBE_TIMEOUT, node.probe(fresh)).await;
                     if !t.current() {
                         report.state = NodeHarnessReportState::Offline;
@@ -342,12 +383,14 @@ impl Inventory {
                             report,
                             connection: t.generation,
                             fresh,
+                            supports_harness_login,
                         });
                     }
                     report.attempted_at = Some(steve_store::now());
                     report.refreshing = false;
                     let (state, error) = match result {
                         Ok(Ok(c)) if c.node.as_str() == t.id => {
+                            supports_harness_login = c.supports_harness_login();
                             report.checked_at = report.attempted_at;
                             report.exec_allowed = Some(c.capacity.execs > 0);
                             report.harnesses = c.harnesses.into_iter().map(harness).collect();
@@ -378,6 +421,7 @@ impl Inventory {
                         report,
                         connection: t.generation,
                         fresh,
+                        supports_harness_login,
                     })
                 })
                 .await
@@ -392,6 +436,186 @@ impl Inventory {
         }
         unreachable!("bounded refresh always returns")
     }
+
+    async fn supports_login(&self, node_id: &str) -> bool {
+        self.cache
+            .peek(&node_id.to_owned())
+            .await
+            .is_some_and(|(v, _)| v.supports_harness_login)
+    }
+}
+
+pub(crate) fn derive_takeover_state(
+    override_row: Option<&steve_store::nodes::HarnessOverrideRow>,
+    serving_bots: &[HarnessServingBot],
+    model_role_selected: bool,
+    sessions_30d: u32,
+    available: Option<bool>,
+) -> HarnessTakeoverState {
+    if let Some(row) = override_row {
+        return match row.state {
+            steve_store::nodes::HarnessOverrideState::Disabled => HarnessTakeoverState::Disabled,
+            steve_store::nodes::HarnessOverrideState::Enabled => HarnessTakeoverState::Managed,
+        };
+    }
+    if !serving_bots.is_empty() || model_role_selected || sessions_30d > 0 {
+        HarnessTakeoverState::Managed
+    } else if available == Some(true) {
+        HarnessTakeoverState::Standby
+    } else {
+        HarnessTakeoverState::Unmanaged
+    }
+}
+
+pub(crate) fn builtin_supports_device_flow(id: &str) -> bool {
+    steve_harness_spec::builtin(id)
+        .and_then(|b| b.properties.login_cli.as_ref())
+        .is_some_and(|l| !l.device_flow_args.is_empty())
+}
+
+pub(crate) fn compute_node_context(
+    store: &steve_store::Store,
+    node_id: &str,
+    model_role_harnesses: &BTreeSet<String>,
+) -> Result<
+    (
+        BTreeMap<String, steve_store::nodes::HarnessOverrideRow>,
+        BTreeMap<String, Vec<HarnessServingBot>>,
+        BTreeMap<String, u32>,
+    ),
+    steve_store::StoreError,
+> {
+    let bots = store.bots().list(Some(WS))?;
+    let since_ms = steve_store::now() - THIRTY_DAYS_MS;
+    store.read(|db| {
+        let overrides = steve_store::nodes::list_harness_overrides(db, node_id)?;
+        let (_, counts_30d) = steve_store::nodes::session_counts_30d(db, since_ms)?;
+        let mut sessions_by_harness = BTreeMap::new();
+        for ((nid, hid), count) in counts_30d {
+            if nid == node_id {
+                sessions_by_harness.insert(hid, count);
+            }
+        }
+        let mut serving: BTreeMap<String, Vec<HarnessServingBot>> = BTreeMap::new();
+        for bot in bots.into_iter().filter(|b| b.enabled) {
+            let bindings = bot_dispatch::bindings(db, WS, &bot.id)?;
+            let runs_here = if bot.main {
+                node_id == "local" || bindings.iter().any(|n| n == node_id)
+            } else {
+                bindings.iter().any(|n| n == node_id)
+            };
+            if !runs_here {
+                continue;
+            }
+            let follows_default = bot.model.as_deref().is_none_or(|m| m.trim().is_empty());
+            serving
+                .entry(bot.harness.clone())
+                .or_default()
+                .push(HarnessServingBot {
+                    bot_id: bot.id,
+                    name: bot.name,
+                    model: bot.model.filter(|m| !m.trim().is_empty()),
+                    follows_default,
+                });
+        }
+        let _ = model_role_harnesses;
+        Ok((overrides, serving, sessions_by_harness))
+    })
+}
+
+async fn enrich_report(
+    st: &AppState,
+    node_id: &str,
+    supports_login: bool,
+    mut report: Report,
+) -> Report {
+    let model_roles = if node_id == "local" {
+        st.domain.referenced_harnesses(WS)
+    } else {
+        BTreeSet::new()
+    };
+    let Some(store) = store_of(st) else {
+        return report;
+    };
+    let nid = node_id.to_owned();
+    let roles = model_roles.clone();
+    let ctx = tokio::task::spawn_blocking(move || compute_node_context(&store, &nid, &roles))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let Some((overrides, mut serving_map, sessions_map)) = ctx else {
+        return report;
+    };
+    let exec_ok = report.exec_allowed == Some(true);
+    for h in &mut report.harnesses {
+        let ov = overrides.get(&h.id);
+        let bots = serving_map.remove(&h.id).unwrap_or_default();
+        let sess_count = sessions_map.get(&h.id).copied().unwrap_or(0);
+        let role_selected = model_roles.contains(&h.id);
+        h.takeover = derive_takeover_state(ov, &bots, role_selected, sess_count, h.available);
+        h.serving_bots = bots;
+        h.sessions_30d = sess_count;
+        h.override_state = ov.map(|row| row.state.as_str().to_owned());
+        h.disabled_undo_until = ov
+            .filter(|row| row.state == steve_store::nodes::HarnessOverrideState::Disabled)
+            .and_then(|row| row.undo_until);
+        h.device_flow_supported = exec_ok && supports_login && builtin_supports_device_flow(&h.id);
+    }
+    report
+}
+
+fn store_of(st: &AppState) -> Option<steve_store::Store> {
+    st.modules
+        .as_ref()
+        .map(|m| m.store.clone())
+        .or_else(|| st.nodes.as_ref().map(|n| n.store.clone()))
+}
+
+/// Computes which harnesses on `node_id` are BOTH `Managed` and `available == Some(true)` for
+/// background auto-upgrade filtering (only active/managed healthy harnesses are auto-upgraded).
+pub(crate) fn managed_available_harnesses(
+    store: &steve_store::Store,
+    node_id: &str,
+    model_role_harnesses: &BTreeSet<String>,
+    capabilities: Option<&[HarnessCapability]>,
+) -> BTreeSet<String> {
+    let Ok((overrides, serving, sessions)) =
+        compute_node_context(store, node_id, model_role_harnesses)
+    else {
+        return BTreeSet::new();
+    };
+    let mut avail_map: BTreeMap<String, Option<bool>> = BTreeMap::new();
+    if let Some(caps) = capabilities {
+        for c in caps.iter().cloned() {
+            let view = harness(c);
+            avail_map.insert(view.id, view.available);
+        }
+    }
+    let mut keys: BTreeSet<String> = avail_map.keys().cloned().collect();
+    keys.extend(overrides.keys().cloned());
+    keys.extend(serving.keys().cloned());
+    keys.extend(sessions.keys().cloned());
+    if node_id == "local" {
+        keys.extend(model_role_harnesses.iter().cloned());
+    }
+    let mut managed = BTreeSet::new();
+    for hid in keys {
+        let ov = overrides.get(&hid);
+        let bots = serving.get(&hid).map(Vec::as_slice).unwrap_or(&[]);
+        let sess_count = sessions.get(&hid).copied().unwrap_or(0);
+        let avail = avail_map.get(&hid).copied().flatten();
+        let takeover = derive_takeover_state(
+            ov,
+            bots,
+            node_id == "local" && model_role_harnesses.contains(&hid),
+            sess_count,
+            avail,
+        );
+        if takeover == HarnessTakeoverState::Managed && avail == Some(true) {
+            managed.insert(hid);
+        }
+    }
+    managed
 }
 
 async fn targets(st: &AppState, caller: Caller) -> Result<Vec<Target>, ApiError> {
@@ -458,7 +682,12 @@ pub async fn list(
         // Without retained entries the list must return the direct observation; a
         // background probe alone would leave every later diagnostic list cold too.
         if st.cfg.cache.mode == steve_runtime::cache::CacheMode::Off {
-            nodes.insert(t.id.clone(), st.node_harnesses.refresh(&t, false).await);
+            let raw = st.node_harnesses.refresh(&t, false).await;
+            let supports_login = st.node_harnesses.supports_login(&t.id).await;
+            nodes.insert(
+                t.id.clone(),
+                enrich_report(&st, &t.id, supports_login, raw).await,
+            );
             continue;
         }
         let due = !t.upgrade_only
@@ -471,6 +700,8 @@ pub async fn list(
                 .is_none_or(|(value, current)| !current || value.connection != t.generation);
         let mut report = st.node_harnesses.view(&t).await;
         report.refreshing = due;
+        let supports_login = st.node_harnesses.supports_login(&t.id).await;
+        let report = enrich_report(&st, &t.id, supports_login, report).await;
         nodes.insert(t.id.clone(), report);
         if due {
             let st = st.clone();
@@ -499,10 +730,12 @@ pub async fn get(
         .into_iter()
         .find(|t| t.id == id)
         .ok_or_else(|| ApiError::Json(404, "Node not found".into()))?;
-    let report = st
+    let raw = st
         .node_harnesses
         .refresh(&t, q.fresh.as_deref() == Some("1"))
         .await;
+    let supports_login = st.node_harnesses.supports_login(&id).await;
+    let report = enrich_report(&st, &id, supports_login, raw).await;
     Ok(Json(NodeHarnessRefreshResponse {
         node_id: id,
         report,
@@ -651,6 +884,359 @@ pub async fn install(
     }))
 }
 
+async fn authorize_owner_node(
+    st: &AppState,
+    caller: &Caller,
+    node_id: &str,
+) -> Result<steve_store::Store, ApiError> {
+    let store = store_of(st).ok_or_else(|| {
+        ApiError::Contract(steve_types::Error::new(
+            steve_types::Code::Unavailable,
+            "no store",
+        ))
+    })?;
+    let (me, nid) = (caller.me.clone(), node_id.to_owned());
+    let store_c = store.clone();
+    let allowed =
+        tokio::task::spawn_blocking(move || store_c.read(|db| install_authorized(db, &me, &nid)))
+            .await
+            .map_err(|_| ApiError::Json(500, "internal".into()))?
+            .map_err(|_| ApiError::Json(500, "internal".into()))?;
+    if !allowed {
+        return Err(ApiError::Contract(steve_types::Error::new(
+            steve_types::Code::Forbidden,
+            "Only the instance owner may manage tools on active Nodes",
+        )));
+    }
+    Ok(store)
+}
+
+fn login_view(node_id: &str, s: steve_node_api::HarnessLoginSession) -> HarnessLoginView {
+    HarnessLoginView {
+        operation: s.operation.as_str().to_owned(),
+        node_id: node_id.to_owned(),
+        harness: s.harness,
+        state: s.state,
+        verification_url: s.verification_url,
+        user_code: s.user_code,
+        expires_at: s.expires_at.map(|t| t.0),
+        message: s.message,
+    }
+}
+
+fn map_login_rpc_error(e: steve_node_api::Error) -> ApiError {
+    let code = match e.code {
+        Code::Forbidden => steve_types::Code::Forbidden,
+        Code::Unsupported => steve_types::Code::Unsupported,
+        Code::NotFound => steve_types::Code::NotFound,
+        Code::Unavailable | Code::OutcomeUnknown => steve_types::Code::Unavailable,
+        _ => steve_types::Code::Invalid,
+    };
+    ApiError::Contract(steve_types::Error::new(code, e.safe_detail))
+}
+
+/// Owner-only takeover override toggle (`"enabled" | "disabled" | "auto"`) for one `(node, harness)`.
+pub async fn set_state(
+    State(st): State<AppState>,
+    caller: Caller,
+    Path((id, tool_id)): Path<(String, String)>,
+    Json(body): Json<SetNodeHarnessState>,
+) -> Result<Json<NodeHarnessRefreshResponse>, ApiError> {
+    if !matches!(body.state.as_str(), "enabled" | "disabled" | "auto") {
+        return Err(ApiError::bad_request(
+            "state must be \"enabled\", \"disabled\", or \"auto\"",
+        ));
+    }
+    let store = authorize_owner_node(&st, &caller, &id).await?;
+    let actor = caller.me.clone();
+    let nid = id.clone();
+    let target_tool = tool_id.clone();
+    let desired = body.state.clone();
+    let store_w = store.clone();
+    tokio::task::spawn_blocking(move || {
+        store_w.write(|tx| {
+            let now_ms = crate::nodes::now();
+            match desired.as_str() {
+                "enabled" => {
+                    steve_store::nodes::set_harness_override(
+                        tx,
+                        &nid,
+                        &target_tool,
+                        steve_store::nodes::HarnessOverrideState::Enabled,
+                        now_ms,
+                        None,
+                    )?;
+                }
+                "disabled" => {
+                    steve_store::nodes::set_harness_override(
+                        tx,
+                        &nid,
+                        &target_tool,
+                        steve_store::nodes::HarnessOverrideState::Disabled,
+                        now_ms,
+                        Some(now_ms + DISABLE_UNDO_WINDOW_MS),
+                    )?;
+                }
+                _ => {
+                    steve_store::nodes::clear_harness_override(tx, &nid, &target_tool)?;
+                }
+            }
+            steve_store::nodes::append_maintenance_log(
+                tx,
+                steve_store::nodes::NewMaintenanceLog {
+                    at: now_ms,
+                    node_id: &nid,
+                    actor: &actor,
+                    category: "harness",
+                    action: match desired.as_str() {
+                        "enabled" => "enable",
+                        "disabled" => "disable",
+                        _ => "auto_state",
+                    },
+                    target: Some(&target_tool),
+                    outcome: "succeeded",
+                    summary: &format!("{target_tool} state set to {desired}"),
+                    detail: None,
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+    })
+    .await
+    .map_err(|_| ApiError::Json(500, "internal".into()))?
+    .map_err(|_| ApiError::Json(500, "internal".into()))?;
+
+    ::metrics::counter!("steve_hub_harness_state_changes_total").increment(1);
+    st.bus
+        .publish(steve_types::DomainEvent::from(DevicesEvent::Node {
+            id: steve_types::NodeId::from(id.clone()),
+            user: steve_types::UserId::from(caller.me.clone()),
+        }));
+    let t = targets(&st, caller)
+        .await?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| ApiError::Json(404, "Node not found".into()))?;
+    let raw = st.node_harnesses.view(&t).await;
+    let supports_login = st.node_harnesses.supports_login(&id).await;
+    let report = enrich_report(&st, &id, supports_login, raw).await;
+    Ok(Json(NodeHarnessRefreshResponse {
+        node_id: id,
+        report,
+    }))
+}
+
+/// Start a CLI Device Flow sign-in for one harness on an online Node.
+pub async fn start_login(
+    State(st): State<AppState>,
+    caller: Caller,
+    Path((id, tool_id)): Path<(String, String)>,
+) -> Result<Json<HarnessLoginView>, ApiError> {
+    let store = authorize_owner_node(&st, &caller, &id).await?;
+    let t = targets(&st, caller.clone())
+        .await?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| ApiError::Json(404, "Node not found".into()))?;
+    if t.upgrade_only {
+        ::metrics::counter!("steve_hub_harness_login_attempts_total", "outcome" => "rejected")
+            .increment(1);
+        return Err(ApiError::Contract(NodeReason::upgrade_required(
+            "Node requires upgrade before signing in",
+        )));
+    }
+    let Some(node) = t.node else {
+        ::metrics::counter!("steve_hub_harness_login_attempts_total", "outcome" => "rejected")
+            .increment(1);
+        return Err(ApiError::Contract(steve_types::Error::new(
+            steve_types::Code::Unavailable,
+            "Node is offline",
+        )));
+    };
+    let session = match tokio::time::timeout(
+        LOGIN_RPC_TIMEOUT,
+        node.start_harness_login(HarnessLoginStart {
+            harness: tool_id.clone(),
+        }),
+    )
+    .await
+    {
+        Ok(Ok(sess)) => sess,
+        Ok(Err(e)) => {
+            ::metrics::counter!("steve_hub_harness_login_attempts_total", "outcome" => "rejected")
+                .increment(1);
+            return Err(map_login_rpc_error(e));
+        }
+        Err(_) => {
+            ::metrics::counter!("steve_hub_harness_login_attempts_total", "outcome" => "rejected")
+                .increment(1);
+            return Err(ApiError::Contract(steve_types::Error::new(
+                steve_types::Code::Unavailable,
+                "Device login request timed out",
+            )));
+        }
+    };
+    ::metrics::counter!("steve_hub_harness_login_attempts_total", "outcome" => "started")
+        .increment(1);
+    let view = login_view(&id, session);
+    let actor = caller.me;
+    let nid = id;
+    let tgt = tool_id;
+    let _ = tokio::task::spawn_blocking(move || {
+        store.write(|tx| {
+            steve_store::nodes::append_maintenance_log(
+                tx,
+                steve_store::nodes::NewMaintenanceLog {
+                    at: crate::nodes::now(),
+                    node_id: &nid,
+                    actor: &actor,
+                    category: "login",
+                    action: "device_flow_start",
+                    target: Some(&tgt),
+                    outcome: "started",
+                    summary: &format!("started device sign-in for {tgt}"),
+                    detail: None,
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+    })
+    .await;
+    Ok(Json(view))
+}
+
+/// Poll a started Device Flow login on a Node. Invalidates cached probe when authentication succeeds.
+pub async fn login_status(
+    State(st): State<AppState>,
+    caller: Caller,
+    Path((id, tool_id, op)): Path<(String, String, String)>,
+) -> Result<Json<HarnessLoginView>, ApiError> {
+    let store = authorize_owner_node(&st, &caller, &id).await?;
+    let op_id = OperationId::new(op.clone())
+        .map_err(|_| ApiError::bad_request("invalid login operation id"))?;
+    let t = targets(&st, caller.clone())
+        .await?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| ApiError::Json(404, "Node not found".into()))?;
+    let Some(node) = t.node else {
+        return Err(ApiError::Contract(steve_types::Error::new(
+            steve_types::Code::Unavailable,
+            "Node is offline",
+        )));
+    };
+    let session = tokio::time::timeout(LOGIN_RPC_TIMEOUT, node.harness_login_status(op_id))
+        .await
+        .map_err(|_| {
+            ApiError::Contract(steve_types::Error::new(
+                steve_types::Code::Unavailable,
+                "Device login status timed out",
+            ))
+        })?
+        .map_err(map_login_rpc_error)?;
+    let view = login_view(&id, session);
+    if matches!(
+        view.state,
+        steve_types::devices::HarnessLoginState::Succeeded
+            | steve_types::devices::HarnessLoginState::Failed
+    ) && st.node_harnesses.record_terminal_login_once(&op).await
+    {
+        if view.state == steve_types::devices::HarnessLoginState::Succeeded {
+            st.node_harnesses.invalidate(&id);
+            if id == "local" {
+                st.runtimes.invalidate();
+            }
+            st.bus
+                .publish(steve_types::DomainEvent::from(DevicesEvent::Node {
+                    id: steve_types::NodeId::from(id.clone()),
+                    user: steve_types::UserId::from(caller.me.clone()),
+                }));
+        }
+        let outcome = if view.state == steve_types::devices::HarnessLoginState::Succeeded {
+            "succeeded"
+        } else {
+            "failed"
+        };
+        let msg = view.message.clone();
+        let actor = caller.me;
+        let _ = tokio::task::spawn_blocking(move || {
+            store.write(|tx| {
+                steve_store::nodes::append_maintenance_log(
+                    tx,
+                    steve_store::nodes::NewMaintenanceLog {
+                        at: crate::nodes::now(),
+                        node_id: &id,
+                        actor: &actor,
+                        category: "login",
+                        action: "device_flow_finish",
+                        target: Some(&tool_id),
+                        outcome,
+                        summary: &format!("device sign-in for {tool_id} {outcome}"),
+                        detail: msg.as_deref(),
+                    },
+                )?;
+                Ok::<_, steve_store::StoreError>(())
+            })
+        })
+        .await;
+    }
+    Ok(Json(view))
+}
+
+/// Cancel an active Device Flow sign-in on a Node.
+pub async fn cancel_login(
+    State(st): State<AppState>,
+    caller: Caller,
+    Path((id, tool_id, op)): Path<(String, String, String)>,
+) -> Result<Json<HarnessLoginView>, ApiError> {
+    let store = authorize_owner_node(&st, &caller, &id).await?;
+    let op_id =
+        OperationId::new(op).map_err(|_| ApiError::bad_request("invalid login operation id"))?;
+    let t = targets(&st, caller.clone())
+        .await?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| ApiError::Json(404, "Node not found".into()))?;
+    let Some(node) = t.node else {
+        return Err(ApiError::Contract(steve_types::Error::new(
+            steve_types::Code::Unavailable,
+            "Node is offline",
+        )));
+    };
+    let session = tokio::time::timeout(LOGIN_RPC_TIMEOUT, node.cancel_harness_login(op_id))
+        .await
+        .map_err(|_| {
+            ApiError::Contract(steve_types::Error::new(
+                steve_types::Code::Unavailable,
+                "Device login cancel timed out",
+            ))
+        })?
+        .map_err(map_login_rpc_error)?;
+    let view = login_view(&id, session);
+    let actor = caller.me;
+    let _ = tokio::task::spawn_blocking(move || {
+        store.write(|tx| {
+            steve_store::nodes::append_maintenance_log(
+                tx,
+                steve_store::nodes::NewMaintenanceLog {
+                    at: crate::nodes::now(),
+                    node_id: &id,
+                    actor: &actor,
+                    category: "login",
+                    action: "device_flow_cancel",
+                    target: Some(&tool_id),
+                    outcome: "cancelled",
+                    summary: &format!("cancelled device sign-in for {tool_id}"),
+                    detail: None,
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+    })
+    .await;
+    Ok(Json(view))
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -663,6 +1249,18 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         .route(
             "/node-harnesses/{id}/{harness}/install",
             post(node_harnesses::install),
+        )
+        .route(
+            "/node-harnesses/{id}/{harness}/state",
+            put(node_harnesses::set_state),
+        )
+        .route(
+            "/node-harnesses/{id}/{harness}/login",
+            post(node_harnesses::start_login),
+        )
+        .route(
+            "/node-harnesses/{id}/{harness}/login/{op}",
+            get(node_harnesses::login_status).delete(node_harnesses::cancel_login),
         )
 }
 

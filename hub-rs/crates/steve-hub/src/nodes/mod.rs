@@ -254,6 +254,7 @@ pub fn node_router_at(svc: Arc<NodeService>, door: link::Door) -> Router {
 pub fn api_router(svc: Arc<NodeService>) -> Router {
     Router::new()
         .route("/nodes", get(pairing::list))
+        .route("/nodes/maintenance-log", get(pairing::maintenance_log))
         .route("/nodes/pairings", post(pairing::create))
         .route("/nodes/tailcat", get(tailcat::get).put(tailcat::put))
         .route("/nodes/installs", post(install::create).get(install::list))
@@ -277,9 +278,18 @@ pub fn api_router(svc: Arc<NodeService>) -> Router {
         .with_state(svc)
 }
 
+async fn node_off_response() -> axum::response::Response {
+    axum::response::IntoResponse::into_response(crate::error::ApiError::Json(
+        409,
+        steve_i18n::t!("hub.node.off"),
+    ))
+}
+
 /// With remote Nodes off (`STEVE_NODE_LISTEN=0`, or a `STEVE_NO_RESUME` copy) the owner's routes still answer
 /// in JSON — an empty list that says so, and a refusal for the rest — instead of falling through to the web page.
 pub fn off_router() -> Router {
+    use axum::routing::any;
+
     Router::new()
         .route(
             "/nodes",
@@ -288,12 +298,113 @@ pub fn off_router() -> Router {
             }),
         )
         .route(
-            "/nodes/{*rest}",
-            axum::routing::any(|| async {
-                axum::response::IntoResponse::into_response(crate::error::ApiError::Json(
-                    409,
-                    steve_i18n::t!("hub.node.off"),
-                ))
+            "/nodes/maintenance-log",
+            get(|| async {
+                crate::error::json_response(200, &serde_json::json!({ "entries": [] }))
             }),
         )
+        .route("/nodes/pairings", any(node_off_response))
+        .route("/nodes/tailcat", any(node_off_response))
+        .route("/nodes/installs", any(node_off_response))
+        .route("/nodes/installs/{id}", any(node_off_response))
+        .route("/nodes/installs/{id}/run", any(node_off_response))
+        .route("/nodes/upgrade-default", any(node_off_response))
+        .route("/nodes/{id}/upgrade", any(node_off_response))
+        .route("/nodes/{id}/upgrade/switch", any(node_off_response))
+        .route("/nodes/{id}/remove", any(node_off_response))
+        .route("/nodes/{id}/file-access", any(node_off_response))
+        .route("/nodes/{id}/{action}", any(node_off_response))
+}
+
+#[cfg(test)]
+mod off_router_tests {
+    use super::off_router;
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+        routing::{get, put},
+    };
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn off_router_merges_with_dispatch_routes_and_answers_json() {
+        let app = Router::new()
+            .route("/nodes/{id}/dispatch", get(|| async { StatusCode::OK }))
+            .route(
+                "/nodes/{id}/bots/{bot_id}",
+                put(|| async { StatusCode::OK }),
+            )
+            .merge(off_router());
+
+        let nodes_res = app
+            .clone()
+            .oneshot(Request::get("/nodes").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(nodes_res.status(), StatusCode::OK);
+        let nodes_body: Value =
+            serde_json::from_slice(&to_bytes(nodes_res.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(nodes_body, serde_json::json!({ "nodes": [], "off": true }));
+
+        let log_res = app
+            .clone()
+            .oneshot(
+                Request::get("/nodes/maintenance-log")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(log_res.status(), StatusCode::OK);
+        let log_body: Value =
+            serde_json::from_slice(&to_bytes(log_res.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(log_body, serde_json::json!({ "entries": [] }));
+
+        let pairing_res = app
+            .clone()
+            .oneshot(
+                Request::post("/nodes/pairings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pairing_res.status(), StatusCode::CONFLICT);
+
+        let action_res = app
+            .clone()
+            .oneshot(
+                Request::post("/nodes/n1/rename")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(action_res.status(), StatusCode::CONFLICT);
+
+        let dispatch_res = app
+            .clone()
+            .oneshot(
+                Request::get("/nodes/n1/dispatch")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dispatch_res.status(), StatusCode::OK);
+
+        let bind_res = app
+            .oneshot(
+                Request::put("/nodes/n1/bots/b1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bind_res.status(), StatusCode::OK);
+    }
 }

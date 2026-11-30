@@ -2,7 +2,7 @@
  * Hub's own Node) and the Node registry (/api/nodes: pairing, link, upgrade) merged into one NodeView per Node, the
  * one status a Node shows, and the figures the pages print. Pure, so the overview, the lists, a Node's page and the
  * map all say the same thing; web/test/device-model.test.mjs pins it. Imports use .ts so node --test loads it. */
-import type { RDevice, RNode, RNodeUpgradeRun, RVitals } from "./api.ts"
+import type { RDevice, RNode, RNodeBoundBot, RNodeUpgradeRun, RVitals } from "./api.ts"
 import type { NodeLinkMode } from "./gen/NodeLinkMode.ts"
 import type { NodeProtocolOlder } from "./gen/NodeProtocolOlder.ts"
 import { t } from "./i18n/index.ts"
@@ -47,6 +47,11 @@ export type NodeView = {
   /** the Hub release reported alongside this Node */
   hubVersion?: string | null
   fingerprint?: string
+  autoArchived?: boolean
+  sessions30d?: number
+  queuedSessions?: number
+  exclusiveBotCount?: number
+  boundBots?: RNodeBoundBot[]
 }
 
 /** True when this Node's live link only serves the frozen upgrade channel due to protocol mismatch. */
@@ -72,6 +77,11 @@ export function nodeViews(devices: readonly RDevice[], nodes: readonly RNode[] |
       version: localNode?.node_version ?? localNode?.upgrade?.build?.version ?? (hubVersion || localDevice?.version || null),
       hubVersion: localNode?.hub_version ?? (hubVersion || null),
       fingerprint: localNode?.fingerprint,
+      autoArchived: localNode?.auto_archived,
+      sessions30d: localNode?.sessions_30d,
+      queuedSessions: localNode?.queued_sessions,
+      exclusiveBotCount: localNode?.exclusive_bot_count,
+      boundBots: localNode?.bound_bots,
     })
   }
   const seen = new Set<string>([LOCAL_NODE])
@@ -86,6 +96,11 @@ export function nodeViews(devices: readonly RDevice[], nodes: readonly RNode[] |
       version: n.node_version ?? n.upgrade?.build?.version ?? null,
       hubVersion: n.hub_version ?? (hubVersion || null),
       fingerprint: n.fingerprint,
+      autoArchived: n.auto_archived,
+      sessions30d: n.sessions_30d,
+      queuedSessions: n.queued_sessions,
+      exclusiveBotCount: n.exclusive_bot_count,
+      boundBots: n.bound_bots,
     })
   }
   return out

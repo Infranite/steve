@@ -133,6 +133,21 @@ fn the_catalog_preserves_the_pre_extraction_registry() {
         if id == "kimi-code" {
             entry["properties"]["native_approval"] = json!("ask_owner");
         }
+        // ST-277 adds declarative CLI login commands and non-TTY Device Flow args.
+        entry["properties"]["login_cli"] = match id.as_str() {
+            "claude-code" => json!({"manual_command": "claude auth login"}),
+            "codex" => {
+                json!({"manual_command": "codex login --device-auth", "device_flow_args": ["login", "--device-auth"]})
+            }
+            "gemini" => json!({"manual_command": "gemini"}),
+            "github-copilot-cli" => json!({"manual_command": "copilot login"}),
+            "opencode" => json!({"manual_command": "opencode auth login"}),
+            "qwen-code" => json!({"manual_command": "qwen"}),
+            "kimi-code" => json!({"manual_command": "kimi login", "device_flow_args": ["login"]}),
+            "cursor" => json!({"manual_command": "cursor-agent login"}),
+            "antigravity" => json!({"manual_command": "agy"}),
+            _ => Value::Null,
+        };
         entry["env"]
             .as_array_mut()
             .unwrap()
@@ -625,4 +640,20 @@ fn codex_declares_nested_sandbox_without_self_read_only() {
         codex.properties.native_approval(),
         Some(NativeApprovalFallback::AskOwner)
     );
+}
+
+#[test]
+fn separate_adapter_component_detection_distinguishes_split_packages() {
+    for id in ["claude-code", "codex", "pi"] {
+        assert!(
+            has_separate_adapter_component(id),
+            "{id} has a separate ACP adapter component"
+        );
+    }
+    for id in ["gemini", "opencode", "antigravity", "kimi-code"] {
+        assert!(
+            !has_separate_adapter_component(id),
+            "{id} should not be flagged as having a separate adapter component"
+        );
+    }
 }

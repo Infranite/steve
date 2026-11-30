@@ -485,7 +485,7 @@ async fn authorization_policy_old_nodes_and_failed_installers_are_explicit() {
             .0,
         409
     );
-    assert_eq!(local.installs(), 1);
+    assert_eq!(local.installs(), 2);
     // Real authorization is re-read from storage, not a capability reported by the Node.
     let owner = e.store.access().owner().unwrap().unwrap().id;
     steve_store::testkit::hub::set_user_role(&e.store, &owner, "member").unwrap();
@@ -499,23 +499,45 @@ async fn authorization_policy_old_nodes_and_failed_installers_are_explicit() {
         .0,
         403
     );
-    assert_eq!(local.installs(), 1);
+    assert_eq!(local.installs(), 2);
     n.shutdown().await;
     dn.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_upgrade_policy_is_owner_only_and_idle_auto_upgrade_notifies_and_stops_on_failure() {
-    let local = Fixture::new("local", "1.0.0", "1.0.0", "2.0.0");
+    let local = Fixture::new("local", "1.1.0", "1.1.0", "2.0.0");
     let n = Arc::new(local.node());
     checked(n.as_ref()).await;
     let e = start(n.clone()).await;
 
-    // Default auto-upgrade is OFF; running an auto pass does nothing.
+    // Default auto-upgrade policy is ON, but unmanaged harnesses (standby/unused) are never auto-upgraded.
     let initial = e.report("local").await;
-    assert_eq!(initial["auto_upgrade"]["enabled"], false);
+    assert_eq!(initial["auto_upgrade"]["enabled"], true);
     assert_eq!(initial["auto_upgrade"]["harnesses"], json!({}));
     let node_dyn: Arc<dyn Node> = n.clone();
+    steve_hub::api::harness_updates::run_auto_upgrade_pass(&e.store, Some(&node_dyn), None, None)
+        .await;
+    assert_eq!(local.installs(), 0);
+
+    // Explicitly manage `pi`, then turn Node-level auto-upgrade OFF -> running an auto pass does nothing.
+    let (s, state_res) = e
+        .call(
+            "PUT",
+            "/api/node-harnesses/local/pi/state",
+            Some(json!({ "state": "enabled" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{state_res}");
+    let (s, off_policy) = e
+        .call(
+            "PUT",
+            "/api/node-harness-updates/local/auto-upgrade",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(s, 200, "{off_policy}");
+    assert_eq!(off_policy["enabled"], false);
     steve_hub::api::harness_updates::run_auto_upgrade_pass(&e.store, Some(&node_dyn), None, None)
         .await;
     assert_eq!(local.installs(), 0);
@@ -532,7 +554,7 @@ async fn auto_upgrade_policy_is_owner_only_and_idle_auto_upgrade_notifies_and_st
     assert_eq!(policy["enabled"], false);
     assert_eq!(policy["harnesses"]["pi"], true);
 
-    // Auto-upgrade pass sees pi available & idle -> upgrades and writes notification.
+    // Auto-upgrade pass sees pi available, managed & idle -> upgrades and writes notification.
     steve_hub::api::harness_updates::run_auto_upgrade_pass(&e.store, Some(&node_dyn), None, None)
         .await;
     let latest_ok = std::sync::Mutex::new(None::<Value>);
@@ -595,7 +617,7 @@ async fn auto_upgrade_policy_is_owner_only_and_idle_auto_upgrade_notifies_and_st
     )
     .await;
 
-    // Simulate a new version whose upgrade fails -> notifies failure and does NOT retry in a loop.
+    // Simulate a new version whose upgrade fails -> triggers rollback, notifies failure, and does NOT retry in a loop.
     std::fs::write(local.dir.path().join("latest"), "3.0.0").unwrap();
     let refreshed = checked(n.as_ref()).await;
     assert!(
@@ -625,11 +647,11 @@ async fn auto_upgrade_policy_is_owner_only_and_idle_auto_upgrade_notifies_and_st
         },
     )
     .await;
-    assert_eq!(local.installs(), 2);
+    assert_eq!(local.installs(), 3);
     // Second auto-upgrade pass for the same failed version does not re-run.
     steve_hub::api::harness_updates::run_auto_upgrade_pass(&e.store, Some(&node_dyn), None, None)
         .await;
-    assert_eq!(local.installs(), 2);
+    assert_eq!(local.installs(), 3);
 
     // Clearing override (`inherit`) + enabling Node-level toggle works.
     let (s, policy) = e

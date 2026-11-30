@@ -9,6 +9,7 @@ import { SessionCards } from "@/thread/decision-card"
 import { HarnessMark } from "@/components/harness-mark"
 import { PlacementWhy } from "@/bot-dispatch"
 import { SessionIdentity } from "@/components/session-identity"
+import { Popover as AffectPopover } from "@/components/affect/popover-clean"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/affect/resizable-clean"
 import { RunningNow, type RunningTask } from "@/components/affect/running-now"
 import { Button } from "@/components/ui/button"
@@ -260,6 +261,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
   const [sheetPreview, setSheetPreview] = useState<{ o: Out; focus?: string } | null>(null)
   const [composerRef, setComposerRef] = useState<ComposerRefAttachment | null>(null)
   const [debugOpen, setDebugOpen] = useState(false)
+  const [devicePop, setDevicePop] = useState(false)
   const phone = useIsMobile()
   const wideXl = useDesktopLayout(DESKTOP_XL_BREAKPOINT_PX)
   const composer = useRef<ComposerHandle | null>(null)
@@ -273,6 +275,7 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
     setSheetTab("session")
     setSheetPreview(null)
     setComposerRef(null)
+    setDevicePop(false)
   }, [k])
   const devices = useDeviceInventory(!!s?.node)
   const itemSummary = useItem(s?.item) ?? null
@@ -375,7 +378,40 @@ export default function SessionView({ k, s }: { k: string; s?: Sess }) {
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 type-footnote text-tertiary" data-session-runtime>
               {s.ro && <span data-runtime-harness><SessionIdentity session={s} showNode={false} showStatus={false} /></span>}
               {device
-                ? <a href={"#/devices/nodes/" + encodeURIComponent(device.id)} className="hover:text-foreground" data-runtime-device>{t("views:session.runsOn", { device: device.name })}</a>
+                ? (
+                  <span className="relative inline-flex">
+                    <button
+                      type="button"
+                      onClick={() => setDevicePop((x) => !x)}
+                      className="cursor-pointer underline decoration-current/35 underline-offset-3 hover:text-foreground"
+                      data-runtime-device
+                    >
+                      {t("views:session.runsOn", { device: device.name })}
+                    </button>
+                    <AffectPopover
+                      open={devicePop}
+                      onClose={() => setDevicePop(false)}
+                      side="bottom"
+                      align="start"
+                      width={280}
+                      data-runtime-device-popover
+                    >
+                      <div className="flex flex-col gap-2 type-footnote">
+                        {s.placement
+                          ? <PlacementWhy value={s.placement} detail />
+                          : <p className="text-muted-foreground">{t("views:session.runsOnTip")}</p>}
+                        <a
+                          href={"#/devices/nodes/" + encodeURIComponent(device.id)}
+                          onClick={() => setDevicePop(false)}
+                          className="w-fit font-medium text-foreground underline decoration-current/35 underline-offset-3"
+                          data-runtime-device-link
+                        >
+                          {t("views:session.openDevice")}
+                        </a>
+                      </div>
+                    </AffectPopover>
+                  </span>
+                )
                 : s.node ? <span data-runtime-device>{t("views:session.runsOn", { device: s.node })}</span> : null}
               <SessionPermission id={k} showApplied={false} />
               {!s.ro && (

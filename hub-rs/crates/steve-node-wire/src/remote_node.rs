@@ -724,6 +724,24 @@ impl Discovery for RemoteNode {
         self.go(NODE_HOST, &serde_json::json!({}), None, false)
             .await
     }
+    async fn start_harness_login(&self, req: HarnessLoginStart) -> ApiResult<HarnessLoginSession> {
+        if !self.ensure_capabilities().await?.supports_harness_login() {
+            return Err(self.capability_unavailable("harness.login"));
+        }
+        self.go(HARNESS_LOGIN_START, &req, None, false).await
+    }
+    async fn harness_login_status(&self, operation: OperationId) -> ApiResult<HarnessLoginSession> {
+        if !self.ensure_capabilities().await?.supports_harness_login() {
+            return Err(self.capability_unavailable("harness.login"));
+        }
+        self.go(HARNESS_LOGIN_STATUS, &operation, None, false).await
+    }
+    async fn cancel_harness_login(&self, operation: OperationId) -> ApiResult<HarnessLoginSession> {
+        if !self.ensure_capabilities().await?.supports_harness_login() {
+            return Err(self.capability_unavailable("harness.login"));
+        }
+        self.go(HARNESS_LOGIN_CANCEL, &operation, None, false).await
+    }
 }
 
 impl Node for RemoteNode {
