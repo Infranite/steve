@@ -451,5 +451,11 @@
   "hub.tag_cat.delivery": "Delivery",
   "hub.tag_cat.domain": "Domain",
   "hub.tag_cat.client": "Client",
-  "hub.tag_cat.topic": "Topic"
+  "hub.tag_cat.topic": "Topic",
+  "hub.node_action.question_exec": "Approve running command on node “%{node}”: `%{command}`",
+  "hub.node_action.question_harness_install": "Approve installing harness on node “%{node}”: %{harness}",
+  "hub.node_action.question_harness_upgrade": "Approve upgrading harness on node “%{node}”: %{harness}",
+  "hub.node_action.not_undoable": "This node action was already dispatched and cannot be undone",
+  "hub.node_action.expired": "This pending node action has expired",
+  "hub.node_action.already_handled": "This node action was already handled"
 }

@@ -128,6 +128,9 @@ rpc_table! {
     HARNESS_INSTALL = "harness.install": HubToNode Control Command true;
     HARNESS_UPDATES = "harness.updates": HubToNode Control Read false;
     HARNESS_UPGRADE = "harness.upgrade": HubToNode Control Command true;
+    HARNESS_LOGIN_START = "harness.login_start": HubToNode Control Command true;
+    HARNESS_LOGIN_STATUS = "harness.login_status": HubToNode Control Read false;
+    HARNESS_LOGIN_CANCEL = "harness.login_cancel": HubToNode Control Command true;
     HISTORY_LIST = "history.list": HubToNode Control Read false;
     HISTORY_IMPORT = "history.import": HubToNode Control Command true;
     IMPORT_PAGE = "import.page": HubToNode Control Read false;

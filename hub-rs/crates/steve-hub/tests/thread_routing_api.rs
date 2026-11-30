@@ -1125,12 +1125,62 @@ async fn research_runs_get_read_only_mcp() {
             "steve_sessions_list",
             "steve_bots_list",
             "steve_nodes_list",
-            "steve_debug"
+            "steve_debug",
+            "steve_node_read",
+            "steve_node_exec",
+            "steve_node_harness_login",
+            "steve_node_harness_maintain",
+            "steve_node_maintenance_log",
         ])
     );
     for tool in v["result"]["tools"].as_array().unwrap() {
-        assert_eq!(tool["annotations"]["readOnlyHint"], true);
-        assert_eq!(tool["annotations"]["destructiveHint"], false);
+        let name = tool["name"].as_str().unwrap();
+        let expected_ro = !matches!(
+            name,
+            "steve_node_exec" | "steve_node_harness_login" | "steve_node_harness_maintain"
+        );
+        assert_eq!(tool["annotations"]["readOnlyHint"], expected_ro, "{tool}");
+        assert_eq!(tool["annotations"]["destructiveHint"], false, "{tool}");
+    }
+    let (_, other_list) = rpc(
+        json!({"jsonrpc": "2.0", "id": "other_list", "method": "tools/list"}),
+        "research-token-2",
+    )
+    .await;
+    let other_unique: std::collections::BTreeSet<&str> = other_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        other_unique,
+        std::collections::BTreeSet::from([
+            "steve_knowledge_search",
+            "steve_knowledge_read",
+            "steve_items_search",
+            "steve_item_read",
+            "steve_sessions_list",
+            "steve_bots_list",
+            "steve_nodes_list",
+            "steve_debug",
+        ])
+    );
+    for tool in other_list["result"]["tools"].as_array().unwrap() {
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+        assert_eq!(tool["annotations"]["destructiveHint"], false, "{tool}");
+    }
+    for denied_tool in ["steve_node_read", "steve_node_exec"] {
+        let (_, denied) = rpc(
+            json!({"jsonrpc": "2.0", "id": denied_tool, "method": "tools/call", "params": {"name": denied_tool, "arguments": {"node": "local"}}}),
+            "research-token-2",
+        )
+        .await;
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+        assert_eq!(
+            denied["result"]["content"][0]["text"],
+            "This tool is not available in a read-only research run."
+        );
     }
     let (_, v) = rpc(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "steve_deliver", "arguments": {"summary": "x", "outputs": [], "checks": []}}}), token).await;
     assert_eq!(v["result"]["isError"], true);

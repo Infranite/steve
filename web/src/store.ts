@@ -469,6 +469,7 @@ function choiceLabel(d: DecisionView) {
   if (optionKey(d.subject_type, r.choice)) return optionLabel(d.subject_type, r.choice)
   if (d.subject_type === "no_executor") {
     if (r.choice === "later") return t("core:choice.noExecutorLater")
+    if (r.choice === "join_bot") return t("core:choice.noExecutorJoin", { bot: botName(r.bot ?? null) })
     if (r.choice === "confirm_proposal") return t("core:choice.noExecutorProposal", { bot: botName(r.bot ?? null) })
     if (r.choice === "assign_bot") return t("core:choice.noExecutorAssign", { bot: botName(r.bot ?? null) })
   }
@@ -1341,7 +1342,7 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
   mem: ["yes", "no"],
   party_merge: ["merge", "not_same"],
   release: ["no"],
-  no_executor: ["assign_bot", "confirm_proposal", "later"],
+  no_executor: ["assign_bot", "join_bot", "confirm_proposal", "later"],
   chan_message: OPTION_IDS.chan_message,
   wf_run: OPTION_IDS.wf_run,
 }
@@ -1405,7 +1406,7 @@ export async function decide(id: string, c: string, text?: string, decision?: st
     }
     const result = await decisionCall(answer(w.decision, c, text), decidedText(w, c, i?.b ?? null))
     if (result && c === "pass") cue("success")
-    if (result && w.subject === "no_executor" && (c === "later" || c === "confirm_proposal")) void refresh()
+    if (result && w.subject === "no_executor" && (c === "later" || c === "join_bot" || c === "confirm_proposal")) void refresh()
   } finally { st.pendingActions.delete(key); emit() }
 }
 /** a reply drafted in an IM conversation, closed in that conversation: not sent, for good (undo from 已处理);

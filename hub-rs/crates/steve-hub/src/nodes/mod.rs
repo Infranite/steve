@@ -12,6 +12,7 @@ mod ingress;
 pub mod install;
 pub mod link;
 pub mod listener;
+pub mod ops;
 pub mod pairing;
 pub mod registry;
 pub mod removal;

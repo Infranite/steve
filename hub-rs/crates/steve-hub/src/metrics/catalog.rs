@@ -140,7 +140,12 @@ pub(super) fn describe() {
     describe_counter!(
         "steve_no_executor_decisions_settled_total",
         Count,
-        "Workspace-scoped no-executor decision cards settled. Label: choice (assign_bot, confirm_proposal, retry_dispatch, later, dismiss, supersede)."
+        "Workspace-scoped no-executor decision cards settled. Label: choice (assign_bot, join_bot, confirm_proposal, retry_dispatch, later, dismiss, supersede)."
+    );
+    describe_counter!(
+        "steve_remote_node_preflight_total",
+        Count,
+        "Thread remote-Node preflight evaluations over the Node channel. Label: outcome (ready_dispatch, offline, paused, upgrade_only, exec_disabled, no_harness)."
     );
     describe_counter!(
         "steve_coordinator_self_executions_total",
@@ -243,6 +248,16 @@ pub(super) fn describe() {
         "steve_http_sse_connections_total",
         Count,
         "Event streams opened. Labels: route."
+    );
+    describe_counter!(
+        "steve_hub_node_ops_total",
+        Count,
+        "Direct Node-channel coordinator and HTTP operations by op and outcome. Labels: op, outcome."
+    );
+    describe_histogram!(
+        "steve_hub_node_ops_duration_seconds",
+        Seconds,
+        "Duration of direct Node-channel coordinator and HTTP operations. Label: op."
     );
     // SSE (api::stream, the one subscriber loop)
     describe_counter!(

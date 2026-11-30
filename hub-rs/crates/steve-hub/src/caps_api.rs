@@ -80,6 +80,7 @@ mod tests {
             json!({
                 "session": crate::wire::tool_service::builtin_catalog().iter().map(|t| json!({"description":t.description,"schema":t.input_schema})).collect::<Vec<_>>(),
                 "research": crate::wire::research_mcp::tools(),
+                "node_ops": crate::wire::node_ops_mcp::tools(),
                 "outside": crate::wire::outside_mcp::tools(),
                 "onboard": crate::wire::onboard_mcp::tools(),
             })

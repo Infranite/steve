@@ -482,6 +482,14 @@ impl Capabilities {
     pub fn supports_git_bounded_diff(&self) -> bool {
         self.has_feature(FEATURE_GIT_BOUNDED_DIFF)
     }
+
+    pub fn supports_harness_login(&self) -> bool {
+        self.has_feature(FEATURE_HARNESS_LOGIN)
+    }
+
+    pub fn supports_exec_readonly_sandbox(&self) -> bool {
+        self.has_feature(FEATURE_EXEC_READONLY_SANDBOX)
+    }
 }
 
 /// The Node writes a secret to a temporary file for a command ([`crate::SecretDelivery::File`]).
@@ -501,6 +509,43 @@ pub const FEATURE_THINK_STEVE_TOOLS: &str = "think-steve-tools-v1";
 /// The Node supports bounded Git summary and single-file diff reads
 /// (`GitRead::DiffSummary` and `GitRead::FileDiff`).
 pub const FEATURE_GIT_BOUNDED_DIFF: &str = "git-bounded-diff-v1";
+/// The Node supports interactive CLI Device Flow authentication (`harness.login_*`).
+pub const FEATURE_HARNESS_LOGIN: &str = "harness-login-v1";
+/// The Node enforces fail-closed read-only OS confinement for `exec` (`fs-readonly`).
+pub const FEATURE_EXEC_READONLY_SANDBOX: &str = "exec-readonly-sandbox-v1";
+
+/// Request to start a headless Device Flow CLI login for `harness` on this Node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartHarnessLogin {
+    pub harness: String,
+    pub operation: OperationId,
+}
+
+/// Execution phase of a Node-side Device Flow CLI login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessLoginPhase {
+    Pending,
+    WaitingUser,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// Live state of a Node-side Device Flow CLI login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessLoginState {
+    pub operation: OperationId,
+    pub harness: String,
+    pub phase: HarnessLoginPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub updated: Timestamp,
+}
 /// Stage a release on the Node (H→N upgrade-v1 `upgrade_stage`), under `operation`: the Node pulls the archive
 /// `artifact` from the Hub over its link (`blob.fetch`, [`crate::FileAccess::Operation`]), checks
 /// its size and SHA256 and the build identity of what it unpacks, and keeps it next to its current

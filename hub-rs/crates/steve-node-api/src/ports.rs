@@ -292,6 +292,18 @@ pub trait Discovery: Send + Sync {
     async fn upgrade_harness(&self, _c: Command<UpgradeHarness>) -> ApiResult<Receipt> {
         Err(Error::new(Code::Unsupported, "harness updates unsupported"))
     }
+    /// Starts an interactive headless Device Flow CLI sign-in for a harness on this Node.
+    async fn start_harness_login(&self, _req: StartHarnessLogin) -> ApiResult<HarnessLoginState> {
+        Err(Error::new(Code::Unsupported, "harness login unsupported"))
+    }
+    /// Reads the current state of an in-flight or recently completed harness login flow.
+    async fn harness_login_status(&self, _operation: OperationId) -> ApiResult<HarnessLoginState> {
+        Err(Error::new(Code::Unsupported, "harness login unsupported"))
+    }
+    /// Cancels an active harness login flow on this Node.
+    async fn cancel_harness_login(&self, _operation: OperationId) -> ApiResult<HarnessLoginState> {
+        Err(Error::new(Code::Unsupported, "harness login unsupported"))
+    }
     async fn history(&self, page: PageRequest) -> ApiResult<Page<HistoryEntry>>;
     async fn import_history(&self, c: Command<HistoryImport>) -> ApiResult<Receipt>;
     async fn import_page(&self, import: OperationId, page: PageRequest) -> ApiResult<ImportedPage>;

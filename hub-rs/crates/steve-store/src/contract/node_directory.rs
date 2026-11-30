@@ -342,6 +342,15 @@ pub struct NamedNode {
     pub name: String,
 }
 
+pub struct InspectNode {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub host: Option<String>,
+    pub link: Option<String>,
+    pub last_seen: Option<i64>,
+}
+
 pub fn workspace_candidates(r: &mut impl Read, ws: &str) -> Result<Vec<NamedNode>> {
     let (owner, shared) = workspace_access(ws);
     r.all(
@@ -358,6 +367,38 @@ pub fn workspace_candidates(r: &mut impl Read, ws: &str) -> Result<Vec<NamedNode
             Ok(NamedNode {
                 id: row.get(0)?,
                 name: row.get(1)?,
+            })
+        },
+    )
+}
+
+pub fn workspace_nodes_for_inspection(r: &mut impl Read, ws: &str) -> Result<Vec<InspectNode>> {
+    let (owner, shared) = workspace_access(ws);
+    r.all(
+        Query::select()
+            .columns([
+                ("n", "node_id"),
+                ("n", "name"),
+                ("n", "state"),
+                ("n", "host"),
+                ("n", "link"),
+                ("n", "last_seen"),
+            ])
+            .from_as("nodes", "n")
+            .and_where(Expr::col(("n", "local")).eq(false))
+            .and_where(Expr::col(("n", "state")).is_in(["active", "paused", "pending"]))
+            .and_where(owner)
+            .and_where(shared.not())
+            .order_by(("n", "name"), sea_query::Order::Asc)
+            .order_by(("n", "node_id"), sea_query::Order::Asc),
+        |row| {
+            Ok(InspectNode {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                state: row.get(2)?,
+                host: row.get(3)?,
+                link: row.get(4)?,
+                last_seen: row.get(5)?,
             })
         },
     )
@@ -398,4 +439,105 @@ pub fn nodes_with_sessions(r: &mut impl Read) -> Result<Vec<String>> {
             ),
         |row| row.get(0),
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeAuditRow {
+    pub id: i64,
+    pub at: i64,
+    pub node_id: Option<String>,
+    pub actor: Option<String>,
+    pub what: String,
+    pub safe_detail: Option<String>,
+}
+
+const MAX_AUDIT_ROWS_PER_PAGE: u32 = 200;
+
+pub fn list_audit(
+    r: &mut impl Read,
+    node_id: Option<&str>,
+    before_id: Option<i64>,
+    limit: u32,
+) -> Result<Vec<NodeAuditRow>> {
+    let mut query = Query::select();
+    query
+        .columns(["rowid", "at", "node_id", "actor", "what", "safe_detail"])
+        .from("node_audit");
+    if let Some(node) = node_id {
+        query.and_where(Expr::col("node_id").eq(node));
+    }
+    if let Some(cursor) = before_id {
+        query.and_where(Expr::col("rowid").lt(cursor));
+    }
+    query
+        .order_by("rowid", sea_query::Order::Desc)
+        .limit(u64::from(limit.clamp(1, MAX_AUDIT_ROWS_PER_PAGE)));
+    r.all(&query, |row| {
+        Ok(NodeAuditRow {
+            id: row.get(0)?,
+            at: row.get(1)?,
+            node_id: row.get(2)?,
+            actor: row.get(3)?,
+            what: row.get(4)?,
+            safe_detail: row.get(5)?,
+        })
+    })
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::{Store, nodes};
+
+    #[test]
+    fn list_audit_filters_by_node_and_paginates_with_before_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("s.sqlite3"), crate::NoPublisher).unwrap();
+        store
+            .write::<_, crate::StoreError>(|tx| {
+                nodes::audit(tx, Some("n1"), Some("owner"), "node.exec", Some("ok 1"), 10)?;
+                nodes::audit(
+                    tx,
+                    Some("n2"),
+                    Some("owner"),
+                    "node.exec",
+                    Some("other"),
+                    20,
+                )?;
+                nodes::audit(
+                    tx,
+                    Some("n1"),
+                    Some("owner"),
+                    "node.harness_install",
+                    Some("ok 2"),
+                    30,
+                )?;
+                nodes::audit(
+                    tx,
+                    Some("n1"),
+                    Some("owner"),
+                    "node.harness_login_start",
+                    Some("ok 3"),
+                    40,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let page1 = store.read(|r| list_audit(r, Some("n1"), None, 2)).unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].what, "node.harness_login_start");
+        assert_eq!(page1[1].what, "node.harness_install");
+
+        let page2 = store
+            .read(|r| list_audit(r, Some("n1"), Some(page1[1].id), 2))
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].what, "node.exec");
+        assert_eq!(page2[0].safe_detail.as_deref(), Some("ok 1"));
+
+        let all_n2 = store.read(|r| list_audit(r, Some("n2"), None, 10)).unwrap();
+        assert_eq!(all_n2.len(), 1);
+        assert_eq!(all_n2[0].node_id.as_deref(), Some("n2"));
+    }
 }

@@ -91,6 +91,8 @@ pub struct FakeState {
     pub mode_states: HashMap<String, crate::runtime::ModeState>,
     /// Optional BotProposal returned by [`AgentRuntime::propose_bot`].
     pub bot_proposal: Option<steve_types::BotProposal>,
+    /// Simulated non-local remote Nodes visible across workspaces in tests.
+    pub remote_nodes: Vec<crate::runtime::RemoteNodeSnapshot>,
     /// Simulated Node load snapshots keyed by `node_id` for placement tests.
     pub node_loads: HashMap<String, crate::runtime::NodeLoadSnapshot>,
 }
@@ -203,6 +205,13 @@ impl FakeRuntime {
 }
 
 impl AgentRuntime for FakeRuntime {
+    fn inspect_remote_nodes(
+        &self,
+        _workspace: &str,
+    ) -> Result<Vec<crate::runtime::RemoteNodeSnapshot>> {
+        Ok(self.st().remote_nodes.clone())
+    }
+
     fn assess_placement_node(
         &self,
         _workspace: &str,
@@ -246,9 +255,71 @@ impl AgentRuntime for FakeRuntime {
     fn propose_bot(
         &self,
         req: &crate::CreateItem,
-        _blocked: &steve_types::PlacementBlocked,
+        blocked: &steve_types::PlacementBlocked,
     ) -> Result<Option<steve_types::BotProposal>> {
-        let Some(draft) = self.st().bot_proposal.clone() else {
+        let draft = if let Some(preset) = self.st().bot_proposal.clone() {
+            preset
+        } else if req.bot.as_deref().is_none_or(str::is_empty)
+            && matches!(
+                blocked.reason,
+                steve_types::PlacementRejection::NoCandidates
+                    | steve_types::PlacementRejection::NoBindings
+                    | steve_types::PlacementRejection::OutsideTeam
+                    | steve_types::PlacementRejection::Specialty
+            )
+            && let Some(node_id) = req.node.as_deref()
+        {
+            let remote = self
+                .st()
+                .remote_nodes
+                .iter()
+                .find(|n| n.id == node_id)
+                .cloned();
+            let Some(node) = remote else {
+                return Ok(None);
+            };
+            if crate::thread::remote_node::diagnose_remote_node(&node)
+                != crate::thread::remote_node::RemoteNodeVerdict::Ready
+            {
+                return Ok(None);
+            }
+            let Some(harness) = node.ready_harnesses.first().cloned() else {
+                return Ok(None);
+            };
+            let display = if node.name.trim().is_empty() {
+                node.id.clone()
+            } else {
+                node.name.clone()
+            };
+            let team = self
+                .store
+                .store()
+                .read(|r| steve_store::bot_dispatch::selected(r, &req.ws, req.team.as_deref()))?
+                .map(|t| steve_types::ProposalTeam {
+                    id: t.id,
+                    name: t.name,
+                });
+            steve_types::BotProposal {
+                id: steve_store::uid("bp"),
+                revision: 1,
+                name: format!("{display} Bot").chars().take(40).collect(),
+                role: req.title.chars().take(200).collect(),
+                specialties: steve_store::bot_dispatch::specialties(
+                    req.required_specialties.clone(),
+                ),
+                harness,
+                model: None,
+                node: node.id.clone().into(),
+                node_name: (!node.name.trim().is_empty()).then_some(node.name),
+                perm_mode: Some("ask".into()),
+                recommended_perm_mode: crate::thread::remote_node::is_readonly_task(
+                    &req.title, &req.goal,
+                )
+                .then(|| "plan".into()),
+                supported_perm_modes: vec!["ask".into(), "plan".into()],
+                team,
+            }
+        } else {
             return Ok(None);
         };
         let actor = req
@@ -282,6 +353,14 @@ impl AgentRuntime for FakeRuntime {
             if edit.expected_revision != proposal.draft.revision {
                 return Err(msg("Bot proposal revision mismatch"));
             }
+            let mode = edit
+                .perm_mode
+                .as_deref()
+                .or(proposal.draft.perm_mode.as_deref())
+                .unwrap_or("ask");
+            if !matches!(mode, "ask" | "plan") {
+                return Err(msg("Unsupported proposal permission mode"));
+            }
             let bot = self
                 .store
                 .store()
@@ -294,12 +373,16 @@ impl AgentRuntime for FakeRuntime {
                         specialties: Some(edit.specialties),
                         harness: edit.harness,
                         model: edit.model,
-                        perm_mode: Some("ask".into()),
+                        perm_mode: Some(mode.into()),
                         ..Default::default()
                     },
                     actor,
                 )?
                 .ok_or_else(|| msg("created bot missing"))?;
+            w.emit(steve_types::ConfigEvent::Bot {
+                id: bot.id.clone().into(),
+                ws: ws.into(),
+            });
             steve_store::bot_admin::set_bindings(
                 w,
                 ws,

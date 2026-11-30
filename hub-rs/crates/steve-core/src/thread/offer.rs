@@ -1453,7 +1453,7 @@ impl Core {
                 (bot, reason, why)
             } else {
                 let require_when_auto = eff_node.is_some() || !eff_node_tags.is_empty();
-                self.assess_offer_placement(
+                match self.assess_offer_placement(
                     ws,
                     None,
                     eff_project.as_deref(),
@@ -1462,9 +1462,33 @@ impl Core {
                     None,
                     None,
                     require_when_auto,
-                )
-                .map_err(|e| wrap_offer_placement(offer, e))?;
-                (None, None, None)
+                ) {
+                    Ok(_) => (None, None, None),
+                    Err(CoreError::Placement(ref blocked))
+                        if eff_node.as_deref().is_some_and(|node_id| {
+                            matches!(
+                                blocked.reason,
+                                PlacementRejection::NoCandidates
+                                    | PlacementRejection::NoBindings
+                                    | PlacementRejection::OutsideTeam
+                                    | PlacementRejection::Specialty
+                            ) && self
+                                .rt()
+                                .inspect_remote_nodes(ws)
+                                .ok()
+                                .and_then(|nodes| nodes.into_iter().find(|n| n.id == node_id))
+                                .is_some_and(|n| {
+                                    super::remote_node::diagnose_remote_node(&n)
+                                        == super::remote_node::RemoteNodeVerdict::Ready
+                                })
+                        }) =>
+                    {
+                        // Remote Node is online and ready on the Node channel, just missing an
+                        // eligible workspace Bot: let item creation proceed into NoExecutor wait.
+                        (None, None, None)
+                    }
+                    Err(e) => return Err(wrap_offer_placement(offer, e)),
+                }
             };
 
             plans.push(PlannedTake {

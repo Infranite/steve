@@ -427,6 +427,10 @@ fn confirm_proposal_creates_bot_adds_to_team_and_starts_waiting_items() {
         harness: "fixture".into(),
         model: None,
         node: "local".into(),
+        node_name: None,
+        perm_mode: Some("ask".into()),
+        recommended_perm_mode: None,
+        supported_perm_modes: vec![],
         team: Some(ProposalTeam {
             id: team_id.clone(),
             name: "Audit Team".into(),
@@ -758,5 +762,419 @@ fn assign_bot_and_unassigned_reassign_preserve_item_wait_required_node() {
     assert_eq!(
         init_b.required_node.as_ref().map(|n| n.as_str()),
         Some("mbp")
+    );
+}
+
+fn open_no_executor_cards_in(k: &Kit, ws: &str) -> Vec<crate::repo::Decision> {
+    k.db()
+        .store()
+        .decisions()
+        .open(ws)
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.subject_type == NO_EXECUTOR && d.status == DecisionStatus::Open)
+        .collect()
+}
+
+fn pair_remote_node(k: &Kit, node_id: &str, name: &str, owner: &str) {
+    let code = format!("code-{node_id}-{owner}");
+    k.db()
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            steve_store::nodes::create_pairing_as(tx, &code, owner, 1, 9999, true)?;
+            steve_store::nodes::claim_pairing(
+                tx,
+                &code,
+                &steve_store::nodes::NewNode {
+                    node_id,
+                    name,
+                    pubkey: &[3u8; 32],
+                    fingerprint: node_id,
+                },
+                2,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn create_empty_workspace(k: &Kit, name: &str, prefix: &str, owner: &str) -> String {
+    let store = k.db().store();
+    let ws = store
+        .workspaces()
+        .create(
+            &steve_store::NewWorkspace {
+                name: name.into(),
+                description: None,
+                item_prefix: Some(prefix.into()),
+            },
+            owner,
+        )
+        .unwrap();
+    // Mirror a freshly created workspace: only the coordinator (`steve`) is attached, 0 executor Bots.
+    store
+        .write(|w| bot_dispatch::join_bot_to_workspace(w, &ws.id, "steve", &["local".into()]))
+        .unwrap();
+    ws.id
+}
+
+async fn settle_ws(k: &Kit, ws: &str, count: usize) -> Vec<crate::repo::Message> {
+    for _ in 0..500 {
+        let ms = k.db().messages(ws).unwrap();
+        if ms.len() >= count {
+            return ms;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!(
+        "waited for {count} messages in {ws}: {:#?}",
+        k.db().messages(ws).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn remote_node_new_workspace_without_bot_opens_single_card_join_and_create_without_ssh() {
+    let k = Kit::new();
+    seed_owner(&k);
+    let store = k.db().store();
+    pair_remote_node(&k, "n_remote_1", "dev-box", "u");
+
+    // Owner has an existing Bot in WS (bound to n_remote_1); another user has an unrelated Bot.
+    let ops_ws = create_empty_workspace(&k, "Ops WS", "OP", "u");
+    store
+        .bots()
+        .seed(
+            "ops-dev",
+            false,
+            &NewBot {
+                name: "研发助手".into(),
+                harness: "codex".into(),
+                perm_mode: Some("ask".into()),
+                ..Default::default()
+            },
+            &ops_ws,
+        )
+        .unwrap();
+    store
+        .write(|w| bot_admin::set_bindings(w, &ops_ws, "ops-dev", &["n_remote_1".into()]))
+        .unwrap();
+
+    let foreign_owner = store
+        .users()
+        .create("sub_foreign", "Foreign", None, "member")
+        .unwrap();
+    let foreign_ws = create_empty_workspace(&k, "Foreign WS", "FG", &foreign_owner);
+    store
+        .bots()
+        .seed(
+            "stranger-bot",
+            false,
+            &NewBot {
+                name: "Stranger".into(),
+                harness: "codex".into(),
+                perm_mode: Some("ask".into()),
+                ..Default::default()
+            },
+            &foreign_ws,
+        )
+        .unwrap();
+    store
+        .write(|w| bot_admin::set_bindings(w, &foreign_ws, "stranger-bot", &["n_remote_1".into()]))
+        .unwrap();
+
+    k.rt.st().remote_nodes = vec![crate::runtime::RemoteNodeSnapshot {
+        id: "n_remote_1".into(),
+        name: "dev-box".into(),
+        online: true,
+        paused: false,
+        upgrade_only: false,
+        offline_reason: None,
+        transport: Some("tailcat".into()),
+        rtt_ms: Some(355),
+        exec_allowed: Some(true),
+        confinement: Some(steve_node_api::ConfinementStatus::Confined {
+            backend: "bubblewrap".into(),
+        }),
+        ready_harnesses: vec!["claude-code".into(), "codex".into()],
+        unavailable_harnesses: vec![],
+    }];
+
+    // Sub-case A: Brand-new workspace with 0 executor Bots + online remote Node + read-only prompt -> Join Bot.
+    let empty_ws_a = create_empty_workspace(&k, "Empty A", "EA", "u");
+    let _mid = k
+        .core
+        .say_as(&empty_ws_a, Some("u"), "读那台机器上的项目", &[], &[])
+        .unwrap();
+    let msgs_a = settle_ws(&k, &empty_ws_a, 2).await;
+    let reply_a = &msgs_a[1];
+    assert!(reply_a.text.contains("Node 通道"), "{}", reply_a.text);
+    assert!(!reply_a.text.contains("SSH 入口"), "{}", reply_a.text);
+    assert_eq!(reply_a.meta["remote_node"], "n_remote_1");
+
+    let item_a_id = reply_a.item_id.clone().expect("created remote item");
+    let card_a = open_no_executor_cards_in(&k, &empty_ws_a)
+        .pop()
+        .expect("single no_executor card opened");
+    assert!(card_a.options.contains(&"join_bot".to_string()));
+    assert!(card_a.options.contains(&"confirm_proposal".to_string()));
+
+    let Some(DecisionPrompt::NoExecutor {
+        items,
+        target_node,
+        target_node_name,
+        joinable_bots,
+        proposal: Some(draft_a),
+        ..
+    }) = card_a.question_template.clone()
+    else {
+        panic!("expected enriched NoExecutor prompt: {card_a:?}");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(target_node.as_ref().map(|n| n.as_str()), Some("n_remote_1"));
+    assert_eq!(target_node_name.as_deref(), Some("dev-box"));
+    assert_eq!(
+        joinable_bots
+            .iter()
+            .map(|b| b.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ops-dev", "dev"]
+    );
+    assert!(
+        joinable_bots
+            .iter()
+            .all(|b| b.id.as_str() != "stranger-bot"),
+        "foreign Bot must not appear in joinable_bots"
+    );
+    assert_eq!(draft_a.node.as_str(), "n_remote_1");
+    assert_eq!(draft_a.perm_mode.as_deref(), Some("ask"));
+    assert_eq!(draft_a.recommended_perm_mode.as_deref(), Some("plan"));
+    assert_eq!(draft_a.supported_perm_modes, vec!["ask", "plan"]);
+
+    // Foreign/non-owner caller cannot join someone else's Bot or join without workspace ownership.
+    let err_other = k
+        .core
+        .decision_command(
+            &Caller {
+                ws: empty_ws_a.clone(),
+                me: "other".into(),
+            },
+            &card_a.id,
+            Some(card_a.revision),
+            DecisionCommand::Resolve {
+                choice: "join_bot".into(),
+                text: "ops-dev".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err_other, crate::CoreError::Status(403, _)));
+
+    // Owner joins ops-dev into empty_ws_a -> preserves ops_ws membership and immediately starts EA-1 on ops-dev.
+    let resolved_a = k
+        .core
+        .decision_command(
+            &Caller {
+                ws: empty_ws_a.clone(),
+                me: "u".into(),
+            },
+            &card_a.id,
+            Some(card_a.revision),
+            DecisionCommand::Resolve {
+                choice: "join_bot".into(),
+                text: "ops-dev".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(resolved_a.status, DecisionStatus::Resolved);
+    assert!(k.db().bot_in_workspace("ops-dev", &ops_ws).unwrap());
+    assert!(k.db().bot_in_workspace("ops-dev", &empty_ws_a).unwrap());
+    let started_a = k.db().item(&item_a_id).unwrap().unwrap();
+    assert_eq!(started_a.bot_id.as_deref(), Some("ops-dev"));
+    let init_a = store
+        .read(|r| bot_dispatch::initial(r, &item_a_id))
+        .unwrap()
+        .expect("initial placement recorded");
+    assert_eq!(init_a.node.as_str(), "n_remote_1");
+    assert!(
+        !k.rt.st().prompts.is_empty(),
+        "joining bot must immediately dispatch and start the waiting session"
+    );
+
+    // Sub-case B: Fresh workspace + read-only prompt -> switch proposal permission from default ask -> plan.
+    let empty_ws_b = create_empty_workspace(&k, "Empty B", "EB", "u");
+    let _mid_b = k
+        .core
+        .say_as(&empty_ws_b, Some("u"), "读那台机器上的项目", &[], &[])
+        .unwrap();
+    let msgs_b = settle_ws(&k, &empty_ws_b, 2).await;
+    let item_b_id = msgs_b[1].item_id.clone().expect("item b created");
+    let card_b = open_no_executor_cards_in(&k, &empty_ws_b)
+        .pop()
+        .expect("card b opened");
+    let Some(DecisionPrompt::NoExecutor {
+        proposal: Some(draft_b),
+        ..
+    }) = card_b.question_template.clone()
+    else {
+        panic!("expected proposal on card_b");
+    };
+    let confirm_json = serde_json::json!({
+        "expected_revision": draft_b.revision,
+        "name": draft_b.name,
+        "role": draft_b.role,
+        "specialties": draft_b.specialties,
+        "harness": draft_b.harness,
+        "model": draft_b.model,
+        "perm_mode": "plan",
+    })
+    .to_string();
+    k.core
+        .decision_command(
+            &Caller {
+                ws: empty_ws_b.clone(),
+                me: "u".into(),
+            },
+            &card_b.id,
+            Some(card_b.revision),
+            DecisionCommand::Resolve {
+                choice: "confirm_proposal".into(),
+                text: confirm_json,
+            },
+        )
+        .unwrap();
+    let started_b = k.db().item(&item_b_id).unwrap().unwrap();
+    let created_b_bot = started_b.bot_id.expect("created Bot assigned to item b");
+    assert_ne!(created_b_bot, "steve");
+    assert_eq!(
+        k.db().bot(&created_b_bot).unwrap().unwrap().perm_mode,
+        "plan"
+    );
+
+    // Sub-case C: Mutating prompt defaults to ask without plan recommendation.
+    let empty_ws_c = create_empty_workspace(&k, "Empty C", "EC", "u");
+    let _mid_c = k
+        .core
+        .say_as(
+            &empty_ws_c,
+            Some("u"),
+            "修一下那台机器上的构建脚本",
+            &[],
+            &[],
+        )
+        .unwrap();
+    let msgs_c = settle_ws(&k, &empty_ws_c, 2).await;
+    let item_c_id = msgs_c[1].item_id.clone().expect("item c created");
+    let card_c = open_no_executor_cards_in(&k, &empty_ws_c)
+        .pop()
+        .expect("card c opened");
+    let Some(DecisionPrompt::NoExecutor {
+        proposal: Some(draft_c),
+        ..
+    }) = card_c.question_template.clone()
+    else {
+        panic!("expected proposal on card_c");
+    };
+    assert_eq!(draft_c.perm_mode.as_deref(), Some("ask"));
+    assert_eq!(draft_c.recommended_perm_mode, None);
+    k.core
+        .decision_command(
+            &Caller {
+                ws: empty_ws_c,
+                me: "u".into(),
+            },
+            &card_c.id,
+            Some(card_c.revision),
+            DecisionCommand::Resolve {
+                choice: "confirm_proposal".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    let started_c = k.db().item(&item_c_id).unwrap().unwrap();
+    let created_c_bot = started_c.bot_id.expect("created Bot assigned to item c");
+    assert_eq!(
+        k.db().bot(&created_c_bot).unwrap().unwrap().perm_mode,
+        "ask"
+    );
+}
+
+#[tokio::test]
+async fn remote_node_offline_and_exec_disabled_diagnostics_are_distinct_and_never_fallback_to_ssh()
+{
+    let k = Kit::new();
+    seed_owner(&k);
+    pair_remote_node(&k, "n_remote_1", "dev-box", "u");
+
+    let base_node = crate::runtime::RemoteNodeSnapshot {
+        id: "n_remote_1".into(),
+        name: "dev-box".into(),
+        online: true,
+        paused: false,
+        upgrade_only: false,
+        offline_reason: None,
+        transport: Some("tailcat".into()),
+        rtt_ms: Some(355),
+        exec_allowed: Some(true),
+        confinement: Some(steve_node_api::ConfinementStatus::Confined {
+            backend: "bubblewrap".into(),
+        }),
+        ready_harnesses: vec!["codex".into()],
+        unavailable_harnesses: vec![],
+    };
+
+    let mut offline = base_node.clone();
+    offline.online = false;
+    offline.offline_reason = Some(steve_types::devices::NodeOfflineReason::Unreachable);
+
+    let mut exec_disabled = base_node.clone();
+    exec_disabled.exec_allowed = Some(false);
+
+    let mut paused = base_node.clone();
+    paused.paused = true;
+
+    let mut upgrade_only = base_node.clone();
+    upgrade_only.online = false;
+    upgrade_only.upgrade_only = true;
+
+    let mut no_harness = base_node;
+    no_harness.ready_harnesses.clear();
+    no_harness.unavailable_harnesses = vec!["codex (not_installed)".into()];
+
+    let cases = [
+        ("offline", offline, "未连通"),
+        ("exec_disabled", exec_disabled, "exec_allowed=false"),
+        ("paused", paused, "paused"),
+        ("upgrade_only", upgrade_only, "upgrade_only"),
+        ("no_harness", no_harness, "codex (not_installed)"),
+    ];
+    let mut replies = std::collections::HashSet::new();
+    for (idx, (expected_verdict, snap, marker)) in cases.into_iter().enumerate() {
+        let ws = create_empty_workspace(&k, &format!("Diag {idx}"), &format!("D{idx}"), "u");
+        k.rt.st().remote_nodes = vec![snap];
+        k.core
+            .say_as(&ws, Some("u"), "读那台机器上的项目", &[], &[])
+            .unwrap();
+        let msgs = settle_ws(&k, &ws, 2).await;
+        let reply = &msgs[1];
+        assert_eq!(
+            reply.item_id, None,
+            "diagnostic case must not create an item"
+        );
+        assert!(
+            open_no_executor_cards_in(&k, &ws).is_empty(),
+            "blocked remote Node must explain why before opening NoExecutor card"
+        );
+        assert_eq!(reply.meta["verdict"], expected_verdict);
+        assert!(reply.text.contains("Node 通道"), "{}", reply.text);
+        assert!(
+            reply.text.contains(marker),
+            "expected {marker} in {}",
+            reply.text
+        );
+        replies.insert(reply.text.clone());
+    }
+    assert_eq!(
+        replies.len(),
+        5,
+        "every blocked remote Node state needs distinct copy"
     );
 }

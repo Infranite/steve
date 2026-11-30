@@ -429,6 +429,182 @@ impl SteveMcpAllowSpec {
     }
 }
 
+/// Declarative CLI authentication flow for a harness adapter (`[adapters.properties.auth_flow]`).
+/// Keeping CLI binary names and Device Flow arguments in data preserves harness parity across Hub and Node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthFlowSpec {
+    /// Harness CLI binary executed directly (without a shell) when starting headless login.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cli_bin: String,
+    /// Official headless Device Flow arguments passed to `cli_bin` when the CLI supports stdout/stderr
+    /// device-code sign-in without a local browser redirect. Empty if manual CLI sign-in is required.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub device_args: Vec<String>,
+    /// Default manual CLI sign-in command shown when remote Device Flow cannot run.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cli_command: String,
+    /// Optional macOS-specific login command override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_command: Option<String>,
+    /// Optional Linux-specific login command override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linux_command: Option<String>,
+    /// Optional operator guidance displayed beside the manual CLI command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl AuthFlowSpec {
+    /// True when the harness declares an official headless Device Flow command executable on the Node.
+    pub fn supports_device_flow(&self) -> bool {
+        !self.cli_bin.trim().is_empty() && !self.device_args.is_empty()
+    }
+
+    /// Returns an OS-appropriate manual login command when declared.
+    pub fn command_for_os(&self, os: &str) -> Option<&str> {
+        let normalized = os.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "macos" | "darwin" => self
+                .macos_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            "linux" => self
+                .linux_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        }
+        .or_else(|| {
+            let cmd = self.cli_command.trim();
+            (!cmd.is_empty()).then_some(cmd)
+        })
+    }
+}
+
+/// Safe user-facing Device Flow prompt fields extracted from CLI stdout/stderr.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceCodeHint {
+    pub verification_url: Option<String>,
+    pub user_code: Option<String>,
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn looks_like_device_code(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '.' | ',' | ':' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\''
+        )
+    });
+    if !(7..=16).contains(&trimmed.len()) || trimmed.contains("://") {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return false;
+    }
+    let valid_parts = parts.iter().all(|part| {
+        (3..=5).contains(&part.len())
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    });
+    // Require at least one uppercase letter so dates (e.g. 2026-11-30) never match.
+    valid_parts && trimmed.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+/// Deterministically extracts the verification URL and user code from CLI Device Flow output.
+pub fn parse_device_code_output(text: &str) -> DeviceCodeHint {
+    let clean = strip_ansi(text);
+    let mut verification_url = None;
+    let mut preferred_code = None;
+    let mut fallback_code = None;
+
+    for line in clean.lines() {
+        let lower = line.to_ascii_lowercase();
+        let line_mentions_code = lower.contains("code")
+            || lower.contains("enter")
+            || lower.contains("verify")
+            || lower.contains("device");
+        for raw in line.split_whitespace() {
+            let trimmed = raw.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '.' | ','
+                        | ':'
+                        | ';'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | '"'
+                        | '\''
+                )
+            });
+            if verification_url.is_none()
+                && trimmed.starts_with("https://")
+                && trimmed.len() > "https://".len()
+            {
+                verification_url = Some(trimmed.to_owned());
+                continue;
+            }
+            if looks_like_device_code(trimmed) {
+                if line_mentions_code && preferred_code.is_none() {
+                    preferred_code = Some(trimmed.to_owned());
+                } else if fallback_code.is_none() {
+                    fallback_code = Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+
+    DeviceCodeHint {
+        verification_url,
+        user_code: preferred_code.or(fallback_code),
+    }
+}
+
 /// Visual brand mark identifier rendered by the Web UI for a harness or model maker.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -749,6 +925,8 @@ adapter_properties! {
     /// user's own `CLAUDE.md` / `AGENTS.md`. `None`: delivered in the opening protocol under
     /// `## User Context`.
     append_system_context: Option<AppendSystemContext> = None => Option<AppendSystemContext>, "Option::is_none", state;
+    /// Declarative CLI authentication flow and OS-specific manual login commands.
+    auth_flow: Option<AuthFlowSpec> = None => Option<AuthFlowSpec>, "Option::is_none", state;
 }
 /// What a manifest declares about an adapter besides its command.
 /// Environment variables are never accepted from custom manifests (harness credentials and
@@ -912,3 +1090,62 @@ impl ModeChoice {
 
 mod catalog;
 pub use catalog::*;
+
+#[cfg(test)]
+mod auth_flow_tests {
+    use super::*;
+
+    #[test]
+    fn supports_device_flow_requires_cli_bin_and_args() {
+        let empty = AuthFlowSpec::default();
+        assert!(!empty.supports_device_flow());
+
+        let cli_only = AuthFlowSpec {
+            cli_bin: "alpha".into(),
+            cli_command: "alpha auth login".into(),
+            ..Default::default()
+        };
+        assert!(!cli_only.supports_device_flow());
+
+        let device = AuthFlowSpec {
+            cli_bin: "beta".into(),
+            device_args: vec!["login".into(), "--device-auth".into()],
+            cli_command: "beta login --device-auth".into(),
+            ..Default::default()
+        };
+        assert!(device.supports_device_flow());
+    }
+
+    #[test]
+    fn command_for_os_prefers_os_override_then_default() {
+        let spec = AuthFlowSpec {
+            cli_command: "gamma login".into(),
+            macos_command: Some("gamma mac login".into()),
+            linux_command: Some("gamma linux login".into()),
+            ..Default::default()
+        };
+        assert_eq!(spec.command_for_os("macos"), Some("gamma mac login"));
+        assert_eq!(spec.command_for_os("darwin"), Some("gamma mac login"));
+        assert_eq!(spec.command_for_os("linux"), Some("gamma linux login"));
+        assert_eq!(spec.command_for_os("windows"), Some("gamma login"));
+        assert_eq!(AuthFlowSpec::default().command_for_os("linux"), None);
+    }
+
+    #[test]
+    fn parse_device_code_output_strips_ansi_and_ignores_dates() {
+        let raw = "\x1b[36mWelcome!\x1b[0m\nRelease date 2026-11-30\n1. Open this link in your browser:\n   \x1b[4mhttps://auth.example.com/codex/device\x1b[0m\n2. Enter this one-time code:\n   \x1b[1mWD9K-4M2P\x1b[0m\n";
+        let hint = parse_device_code_output(raw);
+        assert_eq!(
+            hint.verification_url.as_deref(),
+            Some("https://auth.example.com/codex/device")
+        );
+        assert_eq!(hint.user_code.as_deref(), Some("WD9K-4M2P"));
+
+        let date_only = parse_device_code_output("date 2026-11-30 https://auth.example.com/login");
+        assert_eq!(
+            date_only.verification_url.as_deref(),
+            Some("https://auth.example.com/login")
+        );
+        assert_eq!(date_only.user_code, None);
+    }
+}

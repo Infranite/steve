@@ -451,5 +451,11 @@
   "hub.tag_cat.delivery": "交付",
   "hub.tag_cat.domain": "领域",
   "hub.tag_cat.client": "客户",
-  "hub.tag_cat.topic": "主题"
+  "hub.tag_cat.topic": "主题",
+  "hub.node_action.question_exec": "批准在节点「%{node}」执行命令：`%{command}`",
+  "hub.node_action.question_harness_install": "批准在节点「%{node}」安装 Harness：%{harness}",
+  "hub.node_action.question_harness_upgrade": "批准在节点「%{node}」升级 Harness：%{harness}",
+  "hub.node_action.not_undoable": "节点操作已派发执行，不能撤销",
+  "hub.node_action.expired": "这条待审批节点操作已过期",
+  "hub.node_action.already_handled": "这条节点操作已经处理过了"
 }

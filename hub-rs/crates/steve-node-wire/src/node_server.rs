@@ -160,6 +160,9 @@ impl<N: Node + ?Sized + 'static> Handler for NodeServer<N> {
                 en(&n.harness_updates(a.fresh).await?)
             }
             HARNESS_UPGRADE => en(&n.upgrade_harness(de(p)?).await?),
+            HARNESS_LOGIN_START => en(&n.start_harness_login(de(p)?).await?),
+            HARNESS_LOGIN_STATUS => en(&n.harness_login_status(de(p)?).await?),
+            HARNESS_LOGIN_CANCEL => en(&n.cancel_harness_login(de(p)?).await?),
             HISTORY_LIST => en(&n.history(de(p)?).await?),
             HISTORY_IMPORT => en(&n.import_history(de(p)?).await?),
             IMPORT_PAGE => {

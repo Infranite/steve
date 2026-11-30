@@ -133,6 +133,31 @@ fn the_catalog_preserves_the_pre_extraction_registry() {
         if id == "kimi-code" {
             entry["properties"]["native_approval"] = json!("ask_owner");
         }
+        entry["properties"]["auth_flow"] = match id.as_str() {
+            "claude-code" => json!({"cli_bin": "claude", "cli_command": "claude auth login"}),
+            "codex" => json!({
+                "cli_bin": "codex",
+                "device_args": ["login", "--device-auth"],
+                "cli_command": "codex login --device-auth"
+            }),
+            "pi" => json!({"cli_bin": "pi", "cli_command": "pi", "note": "Run /login inside pi"}),
+            "gemini" => json!({"cli_bin": "gemini", "cli_command": "gemini"}),
+            "github-copilot-cli" => json!({"cli_bin": "copilot", "cli_command": "copilot"}),
+            "opencode" => json!({"cli_bin": "opencode", "cli_command": "opencode"}),
+            "qwen-code" => json!({"cli_bin": "qwen", "cli_command": "qwen"}),
+            "goose" => json!({"cli_bin": "goose", "cli_command": "goose"}),
+            "kimi-code" => json!({"cli_bin": "kimi", "cli_command": "kimi"}),
+            "grok-build" => json!({"cli_bin": "grok", "cli_command": "grok"}),
+            "kilo" => json!({"cli_bin": "kilo", "cli_command": "kilo"}),
+            "factory-droid" => json!({"cli_bin": "droid", "cli_command": "droid"}),
+            "codebuddy-code" => json!({"cli_bin": "codebuddy", "cli_command": "codebuddy"}),
+            "cursor" => json!({"cli_bin": "cursor-agent", "cli_command": "cursor-agent"}),
+            "kiro" => json!({"cli_bin": "kiro-cli", "cli_command": "kiro-cli"}),
+            "mistral-vibe" => json!({"cli_bin": "vibe", "cli_command": "vibe"}),
+            "qoder" => json!({"cli_bin": "qodercli", "cli_command": "qodercli"}),
+            "antigravity" => json!({"cli_bin": "agy", "cli_command": "agy"}),
+            other => panic!("unexpected built-in id in registry fixture: {other}"),
+        };
         entry["env"]
             .as_array_mut()
             .unwrap()

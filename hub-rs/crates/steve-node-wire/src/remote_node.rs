@@ -668,6 +668,26 @@ impl Discovery for RemoteNode {
         // Separate Nodes use exactly the same owner-authorized command as local.
         self.cmd(HARNESS_UPGRADE, &c, true).await
     }
+    async fn start_harness_login(&self, req: StartHarnessLogin) -> ApiResult<HarnessLoginState> {
+        if !self.ensure_capabilities().await?.supports_harness_login() {
+            return Err(self.capability_unavailable(HARNESS_LOGIN_START));
+        }
+        let op = req.operation.clone();
+        self.go(HARNESS_LOGIN_START, &req, Some(&op), false).await
+    }
+    async fn harness_login_status(&self, operation: OperationId) -> ApiResult<HarnessLoginState> {
+        if !self.ensure_capabilities().await?.supports_harness_login() {
+            return Err(self.capability_unavailable(HARNESS_LOGIN_STATUS));
+        }
+        self.go(HARNESS_LOGIN_STATUS, &operation, None, false).await
+    }
+    async fn cancel_harness_login(&self, operation: OperationId) -> ApiResult<HarnessLoginState> {
+        if !self.ensure_capabilities().await?.supports_harness_login() {
+            return Err(self.capability_unavailable(HARNESS_LOGIN_CANCEL));
+        }
+        self.go(HARNESS_LOGIN_CANCEL, &operation, Some(&operation), false)
+            .await
+    }
     /// A remote Node runs no jobs and no execs in N2 (their sandboxing is local-only so far): its
     /// capacity for them is reported as zero whatever it says.
     async fn probe(&self, fresh: bool) -> ApiResult<Capabilities> {

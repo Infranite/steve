@@ -12,6 +12,7 @@ pub mod handoff;
 mod offer;
 pub mod onboard;
 pub(crate) mod progress;
+pub mod remote_node;
 mod reroute;
 pub mod research;
 

@@ -2065,6 +2065,7 @@ pub(crate) fn push_run(
         secret_env,
         stdin: None,
         confined: false,
+        readonly: false,
         readable: vec![],
     }
 }

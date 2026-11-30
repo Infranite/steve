@@ -41,6 +41,7 @@ struct ProbedReport {
     connection: Option<u64>,
     fresh: bool,
 }
+#[derive(Clone)]
 pub struct Inventory {
     cache: steve_runtime::cache::Cached<String, ProbedReport>,
     caches: Arc<steve_runtime::cache::Caches>,
@@ -561,11 +562,13 @@ pub async fn install(
             ))
         })?;
     let (me, node_id) = (caller.me.clone(), id.clone());
-    let allowed =
-        tokio::task::spawn_blocking(move || store.read(|db| install_authorized(db, &me, &node_id)))
-            .await
-            .map_err(|_| ApiError::Json(500, "internal".into()))?
-            .map_err(|_| ApiError::Json(500, "internal".into()))?;
+    let allowed = tokio::task::spawn_blocking({
+        let store = store.clone();
+        move || store.read(|db| install_authorized(db, &me, &node_id))
+    })
+    .await
+    .map_err(|_| ApiError::Json(500, "internal".into()))?
+    .map_err(|_| ApiError::Json(500, "internal".into()))?;
     if !allowed {
         ::metrics::counter!("steve_hub_harness_installs_total", "outcome" => "rejected")
             .increment(1);
@@ -574,7 +577,7 @@ pub async fn install(
             "Only the instance owner may install harness components on active Nodes",
         )));
     }
-    let t = targets(&st, caller)
+    let t = targets(&st, caller.clone())
         .await?
         .into_iter()
         .find(|t| t.id == id)
@@ -602,7 +605,9 @@ pub async fn install(
         issued_at: Timestamp(now),
         accept_before: Timestamp(now + INSTALL_ACCEPT_WINDOW_MS),
         grant: GrantId::new("instance_owner").expect("static grant"),
-        body: InstallHarness { harness },
+        body: InstallHarness {
+            harness: harness.clone(),
+        },
     };
     st.node_harnesses.invalidate(&id);
     if id == "local" {
@@ -639,11 +644,37 @@ pub async fn install(
             contract.reason = e.reason;
             contract.params = e.params;
             ApiError::Contract(contract)
-        })?;
+        });
+    let receipt = match receipt {
+        Ok(r) => r,
+        Err(err) => {
+            crate::nodes::ops::audit_install_outcome(
+                store,
+                &id,
+                &caller.me,
+                "node.harness_install_failed",
+                &format!("harness={harness} error={err}"),
+            )
+            .await;
+            return Err(err);
+        }
+    };
     st.node_harnesses.invalidate(&id);
     if id == "local" {
         st.runtimes.invalidate();
     }
+    crate::nodes::ops::audit_install_outcome(
+        store,
+        &id,
+        &caller.me,
+        "node.harness_install",
+        &format!(
+            "harness={harness} state={} op={}",
+            receipt.state.state_name(),
+            receipt.operation
+        ),
+    )
+    .await;
     ::metrics::counter!("steve_hub_harness_installs_total", "outcome" => "accepted").increment(1);
     Ok(Json(InstallNodeHarnessResponse {
         accepted: true,

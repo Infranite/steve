@@ -933,3 +933,43 @@ async fn git_facts_gates_bounded_diff_reads_on_node_capability() {
         3
     );
 }
+
+#[tokio::test]
+async fn harness_login_rpc_respects_feature_gate_and_roundtrips() {
+    use steve_node_api::{FEATURE_HARNESS_LOGIN, HarnessLoginPhase, StartHarnessLogin};
+
+    let fake = FakeNode::new("n1");
+    let w = wire(fake.clone(), 1);
+    let op = OperationId::new("login_op_1").unwrap();
+
+    // Without FEATURE_HARNESS_LOGIN, RemoteNode returns Unsupported without dispatching.
+    let err = w
+        .remote
+        .start_harness_login(StartHarnessLogin {
+            harness: "codex".into(),
+            operation: op.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Unsupported);
+
+    // With FEATURE_HARNESS_LOGIN advertised, start/status/cancel roundtrip over wire.
+    fake.set_features(vec![FEATURE_HARNESS_LOGIN.into()]);
+    let _ = w.remote.probe(true).await.unwrap();
+    let started = w
+        .remote
+        .start_harness_login(StartHarnessLogin {
+            harness: "codex".into(),
+            operation: op.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.phase, HarnessLoginPhase::WaitingUser);
+    assert_eq!(started.user_code.as_deref(), Some("ABCD-1234"));
+
+    let polled = w.remote.harness_login_status(op.clone()).await.unwrap();
+    assert_eq!(polled, started);
+
+    let cancelled = w.remote.cancel_harness_login(op).await.unwrap();
+    assert_eq!(cancelled.phase, HarnessLoginPhase::Cancelled);
+}
