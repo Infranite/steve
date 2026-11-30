@@ -695,6 +695,7 @@ mod tests {
             display: "local workspace".into(),
             path: PathBuf::from(p),
             access: RootAccess::ReadWrite,
+            category: None,
         };
         let roots = [root("/w/code"), root("/w/code/app")];
         let at = within(&roots, Path::new("/w/code/app/src/x")).unwrap();

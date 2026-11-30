@@ -38,6 +38,8 @@ pub struct NewProject {
     pub worktree: bool,
     pub default_bot: Option<String>,
     pub release: Option<Release>,
+    #[serde(default)]
+    pub build_artifact_paths: Vec<String>,
 }
 
 /// Fields of a project that may change; nullable columns use `Some(None)` for "set to null".
@@ -67,6 +69,8 @@ pub struct ProjectPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub release: Option<Option<Release>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_artifact_paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
 }
@@ -108,9 +112,10 @@ impl Projects<'_> {
         self.0.write_conn(|w| {
             let (id, t) = (uid("prj"), now());
             let release = p.release.as_ref().map(to_json).transpose()?;
+            let build_artifact_paths = to_json(&p.build_artifact_paths)?;
             w.c.run(
-                "INSERT INTO projects (id, workspace_id, name, description, device_id, path, kind, worktree, default_bot, release, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, ws, p.name, p.description, p.device_id, p.path, p.kind, p.worktree as i64, p.default_bot, release, t, t],
+                "INSERT INTO projects (id, workspace_id, name, description, device_id, path, kind, worktree, default_bot, release, build_artifact_paths, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, ws, p.name, p.description, p.device_id, p.path, p.kind, p.worktree as i64, p.default_bot, release, build_artifact_paths, t, t],
             )?;
             w.publish(steve_types::DomainEvent::from(
                 steve_types::ConfigEvent::Project {
@@ -132,6 +137,7 @@ impl Projects<'_> {
                 Some(None) => Some(None),
                 Some(Some(r)) => Some(Some(to_json(r)?)),
             };
+            let build_artifact_paths = p.build_artifact_paths.as_ref().map(to_json).transpose()?;
             let mut s = Sets::default();
             s.val("name", p.name.clone())
                 .val("description", p.description.clone())
@@ -141,6 +147,7 @@ impl Projects<'_> {
                 .val("worktree", p.worktree)
                 .null("default_bot", p.default_bot.clone())
                 .null("release", release)
+                .val("build_artifact_paths", build_artifact_paths)
                 .val("archived", p.archived);
             if !s.is_empty() {
                 w.c.run(

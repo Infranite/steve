@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
-  nodeViews, findNode, nodeStatus, offlineReason, statusText, loadPct, memPct, disks, fillTone, agoText, routeOf, routeLabel, ageOf, clientKind, one,
+  nodeViews, findNode, nodeStatus, offlineReason, statusText, loadPct, memPct, diskVolumes, disks, fillTone, agoText, routeOf, routeLabel, ageOf, clientKind, one,
   hostOf, hostLine, linkRoute, rttOf, upgradeCard, manualUpdateCommand, nodeAlerts, UPGRADE_STEPS,
   FILL_WARN, FILL_BAD, CLIENT_STALE_MS, CLIENT_UNUSED_MS, LOCAL_NODE,
 } from "../src/device-model.ts"
@@ -250,4 +250,62 @@ test("manual fallback commands use the installer archive and explicit --release 
   assert.match(linuxCmd, /node stop --home "\$HOME\/\.steve-node"/)
   assert.match(linuxCmd, /node update --home "\$HOME\/\.steve-node" --release/)
   assert.match(linuxCmd, /node start --home "\$HOME\/\.steve-node"/)
+})
+
+test("diskVolumes prefers physical volumes, sorts fullest first, and groups fallback roots by volume", () => {
+  const GIB = 2 ** 30
+  const reported = {
+    at: NOW,
+    roots: [
+      { root: "/home/example/.steve/worktrees/ST-1", display: "ST-1", free: 100 * GIB, total: 1000 * GIB },
+      { root: "/home/example/.steve/worktrees/ST-2", display: "ST-2", free: 100 * GIB, total: 1000 * GIB },
+    ],
+    volumes: [
+      {
+        volume_id: "vol-sys",
+        name: "Macintosh HD",
+        mount_point: "/",
+        free: 400 * GIB,
+        total: 500 * GIB,
+        is_primary: false,
+        locations: [{ kind: "project", count: 2 }],
+      },
+      {
+        volume_id: "vol-data",
+        name: "Data",
+        mount_point: "/mnt/data",
+        free: 100 * GIB,
+        total: 1000 * GIB,
+        is_primary: true,
+        locations: [
+          { kind: "worktrees", path: "/home/example/.steve/worktrees", count: 14, bytes: 195 * GIB },
+          { kind: "scratch", path: "/home/example/.steve/scratch", count: 6, bytes: 215 * GIB, reclaimable_bytes: 180 * GIB },
+        ],
+      },
+    ],
+  }
+  const vols = diskVolumes(reported)
+  assert.deepEqual(vols.map((v) => v.id), ["vol-data", "vol-sys"])
+  assert.equal(vols[0].isPrimary, true)
+  assert.equal(vols[0].free, 100)
+  assert.equal(vols[0].total, 1000)
+  assert.equal(vols[0].locations.length, 2)
+  assert.deepEqual(disks(reported).map((d) => d.name), ["Data", "Macintosh HD"])
+
+  // Legacy Node without `volumes`: repeated roots on the same physical disk collapse into one volume row
+  const legacy = {
+    at: NOW,
+    roots: [
+      { root: "/home/example/.steve/worktrees/ST-1", display: "local workspace", free: 100 * GIB, total: 1000 * GIB, volume_id: "dev-1", mount_point: "/mnt/data", volume_name: "Data", category: "worktrees" },
+      { root: "/home/example/.steve/worktrees/ST-2", display: "local workspace", free: 100 * GIB, total: 1000 * GIB, volume_id: "dev-1", mount_point: "/mnt/data", volume_name: "Data", category: "worktrees" },
+      { root: "/home/example/.steve/scratch/ST-3", display: "scratch", free: 100 * GIB, total: 1000 * GIB, volume_id: "dev-1", mount_point: "/mnt/data", volume_name: "Data", category: "scratch" },
+    ],
+  }
+  const grouped = diskVolumes(legacy)
+  assert.equal(grouped.length, 1)
+  assert.equal(grouped[0].name, "Data")
+  assert.deepEqual(
+    grouped[0].locations.map((l) => [l.kind, l.count]),
+    [["worktrees", 2], ["scratch", 1]],
+  )
 })

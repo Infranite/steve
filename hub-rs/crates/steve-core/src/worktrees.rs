@@ -4,11 +4,11 @@
 //! worktree path and branch under the lock, delegates preparation, inspection, and reclamation to
 //! the Node (`AgentRuntime` / `NodeHousekeeping`), and records the outcome deterministically.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
-use steve_node_api::DiskInspectTarget;
+use steve_node_api::{DiskInspectTarget, ReclaimCacheTarget};
 use steve_work_api::{ITEM_LIFECYCLE, ITEM_LIFECYCLE_V, ItemLifecycle};
 
 use crate::error::Result;
@@ -19,6 +19,9 @@ use crate::{Core, Released, Tx, patch};
 /// Durable idempotent marker key in `settings` (`workspace_id = '*'`) for the one-time backfill
 /// that cleans worktrees left behind by items closed before deterministic post-close cleanup.
 pub const CLOSED_WORKTREE_BACKFILL_KEY: &str = "maintenance.closed_worktree_backfill.v1";
+/// Durable idempotent marker key in `settings` (`workspace_id = '*'`) for the one-time backfill
+/// that reclaims build artifacts left behind by already-closed items while keeping source & deliveries.
+pub const CLOSED_ARTIFACTS_BACKFILL_KEY: &str = "maintenance.closed_artifacts_backfill.v1";
 
 /// Result of one [`Core::backfill_closed_worktrees`] invocation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -29,6 +32,16 @@ pub struct WorktreeBackfillReport {
     pub cleaned: usize,
     pub enqueued: usize,
     pub failed: usize,
+}
+
+/// Result of one [`Core::backfill_closed_artifacts`] invocation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ArtifactBackfillReport {
+    /// Already completed on an earlier boot; no scan ran.
+    pub skipped: bool,
+    pub scanned: usize,
+    pub cleaned_items: usize,
+    pub freed_bytes: u64,
 }
 
 /// Typed outcome of [`Tx::tidy_branch_outcome`].
@@ -154,9 +167,10 @@ impl Core {
                     path: c.cwd.clone(),
                     repo: String::new(),
                     branch: String::new(),
+                    extra_artifact_paths: vec![],
                 })
                 .collect();
-            let inspected = self.inspect_worktrees(targets)?;
+            let inspected = self.inspect_existence(targets, vec![])?;
             let by_item: HashMap<String, (bool, Option<bool>)> = inspected
                 .entries
                 .into_iter()
@@ -296,6 +310,109 @@ impl Core {
         );
         Ok(report)
     }
+
+    /// One-time idempotent backfill that reclaims rebuildable toolchain build artifacts inside
+    /// already-closed items' scratch directories and any kept non-review worktrees while preserving
+    /// source files and `outputs/` deliveries. Leaves the durable marker unset if the colocated
+    /// Node is unavailable so the next startup retries cleanly.
+    pub fn backfill_closed_artifacts(&self) -> Result<ArtifactBackfillReport> {
+        let store = self.store().store();
+        if store
+            .settings()
+            .maintenance_done(CLOSED_ARTIFACTS_BACKFILL_KEY)?
+        {
+            return Ok(ArtifactBackfillReport {
+                skipped: true,
+                ..Default::default()
+            });
+        }
+        if self.node_housekeeping().is_none() {
+            return Err(crate::error::CoreError::NoNodeAvailable(steve_i18n::t!(
+                "core.workspace.node_unconnected_reclaim"
+            )));
+        }
+
+        let (closed_scratch, artifact_targets, scanned) = {
+            let tx = self.tx();
+            let mut closed_scratch = Vec::new();
+            let mut artifact_targets = Vec::new();
+            let mut scanned = 0usize;
+            for ws in tx.db().workspace_ids()? {
+                for item in tx.db().items_all(&ws)? {
+                    if !item.is_closed() {
+                        continue;
+                    }
+                    let sessions = tx.db().sessions_of_item(&item.id)?;
+                    if sessions.iter().any(|s| tx.busy(&s.id)) {
+                        continue;
+                    }
+                    let extra = tx.project_artifact_paths(item.project_id.as_deref())?;
+                    scanned += 1;
+                    closed_scratch.push(ReclaimCacheTarget {
+                        item: item.id.clone(),
+                        path: tx
+                            .cfg()
+                            .scratch
+                            .join(&item.id)
+                            .to_string_lossy()
+                            .into_owned(),
+                        extra_artifact_paths: extra.clone(),
+                    });
+                    if let Some(cwd) = item
+                        .cwd
+                        .as_deref()
+                        .filter(|c| tx.under_root(c) && !tx.is_review_checkout(c))
+                    {
+                        artifact_targets.push(ReclaimCacheTarget {
+                            item: item.id,
+                            path: cwd.to_string(),
+                            extra_artifact_paths: extra,
+                        });
+                    }
+                }
+            }
+            (closed_scratch, artifact_targets, scanned)
+        };
+
+        let resp = if closed_scratch.is_empty() && artifact_targets.is_empty() {
+            None
+        } else {
+            Some(self.run_backfill_reclaim(closed_scratch, artifact_targets)?)
+        };
+        let (cleaned_items, freed_bytes) = if let Some(ref r) = resp {
+            let items: BTreeSet<&str> = r
+                .freed
+                .iter()
+                .filter(|f| f.bytes > 0)
+                .map(|f| f.item.as_str())
+                .collect();
+            let freed: u64 = r.freed.iter().map(|f| f.bytes).sum();
+            (items.len(), freed)
+        } else {
+            (0, 0)
+        };
+
+        if freed_bytes > 0 {
+            metrics::counter!("steve_disk_backfill_freed_bytes_total").increment(freed_bytes);
+        }
+        let report = ArtifactBackfillReport {
+            skipped: false,
+            scanned,
+            cleaned_items,
+            freed_bytes,
+        };
+        let detail = serde_json::to_value(&report)?;
+        store
+            .settings()
+            .mark_maintenance_done(CLOSED_ARTIFACTS_BACKFILL_KEY, &detail)?;
+        tracing::info!(
+            scanned = report.scanned,
+            cleaned_items = report.cleaned_items,
+            freed_bytes = report.freed_bytes,
+            "completed one-time closed artifacts backfill"
+        );
+        Ok(report)
+    }
 }
 
 /// Deterministic item worktree branch name (never queries local git on the Hub).
@@ -328,7 +445,7 @@ fn normalize_lexical(p: &Path) -> PathBuf {
 }
 
 /// Whether `cwd` lies inside `root` (pure lexical check; no local filesystem syscalls on the Hub).
-fn path_under_root(root: &Path, cwd: &Path) -> bool {
+pub(crate) fn path_under_root(root: &Path, cwd: &Path) -> bool {
     if cwd.starts_with(root) && cwd != root {
         return true;
     }

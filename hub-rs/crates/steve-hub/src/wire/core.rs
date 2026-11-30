@@ -1354,9 +1354,26 @@ impl CoreDomain {
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
     }
     pub async fn reclaim_workspaces(&self) -> BResult<Value> {
+        self.reclaim_workspaces_as(steve_core::ReclaimTrigger::Manual, "system")
+            .await
+    }
+    pub async fn reclaim_workspaces_as(
+        &self,
+        trigger: steve_core::ReclaimTrigger,
+        actor: &str,
+    ) -> BResult<Value> {
         let c = self.core.clone();
-        let r = blocking(move || c.reclaim_workspaces()).await?;
+        let actor = actor.to_string();
+        let r = blocking(move || c.reclaim_workspaces_as(trigger, &actor, None, true)).await?;
         serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
+    }
+    pub async fn reclaim_item_artifacts(&self, id: &str, actor: &str) -> BResult<Value> {
+        let (c, id, actor) = (self.core.clone(), id.to_string(), actor.to_string());
+        let r = blocking(move || c.reclaim_item_artifacts(&id, &actor)).await?;
+        serde_json::to_value(r).map_err(|e| BackendError::msg(e.to_string()))
+    }
+    pub fn item_disk_usage(&self, id: &str) -> Option<steve_core::ItemDiskUsage> {
+        self.core.item_disk_usage(id)
     }
     pub async fn route(&self, ws: &str, text: &str) -> BResult<Option<Route>> {
         self.route_for_team(ws, text, None).await
@@ -1476,6 +1493,10 @@ impl CoreDomain {
     pub async fn backfill_closed_worktrees(&self) -> BResult<steve_core::WorktreeBackfillReport> {
         let c = self.core.clone();
         blocking(move || c.backfill_closed_worktrees()).await
+    }
+    pub async fn backfill_closed_artifacts(&self) -> BResult<steve_core::ArtifactBackfillReport> {
+        let c = self.core.clone();
+        blocking(move || c.backfill_closed_artifacts()).await
     }
     pub async fn lifecycle_tick(&self) -> BResult<usize> {
         let c = self.core.clone();

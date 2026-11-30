@@ -383,6 +383,8 @@ fn under_pressure_idle_open_items_give_back_their_caches_oldest_first() {
             floor: 0,
             low: u64::MAX,
             idle_ms: 3_600_000,
+            alert_bytes: Some(0),
+            item_warn_bytes: u64::MAX,
         }
     });
     let (r, p) = project(&k);
@@ -524,6 +526,8 @@ fn pressure(low: u64) -> Kit {
             floor: 0,
             low,
             idle_ms: i64::MAX,
+            alert_bytes: Some(0),
+            item_warn_bytes: u64::MAX,
         }
     })
 }
@@ -552,12 +556,25 @@ fn under_pressure_an_ended_scratch_item_gives_back_only_its_marked_caches() {
 }
 
 #[test]
-fn without_pressure_scratch_caches_stay() {
+fn without_pressure_closed_scratch_reclaims_artifacts_while_open_keeps_caches() {
     let k = pressure(0);
-    let (ended, dir) = scratch_item(&k, "done");
+    let (ended, ended_dir) = scratch_item(&k, "done");
+    let (open, open_dir) = scratch_item(&k, "run");
+    fs::create_dir_all(ended_dir.join("outputs")).unwrap();
+    fs::write(ended_dir.join("outputs/deliverable.txt"), "ok\n").unwrap();
     let res = k.core.reclaim_workspaces().unwrap();
-    assert_eq!(freed_of(&res, &ended), 0, "{res:?}");
-    assert!(dir.join("target/debug/big").exists() && dir.join("node_modules/x/index.js").exists());
+    if process_dirs().is_some() {
+        assert!(freed_of(&res, &ended) >= 2 << 20, "{res:?}");
+        assert!(!ended_dir.join("target").exists() && !ended_dir.join("node_modules").exists());
+    }
+    assert!(ended_dir.join("report.md").exists());
+    assert!(ended_dir.join("outputs/deliverable.txt").exists());
+    assert!(ended_dir.join("build/out.bin").exists());
+    assert_eq!(freed_of(&res, &open), 0, "{res:?}");
+    assert!(
+        open_dir.join("target/debug/big").exists()
+            && open_dir.join("node_modules/x/index.js").exists()
+    );
 }
 
 #[test]
@@ -623,5 +640,314 @@ fn shared_disposable_predicate_preserves_reclaimer_depth_and_never_follows_links
     assert!(
         !found.contains(&nested_output),
         "only the workspace root's build namespace is reclaimed"
+    );
+}
+
+#[test]
+fn disk_report_populates_volumes_and_caches_item_disk_usage_with_warn_threshold() {
+    let k = Kit::with(|c| {
+        c.disk = DiskPolicy {
+            floor: 0,
+            low: 0,
+            idle_ms: i64::MAX,
+            alert_bytes: Some(0),
+            item_warn_bytes: 512 * 1024,
+        };
+    });
+    steve_store::testkit::hub::mutations::seed_users(k.db().store()).unwrap();
+    let (id, dir) = scratch_item(&k, "run");
+    fs::create_dir_all(dir.join("outputs")).unwrap();
+    fs::write(dir.join("outputs/summary.md"), "summary\n").unwrap();
+
+    let rep = k.core.disk_report().unwrap();
+    assert!(!rep.volumes.is_empty(), "volume grouping populated");
+    assert!(rep.alert_threshold == Some(0));
+    let usage = k.core.item_disk_usage(&id).unwrap();
+    assert!(usage.exceeds_warn, "{usage:?}");
+    assert_eq!(usage.warn_bytes, 512 * 1024);
+    assert!(usage.bytes >= 2 << 20, "{usage:?}");
+    assert!(usage.caches.iter().any(|c| c == "target"), "{usage:?}");
+
+    let rec = k.core.reclaim_item_artifacts(&id, "u").unwrap();
+    assert!(rec.freed_bytes() >= 2 << 20, "{rec:?}");
+    assert!(!dir.join("target").exists());
+    assert!(dir.join("report.md").exists());
+    assert!(dir.join("outputs/summary.md").exists());
+
+    let updated = k.core.item_disk_usage(&id).unwrap();
+    assert_eq!(updated.cache_bytes, 0);
+    let audits = k
+        .db()
+        .store()
+        .audit_page(crate::repo::WS, "u", None, 20)
+        .unwrap()
+        .entries;
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.action == "disk.reclaim" && a.detail["trigger"] == "item_action"),
+        "{audits:?}"
+    );
+}
+
+#[test]
+fn disk_low_alert_opens_updates_handles_error_reclaims_defers_and_expires() {
+    let k = Kit::with(|c| {
+        c.disk = DiskPolicy {
+            floor: 0,
+            low: 0,
+            idle_ms: i64::MAX,
+            alert_bytes: Some(u64::MAX),
+            item_warn_bytes: u64::MAX,
+        };
+    });
+    steve_store::testkit::hub::mutations::seed_users(k.db().store()).unwrap();
+    let owner = steve_modules::Caller {
+        ws: crate::repo::WS.into(),
+        me: "u".into(),
+    };
+    let (id1, dir1) = scratch_item(&k, "run");
+    fs::create_dir_all(dir1.join("outputs")).unwrap();
+    fs::write(dir1.join("outputs/keep.txt"), "keep\n").unwrap();
+
+    let _rep = k.core.disk_report().unwrap();
+    let open1 = k.db().store().decisions().open(crate::repo::WS).unwrap();
+    let disk_cards: Vec<_> = open1
+        .into_iter()
+        .filter(|d| d.subject_type == steve_types::DISK_LOW)
+        .collect();
+    assert_eq!(disk_cards.len(), 1, "one low-disk card opens");
+    let card = &disk_cards[0];
+    assert_eq!(card.options, vec!["reclaim_all", "later"]);
+    match card.question_template.as_ref() {
+        Some(steve_types::DecisionPrompt::DiskLow { items, .. }) => {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].item_id, steve_types::ItemId::from(id1.as_str()));
+        }
+        other => panic!("unexpected template: {other:?}"),
+    }
+
+    // Adding a second item updates the open card in place without creating duplicates.
+    let (id2, dir2) = scratch_item(&k, "run");
+    let _rep2 = k.core.disk_report().unwrap();
+    let open2 = k.db().store().decisions().open(crate::repo::WS).unwrap();
+    let disk_cards2: Vec<_> = open2
+        .into_iter()
+        .filter(|d| d.subject_type == steve_types::DISK_LOW)
+        .collect();
+    assert_eq!(disk_cards2.len(), 1);
+    assert_eq!(disk_cards2[0].id, card.id);
+    match disk_cards2[0].question_template.as_ref() {
+        Some(steve_types::DecisionPrompt::DiskLow { items, .. }) => {
+            assert_eq!(items.len(), 2);
+            let ids: Vec<&str> = items.iter().map(|i| i.item_id.as_str()).collect();
+            assert!(ids.contains(&id1.as_str()) && ids.contains(&id2.as_str()));
+        }
+        other => panic!("unexpected updated template: {other:?}"),
+    }
+
+    // Non-owner members must be rejected (403) before settling DISK_LOW.
+    let member_err = k
+        .core
+        .decision_command(
+            &steve_modules::Caller {
+                ws: crate::repo::WS.into(),
+                me: "member".into(),
+            },
+            &disk_cards2[0].id,
+            Some(disk_cards2[0].revision),
+            crate::DecisionCommand::Resolve {
+                choice: "reclaim_all".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        member_err,
+        crate::error::CoreError::Status(403, _)
+    ));
+
+    // If the colocated Node is unavailable, "reclaim_all" surfaces an error and leaves the card open.
+    let no_node = crate::Core::new(
+        k.db().clone(),
+        k.rt.clone(),
+        k.gw.clone(),
+        k.core.config().clone(),
+    );
+    let err = no_node
+        .decision_command(
+            &owner,
+            &disk_cards2[0].id,
+            Some(disk_cards2[0].revision),
+            crate::DecisionCommand::Resolve {
+                choice: "reclaim_all".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, crate::error::CoreError::NoNodeAvailable(_)));
+    assert_eq!(
+        k.db().decision(&disk_cards2[0].id).unwrap().unwrap().status,
+        steve_types::DecisionStatus::Open
+    );
+
+    // Resolving via "reclaim_all" cleans caches, preserves source/outputs, records audit, and settles card.
+    let settled = k
+        .core
+        .decision_command(
+            &owner,
+            &disk_cards2[0].id,
+            Some(disk_cards2[0].revision),
+            crate::DecisionCommand::Resolve {
+                choice: "reclaim_all".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(settled.status, steve_types::DecisionStatus::Resolved);
+    assert!(!dir1.join("target").exists() && !dir2.join("target").exists());
+    assert!(dir1.join("report.md").exists() && dir1.join("outputs/keep.txt").exists());
+    let audits = k
+        .db()
+        .store()
+        .audit_page(crate::repo::WS, "u", None, 20)
+        .unwrap()
+        .entries;
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.action == "disk.reclaim" && a.detail["trigger"] == "alert_card"),
+        "{audits:?}"
+    );
+
+    // Selecting "later" defers re-opening during cooldown.
+    let (_id3, dir3) = scratch_item(&k, "run");
+    let _ = k.core.disk_report().unwrap();
+    let deferred_card = k
+        .db()
+        .store()
+        .decisions()
+        .open(crate::repo::WS)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == steve_types::DISK_LOW)
+        .unwrap();
+    k.core
+        .decision_command(
+            &owner,
+            &deferred_card.id,
+            Some(deferred_card.revision),
+            crate::DecisionCommand::Resolve {
+                choice: "later".into(),
+                text: String::new(),
+            },
+        )
+        .unwrap();
+    let _ = k.core.disk_report().unwrap();
+    assert!(
+        k.db()
+            .store()
+            .decisions()
+            .open(crate::repo::WS)
+            .unwrap()
+            .into_iter()
+            .all(|d| d.subject_type != steve_types::DISK_LOW),
+        "later deferral suppresses immediate re-alerting during cooldown"
+    );
+    assert!(dir3.join("target").exists());
+}
+
+#[test]
+fn disk_low_alert_auto_expires_when_pressure_drops() {
+    let k = Kit::with(|c| {
+        c.disk = DiskPolicy {
+            floor: 0,
+            low: 0,
+            idle_ms: i64::MAX,
+            alert_bytes: Some(u64::MAX),
+            item_warn_bytes: u64::MAX,
+        };
+    });
+    let (_id, _dir) = scratch_item(&k, "run");
+    let mut rep = k.core.disk_report().unwrap();
+    assert!(
+        k.db()
+            .store()
+            .decisions()
+            .open(crate::repo::WS)
+            .unwrap()
+            .iter()
+            .any(|d| d.subject_type == steve_types::DISK_LOW)
+    );
+
+    rep.alert_threshold = Some(0);
+    k.core.sync_disk_alert_from_report(&rep).unwrap();
+    assert!(
+        k.db()
+            .store()
+            .decisions()
+            .open(crate::repo::WS)
+            .unwrap()
+            .iter()
+            .all(|d| d.subject_type != steve_types::DISK_LOW)
+    );
+}
+
+#[test]
+fn item_close_reclaims_scratch_artifacts_without_worktree_and_preserves_review_checkout() {
+    let k = Kit::new();
+    steve_store::testkit::hub::mutations::seed_users(k.db().store()).unwrap();
+    let (sc_id, sc_dir) = scratch_item(&k, "done");
+    fs::create_dir_all(sc_dir.join("outputs")).unwrap();
+    fs::write(sc_dir.join("outputs/final.md"), "final\n").unwrap();
+    let outcome = k.core.tx().tidy_branch_outcome(&sc_id).unwrap();
+    assert_eq!(outcome, crate::worktrees::TidyOutcome::Cleaned);
+    assert!(!sc_dir.join("target").exists());
+    assert!(sc_dir.join("report.md").exists());
+    assert!(sc_dir.join("outputs/final.md").exists());
+
+    // Review item sharing `.review/<hash>/checkout` must keep the shared checkout & target intact on close.
+    let review_id = k.item("done", "收尾", None);
+    let shared_co = k
+        .core
+        .config()
+        .worktrees
+        .join(steve_node_api::REVIEW_WORKTREES_SUBDIR)
+        .join("abc123")
+        .join("checkout");
+    fs::create_dir_all(shared_co.join(".git")).unwrap();
+    fs::create_dir_all(shared_co.join("target/debug")).unwrap();
+    fs::write(shared_co.join("target/debug/shared.bin"), vec![1u8; 4096]).unwrap();
+    let review_sc = k.core.config().scratch.join(&review_id);
+    fs::create_dir_all(review_sc.join("target/debug")).unwrap();
+    fs::write(review_sc.join("target/debug/sc.bin"), vec![2u8; 4096]).unwrap();
+    k.db()
+        .item_patch(
+            &review_id,
+            patch![cwd: shared_co.to_string_lossy().to_string()],
+        )
+        .unwrap();
+
+    let review_outcome = k.core.tx().tidy_branch_outcome(&review_id).unwrap();
+    assert_eq!(review_outcome, crate::worktrees::TidyOutcome::Cleaned);
+    assert!(
+        shared_co.join("target/debug/shared.bin").exists(),
+        "shared review build stays"
+    );
+    assert!(
+        !review_sc.join("target").exists(),
+        "review item's scratch build cleaned"
+    );
+    let audits = k
+        .db()
+        .store()
+        .audit_page(crate::repo::WS, "u", None, 20)
+        .unwrap()
+        .entries;
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.action == "disk.reclaim" && a.detail["trigger"] == "item_close"),
+        "{audits:?}"
     );
 }

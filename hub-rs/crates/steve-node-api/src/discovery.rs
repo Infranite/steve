@@ -342,6 +342,9 @@ pub struct NodeVitals {
     pub mem_available: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<RootVitals>,
+    /// Physical volumes with deduplicated capacity and aggregated location occupancy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<crate::VolumeVitals>,
     /// Sessions this Node is running now.
     #[serde(default)]
     pub sessions: u32,
@@ -452,6 +455,14 @@ pub struct RootVitals {
     pub total: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inodes_free: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_point: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<crate::RootCategory>,
 }
 
 impl Capabilities {

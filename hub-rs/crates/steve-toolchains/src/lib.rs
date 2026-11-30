@@ -44,11 +44,23 @@ pub struct Dir {
     /// Where it stays, relative to the project, when it cannot be moved.
     #[serde(default)]
     pub in_tree: Option<String>,
+    /// Default in-tree build output directory name when [`Self::env`] is not overridden (for
+    /// instance Cargo's `target` when `CARGO_TARGET_DIR` is unset).
+    #[serde(default)]
+    pub default_in_tree: Option<String>,
     #[serde(default)]
     pub concurrent_safe: bool,
     /// Only a cache: the whole directory may be given back when the disk is low.
     #[serde(default)]
     pub disposable: bool,
+    /// Rebuildable build output or dependency directory safe to reclaim on item close or disk
+    /// pressure (driven by toolchain data rather than hardcoded paths).
+    #[serde(default)]
+    pub reclaimable: bool,
+    /// Generic directory name (such as `build` or `bin`) that outside a git repository should only
+    /// be treated as a build output if its toolchain marker file exists in the parent directory.
+    #[serde(default)]
+    pub requires_marker: bool,
     /// Kept in the merge queue's staging from one batch to the next (warm build output). `None`:
     /// the default, kept when it is an item's or seeded one.
     #[serde(default)]
@@ -259,6 +271,49 @@ impl Toolchains {
         v.sort();
         v.dedup();
         v
+    }
+
+    /// All rebuildable build output and dependency directory names across the toolchain definitions
+    /// (`disposable` or `reclaimable`, using `in_tree` or `default_in_tree`).
+    pub fn reclaimable_names(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = self
+            .0
+            .iter()
+            .flat_map(|t| {
+                t.dirs
+                    .iter()
+                    .filter(|d| d.disposable || d.reclaimable)
+                    .filter_map(|d| d.in_tree.as_deref().or(d.default_in_tree.as_deref()))
+            })
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// Whether a directory named `dir_name` inside `parent_entries` qualifies as a reclaimable
+    /// build output directory outside git ignore rules, using only toolchain definitions.
+    /// Generic names flagged `requires_marker = true` require at least one matching toolchain
+    /// `detect` marker among `parent_entries`.
+    pub fn is_non_git_reclaimable(&self, dir_name: &str, parent_entries: &[&str]) -> bool {
+        self.0.iter().any(|tc| {
+            let dir_match = tc.dirs.iter().find(|d| {
+                (d.disposable || d.reclaimable)
+                    && d.in_tree
+                        .as_deref()
+                        .or(d.default_in_tree.as_deref())
+                        .is_some_and(|n| n == dir_name)
+            });
+            let Some(dir) = dir_match else {
+                return false;
+            };
+            if dir.disposable || !dir.requires_marker {
+                return true;
+            }
+            tc.detect
+                .iter()
+                .any(|pat| parent_entries.iter().any(|entry| matches(pat, entry)))
+        })
     }
 }
 
@@ -661,6 +716,48 @@ mod tests {
         ] {
             assert!(!taken.iter().any(|k| k == home), "{home}");
         }
+    }
+
+    #[test]
+    fn reclaimable_names_include_toolchain_build_outputs_and_gate_generic_dirs() {
+        let t = Toolchains::builtin();
+        let names = t.reclaimable_names();
+        for expected in [
+            ".build",
+            ".dart_tool",
+            ".gradle",
+            ".next",
+            ".venv",
+            "Pods",
+            "_build",
+            "bin",
+            "build",
+            "deps",
+            "node_modules",
+            "obj",
+            "target",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "expected {expected} in reclaimable_names: {names:?}"
+            );
+        }
+        let at = Places {
+            item: "/w/ST-1/.steve/build".into(),
+            person: "/n/cache/ws/u1".into(),
+        };
+        let cargo = t.get("cargo").unwrap();
+        for entry in cargo.directory_plan(Path::new("/w"), &at) {
+            assert!(entry.path.is_ok(), "unexpected error: {:?}", entry.path);
+        }
+        assert!(t.is_non_git_reclaimable("target", &[]));
+        assert!(t.is_non_git_reclaimable("node_modules", &[]));
+        assert!(t.is_non_git_reclaimable(".venv", &[]));
+        assert!(!t.is_non_git_reclaimable("build", &["README.md"]));
+        assert!(t.is_non_git_reclaimable("build", &["CMakeLists.txt"]));
+        assert!(t.is_non_git_reclaimable("build", &["build.gradle.kts"]));
+        assert!(!t.is_non_git_reclaimable("bin", &["notes.md"]));
+        assert!(t.is_non_git_reclaimable("bin", &["app.csproj"]));
     }
 
     #[test]

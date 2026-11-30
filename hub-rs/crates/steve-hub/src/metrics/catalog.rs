@@ -77,6 +77,26 @@ pub(super) fn describe() {
         Count,
         "Items processed by the one-time closed-worktree backfill maintenance pass. Label: result (cleaned, enqueued, failed)."
     );
+    describe_counter!(
+        "steve_disk_backfill_freed_bytes_total",
+        Bytes,
+        "Bytes of closed-item build artifacts freed by the one-time closed-artifacts backfill maintenance pass."
+    );
+    describe_histogram!(
+        "steve_node_disk_inspect_duration_seconds",
+        Seconds,
+        "Duration of a Node workspace disk inspection pass. Label: mode (full, branch_only, existence_only)."
+    );
+    describe_counter!(
+        "steve_node_disk_cache_requests_total",
+        Count,
+        "Incremental Node disk size cache lookups. Label: result (hit, miss)."
+    );
+    describe_counter!(
+        "steve_node_disk_reclaim_bytes_total",
+        Bytes,
+        "Bytes of rebuildable build artifacts and trash reclaimed by the Node."
+    );
     describe_histogram!(
         "steve_bot_selection_seconds",
         Seconds,

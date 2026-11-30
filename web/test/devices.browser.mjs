@@ -19,7 +19,20 @@ const remote = { node_id: "fixture-remote", name: "Remote laptop", fingerprint: 
   upgrade: { build: { version: "0.2.112", commit: "abc", target: "x" }, policy: "notify", own_policy: null, can: false, reason: "current", latest: null } }
 const sample = {
   at: Date.now() - 20_000, sampled_at: Date.now() - 20_000, cpus: 12, load: [6, 5, 4], mem_total: 36 * 2 ** 30, mem_available: 18 * 2 ** 30, rtt_ms: 38,
-  roots: [], sessions: 1,
+  roots: [],
+  volumes: [{
+    volume_id: "disk3s5",
+    name: "Macintosh Data",
+    mount_point: "/mnt/data",
+    free: 100 * 2 ** 30,
+    total: 1858 * 2 ** 30,
+    is_primary: true,
+    locations: [
+      { kind: "worktrees", path: "~/.steve/worktrees", count: 14, bytes: 195 * 2 ** 30 },
+      { kind: "scratch", path: "~/.steve/scratch", count: 6, bytes: 215 * 2 ** 30, reclaimable_bytes: 180 * 2 ** 30 },
+    ],
+  }],
+  sessions: 1,
   network: { rx_bytes_per_second: 1e6, tx_bytes_per_second: 64_000 },
   process: { cpu_seconds: 4, resident_bytes: 67_108_864, disk_written_bytes: 10_485_760 },
   adapter_disk_written_bytes: 52_428_800,
@@ -133,9 +146,15 @@ try {
   await fileAccess.locator("[data-node-file-access-recheck]").click()
   await detail.locator('[data-node-file-access="granted"] [data-file-access-location="documents"]').getByText("已确认可访问", { exact: true }).waitFor()
   assert.deepEqual(writes, ["POST /api/nodes/fixture-remote/file-access"])
-  // Work & Resources tab holds 24h trends, disk writes, cost, per-session resource table & capacity limit
+  // Work & Resources tab holds 24h trends, disk writes, cost, per-session resource table, capacity limit, & volume-grouped disks
   await detail.locator('[data-node-tab="work"]').click()
   await detail.locator("[data-node-trends]").waitFor()
+  assert.equal(await detail.locator("[data-resource-disks] [data-disk-volume]").count(), 1, "multiple locations on the same physical volume collapse into one volume row")
+  const volRow = detail.locator('[data-disk-volume="disk3s5"]')
+  await volRow.getByText("Macintosh Data", { exact: true }).waitFor()
+  await volRow.locator("[data-volume-locations] summary").click()
+  await volRow.locator('[data-volume-location="worktrees"]').getByText(/事项工作树 14 个.*共 195 GB/).waitFor()
+  await volRow.locator('[data-volume-location="scratch"]').getByText(/临时目录 6 个.*可回收 180 GB/).waitFor()
   assert.match((await detail.locator('[data-resource="disk-written"]').innerText()).replace(/\s+/g, " "), /60 MB.*进程 10 MB · 活跃会话 50 MB/)
   assert.match((await detail.locator('[data-resource="cost"]').innerText()).replace(/\s+/g, " "), /\$42\.50.*今日 \$6\.25/)
   const svRow = detail.locator('[data-node-session-vitals] [data-node-session-vital="ses_demo"]')

@@ -119,6 +119,7 @@ fn local_config(root: &Path, node: &NodeId) -> (NodeConfig, PathBuf) {
                 path: root.join("work"),
                 display: "~/work".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 4,

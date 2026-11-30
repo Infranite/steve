@@ -418,6 +418,21 @@ impl WfBudgetScope {
     }
 }
 
+/// Per-item reclaimable build artifacts summarized on [`DecisionPrompt::DiskLow`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DiskReclaimCandidate {
+    pub item_id: ItemId,
+    pub title: String,
+    pub phase: String,
+    /// `"worktree"`, `"scratch"`, or `"both"`.
+    pub location: String,
+    pub reclaimable_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub paths: Vec<String>,
+}
+
 /// Machine-authored prompts carry their arguments separately from the UI text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -467,6 +482,15 @@ pub enum DecisionPrompt {
         reason: String,
     },
     WorkflowSingleSessionOverride,
+    DiskLow {
+        volume: String,
+        mount_point: String,
+        free_bytes: u64,
+        total_bytes: u64,
+        threshold_bytes: u64,
+        reclaimable_total_bytes: u64,
+        items: Vec<DiskReclaimCandidate>,
+    },
 }
 
 /// The current state of a decision. An answer receipt survives reopening.

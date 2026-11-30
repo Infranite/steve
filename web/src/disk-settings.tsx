@@ -53,6 +53,20 @@ export function WorkspaceDisk() {
         <Row title={t("shell:disk.disk")} sub={<span data-disk-pressure={r.pressure ?? "unknown"}>{pressureText(r)}</span>}>
           {used !== null && <Progress value={used} aria-label={t("shell:disk.used")} className={cn("w-16 sm:w-24 [&_[data-slot=progress-track]]:h-1.5", r.pressure === "floor" ? "[&_[data-slot=progress-indicator]]:bg-destructive" : "[&_[data-slot=progress-indicator]]:bg-foreground/60", "[&_[data-slot=progress-indicator]]:transition-[width] [&_[data-slot=progress-indicator]]:duration-260 [&_[data-slot=progress-indicator]]:ease-(--ease-out)")} />}
         </Row>
+        {(r.volume_name || r.mount_point || r.alert_threshold != null || (r.volumes?.length ?? 0) > 0) && (
+          <Row
+            title={t("shell:disk.volumeSummaryTitle")}
+            sub={[
+              r.volume_name || r.mount_point ? `${r.volume_name ?? r.mount_point}${r.mount_point && r.volume_name && r.mount_point !== r.volume_name ? ` (${r.mount_point})` : ""}` : "",
+              r.alert_threshold != null ? t("shell:disk.alertThreshold", { bytes: bytes(r.alert_threshold) }) : "",
+              (r.volumes?.length ?? 0) > 1 ? t("shell:disk.volumeCount", { count: r.volumes!.length }) : "",
+            ].filter(Boolean).join(t("shell:list.sep"))}
+          >
+            <a href="#/devices/nodes/local" className="type-footnote text-muted-foreground hover:text-foreground hover:underline">
+              {t("shell:disk.openDevices")}
+            </a>
+          </Row>
+        )}
         <Row title={t("shell:disk.worktrees")} sub={d.reclaimable > 0 ? t("shell:disk.worktreesSubNext", { count: d.rows.length, cache: bytes(d.cache), next: bytes(d.reclaimable) }) : t("shell:disk.worktreesSub", { count: d.rows.length, cache: bytes(d.cache) })}>
           <span className="type-callout tabular-nums text-muted-foreground" data-disk-total>{bytes(d.total)}</span>
         </Row>
@@ -65,7 +79,10 @@ export function WorkspaceDisk() {
       </Panel>
       {d.rows.length > 0 && <Panel>{d.rows.map((e) => entryRow(e, false))}</Panel>}
       {sc && sc.rows.length > 0 && <div data-disk-scratch-list><Panel>{sc.rows.map((e) => entryRow(e, true))}</Panel></div>}
-      <Note className="mt-0">{t("shell:disk.policy")}{sc && sc.rows.length > 0 && t("shell:disk.scratchPolicy")}{d.gone > 0 && t("shell:disk.gone", { count: d.gone })}{t("shell:disk.git", { git: r.git ?? t("shell:disk.gitMissing") })}</Note>
+      <Note className="mt-0">
+        {t("shell:disk.policy")}{sc && sc.rows.length > 0 && t("shell:disk.scratchPolicy")}{d.gone > 0 && t("shell:disk.gone", { count: d.gone })}{t("shell:disk.git", { git: r.git ?? t("shell:disk.gitMissing") })}{" "}
+        <a href="#/settings/audit" className="underline underline-offset-2 hover:text-foreground">{t("shell:disk.openAudit")}</a>
+      </Note>
     </div>}
   </Section>
 }

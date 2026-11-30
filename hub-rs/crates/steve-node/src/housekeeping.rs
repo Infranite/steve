@@ -5,24 +5,28 @@
 //! followed by background-safe deletion. The Hub supplies item state and disk thresholds; all
 //! filesystem inspection, process detection, and git worktree operations stay on the Node.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use steve_node_api::*;
 use steve_runtime::process::{BoundedOptions, BoundedStdin, CommandError, run_bounded};
-use steve_toolchains::ITEM_BUILD_DIR;
+use steve_toolchains::{ITEM_BUILD_DIR, Toolchains};
 
+use crate::disk_cache::{
+    ARTIFACT_SCAN_DEPTH, adjust_after_reclaim, invalidate_path, measure_dir_cached,
+    measure_workspace_cached, record_scratch_volume, record_worktree_volume,
+};
 use crate::space;
-use crate::workspace::common_git_dir;
+use crate::workspace::{REVIEW_WORKTREES_SUBDIR, common_git_dir};
 
 /// Where removed caches wait to be deleted, inside the worktrees directory (same volume: a rename).
 const TRASH: &str = ".trash";
-/// How deep caches are looked for (`hub-rs/target`, `web/node_modules`).
-const CACHE_DEPTH: usize = 4;
+/// Reserved directory name for deliverables that must never be touched during artifact reclaim.
+const OUTPUTS_DIR: &str = "outputs";
 /// How long listing processes may take before treating them as unknown.
 #[cfg(not(target_os = "linux"))]
 const PS_DEADLINE: Duration = Duration::from_secs(10);
@@ -42,68 +46,194 @@ pub const REASON_UNMERGED: &str = "unmerged";
 pub const REASON_REMOVE_FAILED: &str = "remove_failed";
 pub const REASON_UNKNOWN_STATE: &str = "unknown_state";
 
-fn cache_names() -> &'static [String] {
+fn toolchains() -> &'static Toolchains {
+    static DEFS: OnceLock<Toolchains> = OnceLock::new();
+    DEFS.get_or_init(Toolchains::builtin)
+}
+
+fn reclaimable_names() -> &'static [String] {
     static NAMES: OnceLock<Vec<String>> = OnceLock::new();
     NAMES.get_or_init(|| {
-        steve_toolchains::Toolchains::builtin()
-            .disposable_names()
+        toolchains()
+            .reclaimable_names()
             .into_iter()
             .map(String::from)
             .collect()
     })
 }
 
-fn is_disposable_dir(dir: &Path, workspace_root: &Path) -> bool {
-    fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
-        && (dir
-            .parent()
-            .is_some_and(|p| p == workspace_root.join(ITEM_BUILD_DIR))
-            || cache_names()
-                .iter()
-                .any(|n| dir.file_name().is_some_and(|name| name == n.as_str()))
-            || dir.join("CACHEDIR.TAG").is_file())
+fn has_cachedir_tag(dir: &Path) -> bool {
+    dir.join("CACHEDIR.TAG").is_file()
 }
 
-fn marked_caches(wt: &Path) -> Vec<PathBuf> {
-    let mut found = vec![];
-    let mut todo = vec![(wt.to_path_buf(), 0)];
+fn enclosing_git_root(dir: &Path, workspace_root: &Path) -> Option<PathBuf> {
+    let mut cur = dir.parent();
+    while let Some(c) = cur {
+        if c.join(".git").exists() {
+            return Some(c.to_path_buf());
+        }
+        if c == workspace_root {
+            break;
+        }
+        cur = c.parent();
+    }
+    None
+}
+
+fn is_reclaimable_candidate(
+    dir: &Path,
+    workspace_root: &Path,
+    item_build_dir: &Path,
+    sibling_names: &[String],
+) -> bool {
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    if dir == item_build_dir {
+        return false;
+    }
+    if dir.parent() == Some(item_build_dir) {
+        return true;
+    }
+    let marked = has_cachedir_tag(dir);
+    let name = dir.file_name().and_then(|n| n.to_str());
+    let known = name.is_some_and(|n| reclaimable_names().iter().any(|k| k == n));
+    if !marked && !known {
+        return false;
+    }
+    if let Some(git_root) = enclosing_git_root(dir, workspace_root) {
+        rebuildable(&git_root, dir)
+    } else if marked {
+        true
+    } else {
+        let refs: Vec<&str> = sibling_names.iter().map(String::as_str).collect();
+        name.is_some_and(|n| toolchains().is_non_git_reclaimable(n, &refs))
+    }
+}
+
+fn resolve_extra_artifact_paths(workspace_root: &Path, extra_paths: &[String]) -> Vec<PathBuf> {
+    let Ok(base) = workspace_root.canonicalize() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for raw in extra_paths {
+        let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rel = Path::new(trimmed);
+        if rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+            continue;
+        }
+        if matches!(
+            rel.components().next(),
+            Some(Component::Normal(first))
+                if first == std::ffi::OsStr::new(".git")
+                    || first == std::ffi::OsStr::new(OUTPUTS_DIR)
+        ) {
+            continue;
+        }
+        let candidate = base.join(rel);
+        let Ok(real) = candidate.canonicalize() else {
+            continue;
+        };
+        if real != base && real.starts_with(&base) && real.is_dir() {
+            // Preserve mapping under `workspace_root` when symlink-normalized bases differ (e.g. /var vs /private/var).
+            out.push(workspace_root.join(rel));
+        }
+    }
+    out
+}
+
+/// Discovers reclaimable build artifact directories inside `workspace_root` using `steve-toolchains`
+/// definitions, `CACHEDIR.TAG`, `.steve/build/<tool>`, and optional project-configured `extra_paths`.
+/// Never descends into `.git`, `.review`, `.trash`, or `outputs`.
+pub fn reclaimable_dirs(workspace_root: &Path, extra_paths: &[String]) -> Vec<PathBuf> {
+    let item_build_dir = workspace_root.join(ITEM_BUILD_DIR);
+    let mut found = BTreeSet::new();
+    for p in resolve_extra_artifact_paths(workspace_root, extra_paths) {
+        found.insert(p);
+    }
+
+    let mut todo = vec![(workspace_root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = todo.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
+        let mut child_dirs = Vec::new();
+        let mut all_names = Vec::new();
         for e in rd.flatten() {
-            if !e.file_type().is_ok_and(|t| t.is_dir()) || e.file_name() == ".git" {
-                continue;
+            let name = e.file_name();
+            let name_str = name.to_string_lossy().into_owned();
+            all_names.push(name_str.clone());
+            if e.file_type().is_ok_and(|t| t.is_dir())
+                && name_str != ".git"
+                && name_str != TRASH
+                && name_str != REVIEW_WORKTREES_SUBDIR
+                && !(depth == 0 && name_str == OUTPUTS_DIR)
+            {
+                child_dirs.push(e.path());
             }
-            let p = e.path();
-            if is_disposable_dir(&p, wt) {
-                found.push(p);
-            } else if depth + 1 < CACHE_DEPTH {
+        }
+        for p in child_dirs {
+            if is_reclaimable_candidate(&p, workspace_root, &item_build_dir, &all_names) {
+                found.insert(p);
+            } else if depth + 1 < ARTIFACT_SCAN_DEPTH {
                 todo.push((p, depth + 1));
             }
         }
     }
-    found.sort();
-    found
+
+    // Keep only outermost paths when nested directories are both matched.
+    let mut result: Vec<PathBuf> = Vec::with_capacity(found.len());
+    for p in found {
+        if !result.iter().any(|parent| p.starts_with(parent)) {
+            result.push(p);
+        }
+    }
+    result
 }
 
-fn rebuildable(wt: &Path, dir: &Path) -> bool {
-    let Ok(rel) = dir.strip_prefix(wt) else {
+fn rebuildable(git_root: &Path, dir: &Path) -> bool {
+    let Ok(rel) = dir.strip_prefix(git_root) else {
         return false;
     };
     let rel = rel.to_string_lossy();
-    git_test(wt, &["check-ignore", "-q", &format!("{rel}/")]).unwrap_or(false)
-        && git_read(wt, &["ls-files", "--", &rel]).is_ok_and(|o| o.is_empty())
+    git_test(git_root, &["check-ignore", "-q", &format!("{rel}/")]).unwrap_or(false)
+        && git_read(git_root, &["ls-files", "--", &rel]).is_ok_and(|o| o.is_empty())
 }
 
 pub fn cache_dirs(wt: &Path) -> Vec<PathBuf> {
-    let mut found = marked_caches(wt);
-    found.retain(|p| rebuildable(wt, p));
-    found
+    reclaimable_dirs(wt, &[])
 }
 
 pub fn scratch_cache_dirs(dir: &Path) -> Vec<PathBuf> {
-    marked_caches(dir)
+    reclaimable_dirs(dir, &[])
+}
+
+/// Immediately moves reclaimable build artifacts inside `dir` to `trash` and deletes them,
+/// returning freed sizes without deleting user source code or deliverables.
+pub fn reclaim_workspace_artifacts(
+    trash: &Path,
+    item: &str,
+    dir: &Path,
+    extra_paths: &[String],
+) -> Vec<DiskFreed> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let targets = reclaimable_dirs(dir, extra_paths);
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let moved = to_trash(trash, item, dir, &targets);
+    invalidate_path(dir);
+    if moved.is_empty() {
+        return Vec::new();
+    }
+    let freed = purge(trash);
+    invalidate_path(trash);
+    freed
 }
 
 pub fn space(dir: &Path) -> Option<(u64, u64)> {
@@ -648,8 +778,90 @@ fn tidy_worktree(
 // ── RPC entry points ──
 
 pub fn disk_inspect(req: &DiskInspectRequest) -> DiskInspectResponse {
+    let started = Instant::now();
+    let mode_label = match req.mode {
+        DiskInspectMode::Full => "full",
+        DiskInspectMode::BranchOnly => "branch_only",
+        DiskInspectMode::ExistenceOnly => "existence_only",
+    };
+
+    if req.mode == DiskInspectMode::BranchOnly {
+        let entries = req
+            .entries
+            .iter()
+            .map(|target| {
+                let (branch_merged, branch_head) =
+                    branch_inspect(Path::new(&target.repo), &target.branch);
+                DiskEntryMeasure {
+                    item: target.item.clone(),
+                    branch_merged,
+                    branch_head,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        metrics::histogram!(
+            "steve_node_disk_inspect_duration_seconds",
+            "mode" => mode_label
+        )
+        .record(started.elapsed().as_secs_f64());
+        return DiskInspectResponse {
+            entries,
+            ..Default::default()
+        };
+    }
+
     let root = PathBuf::from(&req.worktrees_root);
-    let procs = process_dirs();
+    let procs = if req.entries.is_empty() && req.scratch.is_empty() {
+        None
+    } else {
+        process_dirs()
+    };
+
+    if req.mode == DiskInspectMode::ExistenceOnly {
+        let map_existence = |target: &DiskInspectTarget, check_branch: bool| -> DiskEntryMeasure {
+            let (branch_merged, branch_head) = if check_branch {
+                branch_inspect(Path::new(&target.repo), &target.branch)
+            } else {
+                (None, None)
+            };
+            let wt = Path::new(&target.path);
+            let exists = wt.is_dir();
+            DiskEntryMeasure {
+                item: target.item.clone(),
+                exists,
+                in_use: exists
+                    .then(|| procs.as_deref().map(|p| in_use(wt, p)))
+                    .flatten(),
+                branch_merged,
+                branch_head,
+                ..Default::default()
+            }
+        };
+        let entries = req.entries.iter().map(|t| map_existence(t, true)).collect();
+        let scratch = req
+            .scratch
+            .iter()
+            .map(|t| map_existence(t, false))
+            .collect();
+        let sp = space::measure(&root);
+        metrics::histogram!(
+            "steve_node_disk_inspect_duration_seconds",
+            "mode" => mode_label
+        )
+        .record(started.elapsed().as_secs_f64());
+        return DiskInspectResponse {
+            free: sp.as_ref().map(|s| s.free),
+            total: sp.as_ref().map(|s| s.total),
+            volume_id: sp.as_ref().map(|s| s.volume_id.clone()),
+            mount_point: sp.as_ref().map(|s| s.mount_point.clone()),
+            volume_name: sp.as_ref().map(|s| s.volume_name.clone()),
+            entries,
+            scratch,
+            ..Default::default()
+        };
+    }
+
     let measure_entry = |target: &DiskInspectTarget, in_scratch: bool| -> DiskEntryMeasure {
         let (branch_merged, branch_head) = if !in_scratch {
             branch_inspect(Path::new(&target.repo), &target.branch)
@@ -660,32 +872,19 @@ pub fn disk_inspect(req: &DiskInspectRequest) -> DiskInspectResponse {
         if !wt.is_dir() {
             return DiskEntryMeasure {
                 item: target.item.clone(),
-                exists: false,
-                bytes: 0,
-                cache_bytes: 0,
-                caches: vec![],
-                in_use: None,
                 branch_merged,
                 branch_head,
+                ..Default::default()
             };
         }
-        let caches = if in_scratch {
-            scratch_cache_dirs(wt)
-        } else {
-            cache_dirs(wt)
-        };
-        let cache_bytes = caches.iter().map(|c| dir_bytes(c)).sum();
-        let cache_names = caches
-            .iter()
-            .filter_map(|c| c.strip_prefix(wt).ok())
-            .map(|c| c.to_string_lossy().to_string())
-            .collect();
+        let measured =
+            measure_workspace_cached(wt, &target.extra_artifact_paths, reclaimable_dirs, true);
         DiskEntryMeasure {
             item: target.item.clone(),
             exists: true,
-            bytes: dir_bytes(wt),
-            cache_bytes,
-            caches: cache_names,
+            bytes: measured.bytes,
+            cache_bytes: measured.cache_bytes,
+            caches: measured.caches,
             in_use: procs.as_deref().map(|p| in_use(wt, p)),
             branch_merged,
             branch_head,
@@ -698,37 +897,140 @@ pub fn disk_inspect(req: &DiskInspectRequest) -> DiskInspectResponse {
         .collect();
     let scratch: Vec<DiskEntryMeasure> =
         req.scratch.iter().map(|t| measure_entry(t, true)).collect();
-    let known: Vec<PathBuf> = req.entries.iter().map(|e| PathBuf::from(&e.path)).collect();
+    let known: BTreeSet<PathBuf> = req.entries.iter().map(|e| PathBuf::from(&e.path)).collect();
     let mut orphans = vec![];
     if let Ok(rd) = fs::read_dir(&root) {
         for d in rd.flatten() {
             let p = d.path();
-            if d.file_name() == TRASH || !p.is_dir() || known.contains(&p) {
+            let name = d.file_name();
+            if name == TRASH || name == REVIEW_WORKTREES_SUBDIR || !p.is_dir() || known.contains(&p)
+            {
                 continue;
             }
             orphans.push(DiskOrphan {
                 path: p.to_string_lossy().into_owned(),
-                bytes: dir_bytes(&p),
+                bytes: measure_dir_cached(&p),
             });
         }
     }
     orphans.sort_by(|a, b| a.path.cmp(&b.path));
+    let trash_bytes = measure_dir_cached(&trash_dir(&root));
     let sp = space::measure(&root);
+    let wt_bytes: u64 = entries
+        .iter()
+        .filter(|e| e.exists)
+        .map(|e| e.bytes)
+        .sum::<u64>()
+        + orphans.iter().map(|o| o.bytes).sum::<u64>();
+    let wt_cache: u64 = entries
+        .iter()
+        .filter(|e| e.exists)
+        .map(|e| e.cache_bytes)
+        .sum();
+    let wt_count = entries.iter().filter(|e| e.exists).count() as u32;
+
+    let sc_bytes: u64 = scratch.iter().filter(|e| e.exists).map(|e| e.bytes).sum();
+    let sc_cache: u64 = scratch
+        .iter()
+        .filter(|e| e.exists)
+        .map(|e| e.cache_bytes)
+        .sum();
+    let sc_count = scratch.iter().filter(|e| e.exists).count() as u32;
+
+    let mut volumes_map: BTreeMap<String, VolumeVitals> = BTreeMap::new();
+    if let Some(ref s) = sp {
+        record_worktree_volume(&s.volume_id, wt_bytes, wt_cache, trash_bytes);
+        let mut locations = Vec::new();
+        if wt_count > 0 || wt_bytes > 0 {
+            locations.push(VolumeLocation {
+                kind: RootCategory::Worktrees,
+                path: Some(req.worktrees_root.clone()),
+                count: wt_count,
+                bytes: Some(wt_bytes),
+                reclaimable_bytes: Some(wt_cache),
+            });
+        }
+        if trash_bytes > 0 {
+            locations.push(VolumeLocation {
+                kind: RootCategory::Trash,
+                path: Some(trash_dir(&root).to_string_lossy().into_owned()),
+                count: 1,
+                bytes: Some(trash_bytes),
+                reclaimable_bytes: Some(trash_bytes),
+            });
+        }
+        volumes_map.insert(
+            s.volume_id.clone(),
+            VolumeVitals {
+                volume_id: s.volume_id.clone(),
+                name: s.volume_name.clone(),
+                mount_point: s.mount_point.clone(),
+                free: s.free,
+                total: s.total,
+                inodes_free: s.inodes_free,
+                is_primary: true,
+                locations,
+            },
+        );
+    }
+
+    let scratch_sp = req
+        .scratch_root
+        .as_deref()
+        .map(Path::new)
+        .and_then(space::measure);
+    if let Some(ss) = scratch_sp.as_ref().or(sp.as_ref()) {
+        record_scratch_volume(&ss.volume_id, sc_bytes, sc_cache);
+        let vol = volumes_map
+            .entry(ss.volume_id.clone())
+            .or_insert_with(|| VolumeVitals {
+                volume_id: ss.volume_id.clone(),
+                name: ss.volume_name.clone(),
+                mount_point: ss.mount_point.clone(),
+                free: ss.free,
+                total: ss.total,
+                inodes_free: ss.inodes_free,
+                is_primary: true,
+                locations: Vec::new(),
+            });
+        if sc_count > 0 || sc_bytes > 0 {
+            vol.locations.push(VolumeLocation {
+                kind: RootCategory::Scratch,
+                path: req.scratch_root.clone(),
+                count: sc_count,
+                bytes: Some(sc_bytes),
+                reclaimable_bytes: Some(sc_cache),
+            });
+        }
+    }
+
+    let volumes: Vec<VolumeVitals> = volumes_map.into_values().collect();
+    metrics::histogram!(
+        "steve_node_disk_inspect_duration_seconds",
+        "mode" => mode_label
+    )
+    .record(started.elapsed().as_secs_f64());
+
     DiskInspectResponse {
         free: sp.as_ref().map(|s| s.free),
         total: sp.as_ref().map(|s| s.total),
         git: git_version(),
-        trash: dir_bytes(&trash_dir(&root)),
+        trash: trash_bytes,
         entries,
         scratch,
         orphans,
+        volume_id: sp.as_ref().map(|s| s.volume_id.clone()),
+        mount_point: sp.as_ref().map(|s| s.mount_point.clone()),
+        volume_name: sp.as_ref().map(|s| s.volume_name.clone()),
+        volumes,
     }
 }
 
 pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
     let root = PathBuf::from(&req.worktrees_root);
     let trash = trash_dir(&root);
-    let free = || space::free_bytes(&root);
+    let measure_root = || space::measure(&root);
+    let free = || measure_root().map(|s| s.free);
     let free_before = free();
     let mut freed = purge(&trash);
     let mut removed = Vec::new();
@@ -760,6 +1062,17 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
             });
             continue;
         }
+        // Reclaim build artifacts first so even dirty/unmerged/kept worktrees shed multi-GB build outputs.
+        if wt_exists {
+            let _ = to_trash(
+                &trash,
+                &c.item,
+                wt,
+                &reclaimable_dirs(wt, &c.extra_artifact_paths),
+            );
+            merge_freed(&mut freed, purge(&trash));
+            invalidate_path(wt);
+        }
         if c.repo.is_empty() {
             if wt_exists {
                 kept.push(DiskKept {
@@ -790,11 +1103,9 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
         } else {
             None
         };
-        if wt_exists {
-            let _ = to_trash(&trash, &c.item, wt, &cache_dirs(wt));
-        }
         let base = default_base(repo);
         let (wt_res, br_res) = tidy_worktree(repo, wt, branch.as_deref(), base);
+        invalidate_path(wt);
         let branch_name = branch.unwrap_or_default();
         match (wt_res, br_res) {
             (WorktreeTidy::Removed, BranchTidy::Deleted) => {
@@ -842,6 +1153,26 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
     }
     merge_freed(&mut freed, purge(&trash));
 
+    let mut reclaim_artifacts_for = |targets: &[ReclaimCacheTarget]| {
+        for c in targets {
+            let dir = Path::new(&c.path);
+            if !dir.is_dir() || procs.as_deref().is_some_and(|p| in_use(dir, p)) {
+                continue;
+            }
+            let dirs = reclaimable_dirs(dir, &c.extra_artifact_paths);
+            let moved = to_trash(&trash, &c.item, dir, &dirs);
+            if !moved.is_empty() {
+                merge_freed(&mut freed, purge(&trash));
+                invalidate_path(dir);
+            }
+        }
+    };
+
+    // Always reclaim closed items' scratch build artifacts (preserving source & deliveries).
+    reclaim_artifacts_for(&req.closed_scratch);
+    // Always reclaim explicitly requested item artifact targets (alert card / manual action).
+    reclaim_artifacts_for(&req.artifact_targets);
+
     for c in &req.idle_worktrees {
         if free().is_none_or(|f| f >= req.low_bytes) {
             break;
@@ -850,9 +1181,15 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
         if !wt.is_dir() || procs.as_deref().is_none_or(|p| in_use(wt, p)) {
             continue;
         }
-        let moved = to_trash(&trash, &c.item, wt, &cache_dirs(wt));
+        let moved = to_trash(
+            &trash,
+            &c.item,
+            wt,
+            &reclaimable_dirs(wt, &c.extra_artifact_paths),
+        );
         if !moved.is_empty() {
             merge_freed(&mut freed, purge(&trash));
+            invalidate_path(wt);
         }
     }
 
@@ -865,16 +1202,40 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
             if !dir.is_dir() || procs.as_deref().is_none_or(|p| in_use(dir, p)) {
                 continue;
             }
-            let moved = to_trash(&trash, &c.item, dir, &scratch_cache_dirs(dir));
+            let moved = to_trash(
+                &trash,
+                &c.item,
+                dir,
+                &reclaimable_dirs(dir, &c.extra_artifact_paths),
+            );
             if !moved.is_empty() {
                 merge_freed(&mut freed, purge(&trash));
+                invalidate_path(dir);
             }
         }
     }
 
+    invalidate_path(&trash);
+    let total_freed: u64 = freed.iter().map(|f| f.bytes).sum();
+    let sp_after = measure_root();
+    if let Some(ref sp) = sp_after {
+        adjust_after_reclaim(&sp.volume_id, total_freed);
+    }
+    if let Some(sc_sp) = req
+        .scratch_root
+        .as_deref()
+        .map(Path::new)
+        .and_then(space::measure)
+    {
+        adjust_after_reclaim(&sc_sp.volume_id, total_freed);
+    }
+    if total_freed > 0 {
+        metrics::counter!("steve_node_disk_reclaim_bytes_total").increment(total_freed);
+    }
+
     DiskReclaimResponse {
         free_before,
-        free_after: free(),
+        free_after: sp_after.map(|s| s.free),
         freed,
         removed,
         kept,
@@ -883,5 +1244,101 @@ pub fn disk_reclaim(req: &DiskReclaimRequest) -> DiskReclaimResponse {
         branch_delete_failed,
         absent_deleted_branches,
         absent_branch_delete_failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_only_inspect_skips_dir_traversal_and_orphans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt_root = tmp.path().join("worktrees");
+        let orphan = wt_root.join("ORPHAN-1");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("big.bin"), vec![1u8; 65_536]).unwrap();
+
+        let resp = disk_inspect(&DiskInspectRequest {
+            worktrees_root: wt_root.to_string_lossy().into_owned(),
+            entries: vec![DiskInspectTarget {
+                item: "".into(),
+                path: "".into(),
+                repo: "".into(),
+                branch: "".into(),
+                extra_artifact_paths: vec![],
+            }],
+            scratch: vec![],
+            mode: DiskInspectMode::BranchOnly,
+            scratch_root: None,
+        });
+        assert!(resp.orphans.is_empty(), "BranchOnly must not scan orphans");
+        assert_eq!(resp.trash, 0);
+        assert_eq!(resp.entries.len(), 1);
+        assert_eq!(resp.entries[0].bytes, 0);
+    }
+
+    #[test]
+    fn closed_scratch_reclaims_cachedir_and_extra_paths_unconditionally_preserving_outputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt_root = tmp.path().join("worktrees");
+        let sc_root = tmp.path().join("scratch");
+        let item_sc = sc_root.join("ST-CLOSED");
+        let custom_target = item_sc.join("wt/pr-712/target-717");
+        let nested_target = item_sc.join("repo/hub-rs/target");
+        let custom_extra = item_sc.join("dist-cache/bundle");
+        let src_file = item_sc.join("repo/src/lib.rs");
+        let delivery = item_sc.join("outputs/report.md");
+
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::fs::create_dir_all(&custom_target).unwrap();
+        std::fs::create_dir_all(&nested_target).unwrap();
+        std::fs::create_dir_all(&custom_extra).unwrap();
+        std::fs::create_dir_all(src_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(delivery.parent().unwrap()).unwrap();
+
+        std::fs::write(
+            custom_target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(custom_target.join("obj.rlib"), vec![7u8; 16_384]).unwrap();
+        std::fs::write(
+            nested_target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(nested_target.join("debug.bin"), vec![9u8; 16_384]).unwrap();
+        std::fs::write(custom_extra.join("chunk.js"), vec![3u8; 8_192]).unwrap();
+        std::fs::write(&src_file, "pub fn ok() {}\n").unwrap();
+        std::fs::write(&delivery, "# Final Report\n").unwrap();
+
+        // low_bytes = 0 means free space is far above threshold, yet closed_scratch still reclaims.
+        let resp = disk_reclaim(&DiskReclaimRequest {
+            worktrees_root: wt_root.to_string_lossy().into_owned(),
+            scratch_root: Some(sc_root.to_string_lossy().into_owned()),
+            closed_scratch: vec![ReclaimCacheTarget {
+                item: "ST-CLOSED".into(),
+                path: item_sc.to_string_lossy().into_owned(),
+                extra_artifact_paths: vec![
+                    "dist-cache/bundle".into(),
+                    "/etc/passwd".into(),
+                    "../escape".into(),
+                ],
+            }],
+            low_bytes: 0,
+            ..Default::default()
+        });
+
+        let freed: u64 = resp.freed.iter().map(|f| f.bytes).sum();
+        assert!(
+            freed >= 32_768,
+            "expected build artifacts reclaimed, got {freed}"
+        );
+        assert!(!custom_target.exists());
+        assert!(!nested_target.exists());
+        assert!(!custom_extra.exists());
+        assert!(src_file.is_file(), "source file must be preserved");
+        assert!(delivery.is_file(), "outputs delivery must be preserved");
     }
 }

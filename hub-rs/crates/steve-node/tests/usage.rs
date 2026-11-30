@@ -97,7 +97,7 @@ impl Fixture {
                 steve_home:root.join("unused"),
                 codex_home:root.join("configured-home"),user_home:root.into(),version:"test".into(),
             },
-            roots:vec![Root { id:RootId::new("work").unwrap(),path:root.join("work"),display:"work".into(),access:RootAccess::ReadWrite }],
+            roots:vec![Root { id:RootId::new("work").unwrap(),path:root.join("work"),display:"work".into(),access:RootAccess::ReadWrite,category:None }],
             capacity:Capacity { sessions:4,jobs:4,execs:0 },storage:Storage::default(),
         };
         let node = LocalNode::open(cfg).unwrap();

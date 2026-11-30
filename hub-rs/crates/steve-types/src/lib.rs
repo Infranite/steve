@@ -73,10 +73,13 @@ pub use raw::RawJson;
 pub use stream::StreamControl;
 pub use view::{
     ById, CloseKind, ClosedBy, DecisionPrompt, DecisionStatus, DecisionTier, DecisionView,
-    FoldReason, ItemOutcome, ItemParent, ItemPhase, ItemSnooze, ItemState, ItemView, ItemWait,
-    MessageView, Op, OperationBlocker, PageOf, Patch, PatchOp, PatchTag, Said, SessionLiveVitals,
-    SessionView, SessionWaiting, Snapshot, SnapshotViews, View, ViewKind, WfBudgetScope,
+    DiskReclaimCandidate, FoldReason, ItemOutcome, ItemParent, ItemPhase, ItemSnooze, ItemState,
+    ItemView, ItemWait, MessageView, Op, OperationBlocker, PageOf, Patch, PatchOp, PatchTag, Said,
+    SessionLiveVitals, SessionView, SessionWaiting, Snapshot, SnapshotViews, View, ViewKind,
+    WfBudgetScope,
 };
+/// Subject type for owner-actionable low-disk reclaim decision cards in Inbox ("需要处理").
+pub const DISK_LOW: &str = "disk_low";
 pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction};
 
 #[cfg(test)]
@@ -94,7 +97,7 @@ pub use autonomy::{
 pub use bot_accessory::BotAccessory;
 pub use channels::ChannelsEvent;
 pub use config::{ConfigEvent, ConfigReason};
-pub use devices::{DevicesEvent, SessionOpenReason};
+pub use devices::{DevicesEvent, RootCategory, SessionOpenReason, VolumeLocation, VolumeVitals};
 pub use effort::{EffortMapping, EffortMode, EffortStrategy, ReasoningEffort};
 pub use integrations::IntegrationsEvent;
 pub use item_workbench::{
