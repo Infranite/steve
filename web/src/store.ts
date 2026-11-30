@@ -466,6 +466,7 @@ function choiceLabel(d: DecisionView) {
   if (d.status === "expired") return String(r.superseded ?? (r.dropped ? t("core:choice.itemDropped") : r.reassigned ? t("core:choice.reassigned") : t("core:choice.expired")))
   if (d.kind === "accept") return r.choice === "pass" ? t("core:choice.pass") : t("core:choice.rework", { text: r.text ?? "" })
   if (d.subject_type === "space") return (r.choice ?? r.answer) === "mute" ? t("core:choice.mute") : t("core:choice.setup")
+  if (d.subject_type === "unpushed_commits" && r.choice === "discard" && r.text) return t("core:choice.unpushedDiscard", { text: r.text })
   if (optionKey(d.subject_type, r.choice)) return optionLabel(d.subject_type, r.choice)
   if (d.subject_type === "no_executor") {
     if (r.choice === "later") return t("core:choice.noExecutorLater")
@@ -1344,6 +1345,7 @@ const DECIDED_BY_SUBJECT: Record<string, readonly string[] | ((c: string) => str
   no_executor: ["assign_bot", "confirm_proposal", "later"],
   chan_message: OPTION_IDS.chan_message,
   wf_run: OPTION_IDS.wf_run,
+  unpushed_commits: OPTION_IDS.unpushed_commits,
 }
 const DECIDED_ANY = ["pass", "rework", "yes", "no", "continue", "delivered", "look", "tosteve", "drop", "deny"]
 function decidedText(w: Wait, c: string, bot: string | null) {

@@ -942,6 +942,27 @@ pub fn has_open_pr_from(c: &mut impl Read, repo: &str, head_ref: &str) -> Result
     .map(|row| row.is_some())
 }
 
+/// Pull requests synced for `head_ref` in `ws` (optionally scoped to `repo`), newest update first.
+pub fn prs_for_branch(
+    c: &mut impl Read,
+    ws: &str,
+    repo: Option<&str>,
+    head_ref: &str,
+) -> Result<Vec<PrRow>> {
+    c.all(
+        Query::select()
+            .columns(PR_COLS)
+            .from("gh_prs")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::val(repo).is_null().or(Expr::col("repo_id").eq(repo)))
+            .and_where(Expr::col("head_ref").eq(head_ref))
+            .order_by("updated", Order::Desc)
+            .order_by("number", Order::Desc)
+            .limit(50),
+        pr_row,
+    )
+}
+
 pub fn issue_get(c: &mut impl Read, id: &str) -> Result<Option<IssueRow>> {
     c.one(
         Query::select()

@@ -154,6 +154,9 @@ pub enum GitRead {
     RemoteUrl { remote: String },
     /// The repository's default branch name (`origin/HEAD`, `init.defaultBranch`, or `main`/`master`).
     DefaultBranch,
+    /// Deterministic unpushed-commit and landed status for a local branch (`refs/heads/<branch>`).
+    /// Capability-gated behind [`crate::FEATURE_GIT_UNPUSHED`].
+    BranchUnpushed { branch: String, max_commits: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +300,24 @@ pub enum GitAnswer {
     DefaultBranch {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
+    },
+    /// Deterministic answer to [`GitRead::BranchUnpushed`].
+    BranchUnpushed {
+        branch_exists: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_sha: Option<String>,
+        has_remotes: bool,
+        unpushed_commits: u32,
+        landed_on_default: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        commits: Vec<CommitInfo>,
+        files_changed: u32,
+        insertions: u64,
+        deletions: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changed_files: Vec<String>,
     },
 }
 
@@ -867,6 +888,9 @@ pub struct DiskInspectRequest {
     pub entries: Vec<DiskInspectTarget>,
     #[serde(default)]
     pub scratch: Vec<DiskInspectTarget>,
+    /// When true, populate deterministic unpushed-branch and worktree-dirty metrics on `entries`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inspect_unsubmitted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -883,6 +907,26 @@ pub struct DiskEntryMeasure {
     pub branch_merged: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpushed_commits: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_landed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_remotes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_tracked: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_untracked: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpushed_subjects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_changed: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insertions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

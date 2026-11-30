@@ -10,10 +10,10 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use steve_node_api::{
     ApiResult, DiskInspectRequest, DiskInspectResponse, DiskReclaimRequest, DiskReclaimResponse,
     ReclaimCacheTarget, ReclaimClosedTarget,
@@ -243,6 +243,70 @@ pub struct DiskReport {
     pub measured_at: i64,
 }
 
+/// Why a closed item appears in [`ClosedUnsubmittedReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosedUnsubmittedReason {
+    UnpushedBranch,
+    DirtyWorktree,
+    Both,
+}
+
+impl ClosedUnsubmittedReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnpushedBranch => "unpushed_branch",
+            Self::DirtyWorktree => "dirty_worktree",
+            Self::Both => "both",
+        }
+    }
+}
+
+/// Summary of a synced GitHub PR attached to an entry in [`ClosedUnsubmittedReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedUnsubmittedPr {
+    pub number: i64,
+    pub state: String,
+    pub url: String,
+    pub head_sha: String,
+}
+
+/// One closed item whose branch still has unpushed commits or whose worktree has dirty changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedUnsubmittedEntry {
+    pub item: String,
+    pub workspace: String,
+    pub title: String,
+    pub archived: bool,
+    pub outcome: Option<String>,
+    pub acceptance: Option<String>,
+    pub closed_at: Option<i64>,
+    pub branch: Option<String>,
+    pub branch_head: Option<String>,
+    pub worktree_path: Option<String>,
+    pub worktree_exists: bool,
+    pub reason: ClosedUnsubmittedReason,
+    pub unpushed_commits: u32,
+    pub has_remotes: Option<bool>,
+    pub unpushed_subjects: Vec<String>,
+    pub files_changed: Option<u32>,
+    pub insertions: Option<u64>,
+    pub deletions: Option<u64>,
+    pub dirty_tracked: u32,
+    pub dirty_untracked: u32,
+    pub prs: Vec<ClosedUnsubmittedPr>,
+}
+
+/// Inventory scan of closed items that still retain unpushed local commits or dirty worktrees.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedUnsubmittedReport {
+    pub scanned_items: usize,
+    pub excluded_landed: usize,
+    pub excluded_waived: usize,
+    pub entries: Vec<ClosedUnsubmittedEntry>,
+    pub measured_at: i64,
+}
+
 fn localize_kept_reason(code: &str) -> String {
     match code {
         "in_use" => "有进程还在工作区里运行".into(),
@@ -306,6 +370,7 @@ impl Core {
             worktrees_root: self.config().worktrees.to_string_lossy().into_owned(),
             entries,
             scratch: vec![],
+            inspect_unsubmitted: false,
         };
         crate::node_git::block_on(port.disk_inspect(req))
             .ok_or_else(|| CoreError::Msg("workspace disk inspect runtime unavailable".into()))?
@@ -502,6 +567,7 @@ impl Core {
                     branch: String::new(),
                 })
                 .collect(),
+            inspect_unsubmitted: false,
         };
         let resp = crate::node_git::block_on(port.disk_inspect(req))
             .ok_or_else(|| CoreError::Msg("workspace disk inspect runtime unavailable".into()))?
@@ -550,6 +616,228 @@ impl Core {
                     bytes: o.bytes,
                 })
                 .collect(),
+            measured_at: now(),
+        })
+    }
+
+    /// Scans closed git items for unpushed branch commits (excluding branches already landed on
+    /// mainline or waived via owner `"discard"` at the same head SHA) and dirty worktrees.
+    pub fn closed_unsubmitted_report(&self) -> Result<ClosedUnsubmittedReport> {
+        let started = Instant::now();
+        let Some(port) = self.node_housekeeping() else {
+            return Err(CoreError::NoNodeAvailable(steve_i18n::t!(
+                "core.workspace.node_unconnected_disk"
+            )));
+        };
+        let worktrees_root = self.config().worktrees.to_string_lossy().into_owned();
+
+        struct ScanCandidate {
+            item: steve_store::Item,
+            project_id: String,
+            target: steve_node_api::DiskInspectTarget,
+        }
+
+        let mut candidates = Vec::new();
+        {
+            let t = self.tx();
+            let mut projects_by_id = HashMap::new();
+            for ws in t.db().workspace_ids()? {
+                for p in t.db().projects(&ws)? {
+                    projects_by_id.insert(p.id.clone(), p);
+                }
+            }
+            for ws in t.db().workspace_ids()? {
+                for i in t.db().items_all(&ws)? {
+                    if !i.is_closed() {
+                        continue;
+                    }
+                    let Some(pid) = i.project_id.as_deref() else {
+                        continue;
+                    };
+                    let Some(proj) = projects_by_id.get(pid) else {
+                        continue;
+                    };
+                    if proj.kind != "git" {
+                        continue;
+                    }
+                    let branch = i
+                        .branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|b| !b.is_empty())
+                        .map(str::to_string);
+                    let cwd = i
+                        .cwd
+                        .as_deref()
+                        .filter(|c| t.under_root(c))
+                        .map(str::to_string);
+                    if branch.is_none() && cwd.is_none() {
+                        continue;
+                    }
+                    let inspect_path = cwd.clone().unwrap_or_else(|| {
+                        self.config()
+                            .worktrees
+                            .join(&i.id)
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                    candidates.push(ScanCandidate {
+                        target: steve_node_api::DiskInspectTarget {
+                            item: i.id.clone(),
+                            path: inspect_path,
+                            repo: proj.path.clone(),
+                            branch: branch.clone().unwrap_or_default(),
+                        },
+                        project_id: proj.id.clone(),
+                        item: i,
+                    });
+                }
+            }
+        }
+
+        let scanned_items = candidates.len();
+        let measures_by_item: HashMap<String, steve_node_api::DiskEntryMeasure> = if candidates
+            .is_empty()
+        {
+            HashMap::new()
+        } else {
+            let req = DiskInspectRequest {
+                worktrees_root,
+                entries: candidates.iter().map(|c| c.target.clone()).collect(),
+                scratch: vec![],
+                inspect_unsubmitted: true,
+            };
+            let resp = crate::node_git::block_on(port.disk_inspect(req))
+                .ok_or_else(|| CoreError::Msg("workspace disk inspect runtime unavailable".into()))?
+                .map_err(|e| {
+                    if e.code == steve_node_api::Code::Unavailable {
+                        CoreError::NoNodeAvailable(steve_i18n::t!(
+                            "core.workspace.node_offline",
+                            detail = e.safe_detail.as_str()
+                        ))
+                    } else {
+                        CoreError::Msg(e.safe_detail)
+                    }
+                })?;
+            self.record_free(resp.free);
+            resp.entries
+                .into_iter()
+                .map(|m| (m.item.clone(), m))
+                .collect()
+        };
+
+        let mut excluded_landed = 0usize;
+        let mut excluded_waived = 0usize;
+        let mut entries = Vec::new();
+        {
+            let t = self.tx();
+            for c in candidates {
+                let Some(m) = measures_by_item.get(&c.item.id) else {
+                    continue;
+                };
+                let branch = c
+                    .item
+                    .branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .map(str::to_string);
+                let prs: Vec<ClosedUnsubmittedPr> = match branch.as_deref() {
+                    Some(b) => t
+                        .prs_for_item_branch(&c.item, &c.project_id, b)?
+                        .into_iter()
+                        .map(|p| ClosedUnsubmittedPr {
+                            number: p.number,
+                            state: p.state,
+                            url: p.url,
+                            head_sha: p.head_sha,
+                        })
+                        .collect(),
+                    None => vec![],
+                };
+
+                let raw_unpushed = m.unpushed_commits.unwrap_or(0);
+                let mut unpushed = raw_unpushed > 0;
+                if unpushed && m.branch_landed == Some(true) {
+                    excluded_landed += 1;
+                    unpushed = false;
+                }
+                if unpushed
+                    && let Some(sha) = m.branch_head.as_deref()
+                    && prs.iter().any(|p| {
+                        (p.state == "open" || p.state == "merged")
+                            && crate::unpushed_guard::sha_matches(&p.head_sha, sha)
+                    })
+                {
+                    unpushed = false;
+                }
+                if unpushed
+                    && let Some(sha) = m.branch_head.as_deref()
+                    && t.waived_unpushed_reason(&c.item.id, sha)?.is_some()
+                {
+                    excluded_waived += 1;
+                    unpushed = false;
+                }
+
+                let dirty = m.worktree_dirty == Some(true);
+                if !unpushed && !dirty {
+                    continue;
+                }
+                let reason = match (unpushed, dirty) {
+                    (true, true) => ClosedUnsubmittedReason::Both,
+                    (true, false) => ClosedUnsubmittedReason::UnpushedBranch,
+                    (false, true) => ClosedUnsubmittedReason::DirtyWorktree,
+                    (false, false) => unreachable!(),
+                };
+                metrics::counter!(
+                    "steve_closed_unsubmitted_scan_items_total",
+                    "kind" => reason.as_str()
+                )
+                .increment(1);
+                entries.push(ClosedUnsubmittedEntry {
+                    item: c.item.id.clone(),
+                    workspace: c.item.workspace_id.clone(),
+                    title: c.item.title.clone(),
+                    archived: c.item.archived,
+                    outcome: c.item.outcome.clone(),
+                    acceptance: c.item.acceptance.clone(),
+                    closed_at: c.item.closed_at,
+                    branch,
+                    branch_head: m.branch_head.clone(),
+                    worktree_path: c.item.cwd.clone(),
+                    worktree_exists: m.exists,
+                    reason,
+                    unpushed_commits: if unpushed { raw_unpushed } else { 0 },
+                    has_remotes: m.has_remotes,
+                    unpushed_subjects: if unpushed {
+                        m.unpushed_subjects.clone()
+                    } else {
+                        vec![]
+                    },
+                    files_changed: if unpushed { m.files_changed } else { None },
+                    insertions: if unpushed { m.insertions } else { None },
+                    deletions: if unpushed { m.deletions } else { None },
+                    dirty_tracked: m.dirty_tracked.unwrap_or(0),
+                    dirty_untracked: m.dirty_untracked.unwrap_or(0),
+                    prs,
+                });
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            b.closed_at
+                .unwrap_or(0)
+                .cmp(&a.closed_at.unwrap_or(0))
+                .then_with(|| a.item.cmp(&b.item))
+        });
+        metrics::histogram!("steve_closed_unsubmitted_scan_seconds")
+            .record(started.elapsed().as_secs_f64());
+
+        Ok(ClosedUnsubmittedReport {
+            scanned_items,
+            excluded_landed,
+            excluded_waived,
+            entries,
             measured_at: now(),
         })
     }

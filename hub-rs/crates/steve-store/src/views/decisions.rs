@@ -74,7 +74,7 @@ fn is_decide_kind(d: &DecisionView) -> bool {
         ABOUT_CHAT_MESSAGE => d.kind == "ask",
         "mail_draft" | "gh_pr_open" | "gh_pr_merge" | "gh_comment" | "release" => true,
         // Delivery acceptance, design gate, blocking item questions & effectful actions
-        "design_implementation" | "question" | "action" => true,
+        "design_implementation" | "question" | "action" | steve_types::UNPUSHED_COMMITS => true,
         "item" => matches!(d.kind.as_str(), "accept" | "propose" | "ask" | "approve"),
         // Bot creation / placement decisions
         "no_executor" | "handoff_unavailable" | "agents_proposal" => true,
@@ -493,6 +493,7 @@ mod tests {
             ("approve", "release"),
             ("accept", "item"),
             ("ask", "design_implementation"),
+            ("ask", steve_types::UNPUSHED_COMMITS),
             ("ask", "question"),
             ("approve", "action"),
             ("propose", "item"),
