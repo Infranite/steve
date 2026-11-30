@@ -105,9 +105,21 @@ try {
     assert.equal(await choose.locator('[data-a2ui-option="b"] input').isChecked(), true)
 
     /* old messages, a broken description and an unknown component */
-    await page.locator("[data-chat-scroll]").evaluate((el) => { el.scrollTop = 0 })
-    await page.locator('[data-msg="old"] [data-streamdown="code-block"]').waitFor()
-    await page.locator("[data-chat-scroll]").evaluate((el) => { el.scrollTop = el.scrollHeight })
+    const scroller = page.locator("[data-chat-scroll]")
+    // Disengage ChatView's sticky-bottom mode synchronously without triggering an async keyboard scroll animation.
+    await scroller.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -100 }))
+      el.scrollTop = 0
+    })
+    const oldCode = page.locator('[data-msg="old"] [data-streamdown="code-block"]')
+    await oldCode.waitFor()
+    // Wait deterministically for the syntax highlighter worker to finish highlighting the json fence.
+    await oldCode.locator('[data-streamdown="code-block-body"] pre code span[style*="--sdm-c:"]:not([style*="--sdm-c: inherit"])').first().waitFor()
+    await page.waitForFunction(() => document.documentElement.dataset.mdHighlight === "ready")
+    await scroller.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: 100 }))
+      el.scrollTop = el.scrollHeight
+    })
     const bad = page.locator('[data-msg="bad"]')
     await bad.getByText("这条的界面写坏了，文字还在。").waitFor()
     await bad.locator("[data-a2ui-broken]").getByText(/界面描述不是有效的 JSON/).waitFor()

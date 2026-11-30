@@ -54,7 +54,7 @@ const files: Record<string, FixtureFile> = {
 }
 
 type RequestRecord = { method: string | undefined; path: string; ws: string | string[] | undefined; query: string; cookie: string | undefined }
-type ShareRecord = { id: string; expires_at: number; revoked_at: number | null }
+type ShareRecord = { id: string; expires_at: number; revoked_at: number | null; expire_after_read_ms?: number }
 
 export async function deliveryFixture() {
   const requests: RequestRecord[] = [], shares = new Map<string, ShareRecord>(), streams = new Set<ServerResponse>(), memberships = new Set(["fixture", "other"])
@@ -122,6 +122,11 @@ export async function deliveryFixture() {
       token = decodeURIComponent(publicPath[1]); const s = shares.get(token)
       if (!s || s.revoked_at || s.expires_at <= Date.now()) return json(res, { error: "Share unavailable" }, 410)
       id = s.id; rest = publicPath[2]
+      // Arm short-lived expiry only once the share metadata is actually fetched, avoiding navigation latency races.
+      if (!rest && s.expire_after_read_ms != null) {
+        s.expires_at = Date.now() + s.expire_after_read_ms
+        s.expire_after_read_ms = undefined
+      }
     } else {
       const m = /^\/api\/file-deliveries\/([^/]+)(.*)$/.exec(path)
       if (!m) return json(res, { error: "Unknown fixture route: " + path }, 404)

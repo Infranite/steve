@@ -25,8 +25,10 @@ try {
     if (!blocked) {
       // Streamdown emits `--sdm-c: inherit` for raw streaming code before highlighting; wait for real Shiki token colors.
       await code.locator('span[style*="--sdm-c:"]:not([style*="--sdm-c: inherit"])').first().waitFor()
+      await page.waitForFunction(() => document.documentElement.dataset.mdHighlight === "ready")
     } else {
       await failed
+      await page.waitForFunction(() => document.documentElement.dataset.mdHighlight === "failed")
     }
     assert.match(await code.textContent(), /const result = 42/)
     assert.equal(requests, 1)
