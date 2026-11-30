@@ -427,6 +427,7 @@ fn request(w: &World, run: &str, ws: &str, question: &str) -> ResearchRequest {
         archived: false,
         created: 0,
         updated: 0,
+        build_artifact_paths: vec![],
     };
     ResearchRequest {
         run: run.into(),

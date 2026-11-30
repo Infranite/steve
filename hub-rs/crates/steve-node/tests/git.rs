@@ -115,6 +115,7 @@ impl T {
                 path: root.join("work"),
                 display: "~/work".into(),
                 access: RootAccess::ReadWrite,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 0,
@@ -249,6 +250,7 @@ async fn git_authentication_failure_is_reported_for_fetch_and_worktree_instead_o
                 branch: branch.into(),
                 base: None,
                 at: None,
+                review: false,
             },
         },
     ))

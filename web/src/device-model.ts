@@ -5,6 +5,8 @@
 import type { RDevice, RNode, RNodeUpgradeRun, RVitals } from "./api.ts"
 import type { NodeLinkMode } from "./gen/NodeLinkMode.ts"
 import type { NodeProtocolOlder } from "./gen/NodeProtocolOlder.ts"
+import type { RootCategory } from "./gen/RootCategory.ts"
+import type { VolumeLocation } from "./gen/VolumeLocation.ts"
 import { t } from "./i18n/index.ts"
 import { longDur } from "./i18n/format.ts"
 
@@ -163,11 +165,103 @@ export function memPct(l: RVitals["latest"] | null | undefined): number | null {
 export const gbOf = (bytes: number) => Math.round(bytes / GIB)
 /** a number with one decimal at most, for a load: 5.88623046875 → 5.9 */
 export const one = (x: number) => Math.round(x * 10) / 10
-/** the project roots it reported, fullest first: free and total in GB and the fill */
+export type DiskVolumeView = {
+  id: string
+  name: string
+  mountPoint: string
+  free: number
+  total: number
+  used: number
+  freeBytes: number
+  totalBytes: number
+  isPrimary: boolean
+  locations: VolumeLocation[]
+}
+
+/** Reported physical volumes, fullest first. Falls back to grouping `roots` by volume/mount point for older Nodes. */
+export function diskVolumes(l: RVitals["latest"] | null | undefined): DiskVolumeView[] {
+  if (!l) return []
+  const out: DiskVolumeView[] = []
+  if (l.volumes && l.volumes.length > 0) {
+    for (const v of l.volumes) {
+      if (!(v.total > 0 && v.free >= 0 && v.free <= v.total)) continue
+      out.push({
+        id: v.volume_id || v.mount_point || v.name,
+        name: v.name || v.mount_point || v.volume_id,
+        mountPoint: v.mount_point,
+        free: gbOf(v.free),
+        total: gbOf(v.total),
+        used: 1 - v.free / v.total,
+        freeBytes: v.free,
+        totalBytes: v.total,
+        isPrimary: !!v.is_primary,
+        locations: v.locations ?? [],
+      })
+    }
+  } else {
+    const grouped = new Map<string, {
+      id: string
+      name: string
+      mountPoint: string
+      free: number
+      total: number
+      locs: Map<RootCategory, Set<string>>
+    }>()
+    for (const r of l.roots ?? []) {
+      if (!(r.total > 0 && r.free >= 0 && r.free <= r.total)) continue
+      const key = r.volume_id || r.mount_point || r.root
+      let g = grouped.get(key)
+      if (!g) {
+        g = {
+          id: key,
+          name: r.volume_name || r.display || r.mount_point || r.root,
+          mountPoint: r.mount_point || r.root,
+          free: r.free,
+          total: r.total,
+          locs: new Map(),
+        }
+        grouped.set(key, g)
+      } else {
+        g.free = Math.min(g.free, r.free)
+        g.total = Math.max(g.total, r.total)
+      }
+      const cat: RootCategory = r.category ?? "other"
+      let set = g.locs.get(cat)
+      if (!set) { set = new Set(); g.locs.set(cat, set) }
+      set.add(r.root)
+    }
+    for (const g of grouped.values()) {
+      const locations: VolumeLocation[] = [...g.locs.entries()].map(([kind, set]) => ({
+        kind,
+        path: set.size === 1 ? [...set][0] : undefined,
+        count: set.size,
+      }))
+      out.push({
+        id: g.id,
+        name: g.name,
+        mountPoint: g.mountPoint,
+        free: gbOf(g.free),
+        total: gbOf(g.total),
+        used: 1 - g.free / g.total,
+        freeBytes: g.free,
+        totalBytes: g.total,
+        isPrimary: false,
+        locations,
+      })
+    }
+  }
+  return out.sort((a, b) => b.used - a.used || (b.isPrimary ? 1 : 0) - (a.isPrimary ? 1 : 0) || a.name.localeCompare(b.name))
+}
+
+/** The physical volumes (or grouped fallback roots), fullest first: free and total in GB and the fill ratio. */
 export function disks(l: RVitals["latest"] | null | undefined) {
-  return (l?.roots ?? []).filter((r) => r.total > 0 && r.free >= 0 && r.free <= r.total)
-    .map((r) => ({ root: r.root, name: r.display || r.root, free: gbOf(r.free), total: gbOf(r.total), used: 1 - r.free / r.total }))
-    .sort((a, b) => b.used - a.used)
+  return diskVolumes(l).map((v) => ({
+    root: v.mountPoint || v.id,
+    name: v.name,
+    free: v.free,
+    total: v.total,
+    used: v.used,
+  }))
 }
 
 /** "刚刚", "N 分钟前", "N 小时前", "N 天前": 45 seconds and less is now */

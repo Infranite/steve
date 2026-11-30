@@ -75,6 +75,9 @@ pub fn classify_decision(d: &Decision) -> CandidateClassification {
         (_, steve_types::NO_EXECUTOR) => {
             CandidateClassification::SkipUnsupported("no_executor cards are owner decisions")
         }
+        (_, steve_types::DISK_LOW) => CandidateClassification::SkipUnsupported(
+            "low-disk cleanup cards require owner confirmation",
+        ),
         _ => CandidateClassification::SkipUnsupported("unsupported decision kind or subject_type"),
     }
 }

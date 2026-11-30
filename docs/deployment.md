@@ -61,9 +61,9 @@ Configuration mistakes fail instead of silently keeping defaults. `STEVE_PORT` m
 accept only `0` or `1` (unset means off). `STEVE_BACKUP` accepts `on` or `off` (unset or empty
 means on, ignoring case and surrounding whitespace). Takeover counters must be unsigned
 32-bit integers, and `STEVE_IDLE_RELEASE_MS` must be a nonnegative integer in range.
-`STEVE_DISK_FLOOR_GB`, `STEVE_DISK_LOW_GB` and `STEVE_WORKTREE_IDLE_HOURS` must be finite,
-nonnegative numbers within their byte/millisecond ranges. An explicitly configured disk
-low-water mark must not be below the floor. Run `steve-hub --check-config` in the service's
+`STEVE_DISK_FLOOR_GB`, `STEVE_DISK_LOW_GB`, `STEVE_DISK_ALERT_GB`, `STEVE_ITEM_DISK_WARN_GB` and
+`STEVE_WORKTREE_IDLE_HOURS` must be finite, nonnegative numbers within their byte/millisecond
+ranges. An explicitly configured disk low-water mark must not be below the floor. Run `steve-hub --check-config` in the service's
 environment before starting it.
 
 ## Homebrew installation

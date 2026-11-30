@@ -21,6 +21,7 @@ struct Env {
     http: reqwest::Client,
     cookie: String,
     worktrees: std::path::PathBuf,
+    scratch: std::path::PathBuf,
 }
 
 impl Env {
@@ -44,6 +45,10 @@ impl Env {
 }
 
 async fn start(local: bool) -> Env {
+    start_with(local, &[]).await
+}
+
+async fn start_with(local: bool, extra_vars: &[(&str, &str)]) -> Env {
     steve_modules::net::forbid_in_this_process();
     let home = tempfile::tempdir().expect("tmp");
     let h = home.path().to_path_buf();
@@ -76,6 +81,9 @@ async fn start(local: bool) -> Env {
     if local {
         vars.remove("STEVE_NO_RESUME");
         vars.insert("STEVE_LOCAL_NODE_PORT".into(), "0".into());
+    }
+    for (k, v) in extra_vars {
+        vars.insert((*k).into(), (*v).into());
     }
     let vars = Arc::new(vars);
     let get = {
@@ -130,6 +138,7 @@ async fn start(local: bool) -> Env {
         http,
         cookie,
         worktrees: cfg.worktrees.clone(),
+        scratch: cfg.scratch.clone(),
     }
 }
 
@@ -196,4 +205,154 @@ async fn the_owner_reads_where_the_database_and_its_copies_are() {
     assert_eq!(v["settings"]["keep_days"], 7, "{v}");
     assert_eq!(v["last"], Value::Null, "{v}");
     assert_eq!(v["repository"], Value::Null, "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_artifact_paths_item_reclaim_and_disk_low_decision_http() {
+    let e = start_with(
+        true,
+        &[
+            ("STEVE_DISK_ALERT_GB", "1000000"),
+            ("STEVE_ITEM_DISK_WARN_GB", "0.0005"),
+        ],
+    )
+    .await;
+
+    // 1. Project build_artifact_paths validation & persistence.
+    let proj_dir = e._home.path().join("custom-app");
+    std::fs::create_dir_all(&proj_dir).expect("proj dir");
+    let (s, bad) = e
+        .call(
+            "POST",
+            "/api/projects",
+            Some(serde_json::json!({
+                "name": "BadProj",
+                "path": proj_dir.to_string_lossy(),
+                "build_artifact_paths": ["../escape"],
+            })),
+        )
+        .await;
+    assert_eq!(s, 400, "{bad}");
+
+    let (s, proj) = e
+        .call(
+            "POST",
+            "/api/projects",
+            Some(serde_json::json!({
+                "name": "GoodProj",
+                "path": proj_dir.to_string_lossy(),
+                "build_artifact_paths": ["out/build"],
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{proj}");
+    let pid = proj["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        proj["build_artifact_paths"],
+        serde_json::json!(["out/build"])
+    );
+
+    let (s, proj2) = e
+        .call(
+            "PATCH",
+            &format!("/api/projects/{pid}"),
+            Some(serde_json::json!({ "build_artifact_paths": ["dist-cache"] })),
+        )
+        .await;
+    assert_eq!(s, 200, "{proj2}");
+    assert_eq!(
+        proj2["build_artifact_paths"],
+        serde_json::json!(["dist-cache"])
+    );
+
+    // 2. Seed an item with build artifacts (`target/` + custom `dist-cache/`) + source + `outputs/`.
+    let (s, item) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(serde_json::json!({
+                "goal": "Artifact HTTP test",
+                "title": "Artifact HTTP test",
+                "project": pid,
+                "mode": "propose",
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{item}");
+    let item_id = item["id"].as_str().unwrap().to_string();
+    let sc = e.scratch.join(&item_id);
+    std::fs::create_dir_all(sc.join("target/debug")).unwrap();
+    std::fs::write(sc.join("target/debug/app"), vec![1u8; 700 * 1024]).unwrap();
+    std::fs::create_dir_all(sc.join("dist-cache")).unwrap();
+    std::fs::write(sc.join("dist-cache/bundle.js"), vec![2u8; 100 * 1024]).unwrap();
+    std::fs::write(sc.join("main.rs"), "fn main() {}\n").unwrap();
+    std::fs::create_dir_all(sc.join("outputs")).unwrap();
+    std::fs::write(sc.join("outputs/report.md"), "# Report\n").unwrap();
+
+    // 3. `GET /api/system/workspaces` populates volumes, alert_threshold, `disk_usage`, & opens `disk_low` card.
+    let (s, ws_rep) = e.call("GET", "/api/system/workspaces", None).await;
+    assert_eq!(s, 200, "{ws_rep}");
+    assert!(
+        !ws_rep["volumes"].as_array().unwrap().is_empty(),
+        "{ws_rep}"
+    );
+    assert!(ws_rep["alert_threshold"].as_u64().unwrap() > 0, "{ws_rep}");
+
+    let (s, got_item) = e.call("GET", &format!("/api/items/{item_id}"), None).await;
+    assert_eq!(s, 200, "{got_item}");
+    assert_eq!(got_item["disk_usage"]["exceeds_warn"], true, "{got_item}");
+    assert!(
+        got_item["disk_usage"]["cache_bytes"].as_u64().unwrap() >= 700 * 1024,
+        "{got_item}"
+    );
+
+    // 4. Inbox `DISK_LOW` card exists and one-click `reclaim_all` via `/api/decisions/:id` cleans & settles.
+    let found_card: std::sync::Mutex<Option<(String, i64)>> = std::sync::Mutex::new(None);
+    steve_runtime::testkit::eventually("open disk_low card appears in snapshot", || async {
+        let (s, snap) = e.call("GET", "/api/snapshot?kinds=decision", None).await;
+        if s != 200 {
+            return false;
+        }
+        let Some(cards) = snap["views"]["decision"].as_array() else {
+            return false;
+        };
+        if let Some(card) = cards
+            .iter()
+            .find(|d| d["subject_type"] == "disk_low" && d["status"] == "open")
+        {
+            *found_card.lock().unwrap() = Some((
+                card["id"].as_str().unwrap().to_string(),
+                card["revision"].as_i64().unwrap(),
+            ));
+            return true;
+        }
+        false
+    })
+    .await;
+    let (dec_id, rev) = found_card.into_inner().unwrap().expect("disk_low card");
+    let (s, resolved) = e
+        .call(
+            "POST",
+            &format!("/api/decisions/{dec_id}"),
+            Some(serde_json::json!({ "choice": "reclaim_all", "revision": rev })),
+        )
+        .await;
+    assert_eq!(s, 200, "{resolved}");
+    assert_eq!(resolved["status"], "resolved", "{resolved}");
+    assert!(!sc.join("target").exists() && !sc.join("dist-cache").exists());
+    assert!(sc.join("main.rs").exists() && sc.join("outputs/report.md").exists());
+
+    // 5. Seed another build cache and reclaim via `POST /api/items/:id/reclaim-artifacts`.
+    std::fs::create_dir_all(sc.join("dist-cache")).unwrap();
+    std::fs::write(sc.join("dist-cache/bundle2.js"), vec![3u8; 64 * 1024]).unwrap();
+    let (s, reclaimed) = e
+        .call(
+            "POST",
+            &format!("/api/items/{item_id}/reclaim-artifacts"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{reclaimed}");
+    assert!(!sc.join("dist-cache").exists());
+    assert!(sc.join("main.rs").exists() && sc.join("outputs/report.md").exists());
 }

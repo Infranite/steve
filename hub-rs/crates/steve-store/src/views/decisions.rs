@@ -82,6 +82,8 @@ fn is_decide_kind(d: &DecisionView) -> bool {
         "stall" | "turn_stall" | "session_start" => true,
         // High-risk flow approvals & run budget/recovery gates
         "flow_step" | "flow_run" => true,
+        // Low-disk cleanup alerts requiring owner action
+        steve_types::DISK_LOW => true,
         _ => false,
     }
 }
@@ -505,6 +507,7 @@ mod tests {
             ("fail", "anything"),
             ("approve", "flow_step"),
             ("ask", "flow_run"),
+            ("ask", steve_types::DISK_LOW),
             ("ask", ABOUT_CHAT_MESSAGE),
         ] {
             let view = sample(kind, subject);

@@ -2440,6 +2440,7 @@ mod tests {
             archived: false,
             created: 0,
             updated: 0,
+            build_artifact_paths: vec![],
         }
     }
     fn ctx() -> RouteCtx {

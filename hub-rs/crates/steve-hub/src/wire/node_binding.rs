@@ -2,9 +2,15 @@
 //! Existing cwd wins, exactly as core's start path does; new work uses project metadata. The Node
 //! verifies repository/path identity when preparing. Roots use the same stable path identity.
 use super::node_runtime::Binding;
+use sha2::Digest as _;
 use std::path::{Path, PathBuf};
 use steve_node_api::*;
 use steve_store::{Store, StoreError};
+
+fn lexical_repo_bucket(repo_path: &str) -> String {
+    let h = hex::encode(sha2::Sha256::digest(repo_path.as_bytes()));
+    h[..16].to_string()
+}
 
 pub(crate) fn root_id(path: &Path) -> Option<RootId> {
     if !path.is_absolute() {
@@ -154,7 +160,19 @@ pub fn plan(
     let prepare = if let Some(cwd) = cwd {
         // Never replace an existing workspace containing user changes with a fresh worktree.
         let path = Path::new(cwd);
-        let dir = if path.file_name().and_then(|n| n.to_str()) == Some(item.id.as_str())
+        let wt = worktrees.and_then(|w| item_worktree(store, &item, &s.workspace_id, path, w));
+        let dir = if let Some(rel) = worktrees.and_then(|w| {
+            path.strip_prefix(w)
+                .ok()
+                .and_then(|r| r.to_str())
+                .filter(|r| !r.is_empty())
+                .and_then(|r| RelPath::new(r.to_string()).ok())
+        }) {
+            RootPath {
+                root: root_id(worktrees.expect("checked")).ok_or(OutsideRoots)?,
+                rel,
+            }
+        } else if path.file_name().and_then(|n| n.to_str()) == Some(item.id.as_str())
             && (item.project_id.is_none() || item.branch.is_some())
         {
             RootPath {
@@ -165,7 +183,7 @@ pub fn plan(
             at(cwd).ok_or(OutsideRoots)?
         };
         let existing = PrepareKind::Existing { dir };
-        match worktrees.and_then(|w| item_worktree(store, &item, &s.workspace_id, path, w)) {
+        match wt {
             Some(wt) if original.as_ref().is_none_or(|k| *k != existing) => wt,
             _ => existing,
         }
@@ -182,6 +200,17 @@ pub fn plan(
             return Err(Archived);
         }
         if p.kind == "git" && p.worktree {
+            let is_review = store
+                .read(|r| steve_store::WorkflowRuns(r).is_review_item(&item.id))
+                .map_err(|_| Unreadable)?;
+            let rel_path = if is_review {
+                format!(
+                    "{REVIEW_WORKTREES_SUBDIR}/{}/checkout",
+                    lexical_repo_bucket(&p.path)
+                )
+            } else {
+                item.id.clone()
+            };
             PrepareKind::Worktree {
                 repository: at(&p.path).ok_or(OutsideRoots)?,
                 branch: format!("steve/{}", item.id.to_lowercase()),
@@ -189,10 +218,11 @@ pub fn plan(
                 at: match worktrees {
                     Some(w) => Some(RootPath {
                         root: root_id(w).ok_or(OutsideRoots)?,
-                        rel: RelPath::new(item.id.clone()).map_err(|_| Unreadable)?,
+                        rel: RelPath::new(rel_path).map_err(|_| Unreadable)?,
                     }),
                     None => None,
                 },
+                review: is_review,
             }
         } else {
             PrepareKind::Existing {
@@ -236,7 +266,8 @@ pub fn plan(
 }
 
 /// The worktree plan of an item working at `cwd` when that is its own worktree in `worktrees`
-/// (`<worktrees>/<item id>`, on its branch, of its git project on the Hub's device).
+/// (`<worktrees>/<item id>`, or `<worktrees>/.review/<repo_bucket>/checkout` for review items,
+/// on its branch, of its git project on the Hub's device).
 fn item_worktree(
     store: &Store,
     item: &steve_store::Item,
@@ -245,9 +276,6 @@ fn item_worktree(
     worktrees: &Path,
 ) -> Option<PrepareKind> {
     let branch = item.branch.as_deref().filter(|b| !b.is_empty())?;
-    if cwd != worktrees.join(&item.id) {
-        return None;
-    }
     let p = store.projects().get(item.project_id.as_deref()?).ok()??;
     if p.workspace_id != workspace
         || p.device_id != "hub"
@@ -257,14 +285,33 @@ fn item_worktree(
     {
         return None;
     }
+    let is_review = store
+        .read(|r| steve_store::WorkflowRuns(r).is_review_item(&item.id))
+        .unwrap_or(false);
+    let (expected_cwd, rel_str) = if is_review {
+        let bucket = lexical_repo_bucket(&p.path);
+        (
+            worktrees
+                .join(REVIEW_WORKTREES_SUBDIR)
+                .join(&bucket)
+                .join("checkout"),
+            format!("{REVIEW_WORKTREES_SUBDIR}/{bucket}/checkout"),
+        )
+    } else {
+        (worktrees.join(&item.id), item.id.clone())
+    };
+    if cwd != expected_cwd {
+        return None;
+    }
     Some(PrepareKind::Worktree {
         repository: at(&p.path)?,
         branch: branch.to_string(),
         base: None,
         at: Some(RootPath {
             root: root_id(worktrees)?,
-            rel: RelPath::new(item.id.clone()).ok()?,
+            rel: RelPath::new(rel_str).ok()?,
         }),
+        review: is_review,
     })
 }
 
@@ -367,16 +414,64 @@ pub(crate) fn roots(store: &Store, extra: &[PathBuf]) -> Result<Vec<HostRoot>, S
     ro.sort();
     ro.dedup();
     ro.retain(|p| rw.binary_search(p).is_err());
+    fn norm_path(p: &Path) -> std::borrow::Cow<'_, Path> {
+        if let Ok(rest) = p.strip_prefix("/private") {
+            std::borrow::Cow::Owned(Path::new("/").join(rest))
+        } else {
+            std::borrow::Cow::Borrowed(p)
+        }
+    }
+    let same = |a: &Path, b: &Path| -> bool { norm_path(a) == norm_path(b) };
+    let under = |child: &Path, parent: &Path| -> bool {
+        let c = norm_path(child);
+        let p = norm_path(parent);
+        c != p && c.starts_with(&*p)
+    };
+    let scratch_root = extra
+        .iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("scratch"))
+        .or_else(|| (extra.len() >= 2).then(|| &extra[0]));
+    let worktrees_root = extra
+        .iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("worktrees"))
+        .or_else(|| extra.get(1));
+    let workspaces_root = extra
+        .iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("workspaces"))
+        .or_else(|| extra.get(2));
+
+    let categorize = |path: &Path, access: RootAccess| -> (RootCategory, &'static str) {
+        if access == RootAccess::ReadOnly {
+            return (RootCategory::Knowledge, "knowledge folder");
+        }
+        let name = path.file_name().and_then(|n| n.to_str());
+        if scratch_root.is_some_and(|r| same(path, r)) || name == Some("scratch") {
+            return (RootCategory::Scratch, "scratch");
+        }
+        if scratch_root.is_some_and(|r| under(path, r)) {
+            return (RootCategory::Scratch, "local workspace");
+        }
+        if worktrees_root.is_some_and(|r| same(path, r)) || name == Some("worktrees") {
+            return (RootCategory::Worktrees, "worktrees");
+        }
+        if worktrees_root.is_some_and(|r| under(path, r)) {
+            return (RootCategory::Worktrees, "local workspace");
+        }
+        if workspaces_root.is_some_and(|r| same(path, r) || under(path, r))
+            || extra.iter().any(|r| same(path, r))
+        {
+            return (RootCategory::Other, "local workspace");
+        }
+        (RootCategory::Project, "local workspace")
+    };
     let root = |path: PathBuf, access: RootAccess| {
+        let (category, display) = categorize(&path, access);
         Some(HostRoot {
             id: root_id(&path)?,
-            display: if access == RootAccess::ReadOnly {
-                "knowledge folder".into()
-            } else {
-                "local workspace".into()
-            },
+            display: display.into(),
             path,
             access,
+            category: Some(category),
         })
     };
     Ok(rw
@@ -540,6 +635,94 @@ mod tests {
         assert!(!cwd.exists());
         assert_eq!(plan().prepare, existing);
     }
+
+    #[tokio::test]
+    async fn review_workflow_child_binds_to_shared_review_checkout_and_keeps_it_on_resume() {
+        use steve_store::workflow_runs::{NewWfAttempt, NewWfCall, WfAttemptStatus, WorkflowRuns};
+
+        let h = fixture(vec![]).await;
+        let project = h.dir.path().join("project");
+        let worktrees = h.dir.path().join("worktrees");
+        steve_store::testkit::hub::node_fixtures::seed_projects_and_set_items_project_id_p1(
+            &h.store,
+            project.to_str().unwrap(),
+        )
+        .unwrap();
+        h.store
+            .write(|w| {
+                let mut repo = WorkflowRuns(w);
+                let run = repo.create_run(
+                    "default",
+                    "parent-1",
+                    1,
+                    1,
+                    "export default async function () {}",
+                    "sha-rev",
+                    None,
+                )?;
+                let (call, _) = repo.ensure_call(&NewWfCall {
+                    run_id: &run.id,
+                    workspace_id: "default",
+                    identity_hash: "rev-h1",
+                    phase: Some("review"),
+                    title: Some("Review PR"),
+                    prompt: "review it",
+                    options_canonical_json: "{\"review\":true}",
+                    schema_json: None,
+                    occurrence: 0,
+                    is_review: true,
+                    mutex_key: Some("review:p1"),
+                })?;
+                repo.create_attempt(&NewWfAttempt {
+                    call_id: &call.id,
+                    run_id: &run.id,
+                    parent_item_id: "parent-1",
+                    parent_cycle: 1,
+                    attempt_no: 1,
+                    child_item_id: Some("i1"),
+                    bot_id: None,
+                    placement_id: None,
+                    harness: Some("claude-code"),
+                    model: None,
+                    status: WfAttemptStatus::Dispatched,
+                    dispatched_at_revision: 1,
+                    error_code: None,
+                    error_message: None,
+                })?;
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+
+        let b1 = binding_with(&h.store, "s1", None, &|_| true, Some(&worktrees)).unwrap();
+        let expected_rel = format!(
+            "{REVIEW_WORKTREES_SUBDIR}/{}/checkout",
+            lexical_repo_bucket(project.to_str().unwrap())
+        );
+        assert!(
+            matches!(
+                &b1.prepare,
+                PrepareKind::Worktree { at: Some(rp), review: true, .. }
+                    if rp.root == root_id(&worktrees).unwrap() && rp.rel.as_str() == expected_rel
+            ),
+            "unexpected review prepare plan: {:?}",
+            b1.prepare
+        );
+
+        let checked_out = worktrees.join(&expected_rel);
+        h.store
+            .items()
+            .patch(
+                "i1",
+                &steve_store::ItemPatch {
+                    cwd: Some(Some(checked_out.to_string_lossy().into_owned())),
+                    branch: Some(Some("steve/i1".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let b2 = binding_with(&h.store, "s1", None, &|_| true, Some(&worktrees)).unwrap();
+        assert_eq!(b2.prepare, b1.prepare);
+    }
 }
 
 #[cfg(test)]
@@ -680,6 +863,7 @@ mod host_tests {
                     display: r.display,
                     path: r.path,
                     access: r.access,
+                    category: r.category,
                 })
                 .collect();
         let node = Arc::new(
@@ -810,6 +994,7 @@ mod host_tests {
                     display: r.display,
                     path: r.path,
                     access: r.access,
+                    category: r.category,
                 })
                 .collect();
         let node = Arc::new(
@@ -937,5 +1122,82 @@ mod host_tests {
         assert_eq!(PermissionMode::parse("acceptEdits"), None);
         assert_eq!(PermissionMode::parse("bypassPermissions"), None);
         assert_eq!(PermissionMode::parse("dontAsk"), None);
+    }
+
+    #[test]
+    fn roots_categorizes_containers_children_workspaces_projects_and_kb() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let store1 = Store::open(dir1.path().join("s1.sqlite3"), steve_store::NoPublisher).unwrap();
+        store1.ensure_workspace().unwrap();
+        let extra = vec![
+            PathBuf::from("/home/example/steve/scratch"),
+            PathBuf::from("/home/example/steve/worktrees"),
+            PathBuf::from("/home/example/steve/workspaces"),
+        ];
+        steve_store::testkit::hub::workspace_cases::seed_session_item_and_knowledge(
+            &store1,
+            "/private/home/example/steve/scratch/ST-2",
+            "/home/example/kb",
+        )
+        .unwrap();
+        let got1 = roots(&store1, &extra).unwrap();
+        let find1 = |p: &str| {
+            got1.iter()
+                .find(|r| r.path == Path::new(p))
+                .unwrap_or_else(|| panic!("missing root {p}: {got1:?}"))
+        };
+        assert_eq!(
+            find1("/home/example/steve/scratch").category,
+            Some(RootCategory::Scratch)
+        );
+        assert_eq!(find1("/home/example/steve/scratch").display, "scratch");
+        assert_eq!(
+            find1("/private/home/example/steve/scratch/ST-2").category,
+            Some(RootCategory::Scratch)
+        );
+        assert_eq!(
+            find1("/private/home/example/steve/scratch/ST-2").display,
+            "local workspace"
+        );
+        assert_eq!(
+            find1("/home/example/steve/worktrees").category,
+            Some(RootCategory::Worktrees)
+        );
+        assert_eq!(find1("/home/example/steve/worktrees").display, "worktrees");
+        assert_eq!(
+            find1("/home/example/steve/workspaces").category,
+            Some(RootCategory::Other)
+        );
+        assert_eq!(
+            find1("/home/example/kb").category,
+            Some(RootCategory::Knowledge)
+        );
+        assert_eq!(find1("/home/example/kb").display, "knowledge folder");
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = Store::open(dir2.path().join("s2.sqlite3"), steve_store::NoPublisher).unwrap();
+        store2.ensure_workspace().unwrap();
+        steve_store::testkit::hub::hub_fixtures::seed_projects_and_items(
+            &store2,
+            "/home/example/repos/demo",
+            "ST-1",
+            "/private/home/example/steve/worktrees/ST-1",
+            "steve/st-1",
+        )
+        .unwrap();
+        let got2 = roots(&store2, &extra).unwrap();
+        let find2 = |p: &str| {
+            got2.iter()
+                .find(|r| r.path == Path::new(p))
+                .unwrap_or_else(|| panic!("missing root {p}: {got2:?}"))
+        };
+        assert_eq!(
+            find2("/private/home/example/steve/worktrees/ST-1").category,
+            Some(RootCategory::Worktrees)
+        );
+        assert_eq!(
+            find2("/home/example/repos/demo").category,
+            Some(RootCategory::Project)
+        );
     }
 }

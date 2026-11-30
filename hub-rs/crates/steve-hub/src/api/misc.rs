@@ -1583,7 +1583,10 @@ pub async fn system_workspaces_reclaim(
     Extension(c): Extension<Ctx>,
 ) -> ApiResult {
     instance_owner(&c)?;
-    ok(st.domain.reclaim_workspaces().await?)
+    ok(st
+        .domain
+        .reclaim_workspaces_as(steve_core::ReclaimTrigger::Manual, &c.me)
+        .await?)
 }
 
 #[derive(serde::Serialize)]

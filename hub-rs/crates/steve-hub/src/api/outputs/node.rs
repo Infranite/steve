@@ -2345,6 +2345,7 @@ mod tests {
                     path: dir.to_path_buf(),
                     display: "local workspace".into(),
                     access: na::RootAccess::ReadWrite,
+                    category: None,
                 }],
                 capacity: na::Capacity {
                     sessions: 0,

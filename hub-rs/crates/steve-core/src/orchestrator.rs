@@ -285,6 +285,7 @@ pub enum DecisionCommand {
 fn validate_decision_choice(d: &Decision, choice: &str) -> Result<()> {
     if (d.kind != "ask"
         || d.subject_type == steve_types::NO_EXECUTOR
+        || d.subject_type == steve_types::DISK_LOW
         || d.subject_type == crate::workflow_run::WF_RUN_SUBJECT)
         && !d.options.is_empty()
         && !d.options.iter().any(|option| {
@@ -548,6 +549,7 @@ impl Core {
                 | "tool_call"
                 | steve_types::orchestration::TURN_STALL
                 | steve_types::NO_EXECUTOR
+                | steve_types::DISK_LOW
                 | crate::workflow_run::WF_RUN_SUBJECT
         ) && !self
             .store()
@@ -596,6 +598,7 @@ impl Core {
                 | steve_store::SESSION_START_FAILURE
                 | steve_types::orchestration::TURN_STALL
                 | steve_types::NO_EXECUTOR
+                | steve_types::DISK_LOW
                 | crate::workflow_run::WF_RUN_SUBJECT
         ) && self
             .modules()
@@ -746,6 +749,18 @@ impl Core {
         actor: &str,
         delegated: Option<crate::DelegatedPermissionSettlement<'_>>,
     ) -> Result<Decision> {
+        if delegated.is_none()
+            && let Ok(Some(d)) = self.store().decision(id)
+            && d.revision == revision
+            && d.subject_type == steve_types::DISK_LOW
+            && !self
+                .store()
+                .store()
+                .read(|r| steve_modules::decisions::replay(r, &d, revision, actor, choice, text))
+                .unwrap_or(false)
+        {
+            return self.resolve_disk_low_decision(&d, revision, choice, text, actor);
+        }
         /* an acceptance (or a release, or a failure's choice about the result) decides on an
          * item's result: on a Node, on what its Node says now. The gathering is one or two git
          * reads on the Node and the answer waits for it, so only those wait: a permission card
@@ -759,6 +774,64 @@ impl Core {
         }
         self.tx()
             .resolve_at_with_delegated(id, revision, choice, text, actor, delegated)
+    }
+
+    fn resolve_disk_low_decision(
+        &self,
+        d: &Decision,
+        revision: i64,
+        choice: &str,
+        text: &str,
+        actor: &str,
+    ) -> Result<Decision> {
+        let result = if choice == "reclaim_all" {
+            let item_ids: Vec<String> = match d.question_template.as_ref() {
+                Some(steve_types::DecisionPrompt::DiskLow { items, .. }) => items
+                    .iter()
+                    .map(|i| i.item_id.as_str().to_string())
+                    .collect(),
+                _ => vec![],
+            };
+            let reclaimed = self.reclaim_workspaces_as(
+                crate::workspace::ReclaimTrigger::AlertCard,
+                actor,
+                (!item_ids.is_empty()).then_some(item_ids.as_slice()),
+                false,
+            )?;
+            json!({
+                "choice": "reclaim_all",
+                "freed_bytes": reclaimed.freed_bytes(),
+                "removed_count": reclaimed.removed.len(),
+                "text": text,
+            })
+        } else {
+            json!({ "choice": choice, "text": text })
+        };
+        let tx = self.tx();
+        let db = tx.db();
+        let current = db
+            .decision(&d.id)?
+            .filter(|cur| cur.revision == revision)
+            .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))?;
+        let cx = steve_modules::decisions::DecisionCx {
+            ws: &current.workspace_id,
+            actor,
+            choice,
+            text,
+        };
+        db.store().write::<_, CoreError>(|w| {
+            settle_answer_in(
+                w,
+                &current,
+                &cx,
+                result,
+                DecisionChange::Resolve,
+                None,
+                None,
+            )
+        })?;
+        db.decision(&d.id)?
+            .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))
     }
     pub fn undo_decision(&self, id: &str, actor: &str) -> Result<Decision> {
         let d = self
@@ -4096,11 +4169,8 @@ impl Tx<'_> {
         if !i.is_closed() {
             return Ok(TidyOutcome::Noop);
         }
-        let Some(cwd) = self.item_worktree_dir(&i)? else {
-            return Ok(TidyOutcome::Noop);
-        };
-        /* only once no harness can be in the worktree any more: a release on its way (a Node's) is
-         * asked about again later */
+        /* only once no harness can be in the worktree or scratch any more: a release on its way
+         * (a Node's) is asked about again later */
         let ss = self.db().sessions_of_item(item_id)?;
         if ss.iter().any(|s| self.busy(&s.id)) {
             return Ok(TidyOutcome::Busy);
@@ -4113,6 +4183,49 @@ impl Tx<'_> {
             return Ok(TidyOutcome::Busy);
         }
 
+        let extra_artifact_paths = self.project_artifact_paths(i.project_id.as_deref())?;
+        let scratch_target = steve_node_api::ReclaimCacheTarget {
+            item: item_id.to_string(),
+            path: self
+                .cfg()
+                .scratch
+                .join(item_id)
+                .to_string_lossy()
+                .into_owned(),
+            extra_artifact_paths: extra_artifact_paths.clone(),
+        };
+
+        let Some(cwd) = self.item_worktree_dir(&i)? else {
+            let resp = self.c.reclaim_single_closed(None, Some(scratch_target))?;
+            self.note_freed(&resp.freed)?;
+            self.record_disk_reclaim_audit(
+                crate::workspace::ReclaimTrigger::ItemClose,
+                "system",
+                &resp,
+            )?;
+            return Ok(if resp.freed.iter().any(|f| f.bytes > 0) {
+                TidyOutcome::Cleaned
+            } else {
+                TidyOutcome::Noop
+            });
+        };
+
+        if self.is_review_checkout(&cwd) {
+            // Shared review checkouts stay intact across reviews to preserve incremental build artifacts.
+            let resp = self.c.reclaim_single_closed(None, Some(scratch_target))?;
+            self.note_freed(&resp.freed)?;
+            self.record_disk_reclaim_audit(
+                crate::workspace::ReclaimTrigger::ItemClose,
+                "system",
+                &resp,
+            )?;
+            return Ok(if resp.freed.iter().any(|f| f.bytes > 0) {
+                TidyOutcome::Cleaned
+            } else {
+                TidyOutcome::Noop
+            });
+        }
+
         let project = self.db().project(i.project_id.as_deref())?;
         let branch = i.branch.as_deref().filter(|b| !b.is_empty());
 
@@ -4120,6 +4233,13 @@ impl Tx<'_> {
         if let Some(ref p) = project
             && self.tidy_by_backend(&i, p, branch, &cwd)?
         {
+            let scratch_resp = self.c.reclaim_single_closed(None, Some(scratch_target))?;
+            self.note_freed(&scratch_resp.freed)?;
+            self.record_disk_reclaim_audit(
+                crate::workspace::ReclaimTrigger::ItemClose,
+                "system",
+                &scratch_resp,
+            )?;
             metrics::histogram!("steve_worktree_cleanup_duration_seconds", "backend" => "node")
                 .record(started.elapsed().as_secs_f64());
             return Ok(TidyOutcome::Dispatched);
@@ -4131,10 +4251,19 @@ impl Tx<'_> {
             repo: project.as_ref().map(|p| p.path.clone()).unwrap_or_default(),
             branch: branch.unwrap_or_default().to_string(),
             keep_unmerged: false,
+            extra_artifact_paths,
         };
-        let resp = self.c.reclaim_single_closed(target)?;
+        let resp = self
+            .c
+            .reclaim_single_closed(Some(target), Some(scratch_target))?;
         let elapsed = started.elapsed().as_secs_f64();
+        let freed_any = resp.freed.iter().any(|f| f.bytes > 0);
         self.note_freed(&resp.freed)?;
+        self.record_disk_reclaim_audit(
+            crate::workspace::ReclaimTrigger::ItemClose,
+            "system",
+            &resp,
+        )?;
 
         if let Some(kept) = resp.kept.into_iter().find(|k| k.item == item_id) {
             if kept.reason == "in_use" {
@@ -4282,6 +4411,8 @@ impl Tx<'_> {
                 error: err,
             };
             ("failed", "delete_failed", Some(note), TidyOutcome::Failed)
+        } else if freed_any {
+            return Ok(TidyOutcome::Cleaned);
         } else {
             return Ok(TidyOutcome::Noop);
         };

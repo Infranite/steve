@@ -811,6 +811,7 @@ async fn workspaces_are_bound_to_their_node_and_spec() {
             branch: "steve/st-1".into(),
             base: None,
             at: None,
+            review: false,
         },
     };
     assert_eq!(
@@ -1252,6 +1253,7 @@ fn a_worktree_target_is_optional_on_the_wire() {
             branch: "steve/st-1".into(),
             base: None,
             at: None,
+            review: false,
         }
     );
     assert_eq!(serde_json::to_value(&k).unwrap(), old);
@@ -1263,6 +1265,7 @@ fn a_worktree_target_is_optional_on_the_wire() {
             root: RootId::new("wt").unwrap(),
             rel: RelPath::new("ST-1").unwrap(),
         }),
+        review: false,
     };
     let v = serde_json::to_value(&at).unwrap();
     assert_eq!(v["at"], serde_json::json!({"root": "wt", "rel": "ST-1"}));

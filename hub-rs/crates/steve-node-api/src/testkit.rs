@@ -2298,6 +2298,7 @@ impl Discovery for FakeNode {
             mem_total: Some(16 << 30),
             mem_available: Some(4 << 30),
             roots: vec![],
+            volumes: vec![],
             sessions: 0,
             adapter_disk_written_bytes: 0,
             session_vitals: vec![],

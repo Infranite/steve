@@ -106,6 +106,7 @@ impl T {
                 path: root.join("work"),
                 display: "~/work".into(),
                 access: RootAccess::ReadOnly,
+                category: None,
             }],
             capacity: Capacity {
                 sessions: 0,

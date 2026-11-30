@@ -1148,6 +1148,7 @@ mod tests {
                     worktree: true,
                     default_bot: None,
                     release: None,
+                    ..Default::default()
                 },
             )
             .unwrap();

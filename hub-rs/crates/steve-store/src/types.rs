@@ -168,6 +168,50 @@ impl User {
     }
 }
 
+/// Maximum number of custom reclaimable build artifact paths configurable per project.
+pub const MAX_PROJECT_ARTIFACT_PATHS: usize = 32;
+/// Maximum byte length of one project-configured relative artifact path.
+pub const MAX_ARTIFACT_PATH_LEN: usize = 128;
+
+/// Normalizes and validates per-project custom reclaimable build artifact relative paths.
+pub fn validate_build_artifact_paths(
+    paths: &[String],
+) -> std::result::Result<Vec<String>, &'static str> {
+    if paths.len() > MAX_PROJECT_ARTIFACT_PATHS {
+        return Err("too many build_artifact_paths (max 32)");
+    }
+    let mut out: Vec<String> = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let s = raw.trim().trim_end_matches('/');
+        if s.is_empty() || s.len() > MAX_ARTIFACT_PATH_LEN {
+            return Err("invalid build_artifact_paths entry length");
+        }
+        if s.starts_with('/')
+            || s.contains('\\')
+            || s.chars().any(char::is_control)
+            || s.as_bytes().get(1) == Some(&b':')
+        {
+            return Err("build_artifact_paths entries must be safe relative paths");
+        }
+        let mut first_seg = None;
+        for seg in s.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err("build_artifact_paths cannot contain empty, '.' or '..' segments");
+            }
+            if first_seg.is_none() {
+                first_seg = Some(seg);
+            }
+        }
+        if matches!(first_seg, Some(".git" | "outputs")) {
+            return Err("build_artifact_paths cannot target protected directories (.git, outputs)");
+        }
+        if !out.iter().any(|existing| existing == s) {
+            out.push(s.to_string());
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Project {
     pub id: String,
@@ -184,6 +228,8 @@ pub struct Project {
     pub archived: bool,
     pub created: i64,
     pub updated: i64,
+    #[serde(default)]
+    pub build_artifact_paths: Vec<String>,
 }
 
 impl Project {
@@ -202,6 +248,7 @@ impl Project {
             archived: bool_col(r, "archived")?,
             created: r.get("created")?,
             updated: r.get("updated")?,
+            build_artifact_paths: json_col(r, "build_artifact_paths", Vec::new())?,
         })
     }
 }
@@ -789,5 +836,48 @@ impl FileRow {
             mime: self.mime.clone(),
             size: self.size,
         }
+    }
+}
+
+#[cfg(test)]
+mod artifact_path_tests {
+    use super::*;
+
+    #[test]
+    fn validate_build_artifact_paths_normalizes_and_rejects_unsafe_entries() {
+        let valid = vec![
+            " dist/ ".to_string(),
+            ".next".to_string(),
+            "sub/out/".to_string(),
+            "dist".to_string(),
+        ];
+        assert_eq!(
+            validate_build_artifact_paths(&valid).unwrap(),
+            vec!["dist", ".next", "sub/out"]
+        );
+
+        for bad in [
+            vec!["".to_string()],
+            vec!["   /  ".to_string()],
+            vec!["/abs/path".to_string()],
+            vec!["../escape".to_string()],
+            vec!["a/../b".to_string()],
+            vec![".".to_string()],
+            vec!["a\\b".to_string()],
+            vec![".git".to_string()],
+            vec![".git/objects".to_string()],
+            vec!["outputs".to_string()],
+            vec!["outputs/sub".to_string()],
+            vec!["C:target".to_string()],
+            vec!["bad\0path".to_string()],
+            vec!["x".repeat(MAX_ARTIFACT_PATH_LEN + 1)],
+        ] {
+            assert!(validate_build_artifact_paths(&bad).is_err(), "{bad:?}");
+        }
+
+        let too_many: Vec<String> = (0..=MAX_PROJECT_ARTIFACT_PATHS)
+            .map(|i| format!("dir_{i}"))
+            .collect();
+        assert!(validate_build_artifact_paths(&too_many).is_err());
     }
 }

@@ -5,7 +5,7 @@ import { getItems, getItem } from "@/store"
  * The filters (by who) and the search work on the pages read so far. An action this page has
  * no words for goes by its code. */
 import { useEffect, useMemo, useState } from "react"
-import { BotIcon, BrainIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, HistoryIcon, KeyRoundIcon, ListTodoIcon, LockIcon, SettingsIcon, SparklesIcon, WorkflowIcon } from "lucide-react"
+import { BotIcon, BrainIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, HardDriveIcon, HistoryIcon, KeyRoundIcon, ListTodoIcon, LockIcon, SettingsIcon, SparklesIcon, WorkflowIcon } from "lucide-react"
 import { api, HubError } from "@/api"
 import { modelsApi } from "@/api/models"
 import { systemApi } from "@/api/system"
@@ -16,6 +16,7 @@ import { Blank, Notice, Loading, go } from "@/ui"
 import { t as tr, useT } from "@/i18n"
 import { date, monthDayTime } from "@/i18n/format"
 import { actionKeys, changed, detailLines, purposeOf, type AuditEntry, type AuditPage } from "@/audit"
+import { fmtBytes } from "@/stats/format"
 import { disambiguateActors, formatActorName, resolveActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 
@@ -48,6 +49,14 @@ function summary(e: AuditEntry, w: Words): string {
     parts.push(...list(d.purposes).map(purpose), ...list(d.created))
     if (typeof d.how === "string") parts.push(tr(`manage:audit.how.${d.how}`, { defaultValue: d.how }))
   }
+  if (e.action.startsWith("disk.")) {
+    if (typeof d.trigger === "string") parts.push(tr(`manage:audit.diskTrigger.${d.trigger}`, { defaultValue: d.trigger }))
+    if (typeof d.freed_bytes === "number" && d.freed_bytes > 0) parts.push(tr("manage:audit.diskFreed", { bytes: fmtBytes(d.freed_bytes) }))
+    const items = Array.isArray(d.items) ? d.items.length : 0
+    if (items > 0) parts.push(tr("manage:audit.diskItems", { count: items }))
+    const removed = Array.isArray(d.removed) ? d.removed.length : 0
+    if (removed > 0) parts.push(tr("manage:audit.diskRemoved", { count: removed }))
+  }
   parts.push(...changed(e).map(purposeOf).filter(Boolean).map(purpose))
   return parts.join(sep)
 }
@@ -62,14 +71,14 @@ function dayOf(ts: number) {
 }
 
 /** what kind of thing an action is about, as the row's glyph */
-const MARKS: [RegExp, typeof HistoryIcon][] = [[/^decision\./, CircleCheckIcon], [/^workflow\.|^flow\.|^run\./, WorkflowIcon], [/^item\./, ListTodoIcon], [/^project\./, FolderIcon], [/^bot\./, BotIcon], [/^mm\./, BrainIcon], [/^(pair|client|token|passkey|oidc|user)\./, KeyRoundIcon], [/^(party|team|steward)\./, ContactRoundIcon], [/^vault\./, LockIcon], [/^onboard\./, SparklesIcon], [/^(settings|config|workspace)\./, SettingsIcon]]
+const MARKS: [RegExp, typeof HistoryIcon][] = [[/^decision\./, CircleCheckIcon], [/^workflow\.|^flow\.|^run\./, WorkflowIcon], [/^item\./, ListTodoIcon], [/^project\./, FolderIcon], [/^disk\./, HardDriveIcon], [/^bot\./, BotIcon], [/^mm\./, BrainIcon], [/^(pair|client|token|passkey|oidc|user)\./, KeyRoundIcon], [/^(party|team|steward)\./, ContactRoundIcon], [/^vault\./, LockIcon], [/^onboard\./, SparklesIcon], [/^(settings|config|workspace)\./, SettingsIcon]]
 const markOf = (action: string) => { const I = MARKS.find(([r]) => r.test(action))?.[1] ?? HistoryIcon; return <I /> }
 
 /** who did it: you, another member, a Bot on its own, or the Hub itself. The Hub writes its
  *  own upkeep (a migration, an expiry, a restart's cleanup, a send attempt, what it seeds) under the main Bot's id,
  *  so that goes by the action, not the actor */
 type Who = "me" | "bot" | "member" | "hub"
-const UPKEEP = /\.(migrate|expire)$|^vault\.use_(failed|expired)$|^mail\.send\.attempt$/
+const UPKEEP = /\.(migrate|expire)$|^vault\.use_(failed|expired)$|^mail\.send\.attempt$|^disk\.(reclaim|backfill)$/
 function whoOf(e: AuditEntry, me: string | null): Who {
   const actor = e.actor
   if (me && actor === me) return "me"
