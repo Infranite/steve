@@ -2498,7 +2498,9 @@ async fn batch_offer_posts_dedicated_cards_so_flowback_never_collides_and_suppor
         .unwrap();
     assert!(retry_handled.already);
 
-    // Blocker #1: One uncarded batch summary message + one dedicated `card_only` card message per item.
+    // Blocker #1 + Should-Fix #5: One uncarded batch summary message (with `reply_to`) +
+    // one dedicated `card_only` card message per item (with `origin`, no `reply_to` quote).
+    let origin_id = ms[0].id.clone();
     let all_msgs = k.db().messages(WS).unwrap();
     let summary = all_msgs
         .iter()
@@ -2511,11 +2513,15 @@ async fn batch_offer_posts_dedicated_cards_so_flowback_never_collides_and_suppor
     let card_msgs: Vec<_> = all_msgs
         .iter()
         .filter(|m| {
-            m.meta.get("reply_to").and_then(Value::as_str) == Some(offer_msg_id.as_str())
+            m.meta.get("origin").and_then(Value::as_str) == Some(origin_id.as_str())
                 && m.meta.get("card_only").and_then(Value::as_bool) == Some(true)
         })
         .collect();
     assert_eq!(card_msgs.len(), 2, "{all_msgs:#?}");
+    assert!(
+        card_msgs.iter().all(|m| m.meta.get("reply_to").is_none()),
+        "batch card_only messages must omit reply_to so they do not repeat the user quote: {card_msgs:#?}"
+    );
     let card_a_id = card_msgs
         .iter()
         .find(|m| {
@@ -3228,5 +3234,464 @@ async fn multi_offer_confirm_guard_keys_warnings_cycles_and_batch_reroute_inline
     assert_eq!(
         remaining_applied, 0,
         "reroute(inline) must release every batch dispatch slot"
+    );
+}
+
+#[tokio::test]
+async fn batch_reroute_inline_protects_delivered_items_scopes_to_card_and_reresearches() {
+    use steve_types::{DecisionStatus, ThreadOffer};
+
+    let k = Kit::new();
+    let fr = FakeResearch::new(vec![Step::Text("重新调研方案")]);
+    *fr.offers.lock().unwrap() = vec![
+        crate::gateway::Offer {
+            key: Some("a".into()),
+            title: "任务 A".into(),
+            goal: "新 A".into(),
+            bot: Some("dev".into()),
+            node: None,
+            node_tags: vec![],
+            project: Some(None),
+            deps: vec![],
+            why: None,
+        },
+        crate::gateway::Offer {
+            key: Some("b".into()),
+            title: "任务 B".into(),
+            goal: "新 B".into(),
+            bot: Some("dev".into()),
+            node: None,
+            node_tags: vec![],
+            project: Some(None),
+            deps: vec![],
+            why: None,
+        },
+    ];
+    k.core.set_researcher(fr);
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(r#"{"kind":"answer","confidence":0.95}"#.into())
+        } else {
+            Ok(json!({
+                "thought": "",
+                "answer": "拆成两张卡片。",
+                "offers": [
+                    {"key": "a", "title": "任务 A", "goal": "做 A", "bot": "dev", "project": null},
+                    {"key": "b", "title": "任务 B", "goal": "做 B", "bot": "dev", "project": null}
+                ]
+            })
+            .to_string())
+        }
+    });
+
+    let origin = k.core.say(WS, "派两张卡测试交付保护", &[]).unwrap();
+    let ms = settle(&k, 2).await;
+    let offer_msg_id = ms[1].id.clone();
+
+    let taken = k
+        .core
+        .offer_action(
+            WS,
+            &offer_msg_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "a".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "b".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+    let id_a = taken.items[0].id.clone();
+    let id_b = taken.items[1].id.clone();
+    let summary_msg_id = taken.message_id.clone();
+    let all_msgs = k.db().messages(WS).unwrap();
+    let card_a_msg_id = all_msgs
+        .iter()
+        .find(|m| m.item_id.as_deref() == Some(id_a.as_str()) && m.meta.get("card").is_some())
+        .expect("card A")
+        .id
+        .clone();
+    let card_b_msg_id = all_msgs
+        .iter()
+        .find(|m| m.item_id.as_deref() == Some(id_b.as_str()) && m.meta.get("card").is_some())
+        .expect("card B")
+        .id
+        .clone();
+
+    // Deliver item A so it has an open `accept` decision; B remains active.
+    k.db()
+        .item_patch(&id_a, crate::patch![accept_mode: Some("human".to_string())])
+        .unwrap();
+    let s_a = k.db().sessions_of_item(&id_a).unwrap().pop().unwrap();
+    k.core
+        .tool_deliver(&s_a, "A 的交付摘要内容", &[], &[], &[])
+        .unwrap();
+    k.rt.end_turn(&k.core, &s_a.id, "end_turn", None);
+    assert!(
+        k.db()
+            .decisions_of_item(&id_a)
+            .unwrap()
+            .iter()
+            .any(|d| d.kind == "accept" && d.status == DecisionStatus::Open),
+        "item A must have an open accept decision"
+    );
+
+    // 1. Whole-batch reroute from origin, offer, or summary must return 409 naming A and drop neither A nor B.
+    for trigger_msg in [&origin, &offer_msg_id, &summary_msg_id] {
+        let err = k
+            .core
+            .reroute(WS, trigger_msg, RerouteTo::Inline, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::CoreError::Status(409, _)) && err.to_string().contains(&id_a),
+            "expected 409 naming {id_a} for {trigger_msg}, got: {err}"
+        );
+        assert_eq!(k.item_label(&id_a), "wait");
+        assert_eq!(k.item_label(&id_b), "run");
+        assert!(
+            k.db()
+                .decisions_of_item(&id_a)
+                .unwrap()
+                .iter()
+                .any(|d| d.kind == "accept" && d.status == DecisionStatus::Open)
+        );
+    }
+
+    // 2. Rerouting from delivered item A's card posts A's delivery summary without dropping A or B.
+    let handled_a = k
+        .core
+        .reroute(WS, &card_a_msg_id, RerouteTo::Inline, None)
+        .await
+        .unwrap();
+    assert!(!handled_a.already);
+    let posted = k.db().message(&handled_a.message_id).unwrap().unwrap();
+    assert!(posted.text.contains("A 的交付摘要内容"));
+    assert_eq!(k.item_label(&id_a), "wait");
+    assert_eq!(k.item_label(&id_b), "run");
+    assert!(
+        k.db()
+            .decisions_of_item(&id_a)
+            .unwrap()
+            .iter()
+            .any(|d| d.kind == "accept" && d.status == DecisionStatus::Open)
+    );
+
+    // 3. Rerouting from undelivered item B's card drops ONLY B (and updates B's card to `drop`), leaving A intact.
+    let before_msgs = k.db().messages(WS).unwrap().len();
+    k.core
+        .reroute(WS, &card_b_msg_id, RerouteTo::Inline, None)
+        .await
+        .unwrap();
+    for s in k.db().sessions_of_item(&id_b).unwrap() {
+        if k.rt.st().cancelled.contains(&s.id) {
+            k.rt.end_turn(&k.core, &s.id, "cancelled", None);
+        }
+    }
+    assert_eq!(k.item_label(&id_b), "drop");
+    assert_eq!(k.item_label(&id_a), "wait");
+    assert!(
+        k.db()
+            .decisions_of_item(&id_a)
+            .unwrap()
+            .iter()
+            .any(|d| d.kind == "accept" && d.status == DecisionStatus::Open),
+        "item A's open accept decision must survive when only B is rerouted inline"
+    );
+    let card_b_after = k.db().message(&card_b_msg_id).unwrap().unwrap();
+    assert_eq!(
+        card_b_after.meta["card"]["state"], "drop",
+        "Minor #3: dropped card must record state=drop instead of staying run"
+    );
+    let settled_reroute = settle(&k, before_msgs + 1).await;
+    assert!(
+        settled_reroute
+            .last()
+            .unwrap()
+            .text
+            .contains("重新调研方案")
+    );
+
+    // 4. Separate single-card dispatches from one 2-card offer: rerouting B drops ONLY B.
+    let origin2 = k.core.say(WS, "分别派发两张卡测试", &[]).unwrap();
+    let ms2 = settle(&k, settled_reroute.len() + 2).await;
+    let offer2_id = ms2.last().unwrap().id.clone();
+    let h1 = k
+        .core
+        .offer_action(
+            WS,
+            &offer2_id,
+            crate::thread::OfferAction::TakeOne {
+                offer_id: Some("a".into()),
+                overrides: Default::default(),
+            },
+            None,
+        )
+        .unwrap();
+    let h2 = k
+        .core
+        .offer_action(
+            WS,
+            &offer2_id,
+            crate::thread::OfferAction::TakeOne {
+                offer_id: Some("b".into()),
+                overrides: Default::default(),
+            },
+            None,
+        )
+        .unwrap();
+    let sep_a = h1.item.unwrap().id;
+    let sep_b = h2.item.unwrap().id;
+    let ann_b_id = h2.message_id;
+    k.db()
+        .item_patch(
+            &sep_a,
+            crate::patch![accept_mode: Some("human".to_string())],
+        )
+        .unwrap();
+    let s_sep_a = k.db().sessions_of_item(&sep_a).unwrap().pop().unwrap();
+    k.core
+        .tool_deliver(&s_sep_a, "单派 A 交付", &[], &[], &[])
+        .unwrap();
+    k.rt.end_turn(&k.core, &s_sep_a.id, "end_turn", None);
+    let before_sep_reroute = k.db().messages(WS).unwrap().len();
+    k.core
+        .reroute(WS, &ann_b_id, RerouteTo::Inline, None)
+        .await
+        .unwrap();
+    for s in k.db().sessions_of_item(&sep_b).unwrap() {
+        if k.rt.st().cancelled.contains(&s.id) {
+            k.rt.end_turn(&k.core, &s.id, "cancelled", None);
+        }
+    }
+    assert_eq!(k.item_label(&sep_b), "drop");
+    assert_eq!(k.item_label(&sep_a), "wait");
+    let _ = settle(&k, before_sep_reroute + 1).await;
+    let _ = origin2;
+
+    // 5. Full batch reroute + real re-research + taking new cards creates brand-new items and marks old cards `drop`.
+    let before_say3 = k.db().messages(WS).unwrap().len();
+    let origin3 = k.core.say(WS, "整批改回并重新派发", &[]).unwrap();
+    let ms3 = settle(&k, before_say3 + 2).await;
+    let offer3_id = ms3.last().unwrap().id.clone();
+    let batch3 = k
+        .core
+        .offer_action(
+            WS,
+            &offer3_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "a".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "b".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+    let old1 = batch3.items[0].id.clone();
+    let old2 = batch3.items[1].id.clone();
+    let before_reroute3 = k.db().messages(WS).unwrap().len();
+    k.core
+        .reroute(WS, &origin3, RerouteTo::Inline, None)
+        .await
+        .unwrap();
+    for id in [&old1, &old2] {
+        for s in k.db().sessions_of_item(id).unwrap() {
+            if k.rt.st().cancelled.contains(&s.id) {
+                k.rt.end_turn(&k.core, &s.id, "cancelled", None);
+            }
+        }
+        assert_eq!(k.item_label(id), "drop");
+        assert!(
+            k.db()
+                .store()
+                .read(|r| steve_store::thread::dispatch_by_item(r, id))
+                .unwrap()
+                .is_some(),
+            "dispatch_by_item must stay resolvable for dropped flowback"
+        );
+    }
+    let after_reroute3 = settle(&k, before_reroute3 + 1).await;
+    for old_id in [&old1, &old2] {
+        let dropped_card = after_reroute3
+            .iter()
+            .find(|m| {
+                m.meta
+                    .get("card")
+                    .and_then(|c| c.get("item"))
+                    .and_then(Value::as_str)
+                    == Some(old_id.as_str())
+            })
+            .expect("old item card");
+        assert_eq!(dropped_card.meta["card"]["state"], "drop");
+    }
+    let reresearch_msg = after_reroute3.last().unwrap();
+    let new_offers: Vec<ThreadOffer> =
+        serde_json::from_value(reresearch_msg.meta["offers"].clone()).unwrap();
+    assert_eq!(new_offers.len(), 2);
+    let retaken = k
+        .core
+        .offer_action(
+            WS,
+            &reresearch_msg.id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: new_offers[0].id.clone(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: new_offers[1].id.clone(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+    assert!(!retaken.already);
+    assert_eq!(retaken.items.len(), 2);
+    assert_ne!(retaken.items[0].id, old1);
+    assert_ne!(retaken.items[0].id, old2);
+    assert_ne!(retaken.items[1].id, old1);
+    assert_ne!(retaken.items[1].id, old2);
+}
+
+#[tokio::test]
+async fn batch_offer_edge_cases_truncate_warning_partial_confirm_and_localized_error() {
+    use steve_types::{OfferWarning, ThreadOffer};
+
+    // Minor #1: real `split_offers` -> `offers_meta` keeps 12, preserves BeyondCapDep on dep "k13",
+    // AND emits `offers_truncated` on the first offer card.
+    let k = Kit::new();
+    let mut raw_list = Vec::new();
+    for i in 1..=14 {
+        let mut obj = json!({
+            "key": format!("k{i}"),
+            "title": format!("步骤 {i}"),
+            "goal": format!("目标 {i}"),
+        });
+        if i == 1 {
+            obj["deps"] = json!(["k13"]);
+        }
+        raw_list.push(obj);
+    }
+    let (_txt, split) = crate::gateway::split_offers(&format!("OFFER: {}", Value::Array(raw_list)));
+    let meta = k.core.offers_meta(WS, &split, None, &[]).unwrap();
+    let parsed: Vec<ThreadOffer> = serde_json::from_value(meta).unwrap();
+    assert_eq!(parsed.len(), crate::gateway::MAX_OFFERS_PER_REPLY);
+    assert!(
+        parsed[0]
+            .warnings
+            .contains(&OfferWarning::BeyondCapDep { dep: "k13".into() }),
+        "split_offers -> offers_meta must detect BeyondCapDep: {:?}",
+        parsed[0].warnings
+    );
+    assert!(
+        parsed[0].warnings.contains(&OfferWarning::OffersTruncated {
+            kept: 12,
+            total: 14
+        }),
+        "expected OffersTruncated warning on first card: {:?}",
+        parsed[0].warnings
+    );
+
+    // Minor #2: 3-card batch -> take 2 via TakeAll -> `batch_items` summary message exists ->
+    // bare "好" must skip the batch_items message and dispatch the 3rd remaining card.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            let m = p
+                .lines()
+                .rfind(|l| l.starts_with("User message: "))
+                .and_then(|l| serde_json::from_str::<String>(&l["User message: ".len()..]).ok())
+                .unwrap_or_default();
+            assert_ne!(
+                m, "好",
+                "bare confirmation with 1 remaining open offer must skip batch_items summary and bypass router"
+            );
+            Ok(r#"{"kind":"answer","confidence":0.95}"#.into())
+        } else {
+            Ok(json!({
+                "thought": "",
+                "answer": "三步拆解方案。",
+                "offers": [
+                    {"key": "o1", "title": "步一", "goal": "G1", "bot": "dev", "project": null},
+                    {"key": "o2", "title": "步二", "goal": "G2", "bot": "dev", "project": null},
+                    {"key": "o3", "title": "步三", "goal": "G3", "bot": "dev", "project": null}
+                ]
+            })
+            .to_string())
+        }
+    });
+    k.core.say(WS, "拆三步", &[]).unwrap();
+    let ms = settle(&k, 2).await;
+    let three_offer_msg_id = ms[1].id.clone();
+    k.core
+        .offer_action(
+            WS,
+            &three_offer_msg_id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "o1".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "o2".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(items(&k), 2);
+    k.core.say(WS, "好", &[]).unwrap();
+    let _ms_after = settle(&k, 7).await;
+    assert_eq!(
+        items(&k),
+        3,
+        "bare confirmation after partial batch take must still take the 3rd open offer"
+    );
+
+    // Minor #6: bare "好" taking a blocked single offer surfaces localized title + reason instead of raw `project`.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(r#"{"kind":"answer","confidence":0.95}"#.into())
+        } else {
+            Ok(json!({
+                "thought": "",
+                "answer": "给你准备了一张需要缺失项目的卡。",
+                "offers": [
+                    {"key": "bad", "title": "坏项目卡片", "goal": "G", "bot": "dev", "project": "missing-proj"}
+                ]
+            })
+            .to_string())
+        }
+    });
+    k.core.say(WS, "再来一个阻塞的卡片", &[]).unwrap();
+    let ms_bad = settle(&k, 9).await;
+    let count_before = ms_bad.len();
+    k.core.say(WS, "好", &[]).unwrap();
+    let ms_err = settle(&k, count_before + 2).await;
+    let err_msg = ms_err.last().expect("error reply");
+    assert_eq!(err_msg.meta["error"], json!(true), "{err_msg:?}");
+    assert!(
+        err_msg.text.contains("坏项目卡片") && !err_msg.text.ends_with("：project）"),
+        "blocked confirm error must include localized title and reason, got: {}",
+        err_msg.text
     );
 }

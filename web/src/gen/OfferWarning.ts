@@ -4,4 +4,4 @@
 /**
  * Non-fatal normalization or dependency validation warning attached to a [`ThreadOffer`].
  */
-export type OfferWarning = { "kind": "self_dep", dep: string, } | { "kind": "unknown_dep", dep: string, } | { "kind": "beyond_cap_dep", dep: string, } | { "kind": "cycle_broken", dep: string, } | { "kind": "duplicate_key", key: string, } | { "kind": "invalid_node_tags" };
+export type OfferWarning = { "kind": "self_dep", dep: string, } | { "kind": "unknown_dep", dep: string, } | { "kind": "beyond_cap_dep", dep: string, } | { "kind": "cycle_broken", dep: string, } | { "kind": "duplicate_key", key: string, } | { "kind": "invalid_node_tags" } | { "kind": "offers_truncated", kept: number, total: number, };

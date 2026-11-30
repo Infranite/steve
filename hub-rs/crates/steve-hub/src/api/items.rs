@@ -119,7 +119,7 @@ struct LifecycleBody {
 }
 
 /// `own(c, items.get(id), Noun::Item)` on the read pool.
-async fn own_item(st: &AppState, ws: &str, id: &str) -> Result<Obj, ApiError> {
+pub(crate) async fn own_item(st: &AppState, ws: &str, id: &str) -> Result<Obj, ApiError> {
     let (id, ws) = (id.to_string(), ws.to_string());
     st.read(move |r| Ok(own(r.item_get(&id)?, &ws, Noun::Item)?))
         .await

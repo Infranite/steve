@@ -221,7 +221,7 @@ export function NewItemDialog({ project: pre, bot: preBot }: { project?: string;
     <Modal open title={t("views:newItem.title")} desc={t("views:newItem.desc")}
       footer={<><Button variant="outline" onClick={closeSheet}>{t("common:action.cancel")}</Button><Button data-testid="new-go" disabled={!g.trim() || busy || !canSubmit} onClick={async () => {
         setPlacementError(undefined)
-        setBusy(true); const id = await newItem(g.trim(), target === "auto" ? undefined : target, proj === "auto" ? undefined : proj === "none" ? null : proj, mode, clientId(), team || undefined, { requiredSpecialties, node, nodeTags, blocked: setPlacementError })
+        setBusy(true); const id = await newItem(g.trim(), target === "auto" ? undefined : target, proj === "auto" ? undefined : proj === "none" ? null : proj, mode, clientId(), team || undefined, { requiredSpecialties, node, nodeTags: node ? [] : nodeTags, blocked: setPlacementError })
         setBusy(false); if (id) { closeSheet(); go("#/items/" + id) } }}>{busy && <Spinner className="size-3.5" />}{t("views:newItem.create")}</Button></>}>
       <FieldGroup className="gap-4">
         <Field><FieldLabel htmlFor="new-goal">{t("views:newItem.goal")}</FieldLabel><Textarea id="new-goal" autoFocus className="min-h-24 rounded-lg" placeholder={t("views:newItem.goalPlaceholder")} value={g} onChange={(e) => setG(e.target.value)} /></Field>
@@ -233,7 +233,7 @@ export function NewItemDialog({ project: pre, bot: preBot }: { project?: string;
           <Field><FieldLabel>{t("views:newItem.bot")}</FieldLabel><Select testId="new-bot" value={target} onChange={setBot} options={[{ v: "auto", l: t("views:newItem.auto") }, ...[...new Set([...allowed, ...(selected ? [target] : [])])].map((k) => ({ v: k, l: <span><BotName k={k} />{st.bots[k].main ? ` · ${t("manage:dispatch.coordinator")}` : ""} · {runtimeName(st.bots[k].harness) ?? st.bots[k].harness}</span> }))]} /></Field>
           <Field><FieldLabel>{t("views:newItem.project")}</FieldLabel><Select testId="new-project" value={proj} onChange={setProj} options={[{ v: "auto", l: t("views:newItem.auto") }, ...st.projects.map((p) => ({ v: p.id, l: p.name })), { v: "none", l: t("views:newItem.noProject") }]} /></Field>
         </div>
-        {(dispatchNodes?.nodes.length || dispatchNodes?.tags.length) ? (
+        {((dispatchNodes?.nodes.length ?? 0) > 1 || (dispatchNodes?.tags.length ?? 0) > 0 || node !== null || nodeTags.length > 0) ? (
           <Field>
             <FieldLabel>{t("views:newItem.node")}</FieldLabel>
             <NodeTargetPicker

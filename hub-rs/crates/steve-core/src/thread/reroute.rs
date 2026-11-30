@@ -71,8 +71,9 @@ impl Core {
         } else {
             (self.origin_of(ws, &m)?, Some(m.clone()))
         };
+        let targeted_item = (m.author != "me").then(|| m.item_id.as_deref()).flatten();
         match to {
-            RerouteTo::Inline => self.to_inline(ws, &origin, reply.as_ref(), by),
+            RerouteTo::Inline => self.to_inline(ws, &origin, reply.as_ref(), targeted_item, by),
             RerouteTo::Supplement(item) => self.to_supplement(ws, &origin, &item),
             RerouteTo::Item => {
                 self.fence_origin(ws, &origin, "reroute")?;
@@ -143,23 +144,29 @@ impl Core {
         ws: &str,
         origin: &str,
         reply: Option<&Message>,
+        targeted_item: Option<&str>,
         by: Option<&str>,
     ) -> Result<Handled> {
         let _one = lock(&self.0.thread.acting);
         let om = self.store().message(origin)?.ok_or_else(not_found)?;
-        let mut item_ids: Vec<String> = self
-            .store()
-            .store()
-            .read(|r| thread::dispatches_by_origin(r, ws, origin, "create_item"))?
-            .into_iter()
-            .filter(|d| d.state == "applied")
-            .filter_map(|d| d.target_item_id)
-            .collect();
-        if let Some(rid) = reply.and_then(|r| r.item_id.as_ref())
-            && !item_ids.contains(rid)
-        {
-            item_ids.push(rid.clone());
-        }
+        let item_ids: Vec<String> = if let Some(only_id) = targeted_item {
+            vec![only_id.to_owned()]
+        } else {
+            let mut ids: Vec<String> = self
+                .store()
+                .store()
+                .read(|r| thread::dispatches_by_origin(r, ws, origin, "create_item"))?
+                .into_iter()
+                .filter(|d| d.state == "applied")
+                .filter_map(|d| d.target_item_id)
+                .collect();
+            if let Some(rid) = reply.and_then(|r| r.item_id.as_ref())
+                && !ids.contains(rid)
+            {
+                ids.push(rid.clone());
+            }
+            ids
+        };
         let mut items = Vec::with_capacity(item_ids.len());
         for id in &item_ids {
             if let Some(it) = self.store().item(id)? {
@@ -198,28 +205,58 @@ impl Core {
                 dispatch_ref_id: None,
             });
         }
-        self.store().store().write(|w| {
-            thread::update_receipt_override(
-                w,
-                origin,
-                "to_inline",
-                open_items.first().map(|it| it.id.as_str()),
-                ReceiptDispatch::NoDispatch,
-                now(),
-            )
-        })?;
-        if open_items.len() == 1
-            && let Some(reply) = reply
-            && let Some(d) = self
+        let mut delivered_accepts = Vec::new();
+        for it in &open_items {
+            if let Some(d) = self
                 .store()
-                .decisions_of_item(&open_items[0].id)?
+                .decisions_of_item(&it.id)?
                 .into_iter()
                 .rfind(|d| d.kind == "accept" && d.status == steve_types::DecisionStatus::Open)
+            {
+                delivered_accepts.push((it.id.clone(), d));
+            }
+        }
+        if open_items.len() > 1 && !delivered_accepts.is_empty() {
+            let ids = delivered_accepts
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>()
+                .join(&steve_i18n::t!("core.blocker.list_sep"));
+            return Err(CoreError::Status(
+                409,
+                steve_i18n::t!("core.thread.delivered_no_chat", ids = ids),
+            ));
+        }
+        if open_items.len() == 1
+            && let Some((_, d)) = delivered_accepts.into_iter().next()
         {
             let item = &open_items[0];
+            let has_other_applied = self
+                .store()
+                .store()
+                .read(|r| thread::dispatches_by_origin(r, ws, origin, "create_item"))?
+                .into_iter()
+                .any(|disp| {
+                    disp.state == "applied"
+                        && disp.target_item_id.as_deref() != Some(item.id.as_str())
+                });
+            if !has_other_applied {
+                self.store().store().write(|w| {
+                    thread::update_receipt_override(
+                        w,
+                        origin,
+                        "to_inline",
+                        Some(item.id.as_str()),
+                        ReceiptDispatch::NoDispatch,
+                        now(),
+                    )
+                })?;
+            }
+            let target_space = reply.map(|r| r.space.as_str()).unwrap_or(&om.space);
+            let target_reply_to = reply.map(|r| r.id.as_str()).unwrap_or(origin);
             let id = self.store().message_add_in(
                 ws,
-                &reply.space,
+                target_space,
                 "steve",
                 if d.draft.trim().is_empty() {
                     "（没有交付摘要）"
@@ -227,7 +264,7 @@ impl Core {
                     &d.draft
                 },
                 Some(&item.id),
-                &json!({"origin": origin, "reply_to": reply.id, "update": {"kind": "deliver", "item": item.id}}),
+                &json!({"origin": origin, "reply_to": target_reply_to, "update": {"kind": "deliver", "item": item.id}}),
             )?;
             return Ok(Handled {
                 message_id: id,
@@ -247,6 +284,24 @@ impl Core {
                 .store()
                 .write(|w| thread::release_dispatch_for_item(w, &it.id, now()))?;
             dropped_items.push(dropped);
+        }
+        let remaining_applied = self
+            .store()
+            .store()
+            .read(|r| thread::dispatches_by_origin(r, ws, origin, "create_item"))?
+            .into_iter()
+            .any(|disp| disp.state == "applied");
+        if !remaining_applied {
+            self.store().store().write(|w| {
+                thread::update_receipt_override(
+                    w,
+                    origin,
+                    "to_inline",
+                    open_items.first().map(|it| it.id.as_str()),
+                    ReceiptDispatch::NoDispatch,
+                    now(),
+                )
+            })?;
         }
         self.research_again(ws, &om, reply_id, first_project, by)
             .map(|h| Handled {

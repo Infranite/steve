@@ -60,7 +60,7 @@ pub const DEVICES: &str = "steve_devices";
 fn devices_tool() -> Value {
     json!({
         "name": DEVICES,
-        "description": "List the devices (Nodes) Steve can run work on, with their tags and whether they are online; the Hub's own machine is `local`. With action `require` and `tags`, require all supplied tags in addition to any tags already required on this item (AND match across continuations and handoffs); `require` with empty `tags` or no `tags` clears required tags.",
+        "description": "List the devices (Nodes) Steve can run work on, with their tags and whether they are online; the Hub's own machine is `local`. With action `require`, `tags` (an array of strings) is required and adds all supplied tags to any tags already required on this item (AND match across continuations and handoffs); pass `tags: []` explicitly to clear required tags.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -78,28 +78,7 @@ fn devices(store: &Store, cx: &mcp::McpCx, args: &Value) -> Result<String, Strin
     match args["action"].as_str() {
         Some("require") => {
             let item = cx.item_id.as_deref().ok_or("这个会话不属于任何事项")?;
-            let raw_tags = match args.get("tags") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(arr)) => {
-                    if arr.len() > steve_core::gateway::MAX_NODE_TAGS_PER_ITEM {
-                        return Err(steve_i18n::t!("hub.node.tag_bad"));
-                    }
-                    let mut out = Vec::with_capacity(arr.len());
-                    for entry in arr {
-                        let Some(raw) = entry.as_str() else {
-                            return Err(steve_i18n::t!("hub.node.tag_bad"));
-                        };
-                        let Some(tag) = steve_store::nodes::tag_of(raw) else {
-                            return Err(steve_i18n::t!("hub.node.tag_bad"));
-                        };
-                        if !out.contains(&tag) {
-                            out.push(tag);
-                        }
-                    }
-                    out
-                }
-                Some(_) => return Err(steve_i18n::t!("hub.node.tag_bad")),
-            };
+            let raw_tags = crate::api::node_tags::parse_required_tags_value(args)?;
             let merged = store
                 .write::<_, steve_store::StoreError>(|w| {
                     let next = if raw_tags.is_empty() {
@@ -953,7 +932,25 @@ mod devices_tests {
             .unwrap();
         assert_eq!(after_err, stored2);
 
-        // 4. Empty `tags` clears required tags.
+        // 3b. Legacy `tag`, missing `tags`, and `tags: null` must be rejected without clearing existing tags.
+        for bad_args in [
+            json!({"action": "require", "tag": "extra"}),
+            json!({"action": "require"}),
+            json!({"action": "require", "tags": null}),
+        ] {
+            let err = devices(e.store(), &cx, &bad_args).unwrap_err();
+            assert!(
+                err.contains("tags"),
+                "error should mention `tags` for {bad_args}: {err}"
+            );
+        }
+        let after_legacy = e
+            .store()
+            .read(|r| steve_store::nodes::item_tags(r, &item.id))
+            .unwrap();
+        assert_eq!(after_legacy, stored2);
+
+        // 4. Explicit empty `tags` clears required tags.
         devices(e.store(), &cx, &json!({"action": "require", "tags": []})).unwrap();
         let cleared = e
             .store()

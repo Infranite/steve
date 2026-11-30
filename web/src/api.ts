@@ -522,7 +522,6 @@ export const api = {
   vitals: () => get<import("./gen/VitalsResponse").VitalsResponse>("/vitals"),
   nodeTags: () => get<{ tags: Record<string, string[]> }>("/node-tags"),
   setNodeTags: (node: string, tags: string[]) => put<{ tags: string[] }>(`/node-tags/${encodeURIComponent(node)}`, { tags }),
-  setItemNodeTags: (item: string, tags: string[]) => put<{ ok: boolean }>(`/items/${encodeURIComponent(item)}/node-tag`, { tags }),
   nodesTailcat: () => get<RTailcat>("/nodes/tailcat"),
   setNodesTailcat: (enabled: boolean) => put<RTailcat>("/nodes/tailcat", { enabled }),
   createInstall: () => post<RInstall>("/nodes/installs"),

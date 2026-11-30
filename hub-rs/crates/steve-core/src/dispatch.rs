@@ -706,6 +706,7 @@ impl Tx<'_> {
                                 let result = Ok((placement, resolved_project));
                                 crate::placement::record_selection_metrics(started, &result);
                                 crate::placement::record_node_selection(
+                                    crate::placement::NodeSelectionStage::Placement,
                                     crate::placement::node_selection_mode(
                                         hard_node,
                                         hard_required.is_some(),
@@ -1762,5 +1763,28 @@ mod tests {
             .read(|r| steve_store::nodes::item_tags(r, &item2.id))
             .unwrap();
         assert!(tags2.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatch_model_malformed_optional_fields_still_places_valid_bot() {
+        let k = Kit::new();
+        seed_extra_bot(&k, "review", "Review", true);
+        k.gw.set(|_, _| Ok(r#"{"bot":"review","node":"","node_tags":"gpu","why":99}"#.into()));
+
+        let item = k
+            .core
+            .create_item(CreateItem {
+                ws: WS.into(),
+                title: "Tolerate malformed optional dispatch metadata".into(),
+                goal: "Check lenient parse".into(),
+                project: Some(None),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(k.core.drain_dispatch_once().await.unwrap());
+
+        let after = k.db().item(&item.id).unwrap().unwrap();
+        assert_eq!(after.bot_id.as_deref(), Some("review"));
+        assert_eq!(k.db().sessions_of_item(&item.id).unwrap().len(), 1);
     }
 }

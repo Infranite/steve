@@ -2182,8 +2182,7 @@ pub fn release_dispatch_for_item(w: &mut W<'_>, item_id: &str, at: i64) -> Resul
         Query::update()
             .table("thread_dispatch_refs")
             .value("state", "rejected")
-            .value("target_item_id", Option::<String>::None)
-            .value("reply_message_id", Option::<String>::None)
+            .value("dispatch_slot", format!("released:{item_id}"))
             .value("updated", at)
             .and_where(Expr::col("target_item_id").eq(item_id))
             .and_where(Expr::col("effect_kind").eq("create_item")),

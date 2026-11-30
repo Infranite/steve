@@ -277,12 +277,29 @@ pub fn node_selection_mode(node: Option<&str>, has_required_tags: bool) -> &'sta
 }
 
 /// Record one committed execution-Node placement selection decision.
-pub fn record_node_selection(mode: &'static str, eligible_count: usize) {
+/// Lifecycle stage at which [`record_node_selection`] observed an execution Node selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeSelectionStage {
+    Placement,
+    Bind,
+}
+
+impl NodeSelectionStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Placement => "placement",
+            Self::Bind => "bind",
+        }
+    }
+}
+
+pub fn record_node_selection(stage: NodeSelectionStage, mode: &'static str, eligible_count: usize) {
     thread_local! {
         static NODE_SELECTION_TOTAL: std::cell::RefCell<
-            std::collections::HashMap<(&'static str, &'static str), metrics::Counter>,
+            std::collections::HashMap<(&'static str, &'static str, &'static str), metrics::Counter>,
         > = std::cell::RefCell::new(std::collections::HashMap::new());
     }
+    let stage_str = stage.as_str();
     let eligible_nodes = if eligible_count > 1 {
         "multi"
     } else {
@@ -291,10 +308,11 @@ pub fn record_node_selection(mode: &'static str, eligible_count: usize) {
     NODE_SELECTION_TOTAL.with(|cache| {
         cache
             .borrow_mut()
-            .entry((mode, eligible_nodes))
+            .entry((stage_str, mode, eligible_nodes))
             .or_insert_with(|| {
                 metrics::counter!(
                     "steve_node_selection_total",
+                    "stage" => stage_str,
                     "mode" => mode,
                     "eligible_nodes" => eligible_nodes,
                 )
@@ -509,6 +527,7 @@ pub(crate) fn validate(
     record_selection_metrics(started, &public_res);
     if let Ok((_, _, count)) = &result {
         record_node_selection(
+            NodeSelectionStage::Placement,
             node_selection_mode(req.node, req.required_nodes.is_some()),
             *count,
         );
@@ -560,6 +579,7 @@ pub(crate) fn validate_coordinator(
     record_selection_metrics(started, &result);
     if let (Ok(_), Some(count)) = (&result, eligible_count) {
         record_node_selection(
+            NodeSelectionStage::Placement,
             node_selection_mode(req.node, req.required_nodes.is_some()),
             count,
         );
@@ -1529,7 +1549,7 @@ mod tests {
                 .unwrap();
                 let map = counts.lock().unwrap();
                 assert_eq!(
-                    map.get("steve_node_selection_total[eligible_nodes=multi,mode=balanced]")
+                    map.get("steve_node_selection_total[eligible_nodes=multi,mode=balanced,stage=placement]")
                         .copied()
                         .unwrap_or(0),
                     1,

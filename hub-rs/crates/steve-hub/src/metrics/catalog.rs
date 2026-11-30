@@ -95,7 +95,7 @@ pub(super) fn describe() {
     describe_counter!(
         "steve_node_selection_total",
         Count,
-        "Eligible execution Node chosen during placement. Labels: mode (balanced, tagged, pinned), eligible_nodes (single, multi)."
+        "Eligible execution Node chosen during placement or binding. Labels: stage (placement, bind), mode (balanced, tagged, pinned), eligible_nodes (single, multi)."
     );
     describe_histogram!(
         "steve_dispatch_job_duration_seconds",

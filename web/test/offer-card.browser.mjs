@@ -41,6 +41,21 @@ const bots = [
 
 function initialMessages() {
   return [
+    messageView({ id: "u_0", ws: "default", author: "me", text: "之前折叠的多卡片建议", created: now - 85_000 }),
+    messageView({
+      id: "m_offer_old_batch",
+      ws: "default",
+      author: "steve",
+      text: "之前拆解了两项建议（已折叠）。",
+      created: now - 80_000,
+      meta: {
+        origin: "u_0",
+        offers: [
+          { id: "f1", title: "历史步骤一", goal: "G1", project: null, tags: [], bot: "dev", node: null, node_tags: [], deps: [], reason: "steve_selected", state: "open", folded: true },
+          { id: "f2", title: "历史步骤二", goal: "G2", project: null, tags: [], bot: "dev", node: null, node_tags: [], deps: ["f1"], reason: "steve_selected", state: "open", folded: true },
+        ],
+      },
+    }),
     messageView({ id: "u_1", ws: "default", author: "me", text: "页面按钮间距不太齐", created: now - 70_000 }),
     messageView({
       id: "m_offer_1",
@@ -166,7 +181,7 @@ function initialMessages() {
         offers: [
           {
             id: "prep",
-            title: "准备环境",
+            title: "准备环境_very_long_unbroken_dependency_identifier_for_mobile_overflow_check",
             goal: "安装依赖",
             project: null,
             tags: [],
@@ -175,7 +190,7 @@ function initialMessages() {
             node_tags: [],
             deps: [],
             reason: "steve_selected",
-            warnings: [{ kind: "duplicate_key", key: "k" }],
+            warnings: [{ kind: "duplicate_key", key: "k" }, { kind: "offers_truncated", kept: 12, total: 14 }],
             state: "open",
           },
           {
@@ -186,10 +201,10 @@ function initialMessages() {
             tags: [],
             bot: "dev",
             node: null,
-            node_tags: ["macos"],
+            node_tags: ["macos", "gpu-unmatched"],
             deps: ["prep"],
             reason: "steve_selected",
-            warnings: [{ kind: "cycle_broken", dep: "prep" }],
+            warnings: [{ kind: "cycle_broken", dep: "prep" }, { kind: "future_warning_kind" }],
             state: "open",
           },
         ],
@@ -216,6 +231,7 @@ try {
     const items = []
     const offerCalls = []
     let failNextOverride = true
+    let failNextBatch = true
     let rev = 1
     sseHead = rev
 
@@ -255,7 +271,27 @@ try {
       if (match && method === "POST") {
         const msgId = decodeURIComponent(match[1])
         const body = route.request().postDataJSON()
+        assert.equal(typeof body, "object")
+        assert.equal("node_tag" in body, false, "legacy node_tag must not be sent")
+        if ("node_tags" in body) assert.equal(Array.isArray(body.node_tags), true, "node_tags must be an array")
+        if (Array.isArray(body.items)) {
+          for (const it of body.items) {
+            assert.equal("node_tag" in it, false, "legacy node_tag must not be sent in batch item")
+            if ("node_tags" in it) assert.equal(Array.isArray(it.node_tags), true, "batch item node_tags must be an array")
+          }
+        }
         offerCalls.push({ id: msgId, body })
+        if (msgId === "m_offer_batch" && Array.isArray(body.items) && failNextBatch) {
+          failNextBatch = false
+          return route.fulfill({
+            status: 409,
+            json: {
+              error: "卡片「前端页面」无法派发：节点未配置事项要求的标签。",
+              offer_id: "ui",
+              placement: { reason: "tag", rejected: [{ reason: "tag" }] },
+            },
+          })
+        }
         if (msgId === "m_offer_2" && body.bot === "bot_doc" && failNextOverride) {
           failNextOverride = false
           return route.fulfill({
@@ -271,8 +307,10 @@ try {
         const createdItems = []
         const frames = []
         let updatedMsg = null
+        let originId = msgId
         messages = messages.map((m) => {
           if (m.id !== msgId) return m
+          originId = m.meta?.origin || msgId
           const curOffers = Array.isArray(m.meta?.offers) ? m.meta.offers : []
           let nextOffers = curOffers
           if (!body.take) {
@@ -310,11 +348,49 @@ try {
         })
         if (updatedMsg) {
           frames.push({ type: "message", op: "upsert", id: msgId, view: updatedMsg })
-          publish(patchFrame(frames, rev))
         }
+        const appended = []
+        if (body.take && createdItems.length > 1) {
+          const sumMsg = messageView({
+            id: `sum_${msgId}_${rev}`,
+            ws: "default",
+            author: "steve",
+            text: `已拆解并派发 ${createdItems.length} 项任务：${createdItems.map((x) => `${x.id}（开发 Bot）`).join("、")}。`,
+            created: now + rev,
+            meta: { origin: originId, reply_to: msgId, batch_items: createdItems.map((x) => x.id) },
+          })
+          appended.push(sumMsg)
+          for (const ci of createdItems) {
+            appended.push(messageView({
+              id: `card_${msgId}_${ci.id}`,
+              ws: "default",
+              author: "steve",
+              text: ci.id,
+              item_id: ci.id,
+              created: now + rev,
+              meta: { origin: originId, card_only: true, card: { item: ci.id, state: "run" } },
+            }))
+          }
+        } else if (body.take && createdItems.length === 1) {
+          const only = createdItems[0]
+          appended.push(messageView({
+            id: `card_${msgId}_${only.id}`,
+            ws: "default",
+            author: "steve",
+            text: `好，做成事项 ${only.id} 交给开发 Bot 了，对话内容作为上下文带入。`,
+            item_id: only.id,
+            created: now + rev,
+            meta: { origin: originId, reply_to: msgId, card: { item: only.id, state: "run" } },
+          }))
+        }
+        messages.push(...appended)
+        for (const am of appended) {
+          frames.push({ type: "message", op: "upsert", id: am.id, view: am })
+        }
+        if (frames.length) publish(patchFrame(frames, rev))
         return route.fulfill({
           json: {
-            message_id: `reply_${msgId}`,
+            message_id: appended[0]?.id ?? `reply_${msgId}`,
             item: createdItems[0] ? { id: createdItems[0].id } : undefined,
             items: createdItems.map((x) => ({ id: x.id })),
           },
@@ -330,26 +406,60 @@ try {
     })
     await page.goto(base + "/")
 
-    // 1. Multi-offer decomposition (at the bottom where chat starts) renders batch cards, enforces dep ordering, and dispatches together.
+    // 1. Multi-offer decomposition renders batch cards, preserves tags across pin->Auto toggle, renders 409 error once inside failing card, and avoids triple links/quotes.
     const batch = page.locator('[data-offer-batch="m_offer_batch"]')
     await batch.waitFor()
+    // Disengage chat bottom-follow before interacting with messages above m_offer_partial (especially on 390px viewports).
+    await page.locator('[data-chat-scroll]').evaluate((el) => {
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -400 }))
+    })
+    await batch.scrollIntoViewIfNeeded()
     assert.match(await batch.innerText(), /拆解为 2 张卡片/)
     assert.match(await page.locator('[data-offer-deps="ui"]').innerText(), /前置：后端接口/)
     assert.equal(await page.locator('[data-offer-take="api"]').isDisabled(), false)
     assert.equal(await page.locator('[data-offer-take="ui"]').isDisabled(), true, "dependent sibling cannot be taken individually while prereq is open")
+    assert.match(await batch.locator('[data-offer-take="api"]').getAttribute("aria-label") || "", /后端接口/)
+    assert.match(await batch.locator('[data-offer-take="ui"]').getAttribute("aria-label") || "", /前端页面/)
+    assert.match(await batch.locator('[data-offer-dismiss="api"]').getAttribute("aria-label") || "", /后端接口/)
+    assert.match(await batch.locator('[data-offer-dismiss="ui"]').getAttribute("aria-label") || "", /前端页面/)
     await page.locator('[data-offer-unbind-project="api"]').click()
+
     const nodeUi = page.locator('[data-offer-node="m_offer_batch:ui"]')
     await nodeUi.click()
-    const nodeListbox = page.getByRole("listbox")
+    let nodeListbox = page.getByRole("listbox")
+    await nodeListbox.waitFor()
+    await nodeListbox.getByRole("option", { name: /Mac mini/ }).click()
+    await nodeListbox.waitFor({ state: "detached" })
+    // Switch back to Auto: card's `macos` & `fast` tags must still be pressed.
+    await nodeUi.click()
+    nodeListbox = page.getByRole("listbox")
+    await nodeListbox.waitFor()
+    await nodeListbox.getByRole("option", { name: /由 Steve 自动选节点/ }).click()
+    await nodeListbox.waitFor({ state: "detached" })
+    assert.equal(await batch.locator('[data-offer-item="ui"] [data-node-tag-chip="macos"]').getAttribute("aria-pressed"), "true")
+    assert.equal(await batch.locator('[data-offer-item="ui"] [data-node-tag-chip="fast"]').getAttribute("aria-pressed"), "true")
+
+    const postBatchErr = page.waitForResponse((r) => r.url().endsWith("/api/thread/m_offer_batch/offer") && r.request().method() === "POST")
+    await batch.locator('[data-offer-take-all]').click()
+    assert.equal((await postBatchErr).status(), 409)
+    await batch.locator('[data-offer-item="ui"] [data-offer-error="m_offer_batch"]').waitFor()
+    assert.equal(await batch.locator('[data-offer-item="ui"] [data-offer-error="m_offer_batch"]').count(), 1, "batch error must render inside failing card")
+    assert.equal(await batch.locator('[data-offer-error="m_offer_batch"]').count(), 1, "batch error must not duplicate at batch footer")
+
+    await nodeUi.click()
+    nodeListbox = page.getByRole("listbox")
     await nodeListbox.waitFor()
     await nodeListbox.getByRole("option", { name: /Mac mini/ }).click()
     await nodeListbox.waitFor({ state: "detached" })
     const postBatch = page.waitForResponse((r) => r.url().endsWith("/api/thread/m_offer_batch/offer") && r.request().method() === "POST")
-    await page.locator('[data-offer-batch="m_offer_batch"] [data-offer-take-all]').click()
-    await postBatch
+    await batch.locator('[data-offer-take-all]').click()
+    assert.equal((await postBatch).status(), 200)
     await batch.waitFor({ state: "detached" })
-    assert.equal(offerCalls.length, 1)
-    assert.deepEqual(offerCalls[0], {
+    assert.equal(await page.locator('[data-msg="m_offer_batch"] [data-card-link]').count(), 0, "batch offer message must not repeat card links after batch summary/card messages exist")
+    await page.locator('[data-msg^="card_m_offer_batch_"]').first().waitFor()
+    assert.equal(await page.locator('[data-msg^="card_m_offer_batch_"] [data-quote]').count(), 0, "batch card_only messages must not repeat quote header")
+    assert.equal(offerCalls.length, 2)
+    assert.deepEqual(offerCalls[1], {
       id: "m_offer_batch",
       body: {
         take: true,
@@ -360,38 +470,70 @@ try {
       },
     })
 
-    // 1b. m_offer_partial renders OfferWarning badges, preserves #2 and titled dep when sibling #1 is dismissed individually.
+    // 1b. m_offer_partial renders all OfferWarning kinds (incl. truncated & fallback), preserves #2, updates heading, hides redundant batch buttons, and keeps pin->Auto tags incl. unmatched tags.
     const partial = page.locator('[data-offer-batch="m_offer_partial"]')
     await partial.waitFor()
     await partial.locator('[data-offer-warning="duplicate_key"]').waitFor()
+    await partial.locator('[data-offer-warning="offers_truncated"]').waitFor()
     await partial.locator('[data-offer-warning="cycle_broken"]').waitFor()
+    await partial.locator('[data-offer-warning="future_warning_kind"]').waitFor()
+    assert.ok((await partial.locator('[data-offer-warning="future_warning_kind"]').innerText()).trim().length > 0)
     assert.equal(await partial.locator('[data-offer-take="run"]').isDisabled(), true)
+    assert.equal(await partial.locator('[data-offer-deps="run"]').evaluate((el) => el.scrollWidth <= el.clientWidth + 1), true, "long dep chip must wrap cleanly without horizontal overflow")
     const disPrep = page.waitForResponse((r) => r.url().endsWith("/api/thread/m_offer_partial/offer") && r.request().method() === "POST")
     await partial.locator('[data-offer-dismiss="prep"]').click()
     await disPrep
     await partial.waitFor({ state: "visible" })
+    assert.match(await partial.innerText(), /待处理 1 \/ 2 张卡片/)
+    assert.equal(await partial.locator('[data-offer-take-all]').count(), 0, "single remaining card must hide redundant 全部派发")
+    assert.equal(await partial.locator('[data-offer-dismiss-all]').count(), 0, "single remaining card must hide redundant 全部不用")
     const runItem = partial.locator('[data-offer-item="run"]')
     await runItem.waitFor()
     assert.match(await runItem.innerText(), /#2/)
-    assert.match(await runItem.locator('[data-offer-deps="run"]').innerText(), /准备环境（前置已不用）/)
+    assert.match(await runItem.locator('[data-offer-deps="run"]').innerText(), /前置已不用/)
     assert.equal(await runItem.locator('[data-offer-take="run"]').isDisabled(), false)
+    const unmatchedChip = runItem.locator('[data-node-tag-chip="gpu-unmatched"]')
+    assert.equal(await unmatchedChip.getAttribute("aria-pressed"), "true")
     const fastChip = runItem.locator('[data-node-tag-chip="fast"]')
     assert.equal(await fastChip.getAttribute("aria-pressed"), "false")
     await fastChip.click()
     assert.equal(await fastChip.getAttribute("aria-pressed"), "true")
+    // Pin then unpin on run: must keep `macos`, `gpu-unmatched`, and `fast`.
+    const nodeRun = page.locator('[data-offer-node="m_offer_partial:run"]')
+    await nodeRun.click()
+    let lbRun = page.getByRole("listbox")
+    await lbRun.waitFor()
+    await lbRun.getByRole("option", { name: /Mac mini/ }).click()
+    await lbRun.waitFor({ state: "detached" })
+    await nodeRun.click()
+    lbRun = page.getByRole("listbox")
+    await lbRun.waitFor()
+    await lbRun.getByRole("option", { name: /由 Steve 自动选节点/ }).click()
+    await lbRun.waitFor({ state: "detached" })
+    assert.equal(await runItem.locator('[data-node-tag-chip="macos"]').getAttribute("aria-pressed"), "true")
+    assert.equal(await runItem.locator('[data-node-tag-chip="gpu-unmatched"]').getAttribute("aria-pressed"), "true")
+    assert.equal(await runItem.locator('[data-node-tag-chip="fast"]').getAttribute("aria-pressed"), "true")
     const takeRun = page.waitForResponse((r) => r.url().endsWith("/api/thread/m_offer_partial/offer") && r.request().method() === "POST")
     await runItem.locator('[data-offer-take="run"]').click()
     await takeRun
     await partial.waitFor({ state: "detached" })
-    assert.equal(offerCalls.length, 3)
-    assert.deepEqual(offerCalls[1], { id: "m_offer_partial", body: { take: false, offer_id: "prep" } })
-    assert.deepEqual(offerCalls[2], { id: "m_offer_partial", body: { take: true, offer_id: "run", node_tags: ["macos", "fast"] } })
+    assert.equal(offerCalls.length, 4)
+    assert.deepEqual(offerCalls[2], { id: "m_offer_partial", body: { take: false, offer_id: "prep" } })
+    assert.deepEqual(offerCalls[3], { id: "m_offer_partial", body: { take: true, offer_id: "run", node_tags: ["macos", "gpu-unmatched", "fast"] } })
 
     await page.locator('[data-chat-scroll]').evaluate((el) => {
-      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -400 }))
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -800 }))
       el.scrollTop = 0
       el.dispatchEvent(new Event("scroll"))
     })
+
+    // 1c. Older folded multi-card batch renders collapsed and expands when clicked.
+    const foldedBatchBtn = page.locator('[data-offer-folded="m_offer_old_batch"]')
+    await foldedBatchBtn.waitFor()
+    assert.match(await foldedBatchBtn.innerText(), /之前提议过 2 张卡片：历史步骤一 等/)
+    assert.equal(await page.locator('[data-offer-batch="m_offer_old_batch"]').count(), 0)
+    await foldedBatchBtn.click()
+    await page.locator('[data-offer-batch="m_offer_old_batch"]').waitFor()
 
     // 2. Steve's chosen Bot and rationale show on m_offer_1; Node picker lists auto/nodes; taking without override sends { take: true, offer_id: "o1" }.
     const bot1 = page.locator('[data-offer-bot="m_offer_1"]')
@@ -412,8 +554,8 @@ try {
     await page.locator('[data-offer="m_offer_1"] [data-offer-take]').click()
     await post1
     await page.locator('[data-offer="m_offer_1"]').waitFor({ state: "detached" })
-    assert.equal(offerCalls.length, 4)
-    assert.deepEqual(offerCalls[3], { id: "m_offer_1", body: { take: true, offer_id: "o1" } })
+    assert.equal(offerCalls.length, 5)
+    assert.deepEqual(offerCalls[4], { id: "m_offer_1", body: { take: true, offer_id: "o1" } })
 
     // 3. Switching Bot on m_offer_2 sends explicit bot override; a 409 placement refusal keeps the offer open for retry.
     const bot2 = page.locator('[data-offer-bot="m_offer_2"]')
@@ -434,9 +576,9 @@ try {
     await page.locator('[data-offer="m_offer_2"] [data-offer-take]').click()
     assert.equal((await post2).status(), 200)
     await page.locator('[data-offer="m_offer_2"]').waitFor({ state: "detached" })
-    assert.equal(offerCalls.length, 6)
-    assert.deepEqual(offerCalls[4], { id: "m_offer_2", body: { take: true, offer_id: "o1", bot: "bot_doc" } })
+    assert.equal(offerCalls.length, 7)
     assert.deepEqual(offerCalls[5], { id: "m_offer_2", body: { take: true, offer_id: "o1", bot: "bot_doc" } })
+    assert.deepEqual(offerCalls[6], { id: "m_offer_2", body: { take: true, offer_id: "o1", bot: "bot_doc" } })
 
     // 4. Rejected Steve choice surfaces the real rejection reason, blocks take until owner switches Bot.
     const bot3 = page.locator('[data-offer-bot="m_offer_3"]')
@@ -454,10 +596,64 @@ try {
     await page.locator('[data-offer="m_offer_3"] [data-offer-take]').click()
     await post3
     await page.locator('[data-offer="m_offer_3"]').waitFor({ state: "detached" })
-    assert.equal(offerCalls.length, 7)
-    assert.deepEqual(offerCalls[6], { id: "m_offer_3", body: { take: true, offer_id: "o1", bot: "steve" } })
+    assert.equal(offerCalls.length, 8)
+    assert.deepEqual(offerCalls[7], { id: "m_offer_3", body: { take: true, offer_id: "o1", bot: "steve" } })
 
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `no horizontal overflow at ${width}px`)
+    await page.close()
+  }
+
+  // Single-Node (local only, no tags) hides redundant NodeTargetPicker on offers.
+  {
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1280, height: 860 }, reducedMotion: "reduce" })
+    page.setDefaultTimeout(10_000)
+    page.on("pageerror", (e) => errors.push(e.message))
+    page.on("console", (m) => { if (m.type() === "error" && m.text().includes("Base UI:")) errors.push(m.text()) })
+    const singleNodeMessages = [
+      messageView({ id: "u_single", ws: "default", author: "me", text: "单节点不用选机器", created: now - 5_000 }),
+      messageView({
+        id: "m_offer_single",
+        ws: "default",
+        author: "steve",
+        text: "只在本机执行即可。",
+        created: now - 1_000,
+        meta: {
+          origin: "u_single",
+          offers: [{ id: "o1", title: "单节点任务", goal: "在本机完成", project: null, tags: [], bot: "dev", node: null, node_tags: [], deps: [], reason: "only_eligible", state: "open" }],
+        },
+      }),
+    ]
+    await page.route("**/*", async (route) => {
+      const u = new URL(route.request().url())
+      if (u.origin !== base) return route.abort()
+      if (u.pathname === "/auth/hello") return route.fulfill({ json: { name: "steve", version: "fixture", api: 2, login: { token: false, oidc: false } } })
+      if (!u.pathname.startsWith("/api/")) return route.continue()
+      const p = u.pathname
+      if (p === "/api/stream") return route.continue({ url: `http://127.0.0.1:${ssePort}${u.pathname}${u.search}` })
+      if (p === "/api/shell") return route.fulfill({ json: { modules: { feishuRegistration: false }, version: "fixture", web_version: "fixture", owner: true, workspace: ws, workspaces: [ws], bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })), projects: [], tags: [], tagUses: {}, settings: { onboard: "1" }, devices: [], runtimes } })
+      if (p === "/api/runtimes") return route.fulfill({ json: runtimes })
+      if (p === "/api/tags") return route.fulfill({ json: { tags: [], uses: {} } })
+      if (p === "/api/devices") return route.fulfill({ json: { devices: [] } })
+      if (p === "/api/dispatch-nodes") return route.fulfill({ json: { nodes: [{ id: "local", name: "Hub 本机", local: true, online: true, tags: [], active_sessions: 0, max_sessions: 8, load_per_cpu: 0.1 }], tags: [] } })
+      if (p === "/api/snapshot") return route.fulfill({ json: snapshotViews({ item: [], session: [], decision: [], message: pageResponse(singleNodeMessages, 1, null) }, { rev: 1, cursor: "fixture:1" }) })
+      if (p === "/api/summary") return route.fulfill({ json: { ws: "default", workspace_name: "默认", thinking: false, hold: null } })
+      if (p === "/api/views") return route.fulfill({ json: viewsResponse([], 1) })
+      if (p === "/api/views/page") return route.fulfill({ json: pageResponse([], 1, null) })
+      if (p === "/api/notifications") return route.fulfill({ json: [] })
+      if (p === "/api/me") return route.fulfill({ json: { user: { id: "u1", name: "Owner", email: null, role: "owner" }, version: "fixture", web_version: "fixture" } })
+      if (p === "/api/conversations/channels") return route.fulfill({ json: { channels: [] } })
+      if (p === "/api/conversations") return route.fulfill({ json: { conversations: [], has_more: false, next_offset: null, total: 0 } })
+      if (p === "/api/plugins/themes") return route.fulfill({ json: { themes: [] } })
+      return route.fulfill({ status: 200, json: {} })
+    })
+    await page.addInitScript(() => {
+      localStorage.setItem("steve-lang", "zh-CN")
+      localStorage.setItem("steve-chat-rail", "0")
+      localStorage.setItem("steve-onboarded", "1")
+    })
+    await page.goto(base + "/")
+    await page.locator('[data-offer="m_offer_single"]').waitFor()
+    assert.equal(await page.locator('[data-offer="m_offer_single"] [data-node-picker]').count(), 0, "single-node setup without tags must hide redundant Node picker")
     await page.close()
   }
   assert.deepEqual(errors, [])

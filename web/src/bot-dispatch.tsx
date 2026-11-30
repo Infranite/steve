@@ -87,6 +87,7 @@ export function NodeTargetPicker({
   onChange,
   nodes,
   availableTags,
+  stickyTags,
   disabled,
   compact,
   testId,
@@ -96,13 +97,17 @@ export function NodeTargetPicker({
   onChange: (next: { node: string | null; tags: string[] }) => void
   nodes: DispatchNodeSummary[]
   availableTags: string[]
+  stickyTags?: string[]
   disabled?: boolean
   compact?: boolean
   testId?: string
 }) {
   const t = useT()
   const selectedValue = node ?? AUTO_NODE
-  const mergedTags = [...new Set([...availableTags, ...tags])].sort()
+  const mergedTags = [...new Set([...availableTags, ...(stickyTags ?? []), ...tags])].sort()
+  const showSelect = nodes.length > 1 || node !== null
+  const showTags = node === null && mergedTags.length > 0
+  if (!showSelect && !showTags) return null
   const options: SelectOption[] = [
     {
       value: AUTO_NODE,
@@ -130,20 +135,22 @@ export function NodeTargetPicker({
   }
   return (
     <div className="flex min-w-0 max-w-full flex-col gap-1.5" data-node-picker={testId}>
-      <Select
-        size={compact ? "sm" : "md"}
-        value={selectedValue}
-        options={options}
-        onChange={(v) => onChange(v === AUTO_NODE ? { node: null, tags } : { node: v, tags: [] })}
-        disabled={disabled}
-        aria-label={t("manage:dispatch.chooseNode")}
-        align="start"
-        listMinWidth={NODE_MENU_MIN_WIDTH}
-        className="min-w-0 max-w-full"
-        triggerClassName="max-w-full"
-        data-offer-node={testId}
-      />
-      {node === null && mergedTags.length > 0 && (
+      {showSelect && (
+        <Select
+          size={compact ? "sm" : "md"}
+          value={selectedValue}
+          options={options}
+          onChange={(v) => onChange(v === AUTO_NODE ? { node: null, tags } : { node: v, tags })}
+          disabled={disabled}
+          aria-label={t("manage:dispatch.chooseNode")}
+          align="start"
+          listMinWidth={NODE_MENU_MIN_WIDTH}
+          className="min-w-0 max-w-full"
+          triggerClassName="max-w-full"
+          data-offer-node={testId}
+        />
+      )}
+      {showTags && (
         <div className="flex flex-wrap items-center gap-1" role="group" aria-label={t("manage:dispatch.nodeTags")}>
           {mergedTags.map((tag) => {
             const active = tags.includes(tag)

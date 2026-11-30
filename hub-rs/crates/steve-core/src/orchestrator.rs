@@ -1617,6 +1617,7 @@ impl Tx<'_> {
                 let result = Ok((placement.clone(), project.clone()));
                 crate::placement::record_selection_metrics(started, &result);
                 crate::placement::record_node_selection(
+                    crate::placement::NodeSelectionStage::Placement,
                     crate::placement::node_selection_mode(req.node, req.required_nodes.is_some()),
                     eligible_node_count,
                 );

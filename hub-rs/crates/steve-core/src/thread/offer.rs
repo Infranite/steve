@@ -444,6 +444,21 @@ impl Core {
             ids.push(id);
             warnings_by_idx.push(warnings);
         }
+        if raw_offers.len() > MAX_OFFERS_PER_REPLY
+            && let Some(first_warnings) = warnings_by_idx.first_mut()
+        {
+            tracing::warn!(
+                ws,
+                kept = MAX_OFFERS_PER_REPLY,
+                total = raw_offers.len(),
+                "truncating excess offer proposals beyond per-reply cap"
+            );
+            record_offer_dep_invalid("truncated");
+            first_warnings.push(OfferWarning::OffersTruncated {
+                kept: MAX_OFFERS_PER_REPLY as u32,
+                total: raw_offers.len() as u32,
+            });
+        }
         // Register 1-based positional aliases only for indices not claimed by any explicit key.
         for (idx, id) in ids.iter().enumerate() {
             let fallback_id = (idx + 1).to_string();
@@ -1015,7 +1030,6 @@ impl Core {
                 Some(&item.id),
                 &json!({
                     "origin": origin,
-                    "reply_to": msg_id,
                     "card_only": true,
                 }),
             )?;
@@ -1657,7 +1671,9 @@ impl Core {
         Ok(all[..at]
             .iter()
             .rev()
-            .find(|m| m.author == "steve" && m.item_id.is_none())
+            .find(|m| {
+                m.author == "steve" && m.item_id.is_none() && m.meta.get("batch_items").is_none()
+            })
             .filter(|m| has_open_offers(&m.meta) && now() - m.created < 24 * 3600 * 1000)
             .cloned())
     }

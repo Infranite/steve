@@ -623,11 +623,21 @@ impl RoutedRuntime {
                 Ok(()) => {
                     let mut eligible_count = 1usize;
                     for (_, other_node, _) in &ranked[idx + 1..] {
-                        if self.route_blocker(&target, other_node)?.is_none() {
-                            eligible_count += 1;
+                        match self.route_blocker(&target, other_node) {
+                            Ok(None) => eligible_count += 1,
+                            Ok(Some(_)) => {}
+                            Err(e) => tracing::debug!(
+                                session,
+                                node = other_node,
+                                "post-bind eligible count probe failed: {e}"
+                            ),
                         }
                     }
-                    steve_core::placement::record_node_selection(selection_mode, eligible_count);
+                    steve_core::placement::record_node_selection(
+                        steve_core::placement::NodeSelectionStage::Bind,
+                        selection_mode,
+                        eligible_count,
+                    );
                     return Ok(());
                 }
                 Err(e) => tracing::info!(session, node, "scoped binding refused: {e}"),

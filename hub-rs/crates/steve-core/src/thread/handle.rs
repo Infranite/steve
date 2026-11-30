@@ -7,7 +7,7 @@ use super::offer::{OfferAction, OfferOverride, ThreadItem, confirms};
 use super::research::SYSTEM;
 use super::{AT, Conv, SayTo, Steps, Stop, lock, route_step};
 use crate::Core;
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::gateway::{Offer, Route, Said};
 use crate::repo::FileRef;
 use crate::util::{js_head, now};
@@ -33,6 +33,58 @@ const REROUTE_WINDOW: i64 = 10 * 60 * 1000;
 /// Maximum retries when the thread router returns unusable (malformed/invalid) output.
 /// One retry recovers occasional bad JSON without hiding persistent failures or stalling turns.
 const ROUTE_UNUSABLE_OUTPUT_MAX_RETRIES: u32 = 1;
+
+/// Localized text for one placement rejection reason in inline thread error replies.
+fn placement_rejection_text(reason: steve_types::PlacementRejection) -> String {
+    use steve_types::PlacementRejection as R;
+    match reason {
+        R::NoCandidates => steve_i18n::t!("core.placement.no_candidates"),
+        R::OutsideTeam => steve_i18n::t!("core.placement.outside_team"),
+        R::Bot => steve_i18n::t!("core.placement.bot"),
+        R::Specialty => steve_i18n::t!("core.placement.specialty"),
+        R::NoBindings => steve_i18n::t!("core.placement.no_bindings"),
+        R::Unauthorized => steve_i18n::t!("core.placement.unauthorized"),
+        R::Project => steve_i18n::t!("core.placement.project"),
+        R::Affinity => steve_i18n::t!("core.placement.affinity"),
+        R::Tag => steve_i18n::t!("core.placement.tag"),
+        R::Offline => steve_i18n::t!("core.placement.offline"),
+        R::Harness => steve_i18n::t!("core.placement.harness"),
+        R::SignIn => steve_i18n::t!("core.placement.signin"),
+        R::SessionProbe => steve_i18n::t!("core.placement.session_probe"),
+        R::Model => steve_i18n::t!("core.placement.model"),
+        R::Effort => steve_i18n::t!("core.placement.effort"),
+        R::Permission => steve_i18n::t!("core.placement.permission"),
+        R::Pending => steve_i18n::t!("core.placement.pending"),
+        R::Local => steve_i18n::t!("core.placement.local"),
+        R::BindFailed => steve_i18n::t!("core.placement.bind_failed"),
+        R::DispatchFailed => steve_i18n::t!("core.placement.dispatch_failed"),
+        R::InvalidChoice => steve_i18n::t!("core.placement.invalid_choice"),
+    }
+}
+
+/// Format a [`CoreError`] for user-visible inline thread replies instead of dumping raw enum codes.
+fn format_thread_error(e: &CoreError) -> String {
+    match e {
+        CoreError::OfferPlacement {
+            offer_title,
+            blocked,
+            ..
+        } => {
+            let reason = placement_rejection_text(blocked.reason);
+            if offer_title.is_empty() {
+                reason
+            } else {
+                steve_i18n::t!(
+                    "core.thread.offer_blocked",
+                    title = offer_title,
+                    reason = reason
+                )
+            }
+        }
+        CoreError::Placement(blocked) => placement_rejection_text(blocked.reason),
+        other => other.to_string(),
+    }
+}
 
 /// Publishes `steve.thinking = false` when the task exits (even on early return or error).
 struct ThinkingGuard<'a> {
@@ -179,7 +231,7 @@ impl Core {
             .await
         {
             tracing::error!(task = %task.id, ws, space, "thread task failed: {e}");
-            let text = format!("（出错了：{}）", js_head(&e.to_string(), 120));
+            let text = format!("（出错了：{}）", js_head(&format_thread_error(&e), 120));
             let mut meta = Map::new();
             meta.insert("origin".into(), json!(task.origin_message_id));
             meta.insert("error".into(), json!(true));

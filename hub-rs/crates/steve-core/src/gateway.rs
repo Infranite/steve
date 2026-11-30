@@ -543,11 +543,12 @@ pub fn dispatch_prompt(input: &DispatchPromptInput<'_>) -> String {
     with_static(head, &lines.join("\n"))
 }
 
-/// Strictly parse Steve's JSON choice `{"bot": "<id>" | null, "node"?: "...", "node_tags"?: [...], "why": "..."}` from Think output.
+/// Parse Steve's JSON choice `{"bot": "<id>" | null, "node"?: "...", "node_tags"?: [...], "why"?: "..."}` from Think output.
 ///
 /// Requires a JSON object with an explicit `"bot"` key (`null` or non-empty trimmed string).
-/// Missing `"bot"`, empty strings, or wrong field types return `None` so callers fail honestly
-/// with `DispatchFailed` instead of misinterpreting malformed output as "no candidates".
+/// Missing `"bot"`, empty `"bot"`, or non-string `"bot"` return `None` so callers fail honestly
+/// with `DispatchFailed`. Malformed optional `node`, `node_tags`, or `why` fields are logged via
+/// `tracing::debug!` and ignored instead of failing the entire dispatch.
 pub fn parse_dispatch_choice(text: &str) -> Option<DispatchChoice> {
     fn parse_obj(raw: &str) -> Option<DispatchChoice> {
         let value: Value = serde_json::from_str(raw).ok()?;
@@ -568,11 +569,16 @@ pub fn parse_dispatch_choice(text: &str) -> Option<DispatchChoice> {
             Some(Value::String(s)) => {
                 let trimmed = s.trim();
                 if trimmed.is_empty() {
-                    return None;
+                    tracing::debug!("ignoring empty optional `node` in dispatch choice");
+                    None
+                } else {
+                    Some(trimmed.to_owned())
                 }
-                Some(trimmed.to_owned())
             }
-            Some(_) => return None,
+            Some(other) => {
+                tracing::debug!(value = %other, "ignoring non-string optional `node` in dispatch choice");
+                None
+            }
         };
         let mut node_tags = Vec::new();
         match obj.get("node_tags") {
@@ -580,7 +586,8 @@ pub fn parse_dispatch_choice(text: &str) -> Option<DispatchChoice> {
             Some(Value::Array(items)) => {
                 for item in items {
                     let Value::String(raw) = item else {
-                        return None;
+                        tracing::debug!(value = %item, "ignoring non-string entry in dispatch choice `node_tags`");
+                        continue;
                     };
                     let trimmed = raw.trim();
                     if !trimmed.is_empty() && !node_tags.iter().any(|t| t == trimmed) {
@@ -591,7 +598,9 @@ pub fn parse_dispatch_choice(text: &str) -> Option<DispatchChoice> {
                     }
                 }
             }
-            Some(_) => return None,
+            Some(other) => {
+                tracing::debug!(value = %other, "ignoring non-array optional `node_tags` in dispatch choice");
+            }
         }
         let why = match obj.get("why") {
             None | Some(Value::Null) => None,
@@ -599,7 +608,10 @@ pub fn parse_dispatch_choice(text: &str) -> Option<DispatchChoice> {
                 let trimmed = s.trim();
                 (!trimmed.is_empty()).then(|| js_head(trimmed, MAX_OFFER_WHY_CHARS).to_owned())
             }
-            Some(_) => return None,
+            Some(other) => {
+                tracing::debug!(value = %other, "ignoring non-string optional `why` in dispatch choice");
+                None
+            }
         };
         Some(DispatchChoice {
             bot,
@@ -1041,6 +1053,8 @@ pub const MAX_OFFER_TITLE_CHARS: usize = 40;
 pub const MAX_OFFER_WHY_CHARS: usize = 200;
 /// Maximum number of decomposed OFFER cards accepted in a single Steve reply.
 pub const MAX_OFFERS_PER_REPLY: usize = 12;
+/// Upper bound on raw parsed OFFER entries preserved so `offers_meta` can warn on >12 truncation and dependencies beyond the cap.
+pub const MAX_OFFERS_PARSE_RAW: usize = 64;
 /// Maximum number of required Node tags stored or parsed on one item or OFFER.
 pub const MAX_NODE_TAGS_PER_ITEM: usize = 8;
 /// Upper bound on raw parsed Node tag strings kept so offer/dispatch validation can warn on >8 tags.
@@ -1488,13 +1502,13 @@ pub fn offer_of(o: &Value) -> Option<Offer> {
     })
 }
 
-/// Extract zero or more valid [`Offer`] entries from a JSON object or JSON array.
+/// Extract zero or more valid [`Offer`] entries from a JSON object or JSON array (up to [`MAX_OFFERS_PARSE_RAW`]).
 pub fn offers_of(v: &Value) -> Vec<Offer> {
     match v {
         Value::Array(items) => items
             .iter()
             .filter_map(offer_of)
-            .take(MAX_OFFERS_PER_REPLY)
+            .take(MAX_OFFERS_PARSE_RAW)
             .collect(),
         Value::Object(_) => offer_of(v).into_iter().collect(),
         _ => vec![],
@@ -1502,7 +1516,8 @@ pub fn offers_of(v: &Value) -> Vec<Offer> {
 }
 
 /// Lift standalone `OFFER: {…}` or `OFFER: [{…}, …]` JSON lines from an answer, returning the
-/// cleaned text and every parsed [`Offer`] in order (up to [`MAX_OFFERS_PER_REPLY`]).
+/// cleaned text and every parsed [`Offer`] in order (up to [`MAX_OFFERS_PARSE_RAW`], before
+/// `offers_meta` enforces [`MAX_OFFERS_PER_REPLY`] and records truncation warnings).
 /// Non-JSON lines and inline mentions of `OFFER:` stay untouched.
 pub fn split_offers(text: &str) -> (String, Vec<Offer>) {
     let mut offers = Vec::new();
@@ -1515,7 +1530,7 @@ pub fn split_offers(text: &str) -> (String, Vec<Offer>) {
             let parsed = offers_of(&val);
             if !parsed.is_empty() {
                 for offer in parsed {
-                    if offers.len() < MAX_OFFERS_PER_REPLY {
+                    if offers.len() < MAX_OFFERS_PARSE_RAW {
                         offers.push(offer);
                     }
                 }
@@ -3054,9 +3069,6 @@ mod tests {
             r#"{"bot":""}"#,
             r#"{"bot":"   "}"#,
             r#"{"bot":123}"#,
-            r#"{"bot":"dev","why":123}"#,
-            r#"{"bot":"dev","node":42}"#,
-            r#"{"bot":"dev","node_tags":"bad"}"#,
             r#"Some prose ending in {"foo":"bar"}"#,
         ] {
             assert_eq!(
@@ -3135,5 +3147,41 @@ OFFER: [{"key":1,"title":"步一","goal":"A","node_tags":["Linux","BAD TAG","t1"
         let legacy_choice =
             parse_dispatch_choice(r#"{"bot":"dev","node_tag":"gpu","why":"legacy"}"#).unwrap();
         assert!(legacy_choice.node_tags.is_empty());
+    }
+
+    #[test]
+    fn parse_dispatch_choice_tolerates_malformed_optional_fields_and_offers_of_preserves_overflow()
+    {
+        assert_eq!(
+            parse_dispatch_choice(r#"{"bot":"review","node":"","node_tags":"gpu","why":99}"#),
+            Some(DispatchChoice {
+                bot: Some("review".into()),
+                node: None,
+                node_tags: vec![],
+                why: None,
+            })
+        );
+        assert_eq!(
+            parse_dispatch_choice(
+                r#"{"bot":"review","node":123,"node_tags":["gpu",42,"fast"],"why":""}"#
+            ),
+            Some(DispatchChoice {
+                bot: Some("review".into()),
+                node: None,
+                node_tags: vec!["gpu".into(), "fast".into()],
+                why: None,
+            })
+        );
+
+        let many: Vec<Value> = (1..=14)
+            .map(|i| json!({"key": format!("k{i}"), "title": format!("步{i}"), "goal": format!("G{i}")}))
+            .collect();
+        let raw_line = format!("OFFER: {}", Value::Array(many));
+        let (_text, parsed) = split_offers(&raw_line);
+        assert_eq!(
+            parsed.len(),
+            14,
+            "split_offers must preserve overflow beyond 12 up to raw parse cap so offers_meta can warn"
+        );
     }
 }

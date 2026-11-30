@@ -276,6 +276,7 @@ pub enum OfferWarning {
     CycleBroken { dep: String },
     DuplicateKey { key: String },
     InvalidNodeTags,
+    OffersTruncated { kept: u32, total: u32 },
 }
 
 /// Typed contract for one proposal inside `messages.meta.offers` on inline Steve answers.

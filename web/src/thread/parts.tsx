@@ -244,7 +244,14 @@ function buildOfferOverride(o: Offer, d: OfferDraft, enabledBots: string[]): Off
   const out: OfferOverrideReq = {}
   if (effectiveBot !== AUTO_OFFER_BOT) out.bot = effectiveBot
   if (d.node !== (o.node ?? null)) out.node = d.node
-  if (!sameTagList(d.nodeTags, o.node_tags ?? [])) out.node_tags = d.nodeTags
+  // Pinning a Node overrides inherited card tags cleanly without discarding the draft tags needed if switched back to Auto.
+  const effectiveTags =
+    d.node !== null && d.node !== (o.node ?? null)
+      ? []
+      : d.node !== null
+        ? (o.node_tags ?? [])
+        : d.nodeTags
+  if (!sameTagList(effectiveTags, o.node_tags ?? [])) out.node_tags = effectiveTags
   if (d.unbindProject && o.project) out.project = null
   return out
 }
@@ -308,7 +315,13 @@ function OfferItemControls({
   onPatch: (patch: Partial<OfferDraft>) => void
 }) {
   const t = useT()
-  const showNodes = nodes.length > 0 || availableTags.length > 0 || Boolean(o.node) || Boolean(o.node_tags?.length)
+  const showNodes =
+    nodes.length > 1 ||
+    availableTags.length > 0 ||
+    Boolean(o.node) ||
+    Boolean(o.node_tags?.length) ||
+    Boolean(d.node) ||
+    d.nodeTags.length > 0
   const showUnbind = Boolean(o.project) && (o.rejected === "project" || (d.node !== null && d.node !== "local") || d.unbindProject)
   return (
     <>
@@ -319,9 +332,9 @@ function OfferItemControls({
           className="min-w-0 max-w-full" triggerClassName="max-w-full" data-offer-bot={pickerId} />
       )}
       {showNodes && (
-        <NodeTargetPicker compact node={d.node} tags={d.nodeTags} nodes={nodes} availableTags={availableTags}
-          disabled={busy} testId={pickerId}
-          onChange={(next) => onPatch(next.node !== null && next.node !== d.node ? { node: next.node, nodeTags: [] } : { node: next.node, nodeTags: next.tags })} />
+        <NodeTargetPicker compact node={d.node} tags={d.nodeTags} stickyTags={o.node_tags ?? []}
+          nodes={nodes} availableTags={availableTags} disabled={busy} testId={pickerId}
+          onChange={(next) => onPatch({ node: next.node, nodeTags: next.tags })} />
       )}
       {showUnbind && (
         <button type="button" disabled={busy} aria-pressed={d.unbindProject} data-offer-unbind-project={o.id}
@@ -351,6 +364,10 @@ function offerWarningText(w: OfferWarning, t: ReturnType<typeof useT>): string {
       return t("thread:offer.warning.duplicateKey", { key: w.key })
     case "invalid_node_tags":
       return t("thread:offer.warning.invalidNodeTags")
+    case "offers_truncated":
+      return t("thread:offer.warning.offersTruncated", { kept: w.kept, total: w.total })
+    default:
+      return t("thread:offer.warning.unknown")
   }
 }
 
@@ -391,11 +408,16 @@ function OfferItemNotice({
 export function OfferLine({ m }: { m: Msg }) {
   const offers = m.offers ?? []
   if (!offers.length) return null
-  const taken = offers.filter((o) => o.state === "taken" && o.item)
+  const thread = threadMessages()
+  const hasThreadCardFor = (id: string) =>
+    thread.some((x) => x.card?.item === id || x.item === id || x.batchItems?.includes(id))
+  const taken = offers.filter((o) =>
+    o.state === "taken" && o.item && !(offers.length > 1 && hasThreadCardFor(o.item)),
+  )
   const open = offers.filter((o) => o.state === "open")
   const takenLinks = taken.map((o) => (
     <div key={o.id}>
-      {threadMessages().some((x) => x.card?.item === o.item) ? <CardLink id={o.item!} from={m.id} /> : <ItemRef id={o.item!} />}
+      {thread.some((x) => x.card?.item === o.item) ? <CardLink id={o.item!} from={m.id} /> : <ItemRef id={o.item!} />}
     </div>
   ))
   if (!open.length) return takenLinks.length ? <>{takenLinks}</> : null
@@ -473,9 +495,21 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
     )
   }
 
+  if (offers.every((o) => o.folded) && !unfolded) {
+    return (
+      <button type="button" className="mt-2 self-start type-callout text-muted-foreground hover:text-foreground"
+        onClick={() => setUnfolded(true)} data-offer-folded={m.id}>
+        {t("thread:offer.foldedBatch", { count: offers.length, first: offers[0]?.title ?? "" })}
+      </button>
+    )
+  }
+
   const openIds = new Set(offers.map((o) => o.id))
   const allById = new Map(allOffers.map((o) => [o.id, o]))
   const indexById = new Map(allOffers.map((o, idx) => [o.id, idx]))
+  const heading = offers.length < allOffers.length
+    ? t("thread:offer.batchHeadingRemaining", { open: offers.length, total: allOffers.length })
+    : t("thread:offer.batchHeading", { count: offers.length })
   const anyBlocked = offers.some((o) => {
     const d = draftOf(o)
     const meta = botMetaForOffer(o, d.bot, enabledBots, t)
@@ -486,19 +520,22 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
     items: offers.map((o) => ({ offer_id: o.id, ...buildOfferOverride(o, draftOf(o), enabledBots) })),
   })
   const dismissAll = () => runAction({ take: false })
+  const unmappedError = placementError && (!placementError.offerId || !openIds.has(placementError.offerId))
 
   return (
     <div className="mt-3 flex min-w-0 flex-col gap-2.5 rounded-xl border border-border/70 bg-muted/30 p-3 anim-in" data-offer={m.id} data-offer-batch={m.id}>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="type-callout font-medium">{t("thread:offer.batchHeading", { count: offers.length })}</span>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Button size="sm" variant="outline" className="rounded-full" disabled={busy || anyBlocked} onClick={() => void takeAll()} data-offer-take-all>
-            {t("thread:offer.takeAll")}
-          </Button>
-          <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void dismissAll()} data-offer-dismiss-all>
-            {t("thread:offer.dismissAll")}
-          </Button>
-        </div>
+        <span className="type-callout font-medium">{heading}</span>
+        {offers.length > 1 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button size="sm" variant="outline" className="rounded-full" disabled={busy || anyBlocked} onClick={() => void takeAll()} data-offer-take-all>
+              {t("thread:offer.takeAll")}
+            </Button>
+            <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => void dismissAll()} data-offer-dismiss-all>
+              {t("thread:offer.dismissAll")}
+            </Button>
+          </div>
+        )}
       </div>
       <ul className="flex flex-col gap-2">
         {offers.map((o, idx) => {
@@ -525,7 +562,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
                     <span className="type-footnote font-mono text-muted-foreground">#{displayIdx}</span>
                     <span className="type-callout font-medium [overflow-wrap:anywhere]">{o.title}</span>
                     {depLabels.length > 0 && (
-                      <span className="rounded bg-muted px-1.5 py-0.5 type-footnote text-muted-foreground" data-offer-deps={o.id}>
+                      <span className="max-w-full rounded bg-muted px-1.5 py-0.5 type-footnote text-muted-foreground break-words [overflow-wrap:anywhere]" data-offer-deps={o.id}>
                         {t("thread:offer.deps", { deps: depLabels.join(" · ") })}
                       </span>
                     )}
@@ -535,11 +572,15 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
                   )}
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
-                  <Button size="sm" variant="outline" className="rounded-full" disabled={busy || blocked || openDeps.length > 0}
+                  <Button size="sm" variant="outline" className="rounded-full"
+                    disabled={busy || blocked || openDeps.length > 0}
+                    aria-label={t("thread:offer.takeOneLabel", { title: o.title })}
+                    title={openDeps.length > 0 ? t("thread:offer.waitDepsHint") : undefined}
                     onClick={() => void takeSingle()} data-offer-take={o.id}>
                     {t("thread:offer.takeOne")}
                   </Button>
                   <Button size="sm" variant="ghost" className="text-muted-foreground" disabled={busy}
+                    aria-label={t("thread:offer.dismissOneLabel", { title: o.title })}
                     onClick={() => void dismissSingle()} data-offer-dismiss={o.id}>
                     {t("thread:offer.dismiss")}
                   </Button>
@@ -550,13 +591,17 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
                   nodes={nodes} availableTags={availableTags} busy={busy} enabledBots={enabledBots}
                   onPatch={(patch) => updateDraft(o, patch)} />
               </div>
-              {openDeps.length > 0 && <p className="type-footnote text-muted-foreground">{t("thread:offer.waitDepsHint")}</p>}
               <OfferItemNotice pickerId={pickerId} offer={o} meta={meta} />
+              {placementError && placementError.offerId === o.id && (
+                <div className="flex flex-col gap-1" data-offer-error={m.id} data-offer-error-id={placementError.offerId}>
+                  <BlockedPlacement blocked={placementError.blocked} />
+                </div>
+              )}
             </li>
           )
         })}
       </ul>
-      {placementError && (
+      {unmappedError && placementError && (
         <div className="flex flex-col gap-1" data-offer-error={m.id} data-offer-error-id={placementError.offerId}>
           {placementError.offerId && allById.has(placementError.offerId) && (
             <p className="type-footnote font-medium text-attention">{placementError.message}</p>

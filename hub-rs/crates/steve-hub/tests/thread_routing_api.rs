@@ -29,11 +29,35 @@ struct Env {
 
 impl Env {
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        self.call_headers(method, path, &[], body).await
+    }
+
+    async fn call_ws(
+        &self,
+        method: &str,
+        path: &str,
+        ws: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        self.call_headers(method, path, &[("x-steve-ws", ws)], body)
+            .await
+    }
+
+    async fn call_headers(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (u16, Value) {
         let m = reqwest::Method::from_bytes(method.as_bytes()).expect("method");
         let mut req = self
             .http
             .request(m, format!("{}{path}", self.base))
             .header("cookie", &self.cookie);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -1958,4 +1982,80 @@ async fn multi_offer_batch_dispatch_with_deps_and_node_overrides() {
         pinned_tags.is_empty(),
         "explicit node pin must clear inherited node_tags unless explicitly re-supplied: {pinned_tags:?}"
     );
+}
+
+#[tokio::test]
+async fn item_node_tags_require_array_reject_legacy_tag_and_enforce_workspace_auth() {
+    let e = start().await;
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+
+    let (s, created) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({
+                "goal": "验证 node-tag 严格契约与工作空间鉴权",
+                "project": null,
+                "node_tags": ["gpu"]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{created}");
+    let item_id = created["id"].as_str().expect("item id").to_string();
+    let tag_path = format!("/api/items/{item_id}/node-tag");
+
+    // 1. Legacy `tag`, missing `tags`, `tags: null`, and non-string array entries must all return 400 and preserve ["gpu"].
+    let (s, legacy_err) = e.call("PUT", &tag_path, Some(json!({"tag": "fast"}))).await;
+    assert_eq!(s, 400, "{legacy_err}");
+    assert!(
+        legacy_err["error"]
+            .as_str()
+            .is_some_and(|m| m.contains("tags")),
+        "error should direct callers to `tags`: {legacy_err}"
+    );
+
+    for bad_body in [
+        json!({}),
+        json!({"tags": null}),
+        json!({"tags": ["fast", 123]}),
+    ] {
+        let (s, err) = e.call("PUT", &tag_path, Some(bad_body.clone())).await;
+        assert_eq!(s, 400, "expected 400 for {bad_body}, got {err}");
+    }
+    let still_gpu = store
+        .read(|r| steve_store::nodes::item_tags(r, &item_id))
+        .unwrap();
+    assert_eq!(still_gpu, vec!["gpu".to_string()]);
+
+    // 2. Cross-workspace and nonexistent item requests must return 404 without mutating tags.
+    let (s, ws2) = e
+        .call("POST", "/api/workspaces", Some(json!({"name": "Other WS"})))
+        .await;
+    assert_eq!(s, 200, "{ws2}");
+    let ws2_id = ws2["id"].as_str().expect("ws2 id");
+
+    let (s, cross_err) = e
+        .call_ws("PUT", &tag_path, ws2_id, Some(json!({"tags": ["fast"]})))
+        .await;
+    assert_eq!(s, 404, "{cross_err}");
+    let (s, missing_err) = e
+        .call(
+            "PUT",
+            "/api/items/ST-99999/node-tag",
+            Some(json!({"tags": ["fast"]})),
+        )
+        .await;
+    assert_eq!(s, 404, "{missing_err}");
+    let still_gpu_after_404 = store
+        .read(|r| steve_store::nodes::item_tags(r, &item_id))
+        .unwrap();
+    assert_eq!(still_gpu_after_404, vec!["gpu".to_string()]);
+
+    // 3. Explicit empty `tags: []` clears required tags in the owning workspace.
+    let (s, cleared_res) = e.call("PUT", &tag_path, Some(json!({"tags": []}))).await;
+    assert_eq!(s, 200, "{cleared_res}");
+    let cleared_tags = store
+        .read(|r| steve_store::nodes::item_tags(r, &item_id))
+        .unwrap();
+    assert!(cleared_tags.is_empty());
 }
