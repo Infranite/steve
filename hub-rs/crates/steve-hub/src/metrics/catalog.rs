@@ -1500,4 +1500,19 @@ pub(super) fn describe() {
         Count,
         "Owner updates to workspace delegated approval policy. Labels: enabled (true, false)."
     );
+    describe_counter!(
+        "steve_github_app_manifest_total",
+        Count,
+        "GitHub App manifest flow transitions. Labels: stage (start, callback, installed), outcome (ok, error)."
+    );
+    describe_counter!(
+        "steve_github_webhook_total",
+        Count,
+        "Incoming GitHub webhook requests at the HTTP boundary. Labels: kind (app, connection), outcome (accepted, duplicate, unauthorized, bad_request, rate_limited, unavailable, error)."
+    );
+    describe_counter!(
+        "steve_github_delivery_outcome_total",
+        Count,
+        "Processed GitHub delivery outcomes across webhooks and polling. Labels: source (app, conn, poll), status (ok, ignored, failed)."
+    );
 }

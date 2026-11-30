@@ -89,7 +89,22 @@ fn valid_login(s: &str) -> bool {
 
 /// The manifest (verbatim, the name cut to GitHub's 34 characters).
 pub fn manifest(workspace_name: &str, public_url: &str, origin: &str) -> Value {
-    let name: String = format!("Steve · {workspace_name}")
+    manifest_for(workspace_name, None, public_url, origin)
+}
+
+/// The manifest for a personal account (`owner: None`) or an organization (`owner: Some(org)`),
+/// keeping the App name unique per owner and within GitHub's 34-character limit.
+pub fn manifest_for(
+    workspace_name: &str,
+    owner: Option<&str>,
+    public_url: &str,
+    origin: &str,
+) -> Value {
+    let label = owner
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .unwrap_or(workspace_name);
+    let name: String = format!("Steve · {label}")
         .chars()
         .take(APP_NAME_MAX)
         .collect();
@@ -177,6 +192,22 @@ impl GitHub {
         origin: &str,
         owner: Option<&str>,
     ) -> VaultResult<Value> {
+        let res = self.manifest_start_inner(who, origin, owner);
+        metrics::counter!(
+            "steve_github_app_manifest_total",
+            "stage" => "start",
+            "outcome" => if res.is_ok() { "ok" } else { "error" },
+        )
+        .increment(1);
+        res
+    }
+
+    fn manifest_start_inner(
+        &self,
+        who: &Caller,
+        origin: &str,
+        owner: Option<&str>,
+    ) -> VaultResult<Value> {
         let owner = owner.map(str::trim).filter(|o| !o.is_empty());
         if owner.is_some_and(|o| !valid_login(o)) {
             return Err(ApiError::invalid("owner").into());
@@ -207,7 +238,7 @@ impl GitHub {
         };
         Ok(json!({
             "action": action,
-            "manifest": manifest(&ws_name, &public, origin),
+            "manifest": manifest_for(&ws_name, owner, &public, origin),
             "state": state,
         }))
     }
@@ -219,7 +250,14 @@ impl GitHub {
         code: Option<&str>,
         state: Option<&str>,
     ) -> String {
-        match self.convert(who, code, state).await {
+        let res = self.convert(who, code, state).await;
+        metrics::counter!(
+            "steve_github_app_manifest_total",
+            "stage" => "callback",
+            "outcome" => if res.is_ok() { "ok" } else { "error" },
+        )
+        .increment(1);
+        match res {
             Ok(()) => "/#/github?app=created".into(),
             // same locale as the text `convert` returned, so the comparison is exact
             Err(msg) if msg == steve_i18n::t!("github.manifest.vault_needed") => {
@@ -325,6 +363,7 @@ impl GitHub {
                 &json!({"app_id": row.app_id, "slug": row.slug, "owner": row.owner}),
             )
             .map_err(ApiError::from)?;
+            crate::events::emit(tx, ws, &row.id);
             Ok::<_, VaultError>(())
         });
         if r.is_err() {
@@ -347,7 +386,14 @@ impl GitHub {
         installation_id: Option<&str>,
         setup_action: Option<&str>,
     ) -> String {
-        match self.install(who, installation_id, setup_action).await {
+        let res = self.install(who, installation_id, setup_action).await;
+        metrics::counter!(
+            "steve_github_app_manifest_total",
+            "stage" => "installed",
+            "outcome" => if res.is_ok() { "ok" } else { "error" },
+        )
+        .increment(1);
+        match res {
             Ok(()) => "/#/github".into(),
             Err(msg) => error_location(&msg),
         }
@@ -377,19 +423,45 @@ impl GitHub {
         }
         let client = self.client();
         let mut found = None;
+        let mut check_err: Option<String> = None;
         for app in &apps {
-            let bearer = self.app_bearer(&ws, app).await.map_err(|e| e.to_string())?;
+            let bearer = match self.app_bearer(&ws, app).await {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(
+                        app = %app.id,
+                        error = %e,
+                        "github app bearer unavailable while probing installation"
+                    );
+                    check_err.get_or_insert_with(|| e.to_string());
+                    continue;
+                }
+            };
             match auth::get_installation(&client, &bearer, inst).await {
                 Ok(v) if v["app_id"].as_i64() == Some(app.app_id) => {
                     found = Some((app.clone(), v));
                     break;
                 }
-                Ok(_) | Err(GhError::Status { status: 404, .. }) | Err(GhError::Unauthorized) => {}
-                Err(e) => return Err(steve_i18n::t!("github.manifest.check_failed", error = e)),
+                Ok(_)
+                | Err(GhError::Status {
+                    status: 403 | 404, ..
+                })
+                | Err(GhError::Unauthorized) => {}
+                Err(e) => {
+                    tracing::warn!(app = %app.id, error = %e, "github installation probe failed");
+                    check_err.get_or_insert_with(|| {
+                        steve_i18n::t!("github.manifest.check_failed", error = e)
+                    });
+                }
             }
         }
-        let (app, v) =
-            found.ok_or_else(|| steve_i18n::t!("github.manifest.foreign_installation"))?;
+        let (app, v) = match found {
+            Some(pair) => pair,
+            None => {
+                return Err(check_err
+                    .unwrap_or_else(|| steve_i18n::t!("github.manifest.foreign_installation")));
+            }
+        };
         // One installation per App for now: its account is `<slug>[bot]`, one connection per account.
         let current = self
             .store()
@@ -594,5 +666,9 @@ mod tests {
             "GitHub refuses a manifest that subscribes to the installation events"
         );
         assert_eq!(manifest("Lee", "u", "o")["name"], "Steve · Lee");
+        assert_eq!(
+            manifest_for("Lee", Some("Infranite"), "u", "o")["name"],
+            "Steve · Infranite"
+        );
     }
 }

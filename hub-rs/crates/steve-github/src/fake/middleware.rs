@@ -15,9 +15,14 @@ use super::time::now;
 
 const BODY_LIMIT: usize = 8 << 20;
 
-/// Requests that don't count against the rate limit on github.com.
+/// Requests that don't count against the rate limit on github.com (and local browser manifest/install redirects).
 fn uncounted(path: &str) -> bool {
-    path.starts_with("/_fake/") || path == "/rate_limit" || path.starts_with("/app-manifests/")
+    path.starts_with("/_fake/")
+        || path == "/rate_limit"
+        || path.starts_with("/app-manifests/")
+        || path.starts_with("/settings/")
+        || path.starts_with("/organizations/")
+        || path.starts_with("/apps/")
 }
 
 pub async fn layer(State(s): State<AppState>, req: Request, next: Next) -> Response {

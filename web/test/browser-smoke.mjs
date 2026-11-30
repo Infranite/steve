@@ -57,6 +57,7 @@ export const SMOKE = [
   "external-write-gates",
   "feishu",
   "feishu-proxy",
+  "github-apps",
   "harness-tab",
   "harness-updates",
   "item-card",

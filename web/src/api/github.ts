@@ -2,7 +2,26 @@
 import { modReq as req, qs as q } from "@/api"
 
 export type GhSettings = { merge_method: "squash" | "merge" | "rebase"; delete_branch: boolean; ci_fail: "supplement" | "signal"; pr_review?: boolean; issue_triage?: boolean }
-export type GhConnection = { id: string; kind: "app" | "pat"; account: string; status: string }
+export type GhApp = {
+  app_id?: number
+  slug: string
+  owner: string
+  html_url: string
+  private?: boolean
+  installed?: boolean
+  connection_id?: string | null
+  installed_account?: string | null
+  account_type?: "User" | "Organization" | null
+}
+export type GhConnection = {
+  id: string
+  kind: "app" | "pat"
+  account: string
+  status: string
+  app_id?: number | null
+  target?: string | null
+  target_type?: "User" | "Organization" | null
+}
 export type GhRepo = {
   id: string; full_name: string; private: boolean; default_branch: string; connection: { id: string; kind: "app" | "pat"; account: string }
   project: { id: string; name: string } | null; ingest: "app" | "repo_hook" | "poll"; healthy: boolean; problem: string | null; last_delivery: number | null
@@ -25,7 +44,7 @@ export type GhTrace = {
   number: number | null; base: string | null; head: string | null; event_id: string | null; runs: GhRun[]
 }
 export type GhDelivery = { id: string; received: number; event: string; action: string | null; status: "received" | "ok" | "ignored" | "failed"; error: string | null; repo_id: string | null; automation?: GhTrace | null }
-export type GhOverview = { apps: { slug: string; owner: string; html_url: string }[]; connections: GhConnection[]; repos: GhRepo[]; suggestions: { project_id: string; full_name: string; gh_id: number; connection_id: string }[] }
+export type GhOverview = { apps: GhApp[]; connections: GhConnection[]; repos: GhRepo[]; suggestions: { project_id: string; full_name: string; gh_id: number; connection_id: string }[] }
 export type GhAvailable = { gh_id: number; full_name: string; private: boolean; linked: boolean }
 export type GhManifest = { action: string; manifest: unknown; state: string }
 

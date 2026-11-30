@@ -15,7 +15,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, header};
 use serde_json::{Value, json};
-use steve_github::fake::{FakeGitHub, WebhookSender, defaults, fixture};
+use steve_github::fake::{App, FakeGitHub, WebhookSender, defaults, fixture};
 use steve_github::{GitHub, GitHubEnv, RecordingSink, hooks, manifest, repos};
 use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
 use steve_modules::testkit::{ME, TestEnv, WS, WS2, call, caller};
@@ -1258,7 +1258,11 @@ async fn an_accepted_delivery_a_restart_interrupted_is_processed_by_the_recovery
         error: None,
         received: steve_store::now(),
     };
-    let source = serde_json::to_string(&steve_github::sync::Source::App { ws: WS.into() }).unwrap();
+    let source = serde_json::to_string(&steve_github::sync::Source::App {
+        ws: WS.into(),
+        app_id: Some(defaults::APP_ID as i64),
+    })
+    .unwrap();
     h.env
         .store()
         .write(|w| {
@@ -1369,7 +1373,11 @@ async fn an_older_view_processed_late_does_not_undo_a_newer_one() {
         error: None,
         received: 1,
     };
-    let source = serde_json::to_string(&steve_github::sync::Source::App { ws: WS.into() }).unwrap();
+    let source = serde_json::to_string(&steve_github::sync::Source::App {
+        ws: WS.into(),
+        app_id: Some(defaults::APP_ID as i64),
+    })
+    .unwrap();
     h.env
         .store()
         .write(|w| {
@@ -1472,7 +1480,11 @@ async fn a_panicking_processing_counts_as_a_failed_attempt() {
 async fn recover_deliveries_racing_with_worker_completion_queues_each_once() {
     let (h, app, _repo) = ready().await;
     let total = 40usize;
-    let source = serde_json::to_string(&steve_github::sync::Source::App { ws: WS.into() }).unwrap();
+    let source = serde_json::to_string(&steve_github::sync::Source::App {
+        ws: WS.into(),
+        app_id: Some(defaults::APP_ID as i64),
+    })
+    .unwrap();
     for idx in 0..total {
         let n = h
             .fake
@@ -1760,4 +1772,443 @@ async fn repeated_poll_failures_back_off_exponentially_and_reset_on_success() {
         h.gh.poll_is_due(&repo, retry2 + steve_github::poll::POLL_EVERY_MS)
             .unwrap()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multiple_apps_list_repos_suggest_links_and_isolate_webhooks() {
+    let h = setup().await;
+    let me = caller(WS, ME);
+    const ORG_APP_ID: u64 = 2002;
+    const PERSONAL_INST: u64 = 4242;
+    const ORG_INST: u64 = 5353;
+
+    h.fake
+        .add_app(
+            App {
+                id: defaults::APP_ID,
+                slug: "steve-personal".into(),
+                name: "Steve Personal".into(),
+                owner_login: "alice-dev".into(),
+                client_id: "Iv23liPERSONAL000001".into(),
+                client_secret: defaults::CLIENT_SECRET.into(),
+                webhook_secret: defaults::WEBHOOK_SECRET.into(),
+                pem: defaults::APP_PRIVATE_KEY_PEM.into(),
+            },
+            defaults::APP_PUBLIC_KEY_PEM,
+            false,
+        )
+        .expect("personal app");
+    h.fake
+        .add_app(
+            App {
+                id: ORG_APP_ID,
+                slug: "steve-org".into(),
+                name: "Steve Org".into(),
+                owner_login: "acme-org".into(),
+                client_id: "Iv23liORG00000000002".into(),
+                client_secret: "org-client-secret".into(),
+                webhook_secret: "org-webhook-secret".into(),
+                pem: defaults::APP_PRIVATE_KEY_2_PEM.into(),
+            },
+            defaults::APP_PUBLIC_KEY_2_PEM,
+            true,
+        )
+        .expect("org app");
+    let personal_gh_id = h.fake.add_repo("alice-dev/personal-notes", true, "main");
+    let org_gh_id = h.fake.add_repo("acme-org/core-app", true, "main");
+    h.fake.add_app_installation(
+        defaults::APP_ID,
+        PERSONAL_INST,
+        "alice-dev",
+        "User",
+        &["alice-dev/personal-notes"],
+    );
+    h.fake.add_app_installation(
+        ORG_APP_ID,
+        ORG_INST,
+        "acme-org",
+        "Organization",
+        &["acme-org/core-app"],
+    );
+
+    // Seed a PAT first so we also verify suggestions prefer GitHub App over PAT.
+    h.fake.add_pat(defaults::PAT, "alice-dev");
+    let _pat_conn = pat(&h).await;
+
+    for (owner, app_id, inst_id) in [
+        (None, defaults::APP_ID, PERSONAL_INST),
+        (Some("acme-org"), ORG_APP_ID, ORG_INST),
+    ] {
+        let body = match owner {
+            Some(o) => json!({"owner": o}),
+            None => json!({}),
+        };
+        let (s, v) = call(
+            &h.api,
+            Some(&me),
+            "POST",
+            "/github/app/manifest",
+            Some(&body),
+        )
+        .await;
+        assert_eq!(s, 200, "{v}");
+        let state = v["state"].as_str().expect("state");
+        let code = h.fake.manifest_code_for(app_id);
+        let (s, loc) = nav(
+            &h.api,
+            &me,
+            &format!("/github/app/manifest/callback?code={code}&state={state}"),
+        )
+        .await;
+        assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+        let (s, loc) = nav(
+            &h.api,
+            &me,
+            &format!("/github/app/installed?installation_id={inst_id}&setup_action=install"),
+        )
+        .await;
+        assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    }
+
+    // Seed two local git projects matching both App repos' origins.
+    let dir1 = tempfile::tempdir().expect("tmp1");
+    let dir2 = tempfile::tempdir().expect("tmp2");
+    for (dir, remote) in [
+        (
+            dir1.path(),
+            "https://github.com/alice-dev/personal-notes.git",
+        ),
+        (dir2.path(), "git@github.com:acme-org/core-app.git"),
+    ] {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["init", "-q"])
+            .output()
+            .expect("git init");
+        assert!(out.status.success());
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["remote", "add", "origin", remote])
+            .output()
+            .expect("git remote");
+        assert!(out.status.success());
+    }
+    let p1 = dir1.path().to_string_lossy().to_string();
+    let p2 = dir2.path().to_string_lossy().to_string();
+    let prj_personal_id = h
+        .env
+        .store()
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "Personal Notes".into(),
+                device_id: "hub".into(),
+                path: p1,
+                kind: "git".into(),
+                ..Default::default()
+            },
+        )
+        .expect("personal project")
+        .id;
+    let prj_org_id = h
+        .env
+        .store()
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "Core App".into(),
+                device_id: "hub".into(),
+                path: p2,
+                kind: "git".into(),
+                ..Default::default()
+            },
+        )
+        .expect("org project")
+        .id;
+
+    let (s, all) = call(&h.api, Some(&me), "GET", "/github", None).await;
+    assert_eq!(s, 200, "{all}");
+    let apps = all["apps"].as_array().expect("apps array");
+    assert_eq!(apps.len(), 2);
+    let personal_app = apps
+        .iter()
+        .find(|a| a["slug"] == json!("steve-personal"))
+        .expect("personal app in overview");
+    let org_app = apps
+        .iter()
+        .find(|a| a["slug"] == json!("steve-org"))
+        .expect("org app in overview");
+    assert_eq!(personal_app["installed"], json!(true));
+    assert_eq!(personal_app["private"], json!(true));
+    assert_eq!(personal_app["installed_account"], json!("alice-dev"));
+    assert_eq!(personal_app["account_type"], json!("User"));
+    assert_eq!(org_app["installed"], json!(true));
+    assert_eq!(org_app["installed_account"], json!("acme-org"));
+    assert_eq!(org_app["account_type"], json!("Organization"));
+
+    let personal_conn = personal_app["connection_id"]
+        .as_str()
+        .expect("personal connection_id")
+        .to_string();
+    let org_conn = org_app["connection_id"]
+        .as_str()
+        .expect("org connection_id")
+        .to_string();
+    assert_ne!(personal_conn, org_conn);
+
+    let conns = all["connections"].as_array().expect("connections array");
+    assert_eq!(conns.len(), 3);
+    assert!(conns.iter().any(|c| {
+        c["id"] == json!(personal_conn)
+            && c["app_id"] == json!(defaults::APP_ID)
+            && c["target"] == json!("alice-dev")
+            && c["target_type"] == json!("User")
+    }));
+    assert!(conns.iter().any(|c| {
+        c["id"] == json!(org_conn)
+            && c["app_id"] == json!(ORG_APP_ID)
+            && c["target"] == json!("acme-org")
+            && c["target_type"] == json!("Organization")
+    }));
+
+    // Suggestions match both projects and prefer github_app connections over PAT.
+    let suggestions = all["suggestions"].as_array().expect("suggestions array");
+    assert_eq!(suggestions.len(), 2, "{all}");
+    assert!(suggestions.iter().any(|sg| {
+        sg["project_id"] == json!(prj_personal_id)
+            && sg["full_name"] == json!("alice-dev/personal-notes")
+            && sg["connection_id"] == json!(personal_conn)
+    }));
+    assert!(suggestions.iter().any(|sg| {
+        sg["project_id"] == json!(prj_org_id)
+            && sg["full_name"] == json!("acme-org/core-app")
+            && sg["connection_id"] == json!(org_conn)
+    }));
+
+    // /github/available stays isolated per App connection.
+    let (s, avail1) = call(
+        &h.api,
+        Some(&me),
+        "GET",
+        &format!("/github/available?connection={personal_conn}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        avail1,
+        json!([{"gh_id": personal_gh_id, "full_name": "alice-dev/personal-notes", "private": true, "linked": false}])
+    );
+    let (s, avail2) = call(
+        &h.api,
+        Some(&me),
+        "GET",
+        &format!("/github/available?connection={org_conn}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        avail2,
+        json!([{"gh_id": org_gh_id, "full_name": "acme-org/core-app", "private": true, "linked": false}])
+    );
+
+    // Link both repositories and verify per-App webhook delivery routing & isolation.
+    let linked_personal = link(&h, &personal_conn, personal_gh_id, Some(&prj_personal_id)).await;
+    let linked_org = link(&h, &org_conn, org_gh_id, Some(&prj_org_id)).await;
+    let personal_repo_id = linked_personal["id"].as_str().expect("id1").to_string();
+    let org_repo_id = linked_org["id"].as_str().expect("id2").to_string();
+
+    let pr1 = h
+        .fake
+        .open_pr(
+            "alice-dev/personal-notes",
+            "feat/p1",
+            PR_SHA,
+            "Personal PR",
+            "",
+            "someone",
+        )
+        .expect("pr1");
+    let pr2 = h
+        .fake
+        .open_pr(
+            "acme-org/core-app",
+            "feat/o1",
+            "b1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            "Org PR",
+            "",
+            "someone",
+        )
+        .expect("pr2");
+    let pr1_json =
+        h.gh.conn(WS, &personal_conn)
+            .expect("conn1")
+            .get_if_changed(
+                &format!("/repos/alice-dev/personal-notes/pulls/{pr1}"),
+                None,
+            )
+            .await
+            .expect("pr1 json")
+            .body;
+    let pr2_json =
+        h.gh.conn(WS, &org_conn)
+            .expect("conn2")
+            .get_if_changed(&format!("/repos/acme-org/core-app/pulls/{pr2}"), None)
+            .await
+            .expect("pr2 json")
+            .body;
+    let p1_payload = json!({
+        "action": "opened", "number": pr1, "pull_request": pr1_json,
+        "repository": {"id": personal_gh_id, "full_name": "alice-dev/personal-notes"},
+        "installation": {"id": PERSONAL_INST},
+        "sender": {"login": "alice-dev", "type": "User"},
+    });
+    let p2_payload = json!({
+        "action": "opened", "number": pr2, "pull_request": pr2_json,
+        "repository": {"id": org_gh_id, "full_name": "acme-org/core-app"},
+        "installation": {"id": ORG_INST},
+        "sender": {"login": "bob-org", "type": "User"},
+    });
+
+    let d1 = h
+        .fake
+        .emit_for_app(defaults::APP_ID, "pull_request", &p1_payload)
+        .await
+        .expect("emit1");
+    let d2 = h
+        .fake
+        .emit_for_app(ORG_APP_ID, "pull_request", &p2_payload)
+        .await
+        .expect("emit2");
+    assert_eq!((d1.status, d2.status), (202, 202));
+    h.gh.settle().await;
+    assert_eq!(q(&h, Inspect::GhDeliveriesStatus, &[&d1.id]), json!("ok"));
+    assert_eq!(q(&h, Inspect::GhDeliveriesStatus, &[&d2.id]), json!("ok"));
+    assert_eq!(q(&h, Inspect::GhPrsCount2, &[&personal_repo_id]), json!(1));
+    assert_eq!(q(&h, Inspect::GhPrsCount2, &[&org_repo_id]), json!(1));
+
+    // Wrong webhook secret for org App -> 401 and no delivery row.
+    let hook_url = format!("{}/hooks/github", h.hooks);
+    let wrong_secret = WebhookSender::with_target(
+        &hook_url,
+        defaults::WEBHOOK_SECRET.as_bytes().to_vec(),
+        6001,
+        "integration",
+        ORG_APP_ID,
+    );
+    let bad = wrong_secret
+        .send("pull_request", &p2_payload)
+        .await
+        .expect("bad secret");
+    assert_eq!(bad.status, 401);
+    assert_eq!(q(&h, Inspect::GhDeliveriesCount, &[&bad.id]), json!(0));
+
+    // Signed by personal App, claiming org installation & repo -> ignored, not attached to org repo.
+    let mismatch = h
+        .fake
+        .emit_for_app(defaults::APP_ID, "pull_request", &p2_payload)
+        .await
+        .expect("mismatch");
+    assert_eq!(mismatch.status, 202);
+    h.gh.settle().await;
+    let rows = h
+        .env
+        .store()
+        .read(|c| steve_store::github::deliveries(c, WS, None, 20, false))
+        .expect("deliveries");
+    let row = rows
+        .iter()
+        .find(|d| d.delivery_id == mismatch.id)
+        .expect("mismatch row");
+    assert_eq!(row.status, "ignored");
+    assert_eq!(row.error.as_deref(), Some("这个安装没有对应的连接"));
+    assert_eq!(row.repo_id, None);
+    assert_eq!(q(&h, Inspect::GhPrsCount2, &[&org_repo_id]), json!(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn webhook_for_unbound_repository_is_ignored_without_side_effects() {
+    let (h, _app, _linked_repo) = ready().await;
+    let pat_conn = h
+        .env
+        .store()
+        .read(|c| steve_store::connections::ids_for_adapter(c, WS, "github_pat"))
+        .expect("pat conns")
+        .into_iter()
+        .next()
+        .expect("pat conn");
+
+    let unbound_id = h.fake.add_repo("steve-test/unbound-docs", true, "main");
+    h.fake.add_installation(
+        defaults::INSTALLATION_ID,
+        defaults::ORG,
+        "Organization",
+        &[REPO, "steve-test/unbound-docs"],
+    );
+    h.fake.clear_calls();
+    h.sink.clear();
+    h.env.take_events();
+
+    let mut pr_p = fixture("pull_request.opened").expect("pr fixture").1;
+    pr_p["repository"] = json!({"id": unbound_id, "full_name": "steve-test/unbound-docs"});
+    let mut issue_p = fixture("issues.opened").expect("issue fixture").1;
+    issue_p["repository"] = json!({"id": unbound_id, "full_name": "steve-test/unbound-docs"});
+
+    let d_pr = h
+        .fake
+        .emit("pull_request", &pr_p)
+        .await
+        .expect("emit unbound pr");
+    let d_issue = h
+        .fake
+        .emit("issues", &issue_p)
+        .await
+        .expect("emit unbound issue");
+    assert_eq!((d_pr.status, d_issue.status), (202, 202));
+    h.gh.settle().await;
+
+    let rows = h
+        .env
+        .store()
+        .read(|c| steve_store::github::deliveries(c, WS, None, 20, false))
+        .expect("deliveries");
+    for id in [&d_pr.id, &d_issue.id] {
+        let row = rows
+            .iter()
+            .find(|r| r.delivery_id == *id)
+            .expect("ignored delivery row");
+        assert_eq!(row.status, "ignored");
+        assert_eq!(row.error.as_deref(), Some("这个仓库没有关联"));
+        assert_eq!(row.repo_id, None);
+    }
+    assert_eq!(counts(&h)["gh_delivery_inputs"], 0);
+    assert_eq!(q(&h, Inspect::GhPrsCount, &[]), json!(0));
+    assert_eq!(q(&h, Inspect::GhIssuesCount, &[]), json!(0));
+    assert!(
+        h.fake.calls().is_empty(),
+        "unbound webhook must not call GitHub API: {:?}",
+        h.fake.calls()
+    );
+    assert!(h.notices().is_empty());
+    assert!(h.sink.types().is_empty());
+
+    // PAT repository hook for an unbound repo is rejected immediately (401) without DB writes.
+    let pat_sender = WebhookSender::with_target(
+        format!("{}/hooks/{pat_conn}", h.hooks),
+        defaults::WEBHOOK_SECRET.as_bytes().to_vec(),
+        7001,
+        "repository",
+        unbound_id,
+    );
+    let d_pat = pat_sender
+        .send("pull_request", &pr_p)
+        .await
+        .expect("send unbound pat hook");
+    assert_eq!(d_pat.status, 401);
+    assert_eq!(q(&h, Inspect::GhDeliveriesCount, &[&d_pat.id]), json!(0));
 }

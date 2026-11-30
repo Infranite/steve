@@ -307,21 +307,84 @@ impl GitHub {
             .into_iter()
             .filter(|c| c.adapter == github_app::ID || c.adapter == github_pat::ID)
             .collect();
+        struct ConnMeta {
+            id: String,
+            status: String,
+            app_id: Option<i64>,
+            target: Option<String>,
+            target_type: Option<String>,
+        }
         let (apps, conns_out, repos, projects) = self.store().read(|c| {
-            let apps: Vec<Value> = steve_store::github::apps(c, &ws)?
-                .iter()
-                .map(|a| json!({"slug": a.slug, "owner": a.owner, "html_url": a.html_url}))
-                .collect();
+            let mut conn_metas = Vec::with_capacity(conns.len());
             let mut co = Vec::new();
             for x in &conns {
                 let account = steve_store::connections::connection_label(c, &x.id)?
                     .map(|l| l.1)
                     .unwrap_or_default();
+                let cfg = steve_store::connections::config(c, &x.id)?.unwrap_or(Value::Null);
+                let app_id = if x.adapter == github_app::ID {
+                    cfg["app_id"].as_i64()
+                } else {
+                    None
+                };
+                let target = cfg["account_login"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let target_type = cfg["account_type"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
                 co.push(json!({
-                    "id": x.id, "kind": if x.adapter == github_app::ID { "app" } else { "pat" },
-                    "account": account, "status": x.status,
+                    "id": x.id,
+                    "kind": if x.adapter == github_app::ID { "app" } else { "pat" },
+                    "account": account,
+                    "status": x.status,
+                    "app_id": app_id,
+                    "target": target,
+                    "target_type": target_type,
                 }));
+                conn_metas.push(ConnMeta {
+                    id: x.id.clone(),
+                    status: x.status.clone(),
+                    app_id,
+                    target,
+                    target_type,
+                });
             }
+            let apps: Vec<Value> = steve_store::github::apps(c, &ws)?
+                .iter()
+                .map(|a| {
+                    let cm = conn_metas
+                        .iter()
+                        .find(|m| m.app_id == Some(a.app_id) && m.status != "revoked");
+                    let installed = cm.is_some();
+                    let connection_id = cm.map(|m| m.id.as_str());
+                    let installed_account = cm.and_then(|m| m.target.as_deref());
+                    let account_type = cm.and_then(|m| m.target_type.clone()).or_else(|| {
+                        (!a.owner.is_empty()
+                            && steve_store::accounts::is_user_handle(c, &ws, &a.owner)
+                                .unwrap_or(false))
+                        .then(|| "User".to_string())
+                    });
+                    // Steve manifests create private Apps (`"public": false`); an installed target
+                    // differing from the App's owner is only possible if made public on GitHub.
+                    let private = !installed_account.is_some_and(|inst| {
+                        !a.owner.is_empty() && !inst.eq_ignore_ascii_case(&a.owner)
+                    });
+                    json!({
+                        "app_id": a.app_id,
+                        "slug": a.slug,
+                        "owner": a.owner,
+                        "html_url": a.html_url,
+                        "private": private,
+                        "installed": installed,
+                        "connection_id": connection_id,
+                        "installed_account": installed_account,
+                        "account_type": account_type,
+                    })
+                })
+                .collect();
             let rows = steve_store::github::repos(c, &ws)?;
             let mut repos = Vec::new();
             for r in &rows {
@@ -351,7 +414,14 @@ impl GitHub {
                 None => Vec::new(),
             };
             if !remotes.is_empty() {
-                for c in &conns {
+                let mut ordered_conns: Vec<_> = conns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.status != "revoked" && c.status != "paused")
+                    .collect();
+                ordered_conns
+                    .sort_by_key(|(idx, c)| (c.adapter != github_app::ID, c.status != "ok", *idx));
+                for (_, c) in ordered_conns {
                     let Ok(list) = self.available(&ws, &c.id, false).await else {
                         continue;
                     };

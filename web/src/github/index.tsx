@@ -12,10 +12,11 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { st, toast } from "@/store"
 import { Unauthenticated } from "@/api"
 import { go, Page, Group, Row, SectionLabel, Meta, Empty, StatusDot, ConnectPrompt } from "@/ui"
+import { HoverCard } from "@/components/affect/hover-card-clean"
 import { Select } from "@/view-shared"
 import { connStatusOf } from "@/api/accounts"
 import { cn } from "cn"
-import { gh, submitManifest, type GhOverview, type GhRepo, type GhAvailable } from "@/api/github"
+import { gh, submitManifest, type GhApp, type GhOverview, type GhRepo, type GhAvailable } from "@/api/github"
 import { RepoView } from "@/github/repo"
 import { Trans } from "react-i18next"
 import { t, useT } from "@/i18n"
@@ -83,9 +84,17 @@ function IndexView() {
   useEffect(() => { flash = null }, [])
   const [adding, setAdding] = useState<{ project?: string; connection?: string; gh_id?: number } | null>(note?.link ? { project: note.link } : null)
   const [pat, setPat] = useState(false)
+  const [createApp, setCreateApp] = useState<{ forOrg?: boolean } | null>(null)
   const v = ov.s === "ok" ? ov.v : null
   const connected = !!v?.connections.length
-  const appConn = v?.connections.some((c) => c.kind === "app")
+  const appConn = !!v?.connections.some((c) => c.kind === "app")
+  const isInstalled = (a: GhApp) => a.installed ?? appConn
+  const hasUninstalledApp = !!v?.apps.some((a) => !isInstalled(a))
+  const personalOnlyOwnerOf = (a: GhApp) =>
+    a.private !== false && isInstalled(a) && a.account_type === "User" ? (a.owner || a.installed_account || "") : ""
+  const personalOnlyApps = (v?.apps ?? [])
+    .map((a) => ({ app: a, owner: personalOnlyOwnerOf(a) }))
+    .filter((x) => x.owner)
   return (
     <Page title="GitHub" sub={t("github:index.sub")} max={720}
       actions={connected ? <Button size="sm" onClick={() => setAdding({})} data-gh-add><PlusIcon />{t("github:index.addRepo")}</Button> : undefined}>
@@ -93,17 +102,50 @@ function IndexView() {
         {/* note.error is the Hub's message in the browser's language (a redirect from GitHub carries no UI language);
             a known note.errorCode is rendered from the web's own catalog instead */}
         {note?.error && <div role="alert" className="rounded-xl bg-destructive/8 px-4 py-3 type-callout anim-in" data-gh-error><div className="type-headline text-destructive">{t("github:index.notDone")}</div><div className="mt-0.5 text-muted-foreground">{note.errorCode === "vault_needed" ? t("github:index.vaultNeeded") : note.error}</div>{note.errorCode === "vault_needed" && <a href="#/vault" className="mt-1 inline-block steve-link">{t("github:index.enableVault")}</a>}</div>}
-        {note?.app === "created" && !appConn && <div role="status" className="rounded-xl bg-muted/60 px-4 py-3 type-callout anim-in" data-gh-created><div className="type-headline">{t("github:index.appCreated")}</div><div className="mt-0.5 text-muted-foreground">{t("github:index.appCreatedSub")}</div></div>}
+        {note?.app === "created" && hasUninstalledApp && <div role="status" className="rounded-xl bg-muted/60 px-4 py-3 type-callout anim-in" data-gh-created><div className="type-headline">{t("github:index.appCreated")}</div><div className="mt-0.5 text-muted-foreground">{t("github:index.appCreatedSub")}</div></div>}
         {ov.s === "loading" ? <Loading /> : ov.s === "error" ? <Failed msg={ov.msg} retry={load} /> : v && <>
           {!connected && !v.apps.length && <ConnectCard onPat={() => setPat(true)} />}
-          {v.apps.length > 0 && <section><SectionLabel>GitHub App</SectionLabel>
-            <Group>{v.apps.map((a) => (
-              <Row key={a.slug} icon={<GhIcon />} title={a.slug} sub={<Meta><span>{a.owner || t("github:index.personalAccount")}</span><span>{t("github:index.botIdentity", { slug: a.slug })}</span></Meta>} data-gh-app={a.slug}>
-                <Button size="sm" variant={appConn ? "ghost" : "default"} className="max-sm:px-2" nativeButton={false} render={<a href={a.html_url.replace(/\/$/, "") + "/installations/new"} />} aria-label={appConn ? t("github:index.installMore") : t("github:index.install")} data-gh-install><PlusIcon className="sm:hidden" /><span className={cn(appConn && "max-sm:hidden")}>{appConn ? t("github:index.installMore") : t("github:index.install")}</span></Button>
-              </Row>))}</Group></section>}
+          {(v.apps.length > 0 || connected) && <section><SectionLabel right={<Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => setCreateApp({})} data-gh-new-app><PlusIcon />{t("github:index.newApp")}</Button>}>GitHub App</SectionLabel>
+            {v.apps.length > 0 ? <>
+              <Group>{v.apps.map((a) => {
+                const installed = isInstalled(a)
+                const personalOnlyOwner = personalOnlyOwnerOf(a)
+                const installBtn = (
+                  <Button size="sm" variant={installed ? "ghost" : "default"} className="max-sm:px-2" nativeButton={false}
+                    render={<a href={a.html_url.replace(/\/$/, "") + "/installations/new"} />}
+                    aria-label={installed ? t("github:index.installMore") : t("github:index.install")}
+                    data-gh-install data-gh-install-scope={personalOnlyOwner ? "personal" : undefined}>
+                    <PlusIcon className="sm:hidden" /><span className={cn(installed && "max-sm:hidden")}>{installed ? t("github:index.installMore") : t("github:index.install")}</span>
+                  </Button>
+                )
+                return (
+                  <Row key={a.app_id ?? a.slug} icon={<GhIcon />} title={a.slug} sub={<Meta><span>{a.owner || t("github:index.personalAccount")}</span><span>{t("github:index.botIdentity", { slug: a.slug })}</span></Meta>} data-gh-app={a.slug}>
+                    {personalOnlyOwner
+                      ? <HoverCard side="bottom" align="end" openDelay={150} width={300} content={
+                          <div className="flex flex-col gap-2" data-gh-personal-hover={a.slug}>
+                            <p className="type-footnote text-foreground">{t("github:index.personalOnlyHint", { owner: personalOnlyOwner })}</p>
+                            <div><Button size="xs" variant="outline" onClick={() => setCreateApp({ forOrg: true })} data-gh-personal-new-org><PlusIcon />{t("github:index.newOrgApp")}</Button></div>
+                          </div>
+                        }>{installBtn}</HoverCard>
+                      : installBtn}
+                  </Row>
+                )
+              })}</Group>
+              {personalOnlyApps.map(({ app, owner }) => (
+                <p key={app.app_id ?? app.slug} className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 px-1 type-footnote text-muted-foreground" data-gh-personal-note={app.slug}>
+                  <span>{t(v.apps.length > 1 ? "github:index.personalOnlyNamed" : "github:index.personalOnlyHint", { slug: app.slug, owner })}</span>
+                  <button type="button" className="steve-link" onClick={() => setCreateApp({ forOrg: true })} data-gh-personal-note-action>{t("github:index.newOrgApp")}</button>
+                </p>
+              ))}
+            </> : <Group>
+              <Row icon={<GhIcon />} title={t("github:index.newApp")} sub={t("github:index.noAppSub")} onClick={() => setCreateApp({})} data-gh-new-app-row>
+                <ChevronRightIcon className="size-4 text-tertiary" />
+              </Row>
+            </Group>}
+          </section>}
           {connected && <section><SectionLabel right={!v.connections.some((c) => c.kind === "pat") ? <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => setPat(true)} data-gh-pat-open><KeyRoundIcon />{t("github:shared.usePat")}</Button> : undefined}>{t("github:index.connections")}</SectionLabel>
             <Group>{v.connections.map((c) => (
-              <Row key={c.id} icon={<GhIcon />} title={c.account || c.id} sub={<Meta><span>{c.kind === "app" ? t("github:index.connApp") : t("github:index.connPat")}</span><span className="inline-flex items-center gap-1.5"><StatusDot s={c.status === "ok" ? "done" : "fail"} />{c.status === "ok" ? t("github:shared.ok") : connStatusOf(c)[0]}</span></Meta>} data-gh-conn={c.kind} />))}</Group></section>}
+              <Row key={c.id} icon={<GhIcon />} title={c.account || c.id} sub={<Meta><span>{c.kind === "app" ? (c.target ? t("github:index.connAppTarget", { target: c.target }) : t("github:index.connApp")) : t("github:index.connPat")}</span><span className="inline-flex items-center gap-1.5"><StatusDot s={c.status === "ok" ? "done" : "fail"} />{c.status === "ok" ? t("github:shared.ok") : connStatusOf(c)[0]}</span></Meta>} data-gh-conn={c.kind} />))}</Group></section>}
           {v.suggestions.length > 0 && <section><SectionLabel>{t("github:index.suggestions")}</SectionLabel>
             <Group>{v.suggestions.map((s) => (
               <Row key={s.project_id} icon={<span className={ICO}><SparklesIcon className="size-4" strokeWidth={1.5} /></span>} title={<span><Trans t={t} i18nKey="github:index.suggestTitle" values={{ repo: s.full_name, project: projectName(s.project_id) }} components={{ mono: <span className="font-medium" /> }} /></span>} sub={t("github:shared.linkHint")} data-gh-suggest={s.full_name}>
@@ -118,9 +160,36 @@ function IndexView() {
               : <Empty title={t("github:index.noRepoYet")} sub={t("github:index.noRepoSub")} />}</section>}
         </>}
       </div>
+      {createApp && <CreateAppDialog forOrg={createApp.forOrg} onClose={() => setCreateApp(null)} />}
       {pat && <PatDialog onClose={() => setPat(false)} onDone={() => { setPat(false); void load() }} />}
       {adding && v && <AddRepoDialog ov={v} init={adding} onClose={() => setAdding(null)} onDone={(r) => { setAdding(null); void load(); go("#/github/" + r.id) }} />}
     </Page>
+  )
+}
+
+function CreateAppDialog({ forOrg, onClose }: { forOrg?: boolean; onClose: () => void }) {
+  const t = useT()
+  const [owner, setOwner] = useState(""), [busy, setBusy] = useState(false)
+  const trimmed = owner.trim()
+  const canSubmit = !busy && (!forOrg || trimmed.length > 0)
+  const create = async () => {
+    if (!canSubmit) return
+    setBusy(true)
+    try { submitManifest(await gh.manifest(trimmed || undefined)) } catch (e) { setBusy(false); toast(errMsg(e)) }
+  }
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="gap-4 rounded-2xl sm:max-w-[480px]" data-gh-create-app-dialog>
+        <DialogHeader><DialogTitle className="type-headline">{forOrg ? t("github:createApp.orgTitle") : t("github:createApp.title")}</DialogTitle>
+          <DialogDescription className="type-callout">{t("github:createApp.desc")}</DialogDescription></DialogHeader>
+        <Field className="gap-1.5"><FieldLabel htmlFor="gh-new-app-owner">{forOrg ? t("github:createApp.orgLabel") : t("github:connect.owner")}</FieldLabel>
+          <Input id="gh-new-app-owner" autoFocus className="rounded-lg font-mono" value={owner} onChange={(e) => setOwner(e.target.value)}
+            placeholder={forOrg ? t("github:createApp.orgPlaceholder") : t("github:connect.ownerPlaceholder")} autoComplete="off" spellCheck={false}
+            onKeyDown={(e) => { if (e.key === "Enter" && canSubmit) void create() }} />
+          <FieldDescription className="type-footnote">{t("github:connect.ownerHint")}</FieldDescription></Field>
+        <DialogFooter className="gap-2"><Button variant="outline" onClick={onClose}>{t("common:action.cancel")}</Button><Button disabled={!canSubmit} onClick={() => void create()} data-gh-create-app-go>{busy && <Spinner className="size-3.5" />}{t("github:createApp.submit")}</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -170,7 +239,7 @@ function PatDialog({ onClose, onDone }: { onClose: () => void; onDone: () => voi
 /* 添加仓库：选连接 → 连接能看到的仓库 → 可选的项目 */
 function AddRepoDialog({ ov, init, onClose, onDone }: { ov: GhOverview; init: { project?: string; connection?: string; gh_id?: number }; onClose: () => void; onDone: (r: GhRepo) => void }) {
   const t = useT()
-  const [conn, setConn] = useState(init.connection ?? ov.connections[0]?.id ?? "")
+  const [conn, setConn] = useState(init.connection ?? ov.connections.find((c) => c.status === "ok")?.id ?? ov.connections[0]?.id ?? "")
   const [list, setList] = useState<GhAvailable[] | null>(null), [err, setErr] = useState("")
   const [pick, setPick] = useState<number | null>(init.gh_id ?? null), [busy, setBusy] = useState(false)
   const taken = new Set(ov.repos.map((r) => r.project?.id).filter(Boolean))
@@ -193,7 +262,7 @@ function AddRepoDialog({ ov, init, onClose, onDone }: { ov: GhOverview; init: { 
           <DialogDescription className="type-callout">{t("github:add.desc")}</DialogDescription></DialogHeader>
         <FieldGroup className="gap-4">
           {ov.connections.length > 1 && <Field orientation="horizontal" className="justify-between"><FieldLabel>{t("github:add.connection")}</FieldLabel>
-            <Select align="end" testId="gh-conn" value={conn} onChange={(x) => { setConn(x); setPick(null) }} options={ov.connections.map((c) => ({ v: c.id, l: t("github:add.connOption", { account: c.account, kind: c.kind === "app" ? t("github:add.app") : t("github:shared.pat") }) }))} /></Field>}
+            <Select align="end" testId="gh-conn" value={conn} onChange={(x) => { setConn(x); setPick(null) }} options={ov.connections.map((c) => ({ v: c.id, l: c.kind === "app" && c.target ? t("github:add.connAppOption", { target: c.target, account: c.account }) : t("github:add.connOption", { account: c.account, kind: c.kind === "app" ? t("github:add.app") : t("github:shared.pat") }) }))} /></Field>}
           <div className="flex flex-col gap-1.5"><div className="type-label text-muted-foreground" id="gh-avail-label">{t("github:add.repo")}</div>
             {err ? <div role="alert" className="type-callout text-destructive">{err}</div> : !list ? <Loading /> : !list.length ? <div className="py-4 type-callout text-muted-foreground">{t("github:add.noneVisible")}</div> :
               <RadioGroup value={pick ?? ""} onValueChange={(v) => setPick(v as number)} aria-labelledby="gh-avail-label" className="flex max-h-64 flex-col gap-0 overflow-y-auto rounded-xl bg-muted/60 p-1">

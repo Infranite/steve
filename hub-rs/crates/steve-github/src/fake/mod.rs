@@ -17,6 +17,7 @@ mod routes;
 mod time;
 mod webhook;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -52,6 +53,9 @@ pub mod defaults {
     /// Throwaway 2048-bit key for the fake App. Test use only.
     pub const APP_PRIVATE_KEY_PEM: &str = include_str!("test_app_key.pem");
     pub const APP_PUBLIC_KEY_PEM: &str = include_str!("test_app_key.pub.pem");
+    /// Throwaway 2048-bit key for a second fake App. Test use only.
+    pub const APP_PRIVATE_KEY_2_PEM: &str = include_str!("test_app_key_2.pem");
+    pub const APP_PUBLIC_KEY_2_PEM: &str = include_str!("test_app_key_2.pub.pem");
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -107,9 +111,11 @@ impl FakeGitHub {
         seed(&mut world);
         let jwt_key = DecodingKey::from_rsa_pem(defaults::APP_PUBLIC_KEY_PEM.as_bytes())
             .map_err(|e| FakeError::Fixture(format!("test key: {e}")))?;
+        let mut jwt_keys = HashMap::new();
+        jwt_keys.insert(defaults::APP_ID, Arc::new(jwt_key));
         let state = AppState {
             world: Arc::new(Mutex::new(world)),
-            jwt_key: Arc::new(jwt_key),
+            jwt_keys: Arc::new(Mutex::new(jwt_keys)),
         };
         let app = routes::router(state.clone()).layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -220,11 +226,50 @@ impl FakeGitHub {
         self.with(|w| w.app.clone())
     }
 
-    /// Registers a single-use code for `POST /app-manifests/{code}/conversions`.
+    /// Registers (or replaces) an App and its RSA public key for JWT checks.
+    pub fn add_app(&self, app: App, public_key_pem: &str, is_org: bool) -> Result<(), FakeError> {
+        let key = DecodingKey::from_rsa_pem(public_key_pem.as_bytes())
+            .map_err(|e| FakeError::Fixture(format!("app key: {e}")))?;
+        self.state
+            .jwt_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(app.id, Arc::new(key));
+        self.with(|w| {
+            if is_org {
+                w.orgs.insert(app.owner_login.clone());
+            }
+            if w.app.id == app.id {
+                w.app = app;
+            } else {
+                w.extra_apps.insert(app.id, app);
+            }
+        });
+        Ok(())
+    }
+
+    /// Registers a single-use code for `POST /app-manifests/{code}/conversions` for the default App.
     pub fn manifest_code(&self) -> String {
+        let app_id = self.with(|w| w.app.id);
+        self.manifest_code_for(app_id)
+    }
+
+    /// Registers a single-use code for `POST /app-manifests/{code}/conversions` for `app_id`.
+    pub fn manifest_code_for(&self, app_id: u64) -> String {
         let code = format!("manifest-{}", &new_guid()[..8]);
-        self.with(|w| w.manifest_codes.push(code.clone()));
+        self.with(|w| {
+            w.manifest_codes.push(code.clone());
+            w.manifest_code_apps.insert(code.clone(), app_id);
+        });
         code
+    }
+
+    /// Points App `html_url` values at this fake server so local browser manifest/install flows
+    /// complete without leaving localhost.
+    pub fn enable_web_flow(&self) {
+        self.with(|w| {
+            w.web_base = Some(w.base_url.clone());
+        });
     }
 
     pub fn add_installation(
@@ -234,11 +279,27 @@ impl FakeGitHub {
         account_type: &str,
         repos: &[&str],
     ) {
+        let app_id = self.with(|w| w.app.id);
+        self.add_app_installation(app_id, id, account_login, account_type, repos);
+    }
+
+    pub fn add_app_installation(
+        &self,
+        app_id: u64,
+        id: u64,
+        account_login: &str,
+        account_type: &str,
+        repos: &[&str],
+    ) {
         self.with(|w| {
+            if account_type == "Organization" {
+                w.orgs.insert(account_login.to_string());
+            }
             w.installations.insert(
                 id,
                 Installation {
                     id,
+                    app_id,
                     account_login: account_login.into(),
                     account_id: model::login_id(account_login),
                     account_type: account_type.into(),
@@ -607,6 +668,28 @@ impl FakeGitHub {
         self.sender()?.send(event, payload).await
     }
 
+    /// Signs `payload` with `app_id`'s webhook secret and `X-GitHub-Hook-Installation-Target-ID`
+    /// and delivers it to the configured webhook target.
+    pub async fn emit_for_app(
+        &self,
+        app_id: u64,
+        event: &str,
+        payload: &Value,
+    ) -> Result<Delivery, FakeError> {
+        let target = self.sender()?.target().to_string();
+        let secret = self
+            .with(|w| w.app_by_id(app_id).map(|a| a.webhook_secret.clone()))
+            .ok_or_else(|| FakeError::NotFound(format!("app {app_id}")))?;
+        let sender = WebhookSender::with_target(
+            target,
+            secret.into_bytes(),
+            4000 + app_id,
+            "integration",
+            app_id,
+        );
+        sender.send(event, payload).await
+    }
+
     /// Delivers a recorded fixture by name (e.g. `check_suite.completed.failure`).
     pub async fn emit_fixture(&self, name: &str) -> Result<Delivery, FakeError> {
         let (event, payload) = fixture(name)?;
@@ -670,6 +753,7 @@ fn seed(w: &mut World) {
         INSTALLATION_ID,
         Installation {
             id: INSTALLATION_ID,
+            app_id: APP_ID,
             account_login: ORG.into(),
             account_id: ORG_ID,
             account_type: "Organization".into(),
