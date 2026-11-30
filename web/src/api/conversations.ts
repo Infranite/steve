@@ -12,9 +12,7 @@ export type ConvBadge = { space: string; space_id: string; name: string; kind: s
   connection?: string | null }
 /** `unread`: new messages since you last opened it here, counted up to 100 (newer Hubs) */
 export type ConvRow = ConvBadge & { count: number; last: number; last_text: string; last_author: "me" | "steve"; closed: boolean; unread?: number }
-/** the “收到 → 完成” state of an inbound turn's chat message (§2.11) */
-export type Reaction = { state: "ack" | "done" | "failed" | "cleared"; emoji: string | null; as_user: boolean; error: string | null; updated: number }
-export type ConvMessage = ConversationMessage & { reaction?: Reaction; channel_message?: ChanMessage | null }
+export type ConvMessage = ConversationMessage & { channel_message?: ChanMessage | null }
 
 /** what Steve did with a received message of the record (#243) */
 export type HandlingState = "answered" | "drafted" | "blocked" | "unknown" | "recalled" | "local" | "waiting" | "item" | "working" | "failed" | "skipped" | "decided" | "recorded" | "none"

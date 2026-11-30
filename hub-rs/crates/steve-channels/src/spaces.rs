@@ -392,6 +392,66 @@ fn platform_known(r: &mut impl steve_store::Read, conn: &str) -> ChannelResult<O
     }
 }
 
+/// The system (`feishu`, `slack`, …) whose name should represent a connection's chats:
+/// what its service named (`config.platform`, ext_ws §16, or the platform it was seen on) when
+/// the Hub knows that system, else the space's own system.
+pub fn provider_system(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    system: &str,
+    conn: &str,
+) -> ChannelResult<String> {
+    if !conn.is_empty()
+        && let Some(platform) = platform_known(r, conn)?
+        && platform != system
+        && steve_store::Systems(r).get(ws, &platform)?.is_some()
+    {
+        return Ok(platform);
+    }
+    Ok(system.to_owned())
+}
+
+/// Localized platform display name for system id `system`: resolves `*_app` to its base platform
+/// when known and formats built-ins / `ext_ws` in the request's language via
+/// [`steve_modules::shown::system_name`].
+pub fn system_provider_label(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    system: &str,
+) -> ChannelResult<String> {
+    if let Some(platform) = system.strip_suffix("_app")
+        && let Some(row) = steve_store::Systems(r)
+            .get(ws, platform)?
+            .filter(|row| !row.name.is_empty())
+    {
+        return Ok(steve_modules::shown::system_name(
+            &row.id,
+            row.builtin,
+            &row.name,
+        ));
+    }
+    Ok(steve_store::Systems(r)
+        .get(ws, system)?
+        .filter(|row| !row.name.is_empty())
+        .map(|row| steve_modules::shown::system_name(&row.id, row.builtin, &row.name))
+        .unwrap_or_else(|| system.to_owned()))
+}
+
+/// What to call the platform a connection's chats are on: the platform its service named (`config.platform`,
+/// ext_ws §16, or the one it was seen on) when the Hub knows that system, else the space's own system,
+/// rendered in the request's language. A Feishu account reached through a plugin is then 飞书 / Feishu in
+/// the conversations and the channel switcher, as on the 接入 page, rather than the plugin transport's
+/// 其他聊天工具 / Other chat app.
+pub fn provider_label(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    system: &str,
+    conn: &str,
+) -> ChannelResult<String> {
+    let resolved = provider_system(r, ws, system, conn)?;
+    system_provider_label(r, ws, &resolved)
+}
+
 /// A chat's space as seen by a connection, using its recorded platform.
 pub fn find(
     r: &mut impl steve_store::Read,

@@ -11,12 +11,11 @@ import { Spinner } from "@/components/ui/spinner"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { setHistory, useRail, useWide, wide } from "@/chat2"
 import { st, useShellStore, type Msg } from "@/store"
-import { openConversations } from "@/thread/conversations"
 import { jumpToMsg, loadOlder, searchThread, threadMessages, useHistory, useThreadIds } from "@/thread/history"
 import { snippet, topicsOf, type Topic } from "@/thread/topics"
 import { lang, t as tr, useT } from "@/i18n"
 import { date, hm } from "@/i18n/format"
-import { SearchField, SidePanel, PanelHead, Empty } from "@/ui"
+import { SearchField, SidePanel, PanelHead, Empty, go } from "@/ui"
 
 const DAY = 86400_000
 export function dayLabel(ts: number) {
@@ -95,7 +94,7 @@ function HistoryBody() {
       <div className="flex shrink-0 items-center gap-1 border-t border-sidebar-border px-2 py-1.5">
         {!hits && (more ? <Button variant="ghost" size="sm" className="text-muted-foreground" disabled={loading} onClick={() => void loadOlder()} data-history-older>{loading && <Spinner />}{t("thread:history.older")}</Button>
           : ended && <span className="px-2 type-footnote text-tertiary" data-history-start>{t("thread:history.start")}</span>)}
-        <Button variant="ghost" size="sm" className="ml-auto text-muted-foreground" onClick={() => { if (!wide()) setHistory(false); openConversations() }} data-open-conversations><ListIcon />{t("thread:conv.list")}</Button>
+        <Button variant="ghost" size="sm" className="ml-auto text-muted-foreground" onClick={() => { if (!wide()) setHistory(false); go("#/im") }} data-open-conversations><ListIcon />{t("thread:conv.list")}</Button>
       </div>
     </div>
   )

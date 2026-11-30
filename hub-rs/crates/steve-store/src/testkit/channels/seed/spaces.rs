@@ -493,3 +493,17 @@ pub fn quiet_named_space(store: &Store, name: &str) -> Result<()> {
         Ok(())
     })
 }
+
+pub fn set_fixture_space_system(store: &Store, space: &str, system: &str) -> Result<()> {
+    fixture_write(store, |c| {
+        c.execute(
+            "UPDATE spaces SET system_id = ?2 WHERE id = ?1",
+            [space, system],
+        )?;
+        c.execute(
+            "UPDATE space_identities SET platform = NULL WHERE space_id = ?1",
+            [space],
+        )?;
+        Ok(())
+    })
+}

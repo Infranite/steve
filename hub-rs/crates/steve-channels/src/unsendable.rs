@@ -10,7 +10,7 @@
 //! (the card of the first refused message): no second one is given here for it.
 
 use steve_store::connections::Connections;
-use steve_store::{Accounts, Read, Systems, audit_repo, channel_message_repo, settings};
+use steve_store::{Accounts, Read, audit_repo, channel_message_repo, settings};
 
 use crate::deliver::Delivered;
 use crate::{ChannelResult, Channels};
@@ -39,7 +39,7 @@ fn account(r: &mut impl Read, ws: &str, conn: &str) -> ChannelResult<(String, St
     let Some(account) = account else {
         return Ok((String::new(), conn.to_owned()));
     };
-    let provider = Systems(r).provider_label(ws, &account.system_id)?;
+    let provider = crate::spaces::provider_label(r, ws, &account.system_id, conn)?;
     let name = if account.display_name.is_empty() {
         account.handle_display
     } else {
@@ -121,5 +121,34 @@ mod tests {
         );
         let empty_reason = fallback_notice_text("Feishu", "Alice", "");
         assert!(empty_reason.contains("Channel did not give a reason"));
+    }
+
+    #[test]
+    fn unsendable_account_uses_connections_resolved_localized_platform() {
+        let env = steve_modules::testkit::TestEnv::new(|_| {});
+        let caller =
+            steve_modules::testkit::caller(steve_modules::testkit::WS, steve_modules::testkit::ME);
+        let (con, _) =
+            crate::fake::channel::FakeChannel::seed_connection(env.store(), &caller, Some("me"))
+                .expect("connection");
+        steve_store::testkit::channels::seed::connections::set_fixture_connection_adapter(
+            env.store(),
+            &con,
+            "ext_ws",
+            &serde_json::json!({"platform": "feishu"}).to_string(),
+        )
+        .expect("update");
+        let en = steve_i18n::with(steve_i18n::EN, || {
+            env.store()
+                .read(|r| account(r, steve_modules::testkit::WS, &con))
+                .expect("account")
+        });
+        assert_eq!(en.0, "Feishu");
+        let zh = steve_i18n::with(steve_i18n::ZH_CN, || {
+            env.store()
+                .read(|r| account(r, steve_modules::testkit::WS, &con))
+                .expect("account")
+        });
+        assert_eq!(zh.0, "飞书");
     }
 }

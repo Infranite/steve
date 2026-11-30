@@ -243,3 +243,194 @@ async fn open_links_require_chat_ids_but_not_member_read_visibility() {
         Some(FEISHU)
     );
 }
+
+/// A channel service that names the platform it reaches (`config.platform`, ext_ws §16) is called by that platform's
+/// name in the conversations and the channel switcher, as on the 接入 page, not by its transport's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_service_that_names_feishu_is_called_feishu() {
+    let h = setup(Some("utest-me"));
+    let m = h.push(CHAT, "om_test9").await;
+    h.turn(&m.space_id, &m.message_id);
+    let viewer = Viewer::bare(WS, ME);
+    let label = |system: &str| {
+        h.env
+            .store()
+            .read(|r| steve_store::Systems(r).provider_label(WS, system))
+            .expect("label")
+    };
+    let provider = |h: &H| {
+        let list = conversations::list(h.env.store(), WS, &viewer).expect("list");
+        let row = list
+            .iter()
+            .find(|r| r["space_id"] == json!(m.space_id))
+            .cloned()
+            .expect("row");
+        let conv = conversations::messages_of(&h.ch, WS, &viewer, &format!("chan:{}", m.space_id))
+            .expect("conversation");
+        let channels = steve_channels::conv_record::channels(&h.ch, h.env.store(), &viewer, 0)
+            .expect("channels");
+        (
+            row["provider"].clone(),
+            conv["conversation"]["provider"].clone(),
+            channels
+                .iter()
+                .find(|c| c.connection == h.con)
+                .map(|c| c.provider.clone()),
+        )
+    };
+
+    let feishu = label("feishu");
+    let (row, badge, _) = provider(&h);
+    assert_ne!(
+        row,
+        json!(feishu),
+        "a connection that names no platform keeps its own system's name"
+    );
+    assert_eq!(row, badge);
+
+    // the channel switcher's entry, for an account the channel module lists (the fake adapter here)
+    h.connection(FakeChannel::ID, json!({"platform": "feishu"}));
+    assert_eq!(
+        provider(&h),
+        (json!(feishu), json!(feishu), Some(feishu.clone()))
+    );
+
+    // the plugin transport naming Feishu: 飞书 in the conversations
+    h.connection("ext_ws", json!({"platform": "feishu"}));
+    let (row, badge, _) = provider(&h);
+    assert_eq!((row, badge), (json!(feishu), json!(feishu)));
+
+    // a platform the Hub does not know: the space's own system's name, as before
+    h.connection("ext_ws", json!({"platform": "slack-unknown"}));
+    let (row, badge, _) = provider(&h);
+    assert_ne!(row, json!(feishu));
+    assert_eq!(badge, row);
+}
+
+/// Platform names for plugin channels follow the request language (`Feishu` in en, `飞书` in zh-CN),
+/// conversation search matches the shown platform name (and not raw `ext_ws` / `其他聊天工具` once resolved),
+/// and `im_context` / `unsendable` use the same resolved platform label (#717 #13).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_service_platform_is_localized_searchable_and_used_in_context_and_notices() {
+    let h = setup(Some("utest-me"));
+    let m = h.push(CHAT, "om_test10").await;
+    h.turn(&m.space_id, &m.message_id);
+    // `conv_record::channels` lists adapters registered on `h.ch` (`FakeChannel::ID`), so check it there first.
+    h.connection(FakeChannel::ID, json!({"platform": "feishu"}));
+    let viewer = Viewer::bare(WS, ME);
+    let switcher_provider = || {
+        steve_channels::conv_record::channels(&h.ch, h.env.store(), &viewer, 0)
+            .expect("channels")
+            .into_iter()
+            .find(|c| c.connection == h.con)
+            .map(|c| c.provider)
+    };
+    assert_eq!(
+        steve_i18n::with(steve_i18n::EN, switcher_provider).as_deref(),
+        Some("Feishu")
+    );
+    assert_eq!(
+        steve_i18n::with(steve_i18n::ZH_CN, switcher_provider).as_deref(),
+        Some("飞书")
+    );
+
+    // Switch connection to `ext_ws` naming Feishu (`config.platform = "feishu"`).
+    h.connection("ext_ws", json!({"platform": "feishu"}));
+    let search = |q: &str| {
+        conversations::list_page(
+            h.env.store(),
+            WS,
+            &viewer,
+            &conversations::ListQuery {
+                q: Some(q.into()),
+                ..Default::default()
+            },
+            0,
+        )
+        .expect("list_page")
+        .conversations
+    };
+
+    // English locale: "Feishu" everywhere and searchable by "Feishu", not "飞书" or "ext_ws" or "Other chat app"
+    steve_i18n::with(steve_i18n::EN, || {
+        let list = conversations::list(h.env.store(), WS, &viewer).expect("list");
+        let row = list
+            .iter()
+            .find(|r| r["space_id"] == json!(m.space_id))
+            .expect("row");
+        let conv = conversations::messages_of(&h.ch, WS, &viewer, &format!("chan:{}", m.space_id))
+            .expect("conversation");
+        assert_eq!(row["provider"], json!("Feishu"));
+        assert_eq!(conv["conversation"]["provider"], json!("Feishu"));
+        assert_eq!(search("Feishu").len(), 1);
+        assert_eq!(search("飞书").len(), 0);
+        assert_eq!(search("ext_ws").len(), 0);
+        assert_eq!(search("Other chat app").len(), 0);
+    });
+
+    // Chinese locale: "飞书" everywhere and searchable by "飞书", not "ext_ws" or "其他聊天工具"
+    steve_i18n::with(steve_i18n::ZH_CN, || {
+        let list = conversations::list(h.env.store(), WS, &viewer).expect("list");
+        let row = list
+            .iter()
+            .find(|r| r["space_id"] == json!(m.space_id))
+            .expect("row");
+        assert_eq!(row["provider"], json!("飞书"));
+        assert_eq!(search("飞书").len(), 1);
+        assert_eq!(search("ext_ws").len(), 0);
+        assert_eq!(search("其他聊天工具").len(), 0);
+    });
+
+    // Unresolved `ext_ws` (no `config.platform`) declared in `systems` localizes as "Other chat app" / "其他聊天工具"
+    h.env
+        .store()
+        .write(|w| steve_store::Systems(w).upsert_declared("ext_ws", "其他聊天工具", "test", 0))
+        .expect("declare ext_ws");
+    h.connection("ext_ws", json!({}));
+    steve_store::testkit::channels::seed::spaces::set_fixture_space_system(
+        h.env.store(),
+        &m.space_id,
+        "ext_ws",
+    )
+    .expect("space system ext_ws");
+    steve_i18n::with(steve_i18n::EN, || {
+        let list = conversations::list(h.env.store(), WS, &viewer).expect("list");
+        assert_eq!(list[0]["provider"], json!("Other chat app"));
+        assert_eq!(search("Other chat app").len(), 1);
+        assert_eq!(search("其他聊天工具").len(), 0);
+    });
+    steve_i18n::with(steve_i18n::ZH_CN, || {
+        let list = conversations::list(h.env.store(), WS, &viewer).expect("list");
+        assert_eq!(list[0]["provider"], json!("其他聊天工具"));
+        assert_eq!(search("其他聊天工具").len(), 1);
+    });
+
+    // Restore `ext_ws` naming Feishu and verify im_context::build uses the resolved localized platform label.
+    h.connection("ext_ws", json!({"platform": "feishu"}));
+    let plan = steve_channels::respond::Plan {
+        ws: WS.into(),
+        connection_id: h.con.clone(),
+        mode: steve_channels::spaces::Mode::Own,
+        space_id: m.space_id.clone(),
+        space_name: "测试群".into(),
+        message_id: m.message_id.clone(),
+        external_id: "om_test10".into(),
+        thread_key: None,
+        text: "看一下".into(),
+        sender_account_id: None,
+        sender_party_id: None,
+        sender_name: "测试甲".into(),
+        act: steve_channels::rules::Act::Reply,
+        rule: None,
+        muted: false,
+        trigger: None,
+        burst_message_ids: vec![m.message_id.clone()],
+    };
+    let ctx = steve_i18n::with(steve_i18n::EN, || {
+        h.env
+            .store()
+            .read(|r| steve_channels::im_context::build(r, &plan))
+            .expect("im_context")
+    });
+    assert_eq!(ctx.platform, "Feishu");
+}

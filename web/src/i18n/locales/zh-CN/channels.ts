@@ -224,6 +224,14 @@ export default {
     audio: "音频",
     video: "视频",
     file: "附件",
+    placeholders: {
+      image: "图片",
+      file: "文件",
+      audio: "语音",
+      audioAlt: "音频",
+      video: "视频",
+      sticker: "表情包",
+    },
   },
   /* why an attachment cannot be read, by the Hub's `unavailable` code */
   unavailable: {

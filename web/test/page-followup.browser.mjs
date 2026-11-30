@@ -11,6 +11,7 @@ const connection = { id: "conn_mail", account_id: "acc_mail", adapter: "imap", a
 const integrations = { areas: [], callback_urls: [], providers: [{ id: "mail", name: "Mail", status: "supported", areas: [], adapters: [], connections: [connection] }],
   installations: [{ id: "inst_mail", provider: "mail", provider_name: "Mail", name: "Work mailbox", status: "ok", missing: 0, identities: [{ kind: "you", connection }] }] }
 const conversation = (space, text) => ({ conversation: { space, space_id: space.replace("chan:", ""), name: "Release coordination", provider: "Chat", dm: false, kind: "group", system: "chat", member_count: 5, mode: "bot", has_external: false }, messages: [{ id: "fixture-message", role: "assistant", author: "steve", text, created: Date.now(), space }] })
+const record = (space, text, id) => ({ id: "cm_" + space + "_" + id, space_id: space.replace("chan:", ""), direction: "in", sender: { name: "Teammate", party_id: null, avatar: {} }, persona_id: null, on_behalf: "none", text, attachments: [], mentions: [], status: "received", thread_key: null, reply_to: null, event_id: null, work_item_id: null, decision_id: null, created: Date.now(), sent: null, purged: null, basis: null, history: null, open_url: null, turn: "fixture-message" })
 let runs = 0
 try {
   for (const width of [1440, 390]) for (const scheme of ["light", "dark"]) {
@@ -34,6 +35,14 @@ try {
         if (current === "error") return route.fulfill({ status: 500, json: { error: "Temporary fixture failure" } })
         if (current === "missing") return route.fulfill({ status: 404, json: { error: "not_found" } })
         return route.fulfill({ json: conversation(space, current) })
+      }
+      if (u.pathname.includes("/conversations/") && u.pathname.endsWith("/record")) {
+        const space = decodeURIComponent(u.pathname.split("/")[3]), current = mode
+        if (current === "delay") return route.fulfill({ json: { records: [], has_more: false, next: null } })
+        if (current === "network") return route.abort("failed")
+        if (current === "error") return route.fulfill({ status: 500, json: { error: "Temporary fixture failure" } })
+        if (current === "missing") return route.fulfill({ status: 404, json: { error: "not_found" } })
+        return route.fulfill({ json: { records: [record(space, current, requests)], has_more: false, next: null } })
       }
       if (u.pathname === "/api/me/contact") return route.fulfill({ json: { id: "me", name: "You", is_me: true, avatar: null } })
       if (u.pathname === "/api/connections/integrations") return route.fulfill({ json: integrations })

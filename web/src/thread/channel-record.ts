@@ -1,34 +1,11 @@
-/* A channel conversation's full record (#243) woven into its conversation: the turns Steve was handed stay as they are,
- * and every other message of the chat comes in between them by time. A received message that has a turn is shown by that
- * turn (its handling goes under the sender line); one Steve said through a turn is shown by Steve's message (ChanOutNote
- * says what became of it). Pure, so it is tested without a page. */
-import type { ConvRecord, HandlingState } from "@/api/conversations"
+/* A channel conversation's record (#243, #706) as the IM page reads it: every message of the chat once, by time, on its
+ * side, in runs under one name, and what Steve did with a message only where it changes something for you. Pure, so it
+ * is tested without a page. */
+import type { ConvRecord, HandlingState } from "../api/conversations.ts"
+import { t as tr } from "../i18n/index.ts"
 
-/** what the weave needs of a conversation message */
+/** what the read marker needs of a conversation message */
 type MsgLike = { id?: string; created?: number }
-export type Entry<M extends MsgLike> = { k: "msg"; m: M } | { k: "rec"; r: ConvRecord }
-
-/** `entries`: messages and the records not shown by one of them, oldest first; `byTurn`: a turn's id → the received
- *  message it stands for */
-export function weave<M extends MsgLike>(msgs: readonly M[], records: readonly ConvRecord[]): { entries: Entry<M>[]; byTurn: Map<string, ConvRecord> } {
-  const ids = new Set(msgs.map((m) => m.id).filter(Boolean))
-  const byTurn = new Map<string, ConvRecord>()
-  const rest: ConvRecord[] = []
-  for (const r of records) {
-    if (r.turn && ids.has(r.turn)) { if (r.direction === "in") byTurn.set(r.turn, r) }
-    else rest.push(r)
-  }
-  rest.sort((a, b) => a.created - b.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-  const entries: Entry<M>[] = []
-  let n = 0
-  for (const m of msgs) {
-    /* a message still being written has no time yet: it stays where the conversation put it */
-    if (m.created !== undefined) while (n < rest.length && rest[n].created <= m.created) entries.push({ k: "rec", r: rest[n++] })
-    entries.push({ k: "msg", m })
-  }
-  while (n < rest.length) entries.push({ k: "rec", r: rest[n++] })
-  return { entries, byTurn }
-}
 
 /** the newest time the record and the conversation show: how far you have read once it is on screen */
 export function shownUpTo(msgs: readonly MsgLike[], records: readonly ConvRecord[]): number {
@@ -43,9 +20,126 @@ export const HANDLING_TONE: Record<HandlingState, "success" | "warning" | "dange
   answered: "success", drafted: "warning", blocked: "danger", unknown: "warning", recalled: "neutral", local: "neutral", waiting: "warning", item: "info", working: "info", failed: "danger", skipped: "neutral", decided: "neutral", recorded: "neutral", none: null,
 }
 
+function stripComposerPrefix(raw: string): string {
+  let s = raw.trim()
+  for (const lng of [undefined, "zh-CN"] as const) {
+    const prefix = tr("thread:record.composerPrefix", lng ? { lng } : undefined).trim()
+    if (prefix && s.startsWith(prefix)) {
+      s = s.slice(prefix.length).trim()
+      break
+    }
+  }
+  return s
+}
+
 /** the detail after a handling's name: the failure's reason, else what the event was recorded with */
 export function handlingDetail(h: { state: HandlingState; label: string; reason: string; error: string | null }): string {
-  if (h.state === "failed" || h.state === "blocked" || h.state === "unknown") return h.error || h.reason || h.label
-  if (h.state === "skipped" || h.state === "recorded" || h.state === "decided") return [h.label, h.reason].filter(Boolean).join(" · ")
+  const reason = stripComposerPrefix(h.reason)
+  const label = h.label.trim()
+  if (h.state === "failed" || h.state === "blocked" || h.state === "unknown") return h.error || reason || label
+  if (h.state === "skipped" || h.state === "recorded" || h.state === "decided") {
+    if (!label) return reason
+    if (!reason) return label
+    if (label.includes(reason)) return label
+    if (reason.includes(label)) return reason
+    return `${label} · ${reason}`
+  }
   return ""
 }
+
+/** outbound delivery line text: keeps detail without duplicating the status label when detail already states it */
+export function outStatusText(label: string, error?: string | null): string {
+  const detail = error?.trim()
+  if (!detail) return label
+  if (detail.toLowerCase().includes(label.toLowerCase())) return detail
+  return `${label} · ${detail}`
+}
+
+export type AnswerTurnLike = {
+  id?: string
+  k: string
+  origin?: string
+  replyTo?: string
+  steps?: unknown
+  stopped?: unknown
+}
+
+/** a received message's id -> Steve's turn that answered it, matched by `origin` / `replyTo` rather than adjacent position */
+export function answersOf<M extends AnswerTurnLike>(
+  msgs: readonly M[],
+  records: readonly { id: string; turn: string | null; direction: "in" | "out" }[],
+): Map<string, M> {
+  const out = new Map<string, M>()
+  const byOrigin = new Map<string, M>()
+  const at = new Map<string, number>()
+  msgs.forEach((m, i) => {
+    if (m.id) at.set(m.id, i)
+    if (m.k !== "steve" || (!m.steps && !m.stopped)) return
+    const ref = m.origin || m.replyTo
+    if (ref) byOrigin.set(ref, m)
+  })
+  for (const r of records) {
+    if (r.direction !== "in" || !r.turn) continue
+    const matched = byOrigin.get(r.turn)
+    if (matched) { out.set(r.id, matched); continue }
+    const i = at.get(r.turn)
+    if (i === undefined) continue
+    for (let j = i + 1; j < msgs.length; j++) {
+      const m = msgs[j]
+      if (m.k === "me") break
+      if (m.k === "steve" && !m.origin && !m.replyTo && (m.steps || m.stopped)) {
+        out.set(r.id, m)
+        break
+      }
+    }
+  }
+  return out
+}
+
+/** a channel conversation laid out as the chat itself (#706): a day's divider, a run of messages whose text is gone
+ *  (folded into one line), or a message on its side, heading a run of the same sender's or not */
+export type ImItem =
+  | { k: "day"; at: number }
+  | { k: "purged"; count: number; first: number; last: number }
+  | { k: "msg"; r: ConvRecord; mine: boolean; head: boolean; asYou: boolean }
+
+/** messages of one sender this close together read as one run under one name */
+export const IM_RUN_GAP_MS = 5 * 60_000
+
+/** whose a message is: yours (you wrote it, or Steve sent it as you) or someone's in the chat, a bot included */
+export function imMine(r: Pick<ConvRecord, "direction" | "on_behalf" | "sender">, me: string | null | undefined): boolean {
+  if (r.direction === "out") return r.on_behalf === "proxy"
+  return !!me && r.sender.party_id === me
+}
+
+const gone = (r: ConvRecord) => !!r.purged || (r.text === null && !r.attachments?.length)
+const senderKey = (r: ConvRecord, mine: boolean) => mine ? "me" : r.sender.party_id || (r.direction === "out" ? "out:" + (r.persona_id ?? r.sender.name) : "name:" + r.sender.name)
+
+/** the record (oldest first) as the IM reads: `me` is your party id */
+export function imTimeline(records: readonly ConvRecord[], me: string | null | undefined): ImItem[] {
+  const out: ImItem[] = []
+  let day = "", prev: { key: string; at: number } | null = null
+  for (const r of [...records].sort((a, b) => a.created - b.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
+    const d = new Date(r.created).toDateString()
+    if (d !== day) { out.push({ k: "day", at: r.created }); day = d; prev = null }
+    if (gone(r)) {
+      const last = out.at(-1)
+      if (last?.k === "purged") { last.count++; last.last = r.created } else out.push({ k: "purged", count: 1, first: r.created, last: r.created })
+      prev = null
+      continue
+    }
+    const mine = imMine(r, me), key = senderKey(r, mine)
+    const head = !prev || prev.key !== key || r.created - prev.at > IM_RUN_GAP_MS
+    const sent = (r.out?.status ?? r.status) === "sent"
+    out.push({ k: "msg", r, mine, head, asYou: r.direction === "out" && r.on_behalf === "proxy" && sent })
+    prev = { key, at: r.created }
+  }
+  return out
+}
+
+/** what Steve did with a message, said under it only when it changes something for you: a draft, a block, an item, a
+ *  card waiting for you, a failure, an answer given only in Steve, work under way. An answer is the next message; only
+ *  recording it is the normal case and says nothing. A skip says nothing either, except on your own message: you called
+ *  Steve and no answer is coming, so it says so and why */
+const NOTABLE: ReadonlySet<HandlingState> = new Set(["drafted", "blocked", "unknown", "local", "waiting", "item", "working", "failed"])
+export const handlingWorthSaying = (state: HandlingState | undefined, mine = false) => !!state && (NOTABLE.has(state) || (mine && state === "skipped"))

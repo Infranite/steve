@@ -313,7 +313,12 @@ pub fn build(r: &mut impl steve_store::Read, plan: &Plan) -> ChannelResult<ImCon
     let ws = &plan.ws;
     let space = steve_store::channel_spaces::rows::get_in_workspace(r, ws, &plan.space_id)?
         .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
-    let platform = steve_store::Systems(r).provider_label(ws, &space.system_id)?;
+    let conn = if plan.connection_id.is_empty() {
+        space.connection_id.as_str()
+    } else {
+        plan.connection_id.as_str()
+    };
+    let platform = crate::spaces::provider_label(r, ws, &space.system_id, conn)?;
     let (account_id, _) = bindings::connection_account(r, ws, &plan.connection_id)?;
     let account_name = steve_store::Accounts(r)
         .display(ws, &account_id)?

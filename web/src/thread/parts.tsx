@@ -615,14 +615,11 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
 
 /** questions answered from this page and still on their way: a second click sends nothing */
 const answering = new Set<string>()
-/** the options of a follow-up question: one click sends it, once; answered (you said something after it) they are gone.
- *  `conv`: an IM conversation, where the question is for the people in the chat — the options are what they can reply,
- *  not buttons that would speak in your own conversation */
-export function AskChips({ m, conv }: { m: Msg; conv?: boolean }) {
+/** the options of a follow-up question: one click sends it, once; answered (you said something after it) they are gone */
+export function AskChips({ m }: { m: Msg }) {
   const t = useT()
-  useThreadIds(!conv && !!m.ask?.options.length)
+  useThreadIds(!!m.ask?.options.length)
   if (!m.ask?.options?.length) return null
-  if (conv) return <div className="mt-2 type-callout text-muted-foreground" data-ask={m.id} data-ask-readonly>{t("thread:ask.canReply", { options: m.ask.options.join(" / ") })}</div>
   const messages = threadMessages()
   const at = messages.findIndex((x) => x === m || (!!m.id && x.id === m.id))
   if ((at >= 0 ? messages.slice(at + 1) : messages.filter(x => (x.created ?? 0) > (m.created ?? 0))).some(x => x.k === "me")) return null
@@ -637,12 +634,12 @@ export function AskChips({ m, conv }: { m: Msg; conv?: boolean }) {
     <div className="mt-1 flex flex-wrap gap-2">{m.ask.options.map((o) => <Button key={o} size="sm" variant="outline" className="rounded-full" onClick={() => void send(o)} data-ask-opt={o}>{o}</Button>)}</div></div>
 }
 
-/** "（Hub 重启，没答完）": ask the question again (your own conversation only: an IM turn is asked in its chat) */
-export function Rerun({ m, conv }: { m: Msg; conv?: boolean }) {
+/** "（Hub 重启，没答完）": ask the question again */
+export function Rerun({ m }: { m: Msg }) {
   const t = useT(), clientId = useRef(newClientId()), inFlight = useRef(false)
   const [busy, setBusy] = useState(false), [error, setError] = useState("")
   const failed = m.steps?.answer?.failed || m.steps?.research?.stopped === "failed"
-  if (conv || !m.rerun && !failed) return null
+  if (!m.rerun && !failed) return null
   const q = threadMsg(m.rerun ?? m.origin ?? m.replyTo ?? "")
   if (q?.k !== "me" || !q.t || m.item) return null
   const retry = async () => {

@@ -1,6 +1,7 @@
 import { lazy, Suspense } from "react"
 import { ChartNoAxesColumnIcon, ExternalLinkIcon, ImageIcon, SquarePenIcon } from "lucide-react"
 import { cardLink } from "@/channels/card-link"
+import { isAttachmentPlaceholder, isRenderedMedia } from "@/channels/attachment-placeholder"
 import { MessageResource } from "@/channels/message-resource"
 import { providerAppName } from "@/channels/open-in-app"
 import { formatRichText, isRichText } from "@/channels/rich-text"
@@ -120,14 +121,17 @@ export function ChannelMessageBody({ message: m, provider }: {
   const app = providerAppName(m.open_provider ?? provider, m.open_url) || t("channels:word.feishu")
   const attachments = Array.isArray(m.attachments) ? m.attachments.filter(a => a && typeof a === "object") : []
   const card = attachments.find((a): a is CardAttachment => a.type === "card")
-  const rich = !card && !!m.text && isRichText(m.text)
+  const media = attachments.filter(isRenderedMedia)
+  /* suppress only known stand-in placeholders ("[image]", "[图片]", etc.) when their attachment is rendered */
+  const text = m.text && !card && isAttachmentPlaceholder(m.text, media) ? null : m.text
+  const rich = !card && !!text && isRichText(text)
   return <div className="flex min-w-0 max-w-full flex-col gap-2" data-channel-body>
     {card ? <Card card={card} text={m.text} app={app} />
-      : rich ? <div className="min-w-0 type-body" data-message-rich><Md text={formatRichText(m.text)} /></div>
-      : m.text ? <div className="whitespace-pre-wrap break-words type-body">{m.text}</div>
-      : !attachments.length && <p className="type-body text-muted-foreground">{m.status === "draft" ? t("channels:body.draftEmpty") : t("channels:body.noText")}</p>}
+      : rich ? <div className="min-w-0 type-body" data-message-rich><Md text={formatRichText(text ?? "")} /></div>
+      : text ? <div className="whitespace-pre-wrap break-words type-body">{text}</div>
+      : !media.length && <p className="type-body text-muted-foreground">{m.status === "draft" ? t("channels:body.draftEmpty") : t("channels:body.noText")}</p>}
     {attachments.map((a, i) => {
-      if (a.type !== "image" && a.type !== "file") return null
+      if (!isRenderedMedia(a)) return null
       const expected = `/api/chan-messages/${encodeURIComponent(m.id)}/resources/${i}`
       const url = a.url === expected ? expected : undefined
       const name = a.name || t(a.type === "image" ? "channels:body.image" : a.kind === "audio" ? "channels:body.audio" : a.kind === "video" ? "channels:body.video" : "channels:body.file")
