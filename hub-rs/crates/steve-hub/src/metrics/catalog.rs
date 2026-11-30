@@ -249,6 +249,16 @@ pub(super) fn describe() {
         Count,
         "Event streams opened. Labels: route."
     );
+    describe_counter!(
+        "steve_hub_node_ops_total",
+        Count,
+        "Direct Node-channel coordinator and HTTP operations by op and outcome. Labels: op, outcome."
+    );
+    describe_histogram!(
+        "steve_hub_node_ops_duration_seconds",
+        Seconds,
+        "Duration of direct Node-channel coordinator and HTTP operations. Label: op."
+    );
     // SSE (api::stream, the one subscriber loop)
     describe_counter!(
         "steve_sse_frames_total",

@@ -23,6 +23,7 @@
   "core.remote_node.match_work": "读|看下|看看|查看|检查|查一下|翻|找|搜|检索|列出|运行|执行|跑一下|改|修|修复|写|加|删|建|创建|提交|分析|统计|汇总|总结|排查|项目|代码|仓库|目录|文件|会话|记录|日志",
   "core.remote_node.match_readonly": "读|查看|看下|看看|查|检索|翻|列出|统计|分析|总结|汇总|检查|巡检|排查|审计",
   "core.remote_node.match_mutating": "写|改|修|修复|删|删除|新建|创建|提交|推送|合并|部署|重启|安装|升级|编辑|重构",
+  "core.remote_node.match_maintenance": "(?:登录|认证|扫码|安装|重装|升级|更新).{0,16}(?:harness|cli|adapter|适配器|代理|codex|claude|gemini|copilot|opencode|qwen|goose|kimi|grok|kilo|droid|codebuddy|cursor|kiro|vibe|qoder|agy|antigravity)|(?:harness|cli|adapter|适配器|代理|codex|claude|gemini|copilot|opencode|qwen|goose|kimi|grok|kilo|droid|codebuddy|cursor|kiro|vibe|qoder|agy|antigravity).{0,8}(?:登录|认证|扫码|安装|重装|升级|更新)|维护.{0,4}记录|自动记录|node_audit",
   "core.node.offline_reason.awaiting_confirmation": "等待配对确认",
   "core.node.offline_reason.revoked": "已被吊销",
   "core.node.offline_reason.protocol_mismatch": "协议版本不兼容",

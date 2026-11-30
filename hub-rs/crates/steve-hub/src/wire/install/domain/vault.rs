@@ -30,6 +30,9 @@ install! { uses(reg, cx) [mut registry, vault] => [registry, uses, vault] {
         steve_modules::vault::r#use::SUBJECT,
         uses.decision_handler(),
     );
+    if let Some(ops) = cx.node_action_handler.as_ref() {
+        registry.decision(crate::nodes::ops::NODE_ACTION_SUBJECT, ops.decision_handler());
+    }
 }}
 
 install! { items(reg, cx) [vault] => [passkeys, vault, vault_items] {

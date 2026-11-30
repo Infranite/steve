@@ -1111,6 +1111,86 @@ pub struct UpgradeHarnessResponse {
     pub receipt: HarnessUpgradeReceipt,
 }
 
+/// One sanitized entry from `node_audit` ("维护与自动记录").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodeMaintenanceRecord {
+    pub id: i64,
+    pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub actor: Option<String>,
+    pub what: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub safe_detail: Option<String>,
+}
+
+/// Response body of `GET /api/node-maintenance/{node}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct NodeMaintenanceResponse {
+    pub node: String,
+    pub records: Vec<NodeMaintenanceRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub next_before_id: Option<i64>,
+}
+
+/// How Steve guides or runs harness sign-in on a Node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessLoginMode {
+    DeviceFlow,
+    CliCommand,
+}
+
+/// Status of a harness sign-in attempt or CLI fallback guidance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessLoginStatusKind {
+    Pending,
+    WaitingUser,
+    Succeeded,
+    Failed,
+    Cancelled,
+    CliFallback,
+}
+
+/// Response body for `POST/GET/DELETE /api/node-harnesses/{node}/{harness}/login*`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct HarnessLoginView {
+    pub node: String,
+    pub harness: String,
+    pub mode: HarnessLoginMode,
+    pub status: HarnessLoginStatusKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub verification_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub user_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub cli_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub message: Option<String>,
+    pub updated: i64,
+}
+
 #[cfg(test)]
 mod login_shell_path_tests {
     use super::*;

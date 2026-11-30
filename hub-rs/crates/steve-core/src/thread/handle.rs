@@ -1179,7 +1179,6 @@ impl Core {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn try_remote_node_preflight(
         &self,
         task: &ThreadTask,
@@ -1193,8 +1192,11 @@ impl Core {
     ) -> Result<bool> {
         use super::remote_node::{
             RemoteNodeVerdict, diagnose_remote_node, format_remote_node_diagnostic,
-            match_target_remote_node, wants_remote_node_work,
+            is_coordinator_node_maintenance, match_target_remote_node, wants_remote_node_work,
         };
+        if explicit_title.is_none() && is_coordinator_node_maintenance(text) {
+            return Ok(false);
+        }
         let ws = &task.workspace_id;
         let mid = &task.origin_message_id;
         let nodes = self.rt().inspect_remote_nodes(ws)?;

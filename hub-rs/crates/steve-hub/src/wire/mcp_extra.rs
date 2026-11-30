@@ -28,6 +28,8 @@ pub struct Extra {
     pub library: std::sync::Arc<super::library_mcp::LibraryMcp>,
     /// Live Node and harness facts for Steve's read-only dispatch inspection tools.
     pub dispatch_facts: Option<super::research_mcp::DispatchFacts>,
+    /// Owner-only Node-channel operations (direct reads, sandboxed exec, login/install/upgrade).
+    pub node_ops: Option<std::sync::Arc<crate::nodes::ops::NodeOpsService>>,
 }
 
 /// Which module answers a tool name.

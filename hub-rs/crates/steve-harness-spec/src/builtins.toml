@@ -50,6 +50,7 @@ resume_cli = "claude --resume {id}"
 fork_cli = "claude --resume {id} --fork-session"
 outer_sandbox_args = []
 append_system_context = {"kind" = "acp_system_prompt"}
+auth_flow = {"cli_bin" = "claude", "cli_command" = "claude auth login"}
 [[adapters.components]]
 id = "adapter"
 name = "Claude Code"
@@ -102,6 +103,7 @@ resume_cli = "codex resume {id}"
 fork_cli = "codex fork {id}"
 outer_sandbox_args = []
 append_system_context = {"kind" = "acp_system_prompt"}
+auth_flow = {"cli_bin" = "codex", "device_args" = ["login", "--device-auth"], "cli_command" = "codex login --device-auth"}
 [[adapters.components]]
 id = "adapter"
 name = "Codex"
@@ -147,6 +149,7 @@ fast_models = []
 skills = "skills"
 resume_cli = "pi --resume {id}"
 outer_sandbox_args = []
+auth_flow = {"cli_bin" = "pi", "cli_command" = "pi", "note" = "Run /login inside pi"}
 [[adapters.components]]
 id = "pi"
 name = "Pi SDK"
@@ -200,6 +203,7 @@ model_fallback = false
 fast_models = ["flash-lite", "flash"]
 resume_cli = "gemini --resume {id}"
 outer_sandbox_args = []
+auth_flow = {"cli_bin" = "gemini", "cli_command" = "gemini"}
 [[adapters.components]]
 id = "adapter"
 name = "Gemini CLI"
@@ -245,6 +249,7 @@ model_fallback = false
 fast_models = ["haiku", "flash", "mini"]
 resume_cli = "copilot --resume={id}"
 outer_sandbox_args = ["--no-sandbox"]
+auth_flow = {"cli_bin" = "copilot", "cli_command" = "copilot"}
 [[adapters.components]]
 id = "adapter"
 name = "GitHub Copilot CLI"
@@ -291,6 +296,7 @@ fast_models = ["haiku", "mini", "flash", "nano", "lite"]
 resume_cli = "opencode -s {id}"
 fork_cli = "opencode -s {id} --fork"
 outer_sandbox_args = []
+auth_flow = {"cli_bin" = "opencode", "cli_command" = "opencode"}
 [[adapters.components]]
 id = "adapter"
 name = "OpenCode"
@@ -336,6 +342,7 @@ model_fallback = false
 fast_models = ["flash", "turbo", "mini", "haiku", "lite"]
 resume_cli = "qwen --resume {id}"
 outer_sandbox_args = []
+auth_flow = {"cli_bin" = "qwen", "cli_command" = "qwen"}
 [[adapters.components]]
 id = "adapter"
 name = "Qwen Code"
@@ -380,6 +387,7 @@ model_fallback = false
 fast_models = ["haiku", "mini", "flash", "nano", "lite"]
 resume_cli = "goose session --resume --session-id {id}"
 outer_sandbox_args = []
+auth_flow = {"cli_bin" = "goose", "cli_command" = "goose"}
 [[adapters.components]]
 id = "adapter"
 name = "goose"
@@ -429,6 +437,7 @@ model_fallback = false
 fast_models = []
 resume_cli = "kimi --session {id}"
 outer_sandbox_args = []
+auth_flow = {"cli_bin" = "kimi", "cli_command" = "kimi"}
 [[adapters.components]]
 id = "adapter"
 name = "Kimi Code"
@@ -472,6 +481,7 @@ model_fallback = false
 fast_models = []
 resume_cli = "grok --resume {id}"
 outer_sandbox_args = []
+auth_flow = {"cli_bin" = "grok", "cli_command" = "grok"}
 [[adapters.components]]
 id = "adapter"
 name = "Grok Build"
@@ -515,6 +525,7 @@ model_fallback = false
 fast_models = ["haiku", "mini", "flash", "nano", "lite", "small", "free"]
 resume_cli = "kilo --session {id}"
 outer_sandbox_args = []
+auth_flow = {"cli_bin" = "kilo", "cli_command" = "kilo"}
 [[adapters.components]]
 id = "adapter"
 name = "Kilo Code"
@@ -558,6 +569,7 @@ model_fallback = false
 fast_models = ["haiku", "luna", "flash", "mini"]
 resume_cli = "droid --resume {id}"
 outer_sandbox_args = []
+auth_flow = {"cli_bin" = "droid", "cli_command" = "droid"}
 [[adapters.components]]
 id = "adapter"
 name = "Factory Droid"
@@ -603,6 +615,7 @@ model_fallback = false
 fast_models = ["flash", "fast"]
 resume_cli = "codebuddy --resume {id}"
 outer_sandbox_args = []
+auth_flow = {"cli_bin" = "codebuddy", "cli_command" = "codebuddy"}
 [[adapters.components]]
 id = "adapter"
 name = "CodeBuddy Code"
@@ -647,6 +660,7 @@ model_fallback = false
 fast_models = ["composer", "flash", "mini", "nano", "haiku", "luna"]
 resume_cli = "cursor-agent --resume {id}"
 outer_sandbox_args = []
+auth_flow = {"cli_bin" = "cursor-agent", "cli_command" = "cursor-agent"}
 
 [[adapters]]
 id = "kiro"
@@ -682,6 +696,7 @@ model_fallback = false
 fast_models = ["haiku", "luna", "qwen"]
 resume_cli = "kiro-cli chat --resume-id {id}"
 outer_sandbox_args = []
+auth_flow = {"cli_bin" = "kiro-cli", "cli_command" = "kiro-cli"}
 
 [[adapters]]
 id = "mistral-vibe"
@@ -721,6 +736,7 @@ model_fallback = false
 fast_models = ["small", "ministral", "codestral", "flash", "mini", "haiku"]
 resume_cli = "vibe --resume {id}"
 outer_sandbox_args = []
+auth_flow = {"cli_bin" = "vibe", "cli_command" = "vibe"}
 
 [[adapters]]
 id = "qoder"
@@ -756,6 +772,7 @@ model_fallback = false
 fast_models = ["flash", "turbo", "mini", "lite", "haiku", "small"]
 resume_cli = "qodercli --resume {id}"
 outer_sandbox_args = []
+auth_flow = {"cli_bin" = "qodercli", "cli_command" = "qodercli"}
 
 [[adapters]]
 id = "antigravity"
@@ -799,6 +816,7 @@ fast_models = ["flash-lite", "flash"]
 resume_cli = "agy --resume {id}"
 outer_sandbox_args = []
 append_system_context = {"kind" = "meta_append", "namespace" = "antigravity"}
+auth_flow = {"cli_bin" = "agy", "cli_command" = "agy"}
 
 [ui]
 

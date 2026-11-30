@@ -86,6 +86,9 @@ pub enum RunDirectory {
     Scratch,
 }
 
+/// Built-in sandbox guarantee name requiring read-only workspace/host filesystem execution.
+pub const SANDBOX_FS_READONLY: &str = "fs-readonly";
+
 /// A guarantee the Hub requires; names are Steve's capability names (`fs-readonly`, `no-network`…),
 /// never vendor flags. A Node that cannot give it refuses (`unsupported`); a fallback is only what
 /// the Hub listed, and it is recorded.

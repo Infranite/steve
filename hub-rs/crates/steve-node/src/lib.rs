@@ -26,6 +26,7 @@ mod file_access;
 pub mod git;
 mod harness_context;
 mod harness_login;
+mod harness_login_flow;
 mod harness_settings;
 mod harness_updates;
 pub mod history;
@@ -517,6 +518,8 @@ pub(crate) struct Inner {
     probes: history::Probes,
     /// What each adapter said to `initialize` ([`adapter_probe`]).
     adapter_probes: adapter_probe::AdapterProbes,
+    /// Active headless Device Flow harness CLI logins ([`harness_login_flow`]).
+    login_flows: harness_login_flow::LoginFlows,
     #[cfg(target_os = "macos")]
     file_access: Arc<tokio::sync::Semaphore>,
     /// Admission for prefix mutations and new execution, shared by explicit installs and
@@ -1598,6 +1601,7 @@ impl LocalNode {
             discovery: std::sync::RwLock::new(None),
             probes: Default::default(),
             adapter_probes: Default::default(),
+            login_flows: Default::default(),
             #[cfg(target_os = "macos")]
             file_access: Arc::new(tokio::sync::Semaphore::new(1)),
             adapter_maintenance: Mutex::new(None),
@@ -2163,6 +2167,65 @@ impl LocalNode {
             .permission_policy
             .check(p.permissions)
             .map_err(|e| Error::new(Code::Unsupported, e))
+    }
+
+    fn check_exec_policy(&self, p: &ExecutionPolicy) -> ApiResult<bool> {
+        self.0.cfg.ceiling.check(p)?;
+        if p.network != NetworkScope::Unrestricted {
+            return Err(Error::new(
+                Code::Unsupported,
+                "this node cannot restrict a command's network",
+            ));
+        }
+        if !p.readable.is_empty() {
+            return Err(Error::new(
+                Code::Unsupported,
+                "this node cannot confine extra readable paths for commands",
+            ));
+        }
+        let all_readonly = |g: &[String]| g.iter().all(|item| item == SANDBOX_FS_READONLY);
+        match &p.sandbox {
+            SandboxRequirement::None => Ok(false),
+            SandboxRequirement::Required { guarantees } => {
+                if guarantees.is_empty() {
+                    Ok(false)
+                } else if all_readonly(guarantees) {
+                    if self.0.confine.has_readonly_backend() {
+                        Ok(true)
+                    } else {
+                        Err(Error::new(
+                            Code::Unsupported,
+                            "read-only exec sandbox unavailable on this host",
+                        ))
+                    }
+                } else {
+                    Err(Error::new(
+                        Code::Unsupported,
+                        "this node supports only fs-readonly sandbox for commands",
+                    ))
+                }
+            }
+            SandboxRequirement::AllowFallback {
+                preferred,
+                acceptable,
+            } => {
+                if !preferred.is_empty()
+                    && all_readonly(preferred)
+                    && self.0.confine.has_readonly_backend()
+                {
+                    Ok(true)
+                } else if acceptable.is_empty() {
+                    Ok(false)
+                } else if all_readonly(acceptable) && self.0.confine.has_readonly_backend() {
+                    Ok(true)
+                } else {
+                    Err(Error::new(
+                        Code::Unsupported,
+                        "this node cannot satisfy the requested exec sandbox guarantees",
+                    ))
+                }
+            }
+        }
     }
 
     fn check_limits(l: &Limits) -> ApiResult<()> {
@@ -4007,7 +4070,7 @@ impl WorkspaceExecutor for LocalNode {
         }
         secrets::check(&c.body.secrets, &c.body.env)
             .map_err(|e| e.with_param("operation", c.id.to_string()))?;
-        self.check_policy(&c.body.policy)?;
+        let readonly = self.check_exec_policy(&c.body.policy)?;
         Self::check_limits(&c.body.limits)?;
         if c.body.command.trim().is_empty() || c.body.command.contains('\0') {
             return Err(
@@ -4065,6 +4128,7 @@ impl WorkspaceExecutor for LocalNode {
             secret_env: vec![],
             stdin: None,
             confined: true,
+            readonly,
             readable: vec![],
         };
         let refs = c.body.secrets.clone();
@@ -4893,7 +4957,11 @@ impl Discovery for LocalNode {
                     FEATURE_SECRET_FILE.into(),
                     FEATURE_RESUME_PROBE.into(),
                     FEATURE_GIT_BOUNDED_DIFF.into(),
+                    FEATURE_HARNESS_LOGIN.into(),
                 ];
+                if self.0.confine.has_readonly_backend() {
+                    f.push(FEATURE_EXEC_READONLY_SANDBOX.into());
+                }
                 if self.0.host_ops.load(Ordering::Acquire) {
                     f.push(FEATURE_COLOCATED_HOST.into());
                 }
@@ -4970,6 +5038,15 @@ impl Discovery for LocalNode {
             Some(rm) => rm.status(&operation),
             None => unsupported("this node is removed by its operator"),
         }
+    }
+    async fn start_harness_login(&self, req: StartHarnessLogin) -> ApiResult<HarnessLoginState> {
+        harness_login_flow::start(&self.0, req).await
+    }
+    async fn harness_login_status(&self, operation: OperationId) -> ApiResult<HarnessLoginState> {
+        self.0.login_flows.status(&operation).await
+    }
+    async fn cancel_harness_login(&self, operation: OperationId) -> ApiResult<HarnessLoginState> {
+        self.0.login_flows.cancel(&operation).await
     }
     /// Newest first; the cursor is the position in that order.
     async fn history(&self, p: PageRequest) -> ApiResult<Page<HistoryEntry>> {

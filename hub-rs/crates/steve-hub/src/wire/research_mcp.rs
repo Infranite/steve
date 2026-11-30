@@ -987,7 +987,7 @@ pub async fn dispatch_call(
 
 /// Only the owner reads the answer to message `origin`: Steve's own conversation, or a chat the channel
 /// marked `owner_only` that still is one now (its members are read again, not taken from the mark).
-fn own_reader(store: &Store, origin: &str) -> Result<bool, String> {
+pub(super) fn own_reader(store: &Store, origin: &str) -> Result<bool, String> {
     let Some(m) = store.messages().get(origin).map_err(|e| e.to_string())? else {
         return Ok(false);
     };
@@ -1120,6 +1120,7 @@ pub async fn call(
 ) -> Result<String, String> {
     let ws = run.workspace_id.clone();
     match name {
+        n if super::node_ops_mcp::is(n) => super::node_ops_mcp::call(x, run, n, args, owner).await,
         n if super::onboard_mcp::is(n) => super::onboard_mcp::call(x, run, n, args, owner).await,
         super::diagnostics::TOOL => {
             let (store, core, run, args) = (
@@ -1274,15 +1275,31 @@ async fn meeting(x: &Extra, run: &ThreadTask) -> bool {
         .unwrap_or(false)
 }
 
+/// Owner-initiated coordinator runs may directly inspect/operate connected Nodes via Node channel.
+async fn node_ops_allowed(x: &Extra, run: &ThreadTask) -> bool {
+    if x.node_ops.is_none() {
+        return false;
+    }
+    let (store, origin) = (x.store.clone(), run.origin_message_id.clone());
+    tokio::task::spawn_blocking(move || own_reader(&store, &origin))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false)
+}
+
 /// What `/mcp` lists for `run`: the research tools, the chat read tools in a channel conversation,
-/// and the first meeting's while it is on for it.
-async fn listed(x: &Extra, run: &ThreadTask) -> Vec<Value> {
+/// the first meeting's while it is on for it, and owner-only direct Node-channel tools.
+pub(super) async fn listed(x: &Extra, run: &ThreadTask) -> Vec<Value> {
     let mut list = tools();
     if im_scope(x, run).await.is_some() {
         list.extend(steve_channels::im_conv_mcp::tools());
     }
     if meeting(x, run).await {
         list.extend(super::onboard_mcp::tools());
+    }
+    if node_ops_allowed(x, run).await {
+        list.extend(super::node_ops_mcp::tools());
     }
     list
 }
@@ -1311,6 +1328,9 @@ pub async fn catalog(x: &Extra, run: &ThreadTask) -> Vec<steve_node_api::ToolDes
     }
     if meeting(x, run).await {
         list.extend(super::onboard_mcp::descriptors());
+    }
+    if node_ops_allowed(x, run).await {
+        list.extend(super::node_ops_mcp::descriptors());
     }
     list
 }

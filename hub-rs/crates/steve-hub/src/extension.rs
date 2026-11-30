@@ -1310,6 +1310,7 @@ pub async fn run(asm: Assembly) -> anyhow::Result<()> {
     let st = crate::api::AppState::new(cfg.clone(), w.backend, w.domain, bus)
         .with_oidc(w.oidc.clone())
         .with_nodes(w.nodes)
+        .with_node_ops(w.node_ops)
         .with_node(w.node)
         .with_modules(w.modules)
         .with_optional_modules(asm.optional_modules())

@@ -23,6 +23,7 @@
   "core.remote_node.match_work": "\\b(?:branches?|repo(?:sitory)?|project|session|history|file|dir(?:ectory)?|log|read|inspect|check|list|search|find|run|exec|fix|edit|write|create|analy[sz]e)\\b",
   "core.remote_node.match_readonly": "\\b(?:read|inspect|view|list|check|search|find|analy[sz]e|summari[sz]e|audit|grep|log)\\b",
   "core.remote_node.match_mutating": "\\b(?:write|edit|modify|fix|delete|remove|create|commit|push|merge|deploy|restart|install|upgrade|refactor)\\b",
+  "core.remote_node.match_maintenance": "\\b(?:login|log\\s+in|sign\\s+in|auth(?:enticate)?|install|reinstall|upgrade|update)\\b.{0,24}\\b(?:harness|cli|adapter|codex|claude|gemini|copilot|opencode|qwen|goose|kimi|grok|kilo|droid|codebuddy|cursor|kiro|vibe|qoder|agy|antigravity)\\b|\\b(?:maintenance\\s+log|audit\\s+log|node_audit)\\b",
   "core.node.offline_reason.awaiting_confirmation": "awaiting pairing confirmation",
   "core.node.offline_reason.revoked": "revoked",
   "core.node.offline_reason.protocol_mismatch": "protocol version mismatch",

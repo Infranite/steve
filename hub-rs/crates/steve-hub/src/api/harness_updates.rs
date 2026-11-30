@@ -519,6 +519,32 @@ fn record_finished_notice_in(tx: &mut W<'_>, node_id: &str, info: &FinishedNotic
     ) {
         tracing::warn!("harness upgrade notice failed: {e}");
     }
+    let audit_detail = crate::nodes::ops::sanitize_audit_detail(&format!(
+        "harness={} trigger={:?} outcome={:?} {}",
+        info.harness_name,
+        info.trigger,
+        info.outcome,
+        if info.outcome == na::Outcome::Succeeded {
+            info.versions.as_str()
+        } else {
+            info.error.as_str()
+        }
+    ));
+    let audit_what = if info.outcome == na::Outcome::Succeeded {
+        "node.harness_upgrade"
+    } else {
+        "node.harness_upgrade_failed"
+    };
+    if let Err(e) = steve_store::nodes::audit(
+        tx,
+        Some(node_id),
+        None,
+        audit_what,
+        Some(&audit_detail),
+        crate::nodes::now(),
+    ) {
+        tracing::warn!("harness upgrade audit failed: {e}");
+    }
 }
 
 /// Automatically re-probe the Node's harness version & availability after a successful upgrade.

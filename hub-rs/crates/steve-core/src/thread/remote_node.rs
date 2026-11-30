@@ -52,6 +52,16 @@ static MUTATING_VERB: LazyLock<Regex> = LazyLock::new(|| {
     })
 });
 
+/// Maintenance actions best served directly over coordinator Node-channel tools (harness login,
+/// harness install/upgrade, and node_audit maintenance log reads) rather than dispatching a Bot item.
+static COORDINATOR_NODE_MAINTENANCE: LazyLock<Regex> = LazyLock::new(|| {
+    compile_multilingual(|locale| {
+        steve_i18n::with(locale, || {
+            steve_i18n::t!("core.remote_node.match_maintenance")
+        })
+    })
+});
+
 /// Explicit diagnostic classification of a remote Node on the Node channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteNodeVerdict {
@@ -81,6 +91,12 @@ pub fn is_readonly_task(title: &str, goal: &str) -> bool {
     (READONLY_VERB.is_match(title) || READONLY_VERB.is_match(goal))
         && !MUTATING_VERB.is_match(title)
         && !MUTATING_VERB.is_match(goal)
+}
+
+/// Returns `true` when `text` asks for direct Node-channel harness sign-in, install/upgrade, or
+/// maintenance log inspection handled by coordinator `steve_node_*` tools.
+pub fn is_coordinator_node_maintenance(text: &str) -> bool {
+    COORDINATOR_NODE_MAINTENANCE.is_match(text)
 }
 
 /// Returns `true` when `text` asks to work on or inspect projects/sessions/files/logs on a remote
@@ -424,5 +440,28 @@ mod tests {
             diagnose_remote_node(&no_harness),
             RemoteNodeVerdict::NoHarness
         );
+    }
+
+    #[test]
+    fn coordinator_maintenance_matcher_separates_login_install_log_from_project_reads() {
+        assert!(is_coordinator_node_maintenance(
+            "帮我在 dev-box 上登录 codex"
+        ));
+        assert!(is_coordinator_node_maintenance("install codex on dev-box"));
+        assert!(is_coordinator_node_maintenance("把那台机器的 cli 升级一下"));
+        assert!(is_coordinator_node_maintenance(
+            "查看 dev-box 的维护与自动记录"
+        ));
+        assert!(is_coordinator_node_maintenance(
+            "check remote maintenance log"
+        ));
+
+        assert!(!is_coordinator_node_maintenance("读那台机器上的项目"));
+        assert!(!is_coordinator_node_maintenance(
+            "看看 dev-box 上的会话记录和仓库"
+        ));
+        assert!(!is_coordinator_node_maintenance(
+            "read logs on dev-box repo"
+        ));
     }
 }

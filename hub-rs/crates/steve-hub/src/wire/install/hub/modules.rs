@@ -1,7 +1,13 @@
 use super::*;
 
-install! { install(reg, cx) [auth_cfg, backend, core, db, host, node_host, node_jobs, preflight, secrets, workspaces] => [auth_cfg, backend, built, core, db, host, jobs, node_host, workspaces] {
+install! { install(reg, cx) [auth_cfg, backend, core, db, host, node_host, node_jobs, nodes, preflight, secrets, workspaces] => [auth_cfg, backend, built, core, db, host, jobs, node_host, node_ops, nodes, workspaces] {
     let HubEnv { cfg, bus, vars, asm, .. } = *cx;
+    let (node_ops, ops_job) = crate::nodes::ops::NodeOpsService::new(
+        db.clone(),
+        nodes.clone(),
+        node_host.as_ref().map(|h| h.node.node()),
+        bus.clone(),
+    );
     let mut built = crate::wire::modules::build(crate::wire::modules::Env {
         store: &db,
         core: &core,
@@ -31,8 +37,10 @@ install! { install(reg, cx) [auth_cfg, backend, core, db, host, node_host, node_
                 as Arc<dyn steve_github::push::GitNodes>
         }),
         preflight: Some(preflight.clone()),
+        node_action_handler: Some(node_ops.clone()),
     })?;
     let mut jobs = std::mem::take(&mut built.jobs);
     jobs.extend(node_jobs);
+    jobs.push(ops_job);
     let _ = host.flow.set(built.flow.clone());
 }}

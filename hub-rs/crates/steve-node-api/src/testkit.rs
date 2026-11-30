@@ -171,6 +171,12 @@ struct State {
     git: HashMap<WorkspaceId, GitFacts>,
     /// What the next execs print, in order (then: exit 0, no output).
     exec_answers: std::collections::VecDeque<ExecResult>,
+    /// Recorded exec specs in admission order, for test assertions.
+    exec_requests: Vec<ExecSpec>,
+    /// Harness login states by operation id (`start_harness_login` / `harness_login_status`).
+    login_flows: BTreeMap<OperationId, HarnessLoginState>,
+    /// Next scripted login flow template returned on `start_harness_login`.
+    next_login_state: Option<HarnessLoginState>,
     history: Vec<(HistoryEntry, HistoryLocation)>,
 }
 
@@ -413,6 +419,22 @@ impl FakeNode {
     /// What the next exec prints and exits with.
     pub fn answer_exec(&self, r: ExecResult) {
         self.st().exec_answers.push_back(r);
+    }
+
+    /// Recorded exec specs in admission order.
+    pub fn exec_requests(&self) -> Vec<ExecSpec> {
+        self.st().exec_requests.clone()
+    }
+
+    /// Script the response returned by the next [`Discovery::start_harness_login`].
+    pub fn script_harness_login(&self, state: HarnessLoginState) {
+        self.st().next_login_state = Some(state);
+    }
+
+    /// Insert or update a login flow entry visible to [`Discovery::harness_login_status`].
+    pub fn put_harness_login_state(&self, state: HarnessLoginState) {
+        let mut st = self.st();
+        st.login_flows.insert(state.operation.clone(), state);
     }
 
     /// A harness history entry the Node lists, and where it is.
@@ -1120,6 +1142,20 @@ impl FakeNode {
             ));
         }
         Ok(())
+    }
+
+    fn check_exec_policy(st: &State, p: &ExecutionPolicy) -> ApiResult<()> {
+        if let SandboxRequirement::Required { guarantees } = &p.sandbox
+            && !guarantees.is_empty()
+            && guarantees.iter().all(|g| g == SANDBOX_FS_READONLY)
+            && st
+                .features
+                .iter()
+                .any(|f| f == FEATURE_EXEC_READONLY_SANDBOX)
+        {
+            return Ok(());
+        }
+        Self::check_policy(p)
     }
 
     /// The preconditions still hold. The fake knows workspace revisions; file versions and HEAD it does
@@ -2075,13 +2111,14 @@ impl WorkspaceExecutor for FakeNode {
         }
         let check = |st: &State| -> ApiResult<()> {
             Self::writable(st, &c.body.workspace)?;
-            Self::check_policy(&c.body.policy)?;
+            Self::check_exec_policy(st, &c.body.policy)?;
             if c.body.limits.deadline.0 <= st.now {
                 return Err(Error::new(Code::Stale, "deadline already passed"));
             }
             Ok(())
         };
         self.accept_taking("exec", &c, &c.body.secrets, check, |st, _secrets| {
+            st.exec_requests.push(c.body.clone());
             let r = st.exec_answers.pop_front().unwrap_or(ExecResult {
                 exit_code: Some(0),
                 stdout: String::new(),
@@ -2488,6 +2525,57 @@ impl Discovery for FakeNode {
             .get(&operation)
             .cloned()
             .ok_or_else(|| Error::new(Code::Invalid, "no such removal"))
+    }
+    async fn start_harness_login(&self, req: StartHarnessLogin) -> ApiResult<HarnessLoginState> {
+        let mut st = self.st();
+        if !st.features.iter().any(|f| f == FEATURE_HARNESS_LOGIN) {
+            return unsupported("harness login");
+        }
+        if let Some(existing) = st.login_flows.get(&req.operation) {
+            return Ok(existing.clone());
+        }
+        let now = Timestamp(st.now);
+        let mut state = st.next_login_state.take().unwrap_or(HarnessLoginState {
+            operation: req.operation.clone(),
+            harness: req.harness.clone(),
+            phase: HarnessLoginPhase::WaitingUser,
+            verification_url: Some("https://auth.example.com/device".into()),
+            user_code: Some("ABCD-1234".into()),
+            message: None,
+            updated: now,
+        });
+        state.operation = req.operation.clone();
+        state.harness = req.harness;
+        st.login_flows.insert(req.operation, state.clone());
+        Ok(state)
+    }
+    async fn harness_login_status(&self, operation: OperationId) -> ApiResult<HarnessLoginState> {
+        let st = self.st();
+        if !st.features.iter().any(|f| f == FEATURE_HARNESS_LOGIN) {
+            return unsupported("harness login");
+        }
+        st.login_flows
+            .get(&operation)
+            .cloned()
+            .ok_or_else(|| Error::new(Code::Invalid, "no such harness login"))
+    }
+    async fn cancel_harness_login(&self, operation: OperationId) -> ApiResult<HarnessLoginState> {
+        let mut st = self.st();
+        if !st.features.iter().any(|f| f == FEATURE_HARNESS_LOGIN) {
+            return unsupported("harness login");
+        }
+        let now = Timestamp(st.now);
+        let Some(state) = st.login_flows.get_mut(&operation) else {
+            return Err(Error::new(Code::Invalid, "no such harness login"));
+        };
+        if !matches!(
+            state.phase,
+            HarnessLoginPhase::Succeeded | HarnessLoginPhase::Failed | HarnessLoginPhase::Cancelled
+        ) {
+            state.phase = HarnessLoginPhase::Cancelled;
+            state.updated = now;
+        }
+        Ok(state.clone())
     }
     async fn history(&self, p: PageRequest) -> ApiResult<Page<HistoryEntry>> {
         let all: Vec<HistoryEntry> = self.st().history.iter().map(|(e, _)| e.clone()).collect();

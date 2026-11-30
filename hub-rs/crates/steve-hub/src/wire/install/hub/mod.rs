@@ -51,6 +51,7 @@ pub(crate) struct HubRegistry {
     harnesses: Option<Arc<crate::harnesses::HubHarnesses>>,
     gateway: Option<Arc<dyn steve_core::ModelGateway>>,
     nodes: Option<Option<Arc<crate::nodes::NodeService>>>,
+    node_ops: Option<Arc<crate::nodes::ops::NodeOpsService>>,
     fleet: Option<Option<Arc<crate::nodes::NodeFleet>>>,
     node_host: Option<Option<SessionHost>>,
     workspaces: Option<Arc<workspaces::Workspaces>>,
