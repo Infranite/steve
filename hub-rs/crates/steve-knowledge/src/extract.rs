@@ -12,9 +12,13 @@
 //! - External untrusted sections (`[EXTERNAL_RECEIVED]`) carry `SourceTrustTier::Tier3External`
 //!   and are blocked at the code level from writing `me`/owner entries or any `Rule`/`Preference`.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::Deserialize;
+use steve_modules::card_author::{
+    CardAuthorInput, DecisionCardDraft, author_or_fallback, card_writing_prompt_rules,
+};
 use steve_modules::{ApiError, ApiResult, Modules, Tier};
 use steve_store::base::{Level, ObjRef, Viewer, Visibility};
 use steve_store::knowledge::{
@@ -22,6 +26,7 @@ use steve_store::knowledge::{
     SourceTrustTier,
 };
 use steve_store::{Contacts, ItemEvidence, Members, Read, References, W};
+use steve_types::{CardOption, CardTerm, DecisionCard};
 use tokio::sync::Semaphore;
 
 use crate::candidates::{MAX_PER_ORIGIN, NewCandidate, Origin, OriginKind};
@@ -294,6 +299,7 @@ pub fn prompt(label: &str, text: &str, similar: &[Similar], names: &Names, task:
     } else {
         ("", "")
     };
+    let card_rules = card_writing_prompt_rules();
     format!(
         "{PROMPT_HEAD}\n\
         Source: {label}.\n\
@@ -303,12 +309,13 @@ pub fn prompt(label: &str, text: &str, similar: &[Similar], names: &Names, task:
         Allowed categories (at most {MAX_PER_ORIGIN} items):\n\
         1. preference / rule (scope = person): enduring owner preference or standing rule that applies across future tasks. Must provide explicit `when` (scope) and `why` (how it changes future behavior).\n\
         2. fact (scope = person|organization|project): stable fact, role, or relationship attached to an existing entity in Known Names.\n\
-        3. agents_proposal (scope = codebase): repository-specific engineering constraint, build/test rule, or architecture convention for a `project(git)` repository (routed to AGENTS.md Propose).\n\
-        4. skill_proposal (scope = skill): cross-repository reusable Bot workflow or troubleshooting methodology (routed to SKILL.md Propose).{event_line}\n\n\
+        3. agents_proposal (scope = codebase): repository-specific engineering constraint, build/test rule, or architecture convention for a `project(git)` repository (routed to AGENTS.md Propose). Must include a structured `card` object.\n\
+        4. skill_proposal (scope = skill): cross-repository reusable Bot workflow or troubleshooting methodology (routed to SKILL.md Propose). Must include a structured `card` object.{event_line}\n\n\
+        For every `agents_proposal` or `skill_proposal`, `card` MUST obey:\n{card_rules}\n\n\
         Known Names (use exact name or id in `about`; never invent names):\n{names}\n\n\
         Existing active/buffered memories (set `dup_of` if duplicate, `conflicts` if replacing):\n{similar}\n\n\
         Source text:\n<<<\n{text}\n>>>\n\n\
-        Return strict JSON only: {{\"items\":[{{\"changes_future_behavior\":true,\"kind\":\"preference|rule|fact|{KIND_PROPOSAL}|{KIND_SKILL_PROPOSAL}{event_kind}\",\"scope\":\"person|organization|project|codebase|skill\",\"text\":\"one clear actionable sentence\",\"when\":\"concrete future scope\",\"why\":\"how this changes agent behavior in another different task\",\"basis\":\"explicit|repeated|verified\",\"evidence\":[\"verbatim quote from source\"],\"about\":[\"Name\"],\"level\":\"public|conclusion|reasoning|never\",\"dup_of\":null,\"conflicts\":null}}]}}"
+        Return strict JSON only: {{\"items\":[{{\"changes_future_behavior\":true,\"kind\":\"preference|rule|fact|{KIND_PROPOSAL}|{KIND_SKILL_PROPOSAL}{event_kind}\",\"scope\":\"person|organization|project|codebase|skill\",\"text\":\"one clear actionable sentence\",\"when\":\"concrete future scope\",\"why\":\"how this changes agent behavior in another different task\",\"basis\":\"explicit|repeated|verified\",\"evidence\":[\"verbatim quote from source\"],\"about\":[\"Name\"],\"level\":\"public|conclusion|reasoning|never\",\"dup_of\":null,\"conflicts\":null,\"card\":{{\"title\":\"<=22 chars question?\",\"impact\":\"one sentence outcome\",\"body\":\"- **step**: concise markdown\",\"options\":[{{\"id\":\"yes\",\"label\":\"存成技能\",\"effect\":\"写入通用技能手册\",\"recommended\":true}},{{\"id\":\"no\",\"label\":\"不用\",\"effect\":\"放弃这条建议\",\"recommended\":false}}],\"terms\":[{{\"term\":\"SKILL.md\",\"plain\":\"plain-language note\"}}]}}}}]}}"
     )
 }
 
@@ -377,6 +384,8 @@ struct RawExtractItem {
     dup_of: Option<String>,
     #[serde(default)]
     conflicts: Option<String>,
+    #[serde(default)]
+    card: Option<DecisionCardDraft>,
 }
 
 /// One typed item decoded from the extraction model's JSON answer.
@@ -396,6 +405,7 @@ pub struct Raw {
     pub why: String,
     pub dup_of: Option<String>,
     pub conflicts: Option<String>,
+    pub card: Option<DecisionCardDraft>,
 }
 
 fn clean_opt(s: Option<String>) -> Option<String> {
@@ -437,6 +447,7 @@ pub fn parse(out: &str) -> Vec<Raw> {
                 why: x.why.trim().to_string(),
                 dup_of: clean_opt(x.dup_of),
                 conflicts: clean_opt(x.conflicts),
+                card: x.card,
             }
         })
         .collect()
@@ -726,6 +737,44 @@ fn record_produced(kind: &'static str) {
     metrics::counter!("steve_knowledge_extract_produced_total", "kind" => kind).increment(1);
 }
 
+fn draft_to_unvalidated_card(draft: DecisionCardDraft) -> DecisionCard {
+    let options = match draft.options {
+        Some(opts) => opts
+            .into_iter()
+            .enumerate()
+            .map(|(idx, opt)| CardOption {
+                id: opt.id.unwrap_or_else(|| match idx {
+                    0 => "yes".into(),
+                    1 => "no".into(),
+                    _ => format!("opt_{idx}"),
+                }),
+                label: opt.label,
+                effect: opt.effect,
+                recommended: opt.recommended,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let terms = draft
+        .terms
+        .into_iter()
+        .map(|t| CardTerm {
+            term: t.term,
+            plain: t.plain,
+        })
+        .collect();
+    DecisionCard {
+        title: draft.title,
+        impact: draft.impact,
+        body: draft.body,
+        sources: Vec::new(),
+        options,
+        terms,
+        allow_free_text: draft.allow_free_text.unwrap_or(false),
+        fallback_used: false,
+    }
+}
+
 fn kind_metric(kind: &str) -> &'static str {
     match kind {
         "fact" => "fact",
@@ -800,6 +849,7 @@ pub fn select(
                 text: r.text,
                 reason: r.why,
                 evidence: quotes.join(" / "),
+                card: r.card.map(draft_to_unvalidated_card),
             });
             record_produced(KIND_SKILL_PROPOSAL);
             continue;
@@ -845,6 +895,7 @@ pub fn select(
                 text: r.text,
                 reason: r.why,
                 evidence: quotes.join(" / "),
+                card: r.card.map(draft_to_unvalidated_card),
             });
             record_produced(KIND_PROPOSAL);
             continue;
@@ -1141,18 +1192,74 @@ pub(crate) async fn prepare(
             },
         ))
     })?;
+    let mut proposals = selected.proposals;
+    if !proposals.is_empty() {
+        let project_ids: Vec<String> = proposals
+            .iter()
+            .filter_map(|p| p.project_id.clone())
+            .collect();
+        let project_labels: BTreeMap<String, String> = if project_ids.is_empty() {
+            BTreeMap::new()
+        } else {
+            m.blocking(move |m| {
+                crate::read_api(&m.store, |c| {
+                    let mut labels = BTreeMap::new();
+                    for pid in project_ids {
+                        if let Some(name) = References(c).name(&ObjRef::new("project", &pid))? {
+                            labels.insert(pid, name);
+                        }
+                    }
+                    Ok::<_, ApiError>(labels)
+                })
+            })
+            .await?
+        };
+        let default_skill_target = steve_i18n::t!("knowledge.proposal.skill_target");
+        for prop in &mut proposals {
+            let target_label = prop
+                .project_id
+                .as_ref()
+                .map(|pid| {
+                    project_labels
+                        .get(pid)
+                        .cloned()
+                        .unwrap_or_else(|| pid.clone())
+                })
+                .unwrap_or_else(|| default_skill_target.clone());
+            let fallback =
+                proposals::fallback_template_for_proposal(origin, prop, &target_label, false);
+            let sources = fallback.sources.clone();
+            let context_hint = format!(
+                "proposal_kind={} target={} file={}\nrule={}\nwhy={}",
+                prop.kind, target_label, prop.target_path, prop.text, prop.reason
+            );
+            let authored = author_or_fallback(
+                m.gateway.as_ref(),
+                CardAuthorInput {
+                    producer: "knowledge_proposal",
+                    workspace_id: &origin.ws,
+                    context_hint: &context_hint,
+                    sources,
+                    initial_draft: prop.card.take(),
+                    fallback,
+                },
+            )
+            .await;
+            prop.card = Some(authored.card);
+        }
+    }
     tracing::info!(
         origin = %origin.id,
         offered,
         kept = selected.candidates.len(),
-        proposals = selected.proposals.len(),
+        proposals = proposals.len(),
         dropped = selected.dropped.len(),
         "kb.extract: done"
     );
     Ok(Prepared {
         text,
         candidates: selected.candidates,
-        proposals: selected.proposals,
+        proposals,
     })
 }
 

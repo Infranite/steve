@@ -45,6 +45,7 @@ export const SMOKE = [
   "config-cards",
   "conversations",
   "debug",
+  "decision-cards",
   "decision-source",
   "delivery-isolation",
   "devices",

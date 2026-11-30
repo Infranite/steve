@@ -2,6 +2,7 @@
  * Shared by both browser (*.tsx) fixtures and Node (*.browser.mjs / *.ts) fixtures. */
 import type {
   ById,
+  DecisionCard,
   DecisionView,
   Envelope,
   ItemView,
@@ -14,6 +15,29 @@ import type {
   SnapshotViews,
   View,
 } from "../../src/gen/index.ts"
+
+export function defaultDecisionCard(fields: Partial<DecisionView> & Pick<DecisionView, "id">): DecisionCard {
+  if (fields.card) return fields.card
+  const rawQuestion = fields.question?.kind === "raw" ? fields.question.text.trim() : ""
+  const title = rawQuestion || fields.id
+  const kind = fields.kind ?? "approve"
+  const options = (fields.options ?? []).map((id, idx) => ({
+    id,
+    label: id === "yes" ? "批准执行" : id === "no" ? "暂不执行" : id === "pass" ? "验收通过" : id === "rework" ? "退回返工" : id,
+    effect: `按「${id}」继续处理当前卡片`,
+    recommended: idx === 0,
+  }))
+  return {
+    title,
+    impact: kind === "approve" ? "同意后将立即执行这项操作" : "选择后将按你的决定继续推进当前事项",
+    body: fields.draft ?? "",
+    sources: fields.item_id ? [{ kind: "item", label: `事项 ${fields.item_id}`, href: `#/items/${fields.item_id}` }] : [],
+    options,
+    terms: [],
+    allow_free_text: kind === "ask" || kind === "accept" || kind === "approve",
+    fallback_used: false,
+  }
+}
 
 export function decisionView(fields: Partial<DecisionView> & Pick<DecisionView, "id">): DecisionView {
   return {
@@ -36,6 +60,7 @@ export function decisionView(fields: Partial<DecisionView> & Pick<DecisionView, 
     tier: "decide",
     folded: null,
     revision: 1,
+    card: defaultDecisionCard(fields),
     ...fields,
   }
 }

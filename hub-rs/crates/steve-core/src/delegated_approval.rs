@@ -1208,6 +1208,7 @@ mod tests {
             revision: 0,
             source_revision: None,
             resolved_by: None,
+            card: None,
             wait: WaitContract::bounded(
                 WaitOwner::Owner,
                 1,

@@ -36,31 +36,32 @@ impl Backend for Recorder {
             serde_json::json!({"now": now, "plan": plan})
         ))
     }
-    async fn ask(
-        &self,
-        s: &String,
-        question: String,
-        options: Vec<String>,
-        hint: crate::AskHint,
-    ) -> Result<(), ToolError> {
-        let mut v = serde_json::json!({"question": question, "options": options});
-        if let Some(r) = hint.recommended {
-            v["recommended"] = r.into();
+    async fn ask(&self, s: &String, input: crate::AskInput) -> Result<(), ToolError> {
+        let mut v = serde_json::json!({
+            "question": input.question,
+            "impact": input.impact,
+            "options": input.options,
+        });
+        if let Some(body) = input.body {
+            v["body"] = body.into();
         }
-        if let Some(w) = hint.why {
-            v["why"] = w.into();
+        if !input.terms.is_empty() {
+            v["terms"] = serde_json::json!(input.terms);
         }
         self.rec(format!("{s} ask {v}"))
     }
     async fn request_approval(
         &self,
         s: &String,
-        action: String,
-        detail: String,
+        input: crate::ApprovalInput,
     ) -> Result<(), ToolError> {
         self.rec(format!(
             "{s} request_approval {}",
-            serde_json::json!({"action": action, "detail": detail})
+            serde_json::json!({
+                "action": input.action,
+                "impact": input.impact,
+                "detail": input.detail,
+            })
         ))
     }
     async fn deliver(

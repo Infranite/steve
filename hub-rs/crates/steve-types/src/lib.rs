@@ -31,6 +31,7 @@ pub mod automation;
 pub mod autonomy;
 pub mod backup;
 pub mod bot_accessory;
+pub mod card;
 pub mod channels;
 pub mod config;
 pub mod devices;
@@ -92,6 +93,18 @@ pub use autonomy::{
     PermissionHarnessSupport, PermissionPolicyView, SessionPermissionStatus, SessionPermissionView,
 };
 pub use bot_accessory::BotAccessory;
+pub use card::{
+    BARE_ASCII_OPTION_LABELS, CARD_BODY_FOLD_CHARS, CARD_BODY_FOLD_LINES, CARD_BODY_MAX_CHARS,
+    CARD_BODY_PARAGRAPH_MAX_CHARS, CARD_IMPACT_MAX_CHARS, CARD_MAX_OPTIONS, CARD_MIN_OPTIONS_MODEL,
+    CARD_OPTION_EFFECT_MAX_CHARS, CARD_OPTION_EFFECT_MIN_CHARS, CARD_OPTION_LABEL_MAX_CHARS,
+    CARD_OPTION_LABEL_MIN_CHARS, CARD_REWRITE_MAX_ATTEMPTS, CARD_SOURCE_LABEL_MAX_CHARS,
+    CARD_TERM_EXPLANATION_MAX_CHARS, CARD_TITLE_MAX_CHARS, CARD_TITLE_MAX_HALF_WIDTH_COLS,
+    CardOption, CardSource, CardSourceKind, CardTerm, CardViolation, DecisionCard, INTERNAL_TERMS,
+    InternalTermSpec, TemplateCardInput, ValidationProfile, attach_missing_terms,
+    build_template_card, clip_display_chars, clip_question_title, detect_internal_terms,
+    display_chars, format_structured_markdown_body, format_violations_for_rewrite,
+    is_bare_option_label, validate_card,
+};
 pub use channels::ChannelsEvent;
 pub use config::{ConfigEvent, ConfigReason};
 pub use devices::{DevicesEvent, SessionOpenReason};

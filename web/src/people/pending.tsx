@@ -17,6 +17,7 @@ import { partyActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { t as tr, useT } from "@/i18n"
 import type { Wait } from "@/store"
+import { StructuredCardBody, cardOptionById } from "@/thread/structured-card"
 import { Select } from "@/view-shared"
 
 /* 需要你判断 (domain-model.md §2.3): what Steve could not settle by itself — weak-evidence merges and people still
@@ -189,14 +190,17 @@ export function PeopleDecisionBody({ w, busy, act: choose }: { w: Wait; busy: bo
   const t = useT()
   const foot = (c: ReactNode) => <CardFooter className="flex-wrap justify-end gap-2 border-t px-3 py-2.5!">{c}</CardFooter>
   const merge = w.subject === "party_merge", line = subjectLine(w.subject)
+  const noId = merge ? "not_same" : "no", yesId = merge ? "merge" : "yes"
+  const noOpt = cardOptionById(w.card, noId), yesOpt = cardOptionById(w.card, yesId)
   return <>
-    <CardContent className="pb-4">
+    <CardContent className="flex flex-col gap-2 pb-4">
       {line && <div className="type-footnote text-muted-foreground">{line}</div>}
-      {w.draft && <div className="mt-1.5 break-words type-body text-muted-foreground">{merge ? t("people:shared.reason", { reason: w.draft }) : w.draft}</div>}
-      {merge && <button type="button" onClick={() => go("#/contacts")} className="mt-1.5 type-footnote text-muted-foreground hover:text-foreground hover:underline">{t("people:decision.seePending")}</button>}
+      <StructuredCardBody card={w.card} showOptionEffects />
+      {(!w.card || !w.card.body.trim()) && w.draft && <div className="break-words type-body text-muted-foreground">{merge ? t("people:shared.reason", { reason: w.draft }) : w.draft}</div>}
+      {merge && <button type="button" onClick={() => go("#/contacts")} className="self-start type-footnote text-muted-foreground hover:text-foreground hover:underline">{t("people:decision.seePending")}</button>}
     </CardContent>
     {foot(merge
-      ? <><Button variant="outline" disabled={busy} onClick={() => choose("not_same")} data-merge-no>{t("people:shared.notSame")}</Button><Button disabled={busy} onClick={() => choose("merge")} data-merge-yes>{t("people:shared.merge")}</Button></>
-      : <><Button variant="outline" disabled={busy} onClick={() => choose("no")} data-confirm-no>{t("people:shared.wrong")}</Button><Button disabled={busy} onClick={() => choose("yes")} data-confirm-yes>{t("common:action.confirm")}</Button></>)}
+      ? <><Button variant="outline" title={noOpt?.effect} disabled={busy} onClick={() => choose("not_same")} data-merge-no>{noOpt?.label ?? t("people:shared.notSame")}</Button><Button title={yesOpt?.effect} disabled={busy} onClick={() => choose("merge")} data-merge-yes>{yesOpt?.label ?? t("people:shared.merge")}</Button></>
+      : <><Button variant="outline" title={noOpt?.effect} disabled={busy} onClick={() => choose("no")} data-confirm-no>{noOpt?.label ?? t("people:shared.wrong")}</Button><Button title={yesOpt?.effect} disabled={busy} onClick={() => choose("yes")} data-confirm-yes>{yesOpt?.label ?? t("common:action.confirm")}</Button></>)}
   </>
 }

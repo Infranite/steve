@@ -19,6 +19,7 @@ import { Files } from "@/attach"
 import { report } from "@/accounts/load"
 import { mailApi, DRAFT_STATUS, type Draft, type Rcpt } from "@/api/mail"
 import { useT } from "@/i18n"
+import { StructuredCardBody, cardOptionById } from "@/thread/structured-card"
 
 const EDITABLE = new Set(["draft", "pending"])
 
@@ -155,16 +156,24 @@ export function MailDraftCard({ w, head, foot, act, busy }: P) {
   /* without the draft (another Hub, or it's gone) the card still answers from the decision's own text */
   if (!d) return <>
     {head(w.q)}
-    <CardContent className="pb-4">{err ? <><pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words type-body text-muted-foreground">{w.draft}</pre><div role="alert" className="mt-2 type-footnote text-destructive">{err}</div></>
+    <CardContent className="flex flex-col gap-2 pb-4">
+      <StructuredCardBody card={w.card} hideBody />
+      {err ? <><pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words type-body text-muted-foreground">{w.draft}</pre><div role="alert" className="mt-2 type-footnote text-destructive">{err}</div></>
       : <div className="flex justify-center py-6"><Spinner className="text-muted-foreground" /></div>}</CardContent>
-    {err && foot(<>{w.options.map((choice) => <Button key={choice} variant="outline" disabled={busy} onClick={() => void act(choice)}>{({ no: t("mail:draft.no"), send: t("mail:draft.send"), retry: t("common:action.retry"), discard: t("mail:draft.discardTodo"), confirmed_not_sent: t("mail:draft.confirmedNotSent") } as Record<string, string>)[choice] ?? choice}</Button>)}</>)}
+    {err && foot(<>{w.options.map((choice) => {
+      const opt = cardOptionById(w.card, choice)
+      return <Button key={choice} variant="outline" title={opt?.effect} disabled={busy} onClick={() => void act(choice)}>{opt?.label ?? ({ no: t("mail:draft.no"), send: t("mail:draft.send"), retry: t("common:action.retry"), discard: t("mail:draft.discardTodo"), confirmed_not_sent: t("mail:draft.confirmedNotSent") } as Record<string, string>)[choice] ?? choice}</Button>
+    })}</>)}
   </>
   const reconcile = d.status === "unknown"
+  const discardOpt = cardOptionById(w.card, "discard")
+  const actionId = reconcile ? "confirmed_not_sent" : "retry"
+  const actionOpt = cardOptionById(w.card, actionId)
   const failureButtons = (d.status === "failed" || reconcile) && <>
-    <Button variant="ghost" className="mr-auto" disabled={busy} onClick={() => void act("discard")}>{t("mail:draft.discardTodo")}</Button>
-    <Button variant="outline" disabled={busy} onClick={() => void act(reconcile ? "confirmed_not_sent" : "retry")}>{reconcile ? t("mail:draft.confirmedNotSent") : t("common:action.retry")}</Button>
+    <Button variant="ghost" className="mr-auto" title={discardOpt?.effect} disabled={busy} onClick={() => void act("discard")}>{discardOpt?.label ?? t("mail:draft.discardTodo")}</Button>
+    <Button variant="outline" title={actionOpt?.effect} disabled={busy} onClick={() => void act(actionId)}>{actionOpt?.label ?? (reconcile ? t("mail:draft.confirmedNotSent") : t("common:action.retry"))}</Button>
   </>
-  return <DraftParts d0={d}>{({ fields, buttons }) => <>{head(w.q)}<CardContent className="pb-4">{fields}{reconcile && <p className="mt-2 type-footnote text-attention">{t("mail:draft.reconcileWarn")}</p>}</CardContent>{foot(failureButtons || buttons)}</>}</DraftParts>
+  return <DraftParts d0={d}>{({ fields, buttons }) => <>{head(w.q)}<CardContent className="flex flex-col gap-2 pb-4">{fields}<StructuredCardBody card={w.card} hideBody />{reconcile && <p className="mt-2 type-footnote text-attention">{t("mail:draft.reconcileWarn")}</p>}</CardContent>{foot(failureButtons || buttons)}</>}</DraftParts>
 }
 
 /* ───────── on the thread page ───────── */

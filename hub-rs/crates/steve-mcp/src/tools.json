@@ -38,54 +38,132 @@
   },
   {
     "name": "steve_ask",
-    "description": "Ask the user a question you cannot answer yourself. Prefer concrete options. Do not ask in plain text; use this tool, then end your turn.",
+    "description": "Ask the user a question you cannot answer yourself as a structured decision card. Keep question <= 22 CJK (or 44 ASCII) chars, state one-sentence impact, give concrete action+effect options (never bare yes/no), and explain any internal terms in plain language. Use this tool, then end your turn.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
       "properties": {
         "question": {
-          "type": "string"
+          "type": "string",
+          "description": "Short single-line decision question (<= 22 CJK or 44 ASCII chars so mobile 390px fits on 1 line)."
+        },
+        "impact": {
+          "type": "string",
+          "description": "One single-line sentence (<= 60 CJK chars) stating what changes once the owner answers."
+        },
+        "body": {
+          "type": "string",
+          "description": "Optional concise Markdown (bullets, numbered steps, bold keywords; <= 160 chars per paragraph) containing only facts needed to decide."
         },
         "options": {
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string",
+                "description": "Action button label (2..20 chars, never bare yes/no/ok)."
+              },
+              "effect": {
+                "type": "string",
+                "description": "Explicit consequence of choosing this option (4..60 chars)."
+              },
+              "recommended": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "label",
+              "effect"
+            ]
           },
-          "description": "2–4 choices; the user may also answer freely"
+          "description": "2–5 concrete action options stating consequence; at most one recommended=true."
         },
-        "recommended": {
-          "type": "string",
-          "description": "the option you would pick (one of options)"
-        },
-        "why": {
-          "type": "string",
-          "description": "one sentence: why you recommend it"
+        "terms": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "term": {
+                "type": "string"
+              },
+              "plain": {
+                "type": "string",
+                "description": "One-sentence plain-language explanation (<= 50 CJK chars) for an internal term (e.g. SKILL.md, AGENTS.md, worktree, MCP, PAT)."
+              }
+            },
+            "required": [
+              "term",
+              "plain"
+            ]
+          },
+          "description": "Plain-language explanations for any first-use internal engineering terms in the card."
         }
       },
       "required": [
         "question",
+        "impact",
         "options"
       ]
     }
   },
   {
     "name": "steve_request_approval",
-    "description": "Ask the user to approve an action with outside effects before doing it: deploying or releasing, sending a message or email, spending money, deleting data, pushing to a shared branch.",
+    "description": "Ask the user to approve an action with outside effects before doing it (deploying, sending a message/email, spending money, deleting data, pushing to a shared branch) as a structured decision card.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object",
       "properties": {
         "action": {
           "type": "string",
-          "description": "what you want to do"
+          "description": "Short single-line question naming the action (<= 22 CJK or 44 ASCII chars)."
+        },
+        "impact": {
+          "type": "string",
+          "description": "One single-line sentence (<= 60 CJK chars) stating what happens immediately when approved."
         },
         "detail": {
           "type": "string",
-          "description": "exactly what will happen, so the user can decide"
+          "description": "Concise Markdown (bullets, numbered steps, bold keywords; <= 160 chars per paragraph) stating target and scope."
+        },
+        "approve_label": {
+          "type": "string",
+          "description": "Optional verb label for approving (2..20 chars, e.g. '批准推送', never bare 'yes')."
+        },
+        "reject_label": {
+          "type": "string",
+          "description": "Optional verb label for rejecting (2..20 chars, e.g. '暂不推送', never bare 'no')."
+        },
+        "reject_effect": {
+          "type": "string",
+          "description": "Optional consequence of rejecting (4..60 chars)."
+        },
+        "terms": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "term": {
+                "type": "string"
+              },
+              "plain": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "term",
+              "plain"
+            ]
+          },
+          "description": "Plain-language explanations for any internal engineering terms."
         }
       },
       "required": [
         "action",
+        "impact",
         "detail"
       ]
     }

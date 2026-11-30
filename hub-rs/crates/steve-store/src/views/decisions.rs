@@ -37,6 +37,7 @@ mod schema {
         WaitDeadline,
         WaitOnTimeout,
         ResolvedBy,
+        Card,
     }
 
     #[derive(Iden, Clone, Copy)]
@@ -195,6 +196,7 @@ fn select() -> SelectStatement {
     .column((D::Table, D::WaitDeadline))
     .column((D::Table, D::WaitOnTimeout))
     .column((D::Table, D::ResolvedBy))
+    .column((D::Table, D::Card))
     .from(D::Table)
     .join_as(
         JoinType::LeftJoin,
@@ -256,21 +258,46 @@ fn candidate(r: &Row<'_>) -> Result<Candidate> {
         == Some(true);
     let wait =
         crate::wait_repo::decode_contract(r.get(21)?, r.get(22)?, r.get(23)?, r.get(24)?).ok();
+    let id_str: String = r.get(0)?;
+    let subject_id: String = r.get(4)?;
+    let item_id_raw: Option<String> = r.get(5)?;
+    let session_id_raw: Option<String> = r.get(6)?;
+    let raw_question: String = r.get(7)?;
+    let draft: String = r.get(8)?;
+    let options_vec = options.map(|o| o.0).unwrap_or_default();
+    let template_opt = r.get::<Option<Json<DecisionPrompt>>>(20)?.map(|v| v.0);
+    let stored_card = r
+        .get::<Option<Json<steve_types::DecisionCard>>>(26)
+        .ok()
+        .flatten()
+        .map(|v| v.0);
+    let card = crate::card_fallback::card_for_view(
+        stored_card,
+        &kind,
+        &subject_type,
+        &subject_id,
+        item_id_raw.as_deref(),
+        session_id_raw.as_deref(),
+        &raw_question,
+        template_opt.as_ref(),
+        &draft,
+        &options_vec,
+    );
     let view = DecisionView {
-        id: r.get::<String>(0)?.into(),
+        id: id_str.into(),
         revision: r.get(19)?,
         ws: r.get::<String>(1)?.into(),
         kind,
         subject_type,
-        subject_id: r.get(4)?,
-        item_id: r.get::<Option<String>>(5)?.map(Into::into),
-        session_id: r.get::<Option<String>>(6)?.map(Into::into),
-        question: match r.get::<Option<Json<DecisionPrompt>>>(20)? {
-            Some(Json(template)) => Said::Key { template },
-            None => Said::Raw { text: r.get(7)? },
+        subject_id,
+        item_id: item_id_raw.map(Into::into),
+        session_id: session_id_raw.map(Into::into),
+        question: match template_opt {
+            Some(template) => Said::Key { template },
+            None => Said::Raw { text: raw_question },
         },
-        draft: r.get(8)?,
-        options: options.map(|o| o.0).unwrap_or_default(),
+        draft,
+        options: options_vec,
         result: result.and_then(|s| RawJson::from_str(&s).ok()),
         requested_by: r.get(12)?,
         resolved_by: r.get(25)?,
@@ -282,6 +309,7 @@ fn candidate(r: &Row<'_>) -> Result<Candidate> {
         tier: DecisionTier::Decide,
         folded: None,
         wait,
+        card,
     };
     Ok(Candidate {
         view,
@@ -477,6 +505,18 @@ mod tests {
             tier: DecisionTier::Decide,
             folded: None,
             wait: None,
+            card: crate::card_fallback::synthesize_card(
+                kind,
+                subject_type,
+                "sub_1",
+                None,
+                None,
+                "q",
+                None,
+                "",
+                &[],
+                false,
+            ),
         }
     }
 

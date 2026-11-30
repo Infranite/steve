@@ -173,6 +173,21 @@ pub(super) fn describe() {
         "Open decisions in the Hub projection. Label: tier (decide, draft, or folded)."
     );
     describe_counter!(
+        "steve_decision_card_validation_failures_total",
+        Count,
+        "Structured owner decision card validation failures before rewrite or template fallback. Labels: producer, reason."
+    );
+    describe_counter!(
+        "steve_decision_card_rewrites_total",
+        Count,
+        "Model rewrite attempts triggered by structured owner decision card validation failures. Labels: producer, attempt."
+    );
+    describe_counter!(
+        "steve_decision_card_authoring_total",
+        Count,
+        "Final authoring outcomes for structured owner decision cards (valid, rewritten, or template_fallback). Labels: producer, outcome."
+    );
+    describe_counter!(
         "steve_wait_timeouts_total",
         Count,
         "Durable waits settled by the unified WaitContract due sweep. Labels: kind, action."

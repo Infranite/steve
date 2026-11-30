@@ -115,6 +115,19 @@ impl Tx<'_> {
                         None => continue,
                     }
                 }
+                let opts = vec!["continue".into(), "look".into(), "drop".into()];
+                let card = steve_store::card_fallback::synthesize_card(
+                    "fail",
+                    STALL,
+                    &i.id,
+                    Some(&i.id),
+                    Some(&s.id),
+                    "助手长时间停下没进展，怎么处理？",
+                    None,
+                    &format!("- **卡住原因**：{question}"),
+                    &opts,
+                    false,
+                );
                 let (d, opened) = self.db().store().write(|w| {
                     steve_store::DecisionRows(w).open_in(&NewDecision {
                         workspace_id: i.workspace_id.clone(),
@@ -124,11 +137,12 @@ impl Tx<'_> {
                         item_id: Some(i.id.clone()),
                         session_id: Some(s.id.clone()),
                         question: question.clone(),
-                        options: Some(vec!["continue".into(), "look".into(), "drop".into()]),
+                        options: Some(opts),
                         requested_by: "steve".into(),
                         source: Some(steve_store::DecisionSource::Revision {
                             revision: format!("stall:{}:{}:{last}", i.cycle, s.id),
                         }),
+                        card: Some(card),
                         ..Default::default()
                     })
                 })?;

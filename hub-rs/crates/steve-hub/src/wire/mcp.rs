@@ -30,20 +30,13 @@ impl steve_mcp::Backend for McpBackend {
     ) -> Result<(), ToolError> {
         not_wired("steve_update")
     }
-    async fn ask(
-        &self,
-        _s: &Session,
-        _q: String,
-        _options: Vec<String>,
-        _hint: steve_mcp::AskHint,
-    ) -> Result<(), ToolError> {
+    async fn ask(&self, _s: &Session, _input: steve_mcp::AskInput) -> Result<(), ToolError> {
         not_wired("steve_ask")
     }
     async fn request_approval(
         &self,
         _s: &Session,
-        _action: String,
-        _detail: String,
+        _input: steve_mcp::ApprovalInput,
     ) -> Result<(), ToolError> {
         not_wired("steve_request_approval")
     }

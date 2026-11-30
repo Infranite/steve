@@ -38,6 +38,7 @@ install! { install(reg, cx) [built, core, db, fleet, harnesses, mut jobs, node_h
             core: core.clone(),
             home: cfg.home.clone(),
             workspaces: workspaces.clone(),
+            card_retries: Default::default(),
         }),
         extra: extra.clone(),
     });
@@ -85,6 +86,7 @@ install! { install(reg, cx) [built, core, db, fleet, harnesses, mut jobs, node_h
         core: core.clone(),
         home: cfg.home.clone(),
         workspaces: workspaces.clone(),
+        card_retries: Default::default(),
     }))
     .layer(axum::middleware::from_fn_with_state(
         tool_service.clone(),

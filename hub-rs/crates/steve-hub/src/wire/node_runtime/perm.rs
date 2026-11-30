@@ -137,6 +137,29 @@ impl NodeRuntime {
             steve_types::WaitTimeoutAction::Close,
         )
         .ok();
+        let action_json: String = serde_json::to_string_pretty(&request.action)
+            .unwrap_or_default()
+            .chars()
+            .take(2000)
+            .collect();
+        let card = steve_store::card_fallback::synthesize_card(
+            "approve",
+            "tool_call",
+            &request.id.to_string(),
+            scope.item.as_deref(),
+            Some(&session),
+            &format!(
+                "允许执行「{}」？",
+                steve_types::clip_display_chars(&request.title, 10)
+            ),
+            None,
+            &format!(
+                "- **操作名称**：{}\n\n```json\n{action_json}\n```",
+                request.title
+            ),
+            &options,
+            false,
+        );
         let (d, opened) = steve_store::DecisionRows(tx).open_in(&steve_store::NewDecision {
             workspace_id: scope.workspace,
             kind: "approve".into(),
@@ -145,13 +168,7 @@ impl NodeRuntime {
             item_id: scope.item,
             session_id: Some(session.clone()),
             question: format!("允许执行：{}", request.title),
-            draft: Some(
-                serde_json::to_string_pretty(&request.action)
-                    .unwrap_or_default()
-                    .chars()
-                    .take(2000)
-                    .collect(),
-            ),
+            draft: Some(action_json),
             options: Some(options),
             requested_by: scope.bot.unwrap_or_else(|| "agent".into()),
             question_template: None,
@@ -160,6 +177,7 @@ impl NodeRuntime {
                 attempt: attempt.into(),
             }),
             wait,
+            card: Some(card),
         })?;
         if !opened {
             return Ok(None);

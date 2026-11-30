@@ -303,6 +303,24 @@ pub(crate) fn open_draft_as(
             format!("以{account_name}发到「{name}」")
         }
     };
+    let opts = draft_options(t.source_message_id.is_some());
+    let mut resp_card = steve_store::card_fallback::synthesize_card(
+        DecisionKind::Approve.code(),
+        SUBJECT_MESSAGE,
+        &id,
+        None,
+        None,
+        &question,
+        None,
+        text,
+        &opts,
+        false,
+    );
+    resp_card.sources.push(steve_types::CardSource {
+        kind: steve_types::CardSourceKind::Chat,
+        label: format!("对话：{name}"),
+        href: Some(format!("#/channels/space/{}", t.space_id)),
+    });
     let d = DecisionRows(w).open(&NewDecision {
         workspace_id: t.ws.clone(),
         kind: DecisionKind::Approve.code().into(),
@@ -312,13 +330,14 @@ pub(crate) fn open_draft_as(
         session_id: None,
         question,
         draft: Some(text.to_string()),
-        options: Some(draft_options(t.source_message_id.is_some())),
+        options: Some(opts),
         requested_by: "steve".into(),
         question_template: None,
         source: Some(steve_store::DecisionSource::Revision {
             revision: format!("draft:initial:{}", crate::outbound::text_hash(text)),
         }),
         wait: None,
+        card: Some(resp_card),
     })?;
     repo::outbound::link_decision(w, &id, &d.id)?;
     retire_previous_drafts(w, &t.ws, &t.space_id, &d.id)?;

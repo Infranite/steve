@@ -580,6 +580,42 @@ fn open_pr(
     let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
         draft_text.as_bytes(),
     ));
+    let card = steve_types::build_template_card(&steve_types::TemplateCardInput {
+        title: format!(
+            "提交 PR「{}」？",
+            steve_types::clip_display_chars(&title, 10)
+        ),
+        impact: format!(
+            "同意后，将在 {} 为分支 `{branch}` 公开创建拉取请求",
+            r.full_name
+        ),
+        body: format!(
+            "- **目标仓库**：`{}`\n- **源分支**：`{branch}`\n- **PR 标题**：{title}\n\n{}",
+            r.full_name, body
+        ),
+        sources: vec![steve_types::CardSource {
+            kind: steve_types::CardSourceKind::Item,
+            label: format!("事项 {}", l.item.id),
+            href: Some(format!("#/items/{}", l.item.id)),
+        }],
+        options: vec![
+            steve_types::CardOption {
+                id: "yes".into(),
+                label: "批准创建 PR".into(),
+                effect: "公开推送并在 GitHub 上打开这个拉取请求".into(),
+                recommended: true,
+            },
+            steve_types::CardOption {
+                id: "no".into(),
+                label: "暂不创建".into(),
+                effect: "先不在 GitHub 提交 PR，退回修改或补充".into(),
+                recommended: false,
+            },
+        ],
+        terms: vec![],
+        allow_free_text: true,
+        fallback_used: false,
+    });
     let mut d = NewDecision {
         workspace_id: ws.clone(),
         kind: DecisionKind::Approve.code().into(),
@@ -598,6 +634,7 @@ fn open_pr(
         question_template: None,
         source: None,
         wait: None,
+        card: Some(card),
     };
     let opened = gh
         .store()
