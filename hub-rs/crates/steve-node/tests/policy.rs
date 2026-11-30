@@ -55,6 +55,16 @@ impl TestEnv {
         ceiling: PolicyCeiling,
         notifier: Option<Arc<dyn PolicyNotifier>>,
     ) -> LocalNode {
+        let jobs = if ceiling.jobs {
+            steve_node::REMOTE_JOB_CAPACITY
+        } else {
+            0
+        };
+        let execs = if ceiling.exec {
+            steve_node::REMOTE_EXEC_CAPACITY
+        } else {
+            0
+        };
         let cfg = NodeConfig {
             ceiling,
             node: NodeId::new("hub").unwrap(),
@@ -78,14 +88,19 @@ impl TestEnv {
             }],
             capacity: Capacity {
                 sessions: 4,
-                jobs: 2,
-                execs: 4,
+                jobs,
+                execs,
             },
             storage: Default::default(),
         };
         let n = LocalNode::open(cfg).unwrap();
         n.connect(self.sink.clone(), None);
-        n.enable_policy_control(self.home.clone(), 4, notifier);
+        n.enable_policy_control(
+            self.home.clone(),
+            steve_node::REMOTE_EXEC_CAPACITY,
+            steve_node::REMOTE_JOB_CAPACITY,
+            notifier,
+        );
         n
     }
 
@@ -355,7 +370,7 @@ async fn hot_reload_applies_policy_without_restarting_or_interrupting_active_tur
                     workspace: ws_ref.clone(),
                 },
                 prompt: vec![Part::Text {
-                    text: "@sleep 900\n@say hot-reloaded".into(),
+                    text: "@sleep 3000\n@say hot-reloaded".into(),
                 }],
                 policy: policy(),
                 limits: Limits {

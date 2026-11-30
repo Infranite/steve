@@ -62,7 +62,7 @@ use tokio::sync::mpsc;
 use actor::{Actor, Msg};
 pub use artifact::read_delivery_file;
 use journal::{Journal, Op, SessionRow, Tx, WorkspaceRow, internal};
-pub use policy::{POLICY_POLL_INTERVAL, PolicyNotifier, REMOTE_EXEC_CAPACITY};
+pub use policy::{POLICY_POLL_INTERVAL, PolicyNotifier, REMOTE_EXEC_CAPACITY, REMOTE_JOB_CAPACITY};
 pub use steve_node_api::LocalDir;
 pub use workspace::Root;
 
@@ -467,6 +467,8 @@ pub(crate) struct Inner {
     ceiling: std::sync::RwLock<PolicyCeiling>,
     /// Exec slots available when `ceiling.exec` is enabled (0 otherwise).
     exec_capacity_when_allowed: AtomicU32,
+    /// Think/research job slots available when `ceiling.jobs` is enabled (0 otherwise).
+    job_capacity_when_allowed: AtomicU32,
     /// Active-turn slots, updated by the Hub without disturbing running work.
     session_capacity: AtomicUsize,
     /// The roots allowed now (set at open, replaced by the host).
@@ -1615,6 +1617,7 @@ impl LocalNode {
             imports: Default::default(),
             ceiling: std::sync::RwLock::new(cfg.ceiling.clone()),
             exec_capacity_when_allowed: AtomicU32::new(cfg.capacity.execs),
+            job_capacity_when_allowed: AtomicU32::new(cfg.capacity.jobs),
             session_capacity: AtomicUsize::new(cfg.capacity.sessions as usize),
             cfg,
             j,

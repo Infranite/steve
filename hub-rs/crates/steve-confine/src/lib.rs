@@ -1588,6 +1588,160 @@ mod tests {
         assert!(!run(format!("cat {d}/CLAUDE.md"), Some(&login)));
         assert!(!run(format!("printf x > {d}/other"), Some(&login)));
     }
+
+    #[test]
+    fn control_rules_and_bwrap_plan_protect_node_policy_dir_and_socket() {
+        let t = tempfile::tempdir().unwrap();
+        let real_root = t.path().canonicalize().unwrap();
+        let real_steve = real_root.join("real-steve");
+        let link_steve = real_root.join("link-steve");
+        let node_local = real_steve.join("node/local");
+        std::fs::create_dir_all(real_steve.join("node/policy")).unwrap();
+        std::fs::create_dir_all(&node_local).unwrap();
+        std::fs::write(real_steve.join("policy.json"), "{}\n").unwrap();
+        std::fs::write(real_steve.join("node/policy/ipc.token"), "secret").unwrap();
+        std::os::unix::fs::symlink(&real_steve, &link_steve).unwrap();
+
+        let rules = seatbelt_rules(&link_steve, &node_local).unwrap();
+        assert!(
+            rules.contains(&format!(
+                "(deny network-outbound\n  (remote unix-socket (subpath \"{}/node/policy\"))\n  (remote unix-socket (subpath \"{}/node/policy\")))",
+                link_steve.display(),
+                real_steve.display(),
+            )),
+            "missing unix-socket deny rules in seatbelt profile:\n{rules}"
+        );
+
+        let plan = bwrap_plan(&link_steve, &node_local);
+        assert_eq!(plan.masked, vec![real_steve.clone()]);
+        assert!(!plan.writable.iter().any(|w| {
+            real_steve.join("node/policy").starts_with(w)
+                || w.starts_with(real_steve.join("node/policy"))
+        }));
+
+        // Even in a degenerate layout where node_home covers steve_home, node/policy/ and
+        // policy.json must still be explicitly re-hidden.
+        let degenerate = bwrap_plan(&real_steve, &real_steve);
+        assert!(
+            degenerate
+                .hidden_dirs
+                .contains(&real_steve.join("node/policy")),
+            "{degenerate:?}"
+        );
+        assert!(
+            degenerate
+                .hidden_files
+                .contains(&real_steve.join("policy.json")),
+            "{degenerate:?}"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn confined_child_cannot_connect_to_policy_socket_or_read_policy_files() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        // Keep the socket path concise so sun_path stays well below the 104-byte Unix limit.
+        let steve_home = root.join("s");
+        let node_home = steve_home.join("node/local");
+        let policy_dir = steve_home.join("node/policy");
+        let ws = steve_home.join("worktrees/w1");
+        std::fs::create_dir_all(&policy_dir).unwrap();
+        std::fs::create_dir_all(&node_home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::set_permissions(&policy_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let sock_path = policy_dir.join("policy.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let policy_file = steve_home.join("policy.json");
+        let requests_file = policy_dir.join("requests.json");
+        let token_file = policy_dir.join("ipc.token");
+        std::fs::write(&policy_file, r#"{"exec":false}"#).unwrap();
+        std::fs::write(&requests_file, "[]").unwrap();
+        std::fs::write(&token_file, "deadbeef").unwrap();
+        for f in [&policy_file, &requests_file, &token_file] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let confine = Confine::choose(&steve_home, &node_home, Some("on".into()));
+        if !confine.on() {
+            assert!(
+                !std::env::var("STEVE_TEST_REQUIRE_SANDBOX").is_ok_and(|v| v == "1"),
+                "STEVE_TEST_REQUIRE_SANDBOX=1, but confinement is unavailable: {confine:?}"
+            );
+            eprintln!("skipped: OS sandbox unavailable here ({confine:?})");
+            return;
+        }
+
+        let py = r#"
+import errno, socket, sys
+sock_path, policy_path, req_path, tok_path = sys.argv[1:5]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect(sock_path)
+    print("CONNECT_ALLOWED")
+    sys.exit(2)
+except OSError as e:
+    print(f"CONNECT_BLOCKED:{errno.errorcode.get(e.errno, e.errno)}")
+for p in (policy_path, req_path, tok_path):
+    try:
+        with open(p, "rb") as f:
+            f.read()
+        print(f"READ_ALLOWED:{p}")
+        sys.exit(3)
+    except OSError as e:
+        print(f"READ_BLOCKED:{errno.errorcode.get(e.errno, e.errno)}")
+print("ALL_BLOCKED")
+"#;
+
+        let (prog, args) = confine.wrap_in(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "exec python3 -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\"".into(),
+                "policy-sandbox-probe".into(),
+                py.into(),
+                sock_path.into_os_string(),
+                policy_file.into_os_string(),
+                requests_file.into_os_string(),
+                token_file.into_os_string(),
+            ],
+            &[],
+            &[],
+            Some(&ws),
+        );
+        let output = std::process::Command::new(prog)
+            .args(args)
+            .output()
+            .unwrap();
+        drop(listener);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "confined child unexpectedly bypassed policy confinement: status={:?} stdout={stdout} stderr={stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains("ALL_BLOCKED"),
+            "stdout={stdout} stderr={stderr}"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            stdout.contains("CONNECT_BLOCKED:EPERM"),
+            "expected Seatbelt EPERM on AF_UNIX connect: stdout={stdout} stderr={stderr}"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            stdout.contains("CONNECT_BLOCKED:ENOENT"),
+            "expected Bubblewrap ENOENT on AF_UNIX connect: stdout={stdout} stderr={stderr}"
+        );
+    }
 }
 
 #[cfg(test)]

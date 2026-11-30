@@ -22,6 +22,8 @@ use crate::{Inner, LocalNode, PolicyCeiling, now};
 
 /// Concurrent command (`exec`) slots unlocked when a remote Node's `policy.json` allows `exec`.
 pub const REMOTE_EXEC_CAPACITY: u32 = 4;
+/// Concurrent think/research job slots unlocked when a remote Node's `policy.json` allows `jobs`.
+pub const REMOTE_JOB_CAPACITY: u32 = 4;
 /// Cadence at which a configurable Node checks `policy.json` for external edits and prunes expired requests.
 pub const POLICY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Maximum length of the sanitized `requested_by` label stored on a pending proposal.
@@ -234,7 +236,21 @@ fn load_requests(path: &Path, now_ms: i64) -> Vec<NodePolicyRequestView> {
         return Vec::new();
     };
     list.retain(|r| r.status == NodePolicyRequestStatus::Pending && r.expires_at > now_ms);
-    list
+    let mut by_key: std::collections::BTreeMap<NodePolicyKey, NodePolicyRequestView> =
+        std::collections::BTreeMap::new();
+    for req in list {
+        let key = req.change.key();
+        let replace = by_key
+            .get(&key)
+            .is_none_or(|prev| req.created_at >= prev.created_at);
+        if replace {
+            by_key.insert(key, req);
+        }
+    }
+    let mut deduped: Vec<NodePolicyRequestView> = by_key.into_values().collect();
+    deduped.sort_by_key(|r| (r.created_at, r.request_id.clone()));
+    deduped.truncate(NODE_POLICY_MAX_PENDING_REQUESTS);
+    deduped
 }
 
 fn save_requests(path: &Path, items: &[NodePolicyRequestView]) -> ApiResult<()> {
@@ -362,7 +378,7 @@ impl Inner {
 
     pub(crate) fn job_capacity(&self) -> u32 {
         if self.ceiling().jobs {
-            self.cfg.capacity.jobs
+            self.job_capacity_when_allowed.load(Ordering::Acquire)
         } else {
             0
         }
@@ -497,11 +513,15 @@ impl LocalNode {
         &self,
         steve_home: PathBuf,
         exec_capacity_when_allowed: u32,
+        job_capacity_when_allowed: u32,
         notifier: Option<Arc<dyn PolicyNotifier>>,
     ) {
         self.0
             .exec_capacity_when_allowed
             .store(exec_capacity_when_allowed, Ordering::Release);
+        self.0
+            .job_capacity_when_allowed
+            .store(job_capacity_when_allowed, Ordering::Release);
         let policy_path = steve_home.join(NODE_POLICY_FILE);
         let requests_path = steve_home.join(NODE_POLICY_REQUESTS_FILE);
         let now_ms = now();
@@ -624,7 +644,9 @@ impl LocalNode {
         if let Some((notifier, created)) = notify_target {
             notifier.notify_request(&created);
         }
-        let _ = self.0.policy.changes.send(snap.clone());
+        // Hub-initiated RPCs return the updated NodePolicyState directly; `policy.changes` is
+        // reserved for host-local changes (reload, local approve/reject, expiry pruning) so Hub
+        // proposals do not trigger a redundant `node.host` RPC and SSE refresh.
         Ok(snap)
     }
 
@@ -661,7 +683,6 @@ impl LocalNode {
         };
         metrics::counter!("steve_node_policy_requests_total", "outcome" => "cancelled")
             .increment(1);
-        let _ = self.0.policy.changes.send(snap.clone());
         Ok(snap)
     }
 
@@ -774,5 +795,81 @@ impl LocalNode {
         all: bool,
     ) -> ApiResult<LocalPolicyDecisionOutcome> {
         self.resolve_pending_decision(request_id, all, NodePolicyRequestStatus::Rejected, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_requests_deduplicates_per_key_and_enforces_key_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let req_path = dir.path().join("requests.json");
+        let now_ms = 1_000_000;
+        let items = vec![
+            NodePolicyRequestView {
+                request_id: "pol_old_exec".into(),
+                change: NodePolicyChange::Exec(true),
+                status: NodePolicyRequestStatus::Pending,
+                requested_by: None,
+                created_at: now_ms - 5_000,
+                expires_at: now_ms + 60_000,
+                resolved_at: None,
+            },
+            NodePolicyRequestView {
+                request_id: "pol_new_exec".into(),
+                change: NodePolicyChange::Exec(false),
+                status: NodePolicyRequestStatus::Pending,
+                requested_by: None,
+                created_at: now_ms - 1_000,
+                expires_at: now_ms + 60_000,
+                resolved_at: None,
+            },
+            NodePolicyRequestView {
+                request_id: "pol_jobs".into(),
+                change: NodePolicyChange::Jobs(true),
+                status: NodePolicyRequestStatus::Pending,
+                requested_by: None,
+                created_at: now_ms - 4_000,
+                expires_at: now_ms + 60_000,
+                resolved_at: None,
+            },
+            NodePolicyRequestView {
+                request_id: "pol_net".into(),
+                change: NodePolicyChange::FullNetwork(false),
+                status: NodePolicyRequestStatus::Pending,
+                requested_by: None,
+                created_at: now_ms - 3_000,
+                expires_at: now_ms + 60_000,
+                resolved_at: None,
+            },
+            NodePolicyRequestView {
+                request_id: "pol_perm".into(),
+                change: NodePolicyChange::MaxPermissions(NodePolicyPermission::FullAccess),
+                status: NodePolicyRequestStatus::Pending,
+                requested_by: None,
+                created_at: now_ms - 2_000,
+                expires_at: now_ms + 60_000,
+                resolved_at: None,
+            },
+            NodePolicyRequestView {
+                request_id: "pol_expired".into(),
+                change: NodePolicyChange::Jobs(false),
+                status: NodePolicyRequestStatus::Pending,
+                requested_by: None,
+                created_at: now_ms - 10_000,
+                expires_at: now_ms - 1,
+                resolved_at: None,
+            },
+        ];
+        save_requests(&req_path, &items).unwrap();
+
+        let loaded = load_requests(&req_path, now_ms);
+        assert_eq!(loaded.len(), NODE_POLICY_MAX_PENDING_REQUESTS);
+        assert_eq!(loaded.len(), 4);
+        assert!(loaded.iter().any(|r| r.request_id == "pol_new_exec"));
+        assert!(!loaded.iter().any(|r| r.request_id == "pol_old_exec"));
+        assert!(!loaded.iter().any(|r| r.request_id == "pol_expired"));
     }
 }

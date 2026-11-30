@@ -3,7 +3,8 @@
 //! Security boundary:
 //! - Runs only on the Node host as the Node user (`steve node policy ...` or `steve-node policy ...`).
 //! - Communicates with a running `steve-node` daemon over `<STEVE_HOME>/node/policy/policy.sock`,
-//!   which verifies Unix peer UID (`geteuid()`) before dispatching `show`, `reload`, `approve`, or
+//!   which verifies Unix peer UID (`geteuid()`) and the 0600 random token in
+//!   `<STEVE_HOME>/node/policy/ipc.token` before dispatching `show`, `reload`, `approve`, or
 //!   `reject`.
 //! - Writes `policy.json` and `node/policy/requests.json` atomically (`0o600` temp file in `0o700`
 //!   dir, `sync_all`, rename) and refuses to silently overwrite malformed JSON.
@@ -16,13 +17,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use steve_types::devices::{
-    LocalPolicyRpc, LocalPolicyRpcResponse, NODE_POLICY_FILE, NODE_POLICY_REQUESTS_FILE,
-    NODE_POLICY_SOCKET, NodePolicyChange, NodePolicyFile, NodePolicyRequestStatus,
-    NodePolicyRequestView, NodePolicyState, NodePolicyView,
+    LocalPolicyRpc, LocalPolicyRpcEnvelope, LocalPolicyRpcResponse, NODE_POLICY_FILE,
+    NODE_POLICY_IPC_TOKEN, NODE_POLICY_REQUESTS_FILE, NODE_POLICY_SOCKET, NodePolicyChange,
+    NodePolicyFile, NodePolicyRequestStatus, NodePolicyRequestView, NodePolicyState,
+    NodePolicyView,
 };
 
 #[cfg(unix)]
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
+const MAX_IPC_RESPONSE_BYTES: u64 = 64 * 1024;
+const MS_PER_SEC: i64 = 1000;
+const SECS_PER_MIN: i64 = 60;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,14 +50,17 @@ fn now_ms() -> i64 {
 }
 
 pub fn help_text() -> &'static str {
-    "usage: steve node policy <show|set|pending|approve|reject> [options]\n\
+    "usage: steve node policy <show|set|pending|approve|reject> [--home PATH] [--json]\n\
      \n\
      commands:\n\
-       show [--json]                       Show current execution policy and pending requests\n\
-       set <key>=<value> [...] [--json]    Update one or more fields without touching others\n\
-       pending [--json]                    List Hub requests waiting for local confirmation\n\
-       approve [<request_id>|--all]        Approve a Hub policy request and activate live\n\
-       reject  [<request_id>|--all]        Reject a Hub policy request without changing policy.json\n\
+       show [--home PATH] [--json]               Show current execution policy and pending requests\n\
+       set <key>=<value> [...] [--home PATH] [--json]\n\
+                                                 Update one or more fields without touching others\n\
+       pending [--home PATH] [--json]            List Hub requests waiting for local confirmation\n\
+       approve [<request_id>|--all] [--home PATH] [--json]\n\
+                                                 Approve a Hub policy request and activate live\n\
+       reject  [<request_id>|--all] [--home PATH] [--json]\n\
+                                                 Reject a Hub policy request without changing policy.json\n\
      \n\
      keys:\n\
        max_permissions = plan | ask | accept_edits | auto | full_access\n\
@@ -139,8 +148,31 @@ fn requests_path(home: &Path) -> PathBuf {
     home.join(NODE_POLICY_REQUESTS_FILE)
 }
 
+#[cfg(unix)]
+fn token_path(home: &Path) -> PathBuf {
+    home.join(NODE_POLICY_IPC_TOKEN)
+}
+
+fn read_file_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    std::fs::read(path)
+}
+
+#[cfg(unix)]
+fn read_ipc_token(home: &Path) -> Result<String> {
+    let path = token_path(home);
+    let bytes = read_file_bytes(&path)
+        .with_context(|| format!("reading local policy IPC token {}", path.display()))?;
+    let token = String::from_utf8(bytes)
+        .with_context(|| format!("decoding local policy IPC token {}", path.display()))?;
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        bail!("local policy IPC token {} is empty", path.display());
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn read_strict_policy_file(path: &Path) -> Result<(NodePolicyView, bool)> {
-    match std::fs::read(path) {
+    match read_file_bytes(path) {
         Ok(bytes) => {
             let parsed: NodePolicyFile = serde_json::from_slice(&bytes).with_context(|| {
                 format!(
@@ -163,7 +195,7 @@ fn write_strict_policy_file(path: &Path, view: &NodePolicyView) -> Result<()> {
 }
 
 fn load_requests_file(path: &Path) -> Result<Vec<NodePolicyRequestView>> {
-    match std::fs::read(path) {
+    match read_file_bytes(path) {
         Ok(bytes) => serde_json::from_slice::<Vec<NodePolicyRequestView>>(&bytes)
             .with_context(|| format!("parsing {}", path.display())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -213,7 +245,12 @@ fn try_ipc(
         let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
 
-        let mut payload = serde_json::to_vec(rpc).context("encoding local policy RPC")?;
+        let token = read_ipc_token(home)?;
+        let envelope = LocalPolicyRpcEnvelope {
+            token,
+            rpc: rpc.clone(),
+        };
+        let mut payload = serde_json::to_vec(&envelope).context("encoding local policy RPC")?;
         payload.push(b'\n');
         stream
             .write_all(&payload)
@@ -221,7 +258,8 @@ fn try_ipc(
         stream.flush().ok();
 
         let mut raw = Vec::new();
-        stream
+        (&mut stream)
+            .take(MAX_IPC_RESPONSE_BYTES)
             .read_to_end(&mut raw)
             .context("reading local policy RPC response")?;
         let resp: LocalPolicyRpcResponse =
@@ -373,9 +411,9 @@ fn on_off(v: bool) -> &'static str {
 }
 
 fn format_remaining_secs(now: i64, expires_at: i64) -> String {
-    let secs = ((expires_at - now).max(0) + 999) / 1000;
-    if secs >= 60 {
-        format!("{}m{}s", secs / 60, secs % 60)
+    let secs = ((expires_at - now).max(0) + MS_PER_SEC - 1) / MS_PER_SEC;
+    if secs >= SECS_PER_MIN {
+        format!("{}m{}s", secs / SECS_PER_MIN, secs % SECS_PER_MIN)
     } else {
         format!("{secs}s")
     }
@@ -550,24 +588,26 @@ fn execute_command(home: &Path, args: Vec<String>) -> Result<(bool, PolicyCliOut
             }
             write_strict_policy_file(&pol_path, &view)?;
 
-            // Prune matching pending proposals when offline too so disk state stays consistent.
-            let req_path = requests_path(home);
-            if let Ok(mut pending) = load_requests_file(&req_path) {
-                let now = now_ms();
-                let before = pending.len();
-                pending.retain(|r| {
-                    r.status == NodePolicyRequestStatus::Pending
-                        && r.expires_at > now
-                        && !r.change.matches(&view)
-                });
-                if pending.len() != before {
-                    save_requests_file(&req_path, &pending)?;
-                }
-            }
-
             let (state, live) = match try_ipc(home, &LocalPolicyRpc::Reload)? {
                 Some((state, _)) => (state, true),
-                None => (offline_state(home)?, false),
+                None => {
+                    // Only prune requests.json in the offline fallback; when a live daemon is
+                    // running, reload_policy() holds the authoritative in-memory queue and prunes it.
+                    let req_path = requests_path(home);
+                    if let Ok(mut pending) = load_requests_file(&req_path) {
+                        let now = now_ms();
+                        let before = pending.len();
+                        pending.retain(|r| {
+                            r.status == NodePolicyRequestStatus::Pending
+                                && r.expires_at > now
+                                && !r.change.matches(&view)
+                        });
+                        if pending.len() != before {
+                            save_requests_file(&req_path, &pending)?;
+                        }
+                    }
+                    (offline_state(home)?, false)
+                }
             };
             Ok((
                 json,

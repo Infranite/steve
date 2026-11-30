@@ -1,6 +1,6 @@
 /* Execution policy section for Node Access tab:
  * - Plain-language description + risk note for all 4 policy.json fields (exec, max_permissions, full_network, jobs).
- * - Hub/Web can submit proposals ("等宿主机确认") or cancel them; host local confirmation via CLI is mandatory.
+ * - Hub/Web can submit proposals (awaiting host confirmation) or cancel them; host local confirmation via CLI is mandatory.
  * - Per-item single-line CLI commands with copy buttons (never full JSON overwrite or restart advice). */
 import { useEffect, useState } from "react"
 import { AlertTriangleIcon, ShieldCheckIcon, WifiOffIcon } from "lucide-react"
@@ -53,14 +53,18 @@ export function NodeExecutionPolicySection({ v, actions }: { v: NodeView; action
   const report = harnesses?.[v.id]
 
   const hostPolicy = v.node?.host?.policy ?? null
+  const hostPolicyKey = hostPolicy ? JSON.stringify(hostPolicy) : ""
   const [overrideState, setOverrideState] = useState<NodePolicyState | null>(null)
   const [busyKey, setBusyKey] = useState<NodePolicyKey | "cancel" | null>(null)
   const [errorMsg, setErrorMsg] = useState("")
 
   useEffect(() => {
-    setOverrideState(null)
     setErrorMsg("")
-  }, [v.id, hostPolicy])
+  }, [v.id])
+
+  useEffect(() => {
+    setOverrideState(null)
+  }, [v.id, hostPolicyKey])
 
   const livePolicy = overrideState ?? hostPolicy
   const execAllowed: boolean | null = v.local

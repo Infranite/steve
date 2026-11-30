@@ -1117,12 +1117,15 @@ pub const NODE_POLICY_FILE: &str = "policy.json";
 pub const NODE_POLICY_DIR: &str = "node/policy";
 /// Unix domain socket path relative to `$STEVE_HOME` for local CLI policy queries/approvals.
 pub const NODE_POLICY_SOCKET: &str = "node/policy/policy.sock";
+/// Host-only 0600 random secret token relative to `$STEVE_HOME` required for policy IPC commands.
+pub const NODE_POLICY_IPC_TOKEN: &str = "node/policy/ipc.token";
 /// Persisted pending host-confirmation requests relative to `$STEVE_HOME`.
 pub const NODE_POLICY_REQUESTS_FILE: &str = "node/policy/requests.json";
 /// Default expiration window for a Hub-initiated policy change proposal (15 minutes).
 pub const NODE_POLICY_REQUEST_TTL_MS: i64 = 15 * 60 * 1000;
-/// Maximum number of concurrent pending host-confirmation policy requests stored on a Node.
-pub const NODE_POLICY_MAX_PENDING_REQUESTS: usize = 16;
+/// Maximum number of concurrent pending host-confirmation policy requests stored on a Node
+/// (at most one active proposal per policy key: `max_permissions`, `full_network`, `exec`, `jobs`).
+pub const NODE_POLICY_MAX_PENDING_REQUESTS: usize = NodePolicyKey::ALL.len();
 
 fn default_policy_true() -> bool {
     true
@@ -1521,6 +1524,15 @@ pub enum LocalPolicyRpc {
         #[serde(default)]
         all: bool,
     },
+}
+
+/// Authenticated local IPC request sent over `<STEVE_HOME>/node/policy/policy.sock`.
+/// Every request must present the 0600 random token stored in `<STEVE_HOME>/node/policy/ipc.token`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalPolicyRpcEnvelope {
+    pub token: String,
+    pub rpc: LocalPolicyRpc,
 }
 
 /// Typed IPC response over `<STEVE_HOME>/node/policy/policy.sock`.

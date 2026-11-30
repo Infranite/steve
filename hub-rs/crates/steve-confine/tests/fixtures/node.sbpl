@@ -81,6 +81,8 @@
   (subpath "/fixture/node/blobs")
   (subpath "/fixture/node/state")
   (subpath "/fixture/node/cache"))
+(deny network-outbound
+  (remote unix-socket (subpath "/fixture/steve/node/policy")))
 (deny file-write*
   (subpath "/fixture/steve/releases")
   (literal "/fixture/steve/current")

@@ -72,14 +72,19 @@ impl RemoteNodeFixture {
             }],
             capacity: Capacity {
                 sessions: 4,
-                jobs: 1,
-                execs: 4,
+                jobs: 0,
+                execs: 0,
             },
             storage: Default::default(),
         })
         .unwrap();
         node.connect(Arc::new(RecordingSink::default()), None);
-        node.enable_policy_control(home.clone(), 4, None);
+        node.enable_policy_control(
+            home.clone(),
+            steve_node::REMOTE_EXEC_CAPACITY,
+            steve_node::REMOTE_JOB_CAPACITY,
+            None,
+        );
         let socket = PolicySocket::start(&home, node.clone()).unwrap();
         Self {
             _dir: dir,
@@ -243,6 +248,7 @@ async fn hub_request_local_socket_approve_hot_reloads_and_pushes_to_hub_without_
     assert!(initial_gen.is_some());
 
     // Step 1: Owner requests exec=on from Hub. exec must remain OFF until local confirmation.
+    let create_events_before = node_event_count(&events, node_id.as_str());
     let (s, created) = h
         .post(
             "u1",
@@ -256,6 +262,13 @@ async fn hub_request_local_socket_approve_hot_reloads_and_pushes_to_hub_without_
     assert_eq!(pending.len(), 1);
     let req_id = pending[0]["request_id"].as_str().unwrap().to_string();
     assert!(!fix.home.join(NODE_POLICY_FILE).exists());
+
+    // Creating a proposal must emit exactly one DevicesEvent::Node (no duplicate host RPC/SSE push).
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        node_event_count(&events, node_id.as_str()),
+        create_events_before + 1
+    );
 
     let (s, nodes_before) = get_json(&h, "u1", "/api/nodes").await;
     assert_eq!(s, 200);
@@ -323,6 +336,7 @@ async fn hub_request_local_socket_approve_hot_reloads_and_pushes_to_hub_without_
     assert!(caps.capacity.execs > 0);
 
     // Step 4: Cancel flow also works end-to-end without touching policy.json.
+    let step4_create_events_before = node_event_count(&events, node_id.as_str());
     let (s, job_req) = h
         .post(
             "u1",
@@ -331,11 +345,17 @@ async fn hub_request_local_socket_approve_hot_reloads_and_pushes_to_hub_without_
         )
         .await;
     assert_eq!(s, 200, "{job_req}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        node_event_count(&events, node_id.as_str()),
+        step4_create_events_before + 1
+    );
     let job_req_id = job_req["policy"]["pending_requests"][0]["request_id"]
         .as_str()
         .unwrap()
         .to_string();
 
+    let cancel_events_before = node_event_count(&events, node_id.as_str());
     let (s, cancelled) = delete_json(
         &h,
         "u1",
@@ -343,6 +363,11 @@ async fn hub_request_local_socket_approve_hot_reloads_and_pushes_to_hub_without_
     )
     .await;
     assert_eq!(s, 200, "{cancelled}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        node_event_count(&events, node_id.as_str()),
+        cancel_events_before + 1
+    );
     assert!(
         cancelled["policy"]
             .get("pending_requests")

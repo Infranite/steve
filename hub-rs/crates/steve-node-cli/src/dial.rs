@@ -232,6 +232,7 @@ pub async fn run(home: &Home) -> Result<()> {
     node.enable_policy_control(
         home.0.clone(),
         steve_node::REMOTE_EXEC_CAPACITY,
+        steve_node::REMOTE_JOB_CAPACITY,
         crate::policy_ipc::default_notifier(),
     );
     let _policy_socket = match crate::policy_ipc::PolicySocket::start(&home.0, node.clone()) {

@@ -13,7 +13,9 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use serde_json::json;
 use steve_modules::Caller;
-use steve_node_api::{Code, Discovery as _, NodeId, NodePolicyChangeRequest};
+use steve_node_api::{
+    Code, Discovery as _, HostInfo, NodeId, NodePolicyChangeRequest, NodePolicyState,
+};
 use steve_node_wire::Conn;
 use steve_store::StoreError;
 use steve_types::devices::CreateNodePolicyRequest;
@@ -109,12 +111,58 @@ pub(super) async fn sync_node_policy(svc: Arc<NodeService>, node: NodeId, conn: 
     if let Some(cb) = svc.policy_refresh.get() {
         cb(node.as_str());
     }
-    super::tell(&svc.store, node.as_str()).await;
+    if !learned {
+        super::tell(&svc.store, node.as_str()).await;
+    }
     metrics::counter!(
         "steve_hub_node_policy_sync_total",
         "learned" => if learned { "true" } else { "false" }
     )
     .increment(1);
+}
+
+async fn update_host_policy_in_store(
+    svc: &Arc<NodeService>,
+    node: &NodeId,
+    generation: u64,
+    policy: &NodePolicyState,
+) -> bool {
+    if svc.registry.current(node.as_str()) != Some(generation) {
+        return false;
+    }
+    let store = svc.store.clone();
+    let node_str = node.to_string();
+    let policy = policy.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        store.write::<_, StoreError>(|tx| {
+            let Some(row) = steve_store::nodes::get(tx, &node_str)? else {
+                return Ok(false);
+            };
+            let Some(host_json) = row.host.as_deref() else {
+                return Ok(false);
+            };
+            let Ok(mut host) = serde_json::from_str::<HostInfo>(host_json) else {
+                return Ok(false);
+            };
+            host.policy = Some(policy);
+            let text = serde_json::to_string(&host)
+                .map_err(|e| StoreError::Rejected(format!("encoding host info: {e}")))?;
+            steve_store::node_directory::set_host(tx, &node_str, generation as i64, &text)?;
+            Ok(true)
+        })
+    })
+    .await;
+    match res {
+        Ok(Ok(updated)) => updated,
+        Ok(Err(e)) => {
+            tracing::warn!(node = %node, "updating cached node host policy failed: {e}");
+            false
+        }
+        Err(e) => {
+            tracing::warn!(node = %node, "updating cached node host policy panicked: {e}");
+            false
+        }
+    }
 }
 
 async fn run_policy_rpc<F>(
@@ -159,7 +207,7 @@ where
             let store = svc.store.clone();
             let node_str = node_id.to_string();
             let me = caller.me.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 store.write(|tx| {
                     steve_store::nodes::audit(
                         tx,
@@ -173,7 +221,21 @@ where
             })
             .await
             {
-                tracing::warn!(node = %node_id, "auditing {audit_what}: {e}");
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        node = %node_id,
+                        action = audit_what,
+                        "auditing node policy action failed: {e}"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        node = %node_id,
+                        action = audit_what,
+                        "auditing node policy task panicked: {e}"
+                    );
+                }
             }
             metrics::counter!(
                 "steve_hub_node_policy_requests_total",
@@ -181,7 +243,9 @@ where
                 "outcome" => "ok"
             )
             .increment(1);
-            sync_node_policy(svc, node_id, conn).await;
+            if !update_host_policy_in_store(&svc, &node_id, conn.generation(), &policy).await {
+                sync_node_policy(svc, node_id, conn).await;
+            }
             json_response(200, &json!({ "policy": policy }))
         }
         Err(e) => {

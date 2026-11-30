@@ -319,7 +319,7 @@ const RATIONALE: &[Entry] = &[
     e(Spawn, "steve-install/src/service/file_access.rs", Hub, "the operator-side macOS CLI opens a fixed System Settings pane with the user's consent"),
     e(Dir, "steve-install/src/service/file_access.rs", Hub, "operator-side macOS setup performs non-destructive TCC read_dir checks on Desktop/Documents/Downloads and configured roots when no running Node socket is up"),
     e(Fs, "steve-install/src/service/file_access.rs", Hub, "operator-side macOS setup reads this installation's own steve.env and roots.json to locate its socket and configured roots"),
-    e(Fs, "steve-install/src/policy.rs", Hub, "operator-side policy CLI atomically reads and updates only this Node's policy.json and node/policy/requests.json (0600) and forwards local RPCs when running"),
+    e(Fs, "steve-install/src/policy.rs", Hub, "operator-side policy CLI atomically reads and updates only this Node's policy.json and node/policy/requests.json (0600), reads its 0600 node/policy/ipc.token, and forwards local RPCs when running"),
     e(Dir, "steve-install/src/publish.rs", Hub, "steve publish packs exactly the folder the operator names, refusing links and special files instead of following them"),
     e(Fs, "steve-install/src/publish.rs", Hub, "steve login keeps its own client credential (0600, atomic replace); steve publish reads the file or folder the operator names to upload it"),
     e(Spawn, "steve-install/src/signing.rs", Hub, "first-install signer, trusted Hub updater, and macOS Node local self-signer invoke system openssl/security/codesign and verified build identity"),

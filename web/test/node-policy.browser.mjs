@@ -24,6 +24,7 @@ const HOUR = 3_600_000, GIB = 2 ** 30, HUB = "0.14.0"
 const FP = "9e3f5a07c21b84d60f9a77e3b10c4d52"
 
 let reqSeq = 1
+let failNextPolicyPost = false
 let nodes = [
   {
     node_id: "n-macbook",
@@ -131,6 +132,10 @@ const routeApi = async (route) => {
     return json(route, { report: { node: p.split("/").pop(), checking: false, harnesses: [] }, runs: {}, retryable_unknown: [], auto_upgrade: { enabled: false, harnesses: {} }, at: NOW, error: null, code: null })
   }
   if (p === "/api/nodes/n-macbook/policy-requests" && req.method() === "POST") {
+    if (failNextPolicyPost) {
+      failNextPolicyPost = false
+      return json(route, { error: "simulated policy conflict" }, 409)
+    }
     const body = req.postDataJSON()
     const created = {
       request_id: `pol_ui${reqSeq++}`,
@@ -207,6 +212,20 @@ try {
   await page.waitForFunction(() => !document.querySelector('[data-policy-pending="exec"]'))
   assert.equal(apiCalls[1].method, "DELETE")
   assert.equal(apiCalls[1].path, "/api/nodes/n-macbook/policy-requests/pol_ui1")
+
+  // Policy request errors must survive /api/nodes polling refreshes on the same Node.
+  failNextPolicyPost = true
+  await section.locator('[data-policy-request="exec"]').click()
+  const errBox = section.locator("[data-policy-error]")
+  await errBox.waitFor()
+  assert.match(await errBox.innerText(), /simulated policy conflict/)
+  await Promise.all([
+    page.waitForResponse((res) => res.url().endsWith("/api/nodes") && res.request().method() === "GET"),
+    page.evaluate(() => document.dispatchEvent(new Event("visibilitychange"))),
+  ])
+  await page.waitForTimeout(100)
+  assert.equal(await errBox.isVisible(), true)
+  assert.match(await errBox.innerText(), /simulated policy conflict/)
 
   // Simulate host local approval updating backend state -> reload reflects exec=true and set exec=off command.
   await section.locator('[data-policy-request="exec"]').click()
