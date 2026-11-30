@@ -94,7 +94,7 @@ impl Tx<'_> {
                 let Some(s) = self.active_session(&i.id)? else {
                     continue;
                 };
-                if self.turn_has_wait(&i, true)? {
+                if self.turn_has_wait_at(&i, true, at)? {
                     continue;
                 }
                 let last = self.db().last_event_ts(&s.id)?.unwrap_or(0).max(s.updated);
@@ -110,7 +110,7 @@ impl Tx<'_> {
                     let stop = crate::takeover::Stop::Idle {
                         why: question.clone(),
                     };
-                    match self.takeover(&i.id, &s.id, stop)? {
+                    match self.takeover_at(&i.id, &s.id, stop, at)? {
                         Some(q) => question = q,
                         None => continue,
                     }
@@ -168,6 +168,9 @@ impl Tx<'_> {
                 steve_store::decision_repo::DecisionChange::Expire,
                 None,
             )?;
+        }
+        if !open.is_empty() {
+            self.flush_deferred_wf_wakeup_if_unblocked(&item, "deferred_stall_expired")?;
         }
         Ok(())
     }

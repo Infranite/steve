@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react"
 import { cn } from "cn"
-import { AlertCircleIcon, ShieldCheckIcon, WorkflowIcon } from "lucide-react"
+import { AlertCircleIcon, WorkflowIcon } from "lucide-react"
 import { AgentLoop, type LoopBack, type LoopStep } from "@/components/affect/agent-loop-clean"
 import { AgentMetroMap, type MetroLine, type MetroStation } from "@/components/affect/agent-metro-map-clean"
 import { Button } from "@/components/ui/button"
@@ -102,7 +102,7 @@ export function WorkflowWorkbenchPane({
           col: gateCol,
           row: idx,
           labelSide: idx === 0 ? "above" : "below",
-          status: c.status === "failed" ? "failed" : c.status === "queued" ? "waiting" : undefined,
+          status: c.status === "failed" || c.review_approved === false ? "failed" : c.status === "queued" ? "waiting" : undefined,
           detail: [
             latest?.child_item_id,
             latest?.bot_id ? botName(latest.bot_id) : null,
@@ -139,14 +139,14 @@ export function WorkflowWorkbenchPane({
     const mLines: MetroLine[] = [...byBot.entries()].map(([botId, calls]) => {
       const ids = ["start", ...calls.map((c) => c.id), ...(calls.some((c) => c.id === tailId) ? [] : [tailId])]
       const runningCall = calls.find((c) => c.status === "dispatched")
-      const failedCall = calls.find((c) => c.status === "failed")
-      const lastDone = [...calls].reverse().find((c) => c.status === "completed")
+      const failedCall = calls.find((c) => c.status === "failed" || (c.is_review && c.review_approved === false))
+      const lastDone = [...calls].reverse().find((c) => c.status === "completed" && !(c.is_review && c.review_approved === false))
       const at = failedCall?.id ?? runningCall?.id ?? lastDone?.id ?? ids[0]
       const status: MetroLine["status"] = failedCall
         ? "idle"
         : runningCall && run.status === "running"
           ? "running"
-          : calls.every((c) => c.status === "completed")
+          : calls.every((c) => c.status === "completed" && !(c.is_review && c.review_approved === false))
             ? "done"
             : "idle"
       const latestAtt = calls.flatMap((c) => attemptsByCall.get(c.id) ?? []).at(-1)
@@ -172,12 +172,12 @@ export function WorkflowWorkbenchPane({
       const latest = atts.at(-1)
       const botId = latest?.bot_id ?? "steve"
       const status: LoopStep["status"] =
-        c.status === "completed"
-          ? "done"
-          : c.status === "dispatched"
-            ? "running"
-            : c.status === "failed"
-              ? "failed"
+        c.status === "failed" || (c.is_review && c.review_approved === false)
+          ? "failed"
+          : c.status === "completed"
+            ? "done"
+            : c.status === "dispatched"
+              ? "running"
               : "queued"
       const dur = latest?.settled_at ? Math.max(0, latest.settled_at - latest.created_at) : undefined
       return {
@@ -237,12 +237,12 @@ export function WorkflowWorkbenchPane({
     )
   }
 
-  const gateTone =
+  const gateDot =
     run.review_gate.status === "verified"
-      ? "bg-success/12 text-success"
+      ? "bg-success"
       : run.review_gate.status === "blocked"
-        ? "bg-attention/14 text-attention"
-        : "bg-muted text-muted-foreground"
+        ? "bg-attention"
+        : "bg-muted-foreground/45"
 
   return (
     <div className="flex flex-col gap-3.5" data-workbench-workflow={run.id}>
@@ -266,7 +266,7 @@ export function WorkflowWorkbenchPane({
           ))}
         </div>
 
-        <span className="inline-flex items-center gap-1 rounded-md bg-muted/80 px-2 py-0.5 type-footnote tabular-nums text-muted-foreground">
+        <span className="type-footnote tabular-nums text-muted-foreground">
           {t("views:item.workbench.workflow.budget", {
             used: run.cycle_attempts_used,
             limit: run.cycle_attempts_limit,
@@ -274,8 +274,11 @@ export function WorkflowWorkbenchPane({
           })}
         </span>
 
-        <span className={cn("inline-flex items-center gap-1 rounded-md px-2 py-0.5 type-footnote font-medium", gateTone)}>
-          <ShieldCheckIcon className="size-3" />
+        <span
+          className="inline-flex items-center gap-1.5 type-footnote text-muted-foreground"
+          data-wf-review-gate={run.review_gate.status}
+        >
+          <span className={cn("size-1.5 shrink-0 rounded-full", gateDot)} aria-hidden />
           {run.review_gate.status === "blocked"
             ? t(`views:item.workbench.workflow.gateFail.${run.review_gate.reason.code}`)
             : t(`views:item.workbench.workflow.gate.${run.review_gate.status}`)}
@@ -283,9 +286,9 @@ export function WorkflowWorkbenchPane({
       </div>
 
       {run.pause_reason && (
-        <div className="rounded-lg bg-attention/10 px-3 py-2 type-footnote text-attention">
+        <p className="type-footnote text-muted-foreground" data-wf-pause-reason>
           {t(`views:item.workbench.workflow.pauseReason.${run.pause_reason}`)}
-        </div>
+        </p>
       )}
 
       {mode === "metro" ? (

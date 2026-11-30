@@ -1,7 +1,7 @@
 import type { ItemWorkflowAttempt, ItemWorkflowCall, ItemWorkflowRun } from "../gen/index.ts"
 import { WORKFLOW_SUBTASK_TITLE_MAX_CHARS } from "./constants.ts"
 
-export type WorkflowSubtaskStatus = "running" | "done" | "failed" | "waiting" | "queued" | "stopped"
+export type WorkflowSubtaskStatus = "running" | "done" | "failed" | "waiting" | "queued" | "stopped" | "rejected"
 
 export interface WorkflowSubtaskLiveItem {
   title?: string
@@ -56,7 +56,9 @@ function deriveStatus(
   latest: ItemWorkflowAttempt | undefined,
   liveChild: WorkflowSubtaskLiveItem | undefined,
 ): WorkflowSubtaskStatus {
-  if (call.status === "completed") return "done"
+  if (call.status === "completed") {
+    return call.is_review && call.review_approved === false ? "rejected" : "done"
+  }
   if (call.status === "failed") return "failed"
   if (call.status === "cancelled") return "stopped"
   if (call.status === "queued") return "queued"
@@ -77,6 +79,7 @@ function deriveProgress(
 ): number | undefined {
   if (status === "done") return 1
   if (status === "queued") return 0
+  if (status === "rejected" || status === "failed" || status === "stopped") return undefined
   if (planTotal !== undefined && planTotal > 0) {
     return Math.max(0, Math.min(1, (planDone ?? 0) / planTotal))
   }
@@ -110,8 +113,8 @@ export function buildWorkflowSubtaskModels(
       call.prompt_preview
     const title = clipTitle(titleSource)
 
-    const botId = liveChild?.botId?.trim() || latest?.bot_id?.trim() || null
-    const whoLabel = botId ? labels.botName(botId) : labels.unassigned
+    const botId = latest?.bot_id?.trim() || liveChild?.botId?.trim() || null
+    const whoLabel = botId ? labels.botName(botId) : call.status === "queued" ? "" : labels.unassigned
     const model = latest?.model ?? latest?.harness ?? null
     const phaseLabel = call.is_review ? labels.reviewTag : call.phase || null
     const retryLabel = atts.length > 1 ? labels.attemptRetry(atts.length) : null
@@ -140,7 +143,11 @@ export function buildWorkflowSubtaskModels(
         : undefined
     const stepText = progressSummary || planSummary || call.prompt_preview
 
-    const statusLabel = status === "waiting" ? labels.waitingStatus : labels.callStatus[call.status]
+    const statusLabel = status === "waiting"
+      ? labels.waitingStatus
+      : status === "rejected"
+        ? labels.reviewRejected
+        : labels.callStatus[call.status]
     let noteText: string
     if (call.status === "failed") {
       noteText =
@@ -149,9 +156,12 @@ export function buildWorkflowSubtaskModels(
         call.result_preview?.trim() ||
         labels.callStatus.failed
     } else if (call.is_review && call.review_approved !== undefined) {
-      const verdict = call.review_approved ? labels.reviewApproved : labels.reviewRejected
       const summary = call.result_preview?.trim()
-      noteText = summary ? `${verdict} · ${summary}` : verdict
+      if (call.review_approved) {
+        noteText = summary ? `${labels.reviewApproved} · ${summary}` : labels.reviewApproved
+      } else {
+        noteText = summary || ""
+      }
     } else if (call.status === "queued") {
       noteText = call.prompt_preview?.trim() || planSummary || ""
     } else {

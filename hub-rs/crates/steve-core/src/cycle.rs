@@ -1259,6 +1259,7 @@ impl Tx<'_> {
             };
             let cancelled_wf_runs =
                 steve_store::WorkflowRuns(tx).cancel_runs_for_parent_cycle(&id, cycle)?;
+            steve_store::WorkflowRuns(tx).clear_deferred_wakeup(&id, cycle)?;
             steve_store::outbox::append(
                 tx,
                 &ws,

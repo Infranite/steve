@@ -65,6 +65,11 @@ pub const MAX_STEP_CAS_RETRIES: usize = 3;
 pub const MAX_STEP_INFRA_RETRIES: u32 = 2;
 /// Base linear backoff delay between automatic step infrastructure retries.
 pub const STEP_INFRA_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
+/// Consecutive background step advance errors before pausing the run with an owner decision card.
+pub const MAX_CONSECUTIVE_STEP_ERRORS: u32 = 3;
+/// Inter-step grace window (ms) while a `Running` workflow has zero active child attempts before
+/// the stall watcher treats it as wedged (must remain strictly smaller than `STALL_AFTER_MS`).
+pub const WF_RUNNING_NO_ACTIVE_ATTEMPT_GRACE_MS: i64 = 60_000;
 /// Maximum UTF-16 units included from workflow result JSON when waking the parent session.
 const MAX_WF_WAKEUP_RESULT_CHARS: usize = 2_000;
 
@@ -811,13 +816,12 @@ impl Core {
             .len()
     }
 
-    /// Returns true while a step lock is held or awaited for `run_id`.
-    pub fn workflow_run_lock_held(&self, run_id: &str) -> bool {
+    pub(crate) fn clear_workflow_step_errors(&self, run_id: &str) {
         self.0
-            .workflow_run_locks
+            .workflow_step_errors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(run_id)
+            .remove(run_id);
     }
 
     async fn acquire_workflow_run_lock(&self, run_id: &str) -> WorkflowRunLockGuard {
@@ -1012,14 +1016,23 @@ impl Core {
             WfRunAction::Retry { call_id } => {
                 let core_id = self.clone();
                 let call_for_id = call_id.clone();
+                let item_id_for_check = item_id.clone();
                 let pre_run_id = run_blocking(move || {
-                    Ok::<_, CoreError>(
-                        core_id
-                            .store()
-                            .store()
-                            .read(|r| WorkflowRuns(r).get_call(&call_for_id))?
-                            .map(|c| c.run_id),
-                    )
+                    let item = core_id.tx().item(&item_id_for_check)?;
+                    Ok::<_, CoreError>(core_id.store().store().read::<_, steve_store::StoreError>(
+                        |r| {
+                            let mut repo = WorkflowRuns(r);
+                            let Some(call) = repo.get_call(&call_for_id)? else {
+                                return Ok(None);
+                            };
+                            let Some(run) = repo.get_run(&call.run_id)? else {
+                                return Ok(None);
+                            };
+                            Ok((run.parent_item_id == item_id_for_check
+                                && run.parent_cycle == item.cycle)
+                                .then_some(run.id))
+                        },
+                    )?)
                 })
                 .await
                 .ok()
@@ -1203,6 +1216,79 @@ impl Core {
     pub async fn step_workflow_run(&self, run_id: &str) -> Result<WfRunSnapshot> {
         self.step_workflow_run_with(run_id, StepTrigger::Async)
             .await
+    }
+
+    /// Executes one background workflow step, pausing the run with an owner decision card after
+    /// [`MAX_CONSECUTIVE_STEP_ERRORS`] consecutive step failures so a broken run cannot wedge in
+    /// `Running` indefinitely without user visibility.
+    pub async fn step_workflow_run_or_pause(&self, run_id: &str) {
+        match self.step_workflow_run(run_id).await {
+            Ok(_) => {
+                self.clear_workflow_step_errors(run_id);
+            }
+            Err(e) => {
+                let count = {
+                    let mut map = self
+                        .0
+                        .workflow_step_errors
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let entry = map.entry(run_id.to_owned()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    *entry
+                };
+                metrics::counter!("steve_wf_step_error_total").increment(1);
+                tracing::warn!(
+                    run_id = %run_id,
+                    consecutive_errors = count,
+                    max = MAX_CONSECUTIVE_STEP_ERRORS,
+                    "async workflow step failed: {e}"
+                );
+                if count >= MAX_CONSECUTIVE_STEP_ERRORS {
+                    self.clear_workflow_step_errors(run_id);
+                    let _run_guard = self.acquire_workflow_run_lock(run_id).await;
+                    let core = self.clone();
+                    let rid = run_id.to_owned();
+                    let err_detail = e.to_string();
+                    if let Err(pause_err) = run_blocking(move || {
+                        let mut tx = core.tx();
+                        let Some(run) = core
+                            .store()
+                            .store()
+                            .read(|r| WorkflowRuns(r).get_run(&rid))?
+                        else {
+                            return Ok::<_, CoreError>(());
+                        };
+                        if run.status != WfRunStatus::Running {
+                            return Ok(());
+                        }
+                        tx.pause_and_open_decision(
+                            &rid,
+                            WfPauseReason::InfrastructureFault,
+                            "fail",
+                            DecisionPrompt::WorkflowScriptFault {
+                                fault_code: "step_advance_failed".into(),
+                            },
+                            format!("workflow step failed {count} consecutive times: {err_detail}"),
+                            &[
+                                WfDecisionChoice::Retry,
+                                WfDecisionChoice::Revise,
+                                WfDecisionChoice::Cancel,
+                                WfDecisionChoice::SingleSession,
+                            ],
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    {
+                        tracing::error!(
+                            run_id = %run_id,
+                            "failed to auto-pause workflow after repeated step errors: {pause_err}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     async fn step_workflow_run_with(
@@ -1565,11 +1651,14 @@ impl Tx<'_> {
     }
 
     /// True when the parent item currently has an active (`running`) script workflow run for its
-    /// current cycle, or a `paused` run waiting on owner action (an open `wf_run` card,
-    /// `OwnerPaused`, or `PlacementBlocked` with an open workspace `NO_EXECUTOR` card).
-    /// Idle coordinator turns wait rather than stall-fail only in these states; a `Paused` run
-    /// after `Revise` or `CoordinatorPaused` does not hide an idle parent that stopped acting.
-    pub(crate) fn wf_run_parent_waiting(&self, item: &Item) -> Result<bool> {
+    /// current cycle with live progress (active child attempts, a queued call blocked on an active
+    /// workspace `mutex_key`, or within [`WF_RUNNING_NO_ACTIVE_ATTEMPT_GRACE_MS`] of `updated_at`),
+    /// or a `paused` run waiting on an open owner card (an open `wf_run` card on the parent, or
+    /// `PlacementBlocked` with an open workspace `NO_EXECUTOR` card).
+    /// Idle coordinator turns wait rather than stall-fail only in these states; a wedged `Running`
+    /// run with no active children past the grace window, or a `Paused` run without an open card,
+    /// triggers the stall watch.
+    pub(crate) fn wf_run_parent_waiting(&self, item: &Item, at: i64) -> Result<bool> {
         let store = self.db().store();
         let Some(run) =
             store.read(|r| WorkflowRuns(r).latest_run_for_cycle(&item.id, item.cycle))?
@@ -1580,11 +1669,24 @@ impl Tx<'_> {
             return Ok(false);
         }
         match run.status {
-            WfRunStatus::Running => Ok(true),
+            WfRunStatus::Running => store
+                .read(|r| {
+                    let mut repo = WorkflowRuns(r);
+                    if !repo.list_active_attempts_for_run(&run.id)?.is_empty() {
+                        return Ok::<_, steve_store::StoreError>(true);
+                    }
+                    for call in repo.list_calls(&run.id)? {
+                        if call.status == WfCallStatus::Queued
+                            && let Some(mk) = call.mutex_key.as_deref()
+                            && repo.has_active_mutex(&run.workspace_id, mk, &call.id)?
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(at.saturating_sub(run.updated_at) < WF_RUNNING_NO_ACTIVE_ATTEMPT_GRACE_MS)
+                })
+                .map_err(Into::into),
             WfRunStatus::Paused => {
-                if run.pause_reason_code == Some(WfPauseReason::OwnerPaused) {
-                    return Ok(true);
-                }
                 let has_open_wf_card =
                     self.db().decisions_of_item(&item.id)?.into_iter().any(|d| {
                         d.status == steve_types::DecisionStatus::Open
@@ -1679,6 +1781,9 @@ impl Tx<'_> {
                     }
                 }
             }
+            if !runs.is_empty() {
+                WorkflowRuns(w).clear_deferred_wakeup(parent_item_id, item.cycle)?;
+            }
             Ok::<_, steve_store::StoreError>((runs, children))
         })?;
         for child_id in children_to_stop {
@@ -1687,6 +1792,7 @@ impl Tx<'_> {
         if !superseded.is_empty() {
             for run in &superseded {
                 self.c.clear_hydration_cache(&run.id);
+                self.c.clear_workflow_step_errors(&run.id);
             }
             update_active_runs_gauge(self.db().store());
         }
@@ -1852,6 +1958,7 @@ impl Tx<'_> {
                 let revised = self.db().store().write(|w| {
                     WorkflowRuns(w).revise_script_version(&run.id, script_source, &sha, session_id)
                 })?;
+                self.c.clear_workflow_step_errors(&revised.id);
                 // Expire any stale workflow fault/review/replay decision cards from the previous version.
                 crate::lifecycle::supersede_where(
                     self.db(),
@@ -1885,6 +1992,7 @@ impl Tx<'_> {
         self.db()
             .store()
             .write(|w| WorkflowRuns(w).pause_run(&run.id, reason))?;
+        self.c.clear_workflow_step_errors(&run.id);
         update_active_runs_gauge(self.db().store());
         Ok(run.id)
     }
@@ -1967,6 +2075,7 @@ impl Tx<'_> {
             reason,
         );
         self.c.clear_hydration_cache(run_id);
+        self.c.clear_workflow_step_errors(run_id);
         update_active_runs_gauge(self.db().store());
         Ok(())
     }
@@ -2576,6 +2685,7 @@ impl Tx<'_> {
                             WorkflowRuns(w).complete_run(&current.id, &canonical, None)
                         })?;
                         self.c.clear_hydration_cache(&current.id);
+                        self.c.clear_workflow_step_errors(&current.id);
                         if trigger == StepTrigger::ParentToolCall {
                             metrics::counter!(
                                 "steve_wf_parent_wakeup_total",
@@ -2603,6 +2713,7 @@ impl Tx<'_> {
                             )
                         })?;
                         self.c.clear_hydration_cache(&current.id);
+                        self.c.clear_workflow_step_errors(&current.id);
                         if trigger == StepTrigger::ParentToolCall {
                             metrics::counter!(
                                 "steve_wf_parent_wakeup_total",
@@ -3016,6 +3127,40 @@ impl Tx<'_> {
                     any_blocked = true;
                     blocked_in_batch += 1;
                 }
+                DispatchCallResult::Fault {
+                    fault_code,
+                    detail,
+                    retryable,
+                } => {
+                    if any_blocked {
+                        self.open_or_update_no_executor_card(&run.workspace_id)?;
+                    }
+                    let choices: &[WfDecisionChoice] = if retryable {
+                        &[
+                            WfDecisionChoice::Revise,
+                            WfDecisionChoice::Retry,
+                            WfDecisionChoice::Cancel,
+                            WfDecisionChoice::SingleSession,
+                        ]
+                    } else {
+                        &[
+                            WfDecisionChoice::Revise,
+                            WfDecisionChoice::Cancel,
+                            WfDecisionChoice::SingleSession,
+                        ]
+                    };
+                    let _dec_id = self.pause_and_open_decision(
+                        &run.id,
+                        WfPauseReason::ScriptFault,
+                        "fail",
+                        DecisionPrompt::WorkflowScriptFault {
+                            fault_code: fault_code.into(),
+                        },
+                        detail,
+                        choices,
+                    )?;
+                    return Ok(StepApplyOutcome::PausedWithDecision);
+                }
             }
         }
         if any_blocked {
@@ -3103,7 +3248,7 @@ impl Tx<'_> {
 
         let mut dispatch_rev = run.run_revision;
         let created =
-            self.create_item_with(create_req, |w, child, placement, blocked, dispatching| {
+            match self.create_item_with(create_req, |w, child, placement, blocked, dispatching| {
                 if let Some(placement) = placement {
                     dispatch_rev = WorkflowRuns(w).bump_run_revision(&run.id)?;
                     WorkflowRuns(w).create_attempt(&NewWfAttempt {
@@ -3163,7 +3308,20 @@ impl Tx<'_> {
                     })?;
                 }
                 Ok(())
-            })?;
+            }) {
+                Ok(created) => created,
+                Err(err) => {
+                    let fault = classify_dispatch_error(call, err)?;
+                    metrics::counter!(
+                        "steve_wf_calls_total",
+                        "outcome" => "dispatch_fault",
+                        "review" => if call.is_review { "true" } else { "false" },
+                        "hydrated" => "false"
+                    )
+                    .increment(1);
+                    return Ok(fault);
+                }
+            };
 
         if created.blocked.is_some() {
             metrics::counter!(
@@ -3378,6 +3536,7 @@ impl Tx<'_> {
             Ok((dec.id, run))
         })?;
         update_active_runs_gauge(&store);
+        self.c.clear_workflow_step_errors(run_id);
         Ok(dec_id)
     }
 
@@ -3526,6 +3685,9 @@ impl Tx<'_> {
         item_id: &str,
         cycle: i64,
     ) -> Result<Option<steve_store::workflow_runs::DeferredWfWakeup>> {
+        if !steve_store::decision_repo::open_item_decisions(w, item_id)?.is_empty() {
+            return Ok(None);
+        }
         let Some(deferred) = WorkflowRuns(w).take_deferred_wakeup(item_id, cycle)? else {
             return Ok(None);
         };
@@ -3542,6 +3704,41 @@ impl Tx<'_> {
         )
         .increment(1);
         Ok(Some(deferred))
+    }
+
+    pub(crate) fn flush_deferred_wf_wakeup_if_unblocked(
+        &mut self,
+        item_id: &str,
+        reason: &'static str,
+    ) -> Result<()> {
+        let Some(parent) = self.db().item(item_id)? else {
+            return Ok(());
+        };
+        if parent.is_closed()
+            || parent.phase == crate::cycle::CLOSING
+            || parent.archived
+            || parent.is_paused()
+            || self.dependency_waiting(item_id)?
+            || !crate::lifecycle::deps_open(self.db(), item_id)?.is_empty()
+        {
+            return Ok(());
+        }
+        let deferred = self.db().store().write(|w| {
+            if !steve_store::decision_repo::open_item_decisions(w, &parent.id)?.is_empty() {
+                return Ok::<_, steve_store::StoreError>(None);
+            }
+            WorkflowRuns(w).take_deferred_wakeup(&parent.id, parent.cycle)
+        })?;
+        if let Some(deferred) = deferred {
+            metrics::counter!(
+                "steve_wf_parent_wakeup_total",
+                "outcome" => "flushed",
+                "reason" => reason
+            )
+            .increment(1);
+            self.deliver_wf_wakeup_now(&parent.id, &deferred.timeline_note, &deferred.prompt)?;
+        }
+        Ok(())
     }
 
     fn wake_parent_on_wf_completed(
@@ -3655,6 +3852,15 @@ impl Tx<'_> {
             .increment(1);
             return Ok(());
         }
+        self.deliver_wf_wakeup_now(parent_item_id, timeline_note, prompt)
+    }
+
+    fn deliver_wf_wakeup_now(
+        &mut self,
+        parent_item_id: &str,
+        timeline_note: &str,
+        prompt: &str,
+    ) -> Result<()> {
         self.db()
             .timeline_add(parent_item_id, "steve", "sys", timeline_note, None)?;
         let live = self
@@ -3756,6 +3962,83 @@ impl Tx<'_> {
 enum DispatchCallResult {
     Dispatched,
     Blocked,
+    Fault {
+        fault_code: &'static str,
+        detail: String,
+        retryable: bool,
+    },
+}
+
+/// Converts deterministic child-item placement or option errors into a `ScriptFault` workflow
+/// pause so an invalid `bot`/`team`/`project`/`node_tag` never wedges the run in `Running`;
+/// transient storage/IO failures remain `Err` so retry / consecutive-error escalation handles them.
+fn classify_dispatch_error(call: &WfCall, err: CoreError) -> Result<DispatchCallResult> {
+    let label = call
+        .title
+        .as_deref()
+        .or(call.phase.as_deref())
+        .unwrap_or("step");
+    match err {
+        CoreError::Placement(blocked) => {
+            let (fault_code, retryable) = match blocked.reason {
+                steve_types::PlacementRejection::Unauthorized => ("dispatch_invalid_bot", true),
+                steve_types::PlacementRejection::Bot => ("dispatch_bot_disabled", true),
+                steve_types::PlacementRejection::Tag => ("dispatch_invalid_node_tag", false),
+                steve_types::PlacementRejection::Project => ("dispatch_invalid_project", true),
+                steve_types::PlacementRejection::Excluded => ("dispatch_bot_excluded", true),
+                steve_types::PlacementRejection::OutsideTeam => ("dispatch_bot_outside_team", true),
+                steve_types::PlacementRejection::Offline => ("dispatch_bot_offline", true),
+                _ => ("dispatch_placement_failed", true),
+            };
+            let rejected: Vec<String> = blocked
+                .rejected
+                .iter()
+                .map(|r| match &r.bot {
+                    Some(b) => format!("{}:{}", b.as_str(), r.reason.as_str()),
+                    None => r.reason.as_str().to_owned(),
+                })
+                .collect();
+            Ok(DispatchCallResult::Fault {
+                fault_code,
+                detail: format!(
+                    "call_id={} ({label}) placement failed: reason={} rejected=[{}]",
+                    call.id,
+                    blocked.reason.as_str(),
+                    rejected.join(", ")
+                ),
+                retryable,
+            })
+        }
+        CoreError::Store(steve_store::StoreError::NotFound(what)) => {
+            Ok(DispatchCallResult::Fault {
+                fault_code: "dispatch_not_found",
+                detail: format!(
+                    "call_id={} ({label}) option reference not found: {what}",
+                    call.id
+                ),
+                retryable: true,
+            })
+        }
+        CoreError::Status(code, message) if (400..500).contains(&code) => {
+            Ok(DispatchCallResult::Fault {
+                fault_code: "dispatch_invalid_options",
+                detail: format!(
+                    "call_id={} ({label}) invalid options ({code}): {message}",
+                    call.id
+                ),
+                retryable: true,
+            })
+        }
+        CoreError::Store(
+            steve_store::StoreError::Conflict(msg) | steve_store::StoreError::Rejected(msg),
+        )
+        | CoreError::Msg(msg) => Ok(DispatchCallResult::Fault {
+            fault_code: "dispatch_invalid_options",
+            detail: format!("call_id={} ({label}) rejected: {msg}", call.id),
+            retryable: true,
+        }),
+        other => Err(other),
+    }
 }
 
 #[cfg(test)]
@@ -3855,5 +4138,69 @@ mod lock_tests {
             0,
             "lock table must be empty once holder and contender both drop"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_item_retry_checks_ownership_without_blocking_on_foreign_run_lock() {
+        use steve_store::workflow_runs::{NewWfCall, WorkflowRuns};
+
+        let kit = Kit::new();
+        let i1 = kit.item("run", "执行", None);
+        let i2 = kit.item("run", "执行", None);
+        let s2_id = kit.session(&i2, "idle");
+        let s2 = kit.db().store().sessions().get(&s2_id).unwrap().unwrap();
+        let (run_id, call_id) = kit
+            .db()
+            .store()
+            .write(|w| {
+                let mut repo = WorkflowRuns(w);
+                let run = repo.create_run(
+                    crate::repo::WS,
+                    &i1,
+                    1,
+                    1,
+                    "export default async function () { return 1; }",
+                    "sha-foreign",
+                    None,
+                )?;
+                let (call, _) = repo.ensure_call(&NewWfCall {
+                    run_id: &run.id,
+                    workspace_id: crate::repo::WS,
+                    identity_hash: "h-foreign-1",
+                    phase: Some("work"),
+                    title: Some("Foreign call"),
+                    prompt: "do work",
+                    options_canonical_json: "{}",
+                    schema_json: None,
+                    occurrence: 0,
+                    is_review: false,
+                    mutex_key: None,
+                })?;
+                Ok::<_, steve_store::StoreError>((run.id, call.id))
+            })
+            .unwrap();
+
+        let core = kit.core.clone();
+        let foreign_guard = core.acquire_workflow_run_lock(&run_id).await;
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            core.tool_workflow_run(
+                &s2,
+                serde_json::json!({ "action": "retry", "call_id": call_id }),
+            ),
+        )
+        .await
+        .expect("cross-item retry must check ownership before acquiring foreign run lock");
+        match res {
+            Err(crate::CoreError::Status(403, msg)) => {
+                assert!(
+                    msg.contains("wf_call_wrong_parent"),
+                    "unexpected msg: {msg}"
+                );
+            }
+            other => panic!("expected 403 wf_call_wrong_parent, got {other:?}"),
+        }
+        drop(foreign_guard);
+        assert_eq!(core.workflow_run_lock_count(), 0);
     }
 }

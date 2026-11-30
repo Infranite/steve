@@ -40,7 +40,8 @@ function buildState() {
     ["ST-40", itemView({ id: "ST-40", title: "补齐错误码枚举定义", state: { kind: "closed", outcome: "finished", by: "owner" }, bot_id: "dev", created: now - 7200_000, updated: now - 3600_000, goals: 1, detail_stamp: 1 })],
     ["ST-42", itemView({ id: "ST-42", title: "重构导出任务的异步队列与重试退避", state: { kind: "active" }, bot_id: "dev", deps: ["ST-40"], source: "script", parent: { item: "ST-WF" }, created: now - 3600_000, updated: now, goals: 2, detail_stamp: 2, has_branch: true })],
     ["ST-45", itemView({ id: "ST-45", title: "切换前端导出监控大盘数据源", state: { kind: "active" }, waits: ["prerequisite"], deps: ["ST-42"], bot_id: "qa", created: now - 1800_000, updated: now, goals: 1, detail_stamp: 1 })],
-    ["ST-WF", itemView({ id: "ST-WF", title: "并行编排导出模块改造与独立终审", state: { kind: "active" }, bot_id: "steve", created: now - 1800_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
+    ["ST-WF", itemView({ id: "ST-WF", title: "并行编排导出模块改造与独立终审", state: { kind: "active" }, waits: ["workflow"], bot_id: "steve", created: now - 1800_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
+    ["ST-WF-REJECTED", itemView({ id: "ST-WF-REJECTED", title: "复核未通过待调整", state: { kind: "active" }, bot_id: "steve", created: now - 3600_000, updated: now - 60_000, goals: 1, detail_stamp: 1 })],
     ["ST-WF-DONE", itemView({ id: "ST-WF-DONE", title: "已完成：并行调研与独立终审收口", state: { kind: "closed", outcome: "finished", by: "owner" }, bot_id: "steve", created: now - 5400_000, updated: now - 300_000, goals: 1, detail_stamp: 1 })],
     ["ST-DEC", itemView({ id: "ST-DEC", title: "确认数据库迁移停机窗口", state: { kind: "active" }, waits: ["decision"], bot_id: "dev", created: now - 1500_000, updated: now, goals: 1, detail_stamp: 1 })],
     ["ST-CLEAN", itemView({ id: "ST-CLEAN", title: "干净分支无差异验证", state: { kind: "active" }, bot_id: "dev", created: now - 1400_000, updated: now, goals: 1, detail_stamp: 1, has_branch: true })],
@@ -235,6 +236,35 @@ function buildState() {
     }),
   ]
 
+  const wfRejected = {
+    run: {
+      id: "wf_run_rej",
+      parent_item_id: "ST-WF-REJECTED",
+      parent_cycle: 1,
+      goal_version: 1,
+      status: "paused",
+      pause_reason: "review_gate_blocked",
+      active_script_version: 1,
+      run_revision: 2,
+      single_session_override: false,
+      cycle_attempts_used: 2,
+      cycle_attempts_limit: 8,
+      script_versions_used: 1,
+      script_versions_limit: 4,
+      review_gate: { status: "blocked", reason: { code: "not_approved" } },
+      created_at: now - 3600_000,
+      updated_at: now - 60_000,
+      calls: [
+        { id: "c_rej_w", phase: "work", title: "限流策略实现", prompt_preview: "实现令牌桶限流", occurrence: 1, is_review: false, status: "completed", result_preview: "核心逻辑已提交", created_at: now - 3600_000, updated_at: now - 1800_000 },
+        { id: "c_rej_r", phase: "review", title: "独立终审", prompt_preview: "复核限流实现", occurrence: 1, is_review: true, status: "completed", result_preview: "发现 2 处阻断问题：未校验空队列边界", review_approved: false, created_at: now - 1700_000, updated_at: now - 60_000 },
+      ],
+      attempts: [
+        { id: "att_r1", call_id: "c_rej_w", attempt_no: 1, child_item_id: "ST-42", bot_id: "dev", harness: "claude-code", model: "claude-opus-4-6", status: "succeeded", created_at: now - 3600_000, settled_at: now - 1800_000 },
+        { id: "att_r2", call_id: "c_rej_r", attempt_no: 1, child_item_id: "ST-40", bot_id: "qa", harness: "codex", model: "gpt-5.4", status: "succeeded", created_at: now - 1700_000, settled_at: now - 60_000 },
+      ],
+    },
+  }
+
   return {
     rev: 1,
     items,
@@ -244,6 +274,7 @@ function buildState() {
     gitReady,
     gitFileDiffs,
     wfActive,
+    wfRejected,
     wfCompleted,
     wfRequests: 0,
     gitRequests: [],
@@ -368,7 +399,7 @@ async function mountRoute(page, state, calls, theme = "light", { mockSse = false
         if (state.wfHold) await state.wfHold
       }
       return route.fulfill({
-        json: id === "ST-WF" ? state.wfActive : id === "ST-WF-DONE" ? state.wfCompleted : { run: null },
+        json: id === "ST-WF" ? state.wfActive : id === "ST-WF-REJECTED" ? state.wfRejected : id === "ST-WF-DONE" ? state.wfCompleted : { run: null },
       })
     }
 
@@ -772,9 +803,14 @@ try {
     assert.ok(b1After.top > 300, `B1: auto-opening workbench must preserve scrollTop (got ${b1After.top})`)
     assert.equal(b1After.draft, "B1 保留草稿验证", "B1: auto-opening workbench must preserve composer draft")
 
-    // Workflow subtasks visible directly on parent item page (who, progress/result, waiting, queued, title legibility, live child SSE, click-through + child back-link)
+    // Workflow subtasks visible directly on parent item page (waitingSubtasks headline, quiet UI, waiting, queued, title legibility, live child SSE, click-through + child back-link)
     const wfSubtasks = page.locator('[data-wf-subtasks="wf_run_1"]')
     await wfSubtasks.waitFor()
+    const stageText = await page.locator('[data-now]').innerText()
+    assert.ok(stageText.includes("等子任务完成"), `parent stage must show 等子任务完成 instead of idle, got: ${stageText}`)
+    assert.ok(!stageText.includes("没有在运行") && !stageText.includes("它停下了"), `parent stage must NOT say stopped/idle while subtasks run: ${stageText}`)
+    assert.equal(await page.locator('[data-wf-subtasks="wf_run_1"] .ui-pac__model').count(), 0, "subtask rows must hide permanent model names per Quiet UI rule 4")
+    assert.equal(await page.locator('[data-wf-review-gate]').count(), 1, "review gate must appear only once when workbench workflow tab is open")
     const wfSubtasksText = await wfSubtasks.innerText()
     assert.ok(wfSubtasksText.includes("开发 Bot"), "parent item subtasks must show worker bot name")
     assert.ok(wfSubtasksText.includes("复核 Bot"), "parent item subtasks must show reviewer/qa bot name")
@@ -790,9 +826,10 @@ try {
     assert.ok(waitText.includes("等待中"), `waiting row must display 等待中, got: ${waitText}`)
     assert.ok(!waitText.includes("执行中"), `waiting row must not display 执行中, got: ${waitText}`)
 
-    // Queued subtask shows 排队中 at most once (not duplicated)
+    // Queued subtask shows 排队中 at most once and omits redundant 待派发
     const queuedRowText = await page.locator('[data-wf-subtask="c_rev"]').innerText()
     assert.equal(queuedRowText.split("排队中").length - 1, 1, `queued row must not repeat 排队中 twice: ${queuedRowText}`)
+    assert.ok(!queuedRowText.includes("待派发"), `queued row must not repeat 待派发 beside 排队中: ${queuedRowText}`)
 
     // At 1440px with workbench open, long subtask titles stay readable (not clipped to ~5 chars)
     const implTitleBox = await page.locator('[data-wf-subtask="c_impl"] .ui-pac__name-text').boundingBox()
@@ -828,12 +865,24 @@ try {
     assert.ok(sseState.wfRequests > wfReqBefore, "child item SSE event must refetch /api/items/ST-WF/workflow")
     await childSsePage.close()
 
+    // Rejected review subtask shows 未通过 with rejected state (NOT 已完成), and uses attempt.bot_id ("复核 Bot")
+    await page.goto(`${base}/#/items/ST-WF-REJECTED`)
+    await page.locator('[data-wf-subtasks="wf_run_rej"]').waitFor()
+    const rejRow = page.locator('[data-wf-subtask="c_rej_r"]')
+    assert.equal(await rejRow.getAttribute("data-wf-subtask-state"), "rejected")
+    const rejRowText = await rejRow.innerText()
+    assert.ok(rejRowText.includes("未通过"), `rejected review must display 未通过: ${rejRowText}`)
+    assert.ok(!rejRowText.includes("已完成"), `rejected review must not display 已完成: ${rejRowText}`)
+    assert.ok(rejRowText.includes("复核 Bot"), `rejected review must display attempt reviewer bot name: ${rejRowText}`)
+    assert.ok(rejRowText.includes("发现 2 处阻断问题"), `rejected review must display summary: ${rejRowText}`)
+
     // Completed workflow stays visible on parent item page even when workbench stays collapsed
     await page.goto(`${base}/#/items/ST-WF-DONE`)
     await page.locator('[data-summary-rail]').waitFor()
     await page.locator('[data-wf-subtasks="wf_run_done"]').waitFor()
     const wfDoneText = await page.locator('[data-wf-subtasks="wf_run_done"]').innerText()
     assert.ok(wfDoneText.includes("已通过"), "completed review subtask must display approved badge")
+    assert.ok(wfDoneText.includes("复核 Bot"), "completed review subtask must display reviewer bot name even when child item bot differs")
     assert.ok(wfDoneText.includes("边界检查完备，允许合入"), "completed review subtask must display summary")
     await page.locator('[data-wf-run-result]').waitFor()
 

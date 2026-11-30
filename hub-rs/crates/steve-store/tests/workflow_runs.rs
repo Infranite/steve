@@ -5,9 +5,9 @@ mod common;
 
 use common::fresh;
 use steve_store::workflow_runs::{
-    DEFERRED_WF_WAKEUP_SCOPE, DeferredWfWakeup, NewWfAttempt, NewWfCall, ReviewGateFailure,
-    ReviewGateVerdict, WfAttemptStatus, WfCallStatus, WfChildOutcome, WfGitFingerprint,
-    WfPauseReason, WfRunStatus, WorkflowRuns,
+    DeferredWfWakeup, NewWfAttempt, NewWfCall, ReviewGateFailure, ReviewGateVerdict,
+    WfAttemptStatus, WfCallStatus, WfChildOutcome, WfGitFingerprint, WfPauseReason, WfRunStatus,
+    WorkflowRuns,
 };
 use steve_store::{NewBot, NewItem, StoreError, WS};
 
@@ -1012,13 +1012,22 @@ fn deferred_workflow_wakeup_round_trips_and_stays_out_of_workspace_settings() {
         })
         .unwrap();
 
-    // Never leaks into normal workspace settings map or wrong cycle.
+    // Never leaks into settings table or wrong cycle.
     let ws_settings = t.store.settings().all(WS).unwrap();
     assert!(
         !ws_settings.keys().any(|k| k.contains("ST-99")),
         "deferred wakeup leaked into workspace settings: {ws_settings:?}"
     );
-    assert!(!DEFERRED_WF_WAKEUP_SCOPE.is_empty());
+    let settings_rows = t
+        .store
+        .read(|r| WorkflowRuns(r).has_deferred_wakeup("ST-99", 1))
+        .unwrap();
+    assert!(settings_rows);
+    assert!(
+        !t.store
+            .read(|r| WorkflowRuns(r).has_deferred_wakeup("ST-99", 2))
+            .unwrap()
+    );
 
     assert_eq!(
         t.store
@@ -1031,11 +1040,30 @@ fn deferred_workflow_wakeup_round_trips_and_stays_out_of_workspace_settings() {
         .store
         .write(|w| WorkflowRuns(w).take_deferred_wakeup("ST-99", 1))
         .unwrap();
-    assert_eq!(taken, Some(payload2));
+    assert_eq!(taken, Some(payload2.clone()));
+    assert!(
+        !t.store
+            .read(|r| WorkflowRuns(r).has_deferred_wakeup("ST-99", 1))
+            .unwrap()
+    );
     assert_eq!(
         t.store
             .write(|w| WorkflowRuns(w).take_deferred_wakeup("ST-99", 1))
             .unwrap(),
         None
+    );
+
+    t.store
+        .write(|w| WorkflowRuns(w).stage_deferred_wakeup("ST-99", 1, &payload1))
+        .unwrap();
+    assert!(
+        t.store
+            .write(|w| WorkflowRuns(w).clear_deferred_wakeup("ST-99", 1))
+            .unwrap()
+    );
+    assert!(
+        !t.store
+            .write(|w| WorkflowRuns(w).clear_deferred_wakeup("ST-99", 1))
+            .unwrap()
     );
 }

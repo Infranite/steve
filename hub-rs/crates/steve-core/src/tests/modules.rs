@@ -260,6 +260,7 @@ fn protocol_teaches_workflow_run_to_normal_items_and_omits_it_for_wf_children() 
         "all(",
         "race(",
         "phase(",
+        "take IDs",
         "review: true",
         "{summary,branch,commit}",
         "`cancel`",

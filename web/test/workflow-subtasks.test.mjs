@@ -194,11 +194,12 @@ test("buildWorkflowSubtaskModels maps who, live/fallback progress, review outcom
   assert.equal(queued.status, "queued")
   assert.equal(queued.progress, 0)
   assert.equal(queued.childItemId, null)
-  assert.equal(queued.whoLabel, "待派发")
+  assert.equal(queued.whoLabel, "")
+  assert.equal(queued.approach, "ship")
   assert.equal(queued.noteText, "等待前面完成后打包")
 })
 
-test("buildWorkflowSubtaskModels marks waiting child and rejected review clearly", () => {
+test("buildWorkflowSubtaskModels marks waiting child, rejected review, and prioritizes attempt.bot_id over liveChild.botId", () => {
   const run = {
     id: "wf_run_2",
     parent_item_id: "ST-20",
@@ -233,6 +234,7 @@ test("buildWorkflowSubtaskModels marks waiting child and rejected review clearly
         is_review: true,
         status: "completed",
         review_approved: false,
+        result_preview: "发现 2 处阻断问题",
         created_at: 1500,
         updated_at: 2000,
       },
@@ -281,10 +283,16 @@ test("buildWorkflowSubtaskModels marks waiting child and rejected review clearly
     ],
   }
 
-  // Simulate wire live-item defaults (planDone: 0, planTotal: 0) alongside snapshot plan (1/2).
+  // Simulate wire live-item defaults (planDone: 0, planTotal: 0) alongside snapshot plan (1/2),
+  // plus mismatched liveChild.botId ("dev") on a review child whose attempt.bot_id is "reviewer".
   const models = buildWorkflowSubtaskModels(
     run,
-    (id) => (id === "ST-21" ? { st: "wait", planDone: 0, planTotal: 0 } : undefined),
+    (id) =>
+      id === "ST-21"
+        ? { st: "wait", planDone: 0, planTotal: 0 }
+        : id === "ST-22"
+          ? { st: "done", botId: "dev" }
+          : undefined,
     labels,
     3000,
   )
@@ -293,7 +301,10 @@ test("buildWorkflowSubtaskModels marks waiting child and rejected review clearly
   assert.equal(models[0].stepText, "计划 1/2")
   assert.equal(models[0].progress, 0.5)
   assert.equal(models[0].noteText, "计划 1/2")
-  assert.equal(models[1].noteText, "未通过")
+  assert.equal(models[1].status, "rejected")
+  assert.equal(models[1].progress, undefined)
+  assert.equal(models[1].whoLabel, "复核 Bot")
+  assert.equal(models[1].noteText, "发现 2 处阻断问题")
   assert.equal(models[1].reviewApproved, false)
   assert.equal(models[2].status, "running")
   assert.equal(models[2].progress, undefined)

@@ -759,7 +759,8 @@ async fn item_workflow_enriches_child_progress_results_and_isolates_workspaces()
         )
         .expect("add review child progress");
 
-    e.store
+    let c_rev_id = e
+        .store
         .write(|w| {
             lifecycle_write_in(
                 w,
@@ -887,14 +888,58 @@ async fn item_workflow_enriches_child_progress_results_and_isolates_workspaces()
                 error_message: None,
             })?;
 
-            repo.complete_run(
-                &run.id,
-                r#"{"summary":"Parallel implementation and review finished"}"#,
-                Some(&c_rev.id),
-            )?;
-            Ok::<_, steve_store::StoreError>(())
+            Ok::<_, steve_store::StoreError>(c_rev.id)
         })
         .expect("seed enriched workflow");
+
+    // While workflow run is Running, parent ItemView projects ItemWait::Workflow.
+    let (v_status, _, v_body) = send_req(
+        &e.app,
+        Some(&e.cookie),
+        "GET",
+        &format!("/api/views?kind=item&ids={parent_id}"),
+    )
+    .await;
+    assert_eq!(v_status, 200, "{v_body}");
+    let v_json: Value = serde_json::from_str(&v_body).expect("parse item views while running");
+    let waits_running = v_json["views"][0]["waits"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected waits array while running: {v_json}"));
+    assert!(
+        waits_running.iter().any(|w| w == "workflow"),
+        "expected ItemWait::Workflow while run is running: {v_json}"
+    );
+
+    e.store
+        .write(|w| {
+            let run = WorkflowRuns(w)
+                .latest_run_for_cycle(&parent_id, 1)?
+                .unwrap();
+            WorkflowRuns(w).complete_run(
+                &run.id,
+                r#"{"summary":"Parallel implementation and review finished"}"#,
+                Some(&c_rev_id),
+            )
+        })
+        .expect("complete workflow run");
+
+    let (v2_status, _, v2_body) = send_req(
+        &e.app,
+        Some(&e.cookie),
+        "GET",
+        &format!("/api/views?kind=item&ids={parent_id}"),
+    )
+    .await;
+    assert_eq!(v2_status, 200, "{v2_body}");
+    let v2_json: Value = serde_json::from_str(&v2_body).expect("parse item views after complete");
+    let has_wf_wait_done = v2_json["views"][0]
+        .get("waits")
+        .and_then(|v| v.as_array())
+        .is_some_and(|waits| waits.iter().any(|w| w == "workflow"));
+    assert!(
+        !has_wf_wait_done,
+        "ItemWait::Workflow must clear once run completes: {v2_json}"
+    );
 
     let tx_before = e.store.write_tx_count();
     let (status, _, body) = send_req(

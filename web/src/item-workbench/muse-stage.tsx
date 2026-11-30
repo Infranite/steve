@@ -26,6 +26,7 @@ function stateToHeroCue(kind: ItemState["kind"]): HeroCue {
   switch (kind) {
     case "working":
     case "dispatching":
+    case "waitingSubtasks":
     case "closing":
       return "think"
     case "asking":
@@ -56,6 +57,7 @@ export function MuseItemStage({
   selectedSessionId,
   onSelectSession,
   onEnterSession,
+  workflowProgress,
   hoverDone,
   phone,
 }: {
@@ -64,6 +66,7 @@ export function MuseItemStage({
   selectedSessionId: string | null
   onSelectSession: (sid: string) => void
   onEnterSession: (sid: string) => void
+  workflowProgress?: string
   hoverDone: boolean
   phone: boolean
 }) {
@@ -113,7 +116,7 @@ export function MuseItemStage({
 
   const triggerPoke = () => {
     const msg =
-      state.kind === "working" || state.kind === "dispatching"
+      state.kind === "working" || state.kind === "dispatching" || state.kind === "waitingSubtasks"
         ? t("views:item.muse.pokeRunning")
         : state.kind === "asking" || state.kind === "proposed"
           ? t("views:item.muse.pokeWaiting")
@@ -160,6 +163,11 @@ export function MuseItemStage({
             <h2 className={cn("type-headline", STATE_INK[state.tone])} data-state-title>
               {t(`views:itemState.${state.kind}`)}
             </h2>
+            {state.kind === "waitingSubtasks" && workflowProgress && (
+              <span className="type-footnote tabular-nums text-muted-foreground" data-state-workflow-progress>
+                · {workflowProgress}
+              </span>
+            )}
             {sublabel && (
               <span className="type-footnote text-muted-foreground" data-state-sublabel={sublabel}>
                 {t(`views:itemState.${sublabel}`)}

@@ -192,15 +192,17 @@ fn turn_stall_stop_reason_is_not_attributed_to_user_in_stall_watch_or_diagnostic
 
 #[test]
 fn parent_waiting_on_running_workflow_is_not_stalled() {
-    use steve_store::workflow_runs::WorkflowRuns;
+    use steve_store::workflow_runs::{NewWfAttempt, NewWfCall, WfAttemptStatus, WorkflowRuns};
 
     let k = Kit::with(|c| c.takeover_continues = 2);
     let i = k.item("run", "执行", None);
     let s = k.session(&i, "idle");
+    let child = k.item("run", "执行", None);
     k.db()
         .store()
         .write(|w| {
-            WorkflowRuns(w).create_run(
+            let mut repo = WorkflowRuns(w);
+            let run = repo.create_run(
                 crate::repo::WS,
                 &i,
                 1,
@@ -208,20 +210,57 @@ fn parent_waiting_on_running_workflow_is_not_stalled() {
                 "export default async function () { return 1; }",
                 "sha-running",
                 Some(&s),
-            )
+            )?;
+            let (call, _) = repo.ensure_call(&NewWfCall {
+                run_id: &run.id,
+                workspace_id: crate::repo::WS,
+                identity_hash: "h-running-1",
+                phase: Some("work"),
+                title: Some("Active child"),
+                prompt: "do work",
+                options_canonical_json: "{}",
+                schema_json: None,
+                occurrence: 0,
+                is_review: false,
+                mutex_key: None,
+            })?;
+            repo.create_attempt(&NewWfAttempt {
+                call_id: &call.id,
+                run_id: &run.id,
+                parent_item_id: &i,
+                parent_cycle: 1,
+                attempt_no: 1,
+                child_item_id: Some(&child),
+                bot_id: Some("dev"),
+                placement_id: None,
+                harness: None,
+                model: None,
+                status: WfAttemptStatus::Dispatched,
+                dispatched_at_revision: 1,
+                error_code: None,
+                error_message: None,
+            })?;
+            Ok::<_, steve_store::StoreError>(())
         })
         .unwrap();
 
-    // Parent ends turn cleanly after submitting workflow (no delivery yet).
+    // Parent ends turn cleanly while the workflow has a live child attempt (no delivery yet).
     k.rt.prompt(&s, "拆分子任务", "me", &[]).unwrap();
     let prompts_before = k.rt.prompts_of(&s).len();
     k.rt.end_turn(&k.core, &s, "end_turn", None);
 
-    // Past STALL_AFTER_MS: turn_has_wait must be true, check_stalls must return empty,
-    // and neither takeover continues nor a stall fail card may fire.
+    // Past STALL_AFTER_MS and even +7 days: active child keeps turn_has_wait true.
     let item = k.db().item(&i).unwrap().unwrap();
     assert!(k.core.tx().turn_has_wait(&item, false).unwrap());
     assert!(k.core.tx().check_stalls(later()).unwrap().is_empty());
+    let seven_days_later = now() + 7 * 24 * 60 * 60 * 1_000;
+    assert!(
+        k.core
+            .tx()
+            .check_stalls(seven_days_later)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(k.rt.prompts_of(&s).len(), prompts_before);
     assert!(stall_cards(&k, &i).is_empty());
 }
@@ -269,26 +308,7 @@ fn parent_waiting_on_paused_workflow_with_open_card_or_no_executor_is_not_stalle
         })
         .unwrap();
 
-    // 2. Paused with OwnerPaused -> waiting on owner, not stalled.
-    let i_owner = k.item("run", "执行", None);
-    let s_owner = k.session(&i_owner, "idle");
-    k.db()
-        .store()
-        .write(|w| {
-            let run = WorkflowRuns(w).create_run(
-                crate::repo::WS,
-                &i_owner,
-                1,
-                1,
-                "export default async function () { return 1; }",
-                "sha-owner",
-                Some(&s_owner),
-            )?;
-            WorkflowRuns(w).pause_run(&run.id, WfPauseReason::OwnerPaused)
-        })
-        .unwrap();
-
-    // 3. Paused with PlacementBlocked + open workspace NO_EXECUTOR card -> waiting on owner, not stalled.
+    // 2. Paused with PlacementBlocked + open workspace NO_EXECUTOR card -> waiting on owner, not stalled.
     let i_place = k.item("run", "执行", None);
     let s_place = k.session(&i_place, "idle");
     k.db()
@@ -323,7 +343,7 @@ fn parent_waiting_on_paused_workflow_with_open_card_or_no_executor_is_not_stalle
         })
         .unwrap();
 
-    for id in [&i_card, &i_owner, &i_place] {
+    for id in [&i_card, &i_place] {
         let item = k.db().item(id).unwrap().unwrap();
         assert!(
             k.core.tx().turn_has_wait(&item, false).unwrap(),
@@ -364,6 +384,25 @@ fn parent_with_coordinator_paused_completed_or_override_workflow_stalls() {
     use steve_store::workflow_runs::{WfPauseReason, WorkflowRuns};
 
     let k = Kit::new();
+
+    // OwnerPaused without an open decision card does not suppress stall watch.
+    let i_owner = k.item("run", "执行", None);
+    k.session(&i_owner, "idle");
+    k.db()
+        .store()
+        .write(|w| {
+            let run = WorkflowRuns(w).create_run(
+                crate::repo::WS,
+                &i_owner,
+                1,
+                1,
+                "export default async function () { return 1; }",
+                "sha-owner",
+                None,
+            )?;
+            WorkflowRuns(w).pause_run(&run.id, WfPauseReason::OwnerPaused)
+        })
+        .unwrap();
 
     // CoordinatorPaused with no open owner decision -> parent is supposed to act, so it stalls.
     let i_coord = k.item("run", "执行", None);
@@ -422,7 +461,7 @@ fn parent_with_coordinator_paused_completed_or_override_workflow_stalls() {
         })
         .unwrap();
 
-    for id in [&i_coord, &i_done, &i_override] {
+    for id in [&i_coord, &i_owner, &i_done, &i_override] {
         let item = k.db().item(id).unwrap().unwrap();
         assert!(
             !k.core.tx().turn_has_wait(&item, false).unwrap(),
@@ -430,10 +469,177 @@ fn parent_with_coordinator_paused_completed_or_override_workflow_stalls() {
         );
     }
     let stalled = k.core.tx().check_stalls(later()).unwrap();
-    for id in [&i_coord, &i_done, &i_override] {
+    for id in [&i_coord, &i_owner, &i_done, &i_override] {
         assert!(
             stalled.contains(id),
             "expected {id} to stall, got {stalled:?}"
         );
     }
+}
+
+#[test]
+fn parent_with_wedged_running_workflow_and_no_active_children_stalls() {
+    use steve_store::workflow_runs::WorkflowRuns;
+
+    let k = Kit::with(|c| c.takeover_continues = 2);
+    let i = k.item("run", "执行", None);
+    let s = k.session(&i, "idle");
+    k.db()
+        .store()
+        .write(|w| {
+            WorkflowRuns(w).create_run(
+                crate::repo::WS,
+                &i,
+                1,
+                1,
+                "export default async function () { return 1; }",
+                "sha-wedged",
+                Some(&s),
+            )
+        })
+        .unwrap();
+
+    // Parent ends turn cleanly, but workflow has 0 active attempts (wedged in `Running`).
+    k.rt.prompt(&s, "拆分子任务", "me", &[]).unwrap();
+    let prompts_before = k.rt.prompts_of(&s).len();
+    k.rt.end_turn(&k.core, &s, "end_turn", None);
+
+    // After STALL_AFTER_MS (120s > 60s grace), check_stalls(later()) must catch it.
+    assert!(
+        k.core.tx().check_stalls(later()).unwrap().is_empty(),
+        "takeover_continues=2 takes over on first stall pass"
+    );
+    assert!(
+        k.rt.prompts_of(&s).len() > prompts_before,
+        "wedged Running workflow with 0 active attempts must trigger stall takeover past STALL_AFTER_MS"
+    );
+}
+
+#[test]
+fn parent_with_running_workflow_waiting_on_active_mutex_is_not_stalled() {
+    use steve_store::workflow_runs::{NewWfAttempt, NewWfCall, WfAttemptStatus, WorkflowRuns};
+
+    let k = Kit::with(|c| c.takeover_continues = 2);
+    let i_holder = k.item("run", "执行", None);
+    let i_holder_child = k.item("run", "执行", None);
+    let i_waiter = k.item("run", "执行", None);
+    let s_waiter = k.session(&i_waiter, "idle");
+
+    k.db()
+        .store()
+        .write(|w| {
+            let mut repo = WorkflowRuns(w);
+            let run_holder = repo.create_run(
+                crate::repo::WS,
+                &i_holder,
+                1,
+                1,
+                "export default async function () { return 1; }",
+                "sha-holder",
+                None,
+            )?;
+            let (call_holder, _) = repo.ensure_call(&NewWfCall {
+                run_id: &run_holder.id,
+                workspace_id: crate::repo::WS,
+                identity_hash: "h-mutex-holder",
+                phase: Some("work"),
+                title: Some("Holder"),
+                prompt: "hold mutex",
+                options_canonical_json: r#"{"mutex_key":"repo:main"}"#,
+                schema_json: None,
+                occurrence: 0,
+                is_review: false,
+                mutex_key: Some("repo:main"),
+            })?;
+            repo.create_attempt(&NewWfAttempt {
+                call_id: &call_holder.id,
+                run_id: &run_holder.id,
+                parent_item_id: &i_holder,
+                parent_cycle: 1,
+                attempt_no: 1,
+                child_item_id: Some(&i_holder_child),
+                bot_id: Some("dev"),
+                placement_id: None,
+                harness: None,
+                model: None,
+                status: WfAttemptStatus::Dispatched,
+                dispatched_at_revision: 1,
+                error_code: None,
+                error_message: None,
+            })?;
+
+            let run_waiter = repo.create_run(
+                crate::repo::WS,
+                &i_waiter,
+                1,
+                1,
+                "export default async function () { return 1; }",
+                "sha-waiter",
+                Some(&s_waiter),
+            )?;
+            repo.ensure_call(&NewWfCall {
+                run_id: &run_waiter.id,
+                workspace_id: crate::repo::WS,
+                identity_hash: "h-mutex-waiter",
+                phase: Some("work"),
+                title: Some("Waiter"),
+                prompt: "wait mutex",
+                options_canonical_json: r#"{"mutex_key":"repo:main"}"#,
+                schema_json: None,
+                occurrence: 0,
+                is_review: false,
+                mutex_key: Some("repo:main"),
+            })?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    k.rt.prompt(&s_waiter, "拆分子任务", "me", &[]).unwrap();
+    let prompts_before = k.rt.prompts_of(&s_waiter).len();
+    k.rt.end_turn(&k.core, &s_waiter, "end_turn", None);
+
+    let item_waiter = k.db().item(&i_waiter).unwrap().unwrap();
+    assert!(k.core.tx().turn_has_wait(&item_waiter, false).unwrap());
+    assert!(k.core.tx().check_stalls(later()).unwrap().is_empty());
+    assert_eq!(k.rt.prompts_of(&s_waiter).len(), prompts_before);
+    assert!(stall_cards(&k, &i_waiter).is_empty());
+}
+
+#[test]
+fn parent_with_fresh_running_workflow_within_grace_is_not_stalled_until_grace_expires() {
+    use steve_store::workflow_runs::WorkflowRuns;
+
+    let k = Kit::new();
+    let i = k.item("run", "执行", None);
+    let s = k.session(&i, "idle");
+    let run = k
+        .db()
+        .store()
+        .write(|w| {
+            WorkflowRuns(w).create_run(
+                crate::repo::WS,
+                &i,
+                1,
+                1,
+                "export default async function () { return 1; }",
+                "sha-grace",
+                Some(&s),
+            )
+        })
+        .unwrap();
+
+    let item = k.db().item(&i).unwrap().unwrap();
+    let within_grace =
+        run.updated_at + crate::workflow_run::WF_RUNNING_NO_ACTIVE_ATTEMPT_GRACE_MS - 1_000;
+    assert!(
+        k.core
+            .tx()
+            .turn_has_wait_at(&item, false, within_grace)
+            .unwrap(),
+        "fresh Running run within inter-step grace must wait"
+    );
+    assert!(
+        !k.core.tx().turn_has_wait_at(&item, false, later()).unwrap(),
+        "Running run with 0 active attempts past grace must not suppress stall watch"
+    );
 }

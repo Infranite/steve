@@ -106,6 +106,16 @@ const ALL_STATE_CASES = [
     sublabel: "waitingAgent",
   },
   {
+    kind: "waitingSubtasks",
+    input: { st: "run", waitingSubtasks: true },
+    running: false,
+    tone: "run",
+    move: "agents",
+    display: "run",
+    closed: false,
+    sublabel: null,
+  },
+  {
     kind: "closing",
     input: { st: "run", phase: "closing" },
     running: false,
@@ -131,6 +141,9 @@ test("a card for you comes before anything running; running comes before paused 
   assert.equal(itemState({ st: "run", waits: [{ q: "批准吗？" }] }, true).kind, "asking")
   assert.equal(itemState({ st: "run", progress: "写代码" }, true).kind, "working")
   assert.equal(itemState({ st: "run", q: [{}] }, false).kind, "queued")
+  assert.equal(itemState({ st: "run", waitingSubtasks: true, progress: "旧进展" }, false).kind, "waitingSubtasks")
+  assert.equal(itemState({ st: "run", q: [{}], waitingSubtasks: true }, false).kind, "queued")
+  assert.equal(itemState({ st: "run", waitingSubtasks: true }, true).kind, "working")
   assert.equal(itemDisplayStatusOf(itemState({ st: "run", waits: [{ q: "批准吗？" }] }, true)), "wait")
 })
 
@@ -155,7 +168,7 @@ test("an unassigned item awaiting async Steve bot dispatch shows as dispatching 
   assert.equal(itemDisplayStatusOf(s), "run")
 })
 
-test("all 12 StateKinds derive accurate state, closed check, and non-misleading sublabels", () => {
+test("all 13 StateKinds derive accurate state, closed check, and non-misleading sublabels", () => {
   for (const c of ALL_STATE_CASES) {
     const s = itemState(c.input, c.running)
     assert.equal(s.kind, c.kind, `${c.kind}: kind`)
@@ -167,7 +180,7 @@ test("all 12 StateKinds derive accurate state, closed check, and non-misleading 
   }
 })
 
-test("itemState locales define all 12 headlines, accurate sublabels, and drop misleading agent wording", () => {
+test("itemState locales define all 13 headlines, accurate sublabels, and drop misleading agent wording", () => {
   for (const c of ALL_STATE_CASES) {
     assert.equal(typeof zhViews.itemState[c.kind], "string", `zh-CN missing headline for ${c.kind}`)
     assert.ok(zhViews.itemState[c.kind].trim().length > 0, `zh-CN empty headline for ${c.kind}`)

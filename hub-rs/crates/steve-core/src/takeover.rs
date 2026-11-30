@@ -48,6 +48,16 @@ impl Tx<'_> {
         sid: &str,
         stop: Stop,
     ) -> Result<Option<String>> {
+        self.takeover_at(item_id, sid, stop, crate::util::now())
+    }
+
+    pub(crate) fn takeover_at(
+        &mut self,
+        item_id: &str,
+        sid: &str,
+        stop: Stop,
+        at: i64,
+    ) -> Result<Option<String>> {
         let i = self.item(item_id)?;
         /* A turn that answered what you asked from the conversation ended on purpose, so it stays
          * with you without spending a continue. Anything else without steve_deliver or steve_ask
@@ -62,7 +72,7 @@ impl Tx<'_> {
             return Ok(Some(stop.why().into()));
         }
         let why = stop.why().to_string();
-        self.takeover_continue(&i, sid, &why, &continue_text(&stop, &i))
+        self.takeover_continue_at(&i, sid, &why, &continue_text(&stop, &i), at)
     }
 
     /// The agent's turn failed in the harness: it is continued once more (within the same limit as a
@@ -184,6 +194,17 @@ impl Tx<'_> {
         why: &str,
         text: &str,
     ) -> Result<Option<String>> {
+        self.takeover_continue_at(i, sid, why, text, crate::util::now())
+    }
+
+    fn takeover_continue_at(
+        &mut self,
+        i: &Item,
+        sid: &str,
+        why: &str,
+        text: &str,
+        at: i64,
+    ) -> Result<Option<String>> {
         let Some(s) = self.db().session(sid)?.filter(|s| s.status != "ended") else {
             self.diagnostic_item(
                 i,
@@ -208,7 +229,7 @@ impl Tx<'_> {
         }
         /* looked at again right before a continue is spent: the stop may be old news (a probe
          * that came back late, a unit that started meanwhile), and a waiting item is not continued */
-        if self.turn_has_wait(&self.item(&i.id)?, false)? {
+        if self.turn_has_wait_at(&self.item(&i.id)?, false, at)? {
             self.diagnostic_session(
                 &s.id,
                 None,

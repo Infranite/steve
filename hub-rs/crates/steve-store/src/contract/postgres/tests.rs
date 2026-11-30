@@ -657,7 +657,31 @@ fn workflow_ledger_round_trip(f: &mut Fixture) -> Result<()> {
             }
         );
         Ok(())
-    })
+    })?;
+
+    // Verify dedicated wf_deferred_wakeups table round-trip & clear on PG.
+    let wakeup = crate::workflow_runs::DeferredWfWakeup {
+        timeline_note: "脚本工作流已完成".into(),
+        prompt: "workflow completed".into(),
+    };
+    f.write(|w| WorkflowRuns(w).stage_deferred_wakeup("item-pg-parent", 1, &wakeup))?;
+    f.read(|r| {
+        assert!(WorkflowRuns(r).has_deferred_wakeup("item-pg-parent", 1)?);
+        assert!(!WorkflowRuns(r).has_deferred_wakeup("item-pg-parent", 2)?);
+        Ok(())
+    })?;
+    assert_eq!(
+        f.write(|w| WorkflowRuns(w).take_deferred_wakeup("item-pg-parent", 1))?,
+        Some(wakeup.clone())
+    );
+    f.read(|r| {
+        assert!(!WorkflowRuns(r).has_deferred_wakeup("item-pg-parent", 1)?);
+        Ok(())
+    })?;
+    f.write(|w| WorkflowRuns(w).stage_deferred_wakeup("item-pg-parent", 1, &wakeup))?;
+    assert!(f.write(|w| WorkflowRuns(w).clear_deferred_wakeup("item-pg-parent", 1))?);
+    assert!(!f.write(|w| WorkflowRuns(w).clear_deferred_wakeup("item-pg-parent", 1))?);
+    Ok(())
 }
 
 #[test]

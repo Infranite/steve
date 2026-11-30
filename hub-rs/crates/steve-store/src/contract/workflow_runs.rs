@@ -432,20 +432,11 @@ pub struct FinalizedAttempt {
     pub status: WfAttemptStatus,
 }
 
-/// Reserved `settings.workspace_id` holding deferred parent wake-up payloads while the parent
-/// item waits on an open owner decision (`steve_ask` / `approve`), keeping user timelines and
-/// `item_marks` statistics free of internal wake-up queueing artifacts.
-pub const DEFERRED_WF_WAKEUP_SCOPE: &str = "_wf_wakeup";
-
-/// Workflow wake-up payload deferred until an open owner decision on the parent item settles.
+/// Workflow wake-up payload deferred until all open owner decisions on the parent item settle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeferredWfWakeup {
     pub timeline_note: String,
     pub prompt: String,
-}
-
-fn deferred_wakeup_key(parent_item_id: &str, parent_cycle: i64) -> String {
-    format!("{parent_item_id}:{parent_cycle}")
 }
 
 const RUN_COLS: [&str; 15] = [
@@ -1202,6 +1193,22 @@ impl<C: Read> WorkflowRuns<'_, C> {
                 reason: ReviewGateFailure::MissingReview,
             })
         }
+    }
+
+    /// Returns true if `(parent_item_id, parent_cycle)` has a pending deferred parent wake-up.
+    pub fn has_deferred_wakeup(&mut self, parent_item_id: &str, parent_cycle: i64) -> Result<bool> {
+        let count: i64 = self
+            .0
+            .one(
+                Query::select()
+                    .expr(Func::count(Expr::col("parent_item_id")))
+                    .from("wf_deferred_wakeups")
+                    .and_where(Expr::col("parent_item_id").eq(parent_item_id))
+                    .and_where(Expr::col("parent_cycle").eq(parent_cycle)),
+                |r| r.get(0),
+            )?
+            .unwrap_or(0);
+        Ok(count > 0)
     }
 }
 
@@ -2285,30 +2292,35 @@ impl WorkflowRuns<'_, W<'_>> {
         Ok(ids)
     }
 
-    /// Persists or replaces a deferred parent wake-up payload while the parent has an open owner
-    /// decision (`steve_ask` / `approve`), stored under reserved scope [`DEFERRED_WF_WAKEUP_SCOPE`].
+    /// Persists or replaces a deferred parent wake-up payload in `wf_deferred_wakeups` while the
+    /// parent item has open owner decisions waiting to settle.
     pub fn stage_deferred_wakeup(
         &mut self,
         parent_item_id: &str,
         parent_cycle: i64,
         wakeup: &DeferredWfWakeup,
     ) -> Result<()> {
-        let key = deferred_wakeup_key(parent_item_id, parent_cycle);
-        let encoded = serde_json::to_string(wakeup)?;
         let ts = now();
         self.0.exec(
             Query::insert()
-                .into_table("settings")
-                .columns(["workspace_id", "key", "value", "updated"])
+                .into_table("wf_deferred_wakeups")
+                .columns([
+                    "parent_item_id",
+                    "parent_cycle",
+                    "timeline_note",
+                    "prompt",
+                    "updated_at",
+                ])
                 .values_panic([
-                    DEFERRED_WF_WAKEUP_SCOPE.into(),
-                    key.into(),
-                    encoded.into(),
+                    parent_item_id.into(),
+                    parent_cycle.into(),
+                    wakeup.timeline_note.as_str().into(),
+                    wakeup.prompt.as_str().into(),
                     ts.into(),
                 ])
                 .on_conflict(
-                    OnConflict::columns(["workspace_id", "key"])
-                        .update_columns(["value", "updated"])
+                    OnConflict::columns(["parent_item_id", "parent_cycle"])
+                        .update_columns(["timeline_note", "prompt", "updated_at"])
                         .to_owned(),
                 ),
         )?;
@@ -2322,25 +2334,36 @@ impl WorkflowRuns<'_, W<'_>> {
         parent_item_id: &str,
         parent_cycle: i64,
     ) -> Result<Option<DeferredWfWakeup>> {
-        let key = deferred_wakeup_key(parent_item_id, parent_cycle);
-        let raw: Option<String> = self.0.one(
+        let row: Option<(String, String)> = self.0.one(
             Query::select()
-                .column("value")
-                .from("settings")
-                .and_where(Expr::col("workspace_id").eq(DEFERRED_WF_WAKEUP_SCOPE))
-                .and_where(Expr::col("key").eq(key.as_str())),
-            |r| r.get(0),
+                .columns(["timeline_note", "prompt"])
+                .from("wf_deferred_wakeups")
+                .and_where(Expr::col("parent_item_id").eq(parent_item_id))
+                .and_where(Expr::col("parent_cycle").eq(parent_cycle)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let Some(raw) = raw else {
+        let Some((timeline_note, prompt)) = row else {
             return Ok(None);
         };
-        self.0.exec(
+        self.clear_deferred_wakeup(parent_item_id, parent_cycle)?;
+        Ok(Some(DeferredWfWakeup {
+            timeline_note,
+            prompt,
+        }))
+    }
+
+    /// Deletes any deferred workflow wake-up stored for `(parent_item_id, parent_cycle)`.
+    pub fn clear_deferred_wakeup(
+        &mut self,
+        parent_item_id: &str,
+        parent_cycle: i64,
+    ) -> Result<bool> {
+        let deleted = self.0.exec(
             Query::delete()
-                .from_table("settings")
-                .and_where(Expr::col("workspace_id").eq(DEFERRED_WF_WAKEUP_SCOPE))
-                .and_where(Expr::col("key").eq(key.as_str())),
+                .from_table("wf_deferred_wakeups")
+                .and_where(Expr::col("parent_item_id").eq(parent_item_id))
+                .and_where(Expr::col("parent_cycle").eq(parent_cycle)),
         )?;
-        let wakeup: DeferredWfWakeup = serde_json::from_str(&raw)?;
-        Ok(Some(wakeup))
+        Ok(deleted > 0)
     }
 }

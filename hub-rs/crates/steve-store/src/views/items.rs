@@ -41,6 +41,7 @@ fn select() -> SelectStatement {
         .expr(Expr::cust("EXISTS (SELECT 1 FROM item_dependency_waits w WHERE w.item_id=items.id AND w.cycle=items.cycle AND w.state='waiting') OR EXISTS (SELECT 1 FROM item_deps d LEFT JOIN items p ON p.id=d.dep_id WHERE d.item_id=items.id AND (p.phase IS NOT 'closed' OR p.outcome IS NOT 'completed'))"))
         .expr(Expr::cust("(SELECT json_object('wait_owner',w.wait_owner,'wait_started_at',w.wait_started_at,'wait_deadline',w.wait_deadline,'wait_on_timeout',w.wait_on_timeout) FROM item_dependency_waits w WHERE w.item_id=items.id AND w.cycle=items.cycle AND w.state='waiting' LIMIT 1)"))
         .expr(Expr::cust("EXISTS (SELECT 1 FROM item_dispatch_jobs d WHERE d.item_id=items.id)"))
+        .expr(Expr::cust("EXISTS (SELECT 1 FROM wf_runs r WHERE r.parent_item_id=items.id AND r.parent_cycle=items.cycle AND r.status='running' AND r.single_session_override=0)"))
         .and_where(Expr::col(Alias::new("kind")).eq("task"));
     q
 }
@@ -187,6 +188,9 @@ fn row(r: &Row<'_>) -> Result<ItemView> {
         }
         if bot_id.is_none() && r.get::<bool>(36)? {
             waits.push(ItemWait::Dispatching);
+        }
+        if r.get::<bool>(37)? {
+            waits.push(ItemWait::Workflow);
         }
     }
     let prerequisite_wait = if !matches!(state, ItemState::Closed { .. }) {

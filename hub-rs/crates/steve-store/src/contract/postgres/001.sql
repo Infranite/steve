@@ -384,3 +384,12 @@ CREATE TABLE wf_version_calls (
 );
 
 CREATE INDEX wf_version_calls_call ON wf_version_calls(call_id);
+
+CREATE TABLE wf_deferred_wakeups (
+    parent_item_id TEXT NOT NULL,
+    parent_cycle BIGINT NOT NULL,
+    timeline_note TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    PRIMARY KEY (parent_item_id, parent_cycle)
+);

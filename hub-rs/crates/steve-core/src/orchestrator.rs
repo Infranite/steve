@@ -1501,7 +1501,7 @@ impl Tx<'_> {
             lines.extend([
                 "- steve_workflow_run: split multi-part items into tracked child items instead of one session.",
                 "  When to split: parallel modules/topics or stages (research -> work -> review). When NOT: small single-step edits, same-file coupled changes, Q&A, or quick local lookups.",
-                "  API (QuickJS ES module `export default async function ()`): `agent(prompt, options?)` (`options`: `{title,bot,specialties,tags,team,node,node_tag,project,review,schema,mutex_key,phase}`); pass thunks `() => agent(...)` to `all([...])` / `race([...])`; `phase(name, fn)`, `state`, `log(msg)`.",
+                "  API (QuickJS ES module `export default async function ()`): `agent(prompt, options?)` (`options`: `{title,bot,specialties,tags,team,node,node_tag,project,review,schema,mutex_key,phase}` — `bot`, `team`, `project`, and `node` take IDs, not display names; omit `bot` unless verified); pass thunks `() => agent(...)` to `all([...])` / `race([...])`; `phase(name, fn)`, `state`, `log(msg)`.",
                 "  Review & lifecycle: after work calls settle, await one `{ review: true }` call (omitting `bot` excludes parent and worker Bots; must return `{approved,summary}`). On `submit` -> `running`, end your turn (Steve wakes you on completion); `cancel` keeps `steve_deliver` blocked until a new script completes or the owner grants single-session. Inspect/steer: `get|pause|resume|cancel|retry`.",
                 "  Minimal example:\n  export default async function () {\n    const [a, b] = await phase(\"work\", () => all([\n      () => agent(\"Complete part A and deliver JSON {summary,branch,commit}\", { title: \"Part A\" }),\n      () => agent(\"Complete part B and deliver JSON {summary,branch,commit}\", { title: \"Part B\" }),\n    ]));\n    const rev = await phase(\"review\", () => agent(`Review branches/commits and outputs: ${JSON.stringify({ a, b })}`, { title: \"Independent review\", review: true }));\n    return { summary: \"Integrated parts A & B\", a, b, approved: rev.approved };\n  }",
             ].map(String::from));
@@ -3893,7 +3893,7 @@ impl Tx<'_> {
             );
             return Ok(());
         }
-        if !is_cancelled_or_stalled && self.wf_run_parent_waiting(&item)? {
+        if !is_cancelled_or_stalled && self.wf_run_parent_waiting(&item, crate::util::now())? {
             self.diagnostic_session(
                 &session.id,
                 t.attempt.as_deref(),
@@ -4549,6 +4549,9 @@ impl Tx<'_> {
                 effective_prompt,
             ))
         })?;
+        if expired && let Some(item) = item {
+            self.flush_deferred_wf_wakeup_if_unblocked(item, "deferred_decision_expired")?;
+        }
         if expired && delegated.is_some() {
             return Err(CoreError::Status(
                 409,
@@ -5527,6 +5530,9 @@ impl Tx<'_> {
                 )?;
             }
         }
+        if let Some(ref iid) = d.item_id {
+            self.flush_deferred_wf_wakeup_if_unblocked(iid, "deferred_decision_resolved")?;
+        }
         reget(self)
     }
 
@@ -5934,6 +5940,9 @@ impl Tx<'_> {
                 "你之前请求权限的那次工具调用已经失效（会话被重启过）。如果还需要，请重新执行。",
             )?;
         }
+        if let Some(ref iid) = d.item_id {
+            self.flush_deferred_wf_wakeup_if_unblocked(iid, "deferred_permission_settled")?;
+        }
         self.db()
             .decision(id)?
             .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))
@@ -5984,8 +5993,11 @@ impl Tx<'_> {
                     .decisions_of_item(&i.id)?
                     .iter()
                     .any(|x| x.status == steve_types::DecisionStatus::Open && x.id != id);
+                let has_deferred =
+                    steve_store::WorkflowRuns(w).has_deferred_wakeup(&i.id, i.cycle)?;
+                let wf_waiting = self.wf_run_parent_waiting(&i, crate::util::now())?;
                 /* nothing left to wait for and nothing running: park it, so 继续 picks it up again */
-                if !open && !busy && i.phase.can_run() {
+                if !open && !busy && i.phase.can_run() && !has_deferred && !wf_waiting {
                     self.pause_item(&i.id)?;
                     revision = Some(self.item(&i.id)?.cas_revision);
                 }
@@ -6010,6 +6022,9 @@ impl Tx<'_> {
                 "choice" => "dismiss"
             )
             .increment(1);
+        }
+        if let Some(ref iid) = dismissed.item_id {
+            self.flush_deferred_wf_wakeup_if_unblocked(iid, "deferred_decision_dismissed")?;
         }
         Ok(dismissed)
     }
@@ -6052,16 +6067,27 @@ impl Tx<'_> {
         supersede(self.db(), item_id, &["ask", "fail"], "你直接补充了信息")?;
         recover_quiet(self.db(), item_id);
         self.reactivate(Some(item_id))?;
+        let item = self.item(item_id)?;
+        let dispatching = item.bot_id.is_none()
+            && self
+                .db()
+                .store()
+                .read(|r| steve_store::bot_dispatch::is_dispatching(r, item_id))?;
+        let deferred = if dispatching {
+            None
+        } else {
+            self.db().store().write::<_, CoreError>(|w| {
+                Self::take_deferred_wf_wakeup_in(w, item_id, item.cycle)
+            })?
+        };
+        let suffix = match deferred {
+            Some(ref d) => format!("\n\n{}", d.prompt),
+            None => String::new(),
+        };
         let s = match s {
             Some(s) if mode != SupplementMode::New => s,
             _ => {
-                let item = self.item(item_id)?;
-                if item.bot_id.is_none()
-                    && self
-                        .db()
-                        .store()
-                        .read(|r| steve_store::bot_dispatch::is_dispatching(r, item_id))?
-                {
+                if dispatching {
                     let kind = format!("deferred_supplement:{}", item.cycle);
                     self.db()
                         .timeline_add_files(item_id, actor, &kind, text, None, files)?;
@@ -6070,7 +6096,7 @@ impl Tx<'_> {
                 self.start_session_files(
                     item_id,
                     Some(&format!(
-                        "补充信息：{text}\n\n（这是事项 {item_id} 的新会话。）"
+                        "补充信息：{text}{suffix}\n\n（这是事项 {item_id} 的新会话。）"
                     )),
                     None,
                     files,
@@ -6081,7 +6107,7 @@ impl Tx<'_> {
         if mode == SupplementMode::Steer && self.busy(&s.id) {
             self.stop_now(&s.id);
         }
-        self.rt_prompt(&s.id, &format!("补充信息：{text}"), "me", files)?;
+        self.rt_prompt(&s.id, &format!("补充信息：{text}{suffix}"), "me", files)?;
         Ok(())
     }
 

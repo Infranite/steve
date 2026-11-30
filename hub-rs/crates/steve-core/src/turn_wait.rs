@@ -112,12 +112,22 @@ pub(crate) fn held(s: &SessionStop) -> bool {
 impl Tx<'_> {
     /// A live turn, queued input, an explicit hold or an open decision can all explain an idle
     /// session. When retrying a stop, ignore the card that the retry would answer.
+    #[cfg(test)]
     pub(crate) fn turn_has_wait(&self, item: &Item, include_stop_cards: bool) -> Result<bool> {
+        self.turn_has_wait_at(item, include_stop_cards, crate::util::now())
+    }
+
+    pub(crate) fn turn_has_wait_at(
+        &self,
+        item: &Item,
+        include_stop_cards: bool,
+        at: i64,
+    ) -> Result<bool> {
         if item.is_closed()
             || item.is_paused()
             || item.phase == CLOSING
             || self.dependency_waiting(&item.id)?
-            || self.wf_run_parent_waiting(item)?
+            || self.wf_run_parent_waiting(item, at)?
         {
             return Ok(true);
         }

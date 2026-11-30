@@ -320,6 +320,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/152.sql"),
     // 153: multi-tag item_node_tags, per-offer dispatch_slot in thread_dispatch_refs, and canonical messages.meta.offers.
     include_str!("../migrations/153.sql"),
+    // 154: dedicated durable table for deferred workflow parent wake-ups (#713).
+    include_str!("../migrations/154.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

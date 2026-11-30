@@ -781,7 +781,7 @@ impl Env {
                 .read(|r| WorkflowRuns(r).get_run(run_id))
                 .unwrap()
                 .unwrap();
-            if cur.status == target && !self.core.workflow_run_lock_held(run_id) {
+            if cur.status == target && self.core.workflow_run_lock_count() == 0 {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -791,9 +791,9 @@ impl Env {
             .read(|r| WorkflowRuns(r).get_run(run_id))
             .unwrap()
             .unwrap();
-        let lock_held = self.core.workflow_run_lock_held(run_id);
+        let lock_count = self.core.workflow_run_lock_count();
         panic!(
-            "timed out waiting for run {run_id} status={target:?} (lock_held={lock_held}), stuck in {:?} (pause={:?})",
+            "timed out waiting for run {run_id} status={target:?} (lock_count={lock_count}), stuck in {:?} (pause={:?})",
             cur.status, cur.pause_reason_code
         );
     }
@@ -4884,4 +4884,610 @@ async fn rework_06_verbatim_protocol_example_runs_end_to_end() {
             .unwrap(),
         ReviewGateVerdict::Verified { .. }
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rework_07_invalid_call_options_pause_with_card_instead_of_wedging_running() {
+    // Case A: first call on submit passes Bot display name instead of ID -> must NOT fail leaving a
+    // wedged `Running` run with 0 children; must pause (`ScriptFault`) with an open `wf_run` card.
+    {
+        let env = Env::new(false);
+        env.store
+            .bots()
+            .seed(
+                "rev_alias",
+                false,
+                &NewBot {
+                    name: "Reviewer".into(),
+                    harness: "fixture".into(),
+                    ..Default::default()
+                },
+                WS,
+            )
+            .unwrap();
+        let (parent_id, coord) = env.create_parent(None);
+        let snap = env
+            .wf_tool(
+                &coord,
+                json!({
+                    "action": "submit",
+                    "script": r#"
+                        export default async function () {
+                            return await agent("work", { bot: "Reviewer" });
+                        }
+                    "#
+                }),
+            )
+            .await
+            .expect("submit with invalid bot option must pause with snapshot instead of wedging Running");
+        assert_eq!(snap["run"]["status"], "paused");
+        assert_eq!(snap["run"]["pause_reason_code"], "script_fault");
+        let dec_id = snap["decision_id"]
+            .as_str()
+            .expect("open wf_run decision card required on first-call dispatch fault");
+        let open = env
+            .store
+            .decisions()
+            .of_item(&parent_id)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == dec_id && d.status == DecisionStatus::Open)
+            .expect("open wf_run decision card must exist in store");
+        assert_eq!(open.subject_type, WF_RUN_SUBJECT);
+    }
+
+    // Case B: second call (after call 0 succeeds) passes invalid options or targets a Bot disabled
+    // while call 0 was running -> must pause with card instead of leaving run `Running` forever.
+    for (label, second_opts, disable_reviewer_midflight) in [
+        ("display_name_bot", r#"{ bot: "Reviewer" }"#, false),
+        ("nonexistent_team", r#"{ team: "team_missing" }"#, false),
+        (
+            "nonexistent_project",
+            r#"{ project: "proj_missing" }"#,
+            false,
+        ),
+        ("invalid_node_tag", r#"{ node_tag: "bad tag!" }"#, false),
+        (
+            "disabled_midflight",
+            r#"{ bot: "reviewer", review: true }"#,
+            true,
+        ),
+    ] {
+        let env = Env::new(false);
+        env.store
+            .bots()
+            .seed(
+                "rev_alias",
+                false,
+                &NewBot {
+                    name: "Reviewer".into(),
+                    harness: "fixture".into(),
+                    ..Default::default()
+                },
+                WS,
+            )
+            .unwrap();
+        let (parent_id, coord) = env.create_parent(None);
+        let script = format!(
+            r#"
+                export default async function () {{
+                    const w = await agent("first", {{ bot: "coder" }});
+                    const r = await agent("second", {second_opts});
+                    return {{ w, r }};
+                }}
+            "#
+        );
+        let snap = env
+            .wf_tool(&coord, json!({ "action": "submit", "script": script }))
+            .await
+            .unwrap();
+        let run_id = snap["run"]["id"].as_str().unwrap().to_owned();
+        let child_0 = snap["attempts"][0]["child_item_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        if disable_reviewer_midflight {
+            env.store
+                .bots()
+                .patch(
+                    "reviewer",
+                    &steve_store::BotPatch {
+                        enabled: Some(false),
+                        ..Default::default()
+                    },
+                    "owner",
+                )
+                .unwrap();
+        }
+
+        env.deliver_child(&child_0, json!({ "ok": true })).await;
+        env.wait_for_run_status(&run_id, WfRunStatus::Paused).await;
+
+        let run = env
+            .store
+            .read(|r| WorkflowRuns(r).get_run(&run_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            run.pause_reason_code,
+            Some(WfPauseReason::ScriptFault),
+            "{label}: expected ScriptFault pause"
+        );
+        let card = env
+            .store
+            .decisions()
+            .of_item(&parent_id)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.subject_type == WF_RUN_SUBJECT && d.status == DecisionStatus::Open)
+            .unwrap_or_else(|| panic!("{label}: expected open wf_run card"));
+
+        if disable_reviewer_midflight {
+            env.store
+                .bots()
+                .patch(
+                    "reviewer",
+                    &steve_store::BotPatch {
+                        enabled: Some(true),
+                        ..Default::default()
+                    },
+                    "owner",
+                )
+                .unwrap();
+            env.core
+                .decision_command(
+                    &env.owner(),
+                    &card.id,
+                    Some(card.revision),
+                    DecisionCommand::Resolve {
+                        choice: "retry".into(),
+                        text: String::new(),
+                    },
+                )
+                .unwrap();
+            env.wait_for_dispatched_count(&run_id, 2).await;
+            let attempts = env
+                .store
+                .read(|r| WorkflowRuns(r).list_attempts_for_run(&run_id))
+                .unwrap();
+            let child_1 = attempts[1].child_item_id.as_deref().unwrap();
+            env.deliver_child(child_1, json!({ "approved": true, "summary": "ok" }))
+                .await;
+            env.wait_for_run_status(&run_id, WfRunStatus::Completed)
+                .await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rework_08_consecutive_step_errors_auto_pause_with_card() {
+    let env = Env::new(false);
+    let (parent_id, coord) = env.create_parent(None);
+    let script = r#"
+        export default async function () {
+            return await agent("step", { bot: "coder" });
+        }
+    "#;
+    let snap = env
+        .wf_tool(&coord, json!({ "action": "submit", "script": script }))
+        .await
+        .unwrap();
+    let run_id = snap["run"]["id"].as_str().unwrap().to_owned();
+    let call_id = snap["calls"][0]["id"].as_str().unwrap().to_owned();
+    let child_id = snap["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    env.fail_child(&child_id, "requeue for error escalation")
+        .await;
+    env.wait_for_run_status(&run_id, WfRunStatus::Paused).await;
+    let prev_cards = env.store.decisions().of_item(&parent_id).unwrap();
+    env.store
+        .write(|w| {
+            let mut rows = steve_store::DecisionRows(w);
+            for d in prev_cards
+                .iter()
+                .filter(|d| d.subject_type == WF_RUN_SUBJECT && d.status == DecisionStatus::Open)
+            {
+                rows.settle(
+                    &d.id,
+                    &json!({"superseded": "test_reset"}),
+                    steve_store::decision_repo::DecisionChange::Expire,
+                    None,
+                )?;
+            }
+            let mut runs = WorkflowRuns(w);
+            runs.requeue_call_for_retry(&call_id)?;
+            runs.resume_run(&run_id)
+        })
+        .unwrap();
+    steve_store::testkit::workflow_runs::corrupt_call_options(&env.store, &call_id, "{corrupt")
+        .unwrap();
+
+    // First N - 1 step failures keep run Running while tracking consecutive errors.
+    for n in 1..steve_core::workflow_run::MAX_CONSECUTIVE_STEP_ERRORS {
+        env.core.step_workflow_run_or_pause(&run_id).await;
+        let run = env
+            .store
+            .read(|r| WorkflowRuns(r).get_run(&run_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            run.status,
+            WfRunStatus::Running,
+            "run should remain Running after {n} consecutive step errors"
+        );
+        let open_wf = env
+            .store
+            .decisions()
+            .of_item(&parent_id)
+            .unwrap()
+            .into_iter()
+            .any(|d| d.subject_type == WF_RUN_SUBJECT && d.status == DecisionStatus::Open);
+        assert!(
+            !open_wf,
+            "unexpected wf_run card before reaching error threshold"
+        );
+    }
+
+    // Threshold error automatically pauses the run with an owner decision card.
+    env.core.step_workflow_run_or_pause(&run_id).await;
+    let run = env
+        .store
+        .read(|r| WorkflowRuns(r).get_run(&run_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.status, WfRunStatus::Paused);
+    assert_eq!(
+        run.pause_reason_code,
+        Some(WfPauseReason::InfrastructureFault)
+    );
+    let card = env
+        .store
+        .decisions()
+        .of_item(&parent_id)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.subject_type == WF_RUN_SUBJECT && d.status == DecisionStatus::Open)
+        .expect("threshold failure must open wf_run fail card");
+    assert_eq!(card.kind, "fail");
+    assert_eq!(
+        card.options,
+        vec!["retry", "revise", "cancel", "single_session"]
+    );
+    assert_eq!(env.core.workflow_run_lock_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rework_09_cross_item_retry_checks_ownership_before_locking() {
+    let env = Env::new(false);
+    let (_parent1, coord1) = env.create_parent(None);
+    let (_parent2, coord2) = env.create_parent(None);
+
+    let snap = env
+        .wf_tool(
+            &coord1,
+            json!({
+                "action": "submit",
+                "script": r#"export default async function () { return await agent("work", { bot: "coder" }); }"#
+            }),
+        )
+        .await
+        .unwrap();
+    let run1_id = snap["run"]["id"].as_str().unwrap().to_owned();
+    let call1_id = snap["calls"][0]["id"].as_str().unwrap().to_owned();
+    let child1_id = snap["attempts"][0]["child_item_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    env.fail_child(&child1_id, "fail first attempt").await;
+    env.wait_for_run_status(&run1_id, WfRunStatus::Paused).await;
+
+    let err = env
+        .wf_tool(&coord2, json!({ "action": "retry", "call_id": call1_id }))
+        .await
+        .expect_err("parent2 must not retry parent1's failed call");
+    match err {
+        steve_core::CoreError::Status(403, msg) => {
+            assert!(
+                msg.contains("wf_call_wrong_parent"),
+                "unexpected 403 message: {msg}"
+            );
+        }
+        other => panic!("expected 403 wf_call_wrong_parent, got {other:?}"),
+    }
+
+    let call1 = env
+        .store
+        .read(|r| WorkflowRuns(r).get_call(&call1_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(call1.status, WfCallStatus::Failed);
+    let run1 = env
+        .store
+        .read(|r| WorkflowRuns(r).get_run(&run1_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run1.status, WfRunStatus::Paused);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rework_10_deferred_wakeup_delivers_on_dismiss_supplement_permission_and_clears_on_cycle_end()
+ {
+    use steve_core::{ItemAction, SupplementMode};
+    use steve_store::{DecisionRows, DecisionSource, NewDecision};
+
+    let script = r#"
+        export default async function () {
+            const w = await agent("work", { bot: "coder" });
+            const r = await agent("review", { title: "Review", review: true });
+            return { w, approved: r.approved, summary: "Done" };
+        }
+    "#;
+
+    async fn complete_with_open_cards(
+        env: &Env,
+        parent_id: &str,
+        coord: &Session,
+        script: &str,
+    ) -> String {
+        let snap = env
+            .wf_tool(coord, json!({ "action": "submit", "script": script }))
+            .await
+            .unwrap();
+        let run_id = snap["run"]["id"].as_str().unwrap().to_owned();
+        let work_child = snap["attempts"][0]["child_item_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        env.deliver_child(&work_child, json!({ "ok": true })).await;
+        env.wait_for_dispatched_count(&run_id, 2).await;
+        let rev_child = env
+            .store
+            .read(|r| WorkflowRuns(r).list_attempts_for_run(&run_id))
+            .unwrap()[1]
+            .child_item_id
+            .clone()
+            .unwrap();
+        let before = env.rt.st.lock().unwrap().prompts.len();
+        env.deliver_child(&rev_child, json!({ "approved": true, "summary": "OK" }))
+            .await;
+        env.wait_for_run_status(&run_id, WfRunStatus::Completed)
+            .await;
+        assert!(
+            !env.rt.st.lock().unwrap().prompts[before..]
+                .iter()
+                .any(|(sid, _)| sid == &coord.id),
+            "parent {parent_id} must defer completion wake-up while cards remain open"
+        );
+        run_id
+    }
+
+    // 1. Dismissing the sole open `ask` card delivers deferred wake-up and does NOT pause parent.
+    {
+        let env = Env::new(false);
+        let (parent_id, coord) = env.create_parent(None);
+        env.core
+            .tool_ask(&coord, "Pick option?", &["A".into(), "B".into()])
+            .unwrap();
+        let ask_dec = env
+            .store
+            .decisions()
+            .of_item(&parent_id)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.kind == "ask" && d.status == DecisionStatus::Open)
+            .unwrap();
+        complete_with_open_cards(&env, &parent_id, &coord, script).await;
+
+        let before = env.rt.st.lock().unwrap().prompts.len();
+        env.core.dismiss_decision(&ask_dec.id, "owner").unwrap();
+        let item_after = env.store.items().get(&parent_id).unwrap().unwrap();
+        assert_ne!(
+            item_after.phase,
+            ItemPhase::Paused,
+            "dismissing owner ask while deferred workflow wake-up exists must NOT pause parent"
+        );
+        let woken: Vec<String> = env.rt.st.lock().unwrap().prompts[before..]
+            .iter()
+            .filter(|(sid, _)| sid == &coord.id)
+            .map(|(_, t)| t.clone())
+            .collect();
+        assert!(
+            woken.iter().any(|p| p.contains("脚本工作流已完成")),
+            "dismissing sole open card must deliver deferred completion wake-up: {woken:?}"
+        );
+        assert_eq!(
+            env.store
+                .write(|w| WorkflowRuns(w).take_deferred_wakeup(&parent_id, 1))
+                .unwrap(),
+            None
+        );
+    }
+
+    // 2. Sending a direct supplement expires the open card AND carries the deferred wake-up.
+    {
+        let env = Env::new(false);
+        let (parent_id, coord) = env.create_parent(None);
+        env.core
+            .tool_ask(&coord, "Pick option?", &["A".into(), "B".into()])
+            .unwrap();
+        let ask_dec = env
+            .store
+            .decisions()
+            .of_item(&parent_id)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.kind == "ask" && d.status == DecisionStatus::Open)
+            .unwrap();
+        complete_with_open_cards(&env, &parent_id, &coord, script).await;
+
+        let before = env.rt.st.lock().unwrap().prompts.len();
+        env.core
+            .supplement(&parent_id, "补充一句", SupplementMode::Auto, &[], "owner")
+            .unwrap();
+        let card_after = env.store.decisions().get(&ask_dec.id).unwrap().unwrap();
+        assert_eq!(card_after.status, DecisionStatus::Expired);
+        let woken: Vec<String> = env.rt.st.lock().unwrap().prompts[before..]
+            .iter()
+            .filter(|(sid, _)| sid == &coord.id)
+            .map(|(_, t)| t.clone())
+            .collect();
+        assert!(
+            woken
+                .iter()
+                .any(|p| p.contains("补充一句") && p.contains("脚本工作流已完成")),
+            "supplement must merge deferred workflow completion wake-up: {woken:?}"
+        );
+        assert_eq!(
+            env.store
+                .write(|w| WorkflowRuns(w).take_deferred_wakeup(&parent_id, 1))
+                .unwrap(),
+            None
+        );
+    }
+
+    // 3. Settling/dismissing a `tool_call` permission card delivers the deferred wake-up.
+    {
+        let env = Env::new(false);
+        let (parent_id, coord) = env.create_parent(None);
+        let perm = env
+            .store
+            .write(|w| {
+                let (d, _) = DecisionRows(w).open_in(&NewDecision {
+                    workspace_id: WS.into(),
+                    kind: "approve".into(),
+                    subject_type: "tool_call".into(),
+                    subject_id: "tc_perm_1".into(),
+                    item_id: Some(parent_id.clone()),
+                    session_id: Some(coord.id.clone()),
+                    question: "Allow tool?".into(),
+                    options: Some(vec!["allow_once".into(), "reject_once".into()]),
+                    requested_by: "steve".into(),
+                    ..Default::default()
+                })?;
+                Ok::<_, StoreError>(d)
+            })
+            .unwrap();
+        complete_with_open_cards(&env, &parent_id, &coord, script).await;
+
+        let before = env.rt.st.lock().unwrap().prompts.len();
+        env.core.dismiss_decision(&perm.id, "owner").unwrap();
+        let woken: Vec<String> = env.rt.st.lock().unwrap().prompts[before..]
+            .iter()
+            .filter(|(sid, _)| sid == &coord.id)
+            .map(|(_, t)| t.clone())
+            .collect();
+        assert!(
+            woken.iter().any(|p| p.contains("脚本工作流已完成")),
+            "settling tool_call permission card must flush deferred wake-up: {woken:?}"
+        );
+        assert_eq!(
+            env.store
+                .write(|w| WorkflowRuns(w).take_deferred_wakeup(&parent_id, 1))
+                .unwrap(),
+            None
+        );
+    }
+
+    // 4. With 2 open cards, dismissing the 1st keeps the wake-up deferred until the 2nd closes.
+    {
+        let env = Env::new(false);
+        let (parent_id, coord) = env.create_parent(None);
+        let (card_a, card_b) = env
+            .store
+            .write(|w| {
+                let (a, _) = DecisionRows(w).open_in(&NewDecision {
+                    workspace_id: WS.into(),
+                    kind: "ask".into(),
+                    subject_type: "question".into(),
+                    subject_id: "q1".into(),
+                    item_id: Some(parent_id.clone()),
+                    session_id: Some(coord.id.clone()),
+                    question: "First?".into(),
+                    options: Some(vec!["A".into()]),
+                    requested_by: "steve".into(),
+                    source: Some(DecisionSource::Revision {
+                        revision: "q1".into(),
+                    }),
+                    ..Default::default()
+                })?;
+                let (b, _) = DecisionRows(w).open_in(&NewDecision {
+                    workspace_id: WS.into(),
+                    kind: "ask".into(),
+                    subject_type: "question".into(),
+                    subject_id: "q2".into(),
+                    item_id: Some(parent_id.clone()),
+                    session_id: Some(coord.id.clone()),
+                    question: "Second?".into(),
+                    options: Some(vec!["B".into()]),
+                    requested_by: "steve".into(),
+                    source: Some(DecisionSource::Revision {
+                        revision: "q2".into(),
+                    }),
+                    ..Default::default()
+                })?;
+                Ok::<_, StoreError>((a, b))
+            })
+            .unwrap();
+        complete_with_open_cards(&env, &parent_id, &coord, script).await;
+
+        let before_first = env.rt.st.lock().unwrap().prompts.len();
+        env.core.dismiss_decision(&card_a.id, "owner").unwrap();
+        assert!(
+            !env.rt.st.lock().unwrap().prompts[before_first..]
+                .iter()
+                .any(|(sid, _)| sid == &coord.id),
+            "wake-up must NOT fire while card_b still waits on owner"
+        );
+        assert!(
+            env.store
+                .read(|r| WorkflowRuns(r).has_deferred_wakeup(&parent_id, 1))
+                .unwrap(),
+            "deferred wake-up must remain stored while card_b stays open"
+        );
+
+        let before_second = env.rt.st.lock().unwrap().prompts.len();
+        env.core.dismiss_decision(&card_b.id, "owner").unwrap();
+        let woken: Vec<String> = env.rt.st.lock().unwrap().prompts[before_second..]
+            .iter()
+            .filter(|(sid, _)| sid == &coord.id)
+            .map(|(_, t)| t.clone())
+            .collect();
+        assert!(
+            woken.iter().any(|p| p.contains("脚本工作流已完成")),
+            "closing the last open card must deliver the deferred wake-up: {woken:?}"
+        );
+        assert_eq!(
+            env.store
+                .write(|w| WorkflowRuns(w).take_deferred_wakeup(&parent_id, 1))
+                .unwrap(),
+            None
+        );
+    }
+
+    // 5. Ending the parent cycle clears any leftover deferred wake-up.
+    {
+        let env = Env::new(false);
+        let (parent_id, coord) = env.create_parent(None);
+        env.core
+            .tool_ask(&coord, "Hold until drop?", &["A".into()])
+            .unwrap();
+        complete_with_open_cards(&env, &parent_id, &coord, script).await;
+        env.core
+            .item_action(&parent_id, ItemAction::Drop, "owner")
+            .unwrap();
+        let closed_parent = env.store.items().get(&parent_id).unwrap().unwrap();
+        assert_eq!(closed_parent.phase, ItemPhase::Closed);
+        assert_eq!(
+            env.store
+                .write(|w| WorkflowRuns(w).take_deferred_wakeup(&parent_id, 1))
+                .unwrap(),
+            None,
+            "closing parent cycle must purge any leftover deferred wake-up"
+        );
+    }
 }

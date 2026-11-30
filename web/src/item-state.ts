@@ -10,6 +10,7 @@ export type StateKind =
   | "blocked"       // waiting for its prerequisites
   | "working"       // a session is running
   | "queued"        // your message waits for a session to take it
+  | "waitingSubtasks" // parent item is idle while its script workflow runs child subtasks
   | "closing"       // the cycle is waiting to close
   | "idle"          // open, nothing running, nothing asked
 export type StateSublabel = "you" | "waitingAgent"
@@ -18,11 +19,11 @@ export type DisplayStatus = "prop" | "run" | "wait" | "pause" | "done" | "drop" 
 export type ItemState = { kind: StateKind; tone: Tone; /** whose move: you, Steve, the agents, or nobody (closed) */ move: "you" | "steve" | "agents" | "none"; detail?: string }
 
 /** the fields of a store `Item` this reads */
-export type StateItem = { st: string; phase?: ItemView["state"]["kind"]; dispatching?: boolean; progress?: string; waits?: { q: string }[]; queued?: number; q?: unknown[] | null }
+export type StateItem = { st: string; phase?: ItemView["state"]["kind"]; dispatching?: boolean; waitingSubtasks?: boolean; progress?: string; waits?: { q: string }[]; queued?: number; q?: unknown[] | null }
 
 const TONE: Record<StateKind, Tone> = {
   done: "done", dropped: "neutral", failed: "fail", proposed: "wait", asking: "wait", dispatching: "run",
-  paused: "pause", blocked: "pause", working: "run", queued: "run", closing: "run", idle: "neutral",
+  paused: "pause", blocked: "pause", working: "run", queued: "run", waitingSubtasks: "run", closing: "run", idle: "neutral",
 }
 const YOURS: StateKind[] = ["proposed", "asking", "paused"]
 const CLOSED: StateKind[] = ["done", "dropped", "failed"]
@@ -31,7 +32,7 @@ const CLOSED_SET: ReadonlySet<StateKind> = new Set(CLOSED)
 /* the list's status of an item is its one state in lifecycle terms, so a row, its group and the item page agree */
 const AS_ST: Record<StateKind, DisplayStatus> = {
   done: "done", dropped: "drop", failed: "fail", proposed: "prop", asking: "wait", dispatching: "run",
-  paused: "pause", blocked: "block", working: "run", queued: "run", closing: "run", idle: "run",
+  paused: "pause", blocked: "block", working: "run", queued: "run", waitingSubtasks: "run", closing: "run", idle: "run",
 }
 
 /* optional sublabel beside the item page's state headline: shown only when it adds accurate, non-redundant guidance */
@@ -46,6 +47,7 @@ const SUBLABEL: Record<StateKind, StateSublabel | null> = {
   blocked: null,
   working: null,
   queued: "waitingAgent",
+  waitingSubtasks: null,
   closing: null,
   idle: null,
 }
@@ -66,6 +68,7 @@ export function itemState(i: StateItem, running: boolean): ItemState {
   if (i.st === "pause") return make("paused")
   if (i.st === "block") return make("blocked", i.progress)
   if (i.queued ?? i.q?.length) return make("queued")
+  if (i.waitingSubtasks) return make("waitingSubtasks")
   return make("idle", i.progress)
 }
 

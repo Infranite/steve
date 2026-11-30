@@ -16,7 +16,7 @@ import { useId, useState, type CSSProperties, type ReactNode } from "react";
  * The styles are injected below, so no extra files are needed.
  */
 
-export type AttemptStatus = "running" | "done" | "failed" | "waiting" | "queued" | "stopped";
+export type AttemptStatus = "running" | "done" | "failed" | "waiting" | "queued" | "stopped" | "rejected";
 
 export type Attempt = {
   id: string;
@@ -73,10 +73,10 @@ export type ParallelAttemptsProps = {
   labels?: Partial<PacLabels>;
 };
 
-export type PacLabels = { working: string; status: Record<AttemptStatus, string>; best: string; use: string; inUse: string; bestOf: (n: string) => string; done: (n: string, of: string) => ReactNode; list: string };
-const LABELS: PacLabels = {
+export type PacLabels = { working: string; status: Partial<Record<AttemptStatus, string>>; best: string; use: string; inUse: string; bestOf: (n: string) => string; done: (n: string, of: string) => ReactNode; list: string };
+const LABELS: { working: string; status: Record<AttemptStatus, string>; best: string; use: string; inUse: string; bestOf: (n: string) => string; done: (n: string, of: string) => ReactNode; list: string } = {
   working: "Working…",
-  status: { running: "Running", done: "Done", failed: "Failed", waiting: "Waiting", queued: "Queued", stopped: "Stopped" },
+  status: { running: "Running", done: "Done", failed: "Failed", waiting: "Waiting", queued: "Queued", stopped: "Stopped", rejected: "Changes requested" },
   best: "Best", use: "Use this one", inUse: "In use",
   bestOf: (n) => `Best of ${n}`,
   done: (n, of) => <><b>{n}</b> of {of} done</>,
@@ -438,9 +438,10 @@ const css = /* css */ `
   .ui-pac[data-steps] .ui-pac__row:hover .ui-pac__act, .ui-pac[data-steps] .ui-pac__row:focus-within .ui-pac__act, .ui-pac[data-steps] .ui-pac__row[data-selected] .ui-pac__act { opacity: 1; }
   .ui-pac[data-steps] .ui-pac__row:not([data-status="done"]) .ui-pac__act { opacity: 1; }
 }
-.ui-pac [data-status="waiting"] { --k-bg: var(--ui-pac-waiting-bg); --k-edge: var(--ui-pac-waiting-edge); --k-ink: var(--ui-pac-waiting-ink); }
+.ui-pac [data-status="waiting"], .ui-pac [data-status="rejected"] { --k-bg: var(--ui-pac-waiting-bg); --k-edge: var(--ui-pac-waiting-edge); --k-ink: var(--ui-pac-waiting-ink); }
 .ui-pac [data-status="queued"], .ui-pac [data-status="stopped"] { --k-bg: var(--ui-pac-fill); --k-edge: transparent; --k-ink: var(--ui-pac-muted); }
 .ui-pac__row[data-status="waiting"] .ui-pac__line { color: var(--ui-pac-waiting-ink); }
+.ui-pac[data-steps] .ui-pac__row[data-status] .ui-pac__line { color: var(--ui-pac-text); }
 .ui-pac__row[data-status="stopped"] .ui-pac__name-text { color: var(--ui-pac-text); }
 
 /* ----- Narrow: the bar under the name, the score beside it ----- */

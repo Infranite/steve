@@ -105,7 +105,7 @@ export default {
   itemState: {
     done: "已完成", dropped: "已放弃", failed: "失败结束", proposed: "等你决定要不要做", asking: "等你决定",
     paused: "已暂停",
-    blocked: "等前置事项完成", working: "正在做", queued: "你的消息在排队", idle: "没有在运行",
+    blocked: "等前置事项完成", working: "正在做", queued: "你的消息在排队", waitingSubtasks: "等子任务完成", idle: "没有在运行",
     closing: "收尾中", dispatching: "Steve 正在安排执行者",
     you: "该你了", waitingAgent: "等 Agent 接手",
     idleHint: "它停下了，没有在运行，也没有问你。需要继续就在下面说一声。",

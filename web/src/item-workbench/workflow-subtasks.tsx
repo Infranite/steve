@@ -1,6 +1,6 @@
 import { useMemo } from "react"
 import { cn } from "cn"
-import { ArrowUpRightIcon, CheckCircle2Icon, ShieldCheckIcon, WorkflowIcon } from "lucide-react"
+import { ArrowUpRightIcon, CheckCircle2Icon, WorkflowIcon } from "lucide-react"
 import { ParallelAttempts, type Attempt, type PacLabels } from "@/components/affect/parallel-attempts-clean"
 import { useTick } from "@/components/work-trail"
 import { useViewKinds } from "@/data/sync"
@@ -10,10 +10,20 @@ import { clockDur, msDur } from "@/i18n/format"
 import { Robot } from "@/robot"
 import { botName, getItem } from "@/store"
 import { go, ItemNo } from "@/ui"
-import { buildWorkflowSubtaskModels, type WorkflowSubtaskLiveItem } from "./workflow-subtasks-model"
+import { buildWorkflowSubtaskModels, type WorkflowSubtaskLiveItem, type WorkflowSubtaskStatus } from "./workflow-subtasks-model"
 
 const MS_TEN_SECONDS = 10_000
 const fmtTime = (ms: number) => (ms < MS_TEN_SECONDS ? msDur(Math.max(0, ms)) : clockDur(Math.max(0, ms)))
+
+const STATUS_DOT: Record<WorkflowSubtaskStatus, string> = {
+  running: "bg-blue",
+  done: "bg-success",
+  waiting: "bg-attention",
+  rejected: "bg-attention",
+  failed: "bg-destructive",
+  queued: "bg-muted-foreground/45",
+  stopped: "bg-muted-foreground/45",
+}
 
 /**
  * Displays workflow-spawned child tasks directly on the parent item page (or workflow pane):
@@ -23,11 +33,13 @@ export function WorkflowSubtasks({
   run,
   onOpenWorkflow,
   showHeader = true,
+  hideReviewGate = false,
   className,
 }: {
   run: ItemWorkflowRun
   onOpenWorkflow?: () => void
   showHeader?: boolean
+  hideReviewGate?: boolean
   className?: string
 }) {
   const t = useT()
@@ -95,6 +107,7 @@ export function WorkflowSubtasks({
         done: t("views:item.workbench.workflow.callStatus.completed"),
         failed: t("views:item.workbench.workflow.callStatus.failed"),
         waiting: t("views:item.workbench.workflow.subtaskStatus.waiting"),
+        rejected: t("views:item.workbench.workflow.reviewRejected"),
         queued: t("views:item.workbench.workflow.callStatus.queued"),
         stopped: t("views:item.workbench.workflow.callStatus.cancelled"),
       },
@@ -104,7 +117,17 @@ export function WorkflowSubtasks({
 
   const attempts: Attempt[] = models.map((m) => {
     const durText = m.durationMs !== undefined ? fmtTime(m.durationMs) : ""
-    const statusText = m.status === "waiting" ? labels.waitingStatus : labels.callStatus[m.callStatus]
+    const statusText = m.status === "waiting"
+      ? labels.waitingStatus
+      : m.status === "rejected"
+        ? labels.reviewRejected
+        : labels.callStatus[m.callStatus]
+    const statusFig = (
+      <span className="inline-flex items-center gap-1.5">
+        <span className={cn("size-1.5 shrink-0 rounded-full", STATUS_DOT[m.status])} aria-hidden />
+        <span>{statusText}</span>
+      </span>
+    )
     const linkAction = m.childItemId ? (
       <a
         href={`#/items/${m.childItemId}`}
@@ -121,14 +144,13 @@ export function WorkflowSubtasks({
     return {
       id: m.callId,
       name: m.title,
-      model: m.model ?? undefined,
       approach: m.approach,
       icon: <Robot k={m.botId ?? "steve"} size={22} />,
       status: m.status,
       progress: m.progress,
       step: m.stepText,
       note: m.noteText,
-      figures: [statusText, durText],
+      figures: [statusFig, durText],
       action: linkAction,
       attrs: {
         "data-wf-subtask": m.callId,
@@ -141,14 +163,14 @@ export function WorkflowSubtasks({
 
   if (!models.length) return null
 
-  const doneCount = models.filter((m) => m.callStatus === "completed").length
+  const doneCount = models.filter((m) => m.status === "done").length
   const hasAnyChildLink = childByCall.size > 0
-  const gateTone =
+  const gateDot =
     run.review_gate.status === "verified"
-      ? "bg-success/12 text-success"
+      ? "bg-success"
       : run.review_gate.status === "blocked"
-        ? "bg-attention/14 text-attention"
-        : "bg-muted text-muted-foreground"
+        ? "bg-attention"
+        : "bg-muted-foreground/45"
 
   return (
     <section
@@ -171,17 +193,18 @@ export function WorkflowSubtasks({
           <span className="type-footnote text-muted-foreground">
             · {t(`views:item.workbench.workflow.status.${run.status}`)}
           </span>
-          {run.review_gate.status !== "not_required" && (
+          {!hideReviewGate && run.review_gate.status !== "not_required" && (
             <span
-              className={cn(
-                "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 type-footnote font-medium",
-                gateTone,
-              )}
+              className="inline-flex items-center gap-1.5 type-footnote text-muted-foreground"
+              data-wf-review-gate={run.review_gate.status}
             >
-              <ShieldCheckIcon className="size-3 shrink-0" aria-hidden />
-              {run.review_gate.status === "blocked"
-                ? t(`views:item.workbench.workflow.gateFail.${run.review_gate.reason.code}`)
-                : t(`views:item.workbench.workflow.gate.${run.review_gate.status}`)}
+              <span aria-hidden>·</span>
+              <span className={cn("size-1.5 shrink-0 rounded-full", gateDot)} aria-hidden />
+              <span>
+                {run.review_gate.status === "blocked"
+                  ? t(`views:item.workbench.workflow.gateFail.${run.review_gate.reason.code}`)
+                  : t(`views:item.workbench.workflow.gate.${run.review_gate.status}`)}
+              </span>
             </span>
           )}
           {onOpenWorkflow && (
@@ -197,10 +220,10 @@ export function WorkflowSubtasks({
         </div>
       )}
 
-      {run.pause_reason && (
-        <div className="rounded-lg bg-attention/10 px-3 py-2 type-footnote text-attention">
+      {!hideReviewGate && run.pause_reason && (
+        <p className="px-1 type-footnote text-muted-foreground" data-wf-pause-reason>
           {t(`views:item.workbench.workflow.pauseReason.${run.pause_reason}`)}
-        </div>
+        </p>
       )}
 
       <div

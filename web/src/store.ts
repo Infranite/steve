@@ -66,6 +66,7 @@ export type Item = {
   dependencyWait?: RItemDetail["dependency_wait"]
   dispatch?: RItemDetail["dispatch"]
   dispatching?: boolean
+  waitingSubtasks?: boolean
   placement?: PlacementExplanation
 }
 export type Tag = { id: string; name: string; cat: string; desc: string; by: "Steve" | "user"; created: string }
@@ -590,6 +591,7 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
     dependencyWait: det?.dependency_wait,
     dispatch: det?.dispatch,
     dispatching: !!i.waits?.includes("dispatching"),
+    waitingSubtasks: !!i.waits?.includes("workflow"),
     placement: i.placement,
     get wait() { const d = decisionsForItem(i.id)[0]; return d ? waitOf(d) : undefined },
     get waits() { return itemWork(i.id).decisions.map(waitOf) }, get ss() { return ss().map((s) => s.id) }, tl, outs: det ? det.artifacts.map((a): Out => [a.kind, a.title, a.location, a.id, a.created, det.artifactRoles?.[a.id] as Out[5], a.delivery_id]) : [], anns: det?.annotations ?? [],

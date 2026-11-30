@@ -551,7 +551,11 @@ export function ItemView({ id }: { id: string }) {
   const gitData = gitQuery.data ?? null
 
   /* the one state the page states: what is happening and whose move it is (item-state.ts) */
-  const rootState = i ? itemState(i, work.running) : null
+  const wfRunning = wfData?.run ? wfData.run.status === "running" && !wfData.run.single_session_override : undefined
+  const wfProgress = wfData?.run && wfData.run.calls.length > 0
+    ? `${wfData.run.calls.filter((c) => c.status === "completed" && !(c.is_review && c.review_approved === false)).length}/${wfData.run.calls.length}`
+    : undefined
+  const rootState = i ? itemState({ ...i, waitingSubtasks: wfRunning !== undefined ? wfRunning : i.waitingSubtasks }, work.running) : null
   /* queued supplements show on their comments; the strip above the composer keeps only rows no comment claims */
   const queued = useMemo(
     () => (i ? queuedComments(i.tl, i.qs, i.q, "补充信息：") : { byComment: new Map<number, never>(), rest: [] }),
@@ -986,12 +990,14 @@ export function ItemView({ id }: { id: string }) {
             selectedSessionId={effectiveSessionId}
             onSelectSession={setSelectedSid}
             onEnterSession={enterSession}
+            workflowProgress={wfProgress}
             hoverDone={hoverDone}
             phone={!desktop}
           />
           {wfData?.run && wfData.run.calls.length > 0 && (
             <WorkflowSubtasks
               run={wfData.run}
+              hideReviewGate={desktop && wb.workbenchOpen && wb.activeTab === "workflow"}
               onOpenWorkflow={() => (desktop ? wb.focusPinnedTab("workflow") : setMobileTab("workflow"))}
             />
           )}

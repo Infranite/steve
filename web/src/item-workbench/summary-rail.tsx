@@ -104,7 +104,7 @@ export function CollapsedSummaryRail({
       {wfRun && (
         <RailSection
           label={t("views:item.workbench.tabs.workflow")}
-          aside={wfRun.calls.length > 0 ? `${wfRun.calls.filter((c) => c.status === "completed").length}/${wfRun.calls.length}` : undefined}
+          aside={wfRun.calls.length > 0 ? `${wfRun.calls.filter((c) => c.status === "completed" && !(c.is_review && c.review_approved === false)).length}/${wfRun.calls.length}` : undefined}
           launch="workflow"
           onLaunch={onExpandToTab}
         >

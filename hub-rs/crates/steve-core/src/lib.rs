@@ -125,6 +125,8 @@ pub(crate) struct Inner {
     /// Per-run cache of `(script_version, call_id)` pairs already verified for cross-version
     /// hydration so unused completed calls are not re-verified on every step; cleared on terminal.
     workflow_hydration_verified: Mutex<HashMap<String, std::collections::HashSet<(i64, String)>>>,
+    /// Consecutive unexpected/infrastructure workflow step error counts keyed by `run_id`.
+    workflow_step_errors: Mutex<HashMap<String, u32>>,
     /// Wakes the background Steve bot-dispatch worker when a new job is enqueued.
     dispatch_wake: Arc<tokio::sync::Notify>,
     /// Concurrency cap across simultaneous Steve bot-dispatch Think jobs.
@@ -233,6 +235,7 @@ impl Core {
                 workflow_run::MAX_CONCURRENT_WORKFLOW_STEPS,
             )),
             workflow_hydration_verified: Default::default(),
+            workflow_step_errors: Default::default(),
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
             dispatch_permits: Arc::new(tokio::sync::Semaphore::new(
                 dispatch::MAX_CONCURRENT_DISPATCHES,
