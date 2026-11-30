@@ -144,8 +144,9 @@ pub fn observe_link(
     Ok(())
 }
 
-/// Remember a machine observation only from the current link.
-pub fn set_host(w: &mut W<'_>, node: &str, generation: i64, host: &str) -> Result<()> {
+/// Remember a machine observation only from the current link. Returns `true` if the stored
+/// host record changed and emitted a node-changed event.
+pub fn set_host(w: &mut W<'_>, node: &str, generation: i64, host: &str) -> Result<bool> {
     let previous = Expr::col("host");
     let updated = w.exec(
         Query::update()
@@ -158,7 +159,7 @@ pub fn set_host(w: &mut W<'_>, node: &str, generation: i64, host: &str) -> Resul
     if updated == 1 {
         crate::nodes::changed(w, node)?;
     }
-    Ok(())
+    Ok(updated == 1)
 }
 
 pub fn pause_after_takeover(w: &mut W<'_>, node: &str) -> Result<Option<String>> {

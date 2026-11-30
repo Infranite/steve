@@ -399,8 +399,7 @@ fn start_ordinary(
     conn: &Arc<Conn>,
     paused: bool,
 ) {
-    tokio::spawn(learn_host(svc.clone(), node.clone(), conn.clone()));
-    tokio::spawn(learn_capabilities(
+    tokio::spawn(observe_link_info(
         svc.clone(),
         node.clone(),
         remote.clone(),
@@ -417,38 +416,39 @@ fn start_ordinary(
     }
 }
 
-async fn learn_capabilities(
-    svc: Arc<NodeService>,
-    node: NodeId,
-    remote: Arc<steve_node_wire::RemoteNode>,
-    conn: Arc<Conn>,
-) {
-    let generation = conn.generation();
+async fn probe_capabilities(
+    svc: &NodeService,
+    node: &NodeId,
+    remote: &steve_node_wire::RemoteNode,
+    generation: u64,
+) -> bool {
     match tokio::time::timeout(CAPABILITIES_PROBE_TIMEOUT, remote.probe(false)).await {
-        Ok(Ok(_)) => {
+        Ok(Ok(caps)) => {
             if svc.registry.current(node.as_str()) == Some(generation) {
-                super::tell(&svc.store, node.as_str()).await;
                 if node.as_str() == crate::wire::local_service::NODE_ID {
                     svc.local_status.wake();
                 }
+                return remote.record_project_caps(&caps);
             }
+            false
         }
         Ok(Err(e)) => {
             tracing::debug!(node = %node, "initial capability probe: {}", e.safe_detail);
+            false
         }
         Err(_) => {
             tracing::debug!(node = %node, "initial capability probe timed out");
+            false
         }
     }
 }
 
-pub(super) async fn learn_host(
-    svc: Arc<NodeService>,
-    node: NodeId,
-    conn: Arc<Conn>,
+async fn fetch_host(
+    svc: &NodeService,
+    node: &NodeId,
+    remote: &steve_node_wire::RemoteNode,
+    generation: u64,
 ) -> Option<HostInfo> {
-    let remote = svc.fleet.remote(&node);
-    let generation = conn.generation();
     let host = match tokio::time::timeout(HOST_ASK, remote.host()).await {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => {
@@ -460,20 +460,68 @@ pub(super) async fn learn_host(
             return None;
         }
     };
+    (svc.registry.current(node.as_str()) == Some(generation)).then_some(host)
+}
+
+async fn persist_host(
+    svc: &NodeService,
+    node: &NodeId,
+    generation: u64,
+    host: HostInfo,
+) -> (Option<HostInfo>, bool) {
     if svc.registry.current(node.as_str()) != Some(generation) {
-        return None;
+        return (None, false);
     }
-    let text = serde_json::to_string(&host).ok()?;
+    let Some(text) = serde_json::to_string(&host).ok() else {
+        return (None, false);
+    };
     let (store, id) = (svc.store.clone(), node.to_string());
     let r = tokio::task::spawn_blocking(move || {
         store.write(|w| steve_store::node_directory::set_host(w, &id, generation as i64, &text))
     })
     .await;
-    if !matches!(r, Ok(Ok(_))) {
-        tracing::warn!(node = %node, "keeping what machine it is: {r:?}");
-        return None;
+    match r {
+        Ok(Ok(changed)) => (
+            (svc.registry.current(node.as_str()) == Some(generation)).then_some(host),
+            changed,
+        ),
+        _ => {
+            tracing::warn!(node = %node, "keeping what machine it is: {r:?}");
+            (None, false)
+        }
     }
-    (svc.registry.current(node.as_str()) == Some(generation)).then_some(host)
+}
+
+async fn observe_link_info(
+    svc: Arc<NodeService>,
+    node: NodeId,
+    remote: Arc<steve_node_wire::RemoteNode>,
+    conn: Arc<Conn>,
+) {
+    let generation = conn.generation();
+    let (caps_changed, host) = tokio::join!(
+        probe_capabilities(&svc, &node, &remote, generation),
+        fetch_host(&svc, &node, &remote, generation),
+    );
+    let host_changed = match host {
+        Some(host) => persist_host(&svc, &node, generation, host).await.1,
+        None => false,
+    };
+    // Emit a single Node change event once both host & capabilities are ready when only caps changed.
+    if caps_changed && !host_changed && svc.registry.current(node.as_str()) == Some(generation) {
+        super::tell(&svc.store, node.as_str()).await;
+    }
+}
+
+pub(super) async fn learn_host(
+    svc: Arc<NodeService>,
+    node: NodeId,
+    conn: Arc<Conn>,
+) -> Option<HostInfo> {
+    let remote = svc.fleet.remote(&node);
+    let generation = conn.generation();
+    let host = fetch_host(&svc, &node, &remote, generation).await?;
+    persist_host(&svc, &node, generation, host).await.0
 }
 
 /// Installs an admitted link, under [`NodeService::links`]: the store must still say this

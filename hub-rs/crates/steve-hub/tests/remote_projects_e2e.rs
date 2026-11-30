@@ -813,8 +813,10 @@ async fn remote_directory_projects_and_portable_git_work_end_to_end() {
         "Hub ACP must still have zero runs"
     );
 
-    // Bring linux-dev-node back online for portable Git scenarios.
+    // Bring linux-dev-node back online and wait for link reconciliation + harness readiness.
     boe.start(&env).await;
+    env.wait_candidates(&multi_bot_id, &["local", &boe_id])
+        .await;
 
     // 3. Portable Git without initial Node (node: "none") + tag-routed PrepareKind::RemoteGit + v2 fetch.
     let (s, events) = env

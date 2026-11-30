@@ -29,6 +29,9 @@ struct Slot {
     reconciling: bool,
     /// Capabilities observed from `harness.probe` for the current link generation.
     capabilities: Option<(u64, Capabilities)>,
+    /// Last observed project-capability flags `(exec_allowed, project_ops, remote_git)` kept across
+    /// reconnects so unchanged reconnects do not emit redundant `Node` events.
+    last_project_caps: Option<(bool, bool, bool)>,
 }
 
 pub struct RemoteNode {
@@ -49,6 +52,28 @@ impl RemoteNode {
 
     fn is_colocated(&self) -> bool {
         self.colocated.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Records the live generation's project-capability summary and returns `true` iff it changed
+    /// since the previous observation.
+    pub fn record_project_caps(&self, caps: &Capabilities) -> bool {
+        let next = (
+            caps.capacity.execs > 0,
+            caps.supports_project_ops(),
+            caps.supports_remote_git_workspace(),
+        );
+        let mut slot = self.slot.lock().unwrap();
+        let changed = slot.last_project_caps != Some(next);
+        slot.last_project_caps = Some(next);
+        changed
+    }
+
+    fn supports_project_ops_for_link(&self, caps: &Capabilities) -> bool {
+        if self.is_colocated() {
+            caps.supports_colocated_host()
+        } else {
+            caps.supports_project_ops()
+        }
     }
 
     pub fn new(id: NodeId) -> Arc<RemoteNode> {
@@ -451,19 +476,22 @@ impl WorkspaceExecutor for RemoteNode {
         self.go(SCAN_PAGE, &a, None, false).await
     }
     async fn browse_dir(&self, q: BrowseDirRequest) -> ApiResult<BrowseDirResponse> {
-        if !self.ensure_capabilities().await?.supports_project_ops() {
+        let caps = self.ensure_capabilities().await?;
+        if !self.supports_project_ops_for_link(&caps) {
             return Err(self.capability_unavailable("host.browse_dir"));
         }
         self.go(HOST_BROWSE_DIR, &q, None, false).await
     }
     async fn describe_dir(&self, q: DescribeDirRequest) -> ApiResult<DescribeDirResponse> {
-        if !self.ensure_capabilities().await?.supports_project_ops() {
+        let caps = self.ensure_capabilities().await?;
+        if !self.supports_project_ops_for_link(&caps) {
             return Err(self.capability_unavailable("host.describe_dir"));
         }
         self.go(HOST_DESCRIBE_DIR, &q, None, false).await
     }
     async fn register_root(&self, q: RegisterRootRequest) -> ApiResult<RegisterRootResponse> {
-        if !self.ensure_capabilities().await?.supports_project_ops() {
+        let caps = self.ensure_capabilities().await?;
+        if !self.supports_project_ops_for_link(&caps) {
             return Err(self.capability_unavailable("host.register_root"));
         }
         self.go(HOST_REGISTER_ROOT, &q, None, false).await
@@ -484,7 +512,8 @@ impl WorkspaceExecutor for RemoteNode {
         &self,
         q: ProjectSetupPreviewRequest,
     ) -> ApiResult<ProjectSetupPreview> {
-        if !self.ensure_capabilities().await?.supports_project_ops() {
+        let caps = self.ensure_capabilities().await?;
+        if !self.supports_project_ops_for_link(&caps) {
             return Err(self.capability_unavailable("host.project_setup_preview"));
         }
         self.go(HOST_PROJECT_SETUP_PREVIEW, &q, None, false).await
@@ -493,14 +522,16 @@ impl WorkspaceExecutor for RemoteNode {
         &self,
         c: Command<ProjectSetupRequest>,
     ) -> ApiResult<ProjectSetupStatus> {
-        if !self.ensure_capabilities().await?.supports_project_ops() {
+        let caps = self.ensure_capabilities().await?;
+        if !self.supports_project_ops_for_link(&caps) {
             return Err(self.capability_unavailable("host.project_setup_start"));
         }
         let op = c.id.clone();
         self.go(HOST_PROJECT_SETUP_START, &c, Some(&op), true).await
     }
     async fn project_setup_status(&self, op: OperationId) -> ApiResult<ProjectSetupStatus> {
-        if !self.ensure_capabilities().await?.supports_project_ops() {
+        let caps = self.ensure_capabilities().await?;
+        if !self.supports_project_ops_for_link(&caps) {
             return Err(self.capability_unavailable("host.project_setup_status"));
         }
         self.go(HOST_PROJECT_SETUP_STATUS, &op, None, false).await
