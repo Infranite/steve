@@ -122,6 +122,7 @@ fn real_work_producers_keep_scope_through_mutation_and_deletion() {
                 token: uid("token"),
                 model: None,
                 reasoning_effort: steve_types::ReasoningEffort::Default,
+                ..Default::default()
             })
             .unwrap();
         let decision = s

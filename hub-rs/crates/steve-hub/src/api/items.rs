@@ -28,6 +28,8 @@ struct CreateBody {
     #[serde(default)]
     deps: Vec<String>,
     #[serde(default)]
+    relations: Vec<steve_types::ItemRelationInput>,
+    #[serde(default)]
     project: Patch<String>,
     mode: Option<String>,
     client_id: Option<String>,
@@ -102,6 +104,31 @@ struct AddDepBody {
 }
 
 #[derive(serde::Deserialize)]
+struct RelationBody {
+    target: String,
+    kind: steve_types::ItemRelationKind,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RetypeRelationBody {
+    from_kind: steve_types::ItemRelationKind,
+    to_kind: steve_types::ItemRelationKind,
+    #[serde(default)]
+    direction: Option<steve_types::ItemRelationDirection>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct RemoveRelationQuery {
+    kind: steve_types::ItemRelationKind,
+    #[serde(default)]
+    direction: Option<steve_types::ItemRelationDirection>,
+}
+
+#[derive(serde::Deserialize)]
 struct SnoozeBody {
     label: Patch<String>,
     until: Patch<f64>,
@@ -166,6 +193,14 @@ pub async fn create(
     if req.deps.len() > 200 || req.deps.iter().any(|s| !check_len(s, 1, 80)) {
         bad.push("deps".into());
     }
+    if req.relations.len() > steve_types::MAX_ITEM_RELATIONS
+        || req.relations.iter().any(|r| {
+            !check_len(r.target.as_str(), 1, 80)
+                || r.reason.as_deref().is_some_and(|s| s.chars().count() > 200)
+        })
+    {
+        bad.push("relations".into());
+    }
     let mode = req.mode.unwrap_or_else(|| "start".into());
     if !matches!(mode.as_str(), "start" | "propose") {
         bad.push("mode".into());
@@ -188,6 +223,7 @@ pub async fn create(
         node,
         required_specialties,
         deps,
+        relations,
         project,
         client_id,
         ..
@@ -210,6 +246,7 @@ pub async fn create(
                 mode,
                 team,
                 deps,
+                relations,
                 node,
                 node_tags,
                 required_specialties,
@@ -220,6 +257,7 @@ pub async fn create(
     ok(item)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_now(
     st: &AppState,
     c: &Ctx,
@@ -230,12 +268,16 @@ async fn create_now(
     mode: String,
     team: Option<String>,
     deps: Vec<String>,
+    relations: Vec<steve_types::ItemRelationInput>,
     node: Option<String>,
     node_tags: Vec<String>,
     required_specialties: Vec<String>,
 ) -> Result<Value, ApiError> {
     for dep in &deps {
         own_item(st, &c.ws, dep).await?;
+    }
+    for rel in &relations {
+        own_item(st, &c.ws, rel.target.as_str()).await?;
     }
     if let Some(id) = team.as_deref() {
         let store =
@@ -307,6 +349,60 @@ async fn create_now(
             opening: None,
         })
         .await?;
+    let created_id = str_of(&item, "id");
+    for rel in &relations {
+        if rel.target.as_str() == created_id {
+            continue;
+        }
+        st.domain
+            .add_item_relation(
+                &c.ws,
+                &created_id,
+                rel.target.as_str(),
+                rel.kind,
+                rel.reason.as_deref().unwrap_or_default(),
+                "structured",
+                &c.me,
+            )
+            .await?;
+    }
+    if let Some(ref route) = r {
+        for rel in &route.relations {
+            if rel.item == created_id || relations.iter().any(|x| x.target.as_str() == rel.item) {
+                continue;
+            }
+            if let Err(err) = st
+                .domain
+                .add_item_relation(
+                    &c.ws,
+                    &created_id,
+                    &rel.item,
+                    rel.kind,
+                    &rel.why,
+                    "model",
+                    &c.me,
+                )
+                .await
+            {
+                if rel.kind == steve_types::ItemRelationKind::Blocks {
+                    let _ = st
+                        .domain
+                        .add_item_relation(
+                            &c.ws,
+                            &created_id,
+                            &rel.item,
+                            steve_types::ItemRelationKind::Relates,
+                            &rel.why,
+                            "model",
+                            &c.me,
+                        )
+                        .await;
+                } else {
+                    tracing::warn!(item = %created_id, target = %rel.item, "model relation skipped: {err}");
+                }
+            }
+        }
+    }
     Ok(Value::Object(item))
 }
 
@@ -318,6 +414,7 @@ pub async fn get_one(
     own_item(&st, &c.ws, &id).await?;
     let lifecycle = st.domain.lifecycle_view(&id).await?;
     let dependency_wait = st.domain.dependency_get(&id).await?;
+    let relations = st.domain.item_relations(&c.ws, &id).await?;
     let dispatch = super::bot_dispatch::store(&st).and_then(|s| {
         super::bot_dispatch::item_dispatch(s, &id, &c.ws)
             .inspect_err(|e| tracing::warn!(item = %id, "item dispatch detail unavailable: {e}"))
@@ -337,6 +434,10 @@ pub async fn get_one(
             out.insert("lifecycle".into(), l);
         }
         out.insert("dependency_wait".into(), dependency_wait);
+        out.insert(
+            "relations".into(),
+            serde_json::to_value(&relations).map_err(|e| ApiError::internal(e.to_string()))?,
+        );
         out.insert("cycles".into(), objs(r.item_cycles(&id)?));
         out.insert("planRounds".into(), objs(r.item_plan_rounds(&id)?));
         let mut timeline = r.timeline_list(&id)?;
@@ -1004,6 +1105,94 @@ pub async fn rm_dep(
 ) -> ApiResult {
     own_item(&st, &c.ws, &id).await?;
     st.domain.rm_dep(&id, &dep, &c.me).await?;
+    ok_true()
+}
+
+pub async fn add_relation(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path(id): Path<String>,
+    b: Bytes,
+) -> ApiResult {
+    own_item(&st, &c.ws, &id).await?;
+    let req: RelationBody = json_body(&b)?;
+    let target = req.target.trim().to_string();
+    if !check_len(&target, 1, 80) {
+        return Err(ApiError::Invalid(vec!["target".into()]));
+    }
+    if req
+        .reason
+        .as_deref()
+        .is_some_and(|s| s.chars().count() > 200)
+    {
+        return Err(ApiError::Invalid(vec!["reason".into()]));
+    }
+    own_item(&st, &c.ws, &target).await?;
+    st.domain
+        .add_item_relation(
+            &c.ws,
+            &id,
+            &target,
+            req.kind,
+            req.reason.as_deref().unwrap_or_default(),
+            "manual",
+            &c.me,
+        )
+        .await?;
+    ok_true()
+}
+
+pub async fn retype_relation(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path((id, target)): Path<(String, String)>,
+    b: Bytes,
+) -> ApiResult {
+    own_item(&st, &c.ws, &id).await?;
+    own_item(&st, &c.ws, &target).await?;
+    let req: RetypeRelationBody = json_body(&b)?;
+    if req
+        .reason
+        .as_deref()
+        .is_some_and(|s| s.chars().count() > 200)
+    {
+        return Err(ApiError::Invalid(vec!["reason".into()]));
+    }
+    st.domain
+        .retype_item_relation(
+            &c.ws,
+            &id,
+            &target,
+            req.from_kind,
+            req.to_kind,
+            req.direction
+                .unwrap_or(steve_types::ItemRelationDirection::Outgoing),
+            req.reason,
+            &c.me,
+        )
+        .await?;
+    ok_true()
+}
+
+pub async fn rm_relation(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path((id, target)): Path<(String, String)>,
+    Query(q): Query<RemoveRelationQuery>,
+) -> ApiResult {
+    own_item(&st, &c.ws, &id).await?;
+    own_item(&st, &c.ws, &target).await?;
+    st.domain
+        .remove_item_relation(
+            &c.ws,
+            &id,
+            &target,
+            q.kind,
+            q.direction
+                .unwrap_or(steve_types::ItemRelationDirection::Outgoing),
+            &c.me,
+        )
+        .await?;
     ok_true()
 }
 
@@ -1707,6 +1896,11 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         .route("/items/{id}/handoff", post(items::handoff))
         .route("/items/{id}/deps", post(items::add_dep))
         .route("/items/{id}/deps/{dep}", delete(items::rm_dep))
+        .route("/items/{id}/relations", post(items::add_relation))
+        .route(
+            "/items/{id}/relations/{target}",
+            patch(items::retype_relation).delete(items::rm_relation),
+        )
         .route("/items/{id}/snooze", post(items::snooze))
         .route("/items/{id}/panels", get(items::panels))
         .route(

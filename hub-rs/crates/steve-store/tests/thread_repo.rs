@@ -68,6 +68,8 @@ fn submit_idempotency_digest_conflict_and_withdrawal_tombstone() {
                     conv_json: None,
                     to_item: None,
                     to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
                     file_ids: &[],
                     files_json: None,
                     mentions_json: None,
@@ -107,6 +109,8 @@ fn submit_idempotency_digest_conflict_and_withdrawal_tombstone() {
                     conv_json: None,
                     to_item: None,
                     to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
                     file_ids: &[],
                     files_json: None,
                     mentions_json: None,
@@ -144,6 +148,8 @@ fn submit_idempotency_digest_conflict_and_withdrawal_tombstone() {
                     conv_json: None,
                     to_item: None,
                     to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
                     file_ids: &[],
                     files_json: None,
                     mentions_json: None,
@@ -187,6 +193,8 @@ fn submit_idempotency_digest_conflict_and_withdrawal_tombstone() {
                     conv_json: None,
                     to_item: None,
                     to_reply_to: None,
+                    ref_item_ids: &[],
+                    refs_json: None,
                     file_ids: &[],
                     files_json: None,
                     mentions_json: None,
@@ -229,6 +237,8 @@ fn claim_head_serial_fenced_commit_and_boot_recovery() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        ref_item_ids: &[],
+                        refs_json: None,
                         file_ids: &[],
                         files_json: None,
                         mentions_json: None,
@@ -522,6 +532,8 @@ fn receipt_dispatch_contract_enforces_real_refs() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        ref_item_ids: &[],
+                        refs_json: None,
                         file_ids: &[],
                         files_json: None,
                         mentions_json: None,
@@ -708,6 +720,8 @@ fn claiming_a_held_message_places_it_after_the_preceding_reply() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        ref_item_ids: &[],
+                        refs_json: None,
                         file_ids: &[],
                         files_json: None,
                         mentions_json: None,
@@ -857,4 +871,136 @@ fn claiming_a_held_message_places_it_after_the_preceding_reply() {
             "评论是纯文本。",
         ]
     );
+}
+
+#[test]
+fn typed_item_relations_and_refs_json_roundtrip() {
+    use steve_types::{ItemRelationKind, ThreadRef};
+
+    let t = with_steve();
+    let s = &t.store;
+
+    let a = item(s, "Alpha");
+    let b = item(s, "Beta");
+    let c = item(s, "Gamma");
+
+    let refs = vec![ThreadRef::Item {
+        id: b.clone().into(),
+        title: Some("Beta".into()),
+        relation: Some(ItemRelationKind::Relates),
+        why: Some("衔接上下文".into()),
+    }];
+    let refs_json = serde_json::to_string(&refs).unwrap();
+    let out = s
+        .write(|w| {
+            thread::submit_message(
+                w,
+                &SubmitInput {
+                    ws: WS,
+                    space: thread::MAIN_SPACE,
+                    actor_key: "u1",
+                    submit_key: "cid_rel_1",
+                    payload_digest: "digest_rel_1",
+                    text: "检查引用",
+                    item_id: None,
+                    meta: &json!({ "refs": refs }),
+                    user_id: Some("u1"),
+                    project_id: None,
+                    conv_json: None,
+                    to_item: None,
+                    to_reply_to: None,
+                    ref_item_ids: std::slice::from_ref(&b),
+                    refs_json: Some(&refs_json),
+                    file_ids: &[],
+                    files_json: None,
+                    mentions_json: None,
+                    enqueue_task: true,
+                    validate_refs: true,
+                },
+            )
+        })
+        .unwrap();
+    assert!(matches!(out, SubmitOutcome::Accepted { .. }));
+    let head = s
+        .write(|w| thread::claim_head(w, WS, "steve", "lease_r", 101))
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.refs_json.as_deref(), Some(refs_json.as_str()));
+
+    s.deps()
+        .add_with_meta(&a, &b, "必须先完成", "structured")
+        .unwrap();
+    s.item_relations()
+        .upsert_link(
+            WS,
+            &a,
+            &c,
+            ItemRelationKind::Relates,
+            "和 Gamma 衔接",
+            "model",
+            None,
+        )
+        .unwrap();
+    s.item_relations()
+        .upsert_link(
+            WS,
+            &a,
+            &a,
+            ItemRelationKind::From,
+            "来自第 1 轮",
+            "structured",
+            Some(json!({ "prev_cycle": 1, "new_cycle": 2 })),
+        )
+        .unwrap();
+
+    let list_a = s.item_relations().list(WS, &a).unwrap();
+    assert_eq!(list_a.len(), 3);
+    assert!(list_a.iter().any(|r| {
+        r.item_id.as_str() == b
+            && r.kind == ItemRelationKind::Blocks
+            && r.reason.as_deref() == Some("必须先完成")
+            && r.source == "structured"
+    }));
+    assert!(list_a.iter().any(|r| {
+        r.item_id.as_str() == c
+            && r.kind == ItemRelationKind::Relates
+            && r.reason.as_deref() == Some("和 Gamma 衔接")
+            && r.source == "model"
+    }));
+    assert!(list_a.iter().any(|r| {
+        r.item_id.as_str() == a
+            && r.kind == ItemRelationKind::From
+            && r.prev_cycle == Some(1)
+            && r.new_cycle == Some(2)
+    }));
+
+    // Relates is symmetric when listed from C.
+    let list_c = s.item_relations().list(WS, &c).unwrap();
+    assert!(list_c.iter().any(|r| {
+        r.item_id.as_str() == a
+            && r.kind == ItemRelationKind::Relates
+            && r.reason.as_deref() == Some("和 Gamma 衔接")
+    }));
+
+    // ItemViews exposes non-dep relations_count.
+    let view_a = s
+        .read(|r| r.item_views().of(WS, std::slice::from_ref(&a)))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(view_a.relations_count, 2);
+
+    assert!(
+        s.item_relations()
+            .remove_cycle_reopen_from(WS, &a, 2)
+            .unwrap()
+    );
+    assert!(
+        s.item_relations()
+            .remove_link(WS, &c, &a, ItemRelationKind::Relates)
+            .unwrap()
+    );
+    let list_a_after = s.item_relations().list(WS, &a).unwrap();
+    assert_eq!(list_a_after.len(), 1);
+    assert_eq!(list_a_after[0].kind, ItemRelationKind::Blocks);
 }

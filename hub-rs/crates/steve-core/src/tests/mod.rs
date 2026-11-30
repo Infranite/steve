@@ -150,11 +150,13 @@ impl Kit {
     }
 
     pub fn session(&self, item: &str, status: &str) -> String {
+        let cycle = self.db().item(item).ok().flatten().map_or(1, |i| i.cycle);
         let s = self
             .db()
             .session_create(&NewSession {
                 workspace_id: WS.into(),
                 item_id: Some(item.into()),
+                cycle,
                 bot_id: Some("dev".into()),
                 harness: "claude-code".into(),
                 model: None,

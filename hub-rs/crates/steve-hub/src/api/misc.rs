@@ -26,6 +26,9 @@ struct WorkspaceBody {
     item_prefix: Option<String>,
 }
 
+/// Maximum character count accepted on a main conversation message or queued edit.
+const MAX_THREAD_TEXT_LEN: usize = 200_000;
+
 #[derive(serde::Deserialize)]
 struct SayBody {
     text: String,
@@ -33,7 +36,15 @@ struct SayBody {
     mentions: Option<Value>,
     item: Option<String>,
     reply_to: Option<String>,
+    #[serde(default)]
+    refs: Vec<steve_types::ThreadRef>,
     client_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RouteActionBody {
+    item_id: String,
+    action: steve_types::ThreadRouteAction,
 }
 
 #[derive(serde::Deserialize)]
@@ -576,7 +587,7 @@ pub async fn thread_say(
 ) -> ApiResult {
     let req: SayBody = json_body(&b)?;
     let mut bad = Vec::new();
-    if !check_len(&req.text, 1, 20000) {
+    if !check_len(&req.text, 1, MAX_THREAD_TEXT_LEN) {
         bad.push("text".into());
     }
     if req.item.as_deref().is_some_and(|s| !check_len(s, 1, 40)) {
@@ -588,6 +599,17 @@ pub async fn thread_say(
         .is_some_and(|s| !check_len(s, 1, 80))
     {
         bad.push("reply_to".into());
+    }
+    if req.refs.len() > steve_types::MAX_THREAD_REFS
+        || req.refs.iter().any(|r| match r {
+            steve_types::ThreadRef::Item { id, title, why, .. } => {
+                !check_len(id.as_str(), 1, 80)
+                    || title.as_deref().is_some_and(|s| s.chars().count() > 200)
+                    || why.as_deref().is_some_and(|s| s.chars().count() > 200)
+            }
+        })
+    {
+        bad.push("refs".into());
     }
     if req
         .client_id
@@ -606,8 +628,17 @@ pub async fn thread_say(
         mentions,
         item,
         reply_to,
+        refs: item_refs,
         client_id,
     } = req;
+    for r in &item_refs {
+        let norm_id = r.item_id().trim().trim_start_matches('#').to_uppercase();
+        if let Err(err) = super::items::own_item(&st, &c.ws, &norm_id).await {
+            metrics::counter!("steve_thread_route_ref_rejected_total", "source" => "structured")
+                .increment(1);
+            return Err(err);
+        }
+    }
     // `@` mentions (contacts P3): checked like the module does before anything happens
     let mut checked = Vec::new();
     if let Some(ms) = mentions.filter(|v| !v.is_null()) {
@@ -624,7 +655,7 @@ pub async fn thread_say(
     let refs = super::files::refs(&st, &c.ws, files).await?;
     st.domain
         .say_to(
-            &c.ws, &c.me, &text, refs, checked, item, reply_to, client_id,
+            &c.ws, &c.me, &text, refs, checked, item, reply_to, item_refs, client_id,
         )
         .await?;
     ok(json!({ "ok": true }))
@@ -666,7 +697,7 @@ pub async fn thread_queued_edit(
     b: Bytes,
 ) -> ApiResult {
     let req: TextBody = json_body(&b)?;
-    if !check_len(&req.text, 1, 20000) {
+    if !check_len(&req.text, 1, MAX_THREAD_TEXT_LEN) {
         return Err(ApiError::Invalid(vec!["text".into()]));
     }
     let text = req.text.trim().to_string();
@@ -760,6 +791,23 @@ pub async fn thread_reroute(
         return Err(ApiError::Invalid(vec!["to".into()]));
     }
     thread_result(st.domain.reroute(&c.ws, &id, &to, &c.me).await?)
+}
+
+/// `POST /api/thread/:id/route-action { item_id, action }`: undo cycle reopen or handle cancelled item route cards.
+pub async fn thread_route_action(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path(id): Path<String>,
+    b: Bytes,
+) -> ApiResult {
+    let req: RouteActionBody = json_body(&b)?;
+    if !check_len(&req.item_id, 1, 80) {
+        return Err(ApiError::Invalid(vec!["item_id".into()]));
+    }
+    ok(st
+        .domain
+        .thread_route_action(&c.ws, &id, &req.item_id, req.action, &c.me)
+        .await?)
 }
 
 /// Maximum length of an explicit Bot identifier accepted by `POST /api/thread/:id/offer`.
@@ -2041,6 +2089,7 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         )
         .route("/thread/{id}/promote", post(misc::thread_promote))
         .route("/thread/{id}/reroute", post(misc::thread_reroute))
+        .route("/thread/{id}/route-action", post(misc::thread_route_action))
         .route("/thread/{id}/offer", post(misc::thread_offer))
         .route("/thread/{id}/a2ui", post(misc::thread_a2ui))
         .route("/thread/runs/{id}/stop", post(misc::thread_run_stop))

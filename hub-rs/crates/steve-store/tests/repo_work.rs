@@ -54,6 +54,7 @@ fn new_session(s: &Store, item: Option<&str>, token: &str) -> Session {
             cwd: "/tmp".into(),
             title: "t".into(),
             token: token.into(),
+            ..Default::default()
         })
         .unwrap()
 }

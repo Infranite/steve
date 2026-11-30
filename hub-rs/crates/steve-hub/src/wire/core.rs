@@ -59,6 +59,7 @@ pub struct Route {
     pub project: Option<String>,
     pub tag_ids: Vec<String>,
     pub new_tags: Vec<NewTag>,
+    pub relations: Vec<steve_core::gateway::RouteRelation>,
     pub reply: String,
 }
 
@@ -1396,6 +1397,7 @@ impl CoreDomain {
                     description: t.description,
                 })
                 .collect(),
+            relations: r.relations,
             reply: r.reply,
         }))
     }
@@ -1628,6 +1630,95 @@ impl CoreDomain {
         blocking(move || c.rm_dep(&id, &dep, &actor)).await
     }
 
+    pub async fn item_relations(
+        &self,
+        ws: &str,
+        item_id: &str,
+    ) -> BResult<Vec<steve_types::ItemRelation>> {
+        let (c, ws, item_id) = (self.core.clone(), ws.to_string(), item_id.to_string());
+        blocking(move || c.item_relations(&ws, &item_id)).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_item_relation(
+        &self,
+        ws: &str,
+        item_id: &str,
+        target: &str,
+        kind: steve_types::ItemRelationKind,
+        reason: &str,
+        source: &str,
+        actor: &str,
+    ) -> BResult<()> {
+        let (c, ws, item_id, target, reason, source, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            item_id.to_string(),
+            target.to_string(),
+            reason.to_string(),
+            source.to_string(),
+            actor.to_string(),
+        );
+        blocking(move || {
+            c.add_item_relation(&ws, &item_id, &target, kind, &reason, &source, &actor, None)
+        })
+        .await
+    }
+
+    pub async fn remove_item_relation(
+        &self,
+        ws: &str,
+        item_id: &str,
+        target: &str,
+        kind: steve_types::ItemRelationKind,
+        direction: steve_types::ItemRelationDirection,
+        actor: &str,
+    ) -> BResult<()> {
+        let (c, ws, item_id, target, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            item_id.to_string(),
+            target.to_string(),
+            actor.to_string(),
+        );
+        blocking(move || c.remove_item_relation(&ws, &item_id, &target, kind, direction, &actor))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn retype_item_relation(
+        &self,
+        ws: &str,
+        item_id: &str,
+        target: &str,
+        from_kind: steve_types::ItemRelationKind,
+        to_kind: steve_types::ItemRelationKind,
+        direction: steve_types::ItemRelationDirection,
+        reason_override: Option<String>,
+        actor: &str,
+    ) -> BResult<()> {
+        let (c, ws, item_id, target, actor) = (
+            self.core.clone(),
+            ws.to_string(),
+            item_id.to_string(),
+            target.to_string(),
+            actor.to_string(),
+        );
+        blocking(move || {
+            c.retype_item_relation(
+                &ws,
+                &item_id,
+                &target,
+                from_kind,
+                to_kind,
+                direction,
+                reason_override.as_deref(),
+                &actor,
+            )
+        })
+        .await
+    }
+
     pub async fn session_message(
         &self,
         session: &str,
@@ -1831,6 +1922,7 @@ impl CoreDomain {
         })
         .await
     }
+    #[allow(clippy::too_many_arguments)]
     pub async fn say_to(
         &self,
         ws: &str,
@@ -1840,6 +1932,7 @@ impl CoreDomain {
         mentions: Vec<steve_modules::contacts::item_people::Mention>,
         item: Option<String>,
         reply_to: Option<String>,
+        item_refs: Vec<steve_types::ThreadRef>,
         client_id: Option<String>,
     ) -> BResult<()> {
         let files = refs(files)?;
@@ -1852,6 +1945,7 @@ impl CoreDomain {
         let to = steve_core::thread::SayTo {
             item: item.map(|i| i.trim().trim_start_matches('#').to_uppercase()),
             reply_to,
+            refs: item_refs,
         };
         blocking(move || {
             c.say_to_with_key(
@@ -1866,6 +1960,24 @@ impl CoreDomain {
             .map(|_| ())
         })
         .await
+    }
+
+    pub async fn thread_route_action(
+        &self,
+        ws: &str,
+        msg_id: &str,
+        item_id: &str,
+        action: steve_types::ThreadRouteAction,
+        by: &str,
+    ) -> BResult<Value> {
+        let (c, ws, msg_id, item_id, by) = (
+            self.core.clone(),
+            ws.to_string(),
+            msg_id.to_string(),
+            item_id.to_string(),
+            by.to_string(),
+        );
+        blocking(move || c.thread_route_action(&ws, &msg_id, &item_id, action, Some(&by))).await
     }
     pub async fn stop(&self, ws: &str) -> BResult<bool> {
         let (c, ws) = (self.core.clone(), ws.to_string());

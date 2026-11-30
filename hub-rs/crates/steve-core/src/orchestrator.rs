@@ -1298,11 +1298,14 @@ impl Tx<'_> {
     }
 
     pub(crate) fn active_session(&self, item: &str) -> Result<Option<Session>> {
+        let Some(i) = self.db().item(item)? else {
+            return Ok(None);
+        };
         Ok(self
             .db()
             .sessions_of_item(item)?
             .into_iter()
-            .rfind(|s| s.status != "ended"))
+            .rfind(|s| s.status != "ended" && s.cycle == i.cycle))
     }
 
     /// Steve's own messages still queued for the item's sessions are taken back: your Finish wins
@@ -2839,11 +2842,17 @@ impl Tx<'_> {
             item_id,
             patch![cwd: cwd.as_str(), branch: branch.as_deref()],
         )?;
+        for prev in self.db().sessions_of_item(item_id)? {
+            if prev.status != "ended" && prev.cycle < item.cycle {
+                self.end_and_release(&prev.id)?;
+            }
+        }
         let tok = token();
         let reasoning_effort = choice.effective_effort();
         let s = self.db().session_create(&NewSession {
             workspace_id: item.workspace_id.clone(),
             item_id: Some(item_id.into()),
+            cycle: item.cycle,
             bot_id: Some(bot.id.clone()),
             harness: choice.harness,
             model: choice.model,
@@ -4425,7 +4434,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    fn reaches(&self, from: &str, to: &str, seen: &mut HashSet<String>) -> Result<bool> {
+    pub(crate) fn reaches(&self, from: &str, to: &str, seen: &mut HashSet<String>) -> Result<bool> {
         if !seen.insert(from.into()) {
             return Ok(false);
         }
@@ -4438,45 +4447,32 @@ impl Tx<'_> {
     }
 
     pub(crate) fn add_dep(&mut self, item_id: &str, dep: &str, actor: &str) -> Result<()> {
-        let db = self.db().clone();
-        db.store().write::<_, crate::CoreError>(|_w| {
-            if item_id == dep || db.deps_of(item_id)?.iter().any(|d| d == dep) {
-                return Ok(());
-            }
-            if self.reaches(dep, item_id, &mut HashSet::new())? {
-                return Err(msg(steve_i18n::t!("core.item.dep_cycle")));
-            }
-            db.dep_add(item_id, dep)?;
-            db.timeline_add(item_id, actor, "sys", &format!("添加前置事项 {dep}"), None)?;
-            let i = self.item(item_id)?;
-            if !deps_open(&db, item_id)?.is_empty() && i.phase.can_run() && !i.archived {
-                crate::lifecycle::supersede_where(
-                    &db,
-                    item_id,
-                    |d| d.kind == "ask" || crate::lifecycle::stop_card(d),
-                    "已设置前置事项，由 Hub 核对进度",
-                )?;
-                for s in db.sessions_of_item(item_id)? {
-                    if s.readonly == 0
-                        && s.source == "Steve"
-                        && let Some(turn) = self.rt().running(&s.id)
-                    {
-                        self.st.cancels.push((turn, item_id.into()));
-                    }
-                }
-            }
-            Ok(())
-        })
+        if item_id == dep || self.db().deps_of(item_id)?.iter().any(|d| d == dep) {
+            return Ok(());
+        }
+        let ws = self.item(item_id)?.workspace_id;
+        self.add_item_relation(
+            &ws,
+            item_id,
+            dep,
+            steve_types::ItemRelationKind::Blocks,
+            "",
+            "manual",
+            actor,
+            None,
+        )
     }
 
     pub(crate) fn rm_dep(&mut self, item_id: &str, dep: &str, actor: &str) -> Result<()> {
-        let db = self.db().clone();
-        db.store().write::<_, crate::CoreError>(|_w| {
-            db.dep_remove(item_id, dep)?;
-            db.timeline_add(item_id, actor, "sys", &format!("移除前置事项 {dep}"), None)?;
-            Ok(())
-        })?;
-        self.check_blocked(item_id)
+        let ws = self.item(item_id)?.workspace_id;
+        self.remove_item_relation(
+            &ws,
+            item_id,
+            dep,
+            steve_types::ItemRelationKind::Blocks,
+            steve_types::ItemRelationDirection::Outgoing,
+            actor,
+        )
     }
     /* ── decisions ── */
     pub(crate) fn send(&mut self, to: &To, m: &str) -> Result<()> {
@@ -6451,6 +6447,57 @@ impl Tx<'_> {
             .ok_or_else(|| msg(steve_i18n::t!("core.conversation.not_found")))?;
         if let Some(i) = s.item_id.as_deref() {
             self.require_open_item(i)?;
+            let item = self.item(i)?;
+            let current = self.active_session(i)?;
+            let is_stale_cycle = s.cycle < item.cycle
+                || (s.status == "ended" && current.as_ref().is_some_and(|c| c.id != s.id));
+            if is_stale_cycle {
+                if let Some(cur) = current {
+                    metrics::counter!("steve_session_stale_cycle_total", "action" => "rerouted")
+                        .increment(1);
+                    self.db()
+                        .timeline_add_files(i, actor, "me", text, Some(&cur.id), files)?;
+                    supersede(self.db(), i, &["ask", "fail"], "你直接在会话里发了消息")?;
+                    recover_quiet(self.db(), i);
+                    self.reactivate(Some(i))?;
+                    if interrupt && self.busy(&cur.id) {
+                        self.stop_now(&cur.id);
+                    }
+                    return self.rt_prompt(&cur.id, text, "me", files);
+                }
+                if self.dependency_waiting(i)? || !deps_open(self.db(), i)?.is_empty() {
+                    metrics::counter!("steve_session_stale_cycle_total", "action" => "refused")
+                        .increment(1);
+                    return Err(crate::cycle::conflict(steve_i18n::t!(
+                        "core.session.stale_cycle"
+                    )));
+                }
+                self.ensure_cwd(i)?;
+                self.db()
+                    .timeline_add_files(i, actor, "me", text, None, files)?;
+                supersede(self.db(), i, &["ask", "fail"], "你直接在会话里发了消息")?;
+                recover_quiet(self.db(), i);
+                self.reactivate(Some(i))?;
+                let opening = format!("补充信息：{text}\n\n（这是事项 {i} 的新会话。）");
+                return match self.start_session_files(i, Some(&opening), None, files) {
+                    Ok(_) => {
+                        metrics::counter!(
+                            "steve_session_stale_cycle_total",
+                            "action" => "started_current"
+                        )
+                        .increment(1);
+                        Ok(Prompted::Sent)
+                    }
+                    Err(e) => {
+                        metrics::counter!(
+                            "steve_session_stale_cycle_total",
+                            "action" => "refused"
+                        )
+                        .increment(1);
+                        Err(e)
+                    }
+                };
+            }
             self.db()
                 .timeline_add_files(i, actor, "me", text, Some(&s.id), files)?;
             supersede(self.db(), i, &["ask", "fail"], "你直接在会话里发了消息")?;
@@ -6525,6 +6572,17 @@ impl Tx<'_> {
             .ok_or_else(|| msg(steve_i18n::t!("core.conversation.not_found")))?;
         if let Some(i) = s.item_id.as_deref() {
             self.require_open_item(i)?;
+            let item = self.item(i)?;
+            let current = self.active_session(i)?;
+            if s.cycle < item.cycle
+                || (s.status == "ended" && current.as_ref().is_some_and(|c| c.id != s.id))
+            {
+                metrics::counter!("steve_session_stale_cycle_total", "action" => "refused")
+                    .increment(1);
+                return Err(crate::cycle::conflict(steve_i18n::t!(
+                    "core.session.stale_cycle"
+                )));
+            }
         }
         let q = self.db().queue_front(sid, qid)?.ok_or_else(already_sent)?;
         if self.holding() {
@@ -6592,9 +6650,15 @@ impl Tx<'_> {
         let item = item_id
             .map(String::from)
             .or_else(|| s.as_ref().and_then(|s| s.item_id.clone()));
-        let live = match (&s, item.as_deref()) {
-            (Some(s), _) if s.status != "ended" => Some(s.clone()),
-            (_, Some(i)) => self.active_session(i)?,
+        let item_row = item
+            .as_deref()
+            .map(|id| self.db().item(id))
+            .transpose()?
+            .flatten();
+        let live = match (&s, &item_row, item.as_deref()) {
+            (Some(s), Some(it), _) if s.status != "ended" && s.cycle == it.cycle => Some(s.clone()),
+            (Some(s), None, None) if s.status != "ended" => Some(s.clone()),
+            (_, _, Some(i)) => self.active_session(i)?,
             _ => None,
         };
         if let Some(i) = item.as_deref() {

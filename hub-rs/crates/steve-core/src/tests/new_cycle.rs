@@ -57,6 +57,11 @@ fn reopened_it_waits_for_your_word_with_the_last_plan_kept_as_a_round() {
 fn a_message_to_the_reopened_item_makes_it_run_and_progress_keeps_it_so() {
     let k = Kit::new();
     let (id, sid) = reopened(&k);
+    assert_eq!(
+        k.db().session(&sid).unwrap().unwrap().status,
+        "ended",
+        "closed cycle session must end so #673 cannot wake it"
+    );
     k.core
         .session_message(
             &sid,
@@ -66,10 +71,22 @@ fn a_message_to_the_reopened_item_makes_it_run_and_progress_keeps_it_so() {
             "me",
         )
         .unwrap();
+    assert_eq!(
+        k.db().session(&sid).unwrap().unwrap().status,
+        "ended",
+        "sending to an earlier cycle session must never wake it (#673)"
+    );
     let status = k.item_label(&id);
     assert_eq!(k.phase(&id), "active");
     assert_eq!(status, "run");
-    let s = k.db().session(&sid).unwrap().unwrap();
+    let s = k
+        .core
+        .tx()
+        .active_session(&id)
+        .unwrap()
+        .expect("cycle 2 session");
+    assert_ne!(s.id, sid);
+    assert_eq!(s.cycle, 2);
     k.core
         .tool_update(&s, "查构建日志", &[step("查日志", false)])
         .unwrap();
@@ -82,12 +99,20 @@ fn a_message_to_the_reopened_item_makes_it_run_and_progress_keeps_it_so() {
 #[test]
 fn a_supplement_to_the_reopened_item_makes_it_run() {
     let k = Kit::new();
-    let (id, _) = reopened(&k);
+    let (id, sid) = reopened(&k);
     k.core
         .supplement(&id, "再看看", crate::SupplementMode::Auto, &[], "me")
         .unwrap();
     assert_eq!(k.item_label(&id), "run");
     assert_eq!(k.phase(&id), "active");
+    let s2 = k
+        .core
+        .tx()
+        .active_session(&id)
+        .unwrap()
+        .expect("cycle 2 session");
+    assert_ne!(s2.id, sid);
+    assert_eq!(s2.cycle, 2);
 }
 
 #[test]
@@ -97,7 +122,14 @@ fn only_an_open_card_makes_the_new_cycle_wait_on_you_and_answering_it_runs_again
     k.core
         .session_message(&sid, "修一下", false, &[], "me")
         .unwrap();
-    let s = k.db().session(&sid).unwrap().unwrap();
+    assert_eq!(k.db().session(&sid).unwrap().unwrap().status, "ended");
+    let s = k
+        .core
+        .tx()
+        .active_session(&id)
+        .unwrap()
+        .expect("cycle 2 session");
+    assert_ne!(s.id, sid);
     k.core
         .tool_request_approval(&s, "推送到 main", "git push")
         .unwrap();
@@ -116,4 +148,44 @@ fn only_an_open_card_makes_the_new_cycle_wait_on_you_and_answering_it_runs_again
     k.core.resolve(&d.id, "yes", "", "me").unwrap();
     assert_eq!(k.item_label(&id), "run");
     assert_eq!(open_cards(&k, &id), 0);
+}
+
+#[test]
+fn message_to_earlier_cycle_session_routes_to_current_cycle_without_waking_old_session() {
+    let k = Kit::new();
+    let (id, old_sid) = reopened(&k);
+    k.core
+        .supplement(&id, "开第二轮", crate::SupplementMode::Auto, &[], "me")
+        .unwrap();
+    let cur = k
+        .core
+        .tx()
+        .active_session(&id)
+        .unwrap()
+        .expect("cycle 2 session");
+    k.rt.end_turn(&k.core, &cur.id, "end_turn", None);
+    assert_ne!(cur.id, old_sid);
+    assert_eq!(cur.cycle, 2);
+    let old_prompts_before = k.rt.prompts_of(&old_sid).len();
+    let cur_prompts_before = k.rt.prompts_of(&cur.id).len();
+
+    k.core
+        .session_message(&old_sid, "这条消息发给旧周期会话", false, &[], "me")
+        .unwrap();
+
+    assert_eq!(
+        k.db().session(&old_sid).unwrap().unwrap().status,
+        "ended",
+        "old cycle session must stay ended"
+    );
+    assert_eq!(
+        k.rt.prompts_of(&old_sid).len(),
+        old_prompts_before,
+        "old cycle session must receive no new prompts"
+    );
+    assert_eq!(
+        k.rt.prompts_of(&cur.id).len(),
+        cur_prompts_before + 1,
+        "message must be routed to current cycle's active session"
+    );
 }

@@ -21,6 +21,7 @@ import { chatBusy, refresh } from "@/store"
 import { Markdown } from "@/components/markdown"
 import { Textarea } from "@/components/ui/textarea"
 import { clip as clipPlain } from "@/thread/topics"
+import { runThreadRouteAction } from "@/store"
 import { GITHUB_PR_MERGE, STEVE_TOOL, st, tm, emit, chatSend, takeOffer, cancelQueued, clearFocus, focusItem, quoteMsg, decisionDraft, decide, botName, alertClosed, closeAlerts, useShellStore, type Msg, type Offer, type Steps, type Update, type Item, type ItemCardState, type LiveRun } from "@/store"
 import { Select, type SelectOption } from "@/components/affect/select-clean"
 import { Badge } from "@/components/affect/badge-clean"
@@ -374,6 +375,20 @@ function offerWarningText(w: OfferWarning, t: ReturnType<typeof useT>): string {
   }
 }
 
+function OfferRelations({ relations }: { relations?: Offer["relations"] }) {
+  const t = useT()
+  if (!relations?.length) return null
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-1.5" data-offer-relations>
+      {relations.map((r) => (
+        <Badge key={`${r.kind}:${r.item_id}`} tone={r.kind === "blocks" ? "warning" : "neutral"} size="sm">
+          {t(`thread:offer.relationKind.${r.kind}`)} · {r.item_id}
+        </Badge>
+      ))}
+    </div>
+  )
+}
+
 function OfferItemNotice({
   pickerId,
   offer: o,
@@ -498,6 +513,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
             {t("thread:offer.dismiss")}
           </Button>
         </div>
+        <OfferRelations relations={o.relations} />
         <OfferItemNotice pickerId={pickerId} offer={o} meta={meta} />
         {placementError && <div data-offer-error={m.id} data-offer-error-id={placementError.offerId}><BlockedPlacement blocked={placementError.blocked} /></div>}
       </div>
@@ -644,6 +660,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
                     nodes={nodes} availableTags={availableTags} busy={busy} enabledBots={enabledBots}
                     onPatch={(patch) => updateDraft(o, patch)} />
                 </div>
+                <OfferRelations relations={o.relations} />
                 <OfferItemNotice pickerId={pickerId} offer={o} meta={meta} />
                 {placementError && placementError.offerId === o.id && (
                   <div className="flex flex-col gap-1" data-offer-error={m.id} data-offer-error-id={placementError.offerId}>
@@ -772,6 +789,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
                 nodes={nodes} availableTags={availableTags} busy={busy} enabledBots={enabledBots}
                 onPatch={(patch) => updateDraft(selected, patch)} />
             </div>
+            <OfferRelations relations={selected.relations} />
             <OfferItemNotice pickerId={spickerId} offer={selected} meta={smeta} />
             {groupError && placementError && (
               <div className="flex flex-col gap-1" data-offer-error={m.id} data-offer-error-id={placementError.offerId}>
@@ -1068,6 +1086,182 @@ export function ComposerBars() {
       {f && !q?.item && <div className="flex min-h-9 min-w-0 items-center gap-2 rounded-lg bg-muted/60 px-3 py-1.5 type-callout text-muted-foreground anim-in" data-focus-bar={f}>
         <span className="size-1.5 shrink-0 rounded-full bg-blue" aria-hidden /><span className="min-w-0 flex-1 truncate"><Trans t={t} i18nKey={it ? "thread:composer.talkingNamed" : "thread:composer.talking"} components={{ id: <span className="font-mono tabular-nums text-foreground">{f}</span>, name: <>{it?.t}</> }} /></span>
         <button type="button" aria-label={t("thread:composer.unfocus")} onClick={clearFocus} className="-mr-1 flex size-6 shrink-0 items-center justify-center rounded-md hover:bg-accent hover:text-foreground" data-focus-close><XIcon className="size-3.5" /></button></div>}
+    </div>
+  )
+}
+
+/* ───────── deterministic routing feedback cards (cycle reopen / cancelled prompt / long supplement summary) ───────── */
+export function CycleReopenCards({ m }: { m: Msg }) {
+  const t = useT()
+  const [busyId, setBusyId] = useState<string | null>(null)
+  const items = m.cycleReopens ?? []
+  if (!items.length) return null
+  const undo = async (itemId: string) => {
+    if (!m.id || busyId) return
+    setBusyId(itemId)
+    try { await runThreadRouteAction(m.id, itemId, "undo_reopen") }
+    finally { setBusyId(null) }
+  }
+  return (
+    <div className="mt-2.5 flex flex-col gap-2" data-cycle-reopens>
+      {items.map((c) => (
+        <div
+          key={c.item_id}
+          className="flex w-full max-w-[560px] flex-col gap-2 rounded-xl border border-border/70 bg-card p-3.5 shadow-[var(--lift)] anim-in"
+          data-cycle-reopen={c.item_id}
+          data-cycle-reopen-state={c.state}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => go("#/items/" + c.item_id)}
+              className="flex min-w-0 items-center gap-1.5 text-left hover:underline"
+            >
+              <ItemNo id={c.item_id} />
+              <span className="truncate type-callout font-medium text-foreground">{c.item_title}</span>
+            </button>
+            <Badge tone={c.state === "undone" ? "neutral" : "info"} size="sm">
+              {c.state === "undone"
+                ? t("thread:route.cycleReopenUndone", { prev: c.prev_cycle })
+                : t("thread:route.cycleReopened", { item: c.item_id, cycle: c.new_cycle })}
+            </Badge>
+          </div>
+          {c.summary && <p className="type-callout text-muted-foreground [overflow-wrap:anywhere]">{c.summary}</p>}
+          <div className="flex flex-wrap items-center gap-2">
+            {c.state === "active" && m.id && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="rounded-full"
+                disabled={busyId === c.item_id}
+                onClick={() => void undo(c.item_id)}
+                data-cycle-reopen-undo={c.item_id}
+              >
+                <RotateCcwIcon className="size-3.5" />
+                {t("thread:route.cycleReopenUndo")}
+              </Button>
+            )}
+            {c.truncated && (
+              <button
+                type="button"
+                onClick={() => go("#/items/" + c.item_id)}
+                className="type-footnote text-muted-foreground hover:text-foreground hover:underline"
+                data-cycle-reopen-timeline={c.item_id}
+              >
+                {t("thread:route.openTimeline")}
+              </button>
+            )}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+export function CancelledRouteCards({ m }: { m: Msg }) {
+  const t = useT()
+  const [busyKey, setBusyKey] = useState<string | null>(null)
+  const items = m.cancelledRoutes ?? []
+  if (!items.length) return null
+  const act = async (itemId: string, action: "reopen" | "create_new") => {
+    if (!m.id || busyKey) return
+    setBusyKey(`${itemId}:${action}`)
+    try { await runThreadRouteAction(m.id, itemId, action) }
+    finally { setBusyKey(null) }
+  }
+  return (
+    <div className="mt-2.5 flex flex-col gap-2" data-cancelled-routes>
+      {items.map((r) => (
+        <div
+          key={r.item_id}
+          className="flex w-full max-w-[560px] flex-col gap-2 rounded-xl border border-border/70 bg-card p-3.5 shadow-[var(--lift)] anim-in"
+          data-cancelled-route={r.item_id}
+          data-cancelled-route-state={r.state}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="type-callout font-medium text-foreground">
+              {t("thread:route.cancelledPrompt", { item: r.item_id })}
+            </span>
+            <button
+              type="button"
+              onClick={() => go("#/items/" + r.item_id)}
+              className="flex min-w-0 items-center gap-1 type-footnote text-muted-foreground hover:text-foreground hover:underline"
+            >
+              <ItemNo id={r.item_id} />
+              <span className="max-w-44 truncate">{r.item_title}</span>
+            </button>
+          </div>
+          {r.summary && <p className="type-callout text-muted-foreground [overflow-wrap:anywhere]">{r.summary}</p>}
+          {r.state === "open" && m.id ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                className="rounded-full"
+                disabled={busyKey !== null}
+                onClick={() => void act(r.item_id, "reopen")}
+                data-cancelled-reopen={r.item_id}
+              >
+                {t("thread:route.cancelledReopen")}
+              </Button>
+              <Button
+                size="sm"
+                variant="default"
+                className="rounded-full"
+                disabled={busyKey !== null}
+                onClick={() => void act(r.item_id, "create_new")}
+                data-cancelled-create={r.item_id}
+              >
+                {t("thread:route.cancelledCreateNew")}
+              </Button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone="success" size="sm">
+                {r.state === "reopened" ? t("thread:route.cancelledReopened") : t("thread:route.cancelledCreatedNew")}
+              </Badge>
+              {r.result_item_id && <ItemRef id={r.result_item_id} />}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+export function SupplementSummaries({ m }: { m: Msg }) {
+  const t = useT()
+  const reopenedIds = new Set((m.cycleReopens ?? []).map((c) => c.item_id))
+  const list = (m.supplementSummaries ?? []).filter((s) => !reopenedIds.has(s.item_id))
+  if (!list.length) return null
+  return (
+    <div className="mt-2.5 flex flex-col gap-2" data-supplement-summaries>
+      {list.map((s) => (
+        <div
+          key={s.item_id}
+          className="flex w-full max-w-[560px] flex-col gap-1.5 rounded-xl border border-border/60 bg-muted/35 px-3.5 py-2.5 anim-in"
+          data-supplement-summary={s.item_id}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="flex min-w-0 items-center gap-1.5 type-callout font-medium text-foreground">
+              <ItemNo id={s.item_id} />
+              <span className="truncate">{s.item_title}</span>
+            </span>
+            <span className="type-footnote text-muted-foreground">{t("thread:route.supplementSummary", { item: s.item_id })}</span>
+          </div>
+          {s.summary && <p className="type-callout text-muted-foreground [overflow-wrap:anywhere]">{s.summary}</p>}
+          {s.truncated && (
+            <button
+              type="button"
+              onClick={() => go("#/items/" + s.item_id)}
+              className="self-start type-footnote text-muted-foreground hover:text-foreground hover:underline"
+              data-supplement-timeline={s.item_id}
+            >
+              {t("thread:route.openTimeline")}
+            </button>
+          )}
+        </div>
+      ))}
     </div>
   )
 }

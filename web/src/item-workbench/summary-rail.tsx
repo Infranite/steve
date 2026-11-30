@@ -1,5 +1,6 @@
 import { useMemo, type ReactNode } from "react"
 import { cn } from "cn"
+import { totalItemRelations } from "./deps-pane"
 import { CheckIcon, ChevronRightIcon, FileTextIcon } from "lucide-react"
 import type { ItemGitResponse, ItemWorkflowResponse } from "@/gen"
 import { useT } from "@/i18n"
@@ -44,7 +45,9 @@ export function CollapsedSummaryRail({
   const add = git?.status === "ready" ? git.total_added : files.reduce((s, f) => s + f.added, 0)
   const del = git?.status === "ready" ? git.total_removed : files.reduce((s, f) => s + f.removed, 0)
   const branch = git?.branch ?? item.branch
-  const depsCount = (item.deps?.length ?? 0) + dependents.length
+  const depsCount = totalItemRelations(item, dependents)
+  const relatesCount = (item.relations ?? []).filter((r) => r.kind === "relates").length
+  const fromCount = (item.relations ?? []).filter((r) => r.kind === "from").length
 
   const firstOpen = plan.findIndex((p) => !p[1])
   const running = item.st === "run"
@@ -118,7 +121,12 @@ export function CollapsedSummaryRail({
       {depsCount > 0 && (
         <RailSection label={t("views:item.workbench.tabs.deps")} launch="deps" onLaunch={onExpandToTab} attention={isBlocked}>
           <p className={cn("type-footnote", isBlocked ? "text-attention" : "text-muted-foreground")}>
-            {t("views:item.workbench.deps.blockedBy")} {item.deps?.length ?? 0} · {t("views:item.workbench.deps.blocks")} {dependents.length}
+            {[
+              `${t("views:item.workbench.deps.blockedBy")} ${item.deps?.length ?? 0}`,
+              `${t("views:item.workbench.deps.blocks")} ${dependents.length}`,
+              relatesCount > 0 ? `${t("views:item.workbench.deps.relates")} ${relatesCount}` : "",
+              fromCount > 0 ? `${t("views:item.workbench.deps.from")} ${fromCount}` : "",
+            ].filter(Boolean).join(" · ")}
           </p>
         </RailSection>
       )}

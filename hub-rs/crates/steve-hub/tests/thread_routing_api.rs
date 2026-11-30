@@ -113,6 +113,11 @@ serve((head, rest) => {{
     const text = line ? JSON.parse(line.slice("User message: ".length)) : ""
     if (text.includes("已开 issues #417")) return JSON.stringify(item)
     if (text.includes("强制补充")) return JSON.stringify({{kind:"supplement",confidence:0.95,item:text.match(/ST-\d+/)?.[0]}})
+    if (text.includes("安排两件事")) return JSON.stringify({{kind:"item",confidence:0.95,signals:["change"],tasks:[{{"key":"t1","title":"接口限流","goal":"实现接口限流","bot":"steve"}},{{"key":"t2","title":"监控告警","goal":"基于限流补告警","bot":"steve","deps":["t1"]}}]}})
+    if (text.includes("只做一件")) return JSON.stringify({{kind:"item",confidence:0.95,signals:["change"],tasks:[{{"key":"only","title":"单件事直达","goal":"只建这一件","bot":"steve"}}]}})
+    if (text.includes("按模型补充到")) return JSON.stringify({{kind:"supplement",confidence:0.96,item:text.match(/ST-\d+/)?.[0],itemWhy:"正文中提到编号"}})
+    if (text.includes("假编号补充")) return JSON.stringify({{kind:"supplement",confidence:0.96,item:"ST-99999",itemWhy:"假引用"}})
+    if (text.includes("弱前置引用")) return JSON.stringify({{kind:"item",confidence:0.95,signals:["change"],title:"跟随开发",goal:"跟随开发目标",bot:"steve",relations:[{{"item":text.match(/ST-\d+/)?.[0],"kind":"blocks","why":"也许需要先做","uncertain":true}}]}})
     return JSON.stringify(all.includes('User message: "帮我把') ? item : answer)
   }}
   if (!all.includes("排队") && all.includes("慢慢说")) {{
@@ -280,19 +285,25 @@ async fn a_finished_item_never_swallows_a_main_conversation_request() {
     assert_eq!(s, 200, "{v}");
     let thread = e.settle(before + 2).await;
     let card = thread.last().unwrap();
-    assert_eq!(card["meta"]["steps"]["route"]["guard"], "closed");
-    assert!(card["meta"].get("suggest").is_none(), "{card}");
-    assert_eq!(card["meta"]["offers"][0]["state"], "open");
+    assert_eq!(
+        card["meta"]["cancelled_routes"][0]["item_id"], old,
+        "{card}"
+    );
+    assert_eq!(
+        card["meta"]["cancelled_routes"][0]["state"], "open",
+        "{card}"
+    );
     assert!(card["meta"].get("error").is_none(), "{card}");
     let (s, v) = e
         .call(
             "POST",
-            &format!("/api/thread/{}/offer", card["id"].as_str().unwrap()),
-            Some(json!({"take": true})),
+            &format!("/api/thread/{}/route-action", card["id"].as_str().unwrap()),
+            Some(json!({"item_id": old, "action": "create_new"})),
         )
         .await;
     assert_eq!(s, 200, "{v}");
-    let new = v["item"]["id"].as_str().expect("separate work");
+    assert_eq!(v["state"], "created_new", "{v}");
+    let new = v["result_item_id"].as_str().expect("separate work");
     assert_ne!(new, old);
     let (s, v) = e.call("GET", &format!("/api/items/{new}"), None).await;
     assert_eq!(s, 200);
@@ -886,6 +897,7 @@ async fn research_runs_get_read_only_mcp() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        refs_json: None,
                         files_json: None,
                         mentions_json: None,
                         reply_to_message_id: None,
@@ -1382,6 +1394,7 @@ async fn the_first_meeting_writes_through_its_own_tools() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        refs_json: None,
                         files_json: None,
                         mentions_json: None,
                         reply_to_message_id: None,
@@ -2058,4 +2071,418 @@ async fn item_node_tags_require_array_reject_legacy_tag_and_enforce_workspace_au
         .read(|r| steve_store::nodes::item_tags(r, &item_id))
         .unwrap();
     assert!(cleared_tags.is_empty());
+}
+
+#[tokio::test]
+async fn st283_structured_refs_state_delivery_and_long_supplement_over_http() {
+    let e = start().await;
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+
+    let (s, item_a) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"title": "验证 A", "goal": "已关闭补充与长文本验证 A", "project": null, "bot": "steve"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{item_a}");
+    let id_a = item_a["id"].as_str().unwrap().to_string();
+
+    let (s, item_b) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"title": "验证 B", "goal": "已取消分支验证 B", "project": null, "bot": "steve"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{item_b}");
+    let id_b = item_b["id"].as_str().unwrap().to_string();
+
+    // 1. Long verbatim supplement (> 30k chars) delivered via structured `refs` is not split/truncated;
+    //    timeline preserves full text while reply card summary stays <= 160 chars with truncated=true.
+    let long_text = format!(
+        "补充给 {id_a}（提议池）完整设计稿：\n{}",
+        "长文本边界验证内容。".repeat(2600)
+    );
+    assert!(long_text.chars().count() > 20_000);
+    let (s, say_res) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({
+                "text": long_text,
+                "refs": [{"kind": "item", "id": id_a}]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{say_res}");
+    let ms = e.settle(2).await;
+    let reply_long = &ms[1];
+    assert_eq!(reply_long["item_id"], id_a);
+    let sum = &reply_long["meta"]["supplement_summaries"][0];
+    assert_eq!(sum["item_id"], id_a);
+    assert_eq!(sum["truncated"], true);
+    assert!(sum["summary"].as_str().unwrap().chars().count() <= 160);
+
+    let (s, det_a) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    assert_eq!(s, 200, "{det_a}");
+    assert!(
+        det_a["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["text"].as_str() == Some(long_text.as_str())),
+        "full long supplement must be stored verbatim in item timeline"
+    );
+
+    // 2. Supplementing a closed item starts cycle 2 on the same item + undoable `cycle_reopens` card.
+    steve_store::core_fixture::item(
+        &store,
+        &id_a,
+        steve_store::core_fixture::ItemState::Closed {
+            outcome: "completed",
+        },
+    );
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({
+                "text": "补充边界条件（已关闭后追加）",
+                "refs": [{"kind": "item", "id": id_a}]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(4).await;
+    let reply_reopen = &ms[3];
+    let reply_reopen_id = reply_reopen["id"].as_str().unwrap().to_string();
+    assert_eq!(reply_reopen["meta"]["cycle_reopens"][0]["item_id"], id_a);
+    assert_eq!(reply_reopen["meta"]["cycle_reopens"][0]["prev_cycle"], 1);
+    assert_eq!(reply_reopen["meta"]["cycle_reopens"][0]["new_cycle"], 2);
+    assert_eq!(reply_reopen["meta"]["cycle_reopens"][0]["state"], "active");
+    assert_eq!(store.items().get(&id_a).unwrap().unwrap().cycle, 2);
+
+    let (s, det_a_reopened) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    assert_eq!(s, 200);
+    assert!(
+        det_a_reopened["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_a && r["kind"] == "from" && r["new_cycle"] == 2),
+        "reopen must add self-From cycle link: {det_a_reopened}"
+    );
+
+    let (s, undo_res) = e
+        .call(
+            "POST",
+            &format!("/api/thread/{reply_reopen_id}/route-action"),
+            Some(json!({"item_id": id_a, "action": "undo_reopen"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{undo_res}");
+    assert_eq!(undo_res["state"], "undone");
+    assert!(store.items().get(&id_a).unwrap().unwrap().is_closed());
+
+    // 3. Supplementing a cancelled item emits `cancelled_routes` prompt -> create_new links `from`.
+    steve_store::core_fixture::item(
+        &store,
+        &id_b,
+        steve_store::core_fixture::ItemState::Closed {
+            outcome: "cancelled",
+        },
+    );
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({
+                "text": "补充给已取消项的新做法",
+                "refs": [{"kind": "item", "id": id_b}]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(6).await;
+    let reply_cancel = &ms[5];
+    let reply_cancel_id = reply_cancel["id"].as_str().unwrap().to_string();
+    assert_eq!(reply_cancel["meta"]["cancelled_routes"][0]["item_id"], id_b);
+    assert_eq!(reply_cancel["meta"]["cancelled_routes"][0]["state"], "open");
+
+    let (s, create_res) = e
+        .call(
+            "POST",
+            &format!("/api/thread/{reply_cancel_id}/route-action"),
+            Some(json!({"item_id": id_b, "action": "create_new"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{create_res}");
+    assert_eq!(create_res["state"], "created_new");
+    let created_from_cancel = create_res["result_item_id"].as_str().unwrap().to_string();
+    let (s, det_new) = e
+        .call("GET", &format!("/api/items/{created_from_cancel}"), None)
+        .await;
+    assert_eq!(s, 200);
+    assert!(
+        det_new["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_b && r["kind"] == "from")
+    );
+
+    // 4. Cross-workspace `refs` on `/api/thread` is rejected cleanly.
+    let (s, ws2) = e
+        .call(
+            "POST",
+            "/api/workspaces",
+            Some(json!({"name": "Foreign WS"})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ws2_id = ws2["id"].as_str().unwrap();
+    let (s, bad_ref) = e
+        .call_ws(
+            "POST",
+            "/api/thread",
+            ws2_id,
+            Some(json!({
+                "text": "跨区引用测试",
+                "refs": [{"kind": "item", "id": id_a}]
+            })),
+        )
+        .await;
+    assert!(
+        s == 400 || s == 404,
+        "expected 400/404 for foreign ref, got {s}: {bad_ref}"
+    );
+}
+
+#[tokio::test]
+async fn st283_model_plain_text_refs_multi_task_and_uncertain_relations_over_http() {
+    let e = start().await;
+    let (s, seed) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"title": "基础事项", "goal": "被模型与文本引用的基础事项", "project": null, "bot": "steve"})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let seed_id = seed["id"].as_str().unwrap().to_string();
+
+    // 1. Multi-task in one message emits multiple offer cards with `deps`.
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "安排两件事：一做限流，二补监控"})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(2).await;
+    let offers = ms[1]["meta"]["offers"].as_array().unwrap();
+    assert_eq!(offers.len(), 2, "{ms:?}");
+    assert_eq!(offers[1]["deps"], json!(["t1"]));
+
+    // 2. Model plain-text ref targeting valid workspace item delivers supplement.
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": format!("按模型补充到 {seed_id}：加边界日志")})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(4).await;
+    assert_eq!(ms[3]["item_id"], seed_id);
+    assert_eq!(ms[3]["meta"]["ref_source"], "model");
+
+    // 3. Nonexistent model ref fails workspace verification and falls back without attaching an item.
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "假编号补充到不存在的 ST-99999"})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(6).await;
+    assert_eq!(ms[5]["item_id"], Value::Null);
+    assert_eq!(ms[5]["meta"]["steps"]["route"]["kind"], "research");
+
+    // 4. Uncertain `"blocks"` relation in model output is downgraded to non-blocking `relates`.
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": format!("弱前置引用 {seed_id} 再新做一件事")})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(8).await;
+    let created_id = ms[7]["item_id"]
+        .as_str()
+        .expect("created item id")
+        .to_string();
+    let (s, det) = e
+        .call("GET", &format!("/api/items/{created_id}"), None)
+        .await;
+    assert_eq!(s, 200);
+    assert!(
+        det["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == seed_id && r["kind"] == "relates"),
+        "uncertain blocks must downgrade to relates: {det}"
+    );
+}
+
+#[tokio::test]
+async fn st283_item_relations_http_crud_symmetry_cycle_guard_and_incoming() {
+    let e = start().await;
+    let (_, a) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"goal": "A", "project": null})),
+        )
+        .await;
+    let (_, b) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"goal": "B", "project": null})),
+        )
+        .await;
+    let id_a = a["id"].as_str().unwrap().to_string();
+    let id_b = b["id"].as_str().unwrap().to_string();
+
+    // Create item C with initial typed relation `from: B`.
+    let (s, c) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({
+                "goal": "C",
+                "project": null,
+                "relations": [{"target": id_b, "kind": "from", "reason": "来源 B"}]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{c}");
+    let id_c = c["id"].as_str().unwrap().to_string();
+    let (s, det_c) = e.call("GET", &format!("/api/items/{id_c}"), None).await;
+    assert_eq!(s, 200);
+    assert!(
+        det_c["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_b && r["kind"] == "from")
+    );
+
+    // Symmetric `relates`: POST on A->B appears on both A and B.
+    let (s, res) = e
+        .call(
+            "POST",
+            &format!("/api/items/{id_a}/relations"),
+            Some(json!({"target": id_b, "kind": "relates", "reason": "关联工作"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{res}");
+    let (_, det_a) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    let (_, det_b) = e.call("GET", &format!("/api/items/{id_b}"), None).await;
+    assert!(
+        det_a["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_b && r["kind"] == "relates")
+    );
+    assert!(
+        det_b["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_a && r["kind"] == "relates")
+    );
+
+    // Retype A -> B (`relates` -> `blocks`): B becomes an upstream prerequisite of A, and symmetric `relates` clears.
+    let (s, res) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{id_a}/relations/{id_b}"),
+            Some(json!({"from_kind": "relates", "to_kind": "blocks"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{res}");
+    let (_, det_a) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    let (_, det_b) = e.call("GET", &format!("/api/items/{id_b}"), None).await;
+    assert!(
+        det_a["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_b && r["kind"] == "blocks")
+    );
+    assert!(
+        !det_a["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_b && r["kind"] == "relates")
+    );
+    assert!(
+        det_b["dependents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == &id_a)
+    );
+
+    // Retyping B -> A (`blocks`) creates cycle A->B->A and must return 400.
+    let (s, err) = e
+        .call(
+            "POST",
+            &format!("/api/items/{id_b}/relations"),
+            Some(json!({"target": id_a, "kind": "blocks"})),
+        )
+        .await;
+    assert_eq!(s, 400, "{err}");
+
+    // Incoming retype on B toward A (`blocks` -> `relates`, direction="incoming") converts A->B block to symmetric `relates`.
+    let (s, res) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{id_b}/relations/{id_a}"),
+            Some(json!({"from_kind": "blocks", "to_kind": "relates", "direction": "incoming"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{res}");
+    let (_, det_b_after) = e.call("GET", &format!("/api/items/{id_b}"), None).await;
+    assert!(det_b_after["dependents"].as_array().unwrap().is_empty());
+    assert!(
+        det_b_after["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item_id"] == id_a && r["kind"] == "relates")
+    );
+
+    // Delete `relates` removes both sides cleanly.
+    let (s, res) = e
+        .call(
+            "DELETE",
+            &format!("/api/items/{id_b}/relations/{id_a}?kind=relates&direction=outgoing"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{res}");
+    let (_, det_a_final) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    let (_, det_b_final) = e.call("GET", &format!("/api/items/{id_b}"), None).await;
+    assert!(det_a_final["relations"].as_array().unwrap().is_empty());
+    assert!(det_b_final["relations"].as_array().unwrap().is_empty());
 }

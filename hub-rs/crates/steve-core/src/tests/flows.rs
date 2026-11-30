@@ -785,6 +785,7 @@ fn itemless_session(k: &Kit, status: &str) -> crate::repo::Session {
             cwd: "/tmp".into(),
             title: "".into(),
             token: crate::util::uid("t"),
+            ..Default::default()
         })
         .unwrap();
     k.db().session_patch(&s.id, patch![status: status]).unwrap();

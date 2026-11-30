@@ -77,6 +77,7 @@ fn fixture() -> (tempfile::TempDir, Store, String, String, String) {
             cwd: ".".into(),
             title: "accounting".into(),
             token: "test".into(),
+            ..Default::default()
         })
         .unwrap()
         .id;

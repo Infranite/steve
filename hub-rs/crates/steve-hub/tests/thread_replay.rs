@@ -271,6 +271,8 @@ impl Env {
                         conv_json: Some(r#"{"space":"steve","research":true,"items":true,"owner_only":false,"start":true,"hands_on":false}"#),
                         to_item: None,
                         to_reply_to: None,
+                        ref_item_ids: &[],
+                        refs_json: None,
                         file_ids: &[],
                         files_json: None,
                         mentions_json: None,
@@ -316,6 +318,7 @@ impl Env {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        refs_json: None,
                         files_json: None,
                         mentions_json: None,
                         reply_to_message_id: None,
@@ -625,7 +628,7 @@ async fn w34_thread_replay_hub() {
                 Some(json!({"text": ""})),
             )
             .await;
-        let big = "a".repeat(20_005);
+        let big = "a".repeat(200_005);
         let (s_big, _, _) = e
             .req(
                 "POST",
@@ -827,6 +830,7 @@ async fn w34_thread_replay_hub() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        refs_json: None,
                         files_json: None,
                         mentions_json: None,
                         reply_to_message_id: None,

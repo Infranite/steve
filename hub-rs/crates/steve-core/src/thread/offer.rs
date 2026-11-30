@@ -694,6 +694,26 @@ impl Core {
                     Err(e) => return Err(e),
                 }
             };
+            let relations: Vec<steve_types::OfferRelation> = o
+                .relations
+                .iter()
+                .filter_map(|rel| {
+                    let norm = rel.item.trim().trim_start_matches('#').to_uppercase();
+                    let ok = !norm.is_empty()
+                        && self
+                            .store()
+                            .item(&norm)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|i| i.workspace_id == ws && i.kind == "task");
+                    ok.then(|| steve_types::OfferRelation {
+                        item_id: norm.into(),
+                        kind: rel.kind,
+                        reason: (!rel.why.trim().is_empty()).then(|| rel.why.trim().to_string()),
+                        source: rel.source.clone(),
+                    })
+                })
+                .collect();
             out.push(ThreadOffer {
                 id: own_id,
                 title: o.title.clone(),
@@ -707,6 +727,7 @@ impl Core {
                 group: own_group,
                 recommended: own_recommended,
                 rationale: own_rationale,
+                relations,
                 why,
                 reason,
                 rejected,
@@ -1322,6 +1343,7 @@ impl Core {
                 })?;
             }
             record_offer_action("dismiss", "auto");
+            super::record_route_override("offer_dismiss");
             return Ok(Handled {
                 message_id: msg_id.into(),
                 item: None,
@@ -1778,6 +1800,22 @@ impl Core {
             };
             let (item, already_slot, disp_id) = created;
             if !already_slot {
+                let rels: Vec<(String, steve_types::ItemRelationKind, String, String)> = offers
+                    [plan.offer_idx]
+                    .relations
+                    .iter()
+                    .map(|rel| {
+                        (
+                            rel.item_id.as_str().to_string(),
+                            rel.kind,
+                            rel.reason.clone().unwrap_or_default(),
+                            rel.source.clone().unwrap_or_else(|| "model".to_string()),
+                        )
+                    })
+                    .collect();
+                if !rels.is_empty() {
+                    self.apply_item_relations(ws, &item.id, &rels, by.unwrap_or("me"));
+                }
                 record_offer_action("take", plan.override_label);
                 if let Some(from) = plan.override_from {
                     record_offer_bot_override(from);

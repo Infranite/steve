@@ -644,3 +644,93 @@ fn migration_144_backfills_node_id_and_preserves_stat_daily() {
     })
     .unwrap();
 }
+
+#[test]
+fn migration_155_backfills_session_cycles_and_adds_relation_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steve.sqlite3");
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE schema_version (v INTEGER NOT NULL);
+             CREATE TABLE schema_compat (min_reader INTEGER NOT NULL);
+             INSERT INTO schema_version VALUES (154);
+             INSERT INTO schema_compat VALUES (154);",
+        )
+        .unwrap();
+        for (i, m) in db::MIGRATIONS[..154].iter().enumerate() {
+            if i == 119 || i == 135 || i == 137 {
+                for table in ["bots", "sessions"] {
+                    let present: bool = c
+                        .query_row(
+                            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'reasoning_effort')"),
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    if !present {
+                        c.execute_batch(&format!(
+                            "ALTER TABLE {table} ADD COLUMN reasoning_effort TEXT"
+                        ))
+                        .unwrap();
+                    }
+                }
+            }
+            if i == 121 {
+                let phase: bool = c
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name = 'phase')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if !phase {
+                    c.execute_batch(db::ITEM_LIFECYCLE).unwrap();
+                }
+            }
+            c.execute_batch(m).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO workspaces(id,name,created) VALUES('default','Personal',1);
+             INSERT INTO items(id,workspace_id,no,kind,title,phase,cycle,revision,outcome,created,updated)
+               VALUES('ST-1','default',1,'task','One','active',2,1,NULL,10,500);
+             INSERT INTO item_cycles(item_id,cycle,revision,outcome,acceptance,reason,closed,source)
+               VALUES('ST-1',1,1,'completed','owner','accepted',100,'steve');
+             INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,token_hash,created,updated)
+               VALUES('ses_c1','default','ST-1',1,'claude-code','.','idle','h1',20,90);
+             INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,token_hash,created,updated)
+               VALUES('ses_c2','default','ST-1',2,'claude-code','.','idle','h2',200,250);
+             INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,token_hash,created,updated)
+               VALUES('ses_adhoc','default',NULL,1,'claude-code','.','idle','h3',30,40);",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path, NoPublisher).unwrap();
+    assert_eq!(schema_of(&path), schema_of(fresh().store.path()));
+    s.fixture_write(|c| {
+        let c1: i64 = c.query_row("SELECT cycle FROM sessions WHERE id='ses_c1'", [], |r| r.get(0))?;
+        let c2: i64 = c.query_row("SELECT cycle FROM sessions WHERE id='ses_c2'", [], |r| r.get(0))?;
+        let adhoc: i64 = c.query_row("SELECT cycle FROM sessions WHERE id='ses_adhoc'", [], |r| r.get(0))?;
+        assert_eq!(c1, 1);
+        assert_eq!(c2, 2);
+        assert_eq!(adhoc, 1);
+        let has_refs: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_reply_tasks') WHERE name = 'refs_json')",
+            [],
+            |r| r.get(0),
+        )?;
+        let has_dep_reason: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('item_deps') WHERE name = 'reason')",
+            [],
+            |r| r.get(0),
+        )?;
+        let has_dep_source: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('item_deps') WHERE name = 'source')",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(has_refs && has_dep_reason && has_dep_source);
+        Ok(())
+    })
+    .unwrap();
+}
