@@ -86,8 +86,8 @@ async fn the_first_meeting_is_a_conversation_with_steve_itself() {
     assert!(!k.core.onboard_allows(WS, "msg_nowhere", None).unwrap());
     assert!(!k.core.onboard_allows("ws_other", &mid, None).unwrap());
 
-    /* a message that names an item is still the router's; the run it picks is part of the meeting */
-    k.core.say(WS, "ST-99 是做什么的？", &[]).unwrap();
+    /* a message that explicitly names work (`@…`, “建个事项”) is still the router's; the run it picks is part of the meeting */
+    k.core.say(WS, "@小助手 这是什么？", &[]).unwrap();
     settle(&k, 7).await;
     assert_eq!(asked.load(Ordering::SeqCst), 2);
     assert_eq!(brief(2), BRIEF.trim());
@@ -164,4 +164,83 @@ async fn the_welcome_is_in_the_language_of_the_request() {
     let m = k.db().message(&id).unwrap().unwrap();
     assert!(m.text.starts_with("Hi, I'm Steve."), "{}", m.text);
     assert_eq!(m.space, MAIN);
+}
+
+#[tokio::test]
+async fn structured_item_refs_bypass_meeting_while_plain_text_ids_do_not_regex_match() {
+    use steve_types::ThreadRef;
+
+    let k = Kit::new();
+    let existing_item_id = k.item("run", "已存在事项", None);
+    let fr = FakeResearch::new(vec![Step::Text("好的。")]);
+    assert!(k.core.set_researcher(fr.clone()));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let asked_cb = asked.clone();
+    k.gw.set(move |p, _| {
+        assert!(p.starts_with("You are the router of Steve"), "{p}");
+        asked_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({
+            "kind": "item",
+            "confidence": 0.95,
+            "signals": ["explicit"],
+            "title": "整理笔记",
+            "goal": "整理笔记",
+            "bot": "dev"
+        })
+        .to_string())
+    });
+
+    k.core.onboard_start(WS, "me").unwrap();
+
+    // 1. Plain-text item-ID-like tokens must NOT regex-escape onboarding.
+    for (idx, msg) in [(0usize, "ST-99 是做什么的？"), (1usize, "我平时用 GPT-4")] {
+        k.core.say(WS, msg, &[]).unwrap();
+        let ms = settle(&k, 1 + 2 * (idx + 1)).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "{msg}");
+        assert_eq!(
+            ms[2 + 2 * idx].meta["steps"]["route"]["guard"],
+            json!("meet")
+        );
+        assert_eq!(fr.seen.lock().unwrap()[idx].brief, BRIEF.trim());
+    }
+
+    // 2. Structured item refs deliver deterministically without hitting onboarding or the router.
+    k.core
+        .say_to(
+            WS,
+            None,
+            "补充给这个事项：记得加日志",
+            &[],
+            &[],
+            crate::thread::SayTo {
+                refs: vec![ThreadRef::Item {
+                    id: existing_item_id.clone().into(),
+                    title: None,
+                    relation: None,
+                    why: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let ms = settle(&k, 7).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    assert_eq!(ms[6].meta["steps"]["route"]["guard"], json!("structured"));
+    assert_eq!(
+        ms[6].meta["steps"]["route"]["refSource"],
+        json!("structured")
+    );
+    assert!(
+        k.db()
+            .timeline(&existing_item_id)
+            .unwrap()
+            .iter()
+            .any(|e| e.text.contains("补充给这个事项：记得加日志"))
+    );
+
+    // 3. Explicit work phrasing still exits onboarding to consult the router.
+    k.core.say(WS, "帮我建个事项：整理笔记", &[]).unwrap();
+    settle(&k, 9).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(k.db().items(WS).unwrap().len(), 2);
 }
