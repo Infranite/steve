@@ -782,6 +782,31 @@ pub(super) fn describe() {
         Count,
         "Whether the local Node has an active OS sandbox confinement backend (1 = confined, 0 = unconfined)."
     );
+    describe_counter!(
+        "steve_hub_node_policy_sync_total",
+        Count,
+        "Hub policy cache and host-info refreshes triggered after a Node policy change. Label: learned (true, false)."
+    );
+    describe_counter!(
+        "steve_hub_node_policy_requests_total",
+        Count,
+        "Hub HTTP policy-request RPCs forwarded to paired remote Nodes. Labels: action (create, cancel), outcome (ok, error, timeout)."
+    );
+    describe_counter!(
+        "steve_node_policy_reloads_total",
+        Count,
+        "Live policy.json hot-reload evaluations performed by a configurable Node. Label: outcome (applied, parse_error)."
+    );
+    describe_counter!(
+        "steve_node_policy_requests_total",
+        Count,
+        "Hub-submitted policy change proposals processed by a Node. Label: outcome (queued, cancelled)."
+    );
+    describe_counter!(
+        "steve_node_policy_approvals_total",
+        Count,
+        "Host-local policy proposal decisions executed on a Node. Label: outcome (approved, rejected)."
+    );
     // Node meters, from each Node's vitals (nodes::vitals); totals count from the Node's start
     describe_gauge!(
         "steve_node_sample_timestamp_seconds",

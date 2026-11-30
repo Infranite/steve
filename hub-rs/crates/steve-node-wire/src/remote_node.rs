@@ -241,6 +241,12 @@ impl RemoteNode {
             .map(|(_, c)| c.clone())
     }
 
+    /// Drops the cached capability probe so the next check re-reads updated capabilities (such as
+    /// `capacity.execs` or `execution_modes` after a `policy.json` change).
+    pub fn invalidate_capabilities(&self) {
+        self.slot.lock().unwrap().capabilities = None;
+    }
+
     async fn ensure_capabilities(&self) -> ApiResult<Capabilities> {
         if self.is_colocated() && self.is_upgrade() {
             return Err(Error::from(NodeReason::local_node_updating(
@@ -723,6 +729,21 @@ impl Discovery for RemoteNode {
     async fn host(&self) -> ApiResult<HostInfo> {
         self.go(NODE_HOST, &serde_json::json!({}), None, false)
             .await
+    }
+    async fn request_policy_change(
+        &self,
+        req: NodePolicyChangeRequest,
+    ) -> ApiResult<NodePolicyState> {
+        if !self.ensure_capabilities().await?.supports_policy_control() {
+            return Err(self.capability_unavailable("node.policy_request"));
+        }
+        self.go(NODE_POLICY_REQUEST, &req, None, false).await
+    }
+    async fn cancel_policy_change(&self, request_id: String) -> ApiResult<NodePolicyState> {
+        if !self.ensure_capabilities().await?.supports_policy_control() {
+            return Err(self.capability_unavailable("node.policy_cancel"));
+        }
+        self.go(NODE_POLICY_CANCEL, &request_id, None, false).await
     }
 }
 

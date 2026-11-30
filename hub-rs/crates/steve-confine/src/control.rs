@@ -39,26 +39,35 @@ pub const NODE_PROTECTED: [&str; 6] = [
 ];
 
 /// A remote Node's own files, relative to its `$STEVE_HOME` (`~/.steve-node`): its identity, its
-/// pairing and its owner's policy, roots and harness settings.
-pub const NODE_FILES: [&str; 5] = [
+/// pairing, its local policy IPC/requests, and its owner's policy, roots and harness settings.
+pub const NODE_FILES: [&str; 6] = [
     "node/identity.key",
     "node/node.json",
+    "node/policy/",
     "policy.json",
     "roots.json",
     "harness.json",
 ];
 
+/// Directories under `$STEVE_HOME` containing host-only Unix domain sockets that confined child
+/// processes must never connect to (Seatbelt checks `connect(AF_UNIX)` against `network-outbound`).
+const NODE_SOCKET_DIRS: [&str; 1] = ["node/policy/"];
+
 /// Steve's own programs and their builds under `STEVE_HOME`: a run may read them, never change
 /// them (a run that could replace the Hub's binary would run as the Hub next time).
 pub const SEALED: [&str; 6] = ["releases/", "current", "web/", "bin/", "build/", "plugins/"];
 
+/// Returns true if `root` can be safely embedded inside a Seatbelt string literal.
+fn is_sbpl_quotable(root: &str) -> bool {
+    !root
+        .chars()
+        .any(|c| c == '"' || c == '\\' || c.is_control())
+}
+
 /// One SBPL path filter for `entry` under `root`: a trailing `/` is the directory, a trailing `*`
 /// a name prefix (a regex), else the one path. `None`: a path SBPL could not quote safely.
 fn sbpl_filter(root: &str, entry: &str) -> Option<Vec<String>> {
-    if root
-        .chars()
-        .any(|c| c == '"' || c == '\\' || c.is_control())
-    {
+    if !is_sbpl_quotable(root) {
         return None;
     }
     Some(if let Some(dir) = entry.strip_suffix('/') {
@@ -80,6 +89,15 @@ fn sbpl_filter(root: &str, entry: &str) -> Option<Vec<String>> {
             format!("(subpath \"{root}/{entry}\")"),
         ]
     })
+}
+
+/// SBPL Unix-socket remote filter denying `connect(AF_UNIX)` to sockets inside `entry` under `root`.
+fn sbpl_unix_socket_filter(root: &str, entry: &str) -> Option<String> {
+    if !is_sbpl_quotable(root) {
+        return None;
+    }
+    let dir = entry.trim_end_matches('/');
+    Some(format!("(remote unix-socket (subpath \"{root}/{dir}\"))"))
 }
 
 /// `root` as given and, when it differs, with symlinks resolved (the sandbox sees real paths).
@@ -114,12 +132,16 @@ fn ancestors_of(root: &str, entry: &str, out: &mut std::collections::BTreeSet<St
 /// quote.
 pub(super) fn control_rules(steve_home: &Path, node_home: &Path) -> Option<String> {
     let mut hidden = Vec::new();
+    let mut blocked_sockets = Vec::new();
     let mut sealed = Vec::new();
     let mut ways = std::collections::BTreeSet::new();
     for root in roots_of(steve_home) {
         for e in PROTECTED.iter().chain(NODE_FILES.iter()) {
             hidden.extend(sbpl_filter(&root, e)?);
             ancestors_of(&root, e, &mut ways);
+        }
+        for e in NODE_SOCKET_DIRS {
+            blocked_sockets.push(sbpl_unix_socket_filter(&root, e)?);
         }
         for e in SEALED {
             sealed.extend(sbpl_filter(&root, e)?);
@@ -134,8 +156,9 @@ pub(super) fn control_rules(steve_home: &Path, node_home: &Path) -> Option<Strin
     }
     let ways: Vec<String> = ways.iter().map(|w| format!("(literal \"{w}\")")).collect();
     Some(format!(
-        "(deny file-read* file-write*\n  {})\n(deny file-write*\n  {})\n(deny file-write*\n  {})\n",
+        "(deny file-read* file-write*\n  {})\n(deny network-outbound\n  {})\n(deny file-write*\n  {})\n(deny file-write*\n  {})\n",
         hidden.join("\n  "),
+        blocked_sockets.join("\n  "),
         sealed.join("\n  "),
         ways.join("\n  ")
     ))
@@ -172,6 +195,19 @@ pub fn bwrap_plan(steve_home: &Path, node_home: &Path) -> BwrapPlan {
     }
     if nh.is_dir() && !p.writable.iter().any(|w| nh.starts_with(w)) {
         p.writable.push(nh.clone());
+    }
+    for e in NODE_FILES {
+        if let Some(dir) = e.strip_suffix('/') {
+            let target = sh.join(dir);
+            if p.writable.iter().any(|w| target.starts_with(w)) {
+                p.hidden_dirs.push(target);
+            }
+        } else {
+            let target = sh.join(e);
+            if p.writable.iter().any(|w| target.starts_with(w)) {
+                p.hidden_files.push(target);
+            }
+        }
     }
     for e in NODE_PROTECTED {
         match (e.strip_suffix('/'), e.strip_suffix('*')) {

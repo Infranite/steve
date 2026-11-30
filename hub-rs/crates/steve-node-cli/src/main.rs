@@ -7,6 +7,8 @@
 //! steve-node forget
 //! ```
 
+use std::path::PathBuf;
+
 use anyhow::{Result, bail};
 use steve_node_cli::config::Home;
 use steve_node_cli::dial;
@@ -14,10 +16,41 @@ use steve_node_wire::{Identity, identity};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: steve-node pair <hub-url> [--pin sha256:…] [--name NAME] | run | rotate | status | adapters [status|install] | forget | --build-info | --version\n\
+        "usage: steve-node pair <hub-url> [--pin sha256:…] [--name NAME] | run | rotate | status | policy <show|set|pending|approve|reject> [--home PATH] [--json] | adapters [status|install] | forget | --build-info | --version\n\
          The pairing code is read from STEVE_PAIR_CODE or stdin, never from the command line."
     );
     std::process::exit(2)
+}
+
+fn parse_policy_home_args(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>)> {
+    let mut home: Option<PathBuf> = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--home" {
+            let Some(val) = it.next() else {
+                bail!("--home requires a path");
+            };
+            if val.is_empty() || val.starts_with('-') {
+                bail!("--home requires a non-empty path");
+            }
+            if home.is_some() {
+                bail!("--home cannot repeat");
+            }
+            home = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--home=") {
+            if val.is_empty() {
+                bail!("--home requires a non-empty path");
+            }
+            if home.is_some() {
+                bail!("--home cannot repeat");
+            }
+            home = Some(PathBuf::from(val));
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    Ok((home, rest))
 }
 
 fn code() -> Result<String> {
@@ -70,6 +103,18 @@ async fn main() -> Result<()> {
     if args.first().map(String::as_str) == Some("harness-probe") {
         let report = steve_node_cli::local_node::probe_harnesses(|k| std::env::var(k).ok());
         println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("policy") {
+        let (policy_home, policy_args) = parse_policy_home_args(&args[1..])?;
+        let home = match policy_home {
+            Some(path) => Home::from_path(path),
+            None => Home::from_env()?,
+        };
+        let code = steve_install::policy::run_command(&home.0, policy_args)?;
+        if code != 0 {
+            std::process::exit(code);
+        }
         return Ok(());
     }
     let home = Home::from_env()?;
@@ -176,4 +221,44 @@ fn forget_pairing(home: &Home) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_policy_home_args_accepts_space_or_equals_and_rejects_invalid() {
+        let (home, rest) = parse_policy_home_args(&[
+            "show".into(),
+            "--home".into(),
+            "/tmp/node-a".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(home, Some(PathBuf::from("/tmp/node-a")));
+        assert_eq!(rest, vec!["show", "--json"]);
+
+        let (home, rest) =
+            parse_policy_home_args(&["set".into(), "--home=/tmp/node-b".into(), "exec=on".into()])
+                .unwrap();
+        assert_eq!(home, Some(PathBuf::from("/tmp/node-b")));
+        assert_eq!(rest, vec!["set", "exec=on"]);
+
+        let (home, rest) = parse_policy_home_args(&["pending".into()]).unwrap();
+        assert_eq!(home, None);
+        assert_eq!(rest, vec!["pending"]);
+
+        assert!(parse_policy_home_args(&["show".into(), "--home".into()]).is_err());
+        assert!(parse_policy_home_args(&["show".into(), "--home=".into()]).is_err());
+        assert!(
+            parse_policy_home_args(&[
+                "show".into(),
+                "--home".into(),
+                "/a".into(),
+                "--home=/b".into()
+            ])
+            .is_err()
+        );
+    }
 }

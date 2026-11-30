@@ -280,6 +280,7 @@ jobs:
           bwrap --version
           bwrap --unshare-net --unshare-ipc --unshare-pid --unshare-uts --die-with-parent --ro-bind / / --dev /dev --proc /proc -- /usr/bin/true
           cargo nextest run --locked --manifest-path hub-rs/Cargo.toml --no-fail-fast --retries 0 --failure-output immediate-final -p steve-confine
+          cargo nextest run --locked --manifest-path hub-rs/Cargo.toml --no-fail-fast --retries 0 --failure-output immediate-final -p steve-node-cli --test policy_sandbox
           cargo nextest run --locked --manifest-path hub-rs/Cargo.toml --no-fail-fast --retries 0 --failure-output immediate-final -p steve-hub --test workflow_step --test workflow_run_e2e
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() && steps.rust-tests.outcome != 'skipped' }}

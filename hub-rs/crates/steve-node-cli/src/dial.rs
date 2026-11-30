@@ -229,6 +229,19 @@ pub async fn run(home: &Home) -> Result<()> {
         tokio::signal::ctrl_c().await.context("waiting for Ctrl-C")
     };
     let node = LocalNode::open(home.node_config(node_id)?).map_err(|e| anyhow!("{e}"))?;
+    node.enable_policy_control(
+        home.0.clone(),
+        steve_node::REMOTE_EXEC_CAPACITY,
+        steve_node::REMOTE_JOB_CAPACITY,
+        crate::policy_ipc::default_notifier(),
+    );
+    let _policy_socket = match crate::policy_ipc::PolicySocket::start(&home.0, node.clone()) {
+        Ok(sock) => Some(sock),
+        Err(error) => {
+            tracing::warn!("local policy IPC socket unavailable: {error:#}");
+            None
+        }
+    };
     if let Some(build) = crate::upgrade::own_build() {
         node.set_build(build);
     }
@@ -383,6 +396,34 @@ impl Drop for CloseLink {
     }
 }
 
+pub struct AbortTask(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Pushes a `"policy_changed"` control frame to the Hub whenever local `policy.json` or pending
+/// proposals change, without waiting for reconnect or a periodic poll.
+pub fn spawn_policy_forwarder(node: LocalNode, link: Arc<HubLink>) -> AbortTask {
+    let mut rx = node.subscribe_policy_changes();
+    AbortTask(tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if let Some(conn) = link.current()
+                        && !conn.is_upgrade()
+                    {
+                        conn.notify("policy_changed", serde_json::json!({}));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }))
+}
+
 /// The dial loop around an open LocalNode. Returns only when the Hub refuses this Node (revoked,
 /// unknown, wrong Hub); every other failure is retried with backoff, the journal keeping what
 /// happened meanwhile.
@@ -453,6 +494,7 @@ async fn serve_with(
     let pins_now = std::sync::Mutex::new(p.pin.clone());
     let link = HubLink::new();
     let _close_link = CloseLink(link.clone());
+    let _policy_forwarder = spawn_policy_forwarder(node.clone(), link.clone());
     node.connect(
         Arc::new(RemoteSink(link.clone())),
         Some(Arc::new(RemoteFiles(link.clone()))),

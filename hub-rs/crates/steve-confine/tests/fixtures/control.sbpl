@@ -17,6 +17,7 @@
   (subpath "/fixture/steve/node/identity.key")
   (literal "/fixture/steve/node/node.json")
   (subpath "/fixture/steve/node/node.json")
+  (subpath "/fixture/steve/node/policy")
   (literal "/fixture/steve/policy.json")
   (subpath "/fixture/steve/policy.json")
   (literal "/fixture/steve/roots.json")
@@ -29,6 +30,8 @@
   (subpath "/fixture/node/blobs")
   (subpath "/fixture/node/state")
   (subpath "/fixture/node/cache"))
+(deny network-outbound
+  (remote unix-socket (subpath "/fixture/steve/node/policy")))
 (deny file-write*
   (subpath "/fixture/steve/releases")
   (literal "/fixture/steve/current")

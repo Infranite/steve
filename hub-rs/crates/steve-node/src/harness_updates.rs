@@ -537,7 +537,7 @@ impl Updates {
                 .collect::<ApiResult<HashMap<_, _>>>()?;
             Ok((t.active_sessions_by_harness()?, receipts))
         })?;
-        let hard_blocked = if !inner.cfg.ceiling.exec {
+        let hard_blocked = if !inner.ceiling().exec {
             Some(HarnessUpgradeBlockReason::ExecDenied)
         } else if inner.node_upgrade_pending() {
             Some(HarnessUpgradeBlockReason::NodeUpgradeInProgress)
@@ -786,7 +786,7 @@ impl LocalNode {
         &self,
         c: Command<UpgradeHarness>,
     ) -> ApiResult<Receipt> {
-        self.0.cfg.ceiling.check_exec()?;
+        self.0.ceiling().check_exec()?;
         // Same-id retries always observe the old command, including after a restart.
         if self.0.j.read(|t| t.op(&c.id))?.is_some() {
             return self

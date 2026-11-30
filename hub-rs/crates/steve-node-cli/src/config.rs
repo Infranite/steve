@@ -92,6 +92,11 @@ pub(crate) fn canonicalize_path(p: &Path) -> PathBuf {
 pub struct Home(pub PathBuf);
 
 impl Home {
+    /// Explicit `--home` path, canonicalized on its deepest existing ancestor.
+    pub fn from_path(path: impl AsRef<Path>) -> Home {
+        Home(canonicalize_path(path.as_ref()))
+    }
+
     /// `$STEVE_HOME`, else `~/.steve-node`.
     pub fn from_env() -> Result<Home> {
         if let Ok(h) = std::env::var("STEVE_HOME")
@@ -262,12 +267,20 @@ impl Home {
             home: self.local(),
             acp: self.acp()?,
             roots: self.roots()?,
-            // sessions, and commands (flow steps, vault uses, pushes) when its owner lets them run
-            // here (`policy.json` `exec`, B4); jobs stay with the Hub
+            // sessions, commands (`policy.json` `exec`, B4), and jobs (`policy.json` `jobs`) when
+            // the owner lets them run here
             capacity: steve_node_api::Capacity {
                 sessions: steve_node_api::Capacity::SESSIONS_DEFAULT,
-                jobs: 0,
-                execs: if ceiling.exec { 4 } else { 0 },
+                jobs: if ceiling.jobs {
+                    steve_node::REMOTE_JOB_CAPACITY
+                } else {
+                    0
+                },
+                execs: if ceiling.exec {
+                    steve_node::REMOTE_EXEC_CAPACITY
+                } else {
+                    0
+                },
             },
             storage: steve_node::Storage::default(),
             ceiling,
@@ -305,6 +318,22 @@ mod tests {
         assert_eq!(cfg.capacity.jobs, 0);
         assert_eq!(cfg.capacity.execs, 0);
         assert_eq!(cfg.ceiling, steve_node::PolicyCeiling::default());
+    }
+
+    #[test]
+    fn node_config_unlocks_exec_and_job_capacities_from_policy_json() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("policy.json"),
+            r#"{"exec": true, "jobs": true}"#,
+        )
+        .unwrap();
+        let home = Home::from_path(dir.path());
+        let cfg = home.node_config(NodeId::new("n1").unwrap()).unwrap();
+        assert!(cfg.ceiling.exec);
+        assert!(cfg.ceiling.jobs);
+        assert_eq!(cfg.capacity.execs, steve_node::REMOTE_EXEC_CAPACITY);
+        assert_eq!(cfg.capacity.jobs, steve_node::REMOTE_JOB_CAPACITY);
     }
 
     /// H1: without a policy file the Node takes no FullAccess, commands or jobs; the owner widens
