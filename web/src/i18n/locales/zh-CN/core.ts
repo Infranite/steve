@@ -604,8 +604,11 @@ export default {
     failedText: "工具调用失败。",
   },
   runBar: {
+    executing: "正在执行",
     run: "运行中",
     wait: "等你处理",
+    awaitingApproval: "等你批准",
+    fail: "执行失败",
     stop: "已中断",
     stalledNoProgress: "无进展已停止",
     stalledRepeatedFailure: "重复失败已停止",

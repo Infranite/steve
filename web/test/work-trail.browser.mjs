@@ -28,6 +28,19 @@ try {
     /* unified subtask view: subagent with nested child steps + cancel button, and non-cancellable background task */
     const sub = run.locator('[data-subtask-id="sub-brand"]')
     await sub.waitFor()
+    if (width === 1280) {
+      const subStyle = await sub.evaluate((el) => {
+        const line = el.querySelector(".ui-pac__line")
+        const pac = el.closest(".ui-pac")
+        return {
+          height: el.getBoundingClientRect().height,
+          lineColor: line ? getComputedStyle(line).color : "",
+          neutralColor: pac ? getComputedStyle(pac).color : "",
+        }
+      })
+      assert.notEqual(subStyle.lineColor, subStyle.neutralColor, `session subtask running line must keep status color at 1280px (${JSON.stringify(subStyle)})`)
+      assert.ok(subStyle.height < 72, `session subtask row must keep compact single-row height at 1280px (got ${subStyle.height}px)`)
+    }
     const cancelBtn = run.locator('[data-subtask-cancel="sub-brand"]')
     assert.equal(await cancelBtn.count(), 1)
     assert.equal(await cancelBtn.evaluate((btn) => {

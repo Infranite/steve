@@ -30,6 +30,8 @@ export type ThinkingLoaderProps = {
   size?: "sm" | "md";
   /** "pill" = bordered capsule, "plain" = just the spinner and the label, e.g. inside a chat bubble */
   variant?: "pill" | "plain";
+  /** Steve: allow callers that supply their own leading status mark to hide the built-in spinner */
+  showIcon?: boolean;
   className?: string;
 };
 
@@ -48,6 +50,7 @@ export function ThinkingLoader({
   doneLabel = (s) => t("core:affect.thinking.done", { time: took(s) }),
   size = "md",
   variant = "pill",
+  showIcon = true,
   className,
 }: ThinkingLoaderProps) {
   useT(); // Steve: the default words follow a change of language
@@ -154,24 +157,26 @@ export function ThinkingLoader({
         {css}
       </style>
 
-      <span className="ui-tlc__icon" aria-hidden="true">
-        <svg className="ui-tlc__spinner" viewBox="0 0 16 16">
-          {RAYS.map((i) => (
-            <line
-              key={i}
-              x1="8"
-              y1="1.75"
-              x2="8"
-              y2="4.75"
-              transform={`rotate(${i * 45} 8 8)`}
-              style={{ animationDelay: `${(i - 8) * 100}ms` }}
-            />
-          ))}
-        </svg>
-        <svg className="ui-tlc__check" viewBox="0 0 16 16">
-          <path d="M3.5 8.4 6.6 11.3 12.5 4.9" pathLength={1} />
-        </svg>
-      </span>
+      {showIcon && (
+        <span className="ui-tlc__icon" aria-hidden="true">
+          <svg className="ui-tlc__spinner" viewBox="0 0 16 16">
+            {RAYS.map((i) => (
+              <line
+                key={i}
+                x1="8"
+                y1="1.75"
+                x2="8"
+                y2="4.75"
+                transform={`rotate(${i * 45} 8 8)`}
+                style={{ animationDelay: `${(i - 8) * 100}ms` }}
+              />
+            ))}
+          </svg>
+          <svg className="ui-tlc__check" viewBox="0 0 16 16">
+            <path d="M3.5 8.4 6.6 11.3 12.5 4.9" pathLength={1} />
+          </svg>
+        </span>
+      )}
 
       <span ref={box} className="ui-tlc__text">
         {leaving && (

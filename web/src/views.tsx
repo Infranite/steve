@@ -771,7 +771,10 @@ export function ItemView({ id }: { id: string }) {
   )
 
   const goal = (
-    <section data-goal className="-mt-3">
+    <section data-goal className="-mt-2 rounded-xl border border-border/75 bg-muted/40 px-4 py-3 dark:bg-card/70">
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <span className="type-label text-tertiary" data-goal-heading>{t("views:item.sectionGoal")}</span>
+      </div>
       {editing ? (
         <Field><Textarea className="min-h-24 rounded-lg" value={gtxt} onChange={(e) => setG(e.target.value)} data-goal-input autoFocus />
           <div className="flex flex-wrap items-center gap-2"><Button size="sm" onClick={() => { saveGoal(i.id, gtxt.trim()); setEditing(false) }}>{t("views:item.saveAs", { n: i.goals.length + 1 })}</Button><Button size="sm" variant="ghost" onClick={() => setEditing(false)}>{t("common:action.cancel")}</Button><FieldDescription className="type-footnote">{t("views:item.goalHint")}</FieldDescription></div></Field>
@@ -852,7 +855,7 @@ export function ItemView({ id }: { id: string }) {
   const reviewLabel = t(designReview ? "views:item.reviewDesign" : "views:item.messageBot")
 
   const footerNode = (
-    <div className="w-full shrink-0 border-t bg-background/85 backdrop-blur-xl">
+    <div className="w-full shrink-0 border-t border-border bg-sidebar/95 backdrop-blur-xl" data-item-footer>
       <div className="mx-auto w-full max-w-[824px] px-4 pb-[76px] pt-3 sm:px-8 md:pb-4">
         {over ? (
           <ClosedItemCycleComposer
@@ -982,7 +985,7 @@ export function ItemView({ id }: { id: string }) {
       )}
 
       {showWorklog && (
-        <div className="flex min-w-0 flex-col gap-7">
+        <div className="flex min-w-0 flex-col gap-5">
           {goal}
           <MuseItemStage
             item={i}
@@ -1001,7 +1004,10 @@ export function ItemView({ id }: { id: string }) {
               onOpenWorkflow={() => (desktop ? wb.focusPinnedTab("workflow") : setMobileTab("workflow"))}
             />
           )}
-          <section className="flex flex-col gap-3" data-item-blockers={work.blockers.map((b) => b.kind).join(" ")} data-item-closing-waits={work.waiting.join(" ")}>
+          <section className="flex flex-col gap-3 border-t border-border pt-5" data-item-blockers={work.blockers.map((b) => b.kind).join(" ")} data-item-closing-waits={work.waiting.join(" ")}>
+            <div className="flex items-center justify-between">
+              <h3 className="type-label text-tertiary" data-activity-heading>{t("views:item.sectionActivity")}</h3>
+            </div>
             <div className="anim-in flex flex-col" data-worklog>
               {virtualizeWorklog
                 ? <VirtualList rows={worklogRows} scroll={scroll} render={renderWorklogRow} estimate={estimateWorklogRow} />

@@ -333,6 +333,20 @@ const onHotDecisions = (cb: () => void) => views.subscribeGroup("hot:decision", 
 /** The inbox list subscribes only to open decisions; unchanged row views keep their identity across patches. */
 export const useOpenDecisions = () => useSyncExternalStore(onHotDecisions, openDecisions)
 
+export function useSessionOpenDecisions(sessionId: string | null | undefined): DecisionView[] {
+  const subscribe = useCallback(
+    (cb: () => void) => (sessionId ? views.subscribeGroup(`decision:session:${sessionId}`, cb) : noop),
+    [sessionId],
+  )
+  const getSnapshot = useCallback(
+    () => (sessionId ? decisionsForSession(sessionId) : (EMPTY_DECISIONS as DecisionView[])),
+    [sessionId],
+  )
+  return useSyncExternalStore(subscribe, getSnapshot)
+}
+
+const EMPTY_DECISIONS: readonly DecisionView[] = []
+
 type Blocker = { kind: string; question?: string; op_kind?: string; tag?: string | null }
 const blockerOrder = ["failure", "unknown_effect", "permission", "acceptance", "approval", "question", "dependency", "paused", "delivery", "operation", "turn"]
 function blockerOf(d: DecisionView): Blocker {

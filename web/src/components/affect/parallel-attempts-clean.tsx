@@ -441,7 +441,7 @@ const css = /* css */ `
 .ui-pac [data-status="waiting"], .ui-pac [data-status="rejected"] { --k-bg: var(--ui-pac-waiting-bg); --k-edge: var(--ui-pac-waiting-edge); --k-ink: var(--ui-pac-waiting-ink); }
 .ui-pac [data-status="queued"], .ui-pac [data-status="stopped"] { --k-bg: var(--ui-pac-fill); --k-edge: transparent; --k-ink: var(--ui-pac-muted); }
 .ui-pac__row[data-status="waiting"] .ui-pac__line { color: var(--ui-pac-waiting-ink); }
-.ui-pac[data-steps] .ui-pac__row[data-status] .ui-pac__line { color: var(--ui-pac-text); }
+.ui-pac.ui-pac--workflow[data-steps] .ui-pac__row[data-status] .ui-pac__line { color: var(--ui-pac-text); }
 .ui-pac__row[data-status="stopped"] .ui-pac__name-text { color: var(--ui-pac-text); }
 
 /* ----- Narrow: the bar under the name, the score beside it ----- */
@@ -457,21 +457,33 @@ const css = /* css */ `
   .ui-pac__line { display: -webkit-box; min-height: 36px; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 }
 
-@container ui-pac (max-width: 720px) {
+@container ui-pac (max-width: 560px) {
   .ui-pac[data-steps] .ui-pac__row { grid-template-columns: 28px minmax(0, 1fr) minmax(max-content, auto); grid-template-areas: "icon who end" "lane lane act"; row-gap: 8px; column-gap: 10px; padding: 10px 12px; }
   .ui-pac[data-steps] .ui-pac__row:has(.ui-pac__act:empty) { grid-template-areas: "icon who end" "lane lane lane"; }
-  .ui-pac[data-steps] .ui-pac__icon { grid-area: icon; }
-  .ui-pac[data-steps] .ui-pac__who { grid-area: who; }
-  .ui-pac[data-steps] .ui-pac__end { grid-area: end; }
-  .ui-pac[data-steps] .ui-pac__row > .ui-pac__lane { grid-area: lane; margin-left: 0; }
   .ui-pac[data-steps] .ui-pac__line { display: block; min-height: 0; white-space: nowrap; }
   /* who ran the step stays: on its own line under the step's name */
   .ui-pac[data-steps] .ui-pac__name { flex-wrap: wrap; row-gap: 0; }
-  .ui-pac[data-steps] .ui-pac__name-text { flex: 1 1 auto; min-width: min(16ch, 100%); max-width: 100%; }
-  .ui-pac[data-steps] .ui-pac__approach { display: block; flex: 1 1 100%; max-width: 100%; font-size: calc(12px * var(--type-scale, 1)); line-height: 16px; white-space: nowrap; }
+  .ui-pac[data-steps] .ui-pac__name-text { flex: 1 1 100%; }
+  .ui-pac[data-steps] .ui-pac__approach { display: block; flex: 1 1 100%; font-size: calc(12px * var(--type-scale, 1)); line-height: 16px; white-space: nowrap; }
   .ui-pac[data-steps] .ui-pac__approach::before { content: none; }
   .ui-pac__act { grid-area: act; }
   .ui-pac__act:empty { display: none; }
+}
+
+@container ui-pac (max-width: 720px) {
+  .ui-pac.ui-pac--workflow[data-steps] .ui-pac__row { grid-template-columns: 28px minmax(0, 1fr) minmax(max-content, auto); grid-template-areas: "icon who end" "lane lane act"; row-gap: 8px; column-gap: 10px; padding: 10px 12px; }
+  .ui-pac.ui-pac--workflow[data-steps] .ui-pac__row:has(.ui-pac__act:empty) { grid-template-areas: "icon who end" "lane lane lane"; }
+  .ui-pac.ui-pac--workflow[data-steps] .ui-pac__icon { grid-area: icon; }
+  .ui-pac.ui-pac--workflow[data-steps] .ui-pac__who { grid-area: who; }
+  .ui-pac.ui-pac--workflow[data-steps] .ui-pac__end { grid-area: end; }
+  .ui-pac.ui-pac--workflow[data-steps] .ui-pac__row > .ui-pac__lane { grid-area: lane; margin-left: 0; }
+  .ui-pac.ui-pac--workflow[data-steps] .ui-pac__line { display: block; min-height: 0; white-space: nowrap; }
+  .ui-pac.ui-pac--workflow[data-steps] .ui-pac__name { flex-wrap: wrap; row-gap: 0; }
+  .ui-pac.ui-pac--workflow[data-steps] .ui-pac__name-text { flex: 1 1 auto; min-width: min(16ch, 100%); max-width: 100%; }
+  .ui-pac.ui-pac--workflow[data-steps] .ui-pac__approach { display: block; flex: 1 1 100%; max-width: 100%; font-size: calc(12px * var(--type-scale, 1)); line-height: 16px; white-space: nowrap; }
+  .ui-pac.ui-pac--workflow[data-steps] .ui-pac__approach::before { content: none; }
+  .ui-pac.ui-pac--workflow .ui-pac__act { grid-area: act; }
+  .ui-pac.ui-pac--workflow .ui-pac__act:empty { display: none; }
 }
 
 @keyframes ui-pac-in { from { opacity: 0; transform: translateY(4px); } }

@@ -1,3 +1,4 @@
+import { api } from "../../src/api"
 import { fixtureBot, fixtureItem, fixtureProject, fixtureWait, seedItems, seedSessions } from "./view-data"
 import { createRoot } from "react-dom/client"
 import "../../src/index.css"
@@ -60,6 +61,8 @@ const rows = [
   item("ST-28", "普通派生", { parent: { item: "ST-27" }, progress: "独立工作", updated: tsToday }),
   item("ST-9999", "修复大字号下编号折行并对齐右侧多列信息（含高优先级与截止时间）", { st: "run", b: "rev", pri: "high", due: "今天 18:00", star: true, tags: ["t-refactor", "t-domain"], project: "p2", plan: [["重构网格", 1], ["对齐列轨", 0], ["补全测试", 0]], progress: "正在核对 4 位数编号与多列宽度对齐情况", ss: ["s9999a", "s9999b", "s9999c"], updated: tsYesterday }),
   item("ST-239", "#665 修复测试脚本残留本地进程", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "正在验证守护进程退出清理", ss: ["s239a"], updated: tsToday }),
+  item("ST-240", "工作流父事项等子任务汇总", { st: "run", b: "dev", waitingSubtasks: true, tags: ["t-feat"], project: "p1", progress: "已拆出 3 个子任务", updated: tsToday }),
+  item("ST-241", "带凭据命令执行列表脱敏验证", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "准备调用部署检查", ss: ["s241a"], updated: tsToday }),
   item("ST-235", "GitHub #651，Linux CI 上校验容器断点", { st: "done", phase: "closed", b: "dev", tags: [], project: null, progress: "已通过全部检查", ss: ["s235a"], updated: tsYesterday }),
   item("ST-231", "把升级演练做成一条命令并保留未完成步骤提示", { st: "done", phase: "closed", b: "rev", tags: ["t-bug"], project: "p1", plan: [["a", 1], ["b", 1], ["c", 1], ["d", 1], ["e", 0]], progress: "收尾待补文档", updated: tsWeekday }),
   item("ST-238", "已放弃的旧版流式排布实验方案", { st: "drop", phase: "closed", b: "dev", tags: ["t-feat"], project: null, plan: [["a", 0], ["b", 0], ["c", 0], ["d", 0]], progress: "改用 2D CSS Grid 替代", ss: ["s238a", "s238b"], updated: tsOlder }),
@@ -76,10 +79,21 @@ seedSessions({
   s9999b: { item: "ST-9999", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "ended", since: now - 4_000, at: now - 2_000 },
   s9999c: { item: "ST-9999", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "ended", since: now - 6_000, at: now - 4_000 },
   s239a: { item: "ST-239", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "run", since: now - 3_000, at: now },
+  s241a: { item: "ST-241", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "run", since: now - 2_000, at: now },
   s235a: { item: "ST-235", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "ended", since: now - 3_000, at: tsYesterday },
   s238a: { item: "ST-238", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "ended", since: now - 3_000, at: tsOlder },
   s238b: { item: "ST-238", b: "rev", h: "Claude Code", harness: "claude-code", m: "claude-opus-5-5", st: "ended", since: now - 6_000, at: tsOlder },
 })
+const secretListCmd = 'curl -H "Authorization: Bearer ghp_listSecretToken12345" "https://api.example.com/v1?key=list_key_999&env=prod"'
+api.transcript = async (sid) => sid === "s241a"
+  ? {
+      events: [
+        { seq: 1, ts: now - 5_000, kind: "user", data: { text: "核对接口", via: "me" } },
+        { seq: 2, ts: now - 2_000, kind: "tool", data: { tool: { id: "t-sec", origin: "harness", name: "Bash", category: "exec", phase: "running", title: secretListCmd, target: secretListCmd, action: { type: "exec", command: secretListCmd } } } },
+      ],
+      next: null,
+    }
+  : { events: [], next: null }
 function Fixture() {
   useStore()
   return <main style={{ maxWidth: containerW || 880, margin: "auto", padding: 20 }} className="flex flex-col">{rows.map((i) => <ItemRow key={i.id} i={i} />)}</main>

@@ -272,6 +272,9 @@ export default {
   /* one item's page */
   item: {
     title: "事项",
+    sectionGoal: "目标",
+    sectionActivity: "活动",
+    listRunning: "执行中",
     addMore: "+ 添加",
     addNone: "无 · 添加",
     tagSearch: "搜索名称、分类或描述",
