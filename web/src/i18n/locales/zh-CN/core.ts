@@ -329,6 +329,7 @@ export default {
     todos: "我的待办",
     inbox: "待我决定",
     items: "事项",
+    proposals: "提议池",
     projects: "项目",
     sessions: "会话",
     stats: "统计",

@@ -10,7 +10,7 @@ test("sidebar IA groups and item order put highest-frequency items first", () =>
   assert.deepEqual(SIDEBAR_FOOTER_NAV.map((x) => x.l), ["stats"])
   const byGroup = Object.fromEntries(NAV_GROUPS.map((g) => [g, SIDEBAR_NAV.filter((x) => x.group === g).map((x) => x.l)]))
   assert.deepEqual(byGroup, {
-    primary: ["chat", "inbox", "items", "projects"],
+    primary: ["chat", "inbox", "items", "proposals", "projects"],
     schedule: ["calendar", "todos"],
     messages: ["feed", "channels", "mail", "contacts"],
     library: ["knowledge", "integrations"],
@@ -27,6 +27,8 @@ test("navItemOf maps routes and sub-routes to bounded nav keys", () => {
     ["#/c/chan:123", "chat"],
     ["#/inbox", "inbox"],
     ["#/items/ST-42", "items"],
+    ["#/proposals", "proposals"],
+    ["#/proposals/prp_1", "proposals"],
     ["#/todos?view=goals", "todos"],
     ["#/calendar/e/ev_1", "calendar"],
     ["#/contacts", "contacts"],
@@ -42,6 +44,7 @@ test("navItemOf maps routes and sub-routes to bounded nav keys", () => {
     assert.equal(navItemOf(hash), expected, hash)
   }
   assert.deepEqual(navMetaOf("inbox"), { href: "#/inbox", group: "primary" })
+  assert.deepEqual(navMetaOf("proposals"), { href: "#/proposals", group: "primary" })
   assert.deepEqual(navMetaOf("settings"), { href: "#/settings", group: "account" })
   assert.equal(navMetaOf("unknown"), null)
 })

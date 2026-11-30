@@ -46,6 +46,7 @@ pub mod hooks;
 pub mod net;
 pub mod outbound;
 pub mod panels;
+pub mod proposals;
 pub mod shown;
 pub mod testkit;
 pub mod vault;
@@ -77,6 +78,7 @@ pub struct Registry {
     outbound: Option<Box<dyn outbound::OutboundCheck>>,
     digests: Vec<Box<dyn DigestNotes>>,
     bot_deleted: Vec<Box<dyn BotDeleted>>,
+    proposal_syncs: Vec<Arc<dyn proposals::ProposalExternalSync>>,
 }
 
 /// A module that keeps references to Bots (channel personas, flow `bot` nodes): steve-core calls
@@ -235,6 +237,17 @@ impl Registry {
 
     pub fn contexts(&self) -> &context::PromptContexts {
         &self.contexts
+    }
+
+    /// Registers an optional external sync adapter for the Proposal Pool.
+    pub fn proposal_sync(&mut self, sync: Arc<dyn proposals::ProposalExternalSync>) -> &mut Self {
+        self.proposal_syncs.push(sync);
+        self
+    }
+
+    /// Optional external sync adapters registered at startup.
+    pub fn proposal_syncs(&self) -> &[Arc<dyn proposals::ProposalExternalSync>] {
+        &self.proposal_syncs
     }
 }
 

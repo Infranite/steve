@@ -144,6 +144,7 @@ pub mod personas;
 mod personas_api;
 pub mod pipeline;
 pub mod presence;
+pub mod proposals;
 pub mod queries;
 pub mod reactions;
 pub mod recovery;

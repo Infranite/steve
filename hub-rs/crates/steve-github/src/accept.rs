@@ -63,6 +63,7 @@ pub fn register(r: &mut Registry) -> Slot {
     );
     r.item_panel(Box::new(crate::panel::GhPanels(slot.clone())));
     crate::config::register(r, slot.clone());
+    crate::proposals::register(r, slot.clone());
     slot
 }
 

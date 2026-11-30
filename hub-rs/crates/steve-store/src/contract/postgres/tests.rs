@@ -710,3 +710,98 @@ fn postgres_contract_backup_policy() -> Result<()> {
     assert_eq!(f.read(|r| daily(r))?, updated);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires an isolated PostgreSQL server"]
+fn postgres_contract_proposals() -> Result<()> {
+    use steve_types::{
+        CreateProposalRequest, ProjectId, ProposalIngestOutcome, ProposalSourceKind,
+        ProposalStatus, ProposalWakeKind, ProposalWeeklyCapMode, UpdateProposalSettingsRequest,
+    };
+    let url = std::env::var("STEVE_TEST_POSTGRES_URL").expect("isolated PostgreSQL URL");
+    let mut f = Fixture::open(&url)?;
+    migrate(&mut f.pg)?;
+    f.write(|w| {
+        w.db().batch(
+            "INSERT INTO workspaces (id, name, created) VALUES ('default','Default',0);
+             INSERT INTO projects (id, workspace_id, name, kind, path, archived, device_id)
+             VALUES ('proj-pg', 'default', 'PG Project', 'general', '/tmp/pg', 0, 'hub');
+             INSERT INTO items (id, workspace_id, bot_id, title)
+             VALUES ('ST-PG', 'default', 'bot-1', 'PG parent');",
+        )
+    })?;
+    let now = 10_000_000_i64;
+    let res = f.write(|w| {
+        crate::proposals::ingest_proposal(
+            w,
+            "default",
+            "owner",
+            &CreateProposalRequest {
+                title: "PG proposal check".into(),
+                source_kind: ProposalSourceKind::Manual,
+                source_quote: "quote".into(),
+                source_link: "#/thread".into(),
+                source_thread_key: None,
+                source_external_ref: None,
+                project_id: Some(ProjectId::from("proj-pg")),
+                project_assign_mode: None,
+                tags: vec!["pg".into()],
+                suggested_tag: None,
+                proposer_party_id: None,
+                proposer_name: "Alice".into(),
+                beneficiary_party_id: None,
+                beneficiary_name: String::new(),
+                owner_party_id: None,
+                owner_name: "Steve".into(),
+                conclusion: String::new(),
+                known_context: String::new(),
+                options: Vec::new(),
+                recommendation: String::new(),
+                why_parked: "later".into(),
+                capability_kind: None,
+                capability_hint: String::new(),
+                capability_connect_target: None,
+                wake_kind: Some(ProposalWakeKind::None),
+                wake_at: None,
+                wake_lead_ms: None,
+                wake_condition_label: String::new(),
+                wake_target_ref: None,
+                link_reason: String::new(),
+                related_item_id: None,
+                related_proposal_id: None,
+                origin_offer_message_id: None,
+                origin_offer_id: None,
+                is_auto: false,
+                is_maintenance: false,
+                maintenance_reason: String::new(),
+            },
+            now,
+        )
+    })?;
+    assert_eq!(res.outcome, ProposalIngestOutcome::CreatedResting);
+    let pid = res.proposal.unwrap().id;
+    let list = f.read(|r| crate::proposals::list_proposals(r, "default", now))?;
+    assert_eq!(list.resting.len(), 1);
+    let (settings, _) = f.write(|w| {
+        crate::proposals::update_settings(
+            w,
+            "default",
+            "owner",
+            &UpdateProposalSettingsRequest {
+                weekly_cap_mode: ProposalWeeklyCapMode::Unlimited,
+                weekly_cap_limit: 35,
+                weekly_digest_enabled: false,
+                auto_archive_days: None,
+                repetition_wake_threshold: None,
+                expected_revision: Some(0),
+            },
+            now + 1,
+        )
+    })?;
+    assert_eq!(settings.weekly_cap_mode, ProposalWeeklyCapMode::Unlimited);
+    let dismissed = f.write(|w| {
+        crate::proposals::dismiss_proposal(w, "default", "owner", pid.as_str(), "done", now + 2)
+    })?;
+    assert_eq!(dismissed.status, ProposalStatus::Dismissed);
+    Ok(())
+}

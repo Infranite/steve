@@ -4,4 +4,4 @@
 /**
  * Lifecycle state of a single proposal inside `messages.meta.offers`.
  */
-export type OfferState = "open" | "taken" | "dismissed";
+export type OfferState = "open" | "taken" | "dismissed" | "parked";

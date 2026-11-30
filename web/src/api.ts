@@ -38,6 +38,8 @@ import type { Delivery, DeliveryShare } from "./delivery"
 export type OfferOverrideReq = { bot?: string; node?: string | null; node_tags?: string[]; project?: string | null }
 export type OfferActionReq = {
   take: boolean
+  park?: boolean
+  why_parked?: string
   offer_id?: string
   bot?: string
   node?: string | null
@@ -422,7 +424,7 @@ export const api = {
   /* the first meeting (the instance owner's): Steve's welcome opens it in the main conversation; skip ends it or says there is none */
   onboardStart: () => post<{ message: string }>("/onboard/start"), onboardSkip: () => post("/onboard/skip"),
   /* thread routing (§3.4–3.5, §7.2): offers, corrections, research runs */
-  offer: (msg: string, body: OfferActionReq) => post<{ message_id: string; item?: { id: string }; items?: { id: string }[] }>(`/thread/${msg}/offer`, body),
+  offer: (msg: string, body: OfferActionReq) => post<{ message_id: string; item?: { id: string }; items?: { id: string }[]; proposal_ids?: string[] }>(`/thread/${msg}/offer`, body),
   /* an A2UI button in a reply (ST-46): the Hub keeps one submission per surface and says it in the conversation */
   a2ui: (msg: string, a: A2uiSubmit) => post<{ already: boolean; message_id?: string; action: A2uiRecord }>(`/thread/${msg}/a2ui`, a),
   reroute: (msg: string, to: string) => post<{ message_id: string; item?: { id: string } }>(`/thread/${msg}/reroute`, { to }),

@@ -46,6 +46,7 @@ pub mod knowledge;
 pub mod orchestration;
 pub mod people;
 pub mod placement;
+pub mod proposals;
 pub mod raw;
 pub mod settings;
 pub mod stats;
@@ -106,6 +107,7 @@ pub use item_workbench::{
 };
 pub use knowledge::KnowledgeEvent;
 pub use people::{AvatarRef, MemberIdentity, PeopleEvent};
+pub use proposals::*;
 pub use stats::StatsEvent;
 pub use vault::{VaultEvent, VaultReason};
 pub use work::{

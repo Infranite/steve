@@ -96,6 +96,7 @@ pub mod manifest;
 pub mod mcp;
 pub mod panel;
 pub mod poll;
+pub mod proposals;
 pub mod push;
 pub mod repos;
 pub mod signature;

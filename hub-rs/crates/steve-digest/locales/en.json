@@ -49,6 +49,8 @@
   "digest.brief.status_pause": "paused",
   "digest.brief.more": "and %{n} more",
   "digest.brief.pending": "Pending cards: %{n}",
+  "digest.brief.proposals": "Proposal Pool · Ready for review",
+  "digest.brief.proposals_synth_hint": "%{n} proposals in \"%{project}\" are due; you can select and synthesize them into one item.",
   "digest.brief.unread": "Unread notifications in your Feed: %{n}",
   "digest.brief.run_pushed": "Sent to your DM: %{summary}",
   "digest.brief.run_quiet": "Nothing planned today; kept in the Feed only",

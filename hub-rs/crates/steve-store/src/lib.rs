@@ -93,6 +93,7 @@ pub use contract::node_environment;
 pub use contract::node_sessions;
 pub use contract::node_turns;
 pub use contract::operations::{self as operation_repo, ItemOperation};
+pub use contract::proposals;
 pub use contract::read_models::{
     AttentionReads, FeedReads, ItemEventFields, ItemHead, ItemReads, NotificationPolicies,
     QuietPolicy, TimelineRows, TimezoneSettings,
@@ -910,10 +911,11 @@ pub mod instrumentation {
         Stats = 13,
         Tx = 14,
         Other = 15,
+        Proposals = 16,
     }
 
     impl TableFamily {
-        const COUNT: usize = 16;
+        const COUNT: usize = 17;
         const fn as_str(self) -> &'static str {
             match self {
                 Self::Items => "items",
@@ -932,6 +934,7 @@ pub mod instrumentation {
                 Self::Stats => "stats",
                 Self::Tx => "tx",
                 Self::Other => "other",
+                Self::Proposals => "proposals",
             }
         }
     }
@@ -1114,6 +1117,8 @@ pub mod instrumentation {
             || s.starts_with("diagnostic")
         {
             TableFamily::Stats
+        } else if s == "proposals" || s.starts_with("proposal_") {
+            TableFamily::Proposals
         } else {
             TableFamily::Other
         }
@@ -1800,6 +1805,10 @@ pub mod instrumentation {
             assert_eq!(
                 table_family("DELETE FROM flow_waits WHERE id = ?"),
                 TableFamily::Flows
+            );
+            assert_eq!(
+                table_family("SELECT id FROM proposals WHERE workspace_id = ?"),
+                TableFamily::Proposals
             );
             assert_eq!(table_family("BEGIN IMMEDIATE"), TableFamily::Tx);
             assert_eq!(table_family("SAVEPOINT steve_sp_42"), TableFamily::Tx);

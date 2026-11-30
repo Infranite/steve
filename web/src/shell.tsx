@@ -30,13 +30,14 @@ import { Sidebar as UISidebar, SidebarContent, SidebarFooter, SidebarGroup, Side
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, ChevronsUpDownIcon, ContactRoundIcon, FolderIcon, InboxIcon, KeyRoundIcon, ListTodoIcon, LogOutIcon, MailIcon,
-  ListChecksIcon, MessageCircleIcon, MessagesSquareIcon, MonitorIcon, MoonIcon, PanelLeftIcon, PlugIcon, RadioIcon, SearchIcon, ServerIcon, SettingsIcon, SquareTerminalIcon,
+  ListChecksIcon, LightbulbIcon, MessageCircleIcon, MessagesSquareIcon, MonitorIcon, MoonIcon, PanelLeftIcon, PlugIcon, RadioIcon, SearchIcon, ServerIcon, SettingsIcon, SquareTerminalIcon,
   SunIcon, UserRoundIcon, WorkflowIcon, BlocksIcon, NewspaperIcon } from "lucide-react"
 
 const NAV_ICON: Record<SidebarNavKey, any> = {
   chat: MessageCircleIcon,
   inbox: InboxIcon,
   items: ListTodoIcon,
+  proposals: LightbulbIcon,
   projects: FolderIcon,
   calendar: CalendarIcon,
   todos: ListChecksIcon,

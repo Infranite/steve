@@ -412,6 +412,8 @@ export default {
     catWorkspaceSub: "名称、说明、编号前缀",
     catItems: "事项与验收",
     catItemsSub: "验收、前置、交接、归档",
+    catProposals: "提议池",
+    catProposalsSub: "每周自动入池上限、摘要、归档与排除规则",
     catTags: "标签",
     catTagsSub: "事项标签：名称、分类、描述",
     catNotify: "通知",

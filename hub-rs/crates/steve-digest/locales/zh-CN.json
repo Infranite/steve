@@ -49,6 +49,8 @@
   "digest.brief.status_pause": "暂停",
   "digest.brief.more": "还有 %{n} 项",
   "digest.brief.pending": "待处理 %{n} 张",
+  "digest.brief.proposals": "提议池 · 要不要现在做",
+  "digest.brief.proposals_synth_hint": "同一项目「%{project}」有 %{n} 条到期提议，可打开提议池勾选合成一个事项。",
   "digest.brief.unread": "信息流里 %{n} 条通知未读",
   "digest.brief.run_pushed": "已发到私聊：%{summary}",
   "digest.brief.run_quiet": "今天没有安排，只留在信息流",

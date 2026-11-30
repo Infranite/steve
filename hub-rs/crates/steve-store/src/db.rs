@@ -322,6 +322,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/153.sql"),
     // 154: dedicated durable table for deferred workflow parent wake-ups (#713).
     include_str!("../migrations/154.sql"),
+    // 155: Proposal Pool (ST-270) — proposals, links, mentions, settings, audit logs, filter rules, external links.
+    include_str!("../migrations/155.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).
