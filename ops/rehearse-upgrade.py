@@ -69,6 +69,16 @@ NODE_FILE_ACCESS_SOCKET_REL = "data/node/services/node-file-access.sock"
 DEFAULT_SERVICE_LABEL = "io.github.infranite.steve.hub"
 REHEARSAL_LABEL_PREFIX = "io.github.infranite.steve-rehearsal-"
 
+# Canonical ASCII API enum values validated against hub-rs contracts by ops/test-rehearse-upgrade.py.
+AUTH_CLIENT_KIND = "cli"
+SEED_TAG_CATEGORY = "topic"
+SEED_ITEM_MODE = "propose"
+PERMISSION_MODE_ASK = "ask"
+PERMISSION_MODE_AUTO = "auto"
+PERMISSION_MODE_FULL_ACCESS = "full_access"
+LEGACY_APPROVAL_MODE_HARNESS_AUTO = "harness_auto"
+LOCAL_NODE_ACTIVE_STATE = "active"
+
 HARNESS_STATE_VARS: dict[str, str] = {
     "CLAUDE_CONFIG_DIR": "claude",
     "CODEX_HOME": "codex",
@@ -138,6 +148,7 @@ class SeededData:
     memory_text: str
     tag_id: str
     tag_name: str
+    tag_cat: str
     item_id: str
     item_title: str
     item_goal: str
@@ -1031,7 +1042,7 @@ class HubClient:
                 "user": user,
                 "token": token,
                 "client": {
-                    "kind": "cli",
+                    "kind": AUTH_CLIENT_KIND,
                     "name": "steve-upgrade-rehearsal",
                     "platform": platform_key,
                     "version": "1",
@@ -1354,12 +1365,14 @@ class RehearsalRunner:
             _, updated = self.client.api_json(
                 "PUT",
                 "/api/permission-policy",
-                body={"revision": rev, "mode": "auto"},
+                body={"revision": rev, "mode": PERMISSION_MODE_AUTO},
             )
             assert isinstance(updated, dict)
-            if updated["policy"]["mode"] != "auto":
-                raise RehearsalError(f"failed to set pre-upgrade permission-policy=auto: {updated}")
-            return "permission-policy", "auto", "auto"
+            if updated["policy"]["mode"] != PERMISSION_MODE_AUTO:
+                raise RehearsalError(
+                    f"failed to set pre-upgrade permission-policy={PERMISSION_MODE_AUTO}: {updated}"
+                )
+            return "permission-policy", PERMISSION_MODE_AUTO, PERMISSION_MODE_AUTO
 
         _, body = self.client.api_json("GET", "/api/approval-policy", expected_statuses=(200,))
         assert isinstance(body, dict)
@@ -1367,12 +1380,14 @@ class RehearsalRunner:
         _, updated = self.client.api_json(
             "PUT",
             "/api/approval-policy",
-            body={"revision": rev, "mode": "harness_auto"},
+            body={"revision": rev, "mode": LEGACY_APPROVAL_MODE_HARNESS_AUTO},
         )
         assert isinstance(updated, dict)
-        if updated["policy"]["mode"] != "harness_auto":
-            raise RehearsalError(f"failed to set pre-upgrade approval-policy=harness_auto: {updated}")
-        return "approval-policy", "harness_auto", "auto"
+        if updated["policy"]["mode"] != LEGACY_APPROVAL_MODE_HARNESS_AUTO:
+            raise RehearsalError(
+                f"failed to set pre-upgrade approval-policy={LEGACY_APPROVAL_MODE_HARNESS_AUTO}: {updated}"
+            )
+        return "approval-policy", LEGACY_APPROVAL_MODE_HARNESS_AUTO, PERMISSION_MODE_AUTO
 
     def _step_seed_data(self) -> tuple[str, dict[str, object]]:
         user, token = read_owner_token(self.home)
@@ -1404,7 +1419,11 @@ class RehearsalRunner:
         _, tag = self.client.api_json(
             "POST",
             "/api/tags",
-            body={"name": tag_name, "cat": "主题", "description": "Upgrade rehearsal sentinel tag"},
+            body={
+                "name": tag_name,
+                "cat": SEED_TAG_CATEGORY,
+                "description": "Upgrade rehearsal sentinel tag",
+            },
         )
         assert isinstance(tag, dict)
         tag_id = str(tag["id"])
@@ -1419,7 +1438,7 @@ class RehearsalRunner:
                 "title": item_title,
                 "bot": bot_id,
                 "project": None,
-                "mode": "propose",
+                "mode": SEED_ITEM_MODE,
             },
         )
         assert isinstance(item, dict)
@@ -1436,6 +1455,7 @@ class RehearsalRunner:
             memory_text=memory_text,
             tag_id=tag_id,
             tag_name=tag_name,
+            tag_cat=SEED_TAG_CATEGORY,
             item_id=item_id,
             item_title=item_title,
             item_goal=item_goal,
@@ -1450,6 +1470,7 @@ class RehearsalRunner:
                 "bot_id": bot_id,
                 "memory_id": memory_id,
                 "tag_id": tag_id,
+                "tag_cat": SEED_TAG_CATEGORY,
                 "item_id": item_id,
                 "policy_api": policy_api,
                 "policy_mode": prev_mode,
@@ -1567,7 +1588,7 @@ class RehearsalRunner:
             if isinstance(local_node, dict):
                 last_node = local_node
                 linked_ok = local_node.get("linked") is True
-                state_ok = local_node.get("state") == "active"
+                state_ok = local_node.get("state") == LOCAL_NODE_ACTIVE_STATE
                 ver = local_node.get("node_version")
                 ver_ok = expected_version is None or ver == expected_version
                 if linked_ok and state_ok and ver_ok:
@@ -1600,7 +1621,12 @@ class RehearsalRunner:
         _, tags_resp = self.client.api_json("GET", "/api/tags")
         assert isinstance(tags_resp, dict)
         tags = tags_resp.get("tags", [])
-        if not any(t.get("id") == self.seeded.tag_id and t.get("name") == self.seeded.tag_name for t in tags):
+        if not any(
+            t.get("id") == self.seeded.tag_id
+            and t.get("name") == self.seeded.tag_name
+            and t.get("cat") == self.seeded.tag_cat
+            for t in tags
+        ):
             raise RehearsalError(f"seeded tag {self.seeded.tag_id} missing or altered: {tags!r}")
 
         _, item = self.client.api_json("GET", f"/api/items/{self.seeded.item_id}")
@@ -1675,26 +1701,28 @@ class RehearsalRunner:
             self.client.api_json(
                 "PUT",
                 "/api/permission-policy",
-                body={"revision": rev, "mode": "full_access"},
+                body={"revision": rev, "mode": PERMISSION_MODE_FULL_ACCESS},
                 expected_statuses=(400,),
             )
             _, ask_resp = self.client.api_json(
                 "PUT",
                 "/api/permission-policy",
-                body={"revision": rev, "mode": "ask"},
+                body={"revision": rev, "mode": PERMISSION_MODE_ASK},
             )
             assert isinstance(ask_resp, dict)
-            if ask_resp["policy"]["mode"] != "ask" or ask_resp["policy"]["revision"] <= rev:
+            if ask_resp["policy"]["mode"] != PERMISSION_MODE_ASK or ask_resp["policy"]["revision"] <= rev:
                 raise RehearsalError(f"unexpected permission-policy ask update response: {ask_resp}")
             rev2 = ask_resp["policy"]["revision"]
             _, auto_resp = self.client.api_json(
                 "PUT",
                 "/api/permission-policy",
-                body={"revision": rev2, "mode": "auto"},
+                body={"revision": rev2, "mode": PERMISSION_MODE_AUTO},
             )
             assert isinstance(auto_resp, dict)
-            if auto_resp["policy"]["mode"] != "auto":
-                raise RehearsalError(f"failed restoring permission-policy=auto: {auto_resp}")
+            if auto_resp["policy"]["mode"] != PERMISSION_MODE_AUTO:
+                raise RehearsalError(
+                    f"failed restoring permission-policy={PERMISSION_MODE_AUTO}: {auto_resp}"
+                )
 
         node = self._wait_local_node_linked(
             expected_version=self.cand.version,

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import http.server
 import importlib.util
 import io
@@ -10,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import signal
 import socket
@@ -24,6 +26,13 @@ import unittest
 from unittest.mock import patch
 
 OPS = Path(__file__).resolve().parent
+REPO_ROOT = OPS.parent
+HUB_MISC_API_RS = REPO_ROOT / "hub-rs/crates/steve-hub/src/api/misc.rs"
+HUB_ITEMS_API_RS = REPO_ROOT / "hub-rs/crates/steve-hub/src/api/items.rs"
+HUB_ACCESS_RS = REPO_ROOT / "hub-rs/crates/steve-hub/src/access.rs"
+TYPES_AUTONOMY_RS = REPO_ROOT / "hub-rs/crates/steve-types/src/autonomy.rs"
+STORE_NODES_MIGRATION_SQL = REPO_ROOT / "hub-rs/crates/steve-store/migrations/038.sql"
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 TEST_SERVER_POLL_INTERVAL_SECS = 0.05
 
 
@@ -58,6 +67,105 @@ def load_module():
 
 REH = load_module()
 
+
+def _strip_rust_line_comments(source: str) -> str:
+    return "\n".join(line.split("//", 1)[0] for line in source.splitlines())
+
+
+def _camel_to_snake(name: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+
+
+def parse_rust_serde_enum_values(source: str, enum_name: str) -> set[str]:
+    """Extract serialized string values from a Rust unit enum with serde attributes."""
+    cleaned = _strip_rust_line_comments(source)
+    pattern = re.compile(
+        rf"((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?enum\s+{re.escape(enum_name)}\s*\{{([^}}]*)\}}",
+        re.DOTALL,
+    )
+    match = pattern.search(cleaned)
+    assert match is not None, f"Rust enum {enum_name!r} not found"
+    enum_attrs, body = match.group(1), match.group(2)
+    rename_all_match = re.search(r'rename_all\s*=\s*"([^"]+)"', enum_attrs)
+    rename_all = rename_all_match.group(1) if rename_all_match else None
+
+    values: set[str] = set()
+    pending_rename: str | None = None
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#["):
+            rename_match = re.search(r'\brename\s*=\s*"([^"]+)"', line)
+            if rename_match:
+                pending_rename = rename_match.group(1)
+            continue
+        variant_match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\b", line)
+        if not variant_match:
+            continue
+        variant = variant_match.group(1)
+        if pending_rename is not None:
+            values.add(pending_rename)
+        elif rename_all == "snake_case":
+            values.add(_camel_to_snake(variant))
+        else:
+            values.add(variant)
+        pending_rename = None
+
+    assert values, f"Rust enum {enum_name!r} yielded no serialized variants"
+    return values
+
+
+def parse_item_create_modes(source: str) -> set[str]:
+    """Extract allowed POST /api/items mode literals from items.rs."""
+    cleaned = _strip_rust_line_comments(source)
+    match = re.search(r"matches!\(\s*mode\.as_str\(\)\s*,\s*([^)]+)\)", cleaned)
+    assert match is not None, "items.rs mode matches! guard not found"
+    modes = set(re.findall(r'"([^"]+)"', match.group(1)))
+    assert modes, "items.rs mode matches! guard yielded no literals"
+    return modes
+
+
+def parse_rust_str_array_const(source: str, const_name: str) -> set[str]:
+    """Extract string literals from a Rust `&str` slice/array constant."""
+    cleaned = _strip_rust_line_comments(source)
+    pattern = re.compile(
+        rf"(?:pub(?:\([^)]*\))?\s+)?const\s+{re.escape(const_name)}\s*:\s*(?:&\[\s*&str\s*\]|\[\s*&str\s*;\s*\d+\s*\])\s*=\s*&?\[([^\]]+)\]\s*;",
+        re.DOTALL,
+    )
+    match = pattern.search(cleaned)
+    assert match is not None, f"Rust const {const_name!r} not found"
+    values = set(re.findall(r'"([^"]+)"', match.group(1)))
+    assert values, f"Rust const {const_name!r} yielded no string literals"
+    return values
+
+
+def parse_nodes_table_states(source: str) -> set[str]:
+    """Extract valid `nodes.state` values from the schema CHECK constraint."""
+    table_match = re.search(r"CREATE TABLE nodes\s*\((.*?)\);", source, re.DOTALL)
+    assert table_match is not None, "CREATE TABLE nodes not found"
+    check_match = re.search(r"CHECK\s*\(\s*state\s+IN\s*\(([^)]+)\)\s*\)", table_match.group(1))
+    assert check_match is not None, "nodes.state CHECK constraint not found"
+    states = set(re.findall(r"'([^']+)'", check_match.group(1)))
+    assert states, "nodes.state CHECK constraint yielded no states"
+    return states
+
+
+def load_hub_api_enum_contracts() -> dict[str, list[str]]:
+    """Derive current API enum contracts directly from hub-rs source and migrations."""
+    return {
+        "tag_cats": sorted(parse_rust_serde_enum_values(HUB_MISC_API_RS.read_text(encoding="utf-8"), "TagCat")),
+        "item_modes": sorted(parse_item_create_modes(HUB_ITEMS_API_RS.read_text(encoding="utf-8"))),
+        "approval_modes": sorted(
+            parse_rust_serde_enum_values(TYPES_AUTONOMY_RS.read_text(encoding="utf-8"), "ApprovalMode")
+        ),
+        "client_kinds": sorted(
+            parse_rust_str_array_const(HUB_ACCESS_RS.read_text(encoding="utf-8"), "KINDS")
+        ),
+        "node_states": sorted(parse_nodes_table_states(STORE_NODES_MIGRATION_SQL.read_text(encoding="utf-8"))),
+    }
+
+
 FAKE_HUB_CODE = r'''#!/usr/bin/env python3
 from __future__ import annotations
 
@@ -84,6 +192,11 @@ VERSION = MANIFEST["version"]
 COMMIT = MANIFEST["commit"]
 TARGET = os.environ.get("FAKE_TARGET", "aarch64-apple-darwin")
 LEGACY_POLICY = bool(MANIFEST.get("fake_legacy_policy", False))
+API_CONTRACTS = MANIFEST.get("fake_api_contracts") or {}
+VALID_TAG_CATS = set(API_CONTRACTS.get("tag_cats", ()))
+VALID_ITEM_MODES = set(API_CONTRACTS.get("item_modes", ()))
+VALID_APPROVAL_MODES = set(API_CONTRACTS.get("approval_modes", ()))
+VALID_CLIENT_KINDS = set(API_CONTRACTS.get("client_kinds", ()))
 HAS_LEGACY_OPS = (BUNDLE / "ops/run.sh").is_file()
 PID_LOG_ENV_VARS = ("FAKE_REHEARSAL_PID_LOG", "STEVE_TEST_PID_LOG")
 READY_FD_ENV_VAR = "FAKE_HUB_READY_FD"
@@ -645,6 +758,12 @@ def serve_hub(home: Path, supervise: bool = False) -> int:
             path = urllib.parse.urlparse(self.path).path
             body = self._body()
             if path == "/auth/token":
+                if VALID_CLIENT_KINDS:
+                    client_info = body.get("client")
+                    client_kind = client_info.get("kind") if isinstance(client_info, dict) else None
+                    if client_kind not in VALID_CLIENT_KINDS:
+                        self._send(400, {"error": f"invalid body: client.kind={client_kind!r}"})
+                        return
                 self._send(200, {"client_id": "cli-1", "credential": "cred-token"})
                 return
             with lock:
@@ -667,6 +786,9 @@ def serve_hub(home: Path, supervise: bool = False) -> int:
                     self._send(200, {"id": mem_id})
                     return
                 if path == "/api/tags":
+                    if VALID_TAG_CATS and body.get("cat") not in VALID_TAG_CATS:
+                        self._send(400, {"error": f"invalid body: cat={body.get('cat')!r}"})
+                        return
                     tag_id = f"tag-{seq}"
                     tag = {"id": tag_id, **body}
                     db["tags"][tag_id] = tag
@@ -674,6 +796,10 @@ def serve_hub(home: Path, supervise: bool = False) -> int:
                     self._send(200, tag)
                     return
                 if path == "/api/items":
+                    item_mode = body.get("mode", "start")
+                    if VALID_ITEM_MODES and item_mode not in VALID_ITEM_MODES:
+                        self._send(400, {"error": f"invalid body: mode={item_mode!r}"})
+                        return
                     item_id = f"item-{seq}"
                     item = {"id": item_id, **body}
                     db["items"][item_id] = item
@@ -699,7 +825,10 @@ def serve_hub(home: Path, supervise: bool = False) -> int:
                     self._send(200, {"policy": db["approval_policy"], "editable": True})
                     return
                 if path == "/api/permission-policy" and not LEGACY_POLICY:
-                    mode = body["mode"]
+                    mode = body.get("mode")
+                    if VALID_APPROVAL_MODES and mode not in VALID_APPROVAL_MODES:
+                        self._send(400, {"error": f"invalid body: mode={mode!r}"})
+                        return
                     if mode == "full_access" and not body.get("confirmed"):
                         self._send(400, {"error": "confirmed required"})
                         return
@@ -1403,6 +1532,7 @@ def make_fake_bundle(
         "assets": [],
         "fake_broken_setup": broken_setup,
         "fake_legacy_policy": legacy_policy,
+        "fake_api_contracts": load_hub_api_enum_contracts(),
     }
     (root / "release.json").write_text(json.dumps(manifest), encoding="utf-8")
     (root / "web/dist/index.html").write_text(
@@ -1648,6 +1778,7 @@ class RehearseUpgradeTests(unittest.TestCase):
         self.assertIn("Result: PASS", stdout)
         by_name = {s["name"]: s for s in report["steps"]}
         self.assertTrue(by_name["fresh_setup"]["details"]["workaround_applied"])
+        self.assertEqual(by_name["seed_data"]["details"]["tag_cat"], REH.SEED_TAG_CATEGORY)
         self.assertEqual(by_name["seed_data"]["details"]["policy_api"], "approval-policy")
         self.assertEqual(by_name["verify_pass1"]["details"]["permission_mode"], "auto")
         self.assertEqual(by_name["verify_rollback"]["details"]["version"], "0.13.0")
@@ -2352,6 +2483,144 @@ socket.gethostbyaddr = _fail_reverse_dns
             msg=fail_proc.stderr,
         )
         self._assert_no_recorded_processes_alive(min_hubs=2)
+
+    def test_rehearsal_api_enums_match_hub_contracts_and_reject_drifted_values(self) -> None:
+        # 1. Verify all rehearsal API enum constants match live hub-rs contracts.
+        contracts = load_hub_api_enum_contracts()
+        self.assertIn(REH.SEED_TAG_CATEGORY, contracts["tag_cats"])
+        self.assertNotIn("主题", contracts["tag_cats"])
+        self.assertIn(REH.SEED_ITEM_MODE, contracts["item_modes"])
+        self.assertTrue(
+            {
+                REH.PERMISSION_MODE_ASK,
+                REH.PERMISSION_MODE_AUTO,
+                REH.PERMISSION_MODE_FULL_ACCESS,
+            }.issubset(contracts["approval_modes"]),
+            msg=f"permission modes missing from ApprovalMode: {contracts['approval_modes']!r}",
+        )
+        self.assertIn(REH.AUTH_CLIENT_KIND, contracts["client_kinds"])
+        self.assertIn(REH.LOCAL_NODE_ACTIVE_STATE, contracts["node_states"])
+
+        # 2. Verify Rust serde enum parser behavior across rename styles and missing definitions.
+        snake_src = """
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleMode {
+    #[default]
+    Ask,
+    FullAccess,
+}
+"""
+        self.assertEqual(parse_rust_serde_enum_values(snake_src, "SampleMode"), {"ask", "full_access"})
+        explicit_src = """
+#[derive(Deserialize)]
+enum SampleCat {
+    #[serde(rename = "project")]
+    Project,
+    #[serde(rename = "topic")]
+    Topic,
+}
+"""
+        self.assertEqual(parse_rust_serde_enum_values(explicit_src, "SampleCat"), {"project", "topic"})
+        with self.assertRaises(AssertionError):
+            parse_rust_serde_enum_values(explicit_src, "MissingEnum")
+
+        # 3. Forbid reintroducing CJK string literals in ops/rehearse-upgrade.py.
+        reh_source = (OPS / "rehearse-upgrade.py").read_text(encoding="utf-8")
+        tree = ast.parse(reh_source, filename=str(OPS / "rehearse-upgrade.py"))
+        docstring_ids: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+                first = node.body[0]
+                if (
+                    isinstance(first, ast.Expr)
+                    and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)
+                ):
+                    docstring_ids.add(id(first.value))
+        cjk_literals = [
+            (node.lineno, node.value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in docstring_ids
+            and CJK_RE.search(node.value)
+        ]
+        self.assertEqual(cjk_literals, [], msg=f"unexpected CJK string literals in rehearse-upgrade.py: {cjk_literals!r}")
+
+        # 4. Prove contract-enforcing Hub rejects drifted category ("主题" -> HTTP 400) and accepts "topic".
+        prev_dir = make_fake_bundle(
+            self.root / "drift-0.18.0",
+            version="0.18.0",
+            commit="e" * 40,
+            target="aarch64-apple-darwin",
+            include_cli=True,
+        )
+        cand_dir = make_fake_bundle(
+            self.root / "drift-0.19.0",
+            version="0.19.0",
+            commit="f" * 40,
+            target="aarch64-apple-darwin",
+            include_cli=False,
+        )
+        work_dir = self.root / "work-drift"
+        orig_run = REH.run_command
+
+        def fake_run_command(cmd, **kwargs):
+            prog = Path(cmd[0]).name
+            if prog in ("launchctl", "systemctl", "security"):
+                self.system_calls.append(list(cmd))
+                code = 113 if prog == "launchctl" and "print" in cmd else 0
+                return REH.subprocess.CompletedProcess(cmd, code, stdout="", stderr="")
+            return orig_run(cmd, **kwargs)
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "HOME": str(self.fake_home),
+                    "FAKE_REHEARSAL_PID_LOG": str(self.pid_log),
+                },
+            ),
+            patch.object(REH, "detect_target", return_value=("macos", "aarch64-apple-darwin")),
+            patch.object(REH, "run_command", side_effect=fake_run_command),
+            patch("sys.stderr", io.StringIO()),
+        ):
+            args = REH.parse_args(
+                [
+                    "--from",
+                    str(prev_dir),
+                    "--candidate",
+                    str(cand_dir),
+                    "--work-dir",
+                    str(work_dir),
+                    "--timeout",
+                    "30",
+                ]
+            )
+            runner = REH.RehearsalRunner(args)
+            try:
+                runner._step_resolve_bundles()
+                runner._step_operator_baseline()
+                runner._step_fresh_setup()
+                runner._step_start_previous()
+
+                with patch.object(REH, "SEED_TAG_CATEGORY", "主题"):
+                    with self.assertRaises(REH.RehearsalError) as ctx:
+                        runner._step_seed_data()
+                self.assertIn("POST /api/tags returned HTTP 400", str(ctx.exception))
+
+                _summary, details = runner._step_seed_data()
+                self.assertEqual(details["tag_cat"], REH.SEED_TAG_CATEGORY)
+                runner._verify_seeded_data("0.18.0")
+            finally:
+                runner._step_cleanup()
+                runner._step_operator_untouched()
+
+        self.assertTrue(runner.cleanup_ok)
+        self.assertTrue(runner.operator_ok)
+        self.assertEqual(list(work_dir.iterdir()), [])
+        self._assert_no_recorded_processes_alive(min_nodes=1, min_hubs=1)
 
 
 if __name__ == "__main__":
