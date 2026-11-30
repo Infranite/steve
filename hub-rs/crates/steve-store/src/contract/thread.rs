@@ -1947,6 +1947,13 @@ pub fn claim_dispatch(
     claim_dispatch_slot(w, ws, origin_message_id, effect_kind, "", from_question, at)
 }
 
+fn emit_item_view(w: &mut W<'_>, ws: &str, item_id: &str) {
+    w.emit(DomainEvent::from(WorkEvent::Item {
+        ws: ws.into(),
+        id: item_id.into(),
+    }));
+}
+
 pub fn claim_dispatch_slot(
     w: &mut W<'_>,
     ws: &str,
@@ -1975,6 +1982,11 @@ pub fn claim_dispatch_slot(
                 dispatch_by_origin_slot(w, ws, origin_message_id, effect_kind, dispatch_slot)?
                     .ok_or_else(|| StoreError::Storage("reclaimed dispatch ref missing".into()))?;
             if reclaimed > 0 {
+                if existing.effect_kind == "create_item"
+                    && let Some(old_item) = existing.target_item_id.as_deref()
+                {
+                    emit_item_view(w, &existing.workspace_id, old_item);
+                }
                 return Ok(DispatchClaim::Claimed(row));
             }
             return Ok(DispatchClaim::Existing(row));
@@ -2037,6 +2049,7 @@ pub fn settle_dispatch(
     reply_message_id: Option<&str>,
     at: i64,
 ) -> Result<()> {
+    let before = dispatch_by_id(w, dispatch_id)?;
     let mut q = Query::update();
     q.table("thread_dispatch_refs")
         .value("state", state)
@@ -2048,7 +2061,19 @@ pub fn settle_dispatch(
     if let Some(reply) = reply_message_id {
         q.value("reply_message_id", reply);
     }
-    w.exec(&q)?;
+    let updated = w.exec(&q)?;
+    if updated > 0
+        && let Some(row) = before
+        && row.effect_kind == "create_item"
+        && let Some(item) = target_item_id
+    {
+        emit_item_view(w, &row.workspace_id, item);
+        if let Some(prev) = row.target_item_id.as_deref()
+            && prev != item
+        {
+            emit_item_view(w, &row.workspace_id, prev);
+        }
+    }
     Ok(())
 }
 
@@ -2260,14 +2285,18 @@ pub fn set_dispatch_reply_if_origin(
 }
 
 pub fn set_dispatch_follow(w: &mut W<'_>, item_id: &str, follow: bool) -> Result<bool> {
-    Ok(w.exec(
+    let updated = w.exec(
         Query::update()
             .table("thread_dispatch_refs")
             .value("follow", follow as i64)
             .value("updated", now())
             .and_where(Expr::col("target_item_id").eq(item_id))
             .and_where(Expr::col("effect_kind").eq("create_item")),
-    )? > 0)
+    )? > 0;
+    if updated && let Some(row) = dispatch_by_item(w, item_id)? {
+        emit_item_view(w, &row.workspace_id, item_id);
+    }
+    Ok(updated)
 }
 
 pub fn set_dispatch_last_post(w: &mut W<'_>, item_id: &str, at: i64) -> Result<()> {

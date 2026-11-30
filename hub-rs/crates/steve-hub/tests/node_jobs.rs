@@ -181,19 +181,22 @@ impl Local {
     }
 
     /// The adapter as Steve's default one, keeping its own sandbox (so its log reaches the test).
+    /// This synthetic Python adapter reports usage over ACP directly and never writes Claude
+    /// transcript files, so it opts out of `claude_transcript` fallback (`SETTLE_WAIT = 3s`)
+    /// and isolates `claude_config_dir` from the host's `$HOME/.claude`.
     fn acp(root: &Path) -> steve_acp::AcpConfig {
         let id = steve_harness_spec::DEFAULT_ADAPTER.0.to_string();
         steve_acp::AcpConfig {
             declared: HashMap::from([(
                 id.clone(),
                 serde_json::from_value(json!({"properties": {
-                    "nested_sandbox": false, "self_read_only": true, "probe_initialize": false}}))
+                    "nested_sandbox": false, "self_read_only": true, "probe_initialize": false, "usage_fallback": "none"}}))
                 .unwrap(),
             )]),
             adapters: HashMap::from([(id, root.join("adapter.py"))]),
             node: "node".into(),
             claude_executable: "claude".into(),
-            claude_config_dir: None,
+            claude_config_dir: Some(root.join("claude-config")),
             steve_home: root.join("steve"),
             codex_home: root.join("codex-home"),
             user_home: root.to_path_buf(),

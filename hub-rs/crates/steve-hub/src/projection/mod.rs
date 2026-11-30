@@ -1201,4 +1201,83 @@ mod tests {
         assert_eq!(projected, reloaded);
         assert_eq!(f.p.reconcile().await, Some(0));
     }
+
+    #[tokio::test]
+    async fn dispatch_follow_writes_invalidate_item_projection() {
+        let f = fixture();
+        let ws = "default";
+        let bot = f
+            .store
+            .bots()
+            .create(
+                ws,
+                &steve_store::NewBot {
+                    name: "Projection fixture".into(),
+                    ..Default::default()
+                },
+                "owner",
+            )
+            .unwrap()
+            .unwrap();
+        let item = f
+            .store
+            .items()
+            .create(
+                ws,
+                &steve_store::NewItem {
+                    title: "Flowback follow projection".into(),
+                    goal: "Keep ItemView.detail_stamp aligned".into(),
+                    bot_id: bot.id,
+                    tags: vec![f.store.tags().kinds(ws).unwrap().remove(0).id],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let _ = f.p.snapshot(ws).await.unwrap();
+        let origin = f
+            .store
+            .messages()
+            .add(ws, "me", "做回流", None, &json!({}), "steve")
+            .unwrap();
+        f.store
+            .write(|w| {
+                steve_store::thread::record_dispatch(
+                    w,
+                    ws,
+                    "steve",
+                    &origin,
+                    &item.id,
+                    None,
+                    false,
+                    true,
+                    steve_store::now(),
+                )
+            })
+            .unwrap();
+        let snap = f.p.snapshot(ws).await.unwrap().views.item.unwrap();
+        let hot = f.store.read(|r| r.item_views().hot()).unwrap();
+        assert_eq!(
+            snap, hot,
+            "snapshot after record_dispatch matches hot store"
+        );
+        assert_eq!(f.p.reconcile().await, Some(0));
+
+        assert!(
+            f.store
+                .write(|w| steve_store::thread::set_dispatch_follow(w, &item.id, false))
+                .unwrap()
+        );
+        let snap = f.p.snapshot(ws).await.unwrap().views.item.unwrap();
+        let hot = f.store.read(|r| r.item_views().hot()).unwrap();
+        assert_eq!(snap, hot, "snapshot after unfollow matches hot store");
+        assert_eq!(f.p.reconcile().await, Some(0));
+
+        assert!(
+            f.store
+                .write(|w| steve_store::thread::set_dispatch_follow(w, &item.id, true))
+                .unwrap()
+        );
+        assert_eq!(f.p.reconcile().await, Some(0));
+    }
 }
