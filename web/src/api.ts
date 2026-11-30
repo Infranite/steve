@@ -3,6 +3,7 @@ import type {
   AdapterCapabilities,
   BackgroundTaskCapability,
   Code,
+  CreateNodePolicyRequest,
   EffortMapping,
   EffortMode,
   FileAccessReport,
@@ -16,16 +17,65 @@ import type {
   NodeHarnessesResponse,
   NodeHarnessView,
   NodeLinkMode,
+  NodeMaintenanceLogEntry,
+  NodeMaintenanceLogResponse,
   NodeOffline,
+  NodePolicyAuditAction,
+  NodePolicyAuditEntry,
+  NodePolicyAuditPath,
+  NodePolicyChallengeSummary,
+  NodePolicyChange,
+  NodePolicyChangeDirection,
+  NodePolicyKey,
+  NodePolicyPasskeyEnrollmentView,
+  NodePolicyPasskeyRegisterChallenge,
+  NodePolicyPasskeyView,
+  NodePolicyPermission,
+  NodePolicyRelaxChallenge,
+  NodePolicyRequestStatus,
+  NodePolicyRequestView,
+  NodePolicyState,
+  NodePolicyView,
   NodeProtocolOlder,
   Params,
   Reason,
   ReasoningEffort,
+  RegisterNodePasskeyFinishRequest,
+  RegisterNodePasskeyStartRequest,
+  RelaxNodePolicyFinishRequest,
+  RelaxNodePolicyStartRequest,
   ResumeCapability,
   SubagentCapability,
+  TightenNodePolicyRequest,
   UpgradeCapability,
   UsageAttribution,
 } from "./gen"
+export type {
+  CreateNodePolicyRequest,
+  NodeMaintenanceLogEntry,
+  NodeMaintenanceLogResponse,
+  NodePolicyAuditAction,
+  NodePolicyAuditEntry,
+  NodePolicyAuditPath,
+  NodePolicyChallengeSummary,
+  NodePolicyChange,
+  NodePolicyChangeDirection,
+  NodePolicyKey,
+  NodePolicyPasskeyEnrollmentView,
+  NodePolicyPasskeyRegisterChallenge,
+  NodePolicyPasskeyView,
+  NodePolicyPermission,
+  NodePolicyRelaxChallenge,
+  NodePolicyRequestStatus,
+  NodePolicyRequestView,
+  NodePolicyState,
+  NodePolicyView,
+  RegisterNodePasskeyFinishRequest,
+  RegisterNodePasskeyStartRequest,
+  RelaxNodePolicyFinishRequest,
+  RelaxNodePolicyStartRequest,
+  TightenNodePolicyRequest,
+}
 import type { BusEvent, Envelope, StreamControl, ById, DecisionView, PageOf, Snapshot, ItemView, SessionView, OptionalModules, BotAccessory, BotProposal, PlacementBlocked, MemberIdentity, ThreadLiveSnapshot } from "./gen"
 /* Hub API: raw shapes (as the Hub's store returns them) and calls. store.ts maps them onto the view model. */
 import { lang, t } from "@/i18n"
@@ -102,7 +152,7 @@ export type ConfinementStatus =
   | { state: "confined"; backend: string }
   | { state: "unconfined"; reason: string }
 /** what a Node's machine is, as the Node last said (`node.host`); `os`/`arch` as Rust names them (`macos`, `aarch64`) */
-export type RNodeHost = { hostname?: string; os: string; os_name?: string; os_version?: string; arch: string; cpus?: number; mem_total?: number; file_access?: FileAccessReport; confinement?: ConfinementStatus | null }
+export type RNodeHost = { hostname?: string; os: string; os_name?: string; os_version?: string; arch: string; cpus?: number; mem_total?: number; file_access?: FileAccessReport; confinement?: ConfinementStatus | null; policy?: NodePolicyState | null }
 /** one removal of a Node from its machine, as the Hub records it: `requested` | `draining` | `cancelling` | `ready` |
  * `confirming`, then `removed` (unpaired), `unconfirmed` (it did not confirm), `failed` or `manual` (it cannot remove itself) */
 export type RNodeRemovalRun = { operation_id: string; phase: string; error?: string | null; requested_by: string; grace_secs: number; created: number; updated: number }
@@ -540,6 +590,24 @@ export const api = {
    *  refused with `offline`, `manual` (it cannot) or `busy` */
   removeNode: (id: string) => post<{ operation: string }>(`/nodes/${encodeURIComponent(id)}/remove`),
   recheckNodeFileAccess: (id: string) => post<FileAccessReport>(`/nodes/${encodeURIComponent(id)}/file-access`),
+  requestNodePolicyChange: (id: string, change: NodePolicyChange) =>
+    post<{ policy: NodePolicyState }>(`/nodes/${encodeURIComponent(id)}/policy-requests`, { change }),
+  cancelNodePolicyRequest: (id: string, requestId: string) =>
+    del<{ policy: NodePolicyState }>(`/nodes/${encodeURIComponent(id)}/policy-requests/${encodeURIComponent(requestId)}`),
+  tightenNodePolicy: (id: string, change: NodePolicyChange) =>
+    post<{ policy: NodePolicyState }>(`/nodes/${encodeURIComponent(id)}/policy/tighten`, { change }),
+  startNodePolicyRelax: (id: string, change: NodePolicyChange) =>
+    post<NodePolicyRelaxChallenge>(`/nodes/${encodeURIComponent(id)}/policy/relax/start`, { change }),
+  finishNodePolicyRelax: (id: string, body: RelaxNodePolicyFinishRequest) =>
+    post<{ policy: NodePolicyState }>(`/nodes/${encodeURIComponent(id)}/policy/relax/finish`, body),
+  startNodePolicyPasskeyRegister: (id: string, label: string) =>
+    post<NodePolicyPasskeyRegisterChallenge>(`/nodes/${encodeURIComponent(id)}/policy/passkeys/register/start`, { label }),
+  finishNodePolicyPasskeyRegister: (id: string, body: RegisterNodePasskeyFinishRequest) =>
+    post<{ policy: NodePolicyState }>(`/nodes/${encodeURIComponent(id)}/policy/passkeys/register/finish`, body),
+  revokeNodePolicyPasskey: (id: string, keyId: string) =>
+    del<{ policy: NodePolicyState }>(`/nodes/${encodeURIComponent(id)}/policy/passkeys/${encodeURIComponent(keyId)}`),
+  nodeMaintenanceLog: (id: string, limit = 50) =>
+    get<NodeMaintenanceLogResponse>(`/nodes/${encodeURIComponent(id)}/maintenance-log?limit=${limit}`),
   nodeLimit: (id: string, max_sessions: number) => post<{ ok: boolean }>(`/nodes/${encodeURIComponent(id)}/limit`, { max_sessions }),
   nodeOwnerContext: (id: string, owner_context: "inherit" | "on" | "off") => post<{ ok: boolean }>(`/nodes/${encodeURIComponent(id)}/context`, { owner_context }),
   nodeUpgradePolicy: (id: string, policy: RUpgradePolicy | "") => post<{ ok: boolean }>(`/nodes/${encodeURIComponent(id)}/upgrade_policy`, { policy }),

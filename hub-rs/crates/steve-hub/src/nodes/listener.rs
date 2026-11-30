@@ -176,6 +176,9 @@ struct LinkHandler {
     ports: ServeHub,
     /// `true` once [`install_link`] decided; dropped if the link ends before that.
     installed: tokio::sync::watch::Receiver<bool>,
+    svc: std::sync::Weak<NodeService>,
+    node: NodeId,
+    conn: Arc<std::sync::OnceLock<Arc<Conn>>>,
 }
 
 #[async_trait]
@@ -189,6 +192,26 @@ impl Handler for LinkHandler {
         let _ = self.installed.clone().wait_for(|done| *done).await;
         self.ctx.live()?;
         self.ports.handle(method, p).await
+    }
+    fn control(&self, method: &str, _params: &Value) {
+        if method == "policy_changed" {
+            let Some(svc) = self.svc.upgrade() else {
+                return;
+            };
+            let mut installed = self.installed.clone();
+            let node = self.node.clone();
+            let conn_slot = self.conn.clone();
+            tokio::spawn(async move {
+                let _ = installed.wait_for(|done| *done).await;
+                if !*installed.borrow() {
+                    return;
+                }
+                let Some(conn) = conn_slot.get().cloned() else {
+                    return;
+                };
+                super::policy::sync_node_policy(svc, node, conn).await;
+            });
+        }
     }
 }
 
@@ -228,6 +251,7 @@ async fn serve_after(
         fleet: svc.fleet.clone(),
     };
     let (installed, installed_rx) = tokio::sync::watch::channel(false);
+    let handler_conn = Arc::new(std::sync::OnceLock::new());
     let handler = Arc::new(LinkHandler {
         installed: installed_rx,
         ports: ServeHub {
@@ -238,6 +262,9 @@ async fn serve_after(
             secrets: svc.secrets.get().map(|s| s.for_node(node.clone())),
         },
         ctx,
+        svc: Arc::downgrade(&svc),
+        node: node.clone(),
+        conn: handler_conn.clone(),
     });
     let conn = Conn::spawn(
         sink,
@@ -251,6 +278,7 @@ async fn serve_after(
             mode: upgrade_v1::Mode::between(PROTOCOL, hello.proto),
         },
     );
+    let _ = handler_conn.set(conn.clone());
     let previous = admit.previous.lock().unwrap().take().flatten();
     let incarnation = *admit.incarnation.lock().unwrap();
     let restarted = previous
@@ -435,9 +463,20 @@ pub(super) async fn learn_host(
         return None;
     }
     let text = serde_json::to_string(&host).ok()?;
+    let recent_audit = host
+        .policy
+        .as_ref()
+        .map(|p| p.recent_audit.clone())
+        .unwrap_or_default();
     let (store, id) = (svc.store.clone(), node.to_string());
     let r = tokio::task::spawn_blocking(move || {
-        store.write(|w| steve_store::node_directory::set_host(w, &id, generation as i64, &text))
+        store.write(|w| {
+            let saved = steve_store::node_directory::set_host(w, &id, generation as i64, &text)?;
+            for entry in recent_audit.iter().rev() {
+                steve_store::nodes::audit_policy_entry_if_absent(w, &id, entry)?;
+            }
+            Ok::<_, StoreError>(saved)
+        })
     })
     .await;
     if !matches!(r, Ok(Ok(_))) {

@@ -82,9 +82,9 @@ impl LocalNode {
                 .accept("start_job", &c, |_| Ok(Decided::accepted()))
                 .map(|(r, _)| r);
         }
-        self.0.cfg.ceiling.check(&spec.run.policy)?;
+        self.0.ceiling().check(&spec.run.policy)?;
         let plan = self.research_plan(spec)?;
-        let jobs = self.0.cfg.capacity.jobs;
+        let jobs = self.0.job_capacity();
         let (r, fresh) = self.accept("start_job", &c, |t| {
             if t.unacked_bytes()? > self.0.cfg.storage.quota {
                 return Err(Error::new(
@@ -129,7 +129,7 @@ impl LocalNode {
                 "this node runs no research jobs",
             ));
         };
-        if self.0.cfg.capacity.jobs == 0 {
+        if self.0.job_capacity() == 0 {
             return Err(Error::new(Code::Unsupported, "this node runs no jobs"));
         }
         spec.check()?;

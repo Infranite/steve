@@ -269,3 +269,98 @@ fn host_info_confinement_is_additive_and_round_trips() {
         serde_json::from_value(serde_json::to_value(&unconfined).unwrap()).unwrap();
     assert_eq!(round_unconfined, unconfined);
 }
+
+#[test]
+fn host_info_policy_is_additive_and_round_trips() {
+    let baseline: HostInfo = serde_json::from_value(load_fixture_json("host_info.json")).unwrap();
+    assert_eq!(baseline.policy, None);
+
+    let with_policy = HostInfo {
+        policy: Some(NodePolicyState {
+            policy: NodePolicyView {
+                exec: true,
+                ..Default::default()
+            },
+            configurable: true,
+            ..Default::default()
+        }),
+        ..baseline.clone()
+    };
+    let round: HostInfo =
+        serde_json::from_value(serde_json::to_value(&with_policy).unwrap()).unwrap();
+    assert_eq!(round, with_policy);
+
+    let with_passkey_policy = HostInfo {
+        policy: Some(NodePolicyState {
+            policy: NodePolicyView {
+                exec: true,
+                ..Default::default()
+            },
+            configurable: true,
+            passkey_supported: true,
+            passkeys: vec![NodePolicyPasskeyView {
+                id: "npk_1".into(),
+                label: "MacBook Touch ID".into(),
+                rp_id: "steve.example.dev".into(),
+                origin: "https://steve.example.dev".into(),
+                fingerprint: "sha256:0123456789abcdef".into(),
+                enrolled_by: Some("usr_1".into()),
+                enrolled_at: 1_700_000_000_000,
+                last_used_at: None,
+            }],
+            pending_passkey_enrollments: vec![NodePolicyPasskeyEnrollmentView {
+                request_id: "pke_1".into(),
+                key_id: "npk_2".into(),
+                label: "iPhone".into(),
+                rp_id: "steve.example.dev".into(),
+                origin: "https://steve.example.dev".into(),
+                fingerprint: "sha256:fedcba9876543210".into(),
+                status: NodePolicyRequestStatus::Pending,
+                requested_by: Some("usr_1".into()),
+                created_at: 1_700_000_001_000,
+                expires_at: 1_700_000_901_000,
+                resolved_at: None,
+            }],
+            recent_audit: vec![NodePolicyAuditEntry {
+                id: "pa_1".into(),
+                at: 1_700_000_002_000,
+                action: NodePolicyAuditAction::Relax,
+                path: NodePolicyAuditPath::WebPasskey,
+                actor: Some("usr_1".into()),
+                passkey_id: Some("npk_1".into()),
+                passkey_label: Some("MacBook Touch ID".into()),
+                passkey_fingerprint: Some("sha256:0123456789abcdef".into()),
+                key: Some(NodePolicyKey::Exec),
+                from_value: Some("off".into()),
+                to_value: Some("on".into()),
+                summary: None,
+            }],
+            ..Default::default()
+        }),
+        ..baseline
+    };
+    let round_pk: HostInfo =
+        serde_json::from_value(serde_json::to_value(&with_passkey_policy).unwrap()).unwrap();
+    assert_eq!(round_pk, with_passkey_policy);
+
+    let challenge = NodePolicyRelaxChallenge {
+        challenge_id: "pch_1".into(),
+        summary: NodePolicyChallengeSummary {
+            version: 1,
+            node_id: "n_1".into(),
+            key: NodePolicyKey::Exec,
+            from_value: "off".into(),
+            to_value: "on".into(),
+            issued_at: 1_000,
+            expires_at: 61_000,
+            nonce: "deadbeef".into(),
+        },
+        options: steve_types::RawJson::from_str(r#"{"publicKey":{"challenge":"abc"}}"#).unwrap(),
+        expires_at: 61_000,
+    };
+    let round_chal: NodePolicyRelaxChallenge =
+        serde_json::from_value(serde_json::to_value(&challenge).unwrap()).unwrap();
+    assert_eq!(round_chal.challenge_id, challenge.challenge_id);
+    assert_eq!(round_chal.summary, challenge.summary);
+    assert!(round_chal.options.as_str().contains("publicKey"));
+}

@@ -714,6 +714,16 @@ pub(crate) fn list_live_on(c: &Connection) -> Result<Vec<NodeRow>> {
     Ok(v)
 }
 
+/// One row of `node_audit` for a Node's Maintenance & Auto Log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeAuditRow {
+    pub at: i64,
+    pub node_id: Option<String>,
+    pub actor: Option<String>,
+    pub what: String,
+    pub safe_detail: Option<String>,
+}
+
 /// `safe_detail`: nothing secret (never a code, never a key), nothing outside the Hub's own words.
 pub fn audit(
     tx: &mut W<'_>,
@@ -728,6 +738,65 @@ pub fn audit(
         params![now, node_id, actor, what, safe_detail],
     )?;
     Ok(())
+}
+
+/// Idempotently persists a Node-emitted policy/passkey audit entry into `node_audit`.
+pub fn audit_policy_entry_if_absent(
+    tx: &mut W<'_>,
+    node_id: &str,
+    entry: &steve_types::devices::NodePolicyAuditEntry,
+) -> Result<bool> {
+    let what = match entry.action {
+        steve_types::devices::NodePolicyAuditAction::Relax => "policy_relax",
+        steve_types::devices::NodePolicyAuditAction::Tighten => "policy_tighten",
+        steve_types::devices::NodePolicyAuditAction::PasskeyEnroll => "policy_passkey_enroll",
+        steve_types::devices::NodePolicyAuditAction::PasskeyRevoke => "policy_passkey_revoke",
+    };
+    let needle = format!("\"id\":\"{}\"", entry.id);
+    let exists: Option<i64> = tx
+        .conn
+        .query_row(
+            "SELECT 1 FROM node_audit WHERE node_id=?1 AND what=?2 AND instr(COALESCE(safe_detail,''), ?3) > 0 LIMIT 1",
+            params![node_id, what, needle],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_some() {
+        return Ok(false);
+    }
+    let detail = serde_json::to_string(entry)?;
+    audit(
+        tx,
+        Some(node_id),
+        entry.actor.as_deref(),
+        what,
+        Some(&detail),
+        entry.at,
+    )?;
+    Ok(true)
+}
+
+pub(crate) fn list_audit_on(
+    c: &Connection,
+    node_id: &str,
+    limit: usize,
+) -> Result<Vec<NodeAuditRow>> {
+    let limit = limit.clamp(1, 200) as i64;
+    let mut st = c.prepare(
+        "SELECT at, node_id, actor, what, safe_detail FROM node_audit WHERE node_id=?1 ORDER BY at DESC, rowid DESC LIMIT ?2",
+    )?;
+    let rows = st
+        .query_map(params![node_id, limit], |r| {
+            Ok(NodeAuditRow {
+                at: r.get(0)?,
+                node_id: r.get(1)?,
+                actor: r.get(2)?,
+                what: r.get(3)?,
+                safe_detail: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 /// Token ledger per Node (sessions + Node-attributed gateway/research calls), for the current
@@ -935,6 +1004,14 @@ pub fn upgrade_default(r: &mut impl crate::Read) -> Result<String> {
 
 pub fn owner_context(r: &mut impl crate::Read, node: &str) -> Result<bool> {
     owner_context_on(r.connection(), node)
+}
+
+pub fn list_audit(
+    r: &mut impl crate::Read,
+    node_id: &str,
+    limit: usize,
+) -> Result<Vec<NodeAuditRow>> {
+    list_audit_on(r.connection(), node_id, limit)
 }
 
 pub fn session_tokens(

@@ -836,7 +836,41 @@ The Node can register with no `roots.json`; in that case it exposes no project r
 }
 ```
 
-Registration alone does not move existing projects or change scheduling: a Node takes a Bot's new sessions once the workspace owner binds it among the Bot's execution Nodes. A remote Node runs sessions. It also runs commands (flow steps, vault uses and pushes for projects on that machine) when its owner allows them in `policy.json` (`"exec": true`). Steve's own think and research jobs stay with the Hub.
+Registration alone does not move existing projects or change scheduling: a Node takes a Bot's new sessions once the workspace owner binds it among the Bot's execution Nodes. A remote Node runs sessions. It also runs commands (flow steps, vault uses, pushes, and one-click adapter installs or upgrades for projects on that machine) when its owner allows them in `policy.json` (`"exec": true`). Steve's own think and research jobs stay with the Hub unless `"jobs": true` is explicitly set.
+
+### Managing remote Node execution policy (`policy.json`)
+
+Every remote Node enforces a host-owned execution ceiling stored in `<STEVE_HOME>/policy.json` (default: `max_permissions: "auto"`, `full_network: true`, `exec: false`, `jobs: false`). Its companion control state — pending requests, enrolled passkey public keys (`passkeys.json`), pending passkey enrollments (`passkey_requests.json`), and local audit log (`audit.json`) — lives inside the `steve-confine`-protected `<STEVE_HOME>/node/policy/` directory (`0600` files). **Security boundary:** the Hub holds no passkey private keys and can never unilaterally widen the ceiling or activate an unapproved passkey.
+
+Manage policy without editing raw JSON or restarting the Node:
+
+- **Single-field CLI and passkey administration (on the Node host):**
+  ```sh
+  steve node policy show [--home PATH] [--json]
+  steve node policy set exec=on [--home PATH]
+  steve node policy set max_permissions=full_access [--home PATH]
+  steve node policy pending [--home PATH] [--json]
+  steve node policy approve [<request_id> | --all] [--home PATH]
+  steve node policy reject [<request_id> | --all] [--home PATH]
+  steve node policy passkeys list [--home PATH] [--json]
+  steve node policy passkeys revoke [<key_id> | --all] [--home PATH]
+  ```
+  `set` validates keys (`max_permissions`, `full_network`, `exec`, `jobs`) and values strictly, updates only the specified field(s) atomically (`0600`), records the change to `audit.json`, and hot-reloads into the running `steve-node` daemon without interrupting active turns. If `policy.json` becomes malformed on disk, the Node keeps its previous valid ceiling and surfaces the parse error in **Devices → Access** and `steve node policy show` until repaired.
+- **Immediate safe-direction tightening from the Web UI:** in **Devices → Nodes → \<node\> → Access**, clicking **Disable now** (`exec=off`, `full_network=off`, `jobs=off`) or **Lower ceiling now** (lowering `max_permissions`) calls `POST /api/nodes/<id>/policy/tighten` and takes effect immediately without host confirmation or passkey signature. The Node rejects any widening request on this endpoint (`403`) and writes every tightening action to `audit.json` and **Maintenance & audit log**.
+- **Web-initiated, host-confirmed changes (always available):** clicking **Confirm on host** / **Request enable** / **Request change** submits a short-lived proposal (`pol_*`, 15 minutes) to the online Node, which waits in **Awaiting host confirmation** (with an optional macOS notification banner) until the Node operator runs `steve node policy approve <request_id>`. Approving applies the change live, pushes a control signal back to the Hub immediately, and refreshes the Web UI and harness capabilities without restarting the Node. Unapproved proposals expire after 15 minutes, or can be cancelled from the Web UI or rejected with `steve node policy reject <request_id>`.
+- **Node-verified WebAuthn passkey relaxation (optional after host-confirmed enrollment):**
+  1. **Enrollment (host confirmation mandatory):** on **Devices → Nodes → \<node\> → Access**, submitting **Enroll passkey** runs `navigator.credentials.create` for the current HTTPS or `localhost` origin and queues a pending enrollment (`pke_*`) containing only the public key in `<STEVE_HOME>/node/policy/passkey_requests.json`. The key cannot relax policy until the operator runs `steve node policy approve <request_id>` on the Node host. Multiple keys (across devices or origins) and immediate revocation are supported.
+  2. **Relaxation (cryptographically verified on the Node):** when an approved passkey matches the browser's current origin, clicking **Relax with passkey** shows a plain-language risk confirmation modal describing the exact target change and risks before invoking `navigator.credentials.get`. On `relax/start`, the Node generates a single-use WebAuthn challenge whose challenge bytes are `SHA-256(canonical_payload)` binding `(version, node_id, key, from, to, issued_at, expires_at, nonce)`. The Hub forwards options and assertions verbatim without holding private keys. On `relax/finish`, the Node consumes the challenge first (preventing replay), verifies the WebAuthn signature, bound challenge digest, RP ID, origin, user verification (`required`), live enrolled key membership, and live signature counter monotonicity, then writes `policy.json` atomically (`0600`), records the `web_passkey` audit entry (actor, passkey label/fingerprint, `from → to`) in `audit.json`, syncs it to the Hub's **Maintenance & audit log**, and triggers a post-apply host notification.
+
+#### Policy passkey security model & residual risk
+
+- **Compromised Hub (without compromised Node):** a compromised Hub server cannot forge a WebAuthn assertion for an enrolled public key, cannot replay consumed challenges, cannot bypass expired challenges or origin/change checks enforced on the Node, and cannot activate a passkey on a Node without host confirmation (`steve node policy approve`).
+- **Residual risk — UI spoofing / WYSIWYS gap if the Hub is compromised:** operating-system WebAuthn sheets (`Touch ID` / passkey confirmation dialogs) authenticate user presence and origin/RP ID, but they cannot display the Node-bound change digest. If a Hub is actively compromised while a passkey is enrolled, malicious frontend/Hub code could present benign text ("change A") in the browser modal while requesting a Node challenge bound to a broader relaxation ("change B"), tricking the owner into signing B's challenge.
+- **Mitigations built into Steve:**
+  1. **Post-apply host notification echo:** after any passkey-verified relaxation applies on disk, the Node immediately emits a host notification banner (macOS `osascript`) and `tracing::warn!` log stating the real change that took effect (`key: from → to`, actor, passkey label/fingerprint) together with the one-line revert command (`steve node policy set ...`).
+  2. **Durable Node-side audit + Hub Maintenance & audit log:** every relaxation, tightening, enrollment, and revocation is recorded first in the Node's `<STEVE_HOME>/node/policy/audit.json` (`0600`) and mirrored to **Maintenance & audit log** (`GET /api/nodes/<id>/maintenance-log`).
+  3. **Instant key revocation & tightening:** if suspicious activity is suspected, run `steve node policy passkeys revoke --all` on the host (or click **Revoke** / **Disable now** in the UI) to invalidate keys and clear open challenges immediately.
+  4. **Host-confirmation escape hatch:** operators who want strict out-of-band confirmation of every widening change can skip passkey enrollment altogether or choose **Confirm on host instead** inside the relaxation modal.
 
 A new session is load-balanced across eligible Nodes of its Bot's execution Nodes (below capacity and CPU-unsaturated first, then turn occupancy, active/waiting turns, bound sessions, host CPU load, and binding list order only as a tie-breaker; see [Bot execution Nodes and Teams](#bot-execution-nodes-and-teams)). A remote Node runs only its owner's work.
 

@@ -4,6 +4,7 @@ steve_i18n::init!();
 pub mod common;
 pub mod env_file;
 pub mod migration;
+pub mod policy;
 pub mod publish;
 pub mod release;
 pub mod service;

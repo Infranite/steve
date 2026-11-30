@@ -64,9 +64,9 @@ pub struct Inner {
     pub bus: Bus,
     pub runtimes: Runtimes,
     /// Device observations stay separate from the merged model/dispatch catalogue.
-    pub node_harnesses: node_harnesses::Inventory,
+    pub node_harnesses: Arc<node_harnesses::Inventory>,
     /// In-process cache of the most recent Node harness update reports (keeps GET read-only).
-    pub harness_reports: harness_updates::ReportCache,
+    pub harness_reports: Arc<harness_updates::ReportCache>,
     /// The models each harness offers (`/system/models`).
     pub catalog: crate::catalog::Catalog,
     /// `client_id` of recent sends (`POST /thread`, `POST /items`), so a retry does not send twice.
@@ -111,7 +111,7 @@ impl AppState {
         let origins = caches.space(&crate::access::ORIGIN_SPACE);
         let item_git_cache = caches.space(&outputs::node::ITEM_GIT_SPACE);
         let runtimes = Runtimes::from_reports(cfg.clone(), bus.reports());
-        let node_harnesses = node_harnesses::Inventory::new(caches.clone());
+        let node_harnesses = Arc::new(node_harnesses::Inventory::new(caches.clone()));
         let catalog = crate::catalog::Catalog::of(&cfg);
         AppState(Arc::new(Inner {
             catalog,
@@ -226,6 +226,15 @@ impl AppState {
     pub fn with_nodes(self, nodes: Option<Arc<crate::nodes::NodeService>>) -> Self {
         match Arc::try_unwrap(self.0) {
             Ok(mut inner) => {
+                if let Some(svc) = &nodes {
+                    let harnesses = inner.node_harnesses.clone();
+                    let reports = inner.harness_reports.clone();
+                    let _ = svc.policy_refresh.set(Arc::new(move |node_id: &str| {
+                        harnesses.invalidate(node_id);
+                        reports.invalidate(node_id);
+                    }));
+                    let _ = svc.public_urls.set(inner.cfg.public_urls.clone());
+                }
                 inner.nodes = nodes;
                 AppState(Arc::new(inner))
             }
