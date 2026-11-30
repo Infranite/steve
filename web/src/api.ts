@@ -11,6 +11,7 @@ import type {
   ItemGitFileDiffResponse,
   ItemGitResponse,
   ItemWorkflowResponse,
+  LocalNodeUpdating,
   MissingCommandDiagnostic,
   NodeHarnessRefreshResponse,
   NodeHarnessReportView,
@@ -127,7 +128,7 @@ export type RNodeRemovalRun = { operation_id: string; phase: string; error?: str
 /** whether the Hub can ask a Node to remove itself from its machine (`reason`: ok | offline | manual | unknown | local |
  * unpaired), its latest removal, and the command to run on its machine instead */
 export type RNodeRemoval = { reason: string; latest?: RNodeRemovalRun | null; command: string; grace_secs?: number }
-export type RNode = { node_id: string; name: string; fingerprint: string; state: "pending" | "active" | "paused" | "revoked"; linked: boolean; local: boolean; link_mode?: NodeLinkMode; protocol?: number | null; protocol_older?: NodeProtocolOlder | null; node_version?: string | null; hub_version?: string | null; last_seen?: number | null; offline?: NodeOffline | null; link_error?: { at: number; error: string }; max_sessions?: number; running?: number; waiting?: number; owner_context?: boolean | null; upgrade?: RNodeUpgrade; removal?: RNodeRemoval; link?: RNodeLink | null; host?: RNodeHost | null }
+export type RNode = { node_id: string; name: string; fingerprint: string; state: "pending" | "active" | "paused" | "revoked"; linked: boolean; local: boolean; link_mode?: NodeLinkMode; protocol?: number | null; protocol_older?: NodeProtocolOlder | null; node_version?: string | null; hub_version?: string | null; local_updating?: RLocalNodeUpdating | null; last_seen?: number | null; offline?: NodeOffline | null; link_error?: { at: number; error: string }; max_sessions?: number; running?: number; waiting?: number; owner_context?: boolean | null; upgrade?: RNodeUpgrade; removal?: RNodeRemoval; link?: RNodeLink | null; host?: RNodeHost | null }
 /** A Node's latest sample and day of vitals. Network rates are bytes per second. */
 export type RVitals = import("./gen/NodeVitalsDay").NodeVitalsDay
 export type RPairing = { code: string; expires: number; pin: string | null; hub_id: string }
@@ -236,7 +237,7 @@ export type Shell = {
 }
 export type Summary = { ws: string; workspace_name: string; thinking: boolean; live?: ThreadLiveSnapshot | null; hold: RHold | null; local_node_updating?: RLocalNodeUpdating | null }
 export type RHold = { item: string; running: number; since: number }
-export type RLocalNodeUpdating = { running: number }
+export type RLocalNodeUpdating = LocalNodeUpdating
 export type RNotice = { id: string; kind: "release" | "archive" | "system"; level: "info" | "success" | "fail"; text: string; item_id: string | null; created: number; closed?: boolean }
 export type HubEvent = Envelope<BusEvent> | StreamControl
 

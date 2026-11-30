@@ -326,7 +326,13 @@ fn every_wire_variant_has_golden_bytes_and_scope() {
     devicesevent.insert("local_node.updating");
     check(
         DevicesEvent::LocalNodeUpdating {
-            updating: Some(devices::LocalNodeUpdating { running: 2 }),
+            updating: Some(devices::LocalNodeUpdating {
+                running: 2,
+                from_version: Some("0.18.0".into()),
+                to_version: Some("0.19.0".into()),
+                draining_since: Some(1_700_000_000_000),
+                switching: true,
+            }),
         },
         "local_node.updating-full",
         Scope::Hub,

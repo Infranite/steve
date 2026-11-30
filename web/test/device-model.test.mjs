@@ -2,8 +2,8 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   nodeViews, findNode, nodeStatus, offlineReason, statusText, loadPct, memPct, disks, fillTone, agoText, routeOf, routeLabel, ageOf, clientKind, one,
-  hostOf, hostLine, linkRoute, rttOf, upgradeCard, manualUpdateCommand, nodeAlerts, UPGRADE_STEPS,
-  FILL_WARN, FILL_BAD, CLIENT_STALE_MS, CLIENT_UNUSED_MS, LOCAL_NODE,
+  hostOf, hostLine, linkRoute, rttOf, upgradeCard, manualUpdateCommand, nodeAlerts, localDrainLongWait, UPGRADE_STEPS,
+  FILL_WARN, FILL_BAD, CLIENT_STALE_MS, CLIENT_UNUSED_MS, LOCAL_NODE, LOCAL_DRAIN_NOTICE_AFTER_MS,
 } from "../src/device-model.ts"
 import i18n from "../src/i18n/index.ts"
 
@@ -250,4 +250,27 @@ test("manual fallback commands use the installer archive and explicit --release 
   assert.match(linuxCmd, /node stop --home "\$HOME\/\.steve-node"/)
   assert.match(linuxCmd, /node update --home "\$HOME\/\.steve-node" --release/)
   assert.match(linuxCmd, /node start --home "\$HOME\/\.steve-node"/)
+})
+
+test("local Node draining surfaces live status, upgradeCard and long-wait alert", () => {
+  const shortDrain = { running: 2, from_version: "0.18.0", to_version: "0.19.0", draining_since: NOW - 30_000, switching: false }
+  const longDrain = { ...shortDrain, draining_since: NOW - LOCAL_DRAIN_NOTICE_AFTER_MS - 1_000 }
+  const switchingDrain = { ...longDrain, switching: true }
+
+  const [vShort] = nodeViews([hubDevice], [node(LOCAL_NODE, { local: true, local_updating: shortDrain })], "0.19.0")
+  assert.deepEqual(nodeStatus(vShort, "0.19.0"), { kind: "upgrading", tone: "info", phase: "draining", version: "0.19.0" })
+  assert.equal(upgradeCard(vShort, "0.19.0").kind, "builtInUpdating")
+  assert.equal(localDrainLongWait(shortDrain, NOW), false)
+  assert.deepEqual(nodeAlerts(vShort, "0.19.0", NOW), [])
+
+  const [vLong] = nodeViews([hubDevice], [], "0.19.0", longDrain)
+  assert.equal(localDrainLongWait(longDrain, NOW), true)
+  const alerts = nodeAlerts(vLong, "0.19.0", NOW)
+  assert.equal(alerts.length, 1)
+  assert.equal(alerts[0].tone, "warn")
+  assert.match(alerts[0].text, /2 个会话/)
+
+  const [vSwitch] = nodeViews([hubDevice], [], "0.19.0", switchingDrain)
+  assert.equal(localDrainLongWait(switchingDrain, NOW), false)
+  assert.deepEqual(nodeStatus(vSwitch, "0.19.0"), { kind: "upgrading", tone: "info", phase: "switching", version: "0.19.0" })
 })

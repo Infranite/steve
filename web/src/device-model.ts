@@ -2,7 +2,7 @@
  * Hub's own Node) and the Node registry (/api/nodes: pairing, link, upgrade) merged into one NodeView per Node, the
  * one status a Node shows, and the figures the pages print. Pure, so the overview, the lists, a Node's page and the
  * map all say the same thing; web/test/device-model.test.mjs pins it. Imports use .ts so node --test loads it. */
-import type { RDevice, RNode, RNodeUpgradeRun, RVitals } from "./api.ts"
+import type { RDevice, RLocalNodeUpdating, RNode, RNodeUpgradeRun, RVitals } from "./api.ts"
 import type { NodeLinkMode } from "./gen/NodeLinkMode.ts"
 import type { NodeProtocolOlder } from "./gen/NodeProtocolOlder.ts"
 import { t } from "./i18n/index.ts"
@@ -12,6 +12,10 @@ const MIN = 60_000, DAY = 86_400_000
 
 /** the Hub's own Node, as /api/nodes and the device rows name it */
 export const LOCAL_NODE = "local"
+/** Drain wait threshold (ms) after which Devices escalates the local Node switch prompt to a warning
+ *  (matches Rust `LOCAL_DRAIN_NOTICE_AFTER` = 180 s: ordinary interactive turns finish within 3 min,
+ *  while longer runs surface an explicit "Switch now" warning). */
+export const LOCAL_DRAIN_NOTICE_AFTER_MS = 180_000
 /** a load, memory or disk fill at or above this turns amber */
 export const FILL_WARN = 0.75
 /** … and at or above this, red */
@@ -46,6 +50,8 @@ export type NodeView = {
   version?: string | null
   /** the Hub release reported alongside this Node */
   hubVersion?: string | null
+  /** Live replacement drain state for the colocated local service Node. */
+  localUpdating?: RLocalNodeUpdating | null
   fingerprint?: string
 }
 
@@ -54,14 +60,20 @@ export function isUpgradeOnlyLink(v: Pick<NodeView, "linked" | "linkMode" | "nod
   return v.linked && (v.linkMode === "upgrade_only" || v.node?.link_mode === "upgrade_only")
 }
 
+/** True when the colocated local service Node has waited past LOCAL_DRAIN_NOTICE_AFTER_MS for active turns. */
+export function localDrainLongWait(u: RLocalNodeUpdating | null | undefined, now = Date.now()): boolean {
+  return !!u && !u.switching && u.running > 0 && u.draining_since != null && now - u.draining_since >= LOCAL_DRAIN_NOTICE_AFTER_MS
+}
+
 /** One NodeView per Node: the Hub's own first, then the paired ones as the registry lists them. A device row is
  *  joined to a Node only by the node_id it declares, never by name or role. */
-export function nodeViews(devices: readonly RDevice[], nodes: readonly RNode[] | null, hubVersion = ""): NodeView[] {
+export function nodeViews(devices: readonly RDevice[], nodes: readonly RNode[] | null, hubVersion = "", localUpdating?: RLocalNodeUpdating | null): NodeView[] {
   const out: NodeView[] = []
   const localDevices = devices.filter((d) => d.node_id === LOCAL_NODE)
   const localDevice = localDevices.length === 1 ? localDevices[0] : undefined
   const localNode = nodes?.find((n) => n.local)
   if (localDevice || localNode) {
+    const resolvedLocalUpdating = localUpdating !== undefined ? localUpdating : (localNode?.local_updating ?? null)
     out.push({
       id: LOCAL_NODE, name: localDevice?.name ?? localNode!.name, local: true, device: localDevice, node: localNode,
       state: localNode?.state ?? "active", linked: localNode ? localNode.linked : localDevice?.connected !== false,
@@ -71,6 +83,7 @@ export function nodeViews(devices: readonly RDevice[], nodes: readonly RNode[] |
       max: localDevice?.max_sessions ?? localNode?.max_sessions, lastSeen: localNode?.last_seen, linkError: localNode?.link_error ?? null,
       version: localNode?.node_version ?? localNode?.upgrade?.build?.version ?? (hubVersion || localDevice?.version || null),
       hubVersion: localNode?.hub_version ?? (hubVersion || null),
+      localUpdating: resolvedLocalUpdating,
       fingerprint: localNode?.fingerprint,
     })
   }
@@ -114,6 +127,14 @@ export function nodeStatus(n: NodeView, hubVersion = ""): NodeStatus {
   if (n.state === "revoked") return { kind: "revoked", tone: "off" }
   if (n.state === "pending") return { kind: "pending", tone: "warn" }
   if (!n.linked) return { kind: "offline", tone: "off", since: n.node?.offline?.since ?? n.lastSeen ?? n.linkError?.at ?? null, reason: n.node?.offline?.reason }
+  if (n.local && n.localUpdating) {
+    return {
+      kind: "upgrading",
+      tone: "info",
+      phase: n.localUpdating.switching ? "switching" : "draining",
+      version: n.localUpdating.to_version || n.hubVersion || hubVersion || undefined,
+    }
+  }
   const u = n.node?.upgrade, latest = u?.latest
   if (latest && !SETTLED.has(latest.phase)) return { kind: "upgrading", tone: "info", phase: latest.phase, version: latest.version }
   if (latest && stillRolledBack(n, latest, hubVersion)) return { kind: "rolledBack", tone: "bad", version: latest.version, from: latest.from_version ?? n.version ?? null }
@@ -258,7 +279,9 @@ export const UPGRADE_STEPS = ["preparing", "staging", "draining", "switching", "
 const STEP_OF: Record<string, number> = { preparing: 0, staging: 1, staged: 2, draining: 2, switching: 3 }
 export type StepState = "done" | "active" | "todo" | "bad" | "back"
 export type UpgradeCard =
-  | { kind: "builtIn" } | { kind: "none" } | { kind: "devHub" } | { kind: "unknown" }
+  | { kind: "builtIn" }
+  | { kind: "builtInUpdating"; updating: RLocalNodeUpdating; from: string | null; to: string }
+  | { kind: "none" } | { kind: "devHub" } | { kind: "unknown" }
   | { kind: "running"; run: RNodeUpgradeRun; steps: StepState[] }
   | { kind: "offline"; last: string | null }
   | { kind: "failed"; run: RNodeUpgradeRun; steps: StepState[] | null }
@@ -271,6 +294,14 @@ export type UpgradeCard =
  *  on the Hub's build; or nothing to say (a development Hub, not asked yet). A failed run reads as in
  *  nodeStatus. Only a rollback has a known failed step (the switch); for another failure no step is claimed. */
 export function upgradeCard(v: NodeView, hubVersion = ""): UpgradeCard {
+  if (v.local && v.localUpdating) {
+    return {
+      kind: "builtInUpdating",
+      updating: v.localUpdating,
+      from: v.localUpdating.from_version ?? v.version ?? null,
+      to: v.localUpdating.to_version || v.hubVersion || hubVersion || "",
+    }
+  }
   if (v.local) return { kind: "builtIn" }
   const u = v.node?.upgrade
   if (!u) return { kind: "none" }
@@ -339,6 +370,16 @@ export function nodeAlerts(v: NodeView, hubVersion = "", now = Date.now()): Node
   const out: NodeAlert[] = []
   const effectiveHub = v.hubVersion || hubVersion
   const s = nodeStatus(v, effectiveHub), card = upgradeCard(v, effectiveHub)
+  if (v.local && localDrainLongWait(v.localUpdating, now)) {
+    out.push({
+      tone: "warn",
+      kind: "outdated",
+      text: t("devices:upgrade.localDrainLongCard", {
+        count: v.localUpdating!.running,
+        time: longDur(Math.max(0, now - v.localUpdating!.draining_since!)),
+      }),
+    })
+  }
   if (s.kind === "rolledBack") out.push({ tone: "bad", kind: "rolledBack", text: t("devices:upgrade.failedTitle", { to: s.version ?? "", from: s.from ?? "" }) })
   if (isUpgradeOnlyLink(v) && s.kind !== "upgrading" && s.kind !== "rolledBack") {
     const older = v.protocolOlder ?? v.node?.protocol_older ?? null

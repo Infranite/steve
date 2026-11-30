@@ -1,1 +1,1 @@
-{"type":"local_node.updating","updating":{"running":2}}
+{"type":"local_node.updating","updating":{"running":2,"from_version":"0.18.0","to_version":"0.19.0","draining_since":1700000000000,"switching":true}}

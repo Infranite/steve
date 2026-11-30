@@ -233,7 +233,10 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
         })
         .into(),
         "local_node.updating" => DomainEvent::from(DevicesEvent::LocalNodeUpdating {
-            updating: Some(devices::LocalNodeUpdating { running: 1 }),
+            updating: Some(devices::LocalNodeUpdating {
+                running: 1,
+                ..Default::default()
+            }),
         })
         .into(),
         _ => panic!("missing typed fixture: {ty}"),

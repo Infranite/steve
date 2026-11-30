@@ -250,10 +250,13 @@ export default {
     queuedNote: "Queued, {{note}}",
     waitTurns_one: "waiting for {{count}} turn to end",
     waitTurns_other: "waiting for {{count}} turns to end",
+    waitTurnsLong_one: "waited {{time}} for {{count}} active turn",
+    waitTurnsLong_other: "waited {{time}} for {{count}} active turns",
     restartNow: "restarting now",
     hold: "Releasing <link>{{item}}</link>, {{wait}}; new messages send after the release",
     localNodeUpdating: "The local Node is updating, {{wait}}; conversation replies resume once the switch finishes",
     localNodeSwitchNow: "switching now",
+    localNodeManage: "View / Switch now",
   },
   resume: {
     copied: "Copied {{what}}",

@@ -28,6 +28,7 @@ export function useNodeActions(v: NodeView) {
   const remote = !!v.node && !v.local
   const pairable = remote && (v.state === "active" || v.state === "paused")
   const canUpgrade = st.owner && pairable
+  const canSwitchLocal = st.owner && v.local
   const canConfirm = st.owner && remote && v.state === "pending"
   const canUpgradeHarness = st.owner && v.linked && v.state === "active" && !harnessUpdates.unavailable
 
@@ -77,10 +78,10 @@ export function useNodeActions(v: NodeView) {
   }
 
   const switchUpgradeNow = async () => {
-    if (upgradeBusy || !v.node) return
+    if (upgradeBusy || (!v.node && !v.local)) return
     setUpgradeBusy(true)
     try {
-      await api.switchNodeUpgrade(v.node.node_id)
+      await api.switchNodeUpgrade(v.node?.node_id ?? v.id)
       toast(t("devices:upgrade.switching"))
       reloadNodes()
     } catch (e) {
@@ -105,6 +106,7 @@ export function useNodeActions(v: NodeView) {
     remote,
     pairable,
     canUpgrade,
+    canSwitchLocal,
     canConfirm,
     canUpgradeHarness,
     work,

@@ -26,8 +26,9 @@ import { api, type AddHarnessModes, type AddHarnessProperties } from "@/api"
 import { go, Page, Empty, Loading } from "@/ui"
 import { OwnerChip } from "@/people/owner-chip"
 import { useT } from "@/i18n"
-import { date } from "@/i18n/format"
+import { date, longDur } from "@/i18n/format"
 import { homeTilde } from "@/lib/path"
+import { useNow } from "@/lib/use-now"
 import { agoText, findNode, fpGroups, hostLine, hostOf, isUpgradeOnlyLink, linkRoute, nodeStatus, offlineReason, statusText, upgradeCard, type NodeView } from "@/device-model"
 import { harnessSummary } from "@/node-harness-model"
 import {
@@ -74,6 +75,7 @@ function NodeDetail({ v, tab }: { v: NodeView; tab: NodeTab }) {
   const activeSessions = workEvidence ? workEvidence.attention.length + workEvidence.current.length : (v.running ?? 0)
   const harnessReport = harnesses?.[v.id] ?? null
   const harnessReadyCount = harnessReport?.state === "reported" ? harnessReport.harnesses.filter((h) => h.available).length : 0
+  const drainNow = useNow(v.local && !!v.localUpdating && !v.localUpdating.switching && v.localUpdating.running > 0)
 
   const actionItems = useMemo(
     () => nodeActionItems(v, {
@@ -84,7 +86,9 @@ function NodeDetail({ v, tab }: { v: NodeView; tab: NodeTab }) {
       attentionCount,
       canConfirm: actions.canConfirm,
       canUpgrade: actions.canUpgrade,
+      canSwitchLocal: actions.canSwitchLocal,
       canUpgradeHarness: actions.canUpgradeHarness,
+      now: drainNow,
     }),
     [
       v,
@@ -95,7 +99,9 @@ function NodeDetail({ v, tab }: { v: NodeView; tab: NodeTab }) {
       attentionCount,
       actions.canConfirm,
       actions.canUpgrade,
+      actions.canSwitchLocal,
       actions.canUpgradeHarness,
+      drainNow,
     ],
   )
   const tabBadges = useMemo(
@@ -211,6 +217,7 @@ const ACTION_ICON: Record<NodeActionItem["kind"], typeof ShieldAlertIcon> = {
 
 function ActionText({ v, item }: { v: NodeView; item: NodeActionItem }) {
   const t = useT()
+  const now = useNow(item.kind === "upgradeRunning" && !!item.local && !item.switching && (item.running ?? 0) > 0)
   switch (item.kind) {
     case "pending":
       return <>{t("devices:nodeOverview.actionPending")}</>
@@ -256,6 +263,28 @@ function ActionText({ v, item }: { v: NodeView; item: NodeActionItem }) {
     case "upgradeFailed":
       return <>{t("devices:nodeOverview.actionUpgradeFailed", { to: item.version ?? "?", from: item.from ?? "?" })}</>
     case "upgradeRunning":
+      if (item.local) {
+        if (item.switching || (item.running ?? 0) <= 0) {
+          return <>{t("devices:nodeOverview.actionLocalSwitching", { to: item.version ?? "?" })}</>
+        }
+        const waited = item.tone === "warn" && item.drainingSince != null
+          ? longDur(Math.max(0, now - item.drainingSince))
+          : null
+        return (
+          <>
+            {waited
+              ? t("devices:nodeOverview.actionLocalDrainingLong", {
+                  to: item.version ?? "?",
+                  count: item.running ?? 0,
+                  time: waited,
+                })
+              : t("devices:nodeOverview.actionLocalDraining", {
+                  to: item.version ?? "?",
+                  count: item.running ?? 0,
+                })}
+          </>
+        )
+      }
       return (
         <>
           {t("devices:nodeOverview.actionUpgradeRunning", {
@@ -325,8 +354,19 @@ function OverviewNodeTab({
     : v.local
       ? t("devices:nodeOverview.summaryAccessLocal", { cfg: contextChoice })
       : t("devices:nodeOverview.summaryAccessOther", { cfg: contextChoice })
-  const versionText = up.kind === "running"
-    ? t("devices:nodeOverview.summaryVersionUpgrading", { to: up.run.version })
+  const versionText = up.kind === "builtInUpdating"
+    ? up.updating.switching || up.updating.running <= 0
+      ? t("devices:nodeOverview.summaryVersionLocalSwitching", {
+          from: up.from ?? "?",
+          to: up.to || effectiveHub || "?",
+        })
+      : t("devices:nodeOverview.summaryVersionLocalUpdating", {
+          from: up.from ?? "?",
+          to: up.to || effectiveHub || "?",
+          count: up.updating.running,
+        })
+    : up.kind === "running"
+      ? t("devices:nodeOverview.summaryVersionUpgrading", { to: up.run.version })
     : up.kind === "failed"
       ? t("devices:nodeOverview.summaryVersionFailed", { to: up.run.version, from: up.run.from_version ?? "?" })
       : upgradeOnly

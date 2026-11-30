@@ -8,6 +8,7 @@ import {
   nodeTabBadges,
   nodeDiagnosticSnapshot,
 } from "../src/node-detail-model.ts"
+import { LOCAL_DRAIN_NOTICE_AFTER_MS } from "../src/device-model.ts"
 
 const NOW = Date.UTC(2026, 10, 25, 10, 0)
 const view = (extra = {}) => ({
@@ -340,4 +341,40 @@ test("nodeActionItems surfaces fileAccess for local macOS Nodes and skips non-ma
   )
   const snapUnconf = nodeDiagnosticSnapshot(unconfinedNode, { hubVersion: "0.2.112", now: NOW })
   assert.deepEqual(snapUnconf.host.confinement, { state: "unconfined", reason: "bubblewrap missing" })
+})
+
+test("nodeActionItems surfaces local Node draining with owner switchUpgradeNow and long-wait tone", () => {
+  const baseLocal = (localUpdating) => view({
+    id: "local",
+    local: true,
+    version: "0.18.0",
+    hubVersion: "0.19.0",
+    localUpdating,
+  })
+  const shortItems = nodeActionItems(
+    baseLocal({ running: 2, from_version: "0.18.0", to_version: "0.19.0", draining_since: NOW - 15_000, switching: false }),
+    { hubVersion: "0.19.0", canSwitchLocal: true, now: NOW },
+  )
+  assert.deepEqual(
+    shortItems.map((i) => [i.kind, i.tone, i.tab, i.command, i.running, i.local]),
+    [["upgradeRunning", "info", "version", "switchUpgradeNow", 2, true]],
+  )
+
+  const longItems = nodeActionItems(
+    baseLocal({ running: 2, from_version: "0.18.0", to_version: "0.19.0", draining_since: NOW - LOCAL_DRAIN_NOTICE_AFTER_MS - 1_000, switching: false }),
+    { hubVersion: "0.19.0", canSwitchLocal: true, now: NOW },
+  )
+  assert.deepEqual(
+    longItems.map((i) => [i.kind, i.tone, i.tab, i.command]),
+    [["upgradeRunning", "warn", "version", "switchUpgradeNow"]],
+  )
+
+  const switchingItems = nodeActionItems(
+    baseLocal({ running: 2, from_version: "0.18.0", to_version: "0.19.0", draining_since: NOW - LOCAL_DRAIN_NOTICE_AFTER_MS - 1_000, switching: true }),
+    { hubVersion: "0.19.0", canSwitchLocal: true, now: NOW },
+  )
+  assert.deepEqual(
+    switchingItems.map((i) => [i.kind, i.tone, i.tab, i.command, i.switching]),
+    [["upgradeRunning", "info", "version", "openTab", true]],
+  )
 })

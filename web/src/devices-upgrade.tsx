@@ -10,8 +10,9 @@ import { Select } from "@/view-shared"
 import type { RNodeUpgradeRun } from "@/api"
 import { toast } from "@/store"
 import { useT } from "@/i18n"
-import { date, span } from "@/i18n/format"
-import { agoText, isUpgradeOnlyLink, manualUpdateCommand, manualUpdateTarget, upgradeCard, UPGRADE_STEPS, type NodeView, type StepState } from "@/device-model"
+import { date, longDur, span } from "@/i18n/format"
+import { useNow } from "@/lib/use-now"
+import { agoText, isUpgradeOnlyLink, localDrainLongWait, manualUpdateCommand, manualUpdateTarget, upgradeCard, UPGRADE_STEPS, type NodeView, type StepState } from "@/device-model"
 import { useDevices } from "@/devices-data"
 import { DCard, DRow } from "@/devices-ui"
 import type { NodeActions } from "@/devices-node-actions"
@@ -53,7 +54,54 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
   const t = useT(), { hubVersion, upgradeDefault } = useDevices()
   const effectiveHub = v.hubVersion || hubVersion
   const c = upgradeCard(v, effectiveHub), node = v.node, u = node?.upgrade
-  /* the Hub's own Node is the Hub's build: it is upgraded with the Hub */
+  const now = useNow(c.kind === "builtInUpdating" && !c.updating.switching && c.updating.running > 0)
+  /* the Hub's own Node is the Hub's build: when an older local service Node is draining, show
+   * its active drain progress and the owner's "Switch now" control right here. */
+  if (c.kind === "builtInUpdating") {
+    const u = c.updating
+    const longWait = localDrainLongWait(u, now)
+    const elapsed = u.draining_since != null ? longDur(Math.max(0, now - u.draining_since)) : null
+    const sub = c.from && c.to && c.from !== c.to
+      ? t("devices:upgrade.localSub", { from: c.from, to: c.to })
+      : t("devices:upgrade.builtIn", { version: c.to || effectiveHub || "?" })
+    const badge = u.switching || u.running <= 0
+      ? <Badge tone="info" size="sm" dot live>{t("devices:upgrade.step.switching")}</Badge>
+      : <Badge tone={longWait ? "warning" : "info"} size="sm" dot live>{t("devices:upgrade.step.draining")}</Badge>
+    const busy = actions.upgradeBusy
+    return (
+      <DCard icon={<ArrowUpCircleIcon />} title={t("device:upgrade.title")} sub={<span data-node-build>{sub}</span>} action={badge} data-node-upgrade="builtInUpdating">
+        <div className="flex flex-col gap-4 pb-4">
+          <div className={cn("mx-5 flex gap-2.5 rounded-lg px-3.5 py-2.5 type-callout text-foreground", longWait ? "bg-attention/10" : "bg-blue/8")} data-upgrade-drain>
+            <ActivityIcon className={cn("mt-0.5 size-4 shrink-0", longWait ? "text-attention" : "text-blue")} aria-hidden />
+            <span className="flex flex-col gap-1">
+              <span>
+                {u.switching
+                  ? t("devices:upgrade.switching")
+                  : longWait && elapsed
+                    ? t("devices:upgrade.localDrainLongNote", { count: u.running, time: elapsed })
+                    : u.running > 0
+                      ? t("devices:upgrade.localDrainNote", { count: u.running })
+                      : t("devices:upgrade.step.switching")}
+              </span>
+              {elapsed && !longWait && !u.switching && (
+                <span className="type-footnote text-muted-foreground">
+                  {t("devices:upgrade.localDrainSince", { time: elapsed })}
+                </span>
+              )}
+            </span>
+          </div>
+          {editable && !u.switching && u.running > 0 && (
+            <div className="flex flex-wrap items-center justify-end gap-2 px-5">
+              <Button size="sm" variant="ghost" className="text-destructive" disabled={busy} onClick={() => void actions.switchUpgradeNow()} data-node-upgrade-switch>
+                {busy ? <Spinner className="size-3" /> : null}
+                {t("devices:upgrade.switchNow", { count: u.running })}
+              </Button>
+            </div>
+          )}
+        </div>
+      </DCard>
+    )
+  }
   if (c.kind === "builtIn") {
     return (
       <DCard icon={<ArrowUpCircleIcon />} title={t("device:upgrade.title")}

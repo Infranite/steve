@@ -490,6 +490,9 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
             };
             v["node_version"] = json!(node_version);
             v["hub_version"] = json!(current_hub_version);
+            if n.local {
+                v["local_updating"] = json!(svc.local_status.get());
+            }
             // from the key, at today's length: a Node paired before M4 stored 16 digits
             if let Ok(k) = <[u8; 32]>::try_from(n.pubkey.as_slice()) {
                 v["fingerprint"] = json!(identity::fingerprint(&k));

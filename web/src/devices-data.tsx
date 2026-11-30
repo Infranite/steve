@@ -142,11 +142,11 @@ export function DevicesProvider({ children }: { children: ReactNode }) {
     const [upgrade, context] = await Promise.all([api.nodeUpgradeDefault().catch(() => null), api.nodeContextDefault().then((r) => r.owner_context, () => null)])
     return { upgrade, context }
   }, lastDefaults, (v) => { lastDefaults = v }, [], 10 * 60_000)
-  useHubEvents(["node", "device"], () => { void readNodes(); devices.reload(); harnesses.reload() })
+  useHubEvents(["node", "device", "local_node.updating"], () => { void readNodes(); devices.reload(); harnesses.reload() })
   useHubEvents(["client"], () => acc.reload())
   const hubVersion = nodes?.hub_version || st.version || ""
   const ds = devices.value ?? []
-  const views = useMemo(() => nodeViews(ds, nodes?.nodes ?? null, hubVersion), [ds, nodes, hubVersion])
+  const views = useMemo(() => nodeViews(ds, nodes?.nodes ?? null, hubVersion, st.localNodeUpdating), [ds, nodes, hubVersion, st.localNodeUpdating])
   const harnessesRef = useRef(harnesses.value)
   harnessesRef.current = harnesses.value
   const refreshHarnesses = useCallback(async (id: string) => {

@@ -629,12 +629,27 @@ impl LocalServicePid {
     }
 }
 
-/// Status of the colocated local service Node while waiting to replace an older build.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+/// Status of the colocated local service Node while draining and waiting to replace an older build.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct LocalNodeUpdating {
     /// Active turns currently finishing on the older local Node before it is replaced.
     pub running: u32,
+    /// Build version reported by the older local Node being replaced, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub from_version: Option<String>,
+    /// Target Hub version the replacement local Node will run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub to_version: Option<String>,
+    /// Unix timestamp (ms) when draining started for this replacement cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub draining_since: Option<i64>,
+    /// True once an immediate switch was requested or SIGTERM was sent to the older process.
+    #[serde(default)]
+    pub switching: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, strum::EnumCount)]
