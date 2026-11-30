@@ -11,14 +11,6 @@ Thanks for helping. Build and run Steve locally as described in the [README](REA
 3. Commit the change using Conventional Commits (`type(scope): imperative summary`, plus an `Upgrade:` trailer when operators must act — see "Changes and releases" below), push the branch and open a pull request into `main` with a matching Conventional Commit title, an optional `## Release note` section in the PR description, and `Closes #<issue>`.
 4. CI runs on the pull request, including the PR title format check. When it passed, the pull request is merged (merge commit). If `main` moved meanwhile and the pull request conflicts, rebase it onto the new `main` and push again.
 
-   **Optional auto-merge setup (maintainers).** The `Auto-merge` workflow (`.github/workflows/auto-merge.yml`) is optional and stays inactive until configured. To let qualifying pull requests merge automatically (merge commit) once both required checks (`CI gate` and `PR description`) pass:
-
-   - Enable **Allow auto-merge** in GitHub under **Settings → General → Pull Requests**.
-   - Under **Settings → Secrets and variables → Actions → Variables**, set `AUTO_MERGE_AUTHORS` to a JSON array of GitHub logins (for example `["octocat"]`). When unset or empty, no pull request qualifies.
-   - Under **Settings → Secrets and variables → Actions → Secrets**, set `AUTO_MERGE_TOKEN` to a fine-grained personal access token scoped to this repository with **Contents** and **Pull requests** read/write permissions. It cannot use the workflow's own `GITHUB_TOKEN`: a merge made with `GITHUB_TOKEN` does not trigger the push run on `main` that `ops/cut-release.py cut` needs before releasing a commit.
-
-   The workflow runs when a pull request targeting `main` is opened, reopened, or marked ready for review, and enables `gh pr merge --auto --merge`. Pull requests from forks, drafts, and `release/*` branches (owned by `ops/cut-release.py cut`) never qualify. If `AUTO_MERGE_AUTHORS` matches while `AUTO_MERGE_TOKEN` is unset, the job logs a notice and job summary and exits successfully instead of failing the pull request. Because the workflow runs only on those three events, adding the secret turns auto-merge on for pull requests opened, reopened or marked ready for review from then on; for one that is already open, re-run its `Enable auto-merge` job or reopen it.
-
 The full test suite runs in CI, not on your machine: locally, run the checks of what you changed. A pull request into `main` runs the Linux jobs (and the Apple apps' build only when it touches them, the web client or the CI workflow); the push to `main` runs both Linux and macOS, and only a commit whose own full push run passed is released.
 
 ## Development checks
