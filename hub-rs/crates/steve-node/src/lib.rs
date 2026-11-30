@@ -35,6 +35,7 @@ mod inline_images;
 mod job;
 mod journal;
 mod library_mcp;
+mod policy;
 mod procs;
 pub mod project_setup;
 mod research;
@@ -47,7 +48,7 @@ pub mod workspace;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -61,6 +62,7 @@ use tokio::sync::mpsc;
 use actor::{Actor, Msg};
 pub use artifact::read_delivery_file;
 use journal::{Journal, Op, SessionRow, Tx, WorkspaceRow, internal};
+pub use policy::{POLICY_POLL_INTERVAL, PolicyNotifier, REMOTE_EXEC_CAPACITY};
 pub use steve_node_api::LocalDir;
 pub use workspace::Root;
 
@@ -461,6 +463,10 @@ mod home_lock_tests {
 
 pub(crate) struct Inner {
     cfg: NodeConfig,
+    /// Owner's active ceiling, updated on hot-reload or local approval without restarting.
+    ceiling: std::sync::RwLock<PolicyCeiling>,
+    /// Exec slots available when `ceiling.exec` is enabled (0 otherwise).
+    exec_capacity_when_allowed: AtomicU32,
     /// Active-turn slots, updated by the Hub without disturbing running work.
     session_capacity: AtomicUsize,
     /// The roots allowed now (set at open, replaced by the host).
@@ -539,6 +545,8 @@ pub(crate) struct Inner {
     /// Enabled only by `steve-node --local-node` (and colocated test fixtures); remote Nodes leave
     /// this `false` so a compromised Hub cannot reach outside configured roots or spawn stdio MCP.
     host_ops: AtomicBool,
+    /// Hot-reloadable `policy.json` watcher and local-confirmation request controller.
+    policy: policy::PolicyController,
 }
 
 impl Inner {
@@ -1605,6 +1613,8 @@ impl LocalNode {
             node_upgrading: AtomicBool::new(false),
             adapter_io: tokio::sync::RwLock::new(()),
             imports: Default::default(),
+            ceiling: std::sync::RwLock::new(cfg.ceiling.clone()),
+            exec_capacity_when_allowed: AtomicU32::new(cfg.capacity.execs),
             session_capacity: AtomicUsize::new(cfg.capacity.sessions as usize),
             cfg,
             j,
@@ -1639,6 +1649,7 @@ impl LocalNode {
             stdio_mcp: Default::default(),
             capability_sandbox: Mutex::new(None),
             host_ops: AtomicBool::new(false),
+            policy: Default::default(),
         }));
         node.0
             .j
@@ -2119,7 +2130,7 @@ impl LocalNode {
     /// What this Node can enforce and its owner allows ([`PolicyCeiling`]); anything else is
     /// refused before it is accepted.
     fn check_policy(&self, p: &ExecutionPolicy) -> ApiResult<()> {
-        self.0.cfg.ceiling.check(p)?;
+        self.0.ceiling().check(p)?;
         if let SandboxRequirement::Required { guarantees } = &p.sandbox
             && !guarantees.is_empty()
         {
@@ -2310,7 +2321,8 @@ impl LocalNode {
     /// it (its complaint). Timed out, interrupted or unknown: it may have landed, and it
     /// is never pushed again.
     async fn push_apply(&self, c: Command<GitApply>) -> ApiResult<Receipt> {
-        if self.0.cfg.capacity.execs == 0 {
+        let exec_cap = self.0.exec_capacity();
+        if exec_cap == 0 {
             return unsupported("push");
         }
         git::check_push_shape(&c.body.action)
@@ -2338,7 +2350,7 @@ impl LocalNode {
             Self::workspace_free(t, &row.resource)?;
             let existing = matches!(row.kind, PrepareKind::Existing { .. });
             dir = workspace::still_valid(Path::new(&row.path), &self.0.roots(), existing)?;
-            if self.0.execs.fetch_add(1, Ordering::SeqCst) >= self.0.cfg.capacity.execs as usize {
+            if self.0.execs.fetch_add(1, Ordering::SeqCst) >= exec_cap as usize {
                 self.0.execs.fetch_sub(1, Ordering::SeqCst);
                 return Err(Error::later(Code::Exhausted, "no command capacity"));
             }
@@ -2928,7 +2940,7 @@ impl JobExecutor for LocalNode {
     /// Accepted running; a think job runs its one model in a scratch directory of its own and
     /// ends with its answer; a research job is [`Self::start_research`]'s.
     async fn start_job(&self, c: Command<JobSpec>) -> ApiResult<Receipt> {
-        self.0.cfg.ceiling.check_jobs()?;
+        self.0.ceiling().check_jobs()?;
         // Research has its own sandbox guarantees (including a harness's own read-only
         // sandbox), so only the adapter's declared permission policy is common admission.
         self.0
@@ -2941,7 +2953,8 @@ impl JobExecutor for LocalNode {
         if let JobWork::Research(_) = &c.body.work {
             return self.start_research(c).await;
         }
-        if self.0.cfg.capacity.jobs == 0 || self.0.cfg.acp.adapters.is_empty() {
+        let job_cap = self.0.job_capacity();
+        if job_cap == 0 || self.0.cfg.acp.adapters.is_empty() {
             return Err(Error::new(Code::Unsupported, "this node runs no jobs"));
         }
         let exec = ExecutionRef::Job {
@@ -2978,7 +2991,7 @@ impl JobExecutor for LocalNode {
                 .into_iter()
                 .filter(|(_, o)| o.method == "start_job" && !o.receipt.state.is_finished())
                 .count() as u32;
-            if running >= self.0.cfg.capacity.jobs {
+            if running >= job_cap {
                 return Err(Error::later(Code::Exhausted, "no job capacity"));
             }
             if t.attempt(&j.run.attempt)?.is_some() {
@@ -3998,11 +4011,11 @@ impl WorkspaceExecutor for LocalNode {
     async fn exec(&self, c: Command<ExecSpec>) -> ApiResult<Receipt> {
         self.mine(&c.body.workspace)?;
         self.0
-            .cfg
-            .ceiling
+            .ceiling()
             .check_exec()
             .map_err(|e| e.with_param("operation", c.id.to_string()))?;
-        if self.0.cfg.capacity.execs == 0 {
+        let exec_cap = self.0.exec_capacity();
+        if exec_cap == 0 {
             return unsupported("commands");
         }
         secrets::check(&c.body.secrets, &c.body.env)
@@ -4036,7 +4049,7 @@ impl WorkspaceExecutor for LocalNode {
                 None => base,
                 Some(rel) => workspace::below(&base, rel)?,
             };
-            if self.0.execs.fetch_add(1, Ordering::SeqCst) >= self.0.cfg.capacity.execs as usize {
+            if self.0.execs.fetch_add(1, Ordering::SeqCst) >= exec_cap as usize {
                 self.0.execs.fetch_sub(1, Ordering::SeqCst);
                 return Err(Error::later(Code::Exhausted, "no command capacity"));
             }
@@ -4472,7 +4485,7 @@ impl WorkspaceExecutor for LocalNode {
         c: Command<ProjectSetupRequest>,
     ) -> ApiResult<ProjectSetupStatus> {
         self.require_host_ops("project_setup_start")?;
-        self.0.cfg.ceiling.check_exec()?;
+        self.0.ceiling().check_exec()?;
         c.check_window()?;
         self.0.setup_mgr.start(c.id, c.body).await
     }
@@ -4489,13 +4502,13 @@ impl WorkspaceExecutor for LocalNode {
 
     async fn disk_reclaim(&self, q: DiskReclaimRequest) -> ApiResult<DiskReclaimResponse> {
         self.require_host_ops("disk_reclaim")?;
-        self.0.cfg.ceiling.check_exec()?;
+        self.0.ceiling().check_exec()?;
         blocking(move || Ok(housekeeping::disk_reclaim(&q))).await
     }
 
     async fn mcp_stdio_list(&self, server: McpStdioServer) -> ApiResult<Vec<McpStdioTool>> {
         self.require_host_ops("mcp_stdio_list")?;
-        self.0.cfg.ceiling.check_exec()?;
+        self.0.ceiling().check_exec()?;
         let sandbox = self.0.capability_sandbox.lock().unwrap().clone();
         let secrets = self.0.secrets.lock().unwrap().clone();
         self.0.stdio_mcp.list(sandbox, secrets, server).await
@@ -4503,7 +4516,7 @@ impl WorkspaceExecutor for LocalNode {
 
     async fn mcp_stdio_call(&self, req: McpStdioCallRequest) -> ApiResult<McpStdioCallResponse> {
         self.require_host_ops("mcp_stdio_call")?;
-        self.0.cfg.ceiling.check_exec()?;
+        self.0.ceiling().check_exec()?;
         let sandbox = self.0.capability_sandbox.lock().unwrap().clone();
         let secrets = self.0.secrets.lock().unwrap().clone();
         self.0.stdio_mcp.call(sandbox, secrets, req).await
@@ -4577,7 +4590,7 @@ impl Discovery for LocalNode {
         })
     }
     async fn install_harness(&self, c: Command<InstallHarness>) -> ApiResult<Receipt> {
-        self.0.cfg.ceiling.check_exec()?;
+        self.0.ceiling().check_exec()?;
         let harness = c.body.harness.clone();
         let cfg = &self.0.cfg.acp;
         // Same operation must keep returning its receipt (or a content conflict), even if its
@@ -4694,6 +4707,7 @@ impl Discovery for LocalNode {
         let host = HostInfo {
             file_access: Some(self.file_access().await),
             confinement,
+            policy: Some(self.policy_state()),
             ..host
         };
         Ok(host)
@@ -4785,6 +4799,9 @@ impl Discovery for LocalNode {
                 }
             }
         }
+        let ceiling = self.0.ceiling();
+        let jobs_cap = self.0.job_capacity();
+        let execs_cap = self.0.exec_capacity();
         let mut harnesses: Vec<HarnessCapability> = self
             .0
             .cfg
@@ -4819,7 +4836,7 @@ impl Discovery for LocalNode {
                     name: h.clone(),
                     version: p.version,
                     sessions: present,
-                    jobs: present && self.0.cfg.capacity.jobs > 0,
+                    jobs: present && jobs_cap > 0,
                     models: p.models,
                     resume: true,
                     cancel: true,
@@ -4840,7 +4857,6 @@ impl Discovery for LocalNode {
                     refresh_command,
                 );
                 if let Some(a) = c.adapter.as_mut() {
-                    let ceiling = &self.0.cfg.ceiling;
                     a.execution_modes = a.session.as_ref().map(|o| {
                         o.modes
                             .iter()
@@ -4885,7 +4901,8 @@ impl Discovery for LocalNode {
                 .collect(),
             capacity: Capacity {
                 sessions: self.0.session_capacity.load(Ordering::SeqCst) as u32,
-                ..self.0.cfg.capacity.clone()
+                jobs: jobs_cap,
+                execs: execs_cap,
             },
             // a command's secret as a temp file on this machine
             features: {
@@ -4894,19 +4911,16 @@ impl Discovery for LocalNode {
                     FEATURE_RESUME_PROBE.into(),
                     FEATURE_GIT_BOUNDED_DIFF.into(),
                 ];
+                if self.0.policy.is_configurable() {
+                    f.push(FEATURE_POLICY_CONTROL.into());
+                }
                 if self.0.host_ops.load(Ordering::Acquire) {
                     f.push(FEATURE_COLOCATED_HOST.into());
                 }
-                if self.0.research.is_enabled()
-                    && self.0.cfg.capacity.jobs > 0
-                    && self.0.cfg.ceiling.jobs
-                {
+                if self.0.research.is_enabled() && jobs_cap > 0 {
                     f.push(FEATURE_RESEARCH_JOBS.into());
                 }
-                if self.0.cfg.capacity.jobs > 0
-                    && self.0.cfg.ceiling.jobs
-                    && self.0.tools_url.lock().unwrap().is_some()
-                {
+                if jobs_cap > 0 && self.0.tools_url.lock().unwrap().is_some() {
                     f.push(FEATURE_THINK_STEVE_TOOLS.into());
                 }
                 if self.0.remover.get().is_some() {
@@ -5080,6 +5094,15 @@ impl Discovery for LocalNode {
         };
         let declared = self.0.cfg.acp.declared.clone();
         blocking(move || Ok(history::resume_probe(&homes, &declared, &req))).await
+    }
+    async fn request_policy_change(
+        &self,
+        req: NodePolicyChangeRequest,
+    ) -> ApiResult<NodePolicyState> {
+        self.request_policy_change_impl(req).await
+    }
+    async fn cancel_policy_change(&self, request_id: String) -> ApiResult<NodePolicyState> {
+        self.cancel_policy_change_impl(request_id).await
     }
 }
 

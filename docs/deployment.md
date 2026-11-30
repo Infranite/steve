@@ -836,7 +836,26 @@ The Node can register with no `roots.json`; in that case it exposes no project r
 }
 ```
 
-Registration alone does not move existing projects or change scheduling: a Node takes a Bot's new sessions once the workspace owner binds it among the Bot's execution Nodes. A remote Node runs sessions. It also runs commands (flow steps, vault uses and pushes for projects on that machine) when its owner allows them in `policy.json` (`"exec": true`). Steve's own think and research jobs stay with the Hub.
+Registration alone does not move existing projects or change scheduling: a Node takes a Bot's new sessions once the workspace owner binds it among the Bot's execution Nodes. A remote Node runs sessions. It also runs commands (flow steps, vault uses, pushes, and one-click adapter installs or upgrades for projects on that machine) when its owner allows them in `policy.json` (`"exec": true`). Steve's own think and research jobs stay with the Hub unless `"jobs": true` is explicitly set.
+
+### Managing remote Node execution policy (`policy.json`)
+
+Every remote Node enforces a host-owned execution ceiling stored in `<STEVE_HOME>/policy.json` (default: `max_permissions: "auto"`, `full_network: true`, `exec: false`, `jobs: false`). **Security boundary:** neither the Hub nor the Web UI can unilaterally widen this ceiling or rewrite `policy.json`.
+
+Manage it without editing raw JSON or restarting the Node:
+
+- **Single-field CLI (on the Node host):**
+  ```sh
+  steve node policy show [--home PATH] [--json]
+  steve node policy set exec=on [--home PATH]
+  steve node policy set max_permissions=full_access [--home PATH]
+  ```
+  `set` validates keys (`max_permissions`, `full_network`, `exec`, `jobs`) and values strictly, updates only the specified field(s) atomically (`0600`), and hot-reloads into the running `steve-node` daemon without interrupting active turns. If `policy.json` becomes malformed on disk, the Node keeps its previous valid ceiling and surfaces the parse error in **Devices → Access** and `steve node policy show` until repaired.
+- **Web-initiated, host-confirmed changes:** in **Devices → Nodes → \<node\> → Access**, an owner can click **Request enable** / **Request disable** / **Request change**. The Hub submits a short-lived proposal (15 minutes) to the online Node, which waits in **Awaiting host confirmation** (with an optional macOS notification banner) until the Node operator runs:
+  ```sh
+  steve node policy approve <request_id>
+  ```
+  Approving applies the change live, pushes a control signal back to the Hub immediately, and automatically refreshes the browser page and harness capabilities without restarting the Node. Without local confirmation on the Node host, proposals remain pending until they expire, are cancelled, or are rejected with `steve node policy reject <request_id>`.
 
 A new session is load-balanced across eligible Nodes of its Bot's execution Nodes (below capacity and CPU-unsaturated first, then turn occupancy, active/waiting turns, bound sessions, host CPU load, and binding list order only as a tie-breaker; see [Bot execution Nodes and Teams](#bot-execution-nodes-and-teams)). A remote Node runs only its owner's work.
 

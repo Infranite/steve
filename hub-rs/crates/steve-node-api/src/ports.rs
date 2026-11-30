@@ -20,6 +20,7 @@ use crate::ids::*;
 use crate::run::*;
 use crate::tools::*;
 use crate::workspace::*;
+use crate::{NodePolicyChangeRequest, NodePolicyState};
 
 #[async_trait]
 pub trait SessionExecutor: Send + Sync {
@@ -313,6 +314,24 @@ pub trait Discovery: Send + Sync {
     /// What machine this is ([`HostInfo`]); a Node that cannot say answers `unsupported`.
     async fn host(&self) -> ApiResult<HostInfo> {
         Err(Error::new(Code::Unsupported, "host"))
+    }
+    /// Propose a single-field change to this Node's local `policy.json` ceiling for host
+    /// confirmation; never changes `policy.json` without local host approval.
+    async fn request_policy_change(
+        &self,
+        _req: NodePolicyChangeRequest,
+    ) -> ApiResult<NodePolicyState> {
+        Err(Error::new(
+            Code::Unsupported,
+            "remote policy change requests unsupported",
+        ))
+    }
+    /// Cancel an existing pending host-confirmation policy change proposal.
+    async fn cancel_policy_change(&self, _request_id: String) -> ApiResult<NodePolicyState> {
+        Err(Error::new(
+            Code::Unsupported,
+            "remote policy change requests unsupported",
+        ))
     }
 }
 

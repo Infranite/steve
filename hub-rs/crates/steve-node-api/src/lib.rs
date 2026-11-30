@@ -43,10 +43,15 @@ pub use ports::*;
 pub use run::*;
 pub use steve_types::devices::{
     DEFAULT_DISK_FLOOR_BYTES, FileAccessReport, FileAccessStatus, LOCAL_SERVICE_LINK_FILE,
-    LOCAL_SERVICE_PID_FILE, LOGIN_SHELL_PROBE_TIMEOUT_SECS, LocalServiceLink, LocalServicePid,
+    LOCAL_SERVICE_PID_FILE, LOGIN_SHELL_PROBE_TIMEOUT_SECS, LocalPolicyDecisionOutcome,
+    LocalPolicyRpc, LocalPolicyRpcResponse, LocalServiceLink, LocalServicePid,
     MissingCommandDiagnostic, MissingCommandKind, NODE_BOOT_SERVICE_ENV, NODE_FILE_ACCESS_SOCKET,
-    ProtectedAccess, ProtectedLocation, extract_login_shell_path, login_shell_path_script,
-    shell_supports_interactive_login,
+    NODE_POLICY_DIR, NODE_POLICY_FILE, NODE_POLICY_MAX_PENDING_REQUESTS,
+    NODE_POLICY_REQUEST_TTL_MS, NODE_POLICY_REQUESTS_FILE, NODE_POLICY_SOCKET, NodePolicyChange,
+    NodePolicyChangeRequest, NodePolicyFile, NodePolicyKey, NodePolicyParseError,
+    NodePolicyPermission, NodePolicyRequestStatus, NodePolicyRequestView, NodePolicyState,
+    NodePolicyView, ProtectedAccess, ProtectedLocation, extract_login_shell_path,
+    login_shell_path_script, shell_supports_interactive_login,
 };
 pub use steve_types::gateway::{GatewayFailure, TimeoutPhase};
 pub use steve_types::{

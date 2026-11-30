@@ -137,6 +137,9 @@ rpc_table! {
     NODE_HOST = "node.host": HubToNode Control Read false;
     // Idempotent setting, not an execution: resending it cannot duplicate work.
     NODE_SESSION_CAPACITY = "node.session_capacity": HubToNode Control Read false;
+    // Host-confirmed policy proposals only (no remote approve/set RPCs exist on the wire).
+    NODE_POLICY_REQUEST = "node.policy_request": HubToNode Control Command false;
+    NODE_POLICY_CANCEL = "node.policy_cancel": HubToNode Control Command false;
     // Lost after it was written: ask its state (`node.upgrade_status`), never stage or switch again.
     // Lost after it was written: ask its state (`node.remove_status`), never begin or commit again.
     NODE_REMOVE = "node.remove": HubToNode Control Command true;

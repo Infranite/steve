@@ -269,3 +269,24 @@ fn host_info_confinement_is_additive_and_round_trips() {
         serde_json::from_value(serde_json::to_value(&unconfined).unwrap()).unwrap();
     assert_eq!(round_unconfined, unconfined);
 }
+
+#[test]
+fn host_info_policy_is_additive_and_round_trips() {
+    let baseline: HostInfo = serde_json::from_value(load_fixture_json("host_info.json")).unwrap();
+    assert_eq!(baseline.policy, None);
+
+    let with_policy = HostInfo {
+        policy: Some(NodePolicyState {
+            policy: NodePolicyView {
+                exec: true,
+                ..Default::default()
+            },
+            configurable: true,
+            ..Default::default()
+        }),
+        ..baseline
+    };
+    let round: HostInfo =
+        serde_json::from_value(serde_json::to_value(&with_policy).unwrap()).unwrap();
+    assert_eq!(round, with_policy);
+}

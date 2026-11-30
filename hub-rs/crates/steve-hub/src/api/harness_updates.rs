@@ -74,6 +74,11 @@ impl ReportCache {
         }
         entries.push_back((node.to_owned(), report, at));
     }
+
+    pub(crate) fn invalidate(&self, node: &str) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|(id, _, _)| id != node);
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

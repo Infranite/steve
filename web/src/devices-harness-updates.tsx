@@ -97,6 +97,19 @@ export function useNodeHarnessUpdates(v: NodeView) {
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", visible) }
   }, [reload, active, v.state, st.owner, upgradeOnly])
 
+  const prevPolicyExec = useRef<{ id: string; exec?: boolean }>({ id: v.id, exec: v.node?.host?.policy?.policy.exec })
+  const policyExec = v.node?.host?.policy?.policy.exec
+  useEffect(() => {
+    const prev = prevPolicyExec.current
+    if (prev.id === v.id && typeof prev.exec === "boolean" && typeof policyExec === "boolean" && prev.exec !== policyExec) {
+      if (st.owner && v.state !== "revoked" && !upgradeOnly) {
+        void reload(true)
+        void refreshHarnesses(v.id)
+      }
+    }
+    prevPolicyExec.current = { id: v.id, exec: policyExec }
+  }, [policyExec, v.id, v.state, st.owner, upgradeOnly, reload, refreshHarnesses])
+
   const unavailable = !!data?.error || !!error
 
   const upgrade = useCallback(async (h: HarnessUpdate, retry = false) => {

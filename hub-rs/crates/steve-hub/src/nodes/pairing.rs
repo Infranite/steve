@@ -455,11 +455,14 @@ pub async fn list(State(svc): State<Arc<NodeService>>, caller: Caller) -> Respon
             // whether it is up); its latency only while it is
             v["link"] = link_view(&svc, &n, linked);
             // what its machine is, as it last said (G2)
-            v["host"] = json!(
-                n.host
-                    .as_deref()
-                    .and_then(|h| serde_json::from_str::<HostInfo>(h).ok())
-            );
+            v["host"] = json!(n.host.as_deref().and_then(|h| {
+                let mut host = serde_json::from_str::<HostInfo>(h).ok()?;
+                if let Some(policy) = host.policy.as_mut() {
+                    let now_ms = now();
+                    policy.pending_requests.retain(|r| r.expires_at > now_ms);
+                }
+                Some(host)
+            }));
             let failure = if linked {
                 None
             } else {
