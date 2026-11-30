@@ -3241,6 +3241,25 @@ async fn multi_offer_confirm_guard_keys_warnings_cycles_and_batch_reroute_inline
 async fn batch_reroute_inline_protects_delivered_items_scopes_to_card_and_reresearches() {
     use steve_types::{DecisionStatus, ThreadOffer};
 
+    async fn finish_dropped(k: &Kit, item_id: &str) {
+        for s in k.db().sessions_of_item(item_id).unwrap() {
+            let sid = s.id.clone();
+            steve_runtime::testkit::eventually(
+                format!("Fake runtime observes cancel or terminal drop for {sid}."),
+                || async { k.rt.st().cancelled.contains(&sid) || k.item_label(item_id) == "drop" },
+            )
+            .await;
+            if k.rt.st().cancelled.contains(&s.id) && k.item_label(item_id) != "drop" {
+                k.rt.end_turn(&k.core, &s.id, "cancelled", None);
+            }
+        }
+        steve_runtime::testkit::eventually(
+            format!("Dropped item {item_id} reaches drop state."),
+            || async { k.item_label(item_id) == "drop" },
+        )
+        .await;
+    }
+
     let k = Kit::new();
     let fr = FakeResearch::new(vec![Step::Text("重新调研方案")]);
     *fr.offers.lock().unwrap() = vec![
@@ -3390,11 +3409,7 @@ async fn batch_reroute_inline_protects_delivered_items_scopes_to_card_and_rerese
         .reroute(WS, &card_b_msg_id, RerouteTo::Inline, None)
         .await
         .unwrap();
-    for s in k.db().sessions_of_item(&id_b).unwrap() {
-        if k.rt.st().cancelled.contains(&s.id) {
-            k.rt.end_turn(&k.core, &s.id, "cancelled", None);
-        }
-    }
+    finish_dropped(&k, &id_b).await;
     assert_eq!(k.item_label(&id_b), "drop");
     assert_eq!(k.item_label(&id_a), "wait");
     assert!(
@@ -3466,11 +3481,7 @@ async fn batch_reroute_inline_protects_delivered_items_scopes_to_card_and_rerese
         .reroute(WS, &ann_b_id, RerouteTo::Inline, None)
         .await
         .unwrap();
-    for s in k.db().sessions_of_item(&sep_b).unwrap() {
-        if k.rt.st().cancelled.contains(&s.id) {
-            k.rt.end_turn(&k.core, &s.id, "cancelled", None);
-        }
-    }
+    finish_dropped(&k, &sep_b).await;
     assert_eq!(k.item_label(&sep_b), "drop");
     assert_eq!(k.item_label(&sep_a), "wait");
     let _ = settle(&k, before_sep_reroute + 1).await;
@@ -3509,11 +3520,7 @@ async fn batch_reroute_inline_protects_delivered_items_scopes_to_card_and_rerese
         .await
         .unwrap();
     for id in [&old1, &old2] {
-        for s in k.db().sessions_of_item(id).unwrap() {
-            if k.rt.st().cancelled.contains(&s.id) {
-                k.rt.end_turn(&k.core, &s.id, "cancelled", None);
-            }
-        }
+        finish_dropped(&k, id).await;
         assert_eq!(k.item_label(id), "drop");
         assert!(
             k.db()
