@@ -1,10 +1,14 @@
 use super::*;
 
 install! { install(reg, cx) [] => [plugins] {
-    let Env { steve_home, vars, .. } = cx.clone();
+    let Env { steve_home, vars, store, .. } = cx.clone();
     // the extensions' step two: their routes (merged with the modules' below) and jobs
     // plugins: the libraries, what is installed from them, one process per connected plugin
-    let plugins = crate::plugins::Plugins::new(steve_home, vars(crate::plugins::LIBRARY_VAR))
+    let plugins = crate::plugins::Plugins::new(
+        steve_home,
+        vars(crate::plugins::LIBRARY_VAR),
+        store.clone(),
+    )
         .map_err(|e| BackendError::msg(format!("plugins: {e}")))?;
     {
         let p = plugins.clone();

@@ -96,6 +96,7 @@
 //! `data/`, `plugin.log`).
 
 pub mod api;
+pub mod audit;
 pub mod index;
 mod install;
 pub mod run;
@@ -214,6 +215,7 @@ struct Inner {
     /// One change to the libraries or to what is installed at a time.
     change: tokio::sync::Mutex<()>,
     runner: Runner,
+    store: steve_store::Store,
 }
 
 #[derive(Clone)]
@@ -263,7 +265,7 @@ fn subdirs(dir: &Path) -> Vec<String> {
 impl Plugins {
     /// `home` is `STEVE_HOME`; `first` the library a new installation starts with
     /// ([`LIBRARY_VAR`], else [`OFFICIAL_LIBRARY`]).
-    pub fn new(home: &Path, first: Option<String>) -> Result<Plugins> {
+    pub fn new(home: &Path, first: Option<String>, store: steve_store::Store) -> Result<Plugins> {
         let home = crate::config::resolve(home);
         let first = match first.as_deref().map(str::trim) {
             Some("off") | Some("") => None,
@@ -277,7 +279,16 @@ impl Plugins {
             first,
             change: tokio::sync::Mutex::new(()),
             runner: Runner::default(),
+            store,
         })))
+    }
+
+    async fn audit(&self, ws: &str, actor: &str, event: audit::PluginAuditEvent) {
+        audit::record(&self.0.store, ws, actor, event).await;
+    }
+
+    fn instance(&self, id: &str) -> Option<Instance> {
+        read_json(&self.instance_dir(id).join("instance.json")).ok()
     }
 
     /// The target this Hub installs artifacts for.
@@ -335,7 +346,7 @@ impl Plugins {
 
     /// Adds a library: its index is read first, and an address without a readable index is not
     /// added.
-    pub async fn add_store(&self, input: &str) -> Result<StoreRec, Refused> {
+    pub async fn add_store(&self, who: &Caller, input: &str) -> Result<StoreRec, Refused> {
         let address = Address::parse(input)?;
         let _g = self.0.change.lock().await;
         let mut stores = self.stores()?;
@@ -367,12 +378,22 @@ impl Plugins {
         };
         stores.push(rec.clone());
         write_json(&self.stores_file(), &stores)?;
+        self.audit(
+            &who.ws,
+            &who.me,
+            audit::PluginAuditEvent::StoreAdd(audit::StoreAddDetail {
+                store: rec.id.clone(),
+                address: rec.address.clone(),
+                plugins: rec.index.as_ref().map_or(0, |i| i.plugins.len()),
+            }),
+        )
+        .await;
         Ok(rec)
     }
 
     /// Reads a library's index again. A failed read is recorded on the library and the index it
     /// had stays, so what is installed keeps its description.
-    pub async fn refresh(&self, id: &str) -> Result<StoreRec, Refused> {
+    pub async fn refresh(&self, who: &Caller, id: &str) -> Result<StoreRec, Refused> {
         let _g = self.0.change.lock().await;
         let mut stores = self.stores()?;
         let rec = stores
@@ -390,16 +411,27 @@ impl Plugins {
         }
         let out = rec.clone();
         write_json(&self.stores_file(), &stores)?;
+        self.audit(
+            &who.ws,
+            &who.me,
+            audit::PluginAuditEvent::StoreRefresh(audit::StoreRefreshDetail {
+                store: out.id.clone(),
+                ok: out.error.is_none(),
+                plugins: out.index.as_ref().map_or(0, |i| i.plugins.len()),
+                error: out.error.as_deref().map(audit::bound_error),
+            }),
+        )
+        .await;
         Ok(out)
     }
 
     /// Removes a library nothing is installed from.
-    pub async fn remove_store(&self, id: &str) -> Result<(), Refused> {
+    pub async fn remove_store(&self, who: &Caller, id: &str) -> Result<(), Refused> {
         let _g = self.0.change.lock().await;
         let mut stores = self.stores()?;
-        if !stores.iter().any(|s| s.id == id) {
+        let Some(removed) = stores.iter().find(|s| s.id == id).cloned() else {
             return Err(Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")));
-        }
+        };
         if !self.installed_in(id).is_empty() {
             return Err(Refused::conflict(steve_i18n::t!(
                 "hub.plugins.library_in_use"
@@ -407,6 +439,15 @@ impl Plugins {
         }
         stores.retain(|s| s.id != id);
         write_json(&self.stores_file(), &stores)?;
+        self.audit(
+            &who.ws,
+            &who.me,
+            audit::PluginAuditEvent::StoreRemove(audit::StoreRemoveDetail {
+                store: removed.id,
+                address: removed.address,
+            }),
+        )
+        .await;
         Ok(())
     }
 
@@ -426,8 +467,14 @@ impl Plugins {
 
     /// Installs the version the library's index names now, over whatever version was installed,
     /// and starts the plugin's instances again on it.
-    pub async fn install(&self, store: &str, plugin: &str) -> Result<Installed, Refused> {
+    pub async fn install(
+        &self,
+        who: &Caller,
+        store: &str,
+        plugin: &str,
+    ) -> Result<Installed, Refused> {
         let _g = self.0.change.lock().await;
+        let previous = self.installed(store, plugin);
         let rec = self.store(store)?;
         let p = rec
             .index
@@ -474,17 +521,59 @@ impl Plugins {
             }
         }
         tracing::info!(store, plugin, version = %p.version, "plugin installed");
+        let event = match previous {
+            None => audit::PluginAuditEvent::Install(audit::InstallDetail {
+                plugin: done.plugin.id.clone(),
+                store: store.to_owned(),
+                version: done.plugin.version.clone(),
+                sha256: done.sha256.clone(),
+                kind: done.plugin.kind.clone(),
+                reinstalled: false,
+            }),
+            Some(prev) => match done.plugin.semver().cmp(&prev.plugin.semver()) {
+                std::cmp::Ordering::Greater => {
+                    audit::PluginAuditEvent::Upgrade(audit::UpgradeDetail {
+                        plugin: done.plugin.id.clone(),
+                        store: store.to_owned(),
+                        from: prev.plugin.version,
+                        to: done.plugin.version.clone(),
+                        sha256: done.sha256.clone(),
+                        auto_rollback: false,
+                    })
+                }
+                std::cmp::Ordering::Less => {
+                    audit::PluginAuditEvent::Rollback(audit::RollbackDetail {
+                        plugin: done.plugin.id.clone(),
+                        store: store.to_owned(),
+                        from: prev.plugin.version,
+                        to: done.plugin.version.clone(),
+                        sha256: done.sha256.clone(),
+                    })
+                }
+                std::cmp::Ordering::Equal => {
+                    audit::PluginAuditEvent::Install(audit::InstallDetail {
+                        plugin: done.plugin.id.clone(),
+                        store: store.to_owned(),
+                        version: done.plugin.version.clone(),
+                        sha256: done.sha256.clone(),
+                        kind: done.plugin.kind.clone(),
+                        reinstalled: true,
+                    })
+                }
+            },
+        };
+        self.audit(&who.ws, &who.me, event).await;
         Ok(done)
     }
 
     /// Removes an installed plugin nobody is connected through.
-    pub async fn uninstall(&self, store: &str, plugin: &str) -> Result<(), Refused> {
+    pub async fn uninstall(&self, who: &Caller, store: &str, plugin: &str) -> Result<(), Refused> {
         let _g = self.0.change.lock().await;
-        if self.installed(store, plugin).is_none() {
+        let Some(prev) = self.installed(store, plugin) else {
             return Err(Refused::NotFound(steve_i18n::t!(
                 "hub.plugins.not_installed"
             )));
-        }
+        };
         if self
             .instances()
             .iter()
@@ -496,6 +585,18 @@ impl Plugins {
         }
         std::fs::remove_dir_all(self.plugin_dir(store, plugin))?;
         tracing::info!(store, plugin, "plugin uninstalled");
+        self.audit(
+            &who.ws,
+            &who.me,
+            audit::PluginAuditEvent::Uninstall(audit::UninstallDetail {
+                plugin: plugin.to_owned(),
+                store: store.to_owned(),
+                version: prev.plugin.version,
+                disconnected_connections: 0,
+                purged_data: false,
+            }),
+        )
+        .await;
         Ok(())
     }
 
@@ -510,6 +611,31 @@ impl Plugins {
     fn spec(&self, i: &Instance) -> Spec {
         let this = self.clone();
         let (store, plugin) = (i.store.clone(), i.plugin.clone());
+        let crash_plugins = self.clone();
+        let crash_instance = i.id.clone();
+        let crash_store = i.store.clone();
+        let crash_plugin = i.plugin.clone();
+        let crash_ws = i.ws.clone();
+        let crash_conn_fallback = i.connection.clone();
+        let on_crash_alert = Arc::new(move |alert: run::CrashAlert| {
+            let plugins = crash_plugins.clone();
+            let ws = crash_ws.clone();
+            let connection = plugins
+                .instance(&crash_instance)
+                .and_then(|cur| cur.connection)
+                .or_else(|| crash_conn_fallback.clone());
+            let event = audit::PluginAuditEvent::InstanceCrash(audit::InstanceCrashDetail {
+                plugin: crash_plugin.clone(),
+                store: crash_store.clone(),
+                instance: crash_instance.clone(),
+                connection,
+                consecutive_failures: alert.consecutive_failures,
+                error: audit::bound_error(&alert.error),
+            });
+            tokio::spawn(async move {
+                plugins.audit(&ws, audit::HUB_ACTOR, event).await;
+            });
+        });
         Spec {
             id: i.id.clone(),
             plugin: i.plugin.clone(),
@@ -524,6 +650,7 @@ impl Plugins {
                     .join(&done.plugin.version)
                     .join(&done.plugin.entry))
             }),
+            on_crash_alert: Some(on_crash_alert),
         }
     }
 
@@ -533,6 +660,31 @@ impl Plugins {
             && e.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(instance = id, "plugin instance not removed: {e}");
+        }
+    }
+
+    async fn replace_connection_instances(
+        &self,
+        who: &Caller,
+        keep_instance_id: &str,
+        connection_id: &str,
+    ) {
+        for other in self.instances() {
+            if other.id != keep_instance_id && other.connection.as_deref() == Some(connection_id) {
+                self.drop_instance(&other.id).await;
+                self.audit(
+                    &who.ws,
+                    &who.me,
+                    audit::PluginAuditEvent::InstanceStop(audit::InstanceStopDetail {
+                        plugin: other.plugin,
+                        store: other.store,
+                        instance: other.id,
+                        connection: other.connection,
+                        reason: audit::StopReason::Replaced,
+                    }),
+                )
+                .await;
+            }
         }
     }
 
@@ -656,15 +808,24 @@ impl Plugins {
             }
         };
         // the same account connected again is the same connection: the instance before it goes
-        for other in self.instances() {
-            if other.id != inst.id && other.connection.as_deref() == Some(conn.id.as_str()) {
-                self.drop_instance(&other.id).await;
-            }
-        }
+        self.replace_connection_instances(who, &inst.id, &conn.id)
+            .await;
         inst.connection = Some(conn.id.clone());
         if let Err(e) = write_json(&dir.join("instance.json"), &inst) {
             tracing::error!(instance = %inst.id, "plugin instance not recorded: {e}");
         }
+        self.audit(
+            &who.ws,
+            &who.me,
+            audit::PluginAuditEvent::InstanceStart(audit::InstanceStartDetail {
+                plugin: plugin.to_owned(),
+                store: store.to_owned(),
+                version: done.plugin.version,
+                instance: inst.id.clone(),
+                connection: conn.id.clone(),
+            }),
+        )
+        .await;
         tracing::info!(store, plugin, connection = %conn.id, "plugin connected");
         Ok(json!({"instance": inst.id, "connection": conn.id}))
     }
@@ -690,8 +851,25 @@ impl Plugins {
                 None => now().saturating_sub(i.created) > ORPHAN_AFTER_MS,
             };
             if gone {
+                let reason = if i.connection.is_some() {
+                    audit::StopReason::Disconnected
+                } else {
+                    audit::StopReason::Orphan
+                };
                 tracing::info!(instance = %i.id, plugin = %i.plugin, "plugin instance removed");
                 self.drop_instance(&i.id).await;
+                self.audit(
+                    &i.ws,
+                    audit::HUB_ACTOR,
+                    audit::PluginAuditEvent::InstanceStop(audit::InstanceStopDetail {
+                        plugin: i.plugin.clone(),
+                        store: i.store.clone(),
+                        instance: i.id.clone(),
+                        connection: i.connection.clone(),
+                        reason,
+                    }),
+                )
+                .await;
                 if !self
                     .instances()
                     .iter()

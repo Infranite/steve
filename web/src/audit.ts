@@ -1,8 +1,11 @@
 /* The audit trail as the settings read it (`GET /api/audit`): one entry is who did what to what, with the detail
- * its writer kept. Nothing here knows the actions: a detail is shown by its shape (an id by what it is called,
- * a `before`/`after` pair as what changed), so an entry of an action added later still reads. */
+ * its writer kept. Generic entries format by shape (an id by what it is called, a `before`/`after` pair as what
+ * changed) so newly added actions still read, while `onboard.*` and `plugin.*` format their typed payloads. */
+import { t as tr } from "./i18n/index.ts"
+
 export type AuditEntry = { id: number; ts: number; actor: string; action: string; target: string; detail: Record<string, unknown> | null }
 export type AuditPage = { entries: AuditEntry[]; /** what the ids of the entries are called now */ names: Record<string, string>; more: boolean }
+export type AuditWords = { names: Record<string, string>; purposes: Record<string, string>; workspaceId?: string | null }
 type Names = Record<string, string>
 
 /** `settings.models.migrate` → `settings_models_migrate`: an action's key among the labels */
@@ -53,3 +56,86 @@ export function detailLines(e: AuditEntry, names: Names = {}): [string, string][
 /** `models.route` → `route`: the purpose a stored model setting is of; "" for a key that is not a purpose's
  *  (the marker a migration leaves, say) */
 export const purposeOf = (key: string) => key === "models.seeded" ? "" : /^models\.([a-z_]+)$/.exec(key)?.[1] ?? ""
+
+/** the readable target shown in the row title: plugin/library payload first for `plugin.*`, else Hub entity name */
+export function auditTarget(e: AuditEntry, w: AuditWords): string {
+  if (e.action.startsWith("plugin.")) {
+    const d = e.detail ?? {}
+    if (typeof d.plugin === "string" && d.plugin) return d.plugin
+    if (typeof d.store === "string" && d.store) return d.store
+    return e.target || ""
+  }
+  if (w.workspaceId && e.target === w.workspaceId) return ""
+  if (w.names[e.target]) return w.names[e.target]
+  return ""
+}
+
+/** fallback secondary label for a collapsed step when `auditSummary` is empty */
+export function auditStepTask(e: AuditEntry, w: AuditWords): string | undefined {
+  if (e.action.startsWith("plugin.")) {
+    const target = auditTarget(e, w)
+    return target || undefined
+  }
+  return e.target && e.target !== w.workspaceId ? (w.names[e.target] ?? e.target) : undefined
+}
+
+/** localized row title (action + readable target when present) */
+export function auditTitle(e: AuditEntry, w: AuditWords): string {
+  const action = tr(actionKeys(e).map((k) => `manage:audit.action.${k}`), { defaultValue: e.action })
+  const target = auditTarget(e, w)
+  return target ? tr("manage:audit.withTarget", { action, target }) : action
+}
+
+/** concise secondary summary shown beside the row title */
+export function auditSummary(e: AuditEntry, w: AuditWords): string {
+  const d = e.detail ?? {}, sep = tr("shell:list.sep")
+  const list = (v: unknown) => (Array.isArray(v) ? v.map(String) : [])
+  const purpose = (k: string) => w.purposes[k] ?? k
+  const fields = list(d.fields).map((f) => tr(`manage:audit.field.${f}`, { defaultValue: f }))
+  const parts: string[] = []
+  if (fields.length) parts.push(fields.join(sep))
+  if (typeof d.memories === "number" && d.memories > 0) parts.push(tr("manage:audit.memories", { count: d.memories }))
+  if (typeof d.person === "string") parts.push(tr("manage:audit.person", { name: w.names[d.person] ?? d.person }))
+  if (e.action.startsWith("onboard.")) {
+    parts.push(...list(d.purposes).map(purpose), ...list(d.created))
+    if (typeof d.how === "string") parts.push(tr(`manage:audit.how.${d.how}`, { defaultValue: d.how }))
+  }
+  if (e.action.startsWith("plugin.")) {
+    if (typeof d.from === "string" && typeof d.to === "string") {
+      parts.push(`${d.from} → ${d.to}`)
+    } else if (typeof d.version === "string" && d.version) {
+      parts.push(d.version)
+    }
+    if (d.auto_rollback === true) parts.push(tr("manage:audit.pluginAutoRollback"))
+    if (d.reinstalled === true) parts.push(tr("manage:audit.pluginReinstalled"))
+    if (e.action === "plugin.store.refresh" && d.ok === false) {
+      parts.push(tr("manage:audit.pluginRefreshFailed"))
+    } else if (typeof d.plugins === "number" && (e.action === "plugin.store.add" || e.action === "plugin.store.refresh")) {
+      parts.push(tr("manage:audit.pluginPlugins", { count: d.plugins }))
+    }
+    if (e.action === "plugin.instance.stop" && typeof d.reason === "string") {
+      parts.push(tr(`manage:audit.pluginStopReason.${d.reason}`, { defaultValue: d.reason }))
+    }
+    if (e.action === "plugin.instance.crash" && typeof d.consecutive_failures === "number") {
+      parts.push(tr("manage:audit.pluginCrashFailures", { count: d.consecutive_failures }))
+    }
+  }
+  parts.push(...changed(e).map(purposeOf).filter(Boolean).map(purpose))
+  return parts.join(sep)
+}
+
+const PLUGIN_ENTITY_KEYS = new Set(["connection"])
+
+/** detail rows rendered under an expanded entry, translating model purposes and plugin detail keys */
+export function auditDetailRows(e: AuditEntry, w: AuditWords): { label: string; value: string }[] {
+  const isPlugin = e.action.startsWith("plugin.")
+  return detailLines(e, isPlugin ? {} : w.names).map(([k, v]) => {
+    const purpose = w.purposes[purposeOf(k)]
+    const label = purpose ?? (isPlugin ? tr(`manage:audit.detailKey.${k}`, { defaultValue: k }) : k)
+    const resolved = isPlugin && PLUGIN_ENTITY_KEYS.has(k) ? (w.names[v] ?? v) : v
+    const value = e.action === "plugin.instance.stop" && k === "reason"
+      ? tr(`manage:audit.pluginStopReason.${resolved}`, { defaultValue: resolved })
+      : resolved
+    return { label, value }
+  })
+}

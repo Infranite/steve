@@ -7,6 +7,86 @@ const entry = (action, detail) => ({ id: 1, ts: 0, actor: "usr_1", action, targe
 test("an action's label key has no dots, so one action can be the start of another", () => {
   assert.equal(m.actionKey("settings.models"), "settings_models")
   assert.equal(m.actionKey("settings.models.migrate"), "settings_models_migrate")
+  assert.equal(m.actionKey("plugin.store.add"), "plugin_store_add")
+  assert.equal(m.actionKey("plugin.instance.start"), "plugin_instance_start")
+})
+
+test("every plugin lifecycle audit action renders localized title, summary and detail labels in zh-CN and en", async () => {
+  const i18n = await import("../src/i18n/index.ts")
+  const w = { names: {}, purposes: {}, workspaceId: "default" }
+  const cases = [
+    ["plugin.store.add", "official", { store: "official", address: "https://example.org/steve-store.json", plugins: 2 }, "添加插件库「official」", "2 个插件", "Plugin library added: official", "2 plugins"],
+    ["plugin.store.remove", "official", { store: "official", address: "https://example.org/steve-store.json" }, "移除插件库「official」", "", "Plugin library removed: official", ""],
+    ["plugin.store.refresh", "official", { store: "official", ok: true, plugins: 3 }, "刷新插件库「official」", "3 个插件", "Plugin library refreshed: official", "3 plugins"],
+    ["plugin.store.refresh", "official", { store: "official", ok: false, plugins: 3, error: "timeout" }, "刷新插件库「official」", "刷新失败", "Plugin library refreshed: official", "Refresh failed"],
+    ["plugin.install", "official/example-im", { store: "official", plugin: "example-im", version: "0.1.0", sha256: "abc", kind: "channel" }, "安装插件「example-im」", "0.1.0", "Plugin installed: example-im", "0.1.0"],
+    ["plugin.upgrade", "official/example-im", { store: "official", plugin: "example-im", from: "0.1.0", to: "0.2.0", sha256: "def", auto_rollback: false }, "升级插件「example-im」", "0.1.0 → 0.2.0", "Plugin upgraded: example-im", "0.1.0 → 0.2.0"],
+    ["plugin.upgrade", "official/example-im", { store: "official", plugin: "example-im", from: "0.1.0", to: "0.2.0", sha256: "def", auto_rollback: true }, "升级插件「example-im」", "0.1.0 → 0.2.0、已自动回滚", "Plugin upgraded: example-im", "0.1.0 → 0.2.0, Auto-rolled back"],
+    ["plugin.rollback", "official/example-im", { store: "official", plugin: "example-im", from: "0.2.0", to: "0.1.0", sha256: "abc" }, "回滚插件「example-im」", "0.2.0 → 0.1.0", "Plugin rolled back: example-im", "0.2.0 → 0.1.0"],
+    ["plugin.uninstall", "official/example-im", { store: "official", plugin: "example-im", version: "0.1.0", disconnected_connections: 0, purged_data: false }, "卸载插件「example-im」", "0.1.0", "Plugin uninstalled: example-im", "0.1.0"],
+    ["plugin.instance.start", "inst_1", { store: "official", plugin: "example-im", version: "0.2.0", instance: "inst_1", connection: "conn_1" }, "接入插件「example-im」", "0.2.0", "Plugin connected: example-im", "0.2.0"],
+    ["plugin.instance.stop", "inst_1", { store: "official", plugin: "example-im", instance: "inst_1", connection: "conn_1", reason: "disconnected" }, "停止插件实例「example-im」", "已断开连接", "Plugin instance stopped: example-im", "Disconnected"],
+    ["plugin.instance.stop", "inst_2", { store: "official", plugin: "example-im", instance: "inst_2", connection: "conn_1", reason: "replaced" }, "停止插件实例「example-im」", "已被新连接替换", "Plugin instance stopped: example-im", "Replaced by a new connection"],
+    ["plugin.instance.crash", "inst_1", { store: "official", plugin: "example-im", instance: "inst_1", connection: "conn_1", consecutive_failures: 3, error: "exited (1)" }, "插件实例异常退出「example-im」", "连续失败 3 次", "Plugin instance crashed: example-im", "3 consecutive failures"],
+  ]
+  for (const [action, target, detail, zhTitle, zhSum, enTitle, enSum] of cases) {
+    const e = { id: 1, ts: 0, actor: "usr_1", action, target, detail }
+    assert.equal(m.auditTitle(e, w), zhTitle)
+    assert.ok(!m.auditTitle(e, w).includes("plugin."), `bare action code leaked for ${action}`)
+    assert.equal(m.auditSummary(e, w), zhSum)
+    const rows = m.auditDetailRows(e, w)
+    assert.ok(rows.length > 0)
+    if (action === "plugin.instance.stop" && detail.reason === "disconnected") {
+      assert.deepEqual(rows.find((r) => r.label === "原因"), { label: "原因", value: "已断开连接" })
+    }
+    if (action === "plugin.instance.stop" && detail.reason === "replaced") {
+      assert.deepEqual(rows.find((r) => r.label === "原因"), { label: "原因", value: "已被新连接替换" })
+    }
+    await i18n.default.changeLanguage("en")
+    try {
+      assert.equal(m.auditTitle(e, w), enTitle)
+      assert.equal(m.auditSummary(e, w), enSum)
+    } finally {
+      await i18n.default.changeLanguage("zh-CN")
+    }
+  }
+})
+
+test("plugin audit targets, detail rows and collapsed steps ignore colliding workspace or bot names", () => {
+  const w = {
+    names: { default: "默认工作空间", echo: "Echo Bot", conn_1: "示例账号" },
+    purposes: {},
+    workspaceId: "default",
+  }
+  const storeEntry = {
+    id: 10,
+    ts: 0,
+    actor: "usr_1",
+    action: "plugin.store.remove",
+    target: "default",
+    detail: { store: "default", address: "/opt/default" },
+  }
+  assert.equal(m.auditTarget(storeEntry, w), "default")
+  assert.equal(m.auditTitle(storeEntry, w), "移除插件库「default」")
+  assert.equal(m.auditStepTask(storeEntry, w), "default")
+  const storeRows = m.auditDetailRows(storeEntry, w)
+  assert.deepEqual(storeRows.find((r) => r.label === "插件库"), { label: "插件库", value: "default" })
+
+  const instEntry = {
+    id: 11,
+    ts: 0,
+    actor: "usr_1",
+    action: "plugin.instance.start",
+    target: "echo",
+    detail: { store: "default", plugin: "echo", version: "0.1.0", instance: "echo", connection: "conn_1" },
+  }
+  assert.equal(m.auditTarget(instEntry, w), "echo")
+  assert.equal(m.auditStepTask(instEntry, w), "echo")
+  const instRows = m.auditDetailRows(instEntry, w)
+  assert.deepEqual(instRows.find((r) => r.label === "插件库"), { label: "插件库", value: "default" })
+  assert.deepEqual(instRows.find((r) => r.label === "插件"), { label: "插件", value: "echo" })
+  assert.deepEqual(instRows.find((r) => r.label === "实例"), { label: "实例", value: "echo" })
+  assert.deepEqual(instRows.find((r) => r.label === "连接"), { label: "连接", value: "示例账号" })
 })
 
 test("an action on something of a type may be worded for that type, and goes by its own words otherwise", () => {

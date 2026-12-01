@@ -25,6 +25,17 @@ const first = [
   entry(3, today(6, 0), "steve", "steward.link", "ST-9", { source: "seed" }),
 ]
 const older = [entry(1, now - 3 * 86400_000, "usr_me", "bot.create", "dev")]
+const pluginTrail = [
+  entry(29, today(11, 50), "hub", "plugin.instance.crash", "inst_1", { store: "official", plugin: "openlark", instance: "inst_1", connection: "conn_1", consecutive_failures: 3, error: "exited (1)" }),
+  entry(28, today(11, 45), "hub", "plugin.instance.stop", "inst_1", { store: "official", plugin: "openlark", instance: "inst_1", connection: "conn_1", reason: "disconnected" }),
+  entry(27, today(11, 40), "usr_me", "plugin.instance.start", "inst_1", { store: "official", plugin: "openlark", version: "0.2.0", instance: "inst_1", connection: "conn_1" }),
+  entry(26, today(11, 35), "usr_me", "plugin.uninstall", "official/openlark", { store: "official", plugin: "openlark", version: "0.1.0", disconnected_connections: 0, purged_data: false }),
+  entry(25, today(11, 30), "usr_me", "plugin.rollback", "official/openlark", { store: "official", plugin: "openlark", from: "0.2.0", to: "0.1.0", sha256: "abc" }),
+  entry(24, today(11, 25), "usr_me", "plugin.upgrade", "official/openlark", { store: "official", plugin: "openlark", from: "0.1.0", to: "0.2.0", sha256: "def", auto_rollback: false }),
+  entry(23, today(11, 20), "usr_me", "plugin.install", "official/openlark", { store: "official", plugin: "openlark", version: "0.1.0", sha256: "abc", kind: "channel" }),
+  entry(22, today(11, 15), "usr_me", "plugin.store.refresh", "official", { store: "official", ok: true, plugins: 2 }),
+  entry(21, today(11, 10), "usr_me", "plugin.store.add", "official", { store: "official", address: "https://github.com/Infranite/steve-extensions", plugins: 2 }),
+]
 let assertions = 0
 const errors = []
 try {
@@ -32,11 +43,12 @@ try {
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: 860 }, reducedMotion: "reduce" })
     page.on("pageerror", (e) => errors.push(e.message))
     const asked = []
+    let auditPayload = first
     await page.route((u) => u.pathname.startsWith("/api/"), (route) => {
       const u = new URL(route.request().url()), p = u.pathname
       if (p === "/api/sessions/search") { asked.push(["sessions", u.searchParams.get("q")]); return route.fulfill({ json: u.searchParams.get("q") === "跳转逻辑" ? ["ses_b"] : [] }) }
       if (p === "/api/thread/search") { asked.push(["thread", u.searchParams.get("q")]); return route.fulfill({ json: { messages: u.searchParams.get("q") === "跳转逻辑" ? [{ id: "msg_1", author: "me", text: "登录后的跳转逻辑再看看", item_id: null, created: now - 5 * min, meta: {} }] : [] } }) }
-      if (p === "/api/audit") return route.fulfill({ json: u.searchParams.get("before") ? { entries: older, names: { dev: "开发" }, more: false } : { entries: first, names: { usr_me: "Lee", steve: "Steve", "ST-7": "改登录页" }, more: true } })
+      if (p === "/api/audit") return route.fulfill({ json: u.searchParams.get("before") ? { entries: older, names: { dev: "开发" }, more: false } : { entries: auditPayload, names: { usr_me: "Lee", steve: "Steve", "ST-7": "改登录页" }, more: auditPayload === first } })
       if (p === "/api/me") return route.fulfill({ json: { user: { id: "usr_me", name: "Lee", email: null, role: "owner" }, version: "x", web_version: "x" } })
       if (p === "/api/settings/models") return route.fulfill({ json: { purposes: [{ key: "route", label: "分流" }] } })
       return route.fulfill({ status: 404, json: { error: "fixture" } })
@@ -153,6 +165,28 @@ try {
     assert.equal(await page.locator("[data-audit-more]").count(), 0); assertions++
     assert.equal(await page.locator("[data-activity-day]").count(), 2); assertions++
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)); assertions++
+
+    // plugin lifecycle audit entries render in Chinese with target and summary, zero bare action codes
+    auditPayload = pluginTrail
+    await page.goto(base + "/test/fixtures/command-audit.html?audit&plugins" + q)
+    await page.locator("[data-audit-entry='plugin.store.add']").waitFor()
+    const pluginTexts = await page.locator("[data-activity-day] [data-activity-text]").allInnerTexts()
+    assert.deepEqual(pluginTexts, [
+      "插件实例异常退出「openlark」",
+      "停止插件实例「openlark」",
+      "接入插件「openlark」",
+      "卸载插件「openlark」",
+      "回滚插件「openlark」",
+      "升级插件「openlark」",
+      "安装插件「openlark」",
+      "刷新插件库「official」",
+      "添加插件库「official」",
+    ]); assertions++
+    assert.ok(pluginTexts.every((text) => !text.includes("plugin."))); assertions++
+    await page.locator("[data-audit-entry='plugin.upgrade'] .ui-aga-row__main").click()
+    const upgradeDetail = await page.locator("[data-activity-detail]").innerText()
+    assert.match(upgradeDetail, /原版本\s*0\.1\.0/); assertions++
+    assert.match(upgradeDetail, /目标版本\s*0\.2\.0/); assertions++
     await page.close()
   }
   assert.deepEqual(errors, []); assertions++

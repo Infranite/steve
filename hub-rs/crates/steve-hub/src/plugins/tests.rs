@@ -47,10 +47,24 @@ fn who() -> Caller {
     }
 }
 
+fn test_store(root: &Path) -> steve_store::Store {
+    let store =
+        steve_store::Store::open(root.join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+    store.ensure_workspace().unwrap();
+    store
+}
+
+fn audit_entries(store: &steve_store::Store, ws: &str) -> Vec<steve_store::AuditEntry> {
+    let mut entries = store.audit_page(ws, "u1", None, 200).unwrap().entries;
+    entries.reverse();
+    entries
+}
+
 #[tokio::test]
 async fn a_new_installation_lists_the_official_library_without_reading_it() {
     let home = tempfile::tempdir().unwrap();
-    let p = Plugins::new(home.path(), None).unwrap();
+    let store = test_store(home.path());
+    let p = Plugins::new(home.path(), None, store.clone()).unwrap();
     let v = p.list(&who(), true).unwrap();
     let stores = v["stores"].as_array().unwrap();
     assert_eq!(stores.len(), 1, "{v}");
@@ -62,9 +76,9 @@ async fn a_new_installation_lists_the_official_library_without_reading_it() {
     // nothing was written: the list is still the default one
     assert!(!home.path().join("plugins").exists());
 
-    let none = Plugins::new(home.path(), Some("off".into())).unwrap();
+    let none = Plugins::new(home.path(), Some("off".into()), store.clone()).unwrap();
     assert!(none.stores().unwrap().is_empty());
-    let other = Plugins::new(home.path(), Some("someone/plugins".into())).unwrap();
+    let other = Plugins::new(home.path(), Some("someone/plugins".into()), store).unwrap();
     assert_eq!(
         other.stores().unwrap()[0].address,
         "https://github.com/someone/plugins"
@@ -75,26 +89,34 @@ async fn a_new_installation_lists_the_official_library_without_reading_it() {
 async fn a_library_is_added_installed_from_upgraded_and_removed() {
     let home = tempfile::tempdir().unwrap();
     let dir = library(home.path(), "0.1.0");
-    let p = Plugins::new(&home.path().join("steve"), Some("off".into())).unwrap();
+    let store = test_store(home.path());
+    let p = Plugins::new(
+        &home.path().join("steve"),
+        Some("off".into()),
+        store.clone(),
+    )
+    .unwrap();
+    let caller = who();
 
-    // an address without an index is not added
+    // an address without an index is not added (and leaves no audit entry)
     let e = p
-        .add_store(home.path().to_str().unwrap())
+        .add_store(&caller, home.path().to_str().unwrap())
         .await
         .unwrap_err();
     assert!(matches!(e, Refused::Rule(400, _)), "{e:?}");
     assert!(p.stores().unwrap().is_empty());
+    assert!(audit_entries(&store, &caller.ws).is_empty());
 
-    let rec = p.add_store(dir.to_str().unwrap()).await.unwrap();
+    let rec = p.add_store(&caller, dir.to_str().unwrap()).await.unwrap();
     assert_eq!(rec.id, "library");
     let twice = p
-        .add_store(&format!("{}/", dir.display()))
+        .add_store(&caller, &format!("{}/", dir.display()))
         .await
         .unwrap_err();
     assert!(matches!(twice, Refused::Rule(409, _)), "{twice:?}");
 
     // listed: what can be installed here, and what needs a newer Steve
-    let v = p.list(&who(), false).unwrap();
+    let v = p.list(&caller, false).unwrap();
     let s = &v["stores"][0];
     assert!(
         s.get("address").is_none(),
@@ -113,19 +135,19 @@ async fn a_library_is_added_installed_from_upgraded_and_removed() {
     );
 
     assert!(matches!(
-        p.install("library", "later").await.unwrap_err(),
+        p.install(&caller, "library", "later").await.unwrap_err(),
         Refused::Rule(400, _)
     ));
     assert!(matches!(
-        p.install("library", "nope").await.unwrap_err(),
+        p.install(&caller, "library", "nope").await.unwrap_err(),
         Refused::NotFound(_)
     ));
     assert!(matches!(
-        p.install("nope", "echo").await.unwrap_err(),
+        p.install(&caller, "nope", "echo").await.unwrap_err(),
         Refused::NotFound(_)
     ));
 
-    let done = p.install("library", "echo").await.unwrap();
+    let done = p.install(&caller, "library", "echo").await.unwrap();
     assert_eq!(done.plugin.version, "0.1.0");
     let root = home.path().join("steve/plugins/installed/library/echo");
     assert_eq!(std::fs::read(root.join("0.1.0/VERSION")).unwrap(), b"0.1.0");
@@ -133,45 +155,90 @@ async fn a_library_is_added_installed_from_upgraded_and_removed() {
     // the library publishes 0.2.0: an update is offered once the index is read again
     library(home.path(), "0.2.0");
     assert_eq!(
-        p.list(&who(), true).unwrap()["stores"][0]["plugins"][0]["update"],
+        p.list(&caller, true).unwrap()["stores"][0]["plugins"][0]["update"],
         false
     );
-    p.refresh("library").await.unwrap();
-    let v = p.list(&who(), true).unwrap();
+    p.refresh(&caller, "library").await.unwrap();
+    let v = p.list(&caller, true).unwrap();
     let echo = &v["stores"][0]["plugins"][0];
     assert_eq!(
         (&echo["version"], &echo["installed"]["version"]),
         (&json!("0.2.0"), &json!("0.1.0"))
     );
     assert_eq!(echo["update"], true);
-    p.install("library", "echo").await.unwrap();
+    p.install(&caller, "library", "echo").await.unwrap();
     assert!(root.join("0.2.0/bin/echo").is_file() && !root.join("0.1.0").exists());
     assert_eq!(
         p.installed("library", "echo").unwrap().plugin.version,
         "0.2.0"
     );
 
+    // installing a lower version from the library records a rollback
+    library(home.path(), "0.1.0");
+    p.refresh(&caller, "library").await.unwrap();
+    p.install(&caller, "library", "echo").await.unwrap();
+    assert_eq!(
+        p.installed("library", "echo").unwrap().plugin.version,
+        "0.1.0"
+    );
+
     // an index that stops being readable is recorded; what was read before stays
     std::fs::write(dir.join(index::INDEX_FILE), b"{").unwrap();
-    let rec = p.refresh("library").await.unwrap();
+    let rec = p.refresh(&caller, "library").await.unwrap();
     assert!(rec.error.is_some() && rec.index.is_some());
-    let v = p.list(&who(), false).unwrap();
+    let v = p.list(&caller, false).unwrap();
     assert_eq!(v["stores"][0]["failed"], true);
     assert!(v["stores"][0].get("error").is_none());
 
     // a library with something installed stays; uninstalling frees it
-    let e = p.remove_store("library").await.unwrap_err();
+    let e = p.remove_store(&caller, "library").await.unwrap_err();
     assert!(matches!(e, Refused::Rule(409, _)), "{e:?}");
-    p.uninstall("library", "echo").await.unwrap();
+    p.uninstall(&caller, "library", "echo").await.unwrap();
     assert!(!root.exists());
     assert!(matches!(
-        p.uninstall("library", "echo").await.unwrap_err(),
+        p.uninstall(&caller, "library", "echo").await.unwrap_err(),
         Refused::NotFound(_)
     ));
-    p.remove_store("library").await.unwrap();
+    p.remove_store(&caller, "library").await.unwrap();
+
+    // every committed library/package action left a typed audit entry in order
+    let entries = audit_entries(&store, &caller.ws);
+    let actions: Vec<&str> = entries.iter().map(|e| e.action.as_str()).collect();
+    assert_eq!(
+        actions,
+        vec![
+            "plugin.store.add",
+            "plugin.install",
+            "plugin.store.refresh",
+            "plugin.upgrade",
+            "plugin.store.refresh",
+            "plugin.rollback",
+            "plugin.store.refresh",
+            "plugin.uninstall",
+            "plugin.store.remove",
+        ]
+    );
+    assert!(entries.iter().all(|e| e.actor == caller.me));
+    assert_eq!(entries[0].target, "library");
+    assert_eq!(entries[0].detail["plugins"], 2);
+    assert_eq!(entries[1].target, "library/echo");
+    assert_eq!(entries[1].detail["version"], "0.1.0");
+    assert_eq!(entries[2].detail["ok"], true);
+    assert_eq!(entries[3].detail["from"], "0.1.0");
+    assert_eq!(entries[3].detail["to"], "0.2.0");
+    assert_eq!(entries[3].detail["auto_rollback"], false);
+    assert_eq!(entries[5].detail["from"], "0.2.0");
+    assert_eq!(entries[5].detail["to"], "0.1.0");
+    assert_eq!(entries[6].detail["ok"], false);
+    assert!(entries[6].detail["error"].as_str().is_some());
+    assert_eq!(entries[7].detail["version"], "0.1.0");
+    assert_eq!(entries[7].detail["disconnected_connections"], 0);
+    assert_eq!(entries[7].detail["purged_data"], false);
+    assert_eq!(entries[8].target, "library");
+
     // the owner emptied the list: the first library does not come back by itself
     assert!(
-        Plugins::new(&home.path().join("steve"), None)
+        Plugins::new(&home.path().join("steve"), None, store)
             .unwrap()
             .stores()
             .unwrap()
@@ -228,15 +295,22 @@ async fn a_theme_plugin_is_installed_for_the_web_client_and_never_runs() {
     let index = json!({"store": 1, "name": "Themes", "plugins": [
         theme("ocean", "ocean.tar.gz", &good), theme("broken", "bad.tar.gz", &bad)]});
     std::fs::write(dir.join(index::INDEX_FILE), index.to_string()).unwrap();
-    let p = Plugins::new(&home.path().join("steve"), Some("off".into())).unwrap();
-    p.add_store(dir.to_str().unwrap()).await.unwrap();
+    let store = test_store(home.path());
+    let caller = who();
+    let p = Plugins::new(
+        &home.path().join("steve"),
+        Some("off".into()),
+        store.clone(),
+    )
+    .unwrap();
+    p.add_store(&caller, dir.to_str().unwrap()).await.unwrap();
 
     // an archive for any machine fits this one
-    let v = p.list(&who(), true).unwrap();
+    let v = p.list(&caller, true).unwrap();
     assert_eq!(v["stores"][0]["plugins"][0]["available"], true, "{v}");
     assert!(p.themes().unwrap().is_empty());
 
-    p.install("themes", "ocean").await.unwrap();
+    p.install(&caller, "themes", "ocean").await.unwrap();
     let file = home
         .path()
         .join("steve/plugins/installed/themes/ocean/1.0.0/theme.json");
@@ -254,18 +328,455 @@ async fn a_theme_plugin_is_installed_for_the_web_client_and_never_runs() {
     );
 
     // a manifest that is not an object with an id is not installed
-    let e = p.install("themes", "broken").await.unwrap_err();
+    let e = p.install(&caller, "themes", "broken").await.unwrap_err();
     assert!(matches!(e, Refused::Rule(400, _)), "{e:?}");
     assert!(p.installed("themes", "broken").is_none());
 }
 
 #[test]
 fn plugins_normalizes_relative_steve_home_to_an_absolute_path() {
+    let dir = tempfile::tempdir().unwrap();
     let p = Plugins::new(
         Path::new("relative-steve-home-for-test"),
         Some("off".into()),
+        test_store(dir.path()),
     )
     .unwrap();
     assert!(p.0.dir.is_absolute(), "{}", p.0.dir.display());
     assert!(p.0.dir.ends_with("relative-steve-home-for-test/plugins"));
+}
+
+fn test_modules(store: steve_store::Store) -> Modules {
+    struct NoGateway;
+    #[async_trait::async_trait]
+    impl steve_modules::Gateway for NoGateway {
+        async fn run(
+            &self,
+            _: steve_modules::Tier,
+            _: &str,
+            _: Duration,
+        ) -> std::result::Result<steve_modules::GatewayOut, steve_modules::gateway::GatewayError>
+        {
+            Err(steve_modules::gateway::GatewayError::Other(
+                "no gateway in plugin unit test".into(),
+            ))
+        }
+    }
+    Modules::new(store, Arc::new(NoGateway), steve_modules::Registry::new())
+}
+
+#[tokio::test]
+async fn reconcile_audits_disconnected_and_orphan_plugin_instances() {
+    let home = tempfile::tempdir().unwrap();
+    let store = test_store(home.path());
+    let modules = test_modules(store.clone());
+    let p = Plugins::new(
+        &home.path().join("steve"),
+        Some("off".into()),
+        store.clone(),
+    )
+    .unwrap();
+
+    let disconnected = Instance {
+        id: "inst_disc".into(),
+        store: "library".into(),
+        plugin: "echo".into(),
+        ws: "default".into(),
+        me: "u1".into(),
+        port: 1,
+        connection: Some("conn_gone".into()),
+        created: now(),
+    };
+    let orphan = Instance {
+        id: "inst_orphan".into(),
+        store: "library".into(),
+        plugin: "echo".into(),
+        ws: "default".into(),
+        me: "u1".into(),
+        port: 2,
+        connection: None,
+        created: 0,
+    };
+    write_json(
+        &p.instance_dir(&disconnected.id).join("instance.json"),
+        &disconnected,
+    )
+    .unwrap();
+    write_json(&p.instance_dir(&orphan.id).join("instance.json"), &orphan).unwrap();
+
+    p.reconcile(&modules).await;
+
+    assert!(!p.instance_dir(&disconnected.id).exists());
+    assert!(!p.instance_dir(&orphan.id).exists());
+    let entries = audit_entries(&store, "default");
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert!(entries.iter().all(|e| e.action == "plugin.instance.stop"));
+    assert!(entries.iter().all(|e| e.actor == audit::HUB_ACTOR));
+    let by_target: BTreeMap<&str, &steve_store::AuditEntry> =
+        entries.iter().map(|e| (e.target.as_str(), e)).collect();
+    assert_eq!(by_target["inst_disc"].detail["reason"], "disconnected");
+    assert_eq!(by_target["inst_disc"].detail["connection"], "conn_gone");
+    assert_eq!(by_target["inst_disc"].detail["plugin"], "echo");
+    assert_eq!(by_target["inst_orphan"].detail["reason"], "orphan");
+    assert!(by_target["inst_orphan"].detail.get("connection").is_none());
+}
+
+#[tokio::test]
+async fn http_routes_record_audit_entries_for_owner_and_refuse_non_owner() {
+    use axum::body::Body as AxumBody;
+    use axum::http::{Request, StatusCode};
+    use steve_modules::accounts::connections::{Connections, ConnectionsConfig};
+    use steve_modules::vault::Vault;
+    use steve_modules::vault::keystore::FileKeyStore;
+    use tower::ServiceExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = library(home.path(), "0.1.0");
+    let store = test_store(home.path());
+    let modules = test_modules(store.clone());
+    let vault = Vault::new(
+        store.clone(),
+        Arc::new(FileKeyStore::open(&home.path().join("vault-keys")).unwrap()),
+    );
+    let conns = Connections::builder(
+        modules.clone(),
+        vault,
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .build();
+    let p = Plugins::new(
+        &home.path().join("steve"),
+        Some("off".into()),
+        store.clone(),
+    )
+    .unwrap();
+    let app = api::routes(p, conns).with_state(modules);
+
+    async fn send(
+        app: axum::Router,
+        method: &str,
+        uri: &str,
+        role: &str,
+        body: Option<Value>,
+    ) -> StatusCode {
+        let mut req = Request::builder().method(method).uri(uri);
+        let bytes = match body {
+            Some(v) => {
+                req = req.header("content-type", "application/json");
+                serde_json::to_vec(&v).unwrap()
+            }
+            None => Vec::new(),
+        };
+        let mut req = req.body(AxumBody::from(bytes)).unwrap();
+        let mut user = serde_json::Map::new();
+        user.insert("id".into(), json!("usr_owner"));
+        user.insert("role".into(), json!(role));
+        req.extensions_mut().insert(crate::api::Ctx {
+            user,
+            me: "usr_owner".into(),
+            ws: "default".into(),
+            client: None,
+        });
+        req.extensions_mut().insert(Caller {
+            ws: "default".into(),
+            me: "usr_owner".into(),
+        });
+        app.oneshot(req).await.unwrap().status()
+    }
+
+    // non-owner is refused and writes nothing to the audit log
+    assert_eq!(
+        send(
+            app.clone(),
+            "POST",
+            "/plugins/stores",
+            "member",
+            Some(json!({"address": dir}))
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(audit_entries(&store, "default").is_empty());
+
+    // add store -> install -> refresh -> upgrade -> refresh -> rollback -> uninstall -> remove store
+    assert_eq!(
+        send(
+            app.clone(),
+            "POST",
+            "/plugins/stores",
+            "owner",
+            Some(json!({"address": dir}))
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            app.clone(),
+            "POST",
+            "/plugins/installed/library/echo",
+            "owner",
+            None
+        )
+        .await,
+        StatusCode::OK
+    );
+    library(home.path(), "0.2.0");
+    assert_eq!(
+        send(
+            app.clone(),
+            "POST",
+            "/plugins/stores/library/refresh",
+            "owner",
+            None
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            app.clone(),
+            "POST",
+            "/plugins/installed/library/echo",
+            "owner",
+            None
+        )
+        .await,
+        StatusCode::OK
+    );
+    library(home.path(), "0.1.0");
+    assert_eq!(
+        send(
+            app.clone(),
+            "POST",
+            "/plugins/stores/library/refresh",
+            "owner",
+            None
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            app.clone(),
+            "POST",
+            "/plugins/installed/library/echo",
+            "owner",
+            None
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            app.clone(),
+            "DELETE",
+            "/plugins/installed/library/echo",
+            "owner",
+            None
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(app, "DELETE", "/plugins/stores/library", "owner", None).await,
+        StatusCode::OK
+    );
+
+    let entries = audit_entries(&store, "default");
+    let actions: Vec<&str> = entries.iter().map(|e| e.action.as_str()).collect();
+    assert_eq!(
+        actions,
+        vec![
+            "plugin.store.add",
+            "plugin.install",
+            "plugin.store.refresh",
+            "plugin.upgrade",
+            "plugin.store.refresh",
+            "plugin.rollback",
+            "plugin.uninstall",
+            "plugin.store.remove",
+        ]
+    );
+    assert!(entries.iter().all(|e| e.actor == "usr_owner"));
+}
+
+#[tokio::test]
+async fn reinstall_same_version_and_replaced_instance_record_typed_audit_entries() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = library(home.path(), "0.1.0");
+    let store = test_store(home.path());
+    let p = Plugins::new(
+        &home.path().join("steve"),
+        Some("off".into()),
+        store.clone(),
+    )
+    .unwrap();
+    let caller = who();
+
+    p.add_store(&caller, dir.to_str().unwrap()).await.unwrap();
+    p.install(&caller, "library", "echo").await.unwrap();
+    // Re-installing the exact same version records `plugin.install` with `reinstalled: true`
+    p.install(&caller, "library", "echo").await.unwrap();
+
+    // Replacing an existing instance bound to the same connection emits `plugin.instance.stop`
+    // with `reason: "replaced"` instead of leaving an orphan `start` in the audit trail.
+    let old_inst = Instance {
+        id: "inst_old".into(),
+        store: "library".into(),
+        plugin: "echo".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 1,
+        connection: Some("conn_same".into()),
+        created: now(),
+    };
+    let new_inst = Instance {
+        id: "inst_new".into(),
+        store: "library".into(),
+        plugin: "echo".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 2,
+        connection: None,
+        created: now(),
+    };
+    write_json(
+        &p.instance_dir(&old_inst.id).join("instance.json"),
+        &old_inst,
+    )
+    .unwrap();
+    write_json(
+        &p.instance_dir(&new_inst.id).join("instance.json"),
+        &new_inst,
+    )
+    .unwrap();
+
+    p.replace_connection_instances(&caller, &new_inst.id, "conn_same")
+        .await;
+    assert!(!p.instance_dir(&old_inst.id).exists());
+    assert!(p.instance_dir(&new_inst.id).exists());
+
+    let entries = audit_entries(&store, &caller.ws);
+    let installs: Vec<_> = entries
+        .iter()
+        .filter(|e| e.action == "plugin.install")
+        .collect();
+    assert_eq!(installs.len(), 2, "{installs:?}");
+    assert!(installs[0].detail.get("reinstalled").is_none());
+    assert_eq!(installs[1].detail["reinstalled"], true);
+
+    let stop = entries
+        .iter()
+        .find(|e| e.action == "plugin.instance.stop")
+        .expect("replaced instance stop audit entry");
+    assert_eq!(stop.actor, caller.me);
+    assert_eq!(stop.target, "inst_old");
+    assert_eq!(stop.detail["plugin"], "echo");
+    assert_eq!(stop.detail["store"], "library");
+    assert_eq!(stop.detail["instance"], "inst_old");
+    assert_eq!(stop.detail["connection"], "conn_same");
+    assert_eq!(stop.detail["reason"], "replaced");
+
+    p.stop_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spec_on_crash_alert_persists_instance_crash_audit_entry_in_sqlite() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("crashlib");
+    std::fs::create_dir_all(dir.join("dist")).unwrap();
+    let sha = install::tests::archive(
+        &dir.join("dist/crasher.tar.gz"),
+        &[("bin/crasher", 0o755, b"#!/bin/sh\necho boom >&2\nexit 7\n")],
+    );
+    let mut artifacts = serde_json::Map::new();
+    artifacts.insert(
+        env!("STEVE_BUILD_TARGET").into(),
+        json!({"url": "dist/crasher.tar.gz", "sha256": sha}),
+    );
+    let index = json!({
+        "store": index::STORE_FORMAT,
+        "name": "Crash Library",
+        "plugins": [{
+            "id": "crasher",
+            "kind": index::KIND_CHANNEL,
+            "name": "Crasher",
+            "summary": "Always exits non-zero",
+            "version": "0.1.0",
+            "contract": index::CHANNEL_CONTRACT,
+            "entry": "bin/crasher",
+            "artifacts": artifacts,
+        }]
+    });
+    std::fs::write(dir.join(index::INDEX_FILE), index.to_string()).unwrap();
+
+    let store = test_store(home.path());
+    let p = Plugins::new(
+        &home.path().join("steve"),
+        Some("off".into()),
+        store.clone(),
+    )
+    .unwrap();
+    let caller = who();
+    p.add_store(&caller, dir.to_str().unwrap()).await.unwrap();
+    p.install(&caller, "crashlib", "crasher").await.unwrap();
+
+    let inst = Instance {
+        id: "inst_crash_1".into(),
+        store: "crashlib".into(),
+        plugin: "crasher".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 1,
+        connection: Some("conn_crash_1".into()),
+        created: now(),
+    };
+    write_json(&p.instance_dir(&inst.id).join("instance.json"), &inst).unwrap();
+
+    let spec = p.spec(&inst);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let status = Arc::new(std::sync::Mutex::new(Status::Starting));
+    let task = tokio::spawn(run::supervise_with_timing(
+        spec,
+        stop.clone(),
+        status,
+        Duration::from_millis(10),
+        Duration::from_secs(60),
+    ));
+
+    let mut found = None;
+    for _ in 0..100 {
+        if let Some(entry) = audit_entries(&store, &caller.ws)
+            .into_iter()
+            .find(|e| e.action == "plugin.instance.crash")
+        {
+            found = Some(entry);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.cancel();
+    task.await.unwrap();
+
+    let crash = found.expect("plugin.instance.crash row persisted in SQLite");
+    assert_eq!(crash.actor, audit::HUB_ACTOR);
+    assert_eq!(crash.target, "inst_crash_1");
+    assert_eq!(crash.detail["plugin"], "crasher");
+    assert_eq!(crash.detail["store"], "crashlib");
+    assert_eq!(crash.detail["instance"], "inst_crash_1");
+    assert_eq!(crash.detail["connection"], "conn_crash_1");
+    assert_eq!(
+        crash.detail["consecutive_failures"],
+        run::CRASH_ALERT_THRESHOLD
+    );
+    assert!(
+        crash.detail["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("exited")),
+        "{:?}",
+        crash.detail
+    );
+    p.stop_all().await;
 }
