@@ -8,7 +8,7 @@ const shots = process.env.STEVE_TEST_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
 const results = []
 try {
-  for (const width of [390, 1280]) for (const mode of ["single", "changed", "multi"]) {
+  for (const width of [390, 1280]) for (const mode of ["single", "changed", "multi", "upstream"]) {
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: 900 } })
     const errors = [], unexpected = [], mutations = []
     page.on("pageerror", e => errors.push(e.message))
@@ -22,18 +22,40 @@ try {
       if (u.origin !== base) { unexpected.push(request.url()); return route.abort("blockedbyclient") }
       if (!u.pathname.startsWith("/api/")) return route.continue()
       if (u.pathname === "/api/channels/cleanup/preview") return reply(plan(request.postDataJSON()))
-      if (/^\/api\/connections\/(alpha|beta)\/usage$/.test(u.pathname)) return reply({ flows: [], sources: [], spaces: 1 })
+      if (/^\/api\/connections\/(alpha|beta)\/usage$/.test(u.pathname)) {
+        return reply(mode === "upstream"
+          ? { flows: [], sources: [], spaces: 1, upstream_credential: { supports_revoke: false, manual_hint: "example-gateway cred revoke <id>" } }
+          : { flows: [], sources: [], spaces: 1 })
+      }
       if (u.pathname === "/api/channels/cleanup") {
         const body = request.postDataJSON(); mutations.push({ type: "cleanup", body })
         if (mode === "changed") return reply({ error: "关联决定已变化，请重新预览并确认清理" }, 409)
         return reply({ ...plan(body), backup: "fixture-backup.sqlite3" })
       }
       if (/^\/api\/connections\/(alpha|beta)$/.test(u.pathname) && request.method() === "DELETE") {
-        mutations.push({ type: "disconnect", id: u.pathname.split("/").at(-1) }); return reply({})
+        mutations.push({ type: "disconnect", id: u.pathname.split("/").at(-1) })
+        return reply(mode === "upstream"
+          ? { ok: true, usage: { flows: [], sources: [], spaces: 1 }, upstream_revoke: { status: "unsupported", manual_hint: "example-gateway cred revoke <id>" } }
+          : {})
       }
       unexpected.push(request.method() + " " + u.pathname); return route.abort("blockedbyclient")
     })
     await page.goto(base + "/test/fixtures/cleanup.html?mode=" + mode)
+    if (mode === "upstream") {
+      await page.locator('[data-disconnect-upstream] [data-upstream-supports-revoke="false"]').waitFor()
+      assert.match(await page.locator("[data-upstream-copy-text]").innerText(), /example-gateway cred revoke <id>/)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "no horizontal overflow")
+      await page.locator("[data-disconnect-confirm]").click()
+      await page.locator('[data-disconnect-upstream-result] [data-upstream-result-status="unsupported"]').waitFor()
+      assert.match(await page.locator("[data-disconnect-upstream-result] [data-upstream-copy-text]").innerText(), /example-gateway cred revoke <id>/)
+      await page.locator("[data-toast-id]").getByText("本地已断开；上游凭据未自动撤销，请手动处理", { exact: true }).waitFor()
+      await page.locator("[data-disconnect-finish]").click()
+      await page.locator('[data-fixture-state="done"]').waitFor()
+      assert.deepEqual(mutations, [{ type: "disconnect", id: "alpha" }])
+      assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
+      results.push({ width, mode, passed: true }); await page.close()
+      continue
+    }
     await page.locator('[data-cleanup-choice="all"]').click()
     await page.locator("[data-cleanup-plan]").filter({ hasText: mode === "multi" ? "3 个关联决定" : "2 个关联决定" }).waitFor()
     assert.match(await page.locator("[data-cleanup-undo-note]").innerText(), /不能再撤销.*历史仍会保留/)

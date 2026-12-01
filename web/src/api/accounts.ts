@@ -22,7 +22,11 @@ export type RConnection = { id: string; account_id: string; adapter: string; aut
 export type RFieldDef = { key: string; label: string; secret: boolean; required: boolean; type: "text" | "password" | "number" | "select"; default?: string; hint?: string }
 export type RAdapter = { id: string; system: string; name: string; auth: "oauth" | "credential" | "managed" | "none"; caps: string[]; device: boolean; fields?: RFieldDef[] }
 export type RMatchRule = { id: string; family: string; kind: string; config: { same_org_only: boolean; exclude: string[]; min_len: number }; enabled: boolean; updated: number }
-export type RUsage = { flows: { id: string; name: string }[]; spaces: number; sources: { id: string; name: string }[] }
+export type RUpstreamCredentialInfo = { supports_revoke: boolean; manual_hint?: string }
+export type RUpstreamRevokeStatus = "revoked" | "unsupported" | "failed"
+export type RUpstreamRevoke = { status: RUpstreamRevokeStatus; manual_hint?: string; error?: string }
+export type RUsage = { flows: { id: string; name: string }[]; spaces: number; sources: { id: string; name: string }[]; upstream_credential?: RUpstreamCredentialInfo }
+export type RDisconnectOut = { ok: true; usage: RUsage; upstream_revoke?: RUpstreamRevoke }
 export type RDevice = { id: string; user_code: string; verification_uri: string; verification_uri_complete: string | null; expires_in: number; interval: number }
 export type RDeviceStatus = { status: "pending" } | { status: "cancelled" } | { status: "ok"; account_id: string } | { status: "error"; error: string }
 
@@ -48,7 +52,7 @@ export const accountsApi = {
   putCredential: (id: string, fields: Record<string, string>) => mput<RConnection>(`/connections/${e(id)}/credential`, { fields }),
   test: (id: string) => mpost<RConnection>(`/connections/${e(id)}/test`),
   usage: (id: string) => mget<RUsage>(`/connections/${e(id)}/usage`),
-  disconnect: (id: string) => mdel<{ ok: true; usage: RUsage }>("/connections/" + e(id)),
+  disconnect: (id: string) => mdel<RDisconnectOut>("/connections/" + e(id)),
 }
 
 /** a table (object or array) whose entries are read through getters, so a label is translated each time it is read

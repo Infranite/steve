@@ -1134,6 +1134,46 @@ impl CoreDomain {
         core_cfg.data_dir = cfg.data_dir.clone();
         core_cfg.worktrees = cfg.worktrees.clone();
         let plugin_store = store.clone();
+        #[cfg(unix)]
+        let test_keystore: Arc<dyn steve_modules::vault::keystore::KeyStore> = Arc::new(
+            steve_modules::vault::keystore::FileKeyStore::open(cfg.home.join("vault-keys"))
+                .expect("test vault keystore"),
+        );
+        #[cfg(not(unix))]
+        let test_keystore: Arc<dyn steve_modules::vault::keystore::KeyStore> = {
+            struct NoKeyStore;
+            impl steve_modules::vault::keystore::KeyStore for NoKeyStore {
+                fn kind(&self) -> &'static str {
+                    "file"
+                }
+                fn get(
+                    &self,
+                    _: &str,
+                ) -> Result<
+                    Option<steve_modules::vault::secret::Kek>,
+                    steve_modules::vault::keystore::KeyStoreError,
+                > {
+                    Ok(None)
+                }
+                fn set(
+                    &self,
+                    _: &str,
+                    _: &steve_modules::vault::secret::Kek,
+                ) -> Result<(), steve_modules::vault::keystore::KeyStoreError> {
+                    Err(steve_modules::vault::keystore::KeyStoreError::Refused(
+                        "unsupported platform".into(),
+                    ))
+                }
+                fn delete(
+                    &self,
+                    _: &str,
+                ) -> Result<(), steve_modules::vault::keystore::KeyStoreError> {
+                    Ok(())
+                }
+            }
+            Arc::new(NoKeyStore)
+        };
+        let plugin_vault = steve_modules::vault::Vault::new(store.clone(), test_keystore);
         let core = Core::new(
             steve_core::repo::Db::new(store),
             Arc::new(NoSessions),
@@ -1141,8 +1181,13 @@ impl CoreDomain {
             core_cfg,
         );
         Arc::new(Self {
-            plugins: crate::plugins::Plugins::new(&cfg.home, Some("off".into()), plugin_store)
-                .expect("test plugins"),
+            plugins: crate::plugins::Plugins::new(
+                &cfg.home,
+                Some("off".into()),
+                plugin_store,
+                plugin_vault,
+            )
+            .expect("test plugins"),
             jobs: Arc::new(crate::jobs::Tasks::default()),
             core,
             harnesses,

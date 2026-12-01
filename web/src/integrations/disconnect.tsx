@@ -3,16 +3,24 @@
  * A cleanup always shows a dry run first (counts, what is kept and why) and needs an explicit confirmation; the Hub
  * backs up the database before it purges. Data: DELETE /connections/:id, /connections/:id/usage, /channels/cleanup*. */
 import { useEffect, useState } from "react"
+import { CheckIcon, CopyIcon, TriangleAlertIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { useT } from "@/i18n"
+import { copyText } from "@/lib/clipboard"
 import { toast } from "@/store"
 import { report } from "@/accounts/load"
 import { accountsApi, type RUsage } from "@/api/accounts"
 import { cleanupApi, LEVEL_TEXT, type CleanupLevel, type CleanupPlan, type CleanupTarget } from "@/api/cleanup"
+import {
+  summarizePostDisconnect,
+  summarizePreDisconnect,
+  type DisconnectOutcomeInput,
+  type PostDisconnectSummary,
+} from "@/integrations/disconnect-upstream"
 import { SectionLabel, DiscChevron, SUMMARY } from "@/ui"
 
 /** one identity being disconnected: `stops` says what it no longer does */
@@ -88,23 +96,105 @@ function CleanupPreview({ plan, error, retry, level }: { plan?: CleanupPlan; err
   return <div role="status" className="flex items-center gap-2 type-footnote text-muted-foreground"><Spinner className="size-3" />{t("integrations:cleanup.counting")}</div>
 }
 
+function CopyableInstruction({ text, isCommand }: { text: string; isCommand: boolean }) {
+  const t = useT()
+  const [copied, setCopied] = useState(false)
+  const onCopy = async () => {
+    const res = await copyText(text)
+    if (res.ok) {
+      setCopied(true)
+      toast(t("common:action.copied"))
+      window.setTimeout(() => setCopied(false), 1800)
+    } else {
+      toast(t("common:action.copyFailed"))
+    }
+  }
+  return (
+    <div className="flex items-start gap-2 rounded-lg border border-border/80 bg-background/90 px-2.5 py-2">
+      <div
+        className={"min-w-0 flex-1 break-all " + (isCommand ? "font-mono type-footnote" : "type-footnote text-foreground")}
+        data-upstream-copy-text
+      >
+        {text}
+      </div>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="h-7 shrink-0 gap-1 px-2 type-footnote"
+        onClick={() => void onCopy()}
+        data-upstream-copy-btn
+      >
+        {copied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
+        {copied ? t("common:action.copied") : t("common:action.copy")}
+      </Button>
+    </div>
+  )
+}
+
 /** 断开: one identity, or the whole installation (all its identities, you first) */
 export function DisconnectDialog({ title, name, leaving, keptNote, onClose, onDone }: { title: string; name: string; leaving: Leaving[]; keptNote?: string; onClose: () => void; onDone: () => void }) {
   const t = useT()
   const [usage, setUsage] = useState<RUsage[] | null>(null), [choice, setChoice] = useState<Choice>("keep"), [typed, setTyped] = useState(""), [busy, setBusy] = useState(false)
+  const [followUp, setFollowUp] = useState<PostDisconnectSummary | null>(null)
   useEffect(() => { Promise.all(leaving.map((l) => accountsApi.usage(l.id))).then(setUsage, () => setUsage([])) }, [])
   const targets = leaving.map((l) => ({ connection_id: l.id }))
   const preview = usePlan(targets, choice), { plan } = preview
   const used = (usage ?? []).flatMap((u) => [...u.flows.map((f) => t("integrations:cleanup.usageFlow", { name: f.name })), ...u.sources.map((x) => t("integrations:cleanup.usageSource", { name: x.name }))])
   const spaces = (usage ?? []).reduce((n, u) => n + (u.spaces || 0), 0)
+  const upstreamPre = usage ? summarizePreDisconnect(leaving, usage) : null
   const needName = choice === "all", ok = !needName || typed.trim() === name.trim()
   const go = async () => {
     setBusy(true)
     try {
       if (choice !== "keep") for (const [i, tg] of targets.entries()) await cleanupApi.run(tg, choice, plan?.previews?.[i]?.decision_ids)
-      for (const l of [...leaving].reverse()) await accountsApi.disconnect(l.id)
-      toast(choice === "keep" ? t("integrations:cleanup.disconnected") : t("integrations:cleanup.disconnectedCleaned")); onDone()
+      const outcomes: DisconnectOutcomeInput[] = []
+      for (const l of [...leaving].reverse()) {
+        const res = await accountsApi.disconnect(l.id)
+        outcomes.push({ id: l.id, label: l.label, upstreamRevoke: res?.upstream_revoke })
+      }
+      const summary = summarizePostDisconnect(outcomes, choice !== "keep")
+      toast(summary.toast)
+      if (summary.needsFollowUp) setFollowUp(summary)
+      else onDone()
     } catch (e) { report(e) } finally { setBusy(false) }
+  }
+  if (followUp) {
+    return (
+      <Dialog open onOpenChange={(o) => !o && onDone()}>
+        <DialogContent className="max-h-[90dvh] gap-4 overflow-y-auto rounded-2xl" style={{ maxWidth: 520 }} data-disconnect-dialog data-disconnect-upstream-result>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 type-headline">
+              <TriangleAlertIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              {t("integrations:cleanup.upstreamResultTitle")}
+            </DialogTitle>
+            <DialogDescription className="type-callout">{t("integrations:cleanup.upstreamResultDesc")}</DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-2.5">
+            {followUp.items.map((item) => (
+              <div
+                key={item.id}
+                className={
+                  "flex flex-col gap-2 rounded-xl px-3.5 py-3 type-callout " +
+                  (item.status === "revoked"
+                    ? "bg-muted/60"
+                    : "border border-amber-500/35 bg-amber-500/10")
+                }
+                data-upstream-result-status={item.status}
+              >
+                {followUp.items.length > 1 && <div className="font-medium text-foreground">{item.label}</div>}
+                <div className="text-foreground">{item.summary}</div>
+                {item.error && <div className="type-footnote text-destructive" data-upstream-result-error>{item.error}</div>}
+                {item.copyText && <CopyableInstruction text={item.copyText} isCommand={Boolean(item.manualHint)} />}
+              </div>
+            ))}
+          </div>
+          <DialogFooter>
+            <Button onClick={onDone} data-disconnect-finish>{t("integrations:cleanup.upstreamResultDone")}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    )
   }
   return (
     <Dialog open onOpenChange={(o) => !o && !busy && onClose()}>
@@ -124,6 +214,34 @@ export function DisconnectDialog({ title, name, leaving, keptNote, onClose, onDo
             {keptNote && <li>{keptNote}</li>}
           </ul>
         </div>
+        {upstreamPre && (
+          <div className="flex flex-col gap-2 type-callout" data-disconnect-upstream>
+            <SectionLabel className="mb-0">{t("integrations:cleanup.upstreamTitle")}</SectionLabel>
+            {upstreamPre.map((item) => (
+              <div
+                key={item.id}
+                className={
+                  "flex flex-col gap-2 rounded-xl px-3.5 py-2.5 " +
+                  (item.supportsRevoke
+                    ? "bg-muted/60 text-muted-foreground"
+                    : "border border-amber-500/35 bg-amber-500/10 text-foreground")
+                }
+                data-upstream-supports-revoke={item.supportsRevoke ? "true" : "false"}
+              >
+                <div className="flex items-start gap-2">
+                  {!item.supportsRevoke && <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />}
+                  <div className="min-w-0 flex-1">
+                    {upstreamPre.length > 1 && <span className="mr-1 font-medium text-foreground">{item.label}</span>}
+                    <span>{item.note}</span>
+                  </div>
+                </div>
+                {!item.supportsRevoke && item.copyText && (
+                  <CopyableInstruction text={item.copyText} isCommand={Boolean(item.manualHint)} />
+                )}
+              </div>
+            ))}
+          </div>
+        )}
         <div className="flex flex-col gap-2"><SectionLabel className="mb-0">{t("integrations:cleanup.history")}</SectionLabel>
           <Choices value={choice} onChange={setChoice} allowKeep />
           {choice !== "keep" && <CleanupPreview {...preview} level={choice} />}

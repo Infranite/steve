@@ -180,8 +180,12 @@ async fn delete_one(
     who: Caller,
     Path(id): Path<String>,
 ) -> VaultResult<Json<Value>> {
-    let usage = c.disconnect(&who, &id).await?;
-    Ok(Json(json!({ "ok": true, "usage": usage })))
+    let out = c.disconnect(&who, &id).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "usage": out.usage,
+        "upstream_revoke": out.upstream_revoke,
+    })))
 }
 
 async fn reauth(

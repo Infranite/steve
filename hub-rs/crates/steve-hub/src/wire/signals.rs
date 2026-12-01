@@ -165,7 +165,16 @@ impl ConnectionProvider for GithubSource {
     async fn mint(&self, cx: &ConnCx) -> Result<Minted, ProviderError> {
         self.0.mint(cx).await
     }
-    async fn revoke(&self, cx: &ConnCx) -> Result<(), ProviderError> {
+    fn upstream_credential_info(
+        &self,
+        config: &serde_json::Value,
+    ) -> steve_modules::accounts::connections::UpstreamCredentialInfo {
+        self.0.upstream_credential_info(config)
+    }
+    async fn revoke(
+        &self,
+        cx: &ConnCx,
+    ) -> Result<steve_modules::accounts::connections::UpstreamRevoke, ProviderError> {
         self.0.revoke(cx).await
     }
 }

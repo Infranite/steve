@@ -160,8 +160,8 @@ impl ConnectionProvider for FakeProvider {
             expires_at: cx.connections().modules().clock.now() + 3_600_000,
         })
     }
-    async fn revoke(&self, cx: &ConnCx) -> Result<(), ProviderError> {
+    async fn revoke(&self, cx: &ConnCx) -> Result<super::UpstreamRevoke, ProviderError> {
         lock(&self.calls).push(format!("revoke:{}", cx.id()));
-        Ok(())
+        Ok(super::UpstreamRevoke::revoked())
     }
 }

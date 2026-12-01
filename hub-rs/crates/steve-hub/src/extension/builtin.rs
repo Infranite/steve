@@ -439,10 +439,19 @@ impl<T: ConnectionProvider> ConnectionProvider for LocalizedCalendar<T> {
     fn config_version(&self) -> u32 {
         self.inner.config_version()
     }
+    fn upstream_credential_info(
+        &self,
+        config: &serde_json::Value,
+    ) -> steve_modules::accounts::connections::UpstreamCredentialInfo {
+        self.inner.upstream_credential_info(config)
+    }
     async fn revoke(
         &self,
         cx: &steve_modules::accounts::connections::ConnCx,
-    ) -> Result<(), steve_modules::accounts::connections::ProviderError> {
+    ) -> Result<
+        steve_modules::accounts::connections::UpstreamRevoke,
+        steve_modules::accounts::connections::ProviderError,
+    > {
         self.inner.revoke(cx).await
     }
 }

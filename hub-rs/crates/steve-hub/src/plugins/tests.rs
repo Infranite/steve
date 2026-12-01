@@ -54,6 +54,15 @@ fn test_store(root: &Path) -> steve_store::Store {
     store
 }
 
+fn test_vault(root: &Path, store: &steve_store::Store) -> steve_modules::vault::Vault {
+    use steve_modules::vault::Vault;
+    use steve_modules::vault::keystore::FileKeyStore;
+    Vault::new(
+        store.clone(),
+        Arc::new(FileKeyStore::open(root.join("vault-keys")).unwrap()),
+    )
+}
+
 fn audit_entries(store: &steve_store::Store, ws: &str) -> Vec<steve_store::AuditEntry> {
     let mut entries = store.audit_page(ws, "u1", None, 200).unwrap().entries;
     entries.reverse();
@@ -64,7 +73,8 @@ fn audit_entries(store: &steve_store::Store, ws: &str) -> Vec<steve_store::Audit
 async fn a_new_installation_lists_the_official_library_without_reading_it() {
     let home = tempfile::tempdir().unwrap();
     let store = test_store(home.path());
-    let p = Plugins::new(home.path(), None, store.clone()).unwrap();
+    let vault = test_vault(home.path(), &store);
+    let p = Plugins::new(home.path(), None, store.clone(), vault.clone()).unwrap();
     let v = p.list(&who(), true).unwrap();
     let stores = v["stores"].as_array().unwrap();
     assert_eq!(stores.len(), 1, "{v}");
@@ -76,9 +86,15 @@ async fn a_new_installation_lists_the_official_library_without_reading_it() {
     // nothing was written: the list is still the default one
     assert!(!home.path().join("plugins").exists());
 
-    let none = Plugins::new(home.path(), Some("off".into()), store.clone()).unwrap();
+    let none = Plugins::new(
+        home.path(),
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+    )
+    .unwrap();
     assert!(none.stores().unwrap().is_empty());
-    let other = Plugins::new(home.path(), Some("someone/plugins".into()), store).unwrap();
+    let other = Plugins::new(home.path(), Some("someone/plugins".into()), store, vault).unwrap();
     assert_eq!(
         other.stores().unwrap()[0].address,
         "https://github.com/someone/plugins"
@@ -90,10 +106,12 @@ async fn a_library_is_added_installed_from_upgraded_and_removed() {
     let home = tempfile::tempdir().unwrap();
     let dir = library(home.path(), "0.1.0");
     let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
     let p = Plugins::new(
         &home.path().join("steve"),
         Some("off".into()),
         store.clone(),
+        vault.clone(),
     )
     .unwrap();
     let caller = who();
@@ -238,7 +256,7 @@ async fn a_library_is_added_installed_from_upgraded_and_removed() {
 
     // the owner emptied the list: the first library does not come back by itself
     assert!(
-        Plugins::new(&home.path().join("steve"), None, store)
+        Plugins::new(&home.path().join("steve"), None, store, vault)
             .unwrap()
             .stores()
             .unwrap()
@@ -248,25 +266,38 @@ async fn a_library_is_added_installed_from_upgraded_and_removed() {
 
 #[test]
 fn settings_are_the_ones_the_plugin_asks_for() {
-    let field = |key: &str, required: bool| Field {
+    let field = |key: &str, required: bool, secret: bool| Field {
         key: key.into(),
         label: index::Text::One(key.into()),
         hint: None,
-        secret: false,
+        secret,
         required,
     };
-    let fields = [field("address", true), field("note", false)];
+    let fields = [
+        field("address", true, false),
+        field("gateway_token", true, true),
+        field("note", false, false),
+    ];
     let values = |kv: &[(&str, &str)]| -> BTreeMap<String, String> {
         kv.iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
     };
-    let ok =
-        Plugins::check_values(&fields, values(&[("address", " wss://x "), ("note", "")])).unwrap();
-    assert_eq!(ok, values(&[("address", "wss://x")]));
+    let ok = Plugins::check_values(
+        &fields,
+        values(&[
+            ("address", " wss://x "),
+            ("gateway_token", " gw-secret "),
+            ("note", ""),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(ok.plain, values(&[("address", "wss://x")]));
+    assert_eq!(ok.secrets.len(), 1);
+    assert_eq!(ok.secrets["gateway_token"].as_str(), "gw-secret");
     for bad in [
         values(&[("note", "n")]),
-        values(&[("address", "a"), ("extra", "x")]),
+        values(&[("address", "a"), ("gateway_token", "s"), ("extra", "x")]),
     ] {
         assert!(matches!(
             Plugins::check_values(&fields, bad),
@@ -296,11 +327,13 @@ async fn a_theme_plugin_is_installed_for_the_web_client_and_never_runs() {
         theme("ocean", "ocean.tar.gz", &good), theme("broken", "bad.tar.gz", &bad)]});
     std::fs::write(dir.join(index::INDEX_FILE), index.to_string()).unwrap();
     let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
     let caller = who();
     let p = Plugins::new(
         &home.path().join("steve"),
         Some("off".into()),
         store.clone(),
+        vault,
     )
     .unwrap();
     p.add_store(&caller, dir.to_str().unwrap()).await.unwrap();
@@ -336,10 +369,13 @@ async fn a_theme_plugin_is_installed_for_the_web_client_and_never_runs() {
 #[test]
 fn plugins_normalizes_relative_steve_home_to_an_absolute_path() {
     let dir = tempfile::tempdir().unwrap();
+    let store = test_store(dir.path());
+    let vault = test_vault(dir.path(), &store);
     let p = Plugins::new(
         Path::new("relative-steve-home-for-test"),
         Some("off".into()),
-        test_store(dir.path()),
+        store,
+        vault,
     )
     .unwrap();
     assert!(p.0.dir.is_absolute(), "{}", p.0.dir.display());
@@ -369,11 +405,13 @@ fn test_modules(store: steve_store::Store) -> Modules {
 async fn reconcile_audits_disconnected_and_orphan_plugin_instances() {
     let home = tempfile::tempdir().unwrap();
     let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
     let modules = test_modules(store.clone());
     let p = Plugins::new(
         &home.path().join("steve"),
         Some("off".into()),
         store.clone(),
+        vault,
     )
     .unwrap();
 
@@ -384,6 +422,8 @@ async fn reconcile_audits_disconnected_and_orphan_plugin_instances() {
         ws: "default".into(),
         me: "u1".into(),
         port: 1,
+        config: BTreeMap::new(),
+        secret_item: None,
         connection: Some("conn_gone".into()),
         created: now(),
     };
@@ -394,6 +434,8 @@ async fn reconcile_audits_disconnected_and_orphan_plugin_instances() {
         ws: "default".into(),
         me: "u1".into(),
         port: 2,
+        config: BTreeMap::new(),
+        secret_item: None,
         connection: None,
         created: 0,
     };
@@ -440,7 +482,7 @@ async fn http_routes_record_audit_entries_for_owner_and_refuse_non_owner() {
     );
     let conns = Connections::builder(
         modules.clone(),
-        vault,
+        vault.clone(),
         ConnectionsConfig::new(Vec::new(), true, |_| None),
     )
     .build();
@@ -448,6 +490,7 @@ async fn http_routes_record_audit_entries_for_owner_and_refuse_non_owner() {
         &home.path().join("steve"),
         Some("off".into()),
         store.clone(),
+        vault,
     )
     .unwrap();
     let app = api::routes(p, conns).with_state(modules);
@@ -606,10 +649,12 @@ async fn reinstall_same_version_and_replaced_instance_record_typed_audit_entries
     let home = tempfile::tempdir().unwrap();
     let dir = library(home.path(), "0.1.0");
     let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
     let p = Plugins::new(
         &home.path().join("steve"),
         Some("off".into()),
         store.clone(),
+        vault,
     )
     .unwrap();
     let caller = who();
@@ -628,6 +673,8 @@ async fn reinstall_same_version_and_replaced_instance_record_typed_audit_entries
         ws: caller.ws.clone(),
         me: caller.me.clone(),
         port: 1,
+        config: BTreeMap::new(),
+        secret_item: None,
         connection: Some("conn_same".into()),
         created: now(),
     };
@@ -638,6 +685,8 @@ async fn reinstall_same_version_and_replaced_instance_record_typed_audit_entries
         ws: caller.ws.clone(),
         me: caller.me.clone(),
         port: 2,
+        config: BTreeMap::new(),
+        secret_item: None,
         connection: None,
         created: now(),
     };
@@ -713,16 +762,31 @@ async fn spec_on_crash_alert_persists_instance_crash_audit_entry_in_sqlite() {
     std::fs::write(dir.join(index::INDEX_FILE), index.to_string()).unwrap();
 
     let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = who();
+    vault.init(&caller.ws, &caller.me).unwrap();
     let p = Plugins::new(
         &home.path().join("steve"),
         Some("off".into()),
         store.clone(),
+        vault.clone(),
     )
     .unwrap();
-    let caller = who();
     p.add_store(&caller, dir.to_str().unwrap()).await.unwrap();
     p.install(&caller, "crashlib", "crasher").await.unwrap();
 
+    let secret_item = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:crasher",
+            None,
+            vec![(
+                VAULT_HUB_TOKEN_KEY.to_string(),
+                Zeroizing::new("crash-tok".to_string()),
+            )],
+        )
+        .unwrap();
     let inst = Instance {
         id: "inst_crash_1".into(),
         store: "crashlib".into(),
@@ -730,6 +794,8 @@ async fn spec_on_crash_alert_persists_instance_crash_audit_entry_in_sqlite() {
         ws: caller.ws.clone(),
         me: caller.me.clone(),
         port: 1,
+        config: BTreeMap::new(),
+        secret_item: Some(secret_item),
         connection: Some("conn_crash_1".into()),
         created: now(),
     };
@@ -778,5 +844,206 @@ async fn spec_on_crash_alert_persists_instance_crash_audit_entry_in_sqlite() {
         "{:?}",
         crash.detail
     );
+    p.stop_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
+    fn contains_bytes_under(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+        let mut hits = Vec::new();
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return hits;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                hits.extend(contains_bytes_under(&path, needle));
+            } else if let Ok(data) = std::fs::read(&path)
+                && data.windows(needle.len()).any(|w| w == needle)
+            {
+                hits.push(path);
+            }
+        }
+        hits
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let capture = tempfile::tempdir().unwrap();
+    let steve_home = home.path().join("steve");
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = who();
+    vault.init(&caller.ws, &caller.me).unwrap();
+
+    // Build a directory library whose plugin script copies /dev/fd/3 and /dev/fd/4 into an
+    // external capture directory (outside STEVE_HOME/plugins/instances) so scanning instances/
+    // verifies zero plaintext secrets exist anywhere under instances/.
+    let lib = home.path().join("lib");
+    std::fs::create_dir_all(lib.join("dist")).unwrap();
+    let cap_cfg = capture.path().join("seen_config.json");
+    let cap_tok = capture.path().join("seen_token.txt");
+    let script = format!(
+        "#!/bin/sh\ncat \"$STEVE_PLUGIN_CONFIG\" > \"{}\"\ncat \"$STEVE_PLUGIN_TOKEN_FILE\" > \"{}\"\nexec cat >/dev/null\n",
+        cap_cfg.display(),
+        cap_tok.display(),
+    );
+    let sha = install::tests::archive(
+        &lib.join("dist/secret-check.tar.gz"),
+        &[("bin/check", 0o755, script.as_bytes())],
+    );
+    let mut artifacts = serde_json::Map::new();
+    artifacts.insert(
+        env!("STEVE_BUILD_TARGET").into(),
+        json!({"url": "dist/secret-check.tar.gz", "sha256": sha}),
+    );
+    let index = json!({
+        "store": 1,
+        "name": "Secret Check",
+        "plugins": [{
+            "id": "secret-check",
+            "name": "Secret Check",
+            "summary": "Verifies in-memory secret pipe injection",
+            "kind": "channel",
+            "version": "0.1.0",
+            "contract": 1,
+            "entry": "bin/check",
+            "config": [
+                {"key": "address", "label": "Address"},
+                {"key": "gateway_token", "label": "Gateway Token", "secret": true}
+            ],
+            "artifacts": artifacts,
+        }]
+    });
+    std::fs::write(lib.join(index::INDEX_FILE), index.to_string()).unwrap();
+
+    let p = Plugins::new(
+        &steve_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+    )
+    .unwrap();
+    p.add_store(&caller, lib.to_str().unwrap()).await.unwrap();
+    p.install(&caller, "lib", "secret-check").await.unwrap();
+
+    let gateway_secret = "gw-secret-value-999";
+    let hub_token = "hub-loopback-token-xyz";
+    let secret_item = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:secret-check",
+            None,
+            vec![
+                (
+                    VAULT_HUB_TOKEN_KEY.to_string(),
+                    Zeroizing::new(hub_token.to_string()),
+                ),
+                (
+                    "gateway_token".to_string(),
+                    Zeroizing::new(gateway_secret.to_string()),
+                ),
+            ],
+        )
+        .unwrap();
+
+    let inst = Instance {
+        id: "inst_vault_1".into(),
+        store: "lib".into(),
+        plugin: "secret-check".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 1,
+        config: BTreeMap::from([("address".into(), "wss://gw.example".into())]),
+        secret_item: Some(secret_item.clone()),
+        connection: Some("conn_vault_1".into()),
+        created: now(),
+    };
+    let inst_dir = p.instance_dir(&inst.id);
+    write_json(&inst_dir.join("instance.json"), &inst).unwrap();
+
+    p.0.runner.ensure(p.spec(&inst));
+    for _ in 0..100 {
+        if std::fs::read_to_string(&cap_cfg).is_ok_and(|s| s.contains(gateway_secret))
+            && std::fs::read_to_string(&cap_tok).is_ok_and(|s| s == hub_token)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let seen_cfg: Value =
+        serde_json::from_slice(&std::fs::read(&cap_cfg).expect("child config")).unwrap();
+    assert_eq!(
+        seen_cfg,
+        json!({"address": "wss://gw.example", "gateway_token": gateway_secret})
+    );
+    assert_eq!(std::fs::read_to_string(&cap_tok).unwrap(), hub_token);
+
+    // Zero plaintext secret hits anywhere under $STEVE_HOME/plugins/instances
+    let instances_root = steve_home.join("plugins/instances");
+    assert!(!inst_dir.join("config.json").exists());
+    assert!(!inst_dir.join("token").exists());
+    assert!(
+        contains_bytes_under(&instances_root, gateway_secret.as_bytes()).is_empty(),
+        "gateway_token plaintext leaked under instances/"
+    );
+    assert!(
+        contains_bytes_under(&instances_root, hub_token.as_bytes()).is_empty(),
+        "hub loopback token plaintext leaked under instances/"
+    );
+
+    // Atomic disconnect hook destroys the Vault secret item in the disconnect transaction
+    let hook = p.usage_hook();
+    store
+        .write(|tx| hook.on_disconnect(tx, &caller.ws, "conn_vault_1"))
+        .unwrap();
+    assert!(
+        vault
+            .with_credential(&caller.ws, &secret_item, "test", "verify", |_| ())
+            .is_err(),
+        "vault secret item must be destroyed on disconnect"
+    );
+    assert!(
+        p.prepare_secrets(&inst).is_err(),
+        "prepare_secrets must fail after vault item destruction"
+    );
+
+    // Also verify drop_instance destroys Vault secrets for orphan / failed-connect instances
+    let orphan_item = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:secret-check",
+            None,
+            vec![(
+                VAULT_HUB_TOKEN_KEY.to_string(),
+                Zeroizing::new("orphan-tok".to_string()),
+            )],
+        )
+        .unwrap();
+    let orphan = Instance {
+        id: "inst_vault_orphan".into(),
+        store: "lib".into(),
+        plugin: "secret-check".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 2,
+        config: BTreeMap::new(),
+        secret_item: Some(orphan_item.clone()),
+        connection: None,
+        created: 0,
+    };
+    write_json(&p.instance_dir(&orphan.id).join("instance.json"), &orphan).unwrap();
+    p.drop_instance(&orphan.id).await;
+    assert!(!p.instance_dir(&orphan.id).exists());
+    assert!(
+        vault
+            .with_credential(&caller.ws, &orphan_item, "test", "verify", |_| ())
+            .is_err(),
+        "drop_instance must destroy vault secret item"
+    );
+
     p.stop_all().await;
 }
