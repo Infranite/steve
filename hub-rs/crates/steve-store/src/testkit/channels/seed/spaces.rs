@@ -529,3 +529,18 @@ pub fn clear_drop_space_settings_on_touch(store: &Store) -> Result<()> {
         Ok(())
     })
 }
+
+pub fn set_space_member_count_and_external(
+    store: &Store,
+    space: &str,
+    member_count: i64,
+    has_external: bool,
+) -> Result<()> {
+    project_write(store, |c| {
+        c.execute(
+            "UPDATE spaces SET member_count = ?2, has_external = ?3 WHERE id = ?1",
+            params![space, member_count, has_external as i64],
+        )?;
+        Ok(())
+    })
+}

@@ -389,13 +389,10 @@ pub fn owner_only(
     space: &spaces::SpaceRow,
     conn: &str,
 ) -> ChannelResult<bool> {
-    if space.has_external {
-        return Ok(false);
-    }
     let (account, _) = crate::bindings::connection_account(r, ws, conn)?;
     let owner = crate::compose::owner_user(r, ws, conn)?;
-    let a = crate::disclosure::space_audience(r, space, &account, &owner)?;
-    Ok(!a.external && a.scopes.iter().any(|s| s == "private"))
+    let eval = crate::disclosure::evaluate_space_audience(r, space, &account, &owner)?;
+    Ok(eval.scope == crate::disclosure::AudienceScope::Private)
 }
 
 /// One turn posted into a conversation and routed like web chat.

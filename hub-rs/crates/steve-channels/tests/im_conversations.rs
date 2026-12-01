@@ -1216,14 +1216,13 @@ async fn your_private_chat_with_the_bot_is_owner_only() {
     assert!(turns[1].1.owner_only, "still only you");
 }
 
-/// A group whose member list could not be read looks like "the bot and you": it is still not your private
-/// chat (only a one-to-one chat is).
+/// A group whose member list/count could not be read (or is incomplete) fails closed even if only
+/// the owner is recorded so far: never `owner_only`, with an explicit incomplete reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_group_with_only_you_recorded_is_not_owner_only() {
     let h = setup(true).await;
     let t = h.thread.clone().unwrap();
-    h.fake
-        .space("G_ME", "新群", SpaceKind::Group, false, &[("upx", "我")]);
+    // Do not register G_ME in FakeChannel so space_info/members cannot be read (member_count stays 0).
     activate_bot_group(&h, "G_ME", "新群", false);
     push(
         &h,
@@ -1233,7 +1232,68 @@ async fn a_group_with_only_you_recorded_is_not_owner_only() {
     .await;
     let turns = t.turns.lock().unwrap().clone();
     assert_eq!(turns.len(), 1, "{turns:?}");
-    assert!(!turns[0].1.owner_only);
+    assert!(
+        !turns[0].1.owner_only,
+        "unknown member_count must fail closed"
+    );
+    let space_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_ME")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let eval_unknown =
+        h.ch.store()
+            .read(|r| -> steve_channels::ChannelResult<_> {
+                let space = steve_store::channel_spaces::rows::get(r, &space_id)?.expect("space");
+                let (bot, _) = steve_channels::bindings::connection_account(r, WS, &h.bot)?;
+                Ok(steve_channels::disclosure::evaluate_space_audience(
+                    r, &space, &bot, ME,
+                )?)
+            })
+            .unwrap();
+    assert_eq!(
+        eval_unknown.scope,
+        steve_channels::disclosure::AudienceScope::SpaceOnly
+    );
+    assert_eq!(
+        eval_unknown.reason,
+        steve_channels::disclosure::AudienceReason::MemberCountUnknown
+    );
+    assert!(!eval_unknown.complete);
+
+    // Provider reports 3 people but only the owner is recorded: still fails closed.
+    seed::spaces::set_space_member_count_and_external(h.env.store(), &space_id, 3, false).unwrap();
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_ME", "g2", "upx", "再看下", true, false),
+    )
+    .await;
+    let turns = t.turns.lock().unwrap().clone();
+    assert_eq!(turns.len(), 2, "{turns:?}");
+    assert!(
+        !turns[1].1.owner_only,
+        "incomplete member list must fail closed"
+    );
+    let eval_incomplete =
+        h.ch.store()
+            .read(|r| -> steve_channels::ChannelResult<_> {
+                let space = steve_store::channel_spaces::rows::get(r, &space_id)?.expect("space");
+                let (bot, _) = steve_channels::bindings::connection_account(r, WS, &h.bot)?;
+                Ok(steve_channels::disclosure::evaluate_space_audience(
+                    r, &space, &bot, ME,
+                )?)
+            })
+            .unwrap();
+    assert_eq!(
+        eval_incomplete.scope,
+        steve_channels::disclosure::AudienceScope::SpaceOnly
+    );
+    assert_eq!(
+        eval_incomplete.reason,
+        steve_channels::disclosure::AudienceReason::MembersIncomplete
+    );
+    assert!(!eval_incomplete.complete);
 }
 
 /// "收到" goes on in the background: a slow reaction API never keeps the message from reaching the
@@ -5348,4 +5408,277 @@ async fn direct_draft_and_disclosure_lifecycle_steps_stay_in_sync() {
     let d_empty = disc_of(&find_conv_msg(&h_rw, &in_rw2.space_id, &out_rw2));
     assert_eq!(d_empty["status"], "failed", "{d_empty}");
     assert_eq!(d_empty["result"]["delivery"], "discarded", "{d_empty}");
+}
+
+/// Verified 1-person owner-only group on `Mode::Own`:
+/// 1. `evaluate_space_audience` keeps the human sender in `parties`, grants `private` + `owner_only`,
+///    skips the check model on owner-visible facts, and renders `<disclosure level="private"/>`.
+/// 2. Owner trigger word on `Mode::Own` switches to Steve's assistant voice (no `self_layer`, no
+///    owner-impersonation `voice` rules), while someone else's trigger keeps `self_layer`.
+/// 3. Incomplete membership (`member_count = 0`), `has_external`, foreign bot, unverified Own DM,
+///    and non-owner 1-person group all fail closed with deterministic reasons.
+#[tokio::test(flavor = "multi_thread")]
+async fn verified_owner_only_group_and_owner_trigger_assistant_voice() {
+    use steve_channels::compose::{self, H_STYLE, H_WRITE};
+    use steve_channels::disclosure::{self, AudienceReason, AudienceScope};
+    use steve_modules::outbound::{CheckCx, KnowledgeUse, OutboundCheck, Verdict};
+
+    let h = setup(true).await;
+    h.fake.space(
+        "G_SOLO",
+        "个人备忘群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    set_trigger(
+        &h,
+        json!({"on": true, "words": ["/ai"], "where": ["*"], "who": ["*"], "reply": "thread", "mark": true}),
+    );
+    let t = h.thread.clone().unwrap();
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_SOLO", "solo1", "upx", "/ai 你知道我是谁吗", false, false),
+    )
+    .await;
+
+    let (turn, tt) = t.turns.lock().unwrap().last().unwrap().clone();
+    assert!(tt.owner_only, "verified 1-person owner group is owner_only");
+    assert!(tt.research, "owner_only group allows research");
+
+    let space_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_SOLO")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let owner_party =
+        inspect::messages::message_sender_party_id_by_external(h.env.store(), "solo1")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+    let eval_solo = |h: &H| {
+        h.ch.store()
+            .read(|r| -> steve_channels::ChannelResult<_> {
+                let space = steve_store::channel_spaces::rows::get(r, &space_id)?.expect("space");
+                let (me_acc, _) = steve_channels::bindings::connection_account(r, WS, &h.me)?;
+                Ok(disclosure::evaluate_space_audience(r, &space, &me_acc, ME)?)
+            })
+            .unwrap()
+    };
+
+    let ev = eval_solo(&h);
+    assert_eq!(ev.scope, AudienceScope::Private);
+    assert_eq!(ev.reason, AudienceReason::OwnerOnly);
+    assert!(ev.complete);
+    assert_eq!(ev.recorded_people, 1);
+    assert_eq!(ev.expected_people, 1);
+    assert!(
+        ev.audience.parties.contains(&owner_party),
+        "human sender must not be subtracted from audience parties: {:?}",
+        ev.audience.parties
+    );
+    assert!(ev.audience.scopes.iter().any(|s| s == "workspace"));
+    assert!(ev.audience.scopes.iter().any(|s| s == "private"));
+    assert!(
+        ev.audience.description.contains("1 位成员")
+            && ev.audience.description.contains("仅主人本人"),
+        "{}",
+        ev.audience.description
+    );
+
+    // Identity block reports private disclosure.
+    let research_ctx = research_of(&h, &turn);
+    let block = block_of(&research_ctx);
+    assert!(block.contains("<disclosure level=\"private\"/>"), "{block}");
+
+    // Composer prompt for owner's trigger word uses assistant voice, NOT self_layer or owner-voice rules.
+    let owner_name = h
+        .env
+        .store()
+        .read::<_, steve_store::StoreError>(|r| Ok(steve_channels::personas::owner_name(r, WS)))
+        .unwrap()
+        .unwrap();
+    let p = composed_prompt(&h, &turn).await;
+    assert!(
+        p.contains(&compose::assistant_trigger_layer(&owner_name)),
+        "expected assistant trigger layer in prompt: {p}"
+    );
+    assert!(
+        !p.contains(&compose::self_layer(&owner_name)),
+        "owner trigger must not use self_layer: {p}"
+    );
+    assert!(
+        !p.contains(H_WRITE) && !p.contains(H_STYLE),
+        "owner trigger must not inject owner-impersonation voice rules: {p}"
+    );
+
+    // Private audience skips the disclosure check model (never falsely flags owner's own name).
+    let disclosure_check = Disclosure::new();
+    disclosure_check.bind(h.env.store().clone(), h.env.gateway.clone());
+    h.env.gateway.prompts.lock().unwrap().clear();
+    h.env.gateway.script(
+        CHECK_HEAD,
+        r#"{"verdict": "leak", "spans": [{"text": "主人", "reason": "内部细节", "basis": "internal_detail"}]}"#,
+    );
+    let check_res = disclosure_check
+        .check(
+            &CheckCx {
+                ws: WS.into(),
+                actor: "me".into(),
+                ..Default::default()
+            },
+            &ev.audience,
+            &format!("你是{owner_name}，这个账号就是你的。"),
+            &[KnowledgeUse {
+                source_type: "memory".into(),
+                source_id: "m_owner".into(),
+                source_label: "个人上下文".into(),
+                level: steve_store::base::Level::Reasoning,
+                visibility: "private".into(),
+                text: format!("主人叫{owner_name}"),
+                seq: None,
+            }],
+        )
+        .await;
+    assert_eq!(check_res.verdict, Verdict::Pass, "{check_res:?}");
+    assert!(
+        h.env
+            .gateway
+            .prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|pr| !pr.starts_with(CHECK_HEAD)),
+        "owner-only group must bypass check model"
+    );
+
+    // Someone else's trigger word on owner's account still uses self_layer (not assistant_trigger_layer).
+    h.env.gateway.script(
+        "你是一道隐私关卡",
+        r#"{"verdict": "safe", "why": "工作问题"}"#,
+    );
+    push(
+        &h,
+        &h.me.clone(),
+        msg(
+            "C_OPS",
+            "other_trig",
+            "ulilei",
+            "/ai 查下进度",
+            false,
+            false,
+        ),
+    )
+    .await;
+    let (other_turn, _) = t.turns.lock().unwrap().last().unwrap().clone();
+    let other_prompt = composed_prompt(&h, &other_turn).await;
+    assert!(
+        !other_prompt.contains("你是 Steve，"),
+        "non-owner trigger must not switch to owner-assistant layer: {other_prompt}"
+    );
+
+    // Fail-closed: unknown member_count -> SpaceOnly + MemberCountUnknown, and <steve_im_context> -> public.
+    seed::spaces::set_space_member_count_and_external(h.env.store(), &space_id, 0, false).unwrap();
+    let ev_unknown = eval_solo(&h);
+    assert_eq!(ev_unknown.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_unknown.reason, AudienceReason::MemberCountUnknown);
+    assert!(!ev_unknown.complete);
+    assert!(
+        ev_unknown.audience.description.contains("成员人数未知")
+            && !ev_unknown.audience.description.contains("都是本公司的人"),
+        "{}",
+        ev_unknown.audience.description
+    );
+    let block_unknown = block_of(&research_of(&h, &turn));
+    assert!(
+        block_unknown.contains("<disclosure level=\"public\"/>"),
+        "incomplete membership must fail closed in im_context: {block_unknown}"
+    );
+
+    // Fail-closed: has_external = true even when member_count = 1.
+    seed::spaces::set_space_member_count_and_external(h.env.store(), &space_id, 1, true).unwrap();
+    let ev_ext = eval_solo(&h);
+    assert_eq!(ev_ext.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_ext.reason, AudienceReason::HasExternal);
+
+    // Fail-closed: foreign bot present even when member_count = 1 and has_external = false.
+    seed::spaces::set_space_member_count_and_external(h.env.store(), &space_id, 1, false).unwrap();
+    let mut foreign_bot_msg = msg("G_SOLO", "bot1", "uforeignbot", "告警通知", false, false);
+    foreign_bot_msg.sender.is_bot = true;
+    push(&h, &h.me.clone(), foreign_bot_msg).await;
+    let ev_bot = eval_solo(&h);
+    assert_eq!(ev_bot.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_bot.reason, AudienceReason::ForeignBotPresent);
+
+    // Fail-closed: Mode::Own DM with member_count = 0 and only owner recorded must NOT be private
+    // (cannot distinguish self-DM from an unpopulated 2-person DM); setting member_count = 1 unlocks private.
+    h.fake.space("D_SELF_CHECK", "", SpaceKind::Dm, false, &[]);
+    push(
+        &h,
+        &h.me.clone(),
+        msg("D_SELF_CHECK", "ds1", "upx", "/ai 测试自聊", false, false),
+    )
+    .await;
+    let self_dm_id = inspect::spaces::space_id_by_external_value(h.env.store(), "D_SELF_CHECK")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let eval_self_dm = |h: &H| {
+        h.ch.store()
+            .read(|r| -> steve_channels::ChannelResult<_> {
+                let space = steve_store::channel_spaces::rows::get(r, &self_dm_id)?.expect("space");
+                let (me_acc, _) = steve_channels::bindings::connection_account(r, WS, &h.me)?;
+                Ok(disclosure::evaluate_space_audience(r, &space, &me_acc, ME)?)
+            })
+            .unwrap()
+    };
+    let ev_dm_unverified = eval_self_dm(&h);
+    assert_eq!(ev_dm_unverified.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_dm_unverified.reason, AudienceReason::MemberCountUnknown);
+    seed::spaces::set_space_member_count_and_external(h.env.store(), &self_dm_id, 1, false)
+        .unwrap();
+    let ev_dm_verified = eval_self_dm(&h);
+    assert_eq!(ev_dm_verified.scope, AudienceScope::Private);
+    assert_eq!(ev_dm_verified.reason, AudienceReason::OwnerOnly);
+
+    // Non-owner workspace member in a verified 1-person group gets Workspace, NEVER Private.
+    seed::people::seed_user_u_li(h.env.store(), WS).unwrap();
+    seed::people::seed_workspace_member(h.env.store(), WS).unwrap();
+    h.fake.space(
+        "G_COL",
+        "同事单人群",
+        SpaceKind::Group,
+        false,
+        &[("uli", "李雷")],
+    );
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_COL", "i1", "uli", "你好", true, false),
+    )
+    .await;
+    seed::people::set_party_user_id_u_li_for_an_incomplete_member_list_widens_no(h.env.store())
+        .unwrap();
+    let col_space_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_COL")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ev_col = h
+        .ch
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<_> {
+            let space = steve_store::channel_spaces::rows::get(r, &col_space_id)?.expect("space");
+            let (bot_acc, _) = steve_channels::bindings::connection_account(r, WS, &h.bot)?;
+            Ok(disclosure::evaluate_space_audience(
+                r, &space, &bot_acc, "u_li",
+            )?)
+        })
+        .unwrap();
+    assert_eq!(ev_col.scope, AudienceScope::Workspace);
+    assert_eq!(ev_col.reason, AudienceReason::WorkspaceComplete);
+    assert!(!ev_col.audience.scopes.iter().any(|s| s == "private"));
 }

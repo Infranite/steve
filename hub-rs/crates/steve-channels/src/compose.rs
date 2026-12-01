@@ -500,10 +500,34 @@ pub fn persona_layer(p: &PersonaRow, owner: &str) -> String {
     lines.join("\n")
 }
 
-/// Layer 3 on your own account.
+/// Layer 3 on your own account when drafting as the owner.
 pub fn self_layer(owner: &str) -> String {
     format!(
         "你替{owner}本人起草，用{owner}的口吻写，“我”就是{owner}。不要提到 Steve，也不要说自己是 AI。"
+    )
+}
+
+/// Layer 3 when the owner invokes Steve via a trigger word on their own account:
+/// answer directly as Steve's AI assistant instead of role-playing as the owner.
+pub fn assistant_trigger_layer(owner: &str) -> String {
+    format!(
+        "你是 Steve，{owner}的 AI 助手。这次是{owner}用触发词直接叫你回答，请以助手口吻直接回应（不要假装成{owner}本人说话）。回复虽经由{owner}的账号发出，但系统会按设置处理标记；正文直接给答案，不要自行加前缀或署名，也仍需遵守本聊天的可见范围与披露规则。"
+    )
+}
+
+/// Whether `plan` is a trigger-word invocation sent by the owner on their own account.
+fn is_owner_trigger(r: &mut impl steve_store::Read, plan: &Plan) -> ChannelResult<bool> {
+    if plan.mode != Mode::Own || plan.trigger.is_none() {
+        return Ok(false);
+    }
+    Ok(
+        crate::conversations::sender_is_owner(r, &plan.ws, plan.sender_party_id.as_deref())?
+            || crate::arbiter::from_you(
+                r,
+                &plan.ws,
+                plan.sender_account_id.as_deref(),
+                plan.sender_party_id.as_deref(),
+            )?,
     )
 }
 
@@ -586,13 +610,14 @@ fn gather_from_snapshot(
         None
     };
     let viewer = viewer(r, ws, &plan.connection_id)?;
+    let owner_trigger = is_owner_trigger(r, plan)?;
 
     // 2–3: the persona and the Bot behind it
     let GatheredIdentity {
         persona: persona_text,
         bot,
         model,
-    } = gather_identity(r, plan, opts, &space, &set, &owner)?;
+    } = gather_identity(r, plan, opts, &space, &set, &owner, owner_trigger)?;
 
     // 4–5
     let account_duty = spaces::channel_settings(r, ws, &plan.connection_id)?
@@ -638,9 +663,11 @@ fn gather_from_snapshot(
         Vec::new()
     };
 
-    // 3, on your own account: your messages and habits in this situation, your verdicts on drafts
+    // 3, on your own account: your messages and habits in this situation, your verdicts on drafts.
+    // Omitted when the owner triggers Steve directly: Steve replies as an assistant, not mimicking
+    // the owner's personal voice or injecting the owner-impersonation writing rules.
     let voice = match plan.mode {
-        Mode::Own => Some(crate::voice::gather(
+        Mode::Own if !owner_trigger => Some(crate::voice::gather(
             r,
             ws,
             &plan.connection_id,
@@ -649,7 +676,7 @@ fn gather_from_snapshot(
             crate::voice::Situation::of(space.kind == "dm", talk.why),
             talk.at,
         )?),
-        Mode::Bot => None,
+        _ => None,
     };
 
     // 7: retrieval as the owner, the sender and the space as anchors
@@ -731,11 +758,13 @@ fn gather_identity(
     space: &SpaceRow,
     set: &spaces::SpaceSettings,
     owner: &str,
+    owner_trigger: bool,
 ) -> ChannelResult<GatheredIdentity> {
     let ws = &plan.ws;
     let defaults_bot = set.item_defaults["bot_id"].as_str().map(String::from);
     let (persona_text, persona_bot) = match plan.mode {
-        Mode::Own => (self_layer(&owner), None),
+        Mode::Own if owner_trigger => (assistant_trigger_layer(owner), None),
+        Mode::Own => (self_layer(owner), None),
         Mode::Bot => {
             let p = match &opts.persona_id {
                 Some(id) => Some(

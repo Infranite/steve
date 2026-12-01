@@ -194,30 +194,8 @@ pub struct AudienceMember {
     pub name: String,
 }
 
-pub fn audience(r: &mut impl Read, space: &str, sender: &str) -> Result<Vec<AudienceMember>> {
-    audience_rows(r, space, Some(sender))
-}
-
+/// All non-bot members recorded in `space` (including the sending account if it is a human account).
 pub fn people(r: &mut impl Read, space: &str) -> Result<Vec<AudienceMember>> {
-    audience_rows(r, space, None)
-}
-
-pub fn recorded_party(r: &mut impl Read, space: &str, party: &str) -> Result<bool> {
-    Ok(r.one(
-        member_accounts(space)
-            .column(("a", "id"))
-            .and_where(Expr::col(("a", "party_id")).eq(party))
-            .limit(1),
-        |_| Ok(()),
-    )?
-    .is_some())
-}
-
-fn audience_rows(
-    r: &mut impl Read,
-    space: &str,
-    sender_account: Option<&str>,
-) -> Result<Vec<AudienceMember>> {
     let mut query = Query::select();
     query
         .columns([("m", "account_id"), ("a", "party_id"), ("p", "user_id")])
@@ -240,11 +218,8 @@ fn audience_rows(
             Expr::col(("p", "id")).equals(("a", "party_id")),
         )
         .and_where(Expr::col(("m", "space_id")).eq(space))
+        .and_where(Expr::col(("a", "kind")).is_not_in(["app_bot", "bot"]))
         .order_by(("m", "joined"), Order::Asc);
-    match sender_account {
-        Some(sender) => query.and_where(Expr::col(("m", "account_id")).ne(sender)),
-        None => query.and_where(Expr::col(("a", "kind")).is_not_in(["app_bot", "bot"])),
-    };
     r.all(&query, |row| {
         Ok(AudienceMember {
             account: row.get(0)?,
@@ -255,20 +230,40 @@ fn audience_rows(
     })
 }
 
-pub fn people_count(r: &mut impl Read, space: &str) -> Result<i64> {
+/// Whether `space` records any bot account that is neither `sender_account` nor one of this
+/// workspace's own non-revoked connections (e.g. an external or third-party bot that reads the chat).
+pub fn has_foreign_bot(
+    r: &mut impl Read,
+    ws: &str,
+    space: &str,
+    sender_account: &str,
+) -> Result<bool> {
+    let own_conn = Query::select()
+        .expr(Expr::val(1i64))
+        .from_as("connections", "c")
+        .and_where(Expr::col(("c", "workspace_id")).eq(ws))
+        .and_where(Expr::col(("c", "account_id")).equals(("m", "account_id")))
+        .and_where(Expr::col(("c", "status")).ne("revoked"))
+        .take();
     Ok(r.one(
-        Query::select()
-            .expr(Func::count(Expr::col(("m", "account_id"))))
-            .from_as("space_members", "m")
-            .join_as(
-                JoinType::InnerJoin,
-                "accounts",
-                "a",
-                Expr::col(("a", "id")).equals(("m", "account_id")),
-            )
-            .and_where(Expr::col(("m", "space_id")).eq(space))
-            .and_where(Expr::col(("a", "kind")).is_not_in(["app_bot", "bot"])),
-        |row| row.get(0),
+        member_accounts(space)
+            .column(("a", "id"))
+            .and_where(Expr::col(("a", "kind")).is_in(["app_bot", "bot"]))
+            .and_where(Expr::col(("m", "account_id")).ne(sender_account))
+            .and_where(Expr::exists(own_conn).not())
+            .limit(1),
+        |_| Ok(()),
     )?
-    .unwrap_or_default())
+    .is_some())
+}
+
+pub fn recorded_party(r: &mut impl Read, space: &str, party: &str) -> Result<bool> {
+    Ok(r.one(
+        member_accounts(space)
+            .column(("a", "id"))
+            .and_where(Expr::col(("a", "party_id")).eq(party))
+            .limit(1),
+        |_| Ok(()),
+    )?
+    .is_some())
 }

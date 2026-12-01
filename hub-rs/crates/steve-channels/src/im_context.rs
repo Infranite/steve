@@ -176,8 +176,8 @@ pub enum Mark {
 impl Mark {
     fn text(self) -> &'static str {
         match self {
-            Self::Added => "发出时系统在开头加 [AI]；正文不写前缀、署名，不自称 AI 或真人。",
-            Self::Off => "按触发词设置，发出时不加 [AI]；正文不写前缀、署名，不自称 AI 或真人。",
+            Self::Added => "发出时系统在开头加 [AI]；正文不写前缀或署名。",
+            Self::Off => "按触发词设置，发出时不加 [AI]；正文不写前缀或署名。",
             Self::OwnerApproves => {
                 "回复先成为草稿，主人确认后以本人名义发出；正文不写前缀、署名，不自称 AI 或真人。"
             }
@@ -338,12 +338,14 @@ pub fn build(r: &mut impl steve_store::Read, plan: &Plan) -> ChannelResult<ImCon
         Mode::Own => crate::compose::own_name(r, ws, &plan.connection_id, &space.id)?,
         Mode::Bot => personas::owner_name_for_space(r, ws, &space.id)?,
     };
-    let owner_only = crate::conversations::owner_only(r, ws, &space, &plan.connection_id)?;
+    let owner_user = crate::compose::owner_user(r, ws, &plan.connection_id)?;
+    let eval = crate::disclosure::evaluate_space_audience(r, &space, &account_id, &owner_user)?;
+    let owner_only = eval.scope == crate::disclosure::AudienceScope::Private;
     let AudienceFacts {
         external,
         unknown,
         disclosure,
-    } = audience_facts(r, plan, &space, owner_only)?;
+    } = audience_facts(r, plan, &space, owner_only, eval.complete)?;
     let is_owner = crate::conversations::sender_is_owner(r, ws, plan.sender_party_id.as_deref())?;
     // what the message said, as stored (before notes were added for the composer)
     let stored = crate::inbound::stored(r, &plan.message_id).ok();
@@ -438,6 +440,7 @@ fn audience_facts(
     plan: &Plan,
     space: &spaces::SpaceRow,
     owner_only: bool,
+    membership_complete: bool,
 ) -> ChannelResult<AudienceFacts> {
     let ws = &plan.ws;
     let card = crate::conversation_card::build(
@@ -489,7 +492,7 @@ fn audience_facts(
         Disclosure::Public
     } else if owner_only {
         Disclosure::Private
-    } else if space.has_external || !external.is_empty() || unknown > 0 {
+    } else if !membership_complete || space.has_external || !external.is_empty() || unknown > 0 {
         Disclosure::Public
     } else {
         Disclosure::Internal
