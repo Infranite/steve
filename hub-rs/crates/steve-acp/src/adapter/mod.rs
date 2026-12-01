@@ -40,6 +40,15 @@ pub const SUBTASK_TEXT_MAX: usize = 1000;
 /// emitting an [`steve_node_api::AUTO_MODE_CLASSIFIER_UNAVAILABLE`] warning diagnostic.
 pub const CLASSIFIER_UNAVAILABLE_WARN_THRESHOLD: u32 = 3;
 
+/// Outcome reported when an ACP turn finishes, used by adapters to settle any remaining
+/// non-terminal subtasks whose harness did not emit an explicit per-child completion frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnEndOutcome {
+    Succeeded,
+    Cancelled,
+    Failed,
+}
+
 /// Result of handing a `session/update` payload to a [`HarnessAdapter`].
 #[derive(Debug)]
 pub enum AdapterOutcome {
@@ -99,6 +108,15 @@ pub trait HarnessAdapter: Send + Sync {
     /// the parent turn, when supported by this harness and subtask.
     fn cancel_subtask_request(&self, subtask: &SubtaskView) -> Option<(&'static str, Value)> {
         rfd_cancel_request(subtask)
+    }
+
+    /// Settle any remaining non-terminal subtasks when the parent attempt/turn ends.
+    fn settle_on_turn_end(
+        &self,
+        ctx: &mut AdapterContext<'_>,
+        outcome: TurnEndOutcome,
+    ) -> Vec<Fact> {
+        settle_remaining_subtasks(ctx, outcome)
     }
 
     /// Observe one raw trimmed stderr line emitted by the adapter process before generic stderr
@@ -241,6 +259,10 @@ impl SubtaskState {
         self.initial_tool_titles.get(raw_id).map(String::as_str)
     }
 
+    pub fn get(&self, key: &str) -> Option<&TrackedSubtask> {
+        self.subtasks.get(key)
+    }
+
     pub fn lookup_by_call_id(&self, id: &CallId) -> Option<&SubtaskView> {
         let key = self.by_call_id.get(id)?;
         self.subtasks.get(key).map(|t| &t.view)
@@ -257,6 +279,31 @@ impl SubtaskState {
 
     pub fn has_rfd_subagent(&self, child_sid: &str) -> bool {
         self.subtasks.contains_key(&format!("rfd:{child_sid}"))
+    }
+
+    /// Seed settled subtasks from earlier turns in the same live ACP session.
+    pub fn seed(&mut self, prev: &HashMap<String, SubtaskView>) {
+        for (key, view) in prev {
+            self.by_call_id.insert(view.id.clone(), key.clone());
+            if let Some(ext) = &view.external_id {
+                self.external_to_key.insert(ext.clone(), key.clone());
+            }
+            self.subtasks
+                .entry(key.clone())
+                .or_insert_with(|| TrackedSubtask {
+                    view: view.clone(),
+                    started_at: Instant::now(),
+                    emitted_usage: view.usage.is_some(),
+                });
+        }
+    }
+
+    /// Export tracked subtask snapshots so prior titles/durations persist across turns.
+    pub fn export(&self) -> HashMap<String, SubtaskView> {
+        self.subtasks
+            .iter()
+            .map(|(k, v)| (k.clone(), v.view.clone()))
+            .collect()
     }
 
     pub fn register_alias(&mut self, alias: impl Into<String>, key: &str) {
@@ -353,6 +400,41 @@ pub(crate) fn is_terminal(status: SubtaskStatus) -> bool {
     )
 }
 
+/// Transition every non-terminal tracked subtask in `ctx.state` to the terminal status implied by
+/// `outcome`, clearing cancellation eligibility and recording elapsed duration.
+pub(crate) fn settle_remaining_subtasks(
+    ctx: &mut AdapterContext<'_>,
+    outcome: TurnEndOutcome,
+) -> Vec<Fact> {
+    let terminal = match outcome {
+        TurnEndOutcome::Succeeded => SubtaskStatus::Done,
+        TurnEndOutcome::Cancelled => SubtaskStatus::Cancelled,
+        TurnEndOutcome::Failed => SubtaskStatus::Failed,
+    };
+    let mut keys: Vec<String> = ctx
+        .state
+        .subtasks
+        .iter()
+        .filter(|(_, tracked)| !is_terminal(tracked.view.status))
+        .map(|(k, _)| k.clone())
+        .collect();
+    keys.sort();
+    let mut facts = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(tracked) = ctx.state.subtasks.get_mut(&key) {
+            tracked.view.status = terminal;
+            tracked.view.can_cancel = false;
+            if tracked.view.duration_ms.is_none() {
+                tracked.view.duration_ms = Some(tracked.started_at.elapsed().as_millis() as u64);
+            }
+            facts.push(Fact::Event(EventBody::SubtaskChanged {
+                subtask: tracked.view.clone(),
+            }));
+        }
+    }
+    facts
+}
+
 /// Standard ACP RFD #1992 per-child `session/cancel` encoding.
 pub(crate) fn rfd_cancel_request(subtask: &SubtaskView) -> Option<(&'static str, Value)> {
     if !subtask.can_cancel || is_terminal(subtask.status) {
@@ -380,6 +462,7 @@ pub(crate) fn handle_rfd_subagent_update(
     let parent_subtask = parent_session_id
         .filter(|sid| ctx.is_child_session(Some(*sid)))
         .map(call_id);
+    let prev = ctx.state.get(&key).map(|t| t.view.clone());
     let view = ctx
         .state
         .upsert(&key, id, SubtaskOrigin::Subagent, "Subagent", |tracked| {
@@ -450,6 +533,12 @@ pub(crate) fn handle_rfd_subagent_update(
                 }
             }
         });
+    if prev
+        .as_ref()
+        .is_some_and(|p| is_terminal(p.status) && *p == view)
+    {
+        return None;
+    }
     tracing::debug!(
         subtask_id = %view.id,
         status = ?view.status,

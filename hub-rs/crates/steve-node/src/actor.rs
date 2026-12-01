@@ -377,6 +377,7 @@ struct Live {
     started: Option<u64>,
     cumulative_prompt_tokens: Option<(u64, u64, u64, u64, u64)>,
     cumulative_context_cost: f64,
+    known_subtasks: HashMap<String, SubtaskView>,
     pending_system_context: Option<String>,
     /// Last-resort group cleanup if the actor is dropped without going through `stop_process`.
     /// Disarmed once verified shutdown takes over so `Drop` never races `procs::stop`.
@@ -412,6 +413,7 @@ impl From<LiveNew> for Live {
             started: l.started,
             cumulative_prompt_tokens: l.cumulative_prompt_tokens,
             cumulative_context_cost: 0.0,
+            known_subtasks: HashMap::new(),
             pending_system_context: l.pending_system_context,
             kill_on_drop: true,
         }
@@ -1227,7 +1229,9 @@ impl Actor {
             .for_harness(&spec.run.choice.harness)
             .input_includes_cache(props.usage_input_includes_cache);
         if let Some(live) = self.live.as_ref().filter(|l| !l.conn.has_exited()) {
-            norm = norm.root_session(&live.acp_id);
+            norm = norm
+                .root_session(&live.acp_id)
+                .seed_subtasks(&live.known_subtasks);
         }
         if props.usage_prompt_cumulative {
             let baseline = self
@@ -2138,10 +2142,15 @@ impl Actor {
                 }
             }
         };
+        let turn_outcome = match completion.outcome {
+            Outcome::Succeeded => steve_acp::TurnEndOutcome::Succeeded,
+            Outcome::Cancelled | Outcome::Interrupted => steve_acp::TurnEndOutcome::Cancelled,
+            Outcome::Failed | Outcome::TimedOut => steve_acp::TurnEndOutcome::Failed,
+        };
         if let Some(run) = self.run.as_mut() {
             let closing = run
                 .norm
-                .finish()
+                .finish_with_outcome(turn_outcome)
                 .into_iter()
                 .filter_map(|f| match f {
                     Fact::Event(e) => Some(e),
@@ -2193,13 +2202,18 @@ impl Actor {
         let Some(completion) = run.ending.clone() else {
             return;
         };
+        let turn_outcome = match completion.outcome {
+            Outcome::Succeeded => steve_acp::TurnEndOutcome::Succeeded,
+            Outcome::Cancelled | Outcome::Interrupted => steve_acp::TurnEndOutcome::Cancelled,
+            Outcome::Failed | Outcome::TimedOut => steve_acp::TurnEndOutcome::Failed,
+        };
         let closing = run
             .closing
             .get_or_insert_with(|| {
                 let mut closing = run.images.drain_original();
                 closing.extend(
                     run.norm
-                        .finish()
+                        .finish_with_outcome(turn_outcome)
                         .into_iter()
                         .filter_map(|f| match f {
                             Fact::Event(e) => Some(e),
@@ -2268,6 +2282,11 @@ impl Actor {
         });
         match r {
             Ok(()) => {
+                if let Some(live) = self.live.as_mut()
+                    && let Some(run) = &self.run
+                {
+                    live.known_subtasks = run.norm.export_subtasks();
+                }
                 self.gate.0.store(0, Ordering::SeqCst);
                 self.inner.reset_output(&self.session);
                 self.run = None;

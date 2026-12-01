@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use steve_acp::adapter::{capabilities_for, for_harness};
+use steve_acp::adapter::{TurnEndOutcome, capabilities_for, for_harness};
 use steve_acp::adapters::ProbeStatus;
 use steve_acp::normalize::{Fact, Normalizer, call_id};
 use steve_node_api::{
@@ -622,6 +622,151 @@ fn antigravity_subagent_async_command_and_workflow() {
 }
 
 #[test]
+fn antigravity_sync_command_false_positive_and_turn_end_settlement() {
+    let mut norm = Normalizer::new("/tmp/repo", "t3b", meter())
+        .for_harness("antigravity")
+        .root_session("agy-2");
+
+    // 1. Synchronous command printing "background task taskId=false_positive" must NOT become a subtask.
+    let sync_start = norm.update_for_session(
+        Some("agy-2"),
+        &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-sync-echo",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "echo \"background task taskId=false_positive\"",
+            "status": "in_progress",
+            "rawInput": {
+                "CommandLine": "echo \"background task taskId=false_positive\"",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "Run synchronous echo command"
+            }
+        }),
+    );
+    let sync_done = norm.update_for_session(
+        Some("agy-2"),
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-sync-echo",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "echo \"background task taskId=false_positive\"",
+            "status": "completed",
+            "rawInput": {
+                "CommandLine": "echo \"background task taskId=false_positive\"",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "Run synchronous echo command"
+            },
+            "content": [{
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": "Created At: 2026-11-30T18:18:49+08:00\nCompleted At: 2026-11-30T18:18:52+08:00\nCommand exited with code 0.\n\nCommand output:\nbackground task taskId=false_positive\r\n"
+                }
+            }]
+        }),
+    );
+    assert!(
+        sync_start
+            .iter()
+            .chain(sync_done.iter())
+            .all(|f| !matches!(f, Fact::Event(EventBody::SubtaskChanged { .. }))),
+        "synchronous echo mentioning background task/taskId must emit zero subtasks"
+    );
+
+    // 2. WaitMsBeforeAsync <= 1000 that completes synchronously in one turn settles cleanly to Done.
+    let _ = norm.update_for_session(
+        Some("agy-2"),
+        &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-short-bg",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "sleep 2 && echo BG_DONE",
+            "status": "in_progress",
+            "rawInput": { "CommandLine": "sleep 2 && echo BG_DONE", "WaitMsBeforeAsync": 500 }
+        }),
+    );
+    let short_done = norm.update_for_session(
+        Some("agy-2"),
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-short-bg",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "sleep 2 && echo BG_DONE",
+            "status": "completed",
+            "rawInput": { "CommandLine": "sleep 2 && echo BG_DONE", "WaitMsBeforeAsync": 500 },
+            "content": [{
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": "Command exited with code 0.\n\nCommand output:\nBG_DONE\r\n"
+                }
+            }]
+        }),
+    );
+    assert!(short_done.iter().any(|f| matches!(
+        f,
+        Fact::Event(EventBody::SubtaskChanged { subtask }) if subtask.status == SubtaskStatus::Done
+    )));
+
+    // 3. manage_task("status") with omitted rawOutput creates zero phantom subtasks.
+    let manage_empty = norm.update_for_session(
+        Some("agy-2"),
+        &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-manage-empty",
+            "name": "manage_task",
+            "kind": "other",
+            "title": "Run manage_task",
+            "status": "completed",
+            "rawInput": { "Action": "status", "TaskId": "conv/task-untracked" }
+        }),
+    );
+    assert!(
+        manage_empty
+            .iter()
+            .all(|f| !matches!(f, Fact::Event(EventBody::SubtaskChanged { .. }))),
+        "empty manage_task status output must not create phantom Running subtasks"
+    );
+
+    // 4. Async invoke_subagent without explicit ACP completion settles cleanly on TurnEndOutcome.
+    for (outcome, expected) in [
+        (TurnEndOutcome::Succeeded, SubtaskStatus::Done),
+        (TurnEndOutcome::Cancelled, SubtaskStatus::Cancelled),
+        (TurnEndOutcome::Failed, SubtaskStatus::Failed),
+    ] {
+        let mut n = Normalizer::new("/tmp/repo", "t3c", meter())
+            .for_harness("antigravity")
+            .root_session("agy-3");
+        let mid = n.update_for_session(
+            Some("agy-3"),
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-sub-open",
+                "name": "invoke_subagent",
+                "kind": "other",
+                "title": "Run invoke_subagent",
+                "status": "completed",
+                "rawInput": { "TypeName": "research", "Role": "Line Counter", "Prompt": "Count lines" }
+            }),
+        );
+        assert!(mid.iter().any(|f| matches!(
+            f,
+            Fact::Event(EventBody::SubtaskChanged { subtask }) if subtask.status == SubtaskStatus::Running
+        )));
+        let closing = n.finish_with_outcome(outcome);
+        assert!(closing.iter().any(|f| matches!(
+            f,
+            Fact::Event(EventBody::SubtaskChanged { subtask })
+                if subtask.status == expected && !subtask.can_cancel
+        )));
+    }
+}
+
+#[test]
 fn pi_parallel_fanout_and_bare_pi_emits_no_subtasks() {
     // Bare Pi without pi-subagents emits zero subtasks
     let mut bare = Normalizer::new("/tmp/repo", "t4a", meter())
@@ -1125,15 +1270,27 @@ fn replay_codex_fallback_fixture() {
 #[test]
 fn replay_antigravity_fixture() {
     let out = replay_fixture("antigravity", "agy.ndjson");
+    assert_eq!(
+        out.subtasks.len(),
+        2,
+        "agy fixture should track only invoke_subagent and run_command (no phantom manage_task subtask): {:?}",
+        out.subtasks.keys().collect::<Vec<_>>()
+    );
     let sub = out
         .subtasks
         .values()
         .find(|s| s.origin == SubtaskOrigin::Subagent)
         .expect("invoke_subagent subtask");
+    assert!(
+        out.subtask_events
+            .iter()
+            .any(|s| s.id == sub.id && s.status == SubtaskStatus::Running),
+        "async invoke_subagent must emit Running mid-turn"
+    );
     assert_eq!(
         sub.status,
-        SubtaskStatus::Running,
-        "async invoke_subagent must remain Running until settled"
+        SubtaskStatus::Done,
+        "async invoke_subagent must settle to Done at end of turn"
     );
     assert!(!sub.can_cancel);
 
@@ -1142,6 +1299,7 @@ fn replay_antigravity_fixture() {
         .values()
         .find(|s| s.origin == SubtaskOrigin::BackgroundTask)
         .expect("async run_command background task");
+    assert_eq!(bg.status, SubtaskStatus::Done);
     assert!(!bg.can_cancel);
     assert!(
         out.usage.iter().any(|r| r.tokens.output.unwrap_or(0) > 0),
@@ -1214,6 +1372,80 @@ fn replay_pi_fixture() {
 /// Run explicitly by a maintainer / coordinator:
 /// `cargo test --manifest-path hub-rs/Cargo.toml -p steve-acp --test harness_adapters live_smoke_local_harnesses -- --ignored --nocapture`
 ///
+#[test]
+fn claude_cross_turn_rfd_subagent_update_preserves_title_and_duration() {
+    let mut turn1 = Normalizer::new("/tmp", "turn-1", meter())
+        .for_harness("claude-code")
+        .root_session("root-1");
+
+    let start_facts = turn1.update_for_session(
+        Some("root-1"),
+        &json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child-cross-turn",
+            "title": "Read hello.txt and git log",
+            "description": "Explore",
+            "capabilities": { "cancel": {} },
+            "state": { "state": "running" }
+        }),
+    );
+    assert!(matches!(
+        start_facts.as_slice(),
+        [Fact::Event(EventBody::SubtaskChanged { .. })]
+    ));
+
+    let done_facts = turn1.update_for_session(
+        Some("root-1"),
+        &json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child-cross-turn",
+            "state": { "state": "idle" }
+        }),
+    );
+    let mut exported = turn1.export_subtasks();
+    // Simulate a realistic nonzero elapsed time captured in turn 1.
+    let key = "rfd:child-cross-turn".to_string();
+    let settled = exported.get_mut(&key).expect("settled subtask exported");
+    assert_eq!(settled.title, "Read hello.txt and git log");
+    assert_eq!(settled.status, SubtaskStatus::Done);
+    settled.duration_ms = Some(3410);
+    assert!(matches!(
+        done_facts.as_slice(),
+        [Fact::Event(EventBody::SubtaskChanged { .. })]
+    ));
+
+    // Turn 2 in the same ACP session receives a trailing sparse idle snapshot for child-cross-turn.
+    let mut turn2 = Normalizer::new("/tmp", "turn-2", meter())
+        .for_harness("claude-code")
+        .root_session("root-1")
+        .seed_subtasks(&exported);
+    let dup_facts = turn2.update_for_session(
+        Some("root-1"),
+        &json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child-cross-turn",
+            "state": { "state": "idle" }
+        }),
+    );
+    assert!(
+        dup_facts.iter().all(|f| matches!(f, Fact::Nothing)),
+        "sparse repeat subagent_update on turn 2 must not emit duplicate Subtask fallback: {dup_facts:?}"
+    );
+    let finish_facts = turn2.finish_with_outcome(TurnEndOutcome::Succeeded);
+    assert!(
+        !finish_facts
+            .iter()
+            .any(|f| matches!(f, Fact::Event(EventBody::SubtaskChanged { .. }))),
+        "turn 2 turn_end must not re-emit already settled turn 1 subtasks"
+    );
+    let reexported = turn2.export_subtasks();
+    let preserved = reexported.get(&key).expect("preserved across turns");
+    assert_eq!(preserved.title, "Read hello.txt and git log");
+    assert_eq!(preserved.actor.as_deref(), Some("Explore"));
+    assert_eq!(preserved.duration_ms, Some(3410));
+}
+
+/// Live local-machine smoke probe (never fails when CLIs are absent; skips unauthenticated harnesses).
 /// Uses isolated temporary directories only and never touches `~/.steve*`.
 #[tokio::test]
 #[ignore = "invokes locally installed harness CLIs over real model APIs; run manually with --ignored"]

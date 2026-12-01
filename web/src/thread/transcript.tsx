@@ -2,7 +2,7 @@ import { Fragment, Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect
 import { cn } from "cn"
 import { clockDur } from "@/i18n/format"
 import { t, useT } from "@/i18n"
-import type { SessionWaiting } from "@/gen"
+import type { SessionSubtaskSummary, SessionWaiting } from "@/gen"
 import {
   ArrowUpRightIcon, ChevronDownIcon, CircleAlertIcon, CircleCheckIcon, CircleSlashIcon, CornerDownRightIcon, FileDiffIcon,
   FileTextIcon, GitForkIcon, InboxIcon, InfoIcon, SquareTerminalIcon, TerminalIcon,
@@ -15,6 +15,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Spinner } from "@/components/ui/spinner"
 import { CodeBlock } from "@/components/ui/code-block"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { SessionSubtasks } from "@/components/session-subtasks"
 import { Markdown } from "@/components/markdown"
 import { PermissionRecord } from "@/components/permission"
 import { getSession, permissionDecision, botName, type Reply, useDeviceInventory } from "@/store"
@@ -31,7 +32,7 @@ import { Notice, Segmented, Status, StatusDot, go, openSheet } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 
 import { getTranscript, loadOlderTranscript, useTranscript, useTranscriptSelector } from "@/data/transcript"
-import { isActiveSubtaskStatus, partitionWork, segmentsOf, subtaskOf, subtaskTimes, toolDurationMs, toolFileDiffs, workSummaryOf, type AutoModeClassifierWarning, type Seg, type WorkStatKey } from "@/data/transcript-model"
+import { isActiveSubtaskStatus, partitionWork, segmentsOf, sessionSubtasksOf, subtaskOf, subtaskTimes, toolDurationMs, toolFileDiffs, workSummaryOf, type AutoModeClassifierWarning, type Seg, type WorkStatKey } from "@/data/transcript-model"
 import { SubtaskList, type SubtaskEntry } from "@/components/subtask-list"
 import { recordTranscriptOpen } from "@/perf"
 import { VirtualList } from "@/components/virtual-list"
@@ -609,11 +610,37 @@ export function RunBar({ k, className, idleFallback }: { k: string; className?: 
 const expanded = new Set<string>(), collapsedLive = new Set<string>()
 /** a reply as one line of plain text: the Markdown marks of its first lines dropped */
 const plainLine = (md: string) => md.replace(/```[\s\S]*?```/g, " ").replace(/[`*_>#|]/g, "").replace(/\s+/g, " ").trim()
-export function SessionBlock({ k, defaultOpen, replies }: { k: string; defaultOpen?: boolean; /** comments' replies the feed shows on their own */ replies?: Reply[] }) {
+function sessionSubtasksEqual(a: SessionSubtaskSummary[], b: SessionSubtaskSummary[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let idx = 0; idx < a.length; idx++) {
+    const x = a[idx], y = b[idx]
+    if (
+      x.id !== y.id ||
+      x.status !== y.status ||
+      x.title !== y.title ||
+      x.progress !== y.progress ||
+      x.summary !== y.summary ||
+      x.error !== y.error ||
+      x.duration_ms !== y.duration_ms ||
+      x.updated_at !== y.updated_at ||
+      (x.usage == null) !== (y.usage == null) ||
+      x.usage?.input !== y.usage?.input ||
+      x.usage?.output !== y.usage?.output ||
+      x.usage?.total_tokens !== y.usage?.total_tokens ||
+      x.usage?.cost?.decimal !== y.usage?.cost?.decimal
+    ) return false
+  }
+  return true
+}
+
+export function SessionBlock({ k, defaultOpen, replies, subtasks }: { k: string; defaultOpen?: boolean; /** comments' replies the feed shows on their own */ replies?: Reply[]; /** persisted session-layer subagents / background tasks from GET /api/items/{id} */ subtasks?: SessionSubtaskSummary[] }) {
   const t = useT()
   const [, f] = useState(0)
   const s = getSession(k)
   const live = s?.st === "run" || s?.st === "wait"
+  const liveSubtasks = useTranscriptSelector(live ? k : null, sessionSubtasksOf, sessionSubtasksEqual)
+  const shownSubtasks = liveSubtasks.length > 0 ? liveSubtasks : (subtasks ?? [])
   const open = expanded.has(k) ? true : collapsedLive.has(k) ? false : (defaultOpen ?? live)
   const toggle = () => { if (open) { expanded.delete(k); collapsedLive.add(k) } else { expanded.add(k); collapsedLive.delete(k) } f((x) => x + 1) }
   const devices = useDeviceInventory(open && !!s?.node)
@@ -632,6 +659,11 @@ export function SessionBlock({ k, defaultOpen, replies }: { k: string; defaultOp
         </button>
         <Tooltip><TooltipTrigger render={<Button variant="ghost" size="icon-xs" onClick={() => go("#/sessions/" + k)} data-enter-session={k} aria-label={t("core:session.enter")} className="text-muted-foreground" />}><ArrowUpRightIcon /></TooltipTrigger><TooltipContent>{t("core:session.enter")}</TooltipContent></Tooltip>
       </div>
+      {shownSubtasks.length > 0 && (
+        <div className="mb-1.5 ml-2.5 mt-0.5 border-l pl-4.5" data-session-block-subtasks={k}>
+          <SessionSubtasks subtasks={shownSubtasks} live={live} nested />
+        </div>
+      )}
       <CollapsibleContent>
         <div className="mb-2 ml-2.5 mt-1 border-l pl-4.5">{open && <Transcript k={k} skip={skip} />}</div>
       </CollapsibleContent>

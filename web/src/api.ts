@@ -31,6 +31,7 @@ import type {
   Reason,
   ReasoningEffort,
   ResumeCapability,
+  SessionSubtaskSummary,
   SubagentCapability,
   UpgradeCapability,
   UsageAttribution,
@@ -82,7 +83,9 @@ export type RItemDetail = { id: string; source?: [string, string]; cwd?: string 
   /** the user's notes on the outputs, drafts and sent (ST-38) */
   annotations?: RAnnotation[]
   /** the item came from the main conversation (thread-routing §5): whether it reports back there */
-  thread?: { follow: boolean; origin_msg: string } | null }
+  thread?: { follow: boolean; origin_msg: string } | null
+  /** session-layer subagents / background tasks grouped by session id */
+  sessionSubtasks?: Record<string, SessionSubtaskSummary[]> }
 /** a message waiting for the session's next turn */
 export type RQueued = { id: string; session_id?: string; text: string; via: string; created: number; files?: RFile[] }
 export type SendNowResult = { result: "interrupted" | "sent" | "waiting"; reason?: string }

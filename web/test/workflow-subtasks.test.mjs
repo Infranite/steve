@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { buildWorkflowSubtaskModels } from "../src/item-workbench/workflow-subtasks-model.ts"
+import { partitionFoldableSubtasks } from "../src/components/subtask-display.ts"
 
 const labels = {
   botName: (id) => ({ dev: "开发 Bot", reviewer: "复核 Bot" }[id] ?? id),
@@ -96,6 +97,7 @@ test("buildWorkflowSubtaskModels maps who, live/fallback progress, review outcom
         child_progress: "旧快照进展",
         child_plan_done: 1,
         child_plan_total: 4,
+        child_sessions: [],
         bot_id: "dev",
         harness: "claude-code",
         model: "claude-opus-4-6",
@@ -107,6 +109,7 @@ test("buildWorkflowSubtaskModels maps who, live/fallback progress, review outcom
         call_id: "c_retry",
         attempt_no: 1,
         child_item_id: "ST-12",
+        child_sessions: [],
         bot_id: "dev",
         status: "failed",
         error_code: "timeout",
@@ -119,6 +122,7 @@ test("buildWorkflowSubtaskModels maps who, live/fallback progress, review outcom
         call_id: "c_retry",
         attempt_no: 2,
         child_item_id: "ST-13",
+        child_sessions: [],
         bot_id: "dev",
         harness: "codex",
         status: "failed",
@@ -132,6 +136,7 @@ test("buildWorkflowSubtaskModels maps who, live/fallback progress, review outcom
         call_id: "c_rev",
         attempt_no: 1,
         child_item_id: "ST-14",
+        child_sessions: [],
         bot_id: "reviewer",
         harness: "codex",
         model: "gpt-5.4",
@@ -258,6 +263,7 @@ test("buildWorkflowSubtaskModels marks waiting child, rejected review, and prior
         child_title: "子项 21",
         child_plan_done: 1,
         child_plan_total: 2,
+        child_sessions: [],
         status: "blocked",
         created_at: 1000,
       },
@@ -266,6 +272,7 @@ test("buildWorkflowSubtaskModels marks waiting child, rejected review, and prior
         call_id: "c_rev_no",
         attempt_no: 1,
         child_item_id: "ST-22",
+        child_sessions: [],
         bot_id: "reviewer",
         status: "succeeded",
         created_at: 1500,
@@ -276,6 +283,7 @@ test("buildWorkflowSubtaskModels marks waiting child, rejected review, and prior
         call_id: "c_run_no_plan",
         attempt_no: 1,
         child_item_id: "ST-23",
+        child_sessions: [],
         bot_id: "dev",
         status: "dispatched",
         created_at: 1600,
@@ -308,4 +316,85 @@ test("buildWorkflowSubtaskModels marks waiting child, rejected review, and prior
   assert.equal(models[1].reviewApproved, false)
   assert.equal(models[2].status, "running")
   assert.equal(models[2].progress, undefined)
+})
+
+test("buildWorkflowSubtaskModels propagates childSessions for nested two-layer display and folds >3 completed items", () => {
+  const now = 1_700_000_900_000
+  const calls = []
+  const attempts = []
+  for (let i = 1; i <= 5; i++) {
+    const callId = `c_${i}`
+    const childId = `ST-C${i}`
+    const isActive = i === 5
+    calls.push({
+      id: callId,
+      phase: "work",
+      title: `子模块 ${i}`,
+      prompt_preview: `任务 ${i}`,
+      occurrence: 1,
+      is_review: false,
+      status: isActive ? "dispatched" : "completed",
+      result_preview: isActive ? undefined : `完成 ${i}`,
+      created_at: now - (6 - i) * 1000,
+      updated_at: now,
+    })
+    attempts.push({
+      id: `a_${i}`,
+      call_id: callId,
+      attempt_no: 1,
+      child_item_id: childId,
+      bot_id: "dev",
+      status: isActive ? "dispatched" : "succeeded",
+      created_at: now - (6 - i) * 1000,
+      settled_at: isActive ? undefined : now - 100,
+      child_sessions: isActive
+        ? [
+            {
+              session_id: "ses_child_active",
+              title: "子项会话",
+              status: "running",
+              harness: "codex",
+              subtasks: [
+                {
+                  id: "sub_in_child",
+                  origin: "subagent",
+                  status: "running",
+                  title: "Analyze module diff",
+                  can_cancel: false,
+                  usage: { input: 800, output: 120 },
+                },
+              ],
+            },
+          ]
+        : [],
+    })
+  }
+  const run = {
+    id: "wf_fold",
+    parent_item_id: "ST-PARENT",
+    parent_cycle: 1,
+    goal_version: 1,
+    status: "running",
+    active_script_version: 1,
+    run_revision: 1,
+    single_session_override: false,
+    cycle_attempts_used: 5,
+    cycle_attempts_limit: 10,
+    script_versions_used: 1,
+    script_versions_limit: 4,
+    review_gate: { status: "not_required" },
+    created_at: now - 10_000,
+    updated_at: now,
+    calls,
+    attempts,
+  }
+  const models = buildWorkflowSubtaskModels(run, () => undefined, labels, now)
+  assert.equal(models.length, 5)
+  assert.equal(models[4].childSessions.length, 1)
+  assert.equal(models[4].childSessions[0].subtasks[0].id, "sub_in_child")
+  assert.equal(models[4].childSessions[0].subtasks[0].usage?.input, 800)
+
+  const folded = partitionFoldableSubtasks(models, (m) => m.status, false)
+  assert.equal(folded.hiddenCount, 1)
+  assert.deepEqual(folded.visible.map((m) => m.callId), ["c_2", "c_3", "c_4", "c_5"])
 })
