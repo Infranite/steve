@@ -375,7 +375,7 @@ fn received(
                 .or_else(|| SkipReason::parse_code(&e.label))
                 .map(|code| {
                     let mut d = SkipDetail::eligibility(code, "", Some(m.id.clone()));
-                    d.stage = code.stage().into();
+                    d.stage = code.stage();
                     if code == SkipReason::WriteBlocked {
                         d.actions = vec![SkipAction::InspectSpace, SkipAction::ViewConnection];
                     } else if code == SkipReason::DisclosureNothingLeft {
@@ -387,7 +387,14 @@ fn received(
             None
         }
     });
-    let mut skip_detail = turn_skip.or(ev_skip);
+    // Once an outbound channel message exists with a non-skipped lifecycle (e.g. drafted, sent,
+    // or later discarded by the owner), never fall back to an earlier skip detail from ext_events.
+    let has_terminal_out = answer.as_ref().is_some_and(|(s, _)| s != "skipped");
+    let mut skip_detail = if has_terminal_out {
+        None
+    } else {
+        turn_skip.or(ev_skip)
+    };
     let facts = Facts {
         outcome,
         label: raw_label.clone(),

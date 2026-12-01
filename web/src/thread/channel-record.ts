@@ -32,17 +32,32 @@ export function isInterceptionSkip(skip?: SkipDetail | null): boolean {
   return !!skip && INTERCEPTION_SKIP_CODES.has(skip.code)
 }
 
+/** True when the skip carries renderable basis metadata (audience, warning hints, summary, or spans). */
+export function hasSkipBasis(skip?: SkipDetail | null): boolean {
+  if (!skip) return false
+  return Boolean(
+    skip.audience_summary?.trim() ||
+    skip.audience_member_count === 0 ||
+    skip.audience_external === true ||
+    skip.summary?.trim() ||
+    skip.flagged_spans?.length,
+  )
+}
+
 /** True when the skip carries expandable basis, spans, draft preview, or recovery actions. */
 export function hasSkipDetails(skip?: SkipDetail | null): boolean {
   if (!skip) return false
   return Boolean(
+    hasSkipBasis(skip) ||
     skip.draft_text?.trim() ||
-    skip.flagged_spans?.length ||
-    skip.audience_summary?.trim() ||
-    skip.actions?.length ||
-    skip.audience_member_count === 0 ||
-    skip.audience_external === true,
+    skip.actions?.length,
   )
+}
+
+/** Target route for the `view_connection` action in SkipDetailPanel. */
+export function skipConnectionHref(connectionId?: string | null): string {
+  const id = connectionId?.trim()
+  return id ? "#/channels/acc/" + encodeURIComponent(id) : "#/channels"
 }
 
 /** Localized headline for a typed skip code. */

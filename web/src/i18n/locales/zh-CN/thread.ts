@@ -328,6 +328,7 @@ export default {
     skipActionSpace: "查看空间与成员",
     skipActionConnection: "查看接入权限",
     skipDraftCreated: "已转为待审草稿",
+    skipDraftUnexpected: "未生成待审草稿（当前状态：{{status}}）",
     skipDraftFailed: "转为草稿失败，请重试",
     skipReason: {
       disclosure_nothing_left: "披露检查后未发出",

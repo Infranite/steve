@@ -503,7 +503,7 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
               (h.state === "drafted" && ((!!h.decision && (ownedDrafts.decisions.has(h.decision) || shownOut.decisions.has(h.decision))) || (!!h.out_message_id && shownOut.ids.has(h.out_message_id)))) ||
               ((h.state === "failed" || h.state === "blocked" || h.state === "unknown") && ((!!h.decision && shownOut.decisions.has(h.decision)) || (!!h.out_message_id && shownOut.ids.has(h.out_message_id))))
             )
-            return <ImRow key={x.k === "msg" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} hideHandling={hideHandling} onExpand={hold} onReload={reload} />
+            return <ImRow key={x.k === "msg" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} connectionId={badge?.connection ?? null} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} hideHandling={hideHandling} onExpand={hold} onReload={reload} />
           })}
           {data && <div className="mt-6 empty:hidden"><ConversationDraft conv={space} decisionIds={decisionIds} provider={provider} /></div>}
         </div>
@@ -513,8 +513,8 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
   )
 }
 
-const ImRow = memo(function ImRow({ item, provider, spaceId, answer, memory, last, hideHandling, onExpand, onReload }: {
-  item: ImItem; provider?: string | null; spaceId?: string; answer?: Msg; memory: ProcessMemory; last: boolean; hideHandling?: boolean; onExpand?: () => void; onReload?: () => void
+const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answer, memory, last, hideHandling, onExpand, onReload }: {
+  item: ImItem; provider?: string | null; spaceId?: string; connectionId?: string | null; answer?: Msg; memory: ProcessMemory; last: boolean; hideHandling?: boolean; onExpand?: () => void; onReload?: () => void
 }) {
   const t = useT()
   if (item.k === "day") return <div className="my-5 flex items-center gap-4 type-label text-tertiary" data-chat-day><span className="h-px flex-1 bg-border/70" /><span>{dayLabel(item.at)}</span><span className="h-px flex-1 bg-border/70" /></div>
@@ -546,7 +546,7 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, answer, memory, las
       {(asYou || (!hideHandling && handlingWorthSaying(r.handling?.state, mine, r.handling?.skip)) || r.out || answer) && (
         <div className={cn("flex w-full min-w-0 flex-col gap-1", mine ? "max-w-[640px] items-end self-end" : "max-w-[682px] items-start self-start pl-[42px]")}>
           {asYou && <span className="px-1 type-footnote text-tertiary" data-im-as-you>{t("thread:conv.asYou", { name: st.bots.steve?.n ?? "Steve" })}</span>}
-          {!hideHandling && handlingWorthSaying(r.handling?.state, mine, r.handling?.skip) && <HandlingLine h={r.handling} side={mine ? "end" : "start"} spaceId={spaceId} onReload={onReload} />}
+          {!hideHandling && handlingWorthSaying(r.handling?.state, mine, r.handling?.skip) && <HandlingLine h={r.handling} side={mine ? "end" : "start"} spaceId={spaceId} connectionId={connectionId} onReload={onReload} />}
           {r.out && <ImOutStatus out={r.out} side={mine ? "end" : "start"} />}
           {answer && <div className="w-full min-w-0 max-w-[640px] pt-0.5" data-im-process><StepsBlock m={answer} memory={memory} /></div>}
         </div>

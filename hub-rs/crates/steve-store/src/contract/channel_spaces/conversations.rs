@@ -51,15 +51,15 @@ const LIST: &str =
             ) THEN j.known_platform ELSE j.system_id END AS eff_system,
             CASE WHEN j.preview_id IS NOT NULL THEN j.preview_text
               WHEN j.chan_id IS NOT NULL THEN ''
-              ELSE (SELECT text FROM messages WHERE workspace_id = ?1 AND space = j.conv
-                AND (NOT json_valid(meta) OR coalesce(json_extract(meta, '$.chan_out.status'), '') NOT IN ('skipped', 'draft', 'failed', 'blocked', 'disconnected'))
-                ORDER BY created DESC, rowid DESC LIMIT 1) END AS last_text,
+              ELSE coalesce((SELECT text FROM messages WHERE workspace_id = ?1 AND space = j.conv
+                AND (author = 'me' OR (json_valid(meta) AND json_extract(meta, '$.chan_out.status') = 'sent'))
+                ORDER BY created DESC, id DESC LIMIT 1), '') END AS last_text,
             CASE WHEN j.preview_id IS NOT NULL
               THEN CASE j.preview_dir WHEN 'out' THEN 'steve' ELSE 'me' END
               WHEN j.chan_id IS NOT NULL THEN 'me'
-              ELSE (SELECT author FROM messages WHERE workspace_id = ?1 AND space = j.conv
-                AND (NOT json_valid(meta) OR coalesce(json_extract(meta, '$.chan_out.status'), '') NOT IN ('skipped', 'draft', 'failed', 'blocked', 'disconnected'))
-                ORDER BY created DESC, rowid DESC LIMIT 1) END AS last_author
+              ELSE coalesce((SELECT author FROM messages WHERE workspace_id = ?1 AND space = j.conv
+                AND (author = 'me' OR (json_valid(meta) AND json_extract(meta, '$.chan_out.status') = 'sent'))
+                ORDER BY created DESC, id DESC LIMIT 1), 'me') END AS last_author
           FROM resolved j
           LEFT JOIN conversation_preferences p ON p.workspace_id = ?1 AND p.user_id = ?2 AND p.space_id = j.id
         ), filtered AS (

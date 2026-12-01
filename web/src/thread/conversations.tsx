@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { cn } from "cn"
 import { ChevronDownIcon, LoaderIcon, ExternalLinkIcon } from "lucide-react"
 import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvMessage, type ConvRecord, type Handling, type RecordPage, type SkipDetail } from "@/api/conversations"
-import { handlingDetail, handlingTone, hasSkipDetails, shownUpTo } from "@/thread/channel-record"
+import { handlingDetail, handlingTone, hasSkipBasis, hasSkipDetails, shownUpTo, skipConnectionHref } from "@/thread/channel-record"
 import { st, msgOf, discardOut, decide, editReplyDraft, optionLabel, toast, useHubEvents, type Msg } from "@/store"
 import { Badge } from "@/components/ui/badge"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
@@ -193,7 +193,7 @@ const HANDLING: Record<Exclude<Handling["state"], "none">, `thread:record.${stri
 
 /** what Steve did with a received message (#243): its state as a badge, the reason after it, expandable interception
  *  details when a safety/policy gate held back a reply, and links to its item, open card, or main conversation. */
-export function HandlingLine({ h, side = "end", spaceId, onReload }: { h?: Handling; side?: "start" | "end"; spaceId?: string; onReload?: () => void }) {
+export function HandlingLine({ h, side = "end", spaceId, connectionId, onReload }: { h?: Handling; side?: "start" | "end"; spaceId?: string; connectionId?: string | null; onReload?: () => void }) {
   const t = useT()
   const [open, setOpen] = useState(false)
   if (!h || h.state === "none") return null
@@ -222,24 +222,32 @@ export function HandlingLine({ h, side = "end", spaceId, onReload }: { h?: Handl
     <Collapsible open={open} onOpenChange={setOpen} className={cn("flex w-full min-w-0 flex-col", side === "end" ? "items-end" : "items-start")}>
       {row}
       <CollapsibleContent className="mt-1.5 w-full max-w-[600px]">
-        <SkipDetailPanel skip={skip} spaceId={spaceId} onReload={onReload} />
+        <SkipDetailPanel skip={skip} spaceId={spaceId} connectionId={connectionId} onReload={onReload} />
       </CollapsibleContent>
     </Collapsible>
   )
 }
 
-function SkipDetailPanel({ skip, spaceId, onReload }: { skip: SkipDetail; spaceId?: string; onReload?: () => void }) {
+function SkipDetailPanel({ skip, spaceId, connectionId, onReload }: { skip: SkipDetail; spaceId?: string; connectionId?: string | null; onReload?: () => void }) {
   const t = useT()
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState("")
   const [promoted, setPromoted] = useState(false)
+  useEffect(() => {
+    setPromoted(false)
+    setErr("")
+  }, [skip.source_message_id])
   const promoteToDraft = async () => {
     if (!skip.source_message_id || busy) return
     setBusy(true); setErr("")
     try {
-      await conversationsApi.draftSkipped(skip.source_message_id)
-      setPromoted(true)
-      toast(t("thread:record.skipDraftCreated"))
+      const res = await conversationsApi.draftSkipped(skip.source_message_id)
+      if (res.status === "draft") {
+        setPromoted(true)
+        toast(t("thread:record.skipDraftCreated"))
+      } else {
+        setErr(t("thread:record.skipDraftUnexpected", { status: outStatusLabel(res.status) }))
+      }
       onReload?.()
     } catch (e) {
       setErr(e instanceof Error ? e.message : t("thread:record.skipDraftFailed"))
@@ -251,39 +259,42 @@ function SkipDetailPanel({ skip, spaceId, onReload }: { skip: SkipDetail; spaceI
   const canDraft = actions.includes("draft_for_approval") && !!skip.source_message_id && !promoted
   const canSpace = actions.includes("inspect_space") && !!spaceId
   const canConn = actions.includes("view_connection")
+  const showBasis = hasSkipBasis(skip)
   return (
     <div className="flex flex-col gap-2.5 rounded-xl border border-border/70 bg-card/90 p-3 text-left shadow-xs" data-skip-panel={skip.code}>
-      <div className="flex flex-col gap-1" data-skip-basis>
-        <div className="type-label text-muted-foreground">{t("thread:record.skipBasisHeading")}</div>
-        {skip.audience_summary && (
-          <div className="type-footnote text-foreground/85" data-skip-audience>
-            {t("thread:record.skipAudience", { audience: skip.audience_summary })}
-          </div>
-        )}
-        {skip.audience_member_count === 0 && (
-          <div className="type-footnote text-attention" data-skip-member-hint>
-            {t("thread:record.skipMemberCountUnknown")}
-          </div>
-        )}
-        {skip.audience_external === true && (
-          <div className="type-footnote text-attention" data-skip-external-hint>
-            {t("thread:record.skipAudienceExternal")}
-          </div>
-        )}
-        {skip.summary && (
-          <div className="break-words type-footnote text-muted-foreground" data-skip-summary>{skip.summary}</div>
-        )}
-        {!!skip.flagged_spans?.length && (
-          <ul className="mt-1 flex flex-col gap-1.5" data-skip-spans>
-            {skip.flagged_spans.map((span, idx) => (
-              <li key={`${idx}:${span.text}`} className="rounded-lg bg-muted/45 px-2.5 py-1.5 type-footnote">
-                {span.text && <div className="break-words font-medium text-foreground/90">“{span.text}”</div>}
-                {span.reason && <div className="break-words text-muted-foreground">{span.reason}</div>}
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
+      {showBasis && (
+        <div className="flex flex-col gap-1" data-skip-basis>
+          <div className="type-label text-muted-foreground">{t("thread:record.skipBasisHeading")}</div>
+          {skip.audience_summary && (
+            <div className="type-footnote text-foreground/85" data-skip-audience>
+              {t("thread:record.skipAudience", { audience: skip.audience_summary })}
+            </div>
+          )}
+          {skip.audience_member_count === 0 && (
+            <div className="type-footnote text-attention" data-skip-member-hint>
+              {t("thread:record.skipMemberCountUnknown")}
+            </div>
+          )}
+          {skip.audience_external === true && (
+            <div className="type-footnote text-attention" data-skip-external-hint>
+              {t("thread:record.skipAudienceExternal")}
+            </div>
+          )}
+          {skip.summary && (
+            <div className="break-words type-footnote text-muted-foreground" data-skip-summary>{skip.summary}</div>
+          )}
+          {!!skip.flagged_spans?.length && (
+            <ul className="mt-1 flex flex-col gap-1.5" data-skip-spans>
+              {skip.flagged_spans.map((span, idx) => (
+                <li key={`${idx}:${span.text}`} className="rounded-lg bg-muted/45 px-2.5 py-1.5 type-footnote">
+                  {span.text && <div className="break-words font-medium text-foreground/90">“{span.text}”</div>}
+                  {span.reason && <div className="break-words text-muted-foreground">{span.reason}</div>}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
       {skip.draft_text && (
         <div className="flex flex-col gap-1" data-skip-draft>
           <div className="type-label text-muted-foreground">{t("thread:record.skipDraftHeading")}</div>
@@ -308,7 +319,7 @@ function SkipDetailPanel({ skip, spaceId, onReload }: { skip: SkipDetail; spaceI
             </Button>
           )}
           {canConn && (
-            <Button size="xs" variant="ghost" onClick={() => go("#/settings/channels")} data-skip-action="view_connection">
+            <Button size="xs" variant="ghost" onClick={() => go(skipConnectionHref(connectionId))} data-skip-action="view_connection">
               <ExternalLinkIcon className="size-3" />
               {t("thread:record.skipActionConnection")}
             </Button>

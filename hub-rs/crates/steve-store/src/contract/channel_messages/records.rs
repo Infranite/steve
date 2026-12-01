@@ -239,7 +239,7 @@ fn skipped_turn_query(r: &mut impl Read, ws: &str, conv: &str) -> sea_query::Sel
         .and_where(dialect.json_path(s_meta, "$.chan_out.status").eq("skipped"))
         .and_where(dialect.json_path(o_meta, "$.chan.message").is_not_null())
         .order_by(("s", "created"), Order::Desc)
-        .order_by_expr(dialect.insertion_order(Some("s")), Order::Desc)
+        .order_by(("s", "id"), Order::Desc)
         .take()
 }
 

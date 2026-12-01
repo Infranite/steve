@@ -27,11 +27,12 @@ export type SkipReasonCode =
   | "handoff_ack_suppressed"
   | "discarded"
   | "owner_stopped"
+export type SkipStageCode = "disclosure" | "eligibility" | "write_policy" | "outbound"
 export type SkipActionCode = "draft_for_approval" | "inspect_space" | "view_connection"
 export type SkipSpan = { text: string; reason: string }
 export type SkipDetail = {
   code: SkipReasonCode
-  stage: string
+  stage: SkipStageCode | string
   summary?: string
   audience_summary?: string | null
   audience_external?: boolean | null

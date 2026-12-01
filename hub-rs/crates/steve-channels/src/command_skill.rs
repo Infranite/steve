@@ -166,6 +166,7 @@ impl Channels {
             instruction: plan.trigger.clone().unwrap_or_default(),
         };
         let mut out_id = None;
+        let mut skip_detail = None;
         if let Some(out) = self.responder().outbound() {
             let d = out
                 .deliver(
@@ -189,9 +190,10 @@ impl Channels {
                 r.out_message_id = Some(message_id.clone());
             }
             out_id = d.message_id().map(str::to_string);
+            skip_detail = d.skip_detail().cloned();
         }
         // the turn is recorded, so the same message is never taken again
-        self.conv_note(plan, &said, None, out_id.as_deref());
+        self.conv_note(plan, &said, None, out_id.as_deref(), skip_detail.as_ref());
         Ok(r)
     }
 }

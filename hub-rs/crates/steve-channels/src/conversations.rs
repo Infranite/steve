@@ -1029,8 +1029,7 @@ impl Channels {
     /// failed provider send, and do not retry a historical unclassified result automatically.
     fn mark_not_sent(&self, m: &steve_store::Message, detail: &SkipDetail) -> ChannelResult<()> {
         use steve_store::channel_message_repo::records::{self, Content};
-        crate::skip::record_skip_metric(detail.code);
-        self.store().write(|w| {
+        self.store().write(|w| -> ChannelResult<()> {
             records::set_channel_content(
                 w,
                 &m.workspace_id,
@@ -1050,7 +1049,9 @@ impl Channels {
                 )?;
             }
             Ok(())
-        })
+        })?;
+        crate::skip::record_skip_metric(detail.code);
+        Ok(())
     }
 
     fn claim_outbound_ref(
@@ -1198,8 +1199,15 @@ impl Channels {
     /// web chat. Best-effort.
     /// `out`: the outbound message it became (a draft as you, a bot's reply), which the conversation
     /// shows the state of.
-    pub(crate) fn conv_note(&self, plan: &Plan, said: &str, item: Option<&str>, out: Option<&str>) {
-        if let Err(e) = self.conv_note_inner(plan, said, item, out) {
+    pub(crate) fn conv_note(
+        &self,
+        plan: &Plan,
+        said: &str,
+        item: Option<&str>,
+        out: Option<&str>,
+        skip: Option<&SkipDetail>,
+    ) {
+        if let Err(e) = self.conv_note_inner(plan, said, item, out, skip) {
             tracing::warn!(message = plan.message_id, "conversation note: {e}");
         }
     }
@@ -1300,32 +1308,40 @@ impl Channels {
         said: &str,
         item: Option<&str>,
         out: Option<&str>,
+        skip: Option<&SkipDetail>,
     ) -> ChannelResult<()> {
         let conv = conv_space(&plan.space_id);
         let meta = json!({ "chan": chan_meta(self, plan, plan.trigger.is_some())? });
         let msgs = self.store().messages();
         let origin = msgs.add(&plan.ws, "me", &plan.text, None, &meta, &conv)?;
-        if said.trim().is_empty() {
+        if said.trim().is_empty() && skip.is_none() {
             return Ok(());
         }
-        let (status, decision, reason) = self.store().read(|r| -> ChannelResult<_> {
-            let state = out
-                .map(|id| out_state(r, &plan.ws, id))
-                .transpose()?
-                .flatten();
-            let (status, decision) = state.unwrap_or_else(|| ("skipped".to_string(), None));
-            let reason = out
-                .map(|id| crate::conv_record::out_error(r, &plan.ws, id))
-                .transpose()?
-                .flatten();
-            Ok((status, decision, reason))
-        })?;
+        let chan_out = if let Some(detail) = skip
+            && out.is_none()
+        {
+            detail.to_chan_out_json()
+        } else {
+            let (status, decision, reason) = self.store().read(|r| -> ChannelResult<_> {
+                let state = out
+                    .map(|id| out_state(r, &plan.ws, id))
+                    .transpose()?
+                    .flatten();
+                let (status, decision) = state.unwrap_or_else(|| ("skipped".to_string(), None));
+                let reason = out
+                    .map(|id| crate::conv_record::out_error(r, &plan.ws, id))
+                    .transpose()?
+                    .flatten();
+                Ok((status, decision, reason))
+            })?;
+            json!({"message": out, "status": status, "decision": decision, "reason": reason})
+        };
         let reply = msgs.add(
             &plan.ws,
             "steve",
             said,
             item,
-            &json!({"origin": origin, "chan_out": {"message": out, "status": status, "decision": decision, "reason": reason}}),
+            &json!({"origin": origin, "chan_out": chan_out}),
             &conv,
         )?;
         if let Some(i) = item {
@@ -1606,6 +1622,7 @@ pub fn messages_of(
     let id = space_of_conv(conv).ok_or_else(|| steve_modules::ApiError::not_found("对话"))?;
     let store = ch.store();
     store.read(|db| -> ChannelResult<Value> {
+        member(db, ws, viewer)?;
         let space = spaces::checked_space(db, viewer, id)
             .map_err(|_| steve_modules::ApiError::not_found("对话"))?;
         let b = badge(db, &space)?;
@@ -1648,6 +1665,14 @@ pub fn messages_of(
                     } else {
                         Value::Null
                     };
+            }
+            if viewer.is_service()
+                && let Some(detail) = SkipDetail::from_chan_out(&v["meta"]["chan_out"])
+            {
+                if detail.code.is_interception() {
+                    v["text"] = json!("");
+                }
+                v["meta"]["chan_out"] = detail.redacted_for_service().to_chan_out_json();
             }
             out.push(v);
         }
