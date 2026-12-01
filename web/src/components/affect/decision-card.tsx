@@ -37,6 +37,8 @@ export type DecisionOwn = { placeholder?: string; required?: boolean; attrs?: Re
 export type Decision = {
   id: string;
   question: string;
+  /** Steve: rendered question content (e.g. Markdown) when richer than plain text; `question` stays the accessible text */
+  questionBody?: ReactNode;
   /** The task it belongs to – shown muted in the head */
   task?: ReactNode;
   /** Steve: the badge in the head instead of "Needs you" */
@@ -394,9 +396,9 @@ function Card({
         </span>
       </div>
       <div className="ui-dcc__body">
-        <p id={qid} className="ui-dcc__q" dir="auto">
-          {d.question}
-        </p>
+        <div id={qid} className={d.questionBody ? "ui-dcc__q ui-dcc__q--md" : "ui-dcc__q"} dir="auto">
+          {d.questionBody ?? d.question}
+        </div>
         {d.detail && <div className="ui-dcc__detail">{d.detail}</div>}
         {d.facts && d.facts.length > 0 && (
           <dl className="ui-dcc__facts">
@@ -464,7 +466,7 @@ function Card({
             className="ui-dcc__input"
             value={draft}
             placeholder={ownSpec.placeholder ?? L.own}
-            aria-label={`${(ownSpec.placeholder ?? L.own).replace(/…$/, "")}: ${d.question}`}
+            aria-label={`${(ownSpec.placeholder ?? L.own).replace(/…$/, "")}: ${d.question.split("\n").map((s) => s.trim()).filter(Boolean).join(" ")}`}
             {...ownSpec.attrs}
             aria-keyshortcuts={String(rows.length + 1)}
             dir="auto"
@@ -517,6 +519,9 @@ const css = /* css */ `
   --ui-dcc-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.06), 0 1px 1px -1px rgba(0, 0, 0, 0.1), 0 1px 2px 0 rgba(0, 0, 0, 0.05);
   --ui-dcc-float: 0 0 0 0.5px rgba(0, 0, 0, 0.07), 0 1px 2px rgba(0, 0, 0, 0.05), 0 10px 28px -12px rgba(0, 0, 0, 0.16);
   --ui-dcc-ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --ui-dcc-md-gap: 8px; /* vertical rhythm between Markdown blocks in questionBody */
+  --ui-dcc-md-list-indent: 1.35em; /* hanging indent for ordered/unordered list markers */
+  --ui-dcc-md-list-item-gap: 4px; /* vertical gap between sibling list items */
   position: relative;
   box-sizing: border-box;
   width: 100%;
@@ -533,7 +538,7 @@ const css = /* css */ `
 .ui-dcc *, .ui-dcc *::before, .ui-dcc *::after { box-sizing: border-box; }
 :where(.ui-dcc) button:where(.ui-dcc__link, .ui-dcc__page, .ui-dcc__opt, .ui-dcc__tile, .ui-dcc__send) { margin: 0; padding: 0; border: 0; background: none; font: inherit; color: inherit; text-align: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .ui-dcc button:focus-visible { outline: 2px solid var(--ui-dcc-focus); outline-offset: 2px; }
-.ui-dcc :is(p, dl, dd) { margin: 0; }
+.ui-dcc :is(p, dl, dd):not(.md *) { margin: 0; }
 .ui-dcc svg { display: block; flex: none; }
 .ui-dcc__sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .ui-dcc__num { font-variant-numeric: tabular-nums; }
@@ -565,7 +570,19 @@ const css = /* css */ `
 
 /* ----- Question, rows and your own answer ----- */
 .ui-dcc__body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.ui-dcc__q { padding: 4px 6px 2px; font-size: calc(15px * var(--type-scale, 1)); font-weight: 600; line-height: 22px; letter-spacing: -0.006em; color: var(--ui-dcc-ink); overflow-wrap: anywhere; }
+.ui-dcc__q { min-width: 0; padding: 4px 6px 2px; font-size: calc(15px * var(--type-scale, 1)); font-weight: 600; line-height: 22px; letter-spacing: -0.006em; color: var(--ui-dcc-ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ui-dcc__q--md { font-size: calc(14px * var(--type-scale, 1)); font-weight: 400; line-height: calc(22px * var(--type-scale, 1)); letter-spacing: 0; white-space: normal; }
+.ui-dcc__q--md .md > :first-child { margin-top: 0; }
+.ui-dcc__q--md .md > * + * { margin-top: var(--ui-dcc-md-gap); }
+.ui-dcc__q--md .md :is(p, ul, ol, pre, blockquote) { margin-bottom: 0; }
+.ui-dcc__q--md .md :is(ul, ol) { padding-left: var(--ui-dcc-md-list-indent); list-style-position: outside; }
+.ui-dcc__q--md .md ol { list-style-type: decimal; }
+.ui-dcc__q--md .md ul { list-style-type: disc; }
+.ui-dcc__q--md .md li + li { margin-top: var(--ui-dcc-md-list-item-gap); }
+.ui-dcc__q--md .md :is(strong, [data-streamdown="strong"]) { font-weight: 600; color: var(--ui-dcc-ink); }
+.ui-dcc__q--md .md :not(pre) > code { font-family: var(--aui-font-mono, ui-monospace, monospace); font-size: calc(12.5px * var(--type-scale-code, var(--type-scale, 1))); padding: 1px 5px; border-radius: var(--aui-radius-sm, 5px); background: var(--ui-dcc-fill); color: var(--ui-dcc-ink); overflow-wrap: anywhere; }
+.ui-dcc__q--md .md [data-streamdown="code-block"], .ui-dcc__q--md .md pre { max-width: 100%; overflow-x: auto; }
+.ui-dcc__q--md .md :is(h1, h2, h3, h4, h5, h6) { margin: var(--ui-dcc-md-gap) 0 4px; font-size: calc(15px * var(--type-scale, 1)); font-weight: 600; line-height: 22px; color: var(--ui-dcc-ink); }
 /* The labels share one column, as wide as the longest (up to 112px) – values wrap to two lines, then end in … */
 .ui-dcc__facts { display: grid; grid-template-columns: minmax(56px, max-content) minmax(0, 1fr); gap: 2px 12px; padding: 2px 6px 4px; }
 .ui-dcc__facts > div { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; font-size: calc(13px * var(--type-scale, 1)); line-height: 20px; }

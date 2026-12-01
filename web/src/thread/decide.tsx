@@ -170,6 +170,10 @@ function ChannelReply({ i, w }: { i: Item; w: Wait }) {
 
 type Mapped = { d: Decision; answer: (a: DecisionAnswer) => void }
 
+function QuestionMarkdown({ text }: { text: string }) {
+  return <Markdown text={text} className="ui-dcc__q-md" />
+}
+
 /** a Hub decision as the card's question, rows and field, and the way back to the Hub's choice.
  *  `where`: "inline" in the conversation or a list, "composer" above the chat composer (subjects with their own body open) */
 export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", showItem = true): Mapped | null {
@@ -260,7 +264,7 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
     const rows = [impl && opt(impl, tr("core:card.designImplement"), { "data-design-choice": "0" }), keep && opt(keep, tr("core:card.designKeep"), { "data-design-choice": "1" })].filter(Boolean) as DecisionOption[]
     const note = <div className="type-footnote text-muted-foreground" data-design-gate-note>{tr("core:card.designGateNote")}</div>
     return {
-      d: { ...base, detail: <Detail w={w} extra={note} />, options: rows, own: revise ? { placeholder: tr("core:card.designFeedback"), send: tr("core:card.designRevise"), attrs: { "data-design-feedback": "" }, sendAttrs: { "data-design-choice": "2" } } : false },
+      d: { ...base, questionBody: <QuestionMarkdown text={w.q} />, detail: <Detail w={w} extra={note} />, options: rows, own: revise ? { placeholder: tr("core:card.designFeedback"), send: tr("core:card.designRevise"), attrs: { "data-design-feedback": "" }, sendAttrs: { "data-design-choice": "2" } } : false },
       answer: (a) => { if (typeof a !== "object") return; if (a.option) act(a.option, a.text ?? ""); else if (revise && a.text) act(revise, a.text) },
     }
   }
@@ -290,7 +294,7 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
   if (w.type === "ask") {
     const opts = w.opts ?? []
     return {
-      d: { ...base, options: opts.map((o, n) => opt(String(n), o, { "data-answer-opt": o })), own: { placeholder: opts.length ? tr("core:card.own") : tr("core:card.answerPlaceholder"), send: opts.length ? undefined : tr("core:card.answer"), attrs: { "data-free-answer": "" }, sendAttrs: { "data-answer": "" } } },
+      d: { ...base, questionBody: <QuestionMarkdown text={w.q} />, options: opts.map((o, n) => opt(String(n), o, { "data-answer-opt": o })), own: { placeholder: opts.length ? tr("core:card.own") : tr("core:card.answerPlaceholder"), send: opts.length ? undefined : tr("core:card.answer"), attrs: { "data-free-answer": "" }, sendAttrs: { "data-answer": "" } } },
       answer: (a) => { if (typeof a !== "object") return; if (a.option != null) act("answer", opts[Number(a.option)]); else if (a.text) act("answer", a.text) },
     }
   }
