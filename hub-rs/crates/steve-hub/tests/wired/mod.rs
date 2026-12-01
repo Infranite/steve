@@ -1010,18 +1010,49 @@ async fn plugin_identity_roundtrip(bot: bool) {
         tar.into_inner().expect("tar").finish().expect("gz")
     };
     std::fs::write(lib.join("ocean.tar.gz"), &theme).expect("archive");
-    let index = json!({"store": 1, "name": "Test library", "plugins": [{
-        "id": "echo", "name": "Echo", "summary": "Says it back", "kind": "channel",
-        "version": "0.1.0", "contract": 1, "entry": "bin/echo",
-        "identity": if bot { "bot" } else { "self" },
-        "revoke_hint": "echo-gateway cred revoke <id>",
-        "config": [{"key": "address", "label": "Address"}, {"key": "token", "label": "Token", "secret": true}],
-        "artifacts": artifacts,
-    }, {
-        "id": "ocean", "name": "Ocean", "summary": "A blue accent", "kind": "theme",
-        "version": "1.0.0", "contract": 1, "entry": "theme.json",
-        "artifacts": {"any": {"url": "ocean.tar.gz", "sha256": hex::encode(sha2::Sha256::digest(&theme))}},
-    }]});
+    let index = json!({
+        "store": 2,
+        "name": "Test library",
+        "plugins": [{
+            "id": "echo",
+            "kind": "provider",
+            "platform": "example",
+            "platform_name": {"en": "Example", "zh-CN": "示例"},
+            "identities": [if bot { "bot" } else { "self" }],
+            "name": "Echo",
+            "summary": "Says it back",
+            "capabilities": [{"id": "im.receive", "risk": "read"}],
+            "revoke_hint": "echo-gateway cred revoke <id>",
+            "latest": "0.1.0",
+            "versions": [{
+                "version": "0.1.0",
+                "protocol": 1,
+                "entry": "bin/echo",
+                "config": [
+                    {"key": "address", "label": "Address"},
+                    {"key": "token", "label": "Token", "secret": true}
+                ],
+                "artifacts": artifacts,
+            }],
+        }, {
+            "id": "ocean",
+            "kind": "theme",
+            "name": "Ocean",
+            "summary": "A blue accent",
+            "latest": "1.0.0",
+            "versions": [{
+                "version": "1.0.0",
+                "protocol": 1,
+                "entry": "theme.json",
+                "artifacts": {
+                    "any": {
+                        "url": "ocean.tar.gz",
+                        "sha256": hex::encode(sha2::Sha256::digest(&theme))
+                    }
+                },
+            }],
+        }]
+    });
     std::fs::write(lib.join("steve-store.json"), index.to_string()).expect("index");
 
     let (s, v) = e

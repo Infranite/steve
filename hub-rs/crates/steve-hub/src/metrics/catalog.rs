@@ -1215,6 +1215,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Inbound events reported by a plugin via metrics.report. Labels: plugin.",
     ),
     MetricSpec::counter(
+        "steve_plugin_lifecycle_total",
+        Count,
+        "Plugin package lifecycle operations. Labels: plugin, op (install, upgrade, rollback, uninstall), result (ok, error, auto_rollback).",
+    ),
+    MetricSpec::counter(
         "steve_plugin_outbound_events_total",
         Count,
         "Outbound events reported by a plugin via metrics.report. Labels: plugin.",
@@ -1268,6 +1273,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_plugin_secret_inject_total",
         Count,
         "In-memory Vault secret preparations for plugin process starts. Labels: plugin, outcome (ok, error).",
+    ),
+    MetricSpec::histogram(
+        "steve_plugin_store_sync_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of a plugin library index sync. Labels: store.",
+    ),
+    MetricSpec::counter(
+        "steve_plugin_store_sync_total",
+        Count,
+        "Plugin library index sync attempts. Labels: store, result (ok, not_modified, error).",
     ),
     MetricSpec::gauge(
         "steve_plugin_upstream_connected",

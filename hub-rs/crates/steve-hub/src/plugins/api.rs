@@ -1,26 +1,30 @@
-//! `/api/plugins`: the libraries, what they offer, what is installed and connecting it.
+//! `/api/plugins`: the libraries, what they offer, what is installed, rollback and connecting.
 //!
 //! | Route | Who | What |
 //! |---|---|---|
 //! | `GET /plugins` | anyone signed in | libraries, their plugins, what is installed, the caller's own connections |
 //! | `GET /plugins/themes` | anyone signed in | the manifests of the installed theme plugins |
-//! | `POST /plugins/stores` `{address}` | owner | add a library (its index is read first) |
+//! | `POST /plugins/stores` `{address, auth_token?}` | owner | add a public or private library (its v2 index is read first) |
 //! | `POST /plugins/stores/{store}/refresh` | owner | read its index again |
 //! | `DELETE /plugins/stores/{store}` | owner | remove a library nothing is installed from |
-//! | `POST /plugins/installed/{store}/{plugin}` | owner | install the version the index names (also an upgrade) |
+//! | `POST /plugins/installed/{store}/{plugin}` `{version?}` | owner | install or upgrade to the latest compatible (or named) version |
+//! | `POST /plugins/installed/{store}/{plugin}/rollback` `{version?}` | owner | roll back to the cached previous version (or a named historical version) |
 //! | `DELETE /plugins/installed/{store}/{plugin}` | owner | uninstall a plugin nobody is connected through |
-//! | `POST /plugins/installed/{store}/{plugin}/connect` `{config}` | anyone signed in | start it with these settings and connect it as the caller |
+//! | `POST /plugins/installed/{store}/{plugin}/connect` `{config, identity?}` | anyone signed in | start it with these settings and connect it as the caller |
 
 use std::collections::BTreeMap;
 
+use axum::body::Bytes;
 use axum::extract::Path;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use steve_channels::adapters::ext_ws::wire::Identity;
 use steve_modules::accounts::connections::Connections;
 use steve_modules::{Body, Caller, Modules};
+use zeroize::Zeroizing;
 
 use super::{Plugins, Refused};
 use crate::api::Ctx;
@@ -48,6 +52,10 @@ pub fn routes(plugins: Plugins, conns: Connections) -> Router<Modules> {
             "/plugins/installed/{store}/{plugin}",
             post(install).delete(uninstall),
         )
+        .route(
+            "/plugins/installed/{store}/{plugin}/rollback",
+            post(rollback),
+        )
         .route("/plugins/installed/{store}/{plugin}/connect", post(connect))
         .layer(Extension(plugins))
         .layer(Extension(conns))
@@ -65,6 +73,13 @@ fn owner(cx: &Ctx) -> Result<(), Refused> {
     } else {
         Err(Refused::Rule(403, steve_i18n::t!("hub.plugins.owner_only")))
     }
+}
+
+fn optional_body<T: Default + serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Refused> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(bytes).map_err(|e| Refused::Rule(400, format!("invalid body: {e}")))
 }
 
 async fn list(
@@ -86,6 +101,8 @@ async fn themes(Extension(p): Extension<Plugins>, _who: Caller) -> Result<Json<V
 #[derive(Deserialize)]
 struct AddStore {
     address: String,
+    #[serde(default)]
+    auth_token: Option<Zeroizing<String>>,
 }
 
 async fn add_store(
@@ -95,8 +112,8 @@ async fn add_store(
     Body(b): Body<AddStore>,
 ) -> Result<Json<Value>, Refused> {
     owner(&cx)?;
-    let rec = p.add_store(&who, &b.address).await?;
-    Ok(Json(json!({"id": rec.id})))
+    let rec = p.add_store(&who, &b.address, b.auth_token).await?;
+    Ok(Json(json!({"id": rec.id, "private": rec.private})))
 }
 
 async fn refresh(
@@ -123,17 +140,48 @@ async fn remove_store(
     Ok(Json(json!({"ok": true})))
 }
 
+#[derive(Default, Deserialize)]
+struct VersionBody {
+    #[serde(default)]
+    version: Option<String>,
+}
+
 async fn install(
     Extension(p): Extension<Plugins>,
     Extension(cx): Extension<Ctx>,
     who: Caller,
     Path((store, plugin)): Path<(String, String)>,
+    body: Bytes,
 ) -> Result<Json<Value>, Refused> {
     owner(&cx)?;
-    let done = p.install(&who, &store, &plugin).await?;
-    Ok(Json(
-        json!({"version": done.plugin.version, "installed": done.installed}),
-    ))
+    let b: VersionBody = optional_body(&body)?;
+    let done = p
+        .install(&who, &store, &plugin, b.version.as_deref())
+        .await?;
+    Ok(Json(json!({
+        "version": done.current.version.version,
+        "previous_version": done.previous.as_ref().map(|v| &v.version.version),
+        "installed": done.current.installed,
+    })))
+}
+
+async fn rollback(
+    Extension(p): Extension<Plugins>,
+    Extension(cx): Extension<Ctx>,
+    who: Caller,
+    Path((store, plugin)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<Value>, Refused> {
+    owner(&cx)?;
+    let b: VersionBody = optional_body(&body)?;
+    let done = p
+        .rollback(&who, &store, &plugin, b.version.as_deref())
+        .await?;
+    Ok(Json(json!({
+        "version": done.current.version.version,
+        "previous_version": done.previous.as_ref().map(|v| &v.version.version),
+        "installed": done.current.installed,
+    })))
 }
 
 async fn uninstall(
@@ -151,6 +199,8 @@ async fn uninstall(
 struct Connect {
     #[serde(default)]
     config: BTreeMap<String, zeroize::Zeroizing<String>>,
+    #[serde(default)]
+    identity: Option<Identity>,
 }
 
 async fn connect(
@@ -160,7 +210,7 @@ async fn connect(
     Path((store, plugin)): Path<(String, String)>,
     Body(b): Body<Connect>,
 ) -> Result<Json<Value>, Refused> {
-    p.connect(&conns, &who, &store, &plugin, b.config)
+    p.connect(&conns, &who, &store, &plugin, b.identity, b.config)
         .await
         .map(Json)
 }

@@ -12,7 +12,7 @@ const shots = process.env.STEVE_TEST_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
 
 const text = (en, zh) => ({ en, "zh-CN": zh })
-const plugin = (p) => ({ homepage: null, config: [], listed: true, unsupported: null, available: true, installed: null, update: false, connections: [], contract: 1, ...p })
+const plugin = (p) => ({ homepage: null, config: [], listed: true, unsupported: null, available: true, installed: null, update: false, connections: [], ...p })
 const ocean = { id: "ocean", name: { en: "Ocean", "zh-CN": "海洋" }, kind: "accent", tokens: { light: { primary: "#0b6bc0" }, dark: { primary: "#4aa3f0" } } }
 function view(owner) {
   return {
@@ -20,11 +20,11 @@ function view(owner) {
     stores: [
       { id: "infranite-steve-extensions", name: null, checked: null, official: true, plugins: [], ...(owner ? { address: "https://github.com/Infranite/steve-extensions", error: null } : { failed: false }) },
       { id: "local", name: text("Local plugins", "本地插件"), checked: Date.now() - 180_000, official: false, ...(owner ? { address: "/srv/steve-plugins", error: "no steve-store.json there" } : { failed: true }), plugins: [
-        plugin({ id: "openlark", name: "OpenLark", summary: text("Lark as you", "以你的身份接入飞书"), kind: "channel", version: "0.2.0", homepage: "https://example.org/openlark", update: true,
+        plugin({ id: "example-im", name: "Example IM", summary: text("Chat as you", "以你的身份接入聊天"), kind: "provider", platform: "example", identities: ["self"], version: "0.2.0", homepage: "https://example.org/provider", update: true,
           config: [{ key: "address", label: "Gateway", required: true, secret: false }, { key: "token", label: "Token", required: true, secret: true }],
-          installed: { version: "0.1.0", installed: 1, config: [{ key: "address", label: "Gateway", required: true, secret: false }, { key: "token", label: "Token", required: true, secret: true }] },
+          installed: { version: "0.1.0", previous_version: null, installed: 1, config: [{ key: "address", label: "Gateway", required: true, secret: false }, { key: "token", label: "Token", required: true, secret: true }] },
           connections: [{ instance: "i1", connection: "c1", status: { state: "waiting", error: "dial tcp 127.0.0.1:443: connection refused" } }] }),
-        plugin({ id: "calendar", name: "Team Calendar", summary: text("Calendar search and events", "搜索日历与事件"), kind: "connector", version: "1.0.0", installed: { version: "1.0.0", installed: 1, config: [{ key: "token", label: "Token", required: true, secret: true }] } }),
+        plugin({ id: "calendar", name: "Team Calendar", summary: text("Calendar search and events", "搜索日历与事件"), kind: "provider", platform: "calendar", identities: ["self"], version: "1.0.0", installed: { version: "1.0.0", installed: 1, config: [{ key: "token", label: "Token", required: true, secret: true }] } }),
         plugin({ id: "ocean", name: text("Ocean", "海洋"), summary: text("A blue accent", "一种蓝色强调色"), kind: "theme", version: "1.0.0", installed: { version: "1.0.0", installed: 1, config: [] } }),
         plugin({ id: "broken", name: "Broken", summary: "A theme with a bad token", kind: "theme", version: "1.0.0", installed: { version: "1.0.0", installed: 1, config: [] } }),
         plugin({ id: "dusk", name: text("Dusk", "黄昏"), summary: text("A whole evening look", "一整套傍晚的外观"), kind: "theme", version: "0.3.0" }),
@@ -71,15 +71,15 @@ try {
     assert.deepEqual(order, ["data-plugins-attention", "data-plugins-installed", "data-plugins-offered", "data-plugins-libraries"])
     assert.equal(await page.locator('[data-plugin-down="i1"]').count(), 1, "the waiting connection is called out")
     assert.equal(await page.locator('[data-plugin-store-failed="local"]').count(), 1, "the failed library is called out")
-    /* installed: the channel with its connection, the update offered; the themes */
-    const lark = page.locator('[data-plugins-installed] [data-plugin="openlark"]')
-    assert.equal(await lark.locator('[data-connection-state="waiting"]').count(), 1)
-    assert.match(await lark.locator("[data-connection-error]").innerText(), /connection refused/)
-    assert.match(await lark.locator("[data-plugin-update-row]").innerText(), /0\.2\.0/)
-    assert.equal(await lark.locator("[data-plugin-update-row] [data-plugin-install]").count(), 1)
-    /* connector plugins use the same real connection form, not an unsupported-kind fallback */
+    /* installed: the provider with its connection, the update offered; the themes */
+    const im = page.locator('[data-plugins-installed] [data-plugin="example-im"]')
+    assert.equal(await im.locator('[data-connection-state="waiting"]').count(), 1)
+    assert.match(await im.locator("[data-connection-error]").innerText(), /connection refused/)
+    assert.match(await im.locator("[data-plugin-update-row]").innerText(), /0\.2\.0/)
+    assert.equal(await im.locator("[data-plugin-update-row] [data-plugin-install]").count(), 1)
+    /* provider plugins use the real connection form */
     const calendar = page.locator('[data-plugins-installed] [data-plugin="calendar"]')
-    await calendar.getByText("连接器", { exact: true }).waitFor()
+    await calendar.getByText("外部接入", { exact: true }).waitFor()
     await calendar.locator("[data-plugin-connect]").click()
     const connect = page.locator('[data-plugin-connect-dialog="calendar"]')
     await connect.waitFor()
@@ -125,8 +125,8 @@ try {
   {
     const { page } = await open({ owner: false })
     assert.equal(await page.locator("[data-plugin-install], [data-plugin-more], [data-plugin-add], [data-store-refresh], [data-store-remove], [data-store-read]").count(), 0)
-    assert.equal(await page.locator('[data-plugin="openlark"] [data-plugin-connect]').count(), 1, "connecting is anyone's")
-    assert.equal(await page.locator('[data-plugin="calendar"] [data-plugin-connect]').count(), 1, "a member can connect a connector too")
+    assert.equal(await page.locator('[data-plugin="example-im"] [data-plugin-connect]').count(), 1, "connecting is anyone's")
+    assert.equal(await page.locator('[data-plugin="calendar"] [data-plugin-connect]').count(), 1, "a member can connect a provider too")
     assert.equal(await page.locator("[data-store-address]").count(), 0, "addresses are the owner's")
     await page.close()
   }

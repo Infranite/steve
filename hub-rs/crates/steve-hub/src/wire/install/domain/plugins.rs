@@ -9,7 +9,10 @@ install! { install(reg, cx) [vault] => [plugins, vault] {
         store.clone(),
         vault.clone(),
     )
-        .map_err(|e| BackendError::msg(format!("plugins: {e}")))?;
+    .map_err(|e| BackendError::msg(format!("plugins: {e}")))?;
+    if vars(crate::plugins::AUTO_SYNC_VAR).as_deref().map(str::trim) == Some("off") {
+        plugins.set_auto_sync(false);
+    }
     {
         let p = plugins.clone();
         crate::metrics::set_plugin_pids(move || p.running_pids());
