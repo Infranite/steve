@@ -177,18 +177,34 @@ fn clip(s: &str, n: usize) -> String {
     s.trim().chars().take(n).collect()
 }
 
+/// Returns `true` when `name` is empty, matches a raw provider/ext_ws handle pattern, equals any
+/// handle in `handles` (case-insensitively), or equals the `:value` tail after the last `:` of a
+/// qualified handle such as `realm:id:value`.
+pub fn matches_raw_handle<'a>(name: &str, handles: impl IntoIterator<Item = &'a str>) -> bool {
+    if looks_like_handle(name) {
+        return true;
+    }
+    let name = name.trim();
+    handles.into_iter().any(|raw| {
+        let h = raw.trim();
+        !h.is_empty()
+            && (h.eq_ignore_ascii_case(name)
+                || h.rsplit_once(':')
+                    .is_some_and(|(_, v)| !v.is_empty() && v.eq_ignore_ascii_case(name)))
+    })
+}
+
 /// A name equal to one of the account's handles, or to a handle's value (what follows its last
 /// `:` in a qualified handle such as `realm:id:value`), is a raw handle too.
 fn is_raw(c: &mut impl Read, name: &str, account: &str) -> ApiResult<bool> {
     if looks_like_handle(name) {
         return Ok(true);
     }
-    let name = name.trim();
-    Ok(Accounts(c).handles_of(account)?.iter().any(|(h, _)| {
-        h.eq_ignore_ascii_case(name)
-            || h.rsplit_once(':')
-                .is_some_and(|(_, v)| v.eq_ignore_ascii_case(name))
-    }))
+    let handles = Accounts(c).handles_of(account)?;
+    Ok(matches_raw_handle(
+        name,
+        handles.iter().map(|(h, _)| h.as_str()),
+    ))
 }
 
 /// Revises a person with `"source": "sync"` in the change log.

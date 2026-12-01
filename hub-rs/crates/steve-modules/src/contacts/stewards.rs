@@ -24,7 +24,7 @@ use steve_store::{
 };
 
 use super::repo::{NewParty, Party};
-use crate::accounts::service::{PlatformResolver, readable_label};
+use crate::accounts::service::{PlatformResolver, resolve_readable_label};
 use crate::changes::{self, ChangeOp, OpCx, Origin, Plan, Prepared};
 use crate::decisions::{self, DecisionCx, DecisionHandler, DecisionOutcome};
 use crate::{ApiError, ApiResult, Caller, Modules};
@@ -211,7 +211,14 @@ fn account_info_with(
         .party(&row.party_id)?
         .map(|p| p.name)
         .unwrap_or_default();
-    let label = readable_label(&row, &party_name, opaque);
+    let extra = Accounts(c).handles_of(&row.id)?;
+    let label = resolve_readable_label(
+        c,
+        &row,
+        &party_name,
+        opaque,
+        extra.iter().map(|(h, _)| h.as_str()),
+    )?;
     let name = if label.is_empty() {
         sys.name.clone()
     } else {
@@ -247,7 +254,14 @@ fn connection_info_with(
         .party(&account.party_id)?
         .map(|p| p.name)
         .unwrap_or_default();
-    let label = readable_label(&account, &party_name, opaque);
+    let extra = Accounts(c).handles_of(&account.id)?;
+    let label = resolve_readable_label(
+        c,
+        &account,
+        &party_name,
+        opaque,
+        extra.iter().map(|(h, _)| h.as_str()),
+    )?;
     let name = if label.is_empty() {
         sys.name.clone()
     } else {
@@ -579,7 +593,14 @@ fn accounts_of_with(
     let mut out: Vec<AccountGroup> = Vec::new();
     for (sys, row) in resolved {
         let opaque = crate::accounts::is_opaque_handle(&row.family, &row.handle_display);
-        let label = readable_label(&row, &party_name, opaque);
+        let extra = Accounts(c).handles_of(&row.id)?;
+        let label = resolve_readable_label(
+            c,
+            &row,
+            &party_name,
+            opaque,
+            extra.iter().map(|(h, _)| h.as_str()),
+        )?;
         let Account {
             id,
             handle_display: handle,

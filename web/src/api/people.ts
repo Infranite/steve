@@ -3,6 +3,7 @@ import { modReq as req, Unauthenticated, HubError, qs, wsHeaders } from "@/api"
 import { avatarSrc } from "@/actor"
 import { hubUrl } from "@/hub"
 import { t } from "@/i18n"
+import { looksLikeOpaqueHandle } from "@/people/identities"
 import { notePersonIdentity } from "@/store"
 import type { AvatarRef } from "@/gen"
 
@@ -38,7 +39,7 @@ export type ItemPerson = { party_id: string; name: string; type: "contact" | "or
 export type PartyOption = { id: string; name: string; type: "contact" | "org" | "team"; sub: string; avatar?: unknown }
 export type MentionOptions = { bots: { id: string; name: string }[]; parties: PartyOption[] }
 export type Mention = { kind: "party" | "bot"; id: string }
-export type MergeProposal = { id: string; from: ContactBrief; into: ContactBrief; account: { id: string; handle: string; opaque?: boolean; system: string; system_name?: string } | null; reason: string; decision_id: string | null }
+export type MergeProposal = { id: string; from: ContactBrief; from_label?: string; from_nameless?: boolean; into: ContactBrief; account: { id: string; handle: string; opaque?: boolean; system: string; system_name?: string } | null; reason: string; decision_id: string | null }
 /** where an unconfirmed contact was seen in the channels (the Hub's `SpacePort::seen`) */
 export type SeenSpace = { id: string; name: string; kind: string; attention: "realtime" | "quiet" | "blocked" | string }
 export type Seen = { spaces: SeenSpace[]; last: { text: string; created: number; space_id: string; space_name: string } | null; messages: number; last_at: number | null; quiet: boolean }
@@ -122,12 +123,6 @@ function noteMine<C extends { id?: string; name?: string; is_me: boolean; avatar
 }
 
 /** a provider id that identification fell back to as a name (`ou_…`, `on_…`, `cli_…`, `lark-1:id:…`) — never shown as one */
-export const looksLikeHandle = (n: string) => {
-  const s = n.trim()
-  return !s
-    || /^(ou|on|cli|oc|u|uid)_[A-Za-z0-9]{6,}$/.test(s)
-    || /^[a-z0-9._-]{1,64}:(id|stable):[^\s]+$/.test(s)
-    || /^(union:[^\s]+|tenant:[^\s:]+:uid:[^\s]+|app:[^\s:]+:open:[^\s]+)$/.test(s)
-}
+export const looksLikeHandle = looksLikeOpaqueHandle
 /** what to call a contact: its name, or “未知用户” while the name is still a raw id */
 export const nameOf = (c: { name: string; label?: string }) => c.label ?? (looksLikeHandle(c.name) ? t("api:person.unknown") : c.name)

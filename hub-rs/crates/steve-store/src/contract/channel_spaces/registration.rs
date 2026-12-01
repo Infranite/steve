@@ -63,6 +63,8 @@ pub fn account_platform(r: &mut impl Read, ws: &str, account: &str) -> Result<Op
             .and_where(Expr::col(("i", "platform")).is_not_null())
             .and_where(Expr::col(("i", "platform")).ne(""))
             .order_by(("i", "joined"), Order::Desc)
+            .order_by(("i", "connection_id"), Order::Asc)
+            .order_by(("i", "space_id"), Order::Asc)
             .limit(1),
         |row| row.get(0),
     )

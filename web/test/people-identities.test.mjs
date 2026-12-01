@@ -1,10 +1,13 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
+  accountRowDisplay,
   classifyHandleKind,
   groupPersonIdentities,
   isOpaqueAccount,
   looksLikeOpaqueHandle,
+  matchesRawHandle,
+  proposalFromDisplay,
   readableAccountText,
 } from "../src/people/identities.ts"
 
@@ -207,5 +210,178 @@ test("isOpaqueAccount, classifyHandleKind, and readableAccountText handle bank c
       display_name: "招商银行信用卡",
     }),
     "招商银行信用卡 · •••• 4821",
+  )
+})
+
+test("matchesRawHandle and looksLikeOpaqueHandle match Rust enrich rules and block raw tails and secondary handles", () => {
+  // Exact alignment with Rust enrich::is_qualified_platform_id
+  assert.equal(looksLikeOpaqueHandle("tenant::uid:123"), false)
+  assert.equal(looksLikeOpaqueHandle("app::open:ou_123456"), false)
+  assert.equal(looksLikeOpaqueHandle("tenant:t1:uid:123"), true)
+  assert.equal(looksLikeOpaqueHandle("app:cli_123456:open:ou_123456"), true)
+
+  assert.equal(matchesRawHandle("7308551234", ["lark-1:id:7308551234"]), true)
+  assert.equal(matchesRawHandle("u0123abcd", ["U0123ABCD"]), true)
+  assert.equal(matchesRawHandle("cli_b81", ["on_57d81faa093cd4bd", "cli_b81"]), true)
+  assert.equal(matchesRawHandle("张明", ["lark-1:id:7308551234"]), false)
+
+  // readableAccountText must never leak :value tail, raw non-prefixed ID, or secondary handle
+  assert.equal(
+    readableAccountText(
+      {
+        id: "acc_tail",
+        system: { id: "feishu", name: "飞书" },
+        handle: "lark-1:id:7308551234",
+        handle_opaque: true,
+        display_name: "7308551234",
+        label: "7308551234",
+      },
+      "7308551234",
+    ),
+    "",
+  )
+  assert.equal(
+    readableAccountText(
+      {
+        id: "acc_short",
+        system: { id: "feishu", name: "飞书" },
+        handle: "on_57d81faa093cd4bd",
+        handle_opaque: true,
+        handles: [
+          { handle: "on_57d81faa093cd4bd", opaque: true },
+          { handle: "cli_b81", opaque: true },
+        ],
+        display_name: "cli_b81",
+      },
+      "cli_b81",
+    ),
+    "",
+  )
+
+  // Cross-account fallback party name ("U0123ABCD") must not leak into sibling opaque platform row
+  const grouped = groupPersonIdentities(
+    [
+      {
+        id: "acc_slack",
+        system: { id: "slack", name: "Slack" },
+        handle: "U0123ABCD",
+        handle_opaque: true,
+        display_name: "",
+      },
+      {
+        id: "acc_feishu",
+        system: { id: "feishu", name: "飞书" },
+        handle: "lark-1:id:7308551234",
+        handle_opaque: true,
+        display_name: "7308551234",
+      },
+    ],
+    "U0123ABCD",
+  )
+  assert.equal(grouped[0].primaryText, "")
+  assert.equal(grouped[1].primaryText, "")
+})
+
+test("accountRowDisplay preserves user-edited display_name on non-opaque accounts and avoids bank card duplicate subtitles", () => {
+  assert.deepEqual(
+    accountRowDisplay(
+      {
+        id: "aws1",
+        system: { id: "aws", name: "AWS" },
+        handle: "123456789012",
+        handle_opaque: false,
+        display_name: "AWS 主账号",
+        label: "AWS 主账号",
+      },
+      "张明",
+    ),
+    { title: "AWS 主账号", subtitleHandle: "123456789012" },
+  )
+
+  assert.deepEqual(
+    accountRowDisplay(
+      {
+        id: "card1",
+        system: { id: "bank", name: "银行卡" },
+        kind: "bank_card",
+        handle: "•••• 4821",
+        handle_opaque: false,
+        display_name: "招商银行信用卡",
+      },
+      "张明",
+    ),
+    { title: "招商银行信用卡", subtitleHandle: "•••• 4821" },
+  )
+
+  assert.deepEqual(
+    accountRowDisplay({
+      id: "card2",
+      system: { id: "bank", name: "银行卡" },
+      kind: "bank_card",
+      handle: "•••• 4821",
+      handle_opaque: false,
+      display_name: "招商银行 · •••• 4821",
+    }),
+    { title: "招商银行 · •••• 4821", subtitleHandle: null },
+  )
+
+  assert.deepEqual(
+    accountRowDisplay({
+      id: "mail1",
+      system: { id: "mail", name: "邮件" },
+      handle: "lin.yuan@acme.example",
+      handle_opaque: false,
+      display_name: "lin.yuan@acme.example",
+    }),
+    { title: "lin.yuan@acme.example", subtitleHandle: null },
+  )
+
+  assert.deepEqual(
+    accountRowDisplay(
+      {
+        id: "lark1",
+        system: { id: "feishu", name: "飞书" },
+        handle: "lark-1:id:7308551234",
+        handle_opaque: true,
+        display_name: "7308551234",
+      },
+      "7308551234",
+    ),
+    { title: "", subtitleHandle: null },
+  )
+})
+
+test("proposalFromDisplay never leaks opaque tails, raw Slack IDs, or short handles", () => {
+  assert.deepEqual(
+    proposalFromDisplay({
+      from: { name: "7308551234" },
+      account: { handle: "lark-1:id:7308551234", opaque: true, system_name: "飞书" },
+    }),
+    { text: "", mono: false, nameless: true },
+  )
+  assert.deepEqual(
+    proposalFromDisplay({
+      from: { name: "U0123ABCD" },
+      account: { handle: "U0123ABCD", opaque: true, system_name: "Slack" },
+    }),
+    { text: "", mono: false, nameless: true },
+  )
+  assert.deepEqual(
+    proposalFromDisplay({
+      from: { name: "cli_b81" },
+      from_nameless: true,
+      from_label: "未知飞书用户",
+      account: { handle: "on_57d81faa093cd4bd", opaque: true, system_name: "飞书" },
+    }),
+    { text: "未知飞书用户", mono: false, nameless: true },
+  )
+  assert.deepEqual(
+    proposalFromDisplay({
+      from: { name: "alice@acme.example" },
+      from_nameless: true,
+      from_label: "未知邮件用户",
+      account: { handle: "alice@acme.example", opaque: false, system_name: "邮件" },
+    }),
+    { text: "alice@acme.example", mono: true, nameless: true },
   )
 })

@@ -1802,3 +1802,377 @@ async fn plugin_accounts_resolve_real_platform_and_hide_opaque_handles_in_labels
     assert_eq!(unknown["account"]["system_name"], "飞书");
     assert_eq!(unknown["account"]["opaque"], true);
 }
+
+#[tokio::test]
+async fn opaque_suffix_and_fallback_party_names_never_leak_and_platform_filter_is_scoped() {
+    let t = env();
+    let r = app(&t);
+    let me = ok(&r, "GET", "/me/contact", Value::Null).await;
+    let me_id = id(&me);
+    let confirmed = id(&ok(&r, "POST", "/contacts", json!({ "name": "王五" })).await);
+
+    let (
+        tail_party,
+        tail_acc,
+        slack_party,
+        slack_acc,
+        short_party,
+        short_acc,
+        sibling_ext_acc,
+        shared_realm_acc,
+        github_acc,
+    ) = t
+        .store()
+        .write(|w| {
+            steve_store::Systems(w).upsert_declared("ext_ws", "其他聊天工具", "ext_ws", 1)?;
+            let mut contacts = steve_store::Contacts::new(w);
+            let unconfirmed_party = |name: &str| {
+                let mut p = steve_modules::contacts::repo::NewParty::new("contact", name, ME);
+                p.contact_kind = Some("unconfirmed".into());
+                p
+            };
+            let tail_party = contacts.insert(WS, &unconfirmed_party("7308551234"))?.id;
+            let slack_party = contacts.insert(WS, &unconfirmed_party("U0123ABCD"))?.id;
+            let short_party = contacts.insert(WS, &unconfirmed_party("cli_b81"))?.id;
+
+            let mut accs = steve_store::Accounts(w);
+            // Active lark-1 connection (ok) so lark-1 resolves to feishu
+            let owner_lark = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: me_id.clone(),
+                    kind: "personal".into(),
+                    handle: "lark-1:id:100".into(),
+                    handle_display: "lark-1:id:100".into(),
+                    display_name: "主人".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: "你接入".into(),
+                },
+            )?;
+            // 1) ext_ws account whose display_name & party.name are the :value tail ("7308551234")
+            let tail_acc = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: tail_party.clone(),
+                    kind: "personal".into(),
+                    handle: "lark-1:id:7308551234".into(),
+                    handle_display: "lark-1:id:7308551234".into(),
+                    display_name: "7308551234".into(),
+                    verified: false,
+                    confidence: 1.0,
+                    source: "identify".into(),
+                    source_label: "群聊".into(),
+                },
+            )?;
+            // 2) Non-prefixed Slack opaque ID ("U0123ABCD") as party.name + sibling ext_ws account
+            let slack_acc = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "slack".into(),
+                    family: "slack_user".into(),
+                    party_id: slack_party.clone(),
+                    kind: "personal".into(),
+                    handle: "U0123ABCD".into(),
+                    handle_display: "U0123ABCD".into(),
+                    display_name: String::new(),
+                    verified: false,
+                    confidence: 1.0,
+                    source: "identify".into(),
+                    source_label: "Slack".into(),
+                },
+            )?;
+            let sibling_ext_acc = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: slack_party.clone(),
+                    kind: "personal".into(),
+                    handle: "lark-1:id:888999".into(),
+                    handle_display: "lark-1:id:888999".into(),
+                    display_name: String::new(),
+                    verified: false,
+                    confidence: 1.0,
+                    source: "identify".into(),
+                    source_label: "群聊".into(),
+                },
+            )?;
+            // 3) Short-suffix secondary handle ("cli_b81") stored in display_name & party.name
+            let short_acc = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "feishu".into(),
+                    family: "feishu_user".into(),
+                    party_id: short_party.clone(),
+                    kind: "personal".into(),
+                    handle: "on_57d81faa093cd4bd".into(),
+                    handle_display: "on_57d81faa093cd4bd".into(),
+                    display_name: "cli_b81".into(),
+                    verified: false,
+                    confidence: 1.0,
+                    source: "identify".into(),
+                    source_label: "飞书".into(),
+                },
+            )?;
+            accs.add_handle(WS, "feishu_app", "cli_b81", &short_acc.id, None)?;
+
+            // 4) Shared realm collision: revoked connection (earlier ID) vs active ok connection
+            let revoked_host = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: me_id.clone(),
+                    kind: "personal".into(),
+                    handle: "shared-realm:id:1".into(),
+                    handle_display: "shared-realm:id:1".into(),
+                    display_name: "旧连接".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let ok_host = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: me_id.clone(),
+                    kind: "personal".into(),
+                    handle: "shared-realm:id:2".into(),
+                    handle_display: "shared-realm:id:2".into(),
+                    display_name: "新连接".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let shared_realm_acc = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: confirmed.clone(),
+                    kind: "personal".into(),
+                    handle: "shared-realm:id:42".into(),
+                    handle_display: "shared-realm:id:42".into(),
+                    display_name: "王五".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "identify".into(),
+                    source_label: String::new(),
+                },
+            )?;
+
+            // 5) Unrelated non-opaque account for SQL system filter verification
+            let github_acc = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "github".into(),
+                    family: "github_user".into(),
+                    party_id: me_id.clone(),
+                    kind: "personal".into(),
+                    handle: "octocat".into(),
+                    handle_display: "octocat".into(),
+                    display_name: "GitHub 主号".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "me".into(),
+                    source_label: "你填的".into(),
+                },
+            )?;
+
+            let mut conns = steve_store::Connections(w);
+            conns.insert(&steve_store::ConnRow {
+                id: "con_lark".into(),
+                workspace_id: WS.into(),
+                account_id: owner_lark.id.clone(),
+                adapter: "ext_ws".into(),
+                auth: "credential".into(),
+                granted_scopes: vec![],
+                caps: vec!["msg.receive".into()],
+                credential_item: None,
+                status: "ok".into(),
+                health: Default::default(),
+                config: json!({ "platform": "feishu", "realm": "lark-1" }),
+                last_sync: Some(10),
+                created_by: ME.into(),
+                revision: 1,
+                created: 1,
+                updated: 1,
+            })?;
+            // Lexicographically earlier ID is revoked (slack), later ID is ok (feishu)
+            conns.insert(&steve_store::ConnRow {
+                id: "con_a_revoked".into(),
+                workspace_id: WS.into(),
+                account_id: revoked_host.id.clone(),
+                adapter: "ext_ws".into(),
+                auth: "credential".into(),
+                granted_scopes: vec![],
+                caps: vec![],
+                credential_item: None,
+                status: "revoked".into(),
+                health: Default::default(),
+                config: json!({ "platform": "slack", "realm": "shared-realm" }),
+                last_sync: None,
+                created_by: ME.into(),
+                revision: 1,
+                created: 1,
+                updated: 1,
+            })?;
+            conns.insert(&steve_store::ConnRow {
+                id: "con_z_active".into(),
+                workspace_id: WS.into(),
+                account_id: ok_host.id.clone(),
+                adapter: "ext_ws".into(),
+                auth: "credential".into(),
+                granted_scopes: vec![],
+                caps: vec!["msg.receive".into()],
+                credential_item: None,
+                status: "ok".into(),
+                health: Default::default(),
+                config: json!({ "platform": "feishu", "realm": "shared-realm" }),
+                last_sync: Some(20),
+                created_by: ME.into(),
+                revision: 1,
+                created: 2,
+                updated: 2,
+            })?;
+
+            // Merge proposal from short_party (whose party.name is secondary handle "cli_b81")
+            steve_store::MergeProposals(w).insert(&steve_store::NewMergeProposal {
+                id: "mp_short",
+                workspace: WS,
+                from: &short_party,
+                into: &confirmed,
+                account: &short_acc.id,
+                reason: "同群出现",
+                confidence: 0.7,
+            })?;
+
+            Ok::<_, ApiError>((
+                tail_party,
+                tail_acc.id,
+                slack_party,
+                slack_acc.id,
+                short_party,
+                short_acc.id,
+                sibling_ext_acc.id,
+                shared_realm_acc.id,
+                github_acc.id,
+            ))
+        })
+        .unwrap();
+
+    // GET /accounts: none of the raw tails / non-prefixed IDs / short secondary handles leak into label
+    let all = ok(&r, "GET", "/accounts", Value::Null).await;
+    let find_acc = |acc_id: &str| {
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == acc_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing account {acc_id}"))
+    };
+    assert_eq!(
+        find_acc(&tail_acc)["label"],
+        "",
+        "must not leak :value tail"
+    );
+    assert_eq!(
+        find_acc(&slack_acc)["label"],
+        "",
+        "must not leak raw Slack ID"
+    );
+    assert_eq!(
+        find_acc(&short_acc)["label"],
+        "",
+        "must not leak short secondary handle"
+    );
+    assert_eq!(
+        find_acc(&sibling_ext_acc)["label"],
+        "",
+        "must not leak sibling opaque party_name"
+    );
+    assert_eq!(
+        find_acc(&shared_realm_acc)["system"]["id"],
+        "feishu",
+        "non-revoked connection must beat revoked connection on realm collision"
+    );
+    assert_eq!(find_acc(&github_acc)["label"], "GitHub 主号");
+
+    // GET /accounts?system= filters strictly by resolved platform and excludes unrelated systems
+    let feishu_ids: Vec<String> = ok(&r, "GET", "/accounts?system=feishu", Value::Null)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(feishu_ids.contains(&tail_acc));
+    assert!(feishu_ids.contains(&short_acc));
+    assert!(feishu_ids.contains(&shared_realm_acc));
+    assert!(!feishu_ids.contains(&slack_acc));
+    assert!(!feishu_ids.contains(&github_acc));
+
+    let gh_ids: Vec<String> = ok(&r, "GET", "/accounts?system=github", Value::Null)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(gh_ids, vec![github_acc.clone()]);
+
+    // GET /people/:id/holdings: label stays empty for tail and short secondary handle accounts
+    for (party_id, acc_id) in [(&tail_party, &tail_acc), (&short_party, &short_acc)] {
+        let h = ok(
+            &r,
+            "GET",
+            &format!("/people/{party_id}/holdings"),
+            Value::Null,
+        )
+        .await;
+        let found = h["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["accounts"].as_array().unwrap())
+            .find(|a| a["id"] == acc_id.as_str())
+            .expect("account in holdings");
+        assert_eq!(found["opaque"], true);
+        assert_eq!(found["label"], "", "holdings label must not leak raw ID");
+    }
+
+    // GET /merges: unconfirmed AND proposals both suppress tail / raw / secondary handles
+    let merges = ok(&r, "GET", "/merges", Value::Null).await;
+    let unconfirmed = merges["unconfirmed"].as_array().unwrap();
+    for (party_id, forbidden) in [
+        (&tail_party, "7308551234"),
+        (&slack_party, "U0123ABCD"),
+        (&short_party, "cli_b81"),
+    ] {
+        let row = unconfirmed
+            .iter()
+            .find(|u| u["id"] == party_id.as_str())
+            .unwrap_or_else(|| panic!("missing unconfirmed {party_id}"));
+        assert_eq!(row["nameless"], true, "{row}");
+        assert_ne!(row["label"], forbidden, "{row}");
+    }
+    let proposal = merges["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "mp_short")
+        .expect("merge proposal");
+    assert_eq!(proposal["from_nameless"], true);
+    assert_eq!(proposal["from_label"], "未知飞书用户");
+}

@@ -271,11 +271,27 @@ pub struct PlatformResolver {
     systems: HashMap<String, SystemRef>,
 }
 
+/// Lower rank wins when multiple connections share a realm or account: healthy active connections
+/// beat degraded ones, and any non-revoked connection beats a revoked one.
+fn connection_rank(conn: &ConnRow) -> u8 {
+    match conn.status.as_str() {
+        "ok" => 0,
+        "revoked" => 2,
+        _ => 1,
+    }
+}
+
 impl PlatformResolver {
     pub fn load(r: &mut impl Read, ws: &str) -> ApiResult<Self> {
+        let mut conns = Connections(r).list(ws)?;
+        conns.sort_by(|a, b| {
+            connection_rank(a)
+                .cmp(&connection_rank(b))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let mut conns_by_account = HashMap::new();
         let mut realm_platforms = HashMap::new();
-        for conn in Connections(r).list(ws)? {
+        for conn in conns {
             if let Some(platform) = declared_platform(&conn)
                 && let Some(realm) = conn
                     .config
@@ -287,7 +303,9 @@ impl PlatformResolver {
                     .entry(realm.to_string())
                     .or_insert_with(|| platform.to_string());
             }
-            conns_by_account.insert(conn.account_id.clone(), conn);
+            conns_by_account
+                .entry(conn.account_id.clone())
+                .or_insert(conn);
         }
         let mut systems = HashMap::new();
         for s in Systems(r).all(ws)? {
@@ -314,10 +332,6 @@ impl PlatformResolver {
             name: id.to_string(),
             kind: "other".into(),
         })
-    }
-
-    pub fn connection_of(&self, account_id: &str) -> Option<&ConnRow> {
-        self.conns_by_account.get(account_id)
     }
 
     pub fn connection_out(&self, account_id: &str) -> Option<AccountConnectionOut> {
@@ -408,9 +422,24 @@ fn connection_out(conn: &ConnRow) -> AccountConnectionOut {
 
 /// Human-readable primary label for an account: prefers the account's own readable display name,
 /// then a non-opaque handle, then the owning party's readable name; returns empty if none exist.
-pub fn readable_label(a: &Account, party_name: &str, handle_opaque: bool) -> String {
+/// Rejects values matching [`crate::accounts::matches_raw_handle`] against primary and secondary
+/// handles (including qualified `:value` tails).
+pub fn readable_label<'a>(
+    a: &Account,
+    party_name: &str,
+    handle_opaque: bool,
+    extra_handles: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let extra: Vec<&str> = extra_handles.into_iter().collect();
+    let handles = || {
+        [a.handle_display.as_str(), a.handle.as_str()]
+            .into_iter()
+            .filter(|h| !h.trim().is_empty())
+            .chain(extra.iter().copied())
+    };
+
     let dn = a.display_name.trim();
-    if !dn.is_empty() && dn != a.handle_display.trim() && !crate::accounts::looks_like_handle(dn) {
+    if !dn.is_empty() && !crate::accounts::matches_raw_handle(dn, handles()) {
         return dn.to_string();
     }
     if !handle_opaque {
@@ -420,10 +449,48 @@ pub fn readable_label(a: &Account, party_name: &str, handle_opaque: bool) -> Str
         }
     }
     let pn = party_name.trim();
-    if !pn.is_empty() && !crate::accounts::looks_like_handle(pn) {
+    if !pn.is_empty() && !crate::accounts::matches_raw_handle(pn, handles()) {
         return pn.to_string();
     }
     String::new()
+}
+
+/// Like [`readable_label`], and when an opaque account falls back to `party_name` also rejects a
+/// `party_name` that equals a raw handle (or `:value` tail) of another active opaque account on
+/// the same party.
+pub fn resolve_readable_label<'a>(
+    r: &mut impl Read,
+    a: &Account,
+    party_name: &str,
+    handle_opaque: bool,
+    extra_handles: impl IntoIterator<Item = &'a str>,
+) -> ApiResult<String> {
+    let extra: Vec<&str> = extra_handles.into_iter().collect();
+    let label = readable_label(a, party_name, handle_opaque, extra.iter().copied());
+    if !handle_opaque || label.is_empty() {
+        return Ok(label);
+    }
+    let dn = a.display_name.trim();
+    let from_party = label == party_name.trim() && dn != label;
+    if !from_party {
+        return Ok(label);
+    }
+    for other in steve_store::Accounts(r).of_party(&a.workspace_id, &a.party_id)? {
+        if other.id == a.id || other.status != "active" {
+            continue;
+        }
+        if !crate::accounts::is_opaque_handle(&other.family, &other.handle_display) {
+            continue;
+        }
+        let handles = Accounts(r).handles_of(&other.id)?;
+        let iter = [other.handle_display.as_str(), other.handle.as_str()]
+            .into_iter()
+            .chain(handles.iter().map(|(h, _)| h.as_str()));
+        if crate::accounts::matches_raw_handle(&label, iter) {
+            return Ok(String::new());
+        }
+    }
+    Ok(label)
 }
 
 fn account_handles_out(
@@ -464,6 +531,16 @@ fn out(
     a: &Account,
 ) -> ApiResult<AccountOut> {
     let system = platforms.resolve_system(r, a)?;
+    out_with_system(r, viewer, platforms, a, system)
+}
+
+fn out_with_system(
+    r: &mut impl Read,
+    viewer: &Viewer,
+    platforms: &PlatformResolver,
+    a: &Account,
+    system: SystemRef,
+) -> ApiResult<AccountOut> {
     let party = match steve_store::Contacts::new(r).party(&a.party_id)? {
         Some(p) => PartyRef {
             is_me: p.is_me() && p.user_id.as_deref() == Some(viewer.user.as_str()),
@@ -480,7 +557,13 @@ fn out(
     };
     let handle_opaque = crate::accounts::is_opaque_handle(&a.family, &a.handle_display);
     let handles = account_handles_out(r, a, handle_opaque)?;
-    let label = readable_label(a, &party.name, handle_opaque);
+    let label = resolve_readable_label(
+        r,
+        a,
+        &party.name,
+        handle_opaque,
+        handles.iter().map(|h| h.handle.as_str()),
+    )?;
     Ok(AccountOut {
         id: a.id.clone(),
         system,
@@ -568,14 +651,22 @@ fn list_in(
         }
         _ => {}
     }
+    if let Some(want) = system.as_deref() {
+        f.systems = if want == EXT_WS_SYSTEM {
+            vec![EXT_WS_SYSTEM.into()]
+        } else {
+            vec![want.to_string(), EXT_WS_SYSTEM.into()]
+        };
+    }
     let platforms = PlatformResolver::load(r, &who.ws)?;
-    let mut outs: Vec<AccountOut> = steve_store::Accounts(r)
-        .list(&viewer, &f)?
-        .iter()
-        .map(|a| out(r, &viewer, &platforms, a))
-        .collect::<ApiResult<_>>()?;
-    if let Some(want) = system {
-        outs.retain(|a| a.system.id == want);
+    let rows = steve_store::Accounts(r).list(&viewer, &f)?;
+    let mut outs = Vec::with_capacity(rows.len());
+    for a in &rows {
+        let resolved = platforms.resolve_system(r, a)?;
+        if system.as_deref().is_some_and(|want| resolved.id != want) {
+            continue;
+        }
+        outs.push(out_with_system(r, &viewer, &platforms, a, resolved)?);
     }
     Ok(outs)
 }
