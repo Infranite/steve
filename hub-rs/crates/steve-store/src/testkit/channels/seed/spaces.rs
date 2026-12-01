@@ -507,3 +507,25 @@ pub fn set_fixture_space_system(store: &Store, space: &str, system: &str) -> Res
         Ok(())
     })
 }
+
+pub fn drop_space_settings_on_touch(store: &Store, external_id: &str) -> Result<()> {
+    let escaped = external_id.replace('\'', "''");
+    store.write_locked(|c| {
+        c.execute_batch(&format!(
+            "CREATE TRIGGER drop_space_settings_on_touch
+             AFTER UPDATE ON spaces
+             WHEN NEW.external_id = '{escaped}'
+             BEGIN
+                 DELETE FROM space_settings WHERE space_id = NEW.id;
+             END;"
+        ))?;
+        Ok(())
+    })
+}
+
+pub fn clear_drop_space_settings_on_touch(store: &Store) -> Result<()> {
+    store.write_locked(|c| {
+        c.execute_batch("DROP TRIGGER IF EXISTS drop_space_settings_on_touch;")?;
+        Ok(())
+    })
+}

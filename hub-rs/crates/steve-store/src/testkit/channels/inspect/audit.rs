@@ -73,6 +73,17 @@ pub fn audit_action_by_target_and_channel_dead_letter(
     )
 }
 
+pub fn audit_detail_by_target_and_channel_dead_letter(
+    store: &Store,
+    target: &str,
+) -> Result<Vec<Vec<Value>>> {
+    rows(
+        store,
+        r#"SELECT detail FROM audit WHERE target = ? AND action = 'channel.dead_letter' ORDER BY id ASC"#,
+        [target],
+    )
+}
+
 pub fn count_audit_by_channel_cleanup(store: &Store, snapshot: &str) -> Result<i64> {
     cell(
         store,

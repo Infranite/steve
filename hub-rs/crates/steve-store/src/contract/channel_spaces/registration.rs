@@ -97,10 +97,40 @@ pub fn create(w: &mut W<'_>, n: &Space<'_>) -> Result<bool> {
             ),
     )?;
     if inserted == 0 {
+        if let Some(existing) = w.one(
+            Query::select()
+                .column("id")
+                .from("spaces")
+                .and_where(Expr::col("workspace_id").eq(n.ws))
+                .and_where(Expr::col("connection_id").eq(n.connection))
+                .and_where(Expr::col("external_id").eq(n.external)),
+            |row| row.get::<String>(0),
+        )? {
+            see(w, n.ws, &existing, n.connection, n.platform, n.now)?;
+            ensure_settings(w, n.ws, &existing, n.disclosure, n.muted, n.now)?;
+        }
         return Ok(false);
     }
     see(w, n.ws, &id, n.connection, n.platform, n.now)?;
-    w.exec(
+    ensure_settings(w, n.ws, &id, n.disclosure, n.muted, n.now)?;
+    w.emit(steve_types::ChannelsEvent::Space {
+        id: id.into(),
+        ws: n.ws.into(),
+    });
+    Ok(true)
+}
+
+/// Inserts default `space_settings` when absent (e.g. creating a space or rejoining an abandoned
+/// historical space whose settings were removed when its previous connection disconnected).
+pub fn ensure_settings(
+    w: &mut W<'_>,
+    ws: &str,
+    space: &str,
+    disclosure: &str,
+    muted: bool,
+    now: i64,
+) -> Result<bool> {
+    Ok(w.exec(
         Query::insert()
             .into_table("space_settings")
             .columns([
@@ -112,21 +142,17 @@ pub fn create(w: &mut W<'_>, n: &Space<'_>) -> Result<bool> {
                 "updated",
             ])
             .values_panic([
-                id.as_str().into(),
-                n.ws.into(),
-                n.disclosure.into(),
-                i64::from(n.muted).into(),
+                space.into(),
+                ws.into(),
+                disclosure.into(),
+                i64::from(muted).into(),
                 json!({"tags": [], "project_id": null, "bot_id": null})
                     .to_string()
                     .into(),
-                n.now.into(),
-            ]),
-    )?;
-    w.emit(steve_types::ChannelsEvent::Space {
-        id: id.into(),
-        ws: n.ws.into(),
-    });
-    Ok(true)
+                now.into(),
+            ])
+            .on_conflict(OnConflict::column("space_id").do_nothing().to_owned()),
+    )? > 0)
 }
 
 pub fn see(

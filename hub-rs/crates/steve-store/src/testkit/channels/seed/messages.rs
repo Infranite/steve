@@ -543,3 +543,24 @@ pub fn seed_verdicts(
         Ok(())
     })
 }
+
+pub fn fail_inbound_message_writes(store: &Store) -> Result<()> {
+    store.write_locked(|c| {
+        c.execute_batch(
+            "CREATE TRIGGER fail_inbound_message_writes
+             BEFORE INSERT ON chan_messages
+             WHEN NEW.direction = 'in'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected storage failure');
+             END;",
+        )?;
+        Ok(())
+    })
+}
+
+pub fn clear_inbound_message_write_fault(store: &Store) -> Result<()> {
+    store.write_locked(|c| {
+        c.execute_batch("DROP TRIGGER IF EXISTS fail_inbound_message_writes;")?;
+        Ok(())
+    })
+}

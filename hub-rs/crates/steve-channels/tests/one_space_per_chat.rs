@@ -34,6 +34,7 @@ const T: i64 = 1_700_000_000_000;
 struct H {
     env: TestEnv,
     _keys: TempDir,
+    conns: Connections,
     ch: Channels,
     /// The fake bot's connection (provider ids).
     bot: String,
@@ -63,11 +64,12 @@ fn setup(precision: i64, proxy_config: Value) -> H {
         ConnectionsConfig::new(Vec::new(), true, |_| None),
     )
     .provider(fake.clone())
+    .usage(Arc::new(steve_channels::usage::ChannelUsage))
     .build();
     let flow = flow_setup
         .connections(conns.clone())
         .build(env.modules.clone(), Arc::new(LinearExecutor));
-    let ch = Channels::builder(env.modules.clone(), conns, Arc::new(flow))
+    let ch = Channels::builder(env.modules.clone(), conns.clone(), Arc::new(flow))
         .adapter(fake.clone())
         .decl(
             ChannelDecl::new(FakeChannel::ID)
@@ -134,6 +136,7 @@ fn setup(precision: i64, proxy_config: Value) -> H {
     H {
         env,
         _keys: keys,
+        conns,
         ch,
         bot,
         mine,
@@ -283,4 +286,146 @@ async fn a_service_that_names_no_platform_keeps_its_own_space() {
     push(&h, &h.bot, bot_copy("om_1", "今天发布吗", T)).await;
     push(&h, &h.mine, own_copy("我先看一下", T + 5_000, Some("ev2"))).await;
     assert_eq!(spaces_of_g1(&h).len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reinstalled_connection_backfill_and_live_rejoin_disconnected_space_and_create_new_spaces()
+{
+    use steve_channels::inbound::{History, LABEL_HISTORY_BACKFILL};
+    use steve_channels::{Next, spaces};
+    use steve_modules::ApiError;
+
+    let h = setup(1000, json!({ "platform": FakeChannel::SYSTEM }));
+    // Initial personal connection creates space G1 with space_settings.
+    let first =
+        h.ch.on_message(WS, &h.mine, own_copy("before uninstall", T, Some("ev_old")))
+            .await
+            .expect("initial message");
+    let space_id = first.space_id.clone();
+
+    // Uninstalling / disconnecting removes space_settings and marks the space left.
+    h.conns
+        .disconnect(&caller(WS, ME), &h.mine)
+        .await
+        .expect("disconnect old personal connection");
+    assert_eq!(
+        inspect::spaces::count_space_settings_by_workspace(h.env.store(), WS).unwrap(),
+        0
+    );
+    let left_row = h
+        .env
+        .store()
+        .read(|r| steve_store::channel_spaces::rows::get(r, &space_id))
+        .unwrap()
+        .expect("historical space kept");
+    assert_eq!(left_row.status, "left");
+
+    // Reinstalled connection on the same platform (no active spaces of its own yet).
+    let reinstalled = h
+        .env
+        .store()
+        .write(|w| -> steve_modules::ApiResult<String> {
+            let account = steve_store::accounts::by_any_handle(w, WS, "upx")?
+                .expect("personal account retained");
+            let con = uid("con");
+            steve_store::Connections(w).insert(&steve_store::ConnRow {
+                id: con.clone(),
+                workspace_id: WS.into(),
+                account_id: account,
+                adapter: SIDE.into(),
+                auth: "none".into(),
+                granted_scopes: vec![],
+                caps: vec!["msg.receive".into(), "msg.send_as_user".into()],
+                credential_item: None,
+                status: "ok".into(),
+                health: Default::default(),
+                config: json!({ "platform": FakeChannel::SYSTEM }),
+                last_sync: None,
+                created_by: ME.into(),
+                revision: 1,
+                created: T + 10_000,
+                updated: T + 10_000,
+            })?;
+            Ok(con)
+        })
+        .expect("reinstalled connection");
+
+    // 1. Backfill message (before watermark) for previously disconnected G1 rejoins the space,
+    // restores space_settings and reactivates it instead of failing with ApiError::NotFound.
+    let backfill_rejoin =
+        h.ch.on_message(
+            WS,
+            &reinstalled,
+            own_copy("backfill after reinstall", T + 1_000, Some("ev_bf1")).backfill(),
+        )
+        .await
+        .expect("rejoin backfill must succeed");
+    assert_eq!(backfill_rejoin.space_id, space_id);
+    assert_eq!(backfill_rejoin.history, Some(History::Backfill));
+    assert_eq!(backfill_rejoin.next, Next::Record(LABEL_HISTORY_BACKFILL));
+    let rejoined_row = h
+        .env
+        .store()
+        .read(|r| steve_store::channel_spaces::rows::get(r, &space_id))
+        .unwrap()
+        .expect("rejoined space");
+    assert_eq!(rejoined_row.status, "active");
+    assert_eq!(rejoined_row.connection_id, reinstalled);
+    h.env
+        .store()
+        .read(|r| spaces::settings(r, &space_id))
+        .expect("space_settings restored on rejoin");
+    assert_eq!(
+        page_as(&h, &space_id, ME),
+        ["before uninstall", "backfill after reinstall"]
+    );
+
+    // 2. Backfill message for a genuinely unknown space creates it and records only.
+    let mut new_backfill =
+        own_copy("unknown chat backfill", T + 2_000, Some("ev_bf_new")).backfill();
+    new_backfill.space_ext_id = "G_NEW_BACKFILL".into();
+    new_backfill.space_name = Some("New Backfill Group".into());
+    let created_bf =
+        h.ch.on_message(WS, &reinstalled, new_backfill)
+            .await
+            .expect("unknown backfill creates space");
+    assert!(created_bf.space_created);
+    assert_eq!(created_bf.history, Some(History::Backfill));
+    assert_eq!(created_bf.next, Next::Record(LABEL_HISTORY_BACKFILL));
+    h.env
+        .store()
+        .read(|r| spaces::settings(r, &created_bf.space_id))
+        .expect("new backfill space has settings");
+
+    // 3. Live message for a genuinely unknown space still creates it normally.
+    let mut new_live = own_copy("unknown chat live", T + 15_000, Some("ev_live_new"));
+    new_live.space_ext_id = "G_NEW_LIVE".into();
+    new_live.space_name = Some("New Live Group".into());
+    let created_live =
+        h.ch.on_message(WS, &reinstalled, new_live)
+            .await
+            .expect("unknown live creates space");
+    assert!(created_live.space_created);
+    assert_eq!(created_live.history, None);
+
+    // 4. Verify NotFound and Internal storage errors stay distinctly typed at the inbound boundary.
+    seed::spaces::drop_space_settings_on_touch(h.env.store(), "G_NF").unwrap();
+    let mut nf_msg = own_copy("missing space settings", T + 16_000, Some("ev_nf"));
+    nf_msg.space_ext_id = "G_NF".into();
+    let nf_err =
+        h.ch.on_message(WS, &reinstalled, nf_msg)
+            .await
+            .expect_err("missing space_settings returns NotFound");
+    assert!(matches!(nf_err, ApiError::NotFound(_)), "{nf_err:?}");
+    seed::spaces::clear_drop_space_settings_on_touch(h.env.store()).unwrap();
+
+    seed::messages::fail_inbound_message_writes(h.env.store()).unwrap();
+    let mut store_err_msg = own_copy("storage fault", T + 17_000, Some("ev_store_err"));
+    store_err_msg.space_ext_id = "G_STORE_ERR".into();
+    let store_err =
+        h.ch.on_message(WS, &reinstalled, store_err_msg)
+            .await
+            .expect_err("storage failure returns Internal");
+    assert!(matches!(store_err, ApiError::Internal(_)), "{store_err:?}");
+    seed::messages::clear_inbound_message_write_fault(h.env.store()).unwrap();
 }

@@ -247,26 +247,6 @@ pub fn permit_receive_only(store: &Store, connection: &str) -> Result<()> {
     })
 }
 
-pub fn move_connection_to_other_workspace(store: &Store, connection: &str) -> Result<()> {
-    store.write(|tx| {
-        tx.conn.execute(
-            "UPDATE connections SET workspace_id = 'w2' WHERE id = ?",
-            [connection],
-        )?;
-        Ok::<_, crate::StoreError>(())
-    })
-}
-
-pub fn return_connection_to_default_workspace(store: &Store, connection: &str) -> Result<()> {
-    store.write(|tx| {
-        tx.conn.execute(
-            "UPDATE connections SET workspace_id = 'default' WHERE id = ?",
-            [connection],
-        )?;
-        Ok::<_, crate::StoreError>(())
-    })
-}
-
 pub fn link_personal_connection(store: &Store, bot: &str, own: &str) -> Result<()> {
     store.write_locked(|c| {
         c.execute(
