@@ -105,6 +105,8 @@ impl steve_flow::Core for FlowCore {
                     tag_ids: req.tag_ids,
                     deps: vec![],
                     propose: req.propose,
+                    proposal_prompt: req.proposal_prompt,
+                    proposal_draft: req.proposal_draft,
                     opening: None,
                     files: vec![],
                     actor: Some("steve".into()),

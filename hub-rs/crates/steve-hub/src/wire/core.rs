@@ -1325,6 +1325,8 @@ impl CoreDomain {
             parent: None,
             tag_ids: p.tag_ids,
             propose: p.mode == "propose",
+            proposal_prompt: None,
+            proposal_draft: None,
             opening: p.opening,
             files: vec![],
             actor: Some(p.actor),

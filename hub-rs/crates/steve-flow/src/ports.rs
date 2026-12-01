@@ -26,6 +26,10 @@ pub struct ItemRequest {
     pub source: (String, String),
     /// `mode: "propose"`: start with a 方案 decision instead of a session.
     pub propose: bool,
+    /// Structured prompt for a `mode: "propose"` decision card (replaces generic fallback question).
+    pub proposal_prompt: Option<steve_types::DecisionPrompt>,
+    /// Human-facing card draft for `mode: "propose"` (never carries model-only untrusted fences).
+    pub proposal_draft: Option<String>,
     /// Set the new item's `accept_mode` to `auto` (mode `item_auto`).
     pub accept_auto: bool,
     /// The flow run that asked for it (for logs; the `from` link is written by this module).

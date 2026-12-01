@@ -422,6 +422,62 @@ impl WfBudgetScope {
     }
 }
 
+/// Target of a CI failure proposal: either a pull request or a branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum CiFailureTarget {
+    PullRequest {
+        #[cfg_attr(test, ts(type = "number"))]
+        number: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        branch: Option<String>,
+    },
+    Branch {
+        name: String,
+    },
+}
+
+/// One failed CI check listed on a CI failure proposal card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct CiFailedCheck {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub conclusion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub url: Option<String>,
+}
+
+/// Deterministic failure category for a CI failure proposal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum CiFailureCategory {
+    CodeFailure,
+    Infrastructure,
+    Timeout,
+    #[default]
+    Unknown,
+}
+
+/// Suggested action for a CI failure proposal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum CiSuggestedAction {
+    #[default]
+    FixCode,
+    RerunFailedJobs,
+    Investigate,
+}
+
 /// Machine-authored prompts carry their arguments separately from the UI text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -440,6 +496,22 @@ pub enum DecisionPrompt {
         #[cfg_attr(test, ts(type = "number"))]
         number: i64,
         repo: String,
+    },
+    CiFailureProposal {
+        repo: String,
+        target: CiFailureTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        head_sha: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        url: Option<String>,
+        #[serde(default)]
+        failed: Vec<CiFailedCheck>,
+        #[serde(default)]
+        category: CiFailureCategory,
+        #[serde(default)]
+        suggested_action: CiSuggestedAction,
     },
     NoExecutor {
         items: Vec<NoExecutorItem>,

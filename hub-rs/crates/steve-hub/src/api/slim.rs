@@ -4,8 +4,10 @@
 
 use serde_json::{Map, Value};
 use steve_node_api::{Action, Part, ToolView};
+use steve_types::{DecisionView, Said};
 
 use crate::js::{slice, utf16_len};
+use crate::wire::store::Obj;
 
 const MAX: usize = 4000;
 
@@ -101,6 +103,44 @@ pub fn ev_out(kind: &str, mut d: Value) -> Value {
     slim_value(d)
 }
 
+/// Strips model-only untrusted-content fences from human-facing decision display text before
+/// serving or streaming. Preserves `chan_message` reply drafts verbatim so optimistic-concurrency
+/// draft edits keep matching, and never masks or redacts user/tool text.
+pub fn strip_decision_view_fences(d: &mut DecisionView) {
+    if let Said::Raw { text } = &mut d.question {
+        *text = steve_core::strip_untrusted_fences(text);
+    }
+    if d.subject_type != "chan_message" && !d.draft.is_empty() {
+        d.draft = steve_core::strip_untrusted_fences(&d.draft);
+    }
+}
+
+/// Strips model-only untrusted-content fences from a raw `Decision` JSON object returned by
+/// decision settle routes. Never masks or redacts user/tool text.
+pub fn strip_decision_obj_fences(o: &mut Obj) {
+    let is_chan_message = o.get("subject_type").and_then(Value::as_str) == Some("chan_message");
+    if let Some(Value::String(q)) = o.get_mut("question") {
+        *q = steve_core::strip_untrusted_fences(q);
+    }
+    if !is_chan_message
+        && let Some(Value::String(draft)) = o.get_mut("draft")
+        && !draft.is_empty()
+    {
+        *draft = steve_core::strip_untrusted_fences(draft);
+    }
+}
+
+/// Strips model-only untrusted-content fences from human-facing `goalsList` entries in item
+/// detail responses while leaving the stored prompt-fenced goal in SQLite untouched for agents.
+pub fn sanitize_item_text_for_display(text: &mut Obj) {
+    if let Some(Value::Array(goals)) = text.get_mut("goalsList") {
+        for g in goals {
+            if let Some(Value::String(body)) = g.get_mut("text") {
+                *body = steve_core::strip_untrusted_fences(body);
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +359,62 @@ mod tests {
         let text = out["tool"]["result"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("token=xyz_999  "), "{text}");
         assert_eq!(utf16_len(text), MAX + 1);
+    }
+
+    #[test]
+    fn decision_and_item_display_sanitizers_strip_model_only_untrusted_fences() {
+        use steve_modules::outbound::{UNTRUSTED_CLOSE, UNTRUSTED_OPEN, quote_untrusted};
+        use steve_types::{
+            DecisionId, DecisionStatus, DecisionTier, DecisionView, Millis, Said, WorkspaceId,
+        };
+
+        let fenced = format!("处理：{}", quote_untrusted("{\"repo\":\"acme/widget\"}"));
+        let mut view = DecisionView {
+            id: DecisionId::from("d_fence"),
+            ws: WorkspaceId::from("default"),
+            kind: "propose".into(),
+            subject_type: "item".into(),
+            subject_id: "ST-1".into(),
+            item_id: None,
+            session_id: None,
+            question: Said::Raw {
+                text: quote_untrusted("先给你方案"),
+            },
+            draft: fenced.clone(),
+            options: vec!["yes".into(), "no".into()],
+            status: DecisionStatus::Open,
+            result: None,
+            requested_by: "steve".into(),
+            resolved_by: None,
+            created: Millis(1),
+            resolved: None,
+            undo_until: None,
+            space_id: None,
+            tier: DecisionTier::Decide,
+            folded: None,
+            revision: 1,
+            wait: None,
+        };
+        strip_decision_view_fences(&mut view);
+        assert_eq!(view.draft, "处理：{\"repo\":\"acme/widget\"}");
+        assert!(!view.draft.contains(UNTRUSTED_OPEN));
+        assert!(!view.draft.contains(UNTRUSTED_CLOSE));
+        assert_eq!(
+            view.question,
+            Said::Raw {
+                text: "先给你方案".into()
+            }
+        );
+
+        let mut item_text = Obj::new();
+        item_text.insert(
+            "goalsList".into(),
+            json!([{"version": 1, "text": fenced, "created": 1}]),
+        );
+        sanitize_item_text_for_display(&mut item_text);
+        assert_eq!(
+            item_text["goalsList"][0]["text"],
+            json!("处理：{\"repo\":\"acme/widget\"}")
+        );
     }
 }

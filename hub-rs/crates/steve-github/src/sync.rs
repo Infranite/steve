@@ -215,7 +215,14 @@ fn failed_list(rows: &[CheckRow]) -> Vec<Value> {
     latest_checks(rows)
         .into_iter()
         .filter(|c| row_is_failure(c))
-        .map(|c| json!({"name": c.name, "job_id": c.job_id, "url": c.url}))
+        .map(|c| {
+            json!({
+                "name": c.name,
+                "conclusion": c.conclusion,
+                "job_id": c.job_id,
+                "url": c.url,
+            })
+        })
         .collect()
 }
 

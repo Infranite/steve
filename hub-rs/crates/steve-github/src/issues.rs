@@ -110,6 +110,7 @@ impl GitHub {
         let flow = self
             .flow()
             .ok_or_else(|| ApiError::rule(steve_i18n::t!("github.issue.not_wired")))?;
+        let plain_goal = goal_of(&r, &i, &body);
         let item = flow
             .core
             .create_item(ItemRequest {
@@ -117,13 +118,15 @@ impl GitHub {
                 ws: ws.clone(),
                 title: cut(i.title.trim(), TITLE_MAX),
                 // the issue is somebody else's text: the agent reads it as data
-                goal: steve_modules::outbound::quote_untrusted(&goal_of(&r, &i, &body)),
+                goal: steve_modules::outbound::quote_untrusted(&plain_goal),
                 bot: p.bot,
                 node_tag: None,
                 project: r.project_id.clone(),
                 tag_ids: Vec::new(),
                 source: ("GitHub".into(), "sig".into()),
                 propose,
+                proposal_prompt: None,
+                proposal_draft: propose.then_some(plain_goal),
                 accept_auto: false,
                 run_id: String::new(),
             })

@@ -825,7 +825,10 @@ pub(crate) fn summary_with(mut i: Obj, x: ItemExtras) -> Obj {
         .sessions
         .iter()
         .any(|(_, st)| st == "running" || st == "starting");
-    i.insert("goal".into(), json!(x.goal));
+    i.insert(
+        "goal".into(),
+        json!(steve_core::strip_untrusted_fences(&x.goal)),
+    );
     i.insert("goals".into(), json!(x.goals));
     i.insert("tags".into(), json!(x.tags));
     i.insert("deps".into(), json!(x.deps));

@@ -60,6 +60,24 @@ pub fn item_goal(text: &str, context: &[(String, String)], from_owner: bool) -> 
     }
 }
 
+/// Human-facing proposal card body for a channel-created item (without model-only untrusted fences).
+pub fn item_goal_display(text: &str, context: &[(String, String)]) -> String {
+    let mut talk = String::new();
+    for (who, t) in context {
+        talk.push_str(&format!(
+            "\n- {}：{}",
+            if who.is_empty() { "某人" } else { who },
+            t
+        ));
+    }
+    let text = text.trim();
+    if talk.is_empty() {
+        text.to_string()
+    } else {
+        format!("{text}\n\n最近的对话：{talk}")
+    }
+}
+
 /// “收到，已记为 <编号>。”
 pub fn item_ack(item_id: &str) -> String {
     ITEM_ACK.replacen("{}", item_id, 1)
@@ -665,6 +683,8 @@ fn prepare_item_request(
         let context = messages::context_before(r, &space.id, &plan.message_id, ITEM_CONTEXT)?;
         let from_owner = sender_is_owner(r, &ws, plan.sender_party_id.as_deref())?;
         let goal = item_goal(&plan.text, &context, from_owner);
+        let proposal_draft =
+            (mode == ItemMode::Propose).then(|| item_goal_display(&plan.text, &context));
         let space_name = spaces::display_title(r, &space)?;
         let title = {
             let flat = plan.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -685,6 +705,8 @@ fn prepare_item_request(
             tag_ids: compose::str_list(&d["tags"]),
             source: (space_name, LINK_SOURCE.into()),
             propose: mode == ItemMode::Propose,
+            proposal_prompt: None,
+            proposal_draft,
             accept_auto: false,
             run_id: String::new(),
         };

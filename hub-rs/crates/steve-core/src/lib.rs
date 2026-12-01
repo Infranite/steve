@@ -69,6 +69,7 @@ pub use error::{CoreError, HandoffError, Result};
 pub use gateway::{ModelGateway, OneModel, SharedGateway, SingleModelGateway, Tier};
 pub use orchestrator::{
     CreateItem, DecisionCommand, Forked, ItemAction, SendNow, SupplementMode, design_pending,
+    strip_untrusted_fences,
 };
 pub use quota::has_quota_reset;
 pub use runtime::{
