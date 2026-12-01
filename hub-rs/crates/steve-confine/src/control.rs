@@ -228,7 +228,9 @@ pub fn bwrap_plan(steve_home: &Path, node_home: &Path) -> BwrapPlan {
             _ => p.hidden_files.push(nh.join(e)),
         }
     }
-    p.hidden_files.retain(|f| f.is_file());
+    // Skip symlinks (e.g. a symlink planted inside writable node_home) so bwrap never follows or fails on `--ro-bind /dev/null`.
+    p.hidden_files
+        .retain(|f| std::fs::symlink_metadata(f).is_ok_and(|m| m.is_file()));
     for v in [&mut p.hidden_dirs, &mut p.hidden_files] {
         v.sort();
         v.dedup();

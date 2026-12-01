@@ -240,7 +240,7 @@ const RATIONALE: &[Entry] = &[
     e(Spawn, "steve-confine/src/lib.rs", Library, "fresh login environment, confined host capability process (`spawn_capability`), and OS-confined pure-compute subprocess (--workflow-step); callers never construct these processes"),
     e(Spawn, "steve-confine/src/probe.rs", Library, "the single sandbox probe, with a minimal or control-plane policy on /usr/bin/true"),
     e(Dir, "steve-confine/src/control.rs", Library, "protected filename prefixes in the shared bubblewrap control-plane plan"),
-    e(Fs, "steve-confine/src/control.rs", Library, "canonicalizes steve_home/node_home and checks run directories for the shared bubblewrap control-plane plan"),
+    e(Fs, "steve-confine/src/control.rs", Library, "canonicalizes steve_home/node_home and checks non-symlink run directories/files for the shared bubblewrap control-plane plan"),
     e(Fs, "steve-confine/src/probe.rs", Library, "checks whether the host sandbox executable (sandbox-exec / bwrap) exists"),
     e(Dir, "steve-confine/src/profile.rs", Library, "hide other entries when explicitly opening a harness credential store"),
     e(Fs, "steve-confine/src/profile.rs", Library, "canonicalizes sandbox mount paths and checks directory mounts when building Seatbelt/bwrap profiles"),

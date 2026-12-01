@@ -2501,6 +2501,14 @@ fn bwrap_plan_and_writable_places_protect_mirrors_and_project_roots() {
     }
     std::fs::write(node_home.join("project-roots.json"), "[]\n").unwrap();
     std::fs::write(node_home.join("project-roots.json.tmp"), "[]\n").unwrap();
+    let symlink_target = root.join("victim.txt");
+    std::fs::write(&symlink_target, "victim\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        &symlink_target,
+        node_home.join("project-roots.json.symlink"),
+    )
+    .unwrap();
     std::fs::write(
         forged_ws.join(".git"),
         format!("gitdir: {}\n", wt_gitdir.display()),
@@ -2527,6 +2535,12 @@ fn bwrap_plan_and_writable_places_protect_mirrors_and_project_roots() {
         plan.hidden_files
             .contains(&node_home.join("project-roots.json.tmp")),
         "{plan:?}"
+    );
+    assert!(
+        !plan
+            .hidden_files
+            .contains(&node_home.join("project-roots.json.symlink")),
+        "bwrap_plan must ignore symlinks matching project-roots.json*: {plan:?}"
     );
 
     // B3: forged .git pointing into <node_home>/mirrors/ must NOT make mirrors/ writable.
