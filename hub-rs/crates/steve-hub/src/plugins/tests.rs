@@ -2200,3 +2200,247 @@ cat >/dev/null
 
     p.stop_all().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_restore_rehydrates_locked_plugin_and_resumes_with_original_private_data_and_vault_secrets()
+ {
+    let origin = tempfile::tempdir_in("/tmp").unwrap();
+    let origin_home = origin.path().join("home");
+    std::fs::create_dir_all(&origin_home).unwrap();
+    let store = test_store(&origin_home);
+    let vault = test_vault(&origin_home, &store);
+    vault.init("default", "usr_owner").unwrap();
+
+    // Shared companion and plugin both read prior state from their private data dirs and write
+    // proof containing both the restored private data and the Vault-injected secret.
+    let comp_script = br#"#!/bin/sh
+READY="${STEVE_COMPANION_LISTEN%.sock}.ready"
+trap 'rm -f "$READY"' EXIT TERM INT
+CFG=$(cat "$STEVE_COMPANION_CONFIG")
+TOK=$(cat "$STEVE_COMPANION_TOKEN_FILE")
+PREV=$(cat "$STEVE_COMPANION_DATA/gw.state" 2>/dev/null || echo "empty")
+printf 'prev=%s|cfg=%s|tok=%s' "$PREV" "$CFG" "$TOK" > "$STEVE_COMPANION_DATA/../resume-proof.txt"
+touch "$READY"
+cat >/dev/null
+"#;
+    let plugin_script = br#"#!/bin/sh
+CFG=$(cat "$STEVE_PLUGIN_CONFIG")
+TOK=$(cat "$STEVE_PLUGIN_TOKEN_FILE")
+CTOK=$(cat "$STEVE_PLUGIN_COMPANION_TOKEN_FILE")
+PREV=$(cat "$STEVE_PLUGIN_DATA/cursor.json" 2>/dev/null || echo "empty")
+printf 'prev=%s|cfg=%s|tok=%s|ctok=%s' "$PREV" "$CFG" "$TOK" "$CTOK" > "$STEVE_PLUGIN_DATA/../resume-proof.txt"
+cat >/dev/null
+"#;
+
+    let lib = companion_library(
+        origin.path(),
+        "restlib",
+        "bridge",
+        "shared",
+        json!({"kind": "unix_socket", "socket": "gateway.sock"}),
+        json!([{"key": "gateway_key", "label": "Gateway Key", "secret": true}]),
+        &[("0.1.0", plugin_script, comp_script)],
+    );
+    let second_lib = library(origin.path(), "0.2.0");
+
+    let p = Plugins::new_with_runner(
+        &origin_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+        marker_probe_runner(None),
+    )
+    .unwrap();
+    let caller = Caller {
+        ws: "default".into(),
+        me: "usr_owner".into(),
+    };
+    p.add_store(&caller, &lib.to_string_lossy(), None)
+        .await
+        .unwrap();
+    let second_store = p
+        .add_store(&caller, &second_lib.to_string_lossy(), None)
+        .await
+        .unwrap()
+        .id;
+    p.install(&caller, "restlib", "bridge", None).await.unwrap();
+    p.install(&caller, &second_store, "echo", None)
+        .await
+        .unwrap();
+
+    p.configure_companion(
+        &caller,
+        "restlib",
+        "bridge",
+        BTreeMap::from([("gateway_key".into(), "comp-vault-secret-99".into())]),
+    )
+    .await
+    .unwrap();
+
+    // Seed companion & plugin private data plus Vault-backed plugin instance and runtime logs.
+    let daemon_data = p.daemon_dir("restlib", "bridge").join("data");
+    std::fs::write(daemon_data.join("gw.state"), "gw-cursor=42").unwrap();
+    std::fs::write(
+        p.daemon_dir("restlib", "bridge").join("companion.log"),
+        "noisy companion log",
+    )
+    .unwrap();
+
+    let inst_item = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:bridge",
+            None,
+            vec![
+                (
+                    VAULT_HUB_TOKEN_KEY.to_string(),
+                    Zeroizing::new("hub-tok-restore-77".to_string()),
+                ),
+                (
+                    "token".to_string(),
+                    Zeroizing::new("plug-vault-secret-88".to_string()),
+                ),
+            ],
+        )
+        .unwrap();
+    let inst = Instance {
+        id: "inst_restored_1".into(),
+        store: "restlib".into(),
+        plugin: "bridge".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 1,
+        config: BTreeMap::from([("endpoint".into(), "https://gw.example".into())]),
+        secret_item: Some(inst_item),
+        connection: Some("conn_restored_1".into()),
+        created: 1,
+    };
+    let inst_dir = p.instance_dir(&inst.id);
+    std::fs::create_dir_all(inst_dir.join("data")).unwrap();
+    write_json(&inst_dir.join("instance.json"), &inst).unwrap();
+    std::fs::write(inst_dir.join("data/cursor.json"), r#"{"offset":99}"#).unwrap();
+    std::fs::write(inst_dir.join("plugin.log"), "noisy plugin log").unwrap();
+    p.stop_all().await;
+
+    // 1. Stage backup files using the real unified backup staging filter.
+    let backup_stage = tempfile::tempdir_in("/tmp").unwrap();
+    crate::backup::stage_all_for_test(&origin_home, backup_stage.path()).unwrap();
+    assert!(!backup_stage.path().join("plugins/installed").exists());
+    assert!(
+        !backup_stage
+            .path()
+            .join("plugins/instances/inst_restored_1/plugin.log")
+            .exists()
+    );
+    assert!(
+        !backup_stage
+            .path()
+            .join("plugins/daemons/restlib/bridge/companion.log")
+            .exists()
+    );
+    // Secrets must never appear anywhere in the staged plugin backup tree.
+    assert!(
+        contains_bytes_under(
+            &backup_stage.path().join("plugins"),
+            b"comp-vault-secret-99"
+        )
+        .is_empty()
+    );
+    assert!(
+        contains_bytes_under(
+            &backup_stage.path().join("plugins"),
+            b"plug-vault-secret-88"
+        )
+        .is_empty()
+    );
+
+    // 2. Restore into a fresh empty Hub home (reusing the same SQLite Vault DB + key).
+    let restored = tempfile::tempdir_in("/tmp").unwrap();
+    let restored_home = restored.path().join("home");
+    std::fs::create_dir_all(&restored_home).unwrap();
+    fn copy_tree(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let to = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+    copy_tree(
+        &backup_stage.path().join("plugins"),
+        &restored_home.join("plugins"),
+    );
+    assert!(!restored_home.join("plugins/installed").exists());
+
+    // 3. Verify partial manual reinstall preserves the other pending plugin in installed.lock.json.
+    let rp = Plugins::new_with_runner(
+        &restored_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+        marker_probe_runner(None),
+    )
+    .unwrap();
+    rp.install(&caller, &second_store, "echo", Some("0.2.0"))
+        .await
+        .unwrap();
+    let lock_mid = rp.lockfile().unwrap().unwrap();
+    assert!(
+        lock_mid
+            .plugins
+            .iter()
+            .any(|lp| lp.store == "restlib" && lp.id == "bridge"),
+        "partial reinstall must keep still-pending locked plugins in installed.lock.json"
+    );
+
+    // 4. Verify sha256 mismatch is refused before restoring, then restore with the real lockfile.
+    let mut tampered = lock_mid.clone();
+    tampered
+        .plugins
+        .iter_mut()
+        .find(|lp| lp.id == "bridge")
+        .unwrap()
+        .current_sha256 = "0".repeat(64);
+    write_json(&rp.lock_file(), &tampered).unwrap();
+    let bad = rp.restore_from_lockfile().await;
+    assert!(bad.restored.is_empty());
+    assert_eq!(bad.failed.len(), 1);
+    assert!(bad.failed[0].2.contains("sha256 mismatch"));
+
+    write_json(&rp.lock_file(), &lock_mid).unwrap();
+    let report = rp.restore_from_lockfile().await;
+    assert_eq!(
+        report.restored,
+        vec![("restlib".into(), "bridge".into(), "0.1.0".into())]
+    );
+    assert!(report.failed.is_empty());
+
+    // 5. Both the restarted shared companion and plugin instance read their restored data/ and Vault secrets.
+    let comp_proof_path = rp.daemon_dir("restlib", "bridge").join("resume-proof.txt");
+    let plug_proof_path = rp.instance_dir("inst_restored_1").join("resume-proof.txt");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if comp_proof_path.exists() && plug_proof_path.exists() {
+            let c_txt = std::fs::read_to_string(&comp_proof_path).unwrap();
+            let p_txt = std::fs::read_to_string(&plug_proof_path).unwrap();
+            if c_txt.contains("gw-cursor=42") && p_txt.contains(r#"{"offset":99}"#) {
+                assert!(c_txt.contains("comp-vault-secret-99"), "comp={c_txt}");
+                assert!(p_txt.contains("plug-vault-secret-88"), "plug={p_txt}");
+                assert!(p_txt.contains("hub-tok-restore-77"), "plug={p_txt}");
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "restored companion/plugin did not write resume proof in time"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rp.stop_all().await;
+}

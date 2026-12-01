@@ -1013,7 +1013,7 @@ pub(super) fn describe() {
     describe_counter!(
         "steve_plugin_lifecycle_total",
         Count,
-        "Plugin package lifecycle operations. Labels: plugin, op (install, upgrade, rollback, uninstall), result (ok, error, auto_rollback)."
+        "Plugin package lifecycle operations. Labels: plugin, op (install, upgrade, rollback, restore, uninstall), result (ok, error, auto_rollback)."
     );
     describe_counter!(
         "steve_plugin_companion_lifecycle_total",

@@ -298,3 +298,92 @@ fn offline_backup_does_not_migrate_the_source_database() {
     assert_eq!(receipt.purpose, BackupPurpose::PreUpgrade);
     assert_eq!(fs::read(db(h)).unwrap(), before);
 }
+
+#[test]
+fn plugin_manifests_and_private_data_are_backed_up_and_restored_without_binaries_or_logs() {
+    let home = home();
+    let h = home.path();
+    for part in [
+        "plugins/installed/local/demo/0.1.0",
+        "plugins/instances/i1/data",
+        "plugins/instances/i1/companion/data",
+        "plugins/daemons/local/demo/data",
+    ] {
+        fs::create_dir_all(h.join(part)).unwrap();
+    }
+    for path in [
+        "plugins/installed.lock.json",
+        "plugins/stores.json",
+        "plugins/installed/local/demo/0.1.0/demo-bin",
+        "plugins/instances/i1/instance.json",
+        "plugins/instances/i1/data/cursor.json",
+        "plugins/instances/i1/plugin.log",
+        "plugins/instances/i1/companion/daemon.json",
+        "plugins/instances/i1/companion/data/comp.state",
+        "plugins/instances/i1/companion/companion.log",
+        "plugins/daemons/local/demo/daemon.json",
+        "plugins/daemons/local/demo/data/state.db",
+        "plugins/daemons/local/demo/companion.log",
+    ] {
+        fs::write(h.join(path), path).unwrap();
+    }
+
+    for purpose in [
+        BackupPurpose::Diagnostic,
+        BackupPurpose::PreUpgrade,
+        BackupPurpose::Manual,
+    ] {
+        let receipt = copy(h, purpose);
+        let target = tempfile::tempdir_in("/tmp").unwrap();
+        let mut restore_cmd = command(h);
+        restore_cmd
+            .args(["restore", receipt.snapshot_id.as_str(), "--to"])
+            .arg(target.path());
+        let path = PathBuf::from(success(run_bounded(restore_cmd, "restore --to")).trim());
+        let state = purpose != BackupPurpose::Diagnostic;
+        let all = purpose == BackupPurpose::Manual;
+        assert_eq!(
+            path.join("files/plugins/installed.lock.json").is_file(),
+            state
+        );
+        assert_eq!(path.join("files/plugins/stores.json").is_file(), state);
+        assert_eq!(
+            path.join("files/plugins/instances/i1/instance.json")
+                .is_file(),
+            all
+        );
+        assert_eq!(
+            path.join("files/plugins/instances/i1/data/cursor.json")
+                .is_file(),
+            all
+        );
+        assert_eq!(
+            path.join("files/plugins/instances/i1/companion/daemon.json")
+                .is_file(),
+            all
+        );
+        assert_eq!(
+            path.join("files/plugins/instances/i1/companion/data/comp.state")
+                .is_file(),
+            all
+        );
+        assert_eq!(
+            path.join("files/plugins/daemons/local/demo/daemon.json")
+                .is_file(),
+            all
+        );
+        assert_eq!(
+            path.join("files/plugins/daemons/local/demo/data/state.db")
+                .is_file(),
+            all
+        );
+        for excluded in [
+            "plugins/installed",
+            "plugins/instances/i1/plugin.log",
+            "plugins/instances/i1/companion/companion.log",
+            "plugins/daemons/local/demo/companion.log",
+        ] {
+            assert!(!path.join("files").join(excluded).exists());
+        }
+    }
+}

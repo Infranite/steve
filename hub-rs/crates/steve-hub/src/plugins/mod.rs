@@ -199,6 +199,13 @@ pub struct InstalledLock {
     pub plugins: Vec<LockedPlugin>,
 }
 
+/// Outcome of rehydrating missing plugin binaries from `installed.lock.json` after a restore.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LockRestoreReport {
+    pub restored: Vec<(String, String, String)>,
+    pub failed: Vec<(String, String, String)>,
+}
+
 /// One connected plugin: whose it is, where it listens, its non-secret settings and the system
 /// vault item holding its secrets and loopback bearer token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +251,12 @@ impl Refused {
     }
     fn conflict(msg: impl Into<String>) -> Self {
         Refused::Rule(409, msg.into())
+    }
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Refused::NotFound(m) | Refused::Rule(_, m) => anyhow!("{m}"),
+            Refused::Connection(e) => anyhow!("{e}"),
+        }
     }
 }
 
@@ -455,24 +468,58 @@ impl Plugins {
         out
     }
 
-    /// Rewrites `installed.lock.json` atomically from the currently installed plugins.
+    /// Reads `installed.lock.json` when present (returns `Ok(None)` if not created yet).
+    pub fn lockfile(&self) -> Result<Option<InstalledLock>> {
+        match read_json::<InstalledLock>(&self.lock_file()) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Rewrites `installed.lock.json` atomically from the currently installed plugins while
+    /// retaining any unhydrated lockfile entries (e.g. during staged recovery after a restore),
+    /// unless explicitly removed by `uninstall`.
     fn write_lockfile(&self) -> std::io::Result<()> {
-        let mut locked = Vec::new();
+        self.write_lockfile_without(None)
+    }
+
+    fn write_lockfile_without(&self, removed: Option<(&str, &str)>) -> std::io::Result<()> {
+        let mut by_key: BTreeMap<(String, String), LockedPlugin> = BTreeMap::new();
         for store in subdirs(&self.0.dir.join("installed")) {
             for inst in self.installed_in(&store) {
-                locked.push(LockedPlugin {
-                    store: store.clone(),
-                    id: inst.current.plugin.id,
-                    kind: inst.current.plugin.kind,
-                    current_version: inst.current.version.version,
-                    current_sha256: inst.current.sha256,
-                    previous_version: inst.previous.as_ref().map(|p| p.version.version.clone()),
-                    previous_sha256: inst.previous.as_ref().map(|p| p.sha256.clone()),
-                    installed: inst.current.installed,
-                });
+                let id = inst.current.plugin.id.clone();
+                by_key.insert(
+                    (store.clone(), id.clone()),
+                    LockedPlugin {
+                        store: store.clone(),
+                        id,
+                        kind: inst.current.plugin.kind,
+                        current_version: inst.current.version.version,
+                        current_sha256: inst.current.sha256,
+                        previous_version: inst.previous.as_ref().map(|p| p.version.version.clone()),
+                        previous_sha256: inst.previous.as_ref().map(|p| p.sha256.clone()),
+                        installed: inst.current.installed,
+                    },
+                );
             }
         }
-        locked.sort_by(|a, b| a.store.cmp(&b.store).then_with(|| a.id.cmp(&b.id)));
+        if let Ok(Some(existing)) = self.lockfile() {
+            for lp in existing.plugins {
+                if removed == Some((lp.store.as_str(), lp.id.as_str())) {
+                    continue;
+                }
+                by_key
+                    .entry((lp.store.clone(), lp.id.clone()))
+                    .or_insert(lp);
+            }
+        }
+        let locked: Vec<LockedPlugin> = by_key.into_values().collect();
         write_json(
             &self.lock_file(),
             &InstalledLock {
@@ -480,6 +527,16 @@ impl Plugins {
                 plugins: locked,
             },
         )
+    }
+
+    fn missing_locked_plugins(&self) -> Vec<LockedPlugin> {
+        let Ok(Some(lock)) = self.lockfile() else {
+            return Vec::new();
+        };
+        lock.plugins
+            .into_iter()
+            .filter(|lp| self.installed(&lp.store, &lp.id).is_none())
+            .collect()
     }
 
     /// The libraries: the stored list, or the first library of an installation that never
@@ -1311,7 +1368,7 @@ impl Plugins {
             remove_dir_quiet(&ddir, "companion");
         }
         std::fs::remove_dir_all(self.plugin_dir(store, plugin))?;
-        self.write_lockfile()?;
+        self.write_lockfile_without(Some((store, plugin)))?;
         tracing::info!(store, plugin, purge_data, "plugin uninstalled");
         if let Some(st) = stopped_companion {
             companion::record_lifecycle_metric(plugin, &st.companion, "stop", "ok");
@@ -2446,6 +2503,211 @@ impl Plugins {
         }
     }
 
+    /// Rehydrates plugin binaries listed in `installed.lock.json` that are absent under
+    /// `plugins/installed/` (e.g. after restoring a backup that intentionally excludes binaries),
+    /// verifying each archive against the locked `current_sha256`, preserving restored instance
+    /// and companion `data/` directories, and restarting restored companions and active instances.
+    pub async fn restore_from_lockfile(&self) -> LockRestoreReport {
+        let mut report = LockRestoreReport::default();
+        for lp in self.missing_locked_plugins() {
+            match self.restore_locked_entry(&lp).await {
+                Ok(true) => {
+                    record_lifecycle_metric(&lp.id, "restore", "ok");
+                    tracing::info!(
+                        store = %lp.store,
+                        plugin = %lp.id,
+                        version = %lp.current_version,
+                        "plugin rehydrated from installed.lock.json"
+                    );
+                    report.restored.push((lp.store, lp.id, lp.current_version));
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    record_lifecycle_metric(&lp.id, "restore", "error");
+                    tracing::warn!(
+                        store = %lp.store,
+                        plugin = %lp.id,
+                        version = %lp.current_version,
+                        "plugin restore from installed.lock.json failed: {err:#}"
+                    );
+                    report.failed.push((lp.store, lp.id, format!("{err:#}")));
+                }
+            }
+        }
+        report
+    }
+
+    async fn restore_locked_entry(&self, lp: &LockedPlugin) -> Result<bool> {
+        let _g = self.0.change.lock().await;
+        if self.installed(&lp.store, &lp.id).is_some() {
+            return Ok(false);
+        }
+        let mut rec = self
+            .store(&lp.store)
+            .map_err(Refused::into_anyhow)
+            .with_context(|| format!("store {} unavailable", lp.store))?;
+        let has_locked = rec
+            .index
+            .as_ref()
+            .and_then(|idx| idx.plugins.iter().find(|p| p.id == lp.id))
+            .and_then(|p| p.version(&lp.current_version))
+            .is_some();
+        if !has_locked {
+            if let Ok(Some(updated)) = self.sync_one_locked(&lp.store, true).await {
+                rec = updated;
+            }
+        }
+        let p = rec
+            .index
+            .as_ref()
+            .and_then(|idx| idx.plugins.iter().find(|p| p.id == lp.id))
+            .ok_or_else(|| anyhow!("plugin {} not found in store {}", lp.id, lp.store))?;
+        let target_ver = p.version(&lp.current_version).ok_or_else(|| {
+            anyhow!(
+                "version {} of {}/{} not found in store index",
+                lp.current_version,
+                lp.store,
+                lp.id
+            )
+        })?;
+        if let Some(reason) = target_ver.unsupported(&p.kind, self.hub_version()) {
+            anyhow::bail!(
+                "locked {}/{}@{} is unsupported on this Hub ({reason})",
+                lp.store,
+                lp.id,
+                lp.current_version
+            );
+        }
+        let artifact = target_ver.artifact(self.target()).ok_or_else(|| {
+            anyhow!(
+                "no build for {} of {}/{}@{}",
+                self.target(),
+                lp.store,
+                lp.id,
+                lp.current_version
+            )
+        })?;
+        if !artifact.sha256.eq_ignore_ascii_case(&lp.current_sha256) {
+            anyhow::bail!(
+                "locked sha256 mismatch for {}/{}@{}: lockfile has {}, store index has {}",
+                lp.store,
+                lp.id,
+                lp.current_version,
+                lp.current_sha256,
+                artifact.sha256
+            );
+        }
+        let address = Address::parse(&rec.address).map_err(|e| anyhow!("{e}"))?;
+        let at = address
+            .artifact_location(&artifact.url)
+            .map_err(|e| anyhow!("{e}"))?;
+        let bearer = self
+            .store_bearer(&rec)
+            .await
+            .map_err(Refused::into_anyhow)?;
+        let dir = self.plugin_dir(&lp.store, &lp.id);
+        let extras = target_ver.extra_executables();
+        install::install(
+            &self.0.client,
+            InstallArgs {
+                at: &at,
+                sha256: &lp.current_sha256,
+                expected_size: artifact.size_bytes,
+                bearer: bearer.as_deref().map(String::as_str),
+                plugin_dir: &dir,
+                version: &target_ver.version,
+                entry: &target_ver.entry,
+                extra_executables: &extras,
+                executable: p.is_executable(),
+                check: if p.is_executable() {
+                    no_check
+                } else {
+                    check_theme
+                },
+            },
+        )
+        .await?;
+        let done = Installed {
+            store: lp.store.clone(),
+            current: InstalledVersion {
+                plugin: p.meta(),
+                version: target_ver.clone(),
+                sha256: lp.current_sha256.to_ascii_lowercase(),
+                installed: lp.installed,
+            },
+            previous: None,
+        };
+        write_json(&dir.join("installed.json"), &done)?;
+        self.write_lockfile_without(None)?;
+
+        let active: Vec<Instance> = self
+            .instances()
+            .into_iter()
+            .filter(|i| i.store == lp.store && i.plugin == lp.id && i.connection.is_some())
+            .collect();
+        if let Some(comp) = &done.current.version.companion {
+            match comp.scope {
+                CompanionScope::Shared => {
+                    let ddir = self.daemon_dir(&lp.store, &lp.id);
+                    if let Some(st) = self
+                        .realign_companion_state(&ddir, comp)
+                        .map_err(Refused::into_anyhow)?
+                    {
+                        if let Err(detail) = self
+                            .start_and_probe_companion(
+                                &st,
+                                ddir,
+                                comp,
+                                self.0.upgrade_ready_within,
+                                true,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                store = %lp.store,
+                                plugin = %lp.id,
+                                companion = %comp.id,
+                                "restored shared companion failed readiness: {detail}"
+                            );
+                        }
+                    }
+                }
+                CompanionScope::PerInstance => {
+                    for i in &active {
+                        let ddir = self.instance_companion_dir(&i.id);
+                        if let Some(st) = self
+                            .realign_companion_state(&ddir, comp)
+                            .map_err(Refused::into_anyhow)?
+                        {
+                            if let Err(detail) = self
+                                .start_and_probe_companion(
+                                    &st,
+                                    ddir,
+                                    comp,
+                                    self.0.upgrade_ready_within,
+                                    true,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    store = %lp.store,
+                                    plugin = %lp.id,
+                                    instance = %i.id,
+                                    companion = %comp.id,
+                                    "restored per-instance companion failed readiness: {detail}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for i in &active {
+            self.0.runner.restart(self.spec(i)).await;
+        }
+        Ok(true)
+    }
+
     /// The job the Hub runs: reconciles now, whenever a connection changes (`events`, the bus's
     /// `connection` events), every 20 seconds, and auto-syncs plugin libraries after startup and
     /// every 6 hours with ETag conditional requests.
@@ -2464,6 +2726,9 @@ impl Plugins {
         let mut open = true;
         let mut did_startup_sync = false;
         let mut next_sync = tokio::time::Instant::now() + STORE_SYNC_STARTUP_DELAY;
+        if !self.missing_locked_plugins().is_empty() {
+            steve_runtime::round("plugins.restore_lock", self.restore_from_lockfile()).await;
+        }
         loop {
             steve_runtime::round("plugins.supervise", self.reconcile(&modules)).await;
             if self.0.auto_sync.load(Ordering::Relaxed) && tokio::time::Instant::now() >= next_sync

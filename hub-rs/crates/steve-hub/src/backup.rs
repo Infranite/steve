@@ -597,6 +597,11 @@ impl steve_channels::PreDestructiveBackup for ChannelBackup {
 }
 
 #[cfg(test)]
+pub(crate) fn stage_all_for_test(home: &Path, target: &Path) -> Result<Vec<String>> {
+    Ok(files::stage(home, target, FileScope::All)?.required)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
