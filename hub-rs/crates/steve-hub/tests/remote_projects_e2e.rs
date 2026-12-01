@@ -25,11 +25,14 @@ use steve_acp::AcpConfig;
 use steve_hub::api::AppState;
 use steve_hub::bus::Bus;
 use steve_hub::config::Config;
-use steve_node::{LocalNode, NodeConfig, PolicyCeiling, Storage};
+use steve_node::{LocalNode, NodeConfig, PolicyCeiling, Root, Storage};
 use steve_node_api::*;
 use steve_node_cli::config::{Home as NodeHome, Pairing};
-use steve_node_wire::Identity;
 use steve_node_wire::tls::Trust;
+use steve_node_wire::{
+    Conn, ConnOptions, Identity, NodeServer,
+    handshake::{self, NodeIntro},
+};
 use steve_runtime::testkit::eventually;
 
 static ENV_INIT: Once = Once::new();
@@ -213,6 +216,7 @@ fn acp_spawns_with_file(log: &Path, filename: &str, expected_content: &str) -> V
 struct Env {
     _root: tempfile::TempDir,
     local_node: Option<local_node::AttachedLocalNode>,
+    store: steve_store::Store,
     base: String,
     http: reqwest::Client,
     cookie: String,
@@ -274,6 +278,7 @@ impl Env {
             Default::default(),
         )));
         let w = steve_hub::wire::wire_with(&cfg, &bus, Arc::new(get.clone())).expect("wire");
+        let store = w.modules.as_ref().expect("modules").store.clone();
         let local = local_node::attach(&w, &cfg, &vars).await;
         let st = AppState::new(cfg.clone(), w.backend, w.domain, bus)
             .with_nodes(w.nodes.clone())
@@ -311,6 +316,7 @@ impl Env {
         Self {
             _root: root,
             local_node: local,
+            store,
             base,
             http,
             cookie,
@@ -319,14 +325,29 @@ impl Env {
         }
     }
 
-    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+    async fn call_as(
+        &self,
+        cookie: &str,
+        ws: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut cookie_hdr = cookie.to_string();
+        if let Some(ws) = ws {
+            cookie_hdr.push_str(&format!("; steve_ws={ws}"));
+        }
         let mut req = self
             .http
             .request(
                 reqwest::Method::from_bytes(method.as_bytes()).expect("method"),
                 format!("{}{path}", self.base),
             )
-            .header("cookie", &self.cookie);
+            .header("cookie", cookie_hdr)
+            .header("origin", &self.base);
+        if let Some(ws) = ws {
+            req = req.header("x-steve-ws", ws);
+        }
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -335,6 +356,10 @@ impl Env {
         let text = r.text().await.unwrap_or_default();
         let json = serde_json::from_str(&text).unwrap_or(Value::String(text));
         (status, json)
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        self.call_as(&self.cookie, None, method, path, body).await
     }
 
     async fn setup_sse(&self, body: Value) -> (u16, Vec<Value>) {
@@ -439,6 +464,10 @@ struct RemoteNode {
     pairing: Pairing,
     node_id: NodeId,
     state_dir: PathBuf,
+    work_dir: PathBuf,
+    ro_dir: PathBuf,
+    user_home: PathBuf,
+    outside_dir: PathBuf,
     acp_adapter: PathBuf,
     acp_log: PathBuf,
     exec_allowed: bool,
@@ -451,6 +480,13 @@ impl RemoteNode {
         let dir = tempfile::tempdir().expect("remote node dir");
         let node_home_dir = dir.path().join("node-home");
         std::fs::create_dir_all(&node_home_dir).expect("mkdir node-home");
+        std::fs::write(
+            node_home_dir.join(NODE_POLICY_FILE),
+            format!(
+                r#"{{"max_permissions":"auto","full_network":true,"exec":{exec_allowed},"jobs":false}}"#
+            ),
+        )
+        .expect("write initial policy.json");
         let home = NodeHome(node_home_dir.clone());
         let (acp_adapter, acp_log) = write_fake_adapter_wrapper(dir.path(), name);
 
@@ -474,7 +510,20 @@ impl RemoteNode {
 
         let node_id = NodeId::new(pairing.node_id.clone()).expect("node id");
         let state_dir = dir.path().join("node-state");
-        std::fs::create_dir_all(&state_dir).expect("mkdir node-state");
+        let work_dir = dir.path().join("workspace");
+        let ro_dir = dir.path().join("ro-work");
+        let user_home = dir.path().join("user-home");
+        let outside_dir = dir.path().join("outside");
+        for d in [
+            &state_dir,
+            &work_dir,
+            &ro_dir,
+            &user_home,
+            &user_home.join(".ssh"),
+            &outside_dir,
+        ] {
+            std::fs::create_dir_all(d).expect("mkdir node dir");
+        }
 
         Self {
             _dir: dir,
@@ -482,6 +531,10 @@ impl RemoteNode {
             pairing,
             node_id,
             state_dir,
+            work_dir,
+            ro_dir,
+            user_home,
+            outside_dir,
             acp_adapter,
             acp_log,
             exec_allowed,
@@ -507,10 +560,23 @@ impl RemoteNode {
                 claude_config_dir: None,
                 steve_home: self.home.0.clone(),
                 codex_home: self.home.0.join("codex"),
-                user_home: self._dir.path().to_path_buf(),
+                user_home: self.user_home.clone(),
                 version: "test".into(),
             },
-            roots: vec![],
+            roots: vec![
+                Root {
+                    id: RootId::new("work").unwrap(),
+                    path: self.work_dir.clone(),
+                    display: "work".into(),
+                    access: RootAccess::ReadWrite,
+                },
+                Root {
+                    id: RootId::new("ro-work").unwrap(),
+                    path: self.ro_dir.clone(),
+                    display: "ro-work".into(),
+                    access: RootAccess::ReadOnly,
+                },
+            ],
             capacity: Capacity {
                 sessions: 4,
                 jobs: 0,
@@ -523,6 +589,13 @@ impl RemoteNode {
 
     async fn start(&mut self, env: &Env) {
         let local = self.build_local();
+        local.enable_policy_control(
+            self.home.0.clone(),
+            steve_node::REMOTE_EXEC_CAPACITY,
+            0,
+            None,
+        );
+        local.reload_policy_now();
         let pairing = self.pairing.clone();
         let id = Identity::load(&self.home.identity()).expect("load identity");
         let node = local.clone();
@@ -974,6 +1047,661 @@ async fn remote_directory_projects_and_portable_git_work_end_to_end() {
     )
     .await;
 
+    if let Some(ln) = env.local_node.take() {
+        ln.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_projects_security_boundaries_and_lifecycle_e2e() {
+    let mut env = Env::start().await;
+    let mut boe = RemoteNode::pair(&env, "sec-node", true).await;
+    boe.start(&env).await;
+    let boe_id = boe.node_id.to_string();
+
+    // Prepare sensitive files, outside directories, read-only subdirectories, and symlink traps.
+    let ssh_dir = boe.user_home.join(".ssh");
+    std::fs::write(ssh_dir.join("id_ed25519"), "SECRET_SSH_PRIVATE_KEY\n").unwrap();
+    let secret_outside = boe.outside_dir.join("secret.txt");
+    std::fs::write(&secret_outside, "TOP_SECRET_README_BODY\n").unwrap();
+    let ro_sub = boe.ro_dir.join("sub-ro");
+    std::fs::create_dir_all(&ro_sub).unwrap();
+    let escape_link = boe.work_dir.join("escape-outside");
+    let ssh_link = boe.work_dir.join("escape-ssh");
+    let readme_repo = boe.work_dir.join("readme-repo");
+    std::fs::create_dir_all(&readme_repo).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&boe.outside_dir, &escape_link).unwrap();
+        std::os::unix::fs::symlink(&ssh_dir, &ssh_link).unwrap();
+        std::os::unix::fs::symlink(&secret_outside, readme_repo.join("README.md")).unwrap();
+    }
+
+    // B2: remote Node browse / describe / register_root / setup_preview refuse sensitive & outside paths,
+    // ReadOnly roots (for write/create/setup), and symlinks escaping configured roots.
+    let forbidden_read_paths = [
+        PathBuf::from("/etc"),
+        boe.home.0.clone(),
+        boe.state_dir.clone(),
+        boe.user_home.clone(),
+        ssh_dir.clone(),
+        boe.outside_dir.clone(),
+        escape_link.clone(),
+        ssh_link.clone(),
+    ];
+    for p in &forbidden_read_paths {
+        let (s, body) = env
+            .call(
+                "GET",
+                &format!("/api/fs/browse?node={boe_id}&path={}", p.display()),
+                None,
+            )
+            .await;
+        assert_eq!(s, 403, "B2 browse must refuse {}: {body}", p.display());
+
+        let (s, body) = env
+            .call(
+                "POST",
+                "/api/projects/describe",
+                Some(json!({
+                    "path": p.display().to_string(),
+                    "node": boe_id,
+                })),
+            )
+            .await;
+        assert_eq!(s, 403, "B2 describe must refuse {}: {body}", p.display());
+    }
+
+    let (s, work_listing) = env
+        .call(
+            "GET",
+            &format!(
+                "/api/fs/browse?node={boe_id}&path={}",
+                boe.work_dir.display()
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "allowed work_dir browse failed: {work_listing}");
+    let listed_names: Vec<&str> = work_listing["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["name"].as_str())
+        .collect();
+    assert!(
+        !listed_names.contains(&"escape-outside") && !listed_names.contains(&"escape-ssh"),
+        "B2 browse must omit escaping symlinks: {listed_names:?}"
+    );
+
+    // B2: describe_dir uses O_NOFOLLOW for README candidates and never leaks symlink targets.
+    let desc = boe
+        .local
+        .as_ref()
+        .unwrap()
+        .describe_dir(DescribeDirRequest {
+            path: readme_repo.display().to_string(),
+            with_readme: true,
+        })
+        .await
+        .expect("describe readme_repo");
+    assert!(
+        desc.readmes.is_empty(),
+        "B2 symlink README must not be read: {:?}",
+        desc.readmes
+    );
+    let (_, desc_http) = env
+        .call(
+            "POST",
+            "/api/projects/describe",
+            Some(json!({
+                "path": readme_repo.display().to_string(),
+                "node": boe_id,
+            })),
+        )
+        .await;
+    assert!(
+        !desc_http.to_string().contains("TOP_SECRET_README_BODY"),
+        "HTTP describe leaked symlink target: {desc_http}"
+    );
+
+    let mut forbidden_write_paths = forbidden_read_paths.to_vec();
+    forbidden_write_paths.push(boe.ro_dir.clone());
+    forbidden_write_paths.push(ro_sub.clone());
+    for p in &forbidden_write_paths {
+        let (s, body) = env
+            .call(
+                "POST",
+                "/api/projects",
+                Some(json!({
+                    "name": "b2-attack",
+                    "path": p.display().to_string(),
+                    "node": boe_id,
+                })),
+            )
+            .await;
+        assert_eq!(s, 403, "B2 create must refuse {}: {body}", p.display());
+
+        let (s, body) = env
+            .call(
+                "POST",
+                "/api/projects/setup/preview",
+                Some(json!({
+                    "parent": p.display().to_string(),
+                    "directory": "evil-subdir",
+                    "node": boe_id,
+                })),
+            )
+            .await;
+        assert_eq!(
+            s,
+            403,
+            "B2 setup/preview must refuse {}: {body}",
+            p.display()
+        );
+    }
+
+    // B5: Live policy.json hot-reload revocation (`exec: false`) takes effect immediately without
+    // restarting the Node, updating /api/nodes and blocking browse/create with 403.
+    std::fs::write(
+        boe.home.0.join(NODE_POLICY_FILE),
+        r#"{"max_permissions":"auto","full_network":true,"exec":false,"jobs":false}"#,
+    )
+    .unwrap();
+    boe.local.as_ref().unwrap().reload_policy_now();
+    eventually("B5 policy revocation propagates to /api/nodes", || async {
+        env.node_row(&boe_id).await.is_some_and(|r| {
+            r["exec_allowed"] == false && r["project_ops"] == false && r["remote_git"] == false
+        })
+    })
+    .await;
+
+    let (s, browse_after_revoke) = env
+        .call(
+            "GET",
+            &format!(
+                "/api/fs/browse?node={boe_id}&path={}",
+                boe.work_dir.display()
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "B5 live browse after exec=false must fail with 403: {browse_after_revoke}"
+    );
+    let (s, create_after_revoke) = env
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "b5-after-revoke",
+                "path": readme_repo.display().to_string(),
+                "node": boe_id,
+            })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "B5 live POST /api/projects after exec=false must fail with 403: {create_after_revoke}"
+    );
+
+    // Flip exec back to true via live reload and confirm recovery.
+    std::fs::write(
+        boe.home.0.join(NODE_POLICY_FILE),
+        r#"{"max_permissions":"auto","full_network":true,"exec":true,"jobs":false}"#,
+    )
+    .unwrap();
+    boe.local.as_ref().unwrap().reload_policy_now();
+    eventually("B5 policy re-enable propagates to /api/nodes", || async {
+        env.node_row(&boe_id).await.is_some_and(|r| {
+            r["exec_allowed"] == true && r["project_ops"] == true && r["remote_git"] == true
+        })
+    })
+    .await;
+    let (s, browse_after_reenable) = env
+        .call(
+            "GET",
+            &format!(
+                "/api/fs/browse?node={boe_id}&path={}",
+                boe.work_dir.display()
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(
+        s, 200,
+        "B5 browse after re-enable failed: {browse_after_reenable}"
+    );
+
+    // B7: POST /api/projects enforces require_fs_owner, and resolve_project_node hides other users'
+    // paused/active Node existence and state behind 404.
+    let (s, ws_shared) = env
+        .call(
+            "POST",
+            "/api/workspaces",
+            Some(json!({ "name": "Shared WS" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{ws_shared}");
+    let ws_shared_id = ws_shared["id"].as_str().unwrap().to_string();
+
+    let bob_token = "tok_bob_b7_remote_projects";
+    let _bob_id = steve_store::testkit::hub::api::seed_member_session(
+        &env.store,
+        "sub_bob_b7",
+        "Bob",
+        &[&ws_shared_id],
+        bob_token,
+    )
+    .unwrap();
+    let bob_cookie = format!("steve_session={bob_token}");
+
+    let hub_probe_dir = env._root.path().join("bob-hub-probe");
+    let remote_probe_dir = boe.work_dir.join("bob-remote-probe");
+    std::fs::create_dir_all(&hub_probe_dir).unwrap();
+    std::fs::create_dir_all(&remote_probe_dir).unwrap();
+
+    let (s, bob_hub) = env
+        .call_as(
+            &bob_cookie,
+            Some(&ws_shared_id),
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "bob-hub",
+                "path": hub_probe_dir.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "B7 member POST /api/projects on Hub must return 403: {bob_hub}"
+    );
+
+    let (s, bob_rem) = env
+        .call_as(
+            &bob_cookie,
+            Some(&ws_shared_id),
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "bob-remote",
+                "path": remote_probe_dir.display().to_string(),
+                "node": boe_id,
+            })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "B7 member POST /api/projects on remote Node must return 403: {bob_rem}"
+    );
+    let roots_file = boe.state_dir.join("project-roots.json");
+    let roots_text = std::fs::read_to_string(&roots_file).unwrap_or_default();
+    assert!(
+        !roots_text.contains("bob-remote-probe"),
+        "B7 denied member registered remote root: {roots_text}"
+    );
+
+    // Second independent owner Carol (passes require_fs_owner, hits resolve_project_node).
+    let carol_id = env
+        .store
+        .users()
+        .create("sub_carol_b7", "Carol", None, "owner")
+        .unwrap();
+    let carol_token = "tok_carol_b7_remote_projects";
+    env.store
+        .auth_sessions()
+        .create(&carol_id, carol_token, 3_600_000)
+        .unwrap();
+    let carol_cookie = format!("steve_session={carol_token}");
+    let (s, ws_carol) = env
+        .call_as(
+            &carol_cookie,
+            None,
+            "POST",
+            "/api/workspaces",
+            Some(json!({ "name": "Carol WS" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{ws_carol}");
+    let ws_carol_id = ws_carol["id"].as_str().unwrap().to_string();
+    steve_store::testkit::hub::authority::remove_member(&env.store, "default", &carol_id).unwrap();
+
+    // Pause Alice's Node: Alice sees 403 (paused); Carol sees 404 identical to nonexistent node_id.
+    let (s, paused) = env
+        .call(
+            "POST",
+            &format!("/api/nodes/{boe_id}/pause"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(s, 200, "{paused}");
+
+    let (s, owner_paused) = env
+        .call(
+            "GET",
+            &format!(
+                "/api/fs/browse?node={boe_id}&path={}",
+                boe.work_dir.display()
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "owner must get 403 on own paused node: {owner_paused}"
+    );
+
+    for target_node in [boe_id.as_str(), "n_does_not_exist"] {
+        let (s, b_resp) = env
+            .call_as(
+                &carol_cookie,
+                Some(&ws_carol_id),
+                "GET",
+                &format!("/api/fs/browse?node={target_node}&path=/tmp"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            s, 404,
+            "B7 Carol browse on {target_node} must be 404: {b_resp}"
+        );
+
+        let (s, d_resp) = env
+            .call_as(
+                &carol_cookie,
+                Some(&ws_carol_id),
+                "POST",
+                "/api/projects/describe",
+                Some(json!({ "path": "/tmp", "node": target_node })),
+            )
+            .await;
+        assert_eq!(
+            s, 404,
+            "B7 Carol describe on {target_node} must be 404: {d_resp}"
+        );
+
+        let (s, c_resp) = env
+            .call_as(
+                &carol_cookie,
+                Some(&ws_carol_id),
+                "POST",
+                "/api/projects",
+                Some(json!({ "name": "probe", "path": "/tmp", "node": target_node })),
+            )
+            .await;
+        assert_eq!(
+            s, 404,
+            "B7 Carol create on {target_node} must be 404: {c_resp}"
+        );
+    }
+
+    let (s, resumed) = env
+        .call(
+            "POST",
+            &format!("/api/nodes/{boe_id}/resume"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(s, 200, "{resumed}");
+    eventually("boe browse succeeds after resume", || async {
+        env.call(
+            "GET",
+            &format!(
+                "/api/fs/browse?node={boe_id}&path={}",
+                boe.work_dir.display()
+            ),
+            None,
+        )
+        .await
+        .0 == 200
+    })
+    .await;
+    let (s, carol_after_resume) = env
+        .call_as(
+            &carol_cookie,
+            Some(&ws_carol_id),
+            "GET",
+            &format!("/api/fs/browse?node={boe_id}&path=/tmp"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        s, 404,
+        "B7 Carol must still get 404 after owner resumes node: {carol_after_resume}"
+    );
+
+    // M2: Older Node with execs > 0 and no FEATURE_REMOTE_PROJECT_OPS must return 409
+    // node_upgrade_required (not 403 node_exec_disabled).
+    let legacy_home_dir = tempfile::tempdir().expect("legacy home");
+    let legacy_home = NodeHome(legacy_home_dir.path().to_path_buf());
+    let (s, p_code) = env
+        .call("POST", "/api/nodes/pairings", Some(json!({})))
+        .await;
+    assert_eq!(s, 200, "{p_code}");
+    let legacy_code = p_code["code"].as_str().unwrap();
+    let legacy_pairing =
+        steve_node_cli::dial::pair(&legacy_home, &env.base, legacy_code, None, "legacy-node")
+            .await
+            .expect("pair legacy");
+    let (s, c_res) = env
+        .call(
+            "POST",
+            &format!("/api/nodes/{}/confirm", legacy_pairing.node_id),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(s, 200, "{c_res}");
+    let legacy_id = Identity::load(&legacy_home.identity()).expect("legacy id");
+    let legacy_node_id = NodeId::new(legacy_pairing.node_id.clone()).unwrap();
+    let fake = steve_node_api::testkit::FakeNode::new(legacy_node_id.as_str());
+    fake.set_capacity(Capacity {
+        sessions: 4,
+        jobs: 0,
+        execs: 4,
+    });
+    let ws_url = format!(
+        "ws://{}/node/ws",
+        env.base.strip_prefix("http://").expect("http base")
+    );
+    let (mut sink, mut stream) = steve_node_wire::tls::connect(&ws_url, &Trust::LoopbackPlaintext)
+        .await
+        .expect("tls connect");
+    let (_, welcome) = handshake::dial_as(
+        &mut sink,
+        &mut stream,
+        NodeIntro {
+            node: &legacy_node_id,
+            identity: &legacy_id,
+            incarnation: 1,
+            hub_id: Some(&legacy_pairing.hub_id),
+            hub_key: None,
+        },
+        PROTOCOL,
+    )
+    .await
+    .expect("handshake dial_as");
+    let legacy_conn = Conn::spawn(
+        sink,
+        stream,
+        welcome.generation,
+        NodeServer::new(fake),
+        ConnOptions {
+            side: "n",
+            ..Default::default()
+        },
+    );
+    let legacy_row = env.wait_node_ready(legacy_node_id.as_str()).await;
+    assert_eq!(legacy_row["exec_allowed"], true, "{legacy_row}");
+    assert_eq!(legacy_row["project_ops"], false, "{legacy_row}");
+    assert_eq!(legacy_row["remote_git"], false, "{legacy_row}");
+
+    let (s, legacy_browse) = env
+        .call(
+            "GET",
+            &format!("/api/fs/browse?node={legacy_node_id}&path=/tmp"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        s, 409,
+        "M2 legacy node browse must return 409 upgrade required: {legacy_browse}"
+    );
+    let (s, legacy_create) = env
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "legacy-proj",
+                "path": "/tmp",
+                "node": legacy_node_id.as_str(),
+            })),
+        )
+        .await;
+    assert_eq!(
+        s, 409,
+        "M2 legacy node create must return 409 upgrade required: {legacy_create}"
+    );
+    legacy_conn.close(None, steve_node_wire::close::GOODBYE, "done");
+
+    // M3: Duplicate registration returns 400 with no orphan root; archiving removes root only once
+    // no active project across any workspace still references that (device_id, path).
+    let repo_a = boe.work_dir.join("repo-a");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    let canon_a = std::fs::canonicalize(&repo_a)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let (s, created_a) = env
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "repo-a",
+                "path": repo_a.display().to_string(),
+                "node": boe_id,
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{created_a}");
+    let proj_a_id = created_a["id"].as_str().unwrap().to_string();
+
+    let count_root_path = |target: &str| -> usize {
+        let txt = std::fs::read_to_string(&roots_file).unwrap();
+        let arr: Vec<Value> = serde_json::from_str(&txt).unwrap();
+        arr.iter()
+            .filter(|entry| entry["path"].as_str() == Some(target))
+            .count()
+    };
+    assert_eq!(count_root_path(&canon_a), 1);
+
+    let (s, dup_a) = env
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "repo-a-dup",
+                "path": repo_a.display().to_string(),
+                "node": boe_id,
+            })),
+        )
+        .await;
+    assert_eq!(s, 400, "M3 duplicate project must return 400: {dup_a}");
+    assert_eq!(count_root_path(&canon_a), 1);
+
+    let (s, arch_a) = env
+        .call(
+            "PATCH",
+            &format!("/api/projects/{proj_a_id}"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+    assert_eq!(s, 200, "{arch_a}");
+    assert_eq!(
+        count_root_path(&canon_a),
+        0,
+        "M3 archive must revoke remote project root when unused"
+    );
+
+    let shared_dir = boe.work_dir.join("shared-multi-ws");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    let canon_shared = std::fs::canonicalize(&shared_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let (s, s1) = env
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "shared-default",
+                "path": shared_dir.display().to_string(),
+                "node": boe_id,
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{s1}");
+    let s1_id = s1["id"].as_str().unwrap().to_string();
+
+    let (s, ws_alice_2) = env
+        .call(
+            "POST",
+            "/api/workspaces",
+            Some(json!({ "name": "Alice Solo WS 2" })),
+        )
+        .await;
+    assert_eq!(s, 200, "{ws_alice_2}");
+    let ws_alice_2_id = ws_alice_2["id"].as_str().unwrap().to_string();
+
+    let (s, s2) = env
+        .call_as(
+            &env.cookie,
+            Some(&ws_alice_2_id),
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "shared-ws",
+                "path": shared_dir.display().to_string(),
+                "node": boe_id,
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "{s2}");
+    let s2_id = s2["id"].as_str().unwrap().to_string();
+    assert_eq!(count_root_path(&canon_shared), 1);
+
+    let (s, arch_s1) = env
+        .call(
+            "PATCH",
+            &format!("/api/projects/{s1_id}"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+    assert_eq!(s, 200, "{arch_s1}");
+    assert_eq!(
+        count_root_path(&canon_shared),
+        1,
+        "M3 root must remain while active project exists in another workspace"
+    );
+
+    let (s, arch_s2) = env
+        .call_as(
+            &env.cookie,
+            Some(&ws_alice_2_id),
+            "PATCH",
+            &format!("/api/projects/{s2_id}"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+    assert_eq!(s, 200, "{arch_s2}");
+    assert_eq!(
+        count_root_path(&canon_shared),
+        0,
+        "M3 root must be revoked once the last active project referencing it is archived"
+    );
+
+    boe.stop(&env).await;
     if let Some(ln) = env.local_node.take() {
         ln.shutdown().await;
     }

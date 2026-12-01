@@ -295,6 +295,12 @@ impl StoreBackend {
             .by_device_path(ws, device_id, path)
             .map_err(err)?)
     }
+    pub fn project_active_count_by_device_path(&self, device_id: &str, path: &str) -> BResult<i64> {
+        self.0
+            .projects()
+            .count_active_by_device_path(device_id, path)
+            .map_err(err)
+    }
     pub fn project_by_remote(&self, ws: &str, remote_url: &str) -> BResult<Option<Obj>> {
         opt(self.0.projects().by_remote(ws, remote_url).map_err(err)?)
     }

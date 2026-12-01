@@ -283,6 +283,8 @@
   "hub.project.setup_busy": "The target Node is cloning other repositories. Try again shortly.",
   "hub.project.setup_registration": "The folder is ready, but registration could not be confirmed. Check the project list first. If needed, continue with Use existing folder.",
   "hub.project.browse_owner_only": "Only the instance owner can browse this machine's directories",
+  "hub.research.portable_git_no_local_dir": "Portable Git projects do not have a fixed local directory on the Hub for research yet.",
+  "hub.research.remote_project_unreadable": "This project resides on another Node, and Hub research cannot read its directory.",
   "hub.onboard.owner_only": "Only the instance owner can start or skip the first meeting",
   "hub.check.adapter_missing": "ACP adapter %{harness} is unavailable at %{adapter}; install its ACP adapter and configure its registry entry with an absolute path before starting %{harness} tasks (docs/deployment.md#harness-setup)",
   "hub.check.node_missing": "STEVE_NODE: Node.js executable is unavailable at %{node}; install Node.js or set its absolute path before starting %{harness} tasks",

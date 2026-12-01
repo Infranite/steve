@@ -511,10 +511,9 @@ async fn serve_with(
     let node_id = NodeId::new(p.node_id.clone()).map_err(|_| anyhow!("bad node id"))?;
     let server = if colocated {
         NodeServer::colocated(Arc::new(node.clone()))
-    } else if node.allows_project_ops() {
-        NodeServer::with_project_ops(Arc::new(node.clone()))
     } else {
-        NodeServer::new(Arc::new(node.clone()))
+        let gate = node.clone();
+        NodeServer::with_project_ops_gate(Arc::new(node.clone()), move || gate.allows_project_ops())
     };
     let mut backoff = Duration::from_millis(200);
     // the fault last told to the Hub, and when

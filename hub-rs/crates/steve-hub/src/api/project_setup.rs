@@ -16,7 +16,8 @@ use steve_node_api as na;
 use tokio::sync::mpsc;
 
 use super::projects::{
-    Registration, already_project, offline, remote_exists, require_fs_owner, resolve_project_node,
+    Registration, already_project, maybe_revoke_remote_root, offline, record_register_metric,
+    remote_exists, require_fs_owner, resolve_project_node,
 };
 use super::{ApiResult, AppState, Ctx, check_len, json_body, ok};
 use crate::error::ApiError;
@@ -226,7 +227,7 @@ pub async fn setup(
     registration.validate(&st, &c).await?;
 
     if portable_no_node {
-        let project = registration
+        let project = match registration
             .save(
                 &st,
                 c,
@@ -236,14 +237,17 @@ pub async fn setup(
                 canonical_remote,
                 validated_branch,
             )
-            .await?;
-        metrics::counter!(
-            "steve_project_register_total",
-            "mode" => "clone",
-            "target" => "portable",
-            "outcome" => "ok"
-        )
-        .increment(1);
+            .await
+        {
+            Ok(p) => {
+                record_register_metric("clone", "portable", "ok");
+                p
+            }
+            Err(e) => {
+                record_register_metric("clone", "portable", "registration_failed");
+                return Err(e);
+            }
+        };
         let events = stream::once(async move {
             Ok::<_, Infallible>(Event::default().data(json!({ "project": project }).to_string()))
         });
@@ -257,8 +261,20 @@ pub async fn setup(
     let parent = parent.expect("validated above");
     let directory = directory.expect("validated above");
     let preview = preview.expect("validated above");
-    let target = resolve_project_node(&st, &c, node_arg.as_deref()).await?;
-    let resolved_target = setup_target(
+    let target_label_early = match node_trimmed {
+        None | Some("") | Some("hub") | Some("local") => "hub",
+        _ => "remote",
+    };
+    let mode_label = if git { "clone" } else { "empty" };
+    let target = match resolve_project_node(&st, &c, node_arg.as_deref()).await {
+        Ok(t) => t,
+        Err(e) => {
+            record_register_metric(mode_label, target_label_early, "node_unavailable");
+            return Err(e);
+        }
+    };
+    let target_label = if target.is_local { "hub" } else { "remote" };
+    let resolved_target = match setup_target(
         &st,
         &c,
         target.node.as_ref(),
@@ -266,8 +282,16 @@ pub async fn setup(
         parent.clone(),
         directory.clone(),
     )
-    .await?;
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            record_register_metric(mode_label, target_label, "setup_failed");
+            return Err(e);
+        }
+    };
     if resolved_target != preview {
+        record_register_metric(mode_label, target_label, "preview_changed");
         return Err(ApiError::Json(
             409,
             steve_i18n::t!("hub.project.setup_preview_changed"),
@@ -296,17 +320,17 @@ pub async fn setup(
             mode: setup_mode,
         },
     };
-    let initial = target
-        .node
-        .project_setup_start(cmd)
-        .await
-        .map_err(node_rpc_error)?;
+    let initial = match target.node.project_setup_start(cmd).await {
+        Ok(st_init) => st_init,
+        Err(e) => {
+            record_register_metric(mode_label, target_label, "setup_failed");
+            return Err(node_rpc_error(e));
+        }
+    };
 
     // A lost client connection isn't a rollback signal. In particular it must not interrupt the
     // transition from a complete directory to a registered project.
     let (tx, rx) = mpsc::channel::<Value>(32);
-    let mode_label = if git { "clone" } else { "empty" };
-    let target_label = if target.is_local { "hub" } else { "remote" };
     tokio::spawn(steve_i18n::bind(async move {
         let mut status = initial;
         let mut last_event: Option<(String, Option<u8>)> = None;
@@ -340,13 +364,7 @@ pub async fn setup(
         };
         let result = match final_result {
             Err(e) => {
-                metrics::counter!(
-                    "steve_project_register_total",
-                    "mode" => mode_label,
-                    "target" => target_label,
-                    "outcome" => "setup_failed"
-                )
-                .increment(1);
+                record_register_metric(mode_label, target_label, "setup_failed");
                 json!({ "error": e.to_string() })
             }
             Ok(resolved) => {
@@ -367,47 +385,50 @@ pub async fn setup(
                         .map_err(node_rpc_error)
                 };
                 match registered_path {
-                    Ok(final_path) => match registration
-                        .save(
-                            &st,
-                            c,
-                            target.device_id,
-                            final_path,
-                            git,
-                            canonical_remote,
-                            validated_branch,
-                        )
-                        .await
-                    {
-                        Ok(project) => {
-                            metrics::counter!(
-                                "steve_project_register_total",
-                                "mode" => mode_label,
-                                "target" => target_label,
-                                "outcome" => "ok"
+                    Ok(final_path) => {
+                        let dev_for_revoke = target.device_id.clone();
+                        let path_for_revoke = final_path.clone();
+                        match registration
+                            .save(
+                                &st,
+                                c,
+                                target.device_id,
+                                final_path,
+                                git,
+                                canonical_remote,
+                                validated_branch,
                             )
-                            .increment(1);
-                            json!({ "project": project })
+                            .await
+                        {
+                            Ok(project) => {
+                                record_register_metric(mode_label, target_label, "ok");
+                                json!({ "project": project })
+                            }
+                            Err(_) => {
+                                if !target.is_local {
+                                    maybe_revoke_remote_root(
+                                        &st,
+                                        &dev_for_revoke,
+                                        &path_for_revoke,
+                                        "rollback",
+                                    )
+                                    .await;
+                                }
+                                record_register_metric(
+                                    mode_label,
+                                    target_label,
+                                    "registration_failed",
+                                );
+                                json!({ "error": steve_i18n::t!("hub.project.setup_registration") })
+                            }
                         }
-                        Err(_) => {
-                            metrics::counter!(
-                                "steve_project_register_total",
-                                "mode" => mode_label,
-                                "target" => target_label,
-                                "outcome" => "registration_failed"
-                            )
-                            .increment(1);
-                            json!({ "error": steve_i18n::t!("hub.project.setup_registration") })
-                        }
-                    },
+                    }
                     Err(_) => {
-                        metrics::counter!(
-                            "steve_project_register_total",
-                            "mode" => mode_label,
-                            "target" => target_label,
-                            "outcome" => "root_registration_failed"
-                        )
-                        .increment(1);
+                        record_register_metric(
+                            mode_label,
+                            target_label,
+                            "root_registration_failed",
+                        );
                         json!({ "error": steve_i18n::t!("hub.project.setup_registration") })
                     }
                 }

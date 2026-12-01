@@ -126,21 +126,29 @@ fn node_blocker(
     item: &str,
     session: Option<&str>,
     node: &str,
+    remote_git_supported: bool,
 ) -> steve_store::Result<Option<Reason>> {
     if node != "local" && !node_binding::node_takes(c, node, ws)? {
         return Ok(Some(Reason::Unauthorized));
     }
-    if let Some(p) = bot_admin::item_project(c, item, ws)?
-        && !project_node_ok(
+    if let Some(p) = bot_admin::item_project(c, item, ws)? {
+        if !project_node_ok(
             p.workspace_id == ws,
             p.archived,
             p.is_portable_git(),
             p.bound_node(),
             &p.path,
             node,
-        )
-    {
-        return Ok(Some(Reason::Project));
+        ) {
+            return Ok(Some(Reason::Project));
+        }
+        if node != "local"
+            && p.is_portable_git()
+            && (p.checkout_node() != Some(node) || p.path.is_empty())
+            && !remote_git_supported
+        {
+            return Ok(Some(Reason::Project));
+        }
     }
     item_node_blocker(c, item, session, node)
 }
@@ -171,6 +179,7 @@ pub(super) fn commit_guard(
     c: &mut impl Read,
     session: &str,
     node: &str,
+    remote_git_supported: bool,
 ) -> steve_store::Result<()> {
     let Some(row) = steve_store::node_sessions::authority::session(c, session)? else {
         return Ok(());
@@ -190,7 +199,9 @@ pub(super) fn commit_guard(
             if !active {
                 return Err(StoreError::Conflict(text(Reason::Bot)));
             }
-            if let Some(why) = node_blocker(c, &ws, &item, Some(session), node)? {
+            if let Some(why) =
+                node_blocker(c, &ws, &item, Some(session), node, remote_git_supported)?
+            {
                 return Err(StoreError::Conflict(text(why)));
             }
             Ok(())
@@ -382,6 +393,22 @@ impl RoutedRuntime {
         })
     }
 
+    pub(super) fn remote_git_supported(&self, node: &str) -> bool {
+        if node == "local" {
+            return true;
+        }
+        let Some(id) = NodeId::new(node).ok() else {
+            return false;
+        };
+        let Some(fleet) = self.fleet.as_ref() else {
+            return false;
+        };
+        fleet
+            .remote(&id)
+            .cached_capabilities()
+            .is_some_and(|caps| caps.supports_remote_git_workspace())
+    }
+
     pub(super) fn assess_node(
         &self,
         ws: &str,
@@ -409,11 +436,8 @@ impl RoutedRuntime {
             }
             if node != "local"
                 && p.is_portable_git()
-                && p.checkout_node() != Some(node)
-                && let Some(id) = NodeId::new(node).ok()
-                && let Some(fleet) = self.fleet.as_ref()
-                && let Some(caps) = fleet.remote(&id).cached_capabilities()
-                && !caps.supports_remote_git_workspace()
+                && (p.checkout_node() != Some(node) || p.path.is_empty())
+                && !self.remote_git_supported(node)
             {
                 return Ok(Some(Reason::Project));
             }
@@ -659,7 +683,13 @@ impl RoutedRuntime {
                 continue;
             }
             let receipt = routes.placement(node, *priority, &choice, &rejected, explanation);
-            match rt.bind_after_scoped(&plan, after, &receipt, system_context) {
+            match rt.bind_after_scoped(
+                &plan,
+                after,
+                &receipt,
+                self.remote_git_supported(node),
+                system_context,
+            ) {
                 Ok(()) => {
                     let mut eligible_count = 1usize;
                     for (_, other_node, _) in &ranked[idx + 1..] {
@@ -852,5 +882,111 @@ mod tests {
         // what is only unverified does not keep a session from a Node; a mismatch does
         assert_eq!(blocks(Some(Reason::Pending)), None);
         assert_eq!(blocks(Some(Reason::Model)), Some(Reason::Model));
+    }
+
+    #[test]
+    fn remote_git_fails_closed_without_cached_capabilities_or_feature() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            steve_store::Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher)
+                .unwrap();
+        store.ensure_workspace().unwrap();
+        let owner = store
+            .users()
+            .create("sub_owner", "Owner", None, "owner")
+            .unwrap();
+        store
+            .write(|w| -> steve_store::Result<()> {
+                steve_store::nodes::create_pairing_as(w, "code_h", &owner, 1, 1_000_000, true)?;
+                steve_store::nodes::claim_pairing(
+                    w,
+                    "code_h",
+                    &steve_store::nodes::NewNode {
+                        node_id: "n_rem",
+                        name: "Remote",
+                        pubkey: &[0u8; 32],
+                        fingerprint: "fp",
+                    },
+                    2,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let p_port = store
+            .projects()
+            .create(
+                "default",
+                &steve_store::NewProject {
+                    name: "Portable".into(),
+                    description: String::new(),
+                    device_id: String::new(),
+                    path: String::new(),
+                    kind: "git".into(),
+                    worktree: true,
+                    default_bot: None,
+                    release: None,
+                    remote_url: Some("https://example.invalid/repo.git".into()),
+                    default_branch: None,
+                },
+            )
+            .unwrap();
+        let kind = store.tags().kinds("default").unwrap().remove(0).id;
+        let item = store
+            .items()
+            .create(
+                "default",
+                &steve_store::NewItem {
+                    title: "Task".into(),
+                    goal: "Work".into(),
+                    bot_id: String::new(),
+                    project_id: Some(p_port.id),
+                    tags: vec![kind],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let sess = store
+            .sessions()
+            .create(&steve_store::NewSession {
+                workspace_id: "default".into(),
+                item_id: Some(item.id.clone()),
+                harness: "claude-code".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let ws = super::super::workspaces::Workspaces::new(store.clone(), None, None, vec![]);
+        let host = Arc::new(super::super::core::HubHost {
+            store: store.clone(),
+            data_dir: dir.path().to_path_buf(),
+            core: Default::default(),
+            flow: Default::default(),
+            approval: Default::default(),
+            local_node: Default::default(),
+        });
+        let fleet =
+            crate::nodes::NodeFleet::new(store.clone(), dir.path().to_path_buf(), None, None);
+        let routed = RoutedRuntime {
+            node: None,
+            fleet: Some(fleet),
+            store: store.clone(),
+            host,
+            workspaces: ws,
+            worktrees: None,
+            dispatch_harnesses: None,
+        };
+        assert!(!routed.remote_git_supported("n_rem"));
+        assert!(routed.remote_git_supported("local"));
+
+        let blocked = store
+            .read(|r| node_blocker(r, "default", &item.id, Some(&sess.id), "n_rem", false))
+            .unwrap();
+        assert_eq!(blocked, Some(Reason::Project));
+        let allowed = store
+            .read(|r| node_blocker(r, "default", &item.id, Some(&sess.id), "n_rem", true))
+            .unwrap();
+        assert_eq!(allowed, None);
     }
 }

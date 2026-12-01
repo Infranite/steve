@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 /// The parts of `STEVE_HOME` no agent reads, relative to it. A trailing `/` is a directory (all of it),
 /// a trailing `*` a name prefix.
-pub const PROTECTED: [&str; 14] = [
+pub const PROTECTED: [&str; 16] = [
     "signing/",
     "secrets/",
     "backups/",
@@ -19,6 +19,8 @@ pub const PROTECTED: [&str; 14] = [
     "data/node/secrets/",
     "data/node/push/",
     "data/node/blobs/",
+    "data/node/mirrors/",
+    "data/node/project-roots.json*",
 ];
 
 /// `steve_home` with symlinks resolved when it exists (the harnesses match real paths).
@@ -28,11 +30,13 @@ pub fn canonical_path(steve_home: &Path) -> PathBuf {
 
 /// The parts of a Node's own home (its journal, and the secrets, pushes and attachments it keeps
 /// for runs) no run reads, relative to it. For the Hub's local Node they are also in [`PROTECTED`].
-pub const NODE_PROTECTED: [&str; 6] = [
+pub const NODE_PROTECTED: [&str; 8] = [
     "node.sqlite3*",
     "secrets/",
     "push/",
     "blobs/",
+    "mirrors/",
+    "project-roots.json*",
     // every principal's own harness directories and caches: a run is given back its own
     "state/",
     "cache/",

@@ -783,6 +783,17 @@ pub struct RegisterRootResponse {
     pub canonical_path: String,
 }
 
+/// Request to remove a previously registered project root from a Node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisterRootRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisterRootResponse {
+    pub removed: bool,
+}
+
 /// Deterministic [`RootId`] for a canonical absolute project directory path.
 pub fn host_root_id(path: &str) -> Option<RootId> {
     if !path.starts_with('/') {
@@ -908,12 +919,13 @@ pub fn validate_git_remote(
         false
     } else {
         trimmed.split_once(':').is_some_and(|(addr, path)| {
+            let addr_lower = addr.to_ascii_lowercase();
             !path.is_empty()
                 && !path.starts_with('-')
                 && !path.starts_with(':')
                 && !path.contains('@')
                 && !matches!(
-                    addr,
+                    addr_lower.as_str(),
                     "file" | "git" | "http" | "https" | "ssh" | "ext" | "fd"
                 )
                 && match addr.split_once('@') {
@@ -1249,6 +1261,14 @@ mod tests {
         assert!(validate_git_remote("ssh://user:pass@github.com/org/repo.git", false).is_err());
         assert!(validate_git_remote("file:///tmp/repo.git", false).is_err());
         assert!(validate_git_remote("file:/tmp/repo.git", false).is_err());
+        assert!(validate_git_remote("FILE:/tmp/repo.git", false).is_err());
+        assert!(validate_git_remote("File:/etc/passwd", false).is_err());
+        assert!(validate_git_remote("EXT:sh", false).is_err());
+        assert!(validate_git_remote("HTTP:/repo", false).is_err());
+        assert!(validate_git_remote("HTTPS:/repo", false).is_err());
+        assert!(validate_git_remote("SSH:/repo", false).is_err());
+        assert!(validate_git_remote("GIT:/repo", false).is_err());
+        assert!(validate_git_remote("FD:0", false).is_err());
         assert!(validate_git_remote("ext::sh -c id", false).is_err());
         assert!(validate_git_remote("git://github.com/org/repo.git", false).is_err());
         assert!(validate_git_remote("http://127.0.0.1:8080/repo.git", false).is_err());

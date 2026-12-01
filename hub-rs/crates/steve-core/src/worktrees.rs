@@ -552,10 +552,12 @@ impl Tx<'_> {
             return Ok(false);
         }
         let keep_branch = branch.is_none_or(|b| {
-            !self
-                .c
-                .inspect_branch(&p.path, b)
-                .is_some_and(|(merged, _)| merged)
+            p.checkout_node() != Some("local")
+                || p.path.is_empty()
+                || !self
+                    .c
+                    .inspect_branch(&p.path, b)
+                    .is_some_and(|(merged, _)| merged)
         });
         self.tidy_by_backend_with_branch(i, branch, cwd, keep_branch)
     }
@@ -758,58 +760,60 @@ impl Tx<'_> {
                     "delete_failed",
                 )
             }
-            (Some(p), Some(branch)) => match self.c.inspect_branch(&p.path, branch) {
-                Some((_, Some(h))) => {
-                    tracing::info!(
-                        item = item_id,
-                        cwd = %cwd,
-                        branch,
-                        head = %h,
-                        "node removed worktree and preserved unmerged branch"
-                    );
-                    (
-                        WorktreeNote::RemovedUnmerged {
-                            cwd: cwd.clone(),
-                            branch: branch.into(),
-                            head: h,
-                        },
-                        "removed",
-                        "preserved",
-                    )
+            (Some(p), Some(branch)) if p.checkout_node() == Some("local") && !p.path.is_empty() => {
+                match self.c.inspect_branch(&p.path, branch) {
+                    Some((_, Some(h))) => {
+                        tracing::info!(
+                            item = item_id,
+                            cwd = %cwd,
+                            branch,
+                            head = %h,
+                            "node removed worktree and preserved unmerged branch"
+                        );
+                        (
+                            WorktreeNote::RemovedUnmerged {
+                                cwd: cwd.clone(),
+                                branch: branch.into(),
+                                head: h,
+                            },
+                            "removed",
+                            "preserved",
+                        )
+                    }
+                    Some((_, None)) => {
+                        tracing::info!(
+                            item = item_id,
+                            cwd = %cwd,
+                            branch,
+                            "node removed worktree and deleted merged branch"
+                        );
+                        (
+                            WorktreeNote::RemovedMerged {
+                                cwd: cwd.clone(),
+                                branch: branch.into(),
+                            },
+                            "removed",
+                            "deleted",
+                        )
+                    }
+                    None => {
+                        tracing::info!(
+                            item = item_id,
+                            cwd = %cwd,
+                            branch,
+                            "node removed worktree; branch status unavailable"
+                        );
+                        (
+                            WorktreeNote::RemovedUnmergedNoSha {
+                                cwd: cwd.clone(),
+                                branch: branch.into(),
+                            },
+                            "removed",
+                            "preserved",
+                        )
+                    }
                 }
-                Some((_, None)) => {
-                    tracing::info!(
-                        item = item_id,
-                        cwd = %cwd,
-                        branch,
-                        "node removed worktree and deleted merged branch"
-                    );
-                    (
-                        WorktreeNote::RemovedMerged {
-                            cwd: cwd.clone(),
-                            branch: branch.into(),
-                        },
-                        "removed",
-                        "deleted",
-                    )
-                }
-                None => {
-                    tracing::info!(
-                        item = item_id,
-                        cwd = %cwd,
-                        branch,
-                        "node removed worktree; branch status unavailable"
-                    );
-                    (
-                        WorktreeNote::RemovedUnmergedNoSha {
-                            cwd: cwd.clone(),
-                            branch: branch.into(),
-                        },
-                        "removed",
-                        "preserved",
-                    )
-                }
-            },
+            }
             _ => {
                 tracing::info!(item = item_id, cwd = %cwd, "node removed worktree");
                 (

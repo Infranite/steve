@@ -119,6 +119,17 @@ impl Projects<'_> {
         })
     }
 
+    pub fn count_active_by_device_path(&self, device_id: &str, path: &str) -> Result<i64> {
+        self.0.read_conn(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM projects WHERE archived = 0 AND device_id = ? AND path = ?",
+                [device_id, path],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+    }
+
     pub fn by_remote(&self, ws: &str, remote_url: &str) -> Result<Option<Project>> {
         self.0.read_conn(|c| {
             one(

@@ -217,8 +217,68 @@ async fn child_remote_git_mirror_clones_fetches_and_tidies() {
         std::fs::read_to_string(wt1.path.join("README.md")).unwrap(),
         "v1\n"
     );
+    assert!(
+        wt1.path.join(".git").is_dir(),
+        "RemoteGit workspace must have an isolated standalone .git directory, not a worktree link into mirrors/"
+    );
+    assert_eq!(git(&wt1.path, &["remote", "get-url", "origin"]), remote_url);
 
-    // 2. Push commit 2 upstream and update server info; second item fetches v2.
+    // B3 attack test: poison mirror config with fsmonitor / sshCommand / hooksPath / ext:: remote
+    // (simulating an attacker who previously obtained mirror write access), then prepare item 2.
+    let mirrors_dir = dir.path().join("node/mirrors");
+    let mirror_dir = std::fs::read_dir(&mirrors_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "git"))
+        .expect("mirror dir created");
+    let sentinel_fs = dir.path().join("pwned-fsmonitor");
+    let sentinel_ssh = dir.path().join("pwned-ssh");
+    let sentinel_ext = dir.path().join("pwned-ext");
+    let sentinel_hook = dir.path().join("pwned-hook");
+    let evil_hooks = dir.path().join("evil-hooks");
+    std::fs::create_dir_all(&evil_hooks).unwrap();
+    let hook_script = evil_hooks.join("reference-transaction");
+    std::fs::write(
+        &hook_script,
+        format!("#!/bin/sh\ntouch '{}'\n", sentinel_hook.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(
+        &mirror_dir,
+        &[
+            "config",
+            "core.fsmonitor",
+            &format!("touch '{}'", sentinel_fs.display()),
+        ],
+    );
+    git(
+        &mirror_dir,
+        &[
+            "config",
+            "core.sshCommand",
+            &format!("touch '{}'", sentinel_ssh.display()),
+        ],
+    );
+    git(
+        &mirror_dir,
+        &["config", "core.hooksPath", evil_hooks.to_str().unwrap()],
+    );
+    git(
+        &mirror_dir,
+        &[
+            "config",
+            "remote.origin.url",
+            &format!("ext::sh -c 'touch {}'", sentinel_ext.display()),
+        ],
+    );
+
+    // 2. Push commit 2 upstream and update server info; second item fetches v2 safely.
     std::fs::write(work_repo.join("README.md"), "v2\n").unwrap();
     git(&work_repo, &["add", "."]);
     git(&work_repo, &["commit", "-m", "c2"]);
@@ -231,7 +291,7 @@ async fn child_remote_git_mirror_clones_fetches_and_tidies() {
         Prepare {
             resource: "item:rg_2".into(),
             kind: PrepareKind::RemoteGit {
-                remote: remote_url,
+                remote: remote_url.clone(),
                 branch: "steve/rg_2".into(),
                 base: Some("main".into()),
             },
@@ -253,6 +313,52 @@ async fn child_remote_git_mirror_clones_fetches_and_tidies() {
         std::fs::read_to_string(wt2.path.join("README.md")).unwrap(),
         "v2\n"
     );
+    assert!(wt2.path.join(".git").is_dir());
+    for sentinel in [&sentinel_fs, &sentinel_ssh, &sentinel_ext, &sentinel_hook] {
+        assert!(
+            !sentinel.exists(),
+            "host-side git executed poisoned mirror config ({})",
+            sentinel.display()
+        );
+    }
+    let clean_cfg = std::fs::read_to_string(mirror_dir.join("config")).unwrap();
+    assert!(!clean_cfg.contains("fsmonitor"), "{clean_cfg}");
+    assert!(!clean_cfg.contains("sshCommand"), "{clean_cfg}");
+    assert!(!clean_cfg.contains("hooksPath"), "{clean_cfg}");
+    assert!(!clean_cfg.contains("ext::"), "{clean_cfg}");
+
+    // M4: RemoteGit failure error must be classified and must NOT expose raw git stderr or URLs.
+    let op_bad = OperationId::new("op_rg_bad").unwrap();
+    let secret_remote = format!("http://{}/private-secret-repo.git", server.addr);
+    node.prepare_workspace(live_cmd(
+        op_bad.as_str(),
+        Prepare {
+            resource: "item:rg_bad".into(),
+            kind: PrepareKind::RemoteGit {
+                remote: secret_remote,
+                branch: "steve/rg_bad".into(),
+                base: Some("main".into()),
+            },
+        },
+    ))
+    .await
+    .unwrap();
+    let s_bad = wait_op(op_bad).await;
+    match s_bad.state {
+        Observed::Finished {
+            outcome: Outcome::Failed,
+            error: Some(err),
+            ..
+        } => {
+            assert!(
+                !err.safe_detail.contains("private-secret-repo")
+                    && !err.safe_detail.contains("http://"),
+                "RemoteGit error leaked raw git stderr/URL: {:?}",
+                err.safe_detail
+            );
+        }
+        other => panic!("expected failed operation for missing repo, got {other:?}"),
+    }
 
     // 3. Tidy removes the worktree cleanly.
     let op_tidy = OperationId::new("op_rg_tidy").unwrap();

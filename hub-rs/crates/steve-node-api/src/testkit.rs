@@ -2284,6 +2284,17 @@ impl WorkspaceExecutor for FakeNode {
             canonical_path: q.path,
         })
     }
+    async fn unregister_root(&self, q: UnregisterRootRequest) -> ApiResult<UnregisterRootResponse> {
+        let Some(id) = host_root_id(&q.path) else {
+            return Ok(UnregisterRootResponse { removed: false });
+        };
+        let mut st = self.st();
+        let before = st.roots.len();
+        st.roots.retain(|r| r.id != id);
+        Ok(UnregisterRootResponse {
+            removed: st.roots.len() != before,
+        })
+    }
 }
 
 #[async_trait]

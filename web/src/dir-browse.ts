@@ -35,7 +35,7 @@ export function projectNodes(nodes: RNode[]): { local: RNode | undefined; remote
   return { local: each.find((x) => x.local), remote: each.filter((x) => !x.local && x.state !== "revoked") }
 }
 
-export type NodeOptionReason = "offline" | "execDisabled" | "paused" | "pending" | "upgradeOnly" | "unsupported"
+export type NodeOptionReason = "offline" | "execDisabled" | "paused" | "pending" | "upgradeOnly" | "unsupported" | "probing"
 
 export function nodeOptionState(n: RNode): { selectable: boolean; reasonKey: NodeOptionReason | null } {
   if (n.local) return n.linked ? { selectable: true, reasonKey: null } : { selectable: false, reasonKey: "offline" }
@@ -45,6 +45,7 @@ export function nodeOptionState(n: RNode): { selectable: boolean; reasonKey: Nod
   if (n.link_mode === "upgrade_only") return { selectable: false, reasonKey: "upgradeOnly" }
   if (n.exec_allowed === false) return { selectable: false, reasonKey: "execDisabled" }
   if (n.project_ops === false) return { selectable: false, reasonKey: "unsupported" }
+  if (n.exec_allowed == null || n.project_ops == null) return { selectable: false, reasonKey: "probing" }
   return { selectable: true, reasonKey: null }
 }
 

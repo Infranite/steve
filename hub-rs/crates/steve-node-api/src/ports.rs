@@ -136,6 +136,16 @@ pub trait WorkspaceExecutor: Send + Sync {
             "host project root registration unsupported",
         ))
     }
+    /// Remove a previously registered project root from this Node.
+    async fn unregister_root(
+        &self,
+        _q: UnregisterRootRequest,
+    ) -> ApiResult<UnregisterRootResponse> {
+        Err(Error::new(
+            Code::Unsupported,
+            "host project root unregistration unsupported",
+        ))
+    }
     /// Canonicalize and check whether a path is a directory on the colocated Node.
     async fn path_check(&self, _q: PathCheckRequest) -> ApiResult<PathCheckResponse> {
         Err(Error::new(Code::Unsupported, "host path check unsupported"))

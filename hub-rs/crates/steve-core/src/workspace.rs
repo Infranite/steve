@@ -407,9 +407,11 @@ impl Core {
         // through to `disk_reclaim`.
         for (item, project, branch, cwd) in backend_candidates {
             let keep_branch = branch.as_deref().is_none_or(|b| {
-                !self
-                    .inspect_branch(&project.path, b)
-                    .is_some_and(|(merged, _)| merged)
+                project.checkout_node() != Some("local")
+                    || project.path.is_empty()
+                    || !self
+                        .inspect_branch(&project.path, b)
+                        .is_some_and(|(merged, _)| merged)
             });
             match self
                 .tx()
@@ -709,7 +711,11 @@ impl Tx<'_> {
 
         for ws in self.db().workspace_ids()? {
             for p in self.db().projects(&ws)? {
-                if p.kind == "git" && p.worktree {
+                if p.kind == "git"
+                    && p.worktree
+                    && p.checkout_node() == Some("local")
+                    && !p.path.is_empty()
+                {
                     git_projects.push(p.path);
                 }
             }
@@ -1034,5 +1040,44 @@ mod policy_tests {
         })
         .unwrap_err();
         assert_eq!(error.var, "STEVE_DISK_LOW_GB");
+    }
+
+    #[test]
+    fn build_reclaim_request_includes_only_hub_local_git_worktree_projects() {
+        let kit = crate::testkit::Kit::new();
+        let projects = kit.db().store().projects();
+        let mk = |name: &str, device_id: &str, path: &str, remote_url: Option<&str>| {
+            projects
+                .create(
+                    "default",
+                    &steve_store::NewProject {
+                        name: name.into(),
+                        description: String::new(),
+                        device_id: device_id.into(),
+                        path: path.into(),
+                        kind: "git".into(),
+                        worktree: true,
+                        default_bot: None,
+                        release: None,
+                        remote_url: remote_url.map(str::to_string),
+                        default_branch: None,
+                    },
+                )
+                .unwrap();
+        };
+        mk("HubGit", "hub", "/tmp/hub-git", None);
+        mk(
+            "PortLocal",
+            "local",
+            "/tmp/port-local",
+            Some("https://example.invalid/a.git"),
+        );
+        mk("RemoteGit", "n_remote", "/srv/remote-git", None);
+        mk("Portable", "", "", Some("https://example.invalid/b.git"));
+        let (req, _, _) = kit.core.tx().build_reclaim_request().unwrap();
+        assert_eq!(
+            req.git_projects,
+            vec!["/tmp/hub-git".to_string(), "/tmp/port-local".to_string()]
+        );
     }
 }

@@ -31,7 +31,7 @@ impl NodeRuntime {
     /// open) waits until `after`, that one's `release_session`, is done, so the two harnesses are
     /// never open at once (they share the item's worktree).
     pub fn bind_after(&self, b: &Binding, after: Option<&str>) -> Result<(), StoreError> {
-        self.bind_new(b, after, None, None).map(|_| ())
+        self.bind_new(b, after, None, true, None).map(|_| ())
     }
 
     pub(crate) fn bind_after_with_context(
@@ -40,7 +40,8 @@ impl NodeRuntime {
         after: Option<&str>,
         system_context: Option<&str>,
     ) -> Result<(), StoreError> {
-        self.bind_new(b, after, None, system_context).map(|_| ())
+        self.bind_new(b, after, None, true, system_context)
+            .map(|_| ())
     }
 
     pub(crate) fn bind_after_scoped(
@@ -48,10 +49,17 @@ impl NodeRuntime {
         b: &Binding,
         after: Option<&str>,
         placement: &steve_types::BotPlacement,
+        remote_git_supported: bool,
         system_context: Option<&str>,
     ) -> Result<(), StoreError> {
-        self.bind_new(b, after, Some(placement), system_context)
-            .map(|_| ())
+        self.bind_new(
+            b,
+            after,
+            Some(placement),
+            remote_git_supported,
+            system_context,
+        )
+        .map(|_| ())
     }
 
     /// [`Self::bind_after`]. Whether the binding is new.
@@ -60,6 +68,7 @@ impl NodeRuntime {
         b: &Binding,
         after: Option<&str>,
         placement: Option<&steve_types::BotPlacement>,
+        remote_git_supported: bool,
         system_context: Option<&str>,
     ) -> Result<bool, StoreError> {
         self.running()?;
@@ -89,7 +98,12 @@ impl NodeRuntime {
             }
             self.session_owners_work_in(tx, &b.session)?;
             if !bound_strict(&self.store, &b.session)? && placement.is_some() {
-                super::super::bot_dispatch::commit_guard(tx, &b.session, self.node_id.as_str())?;
+                super::super::bot_dispatch::commit_guard(
+                    tx,
+                    &b.session,
+                    self.node_id.as_str(),
+                    remote_git_supported,
+                )?;
             }
             let fresh = node_write::bind_session_in(
                 tx,

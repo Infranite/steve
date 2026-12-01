@@ -93,6 +93,8 @@ test("nodeOptionState classifies selectable vs disabled reasons consistently", (
   assert.deepEqual(m.nodeOptionState(node({ link_mode: "upgrade_only" })), { selectable: false, reasonKey: "upgradeOnly" })
   assert.deepEqual(m.nodeOptionState(node({ exec_allowed: false })), { selectable: false, reasonKey: "execDisabled" })
   assert.deepEqual(m.nodeOptionState(node({ project_ops: false })), { selectable: false, reasonKey: "unsupported" })
+  assert.deepEqual(m.nodeOptionState(node({ exec_allowed: null })), { selectable: false, reasonKey: "probing" })
+  assert.deepEqual(m.nodeOptionState(node({ project_ops: undefined })), { selectable: false, reasonKey: "probing" })
 })
 
 test("repoNameFromUrl derives repository names from HTTPS and SSH URLs", () => {

@@ -173,6 +173,7 @@ pub struct Workspaces {
 }
 
 /// Where a thing is, as the store says, before any Node is asked.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum Place {
     Device(String, At),
     Bound(String, WorkspaceRef),
@@ -484,6 +485,7 @@ pub(crate) fn within(roots: &[HostRoot], path: &Path) -> Option<RootPath> {
         })
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum Found {
     Missing,
     Nowhere,
@@ -544,7 +546,7 @@ fn session_in(c: &mut impl Read, id: &str) -> Result<Found, StoreError> {
     }
     Ok(match placements::session(c, id)? {
         None => Found::Missing,
-        Some(p) if p.path.is_empty() || p.archived => Found::Nowhere,
+        Some(p) if p.device.is_empty() || p.path.is_empty() || p.archived => Found::Nowhere,
         Some(p) => dir_on(p.device, &p.path),
     })
 }
@@ -563,13 +565,33 @@ fn item_in(c: &mut impl Read, id: &str) -> Result<Found, StoreError> {
     if item.archived {
         return Ok(Found::Nowhere);
     }
+    if let Some(pid) = item.project {
+        let Some(proj) = placements::project(c, &pid)? else {
+            return Ok(Found::Nowhere);
+        };
+        if proj.archived {
+            return Ok(Found::Nowhere);
+        }
+        if proj.device == HUB_DEVICE {
+            if let Some(cwd) = item.cwd.filter(|p| !p.is_empty()) {
+                return Ok(dir_on(HUB_DEVICE.into(), &cwd));
+            }
+            return Ok(if proj.path.is_empty() {
+                Found::Nowhere
+            } else {
+                dir_on(proj.device, &proj.path)
+            });
+        }
+        return Ok(if proj.device.is_empty() || proj.path.is_empty() {
+            Found::Nowhere
+        } else {
+            dir_on(proj.device, &proj.path)
+        });
+    }
     if let Some(cwd) = item.cwd.filter(|p| !p.is_empty()) {
         return Ok(dir_on(HUB_DEVICE.into(), &cwd));
     }
-    match item.project {
-        Some(p) => project_in(c, &p),
-        None => Ok(Found::Nowhere),
-    }
+    Ok(Found::Nowhere)
 }
 
 /// A knowledge folder is a read-only root of the Hub's own device.
@@ -1154,5 +1176,117 @@ mod tests {
         let r = folder::sync_now(m, &kb, &src.id).await.unwrap().unwrap();
         assert_eq!(r.deleted, 1, "{r:?}");
         assert_eq!(docs()[0].status, "deleted");
+    }
+
+    #[test]
+    fn item_in_and_session_in_respect_remote_and_portable_project_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let mk_proj = |name: &str, device_id: &str, path: &str, remote_url: Option<&str>| {
+            store
+                .projects()
+                .create(
+                    "default",
+                    &steve_store::NewProject {
+                        name: name.into(),
+                        description: String::new(),
+                        device_id: device_id.into(),
+                        path: path.into(),
+                        kind: "git".into(),
+                        worktree: true,
+                        default_bot: None,
+                        release: None,
+                        remote_url: remote_url.map(str::to_string),
+                        default_branch: None,
+                    },
+                )
+                .unwrap()
+        };
+        let p_hub = mk_proj("Hub", "hub", "/hub/repo", None);
+        let p_rem = mk_proj("Rem", "n_remote", "/remote/repo", None);
+        let p_port = mk_proj("Port", "", "", Some("https://example.invalid/repo.git"));
+        let kind = store.tags().kinds("default").unwrap().remove(0).id;
+        let mk_item = |title: &str, project_id: &str, cwd: &str| {
+            let item = store
+                .items()
+                .create(
+                    "default",
+                    &steve_store::NewItem {
+                        title: title.into(),
+                        goal: "g".into(),
+                        bot_id: String::new(),
+                        project_id: Some(project_id.into()),
+                        tags: vec![kind.clone()],
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            store
+                .items()
+                .patch(
+                    &item.id,
+                    &steve_store::ItemPatch {
+                        cwd: Some(Some(cwd.into())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let i_hub = mk_item("Hub", &p_hub.id, "/hub/work");
+        let i_rem = mk_item("Rem", &p_rem.id, "/remote/stale-cwd");
+        let i_port = mk_item("Port", &p_port.id, "/portable/stale-cwd");
+        let s_rem = store
+            .sessions()
+            .create(&steve_store::NewSession {
+                workspace_id: "default".into(),
+                item_id: Some(i_rem.id.clone()),
+                harness: "claude-code".into(),
+                cwd: "/remote/repo".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let s_port = store
+            .sessions()
+            .create(&steve_store::NewSession {
+                workspace_id: "default".into(),
+                item_id: Some(i_port.id.clone()),
+                harness: "claude-code".into(),
+                cwd: "/portable/repo".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        store
+            .read(|tx| -> steve_store::Result<()> {
+                assert_eq!(
+                    item_in(tx, &i_hub.id)?,
+                    Found::At(Place::Device(
+                        HUB_DEVICE.into(),
+                        hub_dir("/hub/work").unwrap()
+                    ))
+                );
+                assert_eq!(
+                    item_in(tx, &i_rem.id)?,
+                    Found::At(Place::Device(
+                        "n_remote".into(),
+                        remote_dir("/remote/repo").unwrap()
+                    ))
+                );
+                assert_eq!(item_in(tx, &i_port.id)?, Found::Nowhere);
+                assert_eq!(
+                    session_in(tx, &s_rem.id)?,
+                    Found::At(Place::Device(
+                        "n_remote".into(),
+                        remote_dir("/remote/repo").unwrap()
+                    ))
+                );
+                assert_eq!(session_in(tx, &s_port.id)?, Found::Nowhere);
+                Ok(())
+            })
+            .unwrap();
     }
 }

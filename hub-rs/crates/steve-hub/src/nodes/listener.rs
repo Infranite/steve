@@ -513,6 +513,11 @@ async fn observe_link_info(
     }
 }
 
+pub(super) async fn refresh_capabilities(svc: &NodeService, node: &NodeId, conn: &Conn) -> bool {
+    let remote = svc.fleet.remote(node);
+    probe_capabilities(svc, node, &remote, conn.generation()).await
+}
+
 pub(super) async fn learn_host(
     svc: Arc<NodeService>,
     node: NodeId,

@@ -91,6 +91,8 @@
   (subpath "/fixture/steve/data/node/secrets")
   (subpath "/fixture/steve/data/node/push")
   (subpath "/fixture/steve/data/node/blobs")
+  (subpath "/fixture/steve/data/node/mirrors")
+  (regex #"^/fixture/steve/data/node/project-roots\.json")
   (literal "/fixture/steve/node/identity.key")
   (subpath "/fixture/steve/node/identity.key")
   (literal "/fixture/steve/node/node.json")
@@ -106,6 +108,8 @@
   (subpath "/fixture/node/secrets")
   (subpath "/fixture/node/push")
   (subpath "/fixture/node/blobs")
+  (subpath "/fixture/node/mirrors")
+  (regex #"^/fixture/node/project-roots\.json")
   (subpath "/fixture/node/state")
   (subpath "/fixture/node/cache"))
 (deny network-outbound

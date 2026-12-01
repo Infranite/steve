@@ -1,9 +1,9 @@
 //! Owner-initiated setup on the Hub's own Node, before the destination can be a Node root.
 //! No wire operation: the Hub and its built-in Node use the same machine and OS identity.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io;
+use std::io::{self, Read as _};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -24,10 +24,260 @@ const BROWSE_MAX: usize = 500;
 const README_FILES: [&str; 4] = ["README.md", "readme.md", "AGENTS.md", "package.json"];
 /// Prefix of each README returned to the Hub (in UTF-16 code units, matching JS `slice`).
 const README_CHARS: usize = 2500;
+/// Maximum raw bytes read from a single README candidate before slicing to [`README_CHARS`].
+const README_READ_MAX_BYTES: usize = 64 * 1024;
 /// Maximum concurrent project clone operations on one host.
 const MAX_CONCURRENT_CLONES: usize = 4;
 /// Maximum retained finished project-setup operations in memory.
 const MAX_SETUP_STATUSES: usize = 128;
+
+/// Extra sensitive user-home subdirectories blocked in addition to `steve_confine::SENSITIVE_HOME_DIRS`.
+const EXTRA_SENSITIVE_HOME_DIRS: [&str; 8] = [
+    ".steve-node",
+    ".steve-dev",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".config",
+    ".claude",
+    ".codex",
+];
+
+/// Exact top-level container directories that must never be exposed or registered wholesale.
+const EXACT_CONTAINER_DIRS: [&str; 7] = [
+    "/var",
+    "/private/var",
+    "/private",
+    "/tmp",
+    "/private/tmp",
+    "/home",
+    "/Users",
+];
+
+/// System subtrees that are always forbidden for host project browsing, registration, and setup.
+const SYSTEM_FORBIDDEN_SUBTREES: [&str; 21] = [
+    "/etc",
+    "/private/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/System",
+    "/Library",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/boot",
+    "/root",
+    "/var/root",
+    "/private/var/root",
+    "/var/db",
+    "/private/var/db",
+    "/run",
+    "/var/run",
+    "/private/var/run",
+];
+
+/// Host filesystem boundary enforced on Node directory browsing, inspection, root registration,
+/// and project setup.
+#[derive(Debug, Clone)]
+pub struct DirBoundary {
+    pub host_ops: bool,
+    pub configured_roots: Vec<crate::workspace::Root>,
+    pub steve_home: PathBuf,
+    pub node_home: PathBuf,
+    pub user_home: PathBuf,
+}
+
+fn deepest_existing_canonical(p: &Path) -> Option<PathBuf> {
+    p.ancestors()
+        .find_map(|anc| std::fs::canonicalize(anc).ok())
+}
+
+fn canonical_or_normalized(p: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return canon;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    for anc in p.ancestors() {
+        if let Ok(mut base) = std::fs::canonicalize(anc) {
+            for comp in tail.into_iter().rev() {
+                if comp == ".." {
+                    base.pop();
+                } else if comp != "." && !comp.is_empty() {
+                    base.push(comp);
+                }
+            }
+            return base;
+        }
+        if let Some(name) = anc.file_name() {
+            tail.push(name.to_os_string());
+        }
+    }
+    PathBuf::from(normalize(&p.to_string_lossy()))
+}
+
+impl DirBoundary {
+    /// Returns true if `canon` (already canonicalized or normalized via deepest existing ancestor)
+    /// points inside or above a sensitive system, control-plane, or user-credential directory.
+    pub fn is_sensitive_path(&self, canon: &Path) -> bool {
+        if canon == Path::new("/") {
+            return true;
+        }
+        if EXACT_CONTAINER_DIRS.iter().any(|p| canon == Path::new(p)) {
+            return true;
+        }
+        if SYSTEM_FORBIDDEN_SUBTREES
+            .iter()
+            .map(Path::new)
+            .any(|p| canon == p || canon.starts_with(p))
+        {
+            return true;
+        }
+        for home_dir in [&self.steve_home, &self.node_home] {
+            if home_dir.as_os_str().is_empty() {
+                continue;
+            }
+            let protected = canonical_or_normalized(home_dir);
+            if protected != Path::new("/")
+                && (canon.starts_with(&protected) || protected.starts_with(canon))
+            {
+                return true;
+            }
+        }
+        let mut homes = Vec::new();
+        if !self.user_home.as_os_str().is_empty() {
+            homes.push(self.user_home.clone());
+        }
+        let env_home = user_home_dir();
+        if !env_home.is_empty() {
+            homes.push(PathBuf::from(env_home));
+        }
+        for candidate in homes {
+            let home = canonical_or_normalized(&candidate);
+            if home.as_os_str().is_empty() || home == Path::new("/") {
+                continue;
+            }
+            if home.starts_with(canon) {
+                return true;
+            }
+            for sub in steve_confine::SENSITIVE_HOME_DIRS
+                .iter()
+                .copied()
+                .chain(EXTRA_SENSITIVE_HOME_DIRS.iter().copied())
+            {
+                let sensitive = home.join(sub);
+                if canon == sensitive || canon.starts_with(&sensitive) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns the most specific configured access level for `canon` from operator-configured
+    /// `roots.json` (conservatively preferring `ReadOnly` when two rules share the same depth).
+    pub fn configured_access(&self, canon: &Path) -> Option<RootAccess> {
+        let mut best_depth: Option<usize> = None;
+        let mut best_access: Option<RootAccess> = None;
+        for r in &self.configured_roots {
+            let Ok(root_canon) = std::fs::canonicalize(&r.path) else {
+                continue;
+            };
+            if !root_canon.is_dir() || !canon.starts_with(&root_canon) {
+                continue;
+            }
+            let depth = root_canon.components().count();
+            match best_depth {
+                None => {
+                    best_depth = Some(depth);
+                    best_access = Some(r.access);
+                }
+                Some(prev) if depth > prev => {
+                    best_depth = Some(depth);
+                    best_access = Some(r.access);
+                }
+                Some(prev) if depth == prev && r.access == RootAccess::ReadOnly => {
+                    best_access = Some(RootAccess::ReadOnly);
+                }
+                _ => {}
+            }
+        }
+        best_access
+    }
+
+    pub fn check_remote_read(&self, canon: &Path) -> ApiResult<()> {
+        if self.is_sensitive_path(canon) {
+            return Err(Error::new(
+                Code::Forbidden,
+                "directory is protected and outside allowed node boundaries",
+            ));
+        }
+        if !self.host_ops && self.configured_access(canon).is_none() {
+            return Err(Error::new(
+                Code::Forbidden,
+                "directory is outside this node's configured roots",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn check_remote_write(&self, canon: &Path) -> ApiResult<()> {
+        if self.is_sensitive_path(canon) {
+            return Err(Error::new(
+                Code::Forbidden,
+                "directory is protected and cannot be registered or written",
+            ));
+        }
+        match self.configured_access(canon) {
+            Some(RootAccess::ReadOnly) => {
+                return Err(Error::new(
+                    Code::Forbidden,
+                    "directory is inside a read-only root on this node",
+                ));
+            }
+            None if !self.host_ops => {
+                return Err(Error::new(
+                    Code::Forbidden,
+                    "directory is outside this node's configured roots",
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn accessible_roots(&self) -> Vec<(PathBuf, String)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for r in &self.configured_roots {
+            let Ok(canon) = std::fs::canonicalize(&r.path) else {
+                continue;
+            };
+            if !canon.is_dir() || self.is_sensitive_path(&canon) {
+                continue;
+            }
+            if !seen.insert(canon.clone()) {
+                continue;
+            }
+            let label = {
+                let d = r.display.trim();
+                if !d.is_empty() {
+                    d.to_string()
+                } else {
+                    canon
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| canon.to_string_lossy().into_owned())
+                }
+            };
+            out.push((canon, label));
+        }
+        out.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        out
+    }
+}
 
 fn user_home_dir() -> String {
     std::env::var("HOME").unwrap_or_default()
@@ -124,6 +374,200 @@ fn fs_error_detail(e: &io::Error, syscall: &str, path: &str) -> String {
     format!("{code}: {what}, {syscall} '{path}'")
 }
 
+pub(crate) fn expand_in(p: &str, home_override: &Path) -> String {
+    let home = if !home_override.as_os_str().is_empty() {
+        home_override.to_string_lossy().into_owned()
+    } else {
+        user_home_dir()
+    };
+    match p.strip_prefix("~/") {
+        Some(rest) if !home.is_empty() => join_path(&home, rest),
+        None if p == "~" && !home.is_empty() => home,
+        _ => p.to_string(),
+    }
+}
+
+fn read_readme_nofollow(dir: &Path, filename: &str) -> ApiResult<Option<(String, String)>> {
+    let fp = dir.join(filename);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match opts.open(&fp) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(e) => {
+            return Err(Error::new(
+                Code::Internal,
+                fs_error_detail(&e, "open", &fp.to_string_lossy()),
+            ));
+        }
+    };
+    let meta = file.metadata().map_err(|e| {
+        Error::new(
+            Code::Internal,
+            fs_error_detail(&e, "fstat", &fp.to_string_lossy()),
+        )
+    })?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
+    file.take(README_READ_MAX_BYTES as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            Error::new(
+                Code::Internal,
+                fs_error_detail(&e, "read", &fp.to_string_lossy()),
+            )
+        })?;
+    Ok(Some((
+        filename.to_string(),
+        utf16_slice(&String::from_utf8_lossy(&buf), README_CHARS),
+    )))
+}
+
+/// Browse directories within [`DirBoundary`]. On colocated host Nodes (`host_ops == true`)
+/// this matches [`browse_dir`]; on remote Nodes every entry and parent is strictly confined to
+/// operator-configured `roots.json` outside sensitive paths and skips symlinks escaping roots.
+pub fn browse_dir_in(raw: &str, boundary: &DirBoundary) -> ApiResult<BrowseDirResponse> {
+    if boundary.host_ops {
+        return Ok(browse_dir(raw));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        let roots = boundary.accessible_roots();
+        match roots.as_slice() {
+            [] => {
+                return Err(Error::new(
+                    Code::Forbidden,
+                    "no accessible roots configured on this node",
+                ));
+            }
+            [(only, _)] => {
+                let only_str = only.to_string_lossy().into_owned();
+                return browse_dir_in(&only_str, boundary);
+            }
+            many => {
+                let dirs = many
+                    .iter()
+                    .take(BROWSE_MAX)
+                    .map(|(canon, label)| BrowseDirEntry {
+                        name: label.clone(),
+                        path: canon.to_string_lossy().into_owned(),
+                        git: canon.join(".git").exists(),
+                    })
+                    .collect();
+                return Ok(BrowseDirResponse {
+                    path: String::new(),
+                    parent: None,
+                    exists: true,
+                    denied: false,
+                    git: false,
+                    dirs,
+                    more: many.len() > BROWSE_MAX,
+                });
+            }
+        }
+    }
+
+    let asked = expand_in(trimmed, &boundary.user_home);
+    let mut path_str = normalize(&asked);
+    if path_str.len() > 1 && path_str.ends_with('/') {
+        path_str.pop();
+    }
+    if !path_str.starts_with('/') {
+        return Err(Error::new(Code::Invalid, "path must be absolute"));
+    }
+
+    let canon = match std::fs::canonicalize(&path_str) {
+        Ok(c) => {
+            boundary.check_remote_read(&c)?;
+            c
+        }
+        Err(_) => {
+            let raw_path = Path::new(&path_str);
+            let Some(anc) = deepest_existing_canonical(raw_path) else {
+                return Err(Error::new(
+                    Code::Forbidden,
+                    "directory is outside this node's configured roots",
+                ));
+            };
+            boundary.check_remote_read(&anc)?;
+            let logical_canon = canonical_or_normalized(raw_path);
+            boundary.check_remote_read(&logical_canon)?;
+            let parent = logical_canon
+                .parent()
+                .filter(|p| boundary.check_remote_read(p).is_ok())
+                .map(|p| p.to_string_lossy().into_owned());
+            return Ok(BrowseDirResponse {
+                path: logical_canon.to_string_lossy().into_owned(),
+                parent,
+                exists: false,
+                denied: false,
+                git: false,
+                dirs: vec![],
+                more: false,
+            });
+        }
+    };
+
+    let canon_str = canon.to_string_lossy().into_owned();
+    let parent = canon
+        .parent()
+        .filter(|p| boundary.check_remote_read(p).is_ok())
+        .map(|p| p.to_string_lossy().into_owned());
+    let mut out = BrowseDirResponse {
+        path: canon_str,
+        parent,
+        exists: false,
+        denied: false,
+        git: false,
+        dirs: vec![],
+        more: false,
+    };
+    if !canon.is_dir() {
+        return Ok(out);
+    }
+    out.exists = true;
+    out.git = canon.join(".git").exists();
+    let Ok(read) = std::fs::read_dir(&canon) else {
+        out.denied = true;
+        return Ok(out);
+    };
+    let mut entries: Vec<(String, PathBuf)> = read
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                return None;
+            }
+            let child_canon = std::fs::canonicalize(e.path()).ok()?;
+            if !child_canon.is_dir() || boundary.check_remote_read(&child_canon).is_err() {
+                return None;
+            }
+            Some((name, child_canon))
+        })
+        .collect();
+    entries.sort_by_key(|(n, _)| n.to_lowercase());
+    out.more = entries.len() > BROWSE_MAX;
+    out.dirs = entries
+        .into_iter()
+        .take(BROWSE_MAX)
+        .map(|(name, child_canon)| BrowseDirEntry {
+            name,
+            git: child_canon.join(".git").exists(),
+            path: child_canon.to_string_lossy().into_owned(),
+        })
+        .collect();
+    Ok(out)
+}
+
 /// Browse any directory on this machine for owner-initiated project creation.
 pub fn browse_dir(raw: &str) -> BrowseDirResponse {
     let home = user_home_dir();
@@ -179,26 +623,16 @@ pub fn browse_dir(raw: &str) -> BrowseDirResponse {
     out
 }
 
-/// Inspect a host directory for project registration or AI description drafting.
-pub fn describe_dir(raw: &str, with_readme: bool) -> ApiResult<DescribeDirResponse> {
-    let resolved = normalize(&expand(raw));
-    let p = Path::new(&resolved);
-    let exists = p.exists();
+fn describe_canonical_dir(
+    resolved_path: String,
+    p: &Path,
+    with_readme: bool,
+) -> ApiResult<DescribeDirResponse> {
     let is_dir = p.is_dir();
-    if !exists {
-        return Ok(DescribeDirResponse {
-            resolved_path: resolved,
-            exists: false,
-            is_dir: false,
-            git: false,
-            files: vec![],
-            readmes: vec![],
-        });
-    }
-    let git = is_dir && Path::new(&join_path(&resolved, ".git")).exists();
+    let git = is_dir && p.join(".git").exists();
     if !with_readme {
         return Ok(DescribeDirResponse {
-            resolved_path: resolved,
+            resolved_path,
             exists: true,
             is_dir,
             git,
@@ -207,7 +641,12 @@ pub fn describe_dir(raw: &str, with_readme: bool) -> ApiResult<DescribeDirRespon
         });
     }
     let mut names: Vec<String> = std::fs::read_dir(p)
-        .map_err(|e| Error::new(Code::Internal, fs_error_detail(&e, "scandir", &resolved)))?
+        .map_err(|e| {
+            Error::new(
+                Code::Internal,
+                fs_error_detail(&e, "scandir", &resolved_path),
+            )
+        })?
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
@@ -219,25 +658,82 @@ pub fn describe_dir(raw: &str, with_readme: bool) -> ApiResult<DescribeDirRespon
         .collect();
     let mut readmes = vec![];
     for f in README_FILES {
-        let fp = join_path(&resolved, f);
-        if !Path::new(&fp).exists() {
-            continue;
+        if let Some(entry) = read_readme_nofollow(p, f)? {
+            readmes.push(entry);
         }
-        let text = std::fs::read(&fp)
-            .map_err(|e| Error::new(Code::Internal, fs_error_detail(&e, "open", &fp)))?;
-        readmes.push((
-            f.to_string(),
-            utf16_slice(&String::from_utf8_lossy(&text), README_CHARS),
-        ));
     }
     Ok(DescribeDirResponse {
-        resolved_path: resolved,
+        resolved_path,
         exists: true,
         is_dir: true,
         git,
         files,
         readmes,
     })
+}
+
+/// Inspect a host directory within [`DirBoundary`], reading READMEs with `O_NOFOLLOW` so symlinks
+/// are never followed even on colocated Hub Nodes.
+pub fn describe_dir_in(
+    raw: &str,
+    with_readme: bool,
+    boundary: &DirBoundary,
+) -> ApiResult<DescribeDirResponse> {
+    if boundary.host_ops {
+        return describe_dir(raw, with_readme);
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::new(Code::Invalid, "path must be absolute"));
+    }
+    let resolved = normalize(&expand_in(trimmed, &boundary.user_home));
+    if !resolved.starts_with('/') {
+        return Err(Error::new(Code::Invalid, "path must be absolute"));
+    }
+    let raw_path = Path::new(&resolved);
+    let canon = match std::fs::canonicalize(raw_path) {
+        Ok(c) => {
+            boundary.check_remote_read(&c)?;
+            c
+        }
+        Err(_) => {
+            let Some(anc) = deepest_existing_canonical(raw_path) else {
+                return Err(Error::new(
+                    Code::Forbidden,
+                    "directory is outside this node's configured roots",
+                ));
+            };
+            boundary.check_remote_read(&anc)?;
+            let logical_canon = canonical_or_normalized(raw_path);
+            boundary.check_remote_read(&logical_canon)?;
+            return Ok(DescribeDirResponse {
+                resolved_path: logical_canon.to_string_lossy().into_owned(),
+                exists: false,
+                is_dir: false,
+                git: false,
+                files: vec![],
+                readmes: vec![],
+            });
+        }
+    };
+    describe_canonical_dir(canon.to_string_lossy().into_owned(), &canon, with_readme)
+}
+
+/// Inspect a host directory for project registration or AI description drafting.
+pub fn describe_dir(raw: &str, with_readme: bool) -> ApiResult<DescribeDirResponse> {
+    let resolved = normalize(&expand(raw));
+    let p = PathBuf::from(&resolved);
+    if !p.exists() {
+        return Ok(DescribeDirResponse {
+            resolved_path: resolved,
+            exists: false,
+            is_dir: false,
+            git: false,
+            files: vec![],
+            readmes: vec![],
+        });
+    }
+    describe_canonical_dir(resolved, &p, with_readme)
 }
 
 /// Check whether `raw` exists and is a directory on this machine, returning its canonical path.
@@ -275,6 +771,42 @@ impl Default for SetupManager {
     }
 }
 
+fn resolve_setup_target(
+    parent_raw: &str,
+    directory: &str,
+    boundary: Option<&DirBoundary>,
+) -> ApiResult<Result<PathBuf, SetupError>> {
+    let expanded = match boundary {
+        Some(b) => PathBuf::from(expand_in(parent_raw, &b.user_home)),
+        None => PathBuf::from(expand(parent_raw)),
+    };
+    if let Some(b) = boundary
+        && !b.host_ops
+    {
+        if !expanded.is_absolute() {
+            return Err(Error::new(
+                Code::Invalid,
+                "parent directory must be absolute",
+            ));
+        }
+        let Some(anc) = deepest_existing_canonical(&expanded) else {
+            return Err(Error::new(
+                Code::Forbidden,
+                "directory is outside this node's configured roots",
+            ));
+        };
+        b.check_remote_write(&anc)?;
+        b.check_remote_write(&canonical_or_normalized(&expanded))?;
+    }
+    let res = destination(&expanded, directory);
+    if let (Ok(target), Some(b)) = (&res, boundary)
+        && !b.host_ops
+    {
+        b.check_remote_write(target)?;
+    }
+    Ok(res)
+}
+
 impl SetupManager {
     pub fn new() -> Self {
         Self {
@@ -284,8 +816,7 @@ impl SetupManager {
     }
 
     pub fn preview(&self, req: &ProjectSetupPreviewRequest) -> ProjectSetupPreview {
-        let expanded = expand(&req.parent);
-        match destination(Path::new(&expanded), &req.directory) {
+        match resolve_setup_target(&req.parent, &req.directory, None).expect("unbounded preview") {
             Ok(path) => ProjectSetupPreview::Ready {
                 path: path
                     .into_os_string()
@@ -293,6 +824,22 @@ impl SetupManager {
                     .expect("UTF-8 destination"),
             },
             Err(error) => ProjectSetupPreview::Failed { error },
+        }
+    }
+
+    pub fn preview_in(
+        &self,
+        req: &ProjectSetupPreviewRequest,
+        boundary: &DirBoundary,
+    ) -> ApiResult<ProjectSetupPreview> {
+        match resolve_setup_target(&req.parent, &req.directory, Some(boundary))? {
+            Ok(path) => Ok(ProjectSetupPreview::Ready {
+                path: path
+                    .into_os_string()
+                    .into_string()
+                    .expect("UTF-8 destination"),
+            }),
+            Err(error) => Ok(ProjectSetupPreview::Failed { error }),
         }
     }
 
@@ -318,6 +865,31 @@ impl SetupManager {
         op: OperationId,
         req: ProjectSetupRequest,
     ) -> ApiResult<ProjectSetupStatus> {
+        self.start_with_boundary(op, req, None).await
+    }
+
+    pub async fn start_in(
+        self: &Arc<Self>,
+        op: OperationId,
+        req: ProjectSetupRequest,
+        boundary: DirBoundary,
+    ) -> ApiResult<ProjectSetupStatus> {
+        self.start_with_boundary(op, req, Some(boundary)).await
+    }
+
+    async fn start_with_boundary(
+        self: &Arc<Self>,
+        op: OperationId,
+        req: ProjectSetupRequest,
+        boundary: Option<DirBoundary>,
+    ) -> ApiResult<ProjectSetupStatus> {
+        let parent_raw = req.parent.clone();
+        let directory = req.directory.clone();
+        let target = tokio::task::spawn_blocking(move || {
+            resolve_setup_target(&parent_raw, &directory, boundary.as_ref())
+        })
+        .await
+        .map_err(|e| Error::new(Code::Internal, e.to_string()))??;
         if let Some(existing) = self
             .statuses
             .lock()
@@ -327,13 +899,6 @@ impl SetupManager {
         {
             return Ok(existing);
         }
-        let parent_expanded = expand(&req.parent);
-        let directory = req.directory.clone();
-        let target = tokio::task::spawn_blocking(move || {
-            destination(Path::new(&parent_expanded), &directory)
-        })
-        .await
-        .map_err(|e| Error::new(Code::Internal, e.to_string()))?;
         let target = match target {
             Ok(p) => p,
             Err(error) => {

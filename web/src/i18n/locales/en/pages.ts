@@ -624,6 +624,7 @@ export default {
     nodeStatusPending: "pending",
     nodeStatusUpgradeOnly: "upgrade-only link",
     nodeStatusUnsupported: "older Node, upgrade required",
+    nodeStatusProbing: "checking capabilities",
     nodeUnavailableExplain: "Nodes marked offline, execution disabled, or restricted cannot be chosen for directory browsing or cloning yet; bring the Node online or enable exec: true in its policy.json.",
     portableGitLabel: "Portable Git repository",
     portableGitHint: "Identified by its remote URL; any eligible Node pulls its own worktree on demand.",

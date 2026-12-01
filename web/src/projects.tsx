@@ -382,6 +382,7 @@ const NODE_STATUS_I18N = {
   pending: "pages:projects.nodeStatusPending",
   upgradeOnly: "pages:projects.nodeStatusUpgradeOnly",
   unsupported: "pages:projects.nodeStatusUnsupported",
+  probing: "pages:projects.nodeStatusProbing",
 } as const
 
 export function NewProjectDialog() {

@@ -606,6 +606,7 @@ export default {
     nodeStatusPending: "待确认",
     nodeStatusUpgradeOnly: "仅升级连接",
     nodeStatusUnsupported: "版本过旧，不支持项目操作",
+    nodeStatusProbing: "正在探测能力",
     nodeUnavailableExplain: "标有“离线”、“未允许执行”等状态的 Node 当前不能用于目录选择或初始克隆；请在目标机器启用 Node 或在 policy.json 开启 exec: true。",
     portableGitLabel: "便携 Git 仓库",
     portableGitHint: "绑定仓库远端地址，任意满足 Bot/标签条件的 Node 会按需拉取独立工作副本。",

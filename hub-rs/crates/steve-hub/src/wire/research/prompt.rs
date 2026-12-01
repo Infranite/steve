@@ -76,3 +76,16 @@ pub fn render(p: &PromptInput) -> String {
         .replace("{{brief}}", p.brief.trim())
         .replace("{{ui}}", p.ui.trim())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_describes_remote_and_portable_project_routing() {
+        let out = render(&PromptInput::default());
+        assert!(!out.contains("绑定了 Hub 本地项目的事项不能在远端 Node 运行"));
+        assert!(out.contains("绑定了远端 Node 的项目只能跑在其绑定的远端 Node"));
+        assert!(out.contains("便携 Git 项目可跑在任意有权限的在线 Node"));
+    }
+}

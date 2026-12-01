@@ -273,7 +273,7 @@ impl Commands {
             ("GIT_TERMINAL_PROMPT", "0"),
         ];
         all.extend_from_slice(env);
-        self.run_full(dir, args, &all, input, cap, deadline, false)
+        self.run_full(dir, args, &all, input, cap, deadline, false, &[])
     }
 
     /// A git that changes the repository (a rebase, its abort, a fetch), under the pipe with the
@@ -295,6 +295,31 @@ impl Commands {
             1 << 20,
             deadline,
             git_touches_worktrees(args),
+            &[],
+        )
+    }
+
+    /// A git invocation with inherited git/transport environment variables explicitly stripped
+    /// before applying `env`, used by host-side `RemoteGit` mirror and clone operations.
+    pub(crate) fn write_isolated(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        env_remove: &[&str],
+        deadline: std::time::Duration,
+    ) -> Result<Ran, Failed> {
+        let mut all: Vec<(&str, &str)> = vec![("GIT_TERMINAL_PROMPT", "0"), ("GIT_EDITOR", "true")];
+        all.extend_from_slice(env);
+        self.run_full(
+            dir,
+            args,
+            &all,
+            &[],
+            1 << 20,
+            deadline,
+            git_touches_worktrees(args),
+            env_remove,
         )
     }
 
@@ -308,7 +333,7 @@ impl Commands {
         cap: usize,
         lock_worktrees: bool,
     ) -> Result<(Vec<u8>, bool), Failed> {
-        let r = self.run_full(dir, args, env, &[], cap, DEADLINE, lock_worktrees)?;
+        let r = self.run_full(dir, args, env, &[], cap, DEADLINE, lock_worktrees, &[])?;
         match r.code {
             Some(0) => Ok((r.stdout, r.truncated)),
             Some(_) => Err(Failed::Git(r.stderr)),
@@ -316,6 +341,7 @@ impl Commands {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_full(
         &self,
         dir: &Path,
@@ -325,6 +351,7 @@ impl Commands {
         cap: usize,
         limit: std::time::Duration,
         lock_worktrees: bool,
+        env_remove: &[&str],
     ) -> Result<Ran, Failed> {
         use std::os::fd::AsRawFd;
         use std::sync::atomic::Ordering;
@@ -377,7 +404,7 @@ impl Commands {
             feeding,
             mut out,
             mut err,
-        } = self.open_git_pipes(dir, args, env, input, &session)?;
+        } = self.open_git_pipes(dir, args, env, env_remove, input, &session)?;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut truncated = false;
@@ -446,19 +473,32 @@ impl Commands {
         dir: &Path,
         args: &[&str],
         env: &[(&str, &str)],
+        env_remove: &[&str],
         input: &[u8],
         session: &SessionId,
     ) -> Result<GitPipes, Failed> {
         use std::io::Write;
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
         use std::process::Stdio;
-        let mut child = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "IFS= read -r go || exit 125; exec git \"$@\"",
-                "steve-git",
-            ])
-            .args(args)
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "IFS= read -r go || exit 125; exec git \"$@\"",
+            "steve-git",
+        ])
+        .args(args);
+        for key in env_remove {
+            cmd.env_remove(key);
+        }
+        if !env_remove.is_empty() {
+            for (name, _) in std::env::vars_os() {
+                let key = name.to_string_lossy();
+                if key.starts_with("GIT_TRACE") || key == "GIT_CURL_VERBOSE" {
+                    cmd.env_remove(name);
+                }
+            }
+        }
+        let mut child = cmd
             .envs(env.iter().copied())
             .current_dir(dir)
             .process_group(0)
@@ -830,7 +870,85 @@ pub(crate) fn add_worktree_above(
 /// Timeout for cloning or fetching a bare remote mirror for portable Git workspaces.
 const REMOTE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-fn remote_git_env(remote: &str) -> [(&'static str, &'static str); 6] {
+/// Inherited Git/transport environment variables stripped before running host-side mirror or
+/// standalone clone operations.
+const REMOTE_GIT_STRIP_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_QUARANTINE_PATH",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_PREFIX",
+    "GIT_PROTOCOL_FROM_USER",
+    "GIT_TEMPLATE_DIR",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PROXY_COMMAND",
+    "GIT_EXEC_PATH",
+];
+
+/// Host-side `-c` safety overrides prepended to network mirror `clone`/`fetch` calls so repository
+/// config can never execute hooks, fsmonitor, redirects, external protocols, or custom helpers.
+const REMOTE_GIT_SAFE_CONFIG: &[&str] = &[
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "http.followRedirects=false",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "core.editor=true",
+    "-c",
+    "core.askPass=",
+    "-c",
+    "core.alternateRefsCommand=",
+    "-c",
+    "diff.external=",
+];
+
+/// Host-side `-c` overrides for local-only operations on the Node's own mirror/worktree (also
+/// disables SSH completely alongside `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`).
+const LOCAL_ISOLATED_SAFE_CONFIG: &[&str] = &[
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.sshCommand=false",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "protocol.file.allow=never",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "core.editor=true",
+    "-c",
+    "core.askPass=",
+    "-c",
+    "core.alternateRefsCommand=",
+    "-c",
+    "diff.external=",
+];
+
+const MIRROR_MINIMAL_CONFIG: &[u8] = b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n";
+
+fn remote_git_env(remote: &str) -> [(&'static str, &'static str); 11] {
     let allow = if crate::git::forbid_real_hosts() && steve_node_api::git_remote_is_loopback(remote)
     {
         "https:ssh:http"
@@ -838,34 +956,157 @@ fn remote_git_env(remote: &str) -> [(&'static str, &'static str); 6] {
         "https:ssh"
     };
     [
+        ("GIT_CONFIG_PARAMETERS", ""),
+        ("GIT_CONFIG_COUNT", "0"),
         ("GIT_ALLOW_PROTOCOL", allow),
         ("GIT_TERMINAL_PROMPT", "0"),
         ("GIT_ASKPASS", ""),
         ("SSH_ASKPASS_REQUIRE", "never"),
         ("LC_ALL", "C"),
         ("GIT_LFS_SKIP_SMUDGE", "1"),
+        ("GIT_TRACE2", "0"),
+        ("GIT_TRACE2_EVENT", "0"),
+        ("GIT_TRACE2_PERF", "0"),
     ]
+}
+
+fn classify_remote_git_error(stderr: &str) -> Error {
+    let text = stderr.to_ascii_lowercase();
+    if [
+        "authentication failed",
+        "could not read username",
+        "could not read password",
+        "permission denied",
+        "error: 401",
+        "error: 403",
+        "host key verification failed",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+    {
+        Error::new(Code::Forbidden, "git remote authentication failed")
+    } else if [
+        "repository not found",
+        "error: 404",
+        "does not appear to be a git repository",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+    {
+        Error::new(Code::Invalid, "git remote repository not found")
+    } else if ["couldn't find remote ref", "remote branch", "not found"]
+        .iter()
+        .any(|s| text.contains(s))
+    {
+        Error::new(Code::Invalid, "git remote branch not found")
+    } else if [
+        "could not resolve",
+        "failed to connect",
+        "connection refused",
+        "connection timed out",
+        "connection reset",
+        "connection closed",
+        "network is unreachable",
+        "unable to access",
+        "ssl",
+        "tls",
+        "early eof",
+        "remote end hung up",
+        "timed out",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+    {
+        Error::new(Code::Unavailable, "git remote unreachable")
+    } else {
+        Error::new(Code::Invalid, "git remote operation failed")
+    }
+}
+
+fn sanitize_mirror_config(mirror: &Path) -> ApiResult<()> {
+    use std::io::Write;
+    let cfg_path = mirror.join("config");
+    if let Ok(meta) = std::fs::symlink_metadata(&cfg_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(Error::new(
+            Code::Forbidden,
+            "mirror config cannot be a symlink",
+        ));
+    }
+    let hooks_path = mirror.join("hooks");
+    if let Ok(meta) = std::fs::symlink_metadata(&hooks_path) {
+        if meta.file_type().is_symlink() || meta.is_file() {
+            let _ = std::fs::remove_file(&hooks_path);
+        } else if meta.is_dir() {
+            let _ = std::fs::remove_dir_all(&hooks_path);
+        }
+    }
+    let tmp_cfg = mirror.join(format!("config.tmp.{}", uuid::Uuid::new_v4().simple()));
+    let mut file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp_cfg)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_cfg)
+        }
+    }
+    .map_err(|e| Error::new(Code::Internal, format!("prepare mirror config: {e}")))?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(MIRROR_MINIMAL_CONFIG)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_cfg);
+        return Err(Error::new(
+            Code::Internal,
+            format!("write mirror config: {e}"),
+        ));
+    }
+    if let Err(e) = std::fs::rename(&tmp_cfg, &cfg_path) {
+        let _ = std::fs::remove_file(&tmp_cfg);
+        return Err(Error::new(
+            Code::Internal,
+            format!("publish mirror config: {e}"),
+        ));
+    }
+    Ok(())
 }
 
 fn run_remote_git(
     commands: &Commands,
     dir: &Path,
+    safe_prefix: &[&str],
     args: &[&str],
     env: &[(&str, &str)],
 ) -> ApiResult<String> {
+    let mut full_args = Vec::with_capacity(safe_prefix.len() + args.len());
+    full_args.extend_from_slice(safe_prefix);
+    full_args.extend_from_slice(args);
     let r = commands
-        .write_with(dir, args, env, REMOTE_GIT_TIMEOUT)
+        .write_isolated(
+            dir,
+            &full_args,
+            env,
+            REMOTE_GIT_STRIP_ENV,
+            REMOTE_GIT_TIMEOUT,
+        )
         .map_err(|e| Error::new(Code::Internal, format!("git remote: {}", String::from(e))))?;
     match r.code {
         Some(0) => Ok(String::from_utf8_lossy(&r.stdout).trim().to_string()),
-        Some(_) => Err(Error::new(
-            Code::Invalid,
-            if r.stderr.is_empty() {
-                "git remote operation failed".into()
-            } else {
-                r.stderr
-            },
-        )),
+        Some(_) => Err(classify_remote_git_error(&r.stderr)),
         None => Err(Error::new(
             Code::Unavailable,
             "git remote operation timed out",
@@ -873,8 +1114,67 @@ fn run_remote_git(
     }
 }
 
-/// Ensure a bare mirror for `remote` exists at `mirror` and is up to date, then create (or adopt)
-/// the isolated item worktree at `worktree_path` on `branch`.
+fn run_local_mirror_git(
+    commands: &Commands,
+    dir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    allow_file_protocol: bool,
+) -> ApiResult<String> {
+    let mut env = vec![
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_PARAMETERS", ""),
+        ("GIT_CONFIG_COUNT", "0"),
+        (
+            "GIT_ALLOW_PROTOCOL",
+            if allow_file_protocol { "file" } else { "" },
+        ),
+        ("GIT_SSH_COMMAND", "false"),
+        ("GIT_OPTIONAL_LOCKS", "0"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ASKPASS", ""),
+        ("SSH_ASKPASS_REQUIRE", "never"),
+        ("LC_ALL", "C"),
+        ("GIT_LFS_SKIP_SMUDGE", "1"),
+        ("GIT_TRACE2", "0"),
+        ("GIT_TRACE2_EVENT", "0"),
+        ("GIT_TRACE2_PERF", "0"),
+    ];
+    env.extend_from_slice(extra_env);
+    let mut full_args = Vec::with_capacity(LOCAL_ISOLATED_SAFE_CONFIG.len() + 2 + args.len());
+    full_args.extend_from_slice(LOCAL_ISOLATED_SAFE_CONFIG);
+    if allow_file_protocol {
+        full_args.extend_from_slice(&["-c", "protocol.file.allow=always"]);
+    }
+    full_args.extend_from_slice(args);
+    let r = commands
+        .write_isolated(
+            dir,
+            &full_args,
+            &env,
+            REMOTE_GIT_STRIP_ENV,
+            REMOTE_GIT_TIMEOUT,
+        )
+        .map_err(|e| {
+            Error::new(
+                Code::Internal,
+                format!("git workspace: {}", String::from(e)),
+            )
+        })?;
+    match r.code {
+        Some(0) => Ok(String::from_utf8_lossy(&r.stdout).trim().to_string()),
+        Some(_) => Err(Error::new(Code::Invalid, "git workspace operation failed")),
+        None => Err(Error::new(
+            Code::Unavailable,
+            "git workspace operation timed out",
+        )),
+    }
+}
+
+/// Ensure a bare mirror for `remote` exists at `mirror` and is up to date, then clone (or adopt)
+/// an isolated standalone repository at `worktree_path` on `branch` (never linking `.git` to the
+/// shared mirror).
 pub(crate) fn ensure_remote_mirror(
     commands: &Commands,
     mirror: &Path,
@@ -900,7 +1200,45 @@ pub(crate) fn ensure_remote_mirror(
             format!("disk low: {bytes} bytes free, the floor is {min_bytes}"),
         ));
     }
-    let env = remote_git_env(remote);
+    let started_at = std::time::Instant::now();
+    let phase = if !mirror.join("HEAD").exists() {
+        "clone"
+    } else {
+        "fetch"
+    };
+    let res = ensure_remote_mirror_inner(commands, mirror, remote, worktree_path, branch, base);
+    let outcome = if res.is_ok() { "ok" } else { "err" };
+    metrics::counter!(
+        "steve_node_remote_git_mirror_total",
+        "phase" => phase,
+        "outcome" => outcome
+    )
+    .increment(1);
+    metrics::histogram!(
+        "steve_node_remote_git_mirror_seconds",
+        "outcome" => outcome
+    )
+    .record(started_at.elapsed().as_secs_f64());
+    res
+}
+
+fn ensure_remote_mirror_inner(
+    commands: &Commands,
+    mirror: &Path,
+    remote: &str,
+    worktree_path: &Path,
+    branch: &str,
+    base: Option<&str>,
+) -> ApiResult<String> {
+    if let Ok(meta) = std::fs::symlink_metadata(mirror)
+        && meta.file_type().is_symlink()
+    {
+        return Err(Error::new(
+            Code::Forbidden,
+            "mirror path cannot be a symlink",
+        ));
+    }
+    let base_env = remote_git_env(remote);
     if !mirror.join("HEAD").exists() {
         let parent = mirror
             .parent()
@@ -911,49 +1249,46 @@ pub(crate) fn ensure_remote_mirror(
             let _ = std::fs::remove_dir_all(&tmp);
         }
         let tmp_str = tmp.to_string_lossy().into_owned();
+        let unused_git_dir = parent
+            .join(format!(".unused-git-dir-{}", commands.op.as_str()))
+            .to_string_lossy()
+            .into_owned();
+        let mut clone_env: Vec<(&str, &str)> = base_env.to_vec();
+        clone_env.push(("GIT_DIR", &unused_git_dir));
+        let mut fetch_env: Vec<(&str, &str)> = base_env.to_vec();
+        fetch_env.push(("GIT_DIR", &tmp_str));
         let clone_res = (|| -> ApiResult<()> {
             run_remote_git(
                 commands,
                 parent,
+                REMOTE_GIT_SAFE_CONFIG,
                 &[
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "http.followRedirects=false",
                     "clone",
                     "--bare",
+                    "--no-tags",
                     "--no-recurse-submodules",
                     "--template=",
                     "--",
                     remote,
                     &tmp_str,
                 ],
-                &env,
+                &clone_env,
             )?;
+            sanitize_mirror_config(&tmp)?;
             run_remote_git(
                 commands,
                 &tmp,
+                REMOTE_GIT_SAFE_CONFIG,
                 &[
-                    "config",
-                    "remote.origin.fetch",
-                    "+refs/heads/*:refs/remotes/origin/*",
-                ],
-                &env,
-            )?;
-            run_remote_git(
-                commands,
-                &tmp,
-                &[
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "http.followRedirects=false",
                     "fetch",
                     "--prune",
-                    "origin",
-                    "+refs/heads/*:refs/remotes/origin/*",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--",
+                    remote,
+                    "+refs/heads/*:refs/heads/*",
                 ],
-                &env,
+                &fetch_env,
             )?;
             if !mirror.join("HEAD").exists() {
                 if mirror.exists() {
@@ -971,65 +1306,197 @@ pub(crate) fn ensure_remote_mirror(
             return Err(e);
         }
     } else {
+        sanitize_mirror_config(mirror)?;
+        let mirror_str = mirror.to_string_lossy().into_owned();
+        let mut fetch_env: Vec<(&str, &str)> = base_env.to_vec();
+        fetch_env.push(("GIT_DIR", &mirror_str));
         run_remote_git(
             commands,
             mirror,
+            REMOTE_GIT_SAFE_CONFIG,
             &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "http.followRedirects=false",
                 "fetch",
                 "--prune",
-                "origin",
-                "+refs/heads/*:refs/remotes/origin/*",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--",
+                remote,
+                "+refs/heads/*:refs/heads/*",
             ],
-            &env,
+            &fetch_env,
         )?;
     }
 
-    let start_ref = if let Some(b) = base.filter(|b| !b.is_empty()) {
-        let remote_ref = format!("refs/remotes/origin/{b}");
-        let local_ref = format!("refs/heads/{b}");
-        if commands
-            .git(mirror, &["rev-parse", "--verify", "--quiet", &remote_ref])
-            .is_ok()
-        {
-            remote_ref
-        } else if commands
-            .git(mirror, &["rev-parse", "--verify", "--quiet", &local_ref])
-            .is_ok()
-        {
-            local_ref
-        } else {
-            return Err(Error::new(Code::Invalid, format!("branch not found: {b}")));
+    if worktree_path.exists() {
+        let dot_git = worktree_path.join(".git");
+        let dot_meta = std::fs::symlink_metadata(&dot_git).map_err(|_| {
+            Error::new(
+                Code::Invalid,
+                format!(
+                    "{} is not a standalone git repository",
+                    worktree_path.display()
+                ),
+            )
+        })?;
+        if dot_meta.file_type().is_symlink() || !dot_meta.is_dir() {
+            return Err(Error::new(
+                Code::Forbidden,
+                "remote git workspace must have its own .git directory",
+            ));
         }
-    } else if let Ok(head_ref) = commands.git(mirror, &["symbolic-ref", "HEAD"]) {
-        if let Some(def) = head_ref.strip_prefix("refs/heads/") {
-            let remote_ref = format!("refs/remotes/origin/{def}");
-            if commands
-                .git(mirror, &["rev-parse", "--verify", "--quiet", &remote_ref])
-                .is_ok()
-            {
+        let top = PathBuf::from(run_local_mirror_git(
+            commands,
+            worktree_path,
+            &["rev-parse", "--show-toplevel"],
+            &[],
+            false,
+        )?)
+        .canonicalize()
+        .map_err(|e| Error::new(Code::Invalid, e.to_string()))?;
+        let expected_canon = worktree_path
+            .canonicalize()
+            .map_err(|e| Error::new(Code::Invalid, e.to_string()))?;
+        if top != expected_canon {
+            return Err(Error::new(
+                Code::Invalid,
+                format!("{} is inside another repository", worktree_path.display()),
+            ));
+        }
+        let head = run_local_mirror_git(
+            commands,
+            worktree_path,
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            &[],
+            false,
+        )?;
+        if head != branch {
+            return Err(Error::new(
+                Code::Invalid,
+                format!(
+                    "{} has {head} checked out, not {branch}",
+                    worktree_path.display()
+                ),
+            ));
+        }
+        return Ok(branch.to_string());
+    }
+
+    let wt_parent = worktree_path
+        .parent()
+        .ok_or_else(|| Error::new(Code::Internal, "invalid workspace path"))?;
+    std::fs::create_dir_all(wt_parent).map_err(|e| Error::new(Code::Internal, e.to_string()))?;
+    let tmp_wt = wt_parent.join(format!(".wt-tmp-{}", commands.op.as_str()));
+    if tmp_wt.exists() {
+        let _ = std::fs::remove_dir_all(&tmp_wt);
+    }
+    let mirror_str = mirror.to_string_lossy().into_owned();
+    let tmp_wt_str = tmp_wt.to_string_lossy().into_owned();
+    let unused_wt_git_dir = wt_parent
+        .join(format!(".unused-wt-git-dir-{}", commands.op.as_str()))
+        .to_string_lossy()
+        .into_owned();
+
+    let prepare_res = (|| -> ApiResult<()> {
+        run_local_mirror_git(
+            commands,
+            wt_parent,
+            &[
+                "clone",
+                "--no-hardlinks",
+                "--no-checkout",
+                "--no-recurse-submodules",
+                "--template=",
+                "--",
+                &mirror_str,
+                &tmp_wt_str,
+            ],
+            &[("GIT_DIR", &unused_wt_git_dir)],
+            true,
+        )?;
+        run_local_mirror_git(
+            commands,
+            &tmp_wt,
+            &["remote", "set-url", "origin", "--", remote],
+            &[],
+            false,
+        )?;
+        let has_commit = |rev: &str| -> bool {
+            let spec = format!("{rev}^{{commit}}");
+            run_local_mirror_git(
+                commands,
+                &tmp_wt,
+                &["rev-parse", "--verify", "--quiet", &spec],
+                &[],
+                false,
+            )
+            .is_ok()
+        };
+        let start_ref = if let Some(b) = base.filter(|b| !b.is_empty()) {
+            let remote_ref = format!("refs/remotes/origin/{b}");
+            if has_commit(&remote_ref) {
                 remote_ref
             } else {
-                head_ref
+                return Err(Error::new(Code::Invalid, format!("branch not found: {b}")));
             }
         } else {
-            head_ref
+            let mirror_head_ref = run_local_mirror_git(
+                commands,
+                mirror,
+                &["symbolic-ref", "HEAD"],
+                &[("GIT_DIR", &mirror_str)],
+                false,
+            )
+            .ok()
+            .and_then(|h| {
+                h.strip_prefix("refs/heads/")
+                    .map(|d| format!("refs/remotes/origin/{d}"))
+            });
+            let mut candidates = vec!["refs/remotes/origin/HEAD".to_string()];
+            if let Some(m) = mirror_head_ref {
+                candidates.push(m);
+            }
+            candidates.push("refs/remotes/origin/main".to_string());
+            candidates.push("refs/remotes/origin/master".to_string());
+            candidates.push("HEAD".to_string());
+            candidates
+                .into_iter()
+                .find(|r| has_commit(r))
+                .ok_or_else(|| Error::new(Code::Invalid, "remote repository has no branches"))?
+        };
+        run_local_mirror_git(
+            commands,
+            &tmp_wt,
+            &["checkout", "--no-track", "-b", branch, &start_ref],
+            &[],
+            false,
+        )?;
+        if let Ok(base_sha) = run_local_mirror_git(
+            commands,
+            &tmp_wt,
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+            &[],
+            false,
+        ) {
+            let key = format!("branch.{branch}.{BRANCH_BASE_CONFIG_SUFFIX}");
+            if let Err(err) = run_local_mirror_git(
+                commands,
+                &tmp_wt,
+                &["config", "--local", &key, &base_sha],
+                &[],
+                false,
+            ) {
+                tracing::warn!(branch = %branch, error = %err.safe_detail, "failed to record branch cut-off base");
+            }
         }
-    } else {
-        "HEAD".to_string()
-    };
-
-    add_worktree_above(
-        commands,
-        mirror,
-        worktree_path,
-        branch,
-        Some(&start_ref),
-        floor,
-    )
+        std::fs::rename(&tmp_wt, worktree_path)
+            .map_err(|e| Error::new(Code::Internal, format!("publish workspace: {e}")))?;
+        Ok(())
+    })();
+    if let Err(e) = prepare_res {
+        let _ = std::fs::remove_dir_all(&tmp_wt);
+        return Err(e);
+    }
+    Ok(branch.to_string())
 }
 
 /// `path` is a worktree of `repo` with `branch` checked out.
@@ -1088,7 +1555,7 @@ pub(crate) fn remove(
             }
             Ok(None)
         }
-        PrepareKind::Worktree { .. } | PrepareKind::RemoteGit { .. } => {
+        PrepareKind::Worktree { .. } => {
             let repo = repo.ok_or("no repository")?;
             if path.exists() {
                 commands.git(repo, &["worktree", "remove", &path.to_string_lossy()])?;
@@ -1100,6 +1567,24 @@ pub(crate) fn remove(
                     .map(|e| format!("branch {b} kept: {e}"))),
                 _ => Ok(None),
             }
+        }
+        PrepareKind::RemoteGit { .. } => {
+            if path.exists() {
+                if !path.join(".git").is_dir() {
+                    return Err(format!("{} is not a standalone repository", path.display()));
+                }
+                let status =
+                    run_local_mirror_git(commands, path, &["status", "--porcelain"], &[], false)
+                        .map_err(|e| e.safe_detail)?;
+                if !status.is_empty() {
+                    return Err(format!(
+                        "{} contains uncommitted or untracked changes",
+                        path.display()
+                    ));
+                }
+                std::fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+            }
+            Ok(None)
         }
     }
 }

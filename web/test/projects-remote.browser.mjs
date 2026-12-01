@@ -14,6 +14,7 @@ let nodes = [
   { node_id: "local", name: "Mac Hub", fingerprint: "0".repeat(32), state: "active", linked: true, local: true, exec_allowed: true, project_ops: true, remote_git: true, max_sessions: 4, running: 0, waiting: 0, last_seen: now },
   { node_id: "nod_exec", name: "Linux 开发机", fingerprint: "1".repeat(32), state: "active", linked: true, local: false, exec_allowed: true, project_ops: true, remote_git: true, max_sessions: 4, running: 0, waiting: 0, last_seen: now },
   { node_id: "nod_ro", name: "只读构建机", fingerprint: "2".repeat(32), state: "active", linked: true, local: false, exec_allowed: false, project_ops: false, remote_git: false, max_sessions: 4, running: 0, waiting: 0, last_seen: now },
+  { node_id: "nod_probe", name: "探测中节点", fingerprint: "4".repeat(32), state: "active", linked: true, local: false, exec_allowed: null, project_ops: null, remote_git: null, max_sessions: 4, running: 0, waiting: 0, last_seen: now },
   { node_id: "nod_off", name: "离线笔记本", fingerprint: "3".repeat(32), state: "active", linked: false, local: false, exec_allowed: true, project_ops: true, remote_git: true, max_sessions: 4, running: 0, waiting: 0, last_seen: now },
 ]
 const calls = { browse: [], setup: [], create: [] }
@@ -152,6 +153,7 @@ try {
   })))
   assert.ok(zhText.some((x) => x.text.includes("Linux 开发机") && !x.disabled), `Linux 开发机 must be selectable: ${JSON.stringify(zhText)}`)
   assert.ok(zhText.some((x) => x.text.includes("只读构建机（未允许执行）") && x.disabled), `readonly node must be disabled with reason: ${JSON.stringify(zhText)}`)
+  assert.ok(zhText.some((x) => x.text.includes("探测中节点（正在探测能力）") && x.disabled), `unprobed node must fail closed as disabled: ${JSON.stringify(zhText)}`)
   assert.ok(zhText.some((x) => x.text.includes("离线笔记本（离线）") && x.disabled), `offline node must be disabled with reason: ${JSON.stringify(zhText)}`)
   assert.ok(!zhText.some((x) => x.text.includes("暂不支持")), "legacy nodeRemoteSoon label must be gone")
   await page.getByRole("option", { name: /不指定/ }).click()
@@ -214,6 +216,7 @@ try {
   })))
   assert.ok(enText.some((x) => x.text.includes("None (pull on demand") && !x.disabled))
   assert.ok(enText.some((x) => x.text.includes("execution disabled") && x.disabled))
+  assert.ok(enText.some((x) => x.text.includes("checking capabilities") && x.disabled))
   assert.ok(enText.some((x) => x.text.includes("offline") && x.disabled))
   assert.ok(!enText.some((x) => x.text.includes("not supported yet")), "legacy English nodeRemoteSoon must be gone")
   await enPage.keyboard.press("Escape")

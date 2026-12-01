@@ -105,13 +105,15 @@ async fn authorize_and_live_conn(
 /// Refreshes Hub host info, cached capabilities, and harness caches after a Node policy change.
 pub(super) async fn sync_node_policy(svc: Arc<NodeService>, node: NodeId, conn: Arc<Conn>) {
     svc.fleet.remote(&node).invalidate_capabilities();
-    let learned = super::listener::learn_host(svc.clone(), node.clone(), conn)
-        .await
-        .is_some();
+    let (caps_changed, learned_host) = tokio::join!(
+        super::listener::refresh_capabilities(&svc, &node, &conn),
+        super::listener::learn_host(svc.clone(), node.clone(), conn.clone()),
+    );
+    let learned = learned_host.is_some();
     if let Some(cb) = svc.policy_refresh.get() {
         cb(node.as_str());
     }
-    if !learned {
+    if !learned || caps_changed {
         super::tell(&svc.store, node.as_str()).await;
     }
     metrics::counter!(

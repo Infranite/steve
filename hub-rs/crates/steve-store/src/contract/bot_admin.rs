@@ -143,6 +143,10 @@ impl ItemProject {
         self.remote_url.as_deref().is_some_and(|u| !u.is_empty())
     }
 
+    pub fn checkout_node(&self) -> Option<&str> {
+        crate::types::project_checkout_node(&self.device_id)
+    }
+
     pub fn bound_node(&self) -> Option<&str> {
         crate::types::project_bound_node(&self.device_id, self.remote_url.as_deref())
     }

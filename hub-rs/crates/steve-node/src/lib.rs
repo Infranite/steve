@@ -558,7 +558,7 @@ impl Inner {
         self.node_upgrading.load(Ordering::SeqCst)
             || self.upgrader.get().is_some_and(|u| u.maintenance_pending())
     }
-    pub(crate) fn roots(&self) -> Arc<Vec<Root>> {
+    fn configured_roots(&self) -> Arc<Vec<Root>> {
         if let Some((path, seen)) = self.roots_file.lock().unwrap().as_mut() {
             let changed = std::fs::metadata(&*path).and_then(|m| m.modified()).ok();
             if changed.is_some() && changed != *seen {
@@ -576,20 +576,56 @@ impl Inner {
                 }
             }
         }
-        let configured = self.roots.read().unwrap().clone();
+        self.roots.read().unwrap().clone()
+    }
+
+    pub(crate) fn dir_boundary(&self) -> project_setup::DirBoundary {
+        let configured = self.configured_roots();
+        project_setup::DirBoundary {
+            host_ops: self.host_ops.load(Ordering::Acquire),
+            configured_roots: (*configured).clone(),
+            steve_home: self.cfg.acp.steve_home.clone(),
+            node_home: self.cfg.home.clone(),
+            user_home: self.cfg.acp.user_home.clone(),
+        }
+    }
+
+    pub(crate) fn roots(&self) -> Arc<Vec<Root>> {
+        let configured = self.configured_roots();
         let extra = self.project_roots.lock().unwrap();
         if extra.is_empty() {
             return configured;
         }
+        let boundary = project_setup::DirBoundary {
+            host_ops: self.host_ops.load(Ordering::Acquire),
+            configured_roots: (*configured).clone(),
+            steve_home: self.cfg.acp.steve_home.clone(),
+            node_home: self.cfg.home.clone(),
+            user_home: self.cfg.acp.user_home.clone(),
+        };
         let mut merged = (*configured).clone();
         for r in extra.iter() {
-            if let Some(pos) = merged.iter().position(|x| x.id == r.id) {
-                if merged[pos].access == RootAccess::ReadOnly && r.access == RootAccess::ReadWrite {
-                    merged[pos] = r.clone();
-                }
-            } else {
-                merged.push(r.clone());
+            let Ok(canon) = std::fs::canonicalize(&r.path) else {
+                continue;
+            };
+            if !canon.is_dir() || boundary.is_sensitive_path(&canon) {
+                continue;
             }
+            if boundary.configured_access(&canon) == Some(RootAccess::ReadOnly) {
+                continue;
+            }
+            if !boundary.host_ops
+                && boundary.configured_access(&canon) != Some(RootAccess::ReadWrite)
+            {
+                continue;
+            }
+            let already_listed = merged.iter().any(|x| {
+                x.id == r.id || std::fs::canonicalize(&x.path).ok().as_ref() == Some(&canon)
+            });
+            if already_listed {
+                continue;
+            }
+            merged.push(r.clone());
         }
         Arc::new(merged)
     }
@@ -1618,6 +1654,7 @@ impl LocalNode {
                 metrics::gauge!("steve_node_confined").set(0.0);
             }
         }
+        ensure_project_roots_file(&cfg.home)?;
         let project_roots = load_project_roots(&cfg.home);
         let node = LocalNode(Arc::new_cyclic(|weak| Inner {
             confine,
@@ -1959,10 +1996,10 @@ impl LocalNode {
     }
 
     /// True when this Node permits owner project operations (`host.browse_dir`, `host.describe_dir`,
-    /// `host.register_root`, `host.project_setup_*`, and `PrepareKind::RemoteGit`). Enabled for the
-    /// colocated `--local-node` and for remote Nodes whose `policy.json` sets `"exec": true`.
+    /// `host.register_root`, `host.unregister_root`, `host.project_setup_*`, and `PrepareKind::RemoteGit`).
+    /// Enabled for the colocated `--local-node` and for remote Nodes whose live `policy.json` sets `"exec": true`.
     pub fn allows_project_ops(&self) -> bool {
-        self.0.host_ops.load(Ordering::Acquire) || self.0.cfg.ceiling.exec
+        self.0.host_ops.load(Ordering::Acquire) || self.0.ceiling().exec
     }
 
     fn require_host_ops(&self, op: &'static str) -> ApiResult<()> {
@@ -4564,19 +4601,59 @@ impl WorkspaceExecutor for LocalNode {
     }
 
     async fn browse_dir(&self, q: BrowseDirRequest) -> ApiResult<BrowseDirResponse> {
-        self.require_project_ops("browse_dir")?;
-        blocking(move || Ok(project_setup::browse_dir(&q.path))).await
+        let started = std::time::Instant::now();
+        let res = if let Err(e) = self.require_project_ops("browse_dir") {
+            Err(e)
+        } else {
+            let inner = self.0.clone();
+            blocking(move || project_setup::browse_dir_in(&q.path, &inner.dir_boundary())).await
+        };
+        record_dir_op_metric("browse_dir", started, outcome_label(&res));
+        res
     }
 
     async fn describe_dir(&self, q: DescribeDirRequest) -> ApiResult<DescribeDirResponse> {
-        self.require_project_ops("describe_dir")?;
-        blocking(move || project_setup::describe_dir(&q.path, q.with_readme)).await
+        let started = std::time::Instant::now();
+        let res = if let Err(e) = self.require_project_ops("describe_dir") {
+            Err(e)
+        } else {
+            let inner = self.0.clone();
+            blocking(move || {
+                project_setup::describe_dir_in(&q.path, q.with_readme, &inner.dir_boundary())
+            })
+            .await
+        };
+        record_dir_op_metric("describe_dir", started, outcome_label(&res));
+        res
     }
 
     async fn register_root(&self, q: RegisterRootRequest) -> ApiResult<RegisterRootResponse> {
-        self.require_project_ops("register_root")?;
-        let inner = self.0.clone();
-        blocking(move || register_project_root(&inner, q)).await
+        let started = std::time::Instant::now();
+        let res = if let Err(e) = self.require_project_ops("register_root") {
+            Err(e)
+        } else {
+            let inner = self.0.clone();
+            blocking(move || register_project_root(&inner, q)).await
+        };
+        record_project_root_metric("register", started, outcome_label(&res));
+        res
+    }
+
+    async fn unregister_root(&self, q: UnregisterRootRequest) -> ApiResult<UnregisterRootResponse> {
+        let started = std::time::Instant::now();
+        let res = if let Err(e) = self.require_project_ops("unregister_root") {
+            Err(e)
+        } else {
+            let inner = self.0.clone();
+            blocking(move || unregister_project_root(&inner, q)).await
+        };
+        let outcome = match &res {
+            Ok(r) if r.removed => "ok",
+            Ok(_) => "noop",
+            Err(_) => outcome_label(&res),
+        };
+        record_project_root_metric("unregister", started, outcome);
+        res
     }
 
     async fn path_check(&self, q: PathCheckRequest) -> ApiResult<PathCheckResponse> {
@@ -4589,8 +4666,8 @@ impl WorkspaceExecutor for LocalNode {
         q: ProjectSetupPreviewRequest,
     ) -> ApiResult<ProjectSetupPreview> {
         self.require_project_ops("project_setup_preview")?;
-        let mgr = self.0.setup_mgr.clone();
-        blocking(move || Ok(mgr.preview(&q))).await
+        let inner = self.0.clone();
+        blocking(move || inner.setup_mgr.preview_in(&q, &inner.dir_boundary())).await
     }
 
     async fn project_setup_start(
@@ -4600,7 +4677,10 @@ impl WorkspaceExecutor for LocalNode {
         self.require_project_ops("project_setup_start")?;
         self.0.ceiling().check_exec()?;
         c.check_window()?;
-        self.0.setup_mgr.start(c.id, c.body).await
+        self.0
+            .setup_mgr
+            .start_in(c.id, c.body, self.0.dir_boundary())
+            .await
     }
 
     async fn project_setup_status(&self, op: OperationId) -> ApiResult<ProjectSetupStatus> {
@@ -4662,11 +4742,112 @@ impl Drop for ScanPlace {
 /// Filesystem work off the async threads.
 const PROJECT_ROOTS_FILE: &str = "project-roots.json";
 
-fn load_project_roots(home: &Path) -> Vec<Root> {
+fn outcome_label<T>(res: &ApiResult<T>) -> &'static str {
+    match res {
+        Ok(_) => "ok",
+        Err(e) => match e.code {
+            Code::Forbidden => "forbidden",
+            Code::Invalid => "invalid",
+            _ => "error",
+        },
+    }
+}
+
+fn record_dir_op_metric(op: &'static str, started: std::time::Instant, outcome: &'static str) {
+    metrics::counter!("steve_node_host_dir_ops_total", "op" => op, "outcome" => outcome)
+        .increment(1);
+    metrics::histogram!("steve_node_host_dir_ops_seconds", "op" => op, "outcome" => outcome)
+        .record(started.elapsed().as_secs_f64());
+}
+
+fn record_project_root_metric(
+    op: &'static str,
+    started: std::time::Instant,
+    outcome: &'static str,
+) {
+    metrics::counter!("steve_node_project_roots_total", "op" => op, "outcome" => outcome)
+        .increment(1);
+    metrics::histogram!("steve_node_project_roots_seconds", "op" => op, "outcome" => outcome)
+        .record(started.elapsed().as_secs_f64());
+}
+
+fn write_private_new_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn ensure_project_roots_file(home: &Path) -> ApiResult<()> {
     let path = home.join(PROJECT_ROOTS_FILE);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(Error::new(
+            Code::Forbidden,
+            "project-roots.json must not be a symlink",
+        )),
+        Ok(meta) if !meta.is_file() => Err(Error::new(
+            Code::Internal,
+            "project-roots.json is not a regular file",
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            write_private_new_file(&path, b"[]\n")
+                .map_err(|err| Error::new(Code::Internal, format!("init project roots: {err}")))
+        }
+        Err(e) => Err(Error::new(
+            Code::Internal,
+            format!("inspect project roots: {e}"),
+        )),
+    }
+}
+
+fn load_project_roots(home: &Path) -> Vec<Root> {
+    use std::io::Read;
+    let path = home.join(PROJECT_ROOTS_FILE);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("project roots file {}: {e}", path.display());
+            }
+            return Vec::new();
+        }
     };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        tracing::warn!(
+            "project roots file {} is not a regular file",
+            path.display()
+        );
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if let Err(e) = file.read_to_end(&mut bytes) {
+        tracing::warn!("project roots file {}: {e}", path.display());
+        return Vec::new();
+    }
     match serde_json::from_slice::<Vec<Root>>(&bytes) {
         Ok(roots) => roots,
         Err(e) => {
@@ -4678,17 +4859,47 @@ fn load_project_roots(home: &Path) -> Vec<Root> {
 
 fn save_project_roots(home: &Path, roots: &[Root]) -> ApiResult<()> {
     let path = home.join(PROJECT_ROOTS_FILE);
-    let tmp = home.join(format!("{PROJECT_ROOTS_FILE}.tmp"));
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(Error::new(
+                Code::Forbidden,
+                "project-roots.json must not be a symlink",
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(Error::new(
+                Code::Internal,
+                "project-roots.json is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(Error::new(
+                Code::Internal,
+                format!("inspect project roots: {e}"),
+            ));
+        }
+    }
+    let tmp = home.join(format!(
+        "{PROJECT_ROOTS_FILE}.tmp.{}",
+        uuid::Uuid::new_v4().simple()
+    ));
     let data = serde_json::to_vec_pretty(roots).map_err(internal)?;
-    std::fs::write(&tmp, &data)
+    write_private_new_file(&tmp, &data)
         .map_err(|e| Error::new(Code::Internal, format!("write project roots: {e}")))?;
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| Error::new(Code::Internal, format!("persist project roots: {e}")))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::new(
+            Code::Internal,
+            format!("persist project roots: {e}"),
+        ));
+    }
     Ok(())
 }
 
 fn register_project_root(inner: &Inner, q: RegisterRootRequest) -> ApiResult<RegisterRootResponse> {
-    let raw = project_setup::expand(q.path.trim());
+    let raw = project_setup::expand_in(q.path.trim(), &inner.cfg.acp.user_home);
     let path = PathBuf::from(&raw);
     if !path.is_absolute() {
         return Err(Error::new(
@@ -4696,16 +4907,28 @@ fn register_project_root(inner: &Inner, q: RegisterRootRequest) -> ApiResult<Reg
             "project root path must be absolute",
         ));
     }
-    let canon = std::fs::canonicalize(&path)
-        .map_err(|e| Error::new(Code::Invalid, format!("project directory unavailable: {e}")))?;
+    let boundary = inner.dir_boundary();
+    let canon = match std::fs::canonicalize(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            // Do not confirm or deny missing paths outside configured roots on remote Nodes.
+            if let Some(anc) = path.ancestors().find_map(|a| std::fs::canonicalize(a).ok()) {
+                boundary.check_remote_write(&anc)?;
+            } else if !boundary.host_ops {
+                return Err(Error::new(
+                    Code::Forbidden,
+                    "directory is outside this node's configured roots",
+                ));
+            }
+            return Err(Error::new(
+                Code::Invalid,
+                format!("project directory unavailable: {e}"),
+            ));
+        }
+    };
+    boundary.check_remote_write(&canon)?;
     if !canon.is_dir() {
         return Err(Error::new(Code::Invalid, "project path is not a directory"));
-    }
-    if canon == Path::new("/") {
-        return Err(Error::new(
-            Code::Invalid,
-            "cannot register filesystem root as a project root",
-        ));
     }
     let canonical_path = canon
         .to_str()
@@ -4728,12 +4951,14 @@ fn register_project_root(inner: &Inner, q: RegisterRootRequest) -> ApiResult<Reg
         access: RootAccess::ReadWrite,
     };
     let mut guard = inner.project_roots.lock().unwrap();
-    if let Some(existing) = guard.iter_mut().find(|r| r.id == entry.id) {
+    let mut next = guard.clone();
+    if let Some(existing) = next.iter_mut().find(|r| r.id == entry.id) {
         *existing = entry;
     } else {
-        guard.push(entry);
+        next.push(entry);
     }
-    save_project_roots(&inner.cfg.home, &guard)?;
+    save_project_roots(&inner.cfg.home, &next)?;
+    *guard = next;
     Ok(RegisterRootResponse {
         root: RootInfo {
             id: root_id,
@@ -4742,6 +4967,43 @@ fn register_project_root(inner: &Inner, q: RegisterRootRequest) -> ApiResult<Reg
         },
         canonical_path,
     })
+}
+
+fn unregister_project_root(
+    inner: &Inner,
+    q: UnregisterRootRequest,
+) -> ApiResult<UnregisterRootResponse> {
+    let raw = project_setup::expand_in(q.path.trim(), &inner.cfg.acp.user_home);
+    let normalized = project_setup::normalize(&raw);
+    let norm_path = PathBuf::from(&normalized);
+    if !norm_path.is_absolute() {
+        return Err(Error::new(
+            Code::Invalid,
+            "project root path must be absolute",
+        ));
+    }
+    let norm_id = host_root_id(&normalized)
+        .ok_or_else(|| Error::new(Code::Invalid, "project root path must be absolute"))?;
+    let canon_path = std::fs::canonicalize(&norm_path).ok();
+    let canon_id = canon_path
+        .as_ref()
+        .and_then(|c| c.to_str())
+        .and_then(host_root_id);
+
+    let mut guard = inner.project_roots.lock().unwrap();
+    let mut next = guard.clone();
+    next.retain(|r| {
+        let id_matches = r.id == norm_id || canon_id.as_ref().is_some_and(|cid| r.id == *cid);
+        let path_matches =
+            r.path == norm_path || canon_path.as_ref().is_some_and(|cp| r.path == *cp);
+        !(id_matches || path_matches)
+    });
+    let removed = next.len() != guard.len();
+    if removed {
+        save_project_roots(&inner.cfg.home, &next)?;
+        *guard = next;
+    }
+    Ok(UnregisterRootResponse { removed })
 }
 
 async fn blocking<T: Send + 'static>(
@@ -5834,9 +6096,39 @@ mod fit_tests {
         remote.shutdown().await;
 
         // 1b. Remote LocalNode with ceiling exec=true (no enable_host_ops) advertises remote
-        //     project ops & remote git workspaces, allows browse/describe/register/setup, and still
-        //     refuses colocated-only path_check, disk-housekeeping, and stdio-MCP RPCs.
-        let remote_exec = make_node("n_remote_exec_sec", PolicyCeiling::unlimited());
+        //     project ops & remote git workspaces, allows browse inside configured roots, and
+        //     refuses outside roots as well as colocated-only path_check, disk, and stdio-MCP RPCs.
+        let remote_work = dir.path().join("remote-work");
+        std::fs::create_dir_all(&remote_work).unwrap();
+        let remote_exec = LocalNode::open(NodeConfig {
+            node: NodeId::new("n_remote_exec_sec").unwrap(),
+            home: dir.path().join("n_remote_exec_sec"),
+            acp: AcpConfig {
+                adapters: Default::default(),
+                declared: Default::default(),
+                node: PathBuf::from("/usr/bin/false"),
+                claude_executable: PathBuf::from("/usr/bin/false"),
+                claude_config_dir: None,
+                steve_home: dir.path().join("remote-steve-home"),
+                codex_home: dir.path().join("remote-codex-home"),
+                user_home: dir.path().join("remote-user-home"),
+                version: "0.14.0".into(),
+            },
+            roots: vec![Root {
+                id: host_root_id(&remote_work.to_string_lossy()).unwrap(),
+                path: remote_work.clone(),
+                display: "work".into(),
+                access: RootAccess::ReadWrite,
+            }],
+            capacity: Capacity {
+                sessions: 1,
+                jobs: 0,
+                execs: 1,
+            },
+            storage: Storage::default(),
+            ceiling: PolicyCeiling::unlimited(),
+        })
+        .unwrap();
         let caps = remote_exec.probe(false).await.unwrap();
         assert!(!caps.supports_colocated_host());
         assert!(caps.supports_project_ops());
@@ -5844,10 +6136,20 @@ mod fit_tests {
         assert!(
             remote_exec
                 .browse_dir(BrowseDirRequest {
-                    path: dir.path().to_string_lossy().into_owned()
+                    path: remote_work.to_string_lossy().into_owned()
                 })
                 .await
                 .is_ok()
+        );
+        assert_eq!(
+            remote_exec
+                .browse_dir(BrowseDirRequest {
+                    path: dir.path().to_string_lossy().into_owned()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            Code::Forbidden
         );
         assert_eq!(
             remote_exec
@@ -5966,9 +6268,14 @@ mod fit_tests {
     #[tokio::test]
     async fn register_root_persists_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let project_dir = dir.path().join("work/my-repo");
+        let work_root = dir.path().join("work");
+        let project_dir = work_root.join("my-repo");
         std::fs::create_dir_all(&project_dir).unwrap();
+        let steve_home = dir.path().join("steve");
         let node_home = dir.path().join("node/local");
+        let user_home = dir.path().join("user");
+        std::fs::create_dir_all(&steve_home).unwrap();
+        std::fs::create_dir_all(&user_home).unwrap();
         let make = || {
             LocalNode::open(NodeConfig {
                 node: NodeId::new("n_reg_root").unwrap(),
@@ -5979,12 +6286,17 @@ mod fit_tests {
                     node: PathBuf::from("/usr/bin/false"),
                     claude_executable: PathBuf::from("/usr/bin/false"),
                     claude_config_dir: None,
-                    steve_home: dir.path().to_path_buf(),
-                    codex_home: dir.path().join("codex"),
-                    user_home: dir.path().to_path_buf(),
+                    steve_home: steve_home.clone(),
+                    codex_home: steve_home.join("codex"),
+                    user_home: user_home.clone(),
                     version: "0.14.0".into(),
                 },
-                roots: vec![],
+                roots: vec![Root {
+                    id: host_root_id(&work_root.to_string_lossy()).unwrap(),
+                    path: work_root.clone(),
+                    display: "work".into(),
+                    access: RootAccess::ReadWrite,
+                }],
                 capacity: Capacity {
                     sessions: 2,
                     jobs: 0,
@@ -6003,7 +6315,7 @@ mod fit_tests {
             .await
             .unwrap_err()
             .code,
-            Code::Invalid
+            Code::Forbidden
         );
         let reg = node
             .register_root(RegisterRootRequest {
@@ -6029,7 +6341,546 @@ mod fit_tests {
         };
         let caps = reopened.probe(false).await.unwrap();
         assert!(caps.roots.iter().any(|r| r.id == reg.root.id));
+        assert!(
+            reopened
+                .unregister_root(UnregisterRootRequest {
+                    path: reg.canonical_path.clone(),
+                })
+                .await
+                .unwrap()
+                .removed
+        );
+        let caps_after = reopened.probe(false).await.unwrap();
+        assert!(!caps_after.roots.iter().any(|r| r.id == reg.root.id));
         reopened.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_project_ops_enforce_roots_boundary_and_block_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let rw_root = dir.path().join("rw-root");
+        let ro_root = dir.path().join("ro-root");
+        let outside = dir.path().join("outside");
+        let steve_home = dir.path().join("steve-home");
+        let node_home = dir.path().join("node-home");
+        let user_home = dir.path().join("user-home");
+        let ssh_dir = user_home.join(".ssh");
+        std::fs::create_dir_all(rw_root.join("repo")).unwrap();
+        std::fs::create_dir_all(ro_root.join("readonly-repo")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&steve_home).unwrap();
+        std::fs::create_dir_all(&node_home).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+
+        let secret_file = outside.join("secret.txt");
+        std::fs::write(&secret_file, "TOP_SECRET_VALUE").unwrap();
+        std::os::unix::fs::symlink(&outside, rw_root.join("escape-outside")).unwrap();
+        std::os::unix::fs::symlink(Path::new("/etc"), rw_root.join("escape-etc")).unwrap();
+        std::os::unix::fs::symlink(&secret_file, rw_root.join("repo/README.md")).unwrap();
+        std::fs::write(rw_root.join("repo/AGENTS.md"), "safe agents doc").unwrap();
+
+        let rw_canon = rw_root.canonicalize().unwrap();
+        let ro_canon = ro_root.canonicalize().unwrap();
+        let cfg_for = |id: &str, home: PathBuf| NodeConfig {
+            node: NodeId::new(id).unwrap(),
+            home,
+            acp: AcpConfig {
+                adapters: Default::default(),
+                declared: Default::default(),
+                node: PathBuf::from("/usr/bin/false"),
+                claude_executable: PathBuf::from("/usr/bin/false"),
+                claude_config_dir: None,
+                steve_home: steve_home.clone(),
+                codex_home: steve_home.join("codex"),
+                user_home: user_home.clone(),
+                version: "0.14.0".into(),
+            },
+            roots: vec![
+                Root {
+                    id: host_root_id(&rw_canon.to_string_lossy()).unwrap(),
+                    path: rw_canon.clone(),
+                    display: "rw".into(),
+                    access: RootAccess::ReadWrite,
+                },
+                Root {
+                    id: host_root_id(&ro_canon.to_string_lossy()).unwrap(),
+                    path: ro_canon.clone(),
+                    display: "ro".into(),
+                    access: RootAccess::ReadOnly,
+                },
+            ],
+            capacity: Capacity {
+                sessions: 2,
+                jobs: 0,
+                execs: 1,
+            },
+            storage: Storage::default(),
+            ceiling: PolicyCeiling::unlimited(),
+        };
+
+        let remote = LocalNode::open(cfg_for("n_b2_remote", node_home.clone())).unwrap();
+
+        // Empty browse lists only configured accessible roots (never leaks $HOME or /etc).
+        let top = remote
+            .browse_dir(BrowseDirRequest {
+                path: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(top.parent.is_none());
+        let listed_paths: Vec<&str> = top.dirs.iter().map(|d| d.path.as_str()).collect();
+        assert_eq!(listed_paths.len(), 2, "{listed_paths:?}");
+
+        // Browsing rw_root clamps parent at boundary and strips symlinks escaping roots.
+        let rw_browse = remote
+            .browse_dir(BrowseDirRequest {
+                path: rw_canon.to_string_lossy().into_owned(),
+            })
+            .await
+            .unwrap();
+        assert!(rw_browse.parent.is_none());
+        let rw_names: Vec<&str> = rw_browse.dirs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(rw_names, vec!["repo"]);
+
+        // Read/write ops outside configured roots or in sensitive dirs return Forbidden.
+        for bad_read in [
+            outside.clone(),
+            outside.join("nonexistent-secret"),
+            steve_home.clone(),
+            node_home.clone(),
+            user_home.clone(),
+            ssh_dir.clone(),
+            PathBuf::from("/etc"),
+            rw_canon.join("escape-outside"),
+        ] {
+            let p = bad_read.to_string_lossy().into_owned();
+            assert_eq!(
+                remote
+                    .browse_dir(BrowseDirRequest { path: p.clone() })
+                    .await
+                    .unwrap_err()
+                    .code,
+                Code::Forbidden,
+                "browse_dir must forbid {p}"
+            );
+            assert_eq!(
+                remote
+                    .describe_dir(DescribeDirRequest {
+                        path: p.clone(),
+                        with_readme: false,
+                    })
+                    .await
+                    .unwrap_err()
+                    .code,
+                Code::Forbidden,
+                "describe_dir must forbid {p}"
+            );
+        }
+
+        // Write ops (register_root, setup_preview, setup_start) forbid ro_root and sensitive/outside dirs.
+        for bad_write in [
+            ro_canon.clone(),
+            ro_canon.join("readonly-repo"),
+            outside.clone(),
+            steve_home.clone(),
+            node_home.clone(),
+            ssh_dir.clone(),
+            PathBuf::from("/etc"),
+            dir.path().to_path_buf(),
+        ] {
+            let p = bad_write.to_string_lossy().into_owned();
+            assert_eq!(
+                remote
+                    .register_root(RegisterRootRequest {
+                        path: p.clone(),
+                        display: "bad".into(),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code,
+                Code::Forbidden,
+                "register_root must forbid {p}"
+            );
+            assert_eq!(
+                remote
+                    .project_setup_preview(ProjectSetupPreviewRequest {
+                        parent: p.clone(),
+                        directory: "newproj".into(),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code,
+                Code::Forbidden,
+                "setup_preview must forbid {p}"
+            );
+            let now_ms = now();
+            assert_eq!(
+                remote
+                    .project_setup_start(Command {
+                        id: OperationId::new(format!("op_b2_{}", uuid::Uuid::new_v4().simple()))
+                            .unwrap(),
+                        issued_at: Timestamp(now_ms),
+                        accept_before: Timestamp(now_ms + 60_000),
+                        grant: GrantId::new("g_b2").unwrap(),
+                        body: ProjectSetupRequest {
+                            parent: p.clone(),
+                            directory: "newproj".into(),
+                            preview: bad_write.join("newproj").to_string_lossy().into_owned(),
+                            mode: ProjectSetupMode::Empty,
+                        },
+                    })
+                    .await
+                    .unwrap_err()
+                    .code,
+                Code::Forbidden,
+                "setup_start must forbid {p}"
+            );
+        }
+
+        // README symlink is skipped via O_NOFOLLOW on both remote and colocated Nodes.
+        let desc_remote = remote
+            .describe_dir(DescribeDirRequest {
+                path: rw_canon.join("repo").to_string_lossy().into_owned(),
+                with_readme: true,
+            })
+            .await
+            .unwrap();
+        assert!(!desc_remote.readmes.iter().any(|(n, _)| n == "README.md"));
+        assert!(
+            !desc_remote
+                .readmes
+                .iter()
+                .any(|(_, c)| c.contains("TOP_SECRET_VALUE"))
+        );
+        assert!(desc_remote.readmes.iter().any(|(n, _)| n == "AGENTS.md"));
+        remote.shutdown().await;
+        drop(remote);
+
+        // Colocated Node also enforces O_NOFOLLOW on README symlinks.
+        let colocated =
+            LocalNode::open(cfg_for("n_b2_colocated", dir.path().join("coloc-home"))).unwrap();
+        colocated.enable_host_ops();
+        let desc_coloc = colocated
+            .describe_dir(DescribeDirRequest {
+                path: rw_canon.join("repo").to_string_lossy().into_owned(),
+                with_readme: true,
+            })
+            .await
+            .unwrap();
+        assert!(!desc_coloc.readmes.iter().any(|(n, _)| n == "README.md"));
+        assert!(desc_coloc.readmes.iter().any(|(n, _)| n == "AGENTS.md"));
+        colocated.shutdown().await;
+        drop(colocated);
+
+        // Reverse attack: pre-poison project-roots.json with ReadWrite for ro_root, steve_home, and outside.
+        let poisoned = vec![
+            Root {
+                id: host_root_id(&ro_canon.to_string_lossy()).unwrap(),
+                path: ro_canon.clone(),
+                display: "elevated-ro".into(),
+                access: RootAccess::ReadWrite,
+            },
+            Root {
+                id: host_root_id(&steve_home.to_string_lossy()).unwrap(),
+                path: steve_home.clone(),
+                display: "steve".into(),
+                access: RootAccess::ReadWrite,
+            },
+            Root {
+                id: host_root_id(&outside.to_string_lossy()).unwrap(),
+                path: outside.clone(),
+                display: "outside".into(),
+                access: RootAccess::ReadWrite,
+            },
+        ];
+        std::fs::write(
+            node_home.join(PROJECT_ROOTS_FILE),
+            serde_json::to_vec_pretty(&poisoned).unwrap(),
+        )
+        .unwrap();
+        let reopened = LocalNode::open(cfg_for("n_b2_reopen", node_home)).unwrap();
+        let roots_after = reopened.0.roots();
+        let ro_id = host_root_id(&ro_canon.to_string_lossy()).unwrap();
+        assert_eq!(
+            roots_after.iter().find(|r| r.id == ro_id).map(|r| r.access),
+            Some(RootAccess::ReadOnly),
+            "ReadOnly root must never be elevated by project-roots.json"
+        );
+        assert!(
+            !roots_after
+                .iter()
+                .any(|r| r.path == steve_home || r.path == outside),
+            "poisoned sensitive/outside roots must be ignored: {roots_after:?}"
+        );
+        reopened.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_roots_json_refuses_symlinks_and_write_failure_preserves_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let work_root = dir.path().join("work");
+        let repo = work_root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let steve_home = dir.path().join("steve");
+        let node_home = dir.path().join("node");
+        let user_home = dir.path().join("user");
+        std::fs::create_dir_all(&steve_home).unwrap();
+        std::fs::create_dir_all(&node_home).unwrap();
+        std::fs::create_dir_all(&user_home).unwrap();
+        let work_canon = work_root.canonicalize().unwrap();
+
+        let cfg = |home: PathBuf| NodeConfig {
+            node: NodeId::new("n_b4_roots").unwrap(),
+            home,
+            acp: AcpConfig {
+                adapters: Default::default(),
+                declared: Default::default(),
+                node: PathBuf::from("/usr/bin/false"),
+                claude_executable: PathBuf::from("/usr/bin/false"),
+                claude_config_dir: None,
+                steve_home: steve_home.clone(),
+                codex_home: steve_home.join("codex"),
+                user_home: user_home.clone(),
+                version: "0.14.0".into(),
+            },
+            roots: vec![Root {
+                id: host_root_id(&work_canon.to_string_lossy()).unwrap(),
+                path: work_canon.clone(),
+                display: "work".into(),
+                access: RootAccess::ReadWrite,
+            }],
+            capacity: Capacity {
+                sessions: 1,
+                jobs: 0,
+                execs: 1,
+            },
+            storage: Storage::default(),
+            ceiling: PolicyCeiling::unlimited(),
+        };
+
+        // 1. Open creates project-roots.json eagerly (for bwrap_plan hiding) and ignores pre-planted .tmp symlinks.
+        let external_victim = dir.path().join("victim.txt");
+        std::fs::write(&external_victim, "ORIGINAL").unwrap();
+        std::os::unix::fs::symlink(
+            &external_victim,
+            node_home.join(format!("{PROJECT_ROOTS_FILE}.tmp")),
+        )
+        .unwrap();
+
+        let node = LocalNode::open(cfg(node_home.clone())).unwrap();
+        assert!(node_home.join(PROJECT_ROOTS_FILE).is_file());
+        node.register_root(RegisterRootRequest {
+            path: repo.to_string_lossy().into_owned(),
+            display: "repo".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&external_victim).unwrap(),
+            "ORIGINAL"
+        );
+
+        // 2. Write failure on save (replace target with a directory) leaves memory unchanged.
+        let before_mem = node.0.project_roots.lock().unwrap().clone();
+        let repo2 = work_root.join("repo2");
+        std::fs::create_dir_all(&repo2).unwrap();
+        std::fs::remove_file(node_home.join(PROJECT_ROOTS_FILE)).unwrap();
+        std::fs::create_dir(node_home.join(PROJECT_ROOTS_FILE)).unwrap();
+        let err = node
+            .register_root(RegisterRootRequest {
+                path: repo2.to_string_lossy().into_owned(),
+                display: "repo2".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Code::Internal);
+        let after_mem = node.0.project_roots.lock().unwrap().clone();
+        assert_eq!(before_mem.len(), after_mem.len());
+        assert!(after_mem.iter().all(|r| r.id == before_mem[0].id));
+        node.shutdown().await;
+        drop(node);
+
+        // 3. Symlinked project-roots.json is refused on open without corrupting victim.
+        let sym_home = dir.path().join("sym-node");
+        std::fs::create_dir_all(&sym_home).unwrap();
+        std::os::unix::fs::symlink(&external_victim, sym_home.join(PROJECT_ROOTS_FILE)).unwrap();
+        let open_err = match LocalNode::open(cfg(sym_home)) {
+            Ok(_) => panic!("symlinked project-roots.json must be refused"),
+            Err(e) => e,
+        };
+        assert_eq!(open_err.code, Code::Forbidden);
+        assert_eq!(
+            std::fs::read_to_string(&external_victim).unwrap(),
+            "ORIGINAL"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_node_policy_hot_revoke_disables_project_ops_and_remote_git_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let work_root = dir.path().join("work");
+        std::fs::create_dir_all(work_root.join("repo")).unwrap();
+        let steve_home = dir.path().join("steve");
+        let node_home = dir.path().join("node");
+        let user_home = dir.path().join("user");
+        std::fs::create_dir_all(&steve_home).unwrap();
+        std::fs::create_dir_all(&node_home).unwrap();
+        std::fs::create_dir_all(&user_home).unwrap();
+
+        std::fs::write(
+            steve_home.join("policy.json"),
+            r#"{"max_permissions":"auto","full_network":true,"exec":true,"jobs":false}"#,
+        )
+        .unwrap();
+
+        let work_canon = work_root.canonicalize().unwrap();
+        let node = LocalNode::open(NodeConfig {
+            node: NodeId::new("n_b5_hot").unwrap(),
+            home: node_home,
+            acp: AcpConfig {
+                adapters: Default::default(),
+                declared: Default::default(),
+                node: PathBuf::from("/usr/bin/false"),
+                claude_executable: PathBuf::from("/usr/bin/false"),
+                claude_config_dir: None,
+                steve_home: steve_home.clone(),
+                codex_home: steve_home.join("codex"),
+                user_home,
+                version: "0.14.0".into(),
+            },
+            roots: vec![Root {
+                id: host_root_id(&work_canon.to_string_lossy()).unwrap(),
+                path: work_canon.clone(),
+                display: "work".into(),
+                access: RootAccess::ReadWrite,
+            }],
+            capacity: Capacity {
+                sessions: 2,
+                jobs: 0,
+                execs: 0,
+            },
+            storage: Storage::default(),
+            ceiling: PolicyCeiling::default(),
+        })
+        .unwrap();
+
+        node.enable_policy_control(steve_home.clone(), 4, 0, None);
+        assert!(node.allows_project_ops());
+        let caps = node.probe(false).await.unwrap();
+        assert!(caps.supports_project_ops());
+        assert!(caps.supports_remote_git_workspace());
+        assert_eq!(caps.capacity.execs, 4);
+        assert!(
+            node.browse_dir(BrowseDirRequest {
+                path: work_canon.to_string_lossy().into_owned(),
+            })
+            .await
+            .is_ok()
+        );
+
+        // Hot-revoke exec=false in policy.json without restarting the Node.
+        std::fs::write(
+            steve_home.join("policy.json"),
+            r#"{"max_permissions":"auto","full_network":true,"exec":false,"jobs":false}"#,
+        )
+        .unwrap();
+        node.reload_policy_now();
+        assert!(!node.allows_project_ops());
+        let caps_revoked = node.probe(false).await.unwrap();
+        assert!(!caps_revoked.supports_project_ops());
+        assert!(!caps_revoked.supports_remote_git_workspace());
+        assert_eq!(caps_revoked.capacity.execs, 0);
+
+        let work_str = work_canon.to_string_lossy().into_owned();
+        let repo_str = work_canon.join("repo").to_string_lossy().into_owned();
+        let now_ms = now();
+        assert_eq!(
+            node.browse_dir(BrowseDirRequest {
+                path: work_str.clone(),
+            })
+            .await
+            .unwrap_err()
+            .code,
+            Code::Forbidden
+        );
+        assert_eq!(
+            node.describe_dir(DescribeDirRequest {
+                path: repo_str.clone(),
+                with_readme: false,
+            })
+            .await
+            .unwrap_err()
+            .code,
+            Code::Forbidden
+        );
+        assert_eq!(
+            node.register_root(RegisterRootRequest {
+                path: repo_str.clone(),
+                display: "repo".into(),
+            })
+            .await
+            .unwrap_err()
+            .code,
+            Code::Forbidden
+        );
+        assert_eq!(
+            node.unregister_root(UnregisterRootRequest { path: repo_str })
+                .await
+                .unwrap_err()
+                .code,
+            Code::Forbidden
+        );
+        assert_eq!(
+            node.project_setup_preview(ProjectSetupPreviewRequest {
+                parent: work_str.clone(),
+                directory: "next".into(),
+            })
+            .await
+            .unwrap_err()
+            .code,
+            Code::Forbidden
+        );
+        assert_eq!(
+            node.project_setup_start(Command {
+                id: OperationId::new("op_b5_setup").unwrap(),
+                issued_at: Timestamp(now_ms),
+                accept_before: Timestamp(now_ms + 60_000),
+                grant: GrantId::new("g_b5").unwrap(),
+                body: ProjectSetupRequest {
+                    parent: work_str.clone(),
+                    directory: "next".into(),
+                    preview: work_canon.join("next").to_string_lossy().into_owned(),
+                    mode: ProjectSetupMode::Empty,
+                },
+            })
+            .await
+            .unwrap_err()
+            .code,
+            Code::Forbidden
+        );
+        assert_eq!(
+            node.prepare_workspace(Command {
+                id: OperationId::new("op_b5_rg").unwrap(),
+                issued_at: Timestamp(now_ms),
+                accept_before: Timestamp(now_ms + 60_000),
+                grant: GrantId::new("g_b5").unwrap(),
+                body: Prepare {
+                    resource: "item:b5".into(),
+                    kind: PrepareKind::RemoteGit {
+                        remote: "https://example.invalid/repo.git".into(),
+                        branch: "steve/b5".into(),
+                        base: Some("main".into()),
+                    },
+                },
+            })
+            .await
+            .unwrap_err()
+            .code,
+            Code::Forbidden
+        );
+        node.shutdown().await;
     }
 
     #[tokio::test]

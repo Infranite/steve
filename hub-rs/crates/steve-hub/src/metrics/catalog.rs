@@ -21,6 +21,7 @@ pub(super) const LONG: &[&str] = &[
     "steve_backup_engine_command_seconds",
     "steve_process_duration_seconds",
     "steve_supervisor_step_seconds",
+    "steve_node_remote_git_mirror_seconds",
 ];
 /// Histograms of token counts across a turn's context window.
 pub(super) const TOKENS: &[&str] = &["steve_turn_context_peak_tokens"];
@@ -1469,5 +1470,45 @@ pub(super) fn describe() {
         "steve_delegated_approval_policy_updates_total",
         Count,
         "Owner updates to workspace delegated approval policy. Labels: enabled (true, false)."
+    );
+    describe_counter!(
+        "steve_project_register_total",
+        Count,
+        "Project registration attempts across API modes and targets. Labels: mode, target, outcome."
+    );
+    describe_counter!(
+        "steve_project_root_revoke_total",
+        Count,
+        "Best-effort remote Node project root revocations on registration rollback or project archive. Labels: reason (rollback, archive), outcome."
+    );
+    describe_counter!(
+        "steve_node_remote_git_mirror_total",
+        Count,
+        "RemoteGit mirror and isolated clone preparation steps on the Node. Labels: phase, outcome."
+    );
+    describe_histogram!(
+        "steve_node_remote_git_mirror_seconds",
+        Seconds,
+        "Latency of RemoteGit mirror/isolated clone preparation on the Node. Labels: outcome."
+    );
+    describe_counter!(
+        "steve_node_project_roots_total",
+        Count,
+        "Dynamic project-roots.json registration and revocation operations on the Node. Labels: op, outcome."
+    );
+    describe_histogram!(
+        "steve_node_project_roots_seconds",
+        Seconds,
+        "Latency of dynamic project-roots.json registration and revocation operations on the Node. Labels: op, outcome."
+    );
+    describe_counter!(
+        "steve_node_host_dir_ops_total",
+        Count,
+        "Node host directory browse and inspect RPC operations. Labels: op, outcome."
+    );
+    describe_histogram!(
+        "steve_node_host_dir_ops_seconds",
+        Seconds,
+        "Latency of Node host directory browse and inspect RPC operations. Labels: op, outcome."
     );
 }

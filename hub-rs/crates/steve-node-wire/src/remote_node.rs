@@ -394,6 +394,14 @@ impl ExecutionControl for RemoteNode {
 #[async_trait]
 impl WorkspaceExecutor for RemoteNode {
     async fn prepare_workspace(&self, c: Command<Prepare>) -> ApiResult<Receipt> {
+        if matches!(c.body.kind, PrepareKind::RemoteGit { .. })
+            && !self
+                .ensure_capabilities()
+                .await?
+                .supports_remote_git_workspace()
+        {
+            return Err(self.capability_unavailable("workspace.prepare.remote_git"));
+        }
         self.cmd(WORKSPACE_PREPARE, &c, false).await
     }
     async fn workspace(&self, w: WorkspaceRef) -> ApiResult<WorkspaceView> {
@@ -495,6 +503,13 @@ impl WorkspaceExecutor for RemoteNode {
             return Err(self.capability_unavailable("host.register_root"));
         }
         self.go(HOST_REGISTER_ROOT, &q, None, false).await
+    }
+    async fn unregister_root(&self, q: UnregisterRootRequest) -> ApiResult<UnregisterRootResponse> {
+        let caps = self.ensure_capabilities().await?;
+        if !self.supports_project_ops_for_link(&caps) {
+            return Err(self.capability_unavailable("host.unregister_root"));
+        }
+        self.go(HOST_UNREGISTER_ROOT, &q, None, false).await
     }
     async fn path_check(&self, q: PathCheckRequest) -> ApiResult<PathCheckResponse> {
         if !self.is_colocated() {

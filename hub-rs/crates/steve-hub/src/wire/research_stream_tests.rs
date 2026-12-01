@@ -474,3 +474,73 @@ async fn research_probe_failure_fails_explicitly_without_fallback() {
         out.error
     );
 }
+
+#[tokio::test]
+async fn research_filters_non_local_and_portable_projects_with_localized_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let store = Store::open(root.join("steve.sqlite3"), steve_store::FnPublisher(|_| {})).unwrap();
+    store.ensure_workspace().unwrap();
+    let fake = steve_node_api::testkit::FakeNode::new("hub");
+    let runtime = NodeRuntime::new(store.clone(), fake, Arc::new(Domain));
+    let adapter = ResearchAdapter::new(
+        crate::wire::research::policy::ResearchConfig::new(),
+        steve_core::repo::Db::new(store),
+        root.join("data"),
+    )
+    .on_node(NodeResearch {
+        runtime,
+        roots: Arc::new(|| Ok(vec![])),
+    });
+
+    let mut req = sample_request(&root, "run-m1-filter", &["ready"]);
+    let mut remote_proj = sample_project(&root, "n_remote");
+    remote_proj.path = "/remote/only/repo".into();
+    let mut portable_proj = sample_project(&root, "");
+    portable_proj.path = String::new();
+    portable_proj.remote_url = Some("https://example.invalid/repo.git".into());
+    req.readable = vec![
+        sample_project(&root, "hub"),
+        remote_proj.clone(),
+        portable_proj.clone(),
+    ];
+    req.project = Some(portable_proj.clone());
+
+    let built = adapter.request(&req);
+    assert!(built.cwd.is_none());
+    assert_eq!(built.add_dirs, vec![root.join("project")]);
+
+    let out_remote = {
+        let mut r = req.clone();
+        r.project = Some(remote_proj);
+        steve_i18n::scope(steve_i18n::EN, adapter.research(r, &Seen::default())).await
+    };
+    assert_eq!(out_remote.end, RunEnd::Failed);
+    assert_eq!(
+        out_remote.error.as_deref(),
+        Some(
+            steve_i18n::scope(steve_i18n::EN, async {
+                steve_i18n::t!("hub.research.remote_project_unreadable")
+            })
+            .await
+            .as_str()
+        )
+    );
+
+    let out_portable = {
+        let mut r = req;
+        r.project = Some(portable_proj);
+        steve_i18n::scope(steve_i18n::ZH_CN, adapter.research(r, &Seen::default())).await
+    };
+    assert_eq!(out_portable.end, RunEnd::Failed);
+    assert_eq!(
+        out_portable.error.as_deref(),
+        Some(
+            steve_i18n::scope(steve_i18n::ZH_CN, async {
+                steve_i18n::t!("hub.research.portable_git_no_local_dir")
+            })
+            .await
+            .as_str()
+        )
+    );
+}

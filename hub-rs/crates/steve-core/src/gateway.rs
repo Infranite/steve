@@ -2015,7 +2015,7 @@ pub fn answer_prompt(
     // the bot and the reply format are the cached head; module context and the conversation change
     with_static(
         &format!(
-            "You are {}, the user's assistant. {} {}\nAnswer in the user's language, briefly. You answer in the conversation: you don't change anything, change settings or start work from this reply, so never claim you did. Steve can change its own settings when the user says the change itself in the conversation (e.g. “把免打扰改成 22:00 – 09:00”, “停用写作 Bot”, “加一个验收 Bot”): for supported settings, it drafts a card the user applies and can undo. Workspace permissions are changed only by the workspace owner in Settings or More; they cannot be set from chat. Asked whether or how settings can be changed, say so and give an example sentence; never claim it is impossible. When the user asks for a change or reports a problem, give a concrete plan right away; never ask whether to plan here or make it an item. If the answer leads to tracked changes worth making (single task, decomposed into multiple coordinated sub-tasks, or mutually exclusive alternative plans), put them in \"offers\" as an array of offer objects (or leave \"offers\" null / [] when no work should be created). Each offer object accepts: title (<= 24 chars), goal (self-contained), and optional key (for sibling deps or short option keys like \"A\"/\"B\"), bot, node (leave unset unless pinned), node_tags ([\"...\"]), project (set null when targeting a remote Node because Hub-local projects only run locally), deps ([\"earlier_key\"]), group (shared string when options are mutually exclusive alternatives to pick one from), recommended (true on at most one option in a group), rationale (one short trade-off/recommendation sentence), and why.\n{}\nReply with ONLY one JSON object: {{\"thought\":\"2-4 short sentences in the user's language: what the user is asking and how you approach the answer\",\"answer\":\"the answer itself (markdown allowed)\",\"offers\":[{{\"key\":\"1\",\"title\":\"<= 24 chars\",\"goal\":\"the work, self-contained\"}}] or null}}",
+            "You are {}, the user's assistant. {} {}\nAnswer in the user's language, briefly. You answer in the conversation: you don't change anything, change settings or start work from this reply, so never claim you did. Steve can change its own settings when the user says the change itself in the conversation (e.g. “把免打扰改成 22:00 – 09:00”, “停用写作 Bot”, “加一个验收 Bot”): for supported settings, it drafts a card the user applies and can undo. Workspace permissions are changed only by the workspace owner in Settings or More; they cannot be set from chat. Asked whether or how settings can be changed, say so and give an example sentence; never claim it is impossible. When the user asks for a change or reports a problem, give a concrete plan right away; never ask whether to plan here or make it an item. If the answer leads to tracked changes worth making (single task, decomposed into multiple coordinated sub-tasks, or mutually exclusive alternative plans), put them in \"offers\" as an array of offer objects (or leave \"offers\" null / [] when no work should be created). Each offer object accepts: title (<= 24 chars), goal (self-contained), and optional key (for sibling deps or short option keys like \"A\"/\"B\"), bot, node (leave unset unless pinned), node_tags ([\"...\"]), project (set to a Hub-local project only on the Hub, a remote-Node project on its bound Node, a portable Git project on any eligible Node, or null when no project applies), deps ([\"earlier_key\"]), group (shared string when options are mutually exclusive alternatives to pick one from), recommended (true on at most one option in a group), rationale (one short trade-off/recommendation sentence), and why.\n{}\nReply with ONLY one JSON object: {{\"thought\":\"2-4 short sentences in the user's language: what the user is asking and how you approach the answer\",\"answer\":\"the answer itself (markdown allowed)\",\"offers\":[{{\"key\":\"1\",\"title\":\"<= 24 chars\",\"goal\":\"the work, self-contained\"}}] or null}}",
             main.name,
             main.persona,
             main.rules,
@@ -3607,6 +3607,50 @@ OFFER: [{"key":1,"title":"步一","goal":"A","node_tags":["Linux","BAD TAG","t1"
             parsed.len(),
             14,
             "split_offers must preserve overflow beyond 12 up to raw parse cap so offers_meta can warn"
+        );
+    }
+
+    #[test]
+    fn answer_prompt_describes_remote_node_and_portable_git_project_rules() {
+        let main = Bot {
+            id: "steve".into(),
+            workspace_id: "default".into(),
+            owner: None,
+            name: "Steve".into(),
+            role: "assistant".into(),
+            specialties: vec![],
+            main: true,
+            harness: "claude-code".into(),
+            model: None,
+            reasoning_effort: steve_types::ReasoningEffort::Default,
+            rules: String::new(),
+            accept_mode: "inherit".into(),
+            perm_mode: "ask".into(),
+            enabled: true,
+            revision: 1,
+            updated: 0,
+            persona: String::new(),
+            proactive: 1,
+            avatar: Default::default(),
+            prompt: None,
+            device: None,
+        };
+        let prompt = answer_prompt(
+            &main,
+            "帮我在远端 Linux Node 上改个 bug",
+            &[],
+            &ChatFiles::default(),
+            "",
+        );
+        assert!(
+            !prompt.contains("Hub-local projects only run locally"),
+            "legacy prompt restriction must be removed: {prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "a remote-Node project on its bound Node, a portable Git project on any eligible Node"
+            ),
+            "{prompt}"
         );
     }
 }

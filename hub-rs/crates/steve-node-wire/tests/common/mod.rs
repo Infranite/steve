@@ -44,6 +44,19 @@ pub fn wire_project_ops(node: Arc<dyn Node>, generation: u64) -> Wired {
     )
 }
 
+/// As [`wire`], with `NodeServer::with_project_ops_gate`.
+pub fn wire_project_ops_gate<F>(node: Arc<dyn Node>, generation: u64, gate: F) -> Wired
+where
+    F: Fn() -> bool + Send + Sync + 'static,
+{
+    wire_server(
+        NodeServer::with_project_ops_gate(node.clone(), gate),
+        node,
+        generation,
+        None,
+    )
+}
+
 /// As [`wire`], the Hub side answering `secret.take` from `secrets`.
 pub fn wire_with(
     node: Arc<dyn Node>,

@@ -152,7 +152,7 @@ impl ResearchAdapter {
             dirs: q
                 .readable
                 .iter()
-                .filter(|p| p.device_id == "hub")
+                .filter(|p| p.checkout_node() == Some("local") && !p.path.is_empty())
                 .map(|p| r::DirInfo {
                     name: p.name.clone(),
                     path: p.path.clone(),
@@ -175,7 +175,11 @@ impl ResearchAdapter {
             full: q.full,
             brief: q.brief.clone(),
         });
-        let cwd = q.project.as_ref().map(|p| PathBuf::from(&p.path));
+        let cwd = q
+            .project
+            .as_ref()
+            .filter(|p| p.checkout_node() == Some("local") && !p.path.is_empty())
+            .map(|p| PathBuf::from(&p.path));
         /* a follow-up continues the earlier session: the question alone is the prompt. One that has
         to start over asks the whole prompt, so it keeps the rules, the access and the brief */
         let (prompt, resume) = match &q.resume {
@@ -194,7 +198,7 @@ impl ResearchAdapter {
         req.add_dirs = q
             .readable
             .iter()
-            .filter(|p| p.device_id == "hub")
+            .filter(|p| p.checkout_node() == Some("local") && !p.path.is_empty())
             .map(|p| PathBuf::from(&p.path))
             .filter(|p| Some(p) != cwd.as_ref())
             .collect();
@@ -292,10 +296,17 @@ impl ResearchAdapter {
         q: &ResearchRequest,
         sink: &dyn ResearchSink,
     ) -> ResearchOutcome {
-        if q.project.as_ref().is_some_and(|p| p.device_id != "hub") {
+        if let Some(p) = q.project.as_ref()
+            && (p.checkout_node() != Some("local") || p.path.is_empty())
+        {
+            let msg = if p.is_portable_git() {
+                steve_i18n::t!("hub.research.portable_git_no_local_dir")
+            } else {
+                steve_i18n::t!("hub.research.remote_project_unreadable")
+            };
             return ResearchOutcome {
                 end: RunEnd::Failed,
-                error: Some("这个项目位于另一节点，当前研究不能读取其目录".into()),
+                error: Some(msg),
                 ..Default::default()
             };
         }

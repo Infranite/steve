@@ -18,11 +18,12 @@ pub struct NodeServer<N: Node + ?Sized> {
     /// True only for the colocated `--local-node` transport; remote Nodes refuse colocated-only
     /// host (`path_check`), disk-housekeeping, and stdio-MCP RPCs before decoding or dispatching.
     allow_host_ops: bool,
-    /// True when the Node allows owner-authorized project directory browsing, inspection, root
-    /// registration, and setup (`host.browse_dir`, `host.describe_dir`, `host.register_root`,
-    /// `host.project_setup_*`), enabled for colocated `--local-node` and remote Nodes with
-    /// execution enabled (`policy.json` `exec: true`).
-    allow_project_ops: bool,
+    /// Returns true when the Node allows owner-authorized project directory browsing, inspection, root
+    /// registration/revocation, setup, and `RemoteGit` workspaces (`host.browse_dir`,
+    /// `host.describe_dir`, `host.register_root`, `host.unregister_root`, `host.project_setup_*`),
+    /// evaluated dynamically on every call for colocated `--local-node` and remote Nodes honoring
+    /// live `policy.json` `exec` hot-reload.
+    allow_project_ops: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl<N: Node + ?Sized> NodeServer<N> {
@@ -31,7 +32,7 @@ impl<N: Node + ?Sized> NodeServer<N> {
         Arc::new(NodeServer {
             node,
             allow_host_ops: false,
-            allow_project_ops: false,
+            allow_project_ops: Arc::new(|| false),
         })
     }
 
@@ -41,7 +42,20 @@ impl<N: Node + ?Sized> NodeServer<N> {
         Arc::new(NodeServer {
             node,
             allow_host_ops: false,
-            allow_project_ops: true,
+            allow_project_ops: Arc::new(|| true),
+        })
+    }
+
+    /// Server for a remote paired Node whose `project_ops` authorization follows a dynamic gate
+    /// (for example `LocalNode::allows_project_ops()` across live `policy.json` hot-reloads).
+    pub fn with_project_ops_gate<F>(node: Arc<N>, gate: F) -> Arc<Self>
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        Arc::new(NodeServer {
+            node,
+            allow_host_ops: false,
+            allow_project_ops: Arc::new(gate),
         })
     }
 
@@ -51,7 +65,7 @@ impl<N: Node + ?Sized> NodeServer<N> {
         Arc::new(NodeServer {
             node,
             allow_host_ops: true,
-            allow_project_ops: true,
+            allow_project_ops: Arc::new(|| true),
         })
     }
 
@@ -72,7 +86,7 @@ impl<N: Node + ?Sized> NodeServer<N> {
     }
 
     fn require_project_ops(&self, method: &str) -> ApiResult<()> {
-        if self.allow_host_ops || self.allow_project_ops {
+        if self.allow_host_ops || (self.allow_project_ops)() {
             return Ok(());
         }
         metrics::counter!(
@@ -150,6 +164,10 @@ impl<N: Node + ?Sized + 'static> Handler for NodeServer<N> {
             HOST_REGISTER_ROOT => {
                 self.require_project_ops(method)?;
                 en(&n.register_root(de(p)?).await?)
+            }
+            HOST_UNREGISTER_ROOT => {
+                self.require_project_ops(method)?;
+                en(&n.unregister_root(de(p)?).await?)
             }
             HOST_PATH_CHECK => {
                 self.require_host_ops(method)?;

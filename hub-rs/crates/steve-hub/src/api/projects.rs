@@ -136,6 +136,7 @@ pub(super) async fn resolve_project_node(
     let store = svc.store.clone();
     let nid = node_id.to_string();
     let ws = c.ws.clone();
+    let me = c.me.clone();
     let admission = tokio::task::spawn_blocking(move || {
         store.read(|r| {
             let Some(row) = steve_store::nodes::get(r, &nid)? else {
@@ -144,13 +145,15 @@ pub(super) async fn resolve_project_node(
             if row.local {
                 return Ok(Admission::Local);
             }
-            match row.state.as_str() {
-                "pending" | "revoked" => Ok(Admission::NotFound),
-                "paused" => Ok(Admission::Paused),
-                _ => match crate::wire::node_binding::remote_refusal(r, &nid, &ws)? {
-                    Some(why) => Ok(Admission::Forbidden(why.why())),
-                    None => Ok(Admission::RemoteOk),
-                },
+            if row.owner != me || matches!(row.state.as_str(), "pending" | "revoked") {
+                return Ok(Admission::NotFound);
+            }
+            if row.state == "paused" {
+                return Ok(Admission::Paused);
+            }
+            match crate::wire::node_binding::remote_refusal(r, &nid, &ws)? {
+                Some(why) => Ok(Admission::Forbidden(why.why())),
+                None => Ok(Admission::RemoteOk),
             }
         })
     })
@@ -203,6 +206,12 @@ pub(super) async fn resolve_project_node(
         }
     };
     if !caps.supports_project_ops() {
+        if caps.capacity.execs > 0 {
+            return Err(ApiError::Json(
+                409,
+                steve_i18n::t!("hub.project.node_upgrade_required"),
+            ));
+        }
         return Err(ApiError::Json(
             403,
             steve_i18n::t!("hub.project.node_exec_disabled"),
@@ -355,18 +364,145 @@ struct DescribeBody {
     node: Option<String>,
 }
 
+pub(super) fn record_register_metric(
+    mode: &'static str,
+    target: &'static str,
+    outcome: &'static str,
+) {
+    metrics::counter!(
+        "steve_project_register_total",
+        "mode" => mode,
+        "target" => target,
+        "outcome" => outcome
+    )
+    .increment(1);
+}
+
+fn resolve_checked_dir_path(
+    target: &ProjectNodeTarget,
+    resolved_path: String,
+    raw: &str,
+) -> Result<String, ApiError> {
+    if !resolved_path.is_empty() {
+        return Ok(resolved_path);
+    }
+    if target.is_local {
+        return Ok(expand(raw));
+    }
+    Err(ApiError::internal(
+        "remote node did not return a resolved directory path",
+    ))
+}
+
+pub(super) async fn maybe_revoke_remote_root(
+    st: &AppState,
+    device_id: &str,
+    path: &str,
+    reason: &'static str,
+) {
+    if device_id.is_empty() || device_id == "hub" || path.is_empty() {
+        return;
+    }
+    let dev_owned = device_id.to_owned();
+    let path_owned = path.to_owned();
+    let active = match st
+        .read(move |r| Ok(r.project_active_count_by_device_path(&dev_owned, &path_owned)?))
+        .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(node = %device_id, reason, "count active projects for root failed: {e}");
+            metrics::counter!(
+                "steve_project_root_revoke_total",
+                "reason" => reason,
+                "outcome" => "error"
+            )
+            .increment(1);
+            return;
+        }
+    };
+    if active > 0 {
+        metrics::counter!(
+            "steve_project_root_revoke_total",
+            "reason" => reason,
+            "outcome" => "skipped_in_use"
+        )
+        .increment(1);
+        return;
+    }
+    let Some(svc) = st.nodes.as_ref() else {
+        metrics::counter!(
+            "steve_project_root_revoke_total",
+            "reason" => reason,
+            "outcome" => "offline"
+        )
+        .increment(1);
+        return;
+    };
+    let Ok(node_id) = na::NodeId::new(device_id) else {
+        return;
+    };
+    if svc.registry.conn(node_id.as_str()).is_none() {
+        metrics::counter!(
+            "steve_project_root_revoke_total",
+            "reason" => reason,
+            "outcome" => "offline"
+        )
+        .increment(1);
+        return;
+    }
+    use na::WorkspaceExecutor as _;
+    match svc
+        .fleet
+        .remote(&node_id)
+        .unregister_root(na::UnregisterRootRequest {
+            path: path.to_owned(),
+        })
+        .await
+    {
+        Ok(_) => {
+            metrics::counter!(
+                "steve_project_root_revoke_total",
+                "reason" => reason,
+                "outcome" => "ok"
+            )
+            .increment(1);
+        }
+        Err(e) => {
+            tracing::warn!(node = %device_id, reason, "best-effort unregister_root failed: {e}");
+            metrics::counter!(
+                "steve_project_root_revoke_total",
+                "reason" => reason,
+                "outcome" => "error"
+            )
+            .increment(1);
+        }
+    }
+}
+
 pub async fn create(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
     b: Bytes,
 ) -> ApiResult {
-    let req: CreateBody = json_body(&b)?;
+    if let Err(e) = require_fs_owner(&c) {
+        record_register_metric("existing", "unknown", "forbidden");
+        return Err(e);
+    }
+    let req: CreateBody = match json_body(&b) {
+        Ok(r) => r,
+        Err(e) => {
+            record_register_metric("existing", "unknown", "invalid");
+            return Err(e);
+        }
+    };
     let mut bad = Vec::new();
     req.registration.check(&mut bad);
     if req.path.is_empty() {
         bad.push("path".into());
     }
     if !bad.is_empty() {
+        record_register_metric("existing", "unknown", "invalid");
         return Err(ApiError::Invalid(bad));
     }
     let CreateBody {
@@ -374,51 +510,107 @@ pub async fn create(
         path: raw,
         node,
     } = req;
-    let target = resolve_project_node(&st, &c, node.as_deref()).await?;
-    registration.validate(&st, &c).await?;
-    let info = target
+    let initial_target_label = if node
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(|s| s.is_empty() || s == "hub" || s == "local")
+    {
+        "hub"
+    } else {
+        "remote"
+    };
+    let target = match resolve_project_node(&st, &c, node.as_deref()).await {
+        Ok(t) => t,
+        Err(e) => {
+            record_register_metric("existing", initial_target_label, "node_unavailable");
+            return Err(e);
+        }
+    };
+    let target_label = if target.is_local { "hub" } else { "remote" };
+    if let Err(e) = registration.validate(&st, &c).await {
+        record_register_metric("existing", target_label, "invalid");
+        return Err(e);
+    }
+    let info = match target
         .node
         .describe_dir(na::DescribeDirRequest {
             path: raw.clone(),
             with_readme: false,
         })
         .await
-        .map_err(map_node_err)?;
+    {
+        Ok(info) => info,
+        Err(e) => {
+            record_register_metric("existing", target_label, "error");
+            return Err(map_node_err(e));
+        }
+    };
     if !info.exists || !info.is_dir {
+        record_register_metric("existing", target_label, "dir_missing");
         return Err(ApiError::bad_request(steve_i18n::t!(
             "hub.project.dir_missing",
             path = raw
         )));
     }
-    let resolved = if info.resolved_path.is_empty() {
-        expand(&raw)
-    } else {
-        info.resolved_path
+    let resolved = match resolve_checked_dir_path(&target, info.resolved_path, &raw) {
+        Ok(p) => p,
+        Err(e) => {
+            record_register_metric("existing", target_label, "error");
+            return Err(e);
+        }
     };
+    {
+        let (ws, dev, lookup) = (c.ws.clone(), target.device_id.clone(), resolved.clone());
+        match st
+            .read(move |r| Ok(r.project_by_device_path(&ws, &dev, &lookup)?.is_some()))
+            .await
+        {
+            Ok(true) => {
+                record_register_metric("existing", target_label, "duplicate");
+                return Err(already_project());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                record_register_metric("existing", target_label, "error");
+                return Err(e);
+            }
+        }
+    }
     let path = if target.is_local {
         resolved
     } else {
-        target
+        match target
             .node
             .register_root(na::RegisterRootRequest {
                 path: resolved,
                 display: registration.name.clone(),
             })
             .await
-            .map_err(map_node_err)?
-            .canonical_path
+        {
+            Ok(reg) => reg.canonical_path,
+            Err(e) => {
+                record_register_metric("existing", target_label, "root_registration_failed");
+                return Err(map_node_err(e));
+            }
+        }
     };
-    let target_label = if target.is_local { "hub" } else { "remote" };
-    let saved = registration
+    let device_for_revoke = target.device_id.clone();
+    let path_for_revoke = path.clone();
+    let saved = match registration
         .save(&st, c, target.device_id, path, info.git, None, None)
-        .await?;
-    metrics::counter!(
-        "steve_project_register_total",
-        "mode" => "existing",
-        "target" => target_label,
-        "outcome" => "ok"
-    )
-    .increment(1);
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            if !target.is_local {
+                maybe_revoke_remote_root(&st, &device_for_revoke, &path_for_revoke, "rollback")
+                    .await;
+            }
+            record_register_metric("existing", target_label, "registration_failed");
+            return Err(e);
+        }
+    };
+    record_register_metric("existing", target_label, "ok");
     ok(saved)
 }
 
@@ -429,9 +621,26 @@ pub async fn patch_one(
     b: Bytes,
 ) -> ApiResult {
     let (i, ws) = (id.clone(), c.ws.clone());
-    st.read(move |r| Ok(own(r.project_get(&i)?, &ws, Noun::Project)?))
+    let before = st
+        .read(move |r| Ok(own(r.project_get(&i)?, &ws, Noun::Project)?))
         .await?;
+    let before_archived = before
+        .get("archived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let before_device_id = before
+        .get("device_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let before_path = before
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
     let req: PatchBody = json_body(&b)?;
+    let req_archived = req.archived;
     let mut bad = Vec::new();
     let mut p = Obj::new();
     if let Some(x) = req.name {
@@ -479,15 +688,25 @@ pub async fn patch_one(
     if !bad.is_empty() {
         return Err(ApiError::Invalid(bad));
     }
-    st.write(move |r| {
-        if let Some(Value::String(bot)) = p.get("default_bot")
-            && !bot.is_empty()
-        {
-            own_bot(r, bot, &c.ws)?;
-        }
-        ok(Value::Object(r.project_patch(&id, &p, &c.me)?))
-    })
-    .await
+    let patched = st
+        .write(move |r| {
+            if let Some(Value::String(bot)) = p.get("default_bot")
+                && !bot.is_empty()
+            {
+                own_bot(r, bot, &c.ws)?;
+            }
+            Ok(Value::Object(r.project_patch(&id, &p, &c.me)?))
+        })
+        .await?;
+    if !before_archived
+        && req_archived == Some(true)
+        && !before_device_id.is_empty()
+        && before_device_id != "hub"
+        && !before_path.is_empty()
+    {
+        maybe_revoke_remote_root(&st, &before_device_id, &before_path, "archive").await;
+    }
+    ok(patched)
 }
 
 /// Let Steve draft a description from what is in the directory (read on the target Node).
@@ -515,11 +734,7 @@ pub async fn describe(
     if !info.exists || !info.is_dir {
         return Err(missing());
     }
-    let path = if info.resolved_path.is_empty() {
-        expand(&raw)
-    } else {
-        info.resolved_path
-    };
+    let path = resolve_checked_dir_path(&target, info.resolved_path, &raw)?;
     let list = info.files.join(", ");
     let readme = info
         .readmes

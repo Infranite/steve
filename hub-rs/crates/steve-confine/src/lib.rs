@@ -222,11 +222,20 @@ impl Confine {
         user_home: Option<&Path>,
         login: Option<&LoginStore>,
     ) -> (PathBuf, Vec<OsString>) {
+        let sandbox_node_home = match &self.sandbox {
+            Backend::Seatbelt { node_home, .. } => node_home.as_deref(),
+            Backend::Bwrap { node_home, .. } => Some(node_home.as_path()),
+            Backend::Off(_) => None,
+        };
         // the places a run in a workspace writes, level 1 and up
         let writes = match cwd {
-            Some(cwd) if self.files => {
-                Some(writable_places(cwd, writable, isolated_state, user_home))
-            }
+            Some(cwd) if self.files => Some(writable_places(
+                cwd,
+                writable,
+                isolated_state,
+                user_home,
+                sandbox_node_home,
+            )),
             _ => None,
         };
         let hidden_cli = if hide_cli_creds {
@@ -434,13 +443,32 @@ fn harness_home_places() -> (Vec<String>, Vec<String>) {
     (dirs, files)
 }
 
+fn is_node_protected_common_dir(common: &Path, node_home: Option<&Path>) -> bool {
+    let Some(nh) = node_home else {
+        return false;
+    };
+    let nh_canon = canonical_path(nh);
+    let common_canon = canonical_path(common);
+    if common_canon == nh_canon {
+        return true;
+    }
+    NODE_PROTECTED.iter().any(|entry| {
+        if let Some(dir) = entry.strip_suffix('/') {
+            common_canon.starts_with(nh_canon.join(dir))
+        } else {
+            false
+        }
+    })
+}
+
 fn writable_places(
     cwd: &Path,
     writable: &[PathBuf],
     isolated_state: bool,
     user_home: Option<&Path>,
+    node_home: Option<&Path>,
 ) -> Places {
-    writable_places_with(cwd, writable, isolated_state, user_home, &|k| {
+    writable_places_with(cwd, writable, isolated_state, user_home, node_home, &|k| {
         std::env::var_os(k)
     })
 }
@@ -450,11 +478,14 @@ fn writable_places_with(
     writable: &[PathBuf],
     isolated_state: bool,
     user_home: Option<&Path>,
+    node_home: Option<&Path>,
     var: &impl Fn(&str) -> Option<OsString>,
 ) -> Places {
     let mut dirs: Vec<PathBuf> = vec![cwd.to_path_buf()];
-    // a worktree's commits go into the repository it belongs to
-    if let Some(common) = git_common_dir(cwd) {
+    // a worktree's commits go into the repository it belongs to, except Node-internal mirrors/control dirs
+    if let Some(common) = git_common_dir(cwd)
+        && !is_node_protected_common_dir(&common, node_home)
+    {
         dirs.push(common);
     }
     dirs.extend(writable.iter().cloned());
@@ -1342,12 +1373,12 @@ mod tests {
         let ws = t.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
 
-        let isolated = writable_places(&ws, &[], true, Some(&fake_home));
+        let isolated = writable_places(&ws, &[], true, Some(&fake_home), None);
         assert!(!isolated.dirs.contains(&fake_home.join(".claude")));
         assert!(!isolated.dirs.contains(&fake_home.join(".config")));
         assert!(!isolated.files.contains(&fake_home.join(".claude.json")));
 
-        let ambient = writable_places(&ws, &[], false, Some(&fake_home));
+        let ambient = writable_places(&ws, &[], false, Some(&fake_home), None);
         assert!(ambient.dirs.contains(&fake_home.join(".claude")));
         assert!(ambient.dirs.contains(&fake_home.join(".config/goose")));
         assert!(ambient.dirs.contains(&fake_home.join(".config")));
@@ -1792,6 +1823,7 @@ fn pre_extraction_node_profiles_are_byte_identical() {
             &["/fixture/node/state/one".into()],
             true,
             Some(Path::new("/fixture/user")),
+            Some(Path::new("/fixture/node")),
             &|key| (key == "TMPDIR").then(|| "/fixture/tmp".into()),
         );
         let profile = profile::seatbelt_run(
@@ -2449,4 +2481,200 @@ fn probe_does_not_create_missing_home_directories() {
             "sandbox probe must not create {dir}/ under steve_home"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn bwrap_plan_and_writable_places_protect_mirrors_and_project_roots() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let steve_home = root.join("steve");
+    let node_home = steve_home.join("data/node");
+    let mirror = node_home.join("mirrors/deadbeef.git");
+    let wt_gitdir = mirror.join("worktrees/item_1");
+    let forged_ws = steve_home.join("worktrees/item_1");
+    let leg_repo = root.join("repos/demo/.git/worktrees/item_2");
+    let leg_ws = root.join("work/item_2");
+
+    for d in [&wt_gitdir, &forged_ws, &leg_repo, &leg_ws] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(node_home.join("project-roots.json"), "[]\n").unwrap();
+    std::fs::write(node_home.join("project-roots.json.tmp"), "[]\n").unwrap();
+    std::fs::write(
+        forged_ws.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        leg_ws.join(".git"),
+        format!("gitdir: {}\n", leg_repo.display()),
+    )
+    .unwrap();
+
+    // B4: bwrap_plan hides mirrors/ and project-roots.json*
+    let plan = bwrap_plan(&steve_home, &node_home);
+    assert!(
+        plan.hidden_dirs.contains(&node_home.join("mirrors")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.hidden_files
+            .contains(&node_home.join("project-roots.json")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.hidden_files
+            .contains(&node_home.join("project-roots.json.tmp")),
+        "{plan:?}"
+    );
+
+    // B3: forged .git pointing into <node_home>/mirrors/ must NOT make mirrors/ writable.
+    let forged_places =
+        writable_places_with(&forged_ws, &[], true, None, Some(&node_home), &|_| None);
+    assert!(
+        !forged_places.dirs.iter().any(|d| d.starts_with(&mirror)),
+        "forged .git must not grant write access to mirror: {:?}",
+        forged_places.dirs
+    );
+
+    // Legitimate project repo outside node_home still allows commondir writes.
+    let leg_places = writable_places_with(&leg_ws, &[], true, None, Some(&node_home), &|_| None);
+    assert!(
+        leg_places.dirs.contains(&root.join("repos/demo/.git")),
+        "legitimate external worktree commondir missing: {:?}",
+        leg_places.dirs
+    );
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn confined_child_cannot_tamper_with_mirrors_or_project_roots() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let steve_home = root.join("steve");
+    let node_home = steve_home.join("node/local");
+    let mirror = node_home.join("mirrors/abcdef01.git");
+    let mirror_cfg = mirror.join("config");
+    let forged_gitdir = mirror.join("worktrees/evil");
+    let ws = root.join("ws");
+    let project_roots = node_home.join("project-roots.json");
+    let project_roots_tmp = node_home.join("project-roots.json.tmp");
+    let symlink_target = root.join("victim.txt");
+
+    for d in [&steve_home, &forged_gitdir, &ws] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(&mirror_cfg, "[core]\n\tbare = true\n").unwrap();
+    std::fs::write(&project_roots, "[{\"id\":\"orig\"}]\n").unwrap();
+    std::fs::write(&symlink_target, "untouched\n").unwrap();
+    std::fs::write(
+        ws.join(".git"),
+        format!("gitdir: {}\n", forged_gitdir.display()),
+    )
+    .unwrap();
+
+    let probe = Confine::choose(&steve_home, &node_home, Some("1".into()));
+    if !probe.on() {
+        assert!(
+            !std::env::var("STEVE_TEST_REQUIRE_SANDBOX").is_ok_and(|v| v == "1"),
+            "STEVE_TEST_REQUIRE_SANDBOX=1, but confinement is unavailable: {probe:?}"
+        );
+        eprintln!("skipped: OS sandbox unavailable here ({probe:?})");
+        return;
+    }
+
+    let py = r#"
+import errno, os, sys
+mirror_cfg, roots_file, roots_tmp, victim = sys.argv[1:5]
+
+def check_read_blocked(path, expect_empty_or_err):
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if expect_empty_or_err and len(data) == 0:
+            return
+        print(f"READ_LEAK:{path}:{data!r}")
+        sys.exit(2)
+    except OSError:
+        return
+
+def check_write_blocked(path):
+    try:
+        with open(path, "wb") as f:
+            f.write(b"pwned")
+        print(f"WRITE_LEAK:{path}")
+        sys.exit(3)
+    except OSError:
+        return
+
+# B3: mirror config cannot be read or modified even when cwd/.git points at it
+check_read_blocked(mirror_cfg, False)
+check_write_blocked(mirror_cfg)
+
+# B4: project-roots.json cannot be read with real contents or overwritten
+check_read_blocked(roots_file, True)
+check_write_blocked(roots_file)
+
+# B4: pre-planting a symlink at project-roots.json.tmp is blocked under Seatbelt (and never affects victim)
+try:
+    os.symlink(victim, roots_tmp)
+    print("SYMLINK_ALLOWED")
+    if os.name == "posix" and sys.platform == "darwin":
+        sys.exit(4)
+except OSError:
+    pass
+print("ATTACK_BLOCKED")
+"#;
+
+    // Test both level 0 (files: false) and level 1 (files: true).
+    for level in ["on", "1"] {
+        let mut confine = Confine::choose(&steve_home, &node_home, Some(level.into()));
+        for files_flag in [false, true] {
+            confine.files = files_flag;
+            let (prog, args) = confine.wrap_in(
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    "exec python3 -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\"".into(),
+                    "mirror-roots-probe".into(),
+                    py.into(),
+                    mirror_cfg.clone().into_os_string(),
+                    project_roots.clone().into_os_string(),
+                    project_roots_tmp.clone().into_os_string(),
+                    symlink_target.clone().into_os_string(),
+                ],
+                &[],
+                &[],
+                Some(&ws),
+            );
+            let output = std::process::Command::new(prog)
+                .args(args)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "sandbox attack leaked (files={files_flag}): status={:?} stdout={stdout} stderr={stderr}",
+                output.status
+            );
+            assert!(
+                stdout.contains("ATTACK_BLOCKED"),
+                "stdout={stdout} stderr={stderr}"
+            );
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(&mirror_cfg).unwrap(),
+        "[core]\n\tbare = true\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&project_roots).unwrap(),
+        "[{\"id\":\"orig\"}]\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&symlink_target).unwrap(),
+        "untouched\n"
+    );
 }

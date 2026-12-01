@@ -289,7 +289,8 @@ fn item_worktree(
     }
     let p = store.projects().get(item.project_id.as_deref()?).ok()??;
     if p.workspace_id != workspace
-        || p.device_id != "hub"
+        || p.checkout_node() != Some("local")
+        || p.path.is_empty()
         || p.archived
         || p.kind != "git"
         || !p.worktree
@@ -299,7 +300,7 @@ fn item_worktree(
     Some(PrepareKind::Worktree {
         repository: at(&p.path)?,
         branch: branch.to_string(),
-        base: None,
+        base: p.default_branch.clone(),
         at: Some(RootPath {
             root: root_id(worktrees)?,
             rel: RelPath::new(item.id.clone()).ok()?,
@@ -1064,5 +1065,100 @@ mod host_tests {
         assert_eq!(PermissionMode::parse("acceptEdits"), None);
         assert_eq!(PermissionMode::parse("bypassPermissions"), None);
         assert_eq!(PermissionMode::parse("dontAsk"), None);
+    }
+
+    #[test]
+    fn item_worktree_requires_local_non_empty_project_and_preserves_default_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let worktrees = dir.path().join("worktrees");
+        std::fs::create_dir_all(&worktrees).unwrap();
+        let cwd_local = worktrees.join("ST-1");
+        let cwd_remote = worktrees.join("ST-2");
+        let cwd_portable = worktrees.join("ST-3");
+        let local_repo = dir.path().join("local-repo");
+        std::fs::create_dir_all(&local_repo).unwrap();
+        let mk_proj = |name: &str,
+                       device_id: &str,
+                       path: &str,
+                       remote_url: Option<&str>,
+                       default_branch: Option<&str>| {
+            store
+                .projects()
+                .create(
+                    "default",
+                    &steve_store::NewProject {
+                        name: name.into(),
+                        description: String::new(),
+                        device_id: device_id.into(),
+                        path: path.into(),
+                        kind: "git".into(),
+                        worktree: true,
+                        default_bot: None,
+                        release: None,
+                        remote_url: remote_url.map(str::to_string),
+                        default_branch: default_branch.map(str::to_string),
+                    },
+                )
+                .unwrap()
+        };
+        let p_local = mk_proj(
+            "LocalPort",
+            "local",
+            &local_repo.to_string_lossy(),
+            Some("https://example.invalid/a.git"),
+            Some("develop"),
+        );
+        let p_remote = mk_proj("Remote", "n_rem", "/srv/remote", None, Some("main"));
+        let p_empty = mk_proj(
+            "EmptyPort",
+            "local",
+            "",
+            Some("https://example.invalid/b.git"),
+            Some("main"),
+        );
+        let kind = store.tags().kinds("default").unwrap().remove(0).id;
+        let mk_item = |title: &str, project_id: &str, branch: &str| {
+            let item = store
+                .items()
+                .create(
+                    "default",
+                    &steve_store::NewItem {
+                        title: title.into(),
+                        goal: "g".into(),
+                        bot_id: String::new(),
+                        project_id: Some(project_id.into()),
+                        tags: vec![kind.clone()],
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            store
+                .items()
+                .patch(
+                    &item.id,
+                    &steve_store::ItemPatch {
+                        branch: Some(Some(branch.into())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let i1 = mk_item("L", &p_local.id, "steve/st-1");
+        let i2 = mk_item("R", &p_remote.id, "steve/st-2");
+        let i3 = mk_item("P", &p_empty.id, "steve/st-3");
+        match item_worktree(&store, &i1, "default", &cwd_local, &worktrees) {
+            Some(PrepareKind::Worktree { base, branch, .. }) => {
+                assert_eq!(branch, "steve/st-1");
+                assert_eq!(base.as_deref(), Some("develop"));
+            }
+            other => panic!("expected Worktree with default_branch, got {other:?}"),
+        }
+        assert!(item_worktree(&store, &i2, "default", &cwd_remote, &worktrees).is_none());
+        assert!(item_worktree(&store, &i3, "default", &cwd_portable, &worktrees).is_none());
     }
 }

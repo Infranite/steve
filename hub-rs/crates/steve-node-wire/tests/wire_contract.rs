@@ -440,6 +440,7 @@ async fn remote_node_server_refuses_all_host_disk_and_mcp_rpcs() {
         methods::HOST_BROWSE_DIR,
         methods::HOST_DESCRIBE_DIR,
         methods::HOST_REGISTER_ROOT,
+        methods::HOST_UNREGISTER_ROOT,
         methods::HOST_PATH_CHECK,
         methods::HOST_PROJECT_SETUP_PREVIEW,
         methods::HOST_PROJECT_SETUP_START,
@@ -480,6 +481,23 @@ async fn remote_node_with_project_ops_allows_project_rpcs_and_refuses_host_disk_
         .expect("project_ops server allows register_root when advertised");
     assert_eq!(reg.canonical_path, "/srv/repos/demo");
     assert_eq!(reg.root.access, RootAccess::ReadWrite);
+    assert!(
+        w.remote
+            .unregister_root(UnregisterRootRequest {
+                path: "/srv/repos/demo".into(),
+            })
+            .await
+            .expect("unregister_root allowed")
+            .removed
+    );
+    assert_eq!(
+        methods::spec(methods::HOST_REGISTER_ROOT).unwrap().class,
+        methods::Class::Command
+    );
+    assert_eq!(
+        methods::spec(methods::HOST_UNREGISTER_ROOT).unwrap().class,
+        methods::Class::Command
+    );
     for method in [
         methods::HOST_PATH_CHECK,
         methods::WORKSPACE_DISK_INSPECT,
@@ -523,5 +541,106 @@ async fn discovery_cached_capabilities_avoids_repeat_probe_rpcs() {
     assert!(
         disc.cached_capabilities().is_none(),
         "closed link must not return stale cached capabilities"
+    );
+}
+
+#[tokio::test]
+async fn prepare_remote_git_refuses_without_capability_and_skips_rpc() {
+    let fake = FakeNode::new("n_no_remote_git");
+    fake.set_features(vec![FEATURE_REMOTE_PROJECT_OPS.into()]);
+    let w = wire_project_ops(fake.clone(), 1);
+    let err = w
+        .remote
+        .prepare_workspace(cmd(
+            "op_rg_unsupported",
+            Prepare {
+                resource: "item:rg1".into(),
+                kind: PrepareKind::RemoteGit {
+                    remote: "https://example.invalid/repo.git".into(),
+                    branch: "steve/rg1".into(),
+                    base: Some("main".into()),
+                },
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Unsupported);
+    assert!(
+        !fake
+            .log()
+            .iter()
+            .any(|(_, id)| id.as_str() == "op_rg_unsupported"),
+        "RemoteNode must fail closed before sending workspace.prepare: {:?}",
+        fake.log()
+    );
+}
+
+#[tokio::test]
+async fn project_ops_gate_toggles_live_on_existing_connection() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let fake = FakeNode::new("n_live_gate");
+    fake.set_features(vec![FEATURE_REMOTE_PROJECT_OPS.into()]);
+    let allow = Arc::new(AtomicBool::new(true));
+    let gate_flag = allow.clone();
+    let w = wire_project_ops_gate(fake.clone(), 1, move || gate_flag.load(Ordering::Acquire));
+
+    let reg = w
+        .remote
+        .register_root(RegisterRootRequest {
+            path: "/srv/repos/live".into(),
+            display: "live".into(),
+        })
+        .await
+        .expect("register_root allowed while gate is true");
+    assert_eq!(reg.canonical_path, "/srv/repos/live");
+
+    // Simulate live policy hot-reload disabling exec on the same active connection.
+    allow.store(false, Ordering::Release);
+
+    for (name, res) in [
+        (
+            "browse_dir",
+            w.remote
+                .browse_dir(BrowseDirRequest {
+                    path: "/srv/repos".into(),
+                })
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "register_root",
+            w.remote
+                .register_root(RegisterRootRequest {
+                    path: "/srv/repos/live2".into(),
+                    display: "live2".into(),
+                })
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "unregister_root",
+            w.remote
+                .unregister_root(UnregisterRootRequest {
+                    path: "/srv/repos/live".into(),
+                })
+                .await
+                .map(|_| ()),
+        ),
+    ] {
+        let err = res.expect_err(&format!("{name} must fail once gate flips to false"));
+        assert_eq!(err.code, Code::Forbidden, "{name}: {err}");
+    }
+
+    // Re-enabling exec restores project ops on the same link without reconnect.
+    allow.store(true, Ordering::Release);
+    assert!(
+        w.remote
+            .unregister_root(UnregisterRootRequest {
+                path: "/srv/repos/live".into(),
+            })
+            .await
+            .expect("unregister_root restored after gate flips true")
+            .removed
     );
 }

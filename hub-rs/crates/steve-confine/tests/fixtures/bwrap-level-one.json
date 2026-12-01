@@ -57,6 +57,8 @@
     "--tmpfs",
     "$ROOT/steve/data/node/cache",
     "--tmpfs",
+    "$ROOT/steve/data/node/mirrors",
+    "--tmpfs",
     "$ROOT/steve/data/node/push",
     "--tmpfs",
     "$ROOT/steve/data/node/secrets",
