@@ -1011,6 +1011,21 @@ pub(super) fn describe() {
         "In-memory Vault secret preparations for plugin process starts. Labels: plugin, outcome (ok, error)."
     );
     describe_counter!(
+        "steve_plugin_lifecycle_total",
+        Count,
+        "Plugin package lifecycle operations. Labels: plugin, op (install, upgrade, rollback, uninstall), result (ok, error, auto_rollback)."
+    );
+    describe_counter!(
+        "steve_plugin_store_sync_total",
+        Count,
+        "Plugin library index sync attempts. Labels: store, result (ok, not_modified, error)."
+    );
+    describe_histogram!(
+        "steve_plugin_store_sync_seconds",
+        Seconds,
+        "Duration of a plugin library index sync. Labels: store."
+    );
+    describe_counter!(
         "steve_connection_upstream_revoke_total",
         Count,
         "Upstream credential revocation outcomes on connection disconnect. Labels: status (revoked, unsupported, failed)."

@@ -1,101 +1,44 @@
 //! Plugins: what is not part of Steve, installed from a plugin library: programs run beside the Hub
-//! as processes of their own (channels), or data the web client reads (themes). A plugin never
-//! links into the Hub; it is reached through one of Steve's documented contracts, so one that
-//! crashes or is removed leaves the Hub as it was.
+//! as processes of their own (`provider` / `driver`), or data the web client reads (`theme`). A
+//! plugin never links into the Hub; it is reached through Steve's documented contracts, so one
+//! that crashes or is removed leaves the Hub as it was.
 //!
-//! # A plugin library
+//! # A plugin library (`steve-store.json`, format v2)
 //!
-//! A library is whatever serves an index file, `steve-store.json`. Its address is one of:
+//! A library is whatever serves an index file, `steve-store.json` (`store: 2`). Its address is:
 //!
 //! - `https://github.com/<owner>/<repo>` (or `<owner>/<repo>`): the file at the root of the
-//!   repository's default branch;
-//! - the `https://` address of the index file itself (any host; plain `http://` only on
-//!   `127.0.0.1` and `::1`);
-//! - an absolute directory on the Hub's machine with the file in it (a library in development, or
-//!   one that is not published).
+//!   repository's default branch (public or private with a Vault-stored Bearer token);
+//! - the `https://` address of the index file itself (plain `http://` only on `127.0.0.1`/`::1`);
+//! - an absolute directory on the Hub's machine with the file in it.
 //!
-//! The index (format 1; unknown members are ignored):
+//! Each plugin declares one of three kinds (`provider`, `driver`, `theme`), platform-agnostic
+//! capabilities (`capabilities[]`), `latest`, and up to 5 immutable `versions[]` carrying a single
+//! integer `protocol`, optional `min_hub`, `changelog`, `config`, optional bundled `companion`
+//! upstream daemon specification, and per-target `artifacts`.
 //!
-//! ```json
-//! {
-//!   "store": 1,
-//!   "name": "Example plugins",
-//!   "plugins": [{
-//!     "id": "example",
-//!     "name": "Example",
-//!     "summary": {"en": "What it does", "zh-CN": "它做什么"},
-//!     "kind": "channel",
-//!     "version": "0.1.0",
-//!     "contract": 1,
-//!     "entry": "bin/example",
-//!     "homepage": "https://example.org/plugin",
-//!     "config": [
-//!       {"key": "address", "label": "Service address", "hint": "wss://…"},
-//!       {"key": "token", "label": "Access token", "secret": true}
-//!     ],
-//!     "artifacts": {
-//!       "aarch64-apple-darwin": {"url": "https://example.org/example-0.1.0-aarch64-apple-darwin.tar.gz", "sha256": "…"}
-//!     }
-//!   }]
-//! }
-//! ```
+//! # Running a provider plugin (`kind: "provider"`)
 //!
-//! - `id`, a setting's `key`: a lowercase letter or digit, then lowercase letters, digits, `-`
-//!   and `_`, at most 40 characters. `name`, `summary`, `label` and `hint` are a string or a map
-//!   from language to string.
-//! - `version` is a semantic version. The index names one version of each plugin: the one to
-//!   install now.
-//! - `artifacts` is keyed by the target a Hub was built for (`steve-hub --build-info` prints it). A
-//!   plugin without an artifact for the Hub's target is listed and cannot be installed there.
-//!   `url` is `https://`, or a path relative to the index (the only form a directory library
-//!   uses). The archive is a `.tar.gz` of regular files and directories; `entry` is the
-//!   executable in it. `sha256` is of the archive, and an archive that does not match is not
-//!   installed.
-//! - `kind` and `contract` say how the Hub runs it (below). A plugin whose kind or contract this
-//!   Hub does not know is listed as needing a newer Steve.
-//!
-//! The Hub trusts a library as much as the instance's owner does by adding it: installing a plugin
-//! runs its program as the Hub's user. Only the owner adds libraries and installs; what is
-//! installed is exactly the archive the index named.
-//!
-//! # Running a channel or connector plugin (`kind: "channel" | "connector"`, contract 1)
-//!
-//! A channel plugin is a channel service of the external channel protocol
-//! ([`steve_channels::adapters::ext_ws::protocol`]): it signs in to a messaging system as one
-//! person and serves that protocol. Connecting it makes one *instance*: the settings a person
-//! entered, one process, and one external-channel connection of theirs. The Hub starts the
-//! `entry` with these variables and nothing else of its own environment:
+//! Connecting a provider plugin makes one *instance*: non-secret settings in `instance.json`,
+//! secret settings and loopback bearer token encrypted in the system Vault, one supervised
+//! process, and one external connection. The Hub starts `entry` with these variables and nothing
+//! else of its own environment:
 //!
 //! | Variable | Meaning |
 //! |---|---|
-//! | `STEVE_PLUGIN_LISTEN` | `127.0.0.1:<port>`: where to serve the protocol, the WebSocket at `/ws` and media under `/v1/media/` |
-//! | `STEVE_PLUGIN_TOKEN_FILE` | read-only pipe path (`/dev/fd/4` on Unix) delivering the bearer token the Hub presents (never written to disk) |
-//! | `STEVE_PLUGIN_CONFIG` | read-only pipe path (`/dev/fd/3` on Unix) delivering the JSON object of merged non-secret and Vault-decrypted settings (never written to disk) |
+//! | `STEVE_PLUGIN_LISTEN` | `127.0.0.1:<port>`: where to serve the protocol, `/ws` and `/v1/media/` |
+//! | `STEVE_PLUGIN_TOKEN_FILE` | read-only pipe path (`/dev/fd/4` on Unix) delivering the bearer token (never on disk) |
+//! | `STEVE_PLUGIN_CONFIG` | read-only pipe path (`/dev/fd/3` on Unix) delivering merged non-secret + Vault-decrypted settings (never on disk) |
 //! | `STEVE_PLUGIN_DATA` | a directory that is the instance's to write (also its working directory) |
-//! | `STEVE_PLUGIN_SUPERVISED` | `1`: the Hub holds standard input open; exit when it reaches end of file |
-//!
-//! Standard output and error go to the instance's log. A plugin that exits is started again after
-//! a pause that grows to a minute; while it is down its connection is as any external channel
-//! whose service is unreachable. To stop it the Hub closes its standard input and sends `SIGTERM`.
-//! Disconnecting the connection (in Accounts) atomically destroys its Vault secrets and removes
-//! the instance and its data.
-//!
-//! # A theme plugin (`kind: "theme"`, contract 1)
-//!
-//! A skin for the web client. Nothing runs: `entry` is a theme manifest (a JSON object of at most
-//! 64 KiB, the format of `web/src/themes/manifest.ts`) in the archive, and its artifact is usually
-//! keyed `any`, the key an archive for every machine has. Installing it is installing it for
-//! everyone on the Hub: the web client reads the installed manifests (`GET /plugins/themes`),
-//! checks each one and registers it, and the theme is then a choice in Settings → Appearance on
-//! every device. A theme plugin has no settings and is not connected.
+//! | `STEVE_PLUGIN_SUPERVISED` | `1`: the Hub holds standard input open; exit when it reaches EOF |
 //!
 //! # On disk
 //!
-//! Everything is under `<STEVE_HOME>/plugins`, readable without a running Hub: `stores.json` (the
-//! libraries and the index last read from each), `installed/<library>/<plugin>/installed.json`
-//! beside the unpacked version, and `instances/<id>/` (`instance.json` with non-secret settings
-//! only, `data/`, `plugin.log`). Secret settings (`secret: true`) and the loopback bearer token
-//! are stored exclusively encrypted in the workspace's system Vault.
+//! Under `<STEVE_HOME>/plugins`: `stores.json` (libraries, ETag and cached v2 indexes; private
+//! library tokens live only in the system Vault), `installed.lock.json` (lockfile of installed
+//! current/previous versions and sha256), `installed/<store>/<plugin>/` (`installed.json` plus up
+//! to two unpacked versions: `current` and `previous` for instant rollback and auto-rollback), and
+//! `instances/<id>/` (`instance.json` with non-secret settings only, `data/`, `plugin.log`).
 
 pub mod api;
 pub mod audit;
@@ -106,35 +49,56 @@ pub mod run;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use steve_channels::adapters::ext_ws::wire::Identity;
 use steve_modules::accounts::connections::Connections;
 use steve_modules::{Caller, Modules};
 use zeroize::Zeroizing;
 
-use self::index::{Address, Field, Index, Plugin};
+use self::index::{Address, Field, Index, Plugin, PluginMeta, PluginVersion};
+use self::install::{FetchedIndex, InstallArgs};
 use self::run::{Runner, Spec, Status};
 
 /// The library a new installation starts with.
 pub const OFFICIAL_LIBRARY: &str = "https://github.com/Infranite/steve-extensions";
 /// Another first library, or `off` for none. Read only until the owner changes the list.
 pub const LIBRARY_VAR: &str = "STEVE_PLUGIN_LIBRARY";
+/// Set to `off` to disable automatic background library index sync.
+pub const AUTO_SYNC_VAR: &str = "STEVE_PLUGIN_AUTO_SYNC";
+
 /// How long a plugin gets to start listening when it is connected.
 const READY_WITHIN: Duration = Duration::from_secs(20);
+/// How long an upgraded plugin instance gets to become ready before auto-rolling back.
+const UPGRADE_READY_WITHIN: Duration = Duration::from_secs(20);
+/// Startup delay before auto-syncing unread libraries (within the 60s boot SLA).
+const STORE_SYNC_STARTUP_DELAY: Duration = Duration::from_secs(15);
+/// Periodic background ETag refresh cadence for registered libraries.
+const STORE_SYNC_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 /// An instance left without a connection for this long was a connect that never finished.
 const ORPHAN_AFTER_MS: u64 = 10 * 60 * 1000;
 const MAX_STORES: usize = 20;
 const MAX_VALUE_BYTES: usize = 8 * 1024;
+const MAX_AUTH_TOKEN_BYTES: usize = 4096;
+const LOCKFILE_FORMAT: u32 = 2;
+
 /// Reserved system-vault field label storing the Hub↔plugin loopback bearer token.
 /// Starts with `_`, so it cannot collide with any plugin setting key (`index::id_ok`).
 pub(crate) const VAULT_HUB_TOKEN_KEY: &str = "__hub_token";
+/// Reserved system-vault field label storing a private library's Bearer auth token.
+const VAULT_STORE_TOKEN_KEY: &str = "__store_token";
 /// Prefix for system-vault credential items holding plugin instance secrets.
 const PLUGIN_VAULT_TITLE_PREFIX: &str = "plugin:";
+/// Prefix for system-vault credential items holding private plugin library auth tokens.
+const STORE_VAULT_TITLE_PREFIX: &str = "plugin-store:";
 /// Purpose recorded in the Vault secret-use log when decrypting secrets to launch a plugin.
 const PLUGIN_START_SECRET_PURPOSE: &str = "plugin.start";
+/// Purpose recorded in the Vault secret-use log when fetching a private plugin library.
+const STORE_AUTH_SECRET_PURPOSE: &str = "plugin.store.sync";
 
 fn now() -> u64 {
     SystemTime::now()
@@ -143,29 +107,78 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 
-/// A library the owner added.
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// A library the owner added. Private library credentials are never stored here—only a Vault
+/// item reference (`auth_item`, `auth_ws`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreRec {
     pub id: String,
     pub address: String,
     pub added: u64,
-    /// When its index was last read successfully.
+    /// When its index was last read (or confirmed unchanged via 304) successfully.
     #[serde(default)]
     pub checked: Option<u64>,
     /// Why the last read failed; the index before it stays.
     #[serde(default)]
     pub error: Option<String>,
+    /// Last HTTP `ETag` returned by this library for conditional refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    /// Whether this library uses a Vault-backed Bearer token.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub private: bool,
+    /// System Vault item holding the library's Bearer token (never persisted in `stores.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_item: Option<String>,
+    /// Workspace owning `auth_item`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_ws: Option<String>,
     #[serde(default)]
     pub index: Option<Index>,
 }
 
-/// What is installed of one plugin: the index entry it was installed from, so running it does
-/// not depend on the library staying reachable or unchanged.
+/// One unpacked version of an installed plugin (either `current` or cached `previous`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Installed {
-    pub plugin: Plugin,
+pub struct InstalledVersion {
+    pub plugin: PluginMeta,
+    pub version: PluginVersion,
     pub sha256: String,
     pub installed: u64,
+}
+
+/// What is installed of one plugin: `current` active version plus an optional cached `previous`
+/// version for instant manual rollback and automatic rollback on failed upgrade.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Installed {
+    pub store: String,
+    pub current: InstalledVersion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<InstalledVersion>,
+}
+
+/// Backup-friendly lockfile (`<STEVE_HOME>/plugins/installed.lock.json`) recording every
+/// installed plugin's current and previous version + sha256 so binaries do not need to be backed up.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockedPlugin {
+    pub store: String,
+    pub id: String,
+    pub kind: String,
+    pub current_version: String,
+    pub current_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_sha256: Option<String>,
+    pub installed: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InstalledLock {
+    pub format: u32,
+    pub plugins: Vec<LockedPlugin>,
 }
 
 /// One connected plugin: whose it is, where it listens, its non-secret settings and the system
@@ -199,7 +212,7 @@ struct CheckedValues {
 /// Why a request was refused, as the API answers it.
 #[derive(Debug)]
 pub enum Refused {
-    /// 404: no such library or plugin.
+    /// 404: no such library, plugin or version.
     NotFound(String),
     /// A status with a sentence for the person.
     Rule(u16, String),
@@ -232,8 +245,11 @@ struct Inner {
     dir: PathBuf,
     client: reqwest::Client,
     target: String,
+    hub_version: Option<semver::Version>,
     /// The first library of an installation whose list was never changed.
     first: Option<String>,
+    auto_sync: AtomicBool,
+    upgrade_ready_within: Duration,
     /// One change to the libraries or to what is installed at a time.
     change: tokio::sync::Mutex<()>,
     runner: Runner,
@@ -285,6 +301,25 @@ fn subdirs(dir: &Path) -> Vec<String> {
     out
 }
 
+/// Removes unpacked version directories other than `keep_a` (current) and optional `keep_b` (previous).
+fn prune_versions(dir: &Path, keep_a: &str, keep_b: Option<&str>) {
+    for old in subdirs(dir) {
+        if old != keep_a && keep_b != Some(old.as_str()) {
+            let _ = std::fs::remove_dir_all(dir.join(old));
+        }
+    }
+}
+
+fn record_lifecycle_metric(plugin: &str, op: &'static str, result: &'static str) {
+    metrics::counter!(
+        "steve_plugin_lifecycle_total",
+        "plugin" => plugin.to_owned(),
+        "op" => op,
+        "result" => result
+    )
+    .increment(1);
+}
+
 impl Plugins {
     /// `home` is `STEVE_HOME`; `first` the library a new installation starts with
     /// ([`LIBRARY_VAR`], else [`OFFICIAL_LIBRARY`]).
@@ -300,16 +335,29 @@ impl Plugins {
             Some(a) => Some(a.to_string()),
             None => Some(OFFICIAL_LIBRARY.to_string()),
         };
+        let hub_version =
+            option_env!("STEVE_BUILD_VERSION").and_then(|v| semver::Version::parse(v).ok());
         Ok(Plugins(Arc::new(Inner {
             dir: home.join("plugins"),
             client: install::client()?,
             target: env!("STEVE_BUILD_TARGET").to_string(),
+            hub_version,
             first,
+            auto_sync: AtomicBool::new(true),
+            upgrade_ready_within: UPGRADE_READY_WITHIN,
             change: tokio::sync::Mutex::new(()),
             runner: Runner::default(),
             store,
             vault,
         })))
+    }
+
+    pub fn set_auto_sync(&self, enabled: bool) {
+        self.0.auto_sync.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn hub_version(&self) -> Option<&semver::Version> {
+        self.0.hub_version.as_ref()
     }
 
     async fn audit(&self, ws: &str, actor: &str, event: audit::PluginAuditEvent) {
@@ -329,6 +377,10 @@ impl Plugins {
         self.0.dir.join("stores.json")
     }
 
+    fn lock_file(&self) -> PathBuf {
+        self.0.dir.join("installed.lock.json")
+    }
+
     fn plugin_dir(&self, store: &str, plugin: &str) -> PathBuf {
         self.0.dir.join("installed").join(store).join(plugin)
     }
@@ -337,8 +389,35 @@ impl Plugins {
         self.0.dir.join("instances").join(id)
     }
 
+    /// Rewrites `installed.lock.json` atomically from the currently installed plugins.
+    fn write_lockfile(&self) -> std::io::Result<()> {
+        let mut locked = Vec::new();
+        for store in subdirs(&self.0.dir.join("installed")) {
+            for inst in self.installed_in(&store) {
+                locked.push(LockedPlugin {
+                    store: store.clone(),
+                    id: inst.current.plugin.id,
+                    kind: inst.current.plugin.kind,
+                    current_version: inst.current.version.version,
+                    current_sha256: inst.current.sha256,
+                    previous_version: inst.previous.as_ref().map(|p| p.version.version.clone()),
+                    previous_sha256: inst.previous.as_ref().map(|p| p.sha256.clone()),
+                    installed: inst.current.installed,
+                });
+            }
+        }
+        locked.sort_by(|a, b| a.store.cmp(&b.store).then_with(|| a.id.cmp(&b.id)));
+        write_json(
+            &self.lock_file(),
+            &InstalledLock {
+                format: LOCKFILE_FORMAT,
+                plugins: locked,
+            },
+        )
+    }
+
     /// The libraries: the stored list, or the first library of an installation that never
-    /// changed it (not yet read; nothing is fetched until the owner asks).
+    /// changed it (not yet read until the startup auto-sync or owner refresh).
     pub fn stores(&self) -> Result<Vec<StoreRec>> {
         let file = self.stores_file();
         if file.exists() {
@@ -355,6 +434,10 @@ impl Plugins {
                 added: 0,
                 checked: None,
                 error: None,
+                etag: None,
+                private: false,
+                auth_item: None,
+                auth_ws: None,
                 index: None,
             })
             .into_iter()
@@ -368,15 +451,78 @@ impl Plugins {
             .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")))
     }
 
-    async fn fetch_index(&self, address: &Address) -> Result<Index> {
-        let bytes = install::read_index(&self.0.client, &address.index_location()).await?;
-        index::parse(&bytes)
+    async fn store_bearer(&self, rec: &StoreRec) -> Result<Option<Zeroizing<String>>, Refused> {
+        let (Some(item_id), Some(ws)) = (rec.auth_item.clone(), rec.auth_ws.clone()) else {
+            return Ok(None);
+        };
+        let vault = self.0.vault.clone();
+        let store_id = rec.id.clone();
+        let token = tokio::task::spawn_blocking(move || {
+            vault.with_credential(
+                &ws,
+                &item_id,
+                &format!("store:{store_id}"),
+                STORE_AUTH_SECRET_PURPOSE,
+                |cred| {
+                    cred.text(VAULT_STORE_TOKEN_KEY)
+                        .map(|s| Zeroizing::new(s.to_owned()))
+                },
+            )
+        })
+        .await
+        .map_err(|e| Refused::Rule(500, format!("vault task failed: {e}")))?
+        .map_err(|e| Refused::Connection(Box::new(e)))?;
+        let Some(token) = token else {
+            return Err(Refused::Rule(
+                500,
+                format!("store {} vault auth item is missing token", rec.id),
+            ));
+        };
+        Ok(Some(token))
     }
 
-    /// Adds a library: its index is read first, and an address without a readable index is not
-    /// added.
-    pub async fn add_store(&self, who: &Caller, input: &str) -> Result<StoreRec, Refused> {
+    async fn fetch_index(
+        &self,
+        address: &Address,
+        bearer: Option<&str>,
+        etag: Option<&str>,
+    ) -> Result<Option<(Index, Option<String>)>> {
+        match install::read_index(&self.0.client, &address.index_location(), bearer, etag).await? {
+            FetchedIndex::NotModified => Ok(None),
+            FetchedIndex::Body { bytes, etag } => Ok(Some((index::parse(&bytes)?, etag))),
+        }
+    }
+
+    /// Adds a library: its v2 index is read first, and an address without a readable index is not
+    /// added. For private HTTPS/GitHub libraries, `auth_token` is stored encrypted in the system
+    /// Vault and never written to `stores.json`.
+    pub async fn add_store(
+        &self,
+        who: &Caller,
+        input: &str,
+        auth_token: Option<Zeroizing<String>>,
+    ) -> Result<StoreRec, Refused> {
         let address = Address::parse(input)?;
+        let auth_token = match auth_token {
+            Some(tok) => {
+                let trimmed = tok.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if trimmed.len() > MAX_AUTH_TOKEN_BYTES || trimmed.chars().any(char::is_control)
+                    {
+                        return Err(Refused::rule("invalid library auth token"));
+                    }
+                    if !address.supports_bearer_auth() {
+                        return Err(Refused::rule(steve_i18n::t!(
+                            "hub.plugins.auth_token_https"
+                        )));
+                    }
+                    Some(Zeroizing::new(trimmed.to_owned()))
+                }
+            }
+            None => None,
+        };
         let _g = self.0.change.lock().await;
         let mut stores = self.stores()?;
         if stores.iter().any(|s| s.address == address.display()) {
@@ -389,7 +535,12 @@ impl Plugins {
                 "hub.plugins.too_many_libraries"
             )));
         }
-        let index = self.fetch_index(&address).await?;
+        let Some((index, etag)) = self
+            .fetch_index(&address, auth_token.as_deref().map(String::as_str), None)
+            .await?
+        else {
+            return Err(Refused::rule("unexpected 304 when adding library"));
+        };
         let slug = address.slug();
         let mut id = slug.clone();
         let mut n = 2;
@@ -397,16 +548,46 @@ impl Plugins {
             id = format!("{slug}-{n}");
             n += 1;
         }
+        let (private, auth_item, auth_ws) = if let Some(tok) = auth_token {
+            let vault = self.0.vault.clone();
+            let ws = who.ws.clone();
+            let me = who.me.clone();
+            let title = format!("{STORE_VAULT_TITLE_PREFIX}{id}");
+            let item_id = tokio::task::spawn_blocking(move || {
+                vault.create_credential(
+                    &ws,
+                    &me,
+                    &title,
+                    None,
+                    vec![(VAULT_STORE_TOKEN_KEY.to_string(), tok)],
+                )
+            })
+            .await
+            .map_err(|e| Refused::Rule(500, format!("vault task failed: {e}")))?
+            .map_err(|e| Refused::Connection(Box::new(e)))?;
+            (true, Some(item_id), Some(who.ws.clone()))
+        } else {
+            (false, None, None)
+        };
         let rec = StoreRec {
             id,
             address: address.display(),
             added: now(),
             checked: Some(now()),
             error: None,
+            etag,
+            private,
+            auth_item: auth_item.clone(),
+            auth_ws: auth_ws.clone(),
             index: Some(index),
         };
         stores.push(rec.clone());
-        write_json(&self.stores_file(), &stores)?;
+        if let Err(e) = write_json(&self.stores_file(), &stores) {
+            if let Some(item_id) = auth_item.as_deref() {
+                self.destroy_secret_item(&who.ws, &who.me, item_id).await;
+            }
+            return Err(e.into());
+        }
         self.audit(
             &who.ws,
             &who.me,
@@ -420,26 +601,75 @@ impl Plugins {
         Ok(rec)
     }
 
-    /// Reads a library's index again. A failed read is recorded on the library and the index it
-    /// had stays, so what is installed keeps its description.
-    pub async fn refresh(&self, who: &Caller, id: &str) -> Result<StoreRec, Refused> {
-        let _g = self.0.change.lock().await;
+    async fn sync_one_locked(
+        &self,
+        id: &str,
+        respect_test_guard: bool,
+    ) -> Result<Option<StoreRec>, Refused> {
         let mut stores = self.stores()?;
         let rec = stores
             .iter_mut()
             .find(|s| s.id == id)
             .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")))?;
         let address = Address::parse(&rec.address)?;
-        match self.fetch_index(&address).await {
-            Ok(index) => {
+        if respect_test_guard
+            && let index::Location::Url(u) = address.index_location()
+            && steve_modules::net::check_url(&u).is_err()
+        {
+            return Ok(None);
+        }
+        let bearer = self.store_bearer(rec).await?;
+        let started = Instant::now();
+        let sync_result = match self
+            .fetch_index(
+                &address,
+                bearer.as_deref().map(String::as_str),
+                rec.etag.as_deref(),
+            )
+            .await
+        {
+            Ok(Some((index, etag))) => {
                 rec.index = Some(index);
+                rec.etag = etag;
                 rec.checked = Some(now());
                 rec.error = None;
+                "ok"
             }
-            Err(e) => rec.error = Some(format!("{e:#}")),
-        }
+            Ok(None) => {
+                rec.checked = Some(now());
+                rec.error = None;
+                "not_modified"
+            }
+            Err(e) => {
+                rec.error = Some(format!("{e:#}"));
+                "error"
+            }
+        };
+        let elapsed = started.elapsed().as_secs_f64();
+        metrics::counter!(
+            "steve_plugin_store_sync_total",
+            "store" => rec.id.clone(),
+            "result" => sync_result
+        )
+        .increment(1);
+        metrics::histogram!(
+            "steve_plugin_store_sync_seconds",
+            "store" => rec.id.clone()
+        )
+        .record(elapsed);
         let out = rec.clone();
         write_json(&self.stores_file(), &stores)?;
+        Ok(Some(out))
+    }
+
+    /// Reads a library's index again (manual owner action; audited). A failed read is recorded on
+    /// the library and the index it had stays, so what is installed keeps its description.
+    pub async fn refresh(&self, who: &Caller, id: &str) -> Result<StoreRec, Refused> {
+        let _g = self.0.change.lock().await;
+        let out = self
+            .sync_one_locked(id, false)
+            .await?
+            .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")))?;
         self.audit(
             &who.ws,
             &who.me,
@@ -454,7 +684,31 @@ impl Plugins {
         Ok(out)
     }
 
-    /// Removes a library nothing is installed from.
+    /// Background library sync (startup unread sync and 6-hour ETag refresh). Skips external URLs
+    /// when outbound real-host guard is active, and does not write noisy manual-refresh audit rows.
+    pub async fn sync_stores(&self, only_unread: bool) {
+        let ids: Vec<(String, bool)> = match self.stores() {
+            Ok(list) => list
+                .into_iter()
+                .map(|s| (s.id, s.checked.is_some()))
+                .collect(),
+            Err(e) => {
+                tracing::warn!("plugin stores not read for auto-sync: {e:#}");
+                return;
+            }
+        };
+        for (id, checked) in ids {
+            if only_unread && checked {
+                continue;
+            }
+            let _g = self.0.change.lock().await;
+            if let Err(e) = self.sync_one_locked(&id, true).await {
+                tracing::debug!(store = %id, "plugin store auto-sync skipped/failed: {e:?}");
+            }
+        }
+    }
+
+    /// Removes a library nothing is installed from, destroying any private Vault auth token.
     pub async fn remove_store(&self, who: &Caller, id: &str) -> Result<(), Refused> {
         let _g = self.0.change.lock().await;
         let mut stores = self.stores()?;
@@ -468,6 +722,11 @@ impl Plugins {
         }
         stores.retain(|s| s.id != id);
         write_json(&self.stores_file(), &stores)?;
+        if let (Some(item_id), Some(ws)) =
+            (removed.auth_item.as_deref(), removed.auth_ws.as_deref())
+        {
+            self.destroy_secret_item(ws, &who.me, item_id).await;
+        }
         self.audit(
             &who.ws,
             &who.me,
@@ -494,15 +753,34 @@ impl Plugins {
             .collect()
     }
 
-    /// Installs the version the library's index names now, over whatever version was installed,
-    /// and starts the plugin's instances again on it.
+    fn find_plugin_in_other_store(&self, store: &str, plugin: &str) -> Option<String> {
+        for other_store in subdirs(&self.0.dir.join("installed")) {
+            if other_store != store && self.installed(&other_store, plugin).is_some() {
+                return Some(other_store);
+            }
+        }
+        None
+    }
+
+    /// Installs the latest compatible version (or `requested_version` when specified), retaining
+    /// the previous version in the rollback cache. When upgrading a plugin with running instances,
+    /// verifies restarted instances become ready and automatically rolls back to `previous` on
+    /// startup failure.
     pub async fn install(
         &self,
         who: &Caller,
         store: &str,
         plugin: &str,
+        requested_version: Option<&str>,
     ) -> Result<Installed, Refused> {
         let _g = self.0.change.lock().await;
+        if let Some(other_store) = self.find_plugin_in_other_store(store, plugin) {
+            return Err(Refused::conflict(steve_i18n::t!(
+                "hub.plugins.id_conflict",
+                plugin = plugin,
+                store = other_store
+            )));
+        }
         let previous = self.installed(store, plugin);
         let rec = self.store(store)?;
         let p = rec
@@ -510,10 +788,21 @@ impl Plugins {
             .as_ref()
             .and_then(|i| i.plugins.iter().find(|p| p.id == plugin))
             .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.no_plugin")))?;
-        if p.unsupported().is_some() {
-            return Err(Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")));
-        }
-        let artifact = p.artifact(self.target()).ok_or_else(|| {
+        let target_ver = match requested_version {
+            Some(ver) => {
+                let v = p.version(ver).ok_or_else(|| {
+                    Refused::NotFound(steve_i18n::t!("hub.plugins.no_version", version = ver))
+                })?;
+                if v.unsupported(&p.kind, self.hub_version()).is_some() {
+                    return Err(Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")));
+                }
+                v
+            }
+            None => p
+                .compatible_version(self.hub_version())
+                .ok_or_else(|| Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")))?,
+        };
+        let artifact = target_ver.artifact(self.target()).ok_or_else(|| {
             Refused::rule(steve_i18n::t!(
                 "hub.plugins.no_build",
                 target = self.target()
@@ -521,77 +810,269 @@ impl Plugins {
         })?;
         let address = Address::parse(&rec.address)?;
         let at = address.artifact_location(&artifact.url)?;
+        let bearer = self.store_bearer(&rec).await?;
         let dir = self.plugin_dir(store, plugin);
-        install::install(
+        let extras = target_ver.extra_executables();
+        if let Err(e) = install::install(
             &self.0.client,
-            &at,
-            &artifact.sha256,
-            &dir,
-            &p.version,
-            &p.entry,
-            p.runs(),
-            if p.runs() { no_check } else { check_theme },
+            InstallArgs {
+                at: &at,
+                sha256: &artifact.sha256,
+                expected_size: artifact.size_bytes,
+                bearer: bearer.as_deref().map(String::as_str),
+                plugin_dir: &dir,
+                version: &target_ver.version,
+                entry: &target_ver.entry,
+                extra_executables: &extras,
+                executable: p.is_executable(),
+                check: if p.is_executable() {
+                    no_check
+                } else {
+                    check_theme
+                },
+            },
         )
-        .await?;
-        let done = Installed {
-            plugin: p.clone(),
+        .await
+        {
+            let op = if previous.is_some() {
+                "upgrade"
+            } else {
+                "install"
+            };
+            record_lifecycle_metric(plugin, op, "error");
+            return Err(e.into());
+        }
+        let new_ver = InstalledVersion {
+            plugin: p.meta(),
+            version: target_ver.clone(),
             sha256: artifact.sha256.to_ascii_lowercase(),
             installed: now(),
         };
+        let prev_slot = match &previous {
+            Some(prev) if prev.current.version.version != new_ver.version.version => {
+                Some(prev.current.clone())
+            }
+            Some(prev) => prev.previous.clone(),
+            None => None,
+        };
+        let done = Installed {
+            store: store.to_owned(),
+            current: new_ver.clone(),
+            previous: prev_slot.clone(),
+        };
         write_json(&dir.join("installed.json"), &done)?;
-        for old in subdirs(&dir) {
-            if old != p.version {
-                let _ = std::fs::remove_dir_all(dir.join(old));
+        self.write_lockfile()?;
+        prune_versions(
+            &dir,
+            &done.current.version.version,
+            done.previous.as_ref().map(|v| v.version.version.as_str()),
+        );
+
+        // Restart active instances and automatically roll back on bad upgrade
+        let active: Vec<Instance> = self
+            .instances()
+            .into_iter()
+            .filter(|i| i.store == store && i.plugin == plugin && i.connection.is_some())
+            .collect();
+        for i in &active {
+            self.0.runner.restart(self.spec(i)).await;
+        }
+        let is_version_change = previous
+            .as_ref()
+            .is_some_and(|prev| prev.current.version.version != done.current.version.version);
+        if is_version_change && !active.is_empty() {
+            let mut failed: Option<(String, String)> = None;
+            for i in &active {
+                if let Err(why) = self
+                    .0
+                    .runner
+                    .ready(&i.id, i.port, self.0.upgrade_ready_within)
+                    .await
+                {
+                    let tail = run::log_tail(&self.instance_dir(&i.id), 5);
+                    let detail = if tail.is_empty() {
+                        why
+                    } else {
+                        format!("{why}\n{tail}")
+                    };
+                    failed = Some((i.id.clone(), detail));
+                    break;
+                }
+            }
+            if let Some((inst_id, detail)) = failed
+                && let Some(prev_ver) = prev_slot.clone()
+            {
+                tracing::warn!(
+                    store,
+                    plugin,
+                    instance = %inst_id,
+                    from = %prev_ver.version.version,
+                    to = %done.current.version.version,
+                    "plugin upgrade failed readiness; rolling back automatically"
+                );
+                let restored = Installed {
+                    store: store.to_owned(),
+                    current: prev_ver.clone(),
+                    previous: None,
+                };
+                write_json(&dir.join("installed.json"), &restored)?;
+                self.write_lockfile()?;
+                prune_versions(&dir, &prev_ver.version.version, None);
+                for i in &active {
+                    self.0.runner.restart(self.spec(i)).await;
+                }
+                record_lifecycle_metric(plugin, "upgrade", "auto_rollback");
+                self.audit(
+                    &who.ws,
+                    &who.me,
+                    audit::PluginAuditEvent::Upgrade(audit::UpgradeDetail {
+                        plugin: plugin.to_owned(),
+                        store: store.to_owned(),
+                        from: prev_ver.version.version.clone(),
+                        to: done.current.version.version.clone(),
+                        sha256: done.current.sha256.clone(),
+                        auto_rollback: true,
+                    }),
+                )
+                .await;
+                return Err(Refused::Rule(
+                    502,
+                    steve_i18n::t!(
+                        "hub.plugins.upgrade_rolled_back",
+                        to = done.current.version.version,
+                        from = prev_ver.version.version,
+                        detail = detail
+                    ),
+                ));
             }
         }
+        tracing::info!(
+            store,
+            plugin,
+            version = %done.current.version.version,
+            "plugin installed"
+        );
+
+        let (op, event) = match previous {
+            None => (
+                "install",
+                audit::PluginAuditEvent::Install(audit::InstallDetail {
+                    plugin: done.current.plugin.id.clone(),
+                    store: store.to_owned(),
+                    version: done.current.version.version.clone(),
+                    sha256: done.current.sha256.clone(),
+                    kind: done.current.plugin.kind.clone(),
+                    reinstalled: false,
+                }),
+            ),
+            Some(prev) => match done
+                .current
+                .version
+                .semver()
+                .cmp(&prev.current.version.semver())
+            {
+                std::cmp::Ordering::Greater => (
+                    "upgrade",
+                    audit::PluginAuditEvent::Upgrade(audit::UpgradeDetail {
+                        plugin: done.current.plugin.id.clone(),
+                        store: store.to_owned(),
+                        from: prev.current.version.version,
+                        to: done.current.version.version.clone(),
+                        sha256: done.current.sha256.clone(),
+                        auto_rollback: false,
+                    }),
+                ),
+                std::cmp::Ordering::Less => (
+                    "rollback",
+                    audit::PluginAuditEvent::Rollback(audit::RollbackDetail {
+                        plugin: done.current.plugin.id.clone(),
+                        store: store.to_owned(),
+                        from: prev.current.version.version,
+                        to: done.current.version.version.clone(),
+                        sha256: done.current.sha256.clone(),
+                    }),
+                ),
+                std::cmp::Ordering::Equal => (
+                    "install",
+                    audit::PluginAuditEvent::Install(audit::InstallDetail {
+                        plugin: done.current.plugin.id.clone(),
+                        store: store.to_owned(),
+                        version: done.current.version.version.clone(),
+                        sha256: done.current.sha256.clone(),
+                        kind: done.current.plugin.kind.clone(),
+                        reinstalled: true,
+                    }),
+                ),
+            },
+        };
+        record_lifecycle_metric(plugin, op, "ok");
+        self.audit(&who.ws, &who.me, event).await;
+        Ok(done)
+    }
+
+    /// Rolls an installed plugin back to its locally cached `previous` version (instant, zero
+    /// network download) or to an explicit historical version listed in its store's `versions[]`.
+    pub async fn rollback(
+        &self,
+        who: &Caller,
+        store: &str,
+        plugin: &str,
+        target_version: Option<&str>,
+    ) -> Result<Installed, Refused> {
+        let _g = self.0.change.lock().await;
+        let cur = self
+            .installed(store, plugin)
+            .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.not_installed")))?;
+        let dir = self.plugin_dir(store, plugin);
+        let cached_prev = cur
+            .previous
+            .as_ref()
+            .filter(|p| subdirs(&dir).iter().any(|d| d == &p.version.version));
+        let use_cached = match target_version {
+            None => true,
+            Some(want) => cached_prev.is_some_and(|p| p.version.version == want),
+        };
+        if !use_cached {
+            drop(_g);
+            let want = target_version.expect("target_version is Some when use_cached is false");
+            return self.install(who, store, plugin, Some(want)).await;
+        }
+        let Some(prev) = cached_prev.cloned() else {
+            return Err(Refused::rule(steve_i18n::t!("hub.plugins.no_previous")));
+        };
+        let from_ver = cur.current.version.version.clone();
+        let done = Installed {
+            store: store.to_owned(),
+            current: prev,
+            previous: Some(cur.current),
+        };
+        write_json(&dir.join("installed.json"), &done)?;
+        self.write_lockfile()?;
         for i in self.instances() {
-            if i.store == store && i.plugin == plugin {
+            if i.store == store && i.plugin == plugin && i.connection.is_some() {
                 self.0.runner.restart(self.spec(&i)).await;
             }
         }
-        tracing::info!(store, plugin, version = %p.version, "plugin installed");
-        let event = match previous {
-            None => audit::PluginAuditEvent::Install(audit::InstallDetail {
-                plugin: done.plugin.id.clone(),
+        tracing::info!(
+            store,
+            plugin,
+            from = %from_ver,
+            to = %done.current.version.version,
+            "plugin rolled back from local cache"
+        );
+        record_lifecycle_metric(plugin, "rollback", "ok");
+        self.audit(
+            &who.ws,
+            &who.me,
+            audit::PluginAuditEvent::Rollback(audit::RollbackDetail {
+                plugin: plugin.to_owned(),
                 store: store.to_owned(),
-                version: done.plugin.version.clone(),
-                sha256: done.sha256.clone(),
-                kind: done.plugin.kind.clone(),
-                reinstalled: false,
+                from: from_ver,
+                to: done.current.version.version.clone(),
+                sha256: done.current.sha256.clone(),
             }),
-            Some(prev) => match done.plugin.semver().cmp(&prev.plugin.semver()) {
-                std::cmp::Ordering::Greater => {
-                    audit::PluginAuditEvent::Upgrade(audit::UpgradeDetail {
-                        plugin: done.plugin.id.clone(),
-                        store: store.to_owned(),
-                        from: prev.plugin.version,
-                        to: done.plugin.version.clone(),
-                        sha256: done.sha256.clone(),
-                        auto_rollback: false,
-                    })
-                }
-                std::cmp::Ordering::Less => {
-                    audit::PluginAuditEvent::Rollback(audit::RollbackDetail {
-                        plugin: done.plugin.id.clone(),
-                        store: store.to_owned(),
-                        from: prev.plugin.version,
-                        to: done.plugin.version.clone(),
-                        sha256: done.sha256.clone(),
-                    })
-                }
-                std::cmp::Ordering::Equal => {
-                    audit::PluginAuditEvent::Install(audit::InstallDetail {
-                        plugin: done.plugin.id.clone(),
-                        store: store.to_owned(),
-                        version: done.plugin.version.clone(),
-                        sha256: done.sha256.clone(),
-                        kind: done.plugin.kind.clone(),
-                        reinstalled: true,
-                    })
-                }
-            },
-        };
-        self.audit(&who.ws, &who.me, event).await;
+        )
+        .await;
         Ok(done)
     }
 
@@ -613,14 +1094,16 @@ impl Plugins {
             )));
         }
         std::fs::remove_dir_all(self.plugin_dir(store, plugin))?;
+        self.write_lockfile()?;
         tracing::info!(store, plugin, "plugin uninstalled");
+        record_lifecycle_metric(plugin, "uninstall", "ok");
         self.audit(
             &who.ws,
             &who.me,
             audit::PluginAuditEvent::Uninstall(audit::UninstallDetail {
                 plugin: plugin.to_owned(),
                 store: store.to_owned(),
-                version: prev.plugin.version,
+                version: prev.current.version.version,
                 disconnected_connections: 0,
                 purged_data: false,
             }),
@@ -729,8 +1212,8 @@ impl Plugins {
                     .ok_or_else(|| anyhow!("{store}/{plugin} is not installed"))?;
                 Ok(this
                     .plugin_dir(&store, &plugin)
-                    .join(&done.plugin.version)
-                    .join(&done.plugin.entry))
+                    .join(&done.current.version.version)
+                    .join(&done.current.version.entry))
             }),
             secrets: Arc::new(move || secret_plugins.prepare_secrets(&secret_inst)),
             on_crash_alert: Some(on_crash_alert),
@@ -835,7 +1318,7 @@ impl Plugins {
         Arc::new(PluginUsage(self.clone()))
     }
 
-    /// The settings as the plugin's index entry asks for them, split into non-secret values
+    /// The settings as the plugin's installed version asks for them, split into non-secret values
     /// (persisted in `instance.json`) and secret values (stored encrypted in the system Vault).
     fn check_values(
         fields: &[Field],
@@ -868,26 +1351,38 @@ impl Plugins {
         }
     }
 
-    /// Connects an installed channel plugin for `who`: secrets are stored in the system Vault and
-    /// handed to the process via read-only pipes in memory (never written to disk). Once it
-    /// listens, an external-channel connection to it is made the way the credential form makes
-    /// one (the Hub says hello and asks who is signed in). Anything that fails takes the instance
-    /// and its Vault secrets with it.
+    /// Connects an installed provider plugin for `who`: secrets are stored in the system Vault and
+    /// handed to the process via read-only pipes in memory (never written to disk). Anything that
+    /// fails takes the instance and its Vault secrets with it.
     pub async fn connect(
         &self,
         conns: &Connections,
         who: &Caller,
         store: &str,
         plugin: &str,
+        identity: Option<Identity>,
         values: BTreeMap<String, String>,
     ) -> Result<Value, Refused> {
         let done = self
             .installed(store, plugin)
             .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.not_installed")))?;
-        if !done.plugin.runs() {
+        let meta = &done.current.plugin;
+        let ver = &done.current.version;
+        if !meta.runs() {
             return Err(Refused::rule(steve_i18n::t!("hub.plugins.not_connectable")));
         }
-        let checked = Self::check_values(&done.plugin.config, values)?;
+        let chosen_identity = identity.unwrap_or_else(|| meta.default_identity());
+        if !meta.identities.contains(&chosen_identity) {
+            let label = match chosen_identity {
+                Identity::Self_ => "self",
+                Identity::Bot => "bot",
+            };
+            return Err(Refused::rule(steve_i18n::t!(
+                "hub.plugins.identity_unsupported",
+                identity = label
+            )));
+        }
+        let checked = Self::check_values(&ver.config, values)?;
         let token = Zeroizing::new(format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -952,21 +1447,16 @@ impl Plugins {
             (steve_channels::adapters::ext_ws::TOKEN.to_string(), token),
         ]
         .into();
-        let adapter = match done.plugin.identity {
-            steve_channels::adapters::ext_ws::wire::Identity::Self_ => {
-                steve_channels::adapters::ext_ws::ADAPTER
-            }
-            steve_channels::adapters::ext_ws::wire::Identity::Bot => {
-                steve_channels::adapters::ext_ws::BOT_ADAPTER
-            }
+        let adapter = match chosen_identity {
+            Identity::Self_ => steve_channels::adapters::ext_ws::ADAPTER,
+            Identity::Bot => steve_channels::adapters::ext_ws::BOT_ADAPTER,
         };
         let mut conn_config = serde_json::Map::new();
         conn_config.insert(
             steve_channels::adapters::ext_ws::PLUGIN_ID.to_string(),
             Value::String(plugin.to_string()),
         );
-        if let Some(hint) = done
-            .plugin
+        if let Some(hint) = meta
             .revoke_hint
             .as_deref()
             .map(str::trim)
@@ -1000,7 +1490,7 @@ impl Plugins {
             audit::PluginAuditEvent::InstanceStart(audit::InstanceStartDetail {
                 plugin: plugin.to_owned(),
                 store: store.to_owned(),
-                version: done.plugin.version,
+                version: ver.version.clone(),
                 instance: inst.id.clone(),
                 connection: conn.id.clone(),
             }),
@@ -1064,7 +1554,8 @@ impl Plugins {
     }
 
     /// The job the Hub runs: reconciles now, whenever a connection changes (`events`, the bus's
-    /// `connection` events) and every 20 seconds.
+    /// `connection` events), every 20 seconds, and auto-syncs plugin libraries after startup and
+    /// every 6 hours with ETag conditional requests.
     pub async fn supervise(
         self,
         modules: Modules,
@@ -1078,10 +1569,21 @@ impl Plugins {
         }
         let _scope = Scope(self.0.runner.clone());
         let mut open = true;
+        let mut did_startup_sync = false;
+        let mut next_sync = tokio::time::Instant::now() + STORE_SYNC_STARTUP_DELAY;
         loop {
             steve_runtime::round("plugins.supervise", self.reconcile(&modules)).await;
+            if self.0.auto_sync.load(Ordering::Relaxed) && tokio::time::Instant::now() >= next_sync
+            {
+                let only_unread = !did_startup_sync;
+                did_startup_sync = true;
+                next_sync = tokio::time::Instant::now() + STORE_SYNC_INTERVAL;
+                steve_runtime::round("plugins.store_sync", self.sync_stores(only_unread)).await;
+            }
+            let wait = Duration::from_secs(20);
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(20)) => {}
+                _ = tokio::time::sleep(wait) => {}
+                _ = tokio::time::sleep_until(next_sync), if self.0.auto_sync.load(Ordering::Relaxed) => {}
                 ev = events.recv(), if open => open = ev.is_some(),
             }
             // one pass answers every change that is already waiting
@@ -1095,20 +1597,23 @@ impl Plugins {
         let mut out = Vec::new();
         for s in subdirs(&self.0.dir.join("installed")) {
             for d in self.installed_in(&s) {
-                if d.plugin.kind != index::KIND_THEME {
+                if d.current.plugin.kind != index::KIND_THEME {
                     continue;
                 }
                 let file = self
-                    .plugin_dir(&s, &d.plugin.id)
-                    .join(&d.plugin.version)
-                    .join(&d.plugin.entry);
+                    .plugin_dir(&s, &d.current.plugin.id)
+                    .join(&d.current.version.version)
+                    .join(&d.current.version.entry);
                 let manifest = read_theme(&file).unwrap_or_else(|e| {
-                    tracing::warn!(store = %s, plugin = %d.plugin.id, "theme not read: {e:#}");
+                    tracing::warn!(store = %s, plugin = %d.current.plugin.id, "theme not read: {e:#}");
                     Value::Null
                 });
                 out.push(json!({
-                    "store": s, "plugin": d.plugin.id, "name": d.plugin.name,
-                    "version": d.plugin.version, "manifest": manifest,
+                    "store": s,
+                    "plugin": d.current.plugin.id,
+                    "name": d.current.plugin.name,
+                    "version": d.current.version.version,
+                    "manifest": manifest,
                 }));
             }
         }
@@ -1124,31 +1629,79 @@ impl Plugins {
         self.0.runner.stop_all().await;
     }
 
-    /// `GET /plugins`: the libraries with their plugins, what is installed and the caller's own
-    /// instances. Addresses and read errors are the owner's to see (a directory library's address
-    /// is a path on the Hub's machine).
+    /// `GET /plugins`: the libraries with their plugins, what is installed (including rollback
+    /// cache info) and the caller's own instances. Addresses and read errors are the owner's to
+    /// see (a directory library's address is a path on the Hub's machine).
     pub fn list(&self, who: &Caller, owner: bool) -> Result<Value> {
         let instances = self.instances();
+        let hub_ver = self.hub_version();
         let mut stores = Vec::new();
         for s in self.stores()? {
             let mut plugins: Vec<Value> = Vec::new();
             let listed: Vec<&Plugin> = s.index.iter().flat_map(|i| &i.plugins).collect();
             let installed = self.installed_in(&s.id);
             let entry = |p: &Plugin, listed: bool| {
-                let done = installed.iter().find(|d| d.plugin.id == p.id);
+                let done = installed.iter().find(|d| d.current.plugin.id == p.id);
+                let compat = p.compatible_version(hub_ver);
+                let shown = compat.unwrap_or_else(|| p.latest_version());
                 let mine: Vec<Value> = instances
                     .iter()
-                    .filter(|i| i.store == s.id && i.plugin == p.id && i.ws == who.ws && i.me == who.me)
-                    .map(|i| json!({"instance": i.id, "connection": i.connection, "status": self.status(&i.id)}))
+                    .filter(|i| {
+                        i.store == s.id && i.plugin == p.id && i.ws == who.ws && i.me == who.me
+                    })
+                    .map(|i| {
+                        json!({
+                            "instance": i.id,
+                            "connection": i.connection,
+                            "status": self.status(&i.id),
+                        })
+                    })
                     .collect();
+                let versions: Vec<Value> = p
+                    .versions
+                    .iter()
+                    .map(|v| {
+                        json!({
+                            "version": v.version,
+                            "released_at": v.released_at,
+                            "protocol": v.protocol,
+                            "min_hub": v.min_hub,
+                            "changelog": v.changelog,
+                            "compatible": v.unsupported(&p.kind, hub_ver).is_none(),
+                            "available": v.artifact(self.target()).is_some(),
+                            "has_companion": v.companion.is_some(),
+                        })
+                    })
+                    .collect();
+                let update = done.is_some_and(|d| {
+                    listed && compat.is_some_and(|cv| cv.semver() > d.current.version.semver())
+                });
                 json!({
-                    "id": p.id, "name": p.name, "summary": p.summary, "kind": p.kind,
-                    "version": p.version, "homepage": p.homepage, "config": p.config,
+                    "id": p.id,
+                    "name": p.name,
+                    "summary": p.summary,
+                    "kind": p.kind,
+                    "platform": p.platform,
+                    "platform_name": p.platform_name,
+                    "identities": p.identities,
+                    "capabilities": p.capabilities,
+                    "version": shown.version,
+                    "latest": p.latest,
+                    "homepage": p.homepage,
+                    "config": shown.config,
+                    "has_companion": shown.companion.is_some(),
+                    "versions": versions,
                     "listed": listed,
-                    "unsupported": p.unsupported(),
-                    "available": p.artifact(self.target()).is_some(),
-                    "installed": done.map(|d| json!({"version": d.plugin.version, "installed": d.installed, "config": d.plugin.config})),
-                    "update": done.is_some_and(|d| listed && p.semver() > d.plugin.semver()),
+                    "unsupported": p.unsupported(hub_ver),
+                    "available": shown.artifact(self.target()).is_some(),
+                    "installed": done.map(|d| json!({
+                        "version": d.current.version.version,
+                        "previous_version": d.previous.as_ref().map(|pv| &pv.version.version),
+                        "installed": d.current.installed,
+                        "config": d.current.version.config,
+                        "has_companion": d.current.version.companion.is_some(),
+                    })),
+                    "update": update,
                     "connections": mine,
                 })
             };
@@ -1157,15 +1710,31 @@ impl Plugins {
             }
             // installed from an index that no longer lists it: still there, still running
             for d in &installed {
-                if !listed.iter().any(|p| p.id == d.plugin.id) {
-                    plugins.push(entry(&d.plugin, false));
+                if !listed.iter().any(|p| p.id == d.current.plugin.id) {
+                    let synthetic = Plugin {
+                        id: d.current.plugin.id.clone(),
+                        kind: d.current.plugin.kind.clone(),
+                        name: d.current.plugin.name.clone(),
+                        summary: d.current.plugin.summary.clone(),
+                        platform: d.current.plugin.platform.clone(),
+                        platform_name: d.current.plugin.platform_name.clone(),
+                        identities: d.current.plugin.identities.clone(),
+                        capabilities: d.current.plugin.capabilities.clone(),
+                        homepage: d.current.plugin.homepage.clone(),
+                        revoke_hint: d.current.plugin.revoke_hint.clone(),
+                        latest: d.current.version.version.clone(),
+                        versions: vec![d.current.version.clone()],
+                    };
+                    plugins.push(entry(&synthetic, false));
                 }
             }
             let mut v = json!({
                 "id": s.id,
                 "name": s.index.as_ref().map(|i| &i.name),
+                "updated_at": s.index.as_ref().and_then(|i| i.updated_at),
                 "checked": s.checked,
                 "official": s.address == OFFICIAL_LIBRARY,
+                "private": s.private,
                 "plugins": plugins,
             });
             if owner {
@@ -1176,7 +1745,11 @@ impl Plugins {
             }
             stores.push(v);
         }
-        Ok(json!({"target": self.target(), "owner": owner, "stores": stores}))
+        Ok(json!({
+            "target": self.target(),
+            "owner": owner,
+            "stores": stores,
+        }))
     }
 }
 
