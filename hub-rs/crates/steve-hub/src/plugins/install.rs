@@ -840,79 +840,107 @@ fn unpack_with_limits(
     Ok(())
 }
 
-/// Installs the archive as `<plugin_dir>/<version>`: downloaded beside it, checked against
-/// `sha256` and optional `expected_size`, unpacked, and swapped into place without deleting any
-/// existing directory before the rename succeeds.
-pub async fn install(http: &HttpPool, args: InstallArgs<'_>) -> Result<PathBuf> {
+/// Validated, SHA-256-verified, unpacked plugin archive waiting on disk to be atomically committed
+/// into `<plugin_dir>/<version>`. Automatically cleans up its staging tree if dropped before or
+/// after committing.
+pub struct StagedInstall {
+    tmp: PathBuf,
+    root: PathBuf,
+}
+
+impl Drop for StagedInstall {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.tmp);
+    }
+}
+
+/// Downloads, verifies (`expected_size` and `sha256`), unpacks, and validates entry executables of
+/// a plugin archive under `staging_parent` without mutating any installed version directory yet.
+pub async fn stage_archive(
+    http: &HttpPool,
+    args: &InstallArgs<'_>,
+    staging_parent: &Path,
+) -> Result<StagedInstall> {
     for rel in std::iter::once(args.entry).chain(args.extra_executables.iter().copied()) {
         if !super::index::entry_ok(rel) {
             bail!("invalid archive entry path {rel:?}")
         }
     }
-    std::fs::create_dir_all(args.plugin_dir)?;
-    let tmp = args
-        .plugin_dir
-        .join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let tmp = staging_parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp)?;
-    let done = async {
-        let archive = tmp.join("archive.tar.gz");
-        let (got, size) = fetch(
-            http,
-            args.address,
-            args.at,
-            args.bearer,
-            args.expected_size,
-            &archive,
-        )
-        .await?;
-        if let Some(expected) = args.expected_size
-            && size != expected
-        {
-            bail!("the archive size ({size}) does not match the index ({expected})")
-        }
-        if !got.eq_ignore_ascii_case(args.sha256) {
-            bail!("the archive is not the one the index names (sha256 {got})")
-        }
-        let root = tmp.join("root");
-        std::fs::create_dir_all(&root)?;
-        let (a, r) = (archive.clone(), root.clone());
-        tokio::task::spawn_blocking(move || unpack(&a, &r)).await??;
-        for (rel, is_primary) in std::iter::once((args.entry, true))
-            .chain(args.extra_executables.iter().map(|e| (*e, false)))
-        {
-            let file_path = root.join(rel);
-            let meta = std::fs::symlink_metadata(&file_path)
-                .with_context(|| format!("the archive has no {rel}"))?;
-            if !meta.is_file() {
-                bail!("{rel} in the archive is not a file")
-            }
-            if is_primary {
-                (args.check)(&file_path)?;
-            }
-            #[cfg(unix)]
-            if args.executable || !is_primary {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o755))?;
-            }
-        }
-        let dest = args.plugin_dir.join(args.version);
-        let backup = tmp.join("prev-dest");
-        let backed_up = match std::fs::rename(&dest, &backup) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e.into()),
-        };
-        if let Err(e) = std::fs::rename(&root, &dest) {
-            if backed_up {
-                let _ = std::fs::rename(&backup, &dest);
-            }
-            return Err(e.into());
-        }
-        Ok(dest)
+    let root = tmp.join("root");
+    let staged = StagedInstall {
+        tmp: tmp.clone(),
+        root: root.clone(),
+    };
+    let archive = tmp.join("archive.tar.gz");
+    let (got, size) = fetch(
+        http,
+        args.address,
+        args.at,
+        args.bearer,
+        args.expected_size,
+        &archive,
+    )
+    .await?;
+    if let Some(expected) = args.expected_size
+        && size != expected
+    {
+        bail!("the archive size ({size}) does not match the index ({expected})")
     }
-    .await;
-    let _ = std::fs::remove_dir_all(&tmp);
-    done
+    if !got.eq_ignore_ascii_case(args.sha256) {
+        bail!("the archive is not the one the index names (sha256 {got})")
+    }
+    std::fs::create_dir_all(&root)?;
+    let (a, r) = (archive, root.clone());
+    tokio::task::spawn_blocking(move || unpack(&a, &r)).await??;
+    for (rel, is_primary) in std::iter::once((args.entry, true))
+        .chain(args.extra_executables.iter().map(|e| (*e, false)))
+    {
+        let file_path = root.join(rel);
+        let meta = std::fs::symlink_metadata(&file_path)
+            .with_context(|| format!("the archive has no {rel}"))?;
+        if !meta.is_file() {
+            bail!("{rel} in the archive is not a file")
+        }
+        if is_primary {
+            (args.check)(&file_path)?;
+        }
+        #[cfg(unix)]
+        if args.executable || !is_primary {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    Ok(staged)
+}
+
+/// Atomically swaps a staged archive from [`stage_archive`] into `<plugin_dir>/<version>`,
+/// restoring any prior directory at that version path if the final rename fails.
+pub fn commit_staged(staged: StagedInstall, plugin_dir: &Path, version: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(plugin_dir)?;
+    let dest = plugin_dir.join(version);
+    let backup = staged.tmp.join("prev-dest");
+    let backed_up = match std::fs::rename(&dest, &backup) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if let Err(e) = std::fs::rename(&staged.root, &dest) {
+        if backed_up {
+            let _ = std::fs::rename(&backup, &dest);
+        }
+        return Err(e.into());
+    }
+    Ok(dest)
+}
+
+/// Installs the archive as `<plugin_dir>/<version>`: downloaded beside it, checked against
+/// `sha256` and optional `expected_size`, unpacked, and swapped into place without deleting any
+/// existing directory before the rename succeeds.
+pub async fn install(http: &HttpPool, args: InstallArgs<'_>) -> Result<PathBuf> {
+    let staged = stage_archive(http, &args, args.plugin_dir).await?;
+    commit_staged(staged, args.plugin_dir, args.version)
 }
 
 #[cfg(test)]

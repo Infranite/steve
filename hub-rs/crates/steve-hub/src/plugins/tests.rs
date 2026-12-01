@@ -4604,3 +4604,693 @@ cat >/dev/null
     }
     p.stop_all().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_restore_excludes_gateway_companion_data_rehydrates_locked_plugins_and_resumes_vault_secrets()
+ {
+    let origin = tempfile::tempdir_in("/tmp").unwrap();
+    let origin_home = origin.path().join("home");
+    std::fs::create_dir_all(&origin_home).unwrap();
+    let store = test_store(&origin_home);
+    let vault = test_vault(&origin_home, &store);
+    vault.init("default", "usr_owner").unwrap();
+
+    // Shared companions and plugins record what they read from their data dirs + Vault secrets.
+    let comp_script = br#"#!/bin/sh
+READY="${STEVE_COMPANION_LISTEN%.sock}.ready"
+trap 'rm -f "$READY"' EXIT TERM INT
+CFG=$(cat "$STEVE_COMPANION_CONFIG")
+TOK=$(cat "$STEVE_COMPANION_TOKEN_FILE")
+PREV=$(cat "$STEVE_COMPANION_DATA/gw.state" 2>/dev/null || echo "empty")
+printf 'prev=%s|cfg=%s|tok=%s' "$PREV" "$CFG" "$TOK" > "$STEVE_COMPANION_DATA/../resume-proof.txt"
+touch "$READY"
+cat >/dev/null
+"#;
+    let plugin_script = br#"#!/bin/sh
+CFG=$(cat "$STEVE_PLUGIN_CONFIG")
+TOK=$(cat "$STEVE_PLUGIN_TOKEN_FILE")
+CTOK=$(cat "$STEVE_PLUGIN_COMPANION_TOKEN_FILE")
+PREV=$(cat "$STEVE_PLUGIN_DATA/cursor.json" 2>/dev/null || echo "empty")
+printf 'prev=%s|cfg=%s|tok=%s|ctok=%s' "$PREV" "$CFG" "$TOK" "$CTOK" > "$STEVE_PLUGIN_DATA/../resume-proof.txt"
+cat >/dev/null
+"#;
+
+    // 1) Opt-in stateful companion (`backup_data: true`): companion `data/` IS preserved across backup/restore.
+    let stateful_comp_spec = json!({
+        "id": "stateful-daemon",
+        "entry": "bin/gateway",
+        "scope": "shared",
+        "health": {"kind": "unix_socket", "socket": "stateful.sock"},
+        "config": [{"key": "gateway_key", "label": "Gateway Key", "secret": true}],
+        "backup_data": true
+    });
+    let stateful_lib = flexible_companion_library(
+        origin.path(),
+        "statefullib",
+        "bridge",
+        &[(
+            "0.1.0",
+            plugin_script,
+            Some((stateful_comp_spec, comp_script)),
+        )],
+    );
+
+    // 2) Upstream sync gateway companion (default `backup_data: false` / omitted): companion `data/`
+    //    MUST NOT be included in unified backups, while `daemon.json` and Vault secrets ARE restored
+    //    so the gateway starts cleanly against a fresh empty `data/` directory.
+    let gateway_comp_spec = json!({
+        "id": "gateway",
+        "entry": "bin/gateway",
+        "scope": "shared",
+        "health": {"kind": "unix_socket", "socket": "gateway.sock"},
+        "config": [{"key": "gateway_key", "label": "Gateway Key", "secret": true}]
+    });
+    let gateway_lib = flexible_companion_library(
+        origin.path(),
+        "gwlib",
+        "im-gw",
+        &[(
+            "0.1.0",
+            plugin_script,
+            Some((gateway_comp_spec, comp_script)),
+        )],
+    );
+
+    let second_lib = library(origin.path(), "0.2.0");
+
+    let p = Plugins::new_with_runner(
+        &origin_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+        marker_probe_runner(None),
+    )
+    .unwrap();
+    let caller = Caller {
+        ws: "default".into(),
+        me: "usr_owner".into(),
+    };
+    p.add_store(&caller, &stateful_lib.to_string_lossy(), None)
+        .await
+        .unwrap();
+    p.add_store(&caller, &gateway_lib.to_string_lossy(), None)
+        .await
+        .unwrap();
+    let second_store = p
+        .add_store(&caller, &second_lib.to_string_lossy(), None)
+        .await
+        .unwrap()
+        .id;
+    p.install(&caller, "statefullib", "bridge", None)
+        .await
+        .unwrap();
+    p.install(&caller, "gwlib", "im-gw", None).await.unwrap();
+    p.install(&caller, &second_store, "echo", None)
+        .await
+        .unwrap();
+
+    p.configure_companion(
+        &caller,
+        "statefullib",
+        "bridge",
+        BTreeMap::from([(
+            "gateway_key".into(),
+            Zeroizing::new("comp-vault-secret-99".into()),
+        )]),
+    )
+    .await
+    .unwrap();
+    p.configure_companion(
+        &caller,
+        "gwlib",
+        "im-gw",
+        BTreeMap::from([(
+            "gateway_key".into(),
+            Zeroizing::new("gw-vault-secret-55".into()),
+        )]),
+    )
+    .await
+    .unwrap();
+
+    // Verify structured `backup_data` propagation from manifest into persisted `daemon.json`.
+    assert!(
+        p.shared_companion_state("statefullib", "bridge")
+            .unwrap()
+            .backup_data
+    );
+    assert!(
+        !p.shared_companion_state("gwlib", "im-gw")
+            .unwrap()
+            .backup_data
+    );
+
+    // Seed companion & plugin private data plus Vault-backed plugin instance and runtime logs.
+    let stateful_data = p.daemon_dir("statefullib", "bridge").join("data");
+    std::fs::write(stateful_data.join("gw.state"), "stateful-cursor=42").unwrap();
+    std::fs::write(
+        p.daemon_dir("statefullib", "bridge").join("companion.log"),
+        "noisy companion log",
+    )
+    .unwrap();
+
+    let gw_data = p.daemon_dir("gwlib", "im-gw").join("data");
+    std::fs::write(gw_data.join("gw.state"), "ephemeral-gateway-cache=999").unwrap();
+    std::fs::write(
+        p.daemon_dir("gwlib", "im-gw").join("companion.log"),
+        "noisy gw log",
+    )
+    .unwrap();
+
+    let inst_item = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:bridge",
+            None,
+            vec![
+                (
+                    VAULT_HUB_TOKEN_KEY.to_string(),
+                    Zeroizing::new("hub-tok-restore-77".to_string()),
+                ),
+                (
+                    "token".to_string(),
+                    Zeroizing::new("plug-vault-secret-88".to_string()),
+                ),
+            ],
+        )
+        .unwrap();
+    let inst = Instance {
+        id: "inst_restored_1".into(),
+        store: "statefullib".into(),
+        plugin: "bridge".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 1,
+        config: BTreeMap::from([("endpoint".into(), "https://gw.example".into())]),
+        secret_item: inst_item,
+        connection: Some("conn_restored_1".into()),
+        created: 1,
+    };
+    let inst_dir = p.instance_dir(&inst.id);
+    std::fs::create_dir_all(inst_dir.join("data")).unwrap();
+    write_json(&inst_dir.join("instance.json"), &inst).unwrap();
+    std::fs::write(inst_dir.join("data/cursor.json"), r#"{"offset":99}"#).unwrap();
+    std::fs::write(inst_dir.join("plugin.log"), "noisy plugin log").unwrap();
+    p.stop_all().await;
+
+    // 1. Stage backup files using the real unified backup staging filter.
+    let backup_stage = tempfile::tempdir_in("/tmp").unwrap();
+    crate::backup::stage_all_for_test(&origin_home, backup_stage.path()).unwrap();
+    assert!(!backup_stage.path().join("plugins/installed").exists());
+    assert!(
+        !backup_stage
+            .path()
+            .join("plugins/instances/inst_restored_1/plugin.log")
+            .exists()
+    );
+    assert!(
+        !backup_stage
+            .path()
+            .join("plugins/daemons/statefullib/bridge/companion.log")
+            .exists()
+    );
+    // Gateway companion config metadata IS backed up, while its `data/` MUST be excluded.
+    assert!(
+        backup_stage
+            .path()
+            .join("plugins/daemons/gwlib/im-gw/daemon.json")
+            .is_file()
+    );
+    assert!(
+        !backup_stage
+            .path()
+            .join("plugins/daemons/gwlib/im-gw/data")
+            .exists(),
+        "gateway companion data/ must be excluded from backup"
+    );
+    // Opt-in stateful companion `data/` IS included.
+    assert!(
+        backup_stage
+            .path()
+            .join("plugins/daemons/statefullib/bridge/data/gw.state")
+            .is_file()
+    );
+    // Secrets must never appear anywhere in the staged plugin backup tree.
+    for secret in [
+        b"comp-vault-secret-99".as_slice(),
+        b"gw-vault-secret-55".as_slice(),
+        b"plug-vault-secret-88".as_slice(),
+    ] {
+        assert!(contains_bytes_under(&backup_stage.path().join("plugins"), secret).is_empty());
+    }
+
+    // 2. Restore into a fresh empty Hub home (reusing the same SQLite Vault DB + key).
+    let restored = tempfile::tempdir_in("/tmp").unwrap();
+    let restored_home = restored.path().join("home");
+    std::fs::create_dir_all(&restored_home).unwrap();
+    fn copy_tree(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let to = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+    copy_tree(
+        &backup_stage.path().join("plugins"),
+        &restored_home.join("plugins"),
+    );
+    assert!(!restored_home.join("plugins/installed").exists());
+
+    // 3. Verify partial manual reinstall preserves the other pending plugins in installed.lock.json.
+    let rp = Plugins::new_with_runner(
+        &restored_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+        marker_probe_runner(None),
+    )
+    .unwrap();
+    rp.install(&caller, &second_store, "echo", Some("0.2.0"))
+        .await
+        .unwrap();
+    let lock_mid = rp.lockfile().unwrap().unwrap();
+    assert!(
+        lock_mid
+            .plugins
+            .iter()
+            .any(|lp| lp.store == "statefullib" && lp.id == "bridge"),
+        "partial reinstall must keep still-pending locked plugins in installed.lock.json"
+    );
+
+    // 4. Verify sha256 mismatch is refused as a permanent failure, then restore with real lockfile.
+    let mut tampered = lock_mid.clone();
+    tampered
+        .plugins
+        .iter_mut()
+        .find(|lp| lp.id == "bridge")
+        .unwrap()
+        .current_sha256 = "0".repeat(64);
+    write_json(&rp.lock_file(), &tampered).unwrap();
+    let bad = rp.restore_from_lockfile().await;
+    assert!(
+        bad.failed
+            .iter()
+            .any(|(_, id, msg)| { id == "bridge" && msg.contains("sha256 mismatch") })
+    );
+    assert!(
+        bad.retryable.iter().all(|(_, id)| id != "bridge"),
+        "sha256 mismatch must be classified permanent, not retryable"
+    );
+    assert!(
+        bad.restored
+            .iter()
+            .any(|(s, id, v)| s == "gwlib" && id == "im-gw" && v == "0.1.0"),
+        "healthy locked gateway plugin restores independently"
+    );
+
+    write_json(&rp.lock_file(), &lock_mid).unwrap();
+    let report = rp.restore_from_lockfile().await;
+    assert_eq!(
+        report.restored,
+        vec![("statefullib".into(), "bridge".into(), "0.1.0".into())]
+    );
+    assert!(report.failed.is_empty());
+
+    // 5. Verify both companions and the plugin instance resumed with expected data & Vault secrets:
+    //    - stateful companion read its restored `data/gw.state` (`stateful-cursor=42`)
+    //    - gateway companion started cleanly with an EMPTY `data/` dir (`prev=empty`) + Vault secret
+    //    - plugin instance read its restored `data/cursor.json` + Vault secrets
+    let stateful_proof = rp
+        .daemon_dir("statefullib", "bridge")
+        .join("resume-proof.txt");
+    let gw_proof = rp.daemon_dir("gwlib", "im-gw").join("resume-proof.txt");
+    let plug_proof = rp.instance_dir("inst_restored_1").join("resume-proof.txt");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if stateful_proof.exists() && gw_proof.exists() && plug_proof.exists() {
+            let s_txt = std::fs::read_to_string(&stateful_proof).unwrap();
+            let g_txt = std::fs::read_to_string(&gw_proof).unwrap();
+            let p_txt = std::fs::read_to_string(&plug_proof).unwrap();
+            if s_txt.contains("stateful-cursor=42")
+                && g_txt.contains("prev=empty")
+                && p_txt.contains(r#"{"offset":99}"#)
+            {
+                assert!(s_txt.contains("comp-vault-secret-99"), "stateful={s_txt}");
+                assert!(g_txt.contains("gw-vault-secret-55"), "gw={g_txt}");
+                assert!(
+                    !g_txt.contains("ephemeral-gateway-cache"),
+                    "gateway cache must never survive backup/restore: {g_txt}"
+                );
+                assert!(p_txt.contains("plug-vault-secret-88"), "plug={p_txt}");
+                assert!(p_txt.contains("hub-tok-restore-77"), "plug={p_txt}");
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "restored companions/plugin did not write resume proof in time"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rp.stop_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lockfile_restore_loop_retries_transient_outage_and_skips_permanent_failure() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let store = test_store(&home);
+    let vault = test_vault(&home, &store);
+    let p = Plugins::new(&home, Some("off".into()), store.clone(), vault.clone()).unwrap();
+    let caller = Caller {
+        ws: "default".into(),
+        me: "usr_owner".into(),
+    };
+
+    let lib_a = library(dir.path(), "0.1.0");
+    let store_a = p
+        .add_store(&caller, &lib_a.to_string_lossy(), None)
+        .await
+        .unwrap()
+        .id;
+    let lib_b = library_with_versions(dir.path(), "lib-b", &[("0.1.0", b"#!/bin/sh\ncat\n")]);
+    let store_b = p
+        .add_store(&caller, &lib_b.to_string_lossy(), None)
+        .await
+        .unwrap()
+        .id;
+
+    // Install echo from store_a, capture lockfile, then remove unpacked binaries to simulate restore.
+    p.install(&caller, &store_a, "echo", None).await.unwrap();
+    let mut lock = p.lockfile().unwrap().unwrap();
+    // Add a permanently failing entry (tampered sha256) for store_b so we prove the loop skips
+    // permanent failures instead of spinning forever.
+    lock.plugins.push(LockedPlugin {
+        store: store_b.clone(),
+        id: "echo".into(),
+        kind: index::KIND_DRIVER.into(),
+        current_version: "0.1.0".into(),
+        current_sha256: "f".repeat(64),
+        previous_version: None,
+        previous_sha256: None,
+        installed: 1,
+    });
+    write_json(&p.lock_file(), &lock).unwrap();
+    std::fs::remove_dir_all(home.join("plugins/installed")).unwrap();
+
+    // Simulate transient startup outage by temporarily moving store_a's artifact directory aside.
+    let lib_a_parked = dir.path().join("lib-a-parked");
+    std::fs::rename(&lib_a, &lib_a_parked).unwrap();
+
+    let cancel = CancellationToken::new();
+    let restore_plugins = p.clone();
+    let restore_cancel = cancel.clone();
+    let handle = tokio::spawn(async move {
+        restore_plugins
+            .run_lock_restore_loop_with(
+                restore_cancel,
+                Duration::from_millis(25),
+                Duration::from_millis(50),
+            )
+            .await;
+    });
+
+    // Wait briefly so the initial startup restore attempt hits the transient outage, then restore
+    // the library directory so the bounded-backoff retry succeeds without restarting Hub.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(p.installed(&store_a, "echo").is_none());
+    std::fs::rename(&lib_a_parked, &lib_a).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("restore loop must recover transient entry and exit once only permanent failure remains")
+        .unwrap();
+
+    let restored = p
+        .installed(&store_a, "echo")
+        .expect("transiently failed plugin must be rehydrated by supervisor retry loop");
+    assert_eq!(restored.current.version.version, "0.1.0");
+    assert!(
+        p.installed(&store_b, "echo").is_none(),
+        "permanently failing sha256-mismatched plugin must stay uninstalled"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reconcile_skips_uninstalled_locked_instances_and_syncs_companion_backup_data_policy() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let steve_home = dir.path().join("steve");
+    std::fs::create_dir_all(&steve_home).unwrap();
+    let store = test_store(dir.path());
+    let modules = test_modules(store.clone());
+    let vault = test_vault(dir.path(), &store);
+    let owner = who();
+    vault.init(&owner.ws, &owner.me).unwrap();
+
+    store
+        .write(|tx| {
+            let party = tx.contacts().insert(
+                &owner.ws,
+                &steve_store::NewParty::new("contact", "Owner", &owner.me),
+            )?;
+            let account = steve_store::Accounts(tx).insert(
+                &owner.ws,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "other".into(),
+                    party_id: party.id,
+                    kind: "personal".into(),
+                    handle: "gw-owner".into(),
+                    handle_display: "gw-owner".into(),
+                    display_name: "GW".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let ts = now() as i64;
+            steve_store::Connections(tx).insert(&steve_store::ConnRow {
+                id: "conn_sync_1".into(),
+                workspace_id: owner.ws.clone(),
+                account_id: account.id,
+                adapter: "ext_ws".into(),
+                auth: "credential".into(),
+                granted_scopes: Vec::new(),
+                caps: Vec::new(),
+                disabled_caps: Vec::new(),
+                credential_item: None,
+                status: "ok".into(),
+                health: steve_store::HealthState::default(),
+                config: json!({}),
+                last_sync: None,
+                created_by: owner.me.clone(),
+                revision: 1,
+                created: ts,
+                updated: ts,
+            })
+        })
+        .unwrap();
+
+    let comp_script = br#"#!/bin/sh
+READY="${STEVE_COMPANION_LISTEN%.sock}.ready"
+trap 'rm -f "$READY"' EXIT TERM INT
+cat "$STEVE_COMPANION_CONFIG" >/dev/null
+cat "$STEVE_COMPANION_TOKEN_FILE" >/dev/null
+touch "$READY"
+cat >/dev/null
+"#;
+    let plug_ready = dir.path().join("plugin.ready");
+    let plug_script = format!(
+        "#!/bin/sh\ntouch \"{}\"\nexec cat >/dev/null\n",
+        plug_ready.display()
+    );
+
+    // v0.2.0 declares explicit `backup_data: true`; v0.1.0 omits `backup_data` (defaults to false).
+    let gw_v1_spec = json!({
+        "id": "gateway",
+        "entry": "bin/gateway",
+        "scope": "per_instance",
+        "health": {"kind": "unix_socket", "socket": "gw.sock"},
+        "config": []
+    });
+    let gw_v2_spec = json!({
+        "id": "gateway",
+        "entry": "bin/gateway",
+        "scope": "per_instance",
+        "health": {"kind": "unix_socket", "socket": "gw.sock"},
+        "config": [],
+        "backup_data": true
+    });
+    let lib = flexible_companion_library(
+        dir.path(),
+        "gwperinst",
+        "bridge",
+        &[
+            (
+                "0.2.0",
+                plug_script.as_bytes(),
+                Some((gw_v2_spec, comp_script)),
+            ),
+            (
+                "0.1.0",
+                plug_script.as_bytes(),
+                Some((gw_v1_spec, comp_script)),
+            ),
+        ],
+    );
+
+    let p = Plugins::new_with_runner(
+        &steve_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+        marker_probe_runner(Some(plug_ready)),
+    )
+    .unwrap();
+    p.add_store(&owner, &lib.to_string_lossy(), None)
+        .await
+        .unwrap();
+
+    let inst_item = vault
+        .create_credential(
+            &owner.ws,
+            &owner.me,
+            "plugin:bridge",
+            None,
+            vec![(
+                VAULT_HUB_TOKEN_KEY.to_string(),
+                Zeroizing::new("sync-hub-tok".into()),
+            )],
+        )
+        .unwrap();
+    let comp_item = vault
+        .create_credential(
+            &owner.ws,
+            &owner.me,
+            "companion:bridge",
+            None,
+            vec![(
+                companion::VAULT_COMPANION_TOKEN_KEY.to_string(),
+                Zeroizing::new("sync-comp-tok".into()),
+            )],
+        )
+        .unwrap();
+    let inst = Instance {
+        id: "inst_uninstalled".into(),
+        store: "gwperinst".into(),
+        plugin: "bridge".into(),
+        ws: owner.ws.clone(),
+        me: owner.me.clone(),
+        port: 1,
+        config: BTreeMap::new(),
+        secret_item: inst_item,
+        connection: Some("conn_sync_1".into()),
+        created: now(),
+    };
+    let inst_dir = p.instance_dir(&inst.id);
+    std::fs::create_dir_all(inst_dir.join("data")).unwrap();
+    write_json(&inst_dir.join("instance.json"), &inst).unwrap();
+
+    // Seed per-instance companion state with stale `backup_data: true` and private gateway cache.
+    let cdir = p.instance_companion_dir(&inst.id);
+    let runner_id = companion::instance_runner_id(&inst.id);
+    let (listen, socket) = companion::allocate_persisted_listen(
+        &steve_home,
+        &runner_id,
+        &index::CompanionHealth::UnixSocket {
+            socket: "gw.sock".into(),
+        },
+    )
+    .unwrap();
+    std::fs::create_dir_all(cdir.join("data")).unwrap();
+    std::fs::write(cdir.join("data/gw.cache"), "refetchable-per-instance-cache").unwrap();
+    write_json(
+        &cdir.join(companion::COMPANION_STATE_FILE),
+        &CompanionState {
+            id: runner_id.clone(),
+            store: "gwperinst".into(),
+            plugin: "bridge".into(),
+            companion: "gateway".into(),
+            scope: CompanionScope::PerInstance,
+            ws: owner.ws.clone(),
+            me: owner.me.clone(),
+            listen,
+            socket,
+            config: BTreeMap::new(),
+            secret_item: Some(comp_item),
+            backup_data: true,
+            created: now(),
+        },
+    )
+    .unwrap();
+
+    // 1. Before package binaries are restored/installed, reconcile MUST NOT spawn the instance.
+    p.reconcile(&modules).await;
+    assert_eq!(
+        p.status(&inst.id),
+        Status::Stopped,
+        "reconcile must not spawn an uninstalled instance awaiting lockfile restore"
+    );
+
+    // 2. Install v0.1.0 (gateway companion with omitted `backup_data` -> false). Reconcile MUST
+    //    sync stale `backup_data: true` -> `false` on disk, and backup staging MUST exclude
+    //    `instances/<id>/companion/data/**` while keeping `daemon.json`.
+    p.install(&owner, "gwperinst", "bridge", Some("0.1.0"))
+        .await
+        .unwrap();
+    p.reconcile(&modules).await;
+    assert!(
+        !p.companion_state(&cdir).unwrap().backup_data,
+        "reconcile must sync stale backup_data=true down to manifest default false"
+    );
+    let stage_v1 = tempfile::tempdir_in("/tmp").unwrap();
+    crate::backup::stage_all_for_test(&steve_home, stage_v1.path()).unwrap();
+    assert!(
+        stage_v1
+            .path()
+            .join("plugins/instances/inst_uninstalled/companion/daemon.json")
+            .is_file()
+    );
+    assert!(
+        !stage_v1
+            .path()
+            .join("plugins/instances/inst_uninstalled/companion/data")
+            .exists(),
+        "per_instance gateway companion data/** must be excluded when backup_data is false"
+    );
+
+    // 3. Upgrade to v0.2.0 (`backup_data: true`), simulate a stale `backup_data: false` on disk,
+    //    and confirm reconcile syncs `false -> true` so companion `data/` is staged again.
+    p.install(&owner, "gwperinst", "bridge", Some("0.2.0"))
+        .await
+        .unwrap();
+    let mut stale = p.companion_state(&cdir).unwrap();
+    stale.backup_data = false;
+    write_json(&cdir.join(companion::COMPANION_STATE_FILE), &stale).unwrap();
+
+    p.reconcile(&modules).await;
+    assert!(
+        p.companion_state(&cdir).unwrap().backup_data,
+        "reconcile must sync stale backup_data=false up to manifest backup_data=true"
+    );
+    let stage_v2 = tempfile::tempdir_in("/tmp").unwrap();
+    crate::backup::stage_all_for_test(&steve_home, stage_v2.path()).unwrap();
+    assert!(
+        stage_v2
+            .path()
+            .join("plugins/instances/inst_uninstalled/companion/data/gw.cache")
+            .is_file()
+    );
+
+    p.stop_all().await;
+}

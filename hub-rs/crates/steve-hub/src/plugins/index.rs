@@ -301,6 +301,10 @@ fn yes() -> bool {
     true
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Risk tier declared for a static capability; drives default opt-in safety rules in the Hub.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -367,6 +371,13 @@ pub struct CompanionSpec {
     /// Settings for the companion daemon; `secret: true` fields are stored in the system Vault.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config: Vec<Field>,
+    /// Whether this companion daemon's private `data/` directory should be included in unified
+    /// backups. Defaults to `false` (fail-closed): upstream sync gateways whose local cache/data
+    /// can be re-fetched from the remote service leave this unset or `false` so only `daemon.json`
+    /// configuration metadata and Vault secrets are backed up; companions with irreplaceable local
+    /// state opt in with `true`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub backup_data: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1218,5 +1229,53 @@ mod tests {
         };
         assert!(empty_plugin.latest_version().is_none());
         assert!(empty_plugin.unsupported(None).is_some());
+    }
+
+    #[test]
+    fn companion_backup_data_defaults_false_and_parses_explicit_flag() {
+        let with_companion = || {
+            let mut v = sample();
+            v["plugins"][0]["versions"][0]["companion"] = serde_json::json!({
+                "id": "gateway",
+                "entry": "bin/gateway",
+                "scope": "shared",
+                "health": {"kind": "unix_socket", "socket": "gw.sock"}
+            });
+            v
+        };
+        let base = with_companion();
+        let idx = parsed(&base).unwrap();
+        assert!(
+            !idx.plugins[0].versions[0]
+                .companion
+                .as_ref()
+                .unwrap()
+                .backup_data,
+            "omitted companion.backup_data must default to false (fail-closed)"
+        );
+
+        let mut explicit_false = with_companion();
+        explicit_false["plugins"][0]["versions"][0]["companion"]["backup_data"] =
+            serde_json::json!(false);
+        let idx = parsed(&explicit_false).unwrap();
+        assert!(
+            !idx.plugins[0].versions[0]
+                .companion
+                .as_ref()
+                .unwrap()
+                .backup_data
+        );
+
+        let mut explicit_true = with_companion();
+        explicit_true["plugins"][0]["versions"][0]["companion"]["backup_data"] =
+            serde_json::json!(true);
+        let idx = parsed(&explicit_true).unwrap();
+        assert!(
+            idx.plugins[0].versions[0]
+                .companion
+                .as_ref()
+                .unwrap()
+                .backup_data
+        );
     }
 }
