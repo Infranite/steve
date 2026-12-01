@@ -66,15 +66,20 @@ class Installer(unittest.TestCase):
         self.data = bundle()
         self.asset = dict(m.select_asset("Darwin", "arm64"), size=len(self.data), sha256=hashlib.sha256(self.data).hexdigest())
         self.calls = []
+        self.sleeps = []
+        sleep_patch = patch.object(m.github_asset.time, "sleep", side_effect=self.sleeps.append)
+        sleep_patch.start()
+        self.addCleanup(sleep_patch.stop)
 
     def runner(self, args, **kwargs):
         self.calls.append((args, kwargs))
         return subprocess.CompletedProcess(args, 0, "cargo-nextest 0.9.151 (6b3f99457 2026-11-02)\nrelease: 0.9.151\n", "")
 
-    def install(self, network=None, runner=None, data=None):
+    def install(self, network=None, runner=None, data=None, cache_dir=None):
         with contextlib.redirect_stdout(io.StringIO()):
             return m.install(self.parent, self.github_path, asset=self.asset,
-                             opener=network or Network([data or self.data]), runner=runner or self.runner, token="test-token")
+                             opener=network or Network([data or self.data]), runner=runner or self.runner,
+                             token="test-token", cache_dir=cache_dir)
 
     def test_fixed_platforms_and_metadata(self):
         mac = m.select_asset("Darwin", "arm64")
@@ -220,6 +225,17 @@ class Installer(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(m.main([]), 1)
         self.assertEqual(list(self.parent.iterdir()), [])
+
+    def test_verified_cache_avoids_second_network_download(self):
+        cache_dir = self.root / "nextest-cache"
+        first_net = Network([self.data])
+        first_target = self.install(network=first_net, cache_dir=cache_dir)
+        self.assertEqual(len(first_net.requests), 1)
+        self.assertTrue((first_target / "cargo-nextest").is_file())
+        second_net = Network([])
+        second_target = self.install(network=second_net, cache_dir=cache_dir)
+        self.assertEqual(second_net.requests, [])
+        self.assertEqual((second_target / "cargo-nextest").read_bytes(), b"test executable")
 
 
 if __name__ == "__main__":

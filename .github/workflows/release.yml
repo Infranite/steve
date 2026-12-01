@@ -3,7 +3,8 @@ name: Release
 # release notes on a main commit whose CI workflow (ci.yml) passed. A build here that fails on something
 # passing (a runner hiccup) is run again on the same tag with `gh run rerun <run id> --failed`: nothing is
 # published before every target built, so the version is not lost.
-# The build uses no cache: a cache saved on a tag can be read only by that tag, never by the next one.
+# Cargo builds use no cache: a cache saved on a tag can be read only by that tag, never by the next one.
+# Pinned upstream tools (restic) still restore the read-only cache saved by main and re-verify SHA-256.
 # Every job has a time limit of two to several times its longest run; one stopped there is rerun the same way.
 on:
   push:
@@ -64,9 +65,17 @@ jobs:
         run: STEVE_RELEASE_VERSION="${GITHUB_REF_NAME#v}" STEVE_RELEASE_COMMIT="$GITHUB_SHA" cargo build --locked --release --manifest-path hub-rs/Cargo.toml -p steve-install -p steve-hub -p steve-node-cli -p steve-keyhelper
       - name: Verify actual release binary identity and health
         run: python3 ops/test-release-identity.py hub-rs/target/release/steve-hub --version "${GITHUB_REF_NAME#v}" --commit "$GITHUB_SHA" --target "${{ matrix.target }}"
+      - name: Restore cached restic archives
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: restic-cache
+        with:
+          path: ~/.cache/steve-ci-tools/restic
+          key: ci-tool-restic-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/package-release.py', 'scripts/github_asset.py') }}
       - name: Stage the pinned backup engine
         env:
           TARGET: ${{ matrix.target }}
+          GITHUB_TOKEN: ${{ github.token }}
+          STEVE_CI_TOOL_CACHE: ~/.cache/steve-ci-tools/restic
         run: python3 scripts/package-release.py restic --target "$TARGET" --out hub-rs/target/release
       - name: Preserve executable modes for packaging
         run: tar -cf release-binaries.tar -C hub-rs/target/release steve steve-hub steve-node steve-keyhelper restic restic.LICENSE

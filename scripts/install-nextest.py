@@ -6,24 +6,23 @@ on each attempt to avoid a failed cached redirect; it never changes the artifact
 --directory selects the temporary parent, not an existing tool installation.
 """
 import argparse
-import hashlib
 import http.client
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
-import ssl
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import github_asset
 
 VERSION = "0.9.151"
 REPOSITORY = "nextest-rs/nextest"
@@ -38,14 +37,14 @@ ASSETS = {
         "sha256": "1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4",
     },
 }
-CHUNK = 64 * 1024
+CHUNK = github_asset.CHUNK_BYTES
 MAX_BINARY = 128 * 1024 * 1024
-SOCKET_TIMEOUT = 20
-DOWNLOAD_SECONDS = 90
+SOCKET_TIMEOUT = github_asset.SOCKET_TIMEOUT_SECONDS
+DOWNLOAD_SECONDS = github_asset.DOWNLOAD_TIMEOUT_SECONDS
 
-
-class Refused(Exception):
-    pass
+Refused = github_asset.DownloadError
+github_url = github_asset.validate_github_url
+GitHubRedirect = github_asset.GitHubRedirect
 
 
 def select_asset(system=None, machine=None):
@@ -59,93 +58,25 @@ def select_asset(system=None, machine=None):
     return dict(ASSETS[target], target=target, name=f"cargo-nextest-{VERSION}-{target}.tar.gz")
 
 
-def github_url(value):
-    url = urllib.parse.urlsplit(value)
-    try:
-        valid_port = url.port in (None, 443)
-    except ValueError:
-        valid_port = False
-    if (url.scheme != "https" or url.username or url.password or url.fragment or not valid_port
-            or any(c.isspace() or ord(c) < 32 for c in value)
-            or not (url.hostname in ("api.github.com", "github.com")
-                    or (url.hostname or "").endswith(".githubusercontent.com"))):
-        raise Refused("download redirected outside the permitted GitHub HTTPS hosts")
-    return url.hostname
-
-
-class GitHubRedirect(urllib.request.HTTPRedirectHandler):
-    max_redirections = 5
-    max_repeats = 2
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        host = github_url(newurl)
-        result = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if result is not None and host != "api.github.com":
-            # urllib copies ordinary request headers on redirects, including Authorization.
-            for group in (result.headers, result.unredirected_hdrs):
-                for name in list(group):
-                    if name.lower() == "authorization":
-                        del group[name]
-        return result
-
-
-def download(asset, destination, opener=None, token=None, nonce=None, now=None):
-    opener = opener or urllib.request.build_opener(
-        GitHubRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
-    nonce = nonce or (lambda: uuid.uuid4().hex)
-    now = now or time.monotonic
+def download(asset, destination, opener=None, token=None, nonce=None, now=None, *, cache_dir=None, sleep=None):
     base = f"https://github.com/{REPOSITORY}/releases/download/cargo-nextest-{VERSION}/{asset['name']}"
-    errors = []
-    # One API route, then two fresh public requests. Never retry the known failed bare URL.
-    for route in ("API", "public-1", "public-2"):
-        headers = {"Accept": "application/octet-stream", "User-Agent": "Steve-CI-nextest/1"}
-        if route == "API":
-            url = f"https://api.github.com/repos/{REPOSITORY}/releases/assets/{asset['id']}"
-            if token:
-                headers["Authorization"] = "Bearer " + token
-        else:
-            url = base + "?steve_ci=" + urllib.parse.quote(nonce(), safe="")
-        github_url(url)
-        total, sha = 0, hashlib.sha256()
-        deadline = now() + DOWNLOAD_SECONDS
-        try:
-            request = urllib.request.Request(url, headers=headers)
-            with opener.open(request, timeout=SOCKET_TIMEOUT) as response:
-                github_url(response.geturl())
-                if response.status != 200:
-                    raise Refused("unexpected HTTP response status")
-                length = response.headers.get("Content-Length")
-                if length is not None and (not length.isdigit() or int(length) != asset["size"]):
-                    raise Refused("Content-Length differs from the pinned asset size")
-                if response.headers.get("Content-Encoding", "identity") != "identity":
-                    raise Refused("unexpected HTTP content encoding")
-                with destination.open("wb") as output:
-                    while True:
-                        if now() > deadline:
-                            raise Refused("download exceeded its time limit")
-                        # read1 returns after a buffered/socket read, so slow streaming cannot
-                        # indefinitely hide the overall deadline inside a full-block read.
-                        block = response.read1(CHUNK)
-                        if not block:
-                            break
-                        total += len(block)
-                        if total > asset["size"]:
-                            raise Refused("download exceeds the pinned asset size")
-                        sha.update(block)
-                        output.write(block)
-            if total != asset["size"] or sha.hexdigest() != asset["sha256"]:
-                raise Refused("download size or SHA256 differs from the pinned asset")
-            return route
-        except urllib.error.HTTPError as error:
-            reason = f"HTTP {error.code}"
-        except Refused as error:
-            reason = str(error)
-        except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
-            reason = "network/TLS or download I/O failed"
-        # Never print an exception's URL: redirects can contain signed query credentials.
-        destination.unlink(missing_ok=True)
-        errors.append(route + ": " + reason)
-    raise Refused("official nextest download failed (" + "; ".join(errors) + ")")
+    return github_asset.download_to_path(
+        base,
+        destination,
+        sha256=asset["sha256"],
+        size=asset["size"],
+        asset_id=asset["id"],
+        token=token,
+        cache_dir=cache_dir,
+        opener=opener,
+        nonce=nonce,
+        now=now,
+        sleep=sleep,
+        user_agent="Steve-CI-nextest/1",
+        label="official nextest",
+        socket_timeout=SOCKET_TIMEOUT,
+        download_timeout=DOWNLOAD_SECONDS,
+    )
 
 
 def extract_binary(archive, destination):
@@ -185,7 +116,7 @@ def verify_version(binary, runner=None):
         raise Refused("downloaded binary did not report exactly cargo-nextest " + VERSION)
 
 
-def install(directory, github_path, *, asset=None, opener=None, runner=None, token=None):
+def install(directory, github_path, *, asset=None, opener=None, runner=None, token=None, cache_dir=None, sleep=None):
     directory, github_path = Path(directory).expanduser().resolve(), Path(github_path).expanduser().absolute()
     if any(c in str(directory) + str(github_path) for c in "\r\n\0"):
         raise Refused("installation and GITHUB_PATH paths cannot contain line breaks or NUL")
@@ -197,7 +128,7 @@ def install(directory, github_path, *, asset=None, opener=None, runner=None, tok
     target = Path(tempfile.mkdtemp(prefix=f"steve-nextest-{VERSION}-", dir=directory))
     try:
         archive = target / "download.tar.gz"
-        route = download(asset, archive, opener=opener, token=token)
+        route = download(asset, archive, opener=opener, token=token, cache_dir=cache_dir, sleep=sleep)
         binary = target / "cargo-nextest"
         extract_binary(archive, binary)
         verify_version(binary, runner=runner)
@@ -218,11 +149,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", default=os.environ.get("RUNNER_TEMP"), help="existing temporary parent (default: RUNNER_TEMP)")
     parser.add_argument("--github-path", default=os.environ.get("GITHUB_PATH"), help="GitHub PATH command file (required outside Actions)")
+    parser.add_argument("--cache-dir", default=os.environ.get(github_asset.ENV_TOOL_CACHE_DIR), help="optional verified archive cache directory (default: STEVE_CI_TOOL_CACHE)")
     args = parser.parse_args(argv)
     try:
         if not args.directory or not args.github_path:
             raise Refused("set RUNNER_TEMP and GITHUB_PATH, or pass --directory and --github-path")
-        install(args.directory, args.github_path, token=os.environ.get("GITHUB_TOKEN"))
+        install(
+            args.directory,
+            args.github_path,
+            token=os.environ.get(github_asset.ENV_GITHUB_TOKEN),
+            cache_dir=args.cache_dir,
+        )
         return 0
     except (Refused, OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
         # Unexpected library errors may include URLs/output; expose only our own safe messages.
