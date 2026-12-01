@@ -505,21 +505,7 @@ pub fn nodes_list(
                 list.push((n.id, n.name));
             }
             let tags = steve_store::nodes::all_tags(r)?;
-            let raw_projects = steve_store::projects::active_projects_by_node(r, ws)?;
-            let mut projects = std::collections::BTreeMap::new();
-            for (node_id, items) in raw_projects {
-                let mut eligible = Vec::new();
-                for (pid, pname) in items {
-                    if crate::wire::bot_dispatch::can_execute_project_binding(
-                        r, ws, &pid, false, ws, &node_id,
-                    )? {
-                        eligible.push((pid, pname));
-                    }
-                }
-                if !eligible.is_empty() {
-                    projects.insert(node_id, eligible);
-                }
-            }
+            let projects = steve_store::projects::active_projects_by_node(r, ws)?;
             Ok::<_, steve_store::StoreError>((list, tags, projects))
         })
         .map_err(|e| e.to_string())?;
@@ -603,6 +589,38 @@ pub fn nodes_list(
                     vec![],
                 ),
             };
+            let bound_projects = projects_by_node
+                .get(&id)
+                .map(|items| {
+                    let check_caps = facts.is_some();
+                    store
+                        .read::<_, steve_store::StoreError>(|r| {
+                            let mut out = Vec::with_capacity(items.len());
+                            for (pid, pname) in items {
+                                let remote_url = steve_store::projects::project(r, ws, pid)?
+                                    .and_then(|p| p.remote_url);
+                                if crate::wire::bot_dispatch::can_execute_project_binding(
+                                    r,
+                                    ws,
+                                    pid,
+                                    false,
+                                    ws,
+                                    remote_url.as_deref(),
+                                    &id,
+                                    cached_caps.as_ref(),
+                                    check_caps,
+                                )? {
+                                    out.push(NamedRef {
+                                        id: pid.clone(),
+                                        name: pname.clone(),
+                                    });
+                                }
+                            }
+                            Ok(out)
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
             let capacity = if online {
                 cached_caps.map(|c| NodeCapacityInfo {
                     sessions: c.capacity.sessions,
@@ -614,15 +632,7 @@ pub fn nodes_list(
             };
             NodeInfo {
                 tags: tags_by_node.get(&id).cloned().unwrap_or_default(),
-                bound_projects: projects_by_node
-                    .get(&id)
-                    .into_iter()
-                    .flatten()
-                    .map(|(pid, pname)| NamedRef {
-                        id: pid.clone(),
-                        name: pname.clone(),
-                    })
-                    .collect(),
+                bound_projects,
                 id,
                 name,
                 online,

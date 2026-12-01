@@ -369,6 +369,14 @@ impl ExecutionControl for RemoteNode {
 #[async_trait]
 impl WorkspaceExecutor for RemoteNode {
     async fn prepare_workspace(&self, c: Command<Prepare>) -> ApiResult<Receipt> {
+        if matches!(c.body.kind, PrepareKind::RemoteGit { .. })
+            && !self
+                .ensure_capabilities()
+                .await?
+                .supports_remote_git_workspace()
+        {
+            return Err(self.capability_unavailable("workspace.prepare(remote_git)"));
+        }
         self.cmd(WORKSPACE_PREPARE, &c, false).await
     }
     async fn workspace(&self, w: WorkspaceRef) -> ApiResult<WorkspaceView> {

@@ -12,23 +12,28 @@ pub struct Directory {
 }
 
 pub fn project(r: &mut impl Read, id: &str) -> Result<Option<Directory>> {
-    let Some((device, path, archived)) = r.one(
+    let Some(mut dir) = r.one(
         Query::select()
             .columns(["device_id", "path", "archived"])
             .from("projects")
             .and_where(Expr::col("id").eq(id)),
         |row| {
-            Ok((
-                row.get::<String>(0)?,
-                row.get::<String>(1)?,
-                row.get::<bool>(2)?,
-            ))
+            Ok(Directory {
+                device: row.get(0)?,
+                path: row.get(1)?,
+                archived: row.get(2)?,
+            })
         },
     )?
     else {
         return Ok(None);
     };
-    if let Some((node_id, bind_path)) = r.one(
+    if dir.archived {
+        return Ok(Some(dir));
+    }
+    // Prefer an active `directory` binding (`local` first, then remote) so projects bound across
+    // Nodes or migrated away from legacy `projects.device_id` route to their live directory.
+    let bound: Option<(String, String)> = r.one(
         Query::select()
             .columns(["node_id", "path"])
             .from("project_node_bindings")
@@ -40,24 +45,17 @@ pub fn project(r: &mut impl Read, id: &str) -> Result<Option<Directory>> {
             .order_by_expr(Expr::col("node_id").eq("local"), Order::Desc)
             .order_by("node_id", Order::Asc)
             .limit(1),
-        |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
-    )? {
-        let resolved_device = if node_id == "local" {
-            "hub".to_owned()
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if let Some((node_id, path)) = bound {
+        dir.device = if node_id == "local" {
+            "hub".to_string()
         } else {
             node_id
         };
-        return Ok(Some(Directory {
-            device: resolved_device,
-            path: bind_path,
-            archived,
-        }));
+        dir.path = path;
     }
-    Ok(Some(Directory {
-        device,
-        path,
-        archived,
-    }))
+    Ok(Some(dir))
 }
 
 fn archived_project() -> Expr {
@@ -192,9 +190,21 @@ pub fn roots(r: &mut impl Read) -> Result<(Vec<String>, Vec<String>)> {
           WHERE p.archived=0 AND b.node_id='local' AND b.status='active' AND b.mode='directory'
             AND b.path IS NOT NULL AND b.path <> ''
          UNION SELECT s.cwd FROM sessions s LEFT JOIN items i ON i.id=s.item_id LEFT JOIN projects p ON p.id=i.project_id
-          WHERE s.status<>'ended' AND s.readonly=0 AND s.source='Steve' AND s.device_id='hub' AND (p.id IS NULL OR p.archived=0)
+          WHERE s.status<>'ended' AND s.readonly=0 AND s.source='Steve' AND s.device_id='hub'
+            AND s.cwd <> ''
+            AND NOT EXISTS (
+              SELECT 1 FROM runtime_sessions rs WHERE rs.session_id=s.id AND rs.node_id<>'local'
+            )
+            AND (p.id IS NULL OR (p.archived=0 AND EXISTS (
+              SELECT 1 FROM project_node_bindings b
+              WHERE b.project_id=p.id AND b.node_id='local' AND b.status='active' AND b.mode='directory'
+            )))
          UNION SELECT i.cwd FROM items i LEFT JOIN projects p ON p.id=i.project_id
-          WHERE i.cwd IS NOT NULL AND (p.id IS NULL OR p.archived=0)",
+          WHERE i.cwd IS NOT NULL AND i.cwd <> ''
+            AND (p.id IS NULL OR (p.archived=0 AND EXISTS (
+              SELECT 1 FROM project_node_bindings b
+              WHERE b.project_id=p.id AND b.node_id='local' AND b.status='active' AND b.mode='directory'
+            )))",
         &Values(vec![]),
         &mut |row| { rw.push(row.get(0)?); Ok(()) },
     )?;

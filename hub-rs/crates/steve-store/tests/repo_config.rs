@@ -1553,3 +1553,204 @@ fn project_node_binding_due_checks_and_decision_tiers() {
         assert_eq!(v.tier, steve_types::DecisionTier::Decide);
     }
 }
+
+#[test]
+fn remote_project_paths_never_leak_into_hub_local_roots() {
+    let t = fresh();
+    let s = &t.store;
+
+    let local_proj = s
+        .projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "LocalApp".into(),
+                path: "/srv/local/app".into(),
+                kind: "git".into(),
+                device_id: "hub".into(),
+                worktree: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let remote_proj = s
+        .projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "RemoteApp".into(),
+                path: "/srv/remote/app".into(),
+                kind: "git".into(),
+                device_id: "nod_mbp".into(),
+                worktree: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let remote_shared = s
+        .projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "RemoteShared".into(),
+                path: "/srv/remote/other".into(),
+                kind: "git".into(),
+                device_id: "nod_mbp".into(),
+                worktree: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let portable_proj = s
+        .projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "PortableApp".into(),
+                path: String::new(),
+                kind: "git".into(),
+                device_id: String::new(),
+                worktree: true,
+                remote_url: Some("https://github.com/org/portable.git".into()),
+                default_branch: Some("main".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Seed bindings, a remote-project item with a stale cwd, and a remote runtime_session.
+    s.write::<_, steve_store::StoreError>(|w| {
+        steve_store::projects::upsert_binding(
+            w,
+            &steve_store::projects::UpsertProjectNodeBinding {
+                project_id: &remote_shared.id,
+                workspace_id: WS,
+                node_id: "nod_mbp",
+                status: steve_types::ProjectNodeBindingStatus::Active,
+                mode: steve_types::ProjectNodeBindingMode::Directory,
+                path: Some("/srv/remote/app"),
+                access_status: steve_types::ProjectNodeAccessStatus::Verified,
+                access_reason: None,
+                access_detail: None,
+                verified_at: Some(100),
+                next_check_at: Some(10_000),
+                proposed_by: None,
+                proposed_reason: None,
+                decision_id: None,
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    s.fixture_write(|c| {
+        c.execute(
+            "INSERT INTO items (id, workspace_id, no, title, phase, project_id, cwd, created, updated)
+             VALUES ('itm_rem', ?1, 90, 'Remote item', 'active', ?2, '/srv/remote/stale', 1, 1)",
+            rusqlite::params![WS, remote_proj.id],
+        )?;
+        c.execute(
+            "INSERT INTO sessions (id, workspace_id, item_id, harness, status, readonly, source, device_id, cwd, created, updated)
+             VALUES ('ses_rem', ?1, 'itm_rem', 'claude-code', 'active', 0, 'Steve', 'hub', '/srv/remote/sess', 1, 1)",
+            rusqlite::params![WS],
+        )?;
+        c.execute(
+            "INSERT INTO runtime_sessions (session_id, node_id, workspace_ref, node_session_id, config_revision, phase, updated)
+             VALUES ('ses_rem', 'nod_mbp', '{\"node\":\"nod_mbp\",\"id\":\"w_1\"}', 'ns_1', 'r1', 'ready', 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 1) Hub local roots MUST contain only `/srv/local/app` and NONE of the remote paths (#744-B6).
+    let (rw, _ro) = s
+        .read(|r| steve_store::node_sessions::placements::roots(r))
+        .unwrap();
+    assert!(rw.contains(&"/srv/local/app".to_string()), "rw={rw:?}");
+    for leaked in [
+        "/srv/remote/app",
+        "/srv/remote/other",
+        "/srv/remote/stale",
+        "/srv/remote/sess",
+    ] {
+        assert!(
+            !rw.contains(&leaked.to_string()),
+            "remote path {leaked} leaked into Hub local roots: {rw:?}"
+        );
+    }
+
+    // 2) active_local_directory_path returns Some ONLY for active local directory projects.
+    let (lp, rp, pp) = s
+        .read(|r| {
+            Ok::<_, steve_store::StoreError>((
+                steve_store::projects::active_local_directory_path(r, &local_proj.id)?,
+                steve_store::projects::active_local_directory_path(r, &remote_proj.id)?,
+                steve_store::projects::active_local_directory_path(r, &portable_proj.id)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(lp.as_deref(), Some("/srv/local/app"));
+    assert_eq!(rp, None);
+    assert_eq!(pp, None);
+
+    // 3) Shared remote directory detection prevents revoking a root still used by another active project.
+    let shared_before = s
+        .read(|r| {
+            steve_store::projects::other_active_projects_using_dir(
+                r,
+                "nod_mbp",
+                "/srv/remote/app",
+                &remote_proj.id,
+            )
+        })
+        .unwrap();
+    assert!(shared_before);
+
+    s.projects()
+        .patch(
+            &remote_shared.id,
+            &ProjectPatch {
+                archived: Some(true),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+    let shared_after = s
+        .read(|r| {
+            steve_store::projects::other_active_projects_using_dir(
+                r,
+                "nod_mbp",
+                "/srv/remote/app",
+                &remote_proj.id,
+            )
+        })
+        .unwrap();
+    assert!(!shared_after);
+
+    // 4) by_active_remote finds active portable project and ignores archived ones.
+    let found = s
+        .projects()
+        .by_active_remote(WS, "https://github.com/org/portable.git")
+        .unwrap();
+    assert_eq!(
+        found.as_ref().map(|p| p.id.as_str()),
+        Some(portable_proj.id.as_str())
+    );
+    s.projects()
+        .patch(
+            &portable_proj.id,
+            &ProjectPatch {
+                archived: Some(true),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+    let after_archive = s
+        .projects()
+        .by_active_remote(WS, "https://github.com/org/portable.git")
+        .unwrap();
+    assert!(after_archive.is_none());
+}

@@ -66,9 +66,18 @@ fn workspace_id(resource: &str) -> String {
     derived_id("w", resource)
 }
 
+/// Whether `kind` creates a Node-managed isolated checkout (git worktree or mirror-backed remote-git
+/// clone) that is tracked, re-prepared after tidy, and tidied on close.
+fn is_managed_checkout(kind: &PrepareKind) -> bool {
+    matches!(
+        kind,
+        PrepareKind::Worktree { .. } | PrepareKind::RemoteGit { .. }
+    )
+}
+
 impl NodeRuntime {
-    /// `session` is bound to this Node and works in a worktree the Node makes (and makes again
-    /// after a tidy).
+    /// `session` is bound to this Node and works in a Node-managed checkout (worktree or remote-git
+    /// clone) that the Node makes and re-prepares after a tidy.
     pub fn makes_workspace(&self, session: &str) -> Result<bool, StoreError> {
         let node = self.node_id.as_str();
         self.store.read(|r| {
@@ -76,13 +85,13 @@ impl NodeRuntime {
                 return Ok(false);
             };
             Ok(worktree::last_prepare(r, node, &resource)?
-                .is_some_and(|p| matches!(p.body.kind, PrepareKind::Worktree { .. })))
+                .is_some_and(|p| is_managed_checkout(&p.body.kind)))
         })
     }
 
-    /// True when `session`'s worktree is created by this Node and does not currently exist on disk
-    /// because its initial prepare has not succeeded yet or it was tidied and will be prepared
-    /// again on the next flush.
+    /// True when `session`'s managed checkout is created by this Node and does not currently exist
+    /// on disk because its initial prepare has not succeeded yet or it was tidied and will be
+    /// prepared again on the next flush.
     pub fn pending_workspace_prepare(&self, session: &str) -> Result<bool, StoreError> {
         let node = self.node_id.as_str();
         self.store.read(|r| {
@@ -92,7 +101,7 @@ impl NodeRuntime {
             let Some(last) = worktree::last_prepare(r, node, &resource)? else {
                 return Ok(false);
             };
-            if !matches!(last.body.kind, PrepareKind::Worktree { .. }) {
+            if !is_managed_checkout(&last.body.kind) {
                 return Ok(false);
             }
             if last.state != "finished" || !last.success {
@@ -105,7 +114,7 @@ impl NodeRuntime {
         })
     }
 
-    /// Before `session` opens again: when the worktree it works in is one this Node makes, and
+    /// Before `session` opens again: when its managed checkout is one this Node makes, and
     /// it was tidied since it was made, or its last prepare failed or was refused, a new prepare of
     /// the same spec (the open waits for it). Its operation, or `None`: nothing to prepare.
     pub(super) fn prepare_again_in(
@@ -122,7 +131,7 @@ impl NodeRuntime {
             let Some(last) = worktree::last_prepare(r, node, &resource)? else {
                 return Ok(None);
             };
-            if !matches!(last.body.kind, PrepareKind::Worktree { .. }) {
+            if !is_managed_checkout(&last.body.kind) {
                 return Ok(None);
             }
             let again = match last.state.as_str() {
@@ -189,9 +198,11 @@ impl NodeRuntime {
                 let Some(last) = worktree::last_prepare(r, node, &resource)? else {
                     return Ok(None);
                 };
-                let (true, Some(view), PrepareKind::Worktree { .. }) =
-                    (last.success, last.view, &last.body.kind)
-                else {
+                let (true, Some(view), true) = (
+                    last.success,
+                    last.view,
+                    is_managed_checkout(&last.body.kind),
+                ) else {
                     return Ok(None);
                 };
                 let prior = worktree::tidy_since(r, node, &workspace_id(&resource), last.rowid)?;

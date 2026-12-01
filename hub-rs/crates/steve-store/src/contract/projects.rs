@@ -82,6 +82,55 @@ pub struct UpsertProjectNodeBinding<'a> {
     pub decision_id: Option<&'a str>,
 }
 
+/// Active `local` `directory` binding path for `project_id`, when bound to the Hub's local Node.
+pub fn active_local_directory_path(c: &mut impl Read, project_id: &str) -> Result<Option<String>> {
+    c.one(
+        Query::select()
+            .column("path")
+            .from("project_node_bindings")
+            .and_where(Expr::col("project_id").eq(project_id))
+            .and_where(Expr::col("node_id").eq("local"))
+            .and_where(Expr::col("status").eq(ProjectNodeBindingStatus::Active.as_str()))
+            .and_where(Expr::col("mode").eq(ProjectNodeBindingMode::Directory.as_str()))
+            .and_where(Expr::col("path").is_not_null())
+            .and_where(Expr::col("path").ne("")),
+        |r| r.get(0),
+    )
+}
+
+/// True when any other non-archived project has an `active` or `invalid` `directory` binding on
+/// `node_id` pointing at `path` (used to avoid prematurely revoking a shared remote root).
+pub fn other_active_projects_using_dir(
+    c: &mut impl Read,
+    node_id: &str,
+    path: &str,
+    exclude_project_id: &str,
+) -> Result<bool> {
+    Ok(c.one(
+        Query::select()
+            .column(("b", "project_id"))
+            .from_as("project_node_bindings", "b")
+            .join_as(
+                JoinType::InnerJoin,
+                "projects",
+                "p",
+                Expr::col(("p", "id")).eq(Expr::col(("b", "project_id"))),
+            )
+            .and_where(Expr::col(("p", "archived")).eq(0_i64))
+            .and_where(Expr::col(("b", "node_id")).eq(node_id))
+            .and_where(Expr::col(("b", "mode")).eq(ProjectNodeBindingMode::Directory.as_str()))
+            .and_where(Expr::col(("b", "status")).is_in([
+                ProjectNodeBindingStatus::Active.as_str(),
+                ProjectNodeBindingStatus::Invalid.as_str(),
+            ]))
+            .and_where(Expr::col(("b", "path")).eq(path))
+            .and_where(Expr::col(("b", "project_id")).ne(exclude_project_id))
+            .limit(1),
+        |_| Ok(()),
+    )?
+    .is_some())
+}
+
 /// All Node bindings for a workspace project, ordered with `"local"` first then by `node_id`.
 pub fn bindings(c: &mut impl Read, ws: &str, project_id: &str) -> Result<Vec<ProjectNodeBinding>> {
     c.all(
