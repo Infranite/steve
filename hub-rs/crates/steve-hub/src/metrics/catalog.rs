@@ -24,6 +24,11 @@ pub(super) const LONG: &[&str] = &[
 ];
 /// Histograms of token counts across a turn's context window.
 pub(super) const TOKENS: &[&str] = &["steve_turn_context_peak_tokens"];
+/// Histograms of wire payload sizes in bytes up to `MAX_FRAME`.
+pub(super) const BYTES: &[&str] = &[
+    "steve_node_snapshot_page_bytes",
+    "steve_node_snapshot_served_page_bytes",
+];
 
 pub(super) fn describe() {
     // Session permissions: applied-level gauge, post-commit turn/request counts, and full-access confirmations.
@@ -776,6 +781,31 @@ pub(super) fn describe() {
         "steve_node_git_wire_truncations_total",
         Count,
         "Git facts responses trimmed by a Node to fit within MAX_FRAME before wire serialization."
+    );
+    describe_counter!(
+        "steve_node_snapshot_pages_total",
+        Count,
+        "Snapshot pages received by the Hub during reconciliation or catch-up. Labels: node."
+    );
+    describe_counter!(
+        "steve_node_snapshot_limit_halvings_total",
+        Count,
+        "Times the Hub halved a snapshot page limit after a non-retryable Code::Exhausted response. Labels: node."
+    );
+    describe_histogram!(
+        "steve_node_snapshot_page_bytes",
+        Bytes,
+        "Serialized JSON size in bytes of each snapshot page received by the Hub. Labels: node."
+    );
+    describe_counter!(
+        "steve_node_snapshot_served_pages_total",
+        Count,
+        "Snapshot pages served by a Node."
+    );
+    describe_histogram!(
+        "steve_node_snapshot_served_page_bytes",
+        Bytes,
+        "Serialized JSON size in bytes of each snapshot page served by a Node."
     );
     describe_gauge!(
         "steve_node_confined",

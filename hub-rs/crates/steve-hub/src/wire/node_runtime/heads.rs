@@ -22,12 +22,59 @@
 //! [`catch_up_streams`] is the one place for it: the coordinator's reconcile and the link's
 //! catch-up (a Node with no coordinator running) both call it.
 
+use std::io::Write;
+
 use super::*;
 use steve_store::{Fault, FaultNote};
 
 /// One replay page: what one message over a remote Node's link carries (a 1 MiB page would not
 /// fit in its frame).
 const REPLAY_BYTES: u32 = steve_node_wire::envelope::BULK_CAP as u32;
+
+/// Initial item count per snapshot page request shared by Hub reconciliation and link catch-up.
+/// Byte-budgeted Nodes cap each page to fit `MAX_FRAME` regardless; older Nodes without byte
+/// budgeting trigger adaptive halving on [`Code::Exhausted`].
+pub const SNAPSHOT_PAGE_LIMIT_DEFAULT: u32 = 200;
+
+/// Minimum item count per snapshot page request when halving after a frame-oversize
+/// ([`Code::Exhausted`]) response: one item is the smallest page that can advance a cursor.
+pub const SNAPSHOT_PAGE_LIMIT_MIN: u32 = 1;
+
+/// Divisor applied to the requested page limit whenever a snapshot page fails with
+/// [`Code::Exhausted`], converging from [`SNAPSHOT_PAGE_LIMIT_DEFAULT`] to a frame-fitting page
+/// size in O(log limit) attempts.
+pub const SNAPSHOT_PAGE_LIMIT_HALVING_DIVISOR: u32 = 2;
+
+/// Maximum full snapshot restarts allowed when a snapshot expires ([`Code::Stale`]) mid-read.
+const SNAPSHOT_STALE_MAX_RESTARTS: usize = 3;
+
+struct ByteCounter(usize);
+
+impl Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encoded_json_len<T: serde::Serialize>(value: &T) -> ApiResult<usize> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)
+        .map_err(|e| Error::new(Code::Internal, e.to_string()))?;
+    Ok(counter.0)
+}
+
+fn halve_snapshot_limit(current: u32) -> Option<u32> {
+    if current <= SNAPSHOT_PAGE_LIMIT_MIN {
+        return None;
+    }
+    let next = (current / SNAPSHOT_PAGE_LIMIT_HALVING_DIVISOR).max(SNAPSHOT_PAGE_LIMIT_MIN);
+    (next < current).then_some(next)
+}
 
 /// The Node's ledger and stream heads, as of the one moment of one snapshot (all its pages).
 pub struct NodeSnapshot {
@@ -37,20 +84,41 @@ pub struct NodeSnapshot {
 }
 
 /// Reads every page of one snapshot; a snapshot that expired while it was paged is read again
-/// (three times at most).
+/// (at most [`SNAPSHOT_STALE_MAX_RESTARTS`] times). On a non-retryable [`Code::Exhausted`]
+/// response ([`Retry::Never`], as emitted when a frame exceeds `MAX_FRAME` rather than transient
+/// link concurrency backpressure which carries [`Retry::Later`]), the page limit is halved by
+/// [`SNAPSHOT_PAGE_LIMIT_HALVING_DIVISOR`] down to [`SNAPSHOT_PAGE_LIMIT_MIN`] and the same cursor
+/// is retried; failing at [`SNAPSHOT_PAGE_LIMIT_MIN`] returns the error.
 pub async fn read_snapshot(node: &dyn Node, limit: u32) -> ApiResult<NodeSnapshot> {
     let mut entries: HashMap<String, SnapshotEntry> = HashMap::new();
     let mut heads: HashMap<String, StreamHead> = HashMap::new();
-    let (mut cursor, mut restarts) = (None, 0);
+    let (mut cursor, mut restarts) = (None, 0usize);
+    let mut page_limit = if limit == 0 {
+        SNAPSHOT_PAGE_LIMIT_DEFAULT
+    } else {
+        limit.max(SNAPSHOT_PAGE_LIMIT_MIN)
+    };
+    let node_label = node.id().as_str().to_owned();
     loop {
         match node
             .snapshot(PageRequest {
                 cursor: cursor.clone(),
-                limit,
+                limit: page_limit,
             })
             .await
         {
             Ok(page) => {
+                let page_bytes = encoded_json_len(&page)?;
+                metrics::counter!(
+                    "steve_node_snapshot_pages_total",
+                    "node" => node_label.clone()
+                )
+                .increment(1);
+                metrics::histogram!(
+                    "steve_node_snapshot_page_bytes",
+                    "node" => node_label.clone()
+                )
+                .record(page_bytes as f64);
                 for e in page.entries {
                     entries.insert(e.receipt.operation.to_string(), e);
                 }
@@ -66,7 +134,22 @@ pub async fn read_snapshot(node: &dyn Node, limit: u32) -> ApiResult<NodeSnapsho
                     }
                 }
             }
-            Err(e) if e.code == Code::Stale && restarts < 3 => {
+            Err(e) if e.code == Code::Exhausted && e.retry == Retry::Never => {
+                let Some(next_limit) = halve_snapshot_limit(page_limit) else {
+                    return Err(e);
+                };
+                metrics::counter!(
+                    "steve_node_snapshot_limit_halvings_total",
+                    "node" => node_label.clone()
+                )
+                .increment(1);
+                tracing::warn!(
+                    "node {}: snapshot page limit halved from {page_limit} to {next_limit} after exhausted response: {e}",
+                    node.id()
+                );
+                page_limit = next_limit;
+            }
+            Err(e) if e.code == Code::Stale && restarts < SNAPSHOT_STALE_MAX_RESTARTS => {
                 restarts += 1;
                 entries.clear();
                 heads.clear();

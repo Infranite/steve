@@ -21,7 +21,7 @@ use steve_store::StoreError;
 use super::guard::{GuardedFiles, GuardedSink, GuardedTools, LinkCtx};
 use super::link::{Arrival, Door};
 use super::{NodeService, Peer, now};
-use crate::wire::node_runtime::{catch_up_streams, read_snapshot};
+use crate::wire::node_runtime::{SNAPSHOT_PAGE_LIMIT_DEFAULT, catch_up_streams, read_snapshot};
 
 pub async fn upgrade(
     State(svc): State<Arc<NodeService>>,
@@ -653,7 +653,7 @@ async fn catch_up(
         if conn.is_closed() || remote.generation() != Some(conn.generation()) {
             return;
         }
-        let done = match read_snapshot(&*remote, 100).await {
+        let done = match read_snapshot(&*remote, SNAPSHOT_PAGE_LIMIT_DEFAULT).await {
             Ok(s) => {
                 catch_up_streams(
                     &store,

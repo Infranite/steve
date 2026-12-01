@@ -2146,3 +2146,300 @@ async fn injected_clock_drives_park_mid_turn_desired_config_and_fault_timestamps
         .expect("gap fault system event");
     assert_eq!(fault_ev.ts, t_fault);
 }
+
+type SnapshotResponder = Box<dyn Fn(PageRequest) -> ApiResult<Snapshot> + Send + Sync>;
+
+struct ScriptedSnapshotNode {
+    base: Arc<FakeNode>,
+    seen: Mutex<Vec<PageRequest>>,
+    respond: SnapshotResponder,
+}
+
+impl ScriptedSnapshotNode {
+    fn new(
+        id: &str,
+        respond: impl Fn(PageRequest) -> ApiResult<Snapshot> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            base: FakeNode::new(id),
+            seen: Mutex::new(Vec::new()),
+            respond: Box::new(respond),
+        }
+    }
+
+    fn seen(&self) -> Vec<PageRequest> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Node for ScriptedSnapshotNode {
+    fn id(&self) -> &NodeId {
+        self.base.id()
+    }
+}
+
+#[async_trait]
+impl SessionExecutor for ScriptedSnapshotNode {
+    async fn open_session(&self, c: Command<OpenSession>) -> ApiResult<Receipt> {
+        self.base.open_session(c).await
+    }
+    async fn configure_session(&self, c: Command<ConfigureSession>) -> ApiResult<Receipt> {
+        self.base.configure_session(c).await
+    }
+    async fn start_turn(&self, c: Command<TurnSpec>) -> ApiResult<Receipt> {
+        self.base.start_turn(c).await
+    }
+    async fn session(&self, id: SessionId) -> ApiResult<SessionView> {
+        self.base.session(id).await
+    }
+    async fn release_session(&self, c: Command<SessionId>) -> ApiResult<Receipt> {
+        self.base.release_session(c).await
+    }
+}
+
+#[async_trait]
+impl JobExecutor for ScriptedSnapshotNode {
+    async fn start_job(&self, c: Command<JobSpec>) -> ApiResult<Receipt> {
+        self.base.start_job(c).await
+    }
+}
+
+#[async_trait]
+impl ExecutionControl for ScriptedSnapshotNode {
+    async fn operation(&self, id: OperationId) -> ApiResult<Receipt> {
+        self.base.operation(id).await
+    }
+    async fn cancel(&self, c: Command<Cancel>) -> ApiResult<Receipt> {
+        self.base.cancel(c).await
+    }
+    async fn abandon(&self, c: Command<Abandon>) -> ApiResult<Receipt> {
+        self.base.abandon(c).await
+    }
+    async fn recover(&self, c: Command<Recover>) -> ApiResult<Receipt> {
+        self.base.recover(c).await
+    }
+    async fn resolve_permission(&self, c: Command<PermissionResolution>) -> ApiResult<Receipt> {
+        self.base.resolve_permission(c).await
+    }
+    async fn snapshot(&self, page: PageRequest) -> ApiResult<Snapshot> {
+        self.seen.lock().unwrap().push(page.clone());
+        (self.respond)(page)
+    }
+    async fn streams(&self) -> ApiResult<Vec<StreamHead>> {
+        self.base.streams().await
+    }
+    async fn replay(&self, from: Watermark, max_bytes: u32) -> ApiResult<EventBatch> {
+        self.base.replay(from, max_bytes).await
+    }
+    async fn acknowledge(&self, ack: EventAck) -> ApiResult<()> {
+        self.base.acknowledge(ack).await
+    }
+}
+
+#[async_trait]
+impl WorkspaceExecutor for ScriptedSnapshotNode {
+    async fn prepare_workspace(&self, c: Command<Prepare>) -> ApiResult<Receipt> {
+        self.base.prepare_workspace(c).await
+    }
+    async fn workspace(&self, w: WorkspaceRef) -> ApiResult<WorkspaceView> {
+        self.base.workspace(w).await
+    }
+    async fn tidy_workspace(&self, c: Command<Tidy>) -> ApiResult<Receipt> {
+        self.base.tidy_workspace(c).await
+    }
+    async fn git_facts(&self, q: GitQuery) -> ApiResult<GitFacts> {
+        self.base.git_facts(q).await
+    }
+    async fn git_apply(&self, c: Command<GitApply>) -> ApiResult<Receipt> {
+        self.base.git_apply(c).await
+    }
+    async fn exec(&self, c: Command<ExecSpec>) -> ApiResult<Receipt> {
+        self.base.exec(c).await
+    }
+    async fn list_dir(&self, path: PathRef, page: PageRequest) -> ApiResult<Page<FileInfo>> {
+        self.base.list_dir(path, page).await
+    }
+    async fn list_root(&self, at: RootPath, page: PageRequest) -> ApiResult<Page<FileInfo>> {
+        self.base.list_root(at, page).await
+    }
+    async fn read_file(&self, q: FileRead) -> ApiResult<ReadChunk> {
+        self.base.read_file(q).await
+    }
+    async fn scan(&self, c: Command<ScanSpec>) -> ApiResult<Receipt> {
+        self.base.scan(c).await
+    }
+    async fn scan_page(&self, scan: OperationId, page: PageRequest) -> ApiResult<ScanPage> {
+        self.base.scan_page(scan, page).await
+    }
+}
+
+#[async_trait]
+impl Discovery for ScriptedSnapshotNode {
+    async fn probe(&self, fresh: bool) -> ApiResult<Capabilities> {
+        self.base.probe(fresh).await
+    }
+    async fn history(&self, page: PageRequest) -> ApiResult<Page<HistoryEntry>> {
+        self.base.history(page).await
+    }
+    async fn import_history(&self, c: Command<HistoryImport>) -> ApiResult<Receipt> {
+        self.base.import_history(c).await
+    }
+    async fn import_page(&self, import: OperationId, page: PageRequest) -> ApiResult<ImportedPage> {
+        self.base.import_page(import, page).await
+    }
+    async fn locate(&self, source: HistoryRef) -> ApiResult<HistoryLocation> {
+        self.base.locate(source).await
+    }
+    async fn set_session_capacity(&self, sessions: u32) -> ApiResult<()> {
+        self.base.set_session_capacity(sessions).await
+    }
+}
+
+fn stub_snapshot_entry(op: &str) -> SnapshotEntry {
+    SnapshotEntry {
+        receipt: Receipt {
+            operation: OperationId::new(op).unwrap(),
+            state: Observed::Finished {
+                outcome: Outcome::Succeeded,
+                result: Some(OperationResult::Unit),
+                error: None,
+            },
+        },
+        method: "exec".into(),
+        digest: Digest::sha256(op.as_bytes()),
+        execution: None,
+        workspace: None,
+        pending: Vec::new(),
+        cancel_requested: false,
+    }
+}
+
+#[tokio::test]
+async fn read_snapshot_halves_same_cursor_mid_pagination_and_records_metrics() {
+    let cursor_mid = Cursor::new("snap1.1.0").unwrap();
+    let c_mid = cursor_mid.clone();
+    let node = ScriptedSnapshotNode::new("n_snap_mid", move |req| {
+        match req.cursor.as_ref().map(Cursor::as_str) {
+            None => Ok(Snapshot {
+                entries: vec![stub_snapshot_entry("op_p1")],
+                heads: Vec::new(),
+                next: Some(c_mid.clone()),
+            }),
+            Some("snap1.1.0") if req.limit > 50 => {
+                // Deliberately unrelated detail text: halving must rely on Code::Exhausted alone.
+                Err(Error::new(Code::Exhausted, "typed exhaustion").retry(Retry::Never))
+            }
+            Some("snap1.1.0") => Ok(Snapshot {
+                entries: vec![stub_snapshot_entry("op_p2")],
+                heads: Vec::new(),
+                next: None,
+            }),
+            other => panic!("unexpected cursor: {other:?}"),
+        }
+    });
+
+    let recorder = crate::metrics::test_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let snap = read_snapshot(&node, SNAPSHOT_PAGE_LIMIT_DEFAULT)
+        .await
+        .unwrap();
+    drop(_guard);
+
+    assert_eq!(snap.entries.len(), 2);
+    assert!(snap.entries.contains_key("op_p1"));
+    assert!(snap.entries.contains_key("op_p2"));
+    assert_eq!(
+        node.seen(),
+        vec![
+            PageRequest {
+                cursor: None,
+                limit: 200,
+            },
+            PageRequest {
+                cursor: Some(cursor_mid.clone()),
+                limit: 200,
+            },
+            PageRequest {
+                cursor: Some(cursor_mid.clone()),
+                limit: 100,
+            },
+            PageRequest {
+                cursor: Some(cursor_mid),
+                limit: 50,
+            },
+        ]
+    );
+    let rendered = handle.render();
+    assert!(
+        rendered.contains("steve_node_snapshot_pages_total{node=\"n_snap_mid\"} 2"),
+        "expected 2 pages in:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("steve_node_snapshot_limit_halvings_total{node=\"n_snap_mid\"} 2"),
+        "expected 2 halvings in:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("steve_node_snapshot_page_bytes_count{node=\"n_snap_mid\"} 2"),
+        "expected 2 page byte observations in:\n{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn read_snapshot_stops_at_min_limit_on_persistent_exhausted() {
+    let node = ScriptedSnapshotNode::new("n_snap_min", |_req| {
+        Err(Error::new(Code::Exhausted, "too large even for one entry").retry(Retry::Never))
+    });
+
+    let err = read_snapshot(&node, 8).await.err().expect("must fail");
+    assert_eq!(err.code, Code::Exhausted);
+    let limits: Vec<u32> = node.seen().into_iter().map(|r| r.limit).collect();
+    assert_eq!(limits, vec![8, 4, 2, SNAPSHOT_PAGE_LIMIT_MIN]);
+}
+
+#[tokio::test]
+async fn read_snapshot_does_not_halve_non_exhausted_errors() {
+    let node =
+        ScriptedSnapshotNode::new("n_snap_err", |_req| Err(Error::new(Code::Internal, "boom")));
+
+    let err = read_snapshot(&node, SNAPSHOT_PAGE_LIMIT_DEFAULT)
+        .await
+        .err()
+        .expect("must fail");
+    assert_eq!(err.code, Code::Internal);
+    assert_eq!(node.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn read_snapshot_does_not_halve_retryable_exhausted_errors() {
+    let node = ScriptedSnapshotNode::new("n_snap_later", |_req| {
+        Err(Error::later(
+            Code::Exhausted,
+            "too many requests in flight on this link",
+        ))
+    });
+
+    let recorder = crate::metrics::test_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let err = read_snapshot(&node, SNAPSHOT_PAGE_LIMIT_DEFAULT)
+        .await
+        .err()
+        .expect("must fail without halving");
+    drop(_guard);
+
+    assert_eq!(err.code, Code::Exhausted);
+    assert_eq!(err.retry, Retry::Later { after_ms: None });
+    assert_eq!(
+        node.seen(),
+        vec![PageRequest {
+            cursor: None,
+            limit: SNAPSHOT_PAGE_LIMIT_DEFAULT,
+        }]
+    );
+    let rendered = handle.render();
+    assert!(
+        !rendered.contains("steve_node_snapshot_limit_halvings_total{node=\"n_snap_later\"}"),
+        "retryable Exhausted must not record a limit halving in:\n{rendered}"
+    );
+}
