@@ -11,6 +11,7 @@
 //! [`McpCx`]; when the result has `awaiting_approval`, mark the session pending=approval and set
 //! the item's `now` exactly as for `steve_request_approval` (the text already ends with END).
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ use steve_store::{Item, NewDecision};
 
 use crate::GitHub;
 use crate::accept::{self, OPTIONS, PR_OPEN};
+use crate::adapters::{github_app, github_pat};
 use crate::comment::{self, BODY_MAX, Target};
 use crate::repos::check_state;
 use crate::resolve::{ProjectRepoResolution, UnlinkedReason};
@@ -220,6 +222,17 @@ impl Linked {
     }
 }
 
+fn active_github_conn_ids(
+    c: &mut impl steve_store::Read,
+    ws: &str,
+) -> steve_store::Result<HashSet<String>> {
+    Ok(steve_store::connections::Connections::new(c)
+        .sources_in_workspace_for_adapters(ws, &[github_app::ID, github_pat::ID])?
+        .into_iter()
+        .map(|conn| conn.id)
+        .collect())
+}
+
 async fn linked(gh: &GitHub, cx: &McpCx) -> Result<LinkedOutcome, String> {
     let (item_opt, resolution) = gh
         .resolve_item_repo(&cx.ws, &cx.user, cx.item_id.as_deref())
@@ -239,9 +252,12 @@ async fn linked(gh: &GitHub, cx: &McpCx) -> Result<LinkedOutcome, String> {
     let prs = gh
         .store()
         .read(move |c| {
+            let active_conn_ids = active_github_conn_ids(c, &ws)?;
             let mut prs = Vec::new();
             for p in steve_store::github::prs(c, &ws, None, false, Some(&item_id))? {
-                if let Some(r) = steve_store::github::repo_get(c, &p.repo_id)? {
+                if let Some(r) = steve_store::github::repo_get(c, &p.repo_id)?
+                    && active_conn_ids.contains(&r.connection_id)
+                {
                     prs.push((r, p));
                 }
             }
@@ -511,10 +527,19 @@ fn comment_target(
         .read(|c| {
             Ok::<_, ApiError>(match (issue, number) {
                 (false, None) => l.prs.first().map(|(_, p)| p.id.clone()),
-                (true, None) => steve_store::github::issues_of_item(c, ws, &l.item.id)?
-                    .into_iter()
-                    .next()
-                    .map(|i| i.id),
+                (true, None) => {
+                    let active_conn_ids = active_github_conn_ids(c, ws)?;
+                    let mut hit = None;
+                    for i in steve_store::github::issues_of_item(c, ws, &l.item.id)? {
+                        if let Some(r) = steve_store::github::repo_get(c, &i.repo_id)?
+                            && active_conn_ids.contains(&r.connection_id)
+                        {
+                            hit = Some(i.id);
+                            break;
+                        }
+                    }
+                    hit
+                }
                 (false, Some(n)) => {
                     let mut hit = None;
                     for r in &repos {

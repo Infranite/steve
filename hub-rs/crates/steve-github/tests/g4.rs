@@ -2028,3 +2028,144 @@ async fn disabled_repo_fallback_hides_invisible_pat_and_excludes_other_active_pr
         );
     }
 }
+
+async fn assert_revoked_pr_blocks_all_tools(
+    h: &H,
+    item_id: &str,
+    conn_id: &str,
+    pr_number: u64,
+    job_id: u64,
+) {
+    let tool_cx = cx(Some(item_id), BOT);
+    let before = tool(h, &tool_cx, mcp::STATUS, json!({}))
+        .await
+        .expect("status before revoke");
+    assert!(
+        before.text.contains(&format!("#{pr_number}")),
+        "expected existing PR #{pr_number} before revoke, got: {}",
+        before.text
+    );
+
+    // Clear recorded calls without revoking tokens on the fake server so any guard bypass
+    // would succeed in making real external API requests with the stored credential.
+    h.fake.clear_calls();
+    exec(h, Seed::UpdateConnectionsStatus, &[&"revoked", &conn_id]);
+
+    let status = tool(h, &tool_cx, mcp::STATUS, json!({}))
+        .await
+        .expect("status after revoke");
+    assert!(!status.awaiting_approval);
+    assert!(
+        status.text.contains("repo_connection_revoked")
+            && status.text.contains("#/github")
+            && !status.text.contains(&format!("#{pr_number}")),
+        "status leaked revoked PR or missed repo_connection_revoked: {}",
+        status.text
+    );
+
+    for job in ["build".to_string(), job_id.to_string()] {
+        let err = tool(h, &tool_cx, mcp::CI_LOG, json!({"job": job}))
+            .await
+            .expect_err("ci_log must fail after revoke");
+        assert!(
+            err.contains("repo_connection_revoked"),
+            "ci_log({job}) error: {err}"
+        );
+    }
+
+    for args in [
+        json!({"body": "comment after revoke"}),
+        json!({"body": "explicit pr", "number": pr_number}),
+    ] {
+        let err = tool(h, &tool_cx, mcp::COMMENT, args.clone())
+            .await
+            .expect_err("comment must fail after revoke");
+        assert!(
+            err.contains("repo_connection_revoked"),
+            "comment({args}) error: {err}"
+        );
+    }
+
+    let open_err = tool(
+        h,
+        &tool_cx,
+        mcp::OPEN_PR,
+        json!({"title": "fix", "body": "body"}),
+    )
+    .await
+    .expect_err("open_pr must fail after revoke");
+    assert!(
+        open_err.contains("repo_connection_revoked"),
+        "open_pr error: {open_err}"
+    );
+
+    assert!(
+        h.fake.calls().is_empty(),
+        "expected zero external GitHub API calls after connection revocation, got: {:?}",
+        h.fake.calls()
+    );
+    assert!(open_decision(h, comment::COMMENT).is_none());
+    assert!(open_decision(h, accept::PR_OPEN).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoked_connection_with_existing_pr_blocks_all_github_mcp_tools() {
+    // Case 1: GitHub App connection with synced gh_prs + failed Actions job.
+    let h_app = setup().await;
+    let app_item = item(&h_app, 1, Some(PROJECT), Some(BRANCH));
+    let (app_pr, app_job) = pr_with_failure(&h_app, "step 1\n##[error]app boom\n").await;
+    assert_revoked_pr_blocks_all_tools(&h_app, &app_item, &h_app.conn, app_pr, app_job).await;
+
+    // Case 2: PAT connection with synced gh_prs + failed Actions job.
+    let h_pat = setup().await;
+    let me = caller(WS, ME);
+    let app_repo_id = h_pat
+        .env
+        .store()
+        .read(|c| steve_store::github::repo_of_project(c, WS, PROJECT))
+        .expect("read")
+        .expect("repo")
+        .id;
+    let (s, v) = call(
+        &h_pat.api,
+        Some(&me),
+        "DELETE",
+        &format!("/github/repos/{app_repo_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+
+    let (s, pat_conn) = call(
+        &h_pat.api,
+        Some(&me),
+        "POST",
+        "/connections",
+        Some(&json!({
+            "adapter": "github_pat",
+            "fields": {"令牌": defaults::PAT},
+            "config": {"api_base": h_pat.fake.url()}
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{pat_conn}");
+    let pat_conn_id = pat_conn["id"].as_str().expect("pat conn id").to_string();
+
+    let (s, pat_linked) = call(
+        &h_pat.api,
+        Some(&me),
+        "POST",
+        "/github/repos",
+        Some(&json!({
+            "connection_id": pat_conn_id,
+            "gh_id": defaults::REPO_ID,
+            "project_id": PROJECT
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{pat_linked}");
+
+    let pat_item = item(&h_pat, 2, Some(PROJECT), Some(BRANCH));
+    let (pat_pr, pat_job) = pr_with_failure(&h_pat, "step 1\n##[error]pat boom\n").await;
+    assert_revoked_pr_blocks_all_tools(&h_pat, &pat_item, &pat_conn_id, pat_pr, pat_job).await;
+}

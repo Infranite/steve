@@ -11,7 +11,8 @@
 //! end is not known (a restart, the deadline, an unknown the ledger stops) is never sent again:
 //! [`PushError::Lost`], and GitHub's branch says whether it landed.
 //!
-//! Every answer is `None` with the local Node off: the Hub's own git runs as before.
+//! Hub-local answers are `None` with the local Node off (`origins` still returns per-project
+//! results for any available remote Nodes); the Hub's own git handles local items as before.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +40,9 @@ const ANSWER_WAIT: Duration = Duration::from_secs(6 * 60);
 const LOST_WAIT: Duration = Duration::from_secs(60);
 /// How many times a push refused because a ref moved meanwhile is asked again.
 const TRIES: u32 = 3;
+/// Maximum concurrent per-project `origin` lookups in [`GitNodes::origins`]: bounds fan-out
+/// RPC pressure across local and remote Nodes while keeping overview discovery responsive.
+const ORIGIN_LOOKUP_CONCURRENCY: usize = 4;
 
 pub struct GitPush {
     workspaces: Arc<Workspaces>,
@@ -544,22 +548,25 @@ impl GitNodes for GitPush {
         // once for the whole list
         let refreshed = self.refresh().await.is_ok();
         let asks: Vec<_> = projects.iter().map(|p| self.origin(p, refreshed)).collect();
-        let found: Vec<Option<Option<String>>> =
-            futures::stream::iter(asks).buffered(4).collect().await;
-        found.into_iter().collect()
+        let found: Vec<Option<String>> = futures::stream::iter(asks)
+            .buffered(ORIGIN_LOOKUP_CONCURRENCY)
+            .collect()
+            .await;
+        Some(found)
     }
 }
 
 impl GitPush {
-    /// `owner/name` of `project`'s `origin` on its Node; `None`: the local Node is off.
-    async fn origin(&self, project: &str, refreshed: bool) -> Option<Option<String>> {
-        let placed = match self.placed(Subject::Project(project))? {
-            Ok(p) if refreshed => p,
-            _ => return Some(None),
+    /// `owner/name` of `project`'s `origin` on its Node, or `None` when the project's Node is
+    /// unavailable (including when the local Node is off) or has no GitHub `origin`.
+    async fn origin(&self, project: &str, refreshed: bool) -> Option<String> {
+        let placed = match self.placed(Subject::Project(project)) {
+            Some(Ok(p)) if !self.workspaces.is_local_placement(&p) || refreshed => p,
+            _ => return None,
         };
-        let Ok(w) = Self::workspace(&placed, |dir| resource_of(project, dir)).await else {
-            return Some(None);
-        };
+        let w = Self::workspace(&placed, |dir| resource_of(project, dir))
+            .await
+            .ok()?;
         let f = Self::facts(
             &placed.node,
             &w,
@@ -568,14 +575,12 @@ impl GitPush {
                 remote: "origin".into(),
             }],
         )
-        .await;
-        let Ok(f) = f else {
-            return Some(None);
-        };
-        Some(match f.reads.into_iter().next().map(|r| r.answer) {
+        .await
+        .ok()?;
+        match f.reads.into_iter().next().map(|r| r.answer) {
             Some(GitAnswer::RemoteUrl { url: Some(u) }) => github_repo(&u),
             _ => None,
-        })
+        }
     }
 }
 
@@ -1242,5 +1247,166 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, Code::Stale);
         assert_eq!(err.safe_detail, "the operation ended");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn origins_keeps_healthy_remote_nodes_when_local_node_is_off() {
+        struct Quiet;
+        #[async_trait]
+        impl steve_node_wire::Handler for Quiet {
+            async fn handle(
+                &self,
+                method: &str,
+                _: serde_json::Value,
+            ) -> ApiResult<serde_json::Value> {
+                Err(steve_node_wire::conn::unsupported(method))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let hub_repo = root.join("hub_repo");
+        let remote_root = root.join("remote_work");
+        let remote_repo = remote_root.join("repo");
+        std::fs::create_dir_all(&hub_repo).unwrap();
+        std::fs::create_dir_all(&remote_repo).unwrap();
+        sh(&remote_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(remote_repo.join("README.md"), "remote\n").unwrap();
+        sh(&remote_repo, &["add", "."]);
+        sh(&remote_repo, &["commit", "-qm", "init"]);
+        sh(
+            &remote_repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:org/remote-repo.git",
+            ],
+        );
+
+        let store = Store::open(root.join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        steve_store::testkit::hub::mutations::seed_users_for_a_remote_node_gets_only_work_of_a_workspace_its_pairer_owns(&store).unwrap();
+
+        let hub_prj = store
+            .projects()
+            .create(
+                "default",
+                &steve_store::NewProject {
+                    name: "HubProject".into(),
+                    device_id: "hub".into(),
+                    path: hub_repo.to_string_lossy().into_owned(),
+                    kind: "git".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let remote_prj = store
+            .projects()
+            .create(
+                "default",
+                &steve_store::NewProject {
+                    name: "RemoteProject".into(),
+                    device_id: "n_u".into(),
+                    path: "work/repo".into(),
+                    kind: "git".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let remote_node_id = NodeId::new("n_u").unwrap();
+        let remote_node = Arc::new(
+            steve_node::LocalNode::open(steve_node::NodeConfig {
+                ceiling: steve_node::PolicyCeiling::unlimited(),
+                node: remote_node_id.clone(),
+                home: root.join("remote_node_home"),
+                acp: steve_acp::AcpConfig {
+                    declared: Default::default(),
+                    adapters: Default::default(),
+                    node: "node".into(),
+                    claude_executable: "/usr/bin/false".into(),
+                    claude_config_dir: None,
+                    steve_home: root.join("remote_steve"),
+                    codex_home: root.join("remote_codex"),
+                    user_home: root.to_path_buf(),
+                    version: "test".into(),
+                },
+                roots: vec![HostRoot {
+                    id: RootId::new("work").unwrap(),
+                    path: remote_root,
+                    display: "~/work".into(),
+                    access: RootAccess::ReadWrite,
+                }],
+                capacity: Capacity {
+                    sessions: 0,
+                    jobs: 0,
+                    execs: 4,
+                },
+                storage: Default::default(),
+            })
+            .unwrap(),
+        );
+
+        let fleet = crate::nodes::NodeFleet::new(
+            store.clone(),
+            root.to_path_buf(),
+            Some(Arc::new(Ends)),
+            None,
+        );
+        let (h, n) = steve_node_wire::testkit::pair();
+        let hub_conn = steve_node_wire::Conn::spawn(
+            h.sink,
+            h.stream,
+            1,
+            Arc::new(Quiet),
+            steve_node_wire::ConnOptions {
+                side: "h",
+                ..Default::default()
+            },
+        );
+        let _peer_conn = steve_node_wire::Conn::spawn(
+            n.sink,
+            n.stream,
+            1,
+            steve_node_wire::NodeServer::new(remote_node.clone()),
+            steve_node_wire::ConnOptions {
+                side: "n",
+                ..Default::default()
+            },
+        );
+        assert!(fleet.remote(&remote_node_id).attach(hub_conn, false));
+
+        // Local Node is disabled (`local = None`) while the paired remote Node is healthy.
+        let ws = Workspaces::new(store.clone(), None, Some(fleet), vec![]);
+        let git = GitPush::new(ws.clone(), NodeSecrets::new());
+
+        assert!(matches!(
+            ws.placement_of(Subject::Project(&hub_prj.id)),
+            Err(PlacementError::LocalOff)
+        ));
+        let remote_placed = ws.placement_of(Subject::Project(&remote_prj.id)).unwrap();
+        assert!(!ws.is_local_placement(&remote_placed));
+
+        assert_eq!(
+            git.origins(&[hub_prj.id.clone(), remote_prj.id.clone()])
+                .await,
+            Some(vec![None, Some("org/remote-repo".into())])
+        );
+        assert_eq!(
+            git.origins(&[remote_prj.id.clone(), hub_prj.id.clone()])
+                .await,
+            Some(vec![Some("org/remote-repo".into()), None])
+        );
+        assert_eq!(
+            git.origins(std::slice::from_ref(&hub_prj.id)).await,
+            Some(vec![None])
+        );
+        assert_eq!(
+            git.origin(&remote_prj.id, false).await,
+            Some("org/remote-repo".into())
+        );
+
+        remote_node.shutdown().await;
     }
 }
