@@ -81,6 +81,39 @@ pub fn seed_historical_streams(path: &Path, count: usize) -> Result<()> {
     Ok(())
 }
 
+pub fn seed_large_ops(path: &Path, count: usize, stdout_bytes: usize) -> Result<()> {
+    let mut db = super::api::writable(path)?;
+    let tx = db.transaction()?;
+    let now = crate::now();
+    let payload = "x".repeat(stdout_bytes);
+    for i in 0..count {
+        let op = format!("op_seed_{i:04}");
+        let digest = format!("sha256:{i:064x}");
+        let receipt = serde_json::json!({
+            "operation": op,
+            "state": {
+                "state": "finished",
+                "outcome": "succeeded",
+                "result": {
+                    "kind": "exec",
+                    "exit_code": 0,
+                    "stdout": payload,
+                    "stderr": "",
+                    "truncated": false
+                }
+            }
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO ops(id,method,digest,receipt,execution,workspace,session,cancel,accepted,accept_before,state)
+             VALUES (?1,'exec',?2,?3,NULL,NULL,NULL,0,?4,?5,'finished')",
+            rusqlite::params![op, digest, receipt, now, now + 600_000],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn process_group(path: &Path, session: &str) -> Result<i32> {
     let db = super::inspect_database(path)?;
     Ok(

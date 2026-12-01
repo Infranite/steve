@@ -123,6 +123,8 @@ struct State {
     counter: u64,
     /// Snapshots being paged: token → (entries, heads)
     snapshots: HashMap<u64, (Vec<SnapshotEntry>, Vec<StreamHead>)>,
+    /// Snapshot page requests received by this FakeNode, in order.
+    snapshot_requests: Vec<PageRequest>,
     streams: BTreeMap<StreamId, Stream>,
     log: Vec<(&'static str, OperationId)>,
     next_event: u64,
@@ -413,6 +415,11 @@ impl FakeNode {
     /// What the next exec prints and exits with.
     pub fn answer_exec(&self, r: ExecResult) {
         self.st().exec_answers.push_back(r);
+    }
+
+    /// Snapshot page requests received by this Node, in order.
+    pub fn snapshot_requests(&self) -> Vec<PageRequest> {
+        self.st().snapshot_requests.clone()
     }
 
     /// A harness history entry the Node lists, and where it is.
@@ -1766,6 +1773,7 @@ impl ExecutionControl for FakeNode {
 
     async fn snapshot(&self, page: PageRequest) -> ApiResult<Snapshot> {
         let mut st = self.st();
+        st.snapshot_requests.push(page.clone());
         let limit = page.limit.max(1) as usize;
         let (token, offset) = match &page.cursor {
             None => {

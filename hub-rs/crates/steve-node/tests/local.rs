@@ -67,6 +67,183 @@ async fn snapshot_pages_thousands_of_stream_heads_without_oversized_frames() {
     assert_eq!(pages, 40);
 }
 
+#[tokio::test]
+async fn snapshot_pages_200_large_ops_within_wire_budget_without_duplicates() {
+    let t = T::new(&[]);
+    let n = t.node();
+    let mut db = rusqlite::Connection::open(t.home.join("node.sqlite3")).unwrap();
+    let tx = db.transaction().unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let payload = "a".repeat(1_350);
+    for i in 0..200 {
+        let op = format!("op_large_{i:04}");
+        let digest = Digest::sha256(op.as_bytes()).to_string();
+        let receipt = serde_json::to_string(&Receipt {
+            operation: OperationId::new(op.clone()).unwrap(),
+            state: Observed::Finished {
+                outcome: Outcome::Succeeded,
+                result: Some(OperationResult::Exec(ExecResult {
+                    exit_code: Some(0),
+                    stdout: payload.clone(),
+                    stderr: String::new(),
+                    truncated: false,
+                })),
+                error: None,
+            },
+        })
+        .unwrap();
+        tx.execute(
+            "INSERT INTO ops(id,method,digest,receipt,execution,workspace,session,cancel,accepted,accept_before,state)
+             VALUES (?1,'exec',?2,?3,NULL,NULL,NULL,0,?4,?5,'finished')",
+            rusqlite::params![op, digest, receipt, now_ms, now_ms + 600_000],
+        )
+        .unwrap();
+    }
+    for i in 0..25 {
+        tx.execute(
+            "INSERT INTO streams(stream,epoch,produced,acknowledged) VALUES (?1,'epoch01',5,5)",
+            [format!("stream_large_{i:04}")],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    n.shutdown().await;
+    drop(n);
+    let n = t.node();
+
+    let mut cursor = None;
+    let mut seen_ops = std::collections::HashSet::new();
+    let mut seen_heads = std::collections::HashSet::new();
+    let mut pages = 0usize;
+    loop {
+        let page = n
+            .snapshot(PageRequest {
+                cursor: cursor.clone(),
+                limit: 200,
+            })
+            .await
+            .unwrap();
+        let encoded_bytes = serde_json::to_vec(&page).unwrap().len();
+        assert!(
+            encoded_bytes <= steve_node::SNAPSHOT_PAGE_WIRE_BUDGET,
+            "page {pages} encoded to {encoded_bytes} bytes, over budget {}",
+            steve_node::SNAPSHOT_PAGE_WIRE_BUDGET
+        );
+        assert!(encoded_bytes < MAX_FRAME);
+        for entry in page.entries {
+            assert!(
+                seen_ops.insert(entry.receipt.operation.to_string()),
+                "duplicate op {}",
+                entry.receipt.operation
+            );
+        }
+        for head in page.heads {
+            assert!(
+                seen_heads.insert(head.stream.to_string()),
+                "duplicate stream {}",
+                head.stream
+            );
+        }
+        pages += 1;
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(pages >= 2, "200x1.5KB ops must split across multiple pages");
+    assert_eq!(seen_ops.len(), 200);
+    assert_eq!(seen_heads.len(), 25);
+    n.shutdown().await;
+}
+
+#[tokio::test]
+async fn snapshot_truncates_single_oversized_entry_and_completes_all_pages() {
+    let t = T::new(&[]);
+    let n = t.node();
+    let mut db = rusqlite::Connection::open(t.home.join("node.sqlite3")).unwrap();
+    let tx = db.transaction().unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let entries = [
+        ("op_edge_0", 256usize),
+        ("op_edge_1_huge", MAX_FRAME + 32 * 1024),
+        ("op_edge_2", 256usize),
+    ];
+    for (op, size) in entries {
+        let digest = Digest::sha256(op.as_bytes()).to_string();
+        let receipt = serde_json::to_string(&Receipt {
+            operation: OperationId::new(op).unwrap(),
+            state: Observed::Finished {
+                outcome: Outcome::Succeeded,
+                result: Some(OperationResult::Exec(ExecResult {
+                    exit_code: Some(0),
+                    stdout: "z".repeat(size),
+                    stderr: String::new(),
+                    truncated: false,
+                })),
+                error: None,
+            },
+        })
+        .unwrap();
+        tx.execute(
+            "INSERT INTO ops(id,method,digest,receipt,execution,workspace,session,cancel,accepted,accept_before,state)
+             VALUES (?1,'exec',?2,?3,NULL,NULL,NULL,0,?4,?5,'finished')",
+            rusqlite::params![op, digest, receipt, now_ms, now_ms + 600_000],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    n.shutdown().await;
+    drop(n);
+    let n = t.node();
+
+    let mut cursor = None;
+    let mut collected = HashMap::new();
+    loop {
+        let page = n
+            .snapshot(PageRequest {
+                cursor: cursor.clone(),
+                limit: 200,
+            })
+            .await
+            .unwrap();
+        let encoded_bytes = serde_json::to_vec(&page).unwrap().len();
+        assert!(encoded_bytes <= steve_node::SNAPSHOT_PAGE_WIRE_BUDGET);
+        for entry in page.entries {
+            assert!(
+                collected
+                    .insert(entry.receipt.operation.to_string(), entry)
+                    .is_none()
+            );
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(collected.len(), 3);
+    let huge = collected.get("op_edge_1_huge").unwrap();
+    assert_eq!(huge.digest, Digest::sha256(b"op_edge_1_huge"));
+    match &huge.receipt.state {
+        Observed::Finished {
+            outcome,
+            result: Some(OperationResult::Exec(exec)),
+            ..
+        } => {
+            assert_eq!(*outcome, Outcome::Succeeded);
+            assert!(exec.truncated);
+            assert!(exec.stdout.len() < MAX_FRAME);
+        }
+        other => panic!("expected truncated exec receipt, got {other:?}"),
+    }
+    n.shutdown().await;
+}
+
 impl T {
     /// `env`: extra variables for the fake adapter (`FAKE_ACP_SHAPE=claude099`…).
     fn new(env: &[(&str, &str)]) -> T {

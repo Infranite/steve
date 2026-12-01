@@ -4970,5 +4970,189 @@ async fn native_fallback_never_allows_and_only_the_declared_owner_route_asks() {
     }
 }
 
+/// Legacy Nodes (without Node-side byte-budgeted snapshot paging) can exceed `MAX_FRAME` when
+/// asked for `SNAPSHOT_PAGE_LIMIT_DEFAULT` (200) ~1.5 KB entries at once. Over the real wire
+/// framing (`Conn`/`NodeServer`/`RemoteNode`), `read_snapshot` and `NodeRuntime::reconcile` must
+/// observe `Code::Exhausted`, halve the page limit automatically, retrieve every entry, and
+/// complete reconciliation so new sessions open normally.
+#[tokio::test]
+async fn reconcile_halves_snapshot_page_limit_for_legacy_200_entry_node() {
+    use steve_hub::wire::node_runtime::{SNAPSHOT_PAGE_LIMIT_DEFAULT, read_snapshot};
+    use steve_node_wire::{Conn, ConnOptions, NodeServer, RemoteNode, ServeHub};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("steve.sqlite3"), FnPublisher(|_| {})).unwrap();
+    store.ensure_workspace().unwrap();
+    fixtures::seed_sessions(&store, &S).unwrap();
+
+    // Seed a legacy count-paged FakeNode with 200 finished exec ops (~1.5 KB each -> ~300 KB total
+    // > MAX_FRAME = 294,912 B; 100 entries -> ~150 KB < MAX_FRAME).
+    let fake = FakeNode::new("legacy_local");
+    let prep = fake
+        .prepare_workspace(build::cmd(
+            "op_prep_legacy",
+            Prepare {
+                resource: "item:legacy".into(),
+                kind: PrepareKind::Scratch,
+            },
+        ))
+        .await
+        .unwrap();
+    let ws = match prep.state {
+        Observed::Finished {
+            result: Some(OperationResult::Workspace(v)),
+            ..
+        } => v.workspace,
+        other => panic!("expected workspace prepare result, got {other:?}"),
+    };
+    let payload = "x".repeat(1_350);
+    for i in 0..200 {
+        fake.answer_exec(ExecResult {
+            exit_code: Some(0),
+            stdout: payload.clone(),
+            stderr: String::new(),
+            truncated: false,
+        });
+        fake.exec(build::cmd(
+            &format!("op_legacy_{i:04}"),
+            ExecSpec {
+                workspace: ws.clone(),
+                command: "echo ok".into(),
+                cwd: None,
+                policy: build::policy(),
+                limits: build::limits(),
+                env: vec![],
+                secrets: vec![],
+            },
+        ))
+        .await
+        .unwrap();
+    }
+    // Sanity check: a single 200-entry page indeed overflows MAX_FRAME over the wire.
+    let single_page_size = serde_json::to_vec(
+        &fake
+            .snapshot(PageRequest {
+                cursor: None,
+                limit: SNAPSHOT_PAGE_LIMIT_DEFAULT,
+            })
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+    .len();
+    assert!(
+        single_page_size > MAX_FRAME,
+        "200x1.5KB fixture ({single_page_size} B) must exceed MAX_FRAME ({MAX_FRAME} B)"
+    );
+    let baseline_requests = fake.snapshot_requests().len();
+
+    // Wire FakeNode through real steve-node-wire framing so MAX_FRAME returns Code::Exhausted.
+    let (h_end, n_end) = steve_node_wire::testkit::pair();
+    let hub_sink = Arc::new(steve_node_api::testkit::RecordingSink::default());
+    struct NoopTools;
+    #[async_trait::async_trait]
+    impl HubTools for NoopTools {
+        async fn catalog(&self, _: ExecutionRef) -> ApiResult<Catalog> {
+            Ok(Catalog {
+                revision: Revision::new("c1").unwrap(),
+                tools: vec![],
+            })
+        }
+        async fn session_catalog(&self, _: SessionId) -> ApiResult<Catalog> {
+            Ok(Catalog {
+                revision: Revision::new("c1").unwrap(),
+                tools: vec![],
+            })
+        }
+        async fn call(&self, _: ToolCall) -> ApiResult<ToolResult> {
+            Err(Error::new(Code::Unsupported, "unused"))
+        }
+        async fn call_status(&self, _: ToolKey) -> ApiResult<ToolResult> {
+            Err(Error::new(Code::Unsupported, "unused"))
+        }
+        async fn cancel_call(&self, _: ToolKey) -> ApiResult<ToolResult> {
+            Err(Error::new(Code::Unsupported, "unused"))
+        }
+    }
+    let hub_conn = Conn::spawn(
+        h_end.sink,
+        h_end.stream,
+        1,
+        Arc::new(ServeHub {
+            sink: hub_sink,
+            tools: Arc::new(NoopTools),
+            files: None,
+            secrets: None,
+        }),
+        ConnOptions {
+            side: "h",
+            ..Default::default()
+        },
+    );
+    let _node_conn = Conn::spawn(
+        n_end.sink,
+        n_end.stream,
+        1,
+        NodeServer::new(fake.clone()),
+        ConnOptions {
+            side: "n",
+            ..Default::default()
+        },
+    );
+    let remote = RemoteNode::new(fake.id().clone());
+    remote.attach(hub_conn, false);
+
+    // 1. Direct read_snapshot retrieves all 201 entries after halving 200 -> 100.
+    let snap = read_snapshot(remote.as_ref(), SNAPSHOT_PAGE_LIMIT_DEFAULT)
+        .await
+        .unwrap();
+    assert_eq!(snap.entries.len(), 201);
+    let after_read = fake.snapshot_requests();
+    let read_limits: Vec<u32> = after_read[baseline_requests..]
+        .iter()
+        .map(|r| r.limit)
+        .collect();
+    assert_eq!(
+        read_limits[..3],
+        [
+            SNAPSHOT_PAGE_LIMIT_DEFAULT,
+            SNAPSHOT_PAGE_LIMIT_DEFAULT / 2,
+            SNAPSHOT_PAGE_LIMIT_DEFAULT / 2
+        ],
+        "expected initial 200 to halve to 100 and continue paging: {read_limits:?}"
+    );
+    assert!(after_read[baseline_requests].cursor.is_none());
+    assert!(after_read[baseline_requests + 1].cursor.is_none());
+    assert!(after_read[baseline_requests + 2].cursor.is_some());
+
+    // 2. NodeRuntime::reconcile succeeds over the same link and unblocks opening a new session.
+    let ends = Arc::new(Ends::default());
+    let rt = NodeRuntime::new(store.clone(), remote.clone(), ends);
+    fake.connect(Arc::new(Sink(Arc::downgrade(&rt))));
+    let before_reconcile = fake.snapshot_requests().len();
+    rt.reconcile().await.unwrap();
+    let reconcile_limits: Vec<u32> = fake.snapshot_requests()[before_reconcile..]
+        .iter()
+        .map(|r| r.limit)
+        .collect();
+    assert_eq!(reconcile_limits[0], SNAPSHOT_PAGE_LIMIT_DEFAULT);
+    assert_eq!(reconcile_limits[1], SNAPSHOT_PAGE_LIMIT_DEFAULT / 2);
+
+    rt.bind(&Binding {
+        session: S.into(),
+        resource: format!("item:{S}"),
+        prepare: PrepareKind::Scratch,
+        choice: build::choice(),
+        policy: build::policy(),
+    })
+    .unwrap();
+    rt.start();
+    eventually_sync("reconciled and opened session s1", || {
+        rt.is_reconciled()
+            && node_checks::binding_phase_by_session(&store, &S).unwrap_or_default() == "ready"
+    })
+    .await;
+}
+
 #[path = "node_runtime/restart_matrix.rs"]
 mod restart_matrix;

@@ -68,7 +68,8 @@ impl NodeRuntime {
     pub async fn reconcile(&self) -> ApiResult<usize> {
         let internal = |e: StoreError| Error::new(Code::Internal, e.to_string());
         // the Node's ledger, all pages of one snapshot
-        let NodeSnapshot { entries, heads } = read_snapshot(&*self.node, 200).await?;
+        let NodeSnapshot { entries, heads } =
+            read_snapshot(&*self.node, SNAPSHOT_PAGE_LIMIT_DEFAULT).await?;
         // its events up to that moment, applied before the ledger is compared
         let caught = self.catch_up(&heads).await?;
         if caught.replayed > 0 || caught.faulted > 0 {

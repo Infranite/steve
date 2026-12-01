@@ -41,6 +41,7 @@ pub mod project_setup;
 mod research;
 mod scan;
 mod secrets;
+mod snapshot;
 mod toolchain;
 mod tools;
 mod vitals;
@@ -63,6 +64,7 @@ use actor::{Actor, Msg};
 pub use artifact::read_delivery_file;
 use journal::{Journal, Op, SessionRow, Tx, WorkspaceRow, internal};
 pub use policy::{POLICY_POLL_INTERVAL, PolicyNotifier, REMOTE_EXEC_CAPACITY, REMOTE_JOB_CAPACITY};
+pub use snapshot::SNAPSHOT_PAGE_WIRE_BUDGET;
 pub use steve_node_api::LocalDir;
 pub use workspace::Root;
 
@@ -3386,9 +3388,10 @@ impl ExecutionControl for LocalNode {
     }
 
     async fn snapshot(&self, page: PageRequest) -> ApiResult<Snapshot> {
-        // Entries and stream heads are both paged; 0 asks for the default page size.
+        // Entries and stream heads are both paged by item limit and wire byte budget; 0 asks for
+        // the default page limit.
         let limit = if page.limit == 0 {
-            100
+            snapshot::SNAPSHOT_DEFAULT_PAGE_LIMIT
         } else {
             page.limit as usize
         };
@@ -3446,30 +3449,7 @@ impl ExecutionControl for LocalNode {
                 "this snapshot is gone: take a new one",
             ));
         };
-        let entries: Vec<SnapshotEntry> =
-            s.entries.iter().skip(offset).take(limit).cloned().collect();
-        let heads: Vec<StreamHead> = s
-            .heads
-            .iter()
-            .skip(head_offset)
-            .take(limit)
-            .cloned()
-            .collect();
-        let more =
-            offset + entries.len() < s.entries.len() || head_offset + heads.len() < s.heads.len();
-        let next_head = head_offset + heads.len();
-        Ok(Snapshot {
-            heads,
-            next: if more {
-                Some(id(format!(
-                    "snap{token}.{}.{next_head}",
-                    offset + entries.len()
-                ))?)
-            } else {
-                None
-            },
-            entries,
-        })
+        snapshot::build_page(token, s, offset, head_offset, limit)
     }
 
     async fn streams(&self) -> ApiResult<Vec<StreamHead>> {

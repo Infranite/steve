@@ -69,7 +69,8 @@ pub use cost::CostCaps;
 pub use steve_runtime::Clock;
 
 pub use heads::{
-    CaughtUp, NodeSnapshot, Pull, Receive, ReplayCheck, catch_up_streams, read_snapshot,
+    CaughtUp, NodeSnapshot, Pull, Receive, ReplayCheck, SNAPSHOT_PAGE_LIMIT_DEFAULT,
+    SNAPSHOT_PAGE_LIMIT_HALVING_DIVISOR, SNAPSHOT_PAGE_LIMIT_MIN, catch_up_streams, read_snapshot,
 };
 pub use ledger::LedgerEntry;
 pub(crate) use ledger::is_transient_ledger_error;

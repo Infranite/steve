@@ -82,6 +82,17 @@ const TOKEN_BUCKETS: &[f64] = &[
     768_000.0,
     1_000_000.0,
 ];
+const BYTE_BUCKETS: &[f64] = &[
+    1_024.0,
+    4_096.0,
+    16_384.0,
+    32_768.0,
+    65_536.0,
+    131_072.0,
+    196_608.0,
+    262_144.0,
+    steve_node_api::MAX_FRAME as f64,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Listen {
@@ -213,6 +224,8 @@ fn buckets_for(name: &str) -> &'static [f64] {
         LONG_BUCKETS
     } else if catalog::TOKENS.contains(&name) {
         TOKEN_BUCKETS
+    } else if catalog::BYTES.contains(&name) {
+        BYTE_BUCKETS
     } else {
         DEFAULT_BUCKETS
     }
@@ -575,6 +588,11 @@ fn recorder() -> HubRecorder {
         b = b
             .set_buckets_for_metric(Matcher::Full((*name).into()), TOKEN_BUCKETS)
             .expect("static token buckets");
+    }
+    for name in catalog::BYTES {
+        b = b
+            .set_buckets_for_metric(Matcher::Full((*name).into()), BYTE_BUCKETS)
+            .expect("static byte buckets");
     }
     HubRecorder {
         inner: b.build_recorder(),
@@ -2247,6 +2265,41 @@ mod tests {
             "steve_offer_exclusive_pick_total{source=\"chat\"} 1",
             "steve_delivery_offer_total{outcome=\"generated\"} 1",
             "steve_delivery_offer_duration_seconds_count{outcome=\"generated\"} 1",
+        ] {
+            assert!(text.contains(line), "missing `{line}` in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn snapshot_pagination_metrics_are_described_and_recorded() {
+        let recorder = recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            catalog::describe();
+            metrics::counter!("steve_node_snapshot_pages_total", "node" => "local").increment(2);
+            metrics::counter!("steve_node_snapshot_limit_halvings_total", "node" => "local")
+                .increment(1);
+            metrics::histogram!("steve_node_snapshot_page_bytes", "node" => "local")
+                .record(150_000.0);
+            metrics::counter!("steve_node_snapshot_served_pages_total").increment(2);
+            metrics::histogram!("steve_node_snapshot_served_page_bytes").record(150_000.0);
+            metrics::counter!("steve_node_snapshot_entry_truncations_total").increment(1);
+        });
+        let text = handle.render();
+        for line in [
+            "# HELP steve_node_snapshot_pages_total ",
+            "# HELP steve_node_snapshot_limit_halvings_total ",
+            "# HELP steve_node_snapshot_page_bytes ",
+            "# HELP steve_node_snapshot_served_pages_total ",
+            "# HELP steve_node_snapshot_served_page_bytes ",
+            "# HELP steve_node_snapshot_entry_truncations_total ",
+            "steve_node_snapshot_pages_total{node=\"local\"} 2",
+            "steve_node_snapshot_limit_halvings_total{node=\"local\"} 1",
+            "steve_node_snapshot_page_bytes_count{node=\"local\"} 1",
+            "steve_node_snapshot_page_bytes_bucket{node=\"local\",le=\"196608\"} 1",
+            "steve_node_snapshot_served_pages_total 2",
+            "steve_node_snapshot_served_page_bytes_count 1",
+            "steve_node_snapshot_entry_truncations_total 1",
         ] {
             assert!(text.contains(line), "missing `{line}` in:\n{text}");
         }

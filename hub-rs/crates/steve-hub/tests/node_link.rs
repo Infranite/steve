@@ -203,6 +203,51 @@ async fn a_node_with_many_historical_streams_links_and_reconciles_every_head() {
     task.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_node_with_200_large_ops_links_and_reconciles_within_frame_budget() {
+    let h = Hub::start().await;
+    let (id, node) = h.paired("u1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, _) = local_config(dir.path(), &node);
+    let local = LocalNode::open(cfg).unwrap();
+    steve_store::testkit::hub::node_journal::seed_large_ops(
+        &dir.path().join("node/node.sqlite3"),
+        200,
+        1_350,
+    )
+    .unwrap();
+    local.shutdown().await;
+    drop(local);
+
+    let (cfg, _) = local_config(dir.path(), &node);
+    let local = LocalNode::open(cfg).unwrap();
+    let pairing = Pairing {
+        hub_url: h.url(),
+        node_id: node.to_string(),
+        hub_id: h.svc.hub_id.clone(),
+        pin: None,
+        loopback: true,
+        hub_key: None,
+        name: "local".into(),
+    };
+    let task = tokio::spawn(async move {
+        steve_node_cli::dial::serve(local, &pairing, &id, &Trust::LoopbackPlaintext).await
+    });
+    let remote = h.fleet.remote(&node);
+    eventually_sync("attached with 200 large ops", || {
+        remote.generation() == Some(1)
+    })
+    .await;
+    let snapshot = steve_hub::wire::node_runtime::read_snapshot(
+        remote.as_ref(),
+        steve_hub::wire::node_runtime::SNAPSHOT_PAGE_LIMIT_DEFAULT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot.entries.len(), 200);
+    task.abort();
+}
+
 fn phase(h: &Hub, s: &str) -> String {
     node_checks::binding_phase_by_session(&h.store, &s).unwrap()
 }
