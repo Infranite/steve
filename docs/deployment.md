@@ -1576,7 +1576,7 @@ Workspace owners can also opt in to **Delegated approval** (`GET/PUT /api/permis
 
 This changes only harness permission prompts. It does not grant Steve tool permissions, enable publishing, change Vault sensitivity, bypass design gates, or approve personal sends. Keep external service, Git host and financial credentials out of harness accounts and execution environments; no harness setting can enforce a boundary against ambient credentials you explicitly make available to it. Use Steve's scoped tools and credentials for external operations.
 
-For GitHub projects, an agent commits locally and uses `steve_github_open_pr` to request a managed push and PR. If an existing PR needs a branch update and there is no managed tool for it, the agent hands that step to the owner rather than using shell credentials.
+For GitHub projects, an agent commits locally and uses `steve_github_open_pr` to request a managed push and PR rather than bypassing with shell `git push`, `gh pr create`, or `gh issue create`. Both personal and organization repositories accessible to a PAT (`affiliation=owner,collaborator,organization_member`) or GitHub App appear under `#/github` for linking; when a Git project is not bound yet, `steve_github_read` and `steve_github_open_pr` do not silently bind it on read paths—they surface a suggested `#/github/{repo_id}` link when an unbound workspace `gh_repos` row matches `origin`, or exact `#/github` diagnostics explaining what is missing or disabled until the owner confirms the binding. If an existing PR needs a branch update and there is no managed tool for it, the agent hands that step to the owner rather than using shell credentials.
 
 ## Appearance and themes
 

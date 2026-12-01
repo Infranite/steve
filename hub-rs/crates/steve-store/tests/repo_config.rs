@@ -950,3 +950,93 @@ fn device_limits_cover_full_contract_without_clamping_or_partial_writes() {
     }
     assert!(serde_json::from_value::<DevicePatch>(json!({"max_sessions":1.5})).is_err());
 }
+
+#[test]
+fn git_projects_includes_hub_and_remote_devices_and_excludes_archived_or_dir() {
+    let t = fresh();
+    let s = &t.store;
+    let hub_git = s
+        .projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "HubGit".into(),
+                description: String::new(),
+                device_id: "hub".into(),
+                path: "/tmp/hub-git".into(),
+                kind: "git".into(),
+                worktree: true,
+                default_bot: None,
+                release: None,
+            },
+        )
+        .unwrap();
+    let remote_git = s
+        .projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "RemoteGit".into(),
+                description: String::new(),
+                device_id: "n_remote_1".into(),
+                path: "root_1/repo".into(),
+                kind: "git".into(),
+                worktree: true,
+                default_bot: None,
+                release: None,
+            },
+        )
+        .unwrap();
+    let archived_git = s
+        .projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "ArchivedGit".into(),
+                description: String::new(),
+                device_id: "hub".into(),
+                path: "/tmp/archived-git".into(),
+                kind: "git".into(),
+                worktree: true,
+                default_bot: None,
+                release: None,
+            },
+        )
+        .unwrap();
+    s.projects()
+        .patch(
+            &archived_git.id,
+            &ProjectPatch {
+                archived: Some(true),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+    s.projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "PlainDir".into(),
+                description: String::new(),
+                device_id: "hub".into(),
+                path: "/tmp/plain-dir".into(),
+                kind: "dir".into(),
+                worktree: false,
+                default_bot: None,
+                release: None,
+            },
+        )
+        .unwrap();
+
+    let found = s
+        .read(|c| steve_store::projects::git_projects(c, WS))
+        .unwrap();
+    assert_eq!(
+        found,
+        vec![
+            (hub_git.id, "HubGit".into(), "/tmp/hub-git".into()),
+            (remote_git.id, "RemoteGit".into(), "root_1/repo".into()),
+        ]
+    );
+}

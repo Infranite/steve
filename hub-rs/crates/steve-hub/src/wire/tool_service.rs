@@ -186,7 +186,7 @@ impl ToolService {
             tool_registry::search_tool(),
             tool_registry::call_tool(),
         ]));
-        let (pins, agents, servers) = self.registry_bindings(s).await;
+        let (pins, agents, servers, gh_extras) = self.registry_bindings(s).await;
         if let Ok(caller) = self.connector_caller(s).await {
             match self.extra.tools.channels.connector_tools(&caller).await {
                 Ok(tools) => entries.extend(tools.into_iter().map(tool_registry::connector_entry)),
@@ -229,7 +229,7 @@ impl ToolService {
             listed: vec![],
             unreachable,
         };
-        r.list(&pins);
+        r.list_with_extras(&pins, gh_extras);
         r
     }
 
@@ -241,18 +241,31 @@ impl ToolService {
         Vec<steve_store::caps::tools::Pin>,
         Vec<steve_store::caps::a2a::Agent>,
         Vec<steve_store::caps::mcp::Server>,
+        &'static [&'static str],
     ) {
-        let (store, sid, bot) = (
+        let (store, sid, bot, ws, item_id) = (
             self.mcp.store.clone(),
             s.id.clone(),
             s.bot_id.clone().unwrap_or_default(),
+            s.workspace_id.clone(),
+            s.item_id.clone(),
         );
         let found = tokio::task::spawn_blocking(move || {
+            let project_id = match item_id.as_deref() {
+                Some(id) => store
+                    .items()
+                    .get(id)?
+                    .filter(|i| i.workspace_id == ws)
+                    .and_then(|i| i.project_id),
+                None => None,
+            };
             store.read(|c| {
+                let gh_extras = session_github_tools(c, &ws, project_id.as_deref())?;
                 Ok::<_, steve_store::StoreError>((
                     steve_store::caps::tools::ToolRows(c).pins(&bot)?,
                     steve_store::caps::a2a::Agents(c).enabled_for_session(&sid)?,
                     steve_store::caps::mcp::Servers(c).enabled_for_session(&sid)?,
+                    gh_extras,
                 ))
             })
         })
@@ -599,9 +612,61 @@ impl CatalogContext {
                 ));
             }
         }
+        match session_github_tools(c, &item.workspace_id, item.project_id.as_deref()) {
+            Ok(extras) => {
+                for extra in extras {
+                    if !listed.iter().any(|n| n == extra) {
+                        listed.push((*extra).to_string());
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(item = %item.id, error = %e, "session github tools catalog lookup failed");
+            }
+        }
         listed.dedup();
         Some(tool_registry::summary(&listed, &shown, &agents))
     }
+}
+
+/// Session-scoped GitHub tools included automatically when the session's item targets an active
+/// Git project whose linked repo (if any) uses a non-revoked connection in a workspace with active
+/// GitHub setup. Archived projects and revoked connections never expose GitHub tools.
+fn session_github_tools(
+    c: &mut impl steve_store::Read,
+    ws: &str,
+    project_id: Option<&str>,
+) -> steve_store::Result<&'static [&'static str]> {
+    let Some(pid) = project_id.filter(|id| !id.is_empty()) else {
+        return Ok(&[]);
+    };
+    let Some(project) = steve_store::projects::project(c, ws, pid)? else {
+        return Ok(&[]);
+    };
+    if project.archived || project.kind != "git" {
+        return Ok(&[]);
+    }
+    let active_conn_ids: std::collections::HashSet<String> =
+        steve_store::connections::Connections::new(c)
+            .sources_in_workspace_for_adapters(
+                ws,
+                &[
+                    steve_github::adapters::github_app::ID,
+                    steve_github::adapters::github_pat::ID,
+                ],
+            )?
+            .into_iter()
+            .map(|conn| conn.id)
+            .collect();
+    if active_conn_ids.is_empty() {
+        return Ok(&[]);
+    }
+    if let Some(repo) = steve_store::github::repo_of_project(c, ws, pid)?
+        && !active_conn_ids.contains(&repo.connection_id)
+    {
+        return Ok(&[]);
+    }
+    Ok(&["steve_github_read", steve_github::mcp::OPEN_PR])
 }
 
 #[cfg(test)]

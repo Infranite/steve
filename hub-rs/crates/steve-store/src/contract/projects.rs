@@ -31,7 +31,7 @@ pub fn project(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<ProjectBr
     )
 }
 
-/// `(id, name, path)` of the workspace's git projects on the Hub machine, not archived.
+/// `(id, name, path)` of the workspace's unarchived git projects across any device.
 pub fn git_projects(c: &mut impl Read, ws: &str) -> Result<Vec<(String, String, String)>> {
     c.all(
         Query::select()
@@ -40,7 +40,6 @@ pub fn git_projects(c: &mut impl Read, ws: &str) -> Result<Vec<(String, String, 
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("kind").eq("git"))
             .and_where(Expr::col("archived").eq(0_i64))
-            .and_where(Expr::col("device_id").eq("hub"))
             .order_by("name", Order::Asc),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )

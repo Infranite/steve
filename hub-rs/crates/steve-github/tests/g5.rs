@@ -19,9 +19,9 @@ use steve_github::fake::{FakeGitHub, defaults};
 use steve_github::{GitHub, GitHubEnv, accept, issues, manifest, repos};
 use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
 use steve_modules::changes::{self, Origin};
-use steve_modules::testkit::{ME, TestEnv, WS, WS2, call, caller};
-use steve_modules::vault::Vault;
+use steve_modules::testkit::{ME, OTHER, TestEnv, WS, WS2, call, caller};
 use steve_modules::vault::keystore::FileKeyStore;
+use steve_modules::{ApiError, vault::Vault};
 use steve_store::base::Change;
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -109,6 +109,7 @@ async fn setup() -> H {
     let api = manifest::routes(gh.clone())
         .merge(repos::routes(gh.clone()))
         .merge(issues::routes(gh.clone()))
+        .merge(connections::routes(conns.clone()))
         .with_state(env.modules.clone());
 
     env.store()
@@ -628,4 +629,185 @@ async fn an_issue_becomes_an_item_once_with_a_from_link() {
     )
     .await;
     assert_eq!(list[0]["item"]["id"], json!(item));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_patch_op_enforces_connection_ownership_and_revoked_guards_on_apply_and_undo() {
+    let h = setup().await;
+    let me = caller(WS, ME);
+    let other = caller(WS, OTHER);
+    let store = h.env.store();
+
+    let pat_gh_id = h.fake.add_repo("steve-test/pat-demo", true, "main");
+    let (s, pat_conn) = call(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/connections",
+        Some(&json!({
+            "adapter": "github_pat",
+            "fields": {"令牌": defaults::PAT},
+            "config": {"api_base": h.fake.url()}
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{pat_conn}");
+    let pat_conn_id = pat_conn["id"].as_str().expect("pat conn id").to_string();
+
+    let (s, pat_linked) = call(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/github/repos",
+        Some(&json!({
+            "connection_id": pat_conn_id,
+            "gh_id": pat_gh_id,
+            "project_id": "prj_other"
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{pat_linked}");
+    let pat_repo_id = pat_linked["id"].as_str().expect("pat repo id").to_string();
+
+    // Another member cannot draft a gh_repo changeset for ME's personal PAT repository.
+    let err = changes::draft(
+        &h.env.modules,
+        &other,
+        KIND,
+        Some(&pat_repo_id),
+        "不关联项目",
+        Origin::default(),
+    )
+    .await
+    .expect_err("other member must not draft for ME's PAT repo");
+    assert!(matches!(err, ApiError::NotFound(_)), "{err:?}");
+
+    // ME drafts an unbind changeset, OTHER cannot apply it.
+    h.env
+        .gateway
+        .reply(json!({"ops": [{"op": "set", "key": "project", "value": null}]}).to_string());
+    let p = changes::draft(
+        &h.env.modules,
+        &me,
+        KIND,
+        Some(&pat_repo_id),
+        "不关联项目",
+        Origin::default(),
+    )
+    .await
+    .expect("draft");
+
+    let err = changes::apply(&h.env.modules, &other, &p.id)
+        .expect_err("other member must not apply gh.repo.patch on ME's PAT repo");
+    assert!(matches!(err, ApiError::NotFound(_)), "{err:?}");
+    let row = store
+        .read(|c| steve_store::github::repo_get(c, &pat_repo_id))
+        .expect("read")
+        .expect("repo");
+    assert_eq!(row.project_id.as_deref(), Some("prj_other"));
+
+    // ME applies it -> succeeds; OTHER cannot undo it.
+    changes::apply(&h.env.modules, &me, &p.id).expect("owner apply");
+    let err = changes::undo(&h.env.modules, &other, &p.id)
+        .expect_err("other member must not undo gh.repo.patch on ME's PAT repo");
+    assert!(matches!(err, ApiError::NotFound(_)), "{err:?}");
+    let row = store
+        .read(|c| steve_store::github::repo_get(c, &pat_repo_id))
+        .expect("read")
+        .expect("repo");
+    assert_eq!(row.project_id, None);
+
+    // Revoking the connection blocks undoing the unbind (cannot rebind revoked repo to project).
+    Seed::UpdateConnectionsStatus
+        .write(store, &[&"revoked", &pat_conn_id])
+        .expect("revoke");
+    let err = changes::undo(&h.env.modules, &me, &p.id)
+        .expect_err("undoing unbind after connection revocation must fail");
+    assert!(matches!(err, ApiError::Conflict(_)), "{err:?}");
+    let row = store
+        .read(|c| steve_store::github::repo_get(c, &pat_repo_id))
+        .expect("read")
+        .expect("repo");
+    assert_eq!(row.project_id, None);
+
+    // Reactivate, apply an enabled=false changeset, revoke again, then verify both undo (re-enable)
+    // and direct apply (enabled=true) are blocked with 409 Conflict.
+    Seed::UpdateConnectionsStatus
+        .write(store, &[&"ok", &pat_conn_id])
+        .expect("reactivate");
+    let rev = store
+        .read(|c| steve_store::github::repo_get(c, &pat_repo_id))
+        .expect("read")
+        .expect("repo")
+        .revision;
+    let cs_disable = store
+        .write(|tx| {
+            steve_store::base::changesets::ChangeSets(tx).create(
+                WS,
+                &steve_store::base::changesets::NewChangeset {
+                    target_type: KIND.into(),
+                    target_id: Some(pat_repo_id.clone()),
+                    target_revision: Some(rev),
+                    title: "disable repo".into(),
+                    href: format!("#/github/{pat_repo_id}"),
+                    changes: vec![Change::new("启用", "是", "否")],
+                    ops: vec![json!({
+                        "op": steve_github::config::OP_PATCH,
+                        "id": pat_repo_id,
+                        "enabled": false
+                    })],
+                    origin: "test".into(),
+                    request: "disable".into(),
+                    basis: "test".into(),
+                    created_by: ME.into(),
+                },
+            )
+        })
+        .expect("create disable changeset");
+    changes::apply(&h.env.modules, &me, &cs_disable.id).expect("apply disable");
+
+    Seed::UpdateConnectionsStatus
+        .write(store, &[&"revoked", &pat_conn_id])
+        .expect("revoke again");
+    let err = changes::undo(&h.env.modules, &me, &cs_disable.id)
+        .expect_err("undoing disable after connection revocation must fail");
+    assert!(matches!(err, ApiError::Conflict(_)), "{err:?}");
+    let row = store
+        .read(|c| steve_store::github::repo_get(c, &pat_repo_id))
+        .expect("read")
+        .expect("repo");
+    assert!(!row.enabled);
+
+    let cs_enable = store
+        .write(|tx| {
+            steve_store::base::changesets::ChangeSets(tx).create(
+                WS,
+                &steve_store::base::changesets::NewChangeset {
+                    target_type: KIND.into(),
+                    target_id: Some(pat_repo_id.clone()),
+                    target_revision: Some(row.revision),
+                    title: "enable repo".into(),
+                    href: format!("#/github/{pat_repo_id}"),
+                    changes: vec![Change::new("启用", "否", "是")],
+                    ops: vec![json!({
+                        "op": steve_github::config::OP_PATCH,
+                        "id": pat_repo_id,
+                        "enabled": true
+                    })],
+                    origin: "test".into(),
+                    request: "enable".into(),
+                    basis: "test".into(),
+                    created_by: ME.into(),
+                },
+            )
+        })
+        .expect("create enable changeset");
+    let err = changes::apply(&h.env.modules, &me, &cs_enable.id)
+        .expect_err("applying enabled=true under revoked connection must fail");
+    assert!(matches!(err, ApiError::Conflict(_)), "{err:?}");
+    let row = store
+        .read(|c| steve_store::github::repo_get(c, &pat_repo_id))
+        .expect("read")
+        .expect("repo");
+    assert!(!row.enabled);
 }

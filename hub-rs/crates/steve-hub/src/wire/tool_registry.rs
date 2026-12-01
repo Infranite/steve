@@ -369,9 +369,13 @@ impl Registry {
         self.listed.iter().filter_map(|n| self.get(n)).collect()
     }
 
-    /// `listed` from the core and the pins: tools by name, every tool of a pinned server, a pinned
-    /// agent's tool; what the session cannot call is left out.
+    /// `listed` from the core, the pins, and session-scoped extras: tools by name, every tool of
+    /// a pinned server, a pinned agent's tool; what the session cannot call is left out.
     pub fn list(&mut self, pins: &[steve_store::caps::tools::Pin]) {
+        self.list_with_extras(pins, &[]);
+    }
+
+    pub fn list_with_extras(&mut self, pins: &[steve_store::caps::tools::Pin], extras: &[&str]) {
         let mut listed: Vec<String> = CORE
             .iter()
             .filter(|n| self.get(n).is_some())
@@ -394,6 +398,11 @@ impl Registry {
                 if !listed.contains(&n) {
                     listed.push(n);
                 }
+            }
+        }
+        for extra in extras {
+            if self.get(extra).is_some() && !listed.iter().any(|n| n == extra) {
+                listed.push((*extra).to_string());
             }
         }
         self.listed = listed;

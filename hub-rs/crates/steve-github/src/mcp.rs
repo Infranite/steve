@@ -11,6 +11,7 @@
 //! [`McpCx`]; when the result has `awaiting_approval`, mark the session pending=approval and set
 //! the item's `now` exactly as for `steve_request_approval` (the text already ends with END).
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use serde_json::{Value, json};
@@ -23,8 +24,10 @@ use steve_store::{Item, NewDecision};
 
 use crate::GitHub;
 use crate::accept::{self, OPTIONS, PR_OPEN};
+use crate::adapters::{github_app, github_pat};
 use crate::comment::{self, BODY_MAX, Target};
 use crate::repos::check_state;
+use crate::resolve::{ProjectRepoResolution, UnlinkedReason};
 use crate::sync::latest_checks;
 use steve_store::github::CheckRow;
 use steve_store::github::PrRow;
@@ -174,6 +177,11 @@ fn internal(e: impl std::fmt::Display) -> String {
     INTERNAL.into()
 }
 
+fn resolve_err(e: crate::resolve::ResolveError) -> String {
+    tracing::error!(error = ?e, "github repo resolution failed");
+    INTERNAL.into()
+}
+
 fn out(text: impl Into<String>) -> ToolOut {
     ToolOut {
         text: text.into(),
@@ -186,8 +194,19 @@ struct Linked {
     item: Item,
     /// The repo of the item's project, when linked and enabled.
     project_repo: Option<RepoRow>,
+    /// Why `project_repo` could not be resolved when existing PRs keep reads partially usable.
+    unlinked_reason: Option<UnlinkedReason>,
     /// The item's PRs with their repos: open first, then the newest.
     prs: Vec<(RepoRow, PrRow)>,
+}
+
+enum LinkedOutcome {
+    Found(Linked),
+    Unlinked(UnlinkedReason),
+}
+
+fn unlinked_message(reason: Option<&UnlinkedReason>) -> String {
+    reason.map_or_else(|| NOT_LINKED.to_string(), UnlinkedReason::message)
 }
 
 impl Linked {
@@ -203,43 +222,58 @@ impl Linked {
     }
 }
 
-fn linked(gh: &GitHub, cx: &McpCx) -> Result<Option<Linked>, String> {
-    let Some(item_id) = cx.item_id.as_deref() else {
-        return Ok(None);
+fn active_github_conn_ids(
+    c: &mut impl steve_store::Read,
+    ws: &str,
+) -> steve_store::Result<HashSet<String>> {
+    Ok(steve_store::connections::Connections::new(c)
+        .sources_in_workspace_for_adapters(ws, &[github_app::ID, github_pat::ID])?
+        .into_iter()
+        .map(|conn| conn.id)
+        .collect())
+}
+
+async fn linked(gh: &GitHub, cx: &McpCx) -> Result<LinkedOutcome, String> {
+    let (item_opt, resolution) = gh
+        .resolve_item_repo(&cx.ws, &cx.user, cx.item_id.as_deref())
+        .await
+        .map_err(resolve_err)?;
+    let (project_repo, unlinked_reason) = match resolution {
+        ProjectRepoResolution::Direct(r) => (Some(r), None),
+        ProjectRepoResolution::Unlinked(reason) => (None, Some(reason)),
     };
-    let Some(item) = gh
-        .store()
-        .items()
-        .get(item_id)
-        .map_err(internal)?
-        .filter(|i| i.workspace_id == cx.ws)
-    else {
-        return Ok(None);
+    let Some(item) = item_opt else {
+        return Ok(LinkedOutcome::Unlinked(
+            unlinked_reason.unwrap_or(UnlinkedReason::ItemNotFound),
+        ));
     };
     let ws = cx.ws.clone();
-    let (project_repo, prs) = gh
+    let item_id = item.id.clone();
+    let prs = gh
         .store()
-        .read(|c| {
-            let pr = match &item.project_id {
-                Some(p) => steve_store::github::repo_of_project(c, &ws, p)?.filter(|r| r.enabled),
-                None => None,
-            };
+        .read(move |c| {
+            let active_conn_ids = active_github_conn_ids(c, &ws)?;
             let mut prs = Vec::new();
-            for p in steve_store::github::prs(c, &ws, None, false, Some(&item.id))? {
-                if let Some(r) = steve_store::github::repo_get(c, &p.repo_id)? {
+            for p in steve_store::github::prs(c, &ws, None, false, Some(&item_id))? {
+                if let Some(r) = steve_store::github::repo_get(c, &p.repo_id)?
+                    && active_conn_ids.contains(&r.connection_id)
+                {
                     prs.push((r, p));
                 }
             }
             prs.sort_by_key(|(_, p)| (p.state != "open", -p.updated));
-            Ok::<_, ApiError>((pr, prs))
+            Ok::<_, ApiError>(prs)
         })
         .map_err(internal)?;
     if project_repo.is_none() && prs.is_empty() {
-        return Ok(None);
+        return Ok(LinkedOutcome::Unlinked(
+            unlinked_reason.unwrap_or(UnlinkedReason::NoProject),
+        ));
     }
-    Ok(Some(Linked {
+    Ok(LinkedOutcome::Found(Linked {
         item,
         project_repo,
+        unlinked_reason,
         prs,
     }))
 }
@@ -262,8 +296,14 @@ pub async fn call(gh: &GitHub, cx: &McpCx, name: &str, args: &Value) -> Result<T
         _ => return Err(format!("MCP error -32602: Tool {name} not found")),
     };
     validate(name, args, fields)?;
-    let Some(l) = linked(gh, cx)? else {
-        return Ok(out(NOT_LINKED));
+    let l = match linked(gh, cx).await? {
+        LinkedOutcome::Found(l) => l,
+        LinkedOutcome::Unlinked(reason) => {
+            return match name {
+                STATUS => Ok(out(&reason.message())),
+                _ => Err(reason.message()),
+            };
+        }
     };
     let r = match name {
         STATUS => status(gh, &l).map(out),
@@ -300,7 +340,10 @@ fn sha7(sha: &str) -> &str {
 /// `steve_github_status`.
 fn status(gh: &GitHub, l: &Linked) -> Result<String, String> {
     if l.prs.is_empty() {
-        let r = l.project_repo.as_ref().ok_or(NOT_LINKED)?;
+        let r = l
+            .project_repo
+            .as_ref()
+            .ok_or_else(|| unlinked_message(l.unlinked_reason.as_ref()))?;
         let mut s = format!(
             "No pull request is linked to this item yet. Repository {} (default branch {}).",
             r.full_name, r.default_branch
@@ -484,10 +527,19 @@ fn comment_target(
         .read(|c| {
             Ok::<_, ApiError>(match (issue, number) {
                 (false, None) => l.prs.first().map(|(_, p)| p.id.clone()),
-                (true, None) => steve_store::github::issues_of_item(c, ws, &l.item.id)?
-                    .into_iter()
-                    .next()
-                    .map(|i| i.id),
+                (true, None) => {
+                    let active_conn_ids = active_github_conn_ids(c, ws)?;
+                    let mut hit = None;
+                    for i in steve_store::github::issues_of_item(c, ws, &l.item.id)? {
+                        if let Some(r) = steve_store::github::repo_get(c, &i.repo_id)?
+                            && active_conn_ids.contains(&r.connection_id)
+                        {
+                            hit = Some(i.id);
+                            break;
+                        }
+                    }
+                    hit
+                }
                 (false, Some(n)) => {
                     let mut hit = None;
                     for r in &repos {
@@ -556,7 +608,10 @@ fn open_pr(
     body: &str,
     draft: bool,
 ) -> Result<ToolOut, String> {
-    let r = l.project_repo.as_ref().ok_or(NOT_LINKED)?;
+    let r = l
+        .project_repo
+        .as_ref()
+        .ok_or_else(|| unlinked_message(l.unlinked_reason.as_ref()))?;
     let Some(branch) = l.item.branch.as_deref().filter(|b| !b.is_empty()) else {
         return Err("This item has no branch to open a pull request from.".into());
     };
@@ -623,6 +678,12 @@ fn open_pr(
                 &l.item.id,
                 DecisionKind::Approve.code(),
             )?;
+            let (adapter, account, _) =
+                steve_store::connections::connection_label(tx, &r.connection_id)?
+                    .unwrap_or_default();
+            if adapter == crate::adapters::github_pat::ID {
+                d.question.push_str(&accept::pat_note(&account));
+            }
             d.source = Some(steve_store::DecisionSource::Revision {
                 revision: format!("pr_open:{}:{branch}:{digest}:{settled}", l.item.cycle),
             });

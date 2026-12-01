@@ -1896,3 +1896,198 @@ async fn tools_are_searched_validated_proxied_and_pinned_through_the_hub() {
     );
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn github_tools_are_listed_for_github_project_sessions() {
+    let hub = start().await;
+    let c = Client::login(&hub).await;
+
+    // Session whose item has no project keeps only the 9 core tools.
+    let plain_mcp = agent_session(&hub, &c).await;
+    let (s, plain_list) =
+        plain_mcp(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+    assert_eq!(s, 200, "{plain_list}");
+    let plain_tools = serde_json::from_str::<Value>(&plain_list).unwrap()["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(plain_tools.len(), 9);
+    assert!(
+        plain_tools
+            .iter()
+            .all(|t| t["name"] != "steve_github_read" && t["name"] != "steve_github_open_pr")
+    );
+
+    // Seed a Git project linked to an enabled GitHub repo, an item on it, and a session token.
+    let (s, me) = c.call("GET", "/api/me", None, None).await;
+    assert_eq!(s, 200, "{me}");
+    let me_id = me["user"]["id"].as_str().expect("user id");
+    let me_party = me["user"]["party_id"].as_str().expect("party id");
+
+    let db = hub.home.path().join("steve/data/steve.sqlite3");
+    let conn_id = steve_store::testkit::hub::wiring::seed_wired_connection(
+        &db,
+        me_id,
+        me_party,
+        "github_app",
+        "github",
+        "owner",
+    )
+    .unwrap();
+    let store = steve_store::Store::open(db, steve_store::NoPublisher).unwrap();
+    let ws = steve_store::WS;
+    let prj = store
+        .projects()
+        .create(
+            ws,
+            &steve_store::NewProject {
+                name: "steve".into(),
+                device_id: "hub".into(),
+                path: "/tmp/steve".into(),
+                kind: "git".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let kind_tag = store.tags().kinds(ws).unwrap().remove(0).id;
+    let gh_item = store
+        .items()
+        .create(
+            ws,
+            &steve_store::NewItem {
+                title: "gh".into(),
+                goal: "gh".into(),
+                bot_id: "steve".into(),
+                project_id: Some(prj.id.clone()),
+                tags: vec![kind_tag],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .write(|w| {
+            steve_store::github::insert_repo(
+                w,
+                &steve_store::github::RepoRow {
+                    id: "ghr_mod".into(),
+                    workspace_id: ws.into(),
+                    connection_id: conn_id.clone(),
+                    gh_id: 909,
+                    owner: "acme".into(),
+                    name: "steve".into(),
+                    full_name: "acme/steve".into(),
+                    default_branch: "main".into(),
+                    private: false,
+                    project_id: Some(prj.id.clone()),
+                    ingest: "app".into(),
+                    hook_id: None,
+                    last_delivery: None,
+                    poll_state: json!({}),
+                    settings: json!({}),
+                    enabled: true,
+                    revision: 1,
+                    created: 1,
+                    updated: 1,
+                },
+            )
+        })
+        .unwrap();
+    store
+        .sessions()
+        .create(&steve_store::NewSession {
+            workspace_id: ws.into(),
+            item_id: Some(gh_item.id),
+            bot_id: Some("steve".into()),
+            harness: "claude-code".into(),
+            token: "gh-test-token".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let list_tools = || async {
+        let resp = c
+            .http
+            .post(format!("{}/mcp", c.base))
+            .header("authorization", "Bearer gh-test-token")
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+            .send()
+            .await
+            .expect("mcp");
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = resp.text().await.unwrap();
+        serde_json::from_str::<Value>(&body).unwrap()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+
+    let gh_tools = list_tools().await;
+    assert!(
+        gh_tools.iter().any(|t| t["name"] == "steve_github_read"),
+        "expected steve_github_read in {gh_tools:?}"
+    );
+    assert!(
+        gh_tools.iter().any(|t| t["name"] == "steve_github_open_pr"),
+        "expected steve_github_open_pr in {gh_tools:?}"
+    );
+    assert!(
+        gh_tools.iter().all(|t| t["name"] != "steve_github_comment"),
+        "write comment tool should stay out of default list: {gh_tools:?}"
+    );
+
+    // Archiving the project hides GitHub tools even when gh_repos.enabled is still true.
+    store
+        .projects()
+        .patch(
+            &prj.id,
+            &steve_store::ProjectPatch {
+                archived: Some(true),
+                ..Default::default()
+            },
+            me_id,
+        )
+        .unwrap();
+    let archived_tools = list_tools().await;
+    assert!(
+        archived_tools
+            .iter()
+            .all(|t| t["name"] != "steve_github_read" && t["name"] != "steve_github_open_pr"),
+        "archived project must not expose GitHub tools: {archived_tools:?}"
+    );
+
+    // Restoring the project brings them back; revoking the connection hides them again.
+    store
+        .projects()
+        .patch(
+            &prj.id,
+            &steve_store::ProjectPatch {
+                archived: Some(false),
+                ..Default::default()
+            },
+            me_id,
+        )
+        .unwrap();
+    let restored_tools = list_tools().await;
+    assert!(
+        restored_tools
+            .iter()
+            .any(|t| t["name"] == "steve_github_read")
+            && restored_tools
+                .iter()
+                .any(|t| t["name"] == "steve_github_open_pr"),
+        "restored active project should re-expose GitHub tools: {restored_tools:?}"
+    );
+
+    steve_store::github::fixtures::Seed::UpdateConnectionsStatus
+        .write(&store, &[&"revoked", &conn_id])
+        .unwrap();
+    let revoked_tools = list_tools().await;
+    assert!(
+        revoked_tools
+            .iter()
+            .all(|t| t["name"] != "steve_github_read" && t["name"] != "steve_github_open_pr"),
+        "revoked connection must not expose GitHub tools: {revoked_tools:?}"
+    );
+}

@@ -28,6 +28,7 @@
   "github.repo.lost_access": "The GitHub App can no longer access this repository",
   "github.repo.already_linked": "This repository is already linked",
   "github.repo.project_taken": "This project is already linked to %{repo}",
+  "github.repo.connection_revoked": "This repository's GitHub connection has already been disconnected",
   "github.issue.no_main_bot": "There's no main bot",
   "github.issue.not_wired": "Couldn't create the item: item creation isn't set up yet",
   "github.issue.create_failed": "Couldn't create the item: %{error}",

@@ -1646,6 +1646,88 @@ mod tests {
     }
 
     #[test]
+    fn readonly_exec_allowlist_blocks_gh_cli_and_allows_gh_text_search() {
+        let tc = base_decision("approve", "tool_call");
+
+        for cmd in [
+            "gh pr create --draft --title fix --body test",
+            "gh pr edit 42 --title updated",
+            "gh pr ready 42",
+            "gh pr comment 42 --body hi",
+            "gh pr close 42",
+            "gh pr reopen 42",
+            "gh issue edit 15 --title x",
+            "gh issue comment 15 --body note",
+            "gh issue close 15",
+            "gh issue reopen 15",
+            "gh api -f body=hi /repos/org/repo/issues/1/comments",
+            "gh pr view 42",
+            "git remote set-url origin https://github.com/other/repo.git",
+        ] {
+            assert!(
+                !is_allowlisted_readonly_exec(cmd),
+                "readonly allowlist must reject {cmd}"
+            );
+            let req = perm_req_json(
+                "Shell cmd",
+                Action::Exec {
+                    command: cmd.into(),
+                    cwd: None,
+                    network: NetworkScope::Denied,
+                },
+            );
+            assert!(
+                matches!(
+                    check_red_lines(
+                        DelegatedApprovalCategory::ToolCall,
+                        &tc,
+                        &RedLineInput {
+                            runtime_request: Some(&req),
+                            ..Default::default()
+                        }
+                    ),
+                    RedLineCheck::Blocked {
+                        rule_code: "tool_action_not_allowlisted",
+                        ..
+                    }
+                ),
+                "expected tool_action_not_allowlisted for {cmd}"
+            );
+        }
+
+        for cmd in [
+            "rg \"gh pr create\" docs",
+            "rg \"gh pr edit\" src",
+            "rg \"gh issue comment\" src",
+        ] {
+            assert!(
+                is_allowlisted_readonly_exec(cmd),
+                "readonly allowlist must permit read-only search {cmd}"
+            );
+            let req = perm_req_json(
+                "Ripgrep search",
+                Action::Exec {
+                    command: cmd.into(),
+                    cwd: None,
+                    network: NetworkScope::Denied,
+                },
+            );
+            assert_eq!(
+                check_red_lines(
+                    DelegatedApprovalCategory::ToolCall,
+                    &tc,
+                    &RedLineInput {
+                        runtime_request: Some(&req),
+                        ..Default::default()
+                    }
+                ),
+                RedLineCheck::Pass,
+                "expected Pass for read-only search {cmd}"
+            );
+        }
+    }
+
+    #[test]
     fn red_lines_block_english_side_effects_design_questions_and_acceptance_gaps() {
         for q_text in [
             "Merge PR #700 into main",

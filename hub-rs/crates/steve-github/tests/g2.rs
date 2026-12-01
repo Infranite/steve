@@ -2738,3 +2738,231 @@ fn oversized_webhook_records_payload_too_large_metric() {
         Some(&2)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pat_available_requests_organization_member() {
+    let h = setup().await;
+    let con = pat(&h).await;
+    let me = caller(WS, ME);
+    let (s, avail) = call(
+        &h.api,
+        Some(&me),
+        "GET",
+        &format!("/github/available?connection={con}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{avail}");
+    let calls = h.fake.calls_to("GET", "/user/repos");
+    assert!(
+        calls.iter().any(|c| c
+            .query
+            .contains("affiliation=owner,collaborator,organization_member")),
+        "expected organization_member affiliation in /user/repos calls: {calls:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overview_suggests_repo_id_for_unbound_or_archived_project_repo() {
+    let h = setup().await;
+    let app = install(&h).await;
+    let me = caller(WS, ME);
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().to_string_lossy().to_string();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&path)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(ok.status.success());
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "git@github.com:steve-test/demo.git",
+    ]);
+
+    let store = h.env.store();
+    let active_prj = store
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "RemoteGit".into(),
+                device_id: "node_remote_1".into(),
+                path: path.clone(),
+                kind: "git".into(),
+                ..Default::default()
+            },
+        )
+        .expect("active project");
+    let to_archive = store
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "ArchivedGit".into(),
+                device_id: "hub".into(),
+                path: "/tmp/archived".into(),
+                kind: "git".into(),
+                ..Default::default()
+            },
+        )
+        .expect("archived project");
+
+    let linked = link(&h, &app, defaults::REPO_ID, None).await;
+    let repo_id = linked["id"].as_str().expect("repo id").to_string();
+
+    let (s, ov) = call(&h.api, Some(&me), "GET", "/github", None).await;
+    assert_eq!(s, 200, "{ov}");
+    assert_eq!(
+        ov["suggestions"],
+        json!([{
+            "project_id": active_prj.id,
+            "full_name": REPO,
+            "gh_id": defaults::REPO_ID,
+            "connection_id": app,
+            "repo_id": repo_id,
+        }])
+    );
+
+    // Link to an active project first, then archive that project so the binding becomes stale.
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{repo_id}"),
+        Some(&json!({"project_id": to_archive.id})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    store
+        .projects()
+        .patch(
+            &to_archive.id,
+            &steve_store::ProjectPatch {
+                archived: Some(true),
+                ..Default::default()
+            },
+            ME,
+        )
+        .expect("archive");
+
+    let (s, ov) = call(&h.api, Some(&me), "GET", "/github", None).await;
+    assert_eq!(s, 200, "{ov}");
+    assert_eq!(
+        ov["suggestions"],
+        json!([{
+            "project_id": active_prj.id,
+            "full_name": REPO,
+            "gh_id": defaults::REPO_ID,
+            "connection_id": app,
+            "repo_id": repo_id,
+        }])
+    );
+
+    let (s, patched) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{repo_id}"),
+        Some(&json!({"project_id": active_prj.id})),
+    )
+    .await;
+    assert_eq!(s, 200, "{patched}");
+    assert_eq!(patched["project"]["id"], json!(active_prj.id));
+
+    let (s, ov) = call(&h.api, Some(&me), "GET", "/github", None).await;
+    assert_eq!(s, 200, "{ov}");
+    assert_eq!(ov["suggestions"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overview_filters_revoked_connections_and_deduplicates_same_origin_projects() {
+    let h = setup().await;
+    let app = install(&h).await;
+    let me = caller(WS, ME);
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().to_string_lossy().to_string();
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&path)
+        .args(["init", "-q"])
+        .output()
+        .expect("git init");
+    assert!(ok.status.success());
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&path)
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:steve-test/demo.git",
+        ])
+        .output()
+        .expect("git remote");
+    assert!(ok.status.success());
+
+    let store = h.env.store();
+    for name in ["Alpha", "Beta"] {
+        store
+            .projects()
+            .create(
+                WS,
+                &steve_store::NewProject {
+                    name: name.into(),
+                    device_id: "hub".into(),
+                    path: path.clone(),
+                    kind: "git".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("create project");
+    }
+
+    // Two active Git projects sharing one origin must emit only one suggestion via available().
+    let (s, ov) = call(&h.api, Some(&me), "GET", "/github", None).await;
+    assert_eq!(s, 200, "{ov}");
+    let suggs = ov["suggestions"].as_array().expect("suggestions");
+    assert_eq!(suggs.len(), 1, "expected deduplicated suggestion: {ov}");
+    assert_eq!(suggs[0]["full_name"], json!(REPO));
+
+    // With an unbound gh_repos row, two active projects on the same origin still emit only one.
+    let linked = link(&h, &app, defaults::REPO_ID, None).await;
+    let repo_id = linked["id"].as_str().expect("repo_id").to_string();
+    let (s, ov) = call(&h.api, Some(&me), "GET", "/github", None).await;
+    assert_eq!(s, 200, "{ov}");
+    let suggs = ov["suggestions"].as_array().expect("suggestions");
+    assert_eq!(
+        suggs.len(),
+        1,
+        "expected deduplicated repo_id suggestion: {ov}"
+    );
+    assert_eq!(suggs[0]["repo_id"], json!(repo_id));
+
+    // Pausing the connection excludes its unbound gh_repos row from suggestions while keeping it in connections.
+    Seed::UpdateConnectionsStatus
+        .write(store, &[&"paused", &app])
+        .expect("pause");
+    let (s, ov) = call(&h.api, Some(&me), "GET", "/github", None).await;
+    assert_eq!(s, 200, "{ov}");
+    assert_eq!(ov["connections"].as_array().map(Vec::len), Some(1));
+    assert_eq!(ov["connections"][0]["status"], json!("paused"));
+    assert_eq!(ov["suggestions"], json!([]));
+
+    // Revoking the connection excludes it from overview connections and suggestions.
+    Seed::UpdateConnectionsStatus
+        .write(store, &[&"revoked", &app])
+        .expect("revoke");
+    let (s, ov) = call(&h.api, Some(&me), "GET", "/github", None).await;
+    assert_eq!(s, 200, "{ov}");
+    assert_eq!(ov["connections"], json!([]));
+    assert_eq!(ov["suggestions"], json!([]));
+}

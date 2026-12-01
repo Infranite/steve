@@ -28,6 +28,7 @@
   "github.repo.lost_access": "GitHub App 不再能访问这个仓库",
   "github.repo.already_linked": "这个仓库已经关联过了",
   "github.repo.project_taken": "这个项目已经关联了 %{repo}",
+  "github.repo.connection_revoked": "这个仓库的 GitHub 连接已经断开了",
   "github.issue.no_main_bot": "没有主 Bot",
   "github.issue.not_wired": "建事项失败：建事项还没有接上",
   "github.issue.create_failed": "建事项失败：%{error}",

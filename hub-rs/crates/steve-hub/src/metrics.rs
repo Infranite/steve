@@ -2146,6 +2146,33 @@ mod tests {
     }
 
     #[test]
+    fn github_repo_resolve_metric_is_described_and_recorded() {
+        let recorder = recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            catalog::describe();
+            metrics::counter!("steve_github_repo_resolve_total", "outcome" => "direct")
+                .increment(1);
+            metrics::counter!("steve_github_repo_resolve_total", "outcome" => "repo_suggested")
+                .increment(2);
+            metrics::counter!("steve_github_repo_resolve_total", "outcome" => "repo_connection_revoked")
+                .increment(1);
+            metrics::counter!("steve_github_repo_resolve_total", "outcome" => "storage_error")
+                .increment(1);
+        });
+        let text = handle.render();
+        for line in [
+            "# HELP steve_github_repo_resolve_total ",
+            "steve_github_repo_resolve_total{outcome=\"direct\"} 1",
+            "steve_github_repo_resolve_total{outcome=\"repo_suggested\"} 2",
+            "steve_github_repo_resolve_total{outcome=\"repo_connection_revoked\"} 1",
+            "steve_github_repo_resolve_total{outcome=\"storage_error\"} 1",
+        ] {
+            assert!(text.contains(line), "missing `{line}` in:\n{text}");
+        }
+    }
+
+    #[test]
     fn node_link_mode_and_protocol_delta_metrics_are_described_and_removable() {
         let recorder = recorder();
         let handle = recorder.handle();
