@@ -243,7 +243,7 @@ async fn deliver(
                     cx.effects.label = Some(format!("正在发到「{}」", req.target.space_name));
                     "pending"
                 }
-                Delivered::Skipped => "skipped",
+                Delivered::Skipped(_) => "skipped",
             };
             NodeOutcome::next(json!({
                 "status": status,

@@ -4005,3 +4005,259 @@ async fn own_identity_answer_is_a_reviewable_reply_not_a_private_meta_question()
     );
     assert!(sent(&h).is_empty(), "Own still waits for approval");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disclosure_skip_transparency_context_preview_and_draft_recovery() {
+    let h = setup(true).await;
+    bot_command_everywhere(&h);
+    let draft_secret = "这个内部代号只有我本人知道。";
+    h.env.gateway.unscript(H_SAFETY);
+    h.env.gateway.script(
+        H_SAFETY,
+        json!({"outcome": "reply", "text": draft_secret, "needs_approval": false, "why": "直接回答"})
+            .to_string(),
+    );
+    h.env.gateway.unscript(CHECK_HEAD);
+    h.env.gateway.script(
+        CHECK_HEAD,
+        json!({
+            "verdict": "leak",
+            "spans": [{"text": draft_secret, "reason": "超出当前受众可见范围（内部细节）"}]
+        })
+        .to_string(),
+    );
+    h.env
+        .gateway
+        .script(steve_channels::disclosure::REWRITE_HEAD, r#"{"text": ""}"#);
+
+    // 1. Trigger message on owner's account -> disclosure check strips draft empty
+    let inbound = push(
+        &h,
+        &h.me.clone(),
+        msg(
+            "C_OPS",
+            "skip-1",
+            "upx",
+            "/bot 你知道我是谁吗",
+            false,
+            false,
+        ),
+    )
+    .await;
+    let space_id = inbound.space_id.clone();
+    let conv = conversations::conv_space(&space_id);
+    let (turn_id, _) = h
+        .thread
+        .as_ref()
+        .unwrap()
+        .turns
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("trigger turn");
+    let answer_text = h.ch.conv_answer(WS, &turn_id).await.unwrap();
+    assert_eq!(answer_text, draft_secret);
+    let steve_msg_id = steve_says(&h, &space_id, &turn_id, &answer_text, None, json!({}));
+
+    let delivered =
+        h.ch.conv_deliver(WS, &steve_msg_id)
+            .await
+            .unwrap()
+            .expect("delivered");
+    let skip = delivered.skip_detail().expect("typed skip detail");
+    assert_eq!(
+        skip.code,
+        steve_channels::skip::SkipReason::DisclosureNothingLeft
+    );
+    assert_eq!(skip.draft_text.as_deref(), Some(draft_secret));
+    assert!(!skip.flagged_spans.is_empty());
+    assert!(sent(&h).is_empty(), "blocked draft must never be sent");
+
+    // 2. Stored messages.meta.chan_out carries structured skip detail
+    let steve_row = h
+        .env
+        .store()
+        .messages()
+        .get(&steve_msg_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(steve_row.meta["chan_out"]["status"], "skipped");
+    assert_eq!(steve_row.meta["chan_out"]["stage"], "disclosure");
+    assert_eq!(
+        steve_row.meta["chan_out"]["code"],
+        "disclosure_nothing_left"
+    );
+    assert_eq!(
+        steve_row.meta["chan_out"]["skip"]["draft_text"],
+        draft_secret
+    );
+
+    // 3. conv_record projects terminal skip detail without stale enqueue label, and redacts for service callers
+    let record = steve_channels::conv_record::record(
+        h.env.store(),
+        WS,
+        &Viewer::bare(WS, ME),
+        &conv,
+        &steve_channels::conv_record::RecordQuery::default(),
+    )
+    .unwrap();
+    let rec_row = record["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == inbound.message_id)
+        .expect("inbound record");
+    assert_eq!(rec_row["handling"]["state"], "skipped");
+    assert_eq!(rec_row["handling"]["label"], "");
+    assert_eq!(
+        rec_row["handling"]["skip"]["code"],
+        "disclosure_nothing_left"
+    );
+    assert_eq!(rec_row["handling"]["skip"]["draft_text"], draft_secret);
+    assert_eq!(
+        rec_row["handling"]["skip"]["actions"],
+        json!(["draft_for_approval", "inspect_space"])
+    );
+
+    let svc_record = steve_channels::conv_record::record(
+        h.env.store(),
+        WS,
+        &Viewer::bare(WS, "svc:audit"),
+        &conv,
+        &steve_channels::conv_record::RecordQuery::default(),
+    );
+    assert!(
+        svc_record.is_err(),
+        "non-member service caller cannot read channel conversation records"
+    );
+
+    // 4. Conversation list preview & search never leak the unsent skipped internal answer
+    let list = conversations::list_page(
+        h.env.store(),
+        WS,
+        &Viewer::bare(WS, ME),
+        &conversations::ListQuery::default(),
+        h.ch.now(),
+    )
+    .unwrap();
+    let list_row = list
+        .conversations
+        .iter()
+        .find(|c| c["space_id"] == space_id)
+        .expect("listed space");
+    assert_eq!(list_row["last_text"], "/bot 你知道我是谁吗");
+    assert_ne!(list_row["last_text"], draft_secret);
+
+    let search = conversations::list_page(
+        h.env.store(),
+        WS,
+        &Viewer::bare(WS, ME),
+        &conversations::ListQuery {
+            q: Some("内部代号".into()),
+            ..Default::default()
+        },
+        h.ch.now(),
+    )
+    .unwrap();
+    assert!(
+        search.conversations.is_empty(),
+        "unsent skipped draft must not match conversation search: {search:?}"
+    );
+
+    // 5. Follow-up turn receives safe skip metadata in composer context without leaking blocked draft text
+    let followup = push(
+        &h,
+        &h.me.clone(),
+        msg(
+            "C_OPS",
+            "skip-2",
+            "upx",
+            "/bot 你刚才为啥跳过了",
+            false,
+            false,
+        ),
+    )
+    .await;
+    let followup_plan =
+        steve_channels::flow_actions::plan_of(h.env.store(), WS, &followup.message_id).unwrap();
+    let layers = steve_channels::compose::gather(
+        h.env.store(),
+        h.ch.knowledge_store(),
+        &followup_plan,
+        &steve_channels::compose::ComposeOpts::default(),
+        h.ch.now(),
+    )
+    .unwrap();
+    let prompt = steve_channels::compose::prompt(&layers);
+    assert!(
+        prompt.contains(steve_channels::compose::H_SKIPPED),
+        "missing H_SKIPPED in prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("code=disclosure_nothing_left"),
+        "missing skip code in prompt: {prompt}"
+    );
+    assert!(
+        !prompt.contains(draft_secret),
+        "blocked draft text must never leak into composer prompt: {prompt}"
+    );
+
+    // 6. Deterministic owner unblock action promotes held draft to an approval card (idempotent, forbids service)
+    let svc_err = h
+        .outbox
+        .draft_from_skip(&h.ch, &caller(WS, "svc:audit"), &inbound.message_id)
+        .await
+        .unwrap_err();
+    assert_eq!(svc_err.status(), axum::http::StatusCode::FORBIDDEN);
+
+    let promoted = h
+        .outbox
+        .draft_from_skip(&h.ch, &caller(WS, ME), &inbound.message_id)
+        .await
+        .unwrap();
+    let (draft_msg_id, draft_dec_id) = match promoted {
+        Delivered::Drafted {
+            message_id,
+            decision_id,
+        } => (message_id, decision_id),
+        other => panic!("expected Drafted, got {other:?}"),
+    };
+    assert!(
+        sent(&h).is_empty(),
+        "promoting to draft must never auto-send"
+    );
+
+    // Idempotent second call returns the same draft without creating a duplicate decision
+    let promoted_again = h
+        .outbox
+        .draft_from_skip(&h.ch, &caller(WS, ME), &inbound.message_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        promoted_again,
+        Delivered::Drafted {
+            message_id: draft_msg_id.clone(),
+            decision_id: draft_dec_id.clone(),
+        }
+    );
+
+    // Record now reflects the promoted draft decision instead of skipped
+    let after = steve_channels::conv_record::record(
+        h.env.store(),
+        WS,
+        &Viewer::bare(WS, ME),
+        &conv,
+        &steve_channels::conv_record::RecordQuery::default(),
+    )
+    .unwrap();
+    let after_row = after["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == inbound.message_id)
+        .expect("updated record");
+    assert_eq!(after_row["handling"]["state"], "drafted");
+    assert_eq!(after_row["handling"]["decision"], draft_dec_id);
+    assert_eq!(after_row["handling"]["out_message_id"], draft_msg_id);
+}

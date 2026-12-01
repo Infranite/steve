@@ -1486,6 +1486,16 @@ pub(super) fn describe() {
         "External channel feed messages retained as dead letters instead of closing the session. Labels: reason."
     );
     describe_counter!(
+        "steve_channel_delivery_skipped_total",
+        Count,
+        "Channel outbound replies skipped or intercepted before sending. Label: reason (disclosure_nothing_left, research_ineligible, unverified_reply, write_blocked, composer_skip, ask_owner, not_as_you, handoff_ack_suppressed, owner_stopped)."
+    );
+    describe_counter!(
+        "steve_channel_skip_recovery_total",
+        Count,
+        "Deterministic owner recovery actions invoked on skipped channel replies. Labels: action (draft_for_approval), result (ok, reused, forbidden, error)."
+    );
+    describe_counter!(
         "steve_window_cache_requests_total",
         Count,
         "In-process read-projection window cache lookups and issuances. Labels: cache (attention, feed), result (hit, reuse, issue, miss, expired)."

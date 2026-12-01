@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { isAttachmentPlaceholder, isRenderedMedia } from "../src/channels/attachment-placeholder.ts"
-import { answersOf, handlingDetail, handlingWorthSaying, IM_RUN_GAP_MS, imMine, imTimeline, outStatusText, shownUpTo } from "../src/thread/channel-record.ts"
+import { answersOf, handlingDetail, handlingTone, handlingWorthSaying, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, outStatusText, shownUpTo, skipReasonLabel } from "../src/thread/channel-record.ts"
 
 const rec = (id, created, direction = "in", turn = null, handling) => ({ id, created, direction, turn, handling })
 const msg = (id, created) => ({ id, created })
@@ -133,4 +133,48 @@ test("outStatusText avoids duplicating the failure label when detail already con
   assert.equal(outStatusText("没有发出去", "发到「运维群」的消息没有发出去：飞书暂时不可用"), "发到「运维群」的消息没有发出去：飞书暂时不可用")
   assert.equal(outStatusText("没有发出去", "飞书暂时不可用"), "没有发出去 · 飞书暂时不可用")
   assert.equal(outStatusText("没有发出去", null), "没有发出去")
+})
+
+test("typed skip details render localized interception headlines without leaking stale labels", () => {
+  const disclosureSkip = {
+    code: "disclosure_nothing_left",
+    stage: "disclosure",
+    audience_summary: "「测试群」的 0 位成员",
+    audience_member_count: 0,
+    flagged_spans: [{ text: "内部代号", reason: "超出受众可见范围" }],
+    draft_text: "包含内部代号的草稿",
+    actions: ["draft_for_approval", "inspect_space"],
+    source_message_id: "cm_1",
+  }
+  assert.equal(isInterceptionSkip(disclosureSkip), true)
+  assert.equal(hasSkipDetails(disclosureSkip), true)
+  assert.equal(handlingTone("skipped", disclosureSkip), "warning")
+  assert.equal(handlingWorthSaying("skipped", false, disclosureSkip), true, "interceptions always surface even on others' messages")
+  assert.equal(
+    handlingDetail({ state: "skipped", label: "你的指令，交给对话回答", reason: "", error: null, skip: disclosureSkip }),
+    skipReasonLabel("disclosure_nothing_left"),
+  )
+
+  const writeBlocked = {
+    code: "write_blocked",
+    stage: "write_policy",
+    summary: "当前群只读",
+    actions: ["inspect_space", "view_connection"],
+  }
+  assert.equal(isInterceptionSkip(writeBlocked), true)
+  assert.equal(handlingTone("skipped", writeBlocked), "warning")
+  assert.equal(
+    handlingDetail({ state: "skipped", label: "", reason: "", error: null, skip: writeBlocked }),
+    `${skipReasonLabel("write_blocked")} · 当前群只读`,
+  )
+
+  const composerSkip = { code: "composer_skip", stage: "eligibility", summary: "只是寒暄" }
+  assert.equal(isInterceptionSkip(composerSkip), false)
+  assert.equal(handlingTone("skipped", composerSkip), "neutral")
+  assert.equal(handlingWorthSaying("skipped", false, composerSkip), false, "ordinary composer skip on others stays quiet")
+  assert.equal(handlingWorthSaying("skipped", true, composerSkip), true, "composer skip on owner message still shows")
+  assert.equal(
+    handlingDetail({ state: "skipped", label: "不需要回复", reason: "起草器：只是寒暄", error: null, skip: composerSkip }),
+    "不需要回复 · 只是寒暄",
+  )
 })

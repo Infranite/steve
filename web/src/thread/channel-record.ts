@@ -1,7 +1,7 @@
 /* A channel conversation's record (#243, #706) as the IM page reads it: every message of the chat once, by time, on its
  * side, in runs under one name, and what Steve did with a message only where it changes something for you. Pure, so it
  * is tested without a page. */
-import type { ConvRecord, HandlingState } from "../api/conversations.ts"
+import type { ConvRecord, HandlingState, SkipDetail, SkipReasonCode } from "../api/conversations.ts"
 import { t as tr } from "../i18n/index.ts"
 
 /** what the read marker needs of a conversation message */
@@ -20,6 +20,42 @@ export const HANDLING_TONE: Record<HandlingState, "success" | "warning" | "dange
   answered: "success", drafted: "warning", blocked: "danger", unknown: "warning", recalled: "neutral", local: "neutral", waiting: "warning", item: "info", working: "info", failed: "danger", skipped: "neutral", decided: "neutral", recorded: "neutral", none: null,
 }
 
+const INTERCEPTION_SKIP_CODES: ReadonlySet<SkipReasonCode> = new Set([
+  "disclosure_nothing_left",
+  "research_ineligible",
+  "unverified_reply",
+  "write_blocked",
+])
+
+/** True when a skip represents an active safety, eligibility, or write-policy interception. */
+export function isInterceptionSkip(skip?: SkipDetail | null): boolean {
+  return !!skip && INTERCEPTION_SKIP_CODES.has(skip.code)
+}
+
+/** True when the skip carries expandable basis, spans, draft preview, or recovery actions. */
+export function hasSkipDetails(skip?: SkipDetail | null): boolean {
+  if (!skip) return false
+  return Boolean(
+    skip.draft_text?.trim() ||
+    skip.flagged_spans?.length ||
+    skip.audience_summary?.trim() ||
+    skip.actions?.length ||
+    skip.audience_member_count === 0 ||
+    skip.audience_external === true,
+  )
+}
+
+/** Localized headline for a typed skip code. */
+export function skipReasonLabel(code: SkipReasonCode): string {
+  return tr(`thread:record.skipReason.${code}`)
+}
+
+/** Badge tone for a handling entry (upgrades intercepted skips from neutral to warning). */
+export function handlingTone(state: HandlingState, skip?: SkipDetail | null): "success" | "warning" | "danger" | "info" | "neutral" | null {
+  if (state === "skipped" && isInterceptionSkip(skip)) return "warning"
+  return HANDLING_TONE[state] ?? "neutral"
+}
+
 function stripComposerPrefix(raw: string): string {
   let s = raw.trim()
   for (const lng of [undefined, "zh-CN"] as const) {
@@ -32,11 +68,25 @@ function stripComposerPrefix(raw: string): string {
   return s
 }
 
-/** the detail after a handling's name: the failure's reason, else what the event was recorded with */
-export function handlingDetail(h: { state: HandlingState; label: string; reason: string; error: string | null }): string {
+/** the detail after a handling's name: the failure's reason, else typed skip code or what the event was recorded with */
+export function handlingDetail(h: { state: HandlingState; label: string; reason: string; error: string | null; skip?: SkipDetail | null }): string {
   const reason = stripComposerPrefix(h.reason)
   const label = h.label.trim()
   if (h.state === "failed" || h.state === "blocked" || h.state === "unknown") return h.error || reason || label
+  if (h.state === "skipped" && h.skip) {
+    const codeText = skipReasonLabel(h.skip.code)
+    const summary = stripComposerPrefix(h.skip.summary || h.reason)
+    if (h.skip.code === "composer_skip" && label) {
+      if (!summary) return label
+      if (label.includes(summary)) return label
+      if (summary.includes(label)) return summary
+      return `${label} · ${summary}`
+    }
+    if (!summary) return codeText
+    if (summary.includes(codeText)) return summary
+    if (codeText.includes(summary)) return codeText
+    return `${codeText} · ${summary}`
+  }
   if (h.state === "skipped" || h.state === "recorded" || h.state === "decided") {
     if (!label) return reason
     if (!reason) return label
@@ -142,4 +192,5 @@ export function imTimeline(records: readonly ConvRecord[], me: string | null | u
  *  recording it is the normal case and says nothing. A skip says nothing either, except on your own message: you called
  *  Steve and no answer is coming, so it says so and why */
 const NOTABLE: ReadonlySet<HandlingState> = new Set(["drafted", "blocked", "unknown", "local", "waiting", "item", "working", "failed"])
-export const handlingWorthSaying = (state: HandlingState | undefined, mine = false) => !!state && (NOTABLE.has(state) || (mine && state === "skipped"))
+export const handlingWorthSaying = (state: HandlingState | undefined, mine = false, skip?: SkipDetail | null) =>
+  !!state && (NOTABLE.has(state) || (state === "skipped" && (mine || isInterceptionSkip(skip))))

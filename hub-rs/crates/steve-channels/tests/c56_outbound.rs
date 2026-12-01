@@ -1702,7 +1702,11 @@ async fn nothing_reaches_the_adapter_without_a_valid_authorization() {
             .deliver(&h.ch, &out(&li, "好", a.clone(), None))
             .await
             .unwrap();
-        assert_eq!(d, Delivered::Skipped, "{a:?}");
+        assert_eq!(
+            d.skip_detail().map(|s| s.code),
+            Some(steve_channels::skip::SkipReason::NotAsYou),
+            "{a:?}"
+        );
     }
 
     // a draft forced to pending without its approval being resolved; an approval for another text
@@ -6121,7 +6125,13 @@ async fn a_direct_reply_left_empty_is_not_said_and_recorded() {
         )
         .await
         .unwrap();
-    assert_eq!(d, Delivered::Skipped);
+    let skip = d.skip_detail().expect("typed skip detail");
+    assert_eq!(
+        skip.code,
+        steve_channels::skip::SkipReason::DisclosureNothingLeft
+    );
+    assert_eq!(skip.draft_text.as_deref(), Some("Acme 的预算有 30 万。"));
+    assert!(!skip.flagged_spans.is_empty());
     nothing_sent(&h);
     assert_eq!(
         inspect::messages::message_count_by_outgoing(h.env.store()).unwrap()[0],
@@ -6364,10 +6374,7 @@ async fn bot_outbox_never_sends_nonreply_generation_even_when_caller_allows_it()
             }),
         );
         req.approve = false;
-        assert_eq!(
-            h.outbox.deliver(&h.ch, &req).await.unwrap(),
-            Delivered::Skipped
-        );
+        assert!(h.outbox.deliver(&h.ch, &req).await.unwrap().is_skipped());
     }
     assert!(sent(&h).is_empty());
 }

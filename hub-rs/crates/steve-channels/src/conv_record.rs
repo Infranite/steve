@@ -27,6 +27,7 @@ use steve_store::Store;
 use steve_store::base::Viewer;
 
 use crate::conversations::{MAIN_CONV, NO_REPLY, conv_space, out_state, shown_space};
+use crate::skip::{SkipAction, SkipDetail, SkipReason};
 use crate::{ChannelResult, Channels, messages, spaces};
 
 /// Messages of a record page when the request names no limit.
@@ -134,6 +135,8 @@ pub struct Facts {
     /// The turn is in your web conversation, and Steve said something to it there: that is its
     /// answer (nothing goes back to the space, so its reaction says nothing about it).
     pub turn_answered_in_main: bool,
+    /// The turn's Steve reply has a terminal `chan_out.status = "skipped"` record.
+    pub turn_skipped: bool,
 }
 
 /// A retained outbound result decides delivery. Without one, processing failures, handoffs and
@@ -171,6 +174,7 @@ pub fn handling(f: &Facts) -> Handling {
     if (f.outcome.as_deref() == Some("recorded") && f.label.starts_with(NO_REPLY))
         || f.reaction.as_deref() == Some("cleared")
         || f.outcome.as_deref() == Some("ignored")
+        || f.turn_skipped
     {
         return Handling::Skipped;
     }
@@ -217,6 +221,8 @@ struct Turns {
     answered: std::collections::HashSet<String>,
     /// turn → the item its answer handed it to
     item_of: HashMap<String, String>,
+    /// turn → terminal structured skip detail from `messages.meta.chan_out`
+    skipped: HashMap<String, SkipDetail>,
 }
 
 /// One message of a conversation as [`turns`] reads it.
@@ -243,6 +249,11 @@ impl Turns {
                     }
                     if !r.error {
                         self.failed.remove(o);
+                    }
+                    if let Some(detail) = r.chan_out.as_ref().and_then(SkipDetail::from_chan_out) {
+                        self.skipped.insert(o.clone(), detail);
+                    } else if r.chan_out.is_some() || r.out.is_some() {
+                        self.skipped.remove(o);
                     }
                 }
                 if let Some(o) = r.out {
@@ -310,11 +321,12 @@ fn open_fail(r: &mut impl steve_store::Read, ws: &str, id: &str) -> ChannelResul
         .map(|decision| decision.id))
 }
 
-/// `handling` of received message `m`: `{state, label, reason, error, item, decision, main_turn}`;
+/// `handling` of received message `m`: `{state, label, reason, error, item, decision, main_turn, skip}`;
 /// `decision` is an open one waiting for you, `main_turn` its turn in your web conversation.
 fn received(
     r: &mut impl steve_store::Read,
     ws: &str,
+    viewer: &Viewer,
     m: &messages::ChanMessage,
     t: &Turns,
 ) -> ChannelResult<Value> {
@@ -352,13 +364,33 @@ fn received(
         .clone()
         .or_else(|| ev.as_ref().and_then(|e| e.item.clone()))
         .or_else(|| turn.and_then(|x| t.item_of.get(x)).cloned());
-    let (outcome, label, reason) = match &ev {
+    let (outcome, raw_label, raw_reason) = match &ev {
         Some(e) => (Some(e.outcome.clone()), e.label.clone(), e.reason.clone()),
         None => (None, String::new(), String::new()),
     };
+    let turn_skip = turn.and_then(|x| t.skipped.get(x)).cloned();
+    let ev_skip = ev.as_ref().and_then(|e| {
+        if e.outcome == "ignored" {
+            SkipReason::parse_code(&e.reason)
+                .or_else(|| SkipReason::parse_code(&e.label))
+                .map(|code| {
+                    let mut d = SkipDetail::eligibility(code, "", Some(m.id.clone()));
+                    d.stage = code.stage().into();
+                    if code == SkipReason::WriteBlocked {
+                        d.actions = vec![SkipAction::InspectSpace, SkipAction::ViewConnection];
+                    } else if code == SkipReason::DisclosureNothingLeft {
+                        d.actions = vec![SkipAction::InspectSpace];
+                    }
+                    d
+                })
+        } else {
+            None
+        }
+    });
+    let mut skip_detail = turn_skip.or(ev_skip);
     let facts = Facts {
         outcome,
-        label: label.clone(),
+        label: raw_label.clone(),
         reaction: reaction.as_ref().map(|r| r.state.clone()),
         item: item.clone(),
         decision_open: open.is_some(),
@@ -368,6 +400,7 @@ fn received(
         turn_failed: turn_error.is_some(),
         turn_open: turn.is_some_and(|x| !t.answered.contains(x)),
         turn_answered_in_main: main_turn.is_some_and(|x| t.answered.contains(x)),
+        turn_skipped: skip_detail.is_some(),
     };
     let state = handling(&facts);
     let error = if matches!(
@@ -381,6 +414,39 @@ fn received(
     } else {
         None
     };
+    let (label, reason, skip) = if state == Handling::Skipped {
+        if let Some(mut detail) = skip_detail.take() {
+            if detail.source_message_id.is_none() {
+                detail.source_message_id = Some(m.id.clone());
+            }
+            let shown = if viewer.is_service() {
+                detail.redacted_for_service()
+            } else {
+                detail
+            };
+            // Drop stale enqueue-time labels once a terminal skip reason exists; preserve the
+            // composer's recorded label when the skip came from the composer itself.
+            let keep_composer_label = shown.code == SkipReason::ComposerSkip
+                && facts.outcome.as_deref() == Some("recorded");
+            let out_label = if keep_composer_label {
+                raw_label
+            } else {
+                String::new()
+            };
+            let out_reason = if !shown.summary.is_empty() {
+                shown.summary.clone()
+            } else if keep_composer_label {
+                raw_reason
+            } else {
+                String::new()
+            };
+            (out_label, out_reason, Some(shown))
+        } else {
+            (raw_label, raw_reason, None)
+        }
+    } else {
+        (raw_label, raw_reason, None)
+    };
     Ok(json!({
         "state": state,
         "label": label,
@@ -391,6 +457,7 @@ fn received(
         "main_turn": main_turn,
         "out_message_id": answer_id,
         "out_status": answer.as_ref().map(|(status, _)| status),
+        "skip": skip,
     }))
 }
 
@@ -424,7 +491,7 @@ pub fn record(
             let mut v = serde_json::to_value(m).map_err(steve_modules::ApiError::from)?;
             if m.direction == "in" {
                 v["turn"] = json!(t.turn_of.get(&m.id));
-                v["handling"] = received(r, ws, m, &t)?;
+                v["handling"] = received(r, ws, viewer, m, &t)?;
             } else {
                 v["turn"] = json!(t.said_by.get(&m.id));
                 let (status, mut decision) =

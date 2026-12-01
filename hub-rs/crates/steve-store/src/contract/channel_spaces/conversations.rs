@@ -11,7 +11,10 @@ const LIST: &str =
         ), base AS (
           SELECT s.id, s.name, s.system_id, s.connection_id, g.space AS conv, g.n, g.last AS conv_last,
             (SELECT m.id FROM chan_messages m WHERE m.space_id = s.id
-              ORDER BY m.created DESC, m.id DESC LIMIT 1) AS chan_id
+              ORDER BY m.created DESC, m.id DESC LIMIT 1) AS chan_id,
+            (SELECT m.id FROM chan_messages m
+              WHERE m.space_id = s.id AND (m.direction = 'in' OR m.status = 'sent') AND m.purged IS NULL
+              ORDER BY m.created DESC, m.id DESC LIMIT 1) AS preview_id
           FROM spaces s LEFT JOIN grouped g ON g.space = 'chan:' || s.id
           WHERE s.workspace_id = ?1
             AND (?7 = '' OR EXISTS (SELECT 1 FROM space_identities li
@@ -23,8 +26,11 @@ const LIST: &str =
                     AND d.kind = 'approve' AND d.status = 'open'
                     AND d.subject_type = 'chan_message' AND d.subject_id = m.id)))))
         ), joined AS (
-          SELECT b.*, cm.created AS chan_last, coalesce(cm.text, '') AS chan_text, cm.direction AS chan_dir
-          FROM base b LEFT JOIN chan_messages cm ON cm.id = b.chan_id
+          SELECT b.*, cm.created AS chan_last,
+            coalesce(pm.text, '') AS preview_text, pm.direction AS preview_dir
+          FROM base b
+          LEFT JOIN chan_messages cm ON cm.id = b.chan_id
+          LEFT JOIN chan_messages pm ON pm.id = b.preview_id
           WHERE b.conv IS NOT NULL OR b.chan_id IS NOT NULL
         ), resolved AS (
           SELECT j.*,
@@ -43,12 +49,16 @@ const LIST: &str =
             CASE WHEN j.known_platform IS NOT NULL AND EXISTS (
               SELECT 1 FROM json_each(?9) ks WHERE ks.value = j.known_platform
             ) THEN j.known_platform ELSE j.system_id END AS eff_system,
-            CASE WHEN coalesce(j.chan_last, 0) > coalesce(j.conv_last, 0) THEN j.chan_text
+            CASE WHEN j.preview_id IS NOT NULL THEN j.preview_text
+              WHEN j.chan_id IS NOT NULL THEN ''
               ELSE (SELECT text FROM messages WHERE workspace_id = ?1 AND space = j.conv
+                AND (NOT json_valid(meta) OR coalesce(json_extract(meta, '$.chan_out.status'), '') NOT IN ('skipped', 'draft', 'failed', 'blocked', 'disconnected'))
                 ORDER BY created DESC, rowid DESC LIMIT 1) END AS last_text,
-            CASE WHEN coalesce(j.chan_last, 0) > coalesce(j.conv_last, 0)
-              THEN CASE j.chan_dir WHEN 'out' THEN 'steve' ELSE 'me' END
+            CASE WHEN j.preview_id IS NOT NULL
+              THEN CASE j.preview_dir WHEN 'out' THEN 'steve' ELSE 'me' END
+              WHEN j.chan_id IS NOT NULL THEN 'me'
               ELSE (SELECT author FROM messages WHERE workspace_id = ?1 AND space = j.conv
+                AND (NOT json_valid(meta) OR coalesce(json_extract(meta, '$.chan_out.status'), '') NOT IN ('skipped', 'draft', 'failed', 'blocked', 'disconnected'))
                 ORDER BY created DESC, rowid DESC LIMIT 1) END AS last_author
           FROM resolved j
           LEFT JOIN conversation_preferences p ON p.workspace_id = ?1 AND p.user_id = ?2 AND p.space_id = j.id

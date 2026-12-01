@@ -38,6 +38,7 @@ use crate::flow_actions::plan_of;
 use crate::reactions::Finish;
 use crate::respond::Plan;
 use crate::rules::Act;
+use crate::skip::{SkipDetail, SkipReason};
 use crate::spaces::{self, Mode};
 use crate::{ChannelResult, Channels, bindings, messages, personas};
 
@@ -77,25 +78,23 @@ pub(crate) fn conv_operation(_m: &steve_store::Message, origin: &str, purpose: &
     format!("conv:{origin}:{purpose}")
 }
 
-fn skipped(code: &str, reason: &str) -> Value {
-    json!({"message": null, "status": "skipped", "decision": null,
-        "stage": "eligibility", "code": code, "reason": reason})
-}
-
 /// Claim the ineligible outcome with its handoff so concurrent replays cannot reopen it.
 fn claim_not_sent(
     w: &mut steve_store::W<'_>,
     m: &steve_store::Message,
-    code: &str,
-    reason: &str,
+    detail: &SkipDetail,
 ) -> ChannelResult<bool> {
     use steve_store::channel_message_repo::records::{self, Content};
-    Ok(records::set_channel_content(
+    let claimed = records::set_channel_content(
         w,
         &m.workspace_id,
         &m.id,
-        Content::FirstOutcome(&skipped(code, reason)),
-    )?)
+        Content::FirstOutcome(&detail.to_chan_out_json()),
+    )?;
+    if claimed {
+        crate::skip::record_skip_metric(detail.code);
+    }
+    Ok(claimed)
 }
 
 /// The short note an IM space gets when Steve could not answer (the details are in the conversation).
@@ -403,7 +402,7 @@ impl Channels {
 
     /// The source of a conversation turn: the turn's `meta.chan`, the plan for its inbound message
     /// and what the composer answered it with.
-    fn turn_source(
+    pub(crate) fn turn_source(
         &self,
         ws: &str,
         origin: &str,
@@ -686,7 +685,12 @@ impl Channels {
             let why = m.meta["host_reply"]["reason"]
                 .as_str()
                 .unwrap_or("研究结果未获得发送资格");
-            self.mark_not_sent(&m, "research_ineligible", why)?;
+            let detail = SkipDetail::eligibility(
+                SkipReason::ResearchIneligible,
+                why,
+                Some(plan.message_id.clone()),
+            );
+            self.mark_not_sent(&m, &detail)?;
             return Ok(None);
         }
         // the composer's answer to this turn, when this message is it
@@ -695,13 +699,13 @@ impl Channels {
         if !system && composed.is_none() && !self.fixed_or_routed_answer(&m, origin)? {
             // Never turn an unclassified question, skip or pending promise into a Bot reply.
             // The handoff only contains the inbound message, not this unclassified private text.
+            let detail = SkipDetail::eligibility(
+                SkipReason::UnverifiedReply,
+                "缺少本回合完整的分类或披露依据，请根据原消息重新起草",
+                Some(plan.message_id.clone()),
+            );
             self.store().write(|tx| -> ChannelResult<()> {
-                if claim_not_sent(
-                    tx,
-                    &m,
-                    "unverified_reply",
-                    "缺少本回合完整的分类或披露依据，请根据原消息重新起草",
-                )? {
+                if claim_not_sent(tx, &m, &detail)? {
                     crate::respond::open_handoff(tx, &plan)?;
                 }
                 Ok(())
@@ -723,14 +727,14 @@ impl Channels {
                 c.generation.clone(),
             );
             let asks = c.generation.outcome == Outcome::AskOwner;
+            let detail = SkipDetail::eligibility(
+                SkipReason::from_outcome(&generation.outcome),
+                if why.trim().is_empty() { &q } else { &why },
+                Some(plan.message_id.clone()),
+            );
             self.store().write(|tx| -> ChannelResult<()> {
                 use crate::respond::{TRAIL_COMPOSER, note_message_event, trail};
-                if !claim_not_sent(
-                    tx,
-                    &m,
-                    c.generation.outcome.code(),
-                    if why.trim().is_empty() { &q } else { &why },
-                )? {
+                if !claim_not_sent(tx, &m, &detail)? {
                     return Ok(());
                 }
                 if asks {
@@ -759,6 +763,11 @@ impl Channels {
         }
         if m.meta.get("stopped").is_some_and(|v| v == true) {
             self.react_finish(&plan.message_id, Finish::Clear).await;
+            let detail = SkipDetail {
+                source_message_id: Some(plan.message_id.clone()),
+                ..SkipDetail::simple(SkipReason::OwnerStopped, "")
+            };
+            self.mark_not_sent(&m, &detail)?;
             return Ok(None);
         }
         let Some(out) = self.responder().outbound() else {
@@ -857,11 +866,12 @@ impl Channels {
                         "not said as you: not the composer's reply to the turn"
                     );
                     self.react_finish(&plan.message_id, Finish::Clear).await;
-                    self.mark_not_sent(
-                        &m,
-                        "unverified_reply",
+                    let detail = SkipDetail::eligibility(
+                        SkipReason::UnverifiedReply,
                         "未核实为本回合经渠道生成器确认的正式回复，结果保留在 Steve 对话中",
-                    )?;
+                        Some(plan.message_id.clone()),
+                    );
+                    self.mark_not_sent(&m, &detail)?;
                     return Ok(None);
                 }
             },
@@ -929,19 +939,21 @@ impl Channels {
     ) -> ChannelResult<Option<Delivered>> {
         let turn = self.store().messages().get(origin)?;
         if m.meta["host_reply"]["status"] == "ineligible" {
-            if let Some(source) = turn
+            let source_id = turn
                 .as_ref()
                 .and_then(|o| o.meta["chan"]["message"].as_str())
-            {
+                .map(str::to_string);
+            if let Some(source) = &source_id {
                 self.react_finish(source, Finish::Clear).await;
             }
-            self.mark_not_sent(
-                m,
-                "research_ineligible",
+            let detail = SkipDetail::eligibility(
+                SkipReason::ResearchIneligible,
                 m.meta["host_reply"]["reason"]
                     .as_str()
                     .unwrap_or("研究结果未获得发送资格"),
-            )?;
+                source_id,
+            );
+            self.mark_not_sent(m, &detail)?;
             return Ok(None);
         }
         let composed = turn
@@ -1015,20 +1027,28 @@ impl Channels {
 
     /// No outbound message exists: do not confuse generation or an eligibility refusal with a
     /// failed provider send, and do not retry a historical unclassified result automatically.
-    fn mark_not_sent(
-        &self,
-        m: &steve_store::Message,
-        code: &str,
-        reason: &str,
-    ) -> ChannelResult<()> {
+    fn mark_not_sent(&self, m: &steve_store::Message, detail: &SkipDetail) -> ChannelResult<()> {
         use steve_store::channel_message_repo::records::{self, Content};
+        crate::skip::record_skip_metric(detail.code);
         self.store().write(|w| {
             records::set_channel_content(
                 w,
                 &m.workspace_id,
                 &m.id,
-                Content::Outcome(&skipped(code, reason)),
+                Content::Outcome(&detail.to_chan_out_json()),
             )?;
+            if let Some(src) = detail.source_message_id.as_deref()
+                && (detail.code.is_interception() || detail.code == SkipReason::OwnerStopped)
+            {
+                crate::respond::note_message_event(
+                    w,
+                    src,
+                    "ignored",
+                    "",
+                    detail.code.code(),
+                    None,
+                )?;
+            }
             Ok(())
         })
     }
@@ -1117,7 +1137,7 @@ impl Channels {
             Delivered::Failed { .. } => "failed",
             Delivered::Blocked { .. } => "blocked",
             Delivered::Queued { .. } => "pending",
-            Delivered::Skipped => "skipped",
+            Delivered::Skipped(_) => "skipped",
         };
         use steve_store::channel_message_repo::records::{self, Content};
         let now_ts = self.now();
@@ -1127,14 +1147,23 @@ impl Channels {
                 None => None,
             };
             let status = now.as_deref().unwrap_or(said);
-            let reason = match d.message_id() {
-                Some(id) if matches!(status, "failed" | "blocked" | "unknown") =>
-                    crate::conv_record::out_error(w, &m.workspace_id, id)?,
-                _ => None,
+            let outcome = if let Some(detail) = d.skip_detail() {
+                detail.to_chan_out_json()
+            } else {
+                let reason = match d.message_id() {
+                    Some(id) if matches!(status, "failed" | "blocked" | "unknown") => {
+                        crate::conv_record::out_error(w, &m.workspace_id, id)?
+                    }
+                    _ => None,
+                };
+                json!({
+                    "message": d.message_id(),
+                    "status": status,
+                    "decision": d.decision_id(),
+                    "reason": reason,
+                })
             };
-            records::set_channel_content(w, &m.workspace_id, &m.id, Content::Outcome(
-                &json!({"message": d.message_id(), "status": status, "decision": d.decision_id(), "reason": reason}),
-            ))?;
+            records::set_channel_content(w, &m.workspace_id, &m.id, Content::Outcome(&outcome))?;
             if let Some((origin, purpose)) = origin_ref {
                 let ref_state = match status {
                     "sent" => "sent",
