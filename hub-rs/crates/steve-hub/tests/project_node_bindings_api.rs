@@ -608,3 +608,67 @@ async fn project_endpoints_enforce_owner_and_anti_enumeration_boundaries() {
     assert_eq!(b_active, b_missing, "active node must not leak existence");
     assert_eq!(b_paused, b_missing, "paused node must not leak state");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_node_project_outputs_report_device_offline() {
+    let hub = TestHub::start().await;
+    let proj_dir = hub.home.path().join("repo-offline-output");
+    std::fs::create_dir_all(proj_dir.join("docs")).unwrap();
+    std::fs::write(proj_dir.join("docs/说明.md"), "# 标题\n\n正文").unwrap();
+    let proj_path = std::fs::canonicalize(&proj_dir)
+        .unwrap()
+        .display()
+        .to_string();
+
+    let (s, created) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({ "name": "OfflineOutputProj", "path": proj_path })),
+        )
+        .await;
+    assert_eq!(s, 200, "{created}");
+    let pid = created["id"].as_str().expect("project id").to_owned();
+
+    let db = hub.home.path().join("steve/data/steve.sqlite3");
+    steve_store::testkit::hub::api::seed_output_item(&db, &pid).unwrap();
+    steve_store::testkit::hub::api::seed_output_artifact(
+        &db,
+        "doc",
+        "document",
+        "说明",
+        "docs/说明.md",
+    )
+    .unwrap();
+    steve_store::testkit::hub::api::seed_output_artifact(
+        &db,
+        "clip",
+        "file",
+        "视频",
+        "media/clip.mp4",
+    )
+    .unwrap();
+    steve_store::testkit::hub::api::put_project_on_offline_node(&db).unwrap();
+
+    let (s, v) = hub
+        .call("GET", "/api/items/i1/artifacts/doc/preview", None)
+        .await;
+    assert_eq!(
+        (s, v),
+        (
+            503,
+            json!({
+                "error": "设备离线",
+                "code": "unavailable",
+                "retry": {"kind": "later", "after_ms": null},
+                "reason": null,
+                "params": {}
+            })
+        )
+    );
+    let (s_raw, v_raw) = hub
+        .call("GET", "/api/items/i1/artifacts/clip/raw", None)
+        .await;
+    assert_eq!(s_raw, 503, "{v_raw}");
+    assert_eq!(v_raw["error"], "设备离线");
+}

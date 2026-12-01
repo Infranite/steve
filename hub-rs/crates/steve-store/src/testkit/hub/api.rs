@@ -127,7 +127,12 @@ pub fn seed_durable_report(path: &Path, report: &str) -> Result<()> {
 }
 
 pub fn put_project_on_offline_node(path: &Path) -> Result<()> {
-    writable(path)?.execute_batch("UPDATE projects SET device_id='n_gone', path='work/repo'")?;
+    writable(path)?.execute_batch(
+        "UPDATE projects SET device_id='n_gone', path='work/repo';
+         DELETE FROM project_node_bindings;
+         INSERT INTO project_node_bindings(project_id,workspace_id,node_id,status,mode,path,access_status,created,updated)
+           SELECT id,workspace_id,'n_gone','active','directory','work/repo','unknown',created,updated FROM projects;",
+    )?;
     Ok(())
 }
 
