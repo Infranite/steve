@@ -26,6 +26,11 @@ struct WorkspaceBody {
     item_prefix: Option<String>,
 }
 
+/// Maximum character length allowed in a structured `ThreadRef::Item.id`.
+const MAX_THREAD_REF_ID_LEN: usize = 80;
+/// Maximum character length allowed in structured `ThreadRef` display `title` / `why` fields.
+const MAX_THREAD_REF_TEXT_LEN: usize = 200;
+
 #[derive(serde::Deserialize)]
 struct SayBody {
     text: String,
@@ -33,6 +38,8 @@ struct SayBody {
     mentions: Option<Value>,
     item: Option<String>,
     reply_to: Option<String>,
+    #[serde(default)]
+    refs: Vec<steve_types::ThreadRef>,
     client_id: Option<String>,
 }
 
@@ -589,6 +596,21 @@ pub async fn thread_say(
     {
         bad.push("reply_to".into());
     }
+    if req.refs.len() > steve_types::MAX_THREAD_REFS
+        || req.refs.iter().any(|r| match r {
+            steve_types::ThreadRef::Item { id, title, why, .. } => {
+                !check_len(id.as_str(), 1, MAX_THREAD_REF_ID_LEN)
+                    || title
+                        .as_deref()
+                        .is_some_and(|s| s.chars().count() > MAX_THREAD_REF_TEXT_LEN)
+                    || why
+                        .as_deref()
+                        .is_some_and(|s| s.chars().count() > MAX_THREAD_REF_TEXT_LEN)
+            }
+        })
+    {
+        bad.push("refs".into());
+    }
     if req
         .client_id
         .as_deref()
@@ -606,8 +628,17 @@ pub async fn thread_say(
         mentions,
         item,
         reply_to,
+        refs: item_refs,
         client_id,
     } = req;
+    for r in &item_refs {
+        let norm_id = r.item_id().trim().trim_start_matches('#').to_uppercase();
+        if let Err(err) = super::items::own_item(&st, &c.ws, &norm_id).await {
+            metrics::counter!("steve_thread_route_ref_rejected_total", "source" => "structured")
+                .increment(1);
+            return Err(err);
+        }
+    }
     // `@` mentions (contacts P3): checked like the module does before anything happens
     let mut checked = Vec::new();
     if let Some(ms) = mentions.filter(|v| !v.is_null()) {
@@ -624,7 +655,7 @@ pub async fn thread_say(
     let refs = super::files::refs(&st, &c.ws, files).await?;
     st.domain
         .say_to(
-            &c.ws, &c.me, &text, refs, checked, item, reply_to, client_id,
+            &c.ws, &c.me, &text, refs, checked, item, reply_to, item_refs, client_id,
         )
         .await?;
     ok(json!({ "ok": true }))

@@ -81,7 +81,11 @@ impl Core {
                     Some(r) if super::offer::has_open_offers(&r.meta) => {
                         self.offer(ws, &r.id, true, None, by)
                     }
-                    Some(r) if r.item_id.is_some() => {
+                    Some(r)
+                        if r.item_id.is_some()
+                            && r.meta.get("cycle_reopens").is_none()
+                            && r.meta.get("supplement_summaries").is_none() =>
+                    {
                         let item = self
                             .store()
                             .item(r.item_id.as_deref().unwrap_or_default())?;
@@ -368,6 +372,7 @@ impl Core {
                     conv_json: Some(&conv_json),
                     to_item: None,
                     to_reply_to: None,
+                    refs_json: None,
                     files_json: files_json.as_deref(),
                     mentions_json: None,
                     reply_to_message_id: reply_to,

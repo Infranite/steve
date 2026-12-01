@@ -156,6 +156,11 @@ export default {
     depDismissed: "{{title}} (skipped)",
     waitDepsHint: "Dispatch prerequisite cards first, or click “Dispatch all”",
     unbindProject: "Unbind local project",
+    relationKind: {
+      blocks: "Prerequisite",
+      relates: "Related",
+      from: "Origin",
+    },
     warning: {
       selfDep: "Ignored self-dependency ({{dep}})",
       unknownDep: "Ignored unknown prerequisite card {{dep}}",
@@ -169,6 +174,12 @@ export default {
     },
   },
   rerun: "Answer again",
+  route: {
+    cycleReopened: "Started a new cycle for {{item}} (cycle {{cycle}})",
+    cancelledPrompt: "{{item}} is cancelled: reopen with this supplement, or create a new item?",
+    supplementSummary: "Delivered to {{item}}",
+    openTimeline: "View full text in item timeline",
+  },
   queued: "Queued",
   quote: {
     me: "You, {{time}}: “{{text}}”",

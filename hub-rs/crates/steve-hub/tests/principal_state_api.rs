@@ -156,6 +156,7 @@ fn new_session(store: &Store, ws: &str, harness: &str) -> String {
             cwd: "/tmp".into(),
             title: "principal-state test".into(),
             token: format!("tok_{}", steve_store::uid("t")),
+            ..Default::default()
         })
         .expect("create session")
         .id

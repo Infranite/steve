@@ -75,3 +75,49 @@ test("a draft keeps one send id across retries and reloads; editing it makes a n
   // without a draft key every send is new
   assert.notEqual(draftToSend(undefined, draft).clientId, draftToSend(undefined, draft).clientId)
 })
+
+test("structured itemRefs survive reload, invalidate send idempotency key on edit, filter malformed entries, and clear on send", async () => {
+  const key = draftKey("personal", "chat", "refs")
+  const withRefs = {
+    text: "请基于这个继续",
+    files: [],
+    mentions: [],
+    itemRefs: [{ kind: "item", id: "ST-270", title: "提议池设计", relation: "relates" }],
+  }
+  const first = draftToSend(key, withRefs)
+  assert.ok(first.clientId)
+  const reloaded = await import("../src/composer-draft.ts?refs-reload")
+  assert.deepEqual(reloaded.readDraft(key), { ...withRefs, clientId: first.clientId })
+
+  // changing the relation or removing an itemRef invalidates the clientId
+  const changed = {
+    ...withRefs,
+    itemRefs: [{ kind: "item", id: "ST-270", title: "提议池设计", relation: "blocks" }],
+  }
+  saveDraft(key, changed)
+  assert.equal(readDraft(key).clientId, undefined)
+  const second = draftToSend(key, changed)
+  assert.notEqual(second.clientId, first.clientId)
+
+  // malformed itemRefs entries are dropped cleanly
+  entries.set(
+    "steve:composer:v1:" + key,
+    JSON.stringify({
+      text: "check",
+      files: [],
+      mentions: [],
+      itemRefs: [null, { kind: "other", id: "X" }, { kind: "item", id: "" }, { kind: "item", id: "ST-1", relation: "bad" }, { kind: "item", id: "ST-2", relation: "from" }],
+    }),
+  )
+  const filtered = await import("../src/composer-draft.ts?refs-malformed")
+  assert.deepEqual(filtered.readDraft(key).itemRefs, [{ kind: "item", id: "ST-2", relation: "from" }])
+
+  // successful send clears itemRefs too
+  saveDraft(key, changed)
+  const sent = draftToSend(key, changed)
+  assert.ok(clearSentDraft(key, sent))
+  assert.equal(readDraft(key).text, "")
+  assert.equal(readDraft(key).itemRefs, undefined)
+  assert.equal(entries.has("steve:composer:v1:" + key), false)
+})
+

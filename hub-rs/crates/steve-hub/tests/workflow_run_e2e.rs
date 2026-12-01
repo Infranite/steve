@@ -723,6 +723,7 @@ impl Env {
                 cwd: self.dir.path().to_string_lossy().into(),
                 title: "Coordinator".into(),
                 token: format!("tok-{}", item.id),
+                ..Default::default()
             })
             .unwrap();
         self.store
@@ -4725,6 +4726,7 @@ async fn rework_05_reviewer_exclusion_no_reviewer_left_assign_reassign_dispatch_
             cwd: env.dir.path().to_string_lossy().into(),
             title: "Parent on coder".into(),
             token: "tok-third".into(),
+            ..Default::default()
         })
         .unwrap();
     env.store

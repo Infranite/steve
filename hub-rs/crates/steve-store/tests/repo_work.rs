@@ -47,6 +47,7 @@ fn new_session(s: &Store, item: Option<&str>, token: &str) -> Session {
         .create(&NewSession {
             workspace_id: WS.into(),
             item_id: item.map(Into::into),
+            cycle: 1,
             bot_id: Some("steve".into()),
             harness: "claude-code".into(),
             model: None,

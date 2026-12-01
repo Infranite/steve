@@ -36,6 +36,8 @@ impl Store {
 pub struct NewSession {
     pub workspace_id: String,
     pub item_id: Option<String>,
+    #[serde(default)]
+    pub cycle: i64,
     pub bot_id: Option<String>,
     pub harness: String,
     pub model: Option<String>,
@@ -103,6 +105,8 @@ pub struct SessionPatch {
     pub item_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<i64>,
 }
 
 /// A local Claude Code / Codex session copied in read-only (system.ts `importLocal`).
@@ -196,16 +200,28 @@ impl Sessions<'_> {
     pub fn create(&self, p: &NewSession) -> Result<Session> {
         self.0.write_conn(|w| {
             let (id, t) = (uid("ses"), now());
-            let no = match &p.item_id {
+            let (no, cycle) = match &p.item_id {
                 Some(item) => {
-                    let n: i64 = w.c.row("SELECT count(*) FROM sessions WHERE item_id = ?", [item], |r| r.get(0))?;
-                    n + 1
+                    let n: i64 = w.c.row(
+                        "SELECT count(*) FROM sessions WHERE item_id = ?",
+                        [item],
+                        |r| r.get(0),
+                    )?;
+                    let c = if p.cycle > 0 {
+                        p.cycle
+                    } else {
+                        one(w.c, "SELECT cycle FROM items WHERE id = ?", [item], |r| {
+                            r.get::<_, i64>(0)
+                        })?
+                        .unwrap_or(1)
+                    };
+                    (n + 1, c)
                 }
-                None => 1,
+                None => (1, p.cycle.max(1)),
             };
             w.c.run(
-                "INSERT INTO sessions (id, workspace_id, item_id, no, bot_id, harness, model, reasoning_effort, cwd, status, token_hash, title, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?)",
-                params![id, p.workspace_id, p.item_id, no, p.bot_id, p.harness, p.model, p.reasoning_effort.as_str(), p.cwd, sha(&p.token), p.title, t, t],
+                "INSERT INTO sessions (id, workspace_id, item_id, cycle, no, bot_id, harness, model, reasoning_effort, cwd, status, token_hash, title, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?)",
+                params![id, p.workspace_id, p.item_id, cycle, no, p.bot_id, p.harness, p.model, p.reasoning_effort.as_str(), p.cwd, sha(&p.token), p.title, t, t],
             )?;
             w.publish(steve_types::DomainEvent::from(
                 steve_types::WorkEvent::Session {
@@ -245,7 +261,8 @@ impl Sessions<'_> {
                     )
                     .val("title", p.title.clone())
                     .null("item_id", p.item_id.clone())
-                    .val("no", p.no);
+                    .val("no", p.no)
+                    .val("cycle", p.cycle);
                 if s.is_empty() {
                     return Ok(());
                 }

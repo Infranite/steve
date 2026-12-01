@@ -30,6 +30,8 @@ pub struct SubmitInput<'a> {
     pub conv_json: Option<&'a str>,
     pub to_item: Option<&'a str>,
     pub to_reply_to: Option<&'a str>,
+    pub ref_item_ids: &'a [String],
+    pub refs_json: Option<&'a str>,
     pub file_ids: &'a [String],
     pub files_json: Option<&'a str>,
     pub mentions_json: Option<&'a str>,
@@ -102,6 +104,7 @@ pub struct ThreadTask {
     pub conv_json: Option<String>,
     pub to_item: Option<String>,
     pub to_reply_to: Option<String>,
+    pub refs_json: Option<String>,
     pub files_json: Option<String>,
     pub mentions_json: Option<String>,
     pub reply_to_message_id: Option<String>,
@@ -126,6 +129,7 @@ pub struct NewRevisionTask<'a> {
     pub conv_json: Option<&'a str>,
     pub to_item: Option<&'a str>,
     pub to_reply_to: Option<&'a str>,
+    pub refs_json: Option<&'a str>,
     pub files_json: Option<&'a str>,
     pub mentions_json: Option<&'a str>,
     pub reply_to_message_id: Option<&'a str>,
@@ -313,7 +317,7 @@ pub struct ThreadNotice {
 
 // ── Column projections & decoders ────────────────────────────────────────────
 
-const TASK_COLS: [&str; 29] = [
+const TASK_COLS: [&str; 30] = [
     "id",
     "workspace_id",
     "space",
@@ -343,6 +347,7 @@ const TASK_COLS: [&str; 29] = [
     "receipt_id",
     "created",
     "claimed_at",
+    "refs_json",
 ];
 
 fn decode_task(r: &Row<'_>) -> Result<ThreadTask> {
@@ -376,7 +381,8 @@ fn decode_task(r: &Row<'_>) -> Result<ThreadTask> {
         receipt_id: r.get(26)?,
         created: r.get(27)?,
         claimed_at: r.get(28)?,
-        updated: r.get(29)?,
+        refs_json: r.get(29)?,
+        updated: r.get(30)?,
     })
 }
 
@@ -727,7 +733,11 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
 
     // 2. Fail-closed cross-workspace / cross-space reference validation.
     if input.validate_refs {
-        if let Some(item_id) = input.to_item {
+        for item_id in input
+            .to_item
+            .into_iter()
+            .chain(input.ref_item_ids.iter().map(String::as_str))
+        {
             let exists = w
                 .one(
                     Query::select()
@@ -841,6 +851,7 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
                     "conv_json",
                     "to_item",
                     "to_reply_to",
+                    "refs_json",
                     "files_json",
                     "mentions_json",
                     "created",
@@ -861,6 +872,7 @@ pub fn submit_message(w: &mut W<'_>, input: &SubmitInput<'_>) -> Result<SubmitOu
                     input.conv_json.into(),
                     input.to_item.into(),
                     input.to_reply_to.into(),
+                    input.refs_json.into(),
                     input.files_json.into(),
                     input.mentions_json.into(),
                     at.into(),
@@ -1416,6 +1428,7 @@ pub fn enqueue_revision(w: &mut W<'_>, input: &NewRevisionTask<'_>) -> Result<Th
                 "conv_json",
                 "to_item",
                 "to_reply_to",
+                "refs_json",
                 "files_json",
                 "mentions_json",
                 "reply_to_message_id",
@@ -1442,6 +1455,7 @@ pub fn enqueue_revision(w: &mut W<'_>, input: &NewRevisionTask<'_>) -> Result<Th
                 input.conv_json.into(),
                 input.to_item.into(),
                 input.to_reply_to.into(),
+                input.refs_json.into(),
                 input.files_json.into(),
                 input.mentions_json.into(),
                 input.reply_to_message_id.into(),
