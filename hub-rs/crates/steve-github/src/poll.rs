@@ -499,7 +499,7 @@ impl GitHub {
         let out = self
             .apply_as(&source, event, payload, false, Some(key))
             .await;
-        self.delivered(key, event, &out);
+        self.delivered(source.kind(), key, event, &out);
         self.release_delivery(key);
         Ok(())
     }

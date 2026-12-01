@@ -89,7 +89,22 @@ fn valid_login(s: &str) -> bool {
 
 /// The manifest (verbatim, the name cut to GitHub's 34 characters).
 pub fn manifest(workspace_name: &str, public_url: &str, origin: &str) -> Value {
-    let name: String = format!("Steve · {workspace_name}")
+    manifest_for(workspace_name, None, public_url, origin)
+}
+
+/// The manifest for a personal account (`owner: None`) or an organization (`owner: Some(org)`),
+/// keeping the App name unique per owner and within GitHub's 34-character limit.
+pub fn manifest_for(
+    workspace_name: &str,
+    owner: Option<&str>,
+    public_url: &str,
+    origin: &str,
+) -> Value {
+    let label = owner
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+        .unwrap_or(workspace_name);
+    let name: String = format!("Steve · {label}")
         .chars()
         .take(APP_NAME_MAX)
         .collect();
@@ -126,7 +141,16 @@ struct Conversion {
     client_secret: Zeroizing<String>,
 }
 
-fn conversion(mut v: Value) -> Option<Conversion> {
+fn safe_html_url(raw: Option<&str>, web_base: &str, slug: &str) -> String {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| url::Url::parse(s).ok())
+        .filter(|u| matches!(u.scheme(), "https" | "http") && u.has_host())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| format!("{}/apps/{slug}", web_base.trim_end_matches('/')))
+}
+
+fn conversion(mut v: Value, web_base: &str) -> Option<Conversion> {
     let mut take = |k: &str| match v.get_mut(k).map(Value::take) {
         Some(Value::String(s)) if !s.is_empty() => Some(Zeroizing::new(s)),
         _ => None,
@@ -139,10 +163,7 @@ fn conversion(mut v: Value) -> Option<Conversion> {
         id: v["id"].as_i64().filter(|i| *i > 0)?,
         owner: v["owner"]["login"].as_str().unwrap_or_default().to_string(),
         client_id: v["client_id"].as_str()?.to_string(),
-        html_url: v["html_url"]
-            .as_str()
-            .map(String::from)
-            .unwrap_or_else(|| format!("https://github.com/apps/{slug}")),
+        html_url: safe_html_url(v["html_url"].as_str(), web_base, &slug),
         slug,
         pem,
         webhook_secret,
@@ -172,6 +193,22 @@ impl GitHub {
     /// Step 1: a fresh single-use state and the form for the browser. `origin`: where the browser
     /// is (the redirect and setup URLs go back there); the webhook goes to the primary public URL.
     pub fn manifest_start(
+        &self,
+        who: &Caller,
+        origin: &str,
+        owner: Option<&str>,
+    ) -> VaultResult<Value> {
+        let res = self.manifest_start_inner(who, origin, owner);
+        metrics::counter!(
+            "steve_github_app_manifest_total",
+            "stage" => "start",
+            "outcome" => if res.is_ok() { "ok" } else { "error" },
+        )
+        .increment(1);
+        res
+    }
+
+    fn manifest_start_inner(
         &self,
         who: &Caller,
         origin: &str,
@@ -207,7 +244,7 @@ impl GitHub {
         };
         Ok(json!({
             "action": action,
-            "manifest": manifest(&ws_name, &public, origin),
+            "manifest": manifest_for(&ws_name, owner, &public, origin),
             "state": state,
         }))
     }
@@ -219,7 +256,14 @@ impl GitHub {
         code: Option<&str>,
         state: Option<&str>,
     ) -> String {
-        match self.convert(who, code, state).await {
+        let res = self.convert(who, code, state).await;
+        metrics::counter!(
+            "steve_github_app_manifest_total",
+            "stage" => "callback",
+            "outcome" => if res.is_ok() { "ok" } else { "error" },
+        )
+        .increment(1);
+        match res {
             Ok(()) => "/#/github?app=created".into(),
             // same locale as the text `convert` returned, so the comparison is exact
             Err(msg) if msg == steve_i18n::t!("github.manifest.vault_needed") => {
@@ -274,8 +318,16 @@ impl GitHub {
                 }
                 e => steve_i18n::t!("github.manifest.create_failed_because", error = e),
             })?;
-        let conv = conversion(r.body)
+        let conv = conversion(r.body, &self.0.env.web_base)
             .ok_or_else(|| steve_i18n::t!("github.manifest.create_failed_unreadable"))?;
+        if let Some(expected_owner) = flow.owner.as_deref()
+            && !conv.owner.eq_ignore_ascii_case(expected_owner)
+        {
+            return Err(steve_i18n::t!(
+                "github.manifest.owner_mismatch",
+                expected = expected_owner
+            ));
+        }
         let (ws, me) = (who.ws.clone(), who.me.clone());
         let gh = self.clone();
         let res =
@@ -325,6 +377,7 @@ impl GitHub {
                 &json!({"app_id": row.app_id, "slug": row.slug, "owner": row.owner}),
             )
             .map_err(ApiError::from)?;
+            crate::events::emit(tx, ws, &row.id);
             Ok::<_, VaultError>(())
         });
         if r.is_err() {
@@ -347,7 +400,14 @@ impl GitHub {
         installation_id: Option<&str>,
         setup_action: Option<&str>,
     ) -> String {
-        match self.install(who, installation_id, setup_action).await {
+        let res = self.install(who, installation_id, setup_action).await;
+        metrics::counter!(
+            "steve_github_app_manifest_total",
+            "stage" => "installed",
+            "outcome" => if res.is_ok() { "ok" } else { "error" },
+        )
+        .increment(1);
+        match res {
             Ok(()) => "/#/github".into(),
             Err(msg) => error_location(&msg),
         }
@@ -377,19 +437,45 @@ impl GitHub {
         }
         let client = self.client();
         let mut found = None;
+        let mut check_err: Option<String> = None;
         for app in &apps {
-            let bearer = self.app_bearer(&ws, app).await.map_err(|e| e.to_string())?;
+            let bearer = match self.app_bearer(&ws, app).await {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(
+                        app = %app.id,
+                        error = %e,
+                        "github app bearer unavailable while probing installation"
+                    );
+                    check_err.get_or_insert_with(|| e.to_string());
+                    continue;
+                }
+            };
             match auth::get_installation(&client, &bearer, inst).await {
                 Ok(v) if v["app_id"].as_i64() == Some(app.app_id) => {
                     found = Some((app.clone(), v));
                     break;
                 }
-                Ok(_) | Err(GhError::Status { status: 404, .. }) | Err(GhError::Unauthorized) => {}
-                Err(e) => return Err(steve_i18n::t!("github.manifest.check_failed", error = e)),
+                Ok(_)
+                | Err(GhError::Status {
+                    status: 403 | 404, ..
+                })
+                | Err(GhError::Unauthorized) => {}
+                Err(e) => {
+                    tracing::warn!(app = %app.id, error = %e, "github installation probe failed");
+                    check_err.get_or_insert_with(|| {
+                        steve_i18n::t!("github.manifest.check_failed", error = e)
+                    });
+                }
             }
         }
-        let (app, v) =
-            found.ok_or_else(|| steve_i18n::t!("github.manifest.foreign_installation"))?;
+        let (app, v) = match found {
+            Some(pair) => pair,
+            None => {
+                return Err(check_err
+                    .unwrap_or_else(|| steve_i18n::t!("github.manifest.foreign_installation")));
+            }
+        };
         // One installation per App for now: its account is `<slug>[bot]`, one connection per account.
         let current = self
             .store()
@@ -594,5 +680,58 @@ mod tests {
             "GitHub refuses a manifest that subscribes to the installation events"
         );
         assert_eq!(manifest("Lee", "u", "o")["name"], "Steve · Lee");
+        assert_eq!(
+            manifest_for("Lee", Some("Infranite"), "u", "o")["name"],
+            "Steve · Infranite"
+        );
+    }
+
+    #[test]
+    fn conversion_rejects_unsafe_html_url_schemes() {
+        let base_payload = |html_url: Value| {
+            json!({
+                "id": 42,
+                "slug": "steve-demo",
+                "owner": {"login": "acme-org"},
+                "client_id": "Iv1.test",
+                "html_url": html_url,
+                "pem": "pem-key",
+                "webhook_secret": "wh-sec",
+                "client_secret": "cl-sec",
+            })
+        };
+
+        let ok_https = conversion(
+            base_payload(json!("https://github.com/apps/steve-demo")),
+            "https://github.com",
+        )
+        .expect("https allowed");
+        assert_eq!(ok_https.html_url, "https://github.com/apps/steve-demo");
+
+        let ok_http = conversion(
+            base_payload(json!("http://127.0.0.1:8445/apps/steve-demo")),
+            "http://127.0.0.1:8445",
+        )
+        .expect("http allowed");
+        assert_eq!(ok_http.html_url, "http://127.0.0.1:8445/apps/steve-demo");
+
+        for bad in [
+            json!("javascript:alert(1)"),
+            json!("JAVASCRIPT:alert(document.cookie)"),
+            json!("  javascript:alert(1)  "),
+            json!("data:text/html,<script>alert(1)</script>"),
+            json!("file:///etc/passwd"),
+            json!("//evil.example/apps/steve-demo"),
+            json!("/apps/steve-demo"),
+            json!(""),
+            Value::Null,
+        ] {
+            let conv = conversion(base_payload(bad.clone()), "https://github.com/")
+                .expect("fallback conversion");
+            assert_eq!(
+                conv.html_url, "https://github.com/apps/steve-demo",
+                "unsafe html_url must fall back: {bad:?}"
+            );
+        }
     }
 }

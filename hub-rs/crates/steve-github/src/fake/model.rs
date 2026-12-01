@@ -3,7 +3,7 @@
 //! Field names follow the REST reference (docs.github.com/en/rest); only the
 //! fields Steve reads plus the identifying ones are rendered.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use serde_json::{Value, json};
 
@@ -26,6 +26,7 @@ pub struct App {
 #[derive(Debug, Clone)]
 pub struct Installation {
     pub id: u64,
+    pub app_id: u64,
     pub account_login: String,
     pub account_id: u64,
     /// `Organization` or `User`.
@@ -208,7 +209,12 @@ pub struct RateLimit {
 pub struct World {
     pub base_url: String,
     pub app: App,
+    pub extra_apps: BTreeMap<u64, App>,
     pub manifest_codes: Vec<String>,
+    pub manifest_code_apps: HashMap<String, u64>,
+    pub orgs: HashSet<String>,
+    pub web_base: Option<String>,
+    pub manifest_callbacks: HashMap<String, (String, String)>,
     pub installations: BTreeMap<u64, Installation>,
     pub tokens: HashMap<String, Token>,
     pub token_ttl: i64,
@@ -239,7 +245,12 @@ impl World {
         World {
             base_url,
             app,
+            extra_apps: BTreeMap::new(),
             manifest_codes: Vec::new(),
+            manifest_code_apps: HashMap::new(),
+            orgs: HashSet::new(),
+            web_base: None,
+            manifest_callbacks: HashMap::new(),
             installations: BTreeMap::new(),
             tokens: HashMap::new(),
             token_ttl: 3600,
@@ -304,10 +315,24 @@ impl World {
         })
     }
 
+    pub fn app_by_id(&self, id: u64) -> Option<&App> {
+        if self.app.id == id {
+            Some(&self.app)
+        } else {
+            self.extra_apps.get(&id)
+        }
+    }
+
+    pub fn all_apps(&self) -> impl Iterator<Item = &App> {
+        std::iter::once(&self.app).chain(self.extra_apps.values())
+    }
+
     fn is_org(&self, login: &str) -> bool {
-        self.installations
-            .values()
-            .any(|i| i.account_login == login && i.account_type == "Organization")
+        self.orgs.contains(login)
+            || self
+                .installations
+                .values()
+                .any(|i| i.account_login == login && i.account_type == "Organization")
     }
 
     pub fn repo_json(&self, r: &Repo) -> Value {
@@ -331,12 +356,13 @@ impl World {
     }
 
     pub fn installation_json(&self, i: &Installation) -> Value {
+        let app = self.app_by_id(i.app_id).unwrap_or(&self.app);
         json!({
             "id": i.id,
             "account": self.user_json(&i.account_login),
-            "app_id": self.app.id,
-            "app_slug": self.app.slug,
-            "client_id": self.app.client_id,
+            "app_id": app.id,
+            "app_slug": app.slug,
+            "client_id": app.client_id,
             "target_id": i.account_id,
             "target_type": i.account_type,
             "repository_selection": "selected",
@@ -625,22 +651,27 @@ impl World {
         })
     }
 
-    pub fn app_json(&self) -> Value {
+    pub fn app_json_for(&self, app: &App) -> Value {
+        let web = self.web_base.as_deref().unwrap_or("https://github.com");
         json!({
-            "id": self.app.id,
-            "slug": self.app.slug,
-            "node_id": format!("A_{}", self.app.id),
-            "client_id": self.app.client_id,
-            "owner": self.user_json(&self.app.owner_login),
-            "name": self.app.name,
+            "id": app.id,
+            "slug": app.slug,
+            "node_id": format!("A_{}", app.id),
+            "client_id": app.client_id,
+            "owner": self.user_json(&app.owner_login),
+            "name": app.name,
             "description": "",
             "external_url": "https://steve.example.test",
-            "html_url": format!("https://github.com/apps/{}", self.app.slug),
+            "html_url": format!("{web}/apps/{}", app.slug),
             "created_at": iso(0),
             "updated_at": iso(0),
             "permissions": app_permissions(),
             "events": app_events(),
         })
+    }
+
+    pub fn app_json(&self) -> Value {
+        self.app_json_for(&self.app)
     }
 }
 

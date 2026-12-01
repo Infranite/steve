@@ -88,7 +88,10 @@ pub async fn read_body(headers: &HeaderMap, body: Body) -> Result<Bytes, Box<Res
 async fn app_hook(Extension(gh): Extension<GitHub>, headers: HeaderMap, body: Body) -> Response {
     let bytes = match read_body(&headers, body).await {
         Ok(b) => b,
-        Err(r) => return *r,
+        Err(r) => {
+            record_webhook_metric("app", "payload_too_large");
+            return *r;
+        }
     };
     gh.receive_app(&headers, &bytes).await
 }
@@ -103,7 +106,10 @@ pub async fn connection_hook(
 ) -> Response {
     let bytes = match read_body(&headers, body).await {
         Ok(b) => b,
-        Err(r) => return *r,
+        Err(r) => {
+            record_webhook_metric("connection", "payload_too_large");
+            return *r;
+        }
     };
     gh.receive_connection(&connection_id, &headers, &bytes)
         .await
@@ -245,13 +251,24 @@ struct SecretRef {
     purpose: &'static str,
 }
 
+fn record_webhook_metric(kind: &'static str, outcome: &'static str) {
+    metrics::counter!(
+        "steve_github_webhook_total",
+        "kind" => kind,
+        "outcome" => outcome,
+    )
+    .increment(1);
+}
+
 impl GitHub {
     /// `/hooks/github` after the body is read.
     pub async fn receive_app(&self, headers: &HeaderMap, body: &[u8]) -> Response {
         let Some(sig) = header_str(headers, signature::SIGNATURE_HEADER) else {
+            record_webhook_metric("app", "unauthorized");
             return empty(StatusCode::UNAUTHORIZED);
         };
         let Some(app) = self.hook_app(headers, body) else {
+            record_webhook_metric("app", "unauthorized");
             return empty(StatusCode::UNAUTHORIZED);
         };
         let sref = SecretRef {
@@ -263,24 +280,34 @@ impl GitHub {
             purpose: "GitHub App",
         };
         let Some(secret) = self.webhook_secret(&sref).await else {
+            record_webhook_metric("app", "unavailable");
             return empty(StatusCode::SERVICE_UNAVAILABLE);
         };
         if !signature::verify(secret.as_bytes(), body, sig) {
+            record_webhook_metric("app", "unauthorized");
             return empty(StatusCode::UNAUTHORIZED);
         }
         self.log_secret_use(&sref).await;
         let payload: Value = match serde_json::from_slice(body) {
             Ok(v) => v,
-            Err(_) => return empty(StatusCode::BAD_REQUEST),
+            Err(_) => {
+                record_webhook_metric("app", "bad_request");
+                return empty(StatusCode::BAD_REQUEST);
+            }
         };
-        // The connection of the installation (for the rate limit), else the App.
+        // The connection of this App's installation (for the rate limit), else the App.
         let rate_key = payload["installation"]["id"]
             .as_i64()
             .and_then(|i| {
                 self.store()
                     .read(|c| {
-                        steve_store::connections::installation_connections(c, &app.workspace_id, i)
-                            .map_err(ApiError::from)
+                        steve_store::connections::app_installation_connections(
+                            c,
+                            &app.workspace_id,
+                            app.app_id,
+                            i,
+                        )
+                        .map_err(ApiError::from)
                     })
                     .ok()
                     .and_then(|v| v.into_iter().next())
@@ -289,6 +316,7 @@ impl GitHub {
         self.accept(
             Source::App {
                 ws: app.workspace_id.clone(),
+                app_id: Some(app.app_id),
             },
             &rate_key,
             headers,
@@ -304,19 +332,25 @@ impl GitHub {
         body: &[u8],
     ) -> Response {
         let Some(sig) = header_str(headers, signature::SIGNATURE_HEADER) else {
+            record_webhook_metric("connection", "unauthorized");
             return empty(StatusCode::UNAUTHORIZED);
         };
         let ws = match self.store().read(|c| {
             steve_store::connections::connection_kind(c, connection_id).map_err(ApiError::from)
         }) {
             Ok(Some((ws, adapter))) if handles(&adapter) => ws,
-            _ => return empty(StatusCode::UNAUTHORIZED),
+            _ => {
+                record_webhook_metric("connection", "unauthorized");
+                return empty(StatusCode::UNAUTHORIZED);
+            }
         };
         // Which repo's secret: the payload says, but nothing is trusted until it verifies.
         let Ok(payload) = serde_json::from_slice::<Value>(body) else {
+            record_webhook_metric("connection", "unauthorized");
             return empty(StatusCode::UNAUTHORIZED);
         };
         let Some(gh_id) = payload["repository"]["id"].as_i64() else {
+            record_webhook_metric("connection", "unauthorized");
             return empty(StatusCode::UNAUTHORIZED);
         };
         let r = match self
@@ -324,9 +358,13 @@ impl GitHub {
             .read(|c| steve_store::github::repo_by_gh(c, &ws, gh_id).map_err(ApiError::from))
         {
             Ok(Some(r)) if r.connection_id == connection_id => r,
-            _ => return empty(StatusCode::UNAUTHORIZED),
+            _ => {
+                record_webhook_metric("connection", "unauthorized");
+                return empty(StatusCode::UNAUTHORIZED);
+            }
         };
         let Some(item) = r.poll_state["hook_item"].as_str().map(String::from) else {
+            record_webhook_metric("connection", "unauthorized");
             return empty(StatusCode::UNAUTHORIZED);
         };
         let sref = SecretRef {
@@ -338,9 +376,11 @@ impl GitHub {
             purpose: "GitHub Webhook",
         };
         let Some(secret) = self.webhook_secret(&sref).await else {
+            record_webhook_metric("connection", "unavailable");
             return empty(StatusCode::SERVICE_UNAVAILABLE);
         };
         if !signature::verify(secret.as_bytes(), body, sig) {
+            record_webhook_metric("connection", "unauthorized");
             return empty(StatusCode::UNAUTHORIZED);
         }
         self.log_secret_use(&sref).await;
@@ -363,27 +403,62 @@ impl GitHub {
         headers: &HeaderMap,
         payload: Value,
     ) -> Response {
+        let hook_kind = match &source {
+            Source::App { .. } => "app",
+            Source::Conn { .. } | Source::Poll { .. } => "connection",
+        };
         let (Some(event), Some(delivery)) = (
             header_str(headers, "X-GitHub-Event").filter(|e| token_ok(e, 64)),
             header_str(headers, "X-GitHub-Delivery").filter(|d| token_ok(d, 100)),
         ) else {
+            record_webhook_metric(hook_kind, "bad_request");
             return empty(StatusCode::BAD_REQUEST);
         };
         let now = self.now();
         if !self.0.limiter.allow(rate_key) {
+            record_webhook_metric(hook_kind, "rate_limited");
             return empty(StatusCode::TOO_MANY_REQUESTS);
         }
         let ws = match &source {
-            Source::App { ws } | Source::Conn { ws, .. } => Some(ws.clone()),
+            Source::App { ws, .. } | Source::Conn { ws, .. } => Some(ws.clone()),
             Source::Poll { .. } => None,
         };
-        // the linked repo, so the repo's 投递记录 shows it while it waits (set again once processed)
-        let repo_id = match (&ws, payload["repository"]["id"].as_i64()) {
-            (Some(w), Some(gh_id)) => self
+        // the linked repo of this source, so the repo's 投递记录 shows it while it waits
+        // (and an unbound repo or mismatched App never attaches to another connection's repo)
+        let repo_id = match (&source, payload["repository"]["id"].as_i64()) {
+            (
+                Source::App {
+                    ws,
+                    app_id: Some(aid),
+                },
+                Some(gh_id),
+            ) => {
+                let inst_conns = payload["installation"]["id"]
+                    .as_i64()
+                    .and_then(|i| {
+                        self.store()
+                            .read(|c| {
+                                steve_store::connections::app_installation_connections(
+                                    c, ws, *aid, i,
+                                )
+                                .map_err(ApiError::from)
+                            })
+                            .ok()
+                    })
+                    .unwrap_or_default();
+                self.store()
+                    .read(|c| steve_store::github::repo_by_gh(c, ws, gh_id).map_err(ApiError::from))
+                    .ok()
+                    .flatten()
+                    .filter(|r| inst_conns.contains(&r.connection_id))
+                    .map(|r| r.id)
+            }
+            (Source::Conn { ws, connection_id }, Some(gh_id)) => self
                 .store()
-                .read(|c| steve_store::github::repo_by_gh(c, w, gh_id).map_err(ApiError::from))
+                .read(|c| steve_store::github::repo_by_gh(c, ws, gh_id).map_err(ApiError::from))
                 .ok()
                 .flatten()
+                .filter(|r| r.connection_id == *connection_id)
                 .map(|r| r.id),
             _ => None,
         };
@@ -409,10 +484,12 @@ impl GitHub {
             Ok(f) => f,
             Err(e) => {
                 tracing::error!(error = %e, "github delivery not recorded");
+                record_webhook_metric(hook_kind, "error");
                 return empty(StatusCode::INTERNAL_SERVER_ERROR);
             }
         };
         if !fresh {
+            record_webhook_metric(hook_kind, "duplicate");
             return empty(StatusCode::OK);
         }
         self.enqueue(Job {
@@ -422,6 +499,7 @@ impl GitHub {
             payload,
             late: false,
         });
+        record_webhook_metric(hook_kind, "accepted");
         empty(StatusCode::ACCEPTED)
     }
 
@@ -619,6 +697,7 @@ impl GitHub {
         if !still {
             return;
         }
+        let source_kind = job.source.kind();
         let out = self
             .apply_as(
                 &job.source,
@@ -628,13 +707,25 @@ impl GitHub {
                 Some(&job.delivery_id),
             )
             .await;
-        self.delivered(&job.delivery_id, &job.event, &out);
+        self.delivered(source_kind, &job.delivery_id, &job.event, &out);
     }
 
     /// Records how processing a delivery went. A failure stays `received` and is tried again
     /// after a back-off ([`outbox::backoff`], by the recovery); after [`outbox::MAX_ATTEMPTS`] it
     /// is `failed` for good, its input kept to look at.
-    pub(crate) fn delivered(&self, delivery: &str, event: &str, out: &crate::sync::Outcome) {
+    pub(crate) fn delivered(
+        &self,
+        source_kind: &'static str,
+        delivery: &str,
+        event: &str,
+        out: &crate::sync::Outcome,
+    ) {
+        metrics::counter!(
+            "steve_github_delivery_outcome_total",
+            "source" => source_kind,
+            "status" => out.status,
+        )
+        .increment(1);
         if out.status == "failed" {
             tracing::warn!(delivery, event, error = ?out.error, "github delivery failed");
         }
@@ -765,7 +856,11 @@ const LANES_AT_ONCE: usize = 4;
 /// limit). Jobs of one lane run in order; different lanes do not wait on each other.
 fn lane_of(job: &Job) -> String {
     match &job.source {
-        Source::App { ws } => format!("app:{ws}:{}", job.payload["installation"]["id"]),
+        Source::App { ws, app_id } => format!(
+            "app:{ws}:{}:{}",
+            app_id.unwrap_or_default(),
+            job.payload["installation"]["id"]
+        ),
         Source::Conn { connection_id, .. } => format!("conn:{connection_id}"),
         Source::Poll { repo_id } => format!("poll:{repo_id}"),
     }
@@ -803,6 +898,7 @@ async fn lane(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<Job>, permits:
         let gh = GitHub(inner);
         let id = job.delivery_id.clone();
         let event = job.event.clone();
+        let source_kind = job.source.kind();
         let Ok(_permit) = permits.acquire().await else {
             gh.done_one(&id);
             break;
@@ -817,6 +913,7 @@ async fn lane(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<Job>, permits:
         {
             tracing::error!(delivery = %id, "github delivery panicked");
             gh.delivered(
+                source_kind,
                 &id,
                 &event,
                 &crate::sync::Outcome {

@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use rand::RngExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use steve_modules::vault::VaultResult;
 use steve_modules::{ApiError, Body, Caller, Modules};
@@ -44,7 +44,7 @@ pub const REPO_HOOK_EVENTS: [&str; 9] = [
 ];
 
 /// The repo settings, with defaults.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Settings {
     /// `squash|merge|rebase`.
     pub merge_method: String,
@@ -216,26 +216,123 @@ pub fn pr_out(
     }))
 }
 
+/// Connection summary inside a linked repository response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepoConnectionOut {
+    pub id: String,
+    pub kind: &'static str,
+    pub account: String,
+}
+
+/// Project summary inside a linked repository response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepoProjectOut {
+    pub id: String,
+    pub name: String,
+}
+
+/// Typed `Repo` view returned by `GET /github`, `POST /github/repos`, `GET /github/repos/:id`, and `PATCH /github/repos/:id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepoOut {
+    pub id: String,
+    pub full_name: String,
+    pub private: bool,
+    pub default_branch: String,
+    pub connection: RepoConnectionOut,
+    pub project: Option<RepoProjectOut>,
+    pub ingest: String,
+    pub healthy: bool,
+    pub problem: Option<String>,
+    pub last_delivery: Option<i64>,
+    pub settings: Settings,
+    pub open_prs: i64,
+    pub open_issues: i64,
+    pub enabled: bool,
+    pub revision: i64,
+}
+
+/// Registered GitHub App view inside `GET /github`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OverviewApp {
+    pub app_id: i64,
+    pub slug: String,
+    pub owner: String,
+    pub html_url: String,
+    pub private: bool,
+    pub installed: bool,
+    pub connection_id: Option<String>,
+    pub installed_account: Option<String>,
+    pub account_type: Option<String>,
+}
+
+/// Connection view inside `GET /github`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OverviewConnection {
+    pub id: String,
+    pub kind: &'static str,
+    pub account: String,
+    pub status: String,
+    pub app_id: Option<i64>,
+    pub target: Option<String>,
+    pub target_type: Option<String>,
+}
+
+/// Repository link suggestion inside `GET /github`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OverviewSuggestion {
+    pub project_id: String,
+    pub full_name: String,
+    pub gh_id: i64,
+    pub connection_id: String,
+}
+
+/// Typed response for `GET /github`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OverviewResponse {
+    pub apps: Vec<OverviewApp>,
+    pub connections: Vec<OverviewConnection>,
+    pub repos: Vec<RepoOut>,
+    pub suggestions: Vec<OverviewSuggestion>,
+}
+
 /// `Repo`.
-pub fn repo_out(c: &mut impl steve_store::Read, r: &RepoRow) -> steve_store::Result<Value> {
+pub fn repo_out(c: &mut impl steve_store::Read, r: &RepoRow) -> steve_store::Result<RepoOut> {
     let (adapter, account, status) =
         steve_store::connections::connection_label(c, &r.connection_id)?.unwrap_or_default();
     let project = match &r.project_id {
-        Some(p) => steve_store::projects::project(c, &r.workspace_id, p)?
-            .map(|x| json!({"id": p, "name": x.name})),
+        Some(p) => steve_store::projects::project(c, &r.workspace_id, p)?.map(|x| RepoProjectOut {
+            id: p.clone(),
+            name: x.name,
+        }),
         None => None,
     };
     let (open_prs, open_issues) = steve_store::github::open_counts(c, &r.id)?;
     let lost = r.poll_state["lost_access"].as_bool() == Some(true);
-    Ok(json!({
-        "id": r.id, "full_name": r.full_name, "private": r.private, "default_branch": r.default_branch,
-        "connection": {"id": r.connection_id, "kind": if adapter == github_app::ID { "app" } else { "pat" }, "account": account},
-        "project": project, "ingest": r.ingest,
-        "healthy": r.enabled && status == "ok",
-        "problem": if lost { json!(steve_i18n::t!("github.repo.lost_access")) } else { Value::Null },
-        "last_delivery": r.last_delivery, "settings": Settings::of(&r.settings).to_json(),
-        "open_prs": open_prs, "open_issues": open_issues, "enabled": r.enabled, "revision": r.revision,
-    }))
+    Ok(RepoOut {
+        id: r.id.clone(),
+        full_name: r.full_name.clone(),
+        private: r.private,
+        default_branch: r.default_branch.clone(),
+        connection: RepoConnectionOut {
+            id: r.connection_id.clone(),
+            kind: if adapter == github_app::ID {
+                "app"
+            } else {
+                "pat"
+            },
+            account,
+        },
+        project,
+        ingest: r.ingest.clone(),
+        healthy: r.enabled && status == "ok",
+        problem: lost.then(|| steve_i18n::t!("github.repo.lost_access")),
+        last_delivery: r.last_delivery,
+        settings: Settings::of(&r.settings),
+        open_prs,
+        open_issues,
+        enabled: r.enabled,
+        revision: r.revision,
+    })
 }
 
 impl GitHub {
@@ -299,7 +396,7 @@ impl GitHub {
     }
 
     /// `GET /github`.
-    pub async fn overview(&self, who: &Caller) -> VaultResult<Value> {
+    pub async fn overview(&self, who: &Caller) -> VaultResult<OverviewResponse> {
         let ws = who.ws.clone();
         let conns: Vec<_> = self
             .connections()
@@ -308,22 +405,74 @@ impl GitHub {
             .filter(|c| c.adapter == github_app::ID || c.adapter == github_pat::ID)
             .collect();
         let (apps, conns_out, repos, projects) = self.store().read(|c| {
-            let apps: Vec<Value> = steve_store::github::apps(c, &ws)?
-                .iter()
-                .map(|a| json!({"slug": a.slug, "owner": a.owner, "html_url": a.html_url}))
-                .collect();
-            let mut co = Vec::new();
+            let mut co = Vec::with_capacity(conns.len());
             for x in &conns {
                 let account = steve_store::connections::connection_label(c, &x.id)?
                     .map(|l| l.1)
                     .unwrap_or_default();
-                co.push(json!({
-                    "id": x.id, "kind": if x.adapter == github_app::ID { "app" } else { "pat" },
-                    "account": account, "status": x.status,
-                }));
+                let cfg = steve_store::connections::config(c, &x.id)?.unwrap_or(Value::Null);
+                let app_id = if x.adapter == github_app::ID {
+                    cfg["app_id"].as_i64()
+                } else {
+                    None
+                };
+                let target = cfg["account_login"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let target_type = cfg["account_type"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                co.push(OverviewConnection {
+                    id: x.id.clone(),
+                    kind: if x.adapter == github_app::ID {
+                        "app"
+                    } else {
+                        "pat"
+                    },
+                    account,
+                    status: x.status.clone(),
+                    app_id,
+                    target,
+                    target_type,
+                });
             }
+            let apps: Vec<OverviewApp> = steve_store::github::apps(c, &ws)?
+                .into_iter()
+                .map(|a| {
+                    let cm = co
+                        .iter()
+                        .find(|m| m.app_id == Some(a.app_id) && m.status != "revoked");
+                    let installed = cm.is_some();
+                    let connection_id = cm.map(|m| m.id.clone());
+                    let installed_account = cm.and_then(|m| m.target.clone());
+                    let account_type = cm.and_then(|m| m.target_type.clone()).or_else(|| {
+                        (!a.owner.is_empty()
+                            && steve_store::accounts::is_user_handle(c, &ws, &a.owner)
+                                .unwrap_or(false))
+                        .then(|| "User".to_string())
+                    });
+                    // Steve manifests create private Apps (`"public": false`); an installed target
+                    // differing from the App's owner is only possible if made public on GitHub.
+                    let private = !installed_account.as_deref().is_some_and(|inst| {
+                        !a.owner.is_empty() && !inst.eq_ignore_ascii_case(&a.owner)
+                    });
+                    OverviewApp {
+                        app_id: a.app_id,
+                        slug: a.slug,
+                        owner: a.owner,
+                        html_url: a.html_url,
+                        private,
+                        installed,
+                        connection_id,
+                        installed_account,
+                        account_type,
+                    }
+                })
+                .collect();
             let rows = steve_store::github::repos(c, &ws)?;
-            let mut repos = Vec::new();
+            let mut repos = Vec::with_capacity(rows.len());
             for r in &rows {
                 repos.push(repo_out(c, r)?);
             }
@@ -335,7 +484,7 @@ impl GitHub {
             Ok::<_, ApiError>((apps, co, (rows, repos), projects))
         })?;
         let (rows, repos) = repos;
-        let mut suggestions = Vec::new();
+        let mut suggestions: Vec<OverviewSuggestion> = Vec::new();
         if !projects.is_empty() {
             let ids: Vec<String> = projects.iter().map(|(id, _)| id.clone()).collect();
             let on_nodes = match self.git_nodes() {
@@ -351,29 +500,39 @@ impl GitHub {
                 None => Vec::new(),
             };
             if !remotes.is_empty() {
-                for c in &conns {
+                let mut ordered_conns: Vec<_> = conns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.status != "revoked" && c.status != "paused")
+                    .collect();
+                ordered_conns
+                    .sort_by_key(|(idx, c)| (c.adapter != github_app::ID, c.status != "ok", *idx));
+                for (_, c) in ordered_conns {
                     let Ok(list) = self.available(&ws, &c.id, false).await else {
                         continue;
                     };
                     for (project, full) in &remotes {
                         if let Some(a) = list.iter().find(|a| a.full_name.to_lowercase() == *full)
                             && !rows.iter().any(|r| r.gh_id == a.gh_id)
-                            && !suggestions
-                                .iter()
-                                .any(|s: &Value| s["project_id"] == json!(project))
+                            && !suggestions.iter().any(|s| s.project_id == *project)
                         {
-                            suggestions.push(json!({
-                                "project_id": project, "full_name": a.full_name,
-                                "gh_id": a.gh_id, "connection_id": c.id,
-                            }));
+                            suggestions.push(OverviewSuggestion {
+                                project_id: project.clone(),
+                                full_name: a.full_name.clone(),
+                                gh_id: a.gh_id,
+                                connection_id: c.id.clone(),
+                            });
                         }
                     }
                 }
             }
         }
-        Ok(
-            json!({"apps": apps, "connections": conns_out, "repos": repos, "suggestions": suggestions}),
-        )
+        Ok(OverviewResponse {
+            apps,
+            connections: conns_out,
+            repos,
+            suggestions,
+        })
     }
 
     /// `GET /github/available?connection=`.
@@ -403,7 +562,7 @@ impl GitHub {
         connection: &str,
         gh_id: i64,
         project: Option<&str>,
-    ) -> VaultResult<Value> {
+    ) -> VaultResult<RepoOut> {
         let adapter = self.own_connection(who, connection)?;
         let ws = who.ws.clone();
         self.validate_repo_link(&ws, gh_id, project)?;
@@ -517,7 +676,7 @@ impl GitHub {
         who: &Caller,
         row: &RepoRow,
         project: Option<&str>,
-    ) -> VaultResult<Value> {
+    ) -> VaultResult<RepoOut> {
         let ws = &row.workspace_id;
         let gh_id = row.gh_id;
         let connection = &row.connection_id;
@@ -651,7 +810,7 @@ impl GitHub {
     }
 
     /// `GET /github/repos/:id`: one `Repo`.
-    pub fn repo_detail(&self, who: &Caller, id: &str) -> VaultResult<Value> {
+    pub fn repo_detail(&self, who: &Caller, id: &str) -> VaultResult<RepoOut> {
         let r = self.own_repo(&who.ws, id)?;
         Ok(self
             .store()
@@ -659,7 +818,7 @@ impl GitHub {
     }
 
     /// `PATCH /github/repos/:id {project_id?, settings?, enabled?}`.
-    pub fn patch_repo(&self, who: &Caller, id: &str, body: &Value) -> VaultResult<Value> {
+    pub fn patch_repo(&self, who: &Caller, id: &str, body: &Value) -> VaultResult<RepoOut> {
         let p = RepoPatch::parse(body)?;
         let ws = who.ws.clone();
         let now = self.now();
@@ -984,7 +1143,10 @@ pub fn routes(gh: GitHub) -> Router<Modules> {
         .merge(crate::link::routes(gh))
 }
 
-async fn overview(Extension(gh): Extension<GitHub>, who: Caller) -> VaultResult<Json<Value>> {
+async fn overview(
+    Extension(gh): Extension<GitHub>,
+    who: Caller,
+) -> VaultResult<Json<OverviewResponse>> {
     Ok(Json(gh.overview(&who).await?))
 }
 
@@ -1004,7 +1166,7 @@ async fn link(
     Extension(gh): Extension<GitHub>,
     who: Caller,
     Body(b): Body<LinkBody>,
-) -> VaultResult<Json<Value>> {
+) -> VaultResult<Json<RepoOut>> {
     let mut c = steve_modules::Check::new();
     c.len("connection_id", &b.connection_id, 1, 100)
         .that("gh_id", b.gh_id > 0)
@@ -1014,9 +1176,7 @@ async fn link(
         .link_repo(&who, &b.connection_id, b.gh_id, b.project_id.as_deref())
         .await?;
     // First sync in the background, so existing PRs show up without waiting for a webhook.
-    if let Some(id) = out["id"].as_str() {
-        gh.spawn_poll(id.to_string());
-    }
+    gh.spawn_poll(out.id.clone());
     Ok(Json(out))
 }
 
@@ -1024,7 +1184,7 @@ async fn detail(
     Extension(gh): Extension<GitHub>,
     who: Caller,
     Path(id): Path<String>,
-) -> VaultResult<Json<Value>> {
+) -> VaultResult<Json<RepoOut>> {
     Ok(Json(gh.repo_detail(&who, &id)?))
 }
 
@@ -1033,7 +1193,7 @@ async fn patch(
     who: Caller,
     Path(id): Path<String>,
     Body(b): Body<Value>,
-) -> VaultResult<Json<Value>> {
+) -> VaultResult<Json<RepoOut>> {
     Ok(Json(gh.patch_repo(&who, &id, &b)?))
 }
 

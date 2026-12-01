@@ -24,16 +24,32 @@ use steve_store::github::IssueRow;
 use steve_store::github::PrRow;
 use steve_store::github::RepoRow;
 
-/// Where a change came from (stored with a delivery as JSON: `{"app":{"ws":…}}`, …).
+/// Where a change came from (stored with a delivery as JSON: `{"app":{"ws":…,"app_id":…}}`, …).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
-    /// `/hooks/github`: an App delivery; `ws` is the App's workspace.
-    App { ws: String },
+    /// `/hooks/github`: an App delivery; `ws` is the App's workspace and `app_id` is the verified
+    /// GitHub App id (optional for deserializing deliveries recorded before `app_id` existed).
+    App {
+        ws: String,
+        #[serde(default)]
+        app_id: Option<i64>,
+    },
     /// `/hooks/<connection_id>`: a PAT repository hook.
     Conn { ws: String, connection_id: String },
     /// The poll of one repo.
     Poll { repo_id: String },
+}
+
+impl Source {
+    /// Bounded source kind label for metrics.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::App { .. } => "app",
+            Self::Conn { .. } => "conn",
+            Self::Poll { .. } => "poll",
+        }
+    }
 }
 
 /// How a delivery ended (`gh_deliveries.status`).
@@ -320,19 +336,23 @@ impl GitHub {
     ) -> Outcome {
         // Which connection, and in which workspace.
         let resolved = match src {
-            Source::App { ws } => {
+            Source::App { ws, app_id } => {
                 let inst = payload["installation"]["id"].as_i64();
                 match inst {
                     None => {
                         return if event == "ping" {
-                            self.app_ping(ws, payload)
+                            self.app_ping(ws, *app_id)
                         } else {
                             Outcome::ignored(Some(ws), None, "没有安装编号")
                         };
                     }
-                    Some(i) => match self.store().read(|c| {
-                        steve_store::connections::installation_connections(c, ws, i)
-                            .map_err(ApiError::from)
+                    Some(i) => match self.store().read(|c| match app_id {
+                        Some(aid) => {
+                            steve_store::connections::app_installation_connections(c, ws, *aid, i)
+                                .map_err(ApiError::from)
+                        }
+                        None => steve_store::connections::installation_connections(c, ws, i)
+                            .map_err(ApiError::from),
                     }) {
                         Ok(v) if !v.is_empty() => (ws.clone(), v),
                         Ok(_) => {
@@ -436,8 +456,8 @@ impl GitHub {
     }
 
     /// The App-level `ping` (no installation): every repo of the App's installations is reachable.
-    fn app_ping(&self, ws: &str, payload: &Value) -> Outcome {
-        let Some(app_id) = payload["hook"]["app_id"].as_i64() else {
+    fn app_ping(&self, ws: &str, verified_app_id: Option<i64>) -> Outcome {
+        let Some(app_id) = verified_app_id else {
             return Outcome::ok(ws, None);
         };
         let now = self.now();

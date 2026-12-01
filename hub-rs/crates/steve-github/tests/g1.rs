@@ -11,7 +11,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, header};
 use serde_json::{Value, json};
-use steve_github::fake::{FakeGitHub, Fault, defaults};
+use steve_github::fake::{App, FakeGitHub, Fault, defaults};
 use steve_github::{GhError, GitHub, GitHubEnv, manifest};
 use steve_modules::Caller;
 use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
@@ -694,4 +694,288 @@ async fn personal_access_tokens_use_the_module_api_base() {
     );
     let me_json = h.gh.conn(WS, &con).expect("conn").get("/user").await;
     assert_eq!(me_json.expect("user")["login"], json!(defaults::USER));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multiple_apps_personal_and_org_coexist() {
+    let h = setup().await;
+    let me = caller(WS, ME);
+    const ORG_APP_ID: u64 = 2002;
+    const PERSONAL_INST: u64 = 4242;
+    const ORG_INST: u64 = 5353;
+
+    h.fake
+        .add_app(
+            App {
+                id: defaults::APP_ID,
+                slug: "steve-personal".into(),
+                name: "Steve Personal".into(),
+                owner_login: "alice-dev".into(),
+                client_id: "Iv23liPERSONAL000001".into(),
+                client_secret: defaults::CLIENT_SECRET.into(),
+                webhook_secret: defaults::WEBHOOK_SECRET.into(),
+                pem: defaults::APP_PRIVATE_KEY_PEM.into(),
+            },
+            defaults::APP_PUBLIC_KEY_PEM,
+            false,
+        )
+        .expect("personal app");
+    h.fake
+        .add_app(
+            App {
+                id: ORG_APP_ID,
+                slug: "steve-org".into(),
+                name: "Steve Org".into(),
+                owner_login: "acme-org".into(),
+                client_id: "Iv23liORG00000000002".into(),
+                client_secret: "org-client-secret".into(),
+                webhook_secret: "org-webhook-secret".into(),
+                pem: defaults::APP_PRIVATE_KEY_2_PEM.into(),
+            },
+            defaults::APP_PUBLIC_KEY_2_PEM,
+            true,
+        )
+        .expect("org app");
+    h.fake.add_repo("alice-dev/personal-notes", true, "main");
+    h.fake.add_repo("acme-org/core-app", true, "main");
+    h.fake.add_app_installation(
+        defaults::APP_ID,
+        PERSONAL_INST,
+        "alice-dev",
+        "User",
+        &["alice-dev/personal-notes"],
+    );
+    h.fake.add_app_installation(
+        ORG_APP_ID,
+        ORG_INST,
+        "acme-org",
+        "Organization",
+        &["acme-org/core-app"],
+    );
+
+    // 1. Create and install the personal App
+    let v1 = start(&h, &me, json!({})).await;
+    assert_eq!(v1["manifest"]["name"], json!("Steve · 个人"));
+    let state1 = v1["state"].as_str().expect("state1").to_string();
+    let code1 = h.fake.manifest_code_for(defaults::APP_ID);
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!("/github/app/manifest/callback?code={code1}&state={state1}"),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!("/github/app/installed?installation_id={PERSONAL_INST}&setup_action=install"),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+
+    // 2. Create and install the organization App
+    let v2 = start(&h, &me, json!({"owner": "acme-org"})).await;
+    assert!(
+        v2["action"]
+            .as_str()
+            .is_some_and(|a| a.contains("/organizations/acme-org/settings/apps/new")),
+        "org manifest action: {v2}"
+    );
+    assert_eq!(v2["manifest"]["name"], json!("Steve · acme-org"));
+    let state2 = v2["state"].as_str().expect("state2").to_string();
+    let code2 = h.fake.manifest_code_for(ORG_APP_ID);
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!("/github/app/manifest/callback?code={code2}&state={state2}"),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+
+    // Simulate the first App failing its probe while searching for the org installation.
+    h.fake.fail_next_on(
+        &format!("/app/installations/{ORG_INST}"),
+        Fault::BadCredentials,
+    );
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!("/github/app/installed?installation_id={ORG_INST}&setup_action=install"),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+
+    assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(2));
+    assert_eq!(
+        scalar(&h, Inspect::ConnectionsCount, "github_app"),
+        json!(2)
+    );
+
+    let apps = h
+        .env
+        .store()
+        .read(|c| steve_store::github::apps(c, WS))
+        .expect("apps");
+    assert_eq!(apps.len(), 2);
+    assert_ne!(apps[0].credential_item, apps[1].credential_item);
+
+    // No secret from either App leaks into SQLite plaintext.
+    let pem1_line = defaults::APP_PRIVATE_KEY_PEM
+        .lines()
+        .nth(5)
+        .expect("pem1 line");
+    let pem2_line = defaults::APP_PRIVATE_KEY_2_PEM
+        .lines()
+        .nth(5)
+        .expect("pem2 line");
+    let db = db_bytes(&h);
+    for secret in [
+        pem1_line,
+        pem2_line,
+        defaults::WEBHOOK_SECRET,
+        defaults::CLIENT_SECRET,
+        "org-webhook-secret",
+        "org-client-secret",
+    ] {
+        assert!(
+            !contains(&db, secret),
+            "plaintext secret in sqlite: {secret}"
+        );
+    }
+
+    let personal_conns = h
+        .env
+        .store()
+        .read(|c| {
+            steve_store::connections::app_installation_connections(
+                c,
+                WS,
+                defaults::APP_ID as i64,
+                PERSONAL_INST as i64,
+            )
+        })
+        .expect("personal conns");
+    let org_conns = h
+        .env
+        .store()
+        .read(|c| {
+            steve_store::connections::app_installation_connections(
+                c,
+                WS,
+                ORG_APP_ID as i64,
+                ORG_INST as i64,
+            )
+        })
+        .expect("org conns");
+    assert_eq!(personal_conns.len(), 1);
+    assert_eq!(org_conns.len(), 1);
+    assert_ne!(personal_conns[0], org_conns[0]);
+
+    let personal_repos =
+        h.gh.conn(WS, &personal_conns[0])
+            .expect("personal conn")
+            .get_all("/installation/repositories", Some("repositories"))
+            .await
+            .expect("personal repos");
+    assert_eq!(personal_repos.len(), 1);
+    assert_eq!(
+        personal_repos[0]["full_name"],
+        json!("alice-dev/personal-notes")
+    );
+
+    let org_repos =
+        h.gh.conn(WS, &org_conns[0])
+            .expect("org conn")
+            .get_all("/installation/repositories", Some("repositories"))
+            .await
+            .expect("org repos");
+    assert_eq!(org_repos.len(), 1);
+    assert_eq!(org_repos[0]["full_name"], json!("acme-org/core-app"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manifest_callback_rejects_mismatched_owner_and_accepts_case_insensitive_match() {
+    let h = setup().await;
+    let me = caller(WS, ME);
+    const ORG_APP_ID: u64 = 2002;
+
+    h.fake
+        .add_app(
+            App {
+                id: defaults::APP_ID,
+                slug: "steve-personal".into(),
+                name: "Steve Personal".into(),
+                owner_login: "alice-dev".into(),
+                client_id: "Iv23liPERSONAL000001".into(),
+                client_secret: defaults::CLIENT_SECRET.into(),
+                webhook_secret: defaults::WEBHOOK_SECRET.into(),
+                pem: defaults::APP_PRIVATE_KEY_PEM.into(),
+            },
+            defaults::APP_PUBLIC_KEY_PEM,
+            false,
+        )
+        .expect("personal app");
+    h.fake
+        .add_app(
+            App {
+                id: ORG_APP_ID,
+                slug: "steve-org".into(),
+                name: "Steve Org".into(),
+                owner_login: "Acme-Org".into(),
+                client_id: "Iv23liORG00000000002".into(),
+                client_secret: "org-client-secret".into(),
+                webhook_secret: "org-webhook-secret".into(),
+                pem: defaults::APP_PRIVATE_KEY_2_PEM.into(),
+            },
+            defaults::APP_PUBLIC_KEY_2_PEM,
+            true,
+        )
+        .expect("org app");
+
+    // 1. Start org flow for "acme-org", swap callback code to personal App ("alice-dev") -> rejected.
+    let v1 = start(&h, &me, json!({"owner": "acme-org"})).await;
+    let state1 = v1["state"].as_str().expect("state1");
+    let code_personal = h.fake.manifest_code_for(defaults::APP_ID);
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!("/github/app/manifest/callback?code={code_personal}&state={state1}"),
+    )
+    .await;
+    assert_eq!(s, 302);
+    assert!(
+        loc.starts_with("/#/github?error="),
+        "mismatched personal owner should redirect with error: {loc}"
+    );
+    assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(0));
+
+    // 2. Start org flow for "other-org", swap callback code to org App ("Acme-Org") -> rejected.
+    let v2 = start(&h, &me, json!({"owner": "other-org"})).await;
+    let state2 = v2["state"].as_str().expect("state2");
+    let code_org = h.fake.manifest_code_for(ORG_APP_ID);
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!("/github/app/manifest/callback?code={code_org}&state={state2}"),
+    )
+    .await;
+    assert_eq!(s, 302);
+    assert!(
+        loc.starts_with("/#/github?error="),
+        "mismatched org owner should redirect with error: {loc}"
+    );
+    assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(0));
+
+    // 3. Matching owner differing only in ASCII case ("acme-org" vs "Acme-Org") -> accepted.
+    let v3 = start(&h, &me, json!({"owner": "acme-org"})).await;
+    let state3 = v3["state"].as_str().expect("state3");
+    let code_org_ok = h.fake.manifest_code_for(ORG_APP_ID);
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!("/github/app/manifest/callback?code={code_org_ok}&state={state3}"),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(1));
 }

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -22,7 +23,7 @@ pub const DOCS: &str = "https://docs.github.com/rest";
 #[derive(Clone)]
 pub struct AppState {
     pub world: Arc<Mutex<World>>,
-    pub jwt_key: Arc<DecodingKey>,
+    pub jwt_keys: Arc<Mutex<HashMap<u64, Arc<DecodingKey>>>>,
 }
 
 impl AppState {
@@ -88,8 +89,8 @@ fn no_content() -> R {
 /// Who is calling, from the `Authorization` header.
 #[derive(Debug, Clone, PartialEq)]
 enum Principal {
-    /// A valid App JWT.
-    App,
+    /// A valid App JWT, carrying the verified App id.
+    App(u64),
     Installation(u64),
     User(String),
 }
@@ -114,7 +115,7 @@ fn principal(s: &AppState, w: &World, headers: &HeaderMap) -> Result<Principal, 
         return Ok(Principal::User(login.clone()));
     }
     if token.matches('.').count() == 2 {
-        return verify_jwt(s, w, token).map(|_| Principal::App);
+        return verify_jwt(s, w, token).map(Principal::App);
     }
     Err(ApiError::bad_credentials())
 }
@@ -122,26 +123,54 @@ fn principal(s: &AppState, w: &World, headers: &HeaderMap) -> Result<Principal, 
 /// Checks an App JWT the way GitHub documents it: RS256 with the App's key,
 /// `iss` = App id (number or string) or client id, `exp` at most 10 minutes
 /// out, `iat` not in the future (60 s drift allowed).
-fn verify_jwt(s: &AppState, w: &World, token: &str) -> Result<(), ApiError> {
+fn verify_jwt(s: &AppState, w: &World, token: &str) -> Result<u64, ApiError> {
     let mut v = Validation::new(Algorithm::RS256);
     // jsonwebtoken only understands string `iss`; GitHub's is usually a
     // number, so `iss` and `iat` are checked by hand below.
     v.set_required_spec_claims(&["exp"]);
     v.leeway = 0;
-    let data = jsonwebtoken::decode::<Value>(token, &s.jwt_key, &v)
-        .map_err(|e| ApiError::new(401, format!("A JSON web token could not be decoded ({e})")))?;
-    let c = data.claims;
-    let iss_ok = match &c["iss"] {
-        Value::Number(n) => n.as_u64() == Some(w.app.id),
-        Value::String(s) => *s == w.app.id.to_string() || *s == w.app.client_id,
-        _ => false,
+    let keys: Vec<(u64, Arc<DecodingKey>)> = {
+        let m = s.jwt_keys.lock().unwrap_or_else(|e| e.into_inner());
+        m.iter().map(|(id, k)| (*id, Arc::clone(k))).collect()
     };
-    if !iss_ok {
-        return Err(ApiError::new(
-            401,
-            "'Issuer' claim ('iss') must be an Integer",
-        ));
+    let mut first_err: Option<jsonwebtoken::errors::Error> = None;
+    let mut matched: Option<(u64, Value)> = None;
+    for (app_id, key) in &keys {
+        match jsonwebtoken::decode::<Value>(token, key, &v) {
+            Ok(data) => {
+                let c = data.claims;
+                let iss_ok = w.app_by_id(*app_id).is_some_and(|app| match &c["iss"] {
+                    Value::Number(n) => n.as_u64() == Some(app.id),
+                    Value::String(st) => *st == app.id.to_string() || *st == app.client_id,
+                    _ => false,
+                });
+                if iss_ok {
+                    matched = Some((*app_id, c));
+                    break;
+                }
+                if matched.is_none() {
+                    matched = Some((0, c));
+                }
+            }
+            Err(e) if first_err.is_none() => first_err = Some(e),
+            Err(_) => {}
+        }
     }
+    let (app_id, c) = match matched {
+        Some((0, _)) => {
+            return Err(ApiError::new(
+                401,
+                "'Issuer' claim ('iss') must be an Integer",
+            ));
+        }
+        Some(pair) => pair,
+        None => {
+            let msg = first_err
+                .map(|e| format!("A JSON web token could not be decoded ({e})"))
+                .unwrap_or_else(|| "A JSON web token could not be decoded".into());
+            return Err(ApiError::new(401, msg));
+        }
+    };
     let (iat, exp, t) = (
         c["iat"].as_i64().unwrap_or(i64::MAX),
         c["exp"].as_i64().unwrap_or(0),
@@ -159,13 +188,22 @@ fn verify_jwt(s: &AppState, w: &World, token: &str) -> Result<(), ApiError> {
             "'Expiration time' claim ('exp') is too far in the future",
         ));
     }
-    Ok(())
+    Ok(app_id)
 }
 
 fn login_of(w: &World, p: &Principal) -> String {
     match p {
         Principal::User(l) => l.clone(),
-        _ => format!("{}[bot]", w.app.slug),
+        Principal::App(aid) => w
+            .app_by_id(*aid)
+            .map(|a| format!("{}[bot]", a.slug))
+            .unwrap_or_else(|| format!("{}[bot]", w.app.slug)),
+        Principal::Installation(inst_id) => w
+            .installations
+            .get(inst_id)
+            .and_then(|i| w.app_by_id(i.app_id))
+            .map(|a| format!("{}[bot]", a.slug))
+            .unwrap_or_else(|| format!("{}[bot]", w.app.slug)),
     }
 }
 
@@ -174,7 +212,7 @@ fn repo<'a>(w: &'a World, p: &Principal, owner: &str, name: &str) -> Result<&'a 
     let full = format!("{owner}/{name}");
     let r = w.repos.get(&full).ok_or_else(ApiError::not_found)?;
     match p {
-        Principal::App => Err(ApiError::integration()),
+        Principal::App(_) => Err(ApiError::integration()),
         Principal::Installation(id) => {
             let inst = w.installations.get(id).ok_or_else(ApiError::not_found)?;
             if inst.repos.contains(&full) {
@@ -311,6 +349,12 @@ pub fn router(state: AppState) -> Router {
         .route("/repos/{o}/{r}/hooks", get(list_hooks).post(create_hook))
         .route("/repos/{o}/{r}/hooks/{id}", delete(delete_hook))
         .route("/_fake/logs/{id}", get(raw_log))
+        .route("/settings/apps/new", post(web_manifest_personal))
+        .route(
+            "/organizations/{org}/settings/apps/new",
+            post(web_manifest_org),
+        )
+        .route("/apps/{slug}/installations/new", get(web_install_app))
         .fallback(|| async { ApiError::not_found() })
         .with_state(state)
 }
@@ -323,36 +367,46 @@ async fn manifest_conversion(State(s): State<AppState>, Path(code): Path<String>
         return Err(ApiError::not_found());
     };
     w.manifest_codes.remove(pos);
-    let mut v = w.app_json();
-    v["client_secret"] = json!(w.app.client_secret);
-    v["webhook_secret"] = json!(w.app.webhook_secret);
-    v["pem"] = json!(w.app.pem);
+    let app_id = w.manifest_code_apps.remove(&code).unwrap_or(w.app.id);
+    let app = w
+        .app_by_id(app_id)
+        .cloned()
+        .unwrap_or_else(|| w.app.clone());
+    let mut v = w.app_json_for(&app);
+    v["client_secret"] = json!(app.client_secret);
+    v["webhook_secret"] = json!(app.webhook_secret);
+    v["pem"] = json!(app.pem);
     ok(201, v)
 }
 
 async fn get_app(State(s): State<AppState>, h: HeaderMap) -> R {
     let w = s.lock();
-    if principal(&s, &w, &h)? != Principal::App {
+    let Principal::App(aid) = principal(&s, &w, &h)? else {
         return Err(ApiError::new(401, "A JSON web token could not be decoded"));
-    }
-    ok(200, w.app_json())
+    };
+    let app = w.app_by_id(aid).ok_or_else(ApiError::not_found)?;
+    ok(200, w.app_json_for(app))
 }
 
 async fn get_installation(State(s): State<AppState>, h: HeaderMap, Path(id): Path<u64>) -> R {
     let w = s.lock();
-    if principal(&s, &w, &h)? != Principal::App {
+    let Principal::App(aid) = principal(&s, &w, &h)? else {
         return Err(ApiError::new(401, "A JSON web token could not be decoded"));
-    }
-    let i = w.installations.get(&id).ok_or_else(ApiError::not_found)?;
+    };
+    let i = w
+        .installations
+        .get(&id)
+        .filter(|i| i.app_id == aid)
+        .ok_or_else(ApiError::not_found)?;
     ok(200, w.installation_json(i))
 }
 
 async fn create_token(State(s): State<AppState>, h: HeaderMap, Path(id): Path<u64>) -> R {
     let mut w = s.lock();
-    if principal(&s, &w, &h)? != Principal::App {
+    let Principal::App(aid) = principal(&s, &w, &h)? else {
         return Err(ApiError::new(401, "A JSON web token could not be decoded"));
-    }
-    if !w.installations.contains_key(&id) {
+    };
+    if !w.installations.get(&id).is_some_and(|i| i.app_id == aid) {
         return Err(ApiError::not_found());
     }
     let rand: String = rand::rng()
@@ -1156,4 +1210,152 @@ pub fn new_issue(
         updated: t,
     });
     Some(number)
+}
+
+// ---- Local web manifest & installation redirect endpoints -----------------
+
+fn redirect(loc: String) -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response()
+}
+
+fn parse_manifest_form(body: &[u8]) -> Option<(String, String)> {
+    let raw = url::form_urlencoded::parse(body)
+        .find(|(k, _)| k == "manifest")
+        .map(|(_, v)| v.into_owned())?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let redirect_url = v["redirect_url"].as_str()?.to_string();
+    let setup_url = v["setup_url"].as_str()?.to_string();
+    Some((redirect_url, setup_url))
+}
+
+async fn web_manifest_personal(State(s): State<AppState>, Query(q): Q, body: Bytes) -> R {
+    let (redirect_url, setup_url) =
+        parse_manifest_form(&body).ok_or_else(|| ApiError::new(400, "invalid manifest form"))?;
+    let state = q
+        .get("state")
+        .cloned()
+        .ok_or_else(|| ApiError::new(400, "missing state"))?;
+    let mut w = s.lock();
+    let (app_id, slug) = w
+        .all_apps()
+        .find(|a| {
+            !w.orgs.contains(&a.owner_login)
+                && !w
+                    .installations
+                    .values()
+                    .any(|i| i.app_id == a.id && i.account_type == "Organization")
+        })
+        .unwrap_or(&w.app)
+        .pipe_id_slug();
+    let code = format!("manifest-{}", &super::webhook::new_guid()[..8]);
+    w.manifest_codes.push(code.clone());
+    w.manifest_code_apps.insert(code.clone(), app_id);
+    w.manifest_callbacks
+        .insert(slug, (redirect_url.clone(), setup_url));
+    Ok(redirect(format!(
+        "{redirect_url}?code={code}&state={state}"
+    )))
+}
+
+async fn web_manifest_org(
+    State(s): State<AppState>,
+    Path(org): Path<String>,
+    Query(q): Q,
+    body: Bytes,
+) -> R {
+    let (redirect_url, setup_url) =
+        parse_manifest_form(&body).ok_or_else(|| ApiError::new(400, "invalid manifest form"))?;
+    let state = q
+        .get("state")
+        .cloned()
+        .ok_or_else(|| ApiError::new(400, "missing state"))?;
+    let mut w = s.lock();
+    let existing = w
+        .all_apps()
+        .find(|a| a.owner_login.eq_ignore_ascii_case(&org))
+        .map(|a| (a.id, a.slug.clone()));
+    let (app_id, slug) = match existing {
+        Some(pair) => pair,
+        None => {
+            let app_id = w.id();
+            let slug_tail: String = org
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            let slug = format!("steve-{slug_tail}");
+            let app = super::model::App {
+                id: app_id,
+                slug: slug.clone(),
+                name: format!("Steve · {org}"),
+                owner_login: org.clone(),
+                client_id: format!("Iv23li{app_id}"),
+                client_secret: format!("client-secret-{app_id}"),
+                webhook_secret: super::defaults::WEBHOOK_SECRET.to_string(),
+                pem: super::defaults::APP_PRIVATE_KEY_2_PEM.to_string(),
+            };
+            if let Ok(key) =
+                DecodingKey::from_rsa_pem(super::defaults::APP_PUBLIC_KEY_2_PEM.as_bytes())
+            {
+                s.jwt_keys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(app_id, Arc::new(key));
+            }
+            w.orgs.insert(org.clone());
+            w.extra_apps.insert(app_id, app);
+            let inst_id = w.id();
+            w.installations.insert(
+                inst_id,
+                super::model::Installation {
+                    id: inst_id,
+                    app_id,
+                    account_login: org.clone(),
+                    account_id: super::model::login_id(&org),
+                    account_type: "Organization".into(),
+                    repos: Vec::new(),
+                },
+            );
+            (app_id, slug)
+        }
+    };
+    let code = format!("manifest-{}", &super::webhook::new_guid()[..8]);
+    w.manifest_codes.push(code.clone());
+    w.manifest_code_apps.insert(code.clone(), app_id);
+    w.manifest_callbacks
+        .insert(slug, (redirect_url.clone(), setup_url));
+    Ok(redirect(format!(
+        "{redirect_url}?code={code}&state={state}"
+    )))
+}
+
+async fn web_install_app(State(s): State<AppState>, Path(slug): Path<String>) -> R {
+    let w = s.lock();
+    let app = w
+        .all_apps()
+        .find(|a| a.slug == slug)
+        .ok_or_else(ApiError::not_found)?;
+    let inst = w
+        .installations
+        .values()
+        .find(|i| i.app_id == app.id)
+        .ok_or_else(ApiError::not_found)?;
+    let (_, setup_url) = w
+        .manifest_callbacks
+        .get(&slug)
+        .cloned()
+        .ok_or_else(ApiError::not_found)?;
+    Ok(redirect(format!(
+        "{setup_url}?installation_id={}&setup_action=install",
+        inst.id
+    )))
+}
+
+trait AppIdSlugExt {
+    fn pipe_id_slug(&self) -> (u64, String);
+}
+impl AppIdSlugExt for super::model::App {
+    fn pipe_id_slug(&self) -> (u64, String) {
+        (self.id, self.slug.clone())
+    }
 }
