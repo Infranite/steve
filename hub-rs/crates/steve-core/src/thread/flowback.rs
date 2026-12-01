@@ -672,6 +672,7 @@ mod tests {
             warnings: vec![],
             title_fallback: false,
             project_needed: false,
+            explicit_no_project: false,
             project_candidates: vec![],
             state,
             item: (state == OfferState::Taken).then(|| "ST-99".to_owned()),

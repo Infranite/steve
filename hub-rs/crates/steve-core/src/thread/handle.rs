@@ -2173,13 +2173,13 @@ impl Core {
         let ws = &task.workspace_id;
         let space = task.space.as_str();
         let r0 = now();
-        let inferred = self.infer_project(ws, text)?;
-        let ctx = self.route_ctx_in(ws, conv.guest())?;
         let goal = if explicit_bot.is_some() {
             cleaned.to_string()
         } else {
             text.to_string()
         };
+        let inferred = self.infer_project(ws, &goal)?;
+        let ctx = self.route_ctx_in(ws, conv.guest())?;
 
         lock(&self.0.thread.running_phase).insert((ws.to_string(), space.to_string()), "route");
         if !conv.guest() {
@@ -2249,36 +2249,35 @@ impl Core {
         let mut resolved_project: Option<String> = None;
         let mut explicit_no_project = false;
         let mut ask_candidates: Option<Vec<ProjectCandidate>> = None;
-        match inferred {
-            ProjectMatch::Matched { project_id, .. } => {
-                resolved_project = Some(project_id);
-            }
-            ProjectMatch::Ambiguous { candidates, .. } => {
-                if model_explicit_no_project {
-                    resolved_project = None;
-                    explicit_no_project = true;
-                } else if let Some(pid) = model_project {
-                    resolved_project = Some(pid);
-                } else {
-                    ask_candidates = Some(candidates);
+        if model_explicit_no_project {
+            resolved_project = None;
+            explicit_no_project = true;
+        } else {
+            match inferred {
+                ProjectMatch::Matched { project_id, .. } => {
+                    resolved_project = Some(project_id);
                 }
-            }
-            ProjectMatch::None => {
-                if model_explicit_no_project {
-                    resolved_project = None;
-                    explicit_no_project = true;
-                } else if model_project.is_some() {
-                    resolved_project = model_project;
-                } else if model_project_needed && !ctx.projects.is_empty() {
-                    ask_candidates = Some(
-                        ctx.projects
-                            .iter()
-                            .map(|p| ProjectCandidate {
-                                id: p.id.clone(),
-                                name: p.name.clone(),
-                            })
-                            .collect(),
-                    );
+                ProjectMatch::Ambiguous { candidates, .. } => {
+                    if let Some(pid) = model_project {
+                        resolved_project = Some(pid);
+                    } else {
+                        ask_candidates = Some(candidates);
+                    }
+                }
+                ProjectMatch::None => {
+                    if model_project.is_some() {
+                        resolved_project = model_project;
+                    } else if model_project_needed && !ctx.projects.is_empty() {
+                        ask_candidates = Some(
+                            ctx.projects
+                                .iter()
+                                .map(|p| ProjectCandidate {
+                                    id: p.id.clone(),
+                                    name: p.name.clone(),
+                                })
+                                .collect(),
+                        );
+                    }
                 }
             }
         }
@@ -2367,6 +2366,14 @@ impl Core {
         r: &mut Route,
         info: &mut RouteInfo,
     ) -> Result<Option<Vec<ProjectCandidate>>> {
+        if r.explicit_no_project {
+            r.project = None;
+            info.project = None;
+            if let Some(step) = info.step_json.as_mut().and_then(Value::as_object_mut) {
+                step.insert("project".into(), Value::Null);
+            }
+            return Ok(None);
+        }
         let inferred = self.infer_project(ws, text)?;
         match inferred {
             ProjectMatch::Matched { project_id, .. } => {

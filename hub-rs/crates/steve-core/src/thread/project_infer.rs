@@ -107,7 +107,7 @@ pub struct ProjectCatalog {
 }
 
 fn is_ascii_ident_boundary_blocked(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/')
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/' | '@')
 }
 
 fn is_repo_ident_char(ch: char) -> bool {
@@ -1276,5 +1276,37 @@ mod tests {
         );
         assert_eq!(calls_local.get(), 1);
         assert_eq!(local_no, ProjectMatch::None);
+
+        // `@Bot` prefix containing another project's name (`@Steve开发`) must not match `steve`.
+        let dual_catalog = ProjectCatalog {
+            projects: vec![
+                project("prj_steve", "steve", "/tmp/steve"),
+                project("prj_acme", "acme", "/tmp/acme"),
+            ],
+            repos: vec![],
+            steve_project: Some("prj_steve".into()),
+            steve_repo_name: Some("steve".into()),
+        };
+        assert_eq!(
+            infer_with(
+                "@Steve开发 给 acme 加登录页",
+                &dual_catalog,
+                |_, _| false,
+                |_| false
+            ),
+            ProjectMatch::Matched {
+                project_id: "prj_acme".into(),
+                reason: ProjectMatchReason::ProjectName,
+            }
+        );
+        assert_eq!(
+            infer_with(
+                "@Steve开发 整理一下列表排序逻辑",
+                &dual_catalog,
+                |_, _| false,
+                |_| false
+            ),
+            ProjectMatch::None
+        );
     }
 }

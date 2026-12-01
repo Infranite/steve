@@ -343,6 +343,9 @@ pub struct ThreadOffer {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub project_needed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub explicit_no_project: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(as = "Option<Vec<OfferProjectCandidate>>", optional))]
     pub project_candidates: Vec<OfferProjectCandidate>,

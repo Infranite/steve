@@ -589,13 +589,13 @@ impl Core {
                 .filter(|s| !s.is_empty())
                 .map(|s| js_head(s, MAX_OFFER_RATIONALE_CHARS).to_string());
             let mut warnings = std::mem::take(&mut warnings_by_idx[idx]);
-            let (eff_project, assess_project) = match &o.project {
+            let (eff_project, assess_project, explicit_no_project) = match &o.project {
                 None => match default_project {
-                    Some(p) => (Some(p.to_owned()), Some(Some(p.to_owned()))),
-                    None => (None, None),
+                    Some(p) => (Some(p.to_owned()), Some(Some(p.to_owned())), false),
+                    None => (None, None, false),
                 },
-                Some(None) => (None, Some(None)),
-                Some(Some(p)) => (Some(p.clone()), Some(Some(p.clone()))),
+                Some(None) => (None, Some(None), true),
+                Some(Some(p)) => (Some(p.clone()), Some(Some(p.clone())), false),
             };
             let node = o
                 .node
@@ -740,6 +740,7 @@ impl Core {
                 warnings,
                 title_fallback: o.title_fallback,
                 project_needed,
+                explicit_no_project,
                 project_candidates: project_candidates.to_vec(),
                 state: OfferState::Open,
                 item: None,
@@ -1577,6 +1578,7 @@ impl Core {
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned),
                 ),
+                None if offer.explicit_no_project => Some(None),
                 None => offer.project.clone().map(Some),
             };
             if let Some(Some(pid)) = &eff_project_req

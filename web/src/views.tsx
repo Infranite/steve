@@ -637,7 +637,7 @@ export function ItemView({ id }: { id: string }) {
   }
   const commitTitleEdit = () => {
     const v = titleDraft.trim()
-    if (v && v !== i.t) patchItem(i.id, { t: v })
+    if (v && (v !== i.t || i.titleFallback)) patchItem(i.id, { t: v })
     setTitleEdit(false)
   }
 

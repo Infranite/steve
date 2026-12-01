@@ -236,16 +236,32 @@ try {
     await input3.press("Escape")
     await input3.waitFor({ state: "detached" })
     assert.equal(patchCalls.length, 2)
+
+    // 5. Confirming an unchanged fallback title clears title_fallback via PATCH; once cleared, unchanged save is a no-op.
+    await page.locator('[data-title-fallback]').click()
+    const input4 = page.locator('[data-title-input]')
+    await input4.waitFor()
+    const patch3 = page.waitForResponse((r) => r.url().endsWith("/api/items/ST-255") && r.request().method() === "PATCH")
+    await page.locator('[data-title-save]').click()
+    assert.equal((await patch3).status(), 200)
+    await page.locator('[data-title-fallback]').waitFor({ state: "detached" })
+    await page.locator('[data-edit-title]').click()
+    const input5 = page.locator('[data-title-input]')
+    await input5.waitFor()
+    await page.locator('[data-title-save]').click()
+    await input5.waitFor({ state: "detached" })
+    assert.equal(patchCalls.length, 3)
     assert.deepEqual(patchCalls, [
       { id: "ST-263", body: { title: "优化 0.18 事项页与会话页细节" } },
       { id: "ST-254", body: { title: "接手 #706 对话页 IM 改造" } },
+      { id: "ST-255", body: { title: "Web 主色从蓝改成墨黑（主人 11-30 拍板）" } },
     ])
 
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `no horizontal overflow at ${width}px`)
     await page.close()
   }
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["row fallback badge", "inline edit pencil + save", "dropdown rename + Enter", "fallback pill opens editor + Escape cancels", "1280/390px"] }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["row fallback badge", "inline edit pencil + save", "dropdown rename + Enter", "fallback pill opens editor + Escape cancels", "confirm unchanged fallback title clears badge", "1280/390px"] }))
 } finally {
   for (const c of sseClients) c.destroy()
   sse.close()

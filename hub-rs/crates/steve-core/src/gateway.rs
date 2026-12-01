@@ -3319,6 +3319,7 @@ mod tests {
                         folded: None,
                         round: None,
                         project_needed: false,
+                        explicit_no_project: false,
                         project_candidates: vec![],
                         title_fallback: false,
                     }],
@@ -3385,6 +3386,7 @@ mod tests {
             folded: None,
             round: None,
             project_needed: false,
+            explicit_no_project: false,
             project_candidates: vec![],
             title_fallback: false,
         };
@@ -3862,6 +3864,7 @@ OFFER: [{"key":1,"title":"步一","goal":"A","node_tags":["Linux","BAD TAG","t1"
                 warnings: Vec::new(),
                 title_fallback: false,
                 project_needed: true,
+                explicit_no_project: false,
                 project_candidates: vec![steve_types::OfferProjectCandidate {
                     id: "prj_a".into(),
                     name: "alpha".into(),
