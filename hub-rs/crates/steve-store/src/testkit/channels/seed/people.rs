@@ -174,6 +174,20 @@ pub fn seed_workspace_member(store: &Store, ws: &str) -> Result<()> {
     })
 }
 
+pub fn seed_member_user(store: &Store, ws: &str, id: &str, name: &str) -> Result<()> {
+    project_write(store, |c| {
+        c.execute(
+            r#"INSERT INTO users (id, workspace_id, subject, name, role, created) VALUES (?1, ?2, ?1, ?3, 'member', 1)"#,
+            params![id, ws, name],
+        )?;
+        c.execute(
+            r#"INSERT INTO workspace_members (workspace_id, user_id, role, created) VALUES (?1, ?2, 'member', 1)"#,
+            params![ws, id],
+        )?;
+        Ok(())
+    })
+}
+
 pub fn set_party_user_id_u_li(store: &Store) -> Result<()> {
     project_write(store, |c| {
         c.execute_batch(r#"UPDATE parties SET user_id = 'u_li' WHERE id = (SELECT sender_party_id FROM chan_messages WHERE external_id = 'w2')"#)?;

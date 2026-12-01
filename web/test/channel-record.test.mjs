@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { isAttachmentPlaceholder, isRenderedMedia } from "../src/channels/attachment-placeholder.ts"
-import { answersOf, handlingDetail, handlingTone, handlingWorthSaying, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, outStatusText, shownUpTo, skipReasonLabel } from "../src/thread/channel-record.ts"
+import { answersOf, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, outStatusText, shownUpTo, skipConnectionHref, skipReasonLabel } from "../src/thread/channel-record.ts"
 
 const rec = (id, created, direction = "in", turn = null, handling) => ({ id, created, direction, turn, handling })
 const msg = (id, created) => ({ id, created })
@@ -177,4 +177,20 @@ test("typed skip details render localized interception headlines without leaking
     handlingDetail({ state: "skipped", label: "不需要回复", reason: "起草器：只是寒暄", error: null, skip: composerSkip }),
     "不需要回复 · 只是寒暄",
   )
+
+  // hasSkipBasis prevents rendering an empty basis block when only actions or draft_text are present
+  const actionsOnly = { code: "write_blocked", stage: "write_policy", actions: ["inspect_space", "view_connection"] }
+  assert.equal(hasSkipDetails(actionsOnly), true)
+  assert.equal(hasSkipBasis(actionsOnly), false)
+  const draftOnly = { code: "disclosure_nothing_left", stage: "disclosure", draft_text: "草稿" }
+  assert.equal(hasSkipDetails(draftOnly), true)
+  assert.equal(hasSkipBasis(draftOnly), false)
+  assert.equal(hasSkipBasis(disclosureSkip), true)
+  assert.equal(hasSkipBasis(writeBlocked), true)
+
+  // view_connection always navigates to a valid channels route, never #/settings/channels
+  assert.equal(skipConnectionHref("con_bot"), "#/channels/acc/con_bot")
+  assert.equal(skipConnectionHref("con/a b"), "#/channels/acc/con%2Fa%20b")
+  assert.equal(skipConnectionHref(null), "#/channels")
+  assert.equal(skipConnectionHref(""), "#/channels")
 })

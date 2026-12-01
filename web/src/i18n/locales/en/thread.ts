@@ -332,6 +332,7 @@ export default {
     skipActionSpace: "Inspect space & members",
     skipActionConnection: "Check channel permissions",
     skipDraftCreated: "Converted to approval draft",
+    skipDraftUnexpected: "Could not create an approval draft (status: {{status}})",
     skipDraftFailed: "Could not create draft. Try again.",
     skipReason: {
       disclosure_nothing_left: "Held by disclosure check",

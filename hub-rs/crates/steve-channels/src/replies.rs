@@ -134,12 +134,28 @@ impl Replies {
             }
         })?;
         if let Some(why) = refusal {
+            let detail =
+                crate::skip::SkipDetail::write_blocked(&why, Some(plan.message_id.clone()));
+            ch.store().write(|w| {
+                crate::respond::note_message_event(
+                    w,
+                    &plan.message_id,
+                    "ignored",
+                    "",
+                    detail.code.code(),
+                    None,
+                )
+            })?;
+            crate::skip::record_skip_metric(detail.code);
+            ch.react_finish(&plan.message_id, crate::reactions::Finish::Clear)
+                .await;
             return Ok(Some(Acted {
                 label: format!("没有起草回复：{why}"),
                 decision_id: None,
                 out_message_id: None,
                 item_id: None,
                 composer_skip: None,
+                skip_detail: Some(detail),
             }));
         }
         // on your own account one sender's run of messages is one turn: answered together. The
@@ -549,6 +565,7 @@ fn acted(d: &Delivered, item: Option<String>, label: Option<String>) -> Acted {
         out_message_id: d.message_id().map(String::from),
         item_id: item,
         composer_skip: None,
+        skip_detail: d.skip_detail().cloned(),
     }
 }
 

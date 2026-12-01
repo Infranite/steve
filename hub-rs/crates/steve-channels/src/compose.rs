@@ -444,7 +444,7 @@ fn append_conversation(p: &mut String, l: &Layers) {
     }
     if !l.skipped.is_empty() {
         p.push_str(H_SKIPPED);
-        p.push_str("（以下仅含原因码与受众事实，不含草稿正文；若被问起为何跳过可据此如实说明，切勿编造或泄露未发内容）\n");
+        p.push_str("（仅限此主人私密会话，仅含原因码与受众事实，不含草稿正文；若主人问起为何跳过可据此如实说明，仍须遵守安全规则，切勿编造或泄露未发内容）\n");
         p.push_str(&l.skipped.join("\n"));
         p.push_str("\n\n");
     }
@@ -930,10 +930,18 @@ fn conversation(
                     others.push(m.name.clone());
                 }
             }
-            let skipped = context::recent_skipped(r, &plan.ws, &space.id, t, before)?
-                .iter()
-                .map(|note| context::skipped_line(note, &clock))
-                .collect();
+            // Never inject skipped/interception history into external or multi-member spaces:
+            // doing so creates an existence oracle that violates Layer 1 SAFETY_RULES.
+            let allow_skipped =
+                crate::conversations::owner_only(r, &plan.ws, space, &plan.connection_id)?;
+            let skipped = if allow_skipped {
+                context::recent_skipped(r, &plan.ws, &space.id, t, before)?
+                    .iter()
+                    .map(|note| context::skipped_line(note, &clock))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             (
                 context::arrange(t, before, after, n, segments, &label, &clock),
                 label(t),

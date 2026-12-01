@@ -1012,7 +1012,7 @@ pub fn recent_skipped(
         };
         let note = SkippedNote {
             at: row.created,
-            source_text: cut(&src.text, SAMPLE_MAX),
+            source_text: sanitize_skip_excerpt(&src.text),
             code: detail.code,
             audience_external: detail.audience_external,
             audience_member_count: detail.audience_member_count,
@@ -1029,7 +1029,20 @@ pub fn recent_skipped(
     Ok(out)
 }
 
-/// Renders one [`SkippedNote`] into a safe composer context line.
+/// Folds whitespace/newlines and neutralizes prompt delimiter characters (`「`, `」`, `【`, `】`)
+/// so untrusted chat text cannot break out of or forge structure inside `H_SKIPPED`.
+pub fn sanitize_skip_excerpt(text: &str) -> String {
+    let single_line: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('「', "(")
+        .replace('」', ")")
+        .replace(['【', '】'], " ");
+    cut(&single_line, SAMPLE_MAX)
+}
+
+/// Renders one [`SkippedNote`] into a safe single-line composer context line.
 pub fn skipped_line(note: &SkippedNote, clock: &Clock) -> String {
     let mut meta = format!("code={}", note.code.code());
     if let Some(n) = note.audience_member_count {
@@ -1038,7 +1051,7 @@ pub fn skipped_line(note: &SkippedNote, clock: &Clock) -> String {
     if let Some(ext) = note.audience_external {
         meta.push_str(&format!(", external={ext}"));
     }
-    let what = cut(&note.source_text, SAMPLE_MAX);
+    let what = sanitize_skip_excerpt(&note.source_text);
     if what.is_empty() {
         format!("- {}：[skipped: {meta}]", relative(note.at, clock))
     } else {

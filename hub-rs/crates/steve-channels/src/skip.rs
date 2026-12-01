@@ -32,6 +32,57 @@ pub const SKIP_METRIC_NAME: &str = "steve_channel_delivery_skipped_total";
 /// Prometheus counter incremented when the owner invokes a deterministic skip recovery action.
 pub const SKIP_RECOVERY_METRIC_NAME: &str = "steve_channel_skip_recovery_total";
 
+/// Pipeline stage where a channel reply stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipStage {
+    Disclosure,
+    Eligibility,
+    WritePolicy,
+    Outbound,
+}
+
+impl SkipStage {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Disclosure => "disclosure",
+            Self::Eligibility => "eligibility",
+            Self::WritePolicy => "write_policy",
+            Self::Outbound => "outbound",
+        }
+    }
+
+    pub fn parse_code(code: &str) -> Option<Self> {
+        match code.trim() {
+            "disclosure" => Some(Self::Disclosure),
+            "eligibility" => Some(Self::Eligibility),
+            "write_policy" => Some(Self::WritePolicy),
+            "outbound" => Some(Self::Outbound),
+            _ => None,
+        }
+    }
+}
+
+/// Bounded outcome label for [`SKIP_RECOVERY_METRIC_NAME`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkipRecoveryResult {
+    Ok,
+    Reused,
+    Forbidden,
+    Error,
+}
+
+impl SkipRecoveryResult {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Reused => "reused",
+            Self::Forbidden => "forbidden",
+            Self::Error => "error",
+        }
+    }
+}
+
 /// Bounded, language-independent code explaining why a channel reply was not sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,16 +127,16 @@ impl SkipReason {
     }
 
     /// Pipeline stage where the reply stopped.
-    pub const fn stage(self) -> &'static str {
+    pub const fn stage(self) -> SkipStage {
         match self {
-            Self::DisclosureNothingLeft => "disclosure",
+            Self::DisclosureNothingLeft => SkipStage::Disclosure,
             Self::ResearchIneligible
             | Self::UnverifiedReply
             | Self::ComposerSkip
-            | Self::AskOwner => "eligibility",
-            Self::WriteBlocked => "write_policy",
+            | Self::AskOwner => SkipStage::Eligibility,
+            Self::WriteBlocked => SkipStage::WritePolicy,
             Self::NotAsYou | Self::HandoffAckSuppressed | Self::Discarded | Self::OwnerStopped => {
-                "outbound"
+                SkipStage::Outbound
             }
         }
     }
@@ -147,11 +198,21 @@ pub enum SkipAction {
     ViewConnection,
 }
 
+impl SkipAction {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::DraftForApproval => "draft_for_approval",
+            Self::InspectSpace => "inspect_space",
+            Self::ViewConnection => "view_connection",
+        }
+    }
+}
+
 /// Structured explanation of why a reply was skipped or intercepted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkipDetail {
     pub code: SkipReason,
-    pub stage: String,
+    pub stage: SkipStage,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,7 +244,7 @@ impl SkipDetail {
     pub fn simple(code: SkipReason, summary: &str) -> Self {
         Self {
             code,
-            stage: code.stage().into(),
+            stage: code.stage(),
             summary: bound(summary, SKIP_SUMMARY_MAX),
             audience_summary: None,
             audience_external: None,
@@ -206,7 +267,7 @@ impl SkipDetail {
         };
         Self {
             code,
-            stage: code.stage().into(),
+            stage: code.stage(),
             summary: bound(summary, SKIP_SUMMARY_MAX),
             audience_summary: None,
             audience_external: None,
@@ -222,7 +283,7 @@ impl SkipDetail {
     pub fn write_blocked(summary: &str, source_message_id: Option<String>) -> Self {
         Self {
             code: SkipReason::WriteBlocked,
-            stage: SkipReason::WriteBlocked.stage().into(),
+            stage: SkipReason::WriteBlocked.stage(),
             summary: bound(summary, SKIP_SUMMARY_MAX),
             audience_summary: None,
             audience_external: None,
@@ -264,7 +325,7 @@ impl SkipDetail {
         actions.push(SkipAction::InspectSpace);
         Self {
             code: SkipReason::DisclosureNothingLeft,
-            stage: SkipReason::DisclosureNothingLeft.stage().into(),
+            stage: SkipReason::DisclosureNothingLeft.stage(),
             summary: String::new(),
             audience_summary,
             audience_external: Some(audience.external),
@@ -280,7 +341,7 @@ impl SkipDetail {
     pub fn redacted_for_service(&self) -> Self {
         Self {
             code: self.code,
-            stage: self.stage.clone(),
+            stage: self.stage,
             summary: String::new(),
             audience_summary: None,
             audience_external: self.audience_external,
@@ -303,7 +364,7 @@ impl SkipDetail {
             "message": Value::Null,
             "status": "skipped",
             "decision": Value::Null,
-            "stage": self.stage,
+            "stage": self.stage.code(),
             "code": self.code.code(),
             "reason": reason,
             "skip": self,
@@ -332,9 +393,8 @@ impl SkipDetail {
         let stage = v
             .get("stage")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| code.stage())
-            .to_string();
+            .and_then(SkipStage::parse_code)
+            .unwrap_or_else(|| code.stage());
         let actions = match code {
             SkipReason::DisclosureNothingLeft
             | SkipReason::ResearchIneligible
@@ -363,11 +423,11 @@ pub fn record_skip_metric(reason: SkipReason) {
 }
 
 /// Records a recovery action attempt triggered from a skipped delivery.
-pub fn record_recovery_metric(action: &str, result: &'static str) {
+pub fn record_recovery_metric(action: SkipAction, result: SkipRecoveryResult) {
     metrics::counter!(
         SKIP_RECOVERY_METRIC_NAME,
-        "action" => action.to_string(),
-        "result" => result,
+        "action" => action.code(),
+        "result" => result.code(),
     )
     .increment(1);
 }
@@ -404,7 +464,7 @@ mod tests {
             Some("cm_in_1".into()),
         );
         assert_eq!(detail.code, SkipReason::DisclosureNothingLeft);
-        assert_eq!(detail.stage, "disclosure");
+        assert_eq!(detail.stage, SkipStage::Disclosure);
         assert_eq!(detail.audience_member_count, Some(0));
         assert_eq!(
             detail.actions,
@@ -435,7 +495,7 @@ mod tests {
         });
         let parsed = SkipDetail::from_chan_out(&legacy).expect("parsed");
         assert_eq!(parsed.code, SkipReason::UnverifiedReply);
-        assert_eq!(parsed.stage, "eligibility");
+        assert_eq!(parsed.stage, SkipStage::Eligibility);
         assert_eq!(parsed.summary, "missing provenance");
         assert_eq!(parsed.actions, vec![SkipAction::InspectSpace]);
 

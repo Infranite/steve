@@ -646,6 +646,42 @@ impl SignalRows<'_, W<'_>> {
         decision: Option<&str>,
         item: Option<&str>,
     ) -> Result<()> {
+        self.update_channel_outcome(id, &["recorded"], outcome, label, reason, decision, item)
+    }
+
+    /// Transitions a channel event from `recorded` or `ignored` (e.g., when a skipped reply is
+    /// deterministically promoted to an approval draft by the workspace owner).
+    pub fn promote_channel_outcome(
+        &mut self,
+        id: &str,
+        outcome: &str,
+        label: &str,
+        reason: &str,
+        decision: Option<&str>,
+        item: Option<&str>,
+    ) -> Result<()> {
+        self.update_channel_outcome(
+            id,
+            &["recorded", "ignored"],
+            outcome,
+            label,
+            reason,
+            decision,
+            item,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_channel_outcome(
+        &mut self,
+        id: &str,
+        allowed_from: &[&str],
+        outcome: &str,
+        label: &str,
+        reason: &str,
+        decision: Option<&str>,
+        item: Option<&str>,
+    ) -> Result<()> {
         let mut update = Query::update();
         update
             .table("ext_events")
@@ -653,7 +689,7 @@ impl SignalRows<'_, W<'_>> {
             .value("outcome_label", label)
             .value("reason", reason)
             .and_where(Expr::col("id").eq(id))
-            .and_where(Expr::col("outcome").eq("recorded"))
+            .and_where(Expr::col("outcome").is_in(allowed_from.iter().copied()))
             .and_where(Expr::col("flow_id").is_null())
             .and_where(Expr::col("run_id").is_null());
         if let Some(decision) = decision {
