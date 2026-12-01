@@ -109,6 +109,7 @@ async fn setup_with_ids(ids: steve_channels::ext::MessageIds) -> H {
     )
     .provider(ext.clone())
     .provider(bot.clone())
+    .usage(Arc::new(steve_channels::usage::ChannelUsage))
     .build();
     let flow = flow_setup
         .connections(conns.clone())
@@ -2552,7 +2553,7 @@ async fn permanently_invalid_inbound_is_retained_and_diagnosed_before_ack() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn non_internal_transient_error_keeps_batch_cursor_for_retry() {
+async fn storage_failure_keeps_batch_cursor_for_retry() {
     let h = setup().await;
     let id = h.connect().await;
     let (rt, _tx) = h.runtime();
@@ -2561,8 +2562,8 @@ async fn non_internal_transient_error_keeps_batch_cursor_for_retry() {
         .fake
         .push_message(msg(&h, "c_retry", "initial", "u_7", "first", 1));
     feed_wait(|| h.fake.acked() == initial).await;
-    // A temporarily unavailable connection produces NotFound rather than Internal.
-    seed::connections::move_connection_to_other_workspace(h.env.store(), &id).unwrap();
+    // A genuine storage write failure produces ApiError::Internal and must disconnect unacked.
+    seed::messages::fail_inbound_message_writes(h.env.store()).unwrap();
     let retry = h
         .fake
         .push_message(msg(&h, "c_retry", "retry", "u_7", "retry me", 2));
@@ -2570,10 +2571,164 @@ async fn non_internal_transient_error_keeps_batch_cursor_for_retry() {
     rt.shutdown().await;
     assert_eq!(h.fake.acked(), initial);
     assert_eq!(h.cursor(&id).unwrap()["cursor"], format!("c:{initial}"));
-    seed::connections::return_connection_to_default_workspace(h.env.store(), &id).unwrap();
+    assert!(
+        inspect::chan_ext_ws_dead_letters::chan_ext_ws_dead_letter_source_id_by_connection(
+            h.env.store(),
+            &id,
+        )
+        .unwrap()
+        .is_empty(),
+        "storage failures must retry, never dead-letter"
+    );
+    seed::messages::clear_inbound_message_write_fault(h.env.store()).unwrap();
     let (rt, _tx) = h.runtime();
     feed_wait(|| h.fake.acked() == retry).await;
     assert_eq!(h.messages("c_retry").len(), 2);
+    rt.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn before_watermark_unknown_and_rejoined_spaces_advance_cursor_without_closing_session() {
+    let h = setup().await;
+    h.fake.with(|w| w.platform = Some("feishu".into()));
+    let old_id = h.connect().await;
+    let (rt, _tx) = h.runtime();
+    feed_wait(|| h.subscribes().len() == 1).await;
+
+    // 1. New connection + before-watermark message + genuinely unknown space -> creates space,
+    // records as backfill, keeps the session open, advances cursor and acks.
+    let seq_bf_new = h.fake.push_message(msg(
+        &h,
+        "c_new_bf",
+        "bf_new",
+        "u_7",
+        "old in new chat",
+        -10_000,
+    ));
+    feed_wait(|| h.fake.acked() == seq_bf_new).await;
+    assert_eq!(h.subscribes().len(), 1, "session stayed open");
+    assert_eq!(
+        h.cursor(&old_id).expect("cursor")["cursor"],
+        format!("c:{seq_bf_new}")
+    );
+    let m = h.messages("c_new_bf");
+    assert_eq!(m.len(), 1, "{m:?}");
+    assert_eq!(m[0][0], "old in new chat");
+    assert_eq!(m[0][1], "backfill");
+    assert_eq!(m[0][2], LABEL_HISTORY_BACKFILL);
+
+    // 2. Live message for an unknown space still creates the space normally.
+    let seq_live = h.fake.push_message(msg(
+        &h,
+        "c_rejoin",
+        "live_1",
+        "u_7",
+        "live before uninstall",
+        1,
+    ));
+    feed_wait(|| h.fake.acked() == seq_live).await;
+    let m = h.messages("c_rejoin");
+    assert_eq!(m.len(), 1, "{m:?}");
+    assert_eq!(m[0][1], Value::Null);
+    rt.shutdown().await;
+
+    // 3. Disconnect (removes space_settings, marks spaces left) and reinstall on same platform:
+    // a before-watermark message for the old chat rejoins it cleanly instead of looping.
+    h.conns
+        .disconnect(&caller(WS, ME), &old_id)
+        .await
+        .expect("disconnect old connection");
+    assert_eq!(
+        inspect::spaces::count_space_settings_by_workspace(h.env.store(), WS).unwrap(),
+        0
+    );
+    let new_id = h.connect().await;
+    let subs_before = h.subscribes().len();
+    let (rt, _tx) = h.runtime();
+    feed_wait(|| h.subscribes().len() == subs_before + 1).await;
+    let seq_rejoin = h.fake.push_message(msg(
+        &h,
+        "c_rejoin",
+        "bf_rejoin",
+        "u_7",
+        "before watermark after reinstall",
+        -5_000,
+    ));
+    feed_wait(|| h.fake.acked() == seq_rejoin).await;
+    assert_eq!(
+        h.subscribes().len(),
+        subs_before + 1,
+        "reinstalled connection must not disconnect on before-watermark message"
+    );
+    assert_eq!(
+        h.cursor(&new_id).expect("new cursor")["cursor"],
+        format!("c:{seq_rejoin}")
+    );
+    let m = h.messages("c_rejoin");
+    assert_eq!(m.len(), 2, "{m:?}");
+    assert_eq!(m[0][0], "before watermark after reinstall");
+    assert_eq!(m[0][1], "backfill");
+    assert_eq!(m[0][2], LABEL_HISTORY_BACKFILL);
+    assert_eq!(m[1][0], "live before uninstall");
+    assert_eq!(m[1][1], Value::Null);
+    assert!(
+        inspect::spaces::count_space_settings_by_workspace(h.env.store(), WS).unwrap() >= 1,
+        "space_settings restored on rejoin"
+    );
+    assert!(
+        inspect::chan_ext_ws_dead_letters::chan_ext_ws_dead_letter_source_id_by_connection(
+            h.env.store(),
+            &new_id,
+        )
+        .unwrap()
+        .is_empty()
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn not_found_inbound_dead_letters_and_advances_cursor_without_closing_session() {
+    let h = setup().await;
+    let id = h.connect().await;
+    let (rt, _tx) = h.runtime();
+    feed_wait(|| h.subscribes().len() == 1).await;
+
+    seed::spaces::drop_space_settings_on_touch(h.env.store(), "c_nf").unwrap();
+    let seq_nf = h
+        .fake
+        .push_message(msg(&h, "c_nf", "nf_1", "u_7", "triggers not found", 1));
+    feed_wait(|| h.fake.acked() == seq_nf).await;
+    assert_eq!(
+        h.subscribes().len(),
+        1,
+        "NotFound on one message must not close the session"
+    );
+    assert_eq!(
+        h.cursor(&id).expect("cursor")["cursor"],
+        format!("c:{seq_nf}")
+    );
+    assert_eq!(h.messages("c_nf").len(), 0);
+    let dead =
+        inspect::chan_ext_ws_dead_letters::chan_ext_ws_dead_letter_source_id_payload_by_connection(
+            h.env.store(),
+            &id,
+        )
+        .unwrap();
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0][0], "nf_1");
+    let audit =
+        inspect::audit::audit_detail_by_target_and_channel_dead_letter(h.env.store(), &id).unwrap();
+    assert_eq!(audit.len(), 1);
+    let detail: Value = serde_json::from_str(audit[0][0].as_str().unwrap()).unwrap();
+    assert_eq!(detail["reason"], "not_found");
+
+    seed::spaces::clear_drop_space_settings_on_touch(h.env.store()).unwrap();
+    let seq_ok = h
+        .fake
+        .push_message(msg(&h, "c_ok", "ok_2", "u_7", "next message works", 2));
+    feed_wait(|| h.fake.acked() == seq_ok).await;
+    assert_eq!(h.subscribes().len(), 1, "still on the same session");
+    assert_eq!(h.messages("c_ok").len(), 1);
     rt.shutdown().await;
 }
 

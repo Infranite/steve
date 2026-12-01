@@ -1476,6 +1476,11 @@ pub(super) fn describe() {
         "Newly discovered bot groups initialized in default silent-record mode instead of opening an inbox ask card."
     );
     describe_counter!(
+        "steve_channel_ext_ws_dead_letters_total",
+        Count,
+        "External channel feed messages retained as dead letters instead of closing the session. Labels: reason."
+    );
+    describe_counter!(
         "steve_window_cache_requests_total",
         Count,
         "In-process read-projection window cache lookups and issuances. Labels: cache (attention, feed), result (hit, reuse, issue, miss, expired)."

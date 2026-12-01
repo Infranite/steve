@@ -262,6 +262,81 @@ struct Feed<'a> {
 /// A protocol violation or a lost socket: the session ends.
 type Step = Result<(), End>;
 
+/// Typed classification for a dead-lettered `ext_ws` feed item (recorded in audit & metrics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeadLetterReason {
+    MalformedFeedItem,
+    InvalidInbound,
+    RuleRefused,
+    NotFound,
+    Conflict,
+    GatewayRejected,
+    TypedRejected,
+}
+
+impl DeadLetterReason {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::MalformedFeedItem => "malformed_feed_item",
+            Self::InvalidInbound => "invalid_inbound",
+            Self::RuleRefused => "rule_refused",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::GatewayRejected => "gateway_rejected",
+            Self::TypedRejected => "typed_rejected",
+        }
+    }
+}
+
+/// How an inbound pipeline error affects the `ext_ws` feed session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliverFailure {
+    /// The feed run was stopped: exit cleanly without closing as an error or dead-lettering.
+    Stopped,
+    /// Infrastructure, auth/permission, or retryable failure: close session unacked so the batch retries.
+    RetrySession,
+    /// Single-message / business error: retain a typed dead letter and continue advancing.
+    DeadLetter(DeadLetterReason),
+}
+
+/// Exhaustively classifies inbound pipeline errors by type (never by string matching).
+/// Infrastructure, auth/permission, and transient gateway/typed failures end the session unacked
+/// so systemic faults never silently swallow messages; single-message business errors dead-letter
+/// the item so a poison message never stalls the channel feed.
+fn classify_deliver_error(stopped: bool, err: &ApiError) -> DeliverFailure {
+    use steve_modules::gateway::GatewayError;
+    use steve_types::Retry;
+
+    if stopped {
+        return DeliverFailure::Stopped;
+    }
+    match err {
+        ApiError::Internal(_) | ApiError::Unauthenticated | ApiError::Forbidden(_) => {
+            DeliverFailure::RetrySession
+        }
+        ApiError::Gateway(e) => match e {
+            GatewayError::Timeout(_)
+            | GatewayError::LocalNodeUpdating
+            | GatewayError::Startup(_)
+            | GatewayError::Other(_) => DeliverFailure::RetrySession,
+            GatewayError::NeedsTools
+            | GatewayError::MissingCapability
+            | GatewayError::UnsupportedMultimodal(_)
+            | GatewayError::ToolDenied => {
+                DeliverFailure::DeadLetter(DeadLetterReason::GatewayRejected)
+            }
+        },
+        ApiError::Typed(e) => match e.retry {
+            Retry::Now | Retry::Later { .. } => DeliverFailure::RetrySession,
+            Retry::Never => DeliverFailure::DeadLetter(DeadLetterReason::TypedRejected),
+        },
+        ApiError::Invalid(_) => DeliverFailure::DeadLetter(DeadLetterReason::InvalidInbound),
+        ApiError::Rule(_) => DeliverFailure::DeadLetter(DeadLetterReason::RuleRefused),
+        ApiError::NotFound(_) => DeliverFailure::DeadLetter(DeadLetterReason::NotFound),
+        ApiError::Conflict(_) => DeliverFailure::DeadLetter(DeadLetterReason::Conflict),
+    }
+}
+
 impl Feed<'_> {
     fn conn(&self) -> &str {
         &self.run.state.id
@@ -546,6 +621,7 @@ impl Feed<'_> {
                         it["chat_id"].as_str().unwrap_or_default(),
                         &format!("fp:batch:{cursor}:{index}"),
                         it,
+                        DeadLetterReason::MalformedFeedItem,
                         &e,
                     )?,
                 },
@@ -713,8 +789,9 @@ impl Feed<'_> {
         Ok(())
     }
 
-    /// One message through the pipeline (its dedupe drops what is already stored). A message the
-    /// permanently refuses is retained as a dead letter; transient failures end the session unacked.
+    /// One message through the pipeline (its dedupe drops what is already stored). Single-message
+    /// business errors are retained as typed dead letters so one poison message never stalls the
+    /// feed; only storage / infrastructure failures end the session unacked.
     async fn deliver(&mut self, mut msg: InboundMessage) -> Step {
         if self.s.hello().connector.is_some() {
             for a in &mut msg.attachments {
@@ -754,33 +831,34 @@ impl Feed<'_> {
             .channels
             .store()
             .read(|r| channel_feed::has_dead_letter(r, key))
-            .map_err(|e| End::Lost(e.to_string()))?
+            .map_err(|e| {
+                self.s.close(1011, "dead letter lookup failed");
+                End::Lost(format!("dead letter lookup failed: {e}"))
+            })?
         {
             return Ok(());
         }
         match self.run.inbound.message(msg).await {
             Ok(_) => Ok(()),
-            Err(ApiError::Internal(e)) => {
-                tracing::warn!(conn = self.conn(), "ext_ws: message not stored: {e}");
-                self.s.close(1011, "message not stored");
-                Err(End::Lost(format!("message not stored: {e}")))
-            }
-            Err(e) if self.run.inbound.is_stopped() => {
-                tracing::debug!(conn = self.conn(), "ext_ws: stopped: {e}");
-                Err(End::Stopped)
-            }
-            Err(e @ (ApiError::Invalid(_) | ApiError::Rule(_))) => {
-                self.dead_letter(&rejected, &e.to_string())?;
-                Ok(())
-            }
-            Err(e) => {
-                self.s.close(1011, "message not stored");
-                Err(End::Lost(format!("message not stored: {e}")))
-            }
+            Err(e) => match classify_deliver_error(self.run.inbound.is_stopped(), &e) {
+                DeliverFailure::Stopped => {
+                    tracing::debug!(conn = self.conn(), "ext_ws: stopped: {e}");
+                    Err(End::Stopped)
+                }
+                DeliverFailure::RetrySession => {
+                    tracing::warn!(conn = self.conn(), "ext_ws: message not stored: {e}");
+                    self.s.close(1011, "message not stored");
+                    Err(End::Lost(format!("message not stored: {e}")))
+                }
+                DeliverFailure::DeadLetter(reason) => {
+                    self.dead_letter(&rejected, reason, &e.to_string())?;
+                    Ok(())
+                }
+            },
         }
     }
 
-    fn dead_letter(&self, msg: &InboundMessage, error: &str) -> Step {
+    fn dead_letter(&self, msg: &InboundMessage, reason: DeadLetterReason, error: &str) -> Step {
         let handle = |h: &crate::channel::HandleRef| json!({"system": h.system, "handle": h.handle, "extra": h.extra});
         let payload = json!({"chat_id": msg.space_ext_id, "id": msg.external_id,
             "source_id": msg.source_id, "text": msg.text, "raw": msg.raw,
@@ -796,36 +874,60 @@ impl Feed<'_> {
             &msg.space_ext_id,
             msg.source_id.as_deref().unwrap_or(&msg.external_id),
             &payload,
+            reason,
             error,
         )
     }
 
-    fn retain_dead_letter(&self, chat: &str, source: &str, payload: &Value, error: &str) -> Step {
+    fn retain_dead_letter(
+        &self,
+        chat: &str,
+        source: &str,
+        payload: &Value,
+        reason: DeadLetterReason,
+        error: &str,
+    ) -> Step {
         let key = DeadLetterKey {
             connection: self.conn(),
             chat,
             source,
         };
-        self.hook
+        let inserted = self
+            .hook
             .channels
             .store()
             .write(|w| {
-                if channel_feed::retain_dead_letter(w, key, payload, error, self.now())? {
+                let inserted =
+                    channel_feed::retain_dead_letter(w, key, payload, error, self.now())?;
+                if inserted {
                     steve_store::audit_repo::record(
                         w,
                         &self.run.state.ws,
                         "steve",
                         "channel.dead_letter",
                         self.conn(),
-                        &json!({"chat_id": chat, "source_id": source, "reason": "invalid_inbound"}),
+                        &json!({"chat_id": chat, "source_id": source, "reason": reason.code()}),
                     )?;
                 }
-                Ok::<_, ApiError>(())
+                Ok::<_, ApiError>(inserted)
             })
-            .map_err(|e| End::Lost(format!("dead letter not stored: {e}")))?;
+            .map_err(|e| {
+                self.s.close(1011, "dead letter not stored");
+                End::Lost(format!("dead letter not stored: {e}"))
+            })?;
+        if inserted {
+            metrics::counter!(
+                "steve_channel_ext_ws_dead_letters_total",
+                "reason" => reason.code()
+            )
+            .increment(1);
+        }
         tracing::warn!(
             conn = self.conn(),
+            chat,
             source,
+            reason = reason.code(),
+            error,
             "ext_ws: message retained as dead letter"
         );
         Ok(())
@@ -940,15 +1042,21 @@ impl Feed<'_> {
         }
         match self.run.inbound.connector_event(event).await {
             Ok(_) => Ok(()),
-            Err(ApiError::Internal(e)) => {
-                self.s.close(1011, "event not stored");
-                Err(End::Lost(format!("event not stored: {e}")))
-            }
-            Err(_) if self.run.inbound.is_stopped() => Err(End::Stopped),
-            Err(e) => {
-                tracing::warn!(conn = self.conn(), "connector event dropped: {e}");
-                Ok(())
-            }
+            Err(e) => match classify_deliver_error(self.run.inbound.is_stopped(), &e) {
+                DeliverFailure::Stopped => Err(End::Stopped),
+                DeliverFailure::RetrySession => {
+                    self.s.close(1011, "event not stored");
+                    Err(End::Lost(format!("event not stored: {e}")))
+                }
+                DeliverFailure::DeadLetter(reason) => {
+                    tracing::warn!(
+                        conn = self.conn(),
+                        reason = reason.code(),
+                        "connector event dropped: {e}"
+                    );
+                    Ok(())
+                }
+            },
         }
     }
 
@@ -1159,6 +1267,107 @@ mod retry_sequence_tests {
         assert_eq!(
             policy.supervised(&mut attempt, Duration::ZERO, &mut rand::rng()),
             Duration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn deliver_error_classification_retries_systemic_and_dead_letters_business_errors() {
+        use super::{DeadLetterReason, DeliverFailure, classify_deliver_error};
+        use steve_modules::ApiError;
+        use steve_modules::gateway::{GatewayError, TimeoutPhase};
+        use steve_types::{Code, Error as TypedError, Retry};
+
+        assert_eq!(
+            classify_deliver_error(true, &ApiError::Internal("db busy".into())),
+            DeliverFailure::Stopped
+        );
+        assert_eq!(
+            classify_deliver_error(true, &ApiError::conflict("run stopped")),
+            DeliverFailure::Stopped
+        );
+
+        let retry_cases = [
+            ApiError::Internal("disk full".into()),
+            ApiError::Unauthenticated,
+            ApiError::forbidden("denied"),
+            ApiError::Gateway(GatewayError::Timeout(TimeoutPhase::Execution)),
+            ApiError::Gateway(GatewayError::LocalNodeUpdating),
+            ApiError::Gateway(GatewayError::Startup("spawn failed".into())),
+            ApiError::Gateway(GatewayError::Other("model unavailable".into())),
+            ApiError::typed(TypedError::later(Code::Unavailable, "store unavailable")),
+            ApiError::typed(TypedError::new(Code::Busy, "contended").retry(Retry::Now)),
+        ];
+        for err in retry_cases {
+            assert_eq!(
+                classify_deliver_error(false, &err),
+                DeliverFailure::RetrySession,
+                "{err:?}"
+            );
+        }
+
+        let dead_letter_cases = [
+            (
+                ApiError::not_found("空间"),
+                DeadLetterReason::NotFound,
+                "not_found",
+            ),
+            (
+                ApiError::not_found("消息"),
+                DeadLetterReason::NotFound,
+                "not_found",
+            ),
+            (
+                ApiError::invalid("external_id"),
+                DeadLetterReason::InvalidInbound,
+                "invalid_inbound",
+            ),
+            (
+                ApiError::rule("reserved id"),
+                DeadLetterReason::RuleRefused,
+                "rule_refused",
+            ),
+            (
+                ApiError::conflict("already stored"),
+                DeadLetterReason::Conflict,
+                "conflict",
+            ),
+            (
+                ApiError::Gateway(GatewayError::NeedsTools),
+                DeadLetterReason::GatewayRejected,
+                "gateway_rejected",
+            ),
+            (
+                ApiError::Gateway(GatewayError::MissingCapability),
+                DeadLetterReason::GatewayRejected,
+                "gateway_rejected",
+            ),
+            (
+                ApiError::Gateway(GatewayError::UnsupportedMultimodal("image/webp".into())),
+                DeadLetterReason::GatewayRejected,
+                "gateway_rejected",
+            ),
+            (
+                ApiError::Gateway(GatewayError::ToolDenied),
+                DeadLetterReason::GatewayRejected,
+                "gateway_rejected",
+            ),
+            (
+                ApiError::typed(TypedError::new(Code::NotFound, "missing entity")),
+                DeadLetterReason::TypedRejected,
+                "typed_rejected",
+            ),
+        ];
+        for (err, expected_reason, expected_code) in dead_letter_cases {
+            assert_eq!(
+                classify_deliver_error(false, &err),
+                DeliverFailure::DeadLetter(expected_reason),
+                "{err:?}"
+            );
+            assert_eq!(expected_reason.code(), expected_code);
+        }
+        assert_eq!(
+            DeadLetterReason::MalformedFeedItem.code(),
+            "malformed_feed_item"
         );
     }
 }

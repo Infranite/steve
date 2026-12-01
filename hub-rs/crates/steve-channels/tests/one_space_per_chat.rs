@@ -13,9 +13,12 @@ use steve_store::testkit::channels::seed;
 
 use serde_json::{Value, json};
 use steve_channels::channel::Sender;
+use steve_channels::disclosure::{CHECK_HEAD, Disclosure};
 use steve_channels::ext::{ChannelDecl, MessageIds};
 use steve_channels::fake::channel::FakeChannel;
-use steve_channels::{Channels, HandleRef, Inbound, InboundMessage, SpaceKind, messages};
+use steve_channels::outbound::{OutLink, Outbox};
+use steve_channels::respond::SUBJECT_MESSAGE;
+use steve_channels::{Channels, HandleRef, Inbound, InboundMessage, Replies, SpaceKind, messages};
 use steve_flow::testkit::FakeCore;
 use steve_flow::{FlowSetup, LinearExecutor};
 use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
@@ -30,10 +33,14 @@ use tempfile::TempDir;
 /// Your account through a channel service: no message ids, no bot app of its own.
 const SIDE: &str = "test_self";
 const T: i64 = 1_700_000_000_000;
+const PASS: &str = r#"{"verdict": "pass", "spans": []}"#;
 
 struct H {
     env: TestEnv,
     _keys: TempDir,
+    conns: Connections,
+    fake: Arc<FakeChannel>,
+    outbox: Arc<Outbox>,
     ch: Channels,
     /// The fake bot's connection (provider ids).
     bot: String,
@@ -45,10 +52,18 @@ struct H {
 fn setup(precision: i64, proxy_config: Value) -> H {
     let core = Arc::new(FakeCore::default());
     let flow_setup = FlowSetup::new(core.clone());
+    let disclosure = Disclosure::new();
+    let link = OutLink::new();
+    let reg_disclosure = disclosure.clone();
+    let reg_link = link.clone();
     let env = TestEnv::new(|r| {
         flow_setup.register(r);
         connections::register(r);
+        r.outbound_check(Box::new(reg_disclosure.clone()));
+        r.decision(SUBJECT_MESSAGE, reg_link.handler());
     });
+    disclosure.bind(env.store().clone(), env.gateway.clone());
+    link.bind_clock(env.clock.clone());
     // the Hub's clock where the messages are: they are news, not history
     env.clock.set(T);
     let keys = tempfile::tempdir().expect("tmp");
@@ -63,12 +78,16 @@ fn setup(precision: i64, proxy_config: Value) -> H {
         ConnectionsConfig::new(Vec::new(), true, |_| None),
     )
     .provider(fake.clone())
+    .usage(Arc::new(steve_channels::usage::ChannelUsage))
     .build();
+    let outbox = Arc::new(Outbox::new(link));
+    let replies = Arc::new(Replies::new().outbound(outbox.clone()));
     let flow = flow_setup
         .connections(conns.clone())
         .build(env.modules.clone(), Arc::new(LinearExecutor));
-    let ch = Channels::builder(env.modules.clone(), conns, Arc::new(flow))
+    let ch = Channels::builder(env.modules.clone(), conns.clone(), Arc::new(flow))
         .adapter(fake.clone())
+        .responder(replies)
         .decl(
             ChannelDecl::new(FakeChannel::ID)
                 .handle_system(FakeChannel::SYSTEM)
@@ -134,6 +153,9 @@ fn setup(precision: i64, proxy_config: Value) -> H {
     H {
         env,
         _keys: keys,
+        conns,
+        fake,
+        outbox,
         ch,
         bot,
         mine,
@@ -283,4 +305,606 @@ async fn a_service_that_names_no_platform_keeps_its_own_space() {
     push(&h, &h.bot, bot_copy("om_1", "今天发布吗", T)).await;
     push(&h, &h.mine, own_copy("我先看一下", T + 5_000, Some("ev2"))).await;
     assert_eq!(spaces_of_g1(&h).len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reinstalled_connection_backfill_and_live_rejoin_disconnected_space_and_create_new_spaces()
+{
+    use steve_channels::inbound::{History, LABEL_HISTORY_BACKFILL};
+    use steve_channels::{Next, spaces};
+    use steve_modules::ApiError;
+
+    let h = setup(1000, json!({ "platform": FakeChannel::SYSTEM }));
+    // Initial personal connection creates space G1 with space_settings.
+    let first =
+        h.ch.on_message(WS, &h.mine, own_copy("before uninstall", T, Some("ev_old")))
+            .await
+            .expect("initial message");
+    let space_id = first.space_id.clone();
+
+    // Uninstalling / disconnecting removes space_settings and marks the space left.
+    h.conns
+        .disconnect(&caller(WS, ME), &h.mine)
+        .await
+        .expect("disconnect old personal connection");
+    assert_eq!(
+        inspect::spaces::count_space_settings_by_workspace(h.env.store(), WS).unwrap(),
+        0
+    );
+    let left_row = h
+        .env
+        .store()
+        .read(|r| steve_store::channel_spaces::rows::get(r, &space_id))
+        .unwrap()
+        .expect("historical space kept");
+    assert_eq!(left_row.status, "left");
+    assert!(
+        left_row.via.is_empty(),
+        "spaces.connection_id is NULL after disconnect"
+    );
+
+    // Reinstalled connection on the same platform (no active spaces of its own yet).
+    let reinstalled = h
+        .env
+        .store()
+        .write(|w| -> steve_modules::ApiResult<String> {
+            let account = steve_store::accounts::by_any_handle(w, WS, "upx")?
+                .expect("personal account retained");
+            let con = uid("con");
+            steve_store::Connections(w).insert(&steve_store::ConnRow {
+                id: con.clone(),
+                workspace_id: WS.into(),
+                account_id: account,
+                adapter: SIDE.into(),
+                auth: "none".into(),
+                granted_scopes: vec![],
+                caps: vec!["msg.receive".into(), "msg.send_as_user".into()],
+                credential_item: None,
+                status: "ok".into(),
+                health: Default::default(),
+                config: json!({ "platform": FakeChannel::SYSTEM }),
+                last_sync: None,
+                created_by: ME.into(),
+                revision: 1,
+                created: T + 10_000,
+                updated: T + 10_000,
+            })?;
+            Ok(con)
+        })
+        .expect("reinstalled connection");
+
+    // 1. Backfill message (before watermark) for previously disconnected G1 rejoins the space,
+    // restores space_settings and reactivates it instead of failing with ApiError::NotFound.
+    let backfill_rejoin =
+        h.ch.on_message(
+            WS,
+            &reinstalled,
+            own_copy("backfill after reinstall", T + 1_000, Some("ev_bf1")).backfill(),
+        )
+        .await
+        .expect("rejoin backfill must succeed");
+    assert_eq!(backfill_rejoin.space_id, space_id);
+    assert_eq!(backfill_rejoin.history, Some(History::Backfill));
+    assert_eq!(backfill_rejoin.next, Next::Record(LABEL_HISTORY_BACKFILL));
+    let rejoined_row = h
+        .env
+        .store()
+        .read(|r| steve_store::channel_spaces::rows::get(r, &space_id))
+        .unwrap()
+        .expect("rejoined space");
+    assert_eq!(rejoined_row.status, "active");
+    assert_eq!(rejoined_row.connection_id, reinstalled);
+    assert_eq!(
+        rejoined_row.via, reinstalled,
+        "spaces.connection_id backfilled on rejoin"
+    );
+    h.env
+        .store()
+        .read(|r| spaces::settings(r, &space_id))
+        .expect("space_settings restored on rejoin");
+    assert_eq!(
+        page_as(&h, &space_id, ME),
+        ["before uninstall", "backfill after reinstall"]
+    );
+
+    // 2. Backfill message for a genuinely unknown space creates it and records only.
+    let mut new_backfill =
+        own_copy("unknown chat backfill", T + 2_000, Some("ev_bf_new")).backfill();
+    new_backfill.space_ext_id = "G_NEW_BACKFILL".into();
+    new_backfill.space_name = Some("New Backfill Group".into());
+    let created_bf =
+        h.ch.on_message(WS, &reinstalled, new_backfill)
+            .await
+            .expect("unknown backfill creates space");
+    assert!(created_bf.space_created);
+    assert_eq!(created_bf.history, Some(History::Backfill));
+    assert_eq!(created_bf.next, Next::Record(LABEL_HISTORY_BACKFILL));
+    h.env
+        .store()
+        .read(|r| spaces::settings(r, &created_bf.space_id))
+        .expect("new backfill space has settings");
+
+    // 3. Live message for a genuinely unknown space still creates it normally.
+    let mut new_live = own_copy("unknown chat live", T + 15_000, Some("ev_live_new"));
+    new_live.space_ext_id = "G_NEW_LIVE".into();
+    new_live.space_name = Some("New Live Group".into());
+    let created_live =
+        h.ch.on_message(WS, &reinstalled, new_live)
+            .await
+            .expect("unknown live creates space");
+    assert!(created_live.space_created);
+    assert_eq!(created_live.history, None);
+
+    // 4. Verify NotFound and Internal storage errors stay distinctly typed at the inbound boundary.
+    seed::spaces::drop_space_settings_on_touch(h.env.store(), "G_NF").unwrap();
+    let mut nf_msg = own_copy("missing space settings", T + 16_000, Some("ev_nf"));
+    nf_msg.space_ext_id = "G_NF".into();
+    let nf_err =
+        h.ch.on_message(WS, &reinstalled, nf_msg)
+            .await
+            .expect_err("missing space_settings returns NotFound");
+    assert!(matches!(nf_err, ApiError::NotFound(_)), "{nf_err:?}");
+    seed::spaces::clear_drop_space_settings_on_touch(h.env.store()).unwrap();
+
+    seed::messages::fail_inbound_message_writes(h.env.store()).unwrap();
+    let mut store_err_msg = own_copy("storage fault", T + 17_000, Some("ev_store_err"));
+    store_err_msg.space_ext_id = "G_STORE_ERR".into();
+    let store_err =
+        h.ch.on_message(WS, &reinstalled, store_err_msg)
+            .await
+            .expect_err("storage failure returns Internal");
+    assert!(matches!(store_err, ApiError::Internal(_)), "{store_err:?}");
+    seed::messages::clear_inbound_message_write_fault(h.env.store()).unwrap();
+}
+
+fn add_personal_connection(h: &H, adapter: &str, config: Value, created: i64) -> (String, String) {
+    h.env
+        .store()
+        .write(|w| -> steve_modules::ApiResult<(String, String)> {
+            let account = steve_store::accounts::by_any_handle(w, WS, "upx")?
+                .expect("personal account retained");
+            let con = uid("con");
+            steve_store::Connections(w).insert(&steve_store::ConnRow {
+                id: con.clone(),
+                workspace_id: WS.into(),
+                account_id: account.clone(),
+                adapter: adapter.into(),
+                auth: "none".into(),
+                granted_scopes: vec![],
+                caps: vec![
+                    "msg.receive".into(),
+                    "msg.send".into(),
+                    "msg.send_as_user".into(),
+                ],
+                credential_item: None,
+                status: "ok".into(),
+                health: Default::default(),
+                config: config.clone(),
+                last_sync: None,
+                created_by: ME.into(),
+                revision: 1,
+                created,
+                updated: created,
+            })?;
+            Ok((con, account))
+        })
+        .expect("personal connection")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejoined_space_restores_connection_and_sends_outbound_successfully() {
+    use steve_modules::outbound::{Content, DeliveryIntent, Identity};
+    use steve_store::channel_spaces::rows;
+
+    let h = setup(1000, json!({ "platform": FakeChannel::SYSTEM }));
+    h.env.gateway.script(CHECK_HEAD, PASS);
+    h.conns
+        .disconnect(&caller(WS, ME), &h.mine)
+        .await
+        .expect("release personal account from SIDE connection");
+
+    // 1. Disconnect -> reinstall -> rejoin old group -> outbound send succeeds.
+    let (old_conn, account_id) = add_personal_connection(
+        &h,
+        FakeChannel::ID,
+        json!({ "platform": FakeChannel::SYSTEM }),
+        T,
+    );
+    let mut old_msg = FakeChannel::message("G1", "om_old", "ualice", "先记一下");
+    old_msg.created = T;
+    let first =
+        h.ch.on_message(WS, &old_conn, old_msg)
+            .await
+            .expect("initial message");
+    let space_id = first.space_id.clone();
+
+    h.conns
+        .disconnect(&caller(WS, ME), &old_conn)
+        .await
+        .expect("disconnect old connection");
+    let left_row = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .expect("left space kept");
+    assert_eq!(left_row.status, "left");
+    assert!(left_row.via.is_empty());
+    assert!(
+        h.env
+            .store()
+            .read(|r| rows::active_route(r, &space_id, Some(&account_id)))
+            .unwrap()
+            .is_none(),
+        "disconnected space has no active outbound route"
+    );
+
+    let (reinstalled, _) = add_personal_connection(
+        &h,
+        FakeChannel::ID,
+        json!({ "platform": FakeChannel::SYSTEM }),
+        T + 10_000,
+    );
+    let mut rejoin_msg = FakeChannel::message("G1", "om_rejoin", "ualice", "重装后继续同步");
+    rejoin_msg.created = T + 12_000;
+    let rejoined =
+        h.ch.on_message(WS, &reinstalled, rejoin_msg)
+            .await
+            .expect("rejoin message succeeds");
+    assert_eq!(rejoined.space_id, space_id);
+
+    let rejoined_row = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .expect("rejoined space");
+    assert_eq!(rejoined_row.status, "active");
+    assert_eq!(rejoined_row.connection_id, reinstalled);
+    assert_eq!(
+        rejoined_row.via, reinstalled,
+        "spaces.connection_id backfilled on rejoin"
+    );
+    let route = h
+        .env
+        .store()
+        .read(|r| rows::active_route(r, &space_id, Some(&account_id)))
+        .unwrap()
+        .expect("active route restored");
+    assert_eq!(route.connection, reinstalled);
+    assert_eq!(route.adapter, FakeChannel::ID);
+    assert_eq!(route.space_status, "active");
+    assert_eq!(route.connection_status, "ok");
+
+    let submitted = h
+        .outbox
+        .submit(
+            &h.ch,
+            &caller(WS, ME),
+            DeliveryIntent {
+                key: "rejoin-outbound-1".into(),
+                identity: Identity::AsYou,
+                content: Content {
+                    markdown: "收到，已经跟进。".into(),
+                    ..Default::default()
+                },
+                source_message_id: Some(rejoined.message_id.clone()),
+                space_id: None,
+                party_id: None,
+                reason: "reply".into(),
+                urgency: "normal".into(),
+            },
+        )
+        .await
+        .expect("submit outbound reply on rejoined space");
+    let decision_id = submitted
+        .decision_id
+        .as_deref()
+        .expect("as-you reply opens approval card");
+    steve_modules::decisions::dispatch(
+        &h.env.modules,
+        &caller(WS, ME),
+        decision_id,
+        "yes",
+        "收到，已经跟进。",
+    )
+    .expect("decision handler")
+    .expect("approve");
+    h.env.clock.advance(11_000);
+    assert_eq!(h.outbox.send_due(&h.ch).await, 1);
+
+    let out_msg_id = submitted.message_id.as_str();
+    assert_eq!(
+        inspect::messages::message_status(h.env.store(), out_msg_id).unwrap()[0],
+        json!("sent")
+    );
+    assert_eq!(
+        inspect::audit::audit_count_by_chan_message_send_orphaned_and_target(
+            h.env.store(),
+            out_msg_id
+        )
+        .unwrap()[0],
+        json!(0)
+    );
+    {
+        let sent = h.fake.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            matches!(&sent[0].0, steve_channels::SendTarget::Reply { ext_msg_id, .. } if ext_msg_id == "om_rejoin"),
+            "{:?}",
+            sent[0].0
+        );
+        assert!(sent[0].1.text.contains("收到，已经跟进。"));
+    }
+
+    // 2. Multi-identity space where the first-seen connection disconnects (spaces.connection_id
+    // becomes NULL) while another active identity remains: outbound still resolves active_route.
+    h.fake.space(
+        "G_SHARED",
+        "双身份群",
+        SpaceKind::Group,
+        false,
+        &[("ualice", "王小丽")],
+    );
+    let mut bot_first = FakeChannel::message("G_SHARED", "om_sh1", "ualice", "机器人先入群");
+    bot_first.created = T + 30_000;
+    let shared_first =
+        h.ch.on_message(WS, &h.bot, bot_first)
+            .await
+            .expect("bot creates shared space");
+    let shared_space = shared_first.space_id.clone();
+
+    let mut me_join = FakeChannel::message("G_SHARED", "om_sh2", "ualice", "个人号同群");
+    me_join.created = T + 31_000;
+    let shared_me =
+        h.ch.on_message(WS, &reinstalled, me_join)
+            .await
+            .expect("personal joins shared space");
+    assert_eq!(shared_me.space_id, shared_space);
+
+    h.conns
+        .disconnect(&caller(WS, ME), &h.bot)
+        .await
+        .expect("disconnect first-seen bot");
+    let shared_row = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &shared_space))
+        .unwrap()
+        .expect("shared space stays active");
+    assert_eq!(shared_row.status, "active");
+    assert!(
+        shared_row.via.is_empty(),
+        "spaces.connection_id is NULL after first-seen connection deletion"
+    );
+    assert_eq!(shared_row.connection_id, reinstalled);
+
+    let shared_out = h
+        .outbox
+        .submit(
+            &h.ch,
+            &caller(WS, ME),
+            DeliveryIntent {
+                key: "shared-null-via-outbound".into(),
+                identity: Identity::AsYou,
+                content: Content {
+                    markdown: "双身份断连后仍可正常发送。".into(),
+                    ..Default::default()
+                },
+                source_message_id: Some(shared_me.message_id.clone()),
+                space_id: None,
+                party_id: None,
+                reason: "reply".into(),
+                urgency: "normal".into(),
+            },
+        )
+        .await
+        .expect("submit outbound when spaces.connection_id is NULL");
+    let shared_dec = shared_out
+        .decision_id
+        .as_deref()
+        .expect("as-you approval decision");
+    steve_modules::decisions::dispatch(
+        &h.env.modules,
+        &caller(WS, ME),
+        shared_dec,
+        "yes",
+        "双身份断连后仍可正常发送。",
+    )
+    .expect("decision handler")
+    .expect("approve");
+    h.env.clock.advance(11_000);
+    assert_eq!(h.outbox.send_due(&h.ch).await, 1);
+
+    let shared_out_id = shared_out.message_id.as_str();
+    assert_eq!(
+        inspect::messages::message_status(h.env.store(), shared_out_id).unwrap()[0],
+        json!("sent")
+    );
+    assert_eq!(
+        inspect::audit::audit_count_by_chan_message_send_orphaned_and_target(
+            h.env.store(),
+            shared_out_id
+        )
+        .unwrap()[0],
+        json!(0)
+    );
+    {
+        let sent = h.fake.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(
+            matches!(&sent[1].0, steve_channels::SendTarget::Reply { ext_msg_id, .. } if ext_msg_id == "om_sh2"),
+            "{:?}",
+            sent[1].0
+        );
+        assert!(sent[1].1.text.contains("双身份断连后仍可正常发送。"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejoining_disconnected_spaces_restores_default_settings_by_kind_and_mode() {
+    use steve_channels::spaces;
+    use steve_store::channel_spaces::rows;
+
+    let h = setup(1000, json!({ "platform": FakeChannel::SYSTEM }));
+
+    // Seed three spaces on the initial personal connection:
+    // 1. DM ("D_DM"): kind = dm, has_external = false
+    let mut dm_init = own_copy("私聊历史消息", T, Some("ev_dm_1"));
+    dm_init.space_ext_id = "D_DM".into();
+    dm_init.space_kind = Some(SpaceKind::Dm);
+    let dm_space =
+        h.ch.on_message(WS, &h.mine, dm_init)
+            .await
+            .expect("create dm")
+            .space_id;
+
+    // 2. External group ("G_EXT"): kind = group, has_external = true (via external sender)
+    let mut ext_sender = Sender::new(HandleRef::new("mail", "partner@vendor.example"))
+        .alias(FakeChannel::handle("upartner"));
+    ext_sender.external = true;
+    let mut ext_init = InboundMessage::without_id("G_EXT", ext_sender, "外部客户群消息", T + 1_000)
+        .source_id("ev_ext_1");
+    ext_init.space_kind = Some(SpaceKind::Group);
+    let ext_space =
+        h.ch.on_message(WS, &h.mine, ext_init)
+            .await
+            .expect("create external group")
+            .space_id;
+    assert!(
+        h.env
+            .store()
+            .read(|r| rows::get(r, &ext_space))
+            .unwrap()
+            .unwrap()
+            .has_external
+    );
+
+    // 3. Internal group ("G_BOT"): kind = group, has_external = false (will be rejoined by bot)
+    let mut bot_grp_init = own_copy("内部研发群消息", T + 2_000, Some("ev_bot_grp_1"));
+    bot_grp_init.space_ext_id = "G_BOT".into();
+    bot_grp_init.space_kind = Some(SpaceKind::Group);
+    let bot_grp_space =
+        h.ch.on_message(WS, &h.mine, bot_grp_init)
+            .await
+            .expect("create internal group")
+            .space_id;
+
+    // Disconnect old personal connection -> all space_settings deleted, spaces marked left, via NULL.
+    h.conns
+        .disconnect(&caller(WS, ME), &h.mine)
+        .await
+        .expect("disconnect personal");
+    assert_eq!(
+        inspect::spaces::count_space_settings_by_workspace(h.env.store(), WS).unwrap(),
+        0
+    );
+
+    let (reinstalled, _) = add_personal_connection(
+        &h,
+        SIDE,
+        json!({ "platform": FakeChannel::SYSTEM }),
+        T + 10_000,
+    );
+
+    // Rejoin DM without space_kind on inbound message -> preserves kind=dm (disclosure=reasoning, muted=false).
+    let mut dm_rejoin = own_copy("重装后私聊", T + 11_000, Some("ev_dm_2")).backfill();
+    dm_rejoin.space_ext_id = "D_DM".into();
+    assert_eq!(dm_rejoin.space_kind, None);
+    let dm_after =
+        h.ch.on_message(WS, &reinstalled, dm_rejoin)
+            .await
+            .expect("rejoin dm");
+    assert_eq!(dm_after.space_id, dm_space);
+    let dm_settings = h
+        .env
+        .store()
+        .read(|r| spaces::settings(r, &dm_space))
+        .expect("dm settings restored");
+    assert_eq!(dm_settings.disclosure, "reasoning");
+    assert!(!dm_settings.muted);
+    let dm_row = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &dm_space))
+        .unwrap()
+        .unwrap();
+    assert_eq!(dm_row.status, "active");
+    assert_eq!(dm_row.via, reinstalled);
+
+    // Rejoin external group with an internal sender & no space_info refresh -> keeps has_external=true
+    // and restores disclosure=reasoning (must not downgrade to conclusion).
+    let mut ext_rejoin = own_copy("重装后外部群内部发言", T + 12_000, Some("ev_ext_2")).backfill();
+    ext_rejoin.space_ext_id = "G_EXT".into();
+    let ext_after =
+        h.ch.on_message(WS, &reinstalled, ext_rejoin)
+            .await
+            .expect("rejoin external group");
+    assert_eq!(ext_after.space_id, ext_space);
+    let ext_settings = h
+        .env
+        .store()
+        .read(|r| spaces::settings(r, &ext_space))
+        .expect("external group settings restored");
+    assert_eq!(ext_settings.disclosure, "reasoning");
+    assert!(!ext_settings.muted);
+    let ext_row = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &ext_space))
+        .unwrap()
+        .unwrap();
+    assert!(ext_row.has_external);
+    assert_eq!(ext_row.via, reinstalled);
+
+    // Rejoin internal group with Bot connection -> defaults to fail-closed muted=true, disclosure=conclusion.
+    let mut bot_grp_rejoin =
+        FakeChannel::message("G_BOT", "om_bot_rejoin", "ualice", "机器人重入群");
+    bot_grp_rejoin.created = T + 13_000;
+    bot_grp_rejoin = bot_grp_rejoin.backfill();
+    let bot_grp_after =
+        h.ch.on_message(WS, &h.bot, bot_grp_rejoin)
+            .await
+            .expect("bot rejoin internal group");
+    assert_eq!(bot_grp_after.space_id, bot_grp_space);
+    let bot_grp_settings = h
+        .env
+        .store()
+        .read(|r| spaces::settings(r, &bot_grp_space))
+        .expect("bot group settings restored");
+    assert!(bot_grp_settings.muted);
+    assert_eq!(bot_grp_settings.disclosure, "conclusion");
+    let bot_grp_row = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &bot_grp_space))
+        .unwrap()
+        .unwrap();
+    assert_eq!(bot_grp_row.status, "active");
+    assert_eq!(bot_grp_row.via, h.bot);
+
+    // Also verify a Bot rejoining a disconnected DM without space_kind does NOT mute the DM.
+    h.conns
+        .disconnect(&caller(WS, ME), &reinstalled)
+        .await
+        .expect("disconnect reinstalled personal");
+    let mut bot_dm_rejoin = FakeChannel::message("D_DM", "om_bot_dm", "ualice", "机器人重入私聊");
+    bot_dm_rejoin.created = T + 14_000;
+    bot_dm_rejoin.space_kind = None;
+    bot_dm_rejoin = bot_dm_rejoin.backfill();
+    let bot_dm_after =
+        h.ch.on_message(WS, &h.bot, bot_dm_rejoin)
+            .await
+            .expect("bot rejoin dm");
+    assert_eq!(bot_dm_after.space_id, dm_space);
+    let bot_dm_settings = h
+        .env
+        .store()
+        .read(|r| spaces::settings(r, &dm_space))
+        .expect("bot dm settings restored");
+    assert_eq!(bot_dm_settings.disclosure, "reasoning");
+    assert!(
+        !bot_dm_settings.muted,
+        "rejoining a DM as a bot must not mute it"
+    );
 }
