@@ -641,6 +641,7 @@ export default {
     pluginStopReason: {
       disconnected: "已断开连接",
       orphan: "清理未完成的连接",
+      replaced: "已被新连接替换",
     },
     detailKey: {
       store: "插件库",

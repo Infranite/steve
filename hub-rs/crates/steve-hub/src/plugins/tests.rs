@@ -600,3 +600,183 @@ async fn http_routes_record_audit_entries_for_owner_and_refuse_non_owner() {
     );
     assert!(entries.iter().all(|e| e.actor == "usr_owner"));
 }
+
+#[tokio::test]
+async fn reinstall_same_version_and_replaced_instance_record_typed_audit_entries() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = library(home.path(), "0.1.0");
+    let store = test_store(home.path());
+    let p = Plugins::new(
+        &home.path().join("steve"),
+        Some("off".into()),
+        store.clone(),
+    )
+    .unwrap();
+    let caller = who();
+
+    p.add_store(&caller, dir.to_str().unwrap()).await.unwrap();
+    p.install(&caller, "library", "echo").await.unwrap();
+    // Re-installing the exact same version records `plugin.install` with `reinstalled: true`
+    p.install(&caller, "library", "echo").await.unwrap();
+
+    // Replacing an existing instance bound to the same connection emits `plugin.instance.stop`
+    // with `reason: "replaced"` instead of leaving an orphan `start` in the audit trail.
+    let old_inst = Instance {
+        id: "inst_old".into(),
+        store: "library".into(),
+        plugin: "echo".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 1,
+        connection: Some("conn_same".into()),
+        created: now(),
+    };
+    let new_inst = Instance {
+        id: "inst_new".into(),
+        store: "library".into(),
+        plugin: "echo".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 2,
+        connection: None,
+        created: now(),
+    };
+    write_json(
+        &p.instance_dir(&old_inst.id).join("instance.json"),
+        &old_inst,
+    )
+    .unwrap();
+    write_json(
+        &p.instance_dir(&new_inst.id).join("instance.json"),
+        &new_inst,
+    )
+    .unwrap();
+
+    p.replace_connection_instances(&caller, &new_inst.id, "conn_same")
+        .await;
+    assert!(!p.instance_dir(&old_inst.id).exists());
+    assert!(p.instance_dir(&new_inst.id).exists());
+
+    let entries = audit_entries(&store, &caller.ws);
+    let installs: Vec<_> = entries
+        .iter()
+        .filter(|e| e.action == "plugin.install")
+        .collect();
+    assert_eq!(installs.len(), 2, "{installs:?}");
+    assert!(installs[0].detail.get("reinstalled").is_none());
+    assert_eq!(installs[1].detail["reinstalled"], true);
+
+    let stop = entries
+        .iter()
+        .find(|e| e.action == "plugin.instance.stop")
+        .expect("replaced instance stop audit entry");
+    assert_eq!(stop.actor, caller.me);
+    assert_eq!(stop.target, "inst_old");
+    assert_eq!(stop.detail["plugin"], "echo");
+    assert_eq!(stop.detail["store"], "library");
+    assert_eq!(stop.detail["instance"], "inst_old");
+    assert_eq!(stop.detail["connection"], "conn_same");
+    assert_eq!(stop.detail["reason"], "replaced");
+
+    p.stop_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spec_on_crash_alert_persists_instance_crash_audit_entry_in_sqlite() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("crashlib");
+    std::fs::create_dir_all(dir.join("dist")).unwrap();
+    let sha = install::tests::archive(
+        &dir.join("dist/crasher.tar.gz"),
+        &[("bin/crasher", 0o755, b"#!/bin/sh\necho boom >&2\nexit 7\n")],
+    );
+    let mut artifacts = serde_json::Map::new();
+    artifacts.insert(
+        env!("STEVE_BUILD_TARGET").into(),
+        json!({"url": "dist/crasher.tar.gz", "sha256": sha}),
+    );
+    let index = json!({
+        "store": index::STORE_FORMAT,
+        "name": "Crash Library",
+        "plugins": [{
+            "id": "crasher",
+            "kind": index::KIND_CHANNEL,
+            "name": "Crasher",
+            "summary": "Always exits non-zero",
+            "version": "0.1.0",
+            "contract": index::CHANNEL_CONTRACT,
+            "entry": "bin/crasher",
+            "artifacts": artifacts,
+        }]
+    });
+    std::fs::write(dir.join(index::INDEX_FILE), index.to_string()).unwrap();
+
+    let store = test_store(home.path());
+    let p = Plugins::new(
+        &home.path().join("steve"),
+        Some("off".into()),
+        store.clone(),
+    )
+    .unwrap();
+    let caller = who();
+    p.add_store(&caller, dir.to_str().unwrap()).await.unwrap();
+    p.install(&caller, "crashlib", "crasher").await.unwrap();
+
+    let inst = Instance {
+        id: "inst_crash_1".into(),
+        store: "crashlib".into(),
+        plugin: "crasher".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 1,
+        connection: Some("conn_crash_1".into()),
+        created: now(),
+    };
+    write_json(&p.instance_dir(&inst.id).join("instance.json"), &inst).unwrap();
+
+    let spec = p.spec(&inst);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let status = Arc::new(std::sync::Mutex::new(Status::Starting));
+    let task = tokio::spawn(run::supervise_with_timing(
+        spec,
+        stop.clone(),
+        status,
+        Duration::from_millis(10),
+        Duration::from_secs(60),
+    ));
+
+    let mut found = None;
+    for _ in 0..100 {
+        if let Some(entry) = audit_entries(&store, &caller.ws)
+            .into_iter()
+            .find(|e| e.action == "plugin.instance.crash")
+        {
+            found = Some(entry);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop.cancel();
+    task.await.unwrap();
+
+    let crash = found.expect("plugin.instance.crash row persisted in SQLite");
+    assert_eq!(crash.actor, audit::HUB_ACTOR);
+    assert_eq!(crash.target, "inst_crash_1");
+    assert_eq!(crash.detail["plugin"], "crasher");
+    assert_eq!(crash.detail["store"], "crashlib");
+    assert_eq!(crash.detail["instance"], "inst_crash_1");
+    assert_eq!(crash.detail["connection"], "conn_crash_1");
+    assert_eq!(
+        crash.detail["consecutive_failures"],
+        run::CRASH_ALERT_THRESHOLD
+    );
+    assert!(
+        crash.detail["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("exited")),
+        "{:?}",
+        crash.detail
+    );
+    p.stop_all().await;
+}

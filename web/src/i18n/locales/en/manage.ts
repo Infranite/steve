@@ -648,6 +648,7 @@ export default {
     pluginStopReason: {
       disconnected: "Disconnected",
       orphan: "Cleaned up unfinished connection",
+      replaced: "Replaced by a new connection",
     },
     detailKey: {
       store: "Library",

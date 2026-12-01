@@ -48,12 +48,13 @@ impl PluginAuditAction {
     }
 }
 
-/// Why a plugin instance was stopped and removed by reconciliation.
+/// Why a plugin instance was stopped and removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     Disconnected,
     Orphan,
+    Replaced,
 }
 
 #[derive(Debug, Clone, Serialize)]

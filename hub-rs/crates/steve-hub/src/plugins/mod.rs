@@ -348,41 +348,36 @@ impl Plugins {
     /// added.
     pub async fn add_store(&self, who: &Caller, input: &str) -> Result<StoreRec, Refused> {
         let address = Address::parse(input)?;
-        let rec = {
-            let _g = self.0.change.lock().await;
-            let mut stores = self.stores()?;
-            if stores.iter().any(|s| s.address == address.display()) {
-                return Err(Refused::conflict(steve_i18n::t!(
-                    "hub.plugins.library_twice"
-                )));
-            }
-            if stores.len() >= MAX_STORES {
-                return Err(Refused::rule(steve_i18n::t!(
-                    "hub.plugins.too_many_libraries"
-                )));
-            }
-            let index = self.fetch_index(&address).await?;
-            let slug = address.slug();
-            let mut id = slug.clone();
-            let mut n = 2;
-            while stores.iter().any(|s| s.id == id)
-                || self.0.dir.join("installed").join(&id).exists()
-            {
-                id = format!("{slug}-{n}");
-                n += 1;
-            }
-            let rec = StoreRec {
-                id,
-                address: address.display(),
-                added: now(),
-                checked: Some(now()),
-                error: None,
-                index: Some(index),
-            };
-            stores.push(rec.clone());
-            write_json(&self.stores_file(), &stores)?;
-            rec
+        let _g = self.0.change.lock().await;
+        let mut stores = self.stores()?;
+        if stores.iter().any(|s| s.address == address.display()) {
+            return Err(Refused::conflict(steve_i18n::t!(
+                "hub.plugins.library_twice"
+            )));
+        }
+        if stores.len() >= MAX_STORES {
+            return Err(Refused::rule(steve_i18n::t!(
+                "hub.plugins.too_many_libraries"
+            )));
+        }
+        let index = self.fetch_index(&address).await?;
+        let slug = address.slug();
+        let mut id = slug.clone();
+        let mut n = 2;
+        while stores.iter().any(|s| s.id == id) || self.0.dir.join("installed").join(&id).exists() {
+            id = format!("{slug}-{n}");
+            n += 1;
+        }
+        let rec = StoreRec {
+            id,
+            address: address.display(),
+            added: now(),
+            checked: Some(now()),
+            error: None,
+            index: Some(index),
         };
+        stores.push(rec.clone());
+        write_json(&self.stores_file(), &stores)?;
         self.audit(
             &who.ws,
             &who.me,
@@ -399,26 +394,23 @@ impl Plugins {
     /// Reads a library's index again. A failed read is recorded on the library and the index it
     /// had stays, so what is installed keeps its description.
     pub async fn refresh(&self, who: &Caller, id: &str) -> Result<StoreRec, Refused> {
-        let out = {
-            let _g = self.0.change.lock().await;
-            let mut stores = self.stores()?;
-            let rec = stores
-                .iter_mut()
-                .find(|s| s.id == id)
-                .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")))?;
-            let address = Address::parse(&rec.address)?;
-            match self.fetch_index(&address).await {
-                Ok(index) => {
-                    rec.index = Some(index);
-                    rec.checked = Some(now());
-                    rec.error = None;
-                }
-                Err(e) => rec.error = Some(format!("{e:#}")),
+        let _g = self.0.change.lock().await;
+        let mut stores = self.stores()?;
+        let rec = stores
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")))?;
+        let address = Address::parse(&rec.address)?;
+        match self.fetch_index(&address).await {
+            Ok(index) => {
+                rec.index = Some(index);
+                rec.checked = Some(now());
+                rec.error = None;
             }
-            let out = rec.clone();
-            write_json(&self.stores_file(), &stores)?;
-            out
-        };
+            Err(e) => rec.error = Some(format!("{e:#}")),
+        }
+        let out = rec.clone();
+        write_json(&self.stores_file(), &stores)?;
         self.audit(
             &who.ws,
             &who.me,
@@ -435,21 +427,18 @@ impl Plugins {
 
     /// Removes a library nothing is installed from.
     pub async fn remove_store(&self, who: &Caller, id: &str) -> Result<(), Refused> {
-        let removed = {
-            let _g = self.0.change.lock().await;
-            let mut stores = self.stores()?;
-            let Some(removed) = stores.iter().find(|s| s.id == id).cloned() else {
-                return Err(Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")));
-            };
-            if !self.installed_in(id).is_empty() {
-                return Err(Refused::conflict(steve_i18n::t!(
-                    "hub.plugins.library_in_use"
-                )));
-            }
-            stores.retain(|s| s.id != id);
-            write_json(&self.stores_file(), &stores)?;
-            removed
+        let _g = self.0.change.lock().await;
+        let mut stores = self.stores()?;
+        let Some(removed) = stores.iter().find(|s| s.id == id).cloned() else {
+            return Err(Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")));
         };
+        if !self.installed_in(id).is_empty() {
+            return Err(Refused::conflict(steve_i18n::t!(
+                "hub.plugins.library_in_use"
+            )));
+        }
+        stores.retain(|s| s.id != id);
+        write_json(&self.stores_file(), &stores)?;
         self.audit(
             &who.ws,
             &who.me,
@@ -484,57 +473,54 @@ impl Plugins {
         store: &str,
         plugin: &str,
     ) -> Result<Installed, Refused> {
-        let (previous, done) = {
-            let _g = self.0.change.lock().await;
-            let previous = self.installed(store, plugin);
-            let rec = self.store(store)?;
-            let p = rec
-                .index
-                .as_ref()
-                .and_then(|i| i.plugins.iter().find(|p| p.id == plugin))
-                .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.no_plugin")))?;
-            if p.unsupported().is_some() {
-                return Err(Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")));
-            }
-            let artifact = p.artifact(self.target()).ok_or_else(|| {
-                Refused::rule(steve_i18n::t!(
-                    "hub.plugins.no_build",
-                    target = self.target()
-                ))
-            })?;
-            let address = Address::parse(&rec.address)?;
-            let at = address.artifact_location(&artifact.url)?;
-            let dir = self.plugin_dir(store, plugin);
-            install::install(
-                &self.0.client,
-                &at,
-                &artifact.sha256,
-                &dir,
-                &p.version,
-                &p.entry,
-                p.runs(),
-                if p.runs() { no_check } else { check_theme },
-            )
-            .await?;
-            let done = Installed {
-                plugin: p.clone(),
-                sha256: artifact.sha256.to_ascii_lowercase(),
-                installed: now(),
-            };
-            write_json(&dir.join("installed.json"), &done)?;
-            for old in subdirs(&dir) {
-                if old != p.version {
-                    let _ = std::fs::remove_dir_all(dir.join(old));
-                }
-            }
-            for i in self.instances() {
-                if i.store == store && i.plugin == plugin {
-                    self.0.runner.restart(self.spec(&i)).await;
-                }
-            }
-            tracing::info!(store, plugin, version = %p.version, "plugin installed");
-            (previous, done)
+        let _g = self.0.change.lock().await;
+        let previous = self.installed(store, plugin);
+        let rec = self.store(store)?;
+        let p = rec
+            .index
+            .as_ref()
+            .and_then(|i| i.plugins.iter().find(|p| p.id == plugin))
+            .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.no_plugin")))?;
+        if p.unsupported().is_some() {
+            return Err(Refused::rule(steve_i18n::t!("hub.plugins.needs_newer")));
+        }
+        let artifact = p.artifact(self.target()).ok_or_else(|| {
+            Refused::rule(steve_i18n::t!(
+                "hub.plugins.no_build",
+                target = self.target()
+            ))
+        })?;
+        let address = Address::parse(&rec.address)?;
+        let at = address.artifact_location(&artifact.url)?;
+        let dir = self.plugin_dir(store, plugin);
+        install::install(
+            &self.0.client,
+            &at,
+            &artifact.sha256,
+            &dir,
+            &p.version,
+            &p.entry,
+            p.runs(),
+            if p.runs() { no_check } else { check_theme },
+        )
+        .await?;
+        let done = Installed {
+            plugin: p.clone(),
+            sha256: artifact.sha256.to_ascii_lowercase(),
+            installed: now(),
         };
+        write_json(&dir.join("installed.json"), &done)?;
+        for old in subdirs(&dir) {
+            if old != p.version {
+                let _ = std::fs::remove_dir_all(dir.join(old));
+            }
+        }
+        for i in self.instances() {
+            if i.store == store && i.plugin == plugin {
+                self.0.runner.restart(self.spec(&i)).await;
+            }
+        }
+        tracing::info!(store, plugin, version = %p.version, "plugin installed");
         let event = match previous {
             None => audit::PluginAuditEvent::Install(audit::InstallDetail {
                 plugin: done.plugin.id.clone(),
@@ -582,26 +568,23 @@ impl Plugins {
 
     /// Removes an installed plugin nobody is connected through.
     pub async fn uninstall(&self, who: &Caller, store: &str, plugin: &str) -> Result<(), Refused> {
-        let prev = {
-            let _g = self.0.change.lock().await;
-            let Some(prev) = self.installed(store, plugin) else {
-                return Err(Refused::NotFound(steve_i18n::t!(
-                    "hub.plugins.not_installed"
-                )));
-            };
-            if self
-                .instances()
-                .iter()
-                .any(|i| i.store == store && i.plugin == plugin)
-            {
-                return Err(Refused::conflict(steve_i18n::t!(
-                    "hub.plugins.plugin_in_use"
-                )));
-            }
-            std::fs::remove_dir_all(self.plugin_dir(store, plugin))?;
-            tracing::info!(store, plugin, "plugin uninstalled");
-            prev
+        let _g = self.0.change.lock().await;
+        let Some(prev) = self.installed(store, plugin) else {
+            return Err(Refused::NotFound(steve_i18n::t!(
+                "hub.plugins.not_installed"
+            )));
         };
+        if self
+            .instances()
+            .iter()
+            .any(|i| i.store == store && i.plugin == plugin)
+        {
+            return Err(Refused::conflict(steve_i18n::t!(
+                "hub.plugins.plugin_in_use"
+            )));
+        }
+        std::fs::remove_dir_all(self.plugin_dir(store, plugin))?;
+        tracing::info!(store, plugin, "plugin uninstalled");
         self.audit(
             &who.ws,
             &who.me,
@@ -677,6 +660,31 @@ impl Plugins {
             && e.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(instance = id, "plugin instance not removed: {e}");
+        }
+    }
+
+    async fn replace_connection_instances(
+        &self,
+        who: &Caller,
+        keep_instance_id: &str,
+        connection_id: &str,
+    ) {
+        for other in self.instances() {
+            if other.id != keep_instance_id && other.connection.as_deref() == Some(connection_id) {
+                self.drop_instance(&other.id).await;
+                self.audit(
+                    &who.ws,
+                    &who.me,
+                    audit::PluginAuditEvent::InstanceStop(audit::InstanceStopDetail {
+                        plugin: other.plugin,
+                        store: other.store,
+                        instance: other.id,
+                        connection: other.connection,
+                        reason: audit::StopReason::Replaced,
+                    }),
+                )
+                .await;
+            }
         }
     }
 
@@ -800,11 +808,8 @@ impl Plugins {
             }
         };
         // the same account connected again is the same connection: the instance before it goes
-        for other in self.instances() {
-            if other.id != inst.id && other.connection.as_deref() == Some(conn.id.as_str()) {
-                self.drop_instance(&other.id).await;
-            }
-        }
+        self.replace_connection_instances(who, &inst.id, &conn.id)
+            .await;
         inst.connection = Some(conn.id.clone());
         if let Err(e) = write_json(&dir.join("instance.json"), &inst) {
             tracing::error!(instance = %inst.id, "plugin instance not recorded: {e}");

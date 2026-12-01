@@ -196,7 +196,7 @@ async fn supervise(spec: Spec, stop: CancellationToken, status: Arc<Mutex<Status
     supervise_with_timing(spec, stop, status, BACKOFF_INITIAL, SETTLED).await;
 }
 
-async fn supervise_with_timing(
+pub(crate) async fn supervise_with_timing(
     spec: Spec,
     stop: CancellationToken,
     status: Arc<Mutex<Status>>,
@@ -221,15 +221,16 @@ async fn supervise_with_timing(
             backoff = initial_backoff;
             consecutive_failures = 0;
             crash_alerted = false;
-        }
-        consecutive_failures = consecutive_failures.saturating_add(1);
-        if consecutive_failures >= CRASH_ALERT_THRESHOLD && !crash_alerted {
-            crash_alerted = true;
-            if let Some(on_alert) = &spec.on_crash_alert {
-                on_alert(CrashAlert {
-                    consecutive_failures,
-                    error: error.clone(),
-                });
+        } else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            if consecutive_failures >= CRASH_ALERT_THRESHOLD && !crash_alerted {
+                crash_alerted = true;
+                if let Some(on_alert) = &spec.on_crash_alert {
+                    on_alert(CrashAlert {
+                        consecutive_failures,
+                        error: error.clone(),
+                    });
+                }
             }
         }
         *lock(&status) = Status::Waiting { error };
@@ -504,9 +505,11 @@ mod tests {
     #[tokio::test]
     async fn crash_alert_fires_once_at_threshold_and_resets_after_settled() {
         let dir = tempfile::tempdir().unwrap();
-        // runs 1..4 fail immediately (hits threshold at 3, stays quiet on 4);
-        // run 5 sleeps past `settled` (150ms) then exits, resetting the streak;
-        // runs 6..8 fail immediately again -> alerts a second time.
+        // runs 1..4 fail immediately: alert #1 fires on run 3, stays quiet on run 4;
+        // run 5 sleeps past `settled` (300ms) then exits, resetting the streak to 0 (not 1);
+        // runs 6..7 fail immediately (2 rapid crashes: must NOT alert yet!);
+        // run 8 pauses on `at_run8` until the test verifies `alerts.len() == 1` and writes `go8`,
+        // then exits immediately as rapid crash #3 -> fires alert #2.
         let exe = script(
             dir.path(),
             r#"
@@ -515,7 +518,13 @@ count=0
 count=$((count + 1))
 echo "$count" > count.txt
 if [ "$count" -eq 5 ]; then
-  sleep 0.25
+  sleep 0.45
+fi
+if [ "$count" -eq 8 ]; then
+  touch at_run8
+  while [ ! -f go8 ]; do
+    sleep 0.02
+  done
 fi
 exit 9
 "#,
@@ -531,14 +540,22 @@ exit 9
             stop.clone(),
             status,
             Duration::from_millis(10),
-            Duration::from_millis(150),
+            Duration::from_millis(300),
         ));
-        let count_file = dir.path().join("data/count.txt");
-        until("eight runs across two crash streaks", || {
-            std::fs::read_to_string(&count_file)
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .is_some_and(|n| n >= 8)
+        let at_run8 = dir.path().join("data/at_run8");
+        let go8 = dir.path().join("data/go8");
+        until("run 8 started after two post-settled failures", || {
+            at_run8.exists()
+        })
+        .await;
+        assert_eq!(
+            lock(&alerts).len(),
+            1,
+            "two rapid crashes after a settled run must not trigger a second alert"
+        );
+        std::fs::write(&go8, b"go").unwrap();
+        until("second crash alert callback recorded after run 8", || {
+            lock(&alerts).len() >= 2
         })
         .await;
         stop.cancel();

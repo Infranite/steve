@@ -1,6 +1,6 @@
 /* The audit trail as the settings read it (`GET /api/audit`): one entry is who did what to what, with the detail
- * its writer kept. Nothing here knows the actions: a detail is shown by its shape (an id by what it is called,
- * a `before`/`after` pair as what changed), so an entry of an action added later still reads. */
+ * its writer kept. Generic entries format by shape (an id by what it is called, a `before`/`after` pair as what
+ * changed) so newly added actions still read, while `onboard.*` and `plugin.*` format their typed payloads. */
 import { t as tr } from "./i18n/index.ts"
 
 export type AuditEntry = { id: number; ts: number; actor: string; action: string; target: string; detail: Record<string, unknown> | null }
@@ -57,17 +57,26 @@ export function detailLines(e: AuditEntry, names: Names = {}): [string, string][
  *  (the marker a migration leaves, say) */
 export const purposeOf = (key: string) => key === "models.seeded" ? "" : /^models\.([a-z_]+)$/.exec(key)?.[1] ?? ""
 
-/** the readable target shown in the row title: a named entity from the Hub, or a plugin/library id for plugin events */
+/** the readable target shown in the row title: plugin/library payload first for `plugin.*`, else Hub entity name */
 export function auditTarget(e: AuditEntry, w: AuditWords): string {
-  if (w.workspaceId && e.target === w.workspaceId) return ""
-  if (w.names[e.target]) return w.names[e.target]
   if (e.action.startsWith("plugin.")) {
     const d = e.detail ?? {}
     if (typeof d.plugin === "string" && d.plugin) return d.plugin
     if (typeof d.store === "string" && d.store) return d.store
-    if (e.target) return e.target
+    return e.target || ""
   }
+  if (w.workspaceId && e.target === w.workspaceId) return ""
+  if (w.names[e.target]) return w.names[e.target]
   return ""
+}
+
+/** fallback secondary label for a collapsed step when `auditSummary` is empty */
+export function auditStepTask(e: AuditEntry, w: AuditWords): string | undefined {
+  if (e.action.startsWith("plugin.")) {
+    const target = auditTarget(e, w)
+    return target || undefined
+  }
+  return e.target && e.target !== w.workspaceId ? (w.names[e.target] ?? e.target) : undefined
 }
 
 /** localized row title (action + readable target when present) */
@@ -115,14 +124,18 @@ export function auditSummary(e: AuditEntry, w: AuditWords): string {
   return parts.join(sep)
 }
 
+const PLUGIN_ENTITY_KEYS = new Set(["connection"])
+
 /** detail rows rendered under an expanded entry, translating model purposes and plugin detail keys */
 export function auditDetailRows(e: AuditEntry, w: AuditWords): { label: string; value: string }[] {
-  return detailLines(e, w.names).map(([k, v]) => {
+  const isPlugin = e.action.startsWith("plugin.")
+  return detailLines(e, isPlugin ? {} : w.names).map(([k, v]) => {
     const purpose = w.purposes[purposeOf(k)]
-    const label = purpose ?? (e.action.startsWith("plugin.") ? tr(`manage:audit.detailKey.${k}`, { defaultValue: k }) : k)
+    const label = purpose ?? (isPlugin ? tr(`manage:audit.detailKey.${k}`, { defaultValue: k }) : k)
+    const resolved = isPlugin && PLUGIN_ENTITY_KEYS.has(k) ? (w.names[v] ?? v) : v
     const value = e.action === "plugin.instance.stop" && k === "reason"
-      ? tr(`manage:audit.pluginStopReason.${v}`, { defaultValue: v })
-      : v
+      ? tr(`manage:audit.pluginStopReason.${resolved}`, { defaultValue: resolved })
+      : resolved
     return { label, value }
   })
 }

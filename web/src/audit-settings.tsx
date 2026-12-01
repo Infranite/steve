@@ -15,7 +15,7 @@ import { st, useStore } from "@/store"
 import { Blank, Notice, Loading, go } from "@/ui"
 import { t as tr, useT } from "@/i18n"
 import { date, monthDayTime } from "@/i18n/format"
-import { auditDetailRows, auditSummary, auditTitle, type AuditEntry, type AuditPage, type AuditWords } from "@/audit"
+import { auditDetailRows, auditStepTask, auditSummary, auditTitle, type AuditEntry, type AuditPage, type AuditWords } from "@/audit"
 import { disambiguateActors, formatActorName, resolveActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 
@@ -47,6 +47,7 @@ const UPKEEP = /\.(migrate|expire)$|^vault\.use_(failed|expired)$|^mail\.send\.a
 function whoOf(e: AuditEntry, me: string | null): Who {
   const actor = e.actor
   if (me && actor === me) return "me"
+  if (actor === "hub" || actor === "system") return "hub"
   if (actor.startsWith("usr_")) return "member"
   if (UPKEEP.test(e.action) || e.detail?.source === "seed") return "hub"
   if (st.bots[actor] || st.allBots.some((b) => b.id === actor)) return "bot"
@@ -118,7 +119,7 @@ export function AuditSettingsPane() {
     const out: ActivityItem[] = []
     let run: AuditEntry[] = []
     /* a step of a run says what tells it apart from the others: what it changed, or else what it was done to */
-    const step = (e: AuditEntry): ActivityItem => { const x = one(e); return { ...x, task: x.task ?? (e.target && e.target !== st.workspace?.id ? w.names[e.target] ?? e.target : undefined) } }
+    const step = (e: AuditEntry): ActivityItem => { const x = one(e); return { ...x, task: x.task ?? auditStepTask(e, w) } }
     const flush = () => { if (!run.length) return; const head = one(run[0]); out.push(run.length > 1 ? { ...head, steps: run.map(step) } : head); run = [] }
     for (const e of page.entries) {
       const a = run[0]
