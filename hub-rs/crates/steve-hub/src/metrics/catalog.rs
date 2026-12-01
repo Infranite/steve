@@ -1016,6 +1016,21 @@ pub(super) fn describe() {
         "Plugin package lifecycle operations. Labels: plugin, op (install, upgrade, rollback, uninstall), result (ok, error, auto_rollback)."
     );
     describe_counter!(
+        "steve_plugin_companion_lifecycle_total",
+        Count,
+        "Bundled companion daemon lifecycle transitions. Labels: plugin, companion, op (start, configure, upgrade, rollback, stop), result (ok, error, auto_rollback)."
+    );
+    describe_counter!(
+        "steve_plugin_companion_restarts_total",
+        Count,
+        "Bundled companion daemon processes that exited and are started again. Labels: plugin, companion."
+    );
+    describe_histogram!(
+        "steve_plugin_companion_health_seconds",
+        Seconds,
+        "Time until a bundled companion daemon passed its readiness probe. Labels: plugin, companion."
+    );
+    describe_counter!(
         "steve_plugin_store_sync_total",
         Count,
         "Plugin library index sync attempts. Labels: store, result (ok, not_modified, error)."

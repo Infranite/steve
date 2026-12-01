@@ -113,10 +113,10 @@ export function auditSummary(e: AuditEntry, w: AuditWords): string {
     } else if (typeof d.plugins === "number" && (e.action === "plugin.store.add" || e.action === "plugin.store.refresh")) {
       parts.push(tr("manage:audit.pluginPlugins", { count: d.plugins }))
     }
-    if (e.action === "plugin.instance.stop" && typeof d.reason === "string") {
+    if ((e.action === "plugin.instance.stop" || e.action === "plugin.companion.stop") && typeof d.reason === "string") {
       parts.push(tr(`manage:audit.pluginStopReason.${d.reason}`, { defaultValue: d.reason }))
     }
-    if (e.action === "plugin.instance.crash" && typeof d.consecutive_failures === "number") {
+    if ((e.action === "plugin.instance.crash" || e.action === "plugin.companion.crash") && typeof d.consecutive_failures === "number") {
       parts.push(tr("manage:audit.pluginCrashFailures", { count: d.consecutive_failures }))
     }
   }
@@ -133,7 +133,7 @@ export function auditDetailRows(e: AuditEntry, w: AuditWords): { label: string; 
     const purpose = w.purposes[purposeOf(k)]
     const label = purpose ?? (isPlugin ? tr(`manage:audit.detailKey.${k}`, { defaultValue: k }) : k)
     const resolved = isPlugin && PLUGIN_ENTITY_KEYS.has(k) ? (w.names[v] ?? v) : v
-    const value = e.action === "plugin.instance.stop" && k === "reason"
+    const value = (e.action === "plugin.instance.stop" || e.action === "plugin.companion.stop") && k === "reason"
       ? tr(`manage:audit.pluginStopReason.${resolved}`, { defaultValue: resolved })
       : resolved
     return { label, value }

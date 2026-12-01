@@ -19,7 +19,7 @@ test("every plugin lifecycle audit action renders localized title, summary and d
     ["plugin.store.remove", "official", { store: "official", address: "https://example.org/steve-store.json" }, "移除插件库「official」", "", "Plugin library removed: official", ""],
     ["plugin.store.refresh", "official", { store: "official", ok: true, plugins: 3 }, "刷新插件库「official」", "3 个插件", "Plugin library refreshed: official", "3 plugins"],
     ["plugin.store.refresh", "official", { store: "official", ok: false, plugins: 3, error: "timeout" }, "刷新插件库「official」", "刷新失败", "Plugin library refreshed: official", "Refresh failed"],
-    ["plugin.install", "official/example-im", { store: "official", plugin: "example-im", version: "0.1.0", sha256: "abc", kind: "channel" }, "安装插件「example-im」", "0.1.0", "Plugin installed: example-im", "0.1.0"],
+    ["plugin.install", "official/example-im", { store: "official", plugin: "example-im", version: "0.1.0", sha256: "abc", kind: "provider" }, "安装插件「example-im」", "0.1.0", "Plugin installed: example-im", "0.1.0"],
     ["plugin.upgrade", "official/example-im", { store: "official", plugin: "example-im", from: "0.1.0", to: "0.2.0", sha256: "def", auto_rollback: false }, "升级插件「example-im」", "0.1.0 → 0.2.0", "Plugin upgraded: example-im", "0.1.0 → 0.2.0"],
     ["plugin.upgrade", "official/example-im", { store: "official", plugin: "example-im", from: "0.1.0", to: "0.2.0", sha256: "def", auto_rollback: true }, "升级插件「example-im」", "0.1.0 → 0.2.0、已自动回滚", "Plugin upgraded: example-im", "0.1.0 → 0.2.0, Auto-rolled back"],
     ["plugin.rollback", "official/example-im", { store: "official", plugin: "example-im", from: "0.2.0", to: "0.1.0", sha256: "abc" }, "回滚插件「example-im」", "0.2.0 → 0.1.0", "Plugin rolled back: example-im", "0.2.0 → 0.1.0"],
@@ -28,6 +28,9 @@ test("every plugin lifecycle audit action renders localized title, summary and d
     ["plugin.instance.stop", "inst_1", { store: "official", plugin: "example-im", instance: "inst_1", connection: "conn_1", reason: "disconnected" }, "停止插件实例「example-im」", "已断开连接", "Plugin instance stopped: example-im", "Disconnected"],
     ["plugin.instance.stop", "inst_2", { store: "official", plugin: "example-im", instance: "inst_2", connection: "conn_1", reason: "replaced" }, "停止插件实例「example-im」", "已被新连接替换", "Plugin instance stopped: example-im", "Replaced by a new connection"],
     ["plugin.instance.crash", "inst_1", { store: "official", plugin: "example-im", instance: "inst_1", connection: "conn_1", consecutive_failures: 3, error: "exited (1)" }, "插件实例异常退出「example-im」", "连续失败 3 次", "Plugin instance crashed: example-im", "3 consecutive failures"],
+    ["plugin.companion.start", "official/example-im/gateway", { store: "official", plugin: "example-im", companion: "gateway", scope: "shared", version: "0.2.0" }, "启动插件伴生守护进程「example-im」", "0.2.0", "Plugin companion started: example-im", "0.2.0"],
+    ["plugin.companion.stop", "official/example-im/gateway", { store: "official", plugin: "example-im", companion: "gateway", scope: "shared", reason: "uninstalled" }, "停止插件伴生守护进程「example-im」", "插件已卸载", "Plugin companion stopped: example-im", "Plugin uninstalled"],
+    ["plugin.companion.crash", "official/example-im/gateway", { store: "official", plugin: "example-im", companion: "gateway", scope: "shared", consecutive_failures: 3, error: "exited (1)" }, "插件伴生守护进程异常退出「example-im」", "连续失败 3 次", "Plugin companion crashed: example-im", "3 consecutive failures"],
   ]
   for (const [action, target, detail, zhTitle, zhSum, enTitle, enSum] of cases) {
     const e = { id: 1, ts: 0, actor: "usr_1", action, target, detail }
@@ -41,6 +44,10 @@ test("every plugin lifecycle audit action renders localized title, summary and d
     }
     if (action === "plugin.instance.stop" && detail.reason === "replaced") {
       assert.deepEqual(rows.find((r) => r.label === "原因"), { label: "原因", value: "已被新连接替换" })
+    }
+    if (action === "plugin.companion.stop") {
+      assert.deepEqual(rows.find((r) => r.label === "原因"), { label: "原因", value: "插件已卸载" })
+      assert.deepEqual(rows.find((r) => r.label === "伴生守护进程"), { label: "伴生守护进程", value: "gateway" })
     }
     await i18n.default.changeLanguage("en")
     try {

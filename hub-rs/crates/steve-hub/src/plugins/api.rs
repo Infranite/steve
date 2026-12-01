@@ -9,15 +9,16 @@
 //! | `DELETE /plugins/stores/{store}` | owner | remove a library nothing is installed from |
 //! | `POST /plugins/installed/{store}/{plugin}` `{version?}` | owner | install or upgrade to the latest compatible (or named) version |
 //! | `POST /plugins/installed/{store}/{plugin}/rollback` `{version?}` | owner | roll back to the cached previous version (or a named historical version) |
-//! | `DELETE /plugins/installed/{store}/{plugin}` | owner | uninstall a plugin nobody is connected through |
-//! | `POST /plugins/installed/{store}/{plugin}/connect` `{config, identity?}` | anyone signed in | start it with these settings and connect it as the caller |
+//! | `PUT /plugins/installed/{store}/{plugin}/companion` `{config}` | owner | configure and start (or reconfigure) a plugin's shared companion daemon |
+//! | `DELETE /plugins/installed/{store}/{plugin}` (`?purge_data=true`) | owner | uninstall a plugin nobody is connected through |
+//! | `POST /plugins/installed/{store}/{plugin}/connect` `{config, companion_config?, identity?}` | anyone signed in | start it with these settings and connect it as the caller |
 
 use std::collections::BTreeMap;
 
 use axum::body::Bytes;
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -55,6 +56,10 @@ pub fn routes(plugins: Plugins, conns: Connections) -> Router<Modules> {
         .route(
             "/plugins/installed/{store}/{plugin}/rollback",
             post(rollback),
+        )
+        .route(
+            "/plugins/installed/{store}/{plugin}/companion",
+            put(configure_companion),
         )
         .route("/plugins/installed/{store}/{plugin}/connect", post(connect))
         .layer(Extension(plugins))
@@ -184,14 +189,40 @@ async fn rollback(
     })))
 }
 
+#[derive(Deserialize)]
+struct CompanionConfigBody {
+    #[serde(default)]
+    config: BTreeMap<String, String>,
+}
+
+async fn configure_companion(
+    Extension(p): Extension<Plugins>,
+    Extension(cx): Extension<Ctx>,
+    who: Caller,
+    Path((store, plugin)): Path<(String, String)>,
+    Body(b): Body<CompanionConfigBody>,
+) -> Result<Json<Value>, Refused> {
+    owner(&cx)?;
+    p.configure_companion(&who, &store, &plugin, b.config)
+        .await
+        .map(Json)
+}
+
+#[derive(Default, Deserialize)]
+struct UninstallQuery {
+    #[serde(default)]
+    purge_data: bool,
+}
+
 async fn uninstall(
     Extension(p): Extension<Plugins>,
     Extension(cx): Extension<Ctx>,
     who: Caller,
     Path((store, plugin)): Path<(String, String)>,
+    Query(q): Query<UninstallQuery>,
 ) -> Result<Json<Value>, Refused> {
     owner(&cx)?;
-    p.uninstall(&who, &store, &plugin).await?;
+    p.uninstall(&who, &store, &plugin, q.purge_data).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -199,6 +230,8 @@ async fn uninstall(
 struct Connect {
     #[serde(default)]
     config: BTreeMap<String, String>,
+    #[serde(default)]
+    companion_config: Option<BTreeMap<String, String>>,
     #[serde(default)]
     identity: Option<Identity>,
 }
@@ -210,7 +243,15 @@ async fn connect(
     Path((store, plugin)): Path<(String, String)>,
     Body(b): Body<Connect>,
 ) -> Result<Json<Value>, Refused> {
-    p.connect(&conns, &who, &store, &plugin, b.identity, b.config)
-        .await
-        .map(Json)
+    p.connect(
+        &conns,
+        &who,
+        &store,
+        &plugin,
+        b.identity,
+        b.config,
+        b.companion_config,
+    )
+    .await
+    .map(Json)
 }

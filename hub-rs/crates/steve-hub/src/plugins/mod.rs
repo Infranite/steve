@@ -31,17 +31,32 @@
 //! | `STEVE_PLUGIN_CONFIG` | read-only pipe path (`/dev/fd/3` on Unix) delivering merged non-secret + Vault-decrypted settings (never on disk) |
 //! | `STEVE_PLUGIN_DATA` | a directory that is the instance's to write (also its working directory) |
 //! | `STEVE_PLUGIN_SUPERVISED` | `1`: the Hub holds standard input open; exit when it reaches EOF |
+//! | `STEVE_PLUGIN_COMPANION_ENDPOINT` | optional (`unix://<path>` or `http://127.0.0.1:<port>`) when a companion daemon is bundled |
+//! | `STEVE_PLUGIN_COMPANION_TOKEN_FILE` | optional read-only pipe (`/dev/fd/5` on Unix) carrying the internal companion bearer token |
+//!
+//! # Bundled companion upstream daemons
+//!
+//! A plugin version may declare a `companion` executable packaged inside the same archive. The Hub
+//! supervises it alongside the plugin (either `shared` across the plugin's instances or
+//! `per_instance`), passing `STEVE_COMPANION_LISTEN`, `STEVE_COMPANION_DATA` (preserved across
+//! upgrades/rollbacks), `STEVE_COMPANION_SUPERVISED=1`, `STEVE_COMPANION_CONFIG` (`/dev/fd/3`),
+//! and `STEVE_COMPANION_TOKEN_FILE` (`/dev/fd/4`). Companion secrets stay in the system Vault.
+//! Upgrades restart and health-check the companion first, then dependent plugin instances, rolling
+//! both back atomically on failure.
 //!
 //! # On disk
 //!
 //! Under `<STEVE_HOME>/plugins`: `stores.json` (libraries, ETag and cached v2 indexes; private
 //! library tokens live only in the system Vault), `installed.lock.json` (lockfile of installed
 //! current/previous versions and sha256), `installed/<store>/<plugin>/` (`installed.json` plus up
-//! to two unpacked versions: `current` and `previous` for instant rollback and auto-rollback), and
-//! `instances/<id>/` (`instance.json` with non-secret settings only, `data/`, `plugin.log`).
+//! to two unpacked versions: `current` and `previous` for instant rollback and auto-rollback),
+//! `daemons/<store>/<plugin>/` (`daemon.json` with non-secret settings, persistent `data/`,
+//! `companion.log`), and `instances/<id>/` (`instance.json` with non-secret settings only,
+//! optional `companion/`, `data/`, `plugin.log`).
 
 pub mod api;
 pub mod audit;
+pub mod companion;
 pub mod index;
 mod install;
 pub mod run;
@@ -60,9 +75,12 @@ use steve_modules::accounts::connections::Connections;
 use steve_modules::{Caller, Modules};
 use zeroize::Zeroizing;
 
-use self::index::{Address, Field, Index, Plugin, PluginMeta, PluginVersion};
+use self::companion::CompanionState;
+use self::index::{
+    Address, CompanionScope, CompanionSpec, Field, Index, Plugin, PluginMeta, PluginVersion,
+};
 use self::install::{FetchedIndex, InstallArgs};
-use self::run::{Runner, Spec, Status};
+use self::run::{Role, Runner, Spec, Status};
 
 /// The library a new installation starts with.
 pub const OFFICIAL_LIBRARY: &str = "https://github.com/Infranite/steve-extensions";
@@ -310,6 +328,15 @@ fn prune_versions(dir: &Path, keep_a: &str, keep_b: Option<&str>) {
     }
 }
 
+/// Removes a directory if present, logging any unexpected error without failing the caller.
+fn remove_dir_quiet(path: &Path, label: &str) {
+    if let Err(e) = std::fs::remove_dir_all(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(dir = %path.display(), label, "plugin directory not removed: {e}");
+    }
+}
+
 fn record_lifecycle_metric(plugin: &str, op: &'static str, result: &'static str) {
     metrics::counter!(
         "steve_plugin_lifecycle_total",
@@ -329,6 +356,16 @@ impl Plugins {
         store: steve_store::Store,
         vault: steve_modules::vault::Vault,
     ) -> Result<Plugins> {
+        Self::new_with_runner(home, first, store, vault, Runner::default())
+    }
+
+    fn new_with_runner(
+        home: &Path,
+        first: Option<String>,
+        store: steve_store::Store,
+        vault: steve_modules::vault::Vault,
+        runner: Runner,
+    ) -> Result<Plugins> {
         let home = crate::config::resolve(home);
         let first = match first.as_deref().map(str::trim) {
             Some("off") | Some("") => None,
@@ -346,7 +383,7 @@ impl Plugins {
             auto_sync: AtomicBool::new(true),
             upgrade_ready_within: UPGRADE_READY_WITHIN,
             change: tokio::sync::Mutex::new(()),
-            runner: Runner::default(),
+            runner,
             store,
             vault,
         })))
@@ -387,6 +424,35 @@ impl Plugins {
 
     fn instance_dir(&self, id: &str) -> PathBuf {
         self.0.dir.join("instances").join(id)
+    }
+
+    fn daemon_dir(&self, store: &str, plugin: &str) -> PathBuf {
+        self.0.dir.join("daemons").join(store).join(plugin)
+    }
+
+    fn instance_companion_dir(&self, id: &str) -> PathBuf {
+        self.instance_dir(id).join("companion")
+    }
+
+    fn companion_state(&self, dir: &Path) -> Option<CompanionState> {
+        read_json(&dir.join(companion::COMPANION_STATE_FILE)).ok()
+    }
+
+    fn shared_companion_state(&self, store: &str, plugin: &str) -> Option<CompanionState> {
+        self.companion_state(&self.daemon_dir(store, plugin))
+    }
+
+    fn shared_daemons(&self) -> Vec<CompanionState> {
+        let root = self.0.dir.join("daemons");
+        let mut out = Vec::new();
+        for store in subdirs(&root) {
+            for plugin in subdirs(&root.join(&store)) {
+                if let Some(st) = self.shared_companion_state(&store, &plugin) {
+                    out.push(st);
+                }
+            }
+        }
+        out
     }
 
     /// Rewrites `installed.lock.json` atomically from the currently installed plugins.
@@ -868,44 +934,107 @@ impl Plugins {
             done.previous.as_ref().map(|v| v.version.version.as_str()),
         );
 
-        // Restart active instances and automatically roll back on bad upgrade
+        // Restart bundled companion daemon(s) FIRST, then active plugin instances, rolling
+        // both back atomically if either fails readiness on a version change.
         let active: Vec<Instance> = self
             .instances()
             .into_iter()
             .filter(|i| i.store == store && i.plugin == plugin && i.connection.is_some())
             .collect();
-        for i in &active {
-            self.0.runner.restart(self.spec(i)).await;
-        }
         let is_version_change = previous
             .as_ref()
             .is_some_and(|prev| prev.current.version.version != done.current.version.version);
-        if is_version_change && !active.is_empty() {
-            let mut failed: Option<(String, String)> = None;
-            for i in &active {
-                if let Err(why) = self
-                    .0
-                    .runner
-                    .ready(&i.id, i.port, self.0.upgrade_ready_within)
-                    .await
-                {
-                    let tail = run::log_tail(&self.instance_dir(&i.id), 5);
-                    let detail = if tail.is_empty() {
-                        why
-                    } else {
-                        format!("{why}\n{tail}")
-                    };
-                    failed = Some((i.id.clone(), detail));
-                    break;
+        let mut companion_restarted: Option<String> = None;
+        let mut failure: Option<(String, String)> = None;
+
+        if let Some(new_comp) = &done.current.version.companion {
+            match new_comp.scope {
+                CompanionScope::Shared => {
+                    let ddir = self.daemon_dir(store, plugin);
+                    if let Some(st) = self.realign_companion_state(&ddir, new_comp)? {
+                        match self
+                            .start_and_probe_companion(
+                                &st,
+                                ddir,
+                                new_comp,
+                                self.0.upgrade_ready_within,
+                                true,
+                            )
+                            .await
+                        {
+                            Ok(()) => companion_restarted = Some(new_comp.id.clone()),
+                            Err(detail) => failure = Some((st.id, detail)),
+                        }
+                    }
+                }
+                CompanionScope::PerInstance => {
+                    for i in &active {
+                        let ddir = self.instance_companion_dir(&i.id);
+                        if let Some(st) = self.realign_companion_state(&ddir, new_comp)? {
+                            match self
+                                .start_and_probe_companion(
+                                    &st,
+                                    ddir,
+                                    new_comp,
+                                    self.0.upgrade_ready_within,
+                                    true,
+                                )
+                                .await
+                            {
+                                Ok(()) => companion_restarted = Some(new_comp.id.clone()),
+                                Err(detail) => {
+                                    failure = Some((st.id, detail));
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            if let Some((inst_id, detail)) = failed
-                && let Some(prev_ver) = prev_slot.clone()
-            {
+        } else {
+            self.0
+                .runner
+                .stop(&companion::shared_runner_id(store, plugin))
+                .await;
+            for i in &active {
+                self.0
+                    .runner
+                    .stop(&companion::instance_runner_id(&i.id))
+                    .await;
+            }
+        }
+
+        if failure.is_none() {
+            for i in &active {
+                self.0.runner.restart(self.spec(i)).await;
+            }
+            if is_version_change && !active.is_empty() {
+                for i in &active {
+                    if let Err(why) = self
+                        .0
+                        .runner
+                        .ready(&i.id, i.port, self.0.upgrade_ready_within)
+                        .await
+                    {
+                        let tail = run::log_tail(&self.instance_dir(&i.id), 5);
+                        let detail = if tail.is_empty() {
+                            why
+                        } else {
+                            format!("{why}\n{tail}")
+                        };
+                        failure = Some((i.id.clone(), detail));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some((failed_id, detail)) = failure {
+            if is_version_change && let Some(prev_ver) = prev_slot.clone() {
                 tracing::warn!(
                     store,
                     plugin,
-                    instance = %inst_id,
+                    process = %failed_id,
                     from = %prev_ver.version.version,
                     to = %done.current.version.version,
                     "plugin upgrade failed readiness; rolling back automatically"
@@ -918,6 +1047,27 @@ impl Plugins {
                 write_json(&dir.join("installed.json"), &restored)?;
                 self.write_lockfile()?;
                 prune_versions(&dir, &prev_ver.version.version, None);
+                self.restart_companions_for_version(
+                    store,
+                    plugin,
+                    &prev_ver.version,
+                    &active,
+                    self.0.upgrade_ready_within,
+                )
+                .await;
+                if let Some(comp) = prev_ver.version.companion.as_ref().or(done
+                    .current
+                    .version
+                    .companion
+                    .as_ref())
+                {
+                    companion::record_lifecycle_metric(
+                        plugin,
+                        &comp.id,
+                        "upgrade",
+                        "auto_rollback",
+                    );
+                }
                 for i in &active {
                     self.0.runner.restart(self.spec(i)).await;
                 }
@@ -945,6 +1095,25 @@ impl Plugins {
                     ),
                 ));
             }
+            if let Some(comp) = &done.current.version.companion {
+                companion::record_lifecycle_metric(plugin, &comp.id, "start", "error");
+            }
+            return Err(Refused::Rule(
+                502,
+                steve_i18n::t!("hub.plugins.companion_not_started", detail = detail),
+            ));
+        }
+        if let Some(comp_id) = companion_restarted {
+            companion::record_lifecycle_metric(
+                plugin,
+                &comp_id,
+                if is_version_change {
+                    "upgrade"
+                } else {
+                    "start"
+                },
+                "ok",
+            );
         }
         tracing::info!(
             store,
@@ -1012,6 +1181,7 @@ impl Plugins {
 
     /// Rolls an installed plugin back to its locally cached `previous` version (instant, zero
     /// network download) or to an explicit historical version listed in its store's `versions[]`.
+    /// Restarts any bundled companion daemon before restarting dependent plugin instances.
     pub async fn rollback(
         &self,
         who: &Caller,
@@ -1048,10 +1218,30 @@ impl Plugins {
         };
         write_json(&dir.join("installed.json"), &done)?;
         self.write_lockfile()?;
-        for i in self.instances() {
-            if i.store == store && i.plugin == plugin && i.connection.is_some() {
-                self.0.runner.restart(self.spec(&i)).await;
-            }
+        let active: Vec<Instance> = self
+            .instances()
+            .into_iter()
+            .filter(|i| i.store == store && i.plugin == plugin && i.connection.is_some())
+            .collect();
+        let comp_ok = self
+            .restart_companions_for_version(
+                store,
+                plugin,
+                &done.current.version,
+                &active,
+                self.0.upgrade_ready_within,
+            )
+            .await;
+        if let Some(comp) = &done.current.version.companion {
+            companion::record_lifecycle_metric(
+                plugin,
+                &comp.id,
+                "rollback",
+                if comp_ok { "ok" } else { "error" },
+            );
+        }
+        for i in &active {
+            self.0.runner.restart(self.spec(i)).await;
         }
         tracing::info!(
             store,
@@ -1076,8 +1266,16 @@ impl Plugins {
         Ok(done)
     }
 
-    /// Removes an installed plugin nobody is connected through.
-    pub async fn uninstall(&self, who: &Caller, store: &str, plugin: &str) -> Result<(), Refused> {
+    /// Removes an installed plugin nobody is connected through, stopping any shared companion
+    /// daemon and destroying its Vault secrets. Preserves `daemons/<store>/<plugin>/data/` unless
+    /// `purge_data` is true.
+    pub async fn uninstall(
+        &self,
+        who: &Caller,
+        store: &str,
+        plugin: &str,
+        purge_data: bool,
+    ) -> Result<(), Refused> {
         let _g = self.0.change.lock().await;
         let Some(prev) = self.installed(store, plugin) else {
             return Err(Refused::NotFound(steve_i18n::t!(
@@ -1093,9 +1291,43 @@ impl Plugins {
                 "hub.plugins.plugin_in_use"
             )));
         }
+        self.0
+            .runner
+            .stop(&companion::shared_runner_id(store, plugin))
+            .await;
+        let ddir = self.daemon_dir(store, plugin);
+        let stopped_companion = self.companion_state(&ddir);
+        if let Some(mut st) = stopped_companion.clone() {
+            if let Some(item_id) = st.secret_item.take() {
+                self.destroy_secret_item(&st.ws, &who.me, &item_id).await;
+            }
+            if purge_data {
+                remove_dir_quiet(&ddir, "companion");
+            } else {
+                st.config.clear();
+                let _ = write_json(&ddir.join(companion::COMPANION_STATE_FILE), &st);
+            }
+        } else if purge_data {
+            remove_dir_quiet(&ddir, "companion");
+        }
         std::fs::remove_dir_all(self.plugin_dir(store, plugin))?;
         self.write_lockfile()?;
-        tracing::info!(store, plugin, "plugin uninstalled");
+        tracing::info!(store, plugin, purge_data, "plugin uninstalled");
+        if let Some(st) = stopped_companion {
+            companion::record_lifecycle_metric(plugin, &st.companion, "stop", "ok");
+            self.audit(
+                &who.ws,
+                &who.me,
+                audit::PluginAuditEvent::CompanionStop(audit::CompanionStopDetail {
+                    plugin: plugin.to_owned(),
+                    store: store.to_owned(),
+                    companion: st.companion,
+                    scope: companion::scope_code(st.scope).to_owned(),
+                    reason: audit::StopReason::Uninstalled,
+                }),
+            )
+            .await;
+        }
         record_lifecycle_metric(plugin, "uninstall", "ok");
         self.audit(
             &who.ws,
@@ -1105,7 +1337,7 @@ impl Plugins {
                 store: store.to_owned(),
                 version: prev.current.version.version,
                 disconnected_connections: 0,
-                purged_data: false,
+                purged_data: purge_data,
             }),
         )
         .await;
@@ -1120,6 +1352,431 @@ impl Plugins {
             .collect()
     }
 
+    fn prepare_companion_secrets(
+        &self,
+        dir: &Path,
+        fallback: &CompanionState,
+    ) -> Result<run::PreparedSecrets> {
+        let cur = self
+            .companion_state(dir)
+            .unwrap_or_else(|| fallback.clone());
+        let res = (|| -> Result<run::PreparedSecrets> {
+            let item_id = cur.secret_item.as_deref().ok_or_else(|| {
+                anyhow!(
+                    "plugin companion {} has no vault secret item; configure it again",
+                    cur.id
+                )
+            })?;
+            self.0
+                .vault
+                .with_credential(
+                    &cur.ws,
+                    item_id,
+                    &cur.id,
+                    companion::COMPANION_START_SECRET_PURPOSE,
+                    |cred| -> Result<run::PreparedSecrets> {
+                        let token =
+                            cred.text(companion::VAULT_COMPANION_TOKEN_KEY)
+                                .ok_or_else(|| {
+                                    anyhow!(
+                                        "companion secret item is missing {}",
+                                        companion::VAULT_COMPANION_TOKEN_KEY
+                                    )
+                                })?;
+                        let mut merged: BTreeMap<&str, &str> = BTreeMap::new();
+                        for (k, v) in &cur.config {
+                            merged.insert(k.as_str(), v.as_str());
+                        }
+                        for label in cred.labels() {
+                            if label == companion::VAULT_COMPANION_TOKEN_KEY {
+                                continue;
+                            }
+                            if let Some(val) = cred.text(label) {
+                                merged.insert(label, val);
+                            }
+                        }
+                        Ok(run::PreparedSecrets {
+                            config_json: Zeroizing::new(serde_json::to_vec(&merged)?),
+                            token: Zeroizing::new(token.as_bytes().to_vec()),
+                            companion_token: None,
+                        })
+                    },
+                )
+                .map_err(|e| anyhow!("companion vault secret unavailable: {e}"))?
+        })();
+        let outcome = if res.is_ok() { "ok" } else { "error" };
+        metrics::counter!(
+            "steve_plugin_secret_inject_total",
+            "plugin" => cur.plugin,
+            "outcome" => outcome
+        )
+        .increment(1);
+        res
+    }
+
+    fn read_companion_token(
+        &self,
+        state: &CompanionState,
+        requester: &str,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let item_id = state.secret_item.as_deref().ok_or_else(|| {
+            anyhow!(
+                "companion {} is not configured (missing vault secret item)",
+                state.id
+            )
+        })?;
+        self.0
+            .vault
+            .with_credential(
+                &state.ws,
+                item_id,
+                requester,
+                companion::PLUGIN_COMPANION_SECRET_PURPOSE,
+                |cred| -> Result<Zeroizing<Vec<u8>>> {
+                    let tok = cred
+                        .text(companion::VAULT_COMPANION_TOKEN_KEY)
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "companion secret item is missing {}",
+                                companion::VAULT_COMPANION_TOKEN_KEY
+                            )
+                        })?;
+                    Ok(Zeroizing::new(tok.as_bytes().to_vec()))
+                },
+            )
+            .map_err(|e| anyhow!("companion token unavailable: {e}"))?
+    }
+
+    fn companion_spec(&self, state: &CompanionState, dir: PathBuf, args: Vec<String>) -> Spec {
+        let this = self.clone();
+        let (store, plugin) = (state.store.clone(), state.plugin.clone());
+        let secret_plugins = self.clone();
+        let secret_dir = dir.clone();
+        let secret_state = state.clone();
+        let crash_plugins = self.clone();
+        let crash_store = state.store.clone();
+        let crash_plugin = state.plugin.clone();
+        let crash_companion = state.companion.clone();
+        let crash_scope = companion::scope_code(state.scope).to_owned();
+        let crash_ws = state.ws.clone();
+        let on_crash_alert = Arc::new(move |alert: run::CrashAlert| {
+            let plugins = crash_plugins.clone();
+            let ws = crash_ws.clone();
+            let event = audit::PluginAuditEvent::CompanionCrash(audit::CompanionCrashDetail {
+                plugin: crash_plugin.clone(),
+                store: crash_store.clone(),
+                companion: crash_companion.clone(),
+                scope: crash_scope.clone(),
+                consecutive_failures: alert.consecutive_failures,
+                error: audit::bound_error(&alert.error),
+            });
+            tokio::spawn(async move {
+                plugins.audit(&ws, audit::HUB_ACTOR, event).await;
+            });
+        });
+        Spec {
+            id: state.id.clone(),
+            role: Role::Companion,
+            plugin: state.plugin.clone(),
+            companion: Some(state.companion.clone()),
+            dir,
+            listen: state.listen.clone(),
+            args,
+            extra_env: Vec::new(),
+            exe: Box::new(move || {
+                let done = this
+                    .installed(&store, &plugin)
+                    .ok_or_else(|| anyhow!("{store}/{plugin} is not installed"))?;
+                let comp = done.current.version.companion.as_ref().ok_or_else(|| {
+                    anyhow!("{store}/{plugin} does not declare a companion daemon")
+                })?;
+                Ok(this
+                    .plugin_dir(&store, &plugin)
+                    .join(&done.current.version.version)
+                    .join(&comp.entry))
+            }),
+            secrets: Arc::new(move || {
+                secret_plugins.prepare_companion_secrets(&secret_dir, &secret_state)
+            }),
+            on_crash_alert: Some(on_crash_alert),
+        }
+    }
+
+    fn realign_companion_state(
+        &self,
+        dir: &Path,
+        comp: &CompanionSpec,
+    ) -> Result<Option<CompanionState>, Refused> {
+        let Some(mut st) = self.companion_state(dir) else {
+            return Ok(None);
+        };
+        if st.secret_item.is_none() {
+            return Ok(None);
+        }
+        let (listen, port, socket) = companion::allocate_listen(dir, &comp.health, Some(&st))?;
+        st.companion = comp.id.clone();
+        st.scope = comp.scope;
+        st.listen = listen;
+        st.port = port;
+        st.socket = socket;
+        write_json(&dir.join(companion::COMPANION_STATE_FILE), &st)?;
+        Ok(Some(st))
+    }
+
+    async fn start_and_probe_companion(
+        &self,
+        state: &CompanionState,
+        dir: PathBuf,
+        comp: &CompanionSpec,
+        within: Duration,
+        restart: bool,
+    ) -> Result<(), String> {
+        let probe =
+            companion::readiness_probe(state, &comp.health).map_err(|e| format!("{e:#}"))?;
+        let spec = self.companion_spec(state, dir.clone(), comp.args.clone());
+        if restart {
+            self.0.runner.restart(spec).await;
+        } else {
+            self.0.runner.ensure(spec);
+        }
+        let started = Instant::now();
+        let res = self.0.runner.wait_ready(&state.id, &probe, within).await;
+        companion::record_health_seconds(&state.plugin, &comp.id, started.elapsed());
+        res.map_err(|why| {
+            let tail = run::log_tail_role(&dir, Role::Companion, 5);
+            if tail.is_empty() {
+                why
+            } else {
+                format!("{why}\n{tail}")
+            }
+        })
+    }
+
+    async fn restart_companions_for_version(
+        &self,
+        store: &str,
+        plugin: &str,
+        ver: &PluginVersion,
+        active: &[Instance],
+        within: Duration,
+    ) -> bool {
+        let Some(comp) = &ver.companion else {
+            self.0
+                .runner
+                .stop(&companion::shared_runner_id(store, plugin))
+                .await;
+            for i in active {
+                self.0
+                    .runner
+                    .stop(&companion::instance_runner_id(&i.id))
+                    .await;
+            }
+            return true;
+        };
+        let mut all_ok = true;
+        match comp.scope {
+            CompanionScope::Shared => {
+                let ddir = self.daemon_dir(store, plugin);
+                match self.realign_companion_state(&ddir, comp) {
+                    Ok(Some(st)) => {
+                        if let Err(detail) = self
+                            .start_and_probe_companion(&st, ddir, comp, within, true)
+                            .await
+                        {
+                            tracing::warn!(
+                                store,
+                                plugin,
+                                companion = %comp.id,
+                                "companion not ready after version switch: {detail}"
+                            );
+                            all_ok = false;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(store, plugin, "companion state realign failed: {e:?}");
+                        all_ok = false;
+                    }
+                }
+            }
+            CompanionScope::PerInstance => {
+                for i in active {
+                    let ddir = self.instance_companion_dir(&i.id);
+                    match self.realign_companion_state(&ddir, comp) {
+                        Ok(Some(st)) => {
+                            if let Err(detail) = self
+                                .start_and_probe_companion(&st, ddir, comp, within, true)
+                                .await
+                            {
+                                tracing::warn!(
+                                    store,
+                                    plugin,
+                                    instance = %i.id,
+                                    companion = %comp.id,
+                                    "per-instance companion not ready after version switch: {detail}"
+                                );
+                                all_ok = false;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                store,
+                                plugin,
+                                instance = %i.id,
+                                "per-instance companion state realign failed: {e:?}"
+                            );
+                            all_ok = false;
+                        }
+                    }
+                }
+            }
+        }
+        all_ok
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn provision_companion_state(
+        &self,
+        who: &Caller,
+        store: &str,
+        plugin: &str,
+        comp: &CompanionSpec,
+        dir: &Path,
+        runner_id: String,
+        values: BTreeMap<String, String>,
+    ) -> Result<(CompanionState, Option<String>), Refused> {
+        let checked = Self::check_values(&comp.config, values)?;
+        let existing = self.companion_state(dir);
+        let (listen, port, socket) =
+            companion::allocate_listen(dir, &comp.health, existing.as_ref())?;
+        let token = Zeroizing::new(format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut vault_fields: Vec<(String, Zeroizing<String>)> =
+            Vec::with_capacity(checked.secrets.len() + 1);
+        vault_fields.push((companion::VAULT_COMPANION_TOKEN_KEY.to_string(), token));
+        for (k, v) in checked.secrets {
+            vault_fields.push((k, v));
+        }
+        let vault = self.0.vault.clone();
+        let ws = who.ws.clone();
+        let me = who.me.clone();
+        let title = format!("{}{plugin}", companion::DAEMON_VAULT_TITLE_PREFIX);
+        let secret_item = tokio::task::spawn_blocking(move || {
+            vault.create_credential(&ws, &me, &title, None, vault_fields)
+        })
+        .await
+        .map_err(|e| Refused::Rule(500, format!("vault task failed: {e}")))?
+        .map_err(|e| Refused::Connection(Box::new(e)))?;
+
+        let state = CompanionState {
+            id: runner_id,
+            store: store.to_owned(),
+            plugin: plugin.to_owned(),
+            companion: comp.id.clone(),
+            scope: comp.scope,
+            ws: who.ws.clone(),
+            me: who.me.clone(),
+            listen,
+            port,
+            socket,
+            config: checked.plain,
+            secret_item: Some(secret_item.clone()),
+            created: existing.as_ref().map_or_else(now, |e| e.created),
+        };
+        if let Err(e) = write_json(&dir.join(companion::COMPANION_STATE_FILE), &state) {
+            self.destroy_secret_item(&who.ws, &who.me, &secret_item)
+                .await;
+            return Err(e.into());
+        }
+        let prev_secret = existing.and_then(|e| e.secret_item);
+        Ok((state, prev_secret))
+    }
+
+    /// Configures (or reconfigures) and starts a plugin's shared bundled companion daemon.
+    /// Owner-only: secrets go exclusively to the system Vault; persistent `data/` stays intact.
+    pub async fn configure_companion(
+        &self,
+        who: &Caller,
+        store: &str,
+        plugin: &str,
+        values: BTreeMap<String, String>,
+    ) -> Result<Value, Refused> {
+        let _g = self.0.change.lock().await;
+        let done = self
+            .installed(store, plugin)
+            .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.not_installed")))?;
+        let comp = done
+            .current
+            .version
+            .companion
+            .as_ref()
+            .ok_or_else(|| Refused::rule(steve_i18n::t!("hub.plugins.no_companion")))?;
+        if comp.scope != CompanionScope::Shared {
+            return Err(Refused::rule(steve_i18n::t!(
+                "hub.plugins.companion_per_instance"
+            )));
+        }
+        let ddir = self.daemon_dir(store, plugin);
+        let runner_id = companion::shared_runner_id(store, plugin);
+        let (state, prev_secret) = self
+            .provision_companion_state(who, store, plugin, comp, &ddir, runner_id, values)
+            .await?;
+        if let Some(old_item) = prev_secret.as_deref() {
+            self.destroy_secret_item(&who.ws, &who.me, old_item).await;
+        }
+        if let Err(detail) = self
+            .start_and_probe_companion(&state, ddir, comp, companion::COMPANION_READY_WITHIN, true)
+            .await
+        {
+            self.0.runner.stop(&state.id).await;
+            companion::record_lifecycle_metric(plugin, &comp.id, "configure", "error");
+            return Err(Refused::Rule(
+                502,
+                steve_i18n::t!("hub.plugins.companion_not_started", detail = detail),
+            ));
+        }
+        for i in self.instances() {
+            if i.store == store && i.plugin == plugin && i.connection.is_some() {
+                self.0.runner.restart(self.spec(&i)).await;
+            }
+        }
+        companion::record_lifecycle_metric(plugin, &comp.id, "start", "ok");
+        self.audit(
+            &who.ws,
+            &who.me,
+            audit::PluginAuditEvent::CompanionStart(audit::CompanionStartDetail {
+                plugin: plugin.to_owned(),
+                store: store.to_owned(),
+                companion: state.companion.clone(),
+                scope: companion::scope_code(state.scope).to_owned(),
+                version: done.current.version.version,
+            }),
+        )
+        .await;
+        Ok(json!({
+            "id": state.companion,
+            "scope": companion::scope_code(state.scope),
+            "configured": true,
+            "status": self.status(&state.id),
+            "endpoint": companion::endpoint(&state),
+        }))
+    }
+
+    fn companion_state_for_instance(&self, inst: &Instance) -> Option<CompanionState> {
+        let done = self.installed(&inst.store, &inst.plugin)?;
+        let comp = done.current.version.companion.as_ref()?;
+        match comp.scope {
+            CompanionScope::Shared => self.shared_companion_state(&inst.store, &inst.plugin),
+            CompanionScope::PerInstance => {
+                self.companion_state(&self.instance_companion_dir(&inst.id))
+            }
+        }
+    }
+
     fn prepare_secrets(&self, fallback: &Instance) -> Result<run::PreparedSecrets> {
         let cur = self
             .instance(&fallback.id)
@@ -1131,6 +1788,20 @@ impl Plugins {
                     cur.id
                 )
             })?;
+            let companion_token = if let Some(done) = self.installed(&cur.store, &cur.plugin)
+                && done.current.version.companion.is_some()
+            {
+                let cstate = self.companion_state_for_instance(&cur).ok_or_else(|| {
+                    anyhow!(
+                        "plugin {}/{} requires a configured companion daemon",
+                        cur.store,
+                        cur.plugin
+                    )
+                })?;
+                Some(self.read_companion_token(&cstate, &cur.id)?)
+            } else {
+                None
+            };
             self.0
                 .vault
                 .with_credential(
@@ -1156,7 +1827,11 @@ impl Plugins {
                         }
                         let config_json = Zeroizing::new(serde_json::to_vec(&merged)?);
                         let token = Zeroizing::new(token.as_bytes().to_vec());
-                        Ok(run::PreparedSecrets { config_json, token })
+                        Ok(run::PreparedSecrets {
+                            config_json,
+                            token,
+                            companion_token,
+                        })
                     },
                 )
                 .map_err(|e| anyhow!("plugin vault secret unavailable: {e}"))?
@@ -1201,11 +1876,24 @@ impl Plugins {
                 plugins.audit(&ws, audit::HUB_ACTOR, event).await;
             });
         });
+        let extra_env = self
+            .companion_state_for_instance(i)
+            .map(|c| {
+                vec![(
+                    "STEVE_PLUGIN_COMPANION_ENDPOINT".to_string(),
+                    companion::endpoint(&c),
+                )]
+            })
+            .unwrap_or_default();
         Spec {
             id: i.id.clone(),
+            role: Role::Plugin,
             plugin: i.plugin.clone(),
+            companion: None,
             dir: self.instance_dir(&i.id),
-            port: i.port,
+            listen: format!("127.0.0.1:{}", i.port),
+            args: Vec::new(),
+            extra_env,
             exe: Box::new(move || {
                 let done = this
                     .installed(&store, &plugin)
@@ -1243,17 +1931,20 @@ impl Plugins {
 
     async fn drop_instance(&self, id: &str) {
         let inst = self.instance(id);
+        let inst_comp = self.companion_state(&self.instance_companion_dir(id));
         self.0.runner.stop(id).await;
+        self.0.runner.stop(&companion::instance_runner_id(id)).await;
         if let Some(inst) = inst
             && let Some(item_id) = inst.secret_item.as_deref()
         {
             self.destroy_secret_item(&inst.ws, &inst.me, item_id).await;
         }
-        if let Err(e) = std::fs::remove_dir_all(self.instance_dir(id))
-            && e.kind() != std::io::ErrorKind::NotFound
+        if let Some(comp) = inst_comp
+            && let Some(item_id) = comp.secret_item.as_deref()
         {
-            tracing::warn!(instance = id, "plugin instance not removed: {e}");
+            self.destroy_secret_item(&comp.ws, &comp.me, item_id).await;
         }
+        remove_dir_quiet(&self.instance_dir(id), "instance");
     }
 
     async fn replace_connection_instances(
@@ -1264,7 +1955,28 @@ impl Plugins {
     ) {
         for other in self.instances() {
             if other.id != keep_instance_id && other.connection.as_deref() == Some(connection_id) {
+                let inst_comp = self.companion_state(&self.instance_companion_dir(&other.id));
                 self.drop_instance(&other.id).await;
+                if let Some(comp) = inst_comp {
+                    companion::record_lifecycle_metric(
+                        &other.plugin,
+                        &comp.companion,
+                        "stop",
+                        "ok",
+                    );
+                    self.audit(
+                        &who.ws,
+                        &who.me,
+                        audit::PluginAuditEvent::CompanionStop(audit::CompanionStopDetail {
+                            plugin: other.plugin.clone(),
+                            store: other.store.clone(),
+                            companion: comp.companion,
+                            scope: companion::scope_code(comp.scope).to_owned(),
+                            reason: audit::StopReason::Replaced,
+                        }),
+                    )
+                    .await;
+                }
                 self.audit(
                     &who.ws,
                     &who.me,
@@ -1281,8 +1993,9 @@ impl Plugins {
         }
     }
 
-    /// Connection disconnect hook: destroys the instance's system-vault secrets inside the same
-    /// database transaction that removes the connection row.
+    /// Connection disconnect hook: destroys the instance's system-vault secrets (and any
+    /// per-instance companion secrets) inside the same database transaction that removes the
+    /// connection row.
     pub fn usage_hook(&self) -> Arc<dyn steve_modules::accounts::connections::ConnectionUsage> {
         struct PluginUsage(Plugins);
 
@@ -1304,11 +2017,17 @@ impl Plugins {
                 connection_id: &str,
             ) -> steve_modules::vault::VaultResult<()> {
                 for inst in self.0.instances() {
-                    if inst.ws == ws
-                        && inst.connection.as_deref() == Some(connection_id)
-                        && let Some(item_id) = inst.secret_item.as_deref()
-                    {
-                        self.0.0.vault.destroy_item(tx, ws, &inst.me, item_id)?;
+                    if inst.ws == ws && inst.connection.as_deref() == Some(connection_id) {
+                        if let Some(item_id) = inst.secret_item.as_deref() {
+                            self.0.0.vault.destroy_item(tx, ws, &inst.me, item_id)?;
+                        }
+                        if let Some(comp) = self
+                            .0
+                            .companion_state(&self.0.instance_companion_dir(&inst.id))
+                            && let Some(item_id) = comp.secret_item.as_deref()
+                        {
+                            self.0.0.vault.destroy_item(tx, ws, &comp.me, item_id)?;
+                        }
                     }
                 }
                 Ok(())
@@ -1352,8 +2071,10 @@ impl Plugins {
     }
 
     /// Connects an installed provider plugin for `who`: secrets are stored in the system Vault and
-    /// handed to the process via read-only pipes in memory (never written to disk). Anything that
-    /// fails takes the instance and its Vault secrets with it.
+    /// handed to the process via read-only pipes in memory (never written to disk). Ensures any
+    /// bundled companion daemon is healthy before starting the plugin instance. Anything that
+    /// fails takes the instance (and any per-instance companion) and its Vault secrets with it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         &self,
         conns: &Connections,
@@ -1362,6 +2083,7 @@ impl Plugins {
         plugin: &str,
         identity: Option<Identity>,
         values: BTreeMap<String, String>,
+        companion_values: Option<BTreeMap<String, String>>,
     ) -> Result<Value, Refused> {
         let done = self
             .installed(store, plugin)
@@ -1383,6 +2105,82 @@ impl Plugins {
             )));
         }
         let checked = Self::check_values(&ver.config, values)?;
+
+        // Ensure bundled companion daemon readiness / validate per-instance companion config.
+        let mut per_instance_companion_values: Option<BTreeMap<String, String>> = None;
+        if let Some(comp) = &ver.companion {
+            match comp.scope {
+                CompanionScope::Shared => {
+                    let _g = self.0.change.lock().await;
+                    let ddir = self.daemon_dir(store, plugin);
+                    let existing = self
+                        .companion_state(&ddir)
+                        .filter(|s| s.secret_item.is_some());
+                    let state = match existing {
+                        Some(st) => st,
+                        None if comp.config.iter().all(|f| !f.required) => {
+                            let (st, _) = self
+                                .provision_companion_state(
+                                    who,
+                                    store,
+                                    plugin,
+                                    comp,
+                                    &ddir,
+                                    companion::shared_runner_id(store, plugin),
+                                    BTreeMap::new(),
+                                )
+                                .await?;
+                            st
+                        }
+                        None => {
+                            return Err(Refused::rule(steve_i18n::t!(
+                                "hub.plugins.companion_not_configured"
+                            )));
+                        }
+                    };
+                    if !matches!(self.status(&state.id), Status::Running { .. }) {
+                        if let Err(detail) = self
+                            .start_and_probe_companion(
+                                &state,
+                                ddir,
+                                comp,
+                                companion::COMPANION_READY_WITHIN,
+                                false,
+                            )
+                            .await
+                        {
+                            companion::record_lifecycle_metric(plugin, &comp.id, "start", "error");
+                            return Err(Refused::Rule(
+                                502,
+                                steve_i18n::t!(
+                                    "hub.plugins.companion_not_started",
+                                    detail = detail
+                                ),
+                            ));
+                        }
+                        companion::record_lifecycle_metric(plugin, &comp.id, "start", "ok");
+                        self.audit(
+                            &who.ws,
+                            &who.me,
+                            audit::PluginAuditEvent::CompanionStart(audit::CompanionStartDetail {
+                                plugin: plugin.to_owned(),
+                                store: store.to_owned(),
+                                companion: state.companion,
+                                scope: companion::scope_code(state.scope).to_owned(),
+                                version: ver.version.clone(),
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                CompanionScope::PerInstance => {
+                    let raw = companion_values.unwrap_or_default();
+                    let _ = Self::check_values(&comp.config, raw.clone())?;
+                    per_instance_companion_values = Some(raw);
+                }
+            }
+        }
+
         let token = Zeroizing::new(format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -1424,6 +2222,50 @@ impl Plugins {
                 .await;
             self.drop_instance(&inst.id).await;
             return Err(e.into());
+        }
+        if let (Some(comp), Some(comp_vals)) = (&ver.companion, per_instance_companion_values) {
+            let cdir = self.instance_companion_dir(&inst.id);
+            let runner_id = companion::instance_runner_id(&inst.id);
+            let (cstate, _) = match self
+                .provision_companion_state(who, store, plugin, comp, &cdir, runner_id, comp_vals)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    self.drop_instance(&inst.id).await;
+                    return Err(e);
+                }
+            };
+            if let Err(detail) = self
+                .start_and_probe_companion(
+                    &cstate,
+                    cdir,
+                    comp,
+                    companion::COMPANION_READY_WITHIN,
+                    false,
+                )
+                .await
+            {
+                companion::record_lifecycle_metric(plugin, &comp.id, "start", "error");
+                self.drop_instance(&inst.id).await;
+                return Err(Refused::Rule(
+                    502,
+                    steve_i18n::t!("hub.plugins.companion_not_started", detail = detail),
+                ));
+            }
+            companion::record_lifecycle_metric(plugin, &comp.id, "start", "ok");
+            self.audit(
+                &who.ws,
+                &who.me,
+                audit::PluginAuditEvent::CompanionStart(audit::CompanionStartDetail {
+                    plugin: plugin.to_owned(),
+                    store: store.to_owned(),
+                    companion: cstate.companion,
+                    scope: companion::scope_code(cstate.scope).to_owned(),
+                    version: ver.version.clone(),
+                }),
+            )
+            .await;
         }
         self.0.runner.ensure(self.spec(&inst));
         if let Err(why) = self.0.runner.ready(&inst.id, inst.port, READY_WITHIN).await {
@@ -1500,15 +2342,33 @@ impl Plugins {
         Ok(json!({"instance": inst.id, "connection": conn.id}))
     }
 
-    /// Running `(plugin_id, pid)` pairs across all supervised plugin instances, for process metrics.
+    /// Running `(plugin_id, pid)` pairs across all supervised plugin and companion processes,
+    /// for process resource metrics.
     pub fn running_pids(&self) -> Vec<(String, u32)> {
         self.0.runner.running_pids()
     }
 
-    /// Brings the processes in line with the instances on disk: every instance whose connection
-    /// still exists runs, one whose connection was disconnected is removed with its data, and
-    /// so is one a connect left behind unfinished.
+    /// Brings the processes in line with the instances and companion daemons on disk: every
+    /// configured shared companion runs, every instance whose connection still exists runs
+    /// (with its per-instance companion if any), one whose connection was disconnected is removed
+    /// with its data, and so is one a connect left behind unfinished.
     pub async fn reconcile(&self, modules: &Modules) {
+        for st in self.shared_daemons() {
+            if st.secret_item.is_none() {
+                continue;
+            }
+            if let Some(done) = self.installed(&st.store, &st.plugin)
+                && let Some(comp) = done.current.version.companion
+                && comp.scope == CompanionScope::Shared
+            {
+                let ddir = self.daemon_dir(&st.store, &st.plugin);
+                self.0
+                    .runner
+                    .ensure(self.companion_spec(&st, ddir, comp.args));
+            } else {
+                self.0.runner.stop(&st.id).await;
+            }
+        }
         for i in self.instances() {
             let gone = match &i.connection {
                 Some(c) => match connection_exists(modules, c) {
@@ -1526,8 +2386,24 @@ impl Plugins {
                 } else {
                     audit::StopReason::Orphan
                 };
+                let inst_comp = self.companion_state(&self.instance_companion_dir(&i.id));
                 tracing::info!(instance = %i.id, plugin = %i.plugin, "plugin instance removed");
                 self.drop_instance(&i.id).await;
+                if let Some(comp) = inst_comp {
+                    companion::record_lifecycle_metric(&i.plugin, &comp.companion, "stop", "ok");
+                    self.audit(
+                        &i.ws,
+                        audit::HUB_ACTOR,
+                        audit::PluginAuditEvent::CompanionStop(audit::CompanionStopDetail {
+                            plugin: i.plugin.clone(),
+                            store: i.store.clone(),
+                            companion: comp.companion,
+                            scope: companion::scope_code(comp.scope).to_owned(),
+                            reason,
+                        }),
+                    )
+                    .await;
+                }
                 self.audit(
                     &i.ws,
                     audit::HUB_ACTOR,
@@ -1544,10 +2420,27 @@ impl Plugins {
                     .instances()
                     .iter()
                     .any(|other| other.plugin == i.plugin)
+                    && self
+                        .shared_companion_state(&i.store, &i.plugin)
+                        .is_none_or(|c| c.secret_item.is_none())
                 {
                     crate::metrics::remove_plugin(&i.plugin);
                 }
             } else if i.connection.is_some() {
+                if let Some(done) = self.installed(&i.store, &i.plugin)
+                    && let Some(comp) = done.current.version.companion
+                    && comp.scope == CompanionScope::PerInstance
+                {
+                    let cdir = self.instance_companion_dir(&i.id);
+                    if let Some(cst) = self
+                        .companion_state(&cdir)
+                        .filter(|s| s.secret_item.is_some())
+                    {
+                        self.0
+                            .runner
+                            .ensure(self.companion_spec(&cst, cdir, comp.args));
+                    }
+                }
                 self.0.runner.ensure(self.spec(&i));
             }
         }
@@ -1650,11 +2543,19 @@ impl Plugins {
                         i.store == s.id && i.plugin == p.id && i.ws == who.ws && i.me == who.me
                     })
                     .map(|i| {
-                        json!({
+                        let mut item = json!({
                             "instance": i.id,
                             "connection": i.connection,
                             "status": self.status(&i.id),
-                        })
+                        });
+                        if self
+                            .companion_state(&self.instance_companion_dir(&i.id))
+                            .is_some()
+                        {
+                            item["companion_status"] =
+                                json!(self.status(&companion::instance_runner_id(&i.id)));
+                        }
+                        item
                     })
                     .collect();
                 let versions: Vec<Value> = p
@@ -1676,6 +2577,44 @@ impl Plugins {
                 let update = done.is_some_and(|d| {
                     listed && compat.is_some_and(|cv| cv.semver() > d.current.version.semver())
                 });
+                let installed_view = done.map(|d| {
+                    let companion_view = d.current.version.companion.as_ref().map(|comp| {
+                        match comp.scope {
+                            CompanionScope::Shared => {
+                                let st = self
+                                    .shared_companion_state(&s.id, &p.id)
+                                    .filter(|c| c.secret_item.is_some());
+                                let mut obj = json!({
+                                    "id": comp.id,
+                                    "scope": companion::scope_code(comp.scope),
+                                    "configured": st.is_some(),
+                                    "config": comp.config,
+                                    "status": self.status(&companion::shared_runner_id(&s.id, &p.id)),
+                                });
+                                if owner
+                                    && let Some(c) = st.as_ref()
+                                {
+                                    obj["endpoint"] = json!(companion::endpoint(c));
+                                }
+                                obj
+                            }
+                            CompanionScope::PerInstance => json!({
+                                "id": comp.id,
+                                "scope": companion::scope_code(comp.scope),
+                                "configured": false,
+                                "config": comp.config,
+                            }),
+                        }
+                    });
+                    json!({
+                        "version": d.current.version.version,
+                        "previous_version": d.previous.as_ref().map(|pv| &pv.version.version),
+                        "installed": d.current.installed,
+                        "config": d.current.version.config,
+                        "has_companion": d.current.version.companion.is_some(),
+                        "companion": companion_view,
+                    })
+                });
                 json!({
                     "id": p.id,
                     "name": p.name,
@@ -1694,13 +2633,7 @@ impl Plugins {
                     "listed": listed,
                     "unsupported": p.unsupported(hub_ver),
                     "available": shown.artifact(self.target()).is_some(),
-                    "installed": done.map(|d| json!({
-                        "version": d.current.version.version,
-                        "previous_version": d.previous.as_ref().map(|pv| &pv.version.version),
-                        "installed": d.current.installed,
-                        "config": d.current.version.config,
-                        "has_companion": d.current.version.companion.is_some(),
-                    })),
+                    "installed": installed_view,
                     "update": update,
                     "connections": mine,
                 })

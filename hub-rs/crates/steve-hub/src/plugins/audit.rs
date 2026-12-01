@@ -27,6 +27,9 @@ pub enum PluginAuditAction {
     InstanceStart,
     InstanceStop,
     InstanceCrash,
+    CompanionStart,
+    CompanionStop,
+    CompanionCrash,
 }
 
 impl PluginAuditAction {
@@ -44,17 +47,22 @@ impl PluginAuditAction {
             Self::InstanceStart => "plugin.instance.start",
             Self::InstanceStop => "plugin.instance.stop",
             Self::InstanceCrash => "plugin.instance.crash",
+            Self::CompanionStart => "plugin.companion.start",
+            Self::CompanionStop => "plugin.companion.stop",
+            Self::CompanionCrash => "plugin.companion.crash",
         }
     }
 }
 
-/// Why a plugin instance was stopped and removed.
+/// Why a plugin instance or companion daemon was stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     Disconnected,
     Orphan,
     Replaced,
+    Uninstalled,
+    Removed,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,6 +160,34 @@ pub struct InstanceCrashDetail {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CompanionStartDetail {
+    pub plugin: String,
+    pub store: String,
+    pub companion: String,
+    pub scope: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompanionStopDetail {
+    pub plugin: String,
+    pub store: String,
+    pub companion: String,
+    pub scope: String,
+    pub reason: StopReason,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompanionCrashDetail {
+    pub plugin: String,
+    pub store: String,
+    pub companion: String,
+    pub scope: String,
+    pub consecutive_failures: u32,
+    pub error: String,
+}
+
 /// Typed plugin audit event pairing an action code, target identifier, and structured payload.
 #[derive(Debug, Clone)]
 pub enum PluginAuditEvent {
@@ -165,6 +201,9 @@ pub enum PluginAuditEvent {
     InstanceStart(InstanceStartDetail),
     InstanceStop(InstanceStopDetail),
     InstanceCrash(InstanceCrashDetail),
+    CompanionStart(CompanionStartDetail),
+    CompanionStop(CompanionStopDetail),
+    CompanionCrash(CompanionCrashDetail),
 }
 
 impl PluginAuditEvent {
@@ -180,6 +219,9 @@ impl PluginAuditEvent {
             Self::InstanceStart(_) => PluginAuditAction::InstanceStart,
             Self::InstanceStop(_) => PluginAuditAction::InstanceStop,
             Self::InstanceCrash(_) => PluginAuditAction::InstanceCrash,
+            Self::CompanionStart(_) => PluginAuditAction::CompanionStart,
+            Self::CompanionStop(_) => PluginAuditAction::CompanionStop,
+            Self::CompanionCrash(_) => PluginAuditAction::CompanionCrash,
         }
     }
 
@@ -195,6 +237,9 @@ impl PluginAuditEvent {
             Self::InstanceStart(d) => d.instance.clone(),
             Self::InstanceStop(d) => d.instance.clone(),
             Self::InstanceCrash(d) => d.instance.clone(),
+            Self::CompanionStart(d) => format!("{}/{}/{}", d.store, d.plugin, d.companion),
+            Self::CompanionStop(d) => format!("{}/{}/{}", d.store, d.plugin, d.companion),
+            Self::CompanionCrash(d) => format!("{}/{}/{}", d.store, d.plugin, d.companion),
         }
     }
 
@@ -210,6 +255,9 @@ impl PluginAuditEvent {
             Self::InstanceStart(d) => serde_json::to_value(d),
             Self::InstanceStop(d) => serde_json::to_value(d),
             Self::InstanceCrash(d) => serde_json::to_value(d),
+            Self::CompanionStart(d) => serde_json::to_value(d),
+            Self::CompanionStop(d) => serde_json::to_value(d),
+            Self::CompanionCrash(d) => serde_json::to_value(d),
         }
     }
 }

@@ -1,60 +1,116 @@
-//! Running plugins: one process per connected instance, started with the run contract of
-//! [`super`], restarted when it exits, stopped when its instance goes. A plugin's exit or hang
-//! only pauses what it serves; nothing here blocks the Hub.
+//! Running plugins and bundled companion upstream daemons: each supervised process starts with
+//! the run contract of [`super`], restarts with backoff when it exits, and stops when its owning
+//! instance or plugin goes. A child's exit or hang never blocks the Hub.
 
 use std::collections::HashMap;
+use std::future::Future;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-/// The log of an instance is started again when it has grown past this.
+/// The log of a supervised process is started again when it has grown past this.
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
-/// How often a running plugin's log is looked at for that.
+/// How often a running process's log is looked at for rotation.
 const LOG_CHECK: Duration = Duration::from_secs(60);
-/// How long a plugin gets to exit after its standard input closes and it is signalled.
+/// How long a child gets to exit after its standard input closes and it is signalled.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
-/// Initial pause before restarting a plugin that exited.
+/// Initial pause before restarting a process that exited.
 const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 /// A run this long counts as a good one: the next restart is prompt again.
 const SETTLED: Duration = Duration::from_secs(60);
 /// Consecutive rapid exits before emitting a single crash-alert audit record.
 pub(crate) const CRASH_ALERT_THRESHOLD: u32 = 3;
+/// Interval between readiness probe attempts while waiting for a child to start serving.
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Per-attempt timeout for an HTTP companion health probe.
+const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum bytes read from an HTTP health probe status line (`HTTP/1.x 2xx`).
+const HTTP_PROBE_STATUS_BYTES: usize = 32;
 
 /// Inherited read-only pipe carrying the merged JSON config in memory (never written to disk).
 #[cfg(unix)]
 const CONFIG_FD: RawFd = 3;
-/// Inherited read-only pipe carrying the Hub↔plugin loopback bearer token in memory.
+/// Inherited read-only pipe carrying the primary loopback bearer token in memory.
 #[cfg(unix)]
 const TOKEN_FD: RawFd = 4;
+/// Inherited read-only pipe carrying a plugin's companion-daemon auth token in memory.
+#[cfg(unix)]
+const COMPANION_TOKEN_FD: RawFd = 5;
+/// First safe staging descriptor above all fixed child contract descriptors (`3..=5`).
+#[cfg(unix)]
+const SAFE_MIN_FD: RawFd = 6;
 #[cfg(unix)]
 pub(crate) const CONFIG_FD_PATH: &str = "/dev/fd/3";
 #[cfg(unix)]
 pub(crate) const TOKEN_FD_PATH: &str = "/dev/fd/4";
+#[cfg(unix)]
+pub(crate) const COMPANION_TOKEN_FD_PATH: &str = "/dev/fd/5";
 
-/// Decrypted startup payloads handed to a plugin process through inherited read-only pipes.
+/// Which process role the runner is supervising.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Plugin,
+    Companion,
+}
+
+impl Role {
+    pub(crate) const fn env_prefix(self) -> &'static str {
+        match self {
+            Self::Plugin => "STEVE_PLUGIN_",
+            Self::Companion => "STEVE_COMPANION_",
+        }
+    }
+
+    pub(crate) const fn log_name(self) -> &'static str {
+        match self {
+            Self::Plugin => "plugin.log",
+            Self::Companion => "companion.log",
+        }
+    }
+}
+
+/// How the Hub checks that a supervised process is ready to serve traffic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadinessProbe {
+    TcpPort(u16),
+    #[cfg(unix)]
+    UnixSocket(PathBuf),
+    Http {
+        port: u16,
+        path: String,
+    },
+}
+
+pub type ProbeFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
+pub type ProbeFn = dyn Fn(&ReadinessProbe) -> ProbeFuture + Send + Sync;
+
+/// Decrypted startup payloads handed to a child process through inherited read-only pipes.
 /// Never derives `Debug` or `Clone` so secret bytes cannot leak into logs or persist beyond
 /// the pipe writer task.
 pub struct PreparedSecrets {
     pub config_json: Zeroizing<Vec<u8>>,
     pub token: Zeroizing<Vec<u8>>,
+    pub companion_token: Option<Zeroizing<Vec<u8>>>,
 }
 
-/// Summary passed to [`Spec::on_crash_alert`] when a plugin hits [`CRASH_ALERT_THRESHOLD`].
+/// Summary passed to [`Spec::on_crash_alert`] when a process hits [`CRASH_ALERT_THRESHOLD`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrashAlert {
     pub consecutive_failures: u32,
     pub error: String,
 }
 
-/// What the Hub knows of an instance's process.
+/// What the Hub knows of a supervised process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Status {
@@ -69,17 +125,25 @@ pub enum Status {
     Stopped,
 }
 
-/// What to run: resolved again at every start, so an upgraded plugin's next start is the new one.
+/// What to run: resolved again at every start, so an upgraded package's next start is the new one.
 pub struct Spec {
     pub id: String,
-    /// The plugin's id in its library (a bounded metric label; `id` is per instance).
+    pub role: Role,
+    /// The plugin's id in its library (a bounded metric label; `id` is per instance/daemon).
     pub plugin: String,
-    /// The instance's directory: `instance.json`, `data/`, `plugin.log`.
+    /// Companion daemon id when `role == Role::Companion` (a bounded metric label).
+    pub companion: Option<String>,
+    /// The runtime directory: `instance.json` or `daemon.json`, `data/`, `<role>.log`.
     pub dir: PathBuf,
-    pub port: u16,
+    /// Value passed in `STEVE_{PLUGIN,COMPANION}_LISTEN`.
+    pub listen: String,
+    /// Static argv arguments (empty for plugins; `companion.args` for companion daemons).
+    pub args: Vec<String>,
+    /// Additional non-secret environment variables (e.g. `STEVE_PLUGIN_COMPANION_ENDPOINT`).
+    pub extra_env: Vec<(String, String)>,
     /// The executable to start now.
     pub exe: Box<dyn Fn() -> anyhow::Result<PathBuf> + Send + Sync>,
-    /// Decrypts config + loopback bearer token from the Vault right before process spawn.
+    /// Decrypts config + bearer tokens from the Vault right before process spawn.
     pub secrets: Arc<dyn Fn() -> anyhow::Result<PreparedSecrets> + Send + Sync>,
     /// Invoked once when consecutive rapid exits reach [`CRASH_ALERT_THRESHOLD`], resetting
     /// after a run lasts at least [`SETTLED`].
@@ -93,43 +157,109 @@ struct Proc {
     task: tokio::task::JoinHandle<()>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Runner {
     procs: Arc<Mutex<HashMap<String, Proc>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
+    probe: Arc<ProbeFn>,
+}
+
+impl Default for Runner {
+    fn default() -> Self {
+        Self {
+            procs: Arc::new(Mutex::new(HashMap::new())),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            probe: Arc::new(|probe| {
+                let probe = probe.clone();
+                Box::pin(async move { probe_once(&probe).await })
+            }),
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The variables a plugin starts with: the contract's own and what a program needs to find its
+/// Returns true iff `bytes` begins with an HTTP/1.0 or HTTP/1.1 2xx status line.
+pub(crate) fn is_http_2xx_response(bytes: &[u8]) -> bool {
+    bytes.len() >= 12
+        && (bytes.starts_with(b"HTTP/1.1 2") || bytes.starts_with(b"HTTP/1.0 2"))
+        && bytes[10].is_ascii_digit()
+        && bytes[11].is_ascii_digit()
+}
+
+async fn probe_http_2xx(port: u16, path: &str) -> bool {
+    let path = path.to_owned();
+    tokio::time::timeout(HTTP_PROBE_TIMEOUT, async move {
+        let Ok(mut stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else {
+            return false;
+        };
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        if stream.write_all(req.as_bytes()).await.is_err() {
+            return false;
+        }
+        let mut buf = [0u8; HTTP_PROBE_STATUS_BYTES];
+        let mut total = 0;
+        while total < 12 && total < buf.len() {
+            match stream.read(&mut buf[total..]).await {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(_) => return false,
+            }
+        }
+        is_http_2xx_response(&buf[..total])
+    })
+    .await
+    .unwrap_or(false)
+}
+
+pub(crate) async fn probe_once(probe: &ReadinessProbe) -> bool {
+    match probe {
+        ReadinessProbe::TcpPort(port) => tokio::net::TcpStream::connect(("127.0.0.1", *port))
+            .await
+            .is_ok(),
+        #[cfg(unix)]
+        ReadinessProbe::UnixSocket(path) => tokio::net::UnixStream::connect(path).await.is_ok(),
+        ReadinessProbe::Http { port, path } => probe_http_2xx(*port, path).await,
+    }
+}
+
+/// The variables a child starts with: the contract's own and what a program needs to find its
 /// libraries, its language and a temporary directory. Nothing else of the Hub's environment is
 /// passed on, since that may hold the Hub's secrets.
-fn environment(dir: &Path, port: u16) -> Vec<(String, String)> {
+fn environment(
+    role: Role,
+    dir: &Path,
+    listen: &str,
+    extra_env: &[(String, String)],
+) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TZ"]
         .iter()
         .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
         .collect();
+    let prefix = role.env_prefix();
     env.extend([
-        ("STEVE_PLUGIN_LISTEN".into(), format!("127.0.0.1:{port}")),
+        (format!("{prefix}LISTEN"), listen.to_owned()),
         (
-            "STEVE_PLUGIN_DATA".into(),
+            format!("{prefix}DATA"),
             dir.join("data").display().to_string(),
         ),
-        ("STEVE_PLUGIN_SUPERVISED".into(), "1".into()),
+        (format!("{prefix}SUPERVISED"), "1".into()),
     ]);
     #[cfg(unix)]
     env.extend([
-        ("STEVE_PLUGIN_TOKEN_FILE".into(), TOKEN_FD_PATH.into()),
-        ("STEVE_PLUGIN_CONFIG".into(), CONFIG_FD_PATH.into()),
+        (format!("{prefix}TOKEN_FILE"), TOKEN_FD_PATH.into()),
+        (format!("{prefix}CONFIG"), CONFIG_FD_PATH.into()),
     ]);
+    env.extend(extra_env.iter().cloned());
     env
 }
 
-/// The instance's log, opened for appending (so emptying it under a running plugin leaves no
+/// The process's log, opened for appending (so emptying it under a running process leaves no
 /// hole) and emptied when it has grown past [`MAX_LOG_BYTES`].
-fn log_file(dir: &Path) -> std::io::Result<std::fs::File> {
+fn log_file(dir: &Path, role: Role) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
     o.create(true).append(true);
     #[cfg(unix)]
@@ -137,7 +267,7 @@ fn log_file(dir: &Path) -> std::io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600);
     }
-    let log = o.open(dir.join("plugin.log"))?;
+    let log = o.open(dir.join(role.log_name()))?;
     if log.metadata()?.len() > MAX_LOG_BYTES {
         log.set_len(0)?;
     }
@@ -193,9 +323,11 @@ fn write_pipe_all(fd: OwnedFd, data: Zeroizing<Vec<u8>>) {
 }
 
 struct LaunchPlan {
+    role: Role,
     data_dir: PathBuf,
     log: std::fs::File,
     env: Vec<(String, String)>,
+    args: Vec<String>,
     exe: PathBuf,
 }
 
@@ -208,8 +340,8 @@ fn resolve_launch(spec: &Spec) -> anyhow::Result<LaunchPlan> {
     };
     let data_dir = dir.join("data");
     std::fs::create_dir_all(&data_dir)?;
-    let log = log_file(&dir)?;
-    let env = environment(&dir, spec.port);
+    let log = log_file(&dir, spec.role)?;
+    let env = environment(spec.role, &dir, &spec.listen, &spec.extra_env);
     let child_path = steve_runtime::process::effective_path(
         true,
         env.iter().map(|(k, v)| (k.as_str(), Some(v.as_str()))),
@@ -217,9 +349,11 @@ fn resolve_launch(spec: &Spec) -> anyhow::Result<LaunchPlan> {
     let exe =
         steve_runtime::process::resolve_program(exe.as_os_str(), child_path.as_deref(), None)?;
     Ok(LaunchPlan {
+        role: spec.role,
         data_dir,
         log,
         env,
+        args: spec.args.clone(),
         exe,
     })
 }
@@ -237,42 +371,60 @@ fn spawn_resolved(
     {
         let (cfg_r, cfg_w) = make_cloexec_pipe()?;
         let (tok_r, tok_w) = make_cloexec_pipe()?;
+        let comp_pipe = if prepared.companion_token.is_some() {
+            Some(make_cloexec_pipe()?)
+        } else {
+            None
+        };
         let cfg_r_raw = cfg_r.as_raw_fd();
         let tok_r_raw = tok_r.as_raw_fd();
+        let comp_r_raw = comp_pipe.as_ref().map(|(r, _)| r.as_raw_fd());
 
         let mut cmd = tokio::process::Command::new(&plan.exe);
-        cmd.current_dir(&plan.data_dir)
+        cmd.args(&plan.args)
+            .current_dir(&plan.data_dir)
             .env_clear()
             .envs(plan.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::from(plan.log.try_clone()?))
             .stderr(Stdio::from(plan.log))
             .kill_on_drop(true);
+        if plan.role == Role::Plugin && prepared.companion_token.is_some() {
+            cmd.env("STEVE_PLUGIN_COMPANION_TOKEN_FILE", COMPANION_TOKEN_FD_PATH);
+        }
 
         // SAFETY: only async-signal-safe POSIX calls (`fcntl`, `dup2`) run between `fork` and
-        // `exec`. Both read descriptors stay alive via `cfg_r`/`tok_r` until `spawn()` returns.
+        // `exec`. All read descriptors stay alive via `cfg_r`/`tok_r`/`comp_pipe` until `spawn()`
+        // returns. Staging every source FD to `>= SAFE_MIN_FD` with `FD_CLOEXEC` before calling
+        // `dup2` onto `3..=5` guarantees zero FD collisions and leaves only `3..=5` inherited.
         unsafe {
             cmd.pre_exec(move || {
-                let mut tok = tok_r_raw;
-                if tok == CONFIG_FD {
-                    let moved = libc::fcntl(tok, libc::F_DUPFD_CLOEXEC, TOKEN_FD + 1);
-                    if moved < 0 {
-                        return Err(std::io::Error::last_os_error());
+                let stage = |fd: RawFd| -> std::io::Result<RawFd> {
+                    if fd < SAFE_MIN_FD {
+                        let moved = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, SAFE_MIN_FD);
+                        if moved < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(moved)
+                    } else {
+                        Ok(fd)
                     }
-                    tok = moved;
-                }
-                if cfg_r_raw != CONFIG_FD {
-                    if libc::dup2(cfg_r_raw, CONFIG_FD) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                } else if libc::fcntl(CONFIG_FD, libc::F_SETFD, 0) < 0 {
+                };
+                let cfg_staged = stage(cfg_r_raw)?;
+                let tok_staged = stage(tok_r_raw)?;
+                let comp_staged = match comp_r_raw {
+                    Some(fd) => Some(stage(fd)?),
+                    None => None,
+                };
+                if libc::dup2(cfg_staged, CONFIG_FD) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if tok != TOKEN_FD {
-                    if libc::dup2(tok, TOKEN_FD) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                } else if libc::fcntl(TOKEN_FD, libc::F_SETFD, 0) < 0 {
+                if libc::dup2(tok_staged, TOKEN_FD) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if let Some(cs) = comp_staged
+                    && libc::dup2(cs, COMPANION_TOKEN_FD) < 0
+                {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -283,9 +435,17 @@ fn spawn_resolved(
         drop(cfg_r);
         drop(tok_r);
 
-        let PreparedSecrets { config_json, token } = prepared;
+        let PreparedSecrets {
+            config_json,
+            token,
+            companion_token,
+        } = prepared;
         tokio::task::spawn_blocking(move || write_pipe_all(cfg_w, config_json));
         tokio::task::spawn_blocking(move || write_pipe_all(tok_w, token));
+        if let (Some((comp_r, comp_w)), Some(comp_tok)) = (comp_pipe, companion_token) {
+            drop(comp_r);
+            tokio::task::spawn_blocking(move || write_pipe_all(comp_w, comp_tok));
+        }
         Ok(child)
     }
 }
@@ -314,7 +474,7 @@ async fn end(mut child: tokio::process::Child, stdin: Option<tokio::process::Chi
     }
 }
 
-/// One run of the plugin, to its exit; `None` when it was stopped instead.
+/// One run of the child process, to its exit; `None` when it was stopped instead.
 async fn run(spec: &Spec, stop: &CancellationToken, status: &Mutex<Status>) -> Option<String> {
     let plan = match resolve_launch(spec) {
         Ok(plan) => plan,
@@ -333,7 +493,7 @@ async fn run(spec: &Spec, stop: &CancellationToken, status: &Mutex<Status>) -> O
     *lock(status) = Status::Running {
         pid: child.id().unwrap_or_default(),
     };
-    // held here for as long as it runs: `wait` would close it, and to the plugin that is the Hub
+    // held here for as long as it runs: `wait` would close it, and to the child that is the Hub
     // going away
     let stdin = child.stdin.take();
     let mut tidy = tokio::time::interval(LOG_CHECK);
@@ -348,8 +508,8 @@ async fn run(spec: &Spec, stop: &CancellationToken, status: &Mutex<Status>) -> O
                 Err(e) => format!("not waited for: {e}"),
             }),
             _ = tidy.tick() => {
-                if let Err(e) = log_file(&spec.dir) {
-                    tracing::debug!(instance = %spec.id, "plugin log not looked at: {e}");
+                if let Err(e) = log_file(&spec.dir, spec.role) {
+                    tracing::debug!(id = %spec.id, "supervised log not looked at: {e}");
                 }
             }
         }
@@ -378,9 +538,31 @@ pub(crate) async fn supervise_with_timing(
         let Some(error) = run(&spec, &stop, &status).await else {
             break;
         };
-        tracing::warn!(instance = %spec.id, "plugin {error}");
-        metrics::counter!("steve_plugin_restarts_total", "plugin" => spec.plugin.clone())
-            .increment(1);
+        match spec.role {
+            Role::Plugin => {
+                tracing::warn!(instance = %spec.id, "plugin {error}");
+                metrics::counter!(
+                    "steve_plugin_restarts_total",
+                    "plugin" => spec.plugin.clone()
+                )
+                .increment(1);
+            }
+            Role::Companion => {
+                let comp = spec.companion.clone().unwrap_or_else(|| "companion".into());
+                tracing::warn!(
+                    daemon = %spec.id,
+                    plugin = %spec.plugin,
+                    companion = %comp,
+                    "plugin companion {error}"
+                );
+                metrics::counter!(
+                    "steve_plugin_companion_restarts_total",
+                    "plugin" => spec.plugin.clone(),
+                    "companion" => comp
+                )
+                .increment(1);
+            }
+        }
         if started.elapsed() >= settled {
             backoff = initial_backoff;
             consecutive_failures = 0;
@@ -408,7 +590,16 @@ pub(crate) async fn supervise_with_timing(
 }
 
 impl Runner {
-    /// Starts the instance unless it is already running.
+    #[cfg(test)]
+    pub fn with_probe(probe: Arc<ProbeFn>) -> Self {
+        Self {
+            procs: Arc::new(Mutex::new(HashMap::new())),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            probe,
+        }
+    }
+
+    /// Starts the process unless it is already running.
     pub fn ensure(&self, spec: Spec) {
         let mut procs = lock(&self.procs);
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -433,7 +624,7 @@ impl Runner {
         );
     }
 
-    /// Running `(plugin_id, pid)` pairs for process resource sampling.
+    /// Running `(plugin_id, pid)` pairs for process resource sampling (both plugins and companions).
     pub fn running_pids(&self) -> Vec<(String, u32)> {
         lock(&self.procs)
             .values()
@@ -455,7 +646,7 @@ impl Runner {
         lock(&self.procs).keys().cloned().collect()
     }
 
-    /// Stops the instance and waits until its process is gone.
+    /// Stops the process and waits until it is gone.
     pub async fn stop(&self, id: &str) {
         let Some(p) = lock(&self.procs).remove(id) else {
             return;
@@ -464,7 +655,7 @@ impl Runner {
         let _ = p.task.await;
     }
 
-    /// Stops and starts it again when it is running (after an upgrade).
+    /// Stops and starts it again (after an upgrade, rollback, or companion config update).
     pub async fn restart(&self, spec: Spec) {
         self.stop(&spec.id).await;
         self.ensure(spec);
@@ -477,21 +668,24 @@ impl Runner {
             p.stop.cancel();
         }
     }
+
     pub async fn stop_all(&self) {
         for id in self.ids() {
             self.stop(&id).await;
         }
     }
 
-    /// Waits until something accepts connections on the instance's port. `Err` with what is known
-    /// when its process exits first or nothing listens in time.
-    pub async fn ready(&self, id: &str, port: u16, within: Duration) -> Result<(), String> {
+    /// Waits until `probe` succeeds for process `id`. Returns `Err` with what is known when its
+    /// process exits first or the deadline passes.
+    pub async fn wait_ready(
+        &self,
+        id: &str,
+        probe: &ReadinessProbe,
+        within: Duration,
+    ) -> Result<(), String> {
         let deadline = Instant::now() + within;
         loop {
-            if tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .is_ok()
-            {
+            if (self.probe)(probe).await {
                 return Ok(());
             }
             match self.status(id) {
@@ -502,24 +696,36 @@ impl Runner {
             if Instant::now() >= deadline {
                 return Err("it did not start listening in time".into());
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(READY_POLL_INTERVAL).await;
         }
+    }
+
+    /// Waits until something accepts TCP connections on `port`.
+    pub async fn ready(&self, id: &str, port: u16, within: Duration) -> Result<(), String> {
+        self.wait_ready(id, &ReadinessProbe::TcpPort(port), within)
+            .await
     }
 }
 
-/// A port nothing listens on now, for a new instance.
+/// A port nothing listens on now, for a new instance or HTTP companion daemon.
 pub fn free_port() -> std::io::Result<u16> {
     Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?
         .local_addr()?
         .port())
 }
 
-/// The last lines of an instance's log, for an error shown to the person connecting it.
-pub fn log_tail(dir: &Path, lines: usize) -> String {
-    let text = std::fs::read(dir.join("plugin.log")).unwrap_or_default();
+/// The last lines of a supervised process's log, for an error shown to the person connecting or
+/// configuring it.
+pub fn log_tail_role(dir: &Path, role: Role, lines: usize) -> String {
+    let text = std::fs::read(dir.join(role.log_name())).unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
     let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+/// The last lines of a plugin instance's log.
+pub fn log_tail(dir: &Path, lines: usize) -> String {
+    log_tail_role(dir, Role::Plugin, lines)
 }
 
 #[cfg(all(test, unix))]
@@ -537,9 +743,13 @@ mod tests {
     fn spec(dir: &Path, exe: PathBuf) -> Spec {
         Spec {
             id: "i1".into(),
+            role: Role::Plugin,
             plugin: "p1".into(),
+            companion: None,
             dir: dir.to_path_buf(),
-            port: 1,
+            listen: "127.0.0.1:1".into(),
+            args: Vec::new(),
+            extra_env: Vec::new(),
             exe: Box::new(move || Ok(exe.clone())),
             secrets: Arc::new(|| {
                 Ok(PreparedSecrets {
@@ -547,6 +757,7 @@ mod tests {
                         br#"{"address":"wss://example","gateway_token":"top-secret-gw"}"#.to_vec(),
                     ),
                     token: Zeroizing::new(b"loopback-bearer-secret".to_vec()),
+                    companion_token: None,
                 })
             }),
             on_crash_alert: None,
@@ -624,6 +835,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn companion_gets_companion_contract_args_log_and_plugin_gets_third_secret_pipe() {
+        let comp_dir = tempfile::tempdir().unwrap();
+        let comp_exe = script(
+            comp_dir.path(),
+            "printf '%s|%s' \"$1\" \"$2\" > args.txt; env > env.txt; cat \"$STEVE_COMPANION_CONFIG\" > cfg.json; cat \"$STEVE_COMPANION_TOKEN_FILE\" > tok.txt; echo companion-started >&2; cat >/dev/null",
+        );
+        let comp_listen = comp_dir.path().join("gateway.sock").display().to_string();
+        let r = Runner::default();
+        r.ensure(Spec {
+            id: "daemon:lib:echo".into(),
+            role: Role::Companion,
+            plugin: "echo".into(),
+            companion: Some("gateway".into()),
+            dir: comp_dir.path().to_path_buf(),
+            listen: comp_listen.clone(),
+            args: vec!["serve".into(), "--unix".into()],
+            extra_env: Vec::new(),
+            exe: Box::new(move || Ok(comp_exe.clone())),
+            secrets: Arc::new(|| {
+                Ok(PreparedSecrets {
+                    config_json: Zeroizing::new(br#"{"upstream_key":"daemon-secret-42"}"#.to_vec()),
+                    token: Zeroizing::new(b"companion-auth-token-99".to_vec()),
+                    companion_token: None,
+                })
+            }),
+            on_crash_alert: None,
+        });
+        until(
+            "companion captured args, env, and both secret pipes",
+            || {
+                std::fs::read_to_string(comp_dir.path().join("data/tok.txt"))
+                    .is_ok_and(|s| s == "companion-auth-token-99")
+                    && std::fs::read_to_string(comp_dir.path().join("data/cfg.json"))
+                        .is_ok_and(|s| s.contains("daemon-secret-42"))
+            },
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(comp_dir.path().join("data/args.txt")).unwrap(),
+            "serve|--unix"
+        );
+        let c_env = std::fs::read_to_string(comp_dir.path().join("data/env.txt")).unwrap();
+        assert!(
+            c_env
+                .lines()
+                .any(|l| l == format!("STEVE_COMPANION_LISTEN={comp_listen}"))
+        );
+        assert!(
+            c_env
+                .lines()
+                .any(|l| l == format!("STEVE_COMPANION_CONFIG={CONFIG_FD_PATH}"))
+        );
+        assert!(
+            c_env
+                .lines()
+                .any(|l| l == format!("STEVE_COMPANION_TOKEN_FILE={TOKEN_FD_PATH}"))
+        );
+        assert!(!c_env.contains("daemon-secret-42"));
+        assert!(!c_env.contains("companion-auth-token-99"));
+        assert!(log_tail_role(comp_dir.path(), Role::Companion, 5).contains("companion-started"));
+
+        // Dependent plugin gets STEVE_PLUGIN_COMPANION_ENDPOINT + third secret pipe (/dev/fd/5)
+        let plug_dir = tempfile::tempdir().unwrap();
+        let plug_exe = script(
+            plug_dir.path(),
+            "env > env.txt; cat \"$STEVE_PLUGIN_CONFIG\" > cfg.json; cat \"$STEVE_PLUGIN_TOKEN_FILE\" > tok.txt; cat \"$STEVE_PLUGIN_COMPANION_TOKEN_FILE\" > comp_tok.txt; cat >/dev/null",
+        );
+        let endpoint = format!("unix://{comp_listen}");
+        let mut p_spec = spec(plug_dir.path(), plug_exe);
+        p_spec.extra_env = vec![("STEVE_PLUGIN_COMPANION_ENDPOINT".into(), endpoint.clone())];
+        p_spec.secrets = Arc::new(|| {
+            Ok(PreparedSecrets {
+                config_json: Zeroizing::new(br#"{"mode":"bridge"}"#.to_vec()),
+                token: Zeroizing::new(b"hub-token-abc".to_vec()),
+                companion_token: Some(Zeroizing::new(b"companion-auth-token-99".to_vec())),
+            })
+        });
+        r.ensure(p_spec);
+        until("plugin read all three secret pipes", || {
+            std::fs::read_to_string(plug_dir.path().join("data/comp_tok.txt"))
+                .is_ok_and(|s| s == "companion-auth-token-99")
+                && std::fs::read_to_string(plug_dir.path().join("data/tok.txt"))
+                    .is_ok_and(|s| s == "hub-token-abc")
+                && std::fs::read_to_string(plug_dir.path().join("data/cfg.json"))
+                    .is_ok_and(|s| s == r#"{"mode":"bridge"}"#)
+        })
+        .await;
+        let p_env = std::fs::read_to_string(plug_dir.path().join("data/env.txt")).unwrap();
+        assert!(
+            p_env
+                .lines()
+                .any(|l| l == format!("STEVE_PLUGIN_COMPANION_ENDPOINT={endpoint}"))
+        );
+        assert!(
+            p_env.lines().any(
+                |l| l == format!("STEVE_PLUGIN_COMPANION_TOKEN_FILE={COMPANION_TOKEN_FD_PATH}")
+            )
+        );
+        assert!(!p_env.contains("companion-auth-token-99"));
+        assert!(!p_env.contains("hub-token-abc"));
+        r.stop_all().await;
+    }
+
+    #[test]
+    fn http_2xx_response_parser_checks_status_line_strictly() {
+        assert!(is_http_2xx_response(b"HTTP/1.1 200 OK\r\n"));
+        assert!(is_http_2xx_response(b"HTTP/1.0 204 No Content\r\n"));
+        assert!(!is_http_2xx_response(b"HTTP/1.1 500 Internal\r\n"));
+        assert!(!is_http_2xx_response(b"HTTP/1.1 404 Not Found\r\n"));
+        assert!(!is_http_2xx_response(b"HTTP/1.1 2"));
+        assert!(!is_http_2xx_response(b"not-http"));
+    }
+
+    #[tokio::test]
     async fn a_plugin_that_exits_is_started_again_and_its_output_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let exe = script(
@@ -647,11 +972,11 @@ mod tests {
     fn a_log_that_has_grown_is_started_again_under_whoever_writes_it() {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
-        let mut writer = log_file(dir.path()).unwrap();
+        let mut writer = log_file(dir.path(), Role::Plugin).unwrap();
         writer
             .write_all(&vec![b'x'; MAX_LOG_BYTES as usize + 1])
             .unwrap();
-        log_file(dir.path()).unwrap();
+        log_file(dir.path(), Role::Plugin).unwrap();
         writer.write_all(b"next\n").unwrap();
         assert_eq!(
             std::fs::read(dir.path().join("plugin.log")).unwrap(),

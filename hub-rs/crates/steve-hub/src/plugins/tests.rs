@@ -318,12 +318,16 @@ async fn a_library_is_added_installed_from_upgraded_rolled_back_and_removed() {
     // a library with something installed stays; uninstalling frees it
     let e = p.remove_store(&caller, "library").await.unwrap_err();
     assert!(matches!(e, Refused::Rule(409, _)), "{e:?}");
-    p.uninstall(&caller, "library", "echo").await.unwrap();
+    p.uninstall(&caller, "library", "echo", false)
+        .await
+        .unwrap();
     assert!(!root.exists());
     let lock_after: InstalledLock = read_json(&p.lock_file()).unwrap();
     assert!(lock_after.plugins.is_empty());
     assert!(matches!(
-        p.uninstall(&caller, "library", "echo").await.unwrap_err(),
+        p.uninstall(&caller, "library", "echo", false)
+            .await
+            .unwrap_err(),
         Refused::NotFound(_)
     ));
     p.remove_store(&caller, "library").await.unwrap();
@@ -1369,6 +1373,830 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
             .is_err(),
         "drop_instance must destroy vault secret item"
     );
+
+    p.stop_all().await;
+}
+
+#[cfg(unix)]
+fn contains_bytes_under(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    let mut hits = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return hits;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            hits.extend(contains_bytes_under(&path, needle));
+        } else if let Ok(data) = std::fs::read(&path)
+            && data.windows(needle.len()).any(|w| w == needle)
+        {
+            hits.push(path);
+        }
+    }
+    hits
+}
+
+/// Builds a v2 directory library with a provider plugin bundling a companion daemon.
+#[cfg(unix)]
+fn companion_library(
+    root: &Path,
+    name: &str,
+    plugin_id: &str,
+    scope: &str,
+    health: Value,
+    companion_config: Value,
+    versions: &[(&str, &[u8], &[u8])],
+) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(dir.join("dist")).unwrap();
+    let mut ver_entries = Vec::new();
+    for (ver, plugin_script, companion_script) in versions {
+        let archive = format!("dist/{plugin_id}-{ver}.tar.gz");
+        let sha = install::tests::archive(
+            &dir.join(&archive),
+            &[
+                ("bin/plugin", 0o755, plugin_script),
+                ("bin/gateway", 0o755, companion_script),
+                ("VERSION", 0o644, ver.as_bytes()),
+            ],
+        );
+        let size_bytes = std::fs::metadata(dir.join(&archive)).unwrap().len();
+        let mut artifacts = serde_json::Map::new();
+        artifacts.insert(
+            env!("STEVE_BUILD_TARGET").into(),
+            json!({"url": archive, "sha256": sha, "size_bytes": size_bytes}),
+        );
+        ver_entries.push(json!({
+            "version": ver,
+            "released_at": 1796140800000u64,
+            "protocol": index::PROVIDER_PROTOCOL,
+            "entry": "bin/plugin",
+            "config": [
+                {"key": "mode", "label": "Mode"}
+            ],
+            "companion": {
+                "id": "gateway",
+                "entry": "bin/gateway",
+                "args": ["--mode", "unix"],
+                "scope": scope,
+                "health": health,
+                "config": companion_config,
+            },
+            "artifacts": artifacts,
+        }));
+    }
+    let index = json!({
+        "store": index::STORE_FORMAT,
+        "name": "Companion Test Library",
+        "plugins": [{
+            "id": plugin_id,
+            "kind": index::KIND_PROVIDER,
+            "platform": "example",
+            "identities": ["self"],
+            "name": "Bridge",
+            "summary": "Provider with bundled companion daemon",
+            "latest": versions[0].0,
+            "versions": ver_entries,
+        }]
+    });
+    std::fs::write(
+        dir.join(index::INDEX_FILE),
+        serde_json::to_vec(&index).unwrap(),
+    )
+    .unwrap();
+    dir
+}
+
+#[cfg(unix)]
+fn marker_probe_runner(plugin_ready_file: Option<PathBuf>) -> Runner {
+    Runner::with_probe(Arc::new(move |probe| {
+        let probe = probe.clone();
+        let plugin_ready = plugin_ready_file.clone();
+        Box::pin(async move {
+            match probe {
+                run::ReadinessProbe::UnixSocket(sock) => sock.with_extension("ready").exists(),
+                run::ReadinessProbe::TcpPort(_) => {
+                    plugin_ready.as_ref().is_some_and(|p| p.exists())
+                }
+                run::ReadinessProbe::Http { .. } => true,
+            }
+        })
+    }))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_companion_lifecycle_secrets_upgrade_auto_rollback_and_uninstall() {
+    let home = tempfile::tempdir().unwrap();
+    let capture = tempfile::tempdir().unwrap();
+    let steve_home = home.path().join("steve");
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = who();
+    vault.init(&caller.ws, &caller.me).unwrap();
+
+    let comp_cfg_cap = capture.path().join("comp_cfg.json");
+    let comp_tok_cap = capture.path().join("comp_tok.txt");
+    let comp_args_cap = capture.path().join("comp_args.txt");
+    let comp_ver_cap = capture.path().join("comp_ver.txt");
+    let plug_ep_cap = capture.path().join("plug_ep.txt");
+    let plug_ctok_cap = capture.path().join("plug_ctok.txt");
+    let plug_ver_cap = capture.path().join("plug_ver.txt");
+    let plug_ready = capture.path().join("plug.ready");
+
+    let mk_comp = |ver: &str| {
+        format!(
+            r#"#!/bin/sh
+READY="${{STEVE_COMPANION_LISTEN%.sock}}.ready"
+trap 'rm -f "$READY"' EXIT TERM INT
+printf '%s|%s' "$1" "$2" > "{args}"
+cat "$STEVE_COMPANION_CONFIG" > "{cfg}"
+cat "$STEVE_COMPANION_TOKEN_FILE" > "{tok}"
+printf '%s' "{ver}" > "{vcap}"
+[ -f state.db ] || printf 'persisted-v1' > state.db
+printf '%s' "{ver}" > "$READY"
+cat >/dev/null
+"#,
+            args = comp_args_cap.display(),
+            cfg = comp_cfg_cap.display(),
+            tok = comp_tok_cap.display(),
+            vcap = comp_ver_cap.display(),
+            ver = ver,
+        )
+    };
+    let mk_plug = |ver: &str| {
+        format!(
+            r#"#!/bin/sh
+READY="{ready}"
+trap 'rm -f "$READY"' EXIT TERM INT
+printf '%s' "$STEVE_PLUGIN_COMPANION_ENDPOINT" > "{ep}"
+cat "$STEVE_PLUGIN_COMPANION_TOKEN_FILE" > "{ctok}"
+cat "$STEVE_PLUGIN_CONFIG" >/dev/null
+cat "$STEVE_PLUGIN_TOKEN_FILE" >/dev/null
+printf '%s' "{ver}" > "{vcap}"
+printf '%s' "{ver}" > "$READY"
+cat >/dev/null
+"#,
+            ready = plug_ready.display(),
+            ep = plug_ep_cap.display(),
+            ctok = plug_ctok_cap.display(),
+            vcap = plug_ver_cap.display(),
+            ver = ver,
+        )
+    };
+
+    let c_v1 = mk_comp("0.1.0");
+    let p_v1 = mk_plug("0.1.0");
+    let health = json!({"kind": "unix_socket", "socket": "gateway.sock"});
+    let c_cfg_schema = json!([
+        {"key": "region", "label": "Region"},
+        {"key": "api_secret", "label": "API Secret", "secret": true}
+    ]);
+    let lib = companion_library(
+        home.path(),
+        "complib",
+        "bridge",
+        "shared",
+        health.clone(),
+        c_cfg_schema.clone(),
+        &[("0.1.0", p_v1.as_bytes(), c_v1.as_bytes())],
+    );
+
+    let p = Plugins::new_with_runner(
+        &steve_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+        marker_probe_runner(Some(plug_ready.clone())),
+    )
+    .unwrap();
+    p.add_store(&caller, lib.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    p.install(&caller, "complib", "bridge", None).await.unwrap();
+
+    // Before configure_companion: listed as unconfigured
+    let before = p.list(&caller, true).unwrap();
+    let comp_view = &before["stores"][0]["plugins"][0]["installed"]["companion"];
+    assert_eq!(comp_view["id"], "gateway");
+    assert_eq!(comp_view["scope"], "shared");
+    assert_eq!(comp_view["configured"], false);
+
+    // Configure & start shared companion
+    let secret_val = "comp-secret-value-777";
+    let res = p
+        .configure_companion(
+            &caller,
+            "complib",
+            "bridge",
+            BTreeMap::from([
+                ("region".into(), "cn-east".into()),
+                ("api_secret".into(), secret_val.into()),
+            ]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["id"], "gateway");
+    assert_eq!(res["scope"], "shared");
+    assert_eq!(res["configured"], true);
+    assert_eq!(res["status"]["state"], "running");
+    let endpoint = res["endpoint"].as_str().unwrap().to_owned();
+    assert!(endpoint.starts_with("unix://"), "{endpoint}");
+
+    // Verify companion received args, config pipe, token pipe, and wrote persistent data
+    assert_eq!(
+        std::fs::read_to_string(&comp_args_cap).unwrap(),
+        "--mode|unix"
+    );
+    let seen_comp_cfg: Value =
+        serde_json::from_slice(&std::fs::read(&comp_cfg_cap).unwrap()).unwrap();
+    assert_eq!(
+        seen_comp_cfg,
+        json!({"region": "cn-east", "api_secret": secret_val})
+    );
+    let comp_token = std::fs::read_to_string(&comp_tok_cap).unwrap();
+    assert_eq!(comp_token.len(), 64);
+    assert_eq!(std::fs::read_to_string(&comp_ver_cap).unwrap(), "0.1.0");
+
+    let daemon_dir = p.daemon_dir("complib", "bridge");
+    let state_db = daemon_dir.join("data/state.db");
+    assert_eq!(std::fs::read_to_string(&state_db).unwrap(), "persisted-v1");
+
+    // Zero plaintext companion secrets or internal bearer token under daemons/
+    let daemons_root = steve_home.join("plugins/daemons");
+    assert!(
+        contains_bytes_under(&daemons_root, secret_val.as_bytes()).is_empty(),
+        "companion api_secret leaked under daemons/"
+    );
+    assert!(
+        contains_bytes_under(&daemons_root, comp_token.as_bytes()).is_empty(),
+        "companion internal bearer token leaked under daemons/"
+    );
+
+    // Owner sees endpoint; non-owner does not
+    let owner_list = p.list(&caller, true).unwrap();
+    assert_eq!(
+        owner_list["stores"][0]["plugins"][0]["installed"]["companion"]["endpoint"],
+        endpoint
+    );
+    let member_list = p.list(&caller, false).unwrap();
+    assert!(
+        member_list["stores"][0]["plugins"][0]["installed"]["companion"]
+            .get("endpoint")
+            .is_none()
+    );
+
+    // Start a dependent plugin instance and verify it receives endpoint + matching /dev/fd/5 token
+    let inst_secret_item = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:bridge",
+            None,
+            vec![(
+                VAULT_HUB_TOKEN_KEY.to_string(),
+                Zeroizing::new("hub-tok-1".to_string()),
+            )],
+        )
+        .unwrap();
+    let inst = Instance {
+        id: "inst_bridge_1".into(),
+        store: "complib".into(),
+        plugin: "bridge".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 1,
+        config: BTreeMap::from([("mode".into(), "direct".into())]),
+        secret_item: Some(inst_secret_item),
+        connection: Some("conn_bridge_1".into()),
+        created: now(),
+    };
+    write_json(&p.instance_dir(&inst.id).join("instance.json"), &inst).unwrap();
+    p.0.runner.ensure(p.spec(&inst));
+    p.0.runner
+        .ready(&inst.id, inst.port, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&plug_ep_cap).unwrap(), endpoint);
+    assert_eq!(std::fs::read_to_string(&plug_ctok_cap).unwrap(), comp_token);
+    assert_eq!(std::fs::read_to_string(&plug_ver_cap).unwrap(), "0.1.0");
+    // running_pids includes BOTH companion and plugin under "bridge"
+    let bridge_pids: Vec<u32> = p
+        .running_pids()
+        .into_iter()
+        .filter(|(k, _)| k == "bridge")
+        .map(|(_, pid)| pid)
+        .collect();
+    assert_eq!(bridge_pids.len(), 2, "expected companion + plugin PIDs");
+
+    // Bad-companion upgrade (0.1.0 -> 0.2.0): companion exits 2 -> auto-rollback to 0.1.0,
+    // preserving persistent companion data/state.db!
+    let bad_comp = b"#!/bin/sh\necho gateway broken >&2\nexit 2\n";
+    let p_v2 = mk_plug("0.2.0");
+    companion_library(
+        home.path(),
+        "complib",
+        "bridge",
+        "shared",
+        health.clone(),
+        c_cfg_schema.clone(),
+        &[
+            ("0.2.0", p_v2.as_bytes(), bad_comp),
+            ("0.1.0", p_v1.as_bytes(), c_v1.as_bytes()),
+        ],
+    );
+    p.refresh(&caller, "complib").await.unwrap();
+    let _ = std::fs::remove_file(daemon_dir.join("gateway.ready"));
+    let err = p
+        .install(&caller, "complib", "bridge", None)
+        .await
+        .unwrap_err();
+    match err {
+        Refused::Rule(502, msg) => assert!(msg.contains("gateway broken"), "{msg}"),
+        other => panic!("expected 502 auto-rollback, got {other:?}"),
+    }
+    let cur_after_rb = p.installed("complib", "bridge").unwrap();
+    assert_eq!(cur_after_rb.current.version.version, "0.1.0");
+    assert!(cur_after_rb.previous.is_none());
+    assert!(!p.plugin_dir("complib", "bridge").join("0.2.0").exists());
+    assert_eq!(std::fs::read_to_string(&state_db).unwrap(), "persisted-v1");
+    assert!(matches!(
+        p.status(&companion::shared_runner_id("complib", "bridge")),
+        Status::Running { .. }
+    ));
+    p.0.runner
+        .ready(&inst.id, inst.port, Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    // Good upgrade (0.1.0 -> 0.3.0) + manual rollback (0.3.0 -> 0.1.0)
+    let c_v3 = mk_comp("0.3.0");
+    let p_v3 = mk_plug("0.3.0");
+    companion_library(
+        home.path(),
+        "complib",
+        "bridge",
+        "shared",
+        health,
+        c_cfg_schema,
+        &[
+            ("0.3.0", p_v3.as_bytes(), c_v3.as_bytes()),
+            ("0.1.0", p_v1.as_bytes(), c_v1.as_bytes()),
+        ],
+    );
+    p.refresh(&caller, "complib").await.unwrap();
+    let _ = std::fs::remove_file(daemon_dir.join("gateway.ready"));
+    let _ = std::fs::remove_file(&plug_ready);
+    let up = p.install(&caller, "complib", "bridge", None).await.unwrap();
+    assert_eq!(up.current.version.version, "0.3.0");
+    assert_eq!(std::fs::read_to_string(&comp_ver_cap).unwrap(), "0.3.0");
+    assert_eq!(std::fs::read_to_string(&plug_ver_cap).unwrap(), "0.3.0");
+    assert_eq!(std::fs::read_to_string(&state_db).unwrap(), "persisted-v1");
+
+    let _ = std::fs::remove_file(daemon_dir.join("gateway.ready"));
+    let _ = std::fs::remove_file(&plug_ready);
+    let rb = p
+        .rollback(&caller, "complib", "bridge", None)
+        .await
+        .unwrap();
+    assert_eq!(rb.current.version.version, "0.1.0");
+    assert_eq!(std::fs::read_to_string(&comp_ver_cap).unwrap(), "0.1.0");
+    p.0.runner
+        .ready(&inst.id, inst.port, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&plug_ver_cap).unwrap(), "0.1.0");
+    assert_eq!(std::fs::read_to_string(&state_db).unwrap(), "persisted-v1");
+
+    // Uninstall with purge_data=false stops companion, destroys its Vault item, preserves data/
+    let comp_vault_item = p
+        .shared_companion_state("complib", "bridge")
+        .unwrap()
+        .secret_item
+        .unwrap();
+    p.drop_instance(&inst.id).await;
+    p.uninstall(&caller, "complib", "bridge", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        p.status(&companion::shared_runner_id("complib", "bridge")),
+        Status::Stopped
+    );
+    assert!(
+        vault
+            .with_credential(&caller.ws, &comp_vault_item, "test", "verify", |_| ())
+            .is_err(),
+        "uninstall must destroy companion Vault secret item"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&state_db).unwrap(),
+        "persisted-v1",
+        "uninstall with purge_data=false must preserve companion data/"
+    );
+
+    // Re-install, reconfigure, then uninstall with purge_data=true removes daemons/ dir
+    p.install(&caller, "complib", "bridge", Some("0.1.0"))
+        .await
+        .unwrap();
+    p.configure_companion(
+        &caller,
+        "complib",
+        "bridge",
+        BTreeMap::from([
+            ("region".into(), "cn-east".into()),
+            ("api_secret".into(), secret_val.into()),
+        ]),
+    )
+    .await
+    .unwrap();
+    p.uninstall(&caller, "complib", "bridge", true)
+        .await
+        .unwrap();
+    assert!(
+        !daemon_dir.exists(),
+        "uninstall with purge_data=true must remove companion daemon directory"
+    );
+
+    // Verify typed companion & upgrade audit entries
+    let entries = audit_entries(&store, &caller.ws);
+    assert!(entries.iter().any(|e| e.action == "plugin.companion.start"));
+    assert!(
+        entries.iter().any(|e| {
+            e.action == "plugin.companion.stop" && e.detail["reason"] == "uninstalled"
+        })
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| { e.action == "plugin.upgrade" && e.detail["auto_rollback"] == true })
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| { e.action == "plugin.uninstall" && e.detail["purged_data"] == false })
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| { e.action == "plugin.uninstall" && e.detail["purged_data"] == true })
+    );
+
+    p.stop_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn per_instance_companion_http_contract_and_atomic_disconnect_cleanup() {
+    let home = tempfile::tempdir().unwrap();
+    let steve_home = home.path().join("steve");
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = who();
+    vault.init(&caller.ws, &caller.me).unwrap();
+
+    let lib = companion_library(
+        home.path(),
+        "isolib",
+        "iso",
+        "per_instance",
+        json!({"kind": "http", "path": "/healthz"}),
+        json!([{"key": "upstream_secret", "label": "Upstream Secret", "secret": true}]),
+        &[(
+            "0.1.0",
+            b"#!/bin/sh\ncat >/dev/null\n",
+            b"#!/bin/sh\ncat >/dev/null\n",
+        )],
+    );
+
+    let p = Plugins::new_with_runner(
+        &steve_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+        marker_probe_runner(None),
+    )
+    .unwrap();
+    p.add_store(&caller, lib.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    p.install(&caller, "isolib", "iso", None).await.unwrap();
+
+    // Shared companion endpoint rejects per_instance companions cleanly
+    let err = p
+        .configure_companion(&caller, "isolib", "iso", BTreeMap::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Refused::Rule(400, _)), "{err:?}");
+
+    // Provision an instance + per-instance companion
+    let done = p.installed("isolib", "iso").unwrap();
+    let comp = done.current.version.companion.as_ref().unwrap();
+    let inst_item = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:iso",
+            None,
+            vec![(
+                VAULT_HUB_TOKEN_KEY.to_string(),
+                Zeroizing::new("iso-hub-tok".to_string()),
+            )],
+        )
+        .unwrap();
+    let inst = Instance {
+        id: "inst_iso_1".into(),
+        store: "isolib".into(),
+        plugin: "iso".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 1,
+        config: BTreeMap::new(),
+        secret_item: Some(inst_item.clone()),
+        connection: Some("conn_iso_1".into()),
+        created: now(),
+    };
+    write_json(&p.instance_dir(&inst.id).join("instance.json"), &inst).unwrap();
+    let cdir = p.instance_companion_dir(&inst.id);
+    let (cstate, _) = p
+        .provision_companion_state(
+            &caller,
+            "isolib",
+            "iso",
+            comp,
+            &cdir,
+            companion::instance_runner_id(&inst.id),
+            BTreeMap::from([("upstream_secret".into(), "iso-upstream-999".into())]),
+        )
+        .await
+        .unwrap();
+    let comp_item = cstate.secret_item.clone().unwrap();
+
+    // Verify HTTP health probe + endpoint + companion_token injection into plugin secrets
+    assert!(companion::endpoint(&cstate).starts_with("http://127.0.0.1:"));
+    let probe = companion::readiness_probe(&cstate, &comp.health).unwrap();
+    assert!(matches!(
+        probe,
+        run::ReadinessProbe::Http { ref path, .. } if path == "/healthz"
+    ));
+    let prepared = p.prepare_secrets(&inst).unwrap();
+    let injected_tok = prepared.companion_token.expect("companion token injected");
+    assert_eq!(injected_tok.len(), 64);
+
+    // usage_hook().on_disconnect destroys BOTH instance & per-instance companion Vault items atomically
+    let hook = p.usage_hook();
+    store
+        .write(|tx| hook.on_disconnect(tx, &caller.ws, "conn_iso_1"))
+        .unwrap();
+    assert!(
+        vault
+            .with_credential(&caller.ws, &inst_item, "test", "verify", |_| ())
+            .is_err()
+    );
+    assert!(
+        vault
+            .with_credential(&caller.ws, &comp_item, "test", "verify", |_| ())
+            .is_err()
+    );
+
+    // drop_instance cleans up both processes, Vault items, and instances/<id>/companion/
+    let orphan_inst_item = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:iso",
+            None,
+            vec![(
+                VAULT_HUB_TOKEN_KEY.to_string(),
+                Zeroizing::new("orphan-hub-tok".to_string()),
+            )],
+        )
+        .unwrap();
+    let orphan = Instance {
+        id: "inst_iso_orphan".into(),
+        store: "isolib".into(),
+        plugin: "iso".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 2,
+        config: BTreeMap::new(),
+        secret_item: Some(orphan_inst_item.clone()),
+        connection: None,
+        created: 0,
+    };
+    write_json(&p.instance_dir(&orphan.id).join("instance.json"), &orphan).unwrap();
+    let ocdir = p.instance_companion_dir(&orphan.id);
+    let (ocstate, _) = p
+        .provision_companion_state(
+            &caller,
+            "isolib",
+            "iso",
+            comp,
+            &ocdir,
+            companion::instance_runner_id(&orphan.id),
+            BTreeMap::from([("upstream_secret".into(), "orphan-secret".into())]),
+        )
+        .await
+        .unwrap();
+    let orphan_comp_item = ocstate.secret_item.unwrap();
+    p.drop_instance(&orphan.id).await;
+    assert!(!p.instance_dir(&orphan.id).exists());
+    assert!(
+        vault
+            .with_credential(&caller.ws, &orphan_inst_item, "test", "verify", |_| ())
+            .is_err()
+    );
+    assert!(
+        vault
+            .with_credential(&caller.ws, &orphan_comp_item, "test", "verify", |_| ())
+            .is_err()
+    );
+    p.stop_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn companion_http_api_routes_enforce_owner_and_purge_data() {
+    use axum::body::Body as AxumBody;
+    use axum::http::{Request, StatusCode};
+    use steve_modules::accounts::connections::{Connections, ConnectionsConfig};
+    use tower::ServiceExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let store = test_store(home.path());
+    let modules = test_modules(store.clone());
+    let vault = test_vault(home.path(), &store);
+    vault.init("default", "usr_owner").unwrap();
+
+    let comp_script = br#"#!/bin/sh
+READY="${STEVE_COMPANION_LISTEN%.sock}.ready"
+trap 'rm -f "$READY"' EXIT TERM INT
+cat "$STEVE_COMPANION_CONFIG" >/dev/null
+cat "$STEVE_COMPANION_TOKEN_FILE" >/dev/null
+touch "$READY"
+cat >/dev/null
+"#;
+    let lib = companion_library(
+        home.path(),
+        "apilib",
+        "bridge",
+        "shared",
+        json!({"kind": "unix_socket", "socket": "gateway.sock"}),
+        json!([{"key": "api_key", "label": "API Key", "secret": true}]),
+        &[("0.1.0", b"#!/bin/sh\ncat >/dev/null\n", comp_script)],
+    );
+    let plain_lib = library(home.path(), "0.1.0");
+
+    let conns = Connections::builder(
+        modules.clone(),
+        vault.clone(),
+        ConnectionsConfig::new(Vec::new(), true, |_| None),
+    )
+    .build();
+    let p = Plugins::new_with_runner(
+        &home.path().join("steve"),
+        Some("off".into()),
+        store.clone(),
+        vault,
+        marker_probe_runner(None),
+    )
+    .unwrap();
+    let daemon_dir = p.daemon_dir("apilib", "bridge");
+    let app = api::routes(p.clone(), conns).with_state(modules);
+
+    async fn send(
+        app: axum::Router,
+        method: &str,
+        uri: &str,
+        role: &str,
+        body: Option<Value>,
+    ) -> StatusCode {
+        let mut req = Request::builder().method(method).uri(uri);
+        let bytes = match body {
+            Some(v) => {
+                req = req.header("content-type", "application/json");
+                serde_json::to_vec(&v).unwrap()
+            }
+            None => Vec::new(),
+        };
+        let mut req = req.body(AxumBody::from(bytes)).unwrap();
+        let mut user = serde_json::Map::new();
+        user.insert("id".into(), json!("usr_owner"));
+        user.insert("role".into(), json!(role));
+        req.extensions_mut().insert(crate::api::Ctx {
+            user,
+            me: "usr_owner".into(),
+            ws: "default".into(),
+            client: None,
+        });
+        req.extensions_mut().insert(Caller {
+            ws: "default".into(),
+            me: "usr_owner".into(),
+        });
+        app.oneshot(req).await.unwrap().status()
+    }
+
+    assert_eq!(
+        send(
+            app.clone(),
+            "POST",
+            "/plugins/stores",
+            "owner",
+            Some(json!({"address": lib}))
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            app.clone(),
+            "POST",
+            "/plugins/stores",
+            "owner",
+            Some(json!({"address": plain_lib}))
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            app.clone(),
+            "POST",
+            "/plugins/installed/apilib/bridge",
+            "owner",
+            None
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            app.clone(),
+            "POST",
+            "/plugins/installed/library/echo",
+            "owner",
+            None
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    // Non-owner refused on PUT /companion
+    assert_eq!(
+        send(
+            app.clone(),
+            "PUT",
+            "/plugins/installed/apilib/bridge/companion",
+            "member",
+            Some(json!({"config": {"api_key": "k1"}}))
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    // Plugin without companion returns 400
+    assert_eq!(
+        send(
+            app.clone(),
+            "PUT",
+            "/plugins/installed/library/echo/companion",
+            "owner",
+            Some(json!({"config": {}}))
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+    // Owner configures shared companion -> 200
+    assert_eq!(
+        send(
+            app.clone(),
+            "PUT",
+            "/plugins/installed/apilib/bridge/companion",
+            "owner",
+            Some(json!({"config": {"api_key": "k1"}}))
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert!(daemon_dir.exists());
+
+    // DELETE with ?purge_data=true deletes daemon_dir and records purged_data: true
+    assert_eq!(
+        send(
+            app.clone(),
+            "DELETE",
+            "/plugins/installed/apilib/bridge?purge_data=true",
+            "owner",
+            None
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert!(!daemon_dir.exists());
+    let entries = audit_entries(&store, "default");
+    assert!(entries.iter().any(|e| {
+        e.action == "plugin.uninstall"
+            && e.detail["plugin"] == "bridge"
+            && e.detail["purged_data"] == true
+    }));
 
     p.stop_all().await;
 }
