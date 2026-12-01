@@ -3,7 +3,7 @@
 // 409 conflict reconciliation, 500 failure, 8s timeout read-back, malformed response,
 // offline snapshot, 403 revocation, dirty route guard, 320px/200% zoom, and unavailable Hub reload.
 import assert from "node:assert/strict"
-import { createServer as createHttp } from "node:http"
+import { createTestHttpServer } from "./fixtures/http-server.ts"
 import { mkdir, writeFile } from "node:fs/promises"
 import { createWebProxy } from "./fixtures/hub-proxy.mjs"
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
@@ -21,7 +21,7 @@ const hubInfo = () => ({
   addresses: [{ url: base, page: base, kind: "loopback" }],
 })
 const streams = new Set()
-const hub = createHttp(async (req, res) => {
+const hub = createTestHttpServer(async (req, res) => {
   const u = new URL(req.url, "http://127.0.0.1"), p = u.pathname
   const json = (v, status = 200) => { res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" }); res.end(JSON.stringify(v)) }
   let raw = ""; for await (const chunk of req) raw += chunk

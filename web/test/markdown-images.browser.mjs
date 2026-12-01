@@ -2,8 +2,8 @@
  * (steve.hub), ?ws= precedence over active workspace cookie, package relative images, 404/401/network
  * retry recovery, local-path & unsafe-protocol blocking, and same-origin rendering. */
 import assert from "node:assert/strict"
-import { createServer as createHttp } from "node:http"
 import { mkdir, writeFile } from "node:fs/promises"
+import { createTestHttpServer, drainRequest } from "./fixtures/http-server.ts"
 import { createWebProxy } from "./fixtures/hub-proxy.mjs"
 
 const output = process.env.STEVE_TEST_SHOTS
@@ -25,7 +25,7 @@ const wsDefault = { id: "default", name: "默认", description: "", item_prefix:
 const wsOther = { id: "image-other", name: "其他", description: "", item_prefix: "OT", sort: 1, created: 0 }
 let hubBase = ""
 
-const hub = createHttp(async (req, res) => {
+const hub = createTestHttpServer(async (req, res) => {
   const u = new URL(req.url, "http://127.0.0.1"), p = u.pathname
   const origin = req.headers.origin
   const cors = origin === client ? {
@@ -86,6 +86,7 @@ const hub = createHttp(async (req, res) => {
     }
     const sw = /^\/api\/workspaces\/([^/]+)\/switch$/.exec(p)
     if (sw && req.method === "POST") {
+      await drainRequest(req)
       res.writeHead(200, { "content-type": "application/json", "set-cookie": `steve_ws=${sw[1]}; HttpOnly; SameSite=Lax; Path=/`, ...cors })
       return res.end('{"ok":true}')
     }

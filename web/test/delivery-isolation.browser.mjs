@@ -5,7 +5,7 @@
 import assert from "node:assert/strict"
 import { randomBytes, randomUUID } from "node:crypto"
 import { mkdir, writeFile } from "node:fs/promises"
-import { createServer as createHttp } from "node:http"
+import { createTestHttpServer } from "./fixtures/http-server.ts"
 import { crc32 } from "node:zlib"
 import { createWebProxy } from "./fixtures/hub-proxy.mjs"
 
@@ -14,7 +14,7 @@ if (output) await mkdir(output, { recursive: true })
 
 /* "the internet": any hit is a leak */
 const leaks = []
-const outside = createHttp((req, res) => { leaks.push(`${req.method} ${req.url}`); res.writeHead(200, { "access-control-allow-origin": "*", "content-type": "image/png" }); res.end() })
+const outside = createTestHttpServer((req, res) => { leaks.push(`${req.method} ${req.url}`); res.writeHead(200, { "access-control-allow-origin": "*", "content-type": "image/png" }); res.end() })
 await new Promise((r) => outside.listen(0, "127.0.0.1", r))
 const away = `http://127.0.0.1:${outside.address().port}`
 
@@ -76,7 +76,7 @@ const deliveryMeta = (d, token = null) => {
   }
 }
 
-const hub = createHttp(async (req, res) => {
+const hub = createTestHttpServer(async (req, res) => {
   const u = new URL(req.url, "http://127.0.0.1"), p = u.pathname
   const json = (v, status = 200) => { res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" }); res.end(JSON.stringify(v)) }
   const authed = (req.headers.cookie || "").includes("steve_session_fixture=1")
