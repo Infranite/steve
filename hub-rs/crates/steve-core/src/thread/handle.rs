@@ -7,10 +7,13 @@ use super::offer::{
     OfferAction, OfferActionSource, OfferBatchItem, OfferOverride, ThreadItem, confirms,
 };
 use super::research::SYSTEM;
-use super::{AT, Conv, SayTo, Steps, Stop, lock, route_step};
+use super::{
+    AT, Conv, SayTo, Steps, Stop, lock, record_route_metric, record_route_ref_rejected,
+    record_route_split_tasks, route_step, stamp_route_step,
+};
 use crate::Core;
 use crate::error::{CoreError, Result};
-use crate::gateway::{ActiveOfferContext, Offer, OfferReply, Route, Said};
+use crate::gateway::{ActiveOfferContext, Offer, OfferReply, Route, RouteRelation, Said};
 use crate::repo::FileRef;
 use crate::util::{js_head, now};
 use regex::Regex;
@@ -18,6 +21,7 @@ use serde_json::{Map, Value, json};
 use std::sync::{LazyLock, Mutex};
 use steve_modules::contacts::item_people::Mention;
 use steve_store::{CommitOutcome, CommitReplyInput, ReceiptDispatch, ThreadTask, thread};
+use steve_types::{ItemRelationKind, ThreadRef, ThreadRouteDelivery, ThreadRouteRefSource};
 
 /// “别建事项，直接在这告诉我”: a spoken correction back into the conversation.
 pub(super) static TO_INLINE: LazyLock<Regex> = LazyLock::new(|| {
@@ -25,16 +29,81 @@ pub(super) static TO_INLINE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
-/// Asking how an item is going, not telling it something.
-pub(super) static PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"进展|进度|做完没|做完了吗|完成了吗|怎么样了|到哪了|到哪一步").expect("valid regex")
-});
-
 const REROUTE_WINDOW: i64 = 10 * 60 * 1000;
 
 /// Maximum retries when the thread router returns unusable (malformed/invalid) output.
 /// One retry recovers occasional bad JSON without hiding persistent failures or stalling turns.
 const ROUTE_UNUSABLE_OUTPUT_MAX_RETRIES: u32 = 1;
+
+fn structured_relations(
+    refs: &[ThreadRef],
+    skip: &[String],
+) -> Vec<(String, ItemRelationKind, String, String)> {
+    let mut out = Vec::new();
+    for r in refs {
+        let ThreadRef::Item {
+            id, relation, why, ..
+        } = r;
+        let id_str = id.as_str();
+        if skip.iter().any(|s| s == id_str) {
+            continue;
+        }
+        let kind = relation.unwrap_or(ItemRelationKind::Relates);
+        if !out
+            .iter()
+            .any(|(t, _, _, _): &(String, _, _, _)| t == id_str)
+        {
+            out.push((
+                id_str.to_owned(),
+                kind,
+                why.as_deref().unwrap_or_default().trim().to_owned(),
+                "structured".to_string(),
+            ));
+        }
+    }
+    out
+}
+
+fn merge_item_relations(
+    structured: &[(String, ItemRelationKind, String, String)],
+    model: &[RouteRelation],
+) -> Vec<(String, ItemRelationKind, String, String)> {
+    let mut out = structured.to_vec();
+    for m in model {
+        if !out.iter().any(|(t, _, _, _)| t == &m.item) {
+            out.push((
+                m.item.clone(),
+                m.kind,
+                m.why.clone(),
+                m.source.clone().unwrap_or_else(|| "model".to_string()),
+            ));
+        }
+    }
+    out
+}
+
+/// Extracts deduplicated, verified `Blocks` targets so new items start blocked before launch.
+pub(super) fn merge_blocking_deps(
+    ws: &str,
+    db: &crate::repo::Db,
+    base_deps: &[String],
+    extra_relations: &[(String, ItemRelationKind, String, String)],
+) -> Vec<String> {
+    let mut deps = base_deps.to_vec();
+    for (target, kind, _, _) in extra_relations {
+        if *kind == ItemRelationKind::Blocks
+            && !deps.iter().any(|d| d == target)
+            && db
+                .item(target)
+                .ok()
+                .flatten()
+                .is_some_and(|i| i.workspace_id == ws && i.kind == "task")
+        {
+            deps.push(target.clone());
+        }
+    }
+    deps
+}
 
 /// Localized text for one placement rejection reason in inline thread error replies.
 fn placement_rejection_text(reason: steve_types::PlacementRejection) -> String {
@@ -512,9 +581,15 @@ impl Core {
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
+        let refs: Vec<ThreadRef> = task
+            .refs_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
         let to = SayTo {
             item: task.to_item.clone(),
             reply_to: task.to_reply_to.clone(),
+            refs,
         };
 
         // 0. Forced inline revision (from suggest("here") or reroute(Inline)).
@@ -543,6 +618,7 @@ impl Core {
                 step_json: route_json,
                 ..Default::default()
             };
+            record_route_metric(ThreadRouteRefSource::None, ThreadRouteDelivery::Inline);
             return self
                 .execute_inline(task, lease, stop, conv, text, &files, info, t0)
                 .await;
@@ -550,6 +626,7 @@ impl Core {
 
         // 1. Fixed rule: `/汇报` in MAIN (0 model calls).
         if !guest && text.trim() == "/汇报" {
+            record_route_metric(ThreadRouteRefSource::None, ThreadRouteDelivery::Status);
             let i = Steps::begin(steps, "digest", json!({}));
             let mut d = Steps::end(steps, i, self.digest_text(ws), |_| json!({}))?;
             let notes = self
@@ -585,98 +662,7 @@ impl Core {
             return Ok(());
         }
 
-        let confirm_offer_msg = self.open_offer_for_confirm(ws, mid, to.reply_to.as_deref())?;
-        let active_offer_msg = self.active_open_offer(ws, mid, to.reply_to.as_deref())?;
-
-        // 2. Fixed rule: explicit SayTo (focus bar or quoting an item's message) in MAIN (0 model calls).
-        let skip_say_to_for_offer = to.item.is_none()
-            && to
-                .reply_to
-                .as_deref()
-                .is_some_and(|rid| active_offer_msg.as_ref().is_some_and(|m| m.id == rid));
-        let target = if skip_say_to_for_offer {
-            None
-        } else {
-            match (&to.item, &to.reply_to) {
-                (Some(i), _) => Some(i.clone()),
-                (None, Some(r)) => db.message(r)?.and_then(|m| m.item_id),
-                _ => None,
-            }
-        };
-        if let Some(id) = target.filter(|_| !guest)
-            && db
-                .item(&id)?
-                .is_some_and(|i| i.workspace_id == ws && !i.is_closed())
-        {
-            if PROGRESS.is_match(text) {
-                let status = self.status_text(&id)?;
-                let route = RouteInfo {
-                    kind: "status".into(),
-                    model_kind: "status".into(),
-                    guard: Some("fixed".into()),
-                    confidence: Some(1.0),
-                    ..Default::default()
-                };
-                let meta =
-                    json!({"origin": mid, "status": id, "steps": lock(steps).json(now() - t0)});
-                self.commit_simple(
-                    task,
-                    lease,
-                    false,
-                    "answered",
-                    Some(&status),
-                    None,
-                    meta,
-                    &route,
-                    None,
-                    Some(&id),
-                    ReceiptDispatch::NoDispatch,
-                    None,
-                    None,
-                )?;
-                return Ok(());
-            }
-            self.phase(ws, "supplement");
-            let i = Steps::begin(
-                steps,
-                "supplement",
-                json!({"item": id, "files": files.len()}),
-            );
-            if let Some(disp_id) = Steps::end(
-                steps,
-                i,
-                self.forward_open(&id, text, &files, mid),
-                |disp| json!({"sent": disp.is_some()}),
-            )? {
-                let route = RouteInfo {
-                    kind: "supplement".into(),
-                    model_kind: "supplement".into(),
-                    guard: Some("fixed".into()),
-                    confidence: Some(1.0),
-                    ..Default::default()
-                };
-                let meta = json!({"origin": mid, "steps": lock(steps).json(now() - t0)});
-                let ack = format!("已作为补充送到 {id}。");
-                self.commit_simple(
-                    task,
-                    lease,
-                    false,
-                    "handed_off",
-                    Some(&ack),
-                    Some(&id),
-                    meta,
-                    &route,
-                    None,
-                    Some(&id),
-                    ReceiptDispatch::Dispatched(&disp_id),
-                    None,
-                    None,
-                )?;
-                return Ok(());
-            }
-        }
-
-        // 3. Explicit `@Bot` mention (Rule 1) -> 0 router calls!
+        // 2. Explicit `@Bot` mention (Rule 1) -> 0 router calls! (Any attached `refs` become typed relations on the new item.)
         let named = if !guest || conv.items {
             self.named_bot(ws, text)?
         } else {
@@ -703,7 +689,13 @@ impl Core {
                 guard: Some("1"),
                 offers: vec![],
             };
-            let step = route_step(&r, Some(&d), 0);
+            let ref_source = if to.refs.is_empty() {
+                ThreadRouteRefSource::None
+            } else {
+                ThreadRouteRefSource::Structured
+            };
+            let mut step = route_step(&r, Some(&d), 0);
+            stamp_route_step(&mut step, ref_source, ThreadRouteDelivery::ItemSingle, 1);
             lock(steps).route = Some(step.clone());
             let info = RouteInfo {
                 kind: "item".into(),
@@ -714,6 +706,9 @@ impl Core {
                 step_json: Some(step),
                 ..Default::default()
             };
+            record_route_metric(ref_source, ThreadRouteDelivery::ItemSingle);
+            record_route_split_tasks(1);
+            let extra_rels = structured_relations(&to.refs, &[]);
             return self.execute_item(
                 task,
                 lease,
@@ -722,6 +717,7 @@ impl Core {
                 user,
                 &mentions,
                 &r,
+                &extra_rels,
                 Some(bot),
                 conv.start,
                 &info,
@@ -730,8 +726,85 @@ impl Core {
             );
         }
 
+        let confirm_offer_msg = self.open_offer_for_confirm(ws, mid, to.reply_to.as_deref())?;
+        let active_offer_msg = self.active_open_offer(ws, mid, to.reply_to.as_deref())?;
+
+        // 3. Deterministic structured delivery (`to.item`, bare `refs`, or open `to.reply_to`) in MAIN (0 router calls).
+        if !guest {
+            let skip_say_to_for_offer = to.item.is_none()
+                && to.refs.is_empty()
+                && to
+                    .reply_to
+                    .as_deref()
+                    .is_some_and(|rid| active_offer_msg.as_ref().is_some_and(|m| m.id == rid));
+            let quoted_open = if !skip_say_to_for_offer
+                && to.item.is_none()
+                && let Some(ref r_mid) = to.reply_to
+                && let Some(item_id) = db.message(r_mid)?.and_then(|m| m.item_id)
+                && db
+                    .item(&item_id)?
+                    .is_some_and(|i| i.workspace_id == ws && i.kind == "task" && !i.is_closed())
+            {
+                Some(item_id)
+            } else {
+                None
+            };
+            let bare_ref_targets: Vec<String> = to
+                .refs
+                .iter()
+                .filter_map(|r| match r {
+                    ThreadRef::Item {
+                        id, relation: None, ..
+                    } => Some(id.as_str().to_owned()),
+                    _ => None,
+                })
+                .collect();
+
+            let mut det_targets: Vec<String> = Vec::new();
+            if let Some(ref explicit_item) = to.item {
+                if db
+                    .item(explicit_item)?
+                    .is_some_and(|i| i.workspace_id == ws && i.kind == "task")
+                {
+                    det_targets.push(explicit_item.clone());
+                }
+            } else if let Some(q_item) = quoted_open {
+                det_targets.push(q_item);
+            }
+            for id in bare_ref_targets {
+                if !det_targets.contains(&id) {
+                    det_targets.push(id);
+                }
+            }
+            if !det_targets.is_empty() {
+                let extra_rels = structured_relations(&to.refs, &det_targets);
+                let mut info = RouteInfo {
+                    kind: "supplement".into(),
+                    model_kind: "supplement".into(),
+                    guard: Some("structured".into()),
+                    confidence: Some(1.0),
+                    ..Default::default()
+                };
+                return self.deliver_item_refs(
+                    task,
+                    lease,
+                    text,
+                    &files,
+                    user,
+                    &det_targets,
+                    &extra_rels,
+                    ThreadRouteRefSource::Structured,
+                    &mut info,
+                    steps,
+                    t0,
+                );
+            }
+        }
+
         // 4. Short confirmation of an open offer ("好，改吧") -> 0 router calls!
-        if confirms(text)
+        //    Skip when structured refs are attached so typed relations are never dropped.
+        if to.refs.is_empty()
+            && confirms(text)
             && let Some(offer_msg) = confirm_offer_msg.as_ref()
         {
             let open_offers = super::offer::open_offers_of(&offer_msg.meta);
@@ -784,6 +857,7 @@ impl Core {
                     confidence: Some(1.0),
                     ..Default::default()
                 };
+                record_route_metric(ThreadRouteRefSource::None, ThreadRouteDelivery::Ask);
                 self.commit_simple(
                     task,
                     lease,
@@ -831,6 +905,7 @@ impl Core {
                 )?;
                 return Ok(());
             }
+            record_route_metric(ThreadRouteRefSource::None, ThreadRouteDelivery::ItemSingle);
             let (outcome, dispatch) = match h.dispatch_ref_id.as_deref() {
                 Some(id) => ("handed_off", ReceiptDispatch::Dispatched(id)),
                 None => ("answered", ReceiptDispatch::NoDispatch),
@@ -878,46 +953,15 @@ impl Core {
             return Ok(());
         }
 
-        // 5. Explicit item phrase ("帮我建个事项：...") -> 0 router calls!
-        if (!guest || conv.items)
-            && decide::explicit_item(text)
-            && !decide::is_config_phrase(text)
-            && !TO_INLINE.is_match(text)
+        // 5. Tool-needing request preflight before any router or tool-less answer call (when
+        //    research is off and hands_on + items is on, and no structured refs are present).
+        if to.refs.is_empty()
+            && !conv.research
+            && conv.hands_on
+            && conv.items
+            && decide::needs_machine_tools(text)
         {
-            let cleaned = strip_explicit_prefix(text);
-            let r = Route {
-                kind: "item".into(),
-                confidence: 1.0,
-                signals: vec!["explicit".into()],
-                title: js_head(&cleaned, 24).to_string(),
-                goal: text.to_string(),
-                why: "用户明确要求建事项".into(),
-                ..Route::default()
-            };
-            let d = decide::Decision {
-                kind: "item".into(),
-                guard: Some("2"),
-                offers: vec![],
-            };
-            let step = route_step(&r, Some(&d), 0);
-            lock(steps).route = Some(step.clone());
-            let info = RouteInfo {
-                kind: "item".into(),
-                model_kind: "item".into(),
-                guard: Some("2".into()),
-                confidence: Some(1.0),
-                signals: r.signals.clone(),
-                step_json: Some(step),
-                ..Default::default()
-            };
-            return self.execute_item(
-                task, lease, text, &files, user, &mentions, &r, None, conv.start, &info, steps, t0,
-            );
-        }
-
-        // 6. Tool-needing request preflight before any router or tool-less answer call (when
-        //    research is off and hands_on + items is on, or when routed to answer below).
-        if !conv.research && conv.hands_on && conv.items && decide::needs_machine_tools(text) {
+            record_route_metric(ThreadRouteRefSource::None, ThreadRouteDelivery::ItemSingle);
             return self.preflight_hands_on_item(
                 task,
                 lease,
@@ -936,10 +980,12 @@ impl Core {
             );
         }
 
-        // 7. Onboarding meeting, obvious short reply ("谢谢"), or plain question -> 0 router calls!
+        // 6. Onboarding meeting or obvious short reply ("谢谢") -> 0 router calls!
+        //    Messages carrying structured `refs` always route cleanly so typed relations never get swallowed.
         let history = self.history_before(ws, mid)?;
         let meeting = !guest
             && space == super::MAIN
+            && to.refs.is_empty()
             && !decide::names_work(text)
             && super::research::asked_by_owner(db, user)
             && self.meeting(ws)?;
@@ -949,30 +995,19 @@ impl Core {
                 Route::deterministic("research", text, None, "初次见面，没有问路由"),
                 "meet",
             ))
-        } else if decide::obvious_reply(text, !files.is_empty()) && active_offer_msg.is_none() {
+        } else if to.refs.is_empty()
+            && decide::obvious_reply(text, !files.is_empty())
+            && active_offer_msg.is_none()
+        {
             Some((
                 Route::deterministic("answer", text, None, "简短寒暄或致谢，直接回复"),
                 "obvious",
             ))
-        } else if decide::without_router(text, !files.is_empty(), guest, &[]).is_some() {
-            let c = self.route_ctx_in(ws, guest)?;
-            decide::without_router(text, !files.is_empty(), guest, &c.focus).map(|kind| {
-                let project = c.steve_project.clone().or_else(|| {
-                    c.projects
-                        .iter()
-                        .find(|p| !p.archived)
-                        .map(|p| p.id.clone())
-                });
-                (
-                    Route::deterministic(kind, text, project, "纯问题，没有问路由"),
-                    "q",
-                )
-            })
         } else {
             None
         };
 
-        // 8. Ambiguous message -> bounded router model call raced against stop.
+        // 7. Ambiguous or plain-text-referenced message -> bounded router model call raced against stop.
         enum RouteAttempt {
             Routed(Result<Route>),
             Stopped,
@@ -997,7 +1032,7 @@ impl Core {
                 let mut unusable_retries = 0u32;
                 let r = loop {
                     let attempt = tokio::select! {
-                        res = self.route_in_with_offers(ws, &routed, &history, false, guest, active_offers.clone()) => RouteAttempt::Routed(res),
+                        res = self.route_in_with_context(ws, &routed, &history, false, guest, active_offers.clone(), &to.refs) => RouteAttempt::Routed(res),
                         _ = stop.stopped() => RouteAttempt::Stopped,
                     };
                     if stop.is_stopped() {
@@ -1049,6 +1084,9 @@ impl Core {
         if stop.is_stopped() {
             return self.commit_stopped(task, lease, steps, t0, &RouteInfo::default());
         }
+        if r.item_ref_rejected || r.relations_rejected > 0 {
+            record_route_ref_rejected("model");
+        }
 
         let mut d = decide::decide(&r, text, DecideCtx { named_bot: false });
         if guest {
@@ -1058,32 +1096,39 @@ impl Core {
         if det_guard != Some("obvious") {
             d = decide::for_owner(d, conv.owner_only && conv.research);
         }
-        if !guest
-            && r.kind == "supplement"
-            && matches!(d.kind.as_str(), "supplement" | "research")
-            && let Some(id) = r.item.as_deref()
-            && db.item(id)?.is_some_and(|i| i.is_closed())
-        {
-            d.kind = "answer".into();
-            d.guard = Some("closed");
-            if d.offers.is_empty() {
-                let title = if r.title.trim().is_empty() {
-                    js_head(text, 24).to_string()
-                } else {
-                    r.title.clone()
-                };
-                let goal = if r.goal.trim().is_empty() {
-                    text.to_string()
-                } else {
-                    r.goal.clone()
-                };
-                d.offers.push(crate::gateway::Offer::new(title, goal));
-            }
-        }
         if let Some(g) = det_guard {
             d.guard = Some(g);
         }
-        let step = route_step(&r, Some(&d), ms);
+
+        let model_ref_source = if !to.refs.is_empty() {
+            ThreadRouteRefSource::Structured
+        } else if r.item.is_some() || !r.items.is_empty() || !r.relations.is_empty() {
+            ThreadRouteRefSource::Model
+        } else {
+            ThreadRouteRefSource::None
+        };
+
+        let mut step = route_step(&r, Some(&d), ms);
+        let planned_delivery = match d.kind.as_str() {
+            "answer" | "research" | "offer" => ThreadRouteDelivery::Inline,
+            "config" => ThreadRouteDelivery::Config,
+            "ask" => ThreadRouteDelivery::Ask,
+            "supplement" => ThreadRouteDelivery::SupplementActive,
+            "status" => ThreadRouteDelivery::Status,
+            "reroute" => ThreadRouteDelivery::Reroute,
+            _ if r.tasks.len() > 1 && (!guest || conv.items) => ThreadRouteDelivery::ItemMultiOffer,
+            _ => ThreadRouteDelivery::ItemSingle,
+        };
+        let planned_split = if d.kind == "item" && r.tasks.len() > 1 && (!guest || conv.items) {
+            r.tasks.len()
+        } else if d.kind == "item" {
+            1
+        } else if d.kind == "supplement" {
+            r.items.len().max(usize::from(r.item.is_some()))
+        } else {
+            0
+        };
+        stamp_route_step(&mut step, model_ref_source, planned_delivery, planned_split);
         lock(steps).route = Some(step.clone());
         let mut info = RouteInfo {
             kind: d.kind.clone(),
@@ -1101,15 +1146,18 @@ impl Core {
 
         match d.kind.as_str() {
             "answer" | "research" => {
+                record_route_metric(model_ref_source, ThreadRouteDelivery::Inline);
                 self.execute_inline(task, lease, stop, conv, text, &files, info, t0)
                     .await
             }
             "config" => {
+                record_route_metric(model_ref_source, ThreadRouteDelivery::Config);
                 let request = with_earlier(text, &history);
                 self.execute_config(task, lease, &request, user, &info, steps, t0)
                     .await
             }
             "ask" => {
+                record_route_metric(model_ref_source, ThreadRouteDelivery::Ask);
                 let q = if r.reply.trim().is_empty() {
                     "你指的是哪个？".to_string()
                 } else {
@@ -1143,66 +1191,41 @@ impl Core {
                 Ok(())
             }
             "supplement" => {
-                let id = r.item.clone().unwrap_or_default();
-                if !guest && task.space == super::MAIN {
-                    self.phase(ws, "supplement");
+                let mut targets: Vec<String> = r.items.clone();
+                if let Some(primary) = &r.item
+                    && !targets.contains(primary)
+                {
+                    targets.insert(0, primary.clone());
                 }
-                let i = Steps::begin(
-                    steps,
-                    "supplement",
-                    json!({"item": id, "files": files.len()}),
-                );
-                if let Some(disp_id) = Steps::end(
-                    steps,
-                    i,
-                    self.forward_open(&id, text, &files, mid),
-                    |disp| json!({"sent": disp.is_some()}),
-                )? {
-                    let meta = json!({"origin": mid, "steps": lock(steps).json(now() - t0)});
-                    let ack = format!("已作为补充送到 {id}。");
-                    self.commit_simple(
-                        task,
-                        lease,
-                        false,
-                        "handed_off",
-                        Some(&ack),
-                        Some(&id),
-                        meta,
-                        &info,
-                        None,
-                        Some(&id),
-                        ReceiptDispatch::Dispatched(&disp_id),
-                        None,
-                        None,
-                    )?;
-                } else {
-                    // Item closed or unavailable: answer inline with a clickable offer instead of a 2-choice card.
-                    info.kind = "answer".into();
-                    info.guard = Some("closed".into());
-                    if let Some(step) = info.step_json.as_mut().and_then(Value::as_object_mut) {
-                        step.insert("kind".into(), json!("answer"));
-                        step.insert("guard".into(), json!("closed"));
-                    }
-                    if info.offers.is_empty() {
-                        let title = if r.title.trim().is_empty() {
-                            js_head(text, 24).to_string()
-                        } else {
-                            r.title.clone()
-                        };
-                        let goal = if r.goal.trim().is_empty() {
-                            text.to_string()
-                        } else {
-                            r.goal.clone()
-                        };
-                        info.offers.push(crate::gateway::Offer::new(title, goal));
-                    }
+                if targets.is_empty() {
+                    record_route_metric(ThreadRouteRefSource::None, ThreadRouteDelivery::Inline);
                     return self
                         .execute_inline(task, lease, stop, conv, text, &files, info, t0)
                         .await;
                 }
-                Ok(())
+                let structured_rels = structured_relations(&to.refs, &targets);
+                let extra_rels = merge_item_relations(&structured_rels, &r.relations);
+                let supp_ref_source = if !to.refs.is_empty() {
+                    ThreadRouteRefSource::Structured
+                } else {
+                    ThreadRouteRefSource::Model
+                };
+                self.deliver_item_refs(
+                    task,
+                    lease,
+                    text,
+                    &files,
+                    user,
+                    &targets,
+                    &extra_rels,
+                    supp_ref_source,
+                    &mut info,
+                    steps,
+                    t0,
+                )
             }
             "status" => {
+                record_route_metric(model_ref_source, ThreadRouteDelivery::Status);
                 let id = r.item.clone().unwrap_or_default();
                 let st = self.status_text(&id)?;
                 let meta =
@@ -1224,24 +1247,61 @@ impl Core {
                 )?;
                 Ok(())
             }
-            "offer" => self.execute_offer_reply(
-                task,
-                lease,
-                conv,
-                user,
-                &r,
-                active_offer_msg.as_ref(),
-                &info,
-                steps,
-                t0,
-            ),
+            "offer" => {
+                record_route_metric(model_ref_source, ThreadRouteDelivery::Inline);
+                self.execute_offer_reply(
+                    task,
+                    lease,
+                    conv,
+                    user,
+                    &r,
+                    active_offer_msg.as_ref(),
+                    &info,
+                    steps,
+                    t0,
+                )
+            }
             "reroute" => {
+                record_route_metric(ThreadRouteRefSource::None, ThreadRouteDelivery::Reroute);
                 self.execute_spoken_reroute(task, lease, text, &r, user, &info, steps, t0)
                     .await
             }
-            _ => self.execute_item(
-                task, lease, text, &files, user, &mentions, &r, None, conv.start, &info, steps, t0,
-            ),
+            _ => {
+                let structured_rels = structured_relations(&to.refs, &[]);
+                if r.tasks.len() > 1 && (!guest || conv.items) {
+                    record_route_metric(model_ref_source, ThreadRouteDelivery::ItemMultiOffer);
+                    record_route_split_tasks(r.tasks.len());
+                    return self.execute_multi_item_offers(
+                        task,
+                        lease,
+                        text,
+                        &files,
+                        &r,
+                        &structured_rels,
+                        &info,
+                        steps,
+                        t0,
+                    );
+                }
+                record_route_metric(model_ref_source, ThreadRouteDelivery::ItemSingle);
+                record_route_split_tasks(1);
+                let merged_rels = merge_item_relations(&structured_rels, &r.relations);
+                self.execute_item(
+                    task,
+                    lease,
+                    text,
+                    &files,
+                    user,
+                    &mentions,
+                    &r,
+                    &merged_rels,
+                    None,
+                    conv.start,
+                    &info,
+                    steps,
+                    t0,
+                )
+            }
         }
     }
 
@@ -1566,6 +1626,85 @@ impl Core {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn execute_multi_item_offers(
+        &self,
+        task: &ThreadTask,
+        lease: &str,
+        _text: &str,
+        files: &[FileRef],
+        r: &Route,
+        structured_rels: &[(String, ItemRelationKind, String, String)],
+        info: &RouteInfo,
+        steps: &Mutex<Steps>,
+        t0: i64,
+    ) -> Result<()> {
+        let ws = &task.workspace_id;
+        let mid = &task.origin_message_id;
+        let db = self.store();
+        let mut made = vec![];
+        for t in &r.new_tags {
+            made.push(db.tag_create(ws, &t.name, &t.cat, &t.description, "Steve")?);
+        }
+        let mut tag_ids: Vec<String> = vec![];
+        for id in r.tag_ids.iter().chain(made.iter().map(|t| &t.id)) {
+            if !tag_ids.contains(id) {
+                tag_ids.push(id.clone());
+            }
+        }
+        let mut tasks = r.tasks.clone();
+        for o in &mut tasks {
+            for (target, kind, why, src) in structured_rels {
+                if !o.relations.iter().any(|existing| &existing.item == target) {
+                    o.relations.push(RouteRelation {
+                        item: target.clone(),
+                        kind: *kind,
+                        why: why.clone(),
+                        source: Some(src.clone()),
+                    });
+                }
+            }
+        }
+        let offers = self.offers_meta(ws, &tasks, r.project.as_deref(), &tag_ids)?;
+        let count = tasks.len();
+        let reply_text = if !r.reply.trim().is_empty() {
+            r.reply.trim().to_string()
+        } else {
+            steve_i18n::t!("core.thread.multi_task_offers", count = count)
+        };
+        let mut meta_map = Map::new();
+        meta_map.insert("origin".into(), json!(mid));
+        meta_map.insert("offers".into(), json!(offers));
+        if !files.is_empty() {
+            meta_map.insert("chatFiles".into(), json!(files));
+        }
+        meta_map.insert("steps".into(), lock(steps).json(now() - t0));
+        let meta = Value::Object(meta_map);
+        let committed = self.commit_simple(
+            task,
+            lease,
+            false,
+            "answered",
+            Some(&reply_text),
+            None,
+            meta,
+            info,
+            Some("offer"),
+            None,
+            ReceiptDispatch::NoDispatch,
+            None,
+            None,
+        )?;
+        if let CommitOutcome::Committed {
+            reply_message_id: Some(ref reply_id),
+            ..
+        } = committed
+        {
+            let _ = self.fold_offers(ws, reply_id);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute_item(
         &self,
         task: &ThreadTask,
@@ -1575,6 +1714,7 @@ impl Core {
         user: Option<&str>,
         mentions: &[Mention],
         r: &Route,
+        extra_relations: &[(String, ItemRelationKind, String, String)],
         named: Option<crate::repo::Bot>,
         start: bool,
         info: &RouteInfo,
@@ -1613,33 +1753,36 @@ impl Core {
             "create_item",
             json!({"title": r.title, "bot": bot, "project": r.project, "tags": tag_ids, "files": files.len()}),
         );
-        let _one = lock(&self.0.thread.acting);
-        let res = self.thread_item_once(ThreadItem {
-            ws,
-            origin: mid,
-            dispatch_slot: "",
-            title: r.title.clone(),
-            goal,
-            bot,
-            node: None,
-            node_tags: Vec::new(),
-            placement_reason: None,
-            placement_why: None,
-            project: r.project.clone(),
-            tags: tag_ids.clone(),
-            deps: Vec::new(),
-            files: files.to_vec(),
-            from_question: r.signals.iter().any(|s| s == "question"),
-            answer: None,
-            start,
-            by: user.map(String::from),
-        });
-        let (item, already, disp_id) = Steps::end(
-            steps,
-            i,
-            res,
-            |(i, _, _)| json!({"item": i.id, "bot": i.bot_id, "project": i.project_id}),
-        )?;
+        let initial_deps = merge_blocking_deps(ws, db, &[], extra_relations);
+        let (item, already, disp_id) = {
+            let _one = lock(&self.0.thread.acting);
+            let res = self.thread_item_once(ThreadItem {
+                ws,
+                origin: mid,
+                dispatch_slot: "",
+                title: r.title.clone(),
+                goal,
+                bot,
+                node: None,
+                node_tags: Vec::new(),
+                placement_reason: None,
+                placement_why: None,
+                project: r.project.clone(),
+                tags: tag_ids.clone(),
+                deps: initial_deps,
+                files: files.to_vec(),
+                from_question: r.signals.iter().any(|s| s == "question"),
+                answer: None,
+                start,
+                by: user.map(String::from),
+            });
+            Steps::end(
+                steps,
+                i,
+                res,
+                |(i, _, _)| json!({"item": i.id, "bot": i.bot_id, "project": i.project_id}),
+            )?
+        };
         if already {
             self.commit_simple(
                 task,
@@ -1657,6 +1800,9 @@ impl Core {
                 None,
             )?;
             return Ok(());
+        }
+        if !extra_relations.is_empty() {
+            self.apply_item_relations(ws, &item.id, extra_relations, user.unwrap_or("me"));
         }
         let tag_ids = db.tags_of_item(&item.id)?;
         let tag_text = if tag_ids.is_empty() {
@@ -1957,18 +2103,6 @@ impl Core {
             }
         }
     }
-}
-
-fn strip_explicit_prefix(text: &str) -> String {
-    let t = text.trim();
-    for sep in ['：', ':'] {
-        if let Some((_, rest)) = t.split_once(sep)
-            && !rest.trim().is_empty()
-        {
-            return rest.trim().to_string();
-        }
-    }
-    t.to_string()
 }
 
 fn with_earlier(text: &str, history: &[Said]) -> String {

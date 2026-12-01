@@ -147,6 +147,11 @@ export default {
     depDismissed: "{{title}}（前置已不用）",
     waitDepsHint: "请先派发前置卡片，或直接点击「全部派发」",
     unbindProject: "不绑定本机项目",
+    relationKind: {
+      blocks: "前置依赖",
+      relates: "相关事项",
+      from: "来源",
+    },
     warning: {
       selfDep: "已忽略指向自身的依赖（{{dep}}）",
       unknownDep: "未找到前置卡片 {{dep}}，已忽略该依赖",
@@ -160,6 +165,18 @@ export default {
     },
   },
   rerun: "重新回答",
+  route: {
+    cycleReopened: "已为 {{item}} 开新一轮（第 {{cycle}} 轮）",
+    cycleReopenUndo: "撤销",
+    cycleReopenUndone: "已撤销重开（恢复第 {{prev}} 轮关闭状态）",
+    cancelledPrompt: "{{item}} 已取消：要重新打开并补充，还是基于此新建事项？",
+    cancelledReopen: "重新打开",
+    cancelledCreateNew: "新建事项",
+    cancelledReopened: "已重新打开并补充",
+    cancelledCreatedNew: "已基于取消事项新建",
+    supplementSummary: "已补充到 {{item}}",
+    openTimeline: "在事项时间线查看完整原文",
+  },
   queued: "排队中",
   /* "你 18:09 说的「…」" */
   quote: {

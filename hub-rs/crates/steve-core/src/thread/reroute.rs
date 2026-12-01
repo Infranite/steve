@@ -72,16 +72,20 @@ impl Core {
             (self.origin_of(ws, &m)?, Some(m.clone()))
         };
         let targeted_item = (m.author != "me").then(|| m.item_id.as_deref()).flatten();
-        match to {
+        let res = match to {
             RerouteTo::Inline => self.to_inline(ws, &origin, reply.as_ref(), targeted_item, by),
-            RerouteTo::Supplement(item) => self.to_supplement(ws, &origin, &item),
+            RerouteTo::Supplement(ref item) => self.to_supplement(ws, &origin, item),
             RerouteTo::Item => {
                 self.fence_origin(ws, &origin, "reroute")?;
                 match reply {
                     Some(r) if super::offer::has_open_offers(&r.meta) => {
                         self.offer(ws, &r.id, true, None, by)
                     }
-                    Some(r) if r.item_id.is_some() => {
+                    Some(r)
+                        if r.item_id.is_some()
+                            && r.meta.get("cycle_reopens").is_none()
+                            && r.meta.get("supplement_summaries").is_none() =>
+                    {
                         let item = self
                             .store()
                             .item(r.item_id.as_deref().unwrap_or_default())?;
@@ -135,7 +139,16 @@ impl Core {
                     _ => self.user_message_to_item(ws, &origin, by).await,
                 }
             }
+        }?;
+        if !res.already {
+            let label = match &to {
+                RerouteTo::Inline => "reroute_inline",
+                RerouteTo::Item => "reroute_item",
+                RerouteTo::Supplement(_) => "reroute_supplement",
+            };
+            super::record_route_override(label);
         }
+        Ok(res)
     }
 
     /// “改成在这里回答”: drop undelivered item(s) and enqueue a durable inline research revision.
@@ -368,6 +381,7 @@ impl Core {
                     conv_json: Some(&conv_json),
                     to_item: None,
                     to_reply_to: None,
+                    refs_json: None,
                     files_json: files_json.as_deref(),
                     mentions_json: None,
                     reply_to_message_id: reply_to,

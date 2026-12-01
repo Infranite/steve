@@ -266,6 +266,21 @@ fn bindings_match() {
         ItemGitDiffFile,
         ItemGitResponse,
         ItemGitFileDiffResponse,
+        ItemRelationKind,
+        ItemRelationDirection,
+        ItemRelation,
+        ItemRelationInput,
+        OfferRelation,
+        ThreadRef,
+        ThreadRouteRefSource,
+        ThreadRouteDelivery,
+        ThreadCycleReopenState,
+        ThreadCycleReopen,
+        ThreadCancelledChoice,
+        ThreadCancelledRoute,
+        ThreadSupplementSummary,
+        ThreadRouteAction,
+        ThreadRouteActionResponse,
     );
     let index = files
         .keys()

@@ -1,6 +1,7 @@
 //! Items with their goals, dependencies, timeline and artifacts.
 
-use steve_types::ItemPhase;
+use serde_json::{Map, Value};
+use steve_types::{ItemPhase, ItemRelation, ItemRelationDirection, ItemRelationKind, Millis};
 
 use super::Cached;
 use rusqlite::params;
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::{Sets, all, file_refs, next_counter, one, revision, to_json};
 use crate::types::{double, json_or};
 use crate::{
-    Artifact, FileRef, Goal, Item, Parent, PlanRound, PlanStep, Result, Snooze, Store,
+    Artifact, FileRef, Goal, Item, Parent, PlanRound, PlanStep, Result, Snooze, Store, StoreError,
     TimelineEntry, Workspace, now, uid,
 };
 
@@ -19,6 +20,9 @@ impl Store {
     }
     pub fn deps(&self) -> Deps<'_> {
         Deps(self)
+    }
+    pub fn item_relations(&self) -> ItemRelations<'_> {
+        ItemRelations(self)
     }
     pub fn timeline(&self) -> Timeline<'_> {
         Timeline(self)
@@ -328,6 +332,29 @@ impl Items<'_> {
                     .from_table("thread_dispatch_refs")
                     .and_where(Expr::col("target_item_id").eq(id)),
             )?;
+            let ws: Option<String> = w.one(
+                Query::select()
+                    .column("workspace_id")
+                    .from("items")
+                    .and_where(Expr::col("id").eq(id)),
+                |row| row.get(0),
+            )?;
+            if let Some(ref ws_id) = ws {
+                w.exec(
+                    Query::delete()
+                        .from_table("links")
+                        .and_where(Expr::col("workspace_id").eq(ws_id.as_str()))
+                        .and_where(Expr::col("subject_type").eq("item"))
+                        .and_where(Expr::col("subject_id").eq(id)),
+                )?;
+                w.exec(
+                    Query::delete()
+                        .from_table("links")
+                        .and_where(Expr::col("workspace_id").eq(ws_id.as_str()))
+                        .and_where(Expr::col("object_type").eq("item"))
+                        .and_where(Expr::col("object_id").eq(id)),
+                )?;
+            }
             w.exec(
                 Query::delete()
                     .from_table("item_deps")
@@ -338,13 +365,6 @@ impl Items<'_> {
                     .table("decisions")
                     .value("item_id", None::<String>)
                     .and_where(item()),
-            )?;
-            let ws: Option<String> = w.one(
-                Query::select()
-                    .column("workspace_id")
-                    .from("items")
-                    .and_where(Expr::col("id").eq(id)),
-                |row| row.get(0),
             )?;
             w.exec(
                 Query::delete()
@@ -506,20 +526,848 @@ impl Deps<'_> {
     }
 
     pub fn add(&self, item: &str, dep: &str) -> Result<()> {
+        self.add_with_meta(item, dep, "", "manual")?;
+        Ok(())
+    }
+
+    pub fn add_with_meta(&self, item: &str, dep: &str, reason: &str, source: &str) -> Result<bool> {
+        let reason = reason.trim();
+        let source = if source.trim().is_empty() {
+            "manual"
+        } else {
+            source.trim()
+        };
         self.0.write(|tx| {
             let added = tx.conn.execute(
-                "INSERT OR IGNORE INTO item_deps (item_id, dep_id, created) VALUES (?, ?, ?)",
-                params![item, dep, now()],
+                "INSERT OR IGNORE INTO item_deps (item_id, dep_id, created, reason, source) VALUES (?, ?, ?, ?, ?)",
+                params![item, dep, now(), reason, source],
             )?;
             if added > 0 {
                 super::dependency_waits::rearm_in(tx, item)?;
+            } else if !reason.is_empty() {
+                tx.conn.execute(
+                    "UPDATE item_deps SET reason = ?3, source = ?4 WHERE item_id = ?1 AND dep_id = ?2 AND (reason <> ?3 OR source <> ?4)",
+                    params![item, dep, reason, source],
+                )?;
             }
-            if let Some(ws) = crate::repo::one(
+            for target_id in [item, dep] {
+                if let Some(ws) = crate::repo::one(
+                    tx.conn,
+                    "SELECT workspace_id FROM items WHERE id = ?",
+                    [target_id],
+                    |r| r.get::<_, String>(0),
+                )? {
+                    tx.emit(steve_types::DomainEvent::from(
+                        steve_types::WorkEvent::Item {
+                            ws: ws.into(),
+                            id: target_id.into(),
+                        },
+                    ));
+                }
+            }
+            Ok(added > 0)
+        })
+    }
+
+    /// Atomically checks reachability for cycles and inserts `item -> dep` inside one write transaction.
+    pub fn add_checked_with_meta(
+        &self,
+        item: &str,
+        dep: &str,
+        reason: &str,
+        source: &str,
+    ) -> Result<bool> {
+        if item == dep {
+            return Err(crate::StoreError::Rejected("dep_cycle".into()));
+        }
+        let reason = reason.trim();
+        let source = if source.trim().is_empty() {
+            "manual"
+        } else {
+            source.trim()
+        };
+        self.0.write(|tx| {
+            let already: bool = tx.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM item_deps WHERE item_id = ?1 AND dep_id = ?2)",
+                [item, dep],
+                |r| r.get(0),
+            )?;
+            if !already {
+                let cycles: bool = tx.conn.query_row(
+                    "WITH RECURSIVE reach(id) AS (
+                        SELECT ?1
+                        UNION
+                        SELECT d.dep_id FROM item_deps d JOIN reach r ON d.item_id = r.id
+                    )
+                    SELECT EXISTS(SELECT 1 FROM reach WHERE id = ?2)",
+                    [dep, item],
+                    |r| r.get(0),
+                )?;
+                if cycles {
+                    return Err(crate::StoreError::Rejected("dep_cycle".into()));
+                }
+            }
+            let added = tx.conn.execute(
+                "INSERT OR IGNORE INTO item_deps (item_id, dep_id, created, reason, source) VALUES (?, ?, ?, ?, ?)",
+                params![item, dep, now(), reason, source],
+            )?;
+            if added > 0 {
+                super::dependency_waits::rearm_in(tx, item)?;
+            } else if !reason.is_empty() {
+                tx.conn.execute(
+                    "UPDATE item_deps SET reason = ?3, source = ?4 WHERE item_id = ?1 AND dep_id = ?2 AND (reason <> ?3 OR source <> ?4)",
+                    params![item, dep, reason, source],
+                )?;
+            }
+            for target_id in [item, dep] {
+                if let Some(ws) = crate::repo::one(
+                    tx.conn,
+                    "SELECT workspace_id FROM items WHERE id = ?",
+                    [target_id],
+                    |r| r.get::<_, String>(0),
+                )? {
+                    tx.emit(steve_types::DomainEvent::from(
+                        steve_types::WorkEvent::Item {
+                            ws: ws.into(),
+                            id: target_id.into(),
+                        },
+                    ));
+                }
+            }
+            Ok(added > 0)
+        })
+    }
+
+    pub fn remove(&self, item: &str, dep: &str) -> Result<bool> {
+        self.0.write(|tx| {
+            let removed = tx.conn.execute(
+                "DELETE FROM item_deps WHERE item_id = ? AND dep_id = ?",
+                [item, dep],
+            )?;
+            if removed > 0 {
+                emit_items_in(tx, &[item, dep])?;
+            }
+            Ok(removed > 0)
+        })
+    }
+}
+
+fn emit_items_in(tx: &mut crate::W<'_>, ids: &[&str]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for &target_id in ids {
+        if !seen.insert(target_id) {
+            continue;
+        }
+        if let Some(ws) = crate::repo::one(
+            tx.conn,
+            "SELECT workspace_id FROM items WHERE id = ?",
+            [target_id],
+            |r| r.get::<_, String>(0),
+        )? {
+            tx.emit(steve_types::DomainEvent::from(
+                steve_types::WorkEvent::Item {
+                    ws: ws.into(),
+                    id: target_id.into(),
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reaches_in(conn: &rusqlite::Connection, from: &str, to: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "WITH RECURSIVE reach(id) AS (
+            SELECT ?1
+            UNION
+            SELECT d.dep_id FROM item_deps d JOIN reach r ON d.item_id = r.id
+        )
+        SELECT EXISTS(SELECT 1 FROM reach WHERE id = ?2)",
+        [from, to],
+        |r| r.get(0),
+    )?)
+}
+
+fn ensure_task_in(conn: &rusqlite::Connection, ws: &str, id: &str) -> Result<()> {
+    let ok: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1 AND workspace_id = ?2 AND kind = 'task')",
+        [id, ws],
+        |r| r.get(0),
+    )?;
+    if !ok {
+        return Err(StoreError::NotFound("没有这个事项"));
+    }
+    Ok(())
+}
+
+/// Result of atomically adding or updating a blocking prerequisite in one store write transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddBlocksOutcome {
+    Added,
+    MetaUpdated,
+    Unchanged,
+    Cycle,
+}
+
+/// Result of atomically retyping an existing item relation inside one store write transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RetypeRelationOutcome {
+    NotFound,
+    Cycle,
+    Noop,
+    Retyped {
+        effective_source: String,
+        unblocked_item: Option<String>,
+        blocked_item: Option<String>,
+        subject_item: String,
+        object_item: String,
+    },
+}
+
+enum RetypeTxErr {
+    Store(StoreError),
+    Cycle,
+}
+
+impl From<StoreError> for RetypeTxErr {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl From<rusqlite::Error> for RetypeTxErr {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Store(StoreError::from(e))
+    }
+}
+
+fn decode_relation_props(raw: &str) -> (Option<String>, Option<i64>, Option<i64>) {
+    let val: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    let reason = val
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let prev_cycle = val.get("prev_cycle").and_then(Value::as_i64);
+    let new_cycle = val.get("new_cycle").and_then(Value::as_i64);
+    (reason, prev_cycle, new_cycle)
+}
+
+fn find_relation_in(
+    conn: &rusqlite::Connection,
+    ws: &str,
+    subj: &str,
+    obj: &str,
+    kind: ItemRelationKind,
+) -> Result<Option<(String, String)>> {
+    match kind {
+        ItemRelationKind::Blocks => one(
+            conn,
+            "SELECT reason, source FROM item_deps WHERE item_id = ?1 AND dep_id = ?2",
+            [subj, obj],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ),
+        ItemRelationKind::Relates => {
+            let fwd = one(
+                conn,
+                "SELECT props, source FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
+                [ws, subj, obj],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?;
+            let found = if fwd.is_some() {
+                fwd
+            } else {
+                one(
+                    conn,
+                    "SELECT props, source FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
+                    [ws, obj, subj],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?
+            };
+            Ok(found.map(|(props_raw, source)| {
+                let (reason, _, _) = decode_relation_props(&props_raw);
+                (reason.unwrap_or_default(), source)
+            }))
+        }
+        ItemRelationKind::From => {
+            let found = one(
+                conn,
+                "SELECT props, source FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'from' AND object_type = 'item' AND object_id = ?3",
+                [ws, subj, obj],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?;
+            Ok(found.map(|(props_raw, source)| {
+                let (reason, _, _) = decode_relation_props(&props_raw);
+                (reason.unwrap_or_default(), source)
+            }))
+        }
+    }
+}
+
+fn upsert_link_in(
+    tx: &mut crate::W<'_>,
+    ws: &str,
+    item: &str,
+    target: &str,
+    kind: ItemRelationKind,
+    reason: &str,
+    source: &str,
+    extra_props: Option<Value>,
+) -> Result<bool> {
+    let predicate = match kind {
+        ItemRelationKind::Relates => "related",
+        ItemRelationKind::From => "from",
+        ItemRelationKind::Blocks => {
+            return Err(StoreError::Rejected(
+                "blocks relation uses item_deps".into(),
+            ));
+        }
+    };
+    let has_extra = matches!(&extra_props, Some(Value::Object(m)) if !m.is_empty());
+    let mut props_map = match extra_props {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    let reason = reason.trim();
+    if !reason.is_empty() {
+        props_map.insert("reason".into(), Value::String(reason.to_owned()));
+    }
+    let update_props = !reason.is_empty() || has_extra;
+    let props_json = to_json(&Value::Object(props_map))?;
+    let source = if source.trim().is_empty() {
+        "manual"
+    } else {
+        source.trim()
+    };
+    let ts = now();
+
+    let (subj, obj) = if kind == ItemRelationKind::Relates && target < item {
+        (target, item)
+    } else {
+        (item, target)
+    };
+    if kind == ItemRelationKind::Relates && subj != obj {
+        let legacy: Option<(String, String, i64)> = one(
+            tx.conn,
+            "SELECT props, source, created FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
+            [ws, obj, subj],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if let Some((old_props, old_src, old_created)) = legacy {
+            tx.conn.execute(
+                "DELETE FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
+                [ws, obj, subj],
+            )?;
+            let eff_props = if update_props {
+                &props_json
+            } else {
+                &old_props
+            };
+            let eff_src = if update_props || !source.eq("manual") {
+                source
+            } else {
+                old_src.as_str()
+            };
+            tx.conn.execute(
+                "INSERT OR IGNORE INTO links (workspace_id, subject_type, subject_id, predicate, object_type, object_id, props, source, confidence, created)
+                 VALUES (?1, 'item', ?2, 'related', 'item', ?3, ?4, ?5, 1.0, ?6)",
+                params![ws, subj, obj, eff_props, eff_src, old_created],
+            )?;
+        }
+    }
+
+    let existing: Option<(String, String)> = one(
+        tx.conn,
+        "SELECT props, source FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
+        [ws, subj, predicate, obj],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let changed = match existing {
+        None => {
+            tx.conn.execute(
+                "INSERT INTO links (workspace_id, subject_type, subject_id, predicate, object_type, object_id, props, source, confidence, created)
+                 VALUES (?1, 'item', ?2, ?3, 'item', ?4, ?5, ?6, 1.0, ?7)",
+                params![ws, subj, predicate, obj, props_json, source, ts],
+            )?;
+            true
+        }
+        Some((old_props, old_source)) => {
+            let next_props = if update_props {
+                props_json.as_str()
+            } else {
+                old_props.as_str()
+            };
+            if next_props == old_props && source == old_source {
+                false
+            } else {
+                tx.conn.execute(
+                    "UPDATE links SET props = ?5, source = ?6, created = ?7
+                     WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
+                    params![ws, subj, predicate, obj, next_props, source, ts],
+                )?;
+                true
+            }
+        }
+    };
+
+    if changed {
+        emit_items_in(tx, &[item, target])?;
+    }
+    Ok(changed)
+}
+
+fn delete_link_in(
+    tx: &mut crate::W<'_>,
+    ws: &str,
+    subj: &str,
+    obj: &str,
+    kind: ItemRelationKind,
+) -> Result<bool> {
+    let predicate = match kind {
+        ItemRelationKind::Relates => "related",
+        ItemRelationKind::From => "from",
+        ItemRelationKind::Blocks => {
+            return Err(StoreError::Rejected(
+                "blocks relation uses item_deps".into(),
+            ));
+        }
+    };
+    let mut removed = tx.conn.execute(
+        "DELETE FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
+        params![ws, subj, predicate, obj],
+    )?;
+    if kind == ItemRelationKind::Relates {
+        removed += tx.conn.execute(
+            "DELETE FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
+            params![ws, obj, subj],
+        )?;
+    }
+    Ok(removed > 0)
+}
+
+pub struct ItemRelations<'a>(&'a Store);
+
+impl ItemRelations<'_> {
+    /// Lists outgoing `blocks`, symmetric `relates`, and outgoing `from` links scoped to `ws` (`task` items).
+    pub fn list(&self, ws: &str, item: &str) -> Result<Vec<ItemRelation>> {
+        self.0.read_conn(|c| {
+            let mut out = Vec::new();
+
+            let mut blocks_st = c.prepare_cached(
+                "SELECT d.dep_id, d.reason, d.source, d.created
+                   FROM item_deps d
+                   JOIN items t ON t.id = d.dep_id
+                  WHERE d.item_id = ?1 AND t.workspace_id = ?2 AND t.kind = 'task'
+                  ORDER BY d.created, d.dep_id",
+            )?;
+            let block_rows = blocks_st.query_map(params![item, ws], |r| {
+                let target: String = r.get(0)?;
+                let reason: String = r.get(1)?;
+                let source: String = r.get(2)?;
+                let created: i64 = r.get(3)?;
+                Ok(ItemRelation {
+                    item_id: target.into(),
+                    kind: ItemRelationKind::Blocks,
+                    reason: (!reason.trim().is_empty()).then_some(reason),
+                    source,
+                    created: Millis(created),
+                    prev_cycle: None,
+                    new_cycle: None,
+                })
+            })?;
+            for row in block_rows {
+                out.push(row?);
+            }
+
+            let mut seen_relates = std::collections::BTreeSet::new();
+            let mut rel_out_st = c.prepare_cached(
+                "SELECT l.object_id, l.props, l.source, l.created
+                   FROM links l
+                   JOIN items t ON t.id = l.object_id AND t.workspace_id = l.workspace_id AND t.kind = 'task'
+                  WHERE l.workspace_id = ?1 AND l.subject_type = 'item' AND l.subject_id = ?2
+                    AND l.predicate = 'related' AND l.object_type = 'item'
+                  ORDER BY l.created, l.object_id",
+            )?;
+            let rel_out_rows = rel_out_st.query_map(params![ws, item], |r| {
+                let target: String = r.get(0)?;
+                let props_raw: String = r.get(1)?;
+                let source: String = r.get(2)?;
+                let created: i64 = r.get(3)?;
+                Ok((target, props_raw, source, created))
+            })?;
+            for row in rel_out_rows {
+                let (target, props_raw, source, created) = row?;
+                if seen_relates.insert(target.clone()) {
+                    let (reason, prev_cycle, new_cycle) = decode_relation_props(&props_raw);
+                    out.push(ItemRelation {
+                        item_id: target.into(),
+                        kind: ItemRelationKind::Relates,
+                        reason,
+                        source,
+                        created: Millis(created),
+                        prev_cycle,
+                        new_cycle,
+                    });
+                }
+            }
+
+            let mut rel_in_st = c.prepare_cached(
+                "SELECT l.subject_id, l.props, l.source, l.created
+                   FROM links l
+                   JOIN items t ON t.id = l.subject_id AND t.workspace_id = l.workspace_id AND t.kind = 'task'
+                  WHERE l.workspace_id = ?1 AND l.object_type = 'item' AND l.object_id = ?2
+                    AND l.predicate = 'related' AND l.subject_type = 'item'
+                  ORDER BY l.created, l.subject_id",
+            )?;
+            let rel_in_rows = rel_in_st.query_map(params![ws, item], |r| {
+                let target: String = r.get(0)?;
+                let props_raw: String = r.get(1)?;
+                let source: String = r.get(2)?;
+                let created: i64 = r.get(3)?;
+                Ok((target, props_raw, source, created))
+            })?;
+            for row in rel_in_rows {
+                let (target, props_raw, source, created) = row?;
+                if seen_relates.insert(target.clone()) {
+                    let (reason, prev_cycle, new_cycle) = decode_relation_props(&props_raw);
+                    out.push(ItemRelation {
+                        item_id: target.into(),
+                        kind: ItemRelationKind::Relates,
+                        reason,
+                        source,
+                        created: Millis(created),
+                        prev_cycle,
+                        new_cycle,
+                    });
+                }
+            }
+
+            let mut from_st = c.prepare_cached(
+                "SELECT l.object_id, l.props, l.source, l.created
+                   FROM links l
+                   JOIN items t ON t.id = l.object_id AND t.workspace_id = l.workspace_id AND t.kind = 'task'
+                  WHERE l.workspace_id = ?1 AND l.subject_type = 'item' AND l.subject_id = ?2
+                    AND l.predicate = 'from' AND l.object_type = 'item'
+                  ORDER BY l.created, l.object_id",
+            )?;
+            let from_rows = from_st.query_map(params![ws, item], |r| {
+                let target: String = r.get(0)?;
+                let props_raw: String = r.get(1)?;
+                let source: String = r.get(2)?;
+                let created: i64 = r.get(3)?;
+                Ok((target, props_raw, source, created))
+            })?;
+            for row in from_rows {
+                let (target, props_raw, source, created) = row?;
+                let (reason, prev_cycle, new_cycle) = decode_relation_props(&props_raw);
+                out.push(ItemRelation {
+                    item_id: target.into(),
+                    kind: ItemRelationKind::From,
+                    reason,
+                    source,
+                    created: Millis(created),
+                    prev_cycle,
+                    new_cycle,
+                });
+            }
+
+            Ok(out)
+        })
+    }
+
+    /// Atomically verifies reachability for DAG cycles and adds or updates a `blocks` prerequisite inside one write transaction.
+    pub fn add_blocks_checked(
+        &self,
+        ws: &str,
+        item: &str,
+        dep: &str,
+        reason: &str,
+        source: &str,
+    ) -> Result<AddBlocksOutcome> {
+        if item == dep {
+            return Ok(AddBlocksOutcome::Cycle);
+        }
+        let reason_clean = reason.trim();
+        let source_clean = if source.trim().is_empty() {
+            "manual"
+        } else {
+            source.trim()
+        };
+        self.0.write(|tx| {
+            ensure_task_in(tx.conn, ws, item)?;
+            ensure_task_in(tx.conn, ws, dep)?;
+            let existing: Option<(String, String)> = one(
                 tx.conn,
-                "SELECT workspace_id FROM items WHERE id = ?",
-                [item],
-                |r| r.get::<_, String>(0),
-            )? {
+                "SELECT reason, source FROM item_deps WHERE item_id = ?1 AND dep_id = ?2",
+                [item, dep],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            match existing {
+                None => {
+                    if reaches_in(tx.conn, dep, item)? {
+                        return Ok(AddBlocksOutcome::Cycle);
+                    }
+                    tx.conn.execute(
+                        "INSERT INTO item_deps (item_id, dep_id, created, reason, source) VALUES (?, ?, ?, ?, ?)",
+                        params![item, dep, now(), reason_clean, source_clean],
+                    )?;
+                    super::dependency_waits::rearm_in(tx, item)?;
+                    emit_items_in(tx, &[item, dep])?;
+                    Ok(AddBlocksOutcome::Added)
+                }
+                Some((old_reason, old_source)) => {
+                    if !reason_clean.is_empty()
+                        && (old_reason != reason_clean || old_source != source_clean)
+                    {
+                        tx.conn.execute(
+                            "UPDATE item_deps SET reason = ?3, source = ?4 WHERE item_id = ?1 AND dep_id = ?2",
+                            params![item, dep, reason_clean, source_clean],
+                        )?;
+                        emit_items_in(tx, &[item, dep])?;
+                        Ok(AddBlocksOutcome::MetaUpdated)
+                    } else {
+                        Ok(AddBlocksOutcome::Unchanged)
+                    }
+                }
+            }
+        })
+    }
+
+    /// Atomically verifies the source edge exists, removes it, checks DAG reachability if converting to `Blocks`
+    /// (rolling back cleanly on cycle), and writes the target edge inside a single write transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn retype(
+        &self,
+        ws: &str,
+        item_id: &str,
+        target: &str,
+        from_kind: ItemRelationKind,
+        to_kind: ItemRelationKind,
+        direction: ItemRelationDirection,
+        reason_override: Option<&str>,
+    ) -> Result<RetypeRelationOutcome> {
+        let (old_subj, old_obj) = match direction {
+            ItemRelationDirection::Outgoing => (item_id, target),
+            ItemRelationDirection::Incoming => (target, item_id),
+        };
+        let tx_res = self.0.write::<RetypeRelationOutcome, RetypeTxErr>(|tx| {
+            ensure_task_in(tx.conn, ws, item_id)?;
+            ensure_task_in(tx.conn, ws, target)?;
+            let Some((existing_reason, existing_source)) =
+                find_relation_in(tx.conn, ws, old_subj, old_obj, from_kind)?
+            else {
+                return Ok(RetypeRelationOutcome::NotFound);
+            };
+            let effective_reason = reason_override
+                .map(str::trim)
+                .unwrap_or(existing_reason.trim());
+            let effective_source = if existing_source.trim().is_empty() {
+                "manual".to_owned()
+            } else {
+                existing_source.trim().to_owned()
+            };
+
+            let (new_subj, new_obj) = match to_kind {
+                ItemRelationKind::Relates => {
+                    if target < item_id {
+                        (target, item_id)
+                    } else {
+                        (item_id, target)
+                    }
+                }
+                ItemRelationKind::Blocks
+                    if direction == ItemRelationDirection::Incoming
+                        && from_kind == ItemRelationKind::Blocks =>
+                {
+                    (item_id, target)
+                }
+                ItemRelationKind::Blocks | ItemRelationKind::From => match direction {
+                    ItemRelationDirection::Outgoing => (item_id, target),
+                    ItemRelationDirection::Incoming => (target, item_id),
+                },
+            };
+
+            if from_kind == to_kind
+                && (from_kind == ItemRelationKind::Relates
+                    || (old_subj == new_subj && old_obj == new_obj))
+            {
+                if reason_override.is_none() || effective_reason == existing_reason.trim() {
+                    return Ok(RetypeRelationOutcome::Noop);
+                }
+                match to_kind {
+                    ItemRelationKind::Blocks => {
+                        tx.conn.execute(
+                            "UPDATE item_deps SET reason = ?3 WHERE item_id = ?1 AND dep_id = ?2",
+                            params![new_subj, new_obj, effective_reason],
+                        )?;
+                        emit_items_in(tx, &[new_subj, new_obj])?;
+                    }
+                    ItemRelationKind::Relates | ItemRelationKind::From => {
+                        upsert_link_in(
+                            tx,
+                            ws,
+                            new_subj,
+                            new_obj,
+                            to_kind,
+                            effective_reason,
+                            &effective_source,
+                            None,
+                        )?;
+                    }
+                }
+                let (subject_item, object_item) = if to_kind == ItemRelationKind::Relates {
+                    (item_id.to_owned(), target.to_owned())
+                } else {
+                    (new_subj.to_owned(), new_obj.to_owned())
+                };
+                return Ok(RetypeRelationOutcome::Retyped {
+                    effective_source,
+                    unblocked_item: None,
+                    blocked_item: None,
+                    subject_item,
+                    object_item,
+                });
+            }
+
+            // Delete old edge inside the single write transaction BEFORE reachability checks
+            // so e.g. incoming Blocks -> outgoing Blocks never collides with itself; returning
+            // Err(RetypeTxErr::Cycle) below rolls back this deletion atomically.
+            match from_kind {
+                ItemRelationKind::Blocks => {
+                    tx.conn.execute(
+                        "DELETE FROM item_deps WHERE item_id = ?1 AND dep_id = ?2",
+                        params![old_subj, old_obj],
+                    )?;
+                }
+                ItemRelationKind::Relates | ItemRelationKind::From => {
+                    delete_link_in(tx, ws, old_subj, old_obj, from_kind)?;
+                }
+            }
+
+            match to_kind {
+                ItemRelationKind::Blocks => {
+                    if new_subj == new_obj {
+                        return Err(RetypeTxErr::Cycle);
+                    }
+                    let already: bool = tx.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM item_deps WHERE item_id = ?1 AND dep_id = ?2)",
+                        [new_subj, new_obj],
+                        |r| r.get(0),
+                    )?;
+                    if !already {
+                        if reaches_in(tx.conn, new_obj, new_subj)? {
+                            return Err(RetypeTxErr::Cycle);
+                        }
+                        tx.conn.execute(
+                            "INSERT INTO item_deps (item_id, dep_id, created, reason, source) VALUES (?, ?, ?, ?, ?)",
+                            params![new_subj, new_obj, now(), effective_reason, effective_source],
+                        )?;
+                        super::dependency_waits::rearm_in(tx, new_subj)?;
+                    } else if !effective_reason.is_empty() {
+                        tx.conn.execute(
+                            "UPDATE item_deps SET reason = ?3, source = ?4 WHERE item_id = ?1 AND dep_id = ?2",
+                            params![new_subj, new_obj, effective_reason, effective_source],
+                        )?;
+                    }
+                }
+                ItemRelationKind::Relates | ItemRelationKind::From => {
+                    upsert_link_in(
+                        tx,
+                        ws,
+                        new_subj,
+                        new_obj,
+                        to_kind,
+                        effective_reason,
+                        &effective_source,
+                        None,
+                    )?;
+                }
+            }
+
+            emit_items_in(tx, &[old_subj, old_obj, new_subj, new_obj])?;
+            let unblocked_item = (from_kind == ItemRelationKind::Blocks
+                && (to_kind != ItemRelationKind::Blocks || old_subj != new_subj))
+            .then(|| old_subj.to_owned());
+            let blocked_item = (to_kind == ItemRelationKind::Blocks).then(|| new_subj.to_owned());
+            let (subject_item, object_item) = if to_kind == ItemRelationKind::Relates {
+                (item_id.to_owned(), target.to_owned())
+            } else {
+                (new_subj.to_owned(), new_obj.to_owned())
+            };
+            Ok(RetypeRelationOutcome::Retyped {
+                effective_source,
+                unblocked_item,
+                blocked_item,
+                subject_item,
+                object_item,
+            })
+        });
+        match tx_res {
+            Ok(v) => Ok(v),
+            Err(RetypeTxErr::Cycle) => Ok(RetypeRelationOutcome::Cycle),
+            Err(RetypeTxErr::Store(e)) => Err(e),
+        }
+    }
+
+    /// Inserts or updates a non-blocking item link (`Relates` or `From`) in `links`.
+    /// Symmetric `Relates` links are canonicalized to `(min(item, target), max(item, target))`.
+    /// Returns `true` only when a row was inserted or its props/source actually changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_link(
+        &self,
+        ws: &str,
+        item: &str,
+        target: &str,
+        kind: ItemRelationKind,
+        reason: &str,
+        source: &str,
+        extra_props: Option<Value>,
+    ) -> Result<bool> {
+        self.0
+            .write(|tx| upsert_link_in(tx, ws, item, target, kind, reason, source, extra_props))
+    }
+
+    /// Removes a non-blocking relation row (`Relates` or `From`) from `links`.
+    pub fn remove_link(
+        &self,
+        ws: &str,
+        item: &str,
+        target: &str,
+        kind: ItemRelationKind,
+    ) -> Result<bool> {
+        self.0.write(|tx| {
+            let removed = delete_link_in(tx, ws, item, target, kind)?;
+            if removed {
+                emit_items_in(tx, &[item, target])?;
+            }
+            Ok(removed)
+        })
+    }
+
+    /// Removes the cycle-reopen self-link `(item, from, item)` matching `new_cycle`.
+    pub fn remove_cycle_reopen_from(&self, ws: &str, item: &str, new_cycle: i64) -> Result<bool> {
+        self.0.write(|tx| {
+            let existing: Option<String> = one(
+                tx.conn,
+                "SELECT props FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'from' AND object_type = 'item' AND object_id = ?2",
+                [ws, item],
+                |r| r.get(0),
+            )?;
+            let matches = existing.as_deref().is_some_and(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("new_cycle").and_then(serde_json::Value::as_i64))
+                    == Some(new_cycle)
+            });
+            if !matches {
+                return Ok(false);
+            }
+            let removed = tx.conn.execute(
+                "DELETE FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'from' AND object_type = 'item' AND object_id = ?2",
+                [ws, item],
+            )?;
+            if removed > 0 {
                 tx.emit(steve_types::DomainEvent::from(
                     steve_types::WorkEvent::Item {
                         ws: ws.into(),
@@ -527,30 +1375,7 @@ impl Deps<'_> {
                     },
                 ));
             }
-            Ok(())
-        })
-    }
-
-    pub fn remove(&self, item: &str, dep: &str) -> Result<()> {
-        self.0.write_conn(|w| {
-            w.c.run(
-                "DELETE FROM item_deps WHERE item_id = ? AND dep_id = ?",
-                [item, dep],
-            )?;
-            if let Some(ws) = crate::repo::one(
-                w.c,
-                "SELECT workspace_id FROM items WHERE id = ?",
-                [item],
-                |r| r.get::<_, String>(0),
-            )? {
-                w.publish(steve_types::DomainEvent::from(
-                    steve_types::WorkEvent::Item {
-                        ws: ws.into(),
-                        id: item.into(),
-                    },
-                ));
-            }
-            Ok(())
+            Ok(removed > 0)
         })
     }
 }
@@ -1006,6 +1831,36 @@ pub fn lifecycle_write_in(
     one(w.conn, ITEM, [id], Item::from_row)
 }
 
+/// Sets `archived` on an item inside the caller's write transaction.
+pub fn item_set_archived_in(w: &mut crate::W<'_>, id: &str, archived: bool) -> Result<()> {
+    use sea_query::{Expr, ExprTrait, Query};
+
+    w.exec(
+        Query::update()
+            .table("items")
+            .value("archived", if archived { 1_i64 } else { 0_i64 })
+            .and_where(Expr::col("id").eq(id)),
+    )?;
+    Ok(())
+}
+
+/// Reports whether `item_id` already has workflow runs or deliveries recorded for `cycle`.
+pub fn has_cycle_progress_in(r: &mut impl crate::Read, item_id: &str, cycle: i64) -> Result<bool> {
+    let conn = r.connection();
+    let progressed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wf_runs WHERE parent_item_id = ?1 AND parent_cycle = ?2)
+             OR EXISTS(SELECT 1 FROM item_delivery_refs WHERE item_id = ?1 AND cycle = ?2)
+             OR EXISTS(
+                 SELECT 1 FROM deliveries d
+                 JOIN sessions s ON s.id = d.session_id
+                 WHERE d.item_id = ?1 AND s.cycle = ?2
+             )",
+        params![item_id, cycle],
+        |row| row.get(0),
+    )?;
+    Ok(progressed)
+}
+
 /// Records a cycle that ended; `false` when this cycle was already recorded (a cycle closes once).
 #[allow(clippy::too_many_arguments)]
 pub fn item_cycle_add_in(
@@ -1126,5 +1981,279 @@ impl Items<'_> {
     pub fn operations_with(&self, kind: &str, status: &str) -> Result<Vec<crate::ItemOperation>> {
         self.0
             .read(|r| crate::operation_repo::with_status(r, kind, status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::Views;
+    use crate::{NewBot, NewItem, NoPublisher, WS};
+    use tempfile::tempdir;
+
+    fn test_store() -> (tempfile::TempDir, Store, String) {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.sqlite3"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let bot = store
+            .bots()
+            .create(
+                WS,
+                &NewBot {
+                    name: "Dev".into(),
+                    harness: "claude-code".into(),
+                    ..Default::default()
+                },
+                "owner",
+            )
+            .unwrap();
+        (dir, store, bot.unwrap().id)
+    }
+
+    fn new_task(store: &Store, bot_id: &str, title: &str) -> String {
+        store
+            .items()
+            .create(
+                WS,
+                &NewItem {
+                    title: title.into(),
+                    goal: title.into(),
+                    bot_id: bot_id.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn concurrent_add_blocks_checked_prevents_cycles_and_removes_once() {
+        let (_dir, store, bot_id) = test_store();
+        let a = new_task(&store, &bot_id, "Item A");
+        let b = new_task(&store, &bot_id, "Item B");
+
+        let barrier = std::sync::Barrier::new(2);
+        let (res_ab, res_ba) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                barrier.wait();
+                store
+                    .item_relations()
+                    .add_blocks_checked(WS, &a, &b, "ab", "manual")
+                    .unwrap()
+            });
+            let h2 = s.spawn(|| {
+                barrier.wait();
+                store
+                    .item_relations()
+                    .add_blocks_checked(WS, &b, &a, "ba", "manual")
+                    .unwrap()
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+
+        let added = usize::from(res_ab == AddBlocksOutcome::Added)
+            + usize::from(res_ba == AddBlocksOutcome::Added);
+        let cycled = usize::from(res_ab == AddBlocksOutcome::Cycle)
+            + usize::from(res_ba == AddBlocksOutcome::Cycle);
+        assert_eq!((added, cycled), (1, 1), "exactly one direction must cycle");
+        assert!(store.deps().of(&a).unwrap().is_empty() || store.deps().of(&b).unwrap().is_empty());
+
+        let winner = if res_ab == AddBlocksOutcome::Added {
+            (&a, &b)
+        } else {
+            (&b, &a)
+        };
+        assert!(store.deps().remove(winner.0, winner.1).unwrap());
+        assert!(!store.deps().remove(winner.0, winner.1).unwrap());
+    }
+
+    #[test]
+    fn retype_checks_source_rolls_back_cycles_preserves_orientation_and_counts_match() {
+        let (_dir, store, bot_id) = test_store();
+        let a = new_task(&store, &bot_id, "Task A");
+        let b = new_task(&store, &bot_id, "Task B");
+        let c = new_task(&store, &bot_id, "Task C");
+        let chat = store
+            .items()
+            .create(
+                WS,
+                &NewItem {
+                    title: "Chat Item".into(),
+                    goal: "chat".into(),
+                    bot_id: bot_id.clone(),
+                    kind: Some("chat".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .id;
+
+        // 1. Missing source returns NotFound and writes nothing.
+        assert_eq!(
+            store
+                .item_relations()
+                .retype(
+                    WS,
+                    &a,
+                    &b,
+                    ItemRelationKind::Relates,
+                    ItemRelationKind::Blocks,
+                    ItemRelationDirection::Outgoing,
+                    None,
+                )
+                .unwrap(),
+            RetypeRelationOutcome::NotFound
+        );
+        assert!(store.item_relations().list(WS, &a).unwrap().is_empty());
+
+        // 2. Canonical Relates dedupe: repeated insert is no-op, reverse key deduplicated.
+        assert!(
+            store
+                .item_relations()
+                .upsert_link(WS, &b, &a, ItemRelationKind::Relates, "ctx", "manual", None)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .item_relations()
+                .upsert_link(WS, &a, &b, ItemRelationKind::Relates, "ctx", "manual", None)
+                .unwrap()
+        );
+        assert_eq!(store.item_relations().list(WS, &a).unwrap().len(), 1);
+        assert_eq!(store.item_relations().list(WS, &b).unwrap().len(), 1);
+
+        // 3. Cycle rollback on retype: A blocks B, B blocks C, C relates A -> try retype C relates->blocks A -> Cycle & relates kept!
+        assert_eq!(
+            store
+                .item_relations()
+                .add_blocks_checked(WS, &a, &b, "ab", "manual")
+                .unwrap(),
+            AddBlocksOutcome::Added
+        );
+        assert_eq!(
+            store
+                .item_relations()
+                .add_blocks_checked(WS, &b, &c, "bc", "manual")
+                .unwrap(),
+            AddBlocksOutcome::Added
+        );
+        assert!(
+            store
+                .item_relations()
+                .upsert_link(WS, &c, &a, ItemRelationKind::Relates, "ca", "manual", None)
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .item_relations()
+                .retype(
+                    WS,
+                    &c,
+                    &a,
+                    ItemRelationKind::Relates,
+                    ItemRelationKind::Blocks,
+                    ItemRelationDirection::Outgoing,
+                    None,
+                )
+                .unwrap(),
+            RetypeRelationOutcome::Cycle
+        );
+        // Old relates link between C and A must still exist intact!
+        assert!(
+            store
+                .item_relations()
+                .list(WS, &c)
+                .unwrap()
+                .iter()
+                .any(|r| r.item_id.as_str() == a && r.kind == ItemRelationKind::Relates)
+        );
+        assert!(store.deps().of(&c).unwrap().is_empty());
+
+        // 4. Incoming Blocks -> Outgoing Blocks (flip B->C to C->B): no false self-cycle!
+        let flipped = store
+            .item_relations()
+            .retype(
+                WS,
+                &c,
+                &b,
+                ItemRelationKind::Blocks,
+                ItemRelationKind::Blocks,
+                ItemRelationDirection::Incoming,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(flipped, RetypeRelationOutcome::Retyped { .. }));
+        assert_eq!(store.deps().of(&c).unwrap(), vec![b.clone()]);
+        assert!(store.deps().of(&b).unwrap().is_empty());
+
+        // 5. Incoming Blocks -> From preserves subject=dependent(C) and object=item(B)!
+        let to_from = store
+            .item_relations()
+            .retype(
+                WS,
+                &b,
+                &c,
+                ItemRelationKind::Blocks,
+                ItemRelationKind::From,
+                ItemRelationDirection::Incoming,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(to_from, RetypeRelationOutcome::Retyped { .. }));
+        assert!(store.deps().of(&c).unwrap().is_empty());
+        assert!(
+            store
+                .item_relations()
+                .list(WS, &c)
+                .unwrap()
+                .iter()
+                .any(|r| r.item_id.as_str() == b && r.kind == ItemRelationKind::From)
+        );
+        assert!(
+            !store
+                .item_relations()
+                .list(WS, &b)
+                .unwrap()
+                .iter()
+                .any(|r| r.item_id.as_str() == c && r.kind == ItemRelationKind::From)
+        );
+
+        // 6. relations_count view parity with ItemRelations::list (including multi-kind on A & ignoring chat links).
+        assert!(
+            store
+                .item_relations()
+                .upsert_link(
+                    WS,
+                    &a,
+                    &b,
+                    ItemRelationKind::From,
+                    "origin",
+                    "structured",
+                    None
+                )
+                .unwrap()
+        );
+        let _ = store.write(|tx| {
+            tx.conn.execute(
+                "INSERT INTO links (workspace_id, subject_type, subject_id, predicate, object_type, object_id, props, source, confidence, created)
+                 VALUES (?1, 'item', ?2, 'related', 'item', ?3, '{}', 'manual', 1.0, 1)",
+                [WS, &a, &chat],
+            )?;
+            Ok::<_, StoreError>(())
+        });
+        let views = store
+            .read(|r| r.item_views().of(WS, &[a.clone(), b.clone(), c.clone()]))
+            .unwrap();
+        for task_id in [&a, &b, &c] {
+            let expected = store.item_relations().list(WS, task_id).unwrap().len() as u32;
+            let got = views
+                .iter()
+                .find(|v| v.id.as_str() == task_id)
+                .unwrap()
+                .relations_count;
+            assert_eq!(got, expected, "relations_count mismatch for {task_id}");
+        }
     }
 }

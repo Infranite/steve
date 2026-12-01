@@ -490,7 +490,13 @@ async fn a_router_blocked_by_local_node_updating_surfaces_updating_notice() {
 #[tokio::test]
 async fn research_without_mounted_researcher_fails_explicitly() {
     let k = Kit::new();
-    k.gw.set(|_, _| Ok(r#"{"thought":"","answer":"不应静默回落为 answer"}"#.into()));
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(r#"{"kind":"research","confidence":0.95}"#.into())
+        } else {
+            Ok(r#"{"thought":"","answer":"不应静默回落为 answer"}"#.into())
+        }
+    });
     let mid = k
         .core
         .say(WS, "今天 steve 的知识系统是怎么运作的？", &[])
@@ -617,16 +623,15 @@ async fn while_research_runs_messages_wait_and_can_be_changed_or_withdrawn() {
                 .map(String::from)
         })
         .collect();
-    /* a plain question needs no router (#52, guard q) */
-    assert_eq!(route_log(&k, &q1).route_guard.as_deref(), Some("q"));
-    /* serial routing: fix routed once (no ahead), edited q2 routed with new words, withdrawn q3 never routed */
+    /* serial routing: q1, fix, and edited q2 routed in order; withdrawn q3 never routed */
     assert_eq!(
         routed,
         vec![
+            "User message: \"问题一是什么？\"",
             "User message: \"修登录页\"",
             "User message: \"问题二改过了？\"",
         ],
-        "fix once, edited q2 routed once with new text, withdrawn never"
+        "q1 once, fix once, edited q2 routed once with new text, withdrawn never"
     );
 }
 
@@ -723,22 +728,206 @@ async fn item_references_are_context_for_new_work() {
 }
 
 #[tokio::test]
-async fn explicit_new_work_overrides_a_mistaken_supplement() {
-    for status in ["run", "done"] {
+async fn model_supplement_is_not_overridden_by_explicit_regex() {
+    let k = Kit::new();
+    let old = k.item("run", "执行", None);
+    let _s = k.session(&old, "idle");
+    let target = old.clone();
+    router(&k, move |_| {
+        json!({"kind":"supplement", "confidence":0.95, "item":target,
+        "reply":"已送到旧事项", "bot":"dev"})
+    });
+    let text = format!("补充给 {old}：顺便跟进一下");
+    k.core.say(WS, &text, &[]).unwrap();
+    let ms = settle(&k, 2).await;
+    assert_eq!(ms[1].item_id.as_deref(), Some(old.as_str()));
+    assert_eq!(items(&k), 1);
+    assert!(
+        k.db()
+            .timeline(&old)
+            .unwrap()
+            .iter()
+            .any(|e| e.text.contains("顺便跟进一下"))
+    );
+}
+
+#[tokio::test]
+async fn structured_typed_refs_survive_steps_4_5_6_and_attach_relations() {
+    use steve_store::SubmitInput;
+    use steve_types::{ItemRelationKind, ThreadRef};
+
+    fn has_relates_link(k: &Kit, a: &str, b: &str) -> bool {
+        let links = k.db().store().links();
+        links
+            .from(WS, "item", a)
+            .unwrap()
+            .into_iter()
+            .chain(links.from(WS, "item", b).unwrap())
+            .any(|l| {
+                l.predicate == "related"
+                    && ((l.subject_id == a && l.object_id == b)
+                        || (l.subject_id == b && l.object_id == a))
+            })
+    }
+
+    // Step 4 (confirms) & Step 6 (OBVIOUS_REPLY) with typed refs must NOT bypass routing and drop refs.
+    for msg in ["好，改吧", "谢谢"] {
         let k = Kit::new();
-        let old = k.item(status, "执行", None);
-        let target = old.clone();
+        let ref_item = k.item("run", "关联背景", None);
+        if msg == "好，改吧" {
+            let fr = FakeResearch::new(vec![Step::Text("先给个方案。")]);
+            *fr.offers.lock().unwrap() =
+                vec![crate::gateway::Offer::new("方案 A", "按方案 A 推进")];
+            k.core.set_researcher(fr);
+            router(&k, |m| {
+                if m == "研究一下方案 A" {
+                    json!({"kind":"research","confidence":0.95})
+                } else {
+                    json!({
+                        "kind": "item",
+                        "confidence": 0.96,
+                        "signals": ["change"],
+                        "title": "带着关联建事项",
+                        "goal": "确认时附带结构化关系",
+                        "bot": "dev"
+                    })
+                }
+            });
+            k.core.say(WS, "研究一下方案 A", &[]).unwrap();
+            let ms0 = settle(&k, 2).await;
+            assert_eq!(ms0[1].meta["offers"][0]["state"], "open");
+        } else {
+            router(&k, |_| {
+                json!({
+                    "kind": "item",
+                    "confidence": 0.96,
+                    "signals": ["change"],
+                    "title": "致谢附带任务",
+                    "goal": "验证 Step 6 不会吞掉 refs",
+                    "bot": "dev"
+                })
+            });
+        }
+
+        let before_msgs = k.db().messages(WS).unwrap().len();
+        k.core
+            .say_to(
+                WS,
+                None,
+                msg,
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![ThreadRef::Item {
+                        id: ref_item.clone().into(),
+                        title: Some("关联背景".into()),
+                        relation: Some(ItemRelationKind::Relates),
+                        why: Some("步骤防丢测试".into()),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms = settle(&k, before_msgs + 2).await;
+        let created_id = ms.last().unwrap().item_id.as_deref().expect("new item");
+        assert_ne!(created_id, ref_item);
+        assert!(
+            has_relates_link(&k, created_id, &ref_item),
+            "typed Relates ref must not be dropped for `{msg}`"
+        );
+    }
+
+    // Step 5 (needs_machine_tools on non-research hands-on conv) with Blocks ref skips preflight
+    // so typed Blocks ref survives and merges into initial deps before session launch (Must-Fix #2).
+    {
+        let k = Kit::new();
+        let prereq = k.item("run", "前置任务", None);
+        let target = prereq.clone();
         router(&k, move |_| {
-            json!({"kind":"supplement", "confidence":0.95, "item":target,
-            "reply":"已送到旧事项", "bot":"dev"})
+            json!({
+                "kind": "item",
+                "confidence": 0.96,
+                "signals": ["change"],
+                "title": "阻塞后续测试",
+                "goal": "先确认磁盘再继续",
+                "bot": "dev",
+                "relations": [{"item": target, "kind": "blocks", "why": "model relation"}]
+            })
         });
-        let text = format!("{old} 开了 issues #417–#420，请给每个 issue 建一个事项");
-        let mid = k.core.say(WS, &text, &[]).unwrap();
-        let ms = settle(&k, 2).await;
-        assert_ne!(ms[1].item_id.as_deref().expect("new work"), old);
-        assert!(!ms[1].text.contains("已送到旧事项"));
-        assert_eq!(route_log(&k, &mid).route_guard.as_deref(), Some("2"));
-        assert_eq!(items(&k), 2);
+        let refs = vec![ThreadRef::Item {
+            id: prereq.clone().into(),
+            title: Some("前置任务".into()),
+            relation: Some(ItemRelationKind::Blocks),
+            why: Some("结构化阻塞".into()),
+        }];
+        let refs_json = serde_json::to_string(&refs).unwrap();
+        let ref_ids = [prereq.clone()];
+        let conv_json = serde_json::to_string(&crate::thread::Conv {
+            space: crate::thread::MAIN.into(),
+            research: false,
+            items: true,
+            owner_only: false,
+            start: true,
+            hands_on: true,
+        })
+        .unwrap();
+        let submit_key = crate::util::uid("sub");
+        let mid_text = "看看磁盘空间还有多少";
+        let payload_digest = format!("step5-{}", submit_key);
+        k.db()
+            .store()
+            .write(|w| {
+                steve_store::thread::submit_message(
+                    w,
+                    &SubmitInput {
+                        ws: WS,
+                        space: crate::thread::MAIN,
+                        actor_key: "",
+                        submit_key: &submit_key,
+                        payload_digest: &payload_digest,
+                        text: mid_text,
+                        item_id: None,
+                        meta: &json!({"refs": refs}),
+                        user_id: None,
+                        project_id: None,
+                        conv_json: Some(&conv_json),
+                        to_item: None,
+                        to_reply_to: None,
+                        ref_item_ids: &ref_ids,
+                        refs_json: Some(&refs_json),
+                        file_ids: &[],
+                        files_json: None,
+                        mentions_json: None,
+                        enqueue_task: true,
+                        validate_refs: true,
+                    },
+                )
+            })
+            .unwrap();
+        k.core.wake_space(WS, crate::thread::MAIN);
+        eventually_sync(
+            "hands_on message with typed Blocks ref creates item",
+            || {
+                k.db()
+                    .items(WS)
+                    .unwrap()
+                    .iter()
+                    .any(|i| i.title == "阻塞后续测试")
+            },
+        )
+        .await;
+        let created = k
+            .db()
+            .items(WS)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.title == "阻塞后续测试")
+            .unwrap();
+        assert_eq!(k.db().deps_of(&created.id).unwrap(), vec![prereq]);
+        assert!(
+            k.db().sessions_of_item(&created.id).unwrap().is_empty(),
+            "Must-Fix #2: item with Blocks ref must start blocked without launching a premature session"
+        );
     }
 }
 
@@ -817,6 +1006,9 @@ async fn a_closed_supplement_offers_separate_work_without_losing_the_request() {
     for status in ["done", "drop", "fail"] {
         for confidence in [0.6, 0.95] {
             let k = Kit::new();
+            k.core.set_researcher(FakeResearch::new(vec![Step::Text(
+                "已查看，建议另建事项。",
+            )]));
             let old = k.item(status, "收尾", None);
             if status == "fail" {
                 steve_store::core_fixture::item(
@@ -827,52 +1019,92 @@ async fn a_closed_supplement_offers_separate_work_without_losing_the_request() {
             }
             let session = k.session(&old, "ended");
             let target = old.clone();
+            let req_text = format!("{old} 的统计也需要调整");
+            let req_goal = req_text.clone();
             router(&k, move |_| {
-                json!({"kind":"supplement", "confidence":confidence, "item":target,
-                "reply":"已送到旧事项", "bot":"dev"})
+                json!({
+                    "kind": "supplement",
+                    "confidence": confidence,
+                    "item": target,
+                    "title": "补充统计",
+                    "goal": req_goal,
+                    "reply": "已送到旧事项",
+                    "bot": "dev"
+                })
             });
-            let text = format!("{old} 的统计也需要调整");
             let file = k.file("context.txt", "text/plain", b"keep this");
-            let mid = k.core.say(WS, &text, std::slice::from_ref(&file)).unwrap();
+            let mid = k
+                .core
+                .say(WS, &req_text, std::slice::from_ref(&file))
+                .unwrap();
             let ms = settle(&k, 2).await;
             let card = &ms[1];
-            assert!(card.meta.get("error").is_none());
-            assert!(card.meta.get("suggest").is_none());
-            assert_eq!(card.meta["offers"][0]["state"], "open");
-            let made = k
-                .core
-                .offer(WS, &card.id, true, None, None)
-                .unwrap()
-                .item
-                .unwrap();
-            assert_ne!(made.id, old);
-            assert_eq!(
-                k.db()
-                    .goals(&made.id)
-                    .unwrap()
-                    .last()
-                    .unwrap()
-                    .text
-                    .lines()
-                    .next(),
-                Some(text.as_str())
-            );
-            assert!(
-                k.core
+            assert!(card.meta.get("error").is_none(), "{card:#?}");
+
+            if confidence < 0.8 {
+                assert_eq!(card.meta["offers"][0]["state"], "open", "{card:#?}");
+                let made = k
+                    .core
                     .offer(WS, &card.id, true, None, None)
                     .unwrap()
-                    .already
-            );
-            assert_eq!(items(&k), 2);
+                    .item
+                    .unwrap();
+                assert_ne!(made.id, old);
+                assert_eq!(
+                    k.db()
+                        .goals(&made.id)
+                        .unwrap()
+                        .last()
+                        .unwrap()
+                        .text
+                        .lines()
+                        .next(),
+                    Some(req_text.as_str())
+                );
+                assert!(
+                    k.core
+                        .offer(WS, &card.id, true, None, None)
+                        .unwrap()
+                        .already
+                );
+                assert_eq!(items(&k), 2);
+                assert!(k.db().item(&old).unwrap().unwrap().is_closed());
+            } else if status == "drop" {
+                assert_eq!(card.meta["cancelled_routes"][0]["item_id"], old);
+                assert_eq!(card.meta["cancelled_routes"][0]["state"], "open");
+                assert_eq!(items(&k), 1);
+                assert!(k.db().item(&old).unwrap().unwrap().is_closed());
+            } else {
+                assert_eq!(card.item_id.as_deref(), Some(old.as_str()));
+                assert_eq!(card.meta["cycle_reopens"][0]["item_id"], old);
+                assert_eq!(card.meta["cycle_reopens"][0]["new_cycle"], 2);
+                assert_eq!(card.meta["cycle_reopens"][0]["state"], "active");
+                assert_eq!(k.db().item(&old).unwrap().unwrap().cycle, 2);
+                assert_eq!(items(&k), 1);
+                let links = k.db().store().links().from(WS, "item", &old).unwrap();
+                assert!(
+                    links.iter().any(|l| {
+                        l.object_id == old
+                            && l.predicate == "from"
+                            && l.props.get("prev_cycle") == Some(&json!(1))
+                            && l.props.get("new_cycle") == Some(&json!(2))
+                    }),
+                    "expected self-From cycle reopen link: {links:?}"
+                );
+            }
+
             assert!(k.rt.prompts_of(&session).is_empty());
             assert!(k.db().queued(&session).unwrap().is_empty());
             assert_eq!(k.db().session(&session).unwrap().unwrap().status, "ended");
-            assert!(
-                k.rt.st()
-                    .files
-                    .iter()
-                    .any(|(_, files)| files.contains(&file))
-            );
+            if confidence < 0.8 || status != "drop" {
+                assert!(
+                    k.rt.st()
+                        .files
+                        .iter()
+                        .any(|(_, files)| files.contains(&file)),
+                    "attached file must be forwarded without loss"
+                );
+            }
             let _ = route_log(&k, &mid);
         }
     }
@@ -911,7 +1143,30 @@ async fn a_closed_supplement_can_be_made_into_work_from_the_message_menu() {
 
 #[tokio::test]
 async fn stale_focus_and_quotes_of_closed_items_go_through_the_router() {
-    for quoted in [false, true] {
+    // Direct `to.item` to a closed item deterministically opens a new cycle on that item;
+    // quoting a reply of a closed item (`to.reply_to`) does not carry implicit focus into closed items and goes through the router.
+    {
+        let k = Kit::new();
+        let old = k.item("done", "收尾", None);
+        k.core.set_researcher(FakeResearch::new(vec![]));
+        router(&k, |_| panic!("explicit `to.item` must bypass router"));
+        let to = crate::thread::SayTo {
+            item: Some(old.clone()),
+            reply_to: None,
+            ..Default::default()
+        };
+        k.core
+            .say_to(WS, None, "补充修复边界", &[], &[], to)
+            .unwrap();
+        let ms = settle(&k, 2).await;
+        let reply = ms.last().unwrap();
+        assert_eq!(reply.item_id.as_deref(), Some(old.as_str()));
+        assert_eq!(reply.meta["cycle_reopens"][0]["item_id"], old);
+        assert_eq!(reply.meta["cycle_reopens"][0]["new_cycle"], 2);
+        assert_eq!(k.db().item(&old).unwrap().unwrap().cycle, 2);
+        assert_eq!(items(&k), 1);
+    }
+    {
         let k = Kit::new();
         let old = k.item("done", "收尾", None);
         let message = k
@@ -923,8 +1178,9 @@ async fn stale_focus_and_quotes_of_closed_items_go_through_the_router() {
             |_| json!({"kind":"item", "confidence":0.95, "signals":["change"], "bot":"dev"}),
         );
         let to = crate::thread::SayTo {
-            item: (!quoted).then_some(old.clone()),
-            reply_to: quoted.then_some(message),
+            item: None,
+            reply_to: Some(message),
+            ..Default::default()
         };
         k.core.say_to(WS, None, "修复登录页", &[], &[], to).unwrap();
         let ms = settle(&k, 3).await;
@@ -954,9 +1210,14 @@ async fn a_supplement_target_closing_during_routing_is_checked_again() {
         .say(WS, &format!("追加到 {old}：覆盖跨日统计"), &[])
         .unwrap();
     let ms = settle(&k, 2).await;
-    assert!(ms[1].meta.get("suggest").is_none());
-    assert_eq!(ms[1].meta["offers"][0]["state"], "open");
-    assert_eq!(ms[1].meta["steps"]["route"]["guard"], "closed");
+    assert_eq!(
+        items(&k),
+        1,
+        "closed target must open a new cycle, never duplicate"
+    );
+    assert_eq!(k.db().item(&old).unwrap().unwrap().cycle, 2);
+    assert_eq!(ms[1].meta["cycle_reopens"][0]["item_id"], old);
+    assert_eq!(ms[1].meta["cycle_reopens"][0]["state"], "active");
     assert!(ms[1].meta.get("error").is_none());
 }
 
@@ -1025,6 +1286,7 @@ async fn hub_restart_interrupts_research() {
                     conv_json: None,
                     to_item: None,
                     to_reply_to: None,
+                    refs_json: None,
                     files_json: None,
                     mentions_json: None,
                     reply_to_message_id: None,
@@ -1172,6 +1434,7 @@ async fn r4_an_item_from_the_conversation_reports_back() {
             crate::thread::SayTo {
                 item: None,
                 reply_to: Some(last.id.clone()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1211,7 +1474,7 @@ async fn r4_an_item_from_the_conversation_reports_back() {
         "the delivery came along"
     );
 
-    /* asking how it goes is answered here, without disturbing the session */
+    /* explicit `to.item` bypasses regexes & router and delivers deterministically */
     let n = k.rt.prompts_of(&s.id).len() + k.db().queued(&s.id).unwrap().len();
     k.core
         .say_to(
@@ -1223,17 +1486,21 @@ async fn r4_an_item_from_the_conversation_reports_back() {
             crate::thread::SayTo {
                 item: Some(id.clone()),
                 reply_to: None,
+                ..Default::default()
             },
         )
         .unwrap();
     let ms = k.db().messages(WS).unwrap();
     let n0 = ms.len();
     let ms = settle(&k, n0 + 1).await;
-    assert!(ms.last().unwrap().text.starts_with(&format!("{id}「")));
-    assert_eq!(
-        k.rt.prompts_of(&s.id).len() + k.db().queued(&s.id).unwrap().len(),
-        n
-    );
+    let ack = ms.last().unwrap();
+    assert_eq!(ack.text, format!("已作为补充送到 {id}。"));
+    assert_eq!(ack.meta["supplement_summaries"][0]["item_id"], id);
+    eventually_sync(
+        "explicit `to.item` delivers to the item without regex shortcut",
+        || k.rt.prompts_of(&s.id).len() + k.db().queued(&s.id).unwrap().len() == n + 1,
+    )
+    .await;
 
     /* a release failure is a notification, not a line in the conversation */
     let n0 = k.db().messages(WS).unwrap().len();
@@ -1447,6 +1714,7 @@ async fn forwarded_messages_carry_their_files() {
             crate::thread::SayTo {
                 item: Some(id.clone()),
                 reply_to: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3272,6 +3540,7 @@ async fn batch_reroute_inline_protects_delivered_items_scopes_to_card_and_rerese
             node_tags: vec![],
             project: Some(None),
             deps: vec![],
+            relations: vec![],
             why: None,
             ..Default::default()
         },
@@ -3284,6 +3553,7 @@ async fn batch_reroute_inline_protects_delivered_items_scopes_to_card_and_rerese
             node_tags: vec![],
             project: Some(None),
             deps: vec![],
+            relations: vec![],
             why: None,
             ..Default::default()
         },
@@ -4707,4 +4977,625 @@ async fn chat_offer_take_after_concurrent_ui_dismiss_does_not_record_offer_taken
         reply.text,
         steve_i18n::t!("core.thread.offer_already_closed")
     );
+}
+
+#[tokio::test]
+async fn multi_task_offers_preserve_chat_files_and_sibling_relations() {
+    use steve_types::{ItemRelationKind, ThreadRef};
+
+    let k = Kit::new();
+    let ref_ctx = k.item("run", "背景资料", None);
+    router(&k, |_| {
+        json!({
+            "kind": "item",
+            "confidence": 0.96,
+            "signals": ["change"],
+            "tasks": [
+                {"key": "api", "title": "补后端接口", "goal": "新增校验接口", "bot": "dev"},
+                {
+                    "key": "ui",
+                    "title": "补前端提示",
+                    "goal": "接入新接口并提示",
+                    "bot": "dev",
+                    "relations": [{"item": "API", "kind": "blocks", "why": "先后端再前端"}]
+                }
+            ]
+        })
+    });
+
+    let file = k.file("spec.md", "text/markdown", b"# Spec\nmust survive confirm");
+    k.core
+        .say_to(
+            WS,
+            None,
+            "拆两步做：1 补后端接口；2 补前端提示",
+            std::slice::from_ref(&file),
+            &[],
+            crate::thread::SayTo {
+                refs: vec![ThreadRef::Item {
+                    id: ref_ctx.clone().into(),
+                    title: Some("背景资料".into()),
+                    relation: Some(ItemRelationKind::Relates),
+                    why: Some("需求来源".into()),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let ms = settle(&k, 2).await;
+    let batch_reply = &ms[1];
+    assert_eq!(
+        batch_reply.meta["chatFiles"],
+        json!([file]),
+        "Must-Fix #1: multi-task offer reply must retain chatFiles"
+    );
+    let offers = batch_reply.meta["offers"].as_array().expect("multi offers");
+    assert_eq!(offers.len(), 2);
+    assert_eq!(offers[1]["deps"], json!(["api"]));
+    assert_eq!(offers[1]["relations"][0]["item_id"], json!("api"));
+    assert_eq!(offers[1]["relations"][0]["kind"], json!("blocks"));
+    assert_eq!(items(&k), 1);
+
+    let took = k
+        .core
+        .offer_action(
+            WS,
+            &batch_reply.id,
+            crate::thread::OfferAction::TakeAll {
+                items: vec![
+                    crate::thread::OfferBatchItem {
+                        offer_id: "ui".into(),
+                        overrides: Default::default(),
+                    },
+                    crate::thread::OfferBatchItem {
+                        offer_id: "api".into(),
+                        overrides: Default::default(),
+                    },
+                ],
+            },
+            Some("me"),
+        )
+        .unwrap();
+    assert_eq!(took.items.len(), 2);
+    let api_item = &took.items[0].id;
+    let ui_item = &took.items[1].id;
+    assert_eq!(k.db().deps_of(ui_item).unwrap(), vec![api_item.clone()]);
+    assert!(
+        k.db().sessions_of_item(ui_item).unwrap().is_empty(),
+        "blocked sibling must not launch a session before api finishes"
+    );
+    let links = k.db().store().links();
+    for created_id in [api_item, ui_item] {
+        let has_rel = links
+            .from(WS, "item", created_id)
+            .unwrap()
+            .into_iter()
+            .chain(links.from(WS, "item", &ref_ctx).unwrap())
+            .any(|l| {
+                l.predicate == "related"
+                    && ((l.subject_id == *created_id && l.object_id == ref_ctx)
+                        || (l.subject_id == ref_ctx && l.object_id == *created_id))
+            });
+        assert!(has_rel, "structured Relates must attach to {created_id}");
+    }
+    assert!(
+        k.rt.st().files.iter().any(|(_, fs)| fs.contains(&file)),
+        "chatFiles must be forwarded to the started session of {api_item}"
+    );
+    let ui_tl = k.db().timeline(ui_item).unwrap();
+    assert!(
+        ui_tl.iter().any(|e| e.files.contains(&file)),
+        "chatFiles must land on blocked sibling {ui_item} timeline: {ui_tl:?}"
+    );
+}
+
+#[tokio::test]
+async fn deliver_item_refs_closing_fail_missing_atomic_and_extra_relations() {
+    use steve_types::{ItemRelationKind, ThreadRef};
+
+    // 1. Closing(Fail) produces Ask reply + Ask metric, never SupplementActive or duplicate item.
+    {
+        let k = Kit::new();
+        let closing_id = k.item("run", "收尾中", None);
+        let closing_json = serde_json::to_string(&steve_types::CloseRequest {
+            kind: steve_types::CloseKind::Fail,
+            reason: "boom".into(),
+            by: "me".into(),
+            at: steve_store::now(),
+            frozen_revision: 1,
+            scope_revision: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        steve_store::core_fixture::item(
+            k.db().store(),
+            &closing_id,
+            steve_store::core_fixture::ItemState::Phase("closing"),
+        );
+        steve_store::core_fixture::item(
+            k.db().store(),
+            &closing_id,
+            steve_store::core_fixture::ItemState::Closing(&closing_json),
+        );
+        k.core
+            .say_to(
+                WS,
+                None,
+                "补充一条失败前说明",
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![ThreadRef::Item {
+                        id: closing_id.clone().into(),
+                        title: None,
+                        relation: None,
+                        why: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms = settle(&k, 2).await;
+        let reply = &ms[1];
+        assert_eq!(reply.item_id, None);
+        assert_eq!(
+            reply.text,
+            steve_i18n::t!("core.thread.item_closing_wait", id = closing_id)
+        );
+        assert_eq!(
+            reply.meta["steps"]["route"]["delivery"],
+            json!("ask"),
+            "Must-Fix #3: Closing(Fail) must record Ask delivery, not SupplementActive"
+        );
+        assert_eq!(items(&k), 1);
+    }
+
+    // 2. Cancelled & Closed targets preserve typed `extra_relations` on card metadata & DB.
+    {
+        let k = Kit::new();
+        let cancel_id = k.item("drop", "已取消事项", None);
+        let closed_id = k.item("done", "已完成事项", None);
+        let ctx_id = k.item("run", "上下文事项", None);
+
+        k.core
+            .say_to(
+                WS,
+                None,
+                "重启取消项并关联上下文",
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![
+                        ThreadRef::Item {
+                            id: cancel_id.clone().into(),
+                            title: None,
+                            relation: None,
+                            why: None,
+                        },
+                        ThreadRef::Item {
+                            id: ctx_id.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Relates),
+                            why: Some("背景来源".into()),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms1 = settle(&k, 2).await;
+        let cancel_card = &ms1[1].meta["cancelled_routes"][0];
+        assert_eq!(cancel_card["item_id"], json!(cancel_id));
+        assert_eq!(
+            cancel_card["extra_relations"][0]["item_id"],
+            json!(ctx_id),
+            "Must-Fix #3: cancelled card must persist extra_relations"
+        );
+        assert_eq!(cancel_card["extra_relations"][0]["kind"], json!("relates"));
+
+        k.core
+            .say_to(
+                WS,
+                None,
+                "补充已完成事项并带上关联",
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![
+                        ThreadRef::Item {
+                            id: closed_id.clone().into(),
+                            title: None,
+                            relation: None,
+                            why: None,
+                        },
+                        ThreadRef::Item {
+                            id: ctx_id.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Relates),
+                            why: Some("跨周期关联".into()),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms2 = settle(&k, 4).await;
+        let reopen_card = &ms2[3].meta["cycle_reopens"][0];
+        assert_eq!(reopen_card["item_id"], json!(closed_id));
+        assert_eq!(
+            reopen_card["extra_relations"][0]["item_id"],
+            json!(ctx_id),
+            "Must-Fix #3: cycle_reopen card must persist extra_relations"
+        );
+        let links = k.db().store().links();
+        let has_rel = links
+            .from(WS, "item", &closed_id)
+            .unwrap()
+            .into_iter()
+            .chain(links.from(WS, "item", &ctx_id).unwrap())
+            .any(|l| {
+                l.predicate == "related"
+                    && ((l.subject_id == closed_id && l.object_id == ctx_id)
+                        || (l.subject_id == ctx_id && l.object_id == closed_id))
+            });
+        assert!(
+            has_rel,
+            "extra_relations must be applied onto reopened item"
+        );
+    }
+
+    // 3. Multi-target deliver_item_refs fails atomically when any target does not exist.
+    {
+        let k = Kit::new();
+        let valid_id = k.item("done", "已完成且不应被误重开", None);
+        k.core
+            .say_to(
+                WS,
+                None,
+                "不应该部分执行",
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![
+                        ThreadRef::Item {
+                            id: valid_id.clone().into(),
+                            title: None,
+                            relation: None,
+                            why: None,
+                        },
+                        ThreadRef::Item {
+                            id: "ST-9999".into(),
+                            title: None,
+                            relation: None,
+                            why: None,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        let valid_item = k.db().item(&valid_id).unwrap().unwrap();
+        assert!(valid_item.is_closed());
+        assert_eq!(valid_item.cycle, 1);
+        assert!(k.db().timeline(&valid_id).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn route_action_undo_progress_guard_cleanup_and_cancelled_actions() {
+    use steve_types::{ItemRelationKind, ThreadRef, ThreadRouteAction};
+
+    // 1. UndoReopen cleans up cycle 2 sessions, queued rows, item_dispatch_jobs, open decisions,
+    //    self-From link, and extra_relations; and restores closed/archived state.
+    {
+        let k = Kit::new();
+        let closed_id = k.item("done", "已完成且归档", None);
+        k.db()
+            .item_patch(&closed_id, crate::patch![archived: true])
+            .unwrap();
+        let ctx_id = k.item("run", "补充关联事项", None);
+        let req_text = "补充重新打开并携带额外关系";
+        k.core
+            .say_to(
+                WS,
+                None,
+                req_text,
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![
+                        ThreadRef::Item {
+                            id: closed_id.clone().into(),
+                            title: None,
+                            relation: None,
+                            why: None,
+                        },
+                        ThreadRef::Item {
+                            id: ctx_id.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Relates),
+                            why: Some("上下文关联".into()),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms = settle(&k, 2).await;
+        let reply = &ms[1];
+        assert_eq!(reply.meta["cycle_reopens"][0]["new_cycle"], 2);
+        let s2 = k
+            .core
+            .tx()
+            .active_session(&closed_id)
+            .unwrap()
+            .expect("cycle 2 session");
+        k.db()
+            .queue_add(&s2.id, "待清理排队消息", "me", &[])
+            .unwrap();
+        k.db()
+            .decision_create(steve_store::NewDecision {
+                workspace_id: WS.into(),
+                item_id: Some(closed_id.clone()),
+                session_id: Some(s2.id.clone()),
+                kind: "ask".into(),
+                question: "测试未决问题".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let undone = k
+            .core
+            .thread_route_action(
+                WS,
+                &reply.id,
+                &closed_id,
+                ThreadRouteAction::UndoReopen,
+                Some("me"),
+            )
+            .unwrap();
+        assert_eq!(undone.state, "undone");
+        // Double click returns 409 already.
+        assert!(matches!(
+            k.core.thread_route_action(
+                WS,
+                &reply.id,
+                &closed_id,
+                ThreadRouteAction::UndoReopen,
+                Some("me"),
+            ),
+            Err(crate::CoreError::Status(409, _))
+        ));
+        let restored = k.db().item(&closed_id).unwrap().unwrap();
+        assert!(restored.is_closed());
+        assert_eq!(restored.cycle, 1);
+        assert!(restored.archived);
+        assert_eq!(k.db().session(&s2.id).unwrap().unwrap().status, "ended");
+        assert!(k.db().queued(&s2.id).unwrap().is_empty());
+        assert!(
+            k.db()
+                .decisions_of_item(&closed_id)
+                .unwrap()
+                .into_iter()
+                .all(|d| d.status != steve_types::DecisionStatus::Open)
+        );
+        assert!(
+            k.db()
+                .store()
+                .links()
+                .from(WS, "item", &closed_id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // 2. UndoReopen refuses when new cycle already has delivery_revision > 0 or wf_runs or closed.
+    {
+        let k = Kit::new();
+        let closed_id = k.item("done", "已交付后不能撤销", None);
+        k.core
+            .say_to(
+                WS,
+                None,
+                "打开第二轮",
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![ThreadRef::Item {
+                        id: closed_id.clone().into(),
+                        title: None,
+                        relation: None,
+                        why: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms = settle(&k, 2).await;
+        let reply = &ms[1];
+        let s2 = k
+            .core
+            .tx()
+            .active_session(&closed_id)
+            .unwrap()
+            .expect("cycle 2 session");
+        k.core
+            .tool_deliver(&s2, "第二轮已交付", &[], &[], &[])
+            .unwrap();
+        assert!(matches!(
+            k.core.thread_route_action(
+                WS,
+                &reply.id,
+                &closed_id,
+                ThreadRouteAction::UndoReopen,
+                Some("me"),
+            ),
+            Err(crate::CoreError::Status(409, _))
+        ));
+    }
+
+    // 3. Reopen rejects CLOSING(Cancel); CreateNew drops archived project, merges Blocks before launch, attaches From + extra_relations.
+    {
+        let k = Kit::new();
+        let closing_cancel = k.item("run", "取消收尾中", None);
+        let closing_json = serde_json::to_string(&steve_types::CloseRequest {
+            kind: steve_types::CloseKind::Cancel,
+            reason: "cancel".into(),
+            by: "me".into(),
+            at: steve_store::now(),
+            frozen_revision: 1,
+            scope_revision: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        steve_store::core_fixture::item(
+            k.db().store(),
+            &closing_cancel,
+            steve_store::core_fixture::ItemState::Phase("closing"),
+        );
+        steve_store::core_fixture::item(
+            k.db().store(),
+            &closing_cancel,
+            steve_store::core_fixture::ItemState::Closing(&closing_json),
+        );
+        k.core
+            .say_to(
+                WS,
+                None,
+                "取消关闭中点重开应拒绝",
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![ThreadRef::Item {
+                        id: closing_cancel.clone().into(),
+                        title: None,
+                        relation: None,
+                        why: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms1 = settle(&k, 2).await;
+        assert!(matches!(
+            k.core.thread_route_action(
+                WS,
+                &ms1[1].id,
+                &closing_cancel,
+                ThreadRouteAction::Reopen,
+                Some("me"),
+            ),
+            Err(crate::CoreError::Status(409, _))
+        ));
+
+        let proj = k
+            .db()
+            .store()
+            .projects()
+            .create(
+                WS,
+                &steve_store::NewProject {
+                    name: "旧项目".into(),
+                    description: String::new(),
+                    device_id: String::new(),
+                    path: "/tmp/old-proj".into(),
+                    kind: "git".into(),
+                    worktree: true,
+                    default_bot: None,
+                    release: None,
+                },
+            )
+            .unwrap();
+        k.db()
+            .store()
+            .projects()
+            .patch(
+                &proj.id,
+                &steve_store::ProjectPatch {
+                    archived: Some(true),
+                    ..Default::default()
+                },
+                "me",
+            )
+            .unwrap();
+        let cancelled = k.item("drop", "带归档项目的取消项", None);
+        k.db()
+            .item_patch(&cancelled, crate::patch![project_id: proj.id.as_str()])
+            .unwrap();
+        let dep_item = k.item("run", "前置事项", None);
+        let rel_item = k.item("run", "关联事项", None);
+        k.core
+            .say_to(
+                WS,
+                None,
+                "基于已取消事项新建并带上前后置关系",
+                &[],
+                &[],
+                crate::thread::SayTo {
+                    refs: vec![
+                        ThreadRef::Item {
+                            id: cancelled.clone().into(),
+                            title: None,
+                            relation: None,
+                            why: None,
+                        },
+                        ThreadRef::Item {
+                            id: dep_item.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Blocks),
+                            why: Some("先完成前置".into()),
+                        },
+                        ThreadRef::Item {
+                            id: rel_item.clone().into(),
+                            title: None,
+                            relation: Some(ItemRelationKind::Relates),
+                            why: Some("背景参考".into()),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ms2 = settle(&k, 4).await;
+        let res = k
+            .core
+            .thread_route_action(
+                WS,
+                &ms2[3].id,
+                &cancelled,
+                ThreadRouteAction::CreateNew,
+                Some("me"),
+            )
+            .unwrap();
+        assert_eq!(res.state, "created_new");
+        let created_id = res.result_item_id.as_ref().unwrap().as_str();
+        let created_item = k.db().item(created_id).unwrap().unwrap();
+        assert_eq!(
+            created_item.project_id, None,
+            "archived project must not be inherited"
+        );
+        assert_eq!(k.db().deps_of(created_id).unwrap(), vec![dep_item.clone()]);
+        assert!(
+            k.db().sessions_of_item(created_id).unwrap().is_empty(),
+            "Blocks relation merged pre-creation must prevent session launch"
+        );
+        let links = k.db().store().links().from(WS, "item", created_id).unwrap();
+        assert!(
+            links
+                .iter()
+                .any(|l| l.predicate == "from" && l.object_id == cancelled)
+        );
+        // Double CreateNew returns 409 already.
+        assert!(matches!(
+            k.core.thread_route_action(
+                WS,
+                &ms2[3].id,
+                &cancelled,
+                ThreadRouteAction::CreateNew,
+                Some("me"),
+            ),
+            Err(crate::CoreError::Status(409, _))
+        ));
+    }
 }

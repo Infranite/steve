@@ -1,7 +1,7 @@
 //! The code-side guards on the router: the model proposes, these rules have the last
 //! word, so a wrong model never quietly turns a question into an item. Pure functions, table-tested.
 
-use crate::gateway::{FocusItem, Offer, Route};
+use crate::gateway::{Offer, Route};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -80,11 +80,6 @@ pub struct DecideCtx {
     pub named_bot: bool,
 }
 
-/// Explicit requests for an item (rule 2).
-static EXPLICIT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(建|开|做|记|整理)(个|一个|成|为)(新)?事项|交给.{0,16}(做|处理|去办|来做)|跟进一下|记下来跟进|放(到)?后台(做|跑)|后台去做")
-        .expect("valid regex")
-});
 /// Words of a question (rule 4).
 static QUESTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -97,30 +92,8 @@ static CHANGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"改|修|加|删|实现|重构|换成|发布|上线|写一份").expect("valid regex")
 });
 
-/// The model's “this is work” signals (rule 3).
-const WORK: [&str; 4] = ["explicit", "change", "deliverable", "long"];
-
-/// The user explicitly asks for an item.
-pub fn explicit_item(text: &str) -> bool {
-    EXPLICIT.is_match(text)
-}
-
-/// The message names item `id` itself (“追加到 ST-40”, “st40 也加上”): case, “-” and “#” ignored, and
-/// “ST-4” is not named by “ST-40”.
-pub fn names_item(text: &str, id: &str) -> bool {
-    let norm = |s: &str| -> String {
-        s.chars()
-            .filter(|c| !matches!(c, '-' | '#' | ' '))
-            .flat_map(char::to_uppercase)
-            .collect()
-    };
-    let (t, id) = (norm(text), norm(id));
-    !id.is_empty()
-        && t.match_indices(&id).any(|(at, _)| {
-            !t[at + id.len()..].starts_with(|c: char| c.is_ascii_digit())
-                && !t[..at].ends_with(|c: char| c.is_ascii_alphabetic())
-        })
-}
+/// The model's “this is work” signals (rule 3). Message length (`long`) never forces an item split.
+const WORK: [&str; 3] = ["explicit", "change", "deliverable"];
 
 /// A pure question: ends with ？/吗/呢 or asks with a question word, and asks for no change.
 pub fn pure_question(text: &str) -> bool {
@@ -129,22 +102,6 @@ pub fn pure_question(text: &str) -> bool {
     });
     let asks = t.ends_with(['？', '?', '吗', '呢']) || QUESTION.is_match(t);
     asks && !CHANGE.is_match(t)
-}
-
-/// An item number anywhere in the text (`ST-12`, `st-3`).
-static ITEM_REF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(^|[^A-Za-z])[A-Z]{1,6}-\d+").expect("valid regex"));
-
-/// Words of Steve's own settings: a question about them gets the settings as they are (router kind
-/// `config`), not research.
-static CONFIG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)设置|配置|开关|免打扰|提醒|通知|汇报|模型|权限|规则|默认|偏好|定时|Bot|机器人")
-        .expect("valid regex")
-});
-
-pub fn is_config_phrase(text: &str) -> bool {
-    let t = text.trim();
-    CONFIG.is_match(t) && !explicit_item(t)
 }
 
 /// Short conversational greetings or acknowledgements that need only one answer generation
@@ -177,62 +134,10 @@ pub fn needs_machine_tools(text: &str) -> bool {
     !t.is_empty() && MACHINE_TOOL_NOUN.is_match(t) && MACHINE_TOOL_VERB.is_match(t)
 }
 
-/// Asking Steve to do something, even as a question (“给我讲一下”, “你看看怎么设计”): the router may see
-/// work in it and offer it as an item.
-static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"帮我|给我|替我|你看看|你看下|你来|需要|优化|设计|整理|方案|做个|弄个|搞个|写个|出个|安排",
-    )
-    .expect("valid regex")
-});
-
-/// What a message must not have for the router to be skipped: attachments, `@Bot`, explicit item words,
-/// an item number, a progress question, a spoken correction (“别建事项…”), words of a setting, a request,
-/// or an open item of the conversation it names (its number, or its title of 4+ characters).
-fn needs_router(text: &str, files: bool, focus: &[FocusItem]) -> bool {
-    let t = text.trim();
-    files
-        || t.starts_with('@')
-        || explicit_item(t)
-        || ITEM_REF.is_match(t)
-        || super::handle::PROGRESS.is_match(t)
-        || super::handle::TO_INLINE.is_match(t)
-        || CONFIG.is_match(t)
-        || REQUEST.is_match(t)
-        || focus.iter().any(|f| {
-            names_item(t, &f.id)
-                || (f.title.trim().chars().count() >= 4 && t.contains(f.title.trim()))
-        })
-}
-
-/// The message names a Bot or an item in so many words (`@Bot …`, “建个事项”, `ST-12`): the router
-/// decides even where a conversation is otherwise not routed (the first meeting).
+/// The message starts with `@Bot` naming a Bot, so onboarding does not swallow it without consulting
+/// the router. Plain-text phrasing or item numbers never trigger regex bypasses.
 pub fn names_work(text: &str) -> bool {
-    let t = text.trim();
-    t.starts_with('@') || explicit_item(t) || ITEM_REF.is_match(t)
-}
-
-/// The longest guest question (in characters) answered without the router: “短句” in the decision. A
-/// longer one goes to the router, which may still pick research where the space allows it.
-pub const GUEST_SHORT: usize = 30;
-
-/// #52: the kind a message gets without the router (`route_log.guard = "q"`) when it is a plain question
-/// ([`pure_question`], nothing in it the router would act on): researched in your own conversation,
-/// answered in a guest one when it is short ([`GUEST_SHORT`]; `for_owner` still researches the owner's
-/// private chat). `None`: the router decides. Decided by the user on 2026-11-06.
-pub fn without_router(
-    text: &str,
-    files: bool,
-    guest: bool,
-    focus: &[FocusItem],
-) -> Option<&'static str> {
-    if text.trim().is_empty() || needs_router(text, files, focus) || !pure_question(text) {
-        return None;
-    }
-    if !guest {
-        return Some("research");
-    }
-    (text.trim().chars().count() <= GUEST_SHORT).then_some("answer")
+    text.trim().starts_with('@')
 }
 
 /// Apply the guards in order. Router failures are returned as errors by [`crate::gateway::route`].
@@ -254,7 +159,9 @@ pub fn decide(r: &Route, text: &str, cx: DecideCtx) -> Decision {
         )
     };
     let work_offers = || {
-        if !r.offers.is_empty() {
+        if r.tasks.len() > 1 {
+            r.tasks.clone()
+        } else if !r.offers.is_empty() {
             r.offers.clone()
         } else if !r.title.trim().is_empty() {
             vec![work()]
@@ -265,10 +172,6 @@ pub fn decide(r: &Route, text: &str, cx: DecideCtx) -> Decision {
     /* 1: “@Bot …” names who does it */
     if cx.named_bot {
         return d("item", Some("1"));
-    }
-    /* 2: the user asked for an item in so many words */
-    if explicit_item(text) && matches!(model, "item" | "answer" | "research" | "supplement") {
-        return d("item", Some("2"));
     }
     if model == "item" {
         /* 3: an item needs a work signal and confidence; otherwise answer inline with an offer */
@@ -282,11 +185,7 @@ pub fn decide(r: &Route, text: &str, cx: DecideCtx) -> Decision {
         /* 4: a pure question is answered here; the item the model saw becomes the offer */
         if pure_question(text) {
             return Decision {
-                offers: if !r.offers.is_empty() {
-                    r.offers.clone()
-                } else {
-                    vec![work()]
-                },
+                offers: work_offers(),
                 ..d("research", Some("4"))
             };
         }
@@ -317,56 +216,6 @@ mod tests {
         assert!(needs_machine_tools("查一下服务日志"));
         assert!(!needs_machine_tools("在吗"));
         assert!(!needs_machine_tools("谢谢"));
-    }
-
-    #[test]
-    fn plain_questions_skip_the_router() {
-        let focus = [FocusItem {
-            id: "ST-40".into(),
-            title: "事项页面改版".into(),
-            ..FocusItem::default()
-        }];
-        let go = |t: &str, files: bool, guest: bool| without_router(t, files, guest, &focus);
-        assert_eq!(go("检索是怎么打分的？", false, false), Some("research"));
-        assert_eq!(
-            go("现在 steve 的知识系统是怎么运作的", false, false),
-            Some("research")
-        );
-        // the router still decides
-        for t in [
-            "把登录页的按钮改成蓝色",
-            "帮我建个事项：检索怎么打分？",
-            "@运维 部署是怎么回事？",
-            "ST-12 为什么停了？",
-            "st-3 是什么情况？",
-            "那个事项进展怎么样了？",
-            "别建事项，直接在这告诉我为什么？",
-            "事项页面改版做到哪一步了？",
-            "st40 为什么还没好？",
-            "现在免打扰是几点？",
-            "权限现在怎么设置的？",
-            "现在steve的知识系统是怎么运作的？给我讲一下",
-            "事项页面信息太散了，得优化一下，你看看怎么设计一下",
-            "",
-        ] {
-            assert_eq!(go(t, false, false), None, "{t}");
-        }
-        assert_eq!(go("这张图是什么？", true, false), None, "attachments");
-        // a guest's plain question is answered; anything else goes to the router
-        assert_eq!(go("为什么周四的会议推迟了？", false, true), Some("answer"));
-        assert_eq!(go("@Steve 为什么推迟了？", false, true), None);
-        // a long guest question is not a “短句”: the router decides (research where the space allows it)
-        let long = "为什么我们上周把订单服务的数据库从 MySQL 迁到 PostgreSQL 之后，夜间批处理的耗时反而变长了一倍多？";
-        assert!(long.chars().count() > GUEST_SHORT);
-        assert_eq!(go(long, false, true), None, "long guest question");
-        assert_eq!(
-            go(long, false, false),
-            Some("research"),
-            "owner: any length"
-        );
-        assert_eq!(go("把告警脚本修一下", false, true), None);
-        assert_eq!(go("以后都直接回滚吧", false, true), None);
-        assert_eq!(go("谢谢", false, false), None, "not a question");
     }
 
     fn route(kind: &str, conf: f64, signals: &[&str]) -> Route {
@@ -403,44 +252,31 @@ mod tests {
     }
 
     #[test]
-    fn rule_2_explicit_words_allow_an_item() {
+    fn model_supplement_and_long_signals_respect_no_regex_override() {
+        /* Regression for B1: explicit-looking regex phrases must never hijack a model-routed supplement. */
         for t in [
-            "这个建个事项吧",
-            "做成事项",
-            "记成事项，回头再说",
-            "交给开发 Bot 去做",
-            "跟进一下",
-            "放后台做吧",
-            "整理成事项",
+            "补充给 ST-3：顺便跟进一下",
+            "给 ST-3 补一条：不要建个事项，直接在这修",
+            "ST-3 开了 issues，请给每个 issue 建一个事项",
         ] {
             assert_eq!(
-                go("research", 0.4, &[], t),
-                ("item".into(), Some("2")),
+                go("supplement", 0.95, &[], t),
+                ("supplement".into(), None),
                 "{t}"
             );
         }
-        /* even a question, if it explicitly asks for an item */
         assert_eq!(
-            go("item", 0.3, &[], "为什么慢？建个事项查一下"),
-            ("item".into(), None)
+            go("research", 0.4, &[], "这个建个事项吧"),
+            ("research".into(), None),
+            "no EXPLICIT regex override on research"
         );
-        assert_eq!(
-            go(
-                "supplement",
-                0.95,
-                &[],
-                "ST-3 开了 issues，请给每个 issue 建一个事项"
-            ),
-            ("item".into(), Some("2"))
-        );
-        for t in ["事项是什么", "交给你了吗", "我想跟进度"] {
-            assert!(!explicit_item(t), "{t}");
-        }
-        /* config and supplement are not overridden */
         assert_eq!(
             go("config", 0.9, &[], "以后都建个事项"),
             ("config".into(), None)
         );
+        /* long signal alone never forces an item */
+        let long_only = go("item", 0.95, &["long"], "这是一篇很长的背景资料");
+        assert_eq!(long_only, ("research".into(), Some("3")));
     }
 
     #[test]

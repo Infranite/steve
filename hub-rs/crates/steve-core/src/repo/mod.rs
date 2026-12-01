@@ -316,8 +316,23 @@ impl Db {
     pub fn dep_add(&self, item: &str, dep: &str) -> Result<()> {
         Ok(self.s.deps().add(item, dep)?)
     }
-    pub fn dep_remove(&self, item: &str, dep: &str) -> Result<()> {
+    pub fn dep_add_checked_with_meta(
+        &self,
+        item: &str,
+        dep: &str,
+        reason: &str,
+        source: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .s
+            .deps()
+            .add_checked_with_meta(item, dep, reason, source)?)
+    }
+    pub fn dep_remove(&self, item: &str, dep: &str) -> Result<bool> {
         Ok(self.s.deps().remove(item, dep)?)
+    }
+    pub fn item_relations(&self) -> steve_store::ItemRelations<'_> {
+        self.s.item_relations()
     }
     pub fn timeline_add(
         &self,
