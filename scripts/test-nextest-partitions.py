@@ -188,5 +188,150 @@ class Tests(unittest.TestCase):
                     partitions.verify_junit(report, {key})
 
 
+class WorkflowArchiveTests(unittest.TestCase):
+    CI_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+    ALL_GATE_JOBS = (
+        "changes",
+        "scripts",
+        "web",
+        "browser-extended",
+        "rust-plan",
+        "rust-build-linux",
+        "rust-build-macos",
+        "rust-test-linux",
+        "rust-test-macos",
+        "rust-linux",
+        "rust-macos",
+        "apple",
+        "postgres-contract",
+        "release-check",
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = cls.CI_WORKFLOW.read_text(encoding="utf-8")
+
+    def job_block(self, name):
+        import re
+        match = re.search(rf"^  {re.escape(name)}:\n(?P<body>(?:^(?:    .*|\s*)\n)*)", self.text, re.MULTILINE)
+        self.assertIsNotNone(match, f"job {name!r} missing from ci.yml")
+        return match.group("body")
+
+    def run_gate(self, event_name, overrides=None, *, changes_result="success", changes_outputs=None):
+        import os
+        import re
+        import textwrap
+        from unittest.mock import patch
+
+        gate = self.job_block("test")
+        match = re.search(r"python3 - <<'PY'\n(?P<code>.*?)\n\s+PY\b", gate, re.DOTALL)
+        self.assertIsNotNone(match, "inline CI gate script missing")
+        code = compile(textwrap.dedent(match.group("code")), str(self.CI_WORKFLOW), "exec")
+        results = {job: {"result": "success", "outputs": {}} for job in self.ALL_GATE_JOBS}
+        results["changes"] = {
+            "result": changes_result,
+            "outputs": {} if changes_outputs is None else dict(changes_outputs),
+        }
+        for job, status in (overrides or {}).items():
+            results[job] = {"result": status, "outputs": {}}
+        with patch.dict(os.environ, {"EVENT_NAME": event_name, "RESULTS": json.dumps(results)}, clear=False):
+            exec(code, {})
+
+    def test_ci_workflow_builds_once_per_platform_and_runs_archive_shards(self):
+        import re
+
+        shards_match = re.search(r"RUST_TEST_SHARDS:\s*'([^']+)'", self.text)
+        self.assertIsNotNone(shards_match)
+        self.assertEqual(json.loads(shards_match.group(1)), {"ubuntu-22.04": 4, "macos-15": 2})
+
+        for build_job, runner in (("rust-build-linux", "ubuntu-22.04"), ("rust-build-macos", "macos-15")):
+            body = self.job_block(build_job)
+            self.assertIn("cargo nextest archive", body)
+            self.assertIn("--archive-file rust-test-archive.tar.zst", body)
+            self.assertIn("full.json", body)
+            self.assertIn("--workspace --doc", body)
+            self.assertIn(f"name: rust-archive-{runner}", body)
+            self.assertIn("compression-level: 0", body)
+            self.assertIn(f"name: rust-build-{runner}", body)
+
+        for test_job, build_job, runner in (
+            ("rust-test-linux", "rust-build-linux", "ubuntu-22.04"),
+            ("rust-test-macos", "rust-build-macos", "macos-15"),
+        ):
+            body = self.job_block(test_job)
+            self.assertIn(build_job, body)
+            self.assertNotIn("--no-run", body)
+            self.assertIn(f"name: rust-archive-{runner}", body)
+            self.assertIn("--archive-file rust-test-archive.tar.zst", body)
+            self.assertIn("--extract-to hub-rs --extract-overwrite", body)
+            self.assertIn("--workspace-remap hub-rs", body)
+            self.assertIn('--partition "$PARTITION"', body)
+            self.assertIn("GITHUB_TOKEN", body)
+            self.assertIn("STEVE_CI_TOOL_CACHE", body)
+
+        macos_test = self.job_block("rust-test-macos")
+        self.assertIn("max-parallel: 2", macos_test)
+        self.assertIn("github.event_name != 'pull_request'", macos_test)
+
+        for verify_job, runner in (("rust-linux", "ubuntu-22.04"), ("rust-macos", "macos-15")):
+            body = self.job_block(verify_job)
+            self.assertIn(f"name: rust-build-{runner}", body)
+            self.assertIn(f"pattern: rust-shard-{runner}-*", body)
+            self.assertIn("python3 scripts/nextest-partitions.py", body)
+
+    def test_ci_gate_enforces_build_test_and_verify_jobs_across_events(self):
+        # Pull request: macOS Rust jobs skipped, Linux build/test/verify succeed -> passes.
+        self.run_gate(
+            "pull_request",
+            {
+                "rust-build-macos": "skipped",
+                "rust-test-macos": "skipped",
+                "rust-macos": "skipped",
+                "apple": "skipped",
+                "browser-extended": "skipped",
+            },
+            changes_outputs={"skip": "false", "apple": "false", "web": "false"},
+        )
+        # Main push: all Linux and macOS build/test/verify jobs succeed -> passes.
+        self.run_gate("push", changes_outputs={"skip": "false", "apple": "true", "web": "true"})
+        # Release-notes-only push: Rust/Apple/PG/extended/release-check skipped -> passes.
+        self.run_gate(
+            "push",
+            {
+                "rust-build-linux": "skipped",
+                "rust-build-macos": "skipped",
+                "rust-test-linux": "skipped",
+                "rust-test-macos": "skipped",
+                "rust-linux": "skipped",
+                "rust-macos": "skipped",
+                "apple": "skipped",
+                "postgres-contract": "skipped",
+                "browser-extended": "skipped",
+                "release-check": "skipped",
+            },
+            changes_outputs={"skip": "true", "apple": "true", "web": "false"},
+        )
+        # merge_group: changes skipped, every platform job succeeds -> passes.
+        self.run_gate("merge_group", changes_result="skipped")
+
+        # Fail-closed cases:
+        failing = [
+            ("pr_linux_build_failed", "pull_request", {"rust-build-linux": "failure", "rust-test-linux": "skipped", "rust-linux": "skipped", "rust-build-macos": "skipped", "rust-test-macos": "skipped", "rust-macos": "skipped"}),
+            ("pr_linux_verify_failed", "pull_request", {"rust-linux": "failure", "rust-build-macos": "skipped", "rust-test-macos": "skipped", "rust-macos": "skipped"}),
+            ("main_macos_build_unacquired", "push", {"rust-build-macos": "cancelled", "rust-test-macos": "skipped", "rust-macos": "skipped"}),
+            ("main_macos_test_failed", "push", {"rust-test-macos": "failure", "rust-macos": "skipped"}),
+            ("main_macos_skipped_without_release_skip", "push", {"rust-build-macos": "skipped", "rust-test-macos": "skipped", "rust-macos": "skipped"}),
+            ("merge_group_macos_skipped", "merge_group", {"rust-build-macos": "skipped", "rust-test-macos": "skipped", "rust-macos": "skipped"}),
+        ]
+        for label, event_name, overrides in failing:
+            with self.subTest(case=label), self.assertRaises(AssertionError):
+                self.run_gate(
+                    event_name,
+                    overrides,
+                    changes_result="skipped" if event_name == "merge_group" else "success",
+                    changes_outputs={"skip": "false", "apple": "true", "web": "true"},
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

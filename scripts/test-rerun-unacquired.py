@@ -90,6 +90,37 @@ class Decide(unittest.TestCase):
         self.assertIsNone(why)
         self.assertIn("want of a runner", refusal)
 
+    def test_unacquired_rust_build_permits_rerun_while_failed_build_blocks_it(self):
+        NOTES.clear()
+        NOTES[10] = [NOT_ACQUIRED, CAPACITY]
+        # Build unacquired; dependent macOS shards and verifier skipped; CI gate fails -> rerun allowed.
+        jobs = [
+            job(1, "scripts"),
+            job(2, "rust-build (ubuntu-22.04)"),
+            job(3, "rust-test (ubuntu-22.04, 1/4)"),
+            job(4, "rust (ubuntu-22.04)"),
+            unacquired(10, "rust-build (macos-15)"),
+            job(11, "rust-test (macos-15, 1/2)", "skipped", steps=0),
+            job(12, "rust-test (macos-15, 2/2)", "skipped", steps=0),
+            job(13, "rust (macos-15)", "skipped", steps=0),
+            job(14, "CI gate", "failure", steps=3),
+        ]
+        why, refusal = rerun.decide(jobs, annotations, attempt=1)
+        self.assertIsNone(refusal)
+        self.assertIn("rust-build (macos-15)", why)
+
+        # Even if `rust (macos-15)` ran and failed as a reporter, unacquired `rust-build (macos-15)` covers it.
+        jobs[7] = job(13, "rust (macos-15)", "failure", steps=4)
+        why, refusal = rerun.decide(jobs, annotations, attempt=1)
+        self.assertIsNone(refusal)
+        self.assertIn("rust-build (macos-15)", why)
+
+        # A `rust-build (macos-15)` that ran steps and failed is a real compile error, never rerun.
+        jobs[4] = job(10, "rust-build (macos-15)", "failure", steps=8)
+        why, refusal = rerun.decide(jobs, annotations, attempt=1)
+        self.assertIsNone(why)
+        self.assertIn("want of a runner", refusal)
+
 
 class Main(unittest.TestCase):
     def calls(self, jobs, notes, numbers=(7,)):

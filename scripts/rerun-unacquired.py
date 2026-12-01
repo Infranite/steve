@@ -10,8 +10,9 @@ rerun its failed jobs (`rerun-failed-jobs`), at most MAX_RERUNS times per run.
 
 It reruns only when every failed or cancelled job of that attempt is either such an unacquired job (no
 step and that annotation) or one that only reports on others: the `CI gate`, and a platform's `rust`
-job when one of that platform's `rust-test` shards went unacquired. A job that ran any step and failed
-(a test, a build, a check) is never rerun: that is a result to investigate, not a missing runner.
+job when that platform's `rust-build` job or one of its `rust-test` shards went unacquired. A job that
+ran any step and failed (a test, a build, a check) is never rerun: that is a result to investigate, not
+a missing runner.
 
 A rerun goes back into the `ci-main` concurrency group, where GitHub cancels the group's pending run to
 make room: rerunning an older run would cancel the pending run of a newer push. So a run is rerun only
@@ -35,7 +36,7 @@ FAILED = {"failure", "cancelled", "timed_out", "startup_failure"}
 
 
 def platform(name, job):
-    """The runner in a `rust-test (RUNNER, k/N)` or `rust (RUNNER)` job name, or None."""
+    """The runner in a `rust-build (RUNNER)`, `rust-test (RUNNER, k/N)` or `rust (RUNNER)` job name, or None."""
     m = re.fullmatch(rf"{job} \(([^,)]+)(?:, [^)]*)?\)", name)
     return m and m.group(1)
 
@@ -52,7 +53,10 @@ def decide(jobs, annotations, attempt):
                   if not j.get("steps") and any(UNACQUIRED in m for m in annotations(j))]
     if not unacquired:
         return None, "no job failed for want of a runner"
-    starved = {platform(j["name"], "rust-test") for j in unacquired} - {None}
+    starved = (
+        {platform(j["name"], "rust-build") for j in unacquired}
+        | {platform(j["name"], "rust-test") for j in unacquired}
+    ) - {None}
     for j in failed:
         if j in unacquired or j["name"] == GATE or platform(j["name"], "rust") in starved:
             continue
