@@ -443,6 +443,91 @@ pub struct Minted {
     pub expires_at: i64,
 }
 
+/// Maximum UTF-8 byte length kept for an upstream revocation error summary.
+const MAX_REVOKE_ERROR_BYTES: usize = 256;
+
+/// Outcome of attempting to revoke the upstream credential when disconnecting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamRevokeStatus {
+    /// Upstream provider or plugin confirmed credential revocation.
+    Revoked,
+    /// Provider or plugin does not support automatic upstream revocation.
+    Unsupported,
+    /// Automatic revocation was attempted but failed; local disconnect still proceeded.
+    Failed,
+}
+
+impl UpstreamRevokeStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Revoked => "revoked",
+            Self::Unsupported => "unsupported",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// How upstream credentials are handled when a connection is disconnected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UpstreamRevoke {
+    pub status: UpstreamRevokeStatus,
+    /// Copyable CLI command or manual action hint (never carries secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_hint: Option<String>,
+    /// Bounded diagnostic error summary when `status == UpstreamRevokeStatus::Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl UpstreamRevoke {
+    pub fn revoked() -> Self {
+        Self {
+            status: UpstreamRevokeStatus::Revoked,
+            manual_hint: None,
+            error: None,
+        }
+    }
+
+    pub fn unsupported(manual_hint: Option<String>) -> Self {
+        Self {
+            status: UpstreamRevokeStatus::Unsupported,
+            manual_hint,
+            error: None,
+        }
+    }
+
+    pub fn failed(manual_hint: Option<String>, error: impl AsRef<str>) -> Self {
+        Self {
+            status: UpstreamRevokeStatus::Failed,
+            manual_hint,
+            error: Some(bound_revoke_error(error.as_ref())),
+        }
+    }
+}
+
+/// Pre-disconnect description of how upstream credentials will be handled (`GET /connections/:id/usage`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UpstreamCredentialInfo {
+    /// Whether this provider attempts automatic upstream revocation on disconnect.
+    pub supports_revoke: bool,
+    /// Copyable manual revocation command or hint when unsupported or automatic revoke fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_hint: Option<String>,
+}
+
+fn bound_revoke_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= MAX_REVOKE_ERROR_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = MAX_REVOKE_ERROR_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_owned()
+}
+
 /// One kind of connection (an adapter). Registered once at startup with
 /// [`super::ConnectionsBuilder::provider`]; the other modules' adapter traits (`MailAdapter`,
 /// channels, directory) extend it.
@@ -632,12 +717,26 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         1
     }
 
+    /// Describes before disconnect whether this provider can revoke upstream credentials
+    /// automatically and any copyable manual revocation hint.
+    fn upstream_credential_info(&self, _config: &Value) -> UpstreamCredentialInfo {
+        UpstreamCredentialInfo {
+            supports_revoke: self.oauth().is_some_and(|spec| spec.revoke_url.is_some()),
+            manual_hint: None,
+        }
+    }
+
     /// Revokes at the provider on disconnect (best effort). Default: RFC 7009 at the spec's
-    /// `revoke_url` when there is one, else nothing.
-    async fn revoke(&self, cx: &ConnCx) -> Result<(), ProviderError> {
+    /// `revoke_url` when there is one, else [`UpstreamRevoke::unsupported`].
+    async fn revoke(&self, cx: &ConnCx) -> Result<UpstreamRevoke, ProviderError> {
         match self.oauth() {
-            Some(spec) if spec.revoke_url.is_some() => oauth::revoke(cx, spec).await,
-            _ => Ok(()),
+            Some(spec) if spec.revoke_url.is_some() => {
+                oauth::revoke(cx, spec).await?;
+                Ok(UpstreamRevoke::revoked())
+            }
+            _ => Ok(UpstreamRevoke::unsupported(
+                self.upstream_credential_info(cx.config()).manual_hint,
+            )),
         }
     }
 }

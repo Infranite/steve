@@ -3,6 +3,8 @@
 //! only pauses what it serves; nothing here blocks the Hub.
 
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -10,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 /// The log of an instance is started again when it has grown past this.
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
@@ -24,6 +27,25 @@ const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const SETTLED: Duration = Duration::from_secs(60);
 /// Consecutive rapid exits before emitting a single crash-alert audit record.
 pub(crate) const CRASH_ALERT_THRESHOLD: u32 = 3;
+
+/// Inherited read-only pipe carrying the merged JSON config in memory (never written to disk).
+#[cfg(unix)]
+const CONFIG_FD: RawFd = 3;
+/// Inherited read-only pipe carrying the Hub↔plugin loopback bearer token in memory.
+#[cfg(unix)]
+const TOKEN_FD: RawFd = 4;
+#[cfg(unix)]
+pub(crate) const CONFIG_FD_PATH: &str = "/dev/fd/3";
+#[cfg(unix)]
+pub(crate) const TOKEN_FD_PATH: &str = "/dev/fd/4";
+
+/// Decrypted startup payloads handed to a plugin process through inherited read-only pipes.
+/// Never derives `Debug` or `Clone` so secret bytes cannot leak into logs or persist beyond
+/// the pipe writer task.
+pub struct PreparedSecrets {
+    pub config_json: Zeroizing<Vec<u8>>,
+    pub token: Zeroizing<Vec<u8>>,
+}
 
 /// Summary passed to [`Spec::on_crash_alert`] when a plugin hits [`CRASH_ALERT_THRESHOLD`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,11 +74,13 @@ pub struct Spec {
     pub id: String,
     /// The plugin's id in its library (a bounded metric label; `id` is per instance).
     pub plugin: String,
-    /// The instance's directory: `config.json`, `token`, `data/`, `plugin.log`.
+    /// The instance's directory: `instance.json`, `data/`, `plugin.log`.
     pub dir: PathBuf,
     pub port: u16,
     /// The executable to start now.
     pub exe: Box<dyn Fn() -> anyhow::Result<PathBuf> + Send + Sync>,
+    /// Decrypts config + loopback bearer token from the Vault right before process spawn.
+    pub secrets: Arc<dyn Fn() -> anyhow::Result<PreparedSecrets> + Send + Sync>,
     /// Invoked once when consecutive rapid exits reach [`CRASH_ALERT_THRESHOLD`], resetting
     /// after a run lasts at least [`SETTLED`].
     pub on_crash_alert: Option<Arc<dyn Fn(CrashAlert) + Send + Sync>>,
@@ -87,13 +111,18 @@ fn environment(dir: &Path, port: u16) -> Vec<(String, String)> {
         .iter()
         .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
         .collect();
-    let at = |name: &str| dir.join(name).display().to_string();
     env.extend([
         ("STEVE_PLUGIN_LISTEN".into(), format!("127.0.0.1:{port}")),
-        ("STEVE_PLUGIN_TOKEN_FILE".into(), at("token")),
-        ("STEVE_PLUGIN_CONFIG".into(), at("config.json")),
-        ("STEVE_PLUGIN_DATA".into(), at("data")),
+        (
+            "STEVE_PLUGIN_DATA".into(),
+            dir.join("data").display().to_string(),
+        ),
         ("STEVE_PLUGIN_SUPERVISED".into(), "1".into()),
+    ]);
+    #[cfg(unix)]
+    env.extend([
+        ("STEVE_PLUGIN_TOKEN_FILE".into(), TOKEN_FD_PATH.into()),
+        ("STEVE_PLUGIN_CONFIG".into(), CONFIG_FD_PATH.into()),
     ]);
     env
 }
@@ -115,7 +144,62 @@ fn log_file(dir: &Path) -> std::io::Result<std::fs::File> {
     Ok(log)
 }
 
-fn spawn(spec: &Spec) -> anyhow::Result<tokio::process::Child> {
+#[cfg(unix)]
+fn make_cloexec_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    // SAFETY: `fds` is a valid 2-element array for `pipe(2)`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `pipe(2)` succeeded and returned two freshly owned file descriptors.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+        // SAFETY: setting `FD_CLOEXEC` on an owned descriptor.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `F_SETNOSIGPIPE` ensures a broken pipe yields `EPIPE` rather than `SIGPIPE`.
+        let _ = unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) };
+    }
+    Ok((read_fd, write_fd))
+}
+
+#[cfg(unix)]
+fn write_pipe_all(fd: OwnedFd, data: Zeroizing<Vec<u8>>) {
+    let raw = fd.as_raw_fd();
+    let mut offset = 0;
+    while offset < data.len() {
+        let remaining = &data[offset..];
+        // SAFETY: `raw` is a valid owned pipe write descriptor and `remaining` points into `data`.
+        let n = unsafe { libc::write(raw, remaining.as_ptr().cast(), remaining.len()) };
+        if n > 0 {
+            offset += n as usize;
+        } else if n == 0 {
+            break;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+    drop(fd);
+    drop(data);
+}
+
+struct LaunchPlan {
+    data_dir: PathBuf,
+    log: std::fs::File,
+    env: Vec<(String, String)>,
+    exe: PathBuf,
+}
+
+fn resolve_launch(spec: &Spec) -> anyhow::Result<LaunchPlan> {
     let exe = (spec.exe)()?;
     let dir = if spec.dir.is_absolute() {
         spec.dir.clone()
@@ -132,15 +216,85 @@ fn spawn(spec: &Spec) -> anyhow::Result<tokio::process::Child> {
     );
     let exe =
         steve_runtime::process::resolve_program(exe.as_os_str(), child_path.as_deref(), None)?;
-    let mut cmd = tokio::process::Command::new(&exe);
-    cmd.current_dir(&data_dir)
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log))
-        .kill_on_drop(true);
-    Ok(cmd.spawn()?)
+    Ok(LaunchPlan {
+        data_dir,
+        log,
+        env,
+        exe,
+    })
+}
+
+fn spawn_resolved(
+    plan: LaunchPlan,
+    prepared: PreparedSecrets,
+) -> anyhow::Result<tokio::process::Child> {
+    #[cfg(not(unix))]
+    {
+        let _ = (plan, prepared);
+        anyhow::bail!("in-memory secret pipe injection requires Unix");
+    }
+    #[cfg(unix)]
+    {
+        let (cfg_r, cfg_w) = make_cloexec_pipe()?;
+        let (tok_r, tok_w) = make_cloexec_pipe()?;
+        let cfg_r_raw = cfg_r.as_raw_fd();
+        let tok_r_raw = tok_r.as_raw_fd();
+
+        let mut cmd = tokio::process::Command::new(&plan.exe);
+        cmd.current_dir(&plan.data_dir)
+            .env_clear()
+            .envs(plan.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(plan.log.try_clone()?))
+            .stderr(Stdio::from(plan.log))
+            .kill_on_drop(true);
+
+        // SAFETY: only async-signal-safe POSIX calls (`fcntl`, `dup2`) run between `fork` and
+        // `exec`. Both read descriptors stay alive via `cfg_r`/`tok_r` until `spawn()` returns.
+        unsafe {
+            cmd.pre_exec(move || {
+                let mut tok = tok_r_raw;
+                if tok == CONFIG_FD {
+                    let moved = libc::fcntl(tok, libc::F_DUPFD_CLOEXEC, TOKEN_FD + 1);
+                    if moved < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    tok = moved;
+                }
+                if cfg_r_raw != CONFIG_FD {
+                    if libc::dup2(cfg_r_raw, CONFIG_FD) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                } else if libc::fcntl(CONFIG_FD, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if tok != TOKEN_FD {
+                    if libc::dup2(tok, TOKEN_FD) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                } else if libc::fcntl(TOKEN_FD, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn()?;
+        drop(cfg_r);
+        drop(tok_r);
+
+        let PreparedSecrets { config_json, token } = prepared;
+        tokio::task::spawn_blocking(move || write_pipe_all(cfg_w, config_json));
+        tokio::task::spawn_blocking(move || write_pipe_all(tok_w, token));
+        Ok(child)
+    }
+}
+
+#[cfg(test)]
+fn spawn(spec: &Spec) -> anyhow::Result<tokio::process::Child> {
+    let plan = resolve_launch(spec)?;
+    let prepared = (spec.secrets)()?;
+    spawn_resolved(plan, prepared)
 }
 
 /// Ends a run: its standard input is closed (the contract's sign that the Hub is done with it),
@@ -162,7 +316,17 @@ async fn end(mut child: tokio::process::Child, stdin: Option<tokio::process::Chi
 
 /// One run of the plugin, to its exit; `None` when it was stopped instead.
 async fn run(spec: &Spec, stop: &CancellationToken, status: &Mutex<Status>) -> Option<String> {
-    let mut child = match spawn(spec) {
+    let plan = match resolve_launch(spec) {
+        Ok(plan) => plan,
+        Err(e) => return Some(format!("not started: {e:#}")),
+    };
+    let secrets = spec.secrets.clone();
+    let prepared = match tokio::task::spawn_blocking(move || secrets()).await {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(e)) => return Some(format!("not started: {e:#}")),
+        Err(e) => return Some(format!("not started: secret loader failed: {e}")),
+    };
+    let mut child = match spawn_resolved(plan, prepared) {
         Ok(child) => child,
         Err(e) => return Some(format!("not started: {e:#}")),
     };
@@ -377,6 +541,14 @@ mod tests {
             dir: dir.to_path_buf(),
             port: 1,
             exe: Box::new(move || Ok(exe.clone())),
+            secrets: Arc::new(|| {
+                Ok(PreparedSecrets {
+                    config_json: Zeroizing::new(
+                        br#"{"address":"wss://example","gateway_token":"top-secret-gw"}"#.to_vec(),
+                    ),
+                    token: Zeroizing::new(b"loopback-bearer-secret".to_vec()),
+                })
+            }),
             on_crash_alert: None,
         }
     }
@@ -394,30 +566,41 @@ mod tests {
     #[tokio::test]
     async fn a_plugin_gets_the_contract_and_none_of_the_hubs_variables() {
         let dir = tempfile::tempdir().unwrap();
-        let exe = script(dir.path(), "env > env.txt; pwd > pwd.txt; cat >/dev/null");
+        let exe = script(
+            dir.path(),
+            "env > env.txt; pwd > pwd.txt; cat \"$STEVE_PLUGIN_CONFIG\" > cfg.json; cat \"$STEVE_PLUGIN_TOKEN_FILE\" > tok.txt; cat >/dev/null",
+        );
         let r = Runner::default();
         r.ensure(spec(dir.path(), exe));
         let env_file = dir.path().join("data/env.txt");
-        until("the plugin wrote its environment", || {
-            std::fs::read_to_string(&env_file).is_ok_and(|s| s.contains("STEVE_PLUGIN_SUPERVISED"))
-        })
+        let cfg_file = dir.path().join("data/cfg.json");
+        let tok_file = dir.path().join("data/tok.txt");
+        until(
+            "the plugin wrote its environment and read both secret pipes",
+            || {
+                std::fs::read_to_string(&env_file)
+                    .is_ok_and(|s| s.contains("STEVE_PLUGIN_SUPERVISED"))
+                    && std::fs::read_to_string(&cfg_file).is_ok_and(|s| s.contains("top-secret-gw"))
+                    && std::fs::read_to_string(&tok_file)
+                        .is_ok_and(|s| s == "loopback-bearer-secret")
+            },
+        )
         .await;
         let env = std::fs::read_to_string(&env_file).unwrap();
         for want in [
             "STEVE_PLUGIN_LISTEN=127.0.0.1:1".to_string(),
-            format!(
-                "STEVE_PLUGIN_TOKEN_FILE={}",
-                dir.path().join("token").display()
-            ),
-            format!(
-                "STEVE_PLUGIN_CONFIG={}",
-                dir.path().join("config.json").display()
-            ),
+            format!("STEVE_PLUGIN_TOKEN_FILE={TOKEN_FD_PATH}"),
+            format!("STEVE_PLUGIN_CONFIG={CONFIG_FD_PATH}"),
             format!("STEVE_PLUGIN_DATA={}", dir.path().join("data").display()),
             "STEVE_PLUGIN_SUPERVISED=1".to_string(),
         ] {
             assert!(env.lines().any(|l| l == want), "{want} in {env}");
         }
+        // Zero plaintext secret files written in the instance directory
+        assert!(!dir.path().join("config.json").exists());
+        assert!(!dir.path().join("token").exists());
+        assert!(!env.contains("top-secret-gw"));
+        assert!(!env.contains("loopback-bearer-secret"));
         // and nothing else: the shell's own (`PWD`, `SHLVL`, `_`) aside, every name is one the
         // contract gives or one a program needs to run at all
         for line in env.lines() {

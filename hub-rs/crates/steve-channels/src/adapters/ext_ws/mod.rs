@@ -20,7 +20,9 @@ pub mod session;
 pub mod wire;
 
 pub use feed::{CURSOR, ExtWsHook};
-pub use provider::{ExtWs, ME, Me, PIN, PLUGIN_ID, REALM, TOKEN, URL};
+pub use provider::{
+    ExtWs, ME, Me, PIN, PLUGIN_ID, REALM, REVOKE_HINT, SUPPORTS_REVOKE, TOKEN, URL,
+};
 pub use session::Timing;
 
 use crate::channel::ChannelFeatures;

@@ -69,15 +69,16 @@
 //! | Variable | Meaning |
 //! |---|---|
 //! | `STEVE_PLUGIN_LISTEN` | `127.0.0.1:<port>`: where to serve the protocol, the WebSocket at `/ws` and media under `/v1/media/` |
-//! | `STEVE_PLUGIN_TOKEN_FILE` | a file with the bearer token the Hub will present |
-//! | `STEVE_PLUGIN_CONFIG` | a JSON file: an object of the instance's settings, each a string under its `key` |
+//! | `STEVE_PLUGIN_TOKEN_FILE` | read-only pipe path (`/dev/fd/4` on Unix) delivering the bearer token the Hub presents (never written to disk) |
+//! | `STEVE_PLUGIN_CONFIG` | read-only pipe path (`/dev/fd/3` on Unix) delivering the JSON object of merged non-secret and Vault-decrypted settings (never written to disk) |
 //! | `STEVE_PLUGIN_DATA` | a directory that is the instance's to write (also its working directory) |
 //! | `STEVE_PLUGIN_SUPERVISED` | `1`: the Hub holds standard input open; exit when it reaches end of file |
 //!
 //! Standard output and error go to the instance's log. A plugin that exits is started again after
 //! a pause that grows to a minute; while it is down its connection is as any external channel
 //! whose service is unreachable. To stop it the Hub closes its standard input and sends `SIGTERM`.
-//! Disconnecting the connection (in Accounts) removes the instance and its data.
+//! Disconnecting the connection (in Accounts) atomically destroys its Vault secrets and removes
+//! the instance and its data.
 //!
 //! # A theme plugin (`kind: "theme"`, contract 1)
 //!
@@ -92,8 +93,9 @@
 //!
 //! Everything is under `<STEVE_HOME>/plugins`, readable without a running Hub: `stores.json` (the
 //! libraries and the index last read from each), `installed/<library>/<plugin>/installed.json`
-//! beside the unpacked version, and `instances/<id>/` (`instance.json`, `config.json`, `token`,
-//! `data/`, `plugin.log`).
+//! beside the unpacked version, and `instances/<id>/` (`instance.json` with non-secret settings
+//! only, `data/`, `plugin.log`). Secret settings (`secret: true`) and the loopback bearer token
+//! are stored exclusively encrypted in the workspace's system Vault.
 
 pub mod api;
 pub mod audit;
@@ -126,6 +128,13 @@ const READY_WITHIN: Duration = Duration::from_secs(20);
 const ORPHAN_AFTER_MS: u64 = 10 * 60 * 1000;
 const MAX_STORES: usize = 20;
 const MAX_VALUE_BYTES: usize = 8 * 1024;
+/// Reserved system-vault field label storing the Hub↔plugin loopback bearer token.
+/// Starts with `_`, so it cannot collide with any plugin setting key (`index::id_ok`).
+pub(crate) const VAULT_HUB_TOKEN_KEY: &str = "__hub_token";
+/// Prefix for system-vault credential items holding plugin instance secrets.
+const PLUGIN_VAULT_TITLE_PREFIX: &str = "plugin:";
+/// Purpose recorded in the Vault secret-use log when decrypting secrets to launch a plugin.
+const PLUGIN_START_SECRET_PURPOSE: &str = "plugin.start";
 
 fn now() -> u64 {
     SystemTime::now()
@@ -159,7 +168,8 @@ pub struct Installed {
     pub installed: u64,
 }
 
-/// One connected plugin: whose it is, where it listens and the connection it serves.
+/// One connected plugin: whose it is, where it listens, its non-secret settings and the system
+/// vault item holding its secrets and loopback bearer token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -168,10 +178,22 @@ pub struct Instance {
     pub ws: String,
     pub me: String,
     pub port: u16,
+    /// Non-secret settings only (`Field.secret == false`). Secret fields never touch disk.
+    #[serde(default)]
+    pub config: BTreeMap<String, String>,
+    /// System vault item id holding `Field.secret == true` settings and the loopback bearer token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_item: Option<String>,
     /// Set once the connection is made.
     #[serde(default)]
     pub connection: Option<String>,
     pub created: u64,
+}
+
+/// Validated plugin settings split by sensitivity so secrets never reach disk.
+struct CheckedValues {
+    plain: BTreeMap<String, String>,
+    secrets: BTreeMap<String, Zeroizing<String>>,
 }
 
 /// Why a request was refused, as the API answers it.
@@ -216,6 +238,7 @@ struct Inner {
     change: tokio::sync::Mutex<()>,
     runner: Runner,
     store: steve_store::Store,
+    vault: steve_modules::vault::Vault,
 }
 
 #[derive(Clone)]
@@ -265,7 +288,12 @@ fn subdirs(dir: &Path) -> Vec<String> {
 impl Plugins {
     /// `home` is `STEVE_HOME`; `first` the library a new installation starts with
     /// ([`LIBRARY_VAR`], else [`OFFICIAL_LIBRARY`]).
-    pub fn new(home: &Path, first: Option<String>, store: steve_store::Store) -> Result<Plugins> {
+    pub fn new(
+        home: &Path,
+        first: Option<String>,
+        store: steve_store::Store,
+        vault: steve_modules::vault::Vault,
+    ) -> Result<Plugins> {
         let home = crate::config::resolve(home);
         let first = match first.as_deref().map(str::trim) {
             Some("off") | Some("") => None,
@@ -280,6 +308,7 @@ impl Plugins {
             change: tokio::sync::Mutex::new(()),
             runner: Runner::default(),
             store,
+            vault,
         })))
     }
 
@@ -608,9 +637,62 @@ impl Plugins {
             .collect()
     }
 
+    fn prepare_secrets(&self, fallback: &Instance) -> Result<run::PreparedSecrets> {
+        let cur = self
+            .instance(&fallback.id)
+            .unwrap_or_else(|| fallback.clone());
+        let res = (|| -> Result<run::PreparedSecrets> {
+            let item_id = cur.secret_item.as_deref().ok_or_else(|| {
+                anyhow!(
+                    "plugin instance {} has no vault secret item; reconnect it",
+                    cur.id
+                )
+            })?;
+            self.0
+                .vault
+                .with_credential(
+                    &cur.ws,
+                    item_id,
+                    &cur.id,
+                    PLUGIN_START_SECRET_PURPOSE,
+                    |cred| -> Result<run::PreparedSecrets> {
+                        let token = cred.text(VAULT_HUB_TOKEN_KEY).ok_or_else(|| {
+                            anyhow!("plugin secret item is missing {VAULT_HUB_TOKEN_KEY}")
+                        })?;
+                        let mut merged: BTreeMap<&str, &str> = BTreeMap::new();
+                        for (k, v) in &cur.config {
+                            merged.insert(k.as_str(), v.as_str());
+                        }
+                        for label in cred.labels() {
+                            if label == VAULT_HUB_TOKEN_KEY {
+                                continue;
+                            }
+                            if let Some(val) = cred.text(label) {
+                                merged.insert(label, val);
+                            }
+                        }
+                        let config_json = Zeroizing::new(serde_json::to_vec(&merged)?);
+                        let token = Zeroizing::new(token.as_bytes().to_vec());
+                        Ok(run::PreparedSecrets { config_json, token })
+                    },
+                )
+                .map_err(|e| anyhow!("plugin vault secret unavailable: {e}"))?
+        })();
+        let outcome = if res.is_ok() { "ok" } else { "error" };
+        metrics::counter!(
+            "steve_plugin_secret_inject_total",
+            "plugin" => cur.plugin,
+            "outcome" => outcome
+        )
+        .increment(1);
+        res
+    }
+
     fn spec(&self, i: &Instance) -> Spec {
         let this = self.clone();
         let (store, plugin) = (i.store.clone(), i.plugin.clone());
+        let secret_plugins = self.clone();
+        let secret_inst = i.clone();
         let crash_plugins = self.clone();
         let crash_instance = i.id.clone();
         let crash_store = i.store.clone();
@@ -650,12 +732,40 @@ impl Plugins {
                     .join(&done.plugin.version)
                     .join(&done.plugin.entry))
             }),
+            secrets: Arc::new(move || secret_plugins.prepare_secrets(&secret_inst)),
             on_crash_alert: Some(on_crash_alert),
         }
     }
 
+    async fn destroy_secret_item(&self, ws: &str, actor: &str, item_id: &str) {
+        let store = self.0.store.clone();
+        let vault = self.0.vault.clone();
+        let ws = ws.to_owned();
+        let actor = actor.to_owned();
+        let item = item_id.to_owned();
+        let res = tokio::task::spawn_blocking(move || {
+            store.write(|tx| vault.destroy_item(tx, &ws, &actor, &item))
+        })
+        .await;
+        match res {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(item = %item_id, "plugin vault secret not destroyed: {e}");
+            }
+            Err(e) => {
+                tracing::warn!(item = %item_id, "plugin vault secret cleanup task failed: {e}");
+            }
+        }
+    }
+
     async fn drop_instance(&self, id: &str) {
+        let inst = self.instance(id);
         self.0.runner.stop(id).await;
+        if let Some(inst) = inst
+            && let Some(item_id) = inst.secret_item.as_deref()
+        {
+            self.destroy_secret_item(&inst.ws, &inst.me, item_id).await;
+        }
         if let Err(e) = std::fs::remove_dir_all(self.instance_dir(id))
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -688,25 +798,68 @@ impl Plugins {
         }
     }
 
-    /// The settings as the plugin's index entry asks for them.
+    /// Connection disconnect hook: destroys the instance's system-vault secrets inside the same
+    /// database transaction that removes the connection row.
+    pub fn usage_hook(&self) -> Arc<dyn steve_modules::accounts::connections::ConnectionUsage> {
+        struct PluginUsage(Plugins);
+
+        impl steve_modules::accounts::connections::ConnectionUsage for PluginUsage {
+            fn usage(
+                &self,
+                _store: &steve_store::Store,
+                _ws: &str,
+                _connection_id: &str,
+            ) -> steve_modules::vault::VaultResult<steve_modules::accounts::connections::Usage>
+            {
+                Ok(steve_modules::accounts::connections::Usage::default())
+            }
+
+            fn on_disconnect(
+                &self,
+                tx: &mut steve_store::W<'_>,
+                ws: &str,
+                connection_id: &str,
+            ) -> steve_modules::vault::VaultResult<()> {
+                for inst in self.0.instances() {
+                    if inst.ws == ws
+                        && inst.connection.as_deref() == Some(connection_id)
+                        && let Some(item_id) = inst.secret_item.as_deref()
+                    {
+                        self.0.0.vault.destroy_item(tx, ws, &inst.me, item_id)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        Arc::new(PluginUsage(self.clone()))
+    }
+
+    /// The settings as the plugin's index entry asks for them, split into non-secret values
+    /// (persisted in `instance.json`) and secret values (stored encrypted in the system Vault).
     fn check_values(
         fields: &[Field],
         mut values: BTreeMap<String, String>,
-    ) -> Result<BTreeMap<String, String>, Refused> {
-        let mut out = BTreeMap::new();
+    ) -> Result<CheckedValues, Refused> {
+        let mut plain = BTreeMap::new();
+        let mut secrets = BTreeMap::new();
         let mut wrong = Vec::new();
         for f in fields {
-            let v = values.remove(&f.key).unwrap_or_default();
-            let v = v.trim();
+            let raw = Zeroizing::new(values.remove(&f.key).unwrap_or_default());
+            let v = raw.trim();
             if v.len() > MAX_VALUE_BYTES || (v.is_empty() && f.required) {
                 wrong.push(f.key.clone());
             } else if !v.is_empty() {
-                out.insert(f.key.clone(), v.to_string());
+                if f.secret {
+                    secrets.insert(f.key.clone(), Zeroizing::new(v.to_string()));
+                } else {
+                    plain.insert(f.key.clone(), v.to_string());
+                }
             }
         }
         wrong.extend(values.into_keys());
         if wrong.is_empty() {
-            Ok(out)
+            Ok(CheckedValues { plain, secrets })
         } else {
             Err(Refused::rule(steve_i18n::t!(
                 "hub.plugins.settings_wrong",
@@ -715,10 +868,11 @@ impl Plugins {
         }
     }
 
-    /// Connects an installed channel plugin for `who`: an instance with their settings is
-    /// started, and once it listens an external-channel connection to it is made the way the
-    /// credential form makes one (the Hub says hello and asks who is signed in). Anything that
-    /// fails takes the instance with it.
+    /// Connects an installed channel plugin for `who`: secrets are stored in the system Vault and
+    /// handed to the process via read-only pipes in memory (never written to disk). Once it
+    /// listens, an external-channel connection to it is made the way the credential form makes
+    /// one (the Hub says hello and asks who is signed in). Anything that fails takes the instance
+    /// and its Vault secrets with it.
     pub async fn connect(
         &self,
         conns: &Connections,
@@ -733,29 +887,46 @@ impl Plugins {
         if !done.plugin.runs() {
             return Err(Refused::rule(steve_i18n::t!("hub.plugins.not_connectable")));
         }
-        let values = Self::check_values(&done.plugin.config, values)?;
-        let token = format!(
+        let checked = Self::check_values(&done.plugin.config, values)?;
+        let token = Zeroizing::new(format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
-        );
+        ));
+        let mut vault_fields: Vec<(String, Zeroizing<String>)> =
+            Vec::with_capacity(checked.secrets.len() + 1);
+        vault_fields.push((VAULT_HUB_TOKEN_KEY.to_string(), token.clone()));
+        for (k, v) in checked.secrets {
+            vault_fields.push((k, v));
+        }
+        let port = run::free_port()?;
+        let vault = self.0.vault.clone();
+        let ws = who.ws.clone();
+        let me = who.me.clone();
+        let title = format!("{PLUGIN_VAULT_TITLE_PREFIX}{plugin}");
+        let secret_item = tokio::task::spawn_blocking(move || {
+            vault.create_credential(&ws, &me, &title, None, vault_fields)
+        })
+        .await
+        .map_err(|e| Refused::Rule(500, format!("vault task failed: {e}")))?
+        .map_err(|e| Refused::Connection(Box::new(e)))?;
+
         let mut inst = Instance {
             id: uuid::Uuid::new_v4().simple().to_string(),
             store: store.into(),
             plugin: plugin.into(),
             ws: who.ws.clone(),
             me: who.me.clone(),
-            port: run::free_port()?,
+            port,
+            config: checked.plain,
+            secret_item: Some(secret_item.clone()),
             connection: None,
             created: now(),
         };
         let dir = self.instance_dir(&inst.id);
-        let written = (|| {
-            write_json(&dir.join("config.json"), &values)?;
-            write_private(&dir.join("token"), token.as_bytes())?;
-            write_json(&dir.join("instance.json"), &inst)
-        })();
-        if let Err(e) = written {
+        if let Err(e) = write_json(&dir.join("instance.json"), &inst) {
+            self.destroy_secret_item(&inst.ws, &inst.me, &secret_item)
+                .await;
             self.drop_instance(&inst.id).await;
             return Err(e.into());
         }
@@ -778,10 +949,7 @@ impl Plugins {
                 steve_channels::adapters::ext_ws::URL.to_string(),
                 Zeroizing::new(format!("ws://127.0.0.1:{}/ws", inst.port)),
             ),
-            (
-                steve_channels::adapters::ext_ws::TOKEN.to_string(),
-                Zeroizing::new(token),
-            ),
+            (steve_channels::adapters::ext_ws::TOKEN.to_string(), token),
         ]
         .into();
         let adapter = match done.plugin.identity {
@@ -792,13 +960,25 @@ impl Plugins {
                 steve_channels::adapters::ext_ws::BOT_ADAPTER
             }
         };
+        let mut conn_config = serde_json::Map::new();
+        conn_config.insert(
+            steve_channels::adapters::ext_ws::PLUGIN_ID.to_string(),
+            Value::String(plugin.to_string()),
+        );
+        if let Some(hint) = done
+            .plugin
+            .revoke_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            conn_config.insert(
+                steve_channels::adapters::ext_ws::REVOKE_HINT.to_string(),
+                Value::String(hint.to_string()),
+            );
+        }
         let conn = match conns
-            .create(
-                who,
-                adapter,
-                &fields,
-                json!({ steve_channels::adapters::ext_ws::PLUGIN_ID: plugin }),
-            )
+            .create(who, adapter, &fields, Value::Object(conn_config))
             .await
         {
             Ok(c) => c,

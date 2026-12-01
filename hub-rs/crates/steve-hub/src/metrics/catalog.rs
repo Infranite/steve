@@ -1010,6 +1010,16 @@ pub(super) fn describe() {
         Count,
         "Plugin lifecycle audit entries recorded. Labels: action, result (ok, error)."
     );
+    describe_counter!(
+        "steve_plugin_secret_inject_total",
+        Count,
+        "In-memory Vault secret preparations for plugin process starts. Labels: plugin, outcome (ok, error)."
+    );
+    describe_counter!(
+        "steve_connection_upstream_revoke_total",
+        Count,
+        "Upstream credential revocation outcomes on connection disconnect. Labels: status (revoked, unsupported, failed)."
+    );
     describe_gauge!(
         "steve_plugin_processes",
         Count,

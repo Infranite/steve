@@ -55,6 +55,16 @@ pub const PLUGIN_ID: &str = "plugin_id";
 /// feature set (`wire::REQUIRED_FEATURES`), distinguishing messaging bridges from connector-only
 /// plugins (such as `calendar.v1` sources).
 pub const CHANNEL_MESSAGING: &str = "channel_messaging";
+/// Optional copyable manual revocation command/hint declared by the plugin manifest.
+pub const REVOKE_HINT: &str = "revoke_hint";
+/// Recorded from `hello.features` on verify: whether the service exposes the `disconnect` RPC.
+pub const SUPPORTS_REVOKE: &str = "supports_revoke";
+/// Optional RPC feature name allowing a plugin to revoke upstream credentials on disconnect.
+const FEATURE_DISCONNECT: &str = "disconnect";
+/// Upper bound on trying to revoke upstream credentials during local disconnect.
+const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum UTF-8 byte length accepted for a manual revocation hint.
+const MAX_MANUAL_HINT_BYTES: usize = 256;
 /// Last service-reported policy, for display only. Authorization always uses the live session.
 const WRITE_POLICY: &str = "write_policy";
 const WRITE_POLICY_AT: &str = "write_policy_checked_at";
@@ -1219,6 +1229,7 @@ impl ConnectionProvider for ExtWs {
             "connector": s.hello().connector,
             CHANNEL_MESSAGING: has_messaging,
             PLATFORM: s.hello().platform,
+            SUPPORTS_REVOKE: s.has(FEATURE_DISCONNECT),
             WRITE_POLICY: s.status().write_policy.name(),
             WRITE_POLICY_AT: cx.connections().modules().clock.now(),
         }));
@@ -1265,6 +1276,102 @@ impl ConnectionProvider for ExtWs {
             }
             Err(e) => Health::from(&e.into_provider()),
         }
+    }
+
+    fn upstream_credential_info(
+        &self,
+        config: &Value,
+    ) -> steve_modules::accounts::connections::UpstreamCredentialInfo {
+        steve_modules::accounts::connections::UpstreamCredentialInfo {
+            supports_revoke: config
+                .get(SUPPORTS_REVOKE)
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            manual_hint: config
+                .get(REVOKE_HINT)
+                .and_then(Value::as_str)
+                .and_then(clean_manual_hint),
+        }
+    }
+
+    async fn revoke(
+        &self,
+        cx: &ConnCx,
+    ) -> Result<steve_modules::accounts::connections::UpstreamRevoke, ProviderError> {
+        use steve_modules::accounts::connections::UpstreamRevoke;
+        let info = self.upstream_credential_info(cx.config());
+        let u = match tokio::time::timeout(REVOKE_TIMEOUT, self.session(cx)).await {
+            Ok(Ok(u)) => u,
+            Ok(Err(e)) => {
+                return Ok(if info.supports_revoke {
+                    UpstreamRevoke::failed(info.manual_hint, e.to_string())
+                } else {
+                    UpstreamRevoke::unsupported(info.manual_hint)
+                });
+            }
+            Err(_) => {
+                return Ok(if info.supports_revoke {
+                    UpstreamRevoke::failed(info.manual_hint, "disconnect revoke timed out")
+                } else {
+                    UpstreamRevoke::unsupported(info.manual_hint)
+                });
+            }
+        };
+        if !u.s.has(FEATURE_DISCONNECT) {
+            return Ok(UpstreamRevoke::unsupported(info.manual_hint));
+        }
+        match u
+            .s
+            .call(
+                FEATURE_DISCONNECT,
+                json!({ "revoke_upstream": true }),
+                REVOKE_TIMEOUT,
+            )
+            .await
+        {
+            Ok(v) => Ok(parse_disconnect_revoke(&v, info.manual_hint)),
+            Err(CallError::Rpc(ref rpc)) if rpc.reason == Reason::Unsupported => {
+                Ok(UpstreamRevoke::unsupported(info.manual_hint))
+            }
+            Err(e) => Ok(UpstreamRevoke::failed(
+                info.manual_hint,
+                call_err(e).to_string(),
+            )),
+        }
+    }
+}
+
+fn clean_manual_hint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_MANUAL_HINT_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn parse_disconnect_revoke(
+    v: &Value,
+    fallback_hint: Option<String>,
+) -> steve_modules::accounts::connections::UpstreamRevoke {
+    use steve_modules::accounts::connections::UpstreamRevoke;
+    let hint = v
+        .get("manual_hint")
+        .and_then(Value::as_str)
+        .and_then(clean_manual_hint)
+        .or(fallback_hint);
+    match v.get("revoked").and_then(Value::as_str) {
+        Some("ok") | Some("revoked") => UpstreamRevoke::revoked(),
+        Some("unsupported") => UpstreamRevoke::unsupported(hint),
+        Some("failed") => UpstreamRevoke::failed(
+            hint,
+            v.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("upstream revoke failed"),
+        ),
+        _ => UpstreamRevoke::failed(hint, "invalid disconnect revoke response"),
     }
 }
 
@@ -2207,5 +2314,80 @@ mod integration_projection_tests {
         let integ = ext.integration_for(&cfg);
         let areas: Vec<&str> = integ.capabilities.iter().map(|c| c.area.as_str()).collect();
         assert_eq!(areas, ["channel", "send_as_you", "calendar", "docs"]);
+    }
+}
+
+#[cfg(test)]
+mod upstream_revoke_tests {
+    use super::*;
+    use steve_modules::accounts::connections::UpstreamRevokeStatus;
+
+    #[test]
+    fn upstream_credential_info_reads_recorded_capability_and_bounded_hint() {
+        let p = ExtWs::new();
+        let none = p.upstream_credential_info(&json!({}));
+        assert!(!none.supports_revoke);
+        assert_eq!(none.manual_hint, None);
+
+        let with_hint = p.upstream_credential_info(&json!({
+            SUPPORTS_REVOKE: false,
+            REVOKE_HINT: "  example-gateway cred revoke <id>  ",
+        }));
+        assert!(!with_hint.supports_revoke);
+        assert_eq!(
+            with_hint.manual_hint.as_deref(),
+            Some("example-gateway cred revoke <id>")
+        );
+
+        let supported = p.upstream_credential_info(&json!({
+            SUPPORTS_REVOKE: true,
+            REVOKE_HINT: "   ",
+        }));
+        assert!(supported.supports_revoke);
+        assert_eq!(supported.manual_hint, None);
+
+        let oversized = "x".repeat(MAX_MANUAL_HINT_BYTES + 40);
+        let rejected = p.upstream_credential_info(&json!({ REVOKE_HINT: oversized }));
+        assert_eq!(rejected.manual_hint, None);
+
+        let multiline = p.upstream_credential_info(&json!({ REVOKE_HINT: "line1\nline2" }));
+        assert_eq!(multiline.manual_hint, None);
+    }
+
+    #[test]
+    fn parse_disconnect_revoke_maps_all_protocol_outcomes() {
+        assert_eq!(
+            parse_disconnect_revoke(&json!({"revoked": "ok"}), None).status,
+            UpstreamRevokeStatus::Revoked
+        );
+        assert_eq!(
+            parse_disconnect_revoke(&json!({"revoked": "revoked"}), None).status,
+            UpstreamRevokeStatus::Revoked
+        );
+
+        let unsup = parse_disconnect_revoke(
+            &json!({"revoked": "unsupported", "manual_hint": "gateway cred rm"}),
+            Some("fallback".into()),
+        );
+        assert_eq!(unsup.status, UpstreamRevokeStatus::Unsupported);
+        assert_eq!(unsup.manual_hint.as_deref(), Some("gateway cred rm"));
+
+        let unsup_fallback =
+            parse_disconnect_revoke(&json!({"revoked": "unsupported"}), Some("fallback".into()));
+        assert_eq!(unsup_fallback.status, UpstreamRevokeStatus::Unsupported);
+        assert_eq!(unsup_fallback.manual_hint.as_deref(), Some("fallback"));
+
+        let failed = parse_disconnect_revoke(
+            &json!({"revoked": "failed", "error": "upstream 502"}),
+            Some("fallback".into()),
+        );
+        assert_eq!(failed.status, UpstreamRevokeStatus::Failed);
+        assert_eq!(failed.error.as_deref(), Some("upstream 502"));
+        assert_eq!(failed.manual_hint.as_deref(), Some("fallback"));
+
+        let invalid = parse_disconnect_revoke(&json!({}), Some("fallback".into()));
+        assert_eq!(invalid.status, UpstreamRevokeStatus::Failed);
+        assert_eq!(invalid.manual_hint.as_deref(), Some("fallback"));
+        assert!(invalid.error.is_some());
     }
 }

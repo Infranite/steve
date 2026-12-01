@@ -131,6 +131,15 @@ pub struct Usage {
     pub flows: Vec<UsageRef>,
     pub spaces: i64,
     pub sources: Vec<UsageRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_credential: Option<super::UpstreamCredentialInfo>,
+}
+
+/// `DELETE /connections/:id` result: affected resources and upstream credential revocation outcome.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DisconnectOut {
+    pub usage: Usage,
+    pub upstream_revoke: super::UpstreamRevoke,
 }
 
 /// What other modules (flows, channels, mail, GitHub) tell about their use of a connection.
@@ -989,6 +998,13 @@ impl Connections {
                     u.spaces += v.spaces;
                     u.sources.extend(v.sources);
                 }
+                u.upstream_credential = Some(match self.provider(&r.adapter) {
+                    Some(p) => p.upstream_credential_info(&r.config),
+                    None => super::UpstreamCredentialInfo {
+                        supports_revoke: false,
+                        manual_hint: None,
+                    },
+                });
                 Ok(u)
             })())
         })?
@@ -1887,7 +1903,7 @@ impl Connections {
 
     /// `DELETE /connections/:id`: revoke at the provider when possible, destroy the
     /// credential (its data key), delete the row; the account stays, only recorded.
-    pub async fn disconnect(&self, who: &Caller, id: &str) -> VaultResult<Usage> {
+    pub async fn disconnect(&self, who: &Caller, id: &str) -> VaultResult<DisconnectOut> {
         let usage = self.usage(who, id)?;
         let viewer = self.viewer(who)?;
         let r = self
@@ -1895,12 +1911,28 @@ impl Connections {
             .m
             .store
             .read::<_, steve_store::StoreError>(|c| Ok(self.own(c, &viewer, id)))??;
-        if let Some(p) = self.provider(&r.adapter)
-            && r.credential_item.is_some()
-            && let Err(e) = p.revoke(&self.cx_of(&r)).await
-        {
-            tracing::warn!(connection = %r.id, error = %e, "revoke at the provider failed");
-        }
+        let upstream_revoke = if let Some(p) = self.provider(&r.adapter) {
+            let info = p.upstream_credential_info(&r.config);
+            if r.credential_item.is_some() {
+                match p.revoke(&self.cx_of(&r)).await {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        tracing::warn!(connection = %r.id, error = %e, "revoke at the provider failed");
+                        super::UpstreamRevoke::failed(info.manual_hint, e.to_string())
+                    }
+                }
+            } else {
+                super::UpstreamRevoke::unsupported(info.manual_hint)
+            }
+        } else {
+            super::UpstreamRevoke::unsupported(None)
+        };
+        metrics::counter!(
+            "steve_connection_upstream_revoke_total",
+            "status" => upstream_revoke.status.as_str()
+        )
+        .increment(1);
+        let revoke_status = upstream_revoke.status.as_str();
         let (w, rr) = (who.clone(), r.clone());
         self.blocking(move |c| {
             c.0.m.store.write(|tx| {
@@ -1918,7 +1950,11 @@ impl Connections {
                     &w.me,
                     "connection.delete",
                     &rr.id,
-                    &json!({"adapter": rr.adapter, "account": rr.account_id}),
+                    &json!({
+                        "adapter": rr.adapter,
+                        "account": rr.account_id,
+                        "upstream_revoke": revoke_status,
+                    }),
                 )?;
                 tx.emit(steve_types::DomainEvent::from(
                     steve_types::ChannelsEvent::Connection {
@@ -1949,7 +1985,10 @@ impl Connections {
         })
         .await?;
         self.forget_tokens(&r.id);
-        Ok(usage)
+        Ok(DisconnectOut {
+            usage,
+            upstream_revoke,
+        })
     }
 
     /// Marks a sync done (other modules).

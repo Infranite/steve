@@ -60,12 +60,13 @@ pub use pending::{PendingStates, STATE_TTL_MS};
 pub use provider::{
     AccountInfo, AuthKind, BlockScope, CAPS, CONFIG_VERSION_KEY, ConnectionProvider, FieldDef,
     FieldOut, Health, Minted, Owner, PAIR_KEY, Paired, Pairing, ProviderError, StewardHint,
-    TokenKind, fields_shown,
+    TokenKind, UpstreamCredentialInfo, UpstreamRevoke, UpstreamRevokeStatus, fields_shown,
 };
 pub use service::{
     AdapterOut, CALLBACK_PATH, Connected, ConnectionOut, ConnectionUsage, Connections,
-    ConnectionsBuilder, ConnectionsConfig, DeviceOut, EXTRA_SCOPES, HealthOut, REAUTH_OPTIONS,
-    SUBJECT, Usage, UsageRef, WAITING, WriteRefusal, error_location, may_write, may_write_in,
+    ConnectionsBuilder, ConnectionsConfig, DeviceOut, DisconnectOut, EXTRA_SCOPES, HealthOut,
+    REAUTH_OPTIONS, SUBJECT, Usage, UsageRef, WAITING, WriteRefusal, error_location, may_write,
+    may_write_in,
 };
 
 use crate::Registry;

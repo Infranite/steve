@@ -6,7 +6,7 @@ install! { prepare(reg, _cx) [mut registry] => [registry] {
     steve_modules::accounts::connections::register(&mut registry);
 }}
 
-install! { install(reg, cx) [declared, modules, ports, vault] => [conns, declared, gh_env, mail_cfg, modules, ports, vault] {
+install! { install(reg, cx) [declared, modules, plugins, ports, vault] => [conns, declared, gh_env, mail_cfg, modules, plugins, ports, vault] {
     let Env { vars, .. } = cx.clone();
     // One Connections for every declared adapter (built in: GitHub (G1), Feishu bot and user
     // (F1/F6), IMAP (E1)). Nothing here talks to a provider: long connections, pollers and mail
@@ -30,6 +30,8 @@ install! { install(reg, cx) [declared, modules, ports, vault] => [conns, declare
     )))
     // spaces outlive their connection (kept as left; their settings and cursors go)
     .usage(Arc::new(steve_channels::usage::ChannelUsage))
+    // plugin instance secrets live in the system vault and are destroyed atomically on disconnect
+    .usage(plugins.usage_hook())
     // a claim into 我 moves the merged contact's accounts and channel members along
     .party_hooks(ports.hooks.clone());
     for p in &declared.providers {
