@@ -790,7 +790,7 @@ pub(super) fn describe() {
     describe_counter!(
         "steve_node_snapshot_limit_halvings_total",
         Count,
-        "Times the Hub halved a snapshot page limit after a Code::Exhausted response. Labels: node."
+        "Times the Hub halved a snapshot page limit after a non-retryable Code::Exhausted response. Labels: node."
     );
     describe_histogram!(
         "steve_node_snapshot_page_bytes",
@@ -806,11 +806,6 @@ pub(super) fn describe() {
         "steve_node_snapshot_served_page_bytes",
         Bytes,
         "Serialized JSON size in bytes of each snapshot page served by a Node."
-    );
-    describe_counter!(
-        "steve_node_snapshot_entry_truncations_total",
-        Count,
-        "Oversized single snapshot entries truncated by a Node to fit within MAX_FRAME."
     );
     describe_gauge!(
         "steve_node_confined",

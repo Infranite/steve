@@ -160,7 +160,7 @@ async fn snapshot_pages_200_large_ops_within_wire_budget_without_duplicates() {
 }
 
 #[tokio::test]
-async fn snapshot_truncates_single_oversized_entry_and_completes_all_pages() {
+async fn snapshot_rejects_single_oversized_entry_with_typed_exhausted_error() {
     let t = T::new(&[]);
     let n = t.node();
     let mut db = rusqlite::Connection::open(t.home.join("node.sqlite3")).unwrap();
@@ -202,45 +202,36 @@ async fn snapshot_truncates_single_oversized_entry_and_completes_all_pages() {
     drop(n);
     let n = t.node();
 
-    let mut cursor = None;
-    let mut collected = HashMap::new();
-    loop {
-        let page = n
-            .snapshot(PageRequest {
-                cursor: cursor.clone(),
-                limit: 200,
-            })
-            .await
-            .unwrap();
-        let encoded_bytes = serde_json::to_vec(&page).unwrap().len();
-        assert!(encoded_bytes <= steve_node::SNAPSHOT_PAGE_WIRE_BUDGET);
-        for entry in page.entries {
-            assert!(
-                collected
-                    .insert(entry.receipt.operation.to_string(), entry)
-                    .is_none()
-            );
-        }
-        cursor = page.next;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    assert_eq!(collected.len(), 3);
-    let huge = collected.get("op_edge_1_huge").unwrap();
-    assert_eq!(huge.digest, Digest::sha256(b"op_edge_1_huge"));
-    match &huge.receipt.state {
-        Observed::Finished {
-            outcome,
-            result: Some(OperationResult::Exec(exec)),
-            ..
-        } => {
-            assert_eq!(*outcome, Outcome::Succeeded);
-            assert!(exec.truncated);
-            assert!(exec.stdout.len() < MAX_FRAME);
-        }
-        other => panic!("expected truncated exec receipt, got {other:?}"),
-    }
+    // First page returns the preceding fitting entry and stops before the oversized one.
+    let first = n
+        .snapshot(PageRequest {
+            cursor: None,
+            limit: 200,
+        })
+        .await
+        .unwrap();
+    assert!(serde_json::to_vec(&first).unwrap().len() <= steve_node::SNAPSHOT_PAGE_WIRE_BUDGET);
+    assert_eq!(first.entries.len(), 1);
+    assert_eq!(first.entries[0].receipt.operation.as_str(), "op_edge_0");
+    let next = first.next.expect("cursor must advance to oversized entry");
+
+    // Second page starts on op_edge_1_huge and fails explicitly rather than mutating its receipt.
+    let err = n
+        .snapshot(PageRequest {
+            cursor: Some(next),
+            limit: 200,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Exhausted);
+    assert_eq!(err.retry, Retry::Never);
+    assert!(
+        err.safe_detail
+            .starts_with("snapshot entry op_edge_1_huge is ")
+            && err.safe_detail.ends_with(" page budget"),
+        "unexpected detail: {}",
+        err.safe_detail
+    );
     n.shutdown().await;
 }
 

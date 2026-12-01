@@ -84,8 +84,9 @@ pub struct NodeSnapshot {
 }
 
 /// Reads every page of one snapshot; a snapshot that expired while it was paged is read again
-/// (at most [`SNAPSHOT_STALE_MAX_RESTARTS`] times). On a typed [`Code::Exhausted`] response (for
-/// example an older Node whose page exceeded `MAX_FRAME`), the page limit is halved by
+/// (at most [`SNAPSHOT_STALE_MAX_RESTARTS`] times). On a non-retryable [`Code::Exhausted`]
+/// response ([`Retry::Never`], as emitted when a frame exceeds `MAX_FRAME` rather than transient
+/// link concurrency backpressure which carries [`Retry::Later`]), the page limit is halved by
 /// [`SNAPSHOT_PAGE_LIMIT_HALVING_DIVISOR`] down to [`SNAPSHOT_PAGE_LIMIT_MIN`] and the same cursor
 /// is retried; failing at [`SNAPSHOT_PAGE_LIMIT_MIN`] returns the error.
 pub async fn read_snapshot(node: &dyn Node, limit: u32) -> ApiResult<NodeSnapshot> {
@@ -133,7 +134,7 @@ pub async fn read_snapshot(node: &dyn Node, limit: u32) -> ApiResult<NodeSnapsho
                     }
                 }
             }
-            Err(e) if e.code == Code::Exhausted => {
+            Err(e) if e.code == Code::Exhausted && e.retry == Retry::Never => {
                 let Some(next_limit) = halve_snapshot_limit(page_limit) else {
                     return Err(e);
                 };

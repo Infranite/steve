@@ -2283,7 +2283,6 @@ mod tests {
                 .record(150_000.0);
             metrics::counter!("steve_node_snapshot_served_pages_total").increment(2);
             metrics::histogram!("steve_node_snapshot_served_page_bytes").record(150_000.0);
-            metrics::counter!("steve_node_snapshot_entry_truncations_total").increment(1);
         });
         let text = handle.render();
         for line in [
@@ -2292,14 +2291,12 @@ mod tests {
             "# HELP steve_node_snapshot_page_bytes ",
             "# HELP steve_node_snapshot_served_pages_total ",
             "# HELP steve_node_snapshot_served_page_bytes ",
-            "# HELP steve_node_snapshot_entry_truncations_total ",
             "steve_node_snapshot_pages_total{node=\"local\"} 2",
             "steve_node_snapshot_limit_halvings_total{node=\"local\"} 1",
             "steve_node_snapshot_page_bytes_count{node=\"local\"} 1",
             "steve_node_snapshot_page_bytes_bucket{node=\"local\",le=\"196608\"} 1",
             "steve_node_snapshot_served_pages_total 2",
             "steve_node_snapshot_served_page_bytes_count 1",
-            "steve_node_snapshot_entry_truncations_total 1",
         ] {
             assert!(text.contains(line), "missing `{line}` in:\n{text}");
         }

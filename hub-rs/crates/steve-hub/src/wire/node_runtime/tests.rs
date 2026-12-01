@@ -2409,3 +2409,37 @@ async fn read_snapshot_does_not_halve_non_exhausted_errors() {
     assert_eq!(err.code, Code::Internal);
     assert_eq!(node.seen().len(), 1);
 }
+
+#[tokio::test]
+async fn read_snapshot_does_not_halve_retryable_exhausted_errors() {
+    let node = ScriptedSnapshotNode::new("n_snap_later", |_req| {
+        Err(Error::later(
+            Code::Exhausted,
+            "too many requests in flight on this link",
+        ))
+    });
+
+    let recorder = crate::metrics::test_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let err = read_snapshot(&node, SNAPSHOT_PAGE_LIMIT_DEFAULT)
+        .await
+        .err()
+        .expect("must fail without halving");
+    drop(_guard);
+
+    assert_eq!(err.code, Code::Exhausted);
+    assert_eq!(err.retry, Retry::Later { after_ms: None });
+    assert_eq!(
+        node.seen(),
+        vec![PageRequest {
+            cursor: None,
+            limit: SNAPSHOT_PAGE_LIMIT_DEFAULT,
+        }]
+    );
+    let rendered = handle.render();
+    assert!(
+        !rendered.contains("steve_node_snapshot_limit_halvings_total{node=\"n_snap_later\"}"),
+        "retryable Exhausted must not record a limit halving in:\n{rendered}"
+    );
+}
