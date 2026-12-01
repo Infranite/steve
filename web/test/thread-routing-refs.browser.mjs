@@ -40,9 +40,19 @@ function buildState() {
     itemView({ id: "ST-251", title: "已关闭事项", bot_id: "dev", state: { kind: "active" }, cycle: 2, revision: 2, created: now - 90_000, updated: now - 10_000 }),
     itemView({ id: "ST-260", title: "已取消事项甲", bot_id: "dev", state: { kind: "closed", outcome: "cancelled" }, cycle: 1, revision: 1, created: now - 85_000, updated: now - 20_000 }),
     itemView({ id: "ST-261", title: "已取消事项乙", bot_id: "dev", state: { kind: "closed", outcome: "cancelled" }, cycle: 1, revision: 1, created: now - 84_000, updated: now - 19_000 }),
-    itemView({ id: "ST-270", title: "提议池设计", bot_id: "dev", state: { kind: "active" }, created: now - 60_000, updated: now - 10_000 }),
-    itemView({ id: "ST-282", title: "会话隔离设计", bot_id: "dev", state: { kind: "active" }, created: now - 55_000, updated: now - 10_000 }),
+    itemView({ id: "ST-270", title: "提议池设计", bot_id: "dev", state: { kind: "active" }, relations_count: 2, created: now - 60_000, updated: now - 10_000 }),
+    itemView({ id: "ST-282", title: "会话隔离设计", bot_id: "dev", state: { kind: "active" }, relations_count: 1, created: now - 55_000, updated: now - 10_000 }),
   ]
+
+  const relationsByItem = {
+    "ST-270": [
+      { item_id: "ST-282", kind: "relates", source: "user" },
+      { item_id: "ST-251", kind: "from", source: "user" },
+    ],
+    "ST-282": [
+      { item_id: "ST-270", kind: "relates", source: "user" },
+    ],
+  }
 
   const messages = [
     messageView({ id: "u_reopen", ws: "default", author: "me", text: "补充给 ST-251 的边界条件", created: now - 30_000 }),
@@ -138,7 +148,7 @@ function buildState() {
     }),
   ]
 
-  return { items, messages }
+  return { items, messages, relationsByItem }
 }
 
 const errors = []
@@ -152,8 +162,58 @@ try {
     const state = buildState()
     const sentPayloads = []
     const routeActions = []
+    const relationCalls = []
     let rev = 1
     sseHead = rev
+
+    const relationsOf = (id) => (state.relationsByItem[id] ??= [])
+    const syncCount = (id) => {
+      const iv = state.items.find((x) => x.id === id)
+      if (!iv) return
+      const nonBlocks = relationsOf(id).filter((r) => r.kind !== "blocks")
+      const depSet = new Set(iv.deps ?? [])
+      iv.relations_count = depSet.size + nonBlocks.length
+    }
+    const upsertRel = (id, entry) => {
+      const list = relationsOf(id)
+      const idx = list.findIndex((r) => r.item_id === entry.item_id && r.kind === entry.kind)
+      if (idx >= 0) list[idx] = { ...list[idx], ...entry }
+      else list.push(entry)
+    }
+    const dropRel = (id, target, kind) => {
+      state.relationsByItem[id] = relationsOf(id).filter((r) => !(r.item_id === target && r.kind === kind))
+      if (kind === "blocks") {
+        const iv = state.items.find((x) => x.id === id)
+        if (iv) iv.deps = (iv.deps ?? []).filter((d) => d !== target)
+      }
+    }
+    const addEdge = (id, target, kind, reason) => {
+      const entry = { item_id: target, kind, source: "user", ...(reason ? { reason } : {}) }
+      if (kind === "blocks") {
+        const iv = state.items.find((x) => x.id === id)
+        if (iv) iv.deps = [...new Set([...(iv.deps ?? []), target])]
+        upsertRel(id, entry)
+      } else if (kind === "relates") {
+        upsertRel(id, entry)
+        upsertRel(target, { item_id: id, kind: "relates", source: "user", ...(reason ? { reason } : {}) })
+      } else {
+        upsertRel(id, entry)
+      }
+      syncCount(id)
+      syncCount(target)
+    }
+    const removeEdge = (id, target, kind, direction) => {
+      const [sub, obj] = direction === "incoming" ? [target, id] : [id, target]
+      if (kind === "relates") {
+        dropRel(sub, obj, "relates")
+        dropRel(obj, sub, "relates")
+      } else {
+        dropRel(sub, obj, kind)
+      }
+      syncCount(sub)
+      syncCount(obj)
+      return [sub, obj]
+    }
 
     await page.route("**/*", async (route) => {
       const u = new URL(route.request().url())
@@ -249,8 +309,9 @@ try {
           return route.fulfill({ status: 200, headers: { "x-steve-rev": String(rev) }, json: { ok: true, item_id: body.item_id, state: "reopened", result_item_id: body.item_id } })
         }
         if (body.action === "create_new") {
-          const newItem = itemView({ id: "ST-290", title: "为 ST-261 新建事项", bot_id: "dev", state: { kind: "active" }, created: now, updated: now })
+          const newItem = itemView({ id: "ST-290", title: "为 ST-261 新建事项", bot_id: "dev", state: { kind: "active" }, deps: ["ST-270"], created: now, updated: now })
           state.items.push(newItem)
+          addEdge("ST-290", "ST-270", "blocks", "downstream")
           const entry = msg.meta.cancelled_routes.find((r) => r.item_id === body.item_id)
           entry.state = "created_new"
           entry.result_item_id = "ST-290"
@@ -259,6 +320,118 @@ try {
             { type: "message", op: "upsert", id: msg.id, view: msg },
           ], rev))
           return route.fulfill({ status: 200, headers: { "x-steve-rev": String(rev) }, json: { ok: true, item_id: body.item_id, state: "created_new", result_item_id: "ST-290" } })
+        }
+      }
+
+      const wfMatch = p.match(/^\/api\/items\/([^/]+)\/workflow$/)
+      if (wfMatch) return route.fulfill({ json: { run: null } })
+
+      const gitMatch = p.match(/^\/api\/items\/([^/]+)\/git$/)
+      if (gitMatch) {
+        return route.fulfill({
+          json: {
+            status: "no_workspace",
+            branch: null,
+            base: null,
+            worktree: null,
+            head: null,
+            dirty: false,
+            dirty_files: 0,
+            merged: false,
+            commits: [],
+            total_commits: 0,
+            omitted_commits: 0,
+            files: [],
+            total_files: 0,
+            omitted_files: 0,
+            total_added: 0,
+            total_removed: 0,
+            truncated: false,
+          },
+        })
+      }
+
+      const relCollectionMatch = p.match(/^\/api\/items\/([^/]+)\/relations$/)
+      if (relCollectionMatch && method === "POST") {
+        const id = decodeURIComponent(relCollectionMatch[1])
+        const body = route.request().postDataJSON()
+        relationCalls.push({ op: "add", id, body })
+        addEdge(id, body.target, body.kind, body.reason)
+        rev += 1
+        const ops = [id, body.target].flatMap((x) => {
+          const iv = state.items.find((i) => i.id === x)
+          return iv ? [{ type: "item", op: "upsert", id: x, view: iv }] : []
+        })
+        publish(patchFrame(ops, rev))
+        return route.fulfill({ status: 200, headers: { "x-steve-rev": String(rev) }, json: { ok: true } })
+      }
+
+      const relTargetMatch = p.match(/^\/api\/items\/([^/]+)\/relations\/([^/]+)$/)
+      if (relTargetMatch && method === "PATCH") {
+        const id = decodeURIComponent(relTargetMatch[1])
+        const target = decodeURIComponent(relTargetMatch[2])
+        const body = route.request().postDataJSON()
+        relationCalls.push({ op: "retype", id, target, body })
+        const direction = body.direction ?? "outgoing"
+        removeEdge(id, target, body.from_kind, direction)
+        if (direction === "incoming" && body.from_kind === "blocks") {
+          if (body.to_kind === "from") {
+            addEdge(target, id, "from", body.reason)
+          } else if (body.to_kind === "blocks") {
+            addEdge(id, target, "blocks", body.reason)
+          } else {
+            addEdge(target, id, "relates", body.reason)
+          }
+        } else {
+          addEdge(id, target, body.to_kind, body.reason)
+        }
+        rev += 1
+        const ops = [id, target].flatMap((x) => {
+          const iv = state.items.find((i) => i.id === x)
+          return iv ? [{ type: "item", op: "upsert", id: x, view: iv }] : []
+        })
+        publish(patchFrame(ops, rev))
+        return route.fulfill({ status: 200, headers: { "x-steve-rev": String(rev) }, json: { ok: true } })
+      }
+
+      if (relTargetMatch && method === "DELETE") {
+        const id = decodeURIComponent(relTargetMatch[1])
+        const target = decodeURIComponent(relTargetMatch[2])
+        const kind = u.searchParams.get("kind") ?? "relates"
+        const direction = u.searchParams.get("direction") ?? "outgoing"
+        relationCalls.push({ op: "remove", id, target, kind, direction })
+        removeEdge(id, target, kind, direction)
+        rev += 1
+        const ops = [id, target].flatMap((x) => {
+          const iv = state.items.find((i) => i.id === x)
+          return iv ? [{ type: "item", op: "upsert", id: x, view: iv }] : []
+        })
+        publish(patchFrame(ops, rev))
+        return route.fulfill({ status: 200, headers: { "x-steve-rev": String(rev) }, json: { ok: true } })
+      }
+
+      const itemDetailMatch = p.match(/^\/api\/items\/([^/]+)$/)
+      if (itemDetailMatch && method === "GET") {
+        const id = decodeURIComponent(itemDetailMatch[1])
+        const iv = state.items.find((x) => x.id === id)
+        if (iv) {
+          return route.fulfill({
+            json: {
+              id,
+              source: ["对话", "chat"],
+              cwd: null,
+              branch: null,
+              plan: [],
+              goalsList: [{ version: 1, text: iv.title, created: now - 30_000 }],
+              planRounds: [],
+              timeline: [{ id: 1, ts: now - 30_000, actor: "steve", kind: "sys", text: "建立事项", session_id: null }],
+              artifacts: [],
+              decisions: [],
+              dependents: state.items.filter((x) => (x.deps ?? []).includes(id)).map((x) => x.id),
+              relations: relationsOf(id),
+              annotations: [],
+            },
+          })
         }
       }
 
@@ -341,6 +514,60 @@ try {
       { msgId: "m_cancel_1", item_id: "ST-261", action: "create_new" },
     ])
 
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
+
+    // 3. DepsWorkbenchPane (PR 3): 4 relation sections, cancelled items allowed for relates/from only,
+    // affectUI <Select> retype preserving orientation for incoming `dependents` -> `from`, and remove relation.
+    await page.goto(base + "/#/items/ST-270")
+    await page.locator('[data-workbench-launch="deps"]:visible, [data-mobile-item-tabs] [data-seg="deps"]:visible, [data-workbench-tab="deps"]:visible').first().click()
+    await page.locator("[data-workbench-deps]").waitFor()
+
+    for (const sec of ["blocks", "dependents", "relates", "from"]) {
+      await page.locator(`[data-deps-section="${sec}"]`).waitFor()
+    }
+    await page.locator('[data-relation-row="dependents:ST-290"]').waitFor()
+    await page.locator('[data-relation-row="relates:ST-282"]').waitFor()
+    await page.locator('[data-relation-row="from:ST-251"]').waitFor()
+
+    // Cancelled item ST-261 is excluded from `blocks`, selectable in `relates` and `from`
+    await page.locator("[data-add-dep]").click()
+    await page.locator('[data-dep-opt="ST-282"]').waitFor()
+    assert.equal(await page.locator('[data-dep-opt="ST-261"]').count(), 0)
+    await page.keyboard.press("Escape")
+
+    await page.locator("[data-add-relates]").click()
+    await page.locator('[data-relates-opt="ST-261"]').waitFor()
+    await page.keyboard.press("Escape")
+
+    await page.locator("[data-add-from]").click()
+    await page.locator('[data-from-opt="ST-261"]').click()
+    await page.locator('[data-relation-row="from:ST-261"]').waitFor()
+
+    // Outgoing relates -> blocks via affectUI <Select>
+    const retypeOut = page.locator('[data-relation-retype="relates:ST-282"]')
+    assert.equal(await retypeOut.evaluate((el) => el.tagName), "BUTTON")
+    await retypeOut.click()
+    await page.getByRole("option", { name: "前置依赖" }).click()
+    await page.locator('[data-relation-row="blocks:ST-282"]').waitFor()
+
+    // Incoming dependent (ST-290 depends on ST-270) -> from preserves direction (`ST-290 from ST-270`, NOT added to ST-270's `from`)
+    const retypeIn = page.locator('[data-relation-retype="dependents:ST-290"]')
+    await retypeIn.click()
+    await page.getByRole("option", { name: "来源" }).click()
+    await page.locator('[data-relation-row="dependents:ST-290"]').waitFor({ state: "detached" })
+    assert.equal(await page.locator('[data-relation-row="from:ST-290"]').count(), 0)
+
+    // Remove added `from:ST-261`
+    await page.locator('[data-relation-row="from:ST-261"]').hover()
+    await page.locator('[data-relation-remove="from:ST-261"]').click({ force: true })
+    await page.locator('[data-relation-row="from:ST-261"]').waitFor({ state: "detached" })
+
+    assert.deepEqual(relationCalls, [
+      { op: "add", id: "ST-270", body: { target: "ST-261", kind: "from" } },
+      { op: "retype", id: "ST-270", target: "ST-282", body: { from_kind: "relates", to_kind: "blocks", direction: "outgoing" } },
+      { op: "retype", id: "ST-270", target: "ST-290", body: { from_kind: "blocks", to_kind: "from", direction: "incoming" } },
+      { op: "remove", id: "ST-270", target: "ST-261", kind: "from", direction: "outgoing" },
+    ])
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
     await page.close()
   }

@@ -407,5 +407,15 @@
   "core.tag_cat.topic": "Topic",
   "core.relation.reopen_from_cycle": "Cycle %{next} reopened from cycle %{prev} supplement",
   "core.relation.from_cancelled": "Created from cancelled %{id}",
-  "core.relation.blocked_superseded": "Prerequisite items added; Hub tracks readiness"
+  "core.relation.blocked_superseded": "Prerequisite items added; Hub tracks readiness",
+  "core.relation.not_found": "Matching item relation not found",
+  "core.relation.self_forbidden": "An item cannot block or relate to itself",
+  "core.relation.reopen_retype_forbidden": "Cycle reopen origin links cannot change type",
+  "core.relation.added_blocks": "Added prerequisite %{target}",
+  "core.relation.added_relates": "Linked related item %{target}",
+  "core.relation.added_from": "Recorded origin %{target}",
+  "core.relation.removed_blocks": "Removed prerequisite %{target}",
+  "core.relation.removed_relates": "Removed related link %{target}",
+  "core.relation.removed_from": "Removed origin %{target}",
+  "core.relation.retyped": "Changed relationship with %{target} to %{kind}"
 }

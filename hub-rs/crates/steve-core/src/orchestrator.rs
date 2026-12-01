@@ -4481,8 +4481,9 @@ impl Tx<'_> {
     pub(crate) fn rm_dep(&mut self, item_id: &str, dep: &str, actor: &str) -> Result<()> {
         let db = self.db().clone();
         db.store().write::<_, crate::CoreError>(|_w| {
-            db.dep_remove(item_id, dep)?;
-            db.timeline_add(item_id, actor, "sys", &format!("移除前置事项 {dep}"), None)?;
+            if db.dep_remove(item_id, dep)? {
+                db.timeline_add(item_id, actor, "sys", &format!("移除前置事项 {dep}"), None)?;
+            }
             Ok(())
         })?;
         self.check_blocked(item_id)

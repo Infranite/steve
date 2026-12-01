@@ -1497,4 +1497,9 @@ pub(super) fn describe() {
         Count,
         "Session message/wake attempts targeting an earlier cycle's ended session. Labels: path (session_message, queued_send_now, send_to_session), action (rerouted, refused)."
     );
+    describe_counter!(
+        "steve_item_relation_total",
+        Count,
+        "Typed item relationship mutations. Labels: action (add, remove, retype), kind (blocks, relates, from), source (structured, model, manual)."
+    );
 }

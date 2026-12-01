@@ -101,6 +101,9 @@ pub struct ItemView {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(as = "Option<Vec<ItemId>>", optional))]
     pub deps: Vec<ItemId>,
+    #[serde(skip_serializing_if = "zero")]
+    #[cfg_attr(test, ts(as = "Option<u32>", optional))]
+    pub relations_count: u32,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(as = "Option<Vec<ItemWait>>", optional))]
     pub waits: Vec<ItemWait>,

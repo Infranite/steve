@@ -23,7 +23,7 @@ import type { Cite } from "./api/knowledge"
 import { applyLook } from "./lib/motion"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
-import type { BotAccessory, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadRouteAction, ThreadRouteActionResponse, ThreadSupplementSummary, ViewKind } from "./gen"
+import type { BotAccessory, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemRelation, ItemRelationDirection, ItemRelationInput, ItemRelationKind, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadRouteAction, ThreadRouteActionResponse, ThreadSupplementSummary, ViewKind } from "./gen"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, updateChat } from "./data/live"
 import { itemDisplayStatusOf, itemState } from "./item-state"
@@ -55,7 +55,7 @@ export type Rel = { tone: "run" | "fail" | "ok"; text: string; /** the Hub's out
 export type Out = [string, string, string | null, string, number?, ("record" | "result")?, (string | null)?]
 export type PlanRound = { n: number; steps: [string, number][]; end: "done" | "replaced"; at: string }
 export type Item = {
-  id: string; t: string; b: string; st: "prop" | "run" | "wait" | "pause" | "done" | "drop" | "block" | "fail"; phase?: ItemView["state"]["kind"]; cycle?: number; deps?: string[]; src: [string, string]; ws: string; project: string | null; up: string; star?: boolean; acc: string
+  id: string; t: string; b: string; st: "prop" | "run" | "wait" | "pause" | "done" | "drop" | "block" | "fail"; phase?: ItemView["state"]["kind"]; cycle?: number; deps?: string[]; relations?: ItemRelation[]; relationsCount?: number; src: [string, string]; ws: string; project: string | null; up: string; star?: boolean; acc: string
   /** the design gate (Q1): a delivery waits for the owner to confirm the design; off unless the owner turned it on */
   designGate?: boolean
   queued?: number
@@ -378,7 +378,7 @@ function orphanOf(d: DecisionView): Orphan {
   const cached = orphansByView.get(d)
   if (cached) return cached
   const s = d.session_id ? sessionView(d.session_id) : undefined, w = waitOf(d)
-  const i = { id: "", t: s?.title || t("core:orphan.title"), b: s?.bot_id ?? d.requested_by, st: "wait", waits: [w], wait: w, ss: s ? [s.id] : [], tags: [], deps: [], tl: [], outs: [], anns: [], q: [], goals: [], rounds: [], now: "", src: [t("core:orphan.source"), "session"], ws: "—", project: null, up: "", acc: ACC.inherit, branch: null, cwd: null, detail: false, dependents: [], created: d.created, updated: d.created } as unknown as Item
+  const i = { id: "", t: s?.title || t("core:orphan.title"), b: s?.bot_id ?? d.requested_by, st: "wait", waits: [w], wait: w, ss: s ? [s.id] : [], tags: [], deps: [], relations: [], relationsCount: 0, tl: [], outs: [], anns: [], q: [], goals: [], rounds: [], now: "", src: [t("core:orphan.source"), "session"], ws: "—", project: null, up: "", acc: ACC.inherit, branch: null, cwd: null, detail: false, dependents: [], created: d.created, updated: d.created } as unknown as Item
   const card = { i, w }; orphansByView.set(d, card); return card
 }
 /* what was chosen on a module card (signals, flows, vault, connections); a flow_step choice is its own label */
@@ -586,7 +586,7 @@ function mapItem(i: ItemView, det?: RItemDetail): Item {
     const sk = started(lines[k]); tl.push(sk ? ["sess", sk] : ["reply", replies.get(lines[k].id)])
   })
   return {
-    id: i.id, t: i.title, b: i.bot_id ?? "", get st() { return itemStatus(i) }, phase: i.state.kind, cycle: i.cycle, deps: i.deps ?? [], src: det?.source ?? [i.source, i.source], get ws() { return st.projects.find((p) => p.id === i.project_id)?.name ?? "—" }, project: i.project_id ?? null, get up() { return tm(i.updated) }, star: !!i.star, get acc() { return ACC[i.accept_mode ?? "inherit"] ?? ACC.inherit }, designGate: !!i.design_gate,
+    id: i.id, t: i.title, b: i.bot_id ?? "", get st() { return itemStatus(i) }, phase: i.state.kind, cycle: i.cycle, deps: i.deps ?? [], relations: det?.relations ?? [], relationsCount: det ? det.relations?.length ?? i.relations_count ?? 0 : i.relations_count ?? 0, src: det?.source ?? [i.source, i.source], get ws() { return st.projects.find((p) => p.id === i.project_id)?.name ?? "—" }, project: i.project_id ?? null, get up() { return tm(i.updated) }, star: !!i.star, get acc() { return ACC[i.accept_mode ?? "inherit"] ?? ACC.inherit }, designGate: !!i.design_gate,
     goals: det?.goalsList.map((g) => g.text) ?? [], progress: det?.timeline.findLast((entry) => entry.kind === "progress")?.text ?? "", plan: det?.plan.length ? steps(det.plan) : undefined, planDone: i.plan_done, planTotal: i.plan_total,
     rounds: (det?.planRounds ?? []).map((r) => ({ n: r.round, steps: steps(r.steps), end: r.end, at: tm(r.created) })),
     dependencyWait: det?.dependency_wait,
@@ -795,7 +795,8 @@ async function itemDetails(id: string, signal: AbortSignal) {
   if (scope !== scopeKey() || signal.aborted) return detail
   const missing = detail.dependents.filter((x) => !itemView(x))
   const deps = itemView(id)?.deps?.filter((x) => !itemView(x)) ?? []
-  if (missing.length || deps.length) void readViews("item", [...new Set([...missing, ...deps])]).catch(fail)
+  const rels = (detail.relations ?? []).map((r) => r.item_id).filter((x) => !itemView(x))
+  if (missing.length || deps.length || rels.length) void readViews("item", [...new Set([...missing, ...deps, ...rels])]).catch(fail)
   return detail
 }
 export function useItemDetail(id: string, enabled = true) {
@@ -1567,6 +1568,28 @@ export function bulk(ids: string[], op: "pause" | "run" | "drop" | "arch") {
 }
 export function addDep(id: string, dep: string) { void itemCall(id, api.addDep(id, dep), t("core:toast.depAdded", { id: dep })) }
 export function rmDep(id: string, dep: string) { void itemCall(id, api.rmDep(id, dep)) }
+export async function addItemRelation(id: string, body: ItemRelationInput) {
+  const r = await itemCall(id, api.addItemRelation(id, body))
+  if (r) void qc.invalidateQueries({ queryKey: detailKey(body.target) })
+  return r
+}
+export async function removeItemRelation(id: string, target: string, kind: ItemRelationKind, direction: ItemRelationDirection = "outgoing") {
+  const r = await itemCall(id, api.rmItemRelation(id, target, kind, direction))
+  if (r) void qc.invalidateQueries({ queryKey: detailKey(target) })
+  return r
+}
+export async function retypeItemRelation(
+  id: string,
+  target: string,
+  fromKind: ItemRelationKind,
+  toKind: ItemRelationKind,
+  direction: ItemRelationDirection = "outgoing",
+  reason?: string,
+) {
+  const r = await itemCall(id, api.retypeItemRelation(id, target, { from_kind: fromKind, to_kind: toKind, direction, reason }))
+  if (r) void qc.invalidateQueries({ queryKey: detailKey(target) })
+  return r
+}
 
 /* ───────── actions: sessions ───────── */
 export async function doFork(k: string, seq: number, goal: string, asSess: boolean): Promise<string> {
