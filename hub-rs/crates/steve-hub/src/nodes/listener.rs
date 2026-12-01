@@ -408,8 +408,15 @@ fn start_ordinary(
     ));
     conn.notify("paused", serde_json::json!({ "paused": paused }));
     if remote.is_reconciling() {
+        let local_status = (node.as_str() == crate::wire::local_service::NODE_ID)
+            .then(|| svc.local_status.clone());
         match svc.fleet.runtime_for(node.as_str()) {
-            Some(rt) => tokio::spawn(reconcile_again(rt, remote.clone(), conn.clone())),
+            Some(rt) => tokio::spawn(reconcile_again(
+                rt,
+                remote.clone(),
+                conn.clone(),
+                local_status,
+            )),
             None => tokio::spawn(catch_up(svc.store.clone(), remote.clone(), conn.clone())),
         };
     } else if let Some(rt) = svc.fleet.runtime_for(node.as_str()) {
@@ -613,6 +620,7 @@ async fn reconcile_again(
     rt: Arc<crate::wire::node_runtime::NodeRuntime>,
     remote: Arc<steve_node_wire::RemoteNode>,
     conn: Arc<Conn>,
+    local_status: Option<Arc<crate::wire::local_service::LocalNodeStatus>>,
 ) {
     let mut backoff = Duration::from_millis(200);
     loop {
@@ -632,6 +640,9 @@ async fn reconcile_again(
         }
     }
     remote.set_ready(conn.generation());
+    if let Some(local_status) = local_status {
+        local_status.wake();
+    }
 }
 
 /// The catch-up after a Node restart when no coordinator runs for it (nothing is bound to it, or

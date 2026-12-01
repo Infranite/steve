@@ -46,30 +46,130 @@ const SUPERVISE_INTERVAL: Duration = Duration::from_secs(10);
 /// Grace window for an already-running local Node from a prior Hub boot to reconnect before
 /// supervision inspects or restarts it.
 const PRIOR_LINK_GRACE: Duration = Duration::from_secs(3);
+/// Drain wait threshold after which Devices escalates the local Node replacement notice
+/// to a warning highlighting the "Switch now" action (3 minutes covers ordinary interactive
+/// turns while surfacing long autonomous runs promptly).
+pub const LOCAL_DRAIN_NOTICE_AFTER: Duration = Duration::from_secs(180);
+
+#[derive(Default)]
+struct LocalStatusInner {
+    updating: Option<LocalNodeUpdating>,
+    draining_since: Option<i64>,
+    /// Owner explicitly requested immediate replacement of the current older local Node.
+    force_switch: bool,
+    /// True while supervision can actively SIGTERM an observed local Node PID to switch now.
+    can_switch: bool,
+}
 
 /// Shared live updating state and immediate wake handle for the colocated local service Node.
 #[derive(Default)]
 pub(crate) struct LocalNodeStatus {
-    updating: Mutex<Option<LocalNodeUpdating>>,
+    inner: Mutex<LocalStatusInner>,
     wake: Arc<tokio::sync::Notify>,
 }
 
 impl LocalNodeStatus {
     pub(crate) fn get(&self) -> Option<LocalNodeUpdating> {
-        self.updating.lock().unwrap().clone()
+        self.inner.lock().unwrap().updating.clone()
     }
 
-    pub(crate) fn set(&self, next: Option<LocalNodeUpdating>, store: &Store) {
-        let mut guard = self.updating.lock().unwrap();
-        if *guard == next {
-            return;
+    pub(crate) fn force_switch_requested(&self) -> bool {
+        self.inner.lock().unwrap().force_switch
+    }
+
+    /// Marks the active local Node drain as force-switching immediately and wakes supervision.
+    pub(crate) fn request_switch_now(&self, store: &Store) -> Result<&'static str, &'static str> {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(updating) = inner.updating.as_ref() else {
+                return Err("not_upgrading");
+            };
+            if updating.switching {
+                return Err("switching");
+            }
+            if !inner.can_switch {
+                return Err("not_switchable");
+            }
+            inner.force_switch = true;
+            // Reborrow mutably after updating `force_switch` on the outer struct.
+            let updating = inner.updating.as_mut().expect("checked above");
+            updating.switching = true;
+            let next = inner.updating.clone();
+            // Publish under `self.inner` to serialize SSE order with `sync` (`Store::publish` is
+            // non-blocking and never calls back into `LocalNodeStatus`), keeping `wake()` outside.
+            store.publish(steve_types::DomainEvent::from(
+                steve_types::DevicesEvent::LocalNodeUpdating { updating: next },
+            ));
         }
-        *guard = next.clone();
-        drop(guard);
-        metrics::gauge!("steve_local_node_updating").set(if next.is_some() { 1.0 } else { 0.0 });
-        store.publish(steve_types::DomainEvent::from(
-            steve_types::DevicesEvent::LocalNodeUpdating { updating: next },
-        ));
+        self.wake();
+        Ok("local_switch")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync(
+        &self,
+        obs: &SuperviseObservation,
+        hub_version: &str,
+        signaled: bool,
+        cap_reached: bool,
+        want_draining: bool,
+        now_ms: i64,
+        store: &Store,
+    ) -> Option<LocalNodeUpdating> {
+        let needs = needs_replacement(obs, hub_version);
+        let mismatch_only = !obs.upgrade_only && !obs.missing_capabilities;
+        let give_up_mismatch = needs && cap_reached && mismatch_only;
+        let can_switch = !cap_reached && needs && obs.pid.is_some() && !give_up_mismatch;
+        let mut inner = self.inner.lock().unwrap();
+        let next = if needs && (obs.linked || obs.pid.is_some()) && !give_up_mismatch {
+            let mut status = updating_status(obs, hub_version).expect("checked above");
+            let since = *inner.draining_since.get_or_insert(now_ms);
+            if !can_switch {
+                inner.force_switch = false;
+            }
+            inner.can_switch = can_switch;
+            status.draining_since = Some(since);
+            status.switching = inner.force_switch || signaled;
+            Some(status)
+        } else if give_up_mismatch || !want_draining {
+            inner.draining_since = None;
+            inner.force_switch = false;
+            inner.can_switch = false;
+            None
+        } else {
+            // Keep the drain banner latched as switching across the old-exit -> spawn ->
+            // reconcile_again window until the healthy replacement finishes reconciling.
+            inner.can_switch = false;
+            let since = *inner.draining_since.get_or_insert(now_ms);
+            let prev = inner.updating.as_ref();
+            Some(LocalNodeUpdating {
+                running: 0,
+                from_version: prev.and_then(|p| p.from_version.clone()),
+                to_version: prev
+                    .and_then(|p| p.to_version.clone())
+                    .or_else(|| Some(hub_version.to_owned())),
+                draining_since: Some(since),
+                switching: true,
+            })
+        };
+        let changed = inner.updating != next;
+        if changed {
+            inner.updating = next.clone();
+            // Hold `self.inner` while emitting the gauge and publishing to the bus so concurrent
+            // `request_switch_now` and `sync` calls cannot reorder SSE payloads (deadlock-free
+            // because `Store::publish` -> `Bus::publish_batch` only takes leaf memory locks).
+            metrics::gauge!("steve_local_node_updating").set(if next.is_some() {
+                1.0
+            } else {
+                0.0
+            });
+            store.publish(steve_types::DomainEvent::from(
+                steve_types::DevicesEvent::LocalNodeUpdating {
+                    updating: next.clone(),
+                },
+            ));
+        }
+        next
     }
 
     pub(crate) fn wake(&self) {
@@ -204,6 +304,9 @@ pub(crate) fn host(
         runtime.set_turn_limit(ms);
     }
     svc.fleet.adopt(&node_id, runtime.clone(), tools.clone());
+    // Latch any pre-existing older local Node drain hold BEFORE `node.service.listen` accepts its
+    // reconnection and reconciles queued turns, so no new turn can slip onto the older binary.
+    refresh_updating_status(&home, svc, &runtime, &cfg.version, false);
     // the Node's own way in: loopback, the Node routes only
     let app = crate::nodes::node_router_at(svc.clone(), crate::nodes::link::Door::Colocated);
     let listen = async move {
@@ -306,6 +409,7 @@ enum SuperviseAction {
 
 pub(crate) struct SuperviseObservation {
     pub(crate) linked: bool,
+    pub(crate) reconciling: bool,
     pub(crate) upgrade_only: bool,
     pub(crate) missing_capabilities: bool,
     pub(crate) running_turns: usize,
@@ -318,6 +422,14 @@ fn needs_replacement(obs: &SuperviseObservation, hub_version: &str) -> bool {
     obs.upgrade_only || version_mismatch || obs.missing_capabilities
 }
 
+/// True only when a live local Node process matching `hub_version` (with normal protocol and
+/// complete capabilities) is attached to `RemoteNode` and finished reconciling.
+/// Requiring `obs.pid.is_some()` closes the exit race (Window A) where the old process removes
+/// `service.pid` or exits before the Hub's async WebSocket loop marks its link closed.
+fn is_healthy_linked(obs: &SuperviseObservation, hub_version: &str) -> bool {
+    !needs_replacement(obs, hub_version) && obs.linked && !obs.reconciling && obs.pid.is_some()
+}
+
 pub(crate) fn updating_status(
     obs: &SuperviseObservation,
     hub_version: &str,
@@ -325,6 +437,9 @@ pub(crate) fn updating_status(
     if needs_replacement(obs, hub_version) && (obs.linked || obs.pid.is_some()) {
         Some(LocalNodeUpdating {
             running: u32::try_from(obs.running_turns).unwrap_or(u32::MAX),
+            from_version: obs.built.clone(),
+            to_version: Some(hub_version.to_owned()),
+            ..Default::default()
         })
     } else {
         None
@@ -338,6 +453,7 @@ fn supervise_step(
     state: &mut SuperviseState,
     obs: SuperviseObservation,
     hub_version: &str,
+    force_switch: bool,
     signal_term: impl FnOnce(u32) -> std::io::Result<()>,
     spawn_node: impl FnOnce() -> std::io::Result<()>,
 ) -> SuperviseAction {
@@ -356,7 +472,7 @@ fn supervise_step(
     }
 
     if !needs_replacement(&obs, hub_version) {
-        if obs.linked {
+        if is_healthy_linked(&obs, hub_version) {
             state.consecutive_restarts = 0;
             state.restart_cap_logged = false;
         }
@@ -366,7 +482,7 @@ fn supervise_step(
     let Some(pid) = obs.pid else {
         return SuperviseAction::Idle;
     };
-    if obs.running_turns > 0 {
+    if obs.running_turns > 0 && !force_switch {
         return SuperviseAction::WaitingForTurns;
     }
     if state.signaled_pid == Some(pid) {
@@ -390,6 +506,11 @@ fn supervise_step(
 
     state.signaled_pid = Some(pid);
     state.consecutive_restarts += 1;
+    let trigger = if force_switch && obs.running_turns > 0 {
+        "forced"
+    } else {
+        "drained"
+    };
     tracing::info!(
         pid,
         built = obs.built.as_deref().unwrap_or("unknown"),
@@ -398,12 +519,14 @@ fn supervise_step(
         upgrade_only = obs.upgrade_only,
         missing_capabilities = obs.missing_capabilities,
         attempt = state.consecutive_restarts,
+        trigger,
         "restarting the local Node to match this Hub"
     );
     if let Err(e) = signal_term(pid) {
         tracing::error!(pid, error = %e, "failed to signal the local Node to restart");
         return SuperviseAction::SignalFailed(pid);
     }
+    metrics::counter!("steve_local_node_switch_total", "trigger" => trigger).increment(1);
     SuperviseAction::Signaled(pid)
 }
 
@@ -423,19 +546,27 @@ pub(crate) fn observe_local_service(
 ) -> SuperviseObservation {
     let conn = svc.registry.conn(NODE_ID).filter(|c| !c.is_closed());
     let linked = conn.is_some();
-    let upgrade_only = conn.is_some_and(|c| c.is_upgrade());
-    let missing_capabilities = if linked && !upgrade_only {
-        let node_id = NodeId::new(NODE_ID).expect("constant node id");
-        svc.fleet
-            .remote(&node_id)
+    let upgrade_only = conn.as_ref().is_some_and(|c| c.is_upgrade());
+    let node_id = NodeId::new(NODE_ID).expect("constant node id");
+    let remote = svc.fleet.remote(&node_id);
+    // A normal registry link is only ready once `remote.attach` has installed that exact
+    // generation and any post-restart reconciliation on `remote` has completed. Checking
+    // `remote.ready_generation() == Some(conn.generation())` closes the race window between
+    // `registry.install` and `remote.attach(..., restarted = true)` (listener.rs:534-545)
+    // where `remote.is_reconciling()` is still false.
+    let reconciling = conn
+        .as_ref()
+        .is_some_and(|c| !c.is_upgrade() && remote.ready_generation() != Some(c.generation()));
+    let missing_capabilities = conn
+        .as_ref()
+        .is_some_and(|c| !c.is_upgrade() && remote.generation() == Some(c.generation()))
+        && remote
             .cached_capabilities()
-            .is_some_and(|caps| !capabilities_complete(&caps))
-    } else {
-        false
-    };
+            .is_some_and(|caps| !capabilities_complete(&caps));
     let (pid, built) = read_service(home);
     SuperviseObservation {
         linked,
+        reconciling,
         upgrade_only,
         missing_capabilities,
         running_turns: runtime.running_turns(),
@@ -444,32 +575,115 @@ pub(crate) fn observe_local_service(
     }
 }
 
-/// Evaluates the local service Node's current state and publishes any `local_node.updating`
-/// status transition (used by the supervisor loop and upgrade-scenario tests).
+/// Evaluates the local service Node's current state, updates its upgrade drain hold, and
+/// publishes any `local_node.updating` status transition (used by supervision and tests).
 pub fn sync_updating_status(
     home: &Path,
     svc: &crate::nodes::NodeService,
-    runtime: &NodeRuntime,
+    runtime: &Arc<NodeRuntime>,
     hub_version: &str,
 ) -> Option<LocalNodeUpdating> {
-    let obs = refresh_updating_status(home, svc, runtime, hub_version);
-    updating_status(&obs, hub_version)
+    refresh_updating_status(home, svc, runtime, hub_version, false);
+    svc.local_status.get()
+}
+
+fn apply_updating_status(
+    obs: &mut SuperviseObservation,
+    svc: &crate::nodes::NodeService,
+    runtime: &Arc<NodeRuntime>,
+    hub_version: &str,
+    signaled: bool,
+    cap_reached: bool,
+) {
+    let needs = needs_replacement(obs, hub_version);
+    let mismatch_only = !obs.upgrade_only && !obs.missing_capabilities;
+    let give_up_mismatch = needs && cap_reached && mismatch_only;
+    let healthy_linked = is_healthy_linked(obs, hub_version);
+    let want_draining = if needs && (obs.linked || obs.pid.is_some()) {
+        !give_up_mismatch
+    } else if healthy_linked {
+        false
+    } else {
+        runtime.is_draining()
+    };
+    if want_draining {
+        // Latch draining while serialized with `NodeRuntime::commit` and re-read `running_turns`
+        // under that lock so an in-flight `plan_in` cannot commit a turn after our sample.
+        obs.running_turns = runtime.drain_and_running_turns();
+    } else {
+        runtime.set_draining(false);
+    }
+    metrics::gauge!("steve_local_node_draining").set(if want_draining { 1.0 } else { 0.0 });
+    svc.local_status.sync(
+        obs,
+        hub_version,
+        signaled,
+        cap_reached,
+        want_draining,
+        crate::nodes::now(),
+        &svc.store,
+    );
 }
 
 pub(crate) fn refresh_updating_status(
     home: &Path,
     svc: &crate::nodes::NodeService,
-    runtime: &NodeRuntime,
+    runtime: &Arc<NodeRuntime>,
     hub_version: &str,
+    signaled: bool,
 ) -> SuperviseObservation {
-    let obs = observe_local_service(home, svc, runtime, pid_alive);
-    svc.local_status
-        .set(updating_status(&obs, hub_version), &svc.store);
+    let mut obs = observe_local_service(home, svc, runtime, pid_alive);
+    apply_updating_status(&mut obs, svc, runtime, hub_version, signaled, false);
     obs
 }
 
-/// Starts the Node's process when none runs, and replaces one of another build or lacking required
-/// capabilities immediately once its active turns end.
+fn supervise_round(
+    home: &Path,
+    svc: &crate::nodes::NodeService,
+    runtime: &Arc<NodeRuntime>,
+    version: &str,
+    state: &Arc<Mutex<SuperviseState>>,
+) {
+    let (signaled_pid, consecutive_restarts) = {
+        let g = state.lock().unwrap();
+        (g.signaled_pid, g.consecutive_restarts)
+    };
+    let mut obs = observe_local_service(home, svc, runtime, pid_alive);
+    let signaled = obs.pid.is_some() && obs.pid == signaled_pid;
+    let cap_reached = consecutive_restarts >= MAX_CONSECUTIVE_RESTARTS && !signaled;
+    apply_updating_status(&mut obs, svc, runtime, version, signaled, cap_reached);
+    let force_switch = svc.local_status.force_switch_requested();
+    let (action, cap_reached_after) = {
+        let mut guard = state.lock().unwrap();
+        let action = supervise_step(&mut guard, obs, version, force_switch, send_sigterm, || {
+            spawn(home)
+        });
+        (
+            action,
+            guard.consecutive_restarts >= MAX_CONSECUTIVE_RESTARTS,
+        )
+    };
+    match action {
+        SuperviseAction::Signaled(_) => {
+            refresh_updating_status(home, svc, runtime, version, true);
+        }
+        SuperviseAction::RestartCapReached(_) => {
+            let mut post_obs = observe_local_service(home, svc, runtime, pid_alive);
+            apply_updating_status(
+                &mut post_obs,
+                svc,
+                runtime,
+                version,
+                false,
+                cap_reached_after,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Starts the Node's process when none runs, and drains/replaces one of another build or lacking
+/// required capabilities immediately once its active turns end (or when force-switched).
 fn keep_running_task(
     home: PathBuf,
     svc: Arc<crate::nodes::NodeService>,
@@ -499,9 +713,20 @@ fn keep_running_task(
             }
             loop {
                 steve_runtime::jobs::round("node.service.supervise", async {
-                    let obs = refresh_updating_status(&home, &svc, &runtime, &version);
-                    let mut guard = state.lock().unwrap();
-                    supervise_step(&mut guard, obs, &version, send_sigterm, || spawn(&home));
+                    let (home, svc, runtime, version, state) = (
+                        home.clone(),
+                        svc.clone(),
+                        runtime.clone(),
+                        version.clone(),
+                        state.clone(),
+                    );
+                    if let Err(e) = tokio::task::spawn_blocking(move || {
+                        supervise_round(&home, &svc, &runtime, &version, &state);
+                    })
+                    .await
+                    {
+                        tracing::error!(error = %e, "local service supervise round failed");
+                    }
                 })
                 .await;
                 tokio::select! {
@@ -646,6 +871,7 @@ mod tests {
                 &mut state,
                 obs,
                 "0.11.1",
+                false,
                 move |pid| {
                     s1.lock().unwrap().push(pid);
                     Ok(())
@@ -667,6 +893,7 @@ mod tests {
                 &mut state,
                 obs,
                 "0.11.1",
+                false,
                 move |pid| {
                     s2.lock().unwrap().push(pid);
                     Ok(())
@@ -689,6 +916,7 @@ mod tests {
                 &mut state,
                 obs,
                 "0.11.1",
+                false,
                 |_| panic!("must not signal when process is gone"),
                 move || {
                     sp2.fetch_add(1, Ordering::SeqCst);
@@ -704,10 +932,11 @@ mod tests {
     fn supervise_waits_for_running_turns_reports_spawn_errors_and_caps_restart_loops() {
         let mut state = SuperviseState::default();
 
-        // Active turns defer restart even when upgrade-only or mismatched, while advertising
-        // local_node_updating with the live turn count.
+        // Active turns defer restart unless force_switch is true, while advertising
+        // local_node_updating with the live turn count and versions.
         let waiting_obs = SuperviseObservation {
             linked: true,
+            reconciling: false,
             upgrade_only: true,
             missing_capabilities: false,
             running_turns: 2,
@@ -716,23 +945,51 @@ mod tests {
         };
         assert_eq!(
             updating_status(&waiting_obs, "0.11.1"),
-            Some(LocalNodeUpdating { running: 2 })
+            Some(LocalNodeUpdating {
+                running: 2,
+                from_version: Some("0.9.0".into()),
+                to_version: Some("0.11.1".into()),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            supervise_step(
+                &mut state,
+                SuperviseObservation {
+                    linked: waiting_obs.linked,
+                    reconciling: waiting_obs.reconciling,
+                    upgrade_only: waiting_obs.upgrade_only,
+                    missing_capabilities: waiting_obs.missing_capabilities,
+                    running_turns: waiting_obs.running_turns,
+                    pid: waiting_obs.pid,
+                    built: waiting_obs.built.clone(),
+                },
+                "0.11.1",
+                false,
+                |_| panic!("must not signal while turns are running without force_switch"),
+                || panic!("must not spawn while old process runs"),
+            ),
+            SuperviseAction::WaitingForTurns
         );
         assert_eq!(
             supervise_step(
                 &mut state,
                 waiting_obs,
                 "0.11.1",
-                |_| panic!("must not signal while turns are running"),
+                true,
+                |_| Ok(()),
                 || panic!("must not spawn while old process runs"),
             ),
-            SuperviseAction::WaitingForTurns
+            SuperviseAction::Signaled(100)
         );
+        state.signaled_pid = None;
+        state.consecutive_restarts = 0;
 
         // Capability-deficient old service Node (same protocol, jobs: 0) also waits for turns,
         // reports local_node_updating, and immediately replaces once turns reach 0.
         let cap_waiting = SuperviseObservation {
             linked: true,
+            reconciling: false,
             upgrade_only: false,
             missing_capabilities: true,
             running_turns: 1,
@@ -741,13 +998,19 @@ mod tests {
         };
         assert_eq!(
             updating_status(&cap_waiting, "0.11.1"),
-            Some(LocalNodeUpdating { running: 1 })
+            Some(LocalNodeUpdating {
+                running: 1,
+                from_version: Some("0.11.1".into()),
+                to_version: Some("0.11.1".into()),
+                ..Default::default()
+            })
         );
         assert_eq!(
             supervise_step(
                 &mut state,
                 cap_waiting,
                 "0.11.1",
+                false,
                 |_| panic!("must wait for active turn"),
                 || panic!("must not spawn while old process runs"),
             ),
@@ -755,6 +1018,7 @@ mod tests {
         );
         let cap_idle = SuperviseObservation {
             linked: true,
+            reconciling: false,
             upgrade_only: false,
             missing_capabilities: true,
             running_turns: 0,
@@ -762,7 +1026,7 @@ mod tests {
             built: Some("0.11.1".into()),
         };
         assert_eq!(
-            supervise_step(&mut state, cap_idle, "0.11.1", |_| Ok(()), || Ok(())),
+            supervise_step(&mut state, cap_idle, "0.11.1", false, |_| Ok(()), || Ok(())),
             SuperviseAction::Signaled(101)
         );
         state.consecutive_restarts = 0;
@@ -773,6 +1037,7 @@ mod tests {
                 &mut state,
                 SuperviseObservation {
                     linked: false,
+                    reconciling: false,
                     upgrade_only: false,
                     missing_capabilities: false,
                     running_turns: 0,
@@ -780,6 +1045,7 @@ mod tests {
                     built: None,
                 },
                 "0.11.1",
+                false,
                 |_| panic!("no pid to signal"),
                 || Err(std::io::Error::other("exec failed")),
             ),
@@ -794,6 +1060,7 @@ mod tests {
                     &mut state,
                     SuperviseObservation {
                         linked: true,
+                        reconciling: false,
                         upgrade_only: true,
                         missing_capabilities: false,
                         running_turns: 0,
@@ -801,6 +1068,7 @@ mod tests {
                         built: Some("0.9.0".into()),
                     },
                     "0.11.1",
+                    false,
                     |_| Ok(()),
                     || Ok(()),
                 ),
@@ -812,6 +1080,7 @@ mod tests {
                 &mut state,
                 SuperviseObservation {
                     linked: true,
+                    reconciling: false,
                     upgrade_only: true,
                     missing_capabilities: false,
                     running_turns: 0,
@@ -819,11 +1088,137 @@ mod tests {
                     built: Some("0.9.0".into()),
                 },
                 "0.11.1",
+                false,
                 |_| panic!("must not keep killing past the restart cap"),
                 || Ok(()),
             ),
             SuperviseAction::RestartCapReached(999)
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_sets_independent_drain_hold_and_request_switch_now_transitions_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_home = dir.path().join("node");
+        std::fs::create_dir_all(&node_home).unwrap();
+        let self_pid = std::process::id();
+        std::fs::write(
+            node_home.join(LOCAL_SERVICE_PID_FILE),
+            format!("{self_pid}\n0.18.0\n"),
+        )
+        .unwrap();
+
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let fleet =
+            crate::nodes::NodeFleet::new(store.clone(), dir.path().to_path_buf(), None, None);
+        let svc = crate::nodes::NodeService::new(store.clone(), fleet.clone(), None).unwrap();
+        let node_id = NodeId::new(NODE_ID).unwrap();
+        let remote = fleet.remote(&node_id);
+        let runtime = NodeRuntime::new(store.clone(), remote.clone(), Arc::new(NoopDomain));
+
+        assert_eq!(
+            svc.local_status.request_switch_now(&store),
+            Err("not_upgrading")
+        );
+
+        refresh_updating_status(&node_home, &svc, &runtime, "0.19.0", false);
+        assert!(
+            runtime.is_draining(),
+            "mismatch must hold new turns via draining"
+        );
+        assert!(runtime.is_holding(), "is_holding must respect draining");
+        let st = svc.local_status.get().expect("updating payload present");
+        assert_eq!(st.from_version.as_deref(), Some("0.18.0"));
+        assert_eq!(st.to_version.as_deref(), Some("0.19.0"));
+        assert!(st.draining_since.is_some());
+        assert!(!st.switching);
+
+        // Requesting immediate switch transitions switching=true and rejects duplicates.
+        assert_eq!(
+            svc.local_status.request_switch_now(&store),
+            Ok("local_switch")
+        );
+        assert!(svc.local_status.force_switch_requested());
+        assert!(svc.local_status.get().unwrap().switching);
+        assert_eq!(
+            svc.local_status.request_switch_now(&store),
+            Err("switching")
+        );
+
+        // Reaching MAX_CONSECUTIVE_RESTARTS on a mismatch-only observation releases draining AND
+        // clears LocalNodeUpdating so the banner does not stay stuck claiming drain.
+        let mut cap_obs = observe_local_service(&node_home, &svc, &runtime, pid_alive);
+        apply_updating_status(&mut cap_obs, &svc, &runtime, "0.19.0", false, true);
+        assert!(
+            !runtime.is_draining(),
+            "cap_reached with mismatch_only must release draining"
+        );
+        assert!(
+            svc.local_status.get().is_none(),
+            "cap_reached with mismatch_only must clear local_node_updating"
+        );
+        assert!(
+            !svc.local_status.force_switch_requested(),
+            "cap_reached must clear force_switch"
+        );
+        assert_eq!(
+            svc.local_status.request_switch_now(&store),
+            Err("not_upgrading")
+        );
+        apply_updating_status(&mut cap_obs, &svc, &runtime, "0.19.0", false, false);
+        assert!(runtime.is_draining());
+
+        // While the old process has exited and the replacement has not yet linked, draining and a
+        // switching status remain latched so queued turns cannot run before replacement links.
+        std::fs::remove_file(node_home.join(LOCAL_SERVICE_PID_FILE)).unwrap();
+        refresh_updating_status(&node_home, &svc, &runtime, "0.19.0", false);
+        assert!(runtime.is_draining());
+        assert!(runtime.is_holding());
+        assert_eq!(svc.local_status.get().map(|s| s.switching), Some(true));
+
+        // Linking a matching replacement Node also leaves draining released without clearing manual pause.
+        runtime.set_paused(true);
+        let (hub, peer) = steve_node_wire::testkit::pair();
+        let fake = steve_node_api::testkit::FakeNode::new(NODE_ID);
+        let hub_conn = Conn::spawn(
+            hub.sink,
+            hub.stream,
+            1,
+            NodeServer::new(fake.clone()),
+            ConnOptions {
+                side: "h",
+                ..Default::default()
+            },
+        );
+        let peer_conn = Conn::spawn(
+            peer.sink,
+            peer.stream,
+            1,
+            NodeServer::new(fake),
+            ConnOptions {
+                side: "n",
+                ..Default::default()
+            },
+        );
+        assert!(svc.registry.install(NODE_ID, 1, hub_conn.clone()));
+        assert!(remote.attach(hub_conn.clone(), false));
+        std::fs::write(
+            node_home.join(LOCAL_SERVICE_PID_FILE),
+            format!("{self_pid}\n0.19.0\n"),
+        )
+        .unwrap();
+        refresh_updating_status(&node_home, &svc, &runtime, "0.19.0", false);
+        assert!(!runtime.is_draining());
+        assert!(
+            runtime.is_holding(),
+            "clearing draining must never lift owner manual pause"
+        );
+        assert!(!svc.local_status.force_switch_requested());
+        assert!(svc.local_status.get().is_none());
+        hub_conn.close(None, steve_node_wire::close::GOODBYE, "done");
+        peer_conn.close(None, steve_node_wire::close::GOODBYE, "done");
     }
 
     #[test]
@@ -843,5 +1238,752 @@ mod tests {
         assert_eq!(port(&cfg_with("0"), &empty), 0);
         assert_eq!(port(&cfg_with("8440"), &empty), 8443);
         assert_eq!(port(&cfg_with("8440"), &explicit_zero), 0);
+    }
+
+    async fn ready_local_runtime_fixture(
+        sessions: &[&str],
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        Store,
+        Arc<crate::nodes::NodeService>,
+        Arc<steve_node_wire::RemoteNode>,
+        Arc<NodeRuntime>,
+        Arc<Conn>,
+        Arc<Conn>,
+    ) {
+        use crate::wire::node_runtime::Binding;
+        use steve_node_api::PrepareKind;
+        use steve_node_api::testkit::{FakeNode, build};
+        use steve_node_wire::{HubLink, RemoteSink, ServeHub};
+
+        let dir = tempfile::tempdir().unwrap();
+        let node_home = dir.path().join("node");
+        std::fs::create_dir_all(&node_home).unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        for s in sessions {
+            steve_store::testkit::hub::node_fixtures::seed_sessions(&store, s).unwrap();
+        }
+        let fleet =
+            crate::nodes::NodeFleet::new(store.clone(), dir.path().to_path_buf(), None, None);
+        let svc = crate::nodes::NodeService::new(store.clone(), fleet.clone(), None).unwrap();
+        let node_id = NodeId::new(NODE_ID).unwrap();
+        let remote = fleet.remote(&node_id);
+        remote.set_colocated(true);
+        let runtime = NodeRuntime::new(store.clone(), remote.clone(), Arc::new(NoopDomain));
+        runtime.mark_reconciled_for_test(true);
+
+        let fake = FakeNode::new(NODE_ID);
+        let (hub_end, peer_end) = steve_node_wire::testkit::pair();
+        let hub_server = Arc::new(ServeHub {
+            sink: fleet.sink_for(&node_id),
+            tools: fleet.tools_for(&node_id),
+            files: None,
+            secrets: None,
+        });
+        let hub_conn = Conn::spawn(
+            hub_end.sink,
+            hub_end.stream,
+            1,
+            hub_server,
+            ConnOptions {
+                side: "h",
+                ..Default::default()
+            },
+        );
+        let peer_conn = Conn::spawn(
+            peer_end.sink,
+            peer_end.stream,
+            1,
+            NodeServer::new(fake.clone()),
+            ConnOptions {
+                side: "n",
+                ..Default::default()
+            },
+        );
+        let hub_link = HubLink::new();
+        hub_link.set(Some(peer_conn.clone()));
+        fake.connect(Arc::new(RemoteSink(hub_link)));
+        assert!(svc.registry.install(NODE_ID, 1, hub_conn.clone()));
+        assert!(remote.attach(hub_conn.clone(), false));
+
+        for s in sessions {
+            runtime
+                .bind(&Binding {
+                    session: (*s).into(),
+                    resource: format!("item:{s}"),
+                    prepare: PrepareKind::Scratch,
+                    choice: build::choice(),
+                    policy: build::policy(),
+                })
+                .unwrap();
+        }
+        while runtime.send_one_for_test().await {}
+
+        (
+            dir, node_home, store, svc, remote, runtime, hub_conn, peer_conn,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drain_serializes_with_node_runtime_commit_and_prevents_stale_sigterm() {
+        use crate::wire::node_runtime::{Planned, queue_in};
+
+        // Part (a): stale observation taken before an active turn commits is refreshed under
+        // `apply_updating_status` so `supervise_step` waits instead of issuing SIGTERM.
+        let (_dir, node_home, _store, svc, _remote, runtime, hub_conn, peer_conn) =
+            ready_local_runtime_fixture(&["s1"]).await;
+        let self_pid = std::process::id();
+        std::fs::write(
+            node_home.join(LOCAL_SERVICE_PID_FILE),
+            format!("{self_pid}\n0.18.0\n"),
+        )
+        .unwrap();
+
+        let mut stale_obs = observe_local_service(&node_home, &svc, &runtime, pid_alive);
+        assert_eq!(stale_obs.running_turns, 0);
+        assert_eq!(
+            runtime.prompt("s1", "turn1", "user", &[]).unwrap(),
+            Planned::Created
+        );
+        apply_updating_status(&mut stale_obs, &svc, &runtime, "0.19.0", false, false);
+        assert_eq!(stale_obs.running_turns, 1);
+        let mut state = SuperviseState::default();
+        assert_eq!(
+            supervise_step(
+                &mut state,
+                stale_obs,
+                "0.19.0",
+                false,
+                |_| panic!("must not SIGTERM when re-read running_turns == 1"),
+                || panic!("must not spawn while old process runs"),
+            ),
+            SuperviseAction::WaitingForTurns
+        );
+        hub_conn.close(None, steve_node_wire::close::GOODBYE, "done");
+        peer_conn.close(None, steve_node_wire::close::GOODBYE, "done");
+
+        // Part (b): concurrent `plan_in` holding `NodeRuntime::commit` after passing `is_holding()`
+        // blocks `apply_updating_status` (`drain_and_running_turns`) until commit completes, so
+        // `obs.running_turns` observes the newly committed turn and never SIGTERMs it.
+        let (_dir2, node_home2, _store2, svc2, _remote2, runtime2, hub_conn2, peer_conn2) =
+            ready_local_runtime_fixture(&["s1", "s2"]).await;
+        std::fs::write(
+            node_home2.join(LOCAL_SERVICE_PID_FILE),
+            format!("{self_pid}\n0.18.0\n"),
+        )
+        .unwrap();
+        let mut obs2 = observe_local_service(&node_home2, &svc2, &runtime2, pid_alive);
+        assert_eq!(obs2.running_turns, 0);
+        assert!(!runtime2.is_holding());
+
+        let (tx_entered, rx_entered) = std::sync::mpsc::channel::<()>();
+        let (tx_sup_ready, rx_sup_ready) = std::sync::mpsc::channel::<()>();
+        let rt_for_plan = runtime2.clone();
+        let plan_thread = std::thread::spawn(move || {
+            rt_for_plan
+                .write_for_test(|tx| {
+                    assert!(
+                        !rt_for_plan.is_holding(),
+                        "is_holding must have passed before commit lock"
+                    );
+                    tx_entered.send(()).unwrap();
+                    rx_sup_ready.recv().unwrap();
+                    std::thread::sleep(Duration::from_millis(25));
+                    queue_in(tx, "s1", "concurrent", "user", &[], 1)?;
+                    assert_eq!(rt_for_plan.plan_in_for_test(tx, "s1")?, Planned::Created);
+                    Ok(())
+                })
+                .unwrap();
+        });
+
+        rx_entered.recv().unwrap();
+        tx_sup_ready.send(()).unwrap();
+        apply_updating_status(&mut obs2, &svc2, &runtime2, "0.19.0", false, false);
+        plan_thread.join().unwrap();
+
+        assert_eq!(
+            obs2.running_turns, 1,
+            "drain_and_running_turns must serialize with NodeRuntime::commit and observe the committed turn"
+        );
+        assert!(runtime2.is_draining());
+        let mut state2 = SuperviseState::default();
+        assert_eq!(
+            supervise_step(
+                &mut state2,
+                obs2,
+                "0.19.0",
+                false,
+                |_| panic!("must not SIGTERM active concurrent turn"),
+                || panic!("must not spawn while old process runs"),
+            ),
+            SuperviseAction::WaitingForTurns
+        );
+        assert_eq!(
+            runtime2.prompt("s2", "after drain", "user", &[]).unwrap(),
+            Planned::Held
+        );
+        assert_eq!(runtime2.running_turns(), 1);
+        hub_conn2.close(None, steve_node_wire::close::GOODBYE, "done");
+        peer_conn2.close(None, steve_node_wire::close::GOODBYE, "done");
+    }
+
+    #[tokio::test]
+    async fn cap_reached_and_missing_pid_reject_switch_now_without_sticking_switching() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_home = dir.path().join("node");
+        std::fs::create_dir_all(&node_home).unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let fleet =
+            crate::nodes::NodeFleet::new(store.clone(), dir.path().to_path_buf(), None, None);
+        let svc = crate::nodes::NodeService::new(store.clone(), fleet.clone(), None).unwrap();
+        let node_id = NodeId::new(NODE_ID).unwrap();
+        let remote = fleet.remote(&node_id);
+        let runtime = NodeRuntime::new(store.clone(), remote, Arc::new(NoopDomain));
+
+        // 1. Missing PID while linked with missing capabilities: draining is active, but switch_now
+        //    is refused with not_switchable so switching cannot stick true forever.
+        let mut no_pid_obs = SuperviseObservation {
+            linked: true,
+            reconciling: false,
+            upgrade_only: false,
+            missing_capabilities: true,
+            running_turns: 1,
+            pid: None,
+            built: None,
+        };
+        apply_updating_status(&mut no_pid_obs, &svc, &runtime, "0.19.0", false, false);
+        assert!(runtime.is_draining());
+        assert!(svc.local_status.get().is_some());
+        assert_eq!(
+            svc.local_status.request_switch_now(&store),
+            Err("not_switchable")
+        );
+        assert!(!svc.local_status.get().unwrap().switching);
+        assert!(!svc.local_status.force_switch_requested());
+
+        // 2. Restart cap reached while still capability-deficient (!mismatch_only): draining stays
+        //    latched, but switch_now returns not_switchable and clears force_switch.
+        let mut cap_missing_obs = SuperviseObservation {
+            linked: true,
+            reconciling: false,
+            upgrade_only: false,
+            missing_capabilities: true,
+            running_turns: 1,
+            pid: Some(std::process::id()),
+            built: Some("0.18.0".into()),
+        };
+        apply_updating_status(&mut cap_missing_obs, &svc, &runtime, "0.19.0", false, false);
+        assert_eq!(
+            svc.local_status.request_switch_now(&store),
+            Ok("local_switch")
+        );
+        apply_updating_status(&mut cap_missing_obs, &svc, &runtime, "0.19.0", false, true);
+        assert!(runtime.is_draining());
+        assert!(!svc.local_status.force_switch_requested());
+        assert!(!svc.local_status.get().unwrap().switching);
+        assert_eq!(
+            svc.local_status.request_switch_now(&store),
+            Err("not_switchable")
+        );
+
+        // 3. Restart cap reached on mismatch-only clears both draining and updating status.
+        let mut mismatch_obs = SuperviseObservation {
+            linked: true,
+            reconciling: false,
+            upgrade_only: false,
+            missing_capabilities: false,
+            running_turns: 1,
+            pid: Some(std::process::id()),
+            built: Some("0.18.0".into()),
+        };
+        apply_updating_status(&mut mismatch_obs, &svc, &runtime, "0.19.0", false, false);
+        assert_eq!(
+            svc.local_status.request_switch_now(&store),
+            Ok("local_switch")
+        );
+        apply_updating_status(&mut mismatch_obs, &svc, &runtime, "0.19.0", false, true);
+        assert!(!runtime.is_draining());
+        assert!(svc.local_status.get().is_none());
+        assert_eq!(
+            svc.local_status.request_switch_now(&store),
+            Err("not_upgrading")
+        );
+
+        // 4. When attempt #3 has exited (obs.pid == None, !linked) before #4 spawns, cap_reached
+        //    must NOT drop draining prematurely while needs == false.
+        apply_updating_status(&mut mismatch_obs, &svc, &runtime, "0.19.0", false, false);
+        assert!(runtime.is_draining());
+        let mut exiting_obs = SuperviseObservation {
+            linked: false,
+            reconciling: false,
+            upgrade_only: false,
+            missing_capabilities: false,
+            running_turns: 0,
+            pid: None,
+            built: None,
+        };
+        apply_updating_status(&mut exiting_obs, &svc, &runtime, "0.19.0", false, true);
+        assert!(runtime.is_draining());
+        assert_eq!(svc.local_status.get().map(|s| s.switching), Some(true));
+    }
+
+    #[tokio::test]
+    async fn draining_stays_latched_across_exit_and_reconcile_gap_before_plan_waiting() {
+        use crate::wire::node_runtime::Planned;
+
+        let (_dir, node_home, _store, svc, remote, runtime, hub_conn, peer_conn) =
+            ready_local_runtime_fixture(&["s1"]).await;
+        let self_pid = std::process::id();
+        std::fs::write(
+            node_home.join(LOCAL_SERVICE_PID_FILE),
+            format!("{self_pid}\n0.18.0\n"),
+        )
+        .unwrap();
+
+        refresh_updating_status(&node_home, &svc, &runtime, "0.19.0", false);
+        assert!(runtime.is_draining());
+        assert_eq!(
+            runtime
+                .prompt("s1", "queued while draining", "user", &[])
+                .unwrap(),
+            Planned::Held
+        );
+        assert_eq!(runtime.running_turns(), 0);
+
+        // Old process exits and closes link; before replacement links and reconciles, draining
+        // stays latched so `plan_waiting()` cannot dispatch onto a missing local Node.
+        hub_conn.close(None, steve_node_wire::close::GOODBYE, "restarting");
+        peer_conn.close(None, steve_node_wire::close::GOODBYE, "restarting");
+        svc.registry.remove(NODE_ID, 1);
+        remote.detach(1);
+        std::fs::remove_file(node_home.join(LOCAL_SERVICE_PID_FILE)).unwrap();
+
+        refresh_updating_status(&node_home, &svc, &runtime, "0.19.0", false);
+        assert!(runtime.is_draining());
+        assert_eq!(runtime.running_turns(), 0);
+        assert_eq!(svc.local_status.get().map(|s| s.switching), Some(true));
+        assert_eq!(
+            svc.local_status.request_switch_now(&svc.store),
+            Err("switching")
+        );
+
+        // Replacement matching Node attaches with `restarted = true` (`reconciling = true`):
+        // draining still waits until `reconcile_again` finishes and calls `remote.set_ready`.
+        let (hub2, peer2) = steve_node_wire::testkit::pair();
+        let fake2 = steve_node_api::testkit::FakeNode::new(NODE_ID);
+        let hub_conn2 = Conn::spawn(
+            hub2.sink,
+            hub2.stream,
+            2,
+            Arc::new(steve_node_wire::ServeHub {
+                sink: svc.fleet.sink_for(&NodeId::new(NODE_ID).unwrap()),
+                tools: svc.fleet.tools_for(&NodeId::new(NODE_ID).unwrap()),
+                files: None,
+                secrets: None,
+            }),
+            ConnOptions {
+                side: "h",
+                ..Default::default()
+            },
+        );
+        let peer_conn2 = Conn::spawn(
+            peer2.sink,
+            peer2.stream,
+            2,
+            NodeServer::new(fake2),
+            ConnOptions {
+                side: "n",
+                ..Default::default()
+            },
+        );
+        assert!(svc.registry.install(NODE_ID, 2, hub_conn2.clone()));
+        assert!(remote.attach(hub_conn2.clone(), true));
+        std::fs::write(
+            node_home.join(LOCAL_SERVICE_PID_FILE),
+            format!("{self_pid}\n0.19.0\n"),
+        )
+        .unwrap();
+
+        refresh_updating_status(&node_home, &svc, &runtime, "0.19.0", false);
+        assert!(
+            runtime.is_draining(),
+            "must remain draining while replacement is reconciling"
+        );
+        assert_eq!(runtime.running_turns(), 0);
+
+        // Once reconcile finishes (`set_ready`), draining releases, status clears, and the queued
+        // turn is planned via `plan_waiting()`.
+        assert!(remote.set_ready(2));
+        refresh_updating_status(&node_home, &svc, &runtime, "0.19.0", false);
+        assert!(!runtime.is_draining());
+        assert!(svc.local_status.get().is_none());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while runtime.running_turns() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            runtime.running_turns(),
+            1,
+            "queued turn must be planned once replacement finishes reconciling"
+        );
+
+        hub_conn2.close(None, steve_node_wire::close::GOODBYE, "done");
+        peer_conn2.close(None, steve_node_wire::close::GOODBYE, "done");
+    }
+
+    #[tokio::test]
+    async fn healthy_linked_closes_exit_window_a_and_install_link_window_b_races() {
+        use crate::wire::node_runtime::Planned;
+
+        // Brief settle wait to confirm `plan_waiting()` was not erroneously triggered during races.
+        const SETTLE_CHECK_WAIT: Duration = Duration::from_millis(50);
+        // Upper bound for the background runtime sender to plan the queued turn once ready.
+        const READY_PLAN_TIMEOUT: Duration = Duration::from_secs(2);
+
+        let (_dir, node_home, _store, svc, remote, runtime, hub_conn, peer_conn) =
+            ready_local_runtime_fixture(&["s1"]).await;
+        // Clear any non-colocated capability cache on `remote` so pure version-upgrade paths
+        // (`upgrade_only = false`, `missing_capabilities = false`) are exercised directly.
+        remote.invalidate_capabilities();
+
+        let self_pid = std::process::id();
+        std::fs::write(
+            node_home.join(LOCAL_SERVICE_PID_FILE),
+            format!("{self_pid}\n0.18.0\n"),
+        )
+        .unwrap();
+
+        let initial_obs = observe_local_service(&node_home, &svc, &runtime, pid_alive);
+        assert!(initial_obs.linked);
+        assert!(!initial_obs.reconciling);
+        assert!(!initial_obs.upgrade_only);
+        assert!(!initial_obs.missing_capabilities);
+        assert_eq!(initial_obs.pid, Some(self_pid));
+
+        refresh_updating_status(&node_home, &svc, &runtime, "0.19.0", false);
+        assert!(runtime.is_draining());
+        assert_eq!(
+            runtime
+                .prompt("s1", "queued during window A/B race", "user", &[])
+                .unwrap(),
+            Planned::Held
+        );
+        assert_eq!(runtime.running_turns(), 0);
+
+        // Window A (exit race): old process removed `service.pid` while the Hub's async WS loop
+        // has not yet closed or removed gen 1 from `registry`/`remote`.
+        std::fs::remove_file(node_home.join(LOCAL_SERVICE_PID_FILE)).unwrap();
+        let obs_a = observe_local_service(&node_home, &svc, &runtime, pid_alive);
+        assert!(obs_a.linked);
+        assert!(!obs_a.reconciling);
+        assert!(!obs_a.upgrade_only);
+        assert!(!obs_a.missing_capabilities);
+        assert!(obs_a.pid.is_none());
+
+        // Hot path right after `SuperviseAction::Signaled`: must NOT drop draining or plan waiting turns.
+        refresh_updating_status(&node_home, &svc, &runtime, "0.19.0", true);
+        tokio::time::sleep(SETTLE_CHECK_WAIT).await;
+        assert!(
+            runtime.is_draining(),
+            "Window A must keep draining latched while pid is None"
+        );
+        assert_eq!(
+            svc.local_status.get().map(|s| s.switching),
+            Some(true),
+            "Window A must keep switching banner latched"
+        );
+        assert_eq!(
+            runtime.running_turns(),
+            0,
+            "Window A must not trigger plan_waiting() onto the exiting old Node"
+        );
+
+        let mut state_a = SuperviseState {
+            consecutive_restarts: 2,
+            restart_cap_logged: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            supervise_step(&mut state_a, obs_a, "0.19.0", false, |_| Ok(()), || Ok(())),
+            SuperviseAction::Idle
+        );
+        assert_eq!(
+            state_a.consecutive_restarts, 2,
+            "Window A must not reset consecutive_restarts while obs.pid is None"
+        );
+        assert!(state_a.restart_cap_logged);
+
+        // Window B (new link attach gap): new Node wrote new `service.pid` and `registry.install`
+        // registered generation 2, BEFORE `remote.attach(conn2, true)` runs (`!remote.is_reconciling()`).
+        std::fs::write(
+            node_home.join(LOCAL_SERVICE_PID_FILE),
+            format!("{self_pid}\n0.19.0\n"),
+        )
+        .unwrap();
+        let (hub2, peer2) = steve_node_wire::testkit::pair();
+        let fake2 = steve_node_api::testkit::FakeNode::new(NODE_ID);
+        let hub_conn2 = Conn::spawn(
+            hub2.sink,
+            hub2.stream,
+            2,
+            Arc::new(steve_node_wire::ServeHub {
+                sink: svc.fleet.sink_for(&NodeId::new(NODE_ID).unwrap()),
+                tools: svc.fleet.tools_for(&NodeId::new(NODE_ID).unwrap()),
+                files: None,
+                secrets: None,
+            }),
+            ConnOptions {
+                side: "h",
+                ..Default::default()
+            },
+        );
+        let peer_conn2 = Conn::spawn(
+            peer2.sink,
+            peer2.stream,
+            2,
+            NodeServer::new(fake2),
+            ConnOptions {
+                side: "n",
+                ..Default::default()
+            },
+        );
+        assert!(svc.registry.install(NODE_ID, 2, hub_conn2.clone()));
+
+        // Sub-case B1: `registry.install` fenced/closed gen 1 while `remote` still holds gen 1
+        // (`generation() == Some(1)`, `ready_generation() == None`, `!is_reconciling()`), and
+        // `remote.attach(conn2, true)` has not yet run.
+        assert!(!remote.is_reconciling());
+        assert_eq!(remote.generation(), Some(1));
+        assert_eq!(remote.ready_generation(), None);
+        let obs_b1 = observe_local_service(&node_home, &svc, &runtime, pid_alive);
+        assert!(obs_b1.linked);
+        assert!(
+            obs_b1.reconciling,
+            "Window B1 must treat gen 2 in registry without gen 2 ready on remote as reconciling"
+        );
+        assert!(!obs_b1.missing_capabilities);
+        assert_eq!(obs_b1.pid, Some(self_pid));
+
+        refresh_updating_status(&node_home, &svc, &runtime, "0.19.0", false);
+        tokio::time::sleep(SETTLE_CHECK_WAIT).await;
+        assert!(runtime.is_draining());
+        assert_eq!(svc.local_status.get().map(|s| s.switching), Some(true));
+        assert_eq!(runtime.running_turns(), 0);
+
+        // Sub-case B2: gen 1 has closed & detached (`ready_generation() == None`, `!remote.is_reconciling()`),
+        // while gen 2 is in `registry` and `remote.attach` has not yet run.
+        hub_conn.close(None, steve_node_wire::close::GOODBYE, "restarting");
+        peer_conn.close(None, steve_node_wire::close::GOODBYE, "restarting");
+        remote.detach(1);
+        assert!(!remote.is_reconciling());
+        assert_eq!(remote.ready_generation(), None);
+        let obs_b2 = observe_local_service(&node_home, &svc, &runtime, pid_alive);
+        assert!(obs_b2.linked);
+        assert!(
+            obs_b2.reconciling,
+            "Window B2 must treat unattached gen 2 in registry as reconciling"
+        );
+        assert!(!obs_b2.missing_capabilities);
+        assert_eq!(obs_b2.pid, Some(self_pid));
+
+        refresh_updating_status(&node_home, &svc, &runtime, "0.19.0", false);
+        tokio::time::sleep(SETTLE_CHECK_WAIT).await;
+        assert!(runtime.is_draining());
+        assert_eq!(svc.local_status.get().map(|s| s.switching), Some(true));
+        assert_eq!(runtime.running_turns(), 0);
+
+        assert_eq!(
+            supervise_step(&mut state_a, obs_b2, "0.19.0", false, |_| Ok(()), || Ok(())),
+            SuperviseAction::Idle
+        );
+        assert_eq!(
+            state_a.consecutive_restarts, 2,
+            "Window B must not reset consecutive_restarts before remote attaches and reconciles"
+        );
+
+        // Now attach gen 2 with `restarted = true`: remains reconciling until `set_ready(2)`.
+        assert!(remote.attach(hub_conn2.clone(), true));
+        refresh_updating_status(&node_home, &svc, &runtime, "0.19.0", false);
+        assert!(runtime.is_draining());
+        assert_eq!(runtime.running_turns(), 0);
+
+        // Complete reconciliation: healthy_linked becomes true, draining clears, counter resets,
+        // and the queued turn is dispatched.
+        assert!(remote.set_ready(2));
+        let obs_ready = observe_local_service(&node_home, &svc, &runtime, pid_alive);
+        assert!(obs_ready.linked && !obs_ready.reconciling && !obs_ready.missing_capabilities);
+        assert_eq!(obs_ready.pid, Some(self_pid));
+
+        refresh_updating_status(&node_home, &svc, &runtime, "0.19.0", false);
+        assert!(!runtime.is_draining());
+        assert!(svc.local_status.get().is_none());
+
+        assert_eq!(
+            supervise_step(
+                &mut state_a,
+                obs_ready,
+                "0.19.0",
+                false,
+                |_| Ok(()),
+                || Ok(())
+            ),
+            SuperviseAction::Idle
+        );
+        assert_eq!(state_a.consecutive_restarts, 0);
+        assert!(!state_a.restart_cap_logged);
+
+        let deadline = tokio::time::Instant::now() + READY_PLAN_TIMEOUT;
+        while runtime.running_turns() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            runtime.running_turns(),
+            1,
+            "queued turn must be planned once replacement gen 2 is attached and ready"
+        );
+
+        hub_conn2.close(None, steve_node_wire::close::GOODBYE, "done");
+        peer_conn2.close(None, steve_node_wire::close::GOODBYE, "done");
+    }
+
+    #[test]
+    fn local_node_status_serializes_sse_publish_between_request_switch_now_and_sync() {
+        // Long enough for a racing thread without mutex serialization to overtake `store.publish`
+        // and emit events out of order.
+        const PUBLISH_RACE_WINDOW: Duration = Duration::from_millis(25);
+
+        type PublishHook = Box<dyn FnOnce(&Option<LocalNodeUpdating>) + Send>;
+
+        let dir = tempfile::tempdir().unwrap();
+        let published: Arc<Mutex<Vec<Option<LocalNodeUpdating>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let hook: Arc<Mutex<Option<PublishHook>>> = Arc::new(Mutex::new(None));
+        let published_for_bus = published.clone();
+        let hook_for_bus = hook.clone();
+
+        let store = Store::open(
+            dir.path().join("steve.sqlite3"),
+            steve_store::FnPublisher(move |ev: steve_types::BusEvent| {
+                if let steve_types::BusEvent::Domain(steve_types::DomainEvent::Devices(
+                    steve_types::DevicesEvent::LocalNodeUpdating { updating },
+                )) = ev
+                {
+                    let maybe_hook = hook_for_bus.lock().unwrap().take();
+                    if let Some(f) = maybe_hook {
+                        f(&updating);
+                    }
+                    published_for_bus.lock().unwrap().push(updating);
+                }
+            }),
+        )
+        .unwrap();
+
+        let status = Arc::new(LocalNodeStatus::default());
+        let draining_obs = SuperviseObservation {
+            linked: true,
+            reconciling: false,
+            upgrade_only: false,
+            missing_capabilities: false,
+            running_turns: 1,
+            pid: Some(100),
+            built: Some("0.18.0".into()),
+        };
+        let healthy_obs = SuperviseObservation {
+            linked: true,
+            reconciling: false,
+            upgrade_only: false,
+            missing_capabilities: false,
+            running_turns: 0,
+            pid: Some(200),
+            built: Some("0.19.0".into()),
+        };
+
+        // Direction 1: `request_switch_now` starts publishing `Some(switching=true)` while a
+        // concurrent `sync` transitions the replacement to healthy `None`.
+        status.sync(&draining_obs, "0.19.0", false, false, true, 1_000, &store);
+
+        let (tx_in_publish, rx_in_publish) = std::sync::mpsc::channel::<()>();
+        let (tx_sync_ready, rx_sync_ready) = std::sync::mpsc::channel::<()>();
+        *hook.lock().unwrap() = Some(Box::new(move |u| {
+            assert!(
+                u.as_ref().is_some_and(|x| x.switching),
+                "expected request_switch_now to publish switching=true, got {u:?}"
+            );
+            tx_in_publish.send(()).unwrap();
+            rx_sync_ready.recv().unwrap();
+            std::thread::sleep(PUBLISH_RACE_WINDOW);
+        }));
+
+        let status_t1 = status.clone();
+        let store_t1 = store.clone();
+        let req_thread = std::thread::spawn(move || status_t1.request_switch_now(&store_t1));
+
+        rx_in_publish.recv().unwrap();
+        tx_sync_ready.send(()).unwrap();
+        status.sync(&healthy_obs, "0.19.0", false, false, false, 1_100, &store);
+
+        assert_eq!(req_thread.join().unwrap(), Ok("local_switch"));
+        assert!(status.get().is_none());
+        {
+            let log = published.lock().unwrap();
+            assert_eq!(
+                log.len(),
+                3,
+                "expected draining -> switching -> None: {log:?}"
+            );
+            assert_eq!(log[0].as_ref().map(|u| u.switching), Some(false));
+            assert_eq!(log[1].as_ref().map(|u| u.switching), Some(true));
+            assert_eq!(log[2], None, "last SSE event must be None, got: {log:?}");
+        }
+
+        // Direction 2: `sync` transitions to `None` while `request_switch_now` races concurrently.
+        published.lock().unwrap().clear();
+        status.sync(&draining_obs, "0.19.0", false, false, true, 2_000, &store);
+
+        let (tx_none_in_publish, rx_none_in_publish) = std::sync::mpsc::channel::<()>();
+        let (tx_req_ready, rx_req_ready) = std::sync::mpsc::channel::<()>();
+        *hook.lock().unwrap() = Some(Box::new(move |u| {
+            assert!(u.is_none(), "expected sync to publish None, got {u:?}");
+            tx_none_in_publish.send(()).unwrap();
+            rx_req_ready.recv().unwrap();
+            std::thread::sleep(PUBLISH_RACE_WINDOW);
+        }));
+
+        let status_t2 = status.clone();
+        let store_t2 = store.clone();
+        let sync_thread = std::thread::spawn(move || {
+            status_t2.sync(
+                &healthy_obs,
+                "0.19.0",
+                false,
+                false,
+                false,
+                2_100,
+                &store_t2,
+            )
+        });
+
+        rx_none_in_publish.recv().unwrap();
+        tx_req_ready.send(()).unwrap();
+        assert_eq!(status.request_switch_now(&store), Err("not_upgrading"));
+
+        assert!(sync_thread.join().unwrap().is_none());
+        assert!(status.get().is_none());
+        {
+            let log = published.lock().unwrap();
+            assert_eq!(
+                log.len(),
+                2,
+                "expected draining -> None without stale switch: {log:?}"
+            );
+            assert_eq!(log[0].as_ref().map(|u| u.switching), Some(false));
+            assert_eq!(log[1], None);
+        }
     }
 }

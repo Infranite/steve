@@ -163,7 +163,7 @@ impl NodeRuntime {
     }
 
     /// T1 inside `tx`: claim, attempt, reservation, command.
-    fn plan_in(&self, tx: &mut W<'_>, session: &str) -> Result<Planned, StoreError> {
+    pub(super) fn plan_in(&self, tx: &mut W<'_>, session: &str) -> Result<Planned, StoreError> {
         let p = self.state_in(tx, session)?;
         if p != Planned::Created {
             return Ok(p);

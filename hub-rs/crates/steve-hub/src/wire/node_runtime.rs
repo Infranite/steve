@@ -317,6 +317,9 @@ pub struct NodeRuntime {
     holding: AtomicBool,
     /// The owner paused the Node ([`Self::set_paused`]).
     paused: AtomicBool,
+    /// Local/upgrade drain hold ([`Self::set_draining`]): stops planning new turns while an older
+    /// process finishes active turns before switching binaries, without mutating manual `paused`.
+    draining: AtomicBool,
     /// Set once the Hub has reconciled with the Node since it started: nothing is planned before.
     reconciled: AtomicBool,
     sender_started: AtomicBool,
@@ -432,6 +435,7 @@ impl NodeRuntime {
             ledger_rev: tokio::sync::watch::channel(0).0,
             holding: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             reconciled: AtomicBool::new(false),
             sender_started: AtomicBool::new(false),
             held: Mutex::new(HashSet::new()),
@@ -802,14 +806,14 @@ impl NodeRuntime {
         self.holding.store(on, Ordering::SeqCst);
     }
 
-    /// The owner paused this Node: nothing new is planned for it until it is resumed. Kept apart
-    /// from [`Self::hold`] (the Hub's release hold), so that one never lifts the other.
-    pub fn set_paused(self: &Arc<Self>, on: bool) {
-        if self.paused.swap(on, Ordering::SeqCst) == on || on {
+    /// Swaps a hold flag (`paused` or `draining`) and resumes planning queued turns when released.
+    fn swap_hold_flag(self: &Arc<Self>, flag: &AtomicBool, on: bool) {
+        if flag.swap(on, Ordering::SeqCst) == on || on {
             return;
         }
-        // resumed: what waited in the queue meanwhile is planned now (once reconciled)
-        if self.reconciled.load(Ordering::SeqCst) {
+        // Hold lifted: what waited in the queue meanwhile is planned now (once reconciled and not
+        // still held by another independent hold flag).
+        if self.reconciled.load(Ordering::SeqCst) && !self.is_holding() {
             let me = self.clone();
             match tokio::runtime::Handle::try_current() {
                 Ok(h) => {
@@ -820,10 +824,74 @@ impl NodeRuntime {
         }
     }
 
+    /// The owner paused this Node: nothing new is planned for it until it is resumed. Kept apart
+    /// from [`Self::hold`] (the Hub's release hold) and [`Self::set_draining`], so that one never
+    /// lifts the other.
+    pub fn set_paused(self: &Arc<Self>, on: bool) {
+        self.swap_hold_flag(&self.paused, on);
+    }
+
+    /// Holds new turns while the Node drains active turns before a binary switch. Kept apart from
+    /// [`Self::hold`] (Hub release hold) and [`Self::set_paused`] (owner pause) so draining ends
+    /// cleanly without clearing an owner's manual pause or release hold.
+    pub fn set_draining(self: &Arc<Self>, on: bool) {
+        self.swap_hold_flag(&self.draining, on);
+    }
+
+    /// Latches the drain hold while serialized with [`Self::write`] commits and returns the live
+    /// count of running/configuring turns under that same lock, preventing any TOCTOU window where
+    /// an in-flight `plan_in` commits a turn after `running_turns()` was sampled.
+    pub fn drain_and_running_turns(&self) -> usize {
+        let _commit = self.commit.lock().unwrap();
+        self.draining.store(true, Ordering::SeqCst);
+        self.running_turns()
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
     pub fn is_holding(&self) -> bool {
         self.holding.load(Ordering::SeqCst)
             || self.paused.load(Ordering::SeqCst)
+            || self.draining.load(Ordering::SeqCst)
             || self.store.maintenance()
+    }
+
+    /// Whether turn stall observation should pause because the Hub is holding releases, the owner
+    /// paused the Node, or the store is in maintenance. Explicitly excludes `draining` so active
+    /// turns finishing before a local Node replacement remain guarded by the stall watchdog.
+    pub(super) fn is_stall_suspended(&self) -> bool {
+        self.holding.load(Ordering::SeqCst)
+            || self.paused.load(Ordering::SeqCst)
+            || self.store.maintenance()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_for_test<T>(
+        &self,
+        f: impl FnOnce(&mut W<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.write(f)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plan_in_for_test(
+        &self,
+        tx: &mut W<'_>,
+        session: &str,
+    ) -> Result<plan::Planned, StoreError> {
+        self.plan_in(tx, session)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_reconciled_for_test(&self, on: bool) {
+        self.reconciled.store(on, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn send_one_for_test(&self) -> bool {
+        self.send_one().await
     }
 
     /// An explicitly colocated service still needs its transport; identity is not connectivity.

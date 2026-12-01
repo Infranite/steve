@@ -3,7 +3,7 @@
  * and sanitized diagnostic snapshots in one testable module (node --test loads .ts directly). */
 import type { RNodeHarnessReport, RVitals } from "./api.ts"
 import type { NodeProtocolOlder } from "./gen/NodeProtocolOlder.ts"
-import { hostOf, isUpgradeOnlyLink, linkRoute, nodeStatus, offlineReason, upgradeCard, type NodeView } from "./device-model.ts"
+import { hostOf, isUpgradeOnlyLink, linkRoute, localDrainLongWait, nodeStatus, offlineReason, upgradeCard, type NodeView } from "./device-model.ts"
 import { availableUpgradableHarnesses, type HarnessUpdates } from "./harness-update-status.ts"
 import { harnessState } from "./node-harness-model.ts"
 
@@ -55,6 +55,9 @@ export type NodeActionItem = {
   from?: string | null
   phase?: string
   running?: number
+  drainingSince?: number | null
+  switching?: boolean
+  local?: boolean
   count?: number
   names?: string[]
   locations?: string[]
@@ -71,7 +74,9 @@ export type NodeActionContext = {
   attentionCount?: number
   canConfirm?: boolean
   canUpgrade?: boolean
+  canSwitchLocal?: boolean
   canUpgradeHarness?: boolean
+  now?: number
 }
 
 const TONE_ORDER = { bad: 0, warn: 1, info: 2 } as const
@@ -127,6 +132,24 @@ export function nodeActionItems(v: NodeView, ctx: NodeActionContext = {}): NodeA
       from: up.run.from_version ?? null,
       phase: up.run.phase,
       running,
+    })
+  } else if (up.kind === "builtInUpdating") {
+    const running = up.updating.running
+    const switching = !!up.updating.switching
+    const longWait = localDrainLongWait(up.updating, ctx.now)
+    const canSwitch = !!ctx.canSwitchLocal && !switching && running > 0
+    out.push({
+      kind: "upgradeRunning",
+      tone: longWait ? "warn" : "info",
+      tab: "version",
+      command: canSwitch ? "switchUpgradeNow" : "openTab",
+      version: up.to || undefined,
+      from: up.from,
+      phase: switching ? "switching" : "draining",
+      running,
+      drainingSince: up.updating.draining_since ?? null,
+      switching,
+      local: true,
     })
   } else if (upgradeOnly) {
     const protocolOlder = v.protocolOlder ?? v.node?.protocol_older ?? null

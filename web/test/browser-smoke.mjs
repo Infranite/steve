@@ -67,6 +67,7 @@ export const SMOKE = [
   "item-state",
   "knowledge",
   "local-harness-unify",
+  "local-node-drain",
   "look",
   "markdown-highlight",
   "markdown-images",

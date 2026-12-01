@@ -955,19 +955,25 @@ pub async fn start(
     }
 }
 
-/// `POST /api/nodes/{id}/upgrade/switch`: the Node's upgrade under way stops waiting for its
-/// running turns and switches now (the instance owner only). Never starts an upgrade.
+/// `POST /api/nodes/{id}/upgrade/switch`: the Node's upgrade (or colocated local Node drain)
+/// stops waiting for running turns and switches now (the instance owner only). Never starts an upgrade.
 pub async fn switch_now(
     State(svc): State<Arc<NodeService>>,
     caller: Caller,
     UrlPath(id): UrlPath<String>,
 ) -> Response {
-    let Some(up) = svc.upgrades.get().cloned() else {
-        return err(409, "off");
-    };
     if !instance_owner(&svc, &caller.me) {
         return err(403, "denied");
     }
+    if id == crate::wire::local_service::NODE_ID {
+        return match svc.local_status.request_switch_now(&svc.store) {
+            Ok(op) => json_response(202, &json!({ "operation": op })),
+            Err(why) => err(409, why),
+        };
+    }
+    let Some(up) = svc.upgrades.get().cloned() else {
+        return err(409, "off");
+    };
     match up.switch_now(&id).await {
         Ok(op) => json_response(202, &json!({ "operation": op })),
         Err(why) => err(409, &why),

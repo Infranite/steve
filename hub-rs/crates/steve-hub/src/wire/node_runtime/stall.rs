@@ -11,7 +11,7 @@ use steve_types::orchestration::{
 /// Repeated identical tool failures before holding the turn.
 const REPEAT_LIMIT: u8 = 5;
 /// Observable silence/spin budget when no non-daemon tool or subtask is actively running.
-const NO_PROGRESS_MS: i64 = 15 * 60_000;
+pub(super) const NO_PROGRESS_MS: i64 = 15 * 60_000;
 /// Extended observable budget while a genuinely in-flight tool or non-daemon subtask is running.
 const ACTIVE_WORK_NO_PROGRESS_MS: i64 = 60 * 60_000;
 /// Polling cadence for turn progress observation in the upkeep worker.
@@ -690,8 +690,8 @@ impl NodeRuntime {
         })
     }
 
-    fn observation_generation(&self) -> Option<u64> {
-        (self.is_reconciled() && !self.is_holding() && !self.paused.load(Ordering::Acquire))
+    pub(super) fn observation_generation(&self) -> Option<u64> {
+        (self.is_reconciled() && !self.is_stall_suspended())
             .then(|| self.node.execution_generation())
             .flatten()
     }

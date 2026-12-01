@@ -6,6 +6,7 @@ import type { ReactNode } from "react"
 import { ChevronRightIcon, LaptopIcon, MonitorIcon, PlusIcon, ServerIcon } from "lucide-react"
 import { useT } from "@/i18n"
 import { num } from "@/i18n/format"
+import { useNow } from "@/lib/use-now"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/affect/card-clean"
 import { HoverCard } from "@/components/affect/hover-card-clean"
@@ -65,7 +66,8 @@ export function NodeCard({ v }: { v: NodeView }) {
   const vit: RVitals | undefined = vitals?.[v.id]
   const l = v.linked ? vit?.latest : undefined
   const s = nodeStatus(v, hubVersion), host = hostOf(v, vit?.latest), facts = hostLine(host)
-  const alerts = nodeAlerts(v, hubVersion)
+  const now = useNow(v.local && !!v.localUpdating && !v.localUpdating.switching && v.localUpdating.running > 0)
+  const alerts = nodeAlerts(v, hubVersion, now)
   const lp = loadPct(l), mp = memPct(l)
   const series = tail(vit?.series ?? [])
   const network = l?.network

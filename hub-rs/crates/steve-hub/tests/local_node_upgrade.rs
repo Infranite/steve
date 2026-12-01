@@ -363,13 +363,107 @@ async fn old_zero_jobs_service_node_surfaces_updating_state_and_recovers_on_repl
         .map(|c| c.split(';').next().unwrap_or_default().to_string())
         .expect("session cookie");
 
-    // 2. GET /api/summary exposes the live `local_node_updating` banner payload.
+    // Seed a non-owner workspace member session to verify owner-only authorization on switch-now.
+    let member = svc
+        .store
+        .users()
+        .create("local-node-switch-member", "Member", None, "member")
+        .expect("create member user");
+    svc.store
+        .auth_sessions()
+        .create(&member, "local-node-switch-member-token", 86_400_000)
+        .expect("create member auth session");
+    let member_cookie = "steve_session=local-node-switch-member-token";
+
+    // 2. GET /api/summary and /api/nodes expose the live `local_node_updating` drain payload;
+    //    before `service.pid` exists (obs.pid == None), switch_now fails cleanly with 409
+    //    `not_switchable` without leaving `switching = true`.
     let (status, summary) = api_call(&http, &base, &cookie, "GET", "/api/summary", None).await;
     assert_eq!(status, 200, "{summary}");
     assert!(
         summary["local_node_updating"].is_object(),
         "expected local_node_updating object in /api/summary, got: {summary}"
     );
+    let (status, no_pid_switch) = api_call(
+        &http,
+        &base,
+        &cookie,
+        "POST",
+        "/api/nodes/local/upgrade/switch",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 409, "{no_pid_switch}");
+    assert_eq!(no_pid_switch["error"], "not_switchable");
+    let (status, summary_after_no_pid) =
+        api_call(&http, &base, &cookie, "GET", "/api/summary", None).await;
+    assert_eq!(status, 200, "{summary_after_no_pid}");
+    assert_eq!(
+        summary_after_no_pid["local_node_updating"]["switching"],
+        false
+    );
+
+    // Record a live legacy `service.pid`, refresh updating status, then verify non-owner gets 403
+    // before owner successfully triggers `local_switch` idempotently.
+    std::fs::write(
+        node_home.join(steve_node_api::LOCAL_SERVICE_PID_FILE),
+        format!("{}\n0.13.0\n", std::process::id()),
+    )
+    .expect("write legacy service.pid");
+    assert!(
+        local_service::sync_updating_status(&node_home, &svc, &node_rt, &cfg.version).is_some()
+    );
+    let (status, denied) = api_call(
+        &http,
+        &base,
+        member_cookie,
+        "POST",
+        "/api/nodes/local/upgrade/switch",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 403, "non-owner switch must return 403: {denied}");
+    assert_eq!(denied["error"], "denied");
+    let (status, summary_after_denied) =
+        api_call(&http, &base, &cookie, "GET", "/api/summary", None).await;
+    assert_eq!(status, 200, "{summary_after_denied}");
+    assert_eq!(
+        summary_after_denied["local_node_updating"]["switching"], false,
+        "rejected non-owner switch must not mutate switching state"
+    );
+
+    let (status, nodes_res) = api_call(&http, &base, &cookie, "GET", "/api/nodes", None).await;
+    assert_eq!(status, 200, "{nodes_res}");
+    let local_node = nodes_res["nodes"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|n| n["local"] == true))
+        .expect("local node row in /api/nodes");
+    assert!(
+        local_node["local_updating"].is_object(),
+        "expected local_updating on local /api/nodes row, got: {local_node}"
+    );
+    let (status, switched) = api_call(
+        &http,
+        &base,
+        &cookie,
+        "POST",
+        "/api/nodes/local/upgrade/switch",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 202, "{switched}");
+    assert_eq!(switched["operation"], "local_switch");
+    let (status, dup_switch) = api_call(
+        &http,
+        &base,
+        &cookie,
+        "POST",
+        "/api/nodes/local/upgrade/switch",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 409, "{dup_switch}");
+    assert_eq!(dup_switch["error"], "switching");
 
     // 3. Colocated host FS browsing fails fast with 503 + localized updating message.
     let (status, browse) = api_call(&http, &base, &cookie, "GET", "/api/fs/browse", None).await;
@@ -516,6 +610,11 @@ async fn old_zero_jobs_service_node_surfaces_updating_state_and_recovers_on_repl
         assert!(caps.supports_git_bounded_diff());
         (local, hub_conn, node_conn)
     };
+    std::fs::write(
+        node_home.join(steve_node_api::LOCAL_SERVICE_PID_FILE),
+        format!("{}\n{}\n", std::process::id(), cfg.version),
+    )
+    .expect("update service.pid to upgraded Hub version");
     let updating_after =
         local_service::sync_updating_status(&node_home, &svc, &node_rt, &cfg.version);
     assert!(
@@ -527,13 +626,25 @@ async fn old_zero_jobs_service_node_surfaces_updating_state_and_recovers_on_repl
         .await
         .expect("refresh harnesses after upgrade");
 
-    // 6. Verify /api/summary clears `local_node_updating`, /api/fs/browse returns 200, and Steve replies!
+    // 6. Verify /api/summary and /api/nodes clear `local_node_updating`, switch_now returns not_upgrading,
+    //    /api/fs/browse returns 200, and Steve replies!
     let (status, summary) = api_call(&http, &base, &cookie, "GET", "/api/summary", None).await;
     assert_eq!(status, 200, "{summary}");
     assert!(
         summary["local_node_updating"].is_null(),
         "expected local_node_updating to clear after upgrade, got: {summary}"
     );
+    let (status, after_switch) = api_call(
+        &http,
+        &base,
+        &cookie,
+        "POST",
+        "/api/nodes/local/upgrade/switch",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 409, "{after_switch}");
+    assert_eq!(after_switch["error"], "not_upgrading");
     let (status, browse) = api_call(&http, &base, &cookie, "GET", "/api/fs/browse", None).await;
     assert_eq!(
         status, 200,

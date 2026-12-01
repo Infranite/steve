@@ -5,12 +5,14 @@
 import { useState, type ReactNode } from "react"
 import { ActivityIcon, ArrowUpCircleIcon, CircleAlertIcon, LoaderIcon, MessageCircleIcon, RotateCcwIcon, ShieldAlertIcon, WifiOffIcon } from "lucide-react"
 import { useT } from "@/i18n"
+import { longDur } from "@/i18n/format"
+import { useNow } from "@/lib/use-now"
 import { Button } from "@/components/ui/button"
 import { go, openSheet } from "@/ui"
 import { api } from "@/api"
 import { overallStatus, sortedWarnings, warningText } from "@/health"
 import { deviceWorkEvidence, st, toast, useStore } from "@/store"
-import { isUpgradeOnlyLink, nodeStatus, offlineReason, statusText, upgradeCard, type NodeView } from "@/device-model"
+import { isUpgradeOnlyLink, localDrainLongWait, nodeStatus, offlineReason, statusText, upgradeCard, type NodeView } from "@/device-model"
 import { mapClients } from "@/device-map-model"
 import { useDevices } from "@/devices-data"
 import { deviceGroups } from "@/devices-work"
@@ -28,12 +30,17 @@ export function OverviewTab() {
   const t = useT(), { views, hubVersion, access, health, reloadNodes } = useDevices()
   useStore()
   const [all, setAll] = useState(false), [busy, setBusy] = useState("")
-  const now = Date.now()
   const live = views.filter((v) => v.state !== "revoked")
+  const anyLocalDraining = live.some((v) => v.local && !!v.localUpdating && !v.localUpdating.switching && v.localUpdating.running > 0)
+  const now = useNow(anyLocalDraining)
   const open = (v: NodeView, label = t("devices:attn.open"), tab?: "overview" | "version" | "work") => <Button size="xs" variant="ghost" onClick={() => go(nodeHref(v.id, tab))} data-attention-open={v.id}>{label}</Button>
   const upgrade = async (v: NodeView) => {
     setBusy(v.id)
     try { await api.upgradeNode(v.id); toast(t("devices:attn.upgradeStarted", { name: v.name })); reloadNodes() } catch (e) { toast((e as Error).message) } finally { setBusy("") }
+  }
+  const switchLocalNow = async (v: NodeView) => {
+    setBusy(v.id)
+    try { await api.switchNodeUpgrade(v.id); toast(t("devices:upgrade.switching")); reloadNodes() } catch (e) { toast((e as Error).message) } finally { setBusy("") }
   }
   const rows: Row[] = []
   for (const v of live) {
@@ -41,6 +48,30 @@ export function OverviewTab() {
     if (s.kind === "pending") rows.push({ key: v.id, tone: "warn", icon: ShieldAlertIcon, text: t("devices:attn.pending", { name }),
       actions: st.owner ? <Button size="xs" onClick={() => openSheet("addDevice", { kind: "node", node: v.id })} data-attention-confirm={v.id}>{t("devices:attn.confirm")}</Button> : open(v) })
     else if (s.kind === "rolledBack") rows.push({ key: v.id, tone: "bad", icon: RotateCcwIcon, text: t("devices:attn.failed", { name, to: s.version ?? "", from: s.from ?? "" }), actions: open(v, t("devices:attn.why"), "version") })
+    else if (v.local && v.localUpdating) {
+      const u = v.localUpdating
+      const to = u.to_version || v.hubVersion || hubVersion || "?"
+      const longWait = localDrainLongWait(u, now)
+      const waited = u.draining_since != null ? longDur(Math.max(0, now - u.draining_since)) : null
+      rows.push({
+        key: v.id,
+        tone: longWait ? "warn" : "info",
+        icon: LoaderIcon,
+        text: u.switching || u.running <= 0
+          ? t("devices:attn.localSwitching", { name, to })
+          : longWait && waited
+            ? t("devices:attn.localDrainingLong", { name, to, count: u.running, time: waited })
+            : t("devices:attn.localDraining", { name, to, count: u.running }),
+        actions: <>
+          {open(v, t("devices:attn.open"), "version")}
+          {st.owner && !u.switching && u.running > 0 && (
+            <Button size="xs" variant="outline" className="text-destructive" disabled={busy === v.id} onClick={() => void switchLocalNow(v)} data-attention-switch-local>
+              {t("devices:upgrade.switchNow", { count: u.running })}
+            </Button>
+          )}
+        </>,
+      })
+    }
     else if (s.kind === "upgrading") rows.push({ key: v.id, tone: "info", icon: LoaderIcon, text: t("devices:attn.upgrading", { name, to: s.version ?? "" }), actions: open(v, t("devices:attn.open"), "version") })
     else if (s.kind === "offline") rows.push({ key: v.id, tone: "warn", icon: WifiOffIcon,
       text: <>{t("devices:attn.nodeStatus", { name, status: statusText(s, now) })}{offlineReason(v) && <span className="text-muted-foreground">{t("devices:attn.reason", { why: offlineReason(v) })}</span>}</>, actions: open(v) })
