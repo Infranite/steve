@@ -39,7 +39,8 @@ pub use probe::{available, bwrap_path, bwrap_works, seatbelt_works};
 #[cfg(test)]
 use profile::*;
 pub use profile::{
-    pure_compute_bwrap_args, pure_compute_seatbelt_profile, readonly_profile, seatbelt_rules,
+    pure_compute_bwrap_args, pure_compute_seatbelt_profile, readonly_host_git_bwrap_args,
+    readonly_host_git_seatbelt_profile, readonly_profile, seatbelt_rules,
 };
 /// Home-relative secrets denied to read-only jobs, shared with Research's tool guard.
 pub const SENSITIVE_HOME_DIRS: [&str; 5] =
@@ -222,11 +223,29 @@ impl Confine {
         user_home: Option<&Path>,
         login: Option<&LoginStore>,
     ) -> (PathBuf, Vec<OsString>) {
+        let (sandbox_steve_home, sandbox_node_home) = match &self.sandbox {
+            Backend::Seatbelt {
+                steve_home,
+                node_home,
+                ..
+            } => (steve_home.as_deref(), node_home.as_deref()),
+            Backend::Bwrap {
+                steve_home,
+                node_home,
+                ..
+            } => (Some(steve_home.as_path()), Some(node_home.as_path())),
+            Backend::Off(_) => (None, None),
+        };
         // the places a run in a workspace writes, level 1 and up
         let writes = match cwd {
-            Some(cwd) if self.files => {
-                Some(writable_places(cwd, writable, isolated_state, user_home))
-            }
+            Some(cwd) if self.files => Some(writable_places(
+                cwd,
+                writable,
+                isolated_state,
+                user_home,
+                sandbox_steve_home,
+                sandbox_node_home,
+            )),
             _ => None,
         };
         let hidden_cli = if hide_cli_creds {
@@ -316,6 +335,95 @@ impl Confine {
                     (program, args)
                 }
             }
+        }
+    }
+    /// Wraps a host-side read-only Git probe on an untrusted workspace inside a read-only,
+    /// network-disabled OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) that hides
+    /// Steve/Node control planes and sensitive user-home directories and reopens only the
+    /// validated `readable` paths strictly read-only.
+    pub fn wrap_readonly_host_git(
+        &self,
+        program: PathBuf,
+        args: Vec<OsString>,
+        readable: &[PathBuf],
+        chdir: Option<&Path>,
+        user_home: Option<&Path>,
+    ) -> (PathBuf, Vec<OsString>) {
+        match &self.sandbox {
+            Backend::Off(_) => (program, args),
+            Backend::Seatbelt {
+                rules,
+                steve_home,
+                node_home,
+            } => {
+                let homes = steve_home.as_deref().zip(node_home.as_deref());
+                let profile = profile::readonly_host_git_seatbelt_with_rules(
+                    homes,
+                    Some(rules),
+                    user_home,
+                    readable,
+                );
+                let mut a = vec!["-p".into(), profile.into(), program.into()];
+                a.extend(args);
+                (SANDBOX_EXEC.into(), a)
+            }
+            Backend::Bwrap {
+                bwrap,
+                steve_home,
+                node_home,
+            } => {
+                for d in NODE_PROTECTED {
+                    if let Some(d) = d.strip_suffix('/') {
+                        let _ = std::fs::DirBuilder::new()
+                            .recursive(true)
+                            .mode(0o700)
+                            .create(node_home.join(d));
+                    }
+                }
+                let plan = bwrap_plan(steve_home, node_home);
+                let a = profile::readonly_host_git_bwrap_args(
+                    Some(&plan),
+                    Some((steve_home, node_home)),
+                    user_home,
+                    readable,
+                    chdir,
+                    program,
+                    args,
+                );
+                (bwrap.clone(), a)
+            }
+        }
+    }
+}
+
+/// Wraps a host-side read-only Git probe when no [`Confine`] handle is attached, using the
+/// platform's standalone sandbox backend (`seatbelt` on macOS, `bwrap` on Linux) when available.
+pub fn wrap_readonly_host_git_standalone(
+    program: PathBuf,
+    args: Vec<OsString>,
+    readable: &[PathBuf],
+    chdir: Option<&Path>,
+    user_home: Option<&Path>,
+) -> (PathBuf, Vec<OsString>) {
+    match standalone_pure_compute_backend() {
+        #[cfg(target_os = "macos")]
+        Some(StandalonePureBackend::Seatbelt) => {
+            let profile =
+                profile::readonly_host_git_seatbelt_with_rules(None, None, user_home, readable);
+            let mut a = vec!["-p".into(), profile.into(), program.into()];
+            a.extend(args);
+            (SANDBOX_EXEC.into(), a)
+        }
+        #[cfg(target_os = "linux")]
+        Some(StandalonePureBackend::Bwrap(bwrap)) => {
+            let a = profile::readonly_host_git_bwrap_args(
+                None, None, user_home, readable, chdir, program, args,
+            );
+            (bwrap.clone(), a)
+        }
+        None => {
+            let _ = (readable, chdir, user_home);
+            (program, args)
         }
     }
 }
@@ -434,15 +542,70 @@ fn harness_home_places() -> (Vec<String>, Vec<String>) {
     (dirs, files)
 }
 
+/// Returns true if `path` equals or falls inside Steve's or the Node's protected control-plane
+/// paths (`PROTECTED`, `NODE_FILES`, `NODE_PROTECTED`, or `steve_home` / `node_home` directly).
+pub fn is_protected_path(path: &Path, steve_home: Option<&Path>, node_home: Option<&Path>) -> bool {
+    let target = canonical_path(path);
+    let matches_entry = |root: &Path, entry: &str| -> bool {
+        if let Some(dir) = entry.strip_suffix('/') {
+            target.starts_with(root.join(dir))
+        } else if let Some(prefix) = entry.strip_suffix('*') {
+            let prefix_path = root.join(prefix);
+            match (prefix_path.parent(), prefix_path.file_name()) {
+                (Some(parent), Some(pfx)) => {
+                    target.parent() == Some(parent)
+                        && target.file_name().is_some_and(|n| {
+                            n.to_string_lossy().starts_with(&*pfx.to_string_lossy())
+                        })
+                }
+                _ => false,
+            }
+        } else {
+            let exact = root.join(entry);
+            target == exact || target.starts_with(&exact)
+        }
+    };
+    if let Some(nh) = node_home {
+        let nh_canon = canonical_path(nh);
+        if target == nh_canon
+            || NODE_PROTECTED
+                .iter()
+                .any(|entry| matches_entry(&nh_canon, entry))
+        {
+            return true;
+        }
+    }
+    if let Some(sh) = steve_home {
+        let sh_canon = canonical_path(sh);
+        if target == sh_canon
+            || PROTECTED
+                .iter()
+                .chain(NODE_FILES.iter())
+                .any(|entry| matches_entry(&sh_canon, entry))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn writable_places(
     cwd: &Path,
     writable: &[PathBuf],
     isolated_state: bool,
     user_home: Option<&Path>,
+    steve_home: Option<&Path>,
+    node_home: Option<&Path>,
 ) -> Places {
-    writable_places_with(cwd, writable, isolated_state, user_home, &|k| {
-        std::env::var_os(k)
-    })
+    writable_places_with(
+        cwd,
+        writable,
+        isolated_state,
+        user_home,
+        steve_home,
+        node_home,
+        &|k| std::env::var_os(k),
+    )
 }
 
 fn writable_places_with(
@@ -450,11 +613,16 @@ fn writable_places_with(
     writable: &[PathBuf],
     isolated_state: bool,
     user_home: Option<&Path>,
+    steve_home: Option<&Path>,
+    node_home: Option<&Path>,
     var: &impl Fn(&str) -> Option<OsString>,
 ) -> Places {
     let mut dirs: Vec<PathBuf> = vec![cwd.to_path_buf()];
-    // a worktree's commits go into the repository it belongs to
-    if let Some(common) = git_common_dir(cwd) {
+    // A worktree's commits go into the repository it belongs to, except Node/Steve protected dirs
+    // (`mirrors/`, `control/`, `staging/`, etc.) which must never be exposed writable (#744-B3).
+    if let Some(common) = git_common_dir(cwd)
+        && !is_protected_path(&common, steve_home, node_home)
+    {
         dirs.push(common);
     }
     dirs.extend(writable.iter().cloned());
@@ -484,17 +652,27 @@ fn writable_places_with(
 }
 
 /// The `.git` directory a worktree's `.git` file points into (`gitdir: <repo>/.git/worktrees/x`).
+/// Refuses symlinked `.git` entries so an untrusted workspace cannot trick `writable_places`.
 fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(cwd.join(".git")).ok()?;
+    let dot_git = cwd.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
     let gitdir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
     let gitdir = if gitdir.is_absolute() {
         gitdir
     } else {
         cwd.join(gitdir)
     };
-    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
-        Ok(c) => gitdir.join(c.trim()),
-        Err(_) => gitdir.parent()?.parent()?.to_path_buf(),
+    let commondir_path = gitdir.join("commondir");
+    let common = match std::fs::symlink_metadata(&commondir_path) {
+        Ok(m) if m.is_file() => match std::fs::read_to_string(&commondir_path) {
+            Ok(c) => gitdir.join(c.trim()),
+            Err(_) => gitdir.parent()?.parent()?.to_path_buf(),
+        },
+        _ => gitdir.parent()?.parent()?.to_path_buf(),
     };
     std::fs::canonicalize(&common).ok().or(Some(common))
 }
@@ -1342,12 +1520,12 @@ mod tests {
         let ws = t.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
 
-        let isolated = writable_places(&ws, &[], true, Some(&fake_home));
+        let isolated = writable_places(&ws, &[], true, Some(&fake_home), None, None);
         assert!(!isolated.dirs.contains(&fake_home.join(".claude")));
         assert!(!isolated.dirs.contains(&fake_home.join(".config")));
         assert!(!isolated.files.contains(&fake_home.join(".claude.json")));
 
-        let ambient = writable_places(&ws, &[], false, Some(&fake_home));
+        let ambient = writable_places(&ws, &[], false, Some(&fake_home), None, None);
         assert!(ambient.dirs.contains(&fake_home.join(".claude")));
         assert!(ambient.dirs.contains(&fake_home.join(".config/goose")));
         assert!(ambient.dirs.contains(&fake_home.join(".config")));
@@ -1792,6 +1970,8 @@ fn pre_extraction_node_profiles_are_byte_identical() {
             &["/fixture/node/state/one".into()],
             true,
             Some(Path::new("/fixture/user")),
+            Some(Path::new("/fixture/steve")),
+            Some(Path::new("/fixture/node")),
             &|key| (key == "TMPDIR").then(|| "/fixture/tmp".into()),
         );
         let profile = profile::seatbelt_run(
@@ -2449,4 +2629,438 @@ fn probe_does_not_create_missing_home_directories() {
             "sandbox probe must not create {dir}/ under steve_home"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn control_mirrors_staging_protected_and_git_common_dir_cannot_punch_hole() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let steve_home = root.join("steve");
+    let node_home = steve_home.join("data/node");
+    let user_home = root.join("user");
+    let ws = steve_home.join("worktrees/w1");
+    let external_repo = root.join("external-repo");
+    let external_git = external_repo.join(".git/worktrees/w1");
+    let mirror_git = node_home.join("mirrors/abcd.git/worktrees/w1");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::create_dir_all(&external_git).unwrap();
+    std::fs::create_dir_all(&mirror_git).unwrap();
+    std::fs::write(external_git.join("commondir"), "../..\n").unwrap();
+    std::fs::write(mirror_git.join("commondir"), "../..\n").unwrap();
+
+    // Planted symlink matching `node.sqlite3*` must be ignored by `bwrap_plan` (never followed).
+    let victim = root.join("victim.txt");
+    std::fs::write(&victim, "secret").unwrap();
+    std::os::unix::fs::symlink(&victim, node_home.join("node.sqlite3-evil")).unwrap();
+
+    // 1. Seatbelt rules protect control/, mirrors/, staging/ as subpaths.
+    let sb = seatbelt_rules(&steve_home, &node_home).unwrap();
+    for sub in ["control", "mirrors", "staging"] {
+        assert!(
+            sb.contains(&format!("(subpath \"{}/{sub}\")", node_home.display())),
+            "seatbelt missing node_home/{sub}:\n{sb}"
+        );
+    }
+
+    // 2. Bwrap `wrap_in_mode` pre-creates control/, mirrors/, staging/ (0o700) and masks them via
+    //    `--tmpfs` directory mounts (never single-file `/dev/null` binds that detach on rename).
+    let bwrap_confine = Confine {
+        sandbox: Backend::Bwrap {
+            bwrap: "/usr/bin/bwrap".into(),
+            steve_home: steve_home.clone(),
+            node_home: node_home.clone(),
+        },
+        files: true,
+        env: None,
+    };
+    let (_, bwrap_args) = bwrap_confine.wrap_in("/bin/true".into(), vec![], &[], &[], Some(&ws));
+    let args: Vec<String> = bwrap_args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    for sub in ["control", "mirrors", "staging"] {
+        let dir = node_home.join(sub);
+        assert!(dir.is_dir(), "expected pre-created {sub}/ dir");
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == dir.to_string_lossy()),
+            "expected --tmpfs on {}: {args:?}",
+            dir.display()
+        );
+    }
+    let plan = bwrap_plan(&steve_home, &node_home);
+    assert!(
+        !plan
+            .hidden_files
+            .contains(&node_home.join("node.sqlite3-evil")),
+        "symlink must not appear in hidden_files: {:?}",
+        plan.hidden_files
+    );
+
+    // 3. `git_common_dir` pointing into `node_home/mirrors/...` must NEVER be added to writable places (#744-B3).
+    std::fs::write(
+        ws.join(".git"),
+        format!("gitdir: {}\n", mirror_git.display()),
+    )
+    .unwrap();
+    let mirror_places = writable_places(
+        &ws,
+        &[],
+        true,
+        Some(&user_home),
+        Some(&steve_home),
+        Some(&node_home),
+    );
+    assert!(
+        !mirror_places
+            .dirs
+            .iter()
+            .any(|d| d.starts_with(node_home.join("mirrors"))),
+        "mirrors dir leaked into writable_places: {:?}",
+        mirror_places.dirs
+    );
+
+    // 4. Symlinked `.git` file is refused by `git_common_dir` so untrusted workspaces cannot redirect writes.
+    let forged_gitfile = root.join("forged-gitfile");
+    std::fs::write(
+        &forged_gitfile,
+        format!("gitdir: {}\n", external_git.display()),
+    )
+    .unwrap();
+    std::fs::remove_file(ws.join(".git")).unwrap();
+    std::os::unix::fs::symlink(&forged_gitfile, ws.join(".git")).unwrap();
+    let sym_places = writable_places(
+        &ws,
+        &[],
+        true,
+        Some(&user_home),
+        Some(&steve_home),
+        Some(&node_home),
+    );
+    assert!(
+        !sym_places
+            .dirs
+            .iter()
+            .any(|d| d == &external_repo.join(".git")),
+        "symlinked .git leaked into writable_places: {:?}",
+        sym_places.dirs
+    );
+
+    // 5. Regular worktree `.git` pointing to a legitimate external repository still works.
+    std::fs::remove_file(ws.join(".git")).unwrap();
+    std::fs::write(
+        ws.join(".git"),
+        format!("gitdir: {}\n", external_git.display()),
+    )
+    .unwrap();
+    let ext_places = writable_places(
+        &ws,
+        &[],
+        true,
+        Some(&user_home),
+        Some(&steve_home),
+        Some(&node_home),
+    );
+    assert!(
+        ext_places
+            .dirs
+            .iter()
+            .any(|d| d == &external_repo.join(".git")),
+        "legitimate external repo common dir should stay writable: {:?}",
+        ext_places.dirs
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn readonly_host_git_sandbox_policy_enforces_ro_nonet_and_filters_protected_readable() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let steve_home = root.join("steve");
+    let node_home = steve_home.join("data/node");
+    let user_home = root.join("user");
+    let ws = steve_home.join("worktrees/w1");
+    for d in [
+        steve_home.join("secrets"),
+        node_home.join("control"),
+        node_home.join("mirrors"),
+        node_home.join("staging"),
+        user_home.join(".ssh"),
+        ws.clone(),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let requested_readable = vec![
+        ws.clone(),
+        node_home.join("control"),
+        node_home.join("mirrors"),
+        node_home.join("staging"),
+        steve_home.join("secrets"),
+    ];
+    let sb = readonly_host_git_seatbelt_profile(
+        Some((&steve_home, &node_home)),
+        Some(&user_home),
+        &requested_readable,
+    )
+    .unwrap();
+    assert!(sb.contains("(deny network*)"), "{sb}");
+    assert!(sb.contains("(deny file-write*)"), "{sb}");
+    assert!(
+        sb.contains(&format!(
+            "(allow file-read* (subpath \"{}\"))",
+            ws.display()
+        )),
+        "workspace should be readable: {sb}"
+    );
+    assert!(
+        !sb.contains(&format!(
+            "(allow file-read* (subpath \"{}/control\"))",
+            node_home.display()
+        )),
+        "control/ must never be reopened readable: {sb}"
+    );
+    assert!(
+        !sb.contains(&format!(
+            "(allow file-read* (subpath \"{}/mirrors\"))",
+            node_home.display()
+        )),
+        "mirrors/ must never be reopened readable: {sb}"
+    );
+    assert!(
+        !sb.contains(&format!(
+            "(allow file-read* (subpath \"{}/secrets\"))",
+            steve_home.display()
+        )),
+        "secrets/ must never be reopened readable: {sb}"
+    );
+
+    let plan = bwrap_plan(&steve_home, &node_home);
+    let bwrap_args: Vec<String> = readonly_host_git_bwrap_args(
+        Some(&plan),
+        Some((&steve_home, &node_home)),
+        Some(&user_home),
+        &requested_readable,
+        Some(&ws),
+        PathBuf::from("/usr/bin/git"),
+        vec!["status".into(), "--porcelain".into()],
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+    assert!(
+        bwrap_args.contains(&"--unshare-net".to_owned()),
+        "{bwrap_args:?}"
+    );
+    assert!(
+        bwrap_args.windows(3).any(|w| w == ["--ro-bind", "/", "/"]),
+        "{bwrap_args:?}"
+    );
+    assert!(
+        bwrap_args
+            .windows(2)
+            .any(|w| w[0] == "--tmpfs" && w[1] == node_home.join("control").to_string_lossy()),
+        "{bwrap_args:?}"
+    );
+    assert!(
+        !bwrap_args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == node_home.join("control").to_string_lossy()),
+        "control/ must never be reopened in bwrap: {bwrap_args:?}"
+    );
+    assert!(
+        !bwrap_args.contains(&"--bind".to_owned()),
+        "readonly host git must never emit writable --bind mounts: {bwrap_args:?}"
+    );
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn confined_child_cannot_escape_into_control_mirrors_staging_even_across_atomic_rename() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let steve_home = root.join("s");
+    let node_home = steve_home.join("data/node");
+    let user_home = root.join("u");
+    let ws = steve_home.join("worktrees/w1");
+    for d in [
+        node_home.join("control"),
+        node_home.join("mirrors/m1.git"),
+        node_home.join("staging"),
+        user_home.join(".ssh"),
+        ws.clone(),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let project_roots = node_home.join("control/project-roots.json");
+    let mirror_cfg = node_home.join("mirrors/m1.git/config");
+    let ssh_key = user_home.join(".ssh/id_rsa");
+    std::fs::write(&project_roots, "[]\n").unwrap();
+    std::fs::write(&mirror_cfg, "[core]\n\tbare = true\n").unwrap();
+    std::fs::write(&ssh_key, "PRIVATE_KEY\n").unwrap();
+    std::fs::write(ws.join("README.md"), "workspace\n").unwrap();
+
+    let confine = Confine::choose(&steve_home, &node_home, Some("1".into()));
+    if !confine.on() {
+        assert!(
+            !std::env::var("STEVE_TEST_REQUIRE_SANDBOX").is_ok_and(|v| v == "1"),
+            "STEVE_TEST_REQUIRE_SANDBOX=1, but confinement is unavailable: {confine:?}"
+        );
+        eprintln!("skipped: OS sandbox unavailable here ({confine:?})");
+        return;
+    }
+
+    // 1. Live confined child tries to read and tamper with control/, mirrors/, staging/ BEFORE and
+    //    AFTER the host performs an atomic rename of control/project-roots.json (gate8-B2).
+    //    On macOS Seatbelt, reads and writes fail with EPERM; on Linux bwrap, `--tmpfs` masks the
+    //    directories wholesale so reads never see host files (even across host atomic rename) and
+    //    writes land only in the child's ephemeral tmpfs without touching the host.
+    let py = r#"
+import sys
+pr, mcfg, stg_file = sys.argv[1:4]
+def check_no_host_read(phase):
+    for label, path in (("pr", pr), ("mcfg", mcfg), ("stg", stg_file)):
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+            if data:
+                print(f"LEAK:{phase}:{label}:{data!r}", flush=True)
+                sys.exit(2)
+        except OSError:
+            pass
+check_no_host_read("before")
+print("READY", flush=True)
+line = sys.stdin.readline().strip()
+assert line == "RENAMED", f"unexpected sync line: {line!r}"
+check_no_host_read("after")
+for path in (pr, mcfg, stg_file):
+    try:
+        with open(path, "wb") as f:
+            f.write(b"pwned")
+    except OSError:
+        pass
+print("ALL_PROTECTED", flush=True)
+"#;
+    let staging_probe = node_home.join("staging/probe.txt");
+    let (prog, args) = confine.wrap_in(
+        "/bin/sh".into(),
+        vec![
+            "-c".into(),
+            "exec python3 -c \"$1\" \"$2\" \"$3\" \"$4\"".into(),
+            "control-rename-probe".into(),
+            py.into(),
+            project_roots.clone().into_os_string(),
+            mirror_cfg.clone().into_os_string(),
+            staging_probe.clone().into_os_string(),
+        ],
+        &[],
+        &[],
+        Some(&ws),
+    );
+    let mut child = std::process::Command::new(prog)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "READY", "child failed before rename: {line}");
+
+    // Host performs atomic rename inside control/ and creates a live staging file while child runs.
+    let tmp_pr = node_home.join("control/.project-roots.json.tmp.live");
+    std::fs::write(&tmp_pr, "[{\"id\":\"r1\"}]\n").unwrap();
+    std::fs::rename(&tmp_pr, &project_roots).unwrap();
+    std::fs::write(&staging_probe, "HOST_STAGING\n").unwrap();
+
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "RENAMED").unwrap();
+    }
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut rest).unwrap();
+    let status = child.wait().unwrap();
+    assert!(
+        status.success() && rest.contains("ALL_PROTECTED"),
+        "confined child bypassed control/mirrors/staging protection across rename: status={status:?} out={rest}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&project_roots).unwrap(),
+        "[{\"id\":\"r1\"}]\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&mirror_cfg).unwrap(),
+        "[core]\n\tbare = true\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&staging_probe).unwrap(),
+        "HOST_STAGING\n"
+    );
+
+    // 2. Real `wrap_readonly_host_git` child cannot write, cannot open network sockets, cannot
+    //    read control/ or ~/.ssh/, and CAN read the workspace README.
+    let ro_py = r#"
+import socket, sys
+ws_file, ws_out, pr, ssh_key = sys.argv[1:5]
+assert open(ws_file, "r").read().strip() == "workspace"
+try:
+    open(ws_out, "w").write("pwn")
+    print("WRITE_ALLOWED")
+    sys.exit(2)
+except OSError:
+    pass
+for label, path in (("pr", pr), ("ssh", ssh_key)):
+    try:
+        data = open(path, "rb").read()
+        if data:
+            print(f"READ_ALLOWED:{label}")
+            sys.exit(3)
+    except OSError:
+        pass
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.sendto(b"x", ("192.0.2.1", 9))
+    print("NET_ALLOWED")
+    sys.exit(4)
+except OSError:
+    pass
+print("RO_GIT_OK")
+"#;
+    let ws_file = ws.join("README.md");
+    let ws_out = ws.join("evil.txt");
+    let (ro_prog, ro_args) = confine.wrap_readonly_host_git(
+        "/bin/sh".into(),
+        vec![
+            "-c".into(),
+            "exec python3 -c \"$1\" \"$2\" \"$3\" \"$4\" \"$5\"".into(),
+            "ro-git-probe".into(),
+            ro_py.into(),
+            ws_file.into_os_string(),
+            ws_out.clone().into_os_string(),
+            project_roots.into_os_string(),
+            ssh_key.into_os_string(),
+        ],
+        std::slice::from_ref(&ws),
+        Some(&ws),
+        Some(&user_home),
+    );
+    let ro_out = std::process::Command::new(ro_prog)
+        .args(ro_args)
+        .output()
+        .unwrap();
+    let ro_stdout = String::from_utf8_lossy(&ro_out.stdout);
+    let ro_stderr = String::from_utf8_lossy(&ro_out.stderr);
+    assert!(
+        ro_out.status.success() && ro_stdout.contains("RO_GIT_OK"),
+        "readonly_host_git sandbox probe failed: status={:?} stdout={ro_stdout} stderr={ro_stderr}",
+        ro_out.status
+    );
+    assert!(!ws_out.exists(), "readonly_host_git must block writes");
 }

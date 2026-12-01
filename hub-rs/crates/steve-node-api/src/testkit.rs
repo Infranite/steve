@@ -2267,6 +2267,45 @@ impl WorkspaceExecutor for FakeNode {
             issues: if last { s.issues.clone() } else { vec![] },
         })
     }
+    async fn browse_dir(&self, q: BrowseDirRequest) -> ApiResult<BrowseDirResponse> {
+        Ok(BrowseDirResponse {
+            path: q.path,
+            parent: None,
+            exists: true,
+            denied: false,
+            git: false,
+            dirs: vec![],
+            more: false,
+        })
+    }
+    async fn describe_dir(&self, q: DescribeDirRequest) -> ApiResult<DescribeDirResponse> {
+        Ok(DescribeDirResponse {
+            resolved_path: q.path,
+            exists: true,
+            is_dir: true,
+            git: false,
+            files: vec![],
+            readmes: vec![],
+        })
+    }
+    async fn register_root(&self, q: RegisterRootRequest) -> ApiResult<RegisterRootResponse> {
+        let root_id = host_root_id(&q.path)
+            .ok_or_else(|| Error::new(Code::Invalid, "path must be absolute"))?;
+        Ok(RegisterRootResponse {
+            root: RootInfo {
+                id: root_id,
+                display: q.display,
+                access: RootAccess::ReadWrite,
+            },
+            canonical_path: q.path,
+        })
+    }
+    async fn unregister_root(
+        &self,
+        _q: UnregisterRootRequest,
+    ) -> ApiResult<UnregisterRootResponse> {
+        Ok(UnregisterRootResponse { removed: true })
+    }
 }
 
 #[async_trait]

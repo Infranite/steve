@@ -35,10 +35,10 @@ Fs	steve-acp/src/rollout.rs	2
 Fs	steve-acp/src/state_dir.rs	1
 Fs	steve-acp/src/transcript.rs	9
 Fs	steve-auth/src/config.rs	2
-Fs	steve-confine/src/control.rs	4
-Fs	steve-confine/src/lib.rs	4
+Fs	steve-confine/src/control.rs	5
+Fs	steve-confine/src/lib.rs	6
 Fs	steve-confine/src/probe.rs	2
-Fs	steve-confine/src/profile.rs	19
+Fs	steve-confine/src/profile.rs	24
 Fs	steve-core/src/attachments.rs	6
 Fs	steve-core/src/config.rs	3
 Fs	steve-core/src/orchestrator.rs	7

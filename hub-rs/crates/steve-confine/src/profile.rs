@@ -477,6 +477,121 @@ pub fn pure_compute_bwrap_args(
     a.extend(args);
     a
 }
+
+/// Filter `readable` paths to strictly exclude Steve/Node control-plane and protected directories so
+/// read-only host-side Git probes can never reopen `control/`, `mirrors/`, `staging/`, `secrets/`,
+/// or `PROTECTED` entries.
+fn filter_host_git_readable(readable: &[PathBuf], homes: Option<(&Path, &Path)>) -> Vec<PathBuf> {
+    let steve = homes.map(|(s, _)| s);
+    let node = homes.map(|(_, n)| n);
+    readable
+        .iter()
+        .filter(|p| !super::is_protected_path(p, steve, node))
+        .cloned()
+        .collect()
+}
+
+/// macOS Seatbelt profile for host-side read-only Git inspection of untrusted workspaces:
+/// denies all network access, denies all filesystem writes (except `/dev/null`), hides sensitive
+/// user-home directories and Steve/Node control planes, and reopens only the validated `readable`
+/// workspace/shadow-gitdir paths strictly for `file-read*` (never `file-write*`).
+pub fn readonly_host_git_seatbelt_profile(
+    homes: Option<(&Path, &Path)>,
+    user_home: Option<&Path>,
+    readable: &[PathBuf],
+) -> Option<String> {
+    let control = match homes {
+        Some((steve, node)) => Some(super::control::control_rules(steve, node)?),
+        None => None,
+    };
+    Some(readonly_host_git_seatbelt_with_rules(
+        homes,
+        control.as_deref(),
+        user_home,
+        readable,
+    ))
+}
+
+pub(super) fn readonly_host_git_seatbelt_with_rules(
+    homes: Option<(&Path, &Path)>,
+    control_rules: Option<&str>,
+    user_home: Option<&Path>,
+    readable: &[PathBuf],
+) -> String {
+    let mut s = String::from(
+        "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n(allow file-write* (literal \"/dev/null\"))\n",
+    );
+    let hidden = pure_compute_hidden_home_paths(user_home);
+    s.push_str(&seatbelt_hide_cli(&hidden));
+    if let Some(rules) = control_rules {
+        s.push_str(rules);
+    }
+    let safe_readable = filter_host_git_readable(readable, homes);
+    open_paths(&mut s, &safe_readable, &[]);
+    s
+}
+
+/// Linux Bubblewrap arguments for host-side read-only Git inspection of untrusted workspaces:
+/// unshares network/IPC/PID/UTS namespaces, mounts `/` strictly read-only, applies the Node
+/// control-plane plan in read-only mode (masking `control/`, `mirrors/`, `staging/`, `secrets/`,
+/// etc. with `tmpfs`), hides sensitive user-home directories, and re-binds only validated
+/// `readable` paths strictly read-only.
+pub fn readonly_host_git_bwrap_args(
+    plan: Option<&BwrapPlan>,
+    homes: Option<(&Path, &Path)>,
+    user_home: Option<&Path>,
+    readable: &[PathBuf],
+    chdir: Option<&Path>,
+    program: PathBuf,
+    args: Vec<OsString>,
+) -> Vec<OsString> {
+    let mut a: Vec<OsString> = vec![
+        "--unshare-net".into(),
+        "--unshare-ipc".into(),
+        "--unshare-pid".into(),
+        "--unshare-uts".into(),
+        "--die-with-parent".into(),
+        "--ro-bind".into(),
+        "/".into(),
+        "/".into(),
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+    ];
+    if let Some(p) = plan {
+        for path in &p.masked {
+            a.extend(["--tmpfs".into(), path.into()]);
+        }
+        for path in &p.writable {
+            a.extend(["--ro-bind".into(), path.into(), path.into()]);
+        }
+        for path in p.hidden_dirs.iter().filter(|d| d.is_dir()) {
+            a.extend(["--tmpfs".into(), path.into()]);
+        }
+        for path in &p.hidden_files {
+            a.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
+        }
+    }
+    let hidden = pure_compute_hidden_home_paths(user_home);
+    let _ = bwrap_hide_cli(&mut a, &hidden);
+    for path in filter_host_git_readable(readable, homes) {
+        let real = std::fs::canonicalize(&path).unwrap_or(path);
+        if real.is_dir() || real.is_file() {
+            a.extend(["--ro-bind".into(), real.clone().into(), real.into()]);
+        }
+    }
+    if let Some(cwd) = chdir {
+        let cwd_real = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        if cwd_real.is_dir() {
+            a.extend(["--chdir".into(), cwd_real.into()]);
+        }
+    }
+    a.push("--".into());
+    a.push(program.into());
+    a.extend(args);
+    a
+}
 /// Seatbelt: those names in the store, and whatever is under them (a lock directory), readable
 /// and writable after everything that hides the directory; the way to it may be looked at.
 pub(super) fn seatbelt_login(l: &LoginStore) -> String {

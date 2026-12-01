@@ -763,6 +763,201 @@ pub struct DescribeDirResponse {
     pub readmes: Vec<(String, String)>,
 }
 
+/// Request to register an existing project directory as a persistent read-write root on a Node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRootRequest {
+    pub path: String,
+    pub display: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRootResponse {
+    pub root: crate::discovery::RootInfo,
+    pub canonical_path: String,
+}
+
+/// Request to remove a previously registered project root from a Node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisterRootRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisterRootResponse {
+    pub removed: bool,
+}
+
+/// Maximum accepted Git remote URL length (bytes).
+pub const MAX_GIT_REMOTE_LEN: usize = 4096;
+/// Maximum accepted Git branch name length (bytes).
+pub const MAX_GIT_BRANCH_LEN: usize = 255;
+
+/// Deterministic [`RootId`] for a canonical absolute project directory path.
+pub fn host_root_id(path: &str) -> Option<RootId> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    RootId::new(derived_id("host-root", path)).ok()
+}
+
+fn extract_url_host(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(v6) = hostport.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        hostport.rsplit_once(':').map_or(hostport, |(h, _)| h)
+    };
+    Some(host.trim_end_matches('.'))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+/// True when `url` targets a loopback host (`localhost`, `127.0.0.1`, `::1`).
+pub fn git_remote_is_loopback(url: &str) -> bool {
+    extract_url_host(url.trim()).is_some_and(is_loopback_host)
+}
+
+fn valid_scp_atom(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+}
+
+fn parse_host_port(hostport: &str) -> Option<&str> {
+    if hostport.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        let (addr, rest) = after_open.split_once(']')?;
+        addr.parse::<std::net::Ipv6Addr>().ok()?;
+        if !rest.is_empty() {
+            let port = rest.strip_prefix(':')?;
+            if port.is_empty() || port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                return None;
+            }
+        }
+        return Some(addr);
+    }
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (hostport, None),
+    };
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+    {
+        return None;
+    }
+    if let Some(p) = port
+        && (p.is_empty() || p.parse::<u16>().ok().filter(|&n| n > 0).is_none())
+    {
+        return None;
+    }
+    Some(host)
+}
+
+/// Validate a Git remote URL without invoking external parsers or leaking credentials.
+/// Allows `https://`, `ssh://`, SCP `host:path`, and (when `allow_loopback_http` is set for
+/// isolated test harnesses) `http://` targeting a loopback address.
+pub fn validate_git_remote(
+    raw: &str,
+    allow_loopback_http: bool,
+) -> Result<String, ProjectSetupError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_GIT_REMOTE_LEN
+        || trimmed.starts_with('-')
+        || trimmed.contains(['\\', '?', '#'])
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ProjectSetupError::Remote);
+    }
+    let valid = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let Some((authority, path)) = rest.split_once('/') else {
+            return Err(ProjectSetupError::Remote);
+        };
+        if authority.is_empty() || path.is_empty() || authority.starts_with('@') {
+            false
+        } else {
+            let (userinfo, hostport) = match authority.rsplit_once('@') {
+                Some((u, hp))
+                    if !u.is_empty()
+                        && !authority[..authority.len() - hp.len() - 1].contains('@') =>
+                {
+                    (Some(u), hp)
+                }
+                Some(_) => return Err(ProjectSetupError::Remote),
+                None => (None, authority),
+            };
+            if let Some(host) = parse_host_port(hostport) {
+                match scheme {
+                    "https" => userinfo.is_none(),
+                    "http" => allow_loopback_http && userinfo.is_none() && is_loopback_host(host),
+                    "ssh" => userinfo.is_none_or(|u| !u.contains(':') && valid_scp_atom(u)),
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+    } else if trimmed.contains("::") {
+        false
+    } else {
+        trimmed.split_once(':').is_some_and(|(addr, path)| {
+            let addr_lower = addr.to_ascii_lowercase();
+            !path.is_empty()
+                && !path.starts_with('-')
+                && !path.starts_with(':')
+                && !path.contains('@')
+                && !matches!(
+                    addr_lower.as_str(),
+                    "file" | "git" | "http" | "https" | "ssh" | "ext" | "fd" | "ftp" | "ftps"
+                )
+                && match addr.split_once('@') {
+                    Some((user, host)) => valid_scp_atom(user) && valid_scp_atom(host),
+                    None => valid_scp_atom(addr),
+                }
+        })
+    };
+    valid
+        .then(|| trimmed.to_string())
+        .ok_or(ProjectSetupError::Remote)
+}
+
+/// Validate a literal Git branch name (never a revision expression, flag, wildcard, or `HEAD`).
+pub fn validate_git_branch(raw: &str) -> Result<String, ProjectSetupError> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw == "HEAD"
+        || raw.len() > MAX_GIT_BRANCH_LEN
+        || raw.contains("..")
+        || raw.contains("@{")
+        || raw.ends_with('.')
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c))
+        || raw
+            .split('/')
+            .any(|p| p.is_empty() || p.starts_with('.') || p.ends_with(".lock"))
+    {
+        return Err(ProjectSetupError::Branch);
+    }
+    Ok(raw.to_string())
+}
+
 /// Colocated path check (canonicalization + directory check, e.g. for knowledge folder policy).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathCheckRequest {
@@ -1024,4 +1219,68 @@ pub struct McpStdioCallResponse {
 pub struct McpStdioSweepRequest {
     /// Currently existing `(server_id, updated)` versions in the Hub store.
     pub live: Vec<(String, i64)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_root_id_requires_absolute_path_and_is_deterministic() {
+        assert!(host_root_id("relative/path").is_none());
+        let a = host_root_id("/srv/repos/demo").unwrap();
+        let b = host_root_id("/srv/repos/demo").unwrap();
+        let c = host_root_id("/srv/repos/other").unwrap();
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn validate_git_remote_enforces_safe_schemes_case_insensitively_and_loopback_flag() {
+        assert_eq!(
+            validate_git_remote("  https://github.com/org/repo.git  ", false).unwrap(),
+            "https://github.com/org/repo.git"
+        );
+        assert!(validate_git_remote("git@github.com:org/repo.git", false).is_ok());
+        assert!(validate_git_remote("ssh://git@github.com:2222/org/repo.git", false).is_ok());
+        for bad in [
+            "https://user@github.com/org/repo.git",
+            "ssh://user:pass@github.com/org/repo.git",
+            "file:///tmp/repo.git",
+            "file:/tmp/repo.git",
+            "FILE:/tmp/repo.git",
+            "File:/etc/passwd",
+            "EXT:sh",
+            "HTTP:/repo",
+            "HTTPS:/repo",
+            "SSH:/repo",
+            "GIT:/repo",
+            "FD:0",
+            "FTP:/repo",
+            "ext::sh -c id",
+            "git://github.com/org/repo.git",
+            "http://127.0.0.1:8080/repo.git",
+            "HTTPS://github.com/org/repo.git",
+        ] {
+            assert!(validate_git_remote(bad, false).is_err(), "{bad} must fail");
+        }
+        assert!(validate_git_remote("http://127.0.0.1:8080/repo.git", true).is_ok());
+        assert!(validate_git_remote("http://[::1]:8080/repo.git", true).is_ok());
+        assert!(validate_git_remote("http://localhost:9000/repo.git", true).is_ok());
+        assert!(validate_git_remote("http://example.com/repo.git", true).is_err());
+    }
+
+    #[test]
+    fn validate_git_branch_rejects_revs_flags_and_special_names() {
+        assert_eq!(validate_git_branch("main").unwrap(), "main");
+        assert_eq!(
+            validate_git_branch("feat/host-git").unwrap(),
+            "feat/host-git"
+        );
+        for bad in [
+            "", "-main", "HEAD", "a..b", "refs@{0}", "a/", "/a", "a.", "a.lock", "a//b", "a*b",
+        ] {
+            assert!(validate_git_branch(bad).is_err(), "{bad} should fail");
+        }
+    }
 }
