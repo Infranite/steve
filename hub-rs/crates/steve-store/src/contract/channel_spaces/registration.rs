@@ -155,6 +155,42 @@ pub fn ensure_settings(
     )? > 0)
 }
 
+/// Backfills `spaces.connection_id` when it was cleared (`ON DELETE SET NULL`) by a prior
+/// connection deletion. Only fills when `connection_id IS NULL` and no other space in the same
+/// workspace already owns `(workspace_id, connection_id, external_id)`.
+pub fn restore_connection(
+    w: &mut W<'_>,
+    ws: &str,
+    space: &str,
+    connection: &str,
+    external_id: &str,
+    now: i64,
+) -> Result<bool> {
+    let taken = w
+        .one(
+            Query::select()
+                .column("id")
+                .from("spaces")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("connection_id").eq(connection))
+                .and_where(Expr::col("external_id").eq(external_id))
+                .limit(1),
+            |_| Ok(()),
+        )?
+        .is_some();
+    if taken {
+        return Ok(false);
+    }
+    Ok(w.exec(
+        Query::update()
+            .table("spaces")
+            .value("connection_id", connection)
+            .value("updated", now)
+            .and_where(Expr::col("id").eq(space))
+            .and_where(Expr::col("connection_id").is_null()),
+    )? > 0)
+}
+
 pub fn see(
     w: &mut W<'_>,
     ws: &str,

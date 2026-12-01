@@ -382,36 +382,44 @@ pub fn identities(r: &mut impl Read, space: &str) -> Result<Vec<Identity>> {
     )
 }
 
-pub struct OriginalRoute {
+pub struct ActiveRoute {
     pub connection: String,
     pub adapter: String,
     pub space_status: String,
     pub connection_status: String,
 }
 
-pub fn original_route(r: &mut impl Read, space: &str) -> Result<Option<OriginalRoute>> {
+/// Resolves the current sending route for `space`: prefers the active `space_identities`
+/// connection of `sender_account` when supplied (matching outbound `sending_space`), otherwise
+/// resolves via the space's active voice (`voice_expr()`).
+pub fn active_route(
+    r: &mut impl Read,
+    space: &str,
+    sender_account: Option<&str>,
+) -> Result<Option<ActiveRoute>> {
+    let Some(row) = get(r, space)? else {
+        return Ok(None);
+    };
+    let conn = match sender_account {
+        Some(account) => {
+            super::active_connection_for_account(r, space, account)?.unwrap_or(row.connection_id)
+        }
+        None => row.connection_id,
+    };
+    if conn.is_empty() {
+        return Ok(None);
+    }
     r.one(
         Query::select()
-            .columns([
-                ("c", "id"),
-                ("c", "adapter"),
-                ("s", "status"),
-                ("c", "status"),
-            ])
-            .from_as("spaces", "s")
-            .join_as(
-                JoinType::InnerJoin,
-                "connections",
-                "c",
-                Expr::col(("c", "id")).equals(("s", "connection_id")),
-            )
-            .and_where(Expr::col(("s", "id")).eq(space)),
-        |row| {
-            Ok(OriginalRoute {
-                connection: row.get(0)?,
-                adapter: row.get(1)?,
-                space_status: row.get(2)?,
-                connection_status: row.get(3)?,
+            .columns(["id", "adapter", "status"])
+            .from("connections")
+            .and_where(Expr::col("id").eq(conn)),
+        |c| {
+            Ok(ActiveRoute {
+                connection: c.get(0)?,
+                adapter: c.get(1)?,
+                space_status: row.status.clone(),
+                connection_status: c.get(2)?,
             })
         },
     )

@@ -270,8 +270,6 @@ enum DeadLetterReason {
     RuleRefused,
     NotFound,
     Conflict,
-    Forbidden,
-    Unauthenticated,
     GatewayRejected,
     TypedRejected,
 }
@@ -284,8 +282,6 @@ impl DeadLetterReason {
             Self::RuleRefused => "rule_refused",
             Self::NotFound => "not_found",
             Self::Conflict => "conflict",
-            Self::Forbidden => "forbidden",
-            Self::Unauthenticated => "unauthenticated",
             Self::GatewayRejected => "gateway_rejected",
             Self::TypedRejected => "typed_rejected",
         }
@@ -297,37 +293,47 @@ impl DeadLetterReason {
 enum DeliverFailure {
     /// The feed run was stopped: exit cleanly without closing as an error or dead-lettering.
     Stopped,
-    /// Infrastructure or retryable storage failure: close session unacked so the batch retries.
+    /// Infrastructure, auth/permission, or retryable failure: close session unacked so the batch retries.
     RetrySession,
     /// Single-message / business error: retain a typed dead letter and continue advancing.
     DeadLetter(DeadLetterReason),
 }
 
 /// Exhaustively classifies inbound pipeline errors by type (never by string matching).
-/// Only genuine infrastructure / retryable storage failures end the session unacked; business
-/// errors dead-letter the single message so a poison message never stalls the channel feed.
+/// Infrastructure, auth/permission, and transient gateway/typed failures end the session unacked
+/// so systemic faults never silently swallow messages; single-message business errors dead-letter
+/// the item so a poison message never stalls the channel feed.
 fn classify_deliver_error(stopped: bool, err: &ApiError) -> DeliverFailure {
+    use steve_modules::gateway::GatewayError;
+    use steve_types::Retry;
+
     if stopped {
         return DeliverFailure::Stopped;
     }
     match err {
-        ApiError::Internal(_) => DeliverFailure::RetrySession,
-        ApiError::Typed(e)
-            if matches!(
-                e.retry,
-                steve_types::Retry::Now | steve_types::Retry::Later { .. }
-            ) =>
-        {
+        ApiError::Internal(_) | ApiError::Unauthenticated | ApiError::Forbidden(_) => {
             DeliverFailure::RetrySession
         }
+        ApiError::Gateway(e) => match e {
+            GatewayError::Timeout(_)
+            | GatewayError::LocalNodeUpdating
+            | GatewayError::Startup(_)
+            | GatewayError::Other(_) => DeliverFailure::RetrySession,
+            GatewayError::NeedsTools
+            | GatewayError::MissingCapability
+            | GatewayError::UnsupportedMultimodal(_)
+            | GatewayError::ToolDenied => {
+                DeliverFailure::DeadLetter(DeadLetterReason::GatewayRejected)
+            }
+        },
+        ApiError::Typed(e) => match e.retry {
+            Retry::Now | Retry::Later { .. } => DeliverFailure::RetrySession,
+            Retry::Never => DeliverFailure::DeadLetter(DeadLetterReason::TypedRejected),
+        },
         ApiError::Invalid(_) => DeliverFailure::DeadLetter(DeadLetterReason::InvalidInbound),
         ApiError::Rule(_) => DeliverFailure::DeadLetter(DeadLetterReason::RuleRefused),
         ApiError::NotFound(_) => DeliverFailure::DeadLetter(DeadLetterReason::NotFound),
         ApiError::Conflict(_) => DeliverFailure::DeadLetter(DeadLetterReason::Conflict),
-        ApiError::Forbidden(_) => DeliverFailure::DeadLetter(DeadLetterReason::Forbidden),
-        ApiError::Unauthenticated => DeliverFailure::DeadLetter(DeadLetterReason::Unauthenticated),
-        ApiError::Gateway(_) => DeliverFailure::DeadLetter(DeadLetterReason::GatewayRejected),
-        ApiError::Typed(_) => DeliverFailure::DeadLetter(DeadLetterReason::TypedRejected),
     }
 }
 
@@ -1265,10 +1271,10 @@ mod retry_sequence_tests {
     }
 
     #[test]
-    fn deliver_error_classification_only_retries_session_on_infrastructure_errors() {
+    fn deliver_error_classification_retries_systemic_and_dead_letters_business_errors() {
         use super::{DeadLetterReason, DeliverFailure, classify_deliver_error};
         use steve_modules::ApiError;
-        use steve_modules::gateway::GatewayError;
+        use steve_modules::gateway::{GatewayError, TimeoutPhase};
         use steve_types::{Code, Error as TypedError, Retry};
 
         assert_eq!(
@@ -1279,24 +1285,25 @@ mod retry_sequence_tests {
             classify_deliver_error(true, &ApiError::conflict("run stopped")),
             DeliverFailure::Stopped
         );
-        assert_eq!(
-            classify_deliver_error(false, &ApiError::Internal("disk full".into())),
-            DeliverFailure::RetrySession
-        );
-        assert_eq!(
-            classify_deliver_error(
-                false,
-                &ApiError::typed(TypedError::later(Code::Unavailable, "store unavailable"))
-            ),
-            DeliverFailure::RetrySession
-        );
-        assert_eq!(
-            classify_deliver_error(
-                false,
-                &ApiError::typed(TypedError::new(Code::Busy, "contended").retry(Retry::Now))
-            ),
-            DeliverFailure::RetrySession
-        );
+
+        let retry_cases = [
+            ApiError::Internal("disk full".into()),
+            ApiError::Unauthenticated,
+            ApiError::forbidden("denied"),
+            ApiError::Gateway(GatewayError::Timeout(TimeoutPhase::Execution)),
+            ApiError::Gateway(GatewayError::LocalNodeUpdating),
+            ApiError::Gateway(GatewayError::Startup("spawn failed".into())),
+            ApiError::Gateway(GatewayError::Other("model unavailable".into())),
+            ApiError::typed(TypedError::later(Code::Unavailable, "store unavailable")),
+            ApiError::typed(TypedError::new(Code::Busy, "contended").retry(Retry::Now)),
+        ];
+        for err in retry_cases {
+            assert_eq!(
+                classify_deliver_error(false, &err),
+                DeliverFailure::RetrySession,
+                "{err:?}"
+            );
+        }
 
         let dead_letter_cases = [
             (
@@ -1325,17 +1332,22 @@ mod retry_sequence_tests {
                 "conflict",
             ),
             (
-                ApiError::forbidden("denied"),
-                DeadLetterReason::Forbidden,
-                "forbidden",
+                ApiError::Gateway(GatewayError::NeedsTools),
+                DeadLetterReason::GatewayRejected,
+                "gateway_rejected",
             ),
             (
-                ApiError::Unauthenticated,
-                DeadLetterReason::Unauthenticated,
-                "unauthenticated",
+                ApiError::Gateway(GatewayError::MissingCapability),
+                DeadLetterReason::GatewayRejected,
+                "gateway_rejected",
             ),
             (
-                ApiError::Gateway(GatewayError::Other("model unavailable".into())),
+                ApiError::Gateway(GatewayError::UnsupportedMultimodal("image/webp".into())),
+                DeadLetterReason::GatewayRejected,
+                "gateway_rejected",
+            ),
+            (
+                ApiError::Gateway(GatewayError::ToolDenied),
                 DeadLetterReason::GatewayRejected,
                 "gateway_rejected",
             ),

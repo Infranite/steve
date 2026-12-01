@@ -597,16 +597,26 @@ pub struct NewSpace<'a> {
 }
 
 /// Finds or creates the space and ensures its `space_settings` row exists (`configured=0`,
-/// `muted=n.muted`). Rejoining an abandoned historical space (whose settings were deleted when its
-/// prior connection disconnected) restores default settings and reactivates `left` spaces so
-/// inbound messages and space views continue without losing history. Returns the current row and
-/// whether a new space row was created now.
+/// `muted=n.muted`). Rejoining an abandoned historical space (whose settings were deleted and
+/// `spaces.connection_id` cleared when its prior connection disconnected) backfills
+/// `spaces.connection_id` when NULL, restores default settings, and reactivates `left` spaces so
+/// inbound messages, outbound routing, and space views continue without losing history. Returns
+/// the current row and whether a new space row was created now.
 pub fn locate_or_create(
     w: &mut steve_store::W<'_>,
     n: &NewSpace,
 ) -> ChannelResult<(SpaceRow, bool)> {
     if let Some(s) = find_as(w, n.ws, n.connection_id, n.external_id, n.platform)? {
         let saw = registration::see(w, n.ws, &s.id, n.connection_id, n.platform, n.now)?;
+        let attached = s.via.is_empty()
+            && registration::restore_connection(
+                w,
+                n.ws,
+                &s.id,
+                n.connection_id,
+                &s.external_id,
+                n.now,
+            )?;
         let kind = SpaceKind::parse(&s.kind).unwrap_or(n.kind);
         let muted = n.muted && kind.is_group();
         let restored = registration::ensure_settings(
@@ -622,13 +632,13 @@ pub fn locate_or_create(
         if restored && muted {
             metrics::counter!("steve_channel_new_group_silent_total").increment(1);
         }
-        if saw || restored || reactivated {
+        if saw || attached || restored || reactivated {
             w.emit(steve_types::ChannelsEvent::Space {
                 ws: n.ws.into(),
                 id: s.id.clone().into(),
             });
         }
-        let space = if saw || reactivated {
+        let space = if saw || attached || reactivated {
             steve_store::channel_spaces::rows::get(w, &s.id)?
                 .ok_or_else(|| ApiError::not_found("空间"))?
         } else {

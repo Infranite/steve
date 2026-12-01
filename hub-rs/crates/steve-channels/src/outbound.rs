@@ -1903,8 +1903,12 @@ fn claim_permission(
 ) -> ChannelResult<Option<SendOutcome>> {
     // its space has no live connection any more (disconnected, cleaned up): it can never be
     // sent, so it fails once instead of being picked up by the queue forever
-    let live = steve_store::channel_spaces::rows::original_route(w, &row.space_id)?
-        .is_some_and(|route| route.space_status != "left" && route.connection_status != "revoked");
+    let live = steve_store::channel_spaces::rows::active_route(
+        w,
+        &row.space_id,
+        row.sender_account_id.as_deref(),
+    )?
+    .is_some_and(|route| route.space_status != "left" && route.connection_status != "revoked");
     if !live {
         fail_orphaned_message(w, &row)?;
         return Ok(Some(SendOutcome::Skipped));
@@ -2027,11 +2031,13 @@ impl Outbox {
         // tried before: again only while the provider drops repeats
         let tried = send_state::get(w, &row.id)?.and_then(|s| s.first_at);
         if let Some(first) = tried {
-            let window = steve_store::channel_spaces::rows::original_route(w, &row.space_id)?
-                .and_then(|route| {
-                    self.send_dedup(ch, w, &row.ws, &route.connection, &route.adapter)
-                })
-                .map(|d| d.as_millis() as i64);
+            let window = steve_store::channel_spaces::rows::active_route(
+                w,
+                &row.space_id,
+                row.sender_account_id.as_deref(),
+            )?
+            .and_then(|route| self.send_dedup(ch, w, &row.ws, &route.connection, &route.adapter))
+            .map(|d| d.as_millis() as i64);
             if !window.is_some_and(|w| now < first + w) {
                 delivery_repo::transition(
                     w,
