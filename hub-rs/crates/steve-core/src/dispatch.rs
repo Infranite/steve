@@ -1324,6 +1324,8 @@ mod tests {
                     worktree: false,
                     default_bot: None,
                     release: None,
+                    review_skill_id: None,
+                    pre_merge_checks: Vec::new(),
                 },
             )
             .unwrap();

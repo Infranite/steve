@@ -184,6 +184,8 @@ pub struct Project {
     pub archived: bool,
     pub created: i64,
     pub updated: i64,
+    pub review_skill_id: Option<String>,
+    pub pre_merge_checks: Vec<steve_types::PreMergeCheckRule>,
 }
 
 impl Project {
@@ -202,6 +204,8 @@ impl Project {
             archived: bool_col(r, "archived")?,
             created: r.get("created")?,
             updated: r.get("updated")?,
+            review_skill_id: r.get("review_skill_id")?,
+            pre_merge_checks: json_col(r, "pre_merge_checks", Vec::new())?,
         })
     }
 }

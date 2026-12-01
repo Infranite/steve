@@ -385,6 +385,8 @@ fn sample_project(root: &Path, device: &str) -> steve_core::repo::Project {
         archived: false,
         created: 1,
         updated: 1,
+        review_skill_id: None,
+        pre_merge_checks: Vec::new(),
     }
 }
 

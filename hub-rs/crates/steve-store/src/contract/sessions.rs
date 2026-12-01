@@ -107,3 +107,35 @@ pub fn device(r: &mut impl Read, ws: &str, session: &str) -> Result<Option<Strin
         |row| row.get(0),
     )
 }
+
+/// Returns `(workspace_id, item_id, project_id, (source_label, source_code))` of the item bound
+/// to `session`, if any.
+pub fn session_item_context(
+    r: &mut impl Read,
+    session: &str,
+) -> Result<Option<(String, String, Option<String>, (String, String))>> {
+    r.one(
+        Query::select()
+            .columns([
+                ("i", "workspace_id"),
+                ("i", "id"),
+                ("i", "project_id"),
+                ("i", "source"),
+            ])
+            .from_as("sessions", "s")
+            .join_as(
+                sea_query::JoinType::InnerJoin,
+                "items",
+                "i",
+                Expr::col(("i", "id")).eq(Expr::col(("s", "item_id"))),
+            )
+            .and_where(Expr::col(("s", "id")).eq(session))
+            .limit(1),
+        |row| {
+            let raw_source: String = row.get(3)?;
+            let source = serde_json::from_str::<(String, String)>(&raw_source)
+                .unwrap_or_else(|_| (String::new(), String::new()));
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, source))
+        },
+    )
+}

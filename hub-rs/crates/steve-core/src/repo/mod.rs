@@ -133,6 +133,8 @@ impl Db {
                 worktree,
                 default_bot: default_bot.map(String::from),
                 release: release.cloned(),
+                review_skill_id: None,
+                pre_merge_checks: Vec::new(),
             },
         )?)
     }

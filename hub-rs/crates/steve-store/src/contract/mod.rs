@@ -24,6 +24,7 @@ pub mod backup_policy;
 mod bot_rows;
 pub mod bots;
 mod catalog_rows;
+pub mod change_requests;
 pub mod changesets;
 pub mod channel_feed;
 pub mod channel_messages;

@@ -297,6 +297,8 @@ impl StoreBackend {
             worktree: p.worktree,
             default_bot: p.default_bot.clone(),
             release,
+            review_skill_id: None,
+            pre_merge_checks: Vec::new(),
         };
         obj(self.0.projects().create(ws, &np).map_err(err)?)
     }
@@ -348,6 +350,17 @@ impl StoreBackend {
     }
     pub fn bot_in_workspace(&self, id: &str, ws: &str) -> BResult<bool> {
         self.0.bots().in_workspace(id, ws).map_err(err)
+    }
+    pub fn skill_in_workspace(&self, id: &str, ws: &str) -> BResult<bool> {
+        self.0
+            .read(|r| {
+                Ok::<_, s::StoreError>(
+                    s::caps::skills::Skills(r)
+                        .get(id)?
+                        .is_some_and(|sk| sk.workspace_id == ws),
+                )
+            })
+            .map_err(err)
     }
     pub fn bot_default_project(&self, id: &str, ws: &str) -> BResult<Option<String>> {
         self.0.bots().default_project(id, ws).map_err(err)

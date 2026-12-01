@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use jsonwebtoken::DecodingKey;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 pub use model::{App, Call, CheckRun, CommitStatus, Fault, Hook, Installation, Pull, Repo, World};
@@ -395,6 +395,44 @@ impl FakeGitHub {
             w.comparisons
                 .insert((repo.into(), format!("{base}...{head}")), comparison);
         });
+    }
+
+    pub fn set_file(&self, repo: &str, git_ref: &str, path: &str, content: &str) {
+        self.with(|w| {
+            w.files.insert(
+                (
+                    repo.into(),
+                    git_ref.into(),
+                    path.trim_start_matches('/').into(),
+                ),
+                content.into(),
+            );
+        });
+    }
+
+    pub fn set_behind_by(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+        behind_by: u64,
+        files: &[&str],
+    ) {
+        let files_json: Vec<Value> = files
+            .iter()
+            .map(|f| json!({ "filename": f, "status": "modified" }))
+            .collect();
+        self.set_compare(
+            repo,
+            base,
+            head,
+            json!({
+                "behind_by": behind_by,
+                "ahead_by": 1,
+                "status": if behind_by > 0 { "diverged" } else { "ahead" },
+                "files": files_json,
+            }),
+        );
     }
 
     /// A new commit on the PR's head (pair with a `pull_request.synchronize` webhook).

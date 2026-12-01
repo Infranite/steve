@@ -38,6 +38,10 @@ pub struct NewProject {
     pub worktree: bool,
     pub default_bot: Option<String>,
     pub release: Option<Release>,
+    #[serde(default)]
+    pub review_skill_id: Option<String>,
+    #[serde(default)]
+    pub pre_merge_checks: Vec<steve_types::PreMergeCheckRule>,
 }
 
 /// Fields of a project that may change; nullable columns use `Some(None)` for "set to null".
@@ -67,6 +71,14 @@ pub struct ProjectPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub release: Option<Option<Release>>,
+    #[serde(
+        default,
+        deserialize_with = "double",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_skill_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_merge_checks: Option<Vec<steve_types::PreMergeCheckRule>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
 }
@@ -108,9 +120,10 @@ impl Projects<'_> {
         self.0.write_conn(|w| {
             let (id, t) = (uid("prj"), now());
             let release = p.release.as_ref().map(to_json).transpose()?;
+            let pre_merge_checks = to_json(&p.pre_merge_checks)?;
             w.c.run(
-                "INSERT INTO projects (id, workspace_id, name, description, device_id, path, kind, worktree, default_bot, release, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, ws, p.name, p.description, p.device_id, p.path, p.kind, p.worktree as i64, p.default_bot, release, t, t],
+                "INSERT INTO projects (id, workspace_id, name, description, device_id, path, kind, worktree, default_bot, release, review_skill_id, pre_merge_checks, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, ws, p.name, p.description, p.device_id, p.path, p.kind, p.worktree as i64, p.default_bot, release, p.review_skill_id, pre_merge_checks, t, t],
             )?;
             w.publish(steve_types::DomainEvent::from(
                 steve_types::ConfigEvent::Project {
@@ -132,6 +145,7 @@ impl Projects<'_> {
                 Some(None) => Some(None),
                 Some(Some(r)) => Some(Some(to_json(r)?)),
             };
+            let pre_merge_checks = p.pre_merge_checks.as_ref().map(to_json).transpose()?;
             let mut s = Sets::default();
             s.val("name", p.name.clone())
                 .val("description", p.description.clone())
@@ -141,6 +155,8 @@ impl Projects<'_> {
                 .val("worktree", p.worktree)
                 .null("default_bot", p.default_bot.clone())
                 .null("release", release)
+                .null("review_skill_id", p.review_skill_id.clone())
+                .val("pre_merge_checks", pre_merge_checks)
                 .val("archived", p.archived);
             if !s.is_empty() {
                 w.c.run(

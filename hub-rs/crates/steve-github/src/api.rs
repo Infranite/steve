@@ -62,6 +62,22 @@ impl GhError {
     }
 }
 
+fn percent_encode(raw: &str, keep_slash: bool) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (keep_slash && b == b'/');
+        if safe {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 impl From<GhError> for ProviderError {
     fn from(e: GhError) -> Self {
         match e {
@@ -510,6 +526,212 @@ impl GhConn {
         self.send(Method::DELETE, path, None, None)
             .await
             .map(|_| ())
+    }
+
+    /// Reads a UTF-8 file from `/repos/{full_name}/contents/{path}?ref={git_ref}`, returning `None`
+    /// on 404 or directory entries, and rejecting files larger than `max_bytes`.
+    pub async fn get_content(
+        &self,
+        full_name: &str,
+        path: &str,
+        git_ref: &str,
+        max_bytes: usize,
+    ) -> Result<Option<String>, GhError> {
+        use base64::Engine as _;
+
+        let enc_path = percent_encode(path.trim_start_matches('/'), true);
+        let enc_ref = percent_encode(git_ref, false);
+        let url = format!("/repos/{full_name}/contents/{enc_path}?ref={enc_ref}");
+        let v = match self.get(&url).await {
+            Ok(v) => v,
+            Err(GhError::Status { status: 404, .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if v.is_array() || v.is_null() {
+            return Ok(None);
+        }
+        if v["size"].as_u64().is_some_and(|s| s > max_bytes as u64) {
+            return Err(GhError::Status {
+                status: 413,
+                message: format!("{path} 超过大小上限 ({max_bytes} bytes)"),
+            });
+        }
+        let encoding = v["encoding"].as_str().unwrap_or("base64");
+        let raw = v["content"].as_str().unwrap_or_default();
+        let text = match encoding {
+            "none" => {
+                if raw.len() > max_bytes {
+                    return Err(GhError::Status {
+                        status: 413,
+                        message: format!("{path} 超过大小上限 ({max_bytes} bytes)"),
+                    });
+                }
+                raw.to_string()
+            }
+            "base64" => {
+                let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(compact.as_bytes())
+                    .map_err(|_| GhError::Decode)?;
+                if bytes.len() > max_bytes {
+                    return Err(GhError::Status {
+                        status: 413,
+                        message: format!("{path} 超过大小上限 ({max_bytes} bytes)"),
+                    });
+                }
+                String::from_utf8(bytes).map_err(|_| GhError::Decode)?
+            }
+            _ => return Err(GhError::Decode),
+        };
+        Ok(Some(text))
+    }
+
+    pub async fn update_branch(
+        &self,
+        full_name: &str,
+        number: i64,
+        expected_head_sha: &str,
+    ) -> Result<Value, GhError> {
+        self.put(
+            &format!("/repos/{full_name}/pulls/{number}/update-branch"),
+            &serde_json::json!({ "expected_head_sha": expected_head_sha }),
+        )
+        .await
+    }
+
+    pub async fn list_issue_comments(
+        &self,
+        full_name: &str,
+        number: i64,
+    ) -> Result<Vec<Value>, GhError> {
+        self.get_all(
+            &format!("/repos/{full_name}/issues/{number}/comments"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn compare(&self, full_name: &str, base: &str, head: &str) -> Result<Value, GhError> {
+        let b = percent_encode(base, false);
+        let h = percent_encode(head, false);
+        self.get(&format!("/repos/{full_name}/compare/{b}...{h}"))
+            .await
+    }
+
+    /// Evaluates live CI health (`none|pending|passed|failed`, `healthy`, optional required-check
+    /// failure reason, detail) on a branch name or commit SHA using `check-runs` and `status`.
+    pub async fn commit_ci_health(
+        &self,
+        full_name: &str,
+        git_ref: &str,
+        required_check: Option<&str>,
+    ) -> Result<(String, bool, Option<String>, String), GhError> {
+        use std::collections::BTreeMap;
+
+        let enc_ref = percent_encode(git_ref, false);
+        let runs_res = self
+            .get(&format!(
+                "/repos/{full_name}/commits/{enc_ref}/check-runs?per_page=100"
+            ))
+            .await?;
+        let status_res = self
+            .get(&format!("/repos/{full_name}/commits/{enc_ref}/status"))
+            .await?;
+
+        // Latest status per check name (`ok | pending | fail`).
+        let mut by_name: BTreeMap<String, (i64, &'static str)> = BTreeMap::new();
+        if let Some(arr) = runs_res["check_runs"].as_array() {
+            for r in arr {
+                let Some(name) = r["name"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let id = r["id"].as_i64().unwrap_or(0);
+                let status = r["status"].as_str().unwrap_or("queued");
+                let conclusion = r["conclusion"].as_str();
+                let st = if status != "completed" {
+                    "pending"
+                } else if matches!(
+                    conclusion,
+                    Some("failure" | "timed_out" | "cancelled" | "action_required")
+                ) {
+                    "fail"
+                } else {
+                    "ok"
+                };
+                match by_name.get(name) {
+                    Some((prev_id, _)) if *prev_id > id => {}
+                    _ => {
+                        by_name.insert(name.to_string(), (id, st));
+                    }
+                }
+            }
+        }
+        if let Some(arr) = status_res["statuses"].as_array() {
+            for s in arr {
+                let Some(ctx) = s["context"].as_str().filter(|c| !c.is_empty()) else {
+                    continue;
+                };
+                let st = match s["state"].as_str().unwrap_or("pending") {
+                    "success" => "ok",
+                    "failure" | "error" => "fail",
+                    _ => "pending",
+                };
+                by_name
+                    .entry(ctx.to_string())
+                    .and_modify(|e| {
+                        if st == "fail" || (st == "pending" && e.1 == "ok") {
+                            e.1 = st;
+                        }
+                    })
+                    .or_insert((i64::MAX, st));
+            }
+        }
+
+        let req_name = required_check.map(str::trim).filter(|s| !s.is_empty());
+        let req_detail = req_name.and_then(|name| match by_name.get(name) {
+            None => Some(format!("required check `{name}` has not reported yet")),
+            Some((_, "pending")) => Some(format!("required check `{name}` is still pending")),
+            Some((_, "fail")) => Some(format!("required check `{name}` failed")),
+            Some(_) => None,
+        });
+
+        if by_name.is_empty() {
+            return Ok((
+                "none".into(),
+                false,
+                req_detail,
+                format!("no CI checks reported on `{git_ref}` (fail-closed)"),
+            ));
+        }
+        let fails: Vec<&str> = by_name
+            .iter()
+            .filter_map(|(n, (_, st))| (*st == "fail").then_some(n.as_str()))
+            .collect();
+        let pendings: Vec<&str> = by_name
+            .iter()
+            .filter_map(|(n, (_, st))| (*st == "pending").then_some(n.as_str()))
+            .collect();
+
+        if !fails.is_empty() {
+            let detail = format!("failing checks: {}", fails.join(", "));
+            return Ok((
+                "failed".into(),
+                false,
+                req_detail.or_else(|| Some(detail.clone())),
+                detail,
+            ));
+        }
+        if !pendings.is_empty() {
+            let detail = format!("pending checks: {}", pendings.join(", "));
+            return Ok(("pending".into(), false, req_detail, detail));
+        }
+        let healthy = req_detail.is_none();
+        let detail = if let Some(ref d) = req_detail {
+            d.clone()
+        } else {
+            format!("{} CI check(s) passed", by_name.len())
+        };
+        Ok(("passed".into(), healthy, req_detail, detail))
     }
 
     /// A plain-text download behind a redirect (`/actions/jobs/{id}/logs` answers 302 to a

@@ -97,6 +97,8 @@ pub struct CreateItem {
     pub excluded_bots: Vec<String>,
     /// `None`: not given (the bot's default project); `Some(None)`: explicitly no project.
     pub project: Option<Option<String>>,
+    /// Optional git branch to reuse or bind on the item's worktree (e.g., existing PR branch for rework).
+    pub branch: Option<String>,
     /// `[label, code]`, e.g. `["对话", "chat"]`; `None` keeps the column default.
     pub source: Option<(String, String)>,
     pub parent: Option<Parent>,
@@ -773,6 +775,39 @@ impl Core {
             .decision(id)?
             .ok_or_else(|| msg(steve_i18n::t!("core.decision.handled")))?;
         self.tx().dismiss_decision_at(id, d.revision, actor)
+    }
+
+    /// Opens an owner decision card on behalf of an automated flow escalation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_flow_escalation_decision(
+        &self,
+        ws: &str,
+        subject_type: &str,
+        subject_id: &str,
+        item_id: Option<&str>,
+        question: &str,
+        draft: &str,
+        options: Vec<String>,
+    ) -> Result<String> {
+        let store = self.store().store().clone();
+        let d = store.write(|w| {
+            steve_store::DecisionRows(w).open(&steve_store::NewDecision {
+                workspace_id: ws.into(),
+                kind: "ask".into(),
+                subject_type: subject_type.into(),
+                subject_id: subject_id.into(),
+                item_id: item_id.map(str::to_string),
+                session_id: None,
+                question: question.into(),
+                draft: Some(draft.into()),
+                options: Some(options),
+                requested_by: "steve".into(),
+                question_template: None,
+                source: Some(steve_store::DecisionSource::Record),
+                wait: None,
+            })
+        })?;
+        Ok(d.id)
     }
     pub fn supplement(
         &self,
@@ -1781,6 +1816,13 @@ impl Tx<'_> {
                         requested_by,
                     },
                 )?;
+                let item = if let Some(branch) = n.branch.as_deref().filter(|b| !b.trim().is_empty()) {
+                    db.item_patch(&item.id, patch![branch: branch.trim()])?;
+                    db.item(&item.id)?
+                        .ok_or_else(|| msg(steve_i18n::t!("core.item.not_found")))?
+                } else {
+                    item
+                };
                 for dep in &n.deps {
                     db.dep_add(&item.id, dep)?;
                 }
@@ -3330,6 +3372,7 @@ impl Tx<'_> {
                 s,
                 &item,
                 summary,
+                result,
                 outputs,
                 checks,
                 unfinished,
@@ -3344,12 +3387,23 @@ impl Tx<'_> {
         s: &Session,
         item: &Item,
         summary: &str,
+        result: Option<&Value>,
         outputs: &[Output],
         checks: &[Check],
         unfinished: &[String],
         design_report: Option<(String, i64)>,
     ) -> Result<()> {
         let item_id = item.id.as_str();
+        self.db().store().write(|w| {
+            steve_store::item_delivery::record_payload(
+                w,
+                item_id,
+                item.cycle,
+                summary,
+                result,
+                crate::util::now(),
+            )
+        })?;
         /* a new delivery also replaces an older one still waiting for acceptance */
         supersede(
             self.db(),

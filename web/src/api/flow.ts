@@ -104,7 +104,7 @@ export const flowApi = {
 /* labels shared by the pages */
 export const SOURCE_LABEL: Record<string, string> = lazy({
   mail: () => t("api:source.mail"), cal: () => t("api:source.cal"), im: () => t("api:source.im"), github: () => t("api:source.github"),
-  webhook: () => t("api:source.webhook"), time: () => t("api:source.time"), item: () => t("api:source.item"), manual: () => t("api:source.manual"),
+  change_request: () => t("api:source.changeRequest"), webhook: () => t("api:source.webhook"), time: () => t("api:source.time"), item: () => t("api:source.item"), manual: () => t("api:source.manual"),
 })
 export const sourceLabel = (s: string | null | undefined) => (s ? SOURCE_LABEL[s] ?? s : "")
 export const errText = (e: unknown) => ((e as Error)?.message || t("api:error.generic"))

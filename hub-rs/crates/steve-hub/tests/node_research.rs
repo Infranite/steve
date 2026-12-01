@@ -427,6 +427,8 @@ fn request(w: &World, run: &str, ws: &str, question: &str) -> ResearchRequest {
         archived: false,
         created: 0,
         updated: 0,
+        review_skill_id: None,
+        pre_merge_checks: Vec::new(),
     };
     ResearchRequest {
         run: run.into(),

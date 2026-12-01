@@ -53,13 +53,21 @@ pub struct Settings {
     pub ci_fail: String,
     pub pr_review: bool,
     pub issue_triage: bool,
+    pub auto_review_merge: bool,
+    pub required_check: Option<String>,
+    pub reviewer_bot_id: Option<String>,
 }
 
 const ENUMS: [(&str, &[&str]); 2] = [
     ("merge_method", &["squash", "merge", "rebase"]),
     ("ci_fail", &["supplement", "signal"]),
 ];
-const BOOLS: [&str; 3] = ["delete_branch", "pr_review", "issue_triage"];
+const BOOLS: [&str; 4] = [
+    "delete_branch",
+    "pr_review",
+    "issue_triage",
+    "auto_review_merge",
+];
 
 impl Settings {
     /// From `gh_repos.settings`; missing or odd values take the default.
@@ -75,34 +83,68 @@ impl Settings {
                 .unwrap_or(d)
                 .to_string()
         };
+        let opt_str = |k: &str| {
+            v[k].as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
         Self {
             merge_method: e("merge_method", "squash"),
             delete_branch: v["delete_branch"].as_bool().unwrap_or(true),
             ci_fail: e("ci_fail", "supplement"),
             pr_review: v["pr_review"].as_bool().unwrap_or(false),
             issue_triage: v["issue_triage"].as_bool().unwrap_or(false),
+            auto_review_merge: v["auto_review_merge"].as_bool().unwrap_or(false),
+            required_check: opt_str("required_check"),
+            reviewer_bot_id: opt_str("reviewer_bot_id"),
         }
     }
 
     pub fn to_json(&self) -> Value {
         json!({
-            "merge_method": self.merge_method, "delete_branch": self.delete_branch,
+            "merge_method": self.merge_method,
+            "delete_branch": self.delete_branch,
             "ci_fail": self.ci_fail,
-            "pr_review": self.pr_review, "issue_triage": self.issue_triage,
+            "pr_review": self.pr_review,
+            "issue_triage": self.issue_triage,
+            "auto_review_merge": self.auto_review_merge,
+            "required_check": self.required_check,
+            "reviewer_bot_id": self.reviewer_bot_id,
         })
     }
 
     /// Checks a patch key by key (`400 参数不对：settings.<key>`) and returns the merged settings.
     pub fn patched(current: &Value, patch: &Map<String, Value>) -> Result<Value, ApiError> {
+        const OPT_STRINGS: [&str; 2] = ["required_check", "reviewer_bot_id"];
         let mut bad = Vec::new();
         let mut out = Self::of(current).to_json();
         for (k, v) in patch {
-            let ok = match ENUMS.iter().find(|(n, _)| n == k) {
-                Some((_, allowed)) => v.as_str().is_some_and(|s| allowed.contains(&s)),
-                None => BOOLS.contains(&k.as_str()) && v.is_boolean(),
-            };
-            if ok {
-                out[k] = v.clone();
+            if let Some((_, allowed)) = ENUMS.iter().find(|(n, _)| n == k) {
+                if v.as_str().is_some_and(|s| allowed.contains(&s)) {
+                    out[k] = v.clone();
+                } else {
+                    bad.push(format!("settings.{k}"));
+                }
+            } else if BOOLS.contains(&k.as_str()) {
+                if v.is_boolean() {
+                    out[k] = v.clone();
+                } else {
+                    bad.push(format!("settings.{k}"));
+                }
+            } else if OPT_STRINGS.contains(&k.as_str()) {
+                if v.is_null() {
+                    out[k] = Value::Null;
+                } else if let Some(s) = v.as_str() {
+                    let trimmed = s.trim();
+                    out[k] = if trimmed.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(trimmed)
+                    };
+                } else {
+                    bad.push(format!("settings.{k}"));
+                }
             } else {
                 bad.push(format!("settings.{k}"));
             }
@@ -198,6 +240,9 @@ pub fn pr_out(
     p: &PrRow,
 ) -> steve_store::Result<Value> {
     let rows = steve_store::github::checks_for_sha(c, &repo.id, &p.head_sha)?;
+    let pipeline = steve_store::change_requests::ChangeRequests(c)
+        .get(&p.id)?
+        .map(|s| s.to_pipeline_view(steve_flow::change_request::MAX_REWORK_ROUNDS));
     let checks: Vec<Value> = latest_checks(&rows)
         .into_iter()
         .map(|k| json!({"name": k.name, "state": check_state(k), "url": k.url, "job_id": k.job_id}))
@@ -213,6 +258,7 @@ pub fn pr_out(
         "checks_state": p.checks_state, "checks": checks, "review_state": p.review_state,
         "mergeable": p.mergeable, "item": item, "link_source": p.link_source,
         "opened_by": p.opened_by, "updated": p.updated,
+        "pipeline": pipeline,
     }))
 }
 
@@ -906,7 +952,15 @@ pub fn patch_repo_tx(
         r.project_id = project.clone();
     }
     if let Some(m) = &p.settings {
-        r.settings = Settings::patched(&r.settings, m)?;
+        let next_settings = Settings::patched(&r.settings, m)?;
+        if let Some(bot_id) = next_settings["reviewer_bot_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            && steve_store::BotRows(tx).local(ws, bot_id)?.is_none()
+        {
+            return Err(ApiError::Invalid(vec!["settings.reviewer_bot_id".into()]).into());
+        }
+        r.settings = next_settings;
     }
     if let Some(e) = p.enabled {
         r.enabled = e;
@@ -969,6 +1023,7 @@ pub fn routes(gh: GitHub) -> Router<Modules> {
         )
         .route("/github/repos/{id}/sync", post(sync_now))
         .route("/github/prs", get(prs))
+        .route("/github/prs/{id}/timeline", get(pr_timeline))
         .route("/github/prs/{id}/merge", post(crate::accept::request_merge))
         .route(
             "/github/items/{id}/delivery",
@@ -1061,6 +1116,30 @@ async fn prs(
     Query(q): Query<ListQuery>,
 ) -> VaultResult<Json<Value>> {
     Ok(Json(gh.prs_out(&who, &q)?))
+}
+
+async fn pr_timeline(
+    Extension(gh): Extension<GitHub>,
+    who: Caller,
+    Path(id): Path<String>,
+) -> VaultResult<Json<Value>> {
+    let ws = who.ws.clone();
+    let payload = gh
+        .store()
+        .read::<_, steve_store::StoreError>(|r| {
+            let Some(pr) = steve_store::github::pr_get(r, &id)?.filter(|p| p.workspace_id == ws)
+            else {
+                return Ok(None);
+            };
+            let mut repo = steve_store::change_requests::ChangeRequests(r);
+            let state = repo
+                .get(&pr.id)?
+                .map(|s| s.to_pipeline_view(steve_flow::change_request::MAX_REWORK_ROUNDS));
+            let timeline = repo.timeline(&ws, &pr.id)?;
+            Ok(Some(json!({ "state": state, "timeline": timeline })))
+        })?
+        .ok_or_else(|| ApiError::not_found("PR"))?;
+    Ok(Json(payload))
 }
 
 async fn issues(

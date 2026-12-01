@@ -31,6 +31,9 @@ pub struct SignalEvent {
     pub summary: String,
     /// `{repo, number, title, url, head_ref, head_sha, item_id, failed:[{name, job_id, url}]}`.
     pub payload: Value,
+    /// Optional platform-neutral namespace keys (e.g. `change_request.checks_passed`).
+    #[serde(default)]
+    pub also: Vec<String>,
 }
 
 /// A GitHub account, to be identified by S1 (`family=github_user`; bots become `virtual`).

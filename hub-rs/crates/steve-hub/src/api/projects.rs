@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 use steve_node_api as na;
 
 use super::misc::FAST;
-use super::{ApiResult, AppState, Ctx, Noun, Patch, check_len, json_body, ok, own, own_bot};
+use super::{
+    ApiResult, AppState, Ctx, Noun, Patch, check_len, json_body, ok, own, own_bot, own_skill,
+};
 use crate::config::home_dir;
 use crate::error::ApiError;
 use crate::js;
@@ -197,6 +199,9 @@ struct PatchBody {
     archived: Option<bool>,
     #[serde(default)]
     release: Patch<Value>,
+    #[serde(default)]
+    review_skill_id: Patch<String>,
+    pre_merge_checks: Option<Vec<steve_types::PreMergeCheckRule>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -307,6 +312,29 @@ pub async fn patch_one(
             _ => bad.push("release".into()),
         },
     }
+    match req.review_skill_id {
+        Patch::Missing => {}
+        Patch::Value(None) => {
+            p.insert("review_skill_id".into(), Value::Null);
+        }
+        Patch::Value(Some(sid)) => {
+            let trimmed = sid.trim().to_string();
+            if trimmed.is_empty() {
+                p.insert("review_skill_id".into(), Value::Null);
+            } else if !check_len(&trimmed, 1, 100) {
+                bad.push("review_skill_id".into());
+            } else {
+                p.insert("review_skill_id".into(), json!(trimmed));
+            }
+        }
+    }
+    if let Some(checks) = req.pre_merge_checks {
+        if checks.len() > 20 || !validate_pre_merge_checks(&checks) {
+            bad.push("pre_merge_checks".into());
+        } else {
+            p.insert("pre_merge_checks".into(), json!(checks));
+        }
+    }
     if !bad.is_empty() {
         return Err(ApiError::Invalid(bad));
     }
@@ -316,9 +344,40 @@ pub async fn patch_one(
         {
             own_bot(r, bot, &c.ws)?;
         }
+        if let Some(Value::String(sid)) = p.get("review_skill_id")
+            && !sid.is_empty()
+        {
+            own_skill(r, sid, &c.ws)?;
+        }
         ok(Value::Object(r.project_patch(&id, &p, &c.me)?))
     })
     .await
+}
+
+fn validate_pre_merge_checks(rules: &[steve_types::PreMergeCheckRule]) -> bool {
+    rules.iter().all(|rule| match rule {
+        steve_types::PreMergeCheckRule::MonotonicLockFile {
+            name,
+            path,
+            line_regex,
+        } => {
+            check_len(name, 1, 80)
+                && check_len(path, 1, 300)
+                && !path.starts_with('/')
+                && !path.contains("..")
+                && regex::Regex::new(line_regex).is_ok()
+        }
+        steve_types::PreMergeCheckRule::ReviewRequirement {
+            name,
+            path_globs,
+            instruction,
+        } => {
+            check_len(name, 1, 80)
+                && path_globs.len() <= 20
+                && path_globs.iter().all(|g| check_len(g, 1, 200))
+                && check_len(instruction, 1, 2000)
+        }
+    })
 }
 
 /// Let Steve draft a description from what is in the directory (read on the colocated Node).

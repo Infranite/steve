@@ -126,6 +126,7 @@ async fn item_create(cx: &FlowCx, run: &RunRow, cfg: &Value) -> FlowResult<Actio
         bot: Some(bot),
         node_tag: None,
         project: cfg["project"].as_str().map(String::from),
+        branch: None,
         tag_ids: cfg["tags"]
             .as_array()
             .map(|t| {
@@ -401,6 +402,14 @@ impl Default for Actions {
         a.add(Arc::new(Digest));
         a.add(Arc::new(Ignore));
         a.add(Arc::new(Report));
+        a.add(Arc::new(crate::change_request::actions::AdmitAction));
+        a.add(Arc::new(crate::change_request::actions::StartReviewAction));
+        a.add(Arc::new(
+            crate::change_request::actions::CollectVerdictAction,
+        ));
+        a.add(Arc::new(crate::change_request::actions::MergeAction));
+        a.add(Arc::new(crate::change_request::actions::ReworkAction));
+        a.add(Arc::new(crate::change_request::actions::EscalateAction));
         a
     }
 }
@@ -734,6 +743,7 @@ pub async fn item_create_event(cx: &mut RunCx<'_>, cfg: &Value, input: &Value) -
             .filter(|tag| !tag.is_empty())
             .map(str::to_owned),
         project: cfg["project"].as_str().map(String::from),
+        branch: None,
         tag_ids: super::str_list(cfg, "tags").unwrap_or_default(),
         source: (source_label(src).to_string(), "sig".into()),
         propose,

@@ -1,0 +1,1199 @@
+//! End-to-end tests for platform-neutral PR/CR review, bounded rework, and gated merge via
+//! the `steve-github` hosting plugin (`GitHubHost`) + `FakeGitHub`.
+
+mod support_git_nodes;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use serde_json::{Value, json};
+use steve_flow::change_request::{
+    FOLLOWUP_SOURCE_CODE, MAX_REWORK_ROUNDS, REVIEW_SOURCE_CODE, REWORK_SOURCE_CODE,
+};
+use steve_flow::testkit::{CoreCall as FlowCall, FakeCore};
+use steve_flow::{EventSink, FlowCx, FlowSetup, GraphEngine, RawEvent};
+use steve_github::change_request::GitHubHost;
+use steve_github::fake::{FakeGitHub, defaults};
+use steve_github::{GitHub, GitHubEnv, accept, flow, hooks, manifest, repos};
+use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
+use steve_modules::testkit::{ME, TestEnv, WS, call, caller};
+use steve_modules::vault::Vault;
+use steve_modules::vault::keystore::FileKeyStore;
+use steve_store::change_requests::{ChangeRequestStateRow, ChangeRequests};
+use steve_store::github::fixtures::{Inspect, Seed};
+use steve_store::github::pr_by_number;
+use steve_store::{LifecycleWrite, NewBot, NewItem, lifecycle_write_in};
+use steve_types::{ChangeRequestStage, ItemPhase};
+use tempfile::TempDir;
+
+const ORIGIN: &str = "http://hub.test:8440";
+const REPO: &str = defaults::REPO;
+const PROJECT: &str = "prj_g";
+
+struct H {
+    env: TestEnv,
+    _keys: TempDir,
+    _work: TempDir,
+    gh: GitHub,
+    api: Router,
+    fake: FakeGitHub,
+    flow: Arc<FlowCx>,
+    flow_core: Arc<FakeCore>,
+    repo_id: String,
+    reviewer_bot_id: String,
+    main_sha: String,
+}
+
+async fn setup(add_reviewer: bool) -> H {
+    let fake = FakeGitHub::start().await.expect("fake github");
+    let work = tempfile::tempdir().expect("work");
+
+    let flow_core = Arc::new(FakeCore::default());
+    let setup = FlowSetup::new(flow_core.clone())
+        .item_finder(flow::BY, Arc::new(flow::GhPrFinder))
+        .action(Arc::new(flow::GhItemLink));
+    let mut slot = None;
+    let env = TestEnv::new(|r| {
+        connections::register(r);
+        setup.register(r);
+        slot = Some(accept::register(r));
+    });
+    *flow_core.store.lock().expect("lock") = Some(env.store().clone());
+
+    let keys = tempfile::tempdir().expect("keys");
+    let vault = Vault::new(
+        env.store().clone(),
+        Arc::new(FileKeyStore::open(keys.path()).expect("file keystore")),
+    );
+    vault.init(WS, ME).expect("vault init");
+
+    let cfg = ConnectionsConfig::new(vec![ORIGIN.into()], true, |_| None);
+    let mut b = Connections::builder(env.modules.clone(), vault.clone(), cfg);
+    for p in steve_github::providers() {
+        b = b.provider(p);
+    }
+    let conns = b.build();
+    let gh = GitHub::new(
+        conns.clone(),
+        GitHubEnv {
+            api_base: fake.url(),
+            ..Default::default()
+        },
+        Arc::new(steve_runtime::cache::Caches::new(Default::default())),
+    );
+    let flow = setup
+        .action(Arc::new(steve_github::automation::Analyze::new(&gh)))
+        .change_request_host(Arc::new(GitHubHost::new(gh.clone())))
+        .connections(conns.clone())
+        .build(env.modules.clone(), Arc::new(GraphEngine));
+    slot.expect("slot").bind(&gh);
+    gh.set_flow(flow.clone());
+    gh.set_event_sink(Arc::new(flow::FlowSink(Arc::new(flow.clone()))));
+    gh.set_git_nodes(support_git_nodes::TestGitNodes::new(env.store().clone()));
+
+    let api = manifest::routes(gh.clone())
+        .merge(repos::routes(gh.clone()))
+        .merge(connections::routes(conns.clone()))
+        .merge(steve_flow::api::routes(flow.clone()))
+        .with_state(env.modules.clone());
+
+    let root: Router = hooks::routes(gh.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, root).await;
+    });
+    fake.set_webhook_target(&format!("http://{addr}/hooks/github"));
+
+    env.store()
+        .write::<_, steve_store::StoreError>(|c| {
+            Seed::InsertProjects2.apply(c, &[&PROJECT, &WS, &work.path().display().to_string()])?;
+            Seed::InsertBots.apply(c, &[])?;
+            Ok(())
+        })
+        .expect("seed");
+
+    let reviewer_bot_id = if add_reviewer {
+        env.store()
+            .bots()
+            .create(
+                WS,
+                &NewBot {
+                    name: "Reviewer".into(),
+                    harness: "codex".into(),
+                    role: Some("Independent reviewer".into()),
+                    specialties: Some(vec!["pr-review".into()]),
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+                ME,
+            )
+            .expect("create reviewer")
+            .expect("reviewer created")
+            .id
+    } else {
+        String::new()
+    };
+
+    let me = caller(WS, ME);
+    let app = install(&api, &fake).await;
+    let (s, v) = call(
+        &api,
+        Some(&me),
+        "POST",
+        "/github/repos",
+        Some(&json!({
+            "connection_id": app,
+            "gh_id": defaults::REPO_ID,
+            "project_id": PROJECT,
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    gh.settle().await;
+    let repo_id = v["id"].as_str().expect("repo_id").to_string();
+    assert_eq!(v["settings"]["auto_review_merge"], false);
+
+    let main_sha = fake
+        .branches(REPO)
+        .get("main")
+        .cloned()
+        .expect("default main branch");
+    fake.set_check(REPO, &main_sha, "CI gate", Some("success"));
+
+    H {
+        env,
+        _keys: keys,
+        _work: work,
+        gh,
+        api,
+        fake,
+        flow,
+        flow_core,
+        repo_id,
+        reviewer_bot_id,
+        main_sha,
+    }
+}
+
+async fn nav(r: &Router, who: &steve_modules::Caller, uri: &str) -> (u16, String) {
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
+    let mut req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .expect("req");
+    req.extensions_mut().insert(who.clone());
+    let res = r.clone().oneshot(req).await.expect("oneshot");
+    let loc = res
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    (res.status().as_u16(), loc)
+}
+
+async fn install(api: &Router, fake: &FakeGitHub) -> String {
+    let me = caller(WS, ME);
+    let (s, v) = call(
+        api,
+        Some(&me),
+        "POST",
+        "/github/app/manifest",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let state = v["state"].as_str().expect("state");
+    let code = fake.manifest_code();
+    let (s, _) = nav(
+        api,
+        &me,
+        &format!("/github/app/manifest/callback?code={code}&state={state}"),
+    )
+    .await;
+    assert_eq!(s, 302);
+    let (s, _) = nav(
+        api,
+        &me,
+        &format!(
+            "/github/app/installed?installation_id={}&setup_action=install",
+            defaults::INSTALLATION_ID
+        ),
+    )
+    .await;
+    assert_eq!(s, 302);
+    let (s, v) = call(api, Some(&me), "GET", "/github", None).await;
+    assert_eq!(s, 200, "{v}");
+    v["connections"][0]["id"]
+        .as_str()
+        .expect("conn_id")
+        .to_string()
+}
+
+async fn enable_auto_review_merge(h: &H, enabled: bool) {
+    let me = caller(WS, ME);
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{}", h.repo_id),
+        Some(&json!({ "settings": { "auto_review_merge": enabled } })),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["settings"]["auto_review_merge"], enabled);
+}
+
+fn create_author_item(h: &H, title: &str, branch: &str) -> String {
+    let item = h
+        .env
+        .store()
+        .items()
+        .create(
+            WS,
+            &NewItem {
+                title: title.into(),
+                goal: "Implement feature".into(),
+                bot_id: "steve".into(),
+                project_id: Some(PROJECT.into()),
+                kind: Some("task".into()),
+                phase: None,
+                source: Some(("对话".into(), "chat".into())),
+                parent: None,
+                tags: Vec::new(),
+                requested_by: Some(ME.into()),
+            },
+        )
+        .expect("create item")
+        .expect("item");
+    h.env
+        .store()
+        .items()
+        .patch(
+            &item.id,
+            &steve_store::ItemPatch {
+                branch: Some(Some(branch.into())),
+                ..Default::default()
+            },
+        )
+        .expect("patch branch");
+    item.id
+}
+
+async fn emit_pr_webhook(h: &H, n: u64, action: &str) {
+    let conn_id = Inspect::ConnectionsId2
+        .read(h.env.store(), &[])
+        .expect("conn_id")
+        .as_str()
+        .expect("id")
+        .to_string();
+    let conn = h.gh.conn(WS, &conn_id).expect("conn");
+    let pr = conn
+        .get_if_changed(&format!("/repos/{REPO}/pulls/{n}"), None)
+        .await
+        .expect("get pull")
+        .body;
+    let payload = json!({
+        "action": action,
+        "number": n,
+        "pull_request": pr,
+        "repository": { "id": defaults::REPO_ID, "full_name": REPO },
+        "installation": { "id": defaults::INSTALLATION_ID },
+        "sender": { "login": defaults::USER, "type": "User" },
+    });
+    let d = h
+        .fake
+        .emit("pull_request", &payload)
+        .await
+        .expect("emit pr");
+    assert_eq!(d.status, 202);
+    h.gh.settle().await;
+}
+
+async fn emit_check_run_webhook(h: &H, sha: &str, head_branch: &str, name: &str, conclusion: &str) {
+    let check_id = h.fake.set_check(REPO, sha, name, Some(conclusion));
+    let payload = json!({
+        "action": "completed",
+        "check_run": {
+            "id": check_id,
+            "name": name,
+            "head_sha": sha,
+            "status": "completed",
+            "conclusion": conclusion,
+            "html_url": format!("https://github.com/{REPO}/runs/{check_id}"),
+            "details_url": format!("https://github.com/{REPO}/runs/{check_id}"),
+            "started_at": "2026-11-30T00:00:00Z",
+            "completed_at": "2026-11-30T00:01:00Z",
+            "app": { "slug": "github-actions" },
+            "output": { "title": conclusion },
+            "check_suite": { "head_branch": head_branch }
+        },
+        "repository": { "id": defaults::REPO_ID, "full_name": REPO },
+        "installation": { "id": defaults::INSTALLATION_ID },
+        "sender": { "login": "github-actions[bot]", "type": "Bot" },
+    });
+    let d = h
+        .fake
+        .emit("check_run", &payload)
+        .await
+        .expect("emit check");
+    assert_eq!(d.status, 202);
+    h.gh.settle().await;
+}
+
+fn pr_id(h: &H, n: u64) -> String {
+    h.env
+        .store()
+        .read(|r| pr_by_number(r, &h.repo_id, n as i64))
+        .expect("read pr")
+        .expect("pr row exists")
+        .id
+}
+
+fn cr_state(h: &H, cr_id: &str) -> Option<ChangeRequestStateRow> {
+    h.env
+        .store()
+        .read(|r| ChangeRequests(r).get(cr_id))
+        .expect("read cr state")
+}
+
+async fn wait_cr_state(
+    h: &H,
+    cr_id: &str,
+    label: &str,
+    mut pred: impl FnMut(&ChangeRequestStateRow) -> bool,
+) -> ChangeRequestStateRow {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        if let Some(st) = cr_state(h, cr_id)
+            && pred(&st)
+        {
+            return st;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for CR {cr_id} -> {label}; last={:?}",
+            cr_state(h, cr_id)
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn complete_review_item(h: &H, review_item_id: &str, verdict: Value) {
+    let now = steve_store::now();
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::item_delivery::record_payload(
+                w,
+                review_item_id,
+                1,
+                "Review finished cleanly.",
+                Some(&verdict),
+                now,
+            )?;
+            lifecycle_write_in(
+                w,
+                review_item_id,
+                &LifecycleWrite {
+                    phase: ItemPhase::Closed,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: Some("completed".into()),
+                    acceptance: Some("auto".into()),
+                    closing: None,
+                    closed_at: Some(now),
+                    closed_reason: None,
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .expect("record review completion");
+
+    let mut ev = RawEvent::new(
+        "item",
+        "item.done",
+        format!("{review_item_id}:done:{now}"),
+        now,
+        format!("{review_item_id} completed"),
+    );
+    ev.payload = json!({
+        "item_id": review_item_id,
+        "status": "done",
+    });
+    h.flow.ingest(WS, None, ev).await.expect("ingest item.done");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pass_merges_head_pinned_and_creates_followup_items_while_should_fix_nonblocking() {
+    let h = setup(true).await;
+    enable_auto_review_merge(&h, true).await;
+
+    let branch = "steve/st-pass";
+    let sha = "1111111111111111111111111111111111111111";
+    let origin_item = create_author_item(&h, "Implement feature A", branch);
+
+    let n = h
+        .fake
+        .open_pr(
+            REPO,
+            branch,
+            sha,
+            "feat: A",
+            &format!("{origin_item}"),
+            defaults::USER,
+        )
+        .expect("open pr");
+    emit_pr_webhook(&h, n, "opened").await;
+    let id = pr_id(&h, n);
+
+    emit_check_run_webhook(&h, sha, branch, "CI gate", "success").await;
+
+    let st = wait_cr_state(&h, &id, "Reviewing", |s| {
+        s.stage == ChangeRequestStage::Reviewing && s.review_item_id.is_some()
+    })
+    .await;
+    let rev_item_id = st.review_item_id.expect("review item id");
+    assert_eq!(
+        st.reviewer_bot_id.as_deref(),
+        Some(h.reviewer_bot_id.as_str())
+    );
+    assert_ne!(st.reviewer_bot_id.as_deref(), Some("steve"));
+    let rev_item = h.env.store().items().get(&rev_item_id).unwrap().unwrap();
+    assert_eq!(rev_item.source.1, REVIEW_SOURCE_CODE);
+    assert_eq!(rev_item.bot_id.as_deref(), Some(h.reviewer_bot_id.as_str()));
+
+    complete_review_item(
+        &h,
+        &rev_item_id,
+        json!({
+            "head_sha": sha,
+            "summary": "Core logic looks solid; two non-blocking notes.",
+            "findings": [
+                { "severity": "should_fix", "title": "Rename helper", "detail": "Clarify name" },
+                { "severity": "followup", "title": "Add benchmark", "detail": "Track p95 latency" }
+            ],
+            "reproduced_checks": ["cargo test"],
+            "ui_checked": false
+        }),
+    )
+    .await;
+
+    let merged = wait_cr_state(&h, &id, "Merged", |s| s.stage == ChangeRequestStage::Merged).await;
+    assert_eq!(merged.reviewed_head_sha.as_deref(), Some(sha));
+
+    // Verify PR comment + head-pinned merge commit on FakeGitHub.
+    let comments = h.fake.comments(REPO, n);
+    assert_eq!(comments.len(), 1);
+    assert!(comments[0].contains("Review passed"));
+    let merge_calls = h
+        .fake
+        .calls_to("PUT", &format!("/repos/{REPO}/pulls/{n}/merge"));
+    assert_eq!(merge_calls.len(), 1);
+    assert_eq!(merge_calls[0].body["merge_method"], "merge");
+    assert_eq!(merge_calls[0].body["sha"], sha);
+    assert!(h.fake.pull(REPO, n).unwrap().merged);
+
+    // Follow-up Steve item automatically created for `followup` finding (and NOT for `should_fix`).
+    let all_items = h.env.store().items().all(WS).unwrap();
+    let followups: Vec<_> = all_items
+        .into_iter()
+        .filter(|it| it.source.1 == FOLLOWUP_SOURCE_CODE)
+        .collect();
+    assert_eq!(followups.len(), 1);
+    assert!(followups[0].title.contains("Add benchmark"));
+
+    // Verify HTTP visibility API (`/github/prs/{id}/timeline` + `/github/prs`) exposes stage + timeline.
+    let me = caller(WS, ME);
+    let (s, tl) = call(
+        &h.api,
+        Some(&me),
+        "GET",
+        &format!("/github/prs/{id}/timeline"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{tl}");
+    assert_eq!(tl["state"]["stage"], "merged");
+    let codes: Vec<&str> = tl["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["event_code"].as_str())
+        .collect();
+    assert!(codes.contains(&"checks_passed_admitted"), "{codes:?}");
+    assert!(codes.contains(&"merged"), "{codes:?}");
+    assert!(codes.contains(&"followup_items_created"), "{codes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fail_reworks_open_origin_item_then_passes_on_new_push() {
+    let h = setup(true).await;
+    enable_auto_review_merge(&h, true).await;
+
+    let branch = "steve/st-rework-open";
+    let sha1 = "2222222222222222222222222222222222222221";
+    let origin_item = create_author_item(&h, "Feature B", branch);
+
+    let n = h
+        .fake
+        .open_pr(
+            REPO,
+            branch,
+            sha1,
+            "feat: B",
+            &format!("{origin_item}"),
+            defaults::USER,
+        )
+        .unwrap();
+    emit_pr_webhook(&h, n, "opened").await;
+    let id = pr_id(&h, n);
+
+    emit_check_run_webhook(&h, sha1, branch, "CI gate", "success").await;
+    let st1 = wait_cr_state(&h, &id, "Reviewing R1", |s| {
+        s.stage == ChangeRequestStage::Reviewing && s.review_item_id.is_some()
+    })
+    .await;
+    let rev1 = st1.review_item_id.clone().unwrap();
+
+    complete_review_item(
+        &h,
+        &rev1,
+        json!({
+            "head_sha": sha1,
+            "summary": "Found blocking edge case.",
+            "findings": [{
+                "severity": "blocking",
+                "title": "Null panic",
+                "detail": "Panics when input empty",
+                "reproduced": true
+            }]
+        }),
+    )
+    .await;
+
+    let st_rework = wait_cr_state(&h, &id, "Reworking R1", |s| {
+        s.stage == ChangeRequestStage::Reworking && s.rework_rounds == 1
+    })
+    .await;
+    assert_eq!(
+        st_rework.active_rework_item_id.as_deref(),
+        Some(origin_item.as_str())
+    );
+    assert!(!h.fake.pull(REPO, n).unwrap().merged);
+
+    // Original open item received a supplement round.
+    let calls = h.flow_core.calls.lock().unwrap().clone();
+    assert!(calls.iter().any(|c| matches!(c, FlowCall::Supplement { item, text } if item == &origin_item && text.contains("Null panic"))));
+
+    // Author pushes new commit -> resets stage -> CI passes -> Round 2 review sees prior comment & approves -> merges!
+    let sha2 = "2222222222222222222222222222222222222222";
+    h.fake.push_to_pr(REPO, n, sha2);
+    emit_pr_webhook(&h, n, "synchronize").await;
+    wait_cr_state(&h, &id, "WaitingCi after push", |s| {
+        s.stage == ChangeRequestStage::WaitingCi && s.head_sha == sha2
+    })
+    .await;
+
+    emit_check_run_webhook(&h, sha2, branch, "CI gate", "success").await;
+    let st2 = wait_cr_state(&h, &id, "Reviewing R2", |s| {
+        s.stage == ChangeRequestStage::Reviewing
+            && s.review_item_id.as_deref() != Some(rev1.as_str())
+    })
+    .await;
+    let rev2 = st2.review_item_id.unwrap();
+    let rev2_goals: Vec<String> = h
+        .flow_core
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            FlowCall::Create(req)
+                if req.title.contains(&format!("Review #{n}"))
+                    && req.source.1 == REVIEW_SOURCE_CODE =>
+            {
+                Some(req.goal.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rev2_goals.len(),
+        2,
+        "expected 2 review dispatches: {rev2_goals:?}"
+    );
+    assert!(
+        rev2_goals[1].contains("Null panic"),
+        "Round 2 prompt must include prior PR comment for item-by-item check: {}",
+        rev2_goals[1]
+    );
+
+    complete_review_item(
+        &h,
+        &rev2,
+        json!({
+            "head_sha": sha2,
+            "summary": "Fixed verified.",
+            "findings": [],
+            "prior_items": [{ "item": "Null panic", "status": "fixed", "note": "Verified" }]
+        }),
+    )
+    .await;
+
+    wait_cr_state(&h, &id, "Merged R2", |s| {
+        s.stage == ChangeRequestStage::Merged
+    })
+    .await;
+    assert!(h.fake.pull(REPO, n).unwrap().merged);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fail_reworks_closed_origin_item_on_same_pr_branch() {
+    let h = setup(true).await;
+    enable_auto_review_merge(&h, true).await;
+
+    let branch = "steve/st-rework-closed";
+    let sha1 = "3333333333333333333333333333333333333331";
+    let origin_item = create_author_item(&h, "Feature C", branch);
+    let now = steve_store::now();
+    h.env
+        .store()
+        .write(|w| {
+            lifecycle_write_in(
+                w,
+                &origin_item,
+                &LifecycleWrite {
+                    phase: ItemPhase::Closed,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: Some("completed".into()),
+                    acceptance: Some("auto".into()),
+                    closing: None,
+                    closed_at: Some(now),
+                    closed_reason: None,
+                },
+            )?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    let n = h
+        .fake
+        .open_pr(
+            REPO,
+            branch,
+            sha1,
+            "feat: C",
+            &format!("{origin_item}"),
+            defaults::USER,
+        )
+        .unwrap();
+    emit_pr_webhook(&h, n, "opened").await;
+    let id = pr_id(&h, n);
+
+    emit_check_run_webhook(&h, sha1, branch, "CI gate", "success").await;
+    let st1 = wait_cr_state(&h, &id, "Reviewing closed origin", |s| {
+        s.stage == ChangeRequestStage::Reviewing && s.review_item_id.is_some()
+    })
+    .await;
+    complete_review_item(
+        &h,
+        &st1.review_item_id.unwrap(),
+        json!({
+            "head_sha": sha1,
+            "summary": "Need fix on closed origin",
+            "findings": [{ "severity": "blocking", "title": "Fix race", "detail": "Atomic update needed" }]
+        }),
+    )
+    .await;
+
+    let st_rw = wait_cr_state(&h, &id, "Reworking closed origin", |s| {
+        s.stage == ChangeRequestStage::Reworking && s.rework_rounds == 1
+    })
+    .await;
+    let rw_id = st_rw.active_rework_item_id.expect("new rework item");
+    assert_ne!(rw_id, origin_item);
+    let rw_item = h.env.store().items().get(&rw_id).unwrap().unwrap();
+    assert_eq!(rw_item.source.1, REWORK_SOURCE_CODE);
+    assert_eq!(rw_item.branch.as_deref(), Some(branch));
+    assert_eq!(rw_item.bot_id.as_deref(), Some("steve"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rework_exceeding_3_rounds_escalates_with_owner_decision_card() {
+    let h = setup(true).await;
+    enable_auto_review_merge(&h, true).await;
+
+    let branch = "steve/st-cap";
+    let origin_item = create_author_item(&h, "Complex PR", branch);
+    let sha0 = "4444444444444444444444444444444444444440";
+    let n = h
+        .fake
+        .open_pr(
+            REPO,
+            branch,
+            sha0,
+            "feat: D",
+            &format!("{origin_item}"),
+            defaults::USER,
+        )
+        .unwrap();
+    emit_pr_webhook(&h, n, "opened").await;
+    let id = pr_id(&h, n);
+
+    for round in 1..=(MAX_REWORK_ROUNDS + 1) {
+        let sha = format!("444444444444444444444444444444444444444{round}");
+        h.fake.push_to_pr(REPO, n, &sha);
+        emit_pr_webhook(&h, n, "synchronize").await;
+        emit_check_run_webhook(&h, &sha, branch, "CI gate", "success").await;
+
+        let st = wait_cr_state(&h, &id, &format!("Reviewing head {round}"), |s| {
+            s.stage == ChangeRequestStage::Reviewing
+                && s.head_sha == sha
+                && s.review_item_id.is_some()
+        })
+        .await;
+        complete_review_item(
+            &h,
+            &st.review_item_id.unwrap(),
+            json!({
+                "head_sha": sha,
+                "summary": format!("Round {round} blocking"),
+                "findings": [{ "severity": "blocking", "title": "Still failing", "detail": "Fix incomplete" }]
+            }),
+        )
+        .await;
+
+        if round <= MAX_REWORK_ROUNDS {
+            wait_cr_state(&h, &id, &format!("Reworking {round}"), |s| {
+                s.stage == ChangeRequestStage::Reworking && s.rework_rounds == round
+            })
+            .await;
+        } else {
+            wait_cr_state(&h, &id, "Escalated >3", |s| {
+                s.stage == ChangeRequestStage::Escalated && s.rework_rounds > MAX_REWORK_ROUNDS
+            })
+            .await;
+        }
+    }
+
+    let open = h.env.store().decisions().open(WS).unwrap();
+    assert!(
+        open.iter()
+            .any(|d| d.subject_type == "change_request" && d.subject_id.contains(&id)),
+        "expected owner escalation decision card, got: {open:?}"
+    );
+    assert!(!h.fake.pull(REPO, n).unwrap().merged);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dedupes_same_head_and_enforces_independent_reviewer() {
+    // 1. Same (cr_id, head_sha) dedupe across repeated check events.
+    let h = setup(true).await;
+    enable_auto_review_merge(&h, true).await;
+    let branch = "steve/st-dedupe";
+    let sha = "5555555555555555555555555555555555555555";
+    let origin = create_author_item(&h, "Dedupe check", branch);
+    let n = h
+        .fake
+        .open_pr(REPO, branch, sha, "feat: dedupe", &origin, defaults::USER)
+        .unwrap();
+    emit_pr_webhook(&h, n, "opened").await;
+    let id = pr_id(&h, n);
+
+    emit_check_run_webhook(&h, sha, branch, "CI gate", "success").await;
+    wait_cr_state(&h, &id, "Reviewing once", |s| {
+        s.stage == ChangeRequestStage::Reviewing && s.review_item_id.is_some()
+    })
+    .await;
+    // Second green check on same head (e.g. second workflow check run): must NOT spawn another review item.
+    emit_check_run_webhook(&h, sha, branch, "Lint gate", "success").await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let review_items: Vec<_> = h
+        .env
+        .store()
+        .items()
+        .all(WS)
+        .unwrap()
+        .into_iter()
+        .filter(|it| it.source.1 == REVIEW_SOURCE_CODE)
+        .collect();
+    assert_eq!(review_items.len(), 1);
+
+    // 2. When no independent Bot exists (only author "steve"), escalate without self-review!
+    let h2 = setup(false).await;
+    enable_auto_review_merge(&h2, true).await;
+    let origin2 = create_author_item(&h2, "Single bot PR", branch);
+    let n2 = h2
+        .fake
+        .open_pr(
+            REPO,
+            branch,
+            sha,
+            "feat: only author",
+            &origin2,
+            defaults::USER,
+        )
+        .unwrap();
+    emit_pr_webhook(&h2, n2, "opened").await;
+    let id2 = pr_id(&h2, n2);
+    emit_check_run_webhook(&h2, sha, branch, "CI gate", "success").await;
+    wait_cr_state(&h2, &id2, "Escalated no independent reviewer", |s| {
+        s.stage == ChangeRequestStage::Escalated
+    })
+    .await;
+    let reviews2: Vec<_> = h2
+        .env
+        .store()
+        .items()
+        .all(WS)
+        .unwrap()
+        .into_iter()
+        .filter(|it| it.source.1 == REVIEW_SOURCE_CODE)
+        .collect();
+    assert!(reviews2.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_non_steve_pr_comments_only_without_merging_or_reworking() {
+    let h = setup(true).await;
+    enable_auto_review_merge(&h, true).await;
+
+    let sha = "6666666666666666666666666666666666666666";
+    let n = h
+        .fake
+        .open_pr(
+            REPO,
+            "contrib/fix",
+            sha,
+            "External PR",
+            "Clean fix",
+            "external-contributor",
+        )
+        .unwrap();
+    emit_pr_webhook(&h, n, "opened").await;
+    let id = pr_id(&h, n);
+    emit_check_run_webhook(&h, sha, "contrib/fix", "CI gate", "success").await;
+
+    let st = wait_cr_state(&h, &id, "Reviewing external PR", |s| {
+        s.stage == ChangeRequestStage::Reviewing && s.review_item_id.is_some()
+    })
+    .await;
+    complete_review_item(
+        &h,
+        &st.review_item_id.unwrap(),
+        json!({ "head_sha": sha, "summary": "Looks good!", "findings": [] }),
+    )
+    .await;
+
+    wait_cr_state(&h, &id, "Commented external PR", |s| {
+        s.stage == ChangeRequestStage::Commented
+    })
+    .await;
+    assert_eq!(h.fake.comments(REPO, n).len(), 1);
+    assert!(h.fake.comments(REPO, n)[0].contains("external PR: comment-only"));
+    assert!(
+        h.fake
+            .calls_to("PUT", &format!("/repos/{REPO}/pulls/{n}/merge"))
+            .is_empty()
+    );
+    assert!(!h.fake.pull(REPO, n).unwrap().merged);
+    assert!(
+        h.env
+            .store()
+            .items()
+            .all(WS)
+            .unwrap()
+            .into_iter()
+            .all(|it| it.source.1 != REWORK_SOURCE_CODE)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn behind_main_updates_branch_and_waits_before_merging() {
+    let h = setup(true).await;
+    enable_auto_review_merge(&h, true).await;
+
+    let branch = "steve/st-behind";
+    let sha1 = "7777777777777777777777777777777777777771";
+    let origin = create_author_item(&h, "Behind main", branch);
+    let n = h
+        .fake
+        .open_pr(REPO, branch, sha1, "feat: behind", &origin, defaults::USER)
+        .unwrap();
+    h.fake.set_behind_by(REPO, "main", sha1, 2, &["src/lib.rs"]);
+    emit_pr_webhook(&h, n, "opened").await;
+    let id = pr_id(&h, n);
+
+    emit_check_run_webhook(&h, sha1, branch, "CI gate", "success").await;
+    let st1 = wait_cr_state(&h, &id, "Reviewing stale head", |s| {
+        s.stage == ChangeRequestStage::Reviewing && s.review_item_id.is_some()
+    })
+    .await;
+    complete_review_item(
+        &h,
+        &st1.review_item_id.unwrap(),
+        json!({ "head_sha": sha1, "summary": "LGTM", "findings": [] }),
+    )
+    .await;
+
+    wait_cr_state(&h, &id, "UpdatingBranch", |s| {
+        s.stage == ChangeRequestStage::UpdatingBranch
+    })
+    .await;
+    assert!(
+        h.fake
+            .calls_to("PUT", &format!("/repos/{REPO}/pulls/{n}/update-branch"))
+            .len()
+            == 1
+    );
+    assert!(
+        h.fake
+            .calls_to("PUT", &format!("/repos/{REPO}/pulls/{n}/merge"))
+            .is_empty()
+    );
+
+    // FakeGitHub moved PR head to the new merge commit on `update-branch`; emit synchronize + green CI.
+    let updated_sha = h.fake.pull(REPO, n).unwrap().head_sha;
+    assert_ne!(updated_sha, sha1);
+    emit_pr_webhook(&h, n, "synchronize").await;
+    emit_check_run_webhook(&h, &updated_sha, branch, "CI gate", "success").await;
+
+    let st2 = wait_cr_state(&h, &id, "Reviewing updated head", |s| {
+        s.stage == ChangeRequestStage::Reviewing
+            && s.head_sha == updated_sha
+            && s.review_item_id.is_some()
+    })
+    .await;
+    complete_review_item(
+        &h,
+        &st2.review_item_id.unwrap(),
+        json!({ "head_sha": updated_sha, "summary": "Verified after main merge", "findings": [] }),
+    )
+    .await;
+
+    wait_cr_state(&h, &id, "Merged after update", |s| {
+        s.stage == ChangeRequestStage::Merged
+    })
+    .await;
+    assert!(h.fake.pull(REPO, n).unwrap().merged);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blocks_merge_on_unhealthy_main_ci_and_migration_lock_collision() {
+    // 1. Unhealthy main CI blocks merge -> Escalated.
+    let h = setup(true).await;
+    enable_auto_review_merge(&h, true).await;
+    h.fake
+        .set_check(REPO, &h.main_sha, "CI gate", Some("failure"));
+
+    let branch = "steve/st-main-red";
+    let sha = "8888888888888888888888888888888888888881";
+    let origin = create_author_item(&h, "Main red gate", branch);
+    let n = h
+        .fake
+        .open_pr(REPO, branch, sha, "feat: main red", &origin, defaults::USER)
+        .unwrap();
+    emit_pr_webhook(&h, n, "opened").await;
+    let id = pr_id(&h, n);
+    emit_check_run_webhook(&h, sha, branch, "CI gate", "success").await;
+    let st = wait_cr_state(&h, &id, "Reviewing main red", |s| {
+        s.stage == ChangeRequestStage::Reviewing && s.review_item_id.is_some()
+    })
+    .await;
+    complete_review_item(
+        &h,
+        &st.review_item_id.unwrap(),
+        json!({ "head_sha": sha, "summary": "PR clean", "findings": [] }),
+    )
+    .await;
+    wait_cr_state(&h, &id, "Escalated main red", |s| {
+        s.stage == ChangeRequestStage::Escalated
+    })
+    .await;
+    assert!(
+        h.fake
+            .calls_to("PUT", &format!("/repos/{REPO}/pulls/{n}/merge"))
+            .is_empty()
+    );
+
+    // 2. Migration LOCK collision -> blocks merge & dispatches rework!
+    let h2 = setup(true).await;
+    enable_auto_review_merge(&h2, true).await;
+    let lock_sha = "8888888888888888888888888888888888888882";
+    let lock_branch = "steve/st-lock";
+    let origin2 = create_author_item(&h2, "LOCK collision", lock_branch);
+    let n2 = h2
+        .fake
+        .open_pr(
+            REPO,
+            lock_branch,
+            lock_sha,
+            "feat: migration",
+            &origin2,
+            defaults::USER,
+        )
+        .unwrap();
+    let agents_md = "```steve-pre-merge\n[{\"kind\":\"monotonic_lock_file\",\"name\":\"migration_lock\",\"path\":\"migrations/LOCK\",\"line_regex\":\"^(\\\\d+)\\\\.sql\\\\b\"}]\n```\n";
+    h2.fake.set_file(REPO, lock_sha, "AGENTS.md", agents_md);
+    h2.fake.set_file(
+        REPO,
+        "main",
+        "migrations/LOCK",
+        "153.sql a\n154.sql merged_other\n",
+    );
+    h2.fake.set_file(
+        REPO,
+        lock_sha,
+        "migrations/LOCK",
+        "153.sql a\n154.sql my_branch\n",
+    );
+    h2.fake
+        .set_behind_by(REPO, "main", lock_sha, 0, &["migrations/LOCK"]);
+    emit_pr_webhook(&h2, n2, "opened").await;
+    let id2 = pr_id(&h2, n2);
+    emit_check_run_webhook(&h2, lock_sha, lock_branch, "CI gate", "success").await;
+    let st2 = wait_cr_state(&h2, &id2, "Reviewing LOCK collision", |s| {
+        s.stage == ChangeRequestStage::Reviewing && s.review_item_id.is_some()
+    })
+    .await;
+    complete_review_item(
+        &h2,
+        &st2.review_item_id.unwrap(),
+        json!({ "head_sha": lock_sha, "summary": "Code ok", "findings": [] }),
+    )
+    .await;
+    let rw = wait_cr_state(&h2, &id2, "Reworking LOCK collision", |s| {
+        s.stage == ChangeRequestStage::Reworking && s.rework_rounds == 1
+    })
+    .await;
+    assert!(rw.active_rework_item_id.is_some());
+    assert!(
+        h2.fake
+            .calls_to("PUT", &format!("/repos/{REPO}/pulls/{n2}/merge"))
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switches_off_and_draft_to_ready_gates() {
+    let h = setup(true).await;
+    // Pre-create author items before FakeCore dispatches review items (FakeCore fixture omits counter bump).
+    let origin = create_author_item(&h, "Switch off PR", "steve/st-off");
+    let origin2 = create_author_item(&h, "Draft PR", "steve/st-draft");
+    let origin3 = create_author_item(&h, "Flow off PR", "steve/st-flow-off");
+
+    // Switch OFF: CI passes on ready PR -> no CR tracking / review dispatched.
+    let sha_off = "9999999999999999999999999999999999999991";
+    let n1 = h
+        .fake
+        .open_pr(
+            REPO,
+            "steve/st-off",
+            sha_off,
+            "feat: off",
+            &origin,
+            defaults::USER,
+        )
+        .unwrap();
+    emit_pr_webhook(&h, n1, "opened").await;
+    let id1 = pr_id(&h, n1);
+    emit_check_run_webhook(&h, sha_off, "steve/st-off", "CI gate", "success").await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(cr_state(&h, &id1).is_none());
+
+    // Switch ON, Draft PR with green CI -> ignored until marked ready!
+    enable_auto_review_merge(&h, true).await;
+    let sha_draft = "9999999999999999999999999999999999999992";
+    let n2 = h
+        .fake
+        .open_pr(
+            REPO,
+            "steve/st-draft",
+            sha_draft,
+            "feat: draft",
+            &origin2,
+            defaults::USER,
+        )
+        .unwrap();
+    h.fake.with(|w| {
+        if let Some(p) = w
+            .pulls
+            .iter_mut()
+            .find(|p| p.repo == REPO && p.number == n2)
+        {
+            p.draft = true;
+        }
+    });
+    emit_pr_webhook(&h, n2, "opened").await;
+    let id2 = pr_id(&h, n2);
+    emit_check_run_webhook(&h, sha_draft, "steve/st-draft", "CI gate", "success").await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(cr_state(&h, &id2).is_none());
+
+    // Mark ready_for_review (`draft = false`) -> existing green CI triggers review immediately!
+    h.fake.with(|w| {
+        if let Some(p) = w
+            .pulls
+            .iter_mut()
+            .find(|p| p.repo == REPO && p.number == n2)
+        {
+            p.draft = false;
+        }
+    });
+    emit_pr_webhook(&h, n2, "ready_for_review").await;
+    wait_cr_state(&h, &id2, "Reviewing after ready_for_review", |s| {
+        s.stage == ChangeRequestStage::Reviewing && s.head_sha == sha_draft
+    })
+    .await;
+
+    // Toggle global flow (`PR 自动评审与合并`) OFF via `/flows/{id}` -> third PR does not trigger!
+    let me = caller(WS, ME);
+    let (s, flows) = call(&h.api, Some(&me), "GET", "/flows?kind=flow", None).await;
+    assert_eq!(s, 200);
+    let flow_id = flows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["origin"] == flow::REVIEW_MERGE_FLOW)
+        .expect("installed plugin review merge flow")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (s, _) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/flows/{flow_id}"),
+        Some(&json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(s, 200);
+
+    let sha3 = "9999999999999999999999999999999999999993";
+    let n3 = h
+        .fake
+        .open_pr(
+            REPO,
+            "steve/st-flow-off",
+            sha3,
+            "feat: flow off",
+            &origin3,
+            defaults::USER,
+        )
+        .unwrap();
+    emit_pr_webhook(&h, n3, "opened").await;
+    let id3 = pr_id(&h, n3);
+    emit_check_run_webhook(&h, sha3, "steve/st-flow-off", "CI gate", "success").await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(cr_state(&h, &id3).is_none());
+}

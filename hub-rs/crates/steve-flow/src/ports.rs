@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 /// An item a schedule creates (steve-core `CreateItem`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ItemRequest {
     /// Explicit requester of a personal schedule; None retains workspace service semantics.
     pub requester: Option<String>,
@@ -21,6 +21,8 @@ pub struct ItemRequest {
     pub node_tag: Option<String>,
     /// `None` = the bot's default project.
     pub project: Option<String>,
+    /// Optional git branch for the item's worktree (reuses an existing PR branch for rework).
+    pub branch: Option<String>,
     pub tag_ids: Vec<String>,
     /// `["定时", "sched"]`.
     pub source: (String, String),
@@ -30,6 +32,35 @@ pub struct ItemRequest {
     pub accept_auto: bool,
     /// The flow run that asked for it (for logs; the `from` link is written by this module).
     pub run_id: String,
+}
+
+/// Snapshot of an existing Steve item for flow inspection (review/rework coordination).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ItemSummary {
+    pub id: String,
+    pub workspace_id: String,
+    pub title: String,
+    pub phase: String,
+    pub outcome: Option<String>,
+    pub bot_id: Option<String>,
+    pub project_id: Option<String>,
+    pub branch: Option<String>,
+    pub source_code: String,
+    pub latest_session_harness: Option<String>,
+    pub delivery_summary: Option<String>,
+    pub delivery_result: Option<Value>,
+}
+
+/// Request to raise an owner decision card when automated automation must escalate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscalationDecisionRequest {
+    pub ws: String,
+    pub subject_type: String,
+    pub subject_id: String,
+    pub item_id: Option<String>,
+    pub question: String,
+    pub draft: String,
+    pub options: Vec<String>,
 }
 
 /// steve-core, as far as schedules need it. Errors are messages for the run's `error` column.
@@ -71,6 +102,17 @@ pub trait Core: Send + Sync {
     ) -> Result<(), String> {
         let _ = (ws, item_id, text, mode);
         Err("补充事项还没有接上".into())
+    }
+    /// Reads item status, assignment, and latest delivered payload for automation coordination.
+    async fn item_info(&self, _ws: &str, _item_id: &str) -> Result<Option<ItemSummary>, String> {
+        Ok(None)
+    }
+    /// Opens an owner decision card when automated workflows hit a manual gate or retry limit.
+    async fn open_escalation_decision(
+        &self,
+        _req: EscalationDecisionRequest,
+    ) -> Result<String, String> {
+        Err("升级决策卡还没有接上".into())
     }
 }
 

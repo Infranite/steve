@@ -130,7 +130,7 @@ pub use contract::{DeviceIdentity, DeviceRows, PersonaIdentity, PersonaRows};
 pub use contract::{MembershipRow, SyncedTeam, TeamDetails, TeamRef, Teams};
 pub use contract::{Steward, StewardKey, Stewards};
 pub use contract::{
-    accounts, bots, connections, decisions as decision_repo, files as file_repo,
+    accounts, bots, change_requests, connections, decisions as decision_repo, files as file_repo,
     flows as flow_repo, github, grants, items as item_repo, links as link_repo, mail, parties,
     projects, sessions as session_repo, settings, sources,
 };
