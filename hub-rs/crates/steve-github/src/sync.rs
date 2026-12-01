@@ -113,6 +113,7 @@ pub enum CheckConclusion {
     Failure,
     TimedOut,
     ActionRequired,
+    StartupFailure,
     Cancelled,
     Stale,
     Other,
@@ -129,6 +130,7 @@ impl CheckConclusion {
             "failure" => Self::Failure,
             "timed_out" => Self::TimedOut,
             "action_required" => Self::ActionRequired,
+            "startup_failure" => Self::StartupFailure,
             "cancelled" => Self::Cancelled,
             "stale" => Self::Stale,
             _ => Self::Other,
@@ -137,7 +139,10 @@ impl CheckConclusion {
 
     /// True only for actionable CI failure conclusions.
     pub const fn is_failure(self) -> bool {
-        matches!(self, Self::Failure | Self::TimedOut | Self::ActionRequired)
+        matches!(
+            self,
+            Self::Failure | Self::TimedOut | Self::ActionRequired | Self::StartupFailure
+        )
     }
 
     /// True when the check completed cleanly without failing, cancelling, or going stale.
@@ -147,11 +152,13 @@ impl CheckConclusion {
 }
 
 pub(crate) fn row_is_failure(c: &CheckRow) -> bool {
-    CheckConclusion::parse(c.conclusion.as_deref()).is_some_and(CheckConclusion::is_failure)
+    c.status == "completed"
+        && CheckConclusion::parse(c.conclusion.as_deref()).is_some_and(CheckConclusion::is_failure)
 }
 
 fn row_is_passing(c: &CheckRow) -> bool {
-    CheckConclusion::parse(c.conclusion.as_deref()).is_some_and(CheckConclusion::is_passing)
+    c.status == "completed"
+        && CheckConclusion::parse(c.conclusion.as_deref()).is_some_and(CheckConclusion::is_passing)
 }
 
 /// The aggregate of a commit's checks: `none|pending|success|failure`, and whether every check is
@@ -786,10 +793,12 @@ impl GitHub {
                 .conn(&repo.workspace_id, &repo.connection_id)
                 .map_err(|e| (e.to_string(), false))?;
             if event == "check_suite" {
-                let list = conn
-                    .get_all(&path, Some("check_runs"))
-                    .await
-                    .map_err(|e| (format!("没取到检查列表：{e}"), is_transient_gh_error(&e)))?;
+                let list = conn.get_all(&path, Some("check_runs")).await.map_err(|e| {
+                    (
+                        steve_i18n::t!("github.sync.fetch_checks_failed", error = e),
+                        is_transient_gh_error(&e),
+                    )
+                })?;
                 f.checks = list
                     .iter()
                     .filter_map(|v| check_from_run(repo, v, now))
@@ -797,7 +806,7 @@ impl GitHub {
             } else {
                 let list = conn.get_all(&path, Some("jobs")).await.map_err(|e| {
                     (
-                        format!("没取到工作流的 job：{e}"),
+                        steve_i18n::t!("github.sync.fetch_jobs_failed", error = e),
                         is_transient_gh_error(&e),
                     )
                 })?;
@@ -895,10 +904,15 @@ impl GitHub {
                     }
                     Err(crate::api::GhError::Status { status: 404, .. }) => {}
                     Err(e) if is_transient_gh_error(&e) => {
-                        return Err((format!("没取到 PR 状态：{e}"), true));
+                        return Err((
+                            steve_i18n::t!("github.sync.fetch_pr_failed", error = e),
+                            true,
+                        ));
                     }
                     Err(e) => {
-                        f.note.get_or_insert_with(|| format!("没取到 PR 状态：{e}"));
+                        f.note.get_or_insert_with(|| {
+                            steve_i18n::t!("github.sync.fetch_pr_failed", error = e)
+                        });
                     }
                 }
             }
@@ -920,11 +934,15 @@ impl GitHub {
                     }
                 }
                 Err(e) if is_transient_gh_error(&e) => {
-                    return Err((format!("没取到分支头提交：{e}"), true));
+                    return Err((
+                        steve_i18n::t!("github.sync.fetch_branch_head_failed", error = e),
+                        true,
+                    ));
                 }
                 Err(e) => {
-                    f.note
-                        .get_or_insert_with(|| format!("没取到分支头提交：{e}"));
+                    f.note.get_or_insert_with(|| {
+                        steve_i18n::t!("github.sync.fetch_branch_head_failed", error = e)
+                    });
                     if let Some(head) = status_branch_sha {
                         f.heads
                             .branch_heads
@@ -1850,7 +1868,7 @@ mod tests {
             ("pending", false)
         );
 
-        for bad in ["failure", "timed_out", "action_required"] {
+        for bad in ["failure", "timed_out", "action_required", "startup_failure"] {
             let f = row("e2e", "5", "completed", Some(bad));
             assert_eq!(
                 checks_state(&[ok.clone(), f.clone()]),
@@ -1871,6 +1889,20 @@ mod tests {
                 checks_state(&[f, row("x", "6", "queued", None)]),
                 ("failure", false)
             );
+        }
+
+        // Non-completed rows must never be classified as failure or passing even if conclusion is set.
+        for incomplete in ["queued", "in_progress"] {
+            for conclusion in ["failure", "startup_failure", "success"] {
+                let pending = row("e2e", "40", incomplete, Some(conclusion));
+                assert!(!row_is_failure(&pending), "{incomplete}/{conclusion}");
+                assert!(!row_is_passing(&pending), "{incomplete}/{conclusion}");
+                assert_eq!(
+                    checks_state(std::slice::from_ref(&pending)),
+                    ("pending", false),
+                    "{incomplete}/{conclusion}"
+                );
+            }
         }
 
         // Judgement relies strictly on GitHub's structured conclusion, never check names or text.

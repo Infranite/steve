@@ -3114,22 +3114,51 @@ async fn cancelled_skipped_and_superseded_checks_do_not_emit_failure_signals() {
     emit_main_check_suite(action_req_main.into(), "action_required".into()).await;
     assert_eq!(types(&h), ["github.check_failed"]);
 
-    // 5. Superseded commit on main does not emit check_failed via check_run, check_suite, workflow_run, or status.
     h.sink.clear();
-    let superseded_main = "5555555555555555555555555555555555555555";
+    let startup_fail_main = "4646464646464646464646464646464646464646";
+    h.fake.set_branch(REPO, "main", startup_fail_main);
+    h.fake
+        .set_check(REPO, startup_fail_main, "workflow", Some("startup_failure"));
+    emit_main_check_suite(startup_fail_main.into(), "startup_failure".into()).await;
+    assert_eq!(types(&h), ["github.check_failed"]);
+
+    // 5. Superseded commits on main do not emit check_failed via check_run, check_suite, workflow_run, or status.
+    // Use distinct unstored SHAs so each branch proves it ran live head verification instead of
+    // short-circuiting on a previously settled SHA.
+    h.sink.clear();
     let newer_main = "6666666666666666666666666666666666666666";
     h.fake.set_branch(REPO, "main", newer_main);
+    let ref_path = format!("/repos/{REPO}/git/ref/heads/main");
+    let assert_stored_superseded = |sha: &str, before_calls: usize| {
+        let rows = h
+            .env
+            .store()
+            .read(|c| steve_store::github::checks_for_sha(c, &repo, sha))
+            .expect("checks_for_sha");
+        assert!(!rows.is_empty(), "checks must be persisted for {sha}");
+        let after_calls = h.fake.calls_to("GET", &ref_path).len();
+        assert!(
+            after_calls > before_calls,
+            "expected live main head check for {sha}: {before_calls} -> {after_calls}"
+        );
+        assert!(
+            types(&h).is_empty(),
+            "superseded main failures must not emit signals for {sha}: {:?}",
+            types(&h)
+        );
+    };
+
+    let sup_run_sha = "5555555555555555555555555555555555555551";
     let old_job = h
         .fake
-        .set_check(REPO, superseded_main, "build", Some("failure"));
-    let old_run = h.fake.run_of(old_job).expect("run_id");
-
+        .set_check(REPO, sup_run_sha, "build", Some("failure"));
     let (_, mut old_run_ev) = fixture("check_run.completed.failure").expect("fixture");
     old_run_ev["check_run"]["id"] = json!(old_job);
-    old_run_ev["check_run"]["head_sha"] = json!(superseded_main);
+    old_run_ev["check_run"]["head_sha"] = json!(sup_run_sha);
     old_run_ev["check_run"]["check_suite"]["head_branch"] = json!("main");
-    old_run_ev["check_run"]["check_suite"]["head_sha"] = json!(superseded_main);
+    old_run_ev["check_run"]["check_suite"]["head_sha"] = json!(sup_run_sha);
     old_run_ev["check_run"]["check_suite"]["pull_requests"] = json!([]);
+    let calls_before = h.fake.calls_to("GET", &ref_path).len();
     assert_eq!(
         h.fake
             .emit("check_run", &old_run_ev)
@@ -3139,21 +3168,34 @@ async fn cancelled_skipped_and_superseded_checks_do_not_emit_failure_signals() {
         202
     );
     h.gh.settle().await;
-    emit_main_check_suite(superseded_main.into(), "failure".into()).await;
+    assert_stored_superseded(sup_run_sha, calls_before);
 
+    let sup_suite_sha = "5555555555555555555555555555555555555552";
+    h.fake
+        .set_check(REPO, sup_suite_sha, "build", Some("failure"));
+    let calls_before = h.fake.calls_to("GET", &ref_path).len();
+    emit_main_check_suite(sup_suite_sha.into(), "failure".into()).await;
+    assert_stored_superseded(sup_suite_sha, calls_before);
+
+    let sup_wf_sha = "5555555555555555555555555555555555555553";
+    let wf_job = h.fake.set_check(REPO, sup_wf_sha, "build", Some("failure"));
+    let wf_run = h.fake.run_of(wf_job).expect("run_id");
     let (_, mut wf) = fixture("workflow_run.completed.failure").expect("fixture");
-    wf["workflow_run"]["id"] = json!(old_run);
-    wf["workflow_run"]["head_sha"] = json!(superseded_main);
+    wf["workflow_run"]["id"] = json!(wf_run);
+    wf["workflow_run"]["head_sha"] = json!(sup_wf_sha);
     wf["workflow_run"]["head_branch"] = json!("main");
     wf["workflow_run"]["pull_requests"] = json!([]);
+    let calls_before = h.fake.calls_to("GET", &ref_path).len();
     assert_eq!(
         h.fake.emit("workflow_run", &wf).await.expect("emit").status,
         202
     );
     h.gh.settle().await;
+    assert_stored_superseded(sup_wf_sha, calls_before);
 
+    let sup_status_sha = "5555555555555555555555555555555555555554";
     let old_status = json!({
-        "sha": superseded_main,
+        "sha": sup_status_sha,
         "context": "ci/legacy",
         "state": "failure",
         "target_url": "https://ci.example/old",
@@ -3163,6 +3205,7 @@ async fn cancelled_skipped_and_superseded_checks_do_not_emit_failure_signals() {
         "installation": {"id": defaults::INSTALLATION_ID},
         "updated_at": "2026-12-02T00:05:00Z"
     });
+    let calls_before = h.fake.calls_to("GET", &ref_path).len();
     assert_eq!(
         h.fake
             .emit("status", &old_status)
@@ -3172,11 +3215,7 @@ async fn cancelled_skipped_and_superseded_checks_do_not_emit_failure_signals() {
         202
     );
     h.gh.settle().await;
-    assert!(
-        types(&h).is_empty(),
-        "superseded main failures must not emit signals: {:?}",
-        types(&h)
-    );
+    assert_stored_superseded(sup_status_sha, calls_before);
 
     // 6. Two-step settlement on main: build fails while e2e is pending, then main advances, then e2e completes.
     let race_old = "7777777777777777777777777777777777777777";

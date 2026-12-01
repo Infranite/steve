@@ -1401,5 +1401,9 @@ mod tests {
             check_state(&mk("completed", Some("action_required"))),
             "fail"
         );
+        assert_eq!(
+            check_state(&mk("completed", Some("startup_failure"))),
+            "fail"
+        );
     }
 }

@@ -725,6 +725,18 @@ async fn cancelled_and_superseded_checks_never_propose_while_real_failures_still
     let h = setup().await;
     let bare = h.fake.bare_remote(REPO).expect("bare");
     let main_sha_1 = git(h.work.path(), &["rev-parse", "main"]);
+    let conn_id = q(&h, Inspect::GhReposConnectionId, &[])
+        .as_str()
+        .expect("conn_id")
+        .to_string();
+    let signal_counts = || {
+        h.env
+            .store()
+            .read(|c| {
+                steve_store::SignalRows(c).counts_by_kind(WS, std::slice::from_ref(&conn_id), 0)
+            })
+            .expect("counts_by_kind")
+    };
 
     let emit_main_suite = |sha: String, conclusion: String| {
         let h = &h;
@@ -744,7 +756,12 @@ async fn cancelled_and_superseded_checks_never_propose_while_real_failures_still
                 202
             );
             h.gh.settle().await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            let checks = h
+                .env
+                .store()
+                .read(|c| steve_store::github::checks_for_sha(c, &h.repo, &sha))
+                .expect("checks_for_sha");
+            assert!(!checks.is_empty(), "checks must be persisted for {sha}");
             h.flow.run_followups().await;
         }
     };
@@ -752,6 +769,9 @@ async fn cancelled_and_superseded_checks_never_propose_while_real_failures_still
     // 1. Skipped checks on main must NOT propose a repair item.
     h.fake.set_check(REPO, &main_sha_1, "lint", Some("skipped"));
     emit_main_suite(main_sha_1.clone(), "success".into()).await;
+    let counts = signal_counts();
+    assert_eq!(counts.get("github.check_passed").copied(), Some(1));
+    assert_eq!(counts.get("github.check_failed").copied(), None);
     assert!(
         h.flow_core.created().is_empty(),
         "skipped checks must not propose repair items: {:?}",
@@ -780,6 +800,8 @@ async fn cancelled_and_superseded_checks_never_propose_while_real_failures_still
         Some("cancelled"),
     );
     emit_main_suite(main_sha_cancelled.clone(), "cancelled".into()).await;
+    let counts = signal_counts();
+    assert_eq!(counts.get("github.check_failed").copied(), None);
     assert!(
         h.flow_core.created().is_empty(),
         "cancelled checks must not propose repair items: {:?}",
@@ -799,6 +821,8 @@ async fn cancelled_and_superseded_checks_never_propose_while_real_failures_still
         Some("failure"),
     );
     emit_main_suite(main_sha_cancelled, "failure".into()).await;
+    let counts = signal_counts();
+    assert_eq!(counts.get("github.check_failed").copied(), None);
     assert!(
         h.flow_core.created().is_empty(),
         "superseded old commit failure must not propose repair items: {:?}",
@@ -825,6 +849,8 @@ async fn cancelled_and_superseded_checks_never_propose_while_real_failures_still
         202
     );
     h.gh.settle().await;
+    let counts = signal_counts();
+    assert_eq!(counts.get("github.check_failed").copied(), Some(1));
     for _ in 0..100 {
         h.flow.run_followups().await;
         if !h.flow_core.created().is_empty() {

@@ -369,5 +369,14 @@ mod tests {
         };
         let footer = store.read(|r| foot(r, &pr, &checks)).expect("foot");
         assert_eq!(footer, steve_i18n::t!("github.panel.checks_none"));
+
+        let sf = mk("workflow", "startup_failure", Some(103));
+        assert_eq!(row_state(&sf), RowState::Fail);
+        assert_eq!(failed_runs(&[&sf, &ok]), BTreeSet::from([103]));
+        let sf_footer = store.read(|r| foot(r, &pr, &[&sf, &ok])).expect("foot");
+        assert_eq!(
+            sf_footer,
+            steve_i18n::t!("github.panel.checks_failed", n = 1)
+        );
     }
 }

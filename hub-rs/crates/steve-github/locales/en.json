@@ -56,5 +56,9 @@
   "github.push.no_node": "No device Node available to run Git operation: %{detail}",
   "github.push.no_git_nodes": "Make sure the local or target device Node is connected",
   "github.push.no_node_head": "Item workspace is not bound to an online Node; cannot read branch commit",
-  "github.push.no_node_push": "Item workspace is not bound to an online Node; cannot push branch"
+  "github.push.no_node_push": "Item workspace is not bound to an online Node; cannot push branch",
+  "github.sync.fetch_checks_failed": "Couldn't fetch check runs: %{error}",
+  "github.sync.fetch_jobs_failed": "Couldn't fetch workflow jobs: %{error}",
+  "github.sync.fetch_pr_failed": "Couldn't fetch pull request status: %{error}",
+  "github.sync.fetch_branch_head_failed": "Couldn't fetch branch head commit: %{error}"
 }
