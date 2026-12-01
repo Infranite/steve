@@ -150,7 +150,7 @@ function stepItem(e: any[], j: number, evs: any[], ts: number[], t1: number | un
   const out = String(e[4] ?? "").trim().replace(/^```[a-z]*\n?/, "").replace(/\n?```$/, "").trim(), t0 = ts[j] || undefined
   const observedMs = toolDurationMs(e) ?? (e[13] && t0 && e[13] > t0 ? e[13] - t0 : undefined)
   const card = { name: toolShort(tool || String(e[2] ?? "")), icon: <v.I strokeWidth={1.5} aria-hidden />,
-    args: e[1] === "steve" ? e[14] ?? (e[10] || undefined) : e[1] === "run" ? v.full ?? v.subj : e[11] ?? (e[3] && e[3] !== "Steve" ? e[3] : undefined),
+    args: e[1] === "steve" ? e[14] ?? (e[10] || undefined) : e[1] === "run" ? v.raw ?? (e[11] != null ? String(e[11]) : v.subj) : e[11] ?? (e[3] && e[3] !== "Steve" ? e[3] : undefined),
     result: state === "fail" ? undefined : plan ? (j === lastPlan ? undefined : plan.map(([x, d]) => (d ? "✓ " : "○ ") + x).join("\n")) : out || undefined,
     resultView: plan && j !== lastPlan ? <SubSteps steps={plan} live={false} /> : e[1] === "edit" && out ? <Detail text={out} /> : undefined,
     error: state === "fail" ? out || undefined : undefined, t0, ms: observedMs }

@@ -49,7 +49,7 @@ const events: REvent[] = [
   tool(18, { name: "steve_update", origin: "steve", category: "steve", title: "update", action: { type: "tool", args: { now: "写上线报告", plan: [{ step: "读瑞典订单历史", done: true }, { step: "搜本地市场资料", done: true }, { step: "对比瑞典与挪威", done: true }, { step: "写上线报告", done: false }] } } }),
   ev(19, "text", { role: "assistant", text: "订单和市场都看完了，开始写报告。" }),
   edit(20, "/repo/reports/sweden-insight.md"), edit(22, "/repo/reports/summary.md"),
-  run(24, "npm run build:report", "生成 PDF 报告"), run(26, "ls reports", "检查产物", !done),
+  run(24, "cat <<'EOF' > /Users/user/.steve/data/node/state/runs/r42/output.log\nhello world\nEOF", "生成 PDF 报告"), run(26, "ls reports", "检查产物", !done),
   ...(done ? [ev(28, "text", { role: "assistant", text: "报告已就绪：`reports/sweden-insight.pdf`。" }), ev(29, "turn_end", { stopReason: "end_turn" })] : []),
 ]
 const state: Shell = fixtureShell({

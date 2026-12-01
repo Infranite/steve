@@ -66,6 +66,8 @@ const rows = [
   item("ST-243", "跨分组工作流子任务", { st: "pause", b: "dev", src: ["workflow", "script"], parent: { item: "ST-240" }, tags: ["t-feat"], project: "p1", progress: "已暂停等待主分支", updated: tsToday }),
   item("ST-244", "未加载父标题子任务", { st: "run", b: "dev", src: ["workflow", "script"], parent: { item: "ST-304" }, tags: ["t-feat"], project: "p1", progress: "正在同步构建", updated: tsToday }),
   item("ST-241", "带凭据命令执行列表脱敏验证", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "准备调用部署检查", ss: ["s241a"], updated: tsToday }),
+  item("ST-245", "长环境变量与工作树命令摘要验证", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "准备执行验证脚本", ss: ["s245a"], updated: tsToday }),
+  item("ST-246", "前置引导与 cargo test 命令摘要验证", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "准备执行后端测试", ss: ["s246a"], updated: tsToday }),
   item("ST-235", "GitHub #651，Linux CI 上校验容器断点", { st: "done", phase: "closed", b: "dev", tags: [], project: null, progress: "已通过全部检查", ss: ["s235a"], updated: tsYesterday }),
   item("ST-231", "把升级演练做成一条命令并保留未完成步骤提示", { st: "done", phase: "closed", b: "rev", tags: ["t-bug"], project: "p1", plan: [["a", 1], ["b", 1], ["c", 1], ["d", 1], ["e", 0]], progress: "收尾待补文档", updated: tsWeekday }),
   item("ST-238", "已放弃的旧版流式排布实验方案", { st: "drop", phase: "closed", b: "dev", tags: ["t-feat"], project: null, plan: [["a", 0], ["b", 0], ["c", 0], ["d", 0]], progress: "改用 2D CSS Grid 替代", ss: ["s238a", "s238b"], updated: tsOlder }),
@@ -93,16 +95,25 @@ seedSessions({
   s9999c: { item: "ST-9999", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "ended", since: now - 6_000, at: now - 4_000 },
   s239a: { item: "ST-239", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "run", since: now - 3_000, at: now },
   s241a: { item: "ST-241", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "run", since: now - 2_000, at: now },
+  s245a: { item: "ST-245", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "run", since: now - 2_000, at: now },
+  s246a: { item: "ST-246", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "run", since: now - 2_000, at: now },
   s235a: { item: "ST-235", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "ended", since: now - 3_000, at: tsYesterday },
   s238a: { item: "ST-238", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "ended", since: now - 3_000, at: tsOlder },
   s238b: { item: "ST-238", b: "rev", h: "Claude Code", harness: "claude-code", m: "claude-opus-5-5", st: "ended", since: now - 6_000, at: tsOlder },
 })
 const redactedListCmd = 'curl -H "Authorization: Bearer [REDACTED]" "https://api.example.com/v1?api_key=[REDACTED]&env=prod"'
-api.transcript = async (sid) => sid === "s241a"
+const brainListCmd = 'BRAIN="/Users/user/.steve/data/node/state/default-37a8eec1/usr_aaa/bot_bbb/brain" API_TOKEN="secret-xyz" python3 /Users/user/.steve/worktrees/ST-325/web/scripts/verify_long_suite.py --all --verbose --check-boundaries'
+const ulimitCargoCmd = "ulimit -n 8192 && cargo +1.99.1 test --locked --manifest-path hub-rs/Cargo.toml -p steve-core -- --test-threads=8 && cargo +1.99.1 test --locked -p steve-hub"
+const liveCmdBySid: Record<string, string> = {
+  s241a: redactedListCmd,
+  s245a: brainListCmd,
+  s246a: ulimitCargoCmd,
+}
+api.transcript = async (sid) => liveCmdBySid[sid]
   ? {
       events: [
         { seq: 1, ts: now - 5_000, kind: "user", data: { text: "核对接口", via: "me" } },
-        { seq: 2, ts: now - 2_000, kind: "tool", data: { tool: { id: "t-sec", origin: "harness", name: "Bash", category: "exec", phase: "running", title: redactedListCmd, target: redactedListCmd, action: { type: "exec", command: redactedListCmd } } } },
+        { seq: 2, ts: now - 2_000, kind: "tool", data: { tool: { id: "t-" + sid, origin: "harness", name: "Bash", category: "exec", phase: "running", title: liveCmdBySid[sid], target: liveCmdBySid[sid], action: { type: "exec", command: liveCmdBySid[sid] } } } },
       ],
       next: null,
     }

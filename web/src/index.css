@@ -76,6 +76,8 @@
   --steve-item-indent: 1.5rem;
   /* Horizontal offset from the row's left edge to the depth-1 vertical nesting guide line. */
   --steve-item-guide-offset: 0.75rem;
+  /* Trailing fade mask width for single-line overflowing live-activity text in ItemRow. */
+  --steve-fade-end-width: 2.5rem;
 }
 .dark {
   --background: #111113;
@@ -417,3 +419,14 @@ details[open]::details-content { height: auto; }
 /* a running count that is part of a page's bar, not a control of its own: no lifted button */
 .steve-rn-flat .ui-rnc__trigger { background: transparent; box-shadow: none; }
 .steve-rn-flat .ui-rnc__trigger:hover { background: var(--accent); }
+
+/* Single-line trailing fade without ellipsis truncation for running command summaries in ItemRow. */
+.steve-fade-end {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: clip;
+}
+.steve-fade-end[data-overflow] {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - min(var(--steve-fade-end-width), 35%)), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - min(var(--steve-fade-end-width), 35%)), transparent 100%);
+}

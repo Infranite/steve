@@ -86,6 +86,18 @@ try {
     assert.equal(await fin.locator('[data-plan-step="run"]').count(), 0)
     await fin.locator('[data-step-kind="th"] button').click()
     await fin.locator("[data-thought-body]").waitFor()
+    /* expanded Bash Tool Call Card preserves full .steve path and multiline heredoc syntax without folding or flattening */
+    await fin.locator('[data-step-group="run"] [data-slot="collapsible-trigger"]').click()
+    const bashCard = fin.locator('[data-step-group="run"] [data-tool-card="Bash"]').first()
+    await bashCard.waitFor()
+    await bashCard.locator(".ui-tclc__head").click()
+    await settle(page)
+    const bashCardBody = await bashCard.locator(".ui-tclc__body").innerText()
+    assert.ok(bashCardBody.includes("/Users/user/.steve/data/node/state/runs/r42/output.log"), `Tool Call Card should preserve full run path: ${bashCardBody}`)
+    assert.ok(bashCardBody.includes("cat <<'EOF'"), `Tool Call Card should preserve heredoc quote: ${bashCardBody}`)
+    assert.ok(bashCardBody.includes("hello world"), `Tool Call Card should preserve heredoc body: ${bashCardBody}`)
+    assert.ok(!bashCardBody.includes("~/.steve/data/…"), `Tool Call Card must not collapse paths: ${bashCardBody}`)
+    assert.ok(!bashCardBody.includes("then;"), `Tool Call Card must not rewrite syntax: ${bashCardBody}`)
 
     /* the same turn on a timeline: subtasks nest their child tool calls and surface reported tokens/cost */
     await page.locator('[data-fixture="run"] [data-work="done"] [data-seg="timeline"] >> visible=true').click()

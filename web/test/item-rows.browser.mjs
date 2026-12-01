@@ -40,6 +40,43 @@ try {
     const secTitle = (await secStep.getAttribute("title")) ?? ""
     assert.match(secText, /Bearer \[REDACTED\].*api_key=\[REDACTED\]/)
     assert.match(secTitle, /Bearer \[REDACTED\].*api_key=\[REDACTED\]/)
+    // running command summarization, path folding, env redaction, and CSS trailing fade mask (no ellipsis)
+    const brainStep = row("ST-245").locator("[data-item-live-step]")
+    await brainStep.waitFor()
+    await page.waitForFunction(() => (document.querySelector('[data-item-row="ST-245"] [data-item-live-step]')?.textContent ?? "").includes("verify_long_suite.py"))
+    const brainText = await brainStep.innerText()
+    const brainTitle = (await brainStep.getAttribute("title")) ?? ""
+    assert.match(brainText, /^执行中\s*·\s*运行 python3 ~\/\.steve\/worktrees\/ST-325\/…\/verify_long_suite\.py/)
+    assert.ok(!brainText.includes("BRAIN="), "summarized command skips BRAIN env prefix")
+    assert.ok(!brainText.includes("secret-xyz") && !brainTitle.includes("secret-xyz"), "sensitive env var secret never leaks")
+    assert.ok(!brainText.includes("/Users/user/") && !brainTitle.includes("/Users/user/"), "home path is folded in both display and tooltip")
+    assert.match(brainTitle, /BRAIN="~\/\.steve\/data\/…\/brain".*API_TOKEN=\[REDACTED\].*python3 ~\/\.steve\/worktrees\/ST-325\/…\/verify_long_suite\.py/)
+
+    const ulimitStep = row("ST-246").locator("[data-item-live-step]")
+    await ulimitStep.waitFor()
+    await page.waitForFunction(() => (document.querySelector('[data-item-row="ST-246"] [data-item-live-step]')?.textContent ?? "").includes("cargo +1.99.1 test"))
+    const ulimitText = await ulimitStep.innerText()
+    const ulimitTitle = (await ulimitStep.getAttribute("title")) ?? ""
+    assert.match(ulimitText, /^执行中\s*·\s*运行 cargo \+1\.99\.1 test --locked --manifest-path hub-rs\/Cargo\.toml -p steve-core -- --test-threads=8$/)
+    assert.ok(!ulimitText.includes("ulimit -n"), "summarized command skips ulimit bootstrap prefix")
+    assert.match(ulimitTitle, /ulimit -n 8192 && cargo \+1\.99\.1 test/)
+    const fadeInfo = await row("ST-246").locator("[data-item-live-text]").evaluate((el) => {
+      const st = getComputedStyle(el)
+      return {
+        textOverflow: st.textOverflow,
+        hasOverflowAttr: el.hasAttribute("data-overflow"),
+        scrollW: el.scrollWidth,
+        clientW: el.clientWidth,
+        mask: st.maskImage || st.webkitMaskImage || "",
+      }
+    })
+    assert.equal(fadeInfo.textOverflow, "clip", "running step uses clip + fade mask instead of ellipsis")
+    if (fadeInfo.scrollW > fadeInfo.clientW + 1) {
+      assert.equal(fadeInfo.hasOverflowAttr, true, `ST-246 sets data-overflow when overflowing at ${width}px`)
+      assert.match(fadeInfo.mask, /linear-gradient/, `ST-246 applies fade mask gradient at ${width}px`)
+    }
+    const shortOverflow = await row("ST-240").locator("[data-item-live-text]").evaluate((el) => el.hasAttribute("data-overflow"))
+    assert.equal(shortOverflow, false, "short running label does not fade out")
     assert.equal(await row("ST-43").getAttribute("data-dense"), "true", "an item closed as failed folds like other closed ones")
     // parent attribution links: distinguish workflow child vs manual fork, fallback gracefully when parent title is unloaded, and navigate on click
     const p242 = row("ST-242").locator('[data-item-parent-link="ST-240"]')
@@ -66,7 +103,7 @@ try {
     assert.equal((await r.locator("[data-item-wait-go]").innerText()).trim(), "去审批")
     assert.equal((await row("ST-53").locator("[data-item-wait-go]").innerText()).trim(), "去回答")
     // nothing reaches past the row
-    for (const id of ["ST-49", "ST-48", "ST-52", "ST-53", "ST-5", "ST-44", "ST-28", "ST-9999", "ST-239", "ST-240", "ST-242", "ST-243", "ST-244", "ST-241", "ST-235", "ST-231", "ST-238"]) {
+    for (const id of ["ST-49", "ST-48", "ST-52", "ST-53", "ST-5", "ST-44", "ST-28", "ST-9999", "ST-239", "ST-240", "ST-242", "ST-243", "ST-244", "ST-241", "ST-245", "ST-246", "ST-235", "ST-231", "ST-238"]) {
       const over = await row(id).evaluate(el => { const b = el.getBoundingClientRect(); return [...el.querySelectorAll("*")].filter(e => e.getBoundingClientRect().right > b.right + 1).map(e => e.outerHTML.slice(0, 80)) })
       assert.deepEqual(over, [], `${id} overflows at ${width}px`)
     }
