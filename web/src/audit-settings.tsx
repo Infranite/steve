@@ -5,7 +5,7 @@ import { getItems, getItem } from "@/store"
  * The filters (by who) and the search work on the pages read so far. An action this page has
  * no words for goes by its code. */
 import { useEffect, useMemo, useState } from "react"
-import { BotIcon, BrainIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, HistoryIcon, KeyRoundIcon, ListTodoIcon, LockIcon, SettingsIcon, SparklesIcon, WorkflowIcon } from "lucide-react"
+import { BotIcon, BrainIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, HistoryIcon, KeyRoundIcon, ListTodoIcon, LockIcon, PlugIcon, SettingsIcon, SparklesIcon, WorkflowIcon } from "lucide-react"
 import { api, HubError } from "@/api"
 import { modelsApi } from "@/api/models"
 import { systemApi } from "@/api/system"
@@ -15,7 +15,7 @@ import { st, useStore } from "@/store"
 import { Blank, Notice, Loading, go } from "@/ui"
 import { t as tr, useT } from "@/i18n"
 import { date, monthDayTime } from "@/i18n/format"
-import { actionKeys, changed, detailLines, purposeOf, type AuditEntry, type AuditPage } from "@/audit"
+import { auditDetailRows, auditSummary, auditTitle, type AuditEntry, type AuditPage, type AuditWords } from "@/audit"
 import { disambiguateActors, formatActorName, resolveActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 
@@ -25,32 +25,6 @@ export const AUDIT_CAT = Object.defineProperties(["audit", "", HistoryIcon, ""] 
 })
 
 const PAGE = 50
-type Words = { names: Record<string, string>; purposes: Record<string, string> }
-
-/** "新建 Bot「代码评审」": the action in words, with what it was done to when that has a name. An action on
- *  something of a `type` (a party that is a contact or an org) is worded for that type where there are words for it */
-function title(e: AuditEntry, w: Words): string {
-  const action = tr(actionKeys(e).map((k) => `manage:audit.action.${k}`), { defaultValue: e.action })
-  const target = e.target === st.workspace?.id ? "" : w.names[e.target] ?? ""
-  return target ? tr("manage:audit.withTarget", { action, target }) : action
-}
-/** what an entry changed, in a few words: the profile's parts, the purposes, the Bots; "" when the title says it all */
-function summary(e: AuditEntry, w: Words): string {
-  const d = e.detail ?? {}, sep = tr("shell:list.sep")
-  const list = (v: unknown) => (Array.isArray(v) ? v.map(String) : [])
-  const purpose = (k: string) => w.purposes[k] ?? k
-  const fields = list(d.fields).map((f) => tr(`manage:audit.field.${f}`, { defaultValue: f }))
-  const parts: string[] = []
-  if (fields.length) parts.push(fields.join(sep))
-  if (typeof d.memories === "number" && d.memories > 0) parts.push(tr("manage:audit.memories", { count: d.memories }))
-  if (typeof d.person === "string") parts.push(tr("manage:audit.person", { name: w.names[d.person] ?? d.person }))
-  if (e.action.startsWith("onboard.")) {
-    parts.push(...list(d.purposes).map(purpose), ...list(d.created))
-    if (typeof d.how === "string") parts.push(tr(`manage:audit.how.${d.how}`, { defaultValue: d.how }))
-  }
-  parts.push(...changed(e).map(purposeOf).filter(Boolean).map(purpose))
-  return parts.join(sep)
-}
 
 /** the day an entry is filed under: 今天, 昨天, or its date (with the year when it is not this one) */
 function dayOf(ts: number) {
@@ -62,7 +36,7 @@ function dayOf(ts: number) {
 }
 
 /** what kind of thing an action is about, as the row's glyph */
-const MARKS: [RegExp, typeof HistoryIcon][] = [[/^decision\./, CircleCheckIcon], [/^workflow\.|^flow\.|^run\./, WorkflowIcon], [/^item\./, ListTodoIcon], [/^project\./, FolderIcon], [/^bot\./, BotIcon], [/^mm\./, BrainIcon], [/^(pair|client|token|passkey|oidc|user)\./, KeyRoundIcon], [/^(party|team|steward)\./, ContactRoundIcon], [/^vault\./, LockIcon], [/^onboard\./, SparklesIcon], [/^(settings|config|workspace)\./, SettingsIcon]]
+const MARKS: [RegExp, typeof HistoryIcon][] = [[/^decision\./, CircleCheckIcon], [/^workflow\.|^flow\.|^run\./, WorkflowIcon], [/^item\./, ListTodoIcon], [/^project\./, FolderIcon], [/^bot\./, BotIcon], [/^mm\./, BrainIcon], [/^(pair|client|token|passkey|oidc|user)\./, KeyRoundIcon], [/^(party|team|steward)\./, ContactRoundIcon], [/^vault\./, LockIcon], [/^plugin\./, PlugIcon], [/^onboard\./, SparklesIcon], [/^(settings|config|workspace)\./, SettingsIcon]]
 const markOf = (action: string) => { const I = MARKS.find(([r]) => r.test(action))?.[1] ?? HistoryIcon; return <I /> }
 
 /** who did it: you, another member, a Bot on its own, or the Hub itself. The Hub writes its
@@ -106,7 +80,7 @@ export function AuditSettingsPane() {
     /* who "you" are, so your own steps say 你 */
     if (!st.me?.user_id) api.me().then((r) => setMe(r.user.id), (e) => console.warn("audit me load failed", e))
   }, [])
-  const w: Words = { names: page?.names ?? {}, purposes }
+  const w: AuditWords = { names: page?.names ?? {}, purposes, workspaceId: st.workspace?.id }
   const items = useMemo(() => {
     if (!page) return []
     const meId = st.me?.user_id ?? me
@@ -126,7 +100,7 @@ export function AuditSettingsPane() {
       const name = by === "hub" ? tr("manage:audit.by.hub") : formatActorName(actor.name, extra, (n, ex) => tr("common:actor.disambiguated", { name: n, extra: ex }))
       const item = getItem(e.target)
       return {
-        id: String(e.id), at: e.ts, mark: markOf(e.action), text: title(e, w), task: summary(e, w) || undefined, by,
+        id: String(e.id), at: e.ts, mark: markOf(e.action), text: auditTitle(e, w), task: auditSummary(e, w) || undefined, by,
         /* you and the Hub go by the filter's words; a Bot or another member by its name when it has one */
         byName: by === "me" || by === "hub" ? undefined : name,
         byAvatar: <ActorAvatar actor={actor} disambiguator={extra} size={16} tooltip={false} />,
@@ -135,7 +109,7 @@ export function AuditSettingsPane() {
           { label: tr("manage:audit.when"), value: monthDayTime(e.ts) },
           { label: tr("manage:audit.who"), value: name === e.actor || (by !== "hub" && !e.actor.includes("_")) ? name : `${name}  ${e.actor}` },
           { label: tr("manage:audit.what"), value: [e.action, e.target].filter(Boolean).join("  "), mono: true },
-          ...detailLines(e, w.names).map(([k, v]) => { const purpose = purposes[purposeOf(k)]; return { label: purpose ?? k, value: v } }),
+          ...auditDetailRows(e, w),
         ],
         data: { "data-audit-entry": e.action },
       }
@@ -148,7 +122,7 @@ export function AuditSettingsPane() {
     const flush = () => { if (!run.length) return; const head = one(run[0]); out.push(run.length > 1 ? { ...head, steps: run.map(step) } : head); run = [] }
     for (const e of page.entries) {
       const a = run[0]
-      if (a && (new Date(a.ts).toDateString() !== new Date(e.ts).toDateString() || a.actor !== e.actor || a.action !== e.action || title(a, w) !== title(e, w))) flush()
+      if (a && (new Date(a.ts).toDateString() !== new Date(e.ts).toDateString() || a.actor !== e.actor || a.action !== e.action || auditTitle(a, w) !== auditTitle(e, w))) flush()
       run.push(e)
     }
     flush()

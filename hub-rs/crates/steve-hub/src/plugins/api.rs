@@ -91,20 +91,22 @@ struct AddStore {
 async fn add_store(
     Extension(p): Extension<Plugins>,
     Extension(cx): Extension<Ctx>,
+    who: Caller,
     Body(b): Body<AddStore>,
 ) -> Result<Json<Value>, Refused> {
     owner(&cx)?;
-    let rec = p.add_store(&b.address).await?;
+    let rec = p.add_store(&who, &b.address).await?;
     Ok(Json(json!({"id": rec.id})))
 }
 
 async fn refresh(
     Extension(p): Extension<Plugins>,
     Extension(cx): Extension<Ctx>,
+    who: Caller,
     Path(store): Path<String>,
 ) -> Result<Json<Value>, Refused> {
     owner(&cx)?;
-    let rec = p.refresh(&store).await?;
+    let rec = p.refresh(&who, &store).await?;
     Ok(Json(
         json!({"id": rec.id, "checked": rec.checked, "error": rec.error}),
     ))
@@ -113,20 +115,22 @@ async fn refresh(
 async fn remove_store(
     Extension(p): Extension<Plugins>,
     Extension(cx): Extension<Ctx>,
+    who: Caller,
     Path(store): Path<String>,
 ) -> Result<Json<Value>, Refused> {
     owner(&cx)?;
-    p.remove_store(&store).await?;
+    p.remove_store(&who, &store).await?;
     Ok(Json(json!({"ok": true})))
 }
 
 async fn install(
     Extension(p): Extension<Plugins>,
     Extension(cx): Extension<Ctx>,
+    who: Caller,
     Path((store, plugin)): Path<(String, String)>,
 ) -> Result<Json<Value>, Refused> {
     owner(&cx)?;
-    let done = p.install(&store, &plugin).await?;
+    let done = p.install(&who, &store, &plugin).await?;
     Ok(Json(
         json!({"version": done.plugin.version, "installed": done.installed}),
     ))
@@ -135,10 +139,11 @@ async fn install(
 async fn uninstall(
     Extension(p): Extension<Plugins>,
     Extension(cx): Extension<Ctx>,
+    who: Caller,
     Path((store, plugin)): Path<(String, String)>,
 ) -> Result<Json<Value>, Refused> {
     owner(&cx)?;
-    p.uninstall(&store, &plugin).await?;
+    p.uninstall(&who, &store, &plugin).await?;
     Ok(Json(json!({"ok": true})))
 }
 

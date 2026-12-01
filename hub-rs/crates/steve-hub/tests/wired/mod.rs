@@ -1187,6 +1187,46 @@ async fn plugin_identity_roundtrip(bot: bool) {
         .call("DELETE", "/api/plugins/installed/library/ocean", None)
         .await;
     assert_eq!(s, 200, "{v}");
+    let (s, v) = e
+        .call("POST", "/api/plugins/stores/library/refresh", None)
+        .await;
+    assert_eq!(s, 200, "{v}");
+
+    // audit trail records every plugin lifecycle step without leaking secret config values
+    let (s, audit) = e.call("GET", "/api/audit?limit=100", None).await;
+    assert_eq!(s, 200, "{audit}");
+    assert!(
+        !audit.to_string().contains("gateway-secret"),
+        "secret config must never enter audit trail: {audit}"
+    );
+    let entries = audit["entries"].as_array().expect("audit entries");
+    let actions: Vec<&str> = entries
+        .iter()
+        .filter_map(|row| row["action"].as_str())
+        .collect();
+    for expected in [
+        "plugin.store.add",
+        "plugin.install",
+        "connection.create",
+        "plugin.instance.start",
+        "connection.delete",
+        "plugin.instance.stop",
+        "plugin.uninstall",
+        "plugin.store.refresh",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "missing {expected} in audit actions: {actions:?}"
+        );
+    }
+    let stop_row = entries
+        .iter()
+        .find(|row| row["action"] == "plugin.instance.stop")
+        .expect("plugin.instance.stop row");
+    assert_eq!(stop_row["actor"], "hub");
+    assert_eq!(stop_row["detail"]["reason"], "disconnected");
+    assert_eq!(stop_row["detail"]["plugin"], "echo");
+
     // libraries and installing are the instance owner's
     steve_store::testkit::hub::api::demote_users(&e.db).unwrap();
     let (s, v) = e.call("DELETE", "/api/plugins/stores/library", None).await;

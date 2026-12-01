@@ -1133,6 +1133,7 @@ impl CoreDomain {
         let mut core_cfg = steve_core::CoreConfig::for_home(&cfg.home);
         core_cfg.data_dir = cfg.data_dir.clone();
         core_cfg.worktrees = cfg.worktrees.clone();
+        let plugin_store = store.clone();
         let core = Core::new(
             steve_core::repo::Db::new(store),
             Arc::new(NoSessions),
@@ -1140,7 +1141,7 @@ impl CoreDomain {
             core_cfg,
         );
         Arc::new(Self {
-            plugins: crate::plugins::Plugins::new(&cfg.home, Some("off".into()))
+            plugins: crate::plugins::Plugins::new(&cfg.home, Some("off".into()), plugin_store)
                 .expect("test plugins"),
             jobs: Arc::new(crate::jobs::Tasks::default()),
             core,

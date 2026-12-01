@@ -18,8 +18,19 @@ const LOG_CHECK: Duration = Duration::from_secs(60);
 /// How long a plugin gets to exit after its standard input closes and it is signalled.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Initial pause before restarting a plugin that exited.
+const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 /// A run this long counts as a good one: the next restart is prompt again.
 const SETTLED: Duration = Duration::from_secs(60);
+/// Consecutive rapid exits before emitting a single crash-alert audit record.
+pub(crate) const CRASH_ALERT_THRESHOLD: u32 = 3;
+
+/// Summary passed to [`Spec::on_crash_alert`] when a plugin hits [`CRASH_ALERT_THRESHOLD`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrashAlert {
+    pub consecutive_failures: u32,
+    pub error: String,
+}
 
 /// What the Hub knows of an instance's process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -46,6 +57,9 @@ pub struct Spec {
     pub port: u16,
     /// The executable to start now.
     pub exe: Box<dyn Fn() -> anyhow::Result<PathBuf> + Send + Sync>,
+    /// Invoked once when consecutive rapid exits reach [`CRASH_ALERT_THRESHOLD`], resetting
+    /// after a run lasts at least [`SETTLED`].
+    pub on_crash_alert: Option<Arc<dyn Fn(CrashAlert) + Send + Sync>>,
 }
 
 struct Proc {
@@ -179,7 +193,19 @@ async fn run(spec: &Spec, stop: &CancellationToken, status: &Mutex<Status>) -> O
 }
 
 async fn supervise(spec: Spec, stop: CancellationToken, status: Arc<Mutex<Status>>) {
-    let mut backoff = Duration::from_secs(1);
+    supervise_with_timing(spec, stop, status, BACKOFF_INITIAL, SETTLED).await;
+}
+
+async fn supervise_with_timing(
+    spec: Spec,
+    stop: CancellationToken,
+    status: Arc<Mutex<Status>>,
+    initial_backoff: Duration,
+    settled: Duration,
+) {
+    let mut backoff = initial_backoff;
+    let mut consecutive_failures: u32 = 0;
+    let mut crash_alerted = false;
     loop {
         if stop.is_cancelled() {
             break;
@@ -191,10 +217,22 @@ async fn supervise(spec: Spec, stop: CancellationToken, status: Arc<Mutex<Status
         tracing::warn!(instance = %spec.id, "plugin {error}");
         metrics::counter!("steve_plugin_restarts_total", "plugin" => spec.plugin.clone())
             .increment(1);
-        *lock(&status) = Status::Waiting { error };
-        if started.elapsed() >= SETTLED {
-            backoff = Duration::from_secs(1);
+        if started.elapsed() >= settled {
+            backoff = initial_backoff;
+            consecutive_failures = 0;
+            crash_alerted = false;
         }
+        consecutive_failures = consecutive_failures.saturating_add(1);
+        if consecutive_failures >= CRASH_ALERT_THRESHOLD && !crash_alerted {
+            crash_alerted = true;
+            if let Some(on_alert) = &spec.on_crash_alert {
+                on_alert(CrashAlert {
+                    consecutive_failures,
+                    error: error.clone(),
+                });
+            }
+        }
+        *lock(&status) = Status::Waiting { error };
         tokio::select! {
             _ = stop.cancelled() => break,
             _ = tokio::time::sleep(backoff) => {}
@@ -338,6 +376,7 @@ mod tests {
             dir: dir.to_path_buf(),
             port: 1,
             exe: Box::new(move || Ok(exe.clone())),
+            on_crash_alert: None,
         }
     }
 
@@ -460,5 +499,54 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("nonexistent-steve-plugin-bin"), "{msg}");
         assert!(msg.contains("PATH"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn crash_alert_fires_once_at_threshold_and_resets_after_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        // runs 1..4 fail immediately (hits threshold at 3, stays quiet on 4);
+        // run 5 sleeps past `settled` (150ms) then exits, resetting the streak;
+        // runs 6..8 fail immediately again -> alerts a second time.
+        let exe = script(
+            dir.path(),
+            r#"
+count=0
+[ -f count.txt ] && count=$(cat count.txt)
+count=$((count + 1))
+echo "$count" > count.txt
+if [ "$count" -eq 5 ]; then
+  sleep 0.25
+fi
+exit 9
+"#,
+        );
+        let alerts = Arc::new(Mutex::new(Vec::<CrashAlert>::new()));
+        let sink = alerts.clone();
+        let mut s = spec(dir.path(), exe);
+        s.on_crash_alert = Some(Arc::new(move |a| lock(&sink).push(a)));
+        let stop = CancellationToken::new();
+        let status = Arc::new(Mutex::new(Status::Starting));
+        let task = tokio::spawn(supervise_with_timing(
+            s,
+            stop.clone(),
+            status,
+            Duration::from_millis(10),
+            Duration::from_millis(150),
+        ));
+        let count_file = dir.path().join("data/count.txt");
+        until("eight runs across two crash streaks", || {
+            std::fs::read_to_string(&count_file)
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .is_some_and(|n| n >= 8)
+        })
+        .await;
+        stop.cancel();
+        task.await.unwrap();
+        let seen = lock(&alerts).clone();
+        assert_eq!(seen.len(), 2, "expected one alert per streak: {seen:?}");
+        assert_eq!(seen[0].consecutive_failures, CRASH_ALERT_THRESHOLD);
+        assert_eq!(seen[1].consecutive_failures, CRASH_ALERT_THRESHOLD);
+        assert!(seen[0].error.contains("exited"), "{seen:?}");
     }
 }

@@ -1000,6 +1000,11 @@ pub(super) fn describe() {
         Count,
         "Plugin processes that exited and are started again. Labels: plugin."
     );
+    describe_counter!(
+        "steve_plugin_audit_total",
+        Count,
+        "Plugin lifecycle audit entries recorded. Labels: action, result (ok, error)."
+    );
     describe_gauge!(
         "steve_plugin_processes",
         Count,
