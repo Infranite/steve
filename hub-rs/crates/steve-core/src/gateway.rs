@@ -3,7 +3,7 @@
 
 use crate::error::{CoreError, Result, msg};
 use crate::repo::{Bot, Project, Tag};
-use crate::util::{js_head, js_len};
+use crate::util::{js_head, js_len, js_tail};
 use async_trait::async_trait;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -1083,6 +1083,27 @@ pub const MAX_NODE_TAGS_PER_ITEM: usize = 8;
 const MAX_NODE_TAGS_PARSE_RAW: usize = 32;
 /// Maximum characters kept for a symbolic sibling OFFER dependency key.
 pub const MAX_OFFER_KEY_CHARS: usize = 32;
+/// Maximum recent workspace items included as structured router context.
+pub const ROUTE_CONTEXT_ITEMS_MAX: usize = 20;
+/// Maximum message characters forwarded to the fast router model (delivery always uses verbatim text).
+pub const ROUTE_INPUT_MAX_CHARS: usize = 8000;
+/// Prefix characters kept when clipping a huge message solely for the router prompt.
+pub const ROUTE_INPUT_HEAD_CHARS: usize = 6000;
+/// Suffix characters kept when clipping a huge message solely for the router prompt.
+pub const ROUTE_INPUT_TAIL_CHARS: usize = 1500;
+/// Maximum number of typed relations parsed per route or offer.
+const MAX_ROUTE_RELATIONS: usize = 200;
+
+/// Typed item relation proposed by the router (always verified against workspace items before use).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RouteRelation {
+    pub item: String,
+    pub kind: steve_types::ItemRelationKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
 
 /// Work an answer, research run, or item delivery leads to; the user decides whether it becomes an item.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -1101,6 +1122,8 @@ pub struct Offer {
     pub project: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<RouteRelation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1148,8 +1171,20 @@ pub struct Route {
     pub offers: Vec<Offer>,
     /// response to an active open offer card when `kind == "offer"`
     pub offer_reply: Option<OfferReply>,
-    /// the item a supplement, status or reroute is about (checked to be of this workspace)
+    /// structured tasks output when splitting a multi-task request
+    pub tasks: Vec<Offer>,
+    /// the primary item a supplement, status or reroute is about (verified against this workspace)
     pub item: Option<String>,
+    /// all verified items a supplement targets in order
+    pub items: Vec<String>,
+    /// model's rationale for targeting the item(s)
+    pub item_why: String,
+    /// true when the model proposed item id(s) that failed workspace existence/ownership check
+    pub item_ref_rejected: bool,
+    /// verified typed item relations proposed by the router
+    pub relations: Vec<RouteRelation>,
+    /// count of model-proposed relations dropped because target did not exist in this workspace
+    pub relations_rejected: usize,
     /// choices of an `ask`
     pub options: Vec<String>,
     pub title: String,
@@ -1177,7 +1212,13 @@ impl Default for Route {
             signals: vec![],
             offers: vec![],
             offer_reply: None,
+            tasks: vec![],
             item: None,
+            items: vec![],
+            item_why: String::new(),
+            item_ref_rejected: false,
+            relations: vec![],
+            relations_rejected: 0,
             options: vec![],
             title: String::new(),
             goal: String::new(),
@@ -1237,10 +1278,12 @@ pub struct RouteCtx {
     pub focus: Vec<FocusItem>,
     /// active open offer card in this conversation, if any
     pub active_offers: Option<ActiveOfferContext>,
-    /// ids of the workspace's items: an `item` the router names must be one of them
+    /// ids of all workspace items: model-inferred item refs must exist in this set
     pub items: Vec<String>,
-    /// Finished items remain valid context for status/research, but cannot receive supplements.
-    pub closed_items: Vec<String>,
+    /// Recent workspace items (open, closed, or cancelled) supplied as structured router context.
+    pub recent_items: Vec<FocusItem>,
+    /// Structured `@` / API references attached to the user message, if any.
+    pub refs: Vec<steve_types::ThreadRef>,
     /// an inline research run is reading right now
     pub researching: bool,
     /// The main conversation's messages Steve is still answering (running first, then waiting): the
@@ -1275,6 +1318,20 @@ const ROUTE_HISTORY_CHARS: usize = 800;
 /// Maximum recent conversation messages included in the direct chat answer prompt.
 const ANSWER_HISTORY_MAX: usize = 10;
 
+/// Clip an oversized message strictly for the router prompt while keeping full text verbatim for delivery.
+fn clip_route_input(text: &str) -> String {
+    let total = js_len(text);
+    if total <= ROUTE_INPUT_MAX_CHARS {
+        return text.to_string();
+    }
+    let head = js_head(text, ROUTE_INPUT_HEAD_CHARS);
+    let tail = js_tail(text, ROUTE_INPUT_TAIL_CHARS);
+    let omitted = total.saturating_sub(js_len(head) + js_len(tail));
+    format!(
+        "{head}\n…[omitted {omitted} chars; full text is preserved verbatim for item delivery]…\n{tail}"
+    )
+}
+
 /// The router prompt for several messages the user sent in a row, decided in one call ([`route_many`]);
 /// one message gives exactly [`route_prompt`].
 pub fn route_prompt_for(c: &RouteCtx, texts: &[String], history: &[Said], promote: bool) -> String {
@@ -1296,24 +1353,6 @@ pub fn route_prompt_for(c: &RouteCtx, texts: &[String], history: &[Said], promot
         .collect();
     let mut head = route_instructions(c);
     let mut lines: Vec<String> = vec![];
-    let context = texts
-        .iter()
-        .map(String::as_str)
-        .chain(history.iter().map(|s| s.text.as_str()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let closed: Vec<&str> = c
-        .closed_items
-        .iter()
-        .filter(|id| crate::thread::decide::names_item(&context, id))
-        .map(String::as_str)
-        .collect();
-    if !closed.is_empty() {
-        lines.push(format!(
-            "Closed items (context only; never supplement these): {}",
-            closed.join(", ")
-        ));
-    }
     if !c.focus.is_empty() {
         lines.push(
             "Open items of this conversation (id: title · status · from the user's message):"
@@ -1355,6 +1394,36 @@ pub fn route_prompt_for(c: &RouteCtx, texts: &[String], history: &[Said], promot
                 .into(),
         );
     }
+    if !c.recent_items.is_empty() {
+        lines.push(
+            "Recent items of this workspace (id: title · status — supplements can target open, closed, or cancelled items; Hub handles item state deterministically):"
+                .into(),
+        );
+        lines.extend(
+            c.recent_items
+                .iter()
+                .map(|it| format!("  {}: {} · {}", it.id, it.title, it.status)),
+        );
+    }
+    if !c.refs.is_empty() {
+        lines.push(
+            "Structured item refs attached by the caller (id · relation · title · why):".into(),
+        );
+        lines.extend(c.refs.iter().map(|r| match r {
+            steve_types::ThreadRef::Item {
+                id,
+                title,
+                relation,
+                why,
+            } => format!(
+                "  {}: {} · {} · {}",
+                id.as_str(),
+                relation.map(|k| k.as_str()).unwrap_or("unspecified"),
+                title.as_deref().unwrap_or(""),
+                why.as_deref().unwrap_or("")
+            ),
+        }));
+    }
     if c.researching {
         lines.push("Steve is reading for an earlier question right now. What the user says meanwhile does not become an item unless they explicitly ask for one.".into());
     }
@@ -1372,14 +1441,17 @@ pub fn route_prompt_for(c: &RouteCtx, texts: &[String], history: &[Said], promot
         lines.extend(recent);
     }
     match texts {
-        [text] => lines.push(format!("User message: {}", js_json(text))),
+        [text] => lines.push(format!(
+            "User message: {}",
+            js_json(&clip_route_input(text))
+        )),
         _ => {
             lines.push("The user sent these messages in a row, oldest first. Decide each one on its own; a later one may build on an earlier one:".into());
             lines.extend(
                 texts
                     .iter()
                     .enumerate()
-                    .map(|(n, t)| format!("  {}: {}", n + 1, js_json(t))),
+                    .map(|(n, t)| format!("  {}: {}", n + 1, js_json(&clip_route_input(t)))),
             );
         }
     }
@@ -1479,7 +1551,117 @@ fn offer_key_str(v: &Value) -> Option<String> {
     }
 }
 
-/// An `{title, goal, bot?, node?, node_tags?, project?, deps?, group?, recommended?, rationale?, key?, why?}` object as an [`Offer`];
+fn parse_relations(
+    valid_items: Option<&[String]>,
+    value: Option<&Value>,
+) -> (Vec<RouteRelation>, usize) {
+    let mut out: Vec<RouteRelation> = Vec::new();
+    let mut rejected = 0usize;
+    let Some(arr) = value.and_then(Value::as_array) else {
+        return (out, 0);
+    };
+    for raw in arr {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let raw_target = obj
+            .get("item")
+            .or_else(|| obj.get("id"))
+            .or_else(|| obj.get("target"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().trim_start_matches('#'))
+            .unwrap_or_default();
+        if raw_target.is_empty() {
+            continue;
+        }
+        let norm_id = raw_target.to_uppercase();
+        if let Some(valid) = valid_items
+            && !valid.contains(&norm_id)
+        {
+            rejected += 1;
+            continue;
+        }
+        let item = if valid_items.is_some() {
+            norm_id
+        } else {
+            // Preserve raw casing before sibling-key resolution so lowercase sibling keys ("api") survive.
+            raw_target.to_owned()
+        };
+        let uncertain = obj.get("uncertain").and_then(Value::as_bool) == Some(true);
+        let conf = obj
+            .get("confidence")
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite());
+        let raw_kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let kind = match raw_kind.as_str() {
+            "blocks" if !uncertain && conf.is_none_or(|c| c >= 0.8) => {
+                steve_types::ItemRelationKind::Blocks
+            }
+            "from" => steve_types::ItemRelationKind::From,
+            // Uncertain "blocks", "relates", or any unrecognized kind defaults safely to Relates.
+            _ => steve_types::ItemRelationKind::Relates,
+        };
+        let why = obj
+            .get("why")
+            .or_else(|| obj.get("reason"))
+            .map(jstr)
+            .map(|s| js_head(s.trim(), 200).to_string())
+            .unwrap_or_default();
+        if !out.iter().any(|r| r.item.eq_ignore_ascii_case(&item)) {
+            out.push(RouteRelation {
+                item,
+                kind,
+                why,
+                source: Some("model".to_string()),
+            });
+            if out.len() >= MAX_ROUTE_RELATIONS {
+                break;
+            }
+        }
+    }
+    (out, rejected)
+}
+
+fn filter_relations_with_siblings(
+    valid_items: &[String],
+    sibling_keys: &std::collections::HashMap<String, String>,
+    own_key: Option<&str>,
+    rels: &mut Vec<RouteRelation>,
+) -> usize {
+    let mut rejected = 0usize;
+    let mut kept: Vec<RouteRelation> = Vec::with_capacity(rels.len());
+    for mut rel in std::mem::take(rels) {
+        let upper = rel.item.trim().trim_start_matches('#').to_ascii_uppercase();
+        let resolved = if let Some(canon_sib) = sibling_keys.get(&upper) {
+            if own_key.is_some_and(|k| k.eq_ignore_ascii_case(canon_sib)) {
+                None
+            } else {
+                Some(canon_sib.clone())
+            }
+        } else if valid_items.contains(&upper) {
+            Some(upper)
+        } else {
+            None
+        };
+        match resolved {
+            Some(target) => {
+                rel.item = target;
+                if !kept.iter().any(|existing| existing.item == rel.item) {
+                    kept.push(rel);
+                }
+            }
+            None => rejected += 1,
+        }
+    }
+    *rels = kept;
+    rejected
+}
+
+/// An `{title, goal, bot?, node?, node_tags?, project?, deps?, relations?, group?, recommended?, rationale?, key?, why?}` object as an [`Offer`];
 /// `None` without a title.
 pub fn offer_of(o: &Value) -> Option<Offer> {
     if !o.is_object() {
@@ -1571,6 +1753,7 @@ pub fn offer_of(o: &Value) -> Option<Offer> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| js_head(s, MAX_OFFER_RATIONALE_CHARS).to_string());
+    let (relations, _) = parse_relations(None, o.get("relations"));
     let why = o
         .get("why")
         .and_then(Value::as_str)
@@ -1586,6 +1769,7 @@ pub fn offer_of(o: &Value) -> Option<Offer> {
         node_tags,
         project,
         deps,
+        relations,
         group,
         recommended,
         rationale,
@@ -1654,33 +1838,60 @@ pub fn parse_routes(c: &RouteCtx, texts: &[String], raw: &str) -> Option<Vec<Rou
 }
 
 fn parse_route_value(c: &RouteCtx, text: &str, r: &Value, promote: bool) -> Option<Route> {
-    let kind = match r.get("kind").and_then(Value::as_str)? {
+    let mut kind = match r.get("kind").and_then(Value::as_str)? {
         "suggest" => "research",
         k if KINDS.contains(&k) => k,
         _ => return None,
     };
-    let kind = if promote { "item" } else { kind };
+    if promote {
+        kind = "item";
+    }
     let str_of = |k: &str| match r.get(k) {
         None | Some(Value::Null) => None,
         Some(v) => Some(jstr(v)).filter(|s| !s.trim().is_empty()),
     };
-    /* the item a supplement, status or reroute is about must be one of this workspace's */
-    let item = str_of("item").map(|s| s.trim().trim_start_matches('#').to_uppercase());
-    let item = match item {
-        Some(i) if c.items.contains(&i) => Some(i),
-        Some(_) if matches!(kind, "supplement" | "status") => return None,
-        None if matches!(kind, "supplement" | "status") => return None,
-        _ => None,
+    /* Model-inferred item references: normalize and verify existence + workspace ownership. */
+    let mut raw_candidates: Vec<String> = Vec::new();
+    let push_candidate = |list: &mut Vec<String>, s: &str| {
+        let norm = s.trim().trim_start_matches('#').to_uppercase();
+        if !norm.is_empty() && !list.iter().any(|x| x == &norm) {
+            list.push(norm);
+        }
     };
-    let project = r
+    if let Some(primary) = str_of("item") {
+        push_candidate(&mut raw_candidates, &primary);
+    }
+    if let Some(arr) = r.get("items").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                push_candidate(&mut raw_candidates, s);
+            }
+        }
+    }
+    let items: Vec<String> = raw_candidates
+        .iter()
+        .filter(|id| c.items.contains(id))
+        .cloned()
+        .collect();
+    let item_ref_rejected = !raw_candidates.is_empty() && items.is_empty();
+    let items = if item_ref_rejected && matches!(kind, "supplement" | "status") {
+        kind = "research";
+        Vec::new()
+    } else if raw_candidates.is_empty() && matches!(kind, "supplement" | "status") {
+        return None;
+    } else {
+        items
+    };
+    let item = items.first().cloned();
+    let item_why = str_of("itemWhy")
+        .or_else(|| str_of("item_why"))
+        .map(|s| js_head(s.trim(), 200).to_string())
+        .unwrap_or_default();
+    let mut project = r
         .get("project")
         .and_then(Value::as_str)
         .filter(|p| c.projects.iter().any(|x| x.id == *p))
         .map(String::from);
-    let s_or = |k: &str| match r.get(k) {
-        Some(v) if truthy(v) => jstr(v),
-        _ => text.to_string(),
-    };
     let tag_ids = route_tag_ids(c, r.get("tags"))?;
     let new_tags = route_new_tags(r.get("newTags"))?;
     let confidence = r
@@ -1701,12 +1912,82 @@ fn parse_route_value(c: &RouteCtx, text: &str, r: &Value, promote: bool) -> Opti
         }
         _ => vec![],
     };
-    let offers = r.get("offers").map(offers_of).unwrap_or_default();
     let offer_reply = if kind == "offer" {
         Some(parse_route_offer_reply(c, r)?)
     } else {
         None
     };
+    let (mut relations, mut relations_rejected) =
+        parse_relations(Some(&c.items), r.get("relations"));
+    let mut offers = r.get("offers").map(offers_of).unwrap_or_default();
+    let mut tasks = r.get("tasks").map(offers_of).unwrap_or_default();
+    let sibling_map = |list: &[Offer]| -> std::collections::HashMap<String, String> {
+        let mut m = std::collections::HashMap::new();
+        for o in list {
+            if let Some(ref k) = o.key {
+                m.entry(k.to_ascii_uppercase()).or_insert_with(|| k.clone());
+            }
+        }
+        m
+    };
+    let offer_siblings = sibling_map(&offers);
+    for o in &mut offers {
+        relations_rejected += filter_relations_with_siblings(
+            &c.items,
+            &offer_siblings,
+            o.key.as_deref(),
+            &mut o.relations,
+        );
+    }
+    let task_siblings = sibling_map(&tasks);
+    for t in &mut tasks {
+        relations_rejected += filter_relations_with_siblings(
+            &c.items,
+            &task_siblings,
+            t.key.as_deref(),
+            &mut t.relations,
+        );
+    }
+    if kind == "item" && tasks.is_empty() && offers.len() > 1 {
+        tasks = std::mem::take(&mut offers);
+    }
+    let mut title = match r.get("title") {
+        Some(v) if truthy(v) => jstr(v),
+        _ => String::new(),
+    };
+    let mut goal = match r.get("goal") {
+        Some(v) if truthy(v) => jstr(v),
+        _ => String::new(),
+    };
+    if kind == "item" && tasks.len() == 1 {
+        if title.trim().is_empty() && !tasks[0].title.trim().is_empty() {
+            title = tasks[0].title.clone();
+        }
+        if goal.trim().is_empty() && !tasks[0].goal.trim().is_empty() {
+            goal = tasks[0].goal.clone();
+        }
+        if project.is_none()
+            && let Some(Some(ref p)) = tasks[0].project
+            && c.projects.iter().any(|x| &x.id == p)
+        {
+            project = Some(p.clone());
+        }
+        if relations.is_empty() && !tasks[0].relations.is_empty() {
+            relations = tasks[0].relations.clone();
+        }
+    } else if kind == "item"
+        && tasks.len() > 1
+        && title.trim().is_empty()
+        && !tasks[0].title.trim().is_empty()
+    {
+        title = tasks[0].title.clone();
+    }
+    if title.trim().is_empty() {
+        title = text.to_string();
+    }
+    if goal.trim().is_empty() {
+        goal = text.to_string();
+    }
     let options = match r.get("options") {
         Some(Value::Array(a)) => a
             .iter()
@@ -1724,10 +2005,16 @@ fn parse_route_value(c: &RouteCtx, text: &str, r: &Value, promote: bool) -> Opti
         signals,
         offers,
         offer_reply,
+        tasks,
         item,
+        items,
+        item_why,
+        item_ref_rejected,
+        relations,
+        relations_rejected,
         options,
-        title: js_head(&s_or("title"), 40).into(),
-        goal: s_or("goal"),
+        title: js_head(&title, 40).into(),
+        goal,
         project,
         tag_ids,
         new_tags,
@@ -2774,31 +3061,30 @@ mod tests {
     }
 
     #[test]
-    fn route_prompt_marks_only_referenced_finished_items_as_context() {
+    fn route_prompt_includes_structured_recent_items_and_clips_giant_inputs() {
         let mut c = ctx();
-        c.items = vec![
-            "ST-2".into(),
-            "ST-20".into(),
-            "ST-206".into(),
-            "ST-99".into(),
+        c.items = vec!["ST-2".into(), "ST-20".into(), "ST-206".into()];
+        c.recent_items = vec![
+            FocusItem {
+                id: "ST-20".into(),
+                title: "旧任务".into(),
+                status: "closed".into(),
+                origin: String::new(),
+            },
+            FocusItem {
+                id: "ST-206".into(),
+                title: "新任务".into(),
+                status: "open".into(),
+                origin: String::new(),
+            },
         ];
-        c.closed_items = c.items.clone();
-        let history = [Said {
-            author: "steve".into(),
-            text: "st20 的工作已经结束".into(),
-        }];
-        let texts = [
-            "根据 #st-206 的结果修复登录页".into(),
-            "st-206 的进度怎么样了？".into(),
-        ];
-        let p = route_prompt_for(&c, &texts, &history, false);
+        let huge = "a".repeat(ROUTE_INPUT_MAX_CHARS + 500);
+        let p = route_prompt_for(&c, &[huge], &[], false);
         let (head, tail) = split_static(&p);
-        assert!(!head.unwrap().contains("Closed items (context only"));
-        assert!(
-            tail.contains("Closed items (context only; never supplement these): ST-20, ST-206\n")
-        );
-        assert!(!tail.contains("ST-99"));
-        // Finished ids remain valid for status; suppressing them at parsing would lose context.
+        assert!(!head.unwrap().contains("Recent items of this workspace"));
+        assert!(tail.contains("  ST-20: 旧任务 · closed\n"));
+        assert!(tail.contains("  ST-206: 新任务 · open\n"));
+        assert!(tail.contains("omitted 1000 chars"));
         assert_eq!(
             parse_route(
                 &c,
@@ -3061,14 +3347,50 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!((r.item.as_deref(), r.confidence), (Some("ST-3"), 1.0));
-        assert!(
-            parse_route(&c, "x", r#"{"kind":"supplement","item":"ST-9"}"#, false).is_none(),
-            "another workspace's item"
+        assert_eq!(
+            (r.item.as_deref(), r.confidence, r.item_ref_rejected),
+            (Some("ST-3"), 1.0, false)
         );
+        let rejected = parse_route(
+            &c,
+            "x",
+            r#"{"kind":"supplement","item":"ST-9","itemWhy":"外工作区"}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            rejected.kind, "research",
+            "invalid/foreign item ref falls back to no-ref"
+        );
+        assert_eq!(rejected.item, None);
+        assert!(rejected.items.is_empty());
+        assert!(rejected.item_ref_rejected);
+        assert!(parse_route(&c, "x", r#"{"kind":"supplement"}"#, false).is_none());
         assert!(parse_route(&c, "x", r#"{"kind":"status"}"#, false).is_none());
         let r = parse_route(&c, "x", r#"{"kind":"reroute","item":"ST-9"}"#, false).unwrap();
         assert_eq!(r.item, None);
+        assert!(r.item_ref_rejected);
+        let multi = parse_route(
+            &c,
+            "做两件事",
+            r#"{"kind":"item","confidence":0.95,"signals":["explicit"],"tasks":[{"key":"api","title":"第一件","goal":"做一"},{"key":"ui","title":"第二件","goal":"做二","deps":["api"],"relations":[{"item":"api","kind":"relates","why":"依赖第一件接口"},{"item":"ST-3","kind":"from","why":"基于原事项"}]}]}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(multi.tasks.len(), 2);
+        assert_eq!(multi.tasks[1].deps, vec!["api"]);
+        assert_eq!(multi.tasks[1].relations.len(), 2);
+        assert_eq!(multi.tasks[1].relations[0].item, "api");
+        assert_eq!(
+            multi.tasks[1].relations[0].kind,
+            steve_types::ItemRelationKind::Relates
+        );
+        assert_eq!(multi.tasks[1].relations[1].item, "ST-3");
+        assert_eq!(
+            multi.tasks[1].relations[1].kind,
+            steve_types::ItemRelationKind::From
+        );
+        assert_eq!(multi.relations_rejected, 0);
         let r = parse_route(
             &c,
             "x",
@@ -3092,6 +3414,7 @@ mod tests {
                         node: None,
                         node_tags: vec![],
                         deps: vec![],
+                        relations: vec![],
                         group: Some("plan".into()),
                         recommended: false,
                         rationale: None,
@@ -3130,6 +3453,48 @@ mod tests {
                 );
             }
         }
+
+        c.items = vec![
+            "ST-268".into(),
+            "ST-269".into(),
+            "ST-10".into(),
+            "ST-11".into(),
+        ];
+        let typed = parse_route(
+            &c,
+            "做新事项，和 ST-268 衔接",
+            r##"{
+              "kind":"item",
+              "title":"新功能",
+              "goal":"实现新功能",
+              "relations":[
+                {"item":"#st-268","kind":"blocks","why":"不确定是否阻塞","uncertain":true},
+                {"item":"ST-269","kind":"relates","why":"衔接上下文"},
+                {"item":"ST-10","kind":"blocks","why":"强依赖前置","uncertain":false},
+                {"item":"ST-11","kind":"from","why":"从旧事项拆分"},
+                {"item":"ST-999","kind":"blocks","why":"外工作区未知事项"}
+              ]
+            }"##,
+            false,
+        )
+        .unwrap();
+        assert_eq!(typed.relations_rejected, 1);
+        assert_eq!(typed.relations.len(), 4);
+        assert_eq!(typed.relations[0].item, "ST-268");
+        assert_eq!(
+            typed.relations[0].kind,
+            steve_types::ItemRelationKind::Relates,
+            "uncertain blocks must fall back to relates"
+        );
+        assert_eq!(
+            typed.relations[1].kind,
+            steve_types::ItemRelationKind::Relates
+        );
+        assert_eq!(
+            typed.relations[2].kind,
+            steve_types::ItemRelationKind::Blocks
+        );
+        assert_eq!(typed.relations[3].kind, steve_types::ItemRelationKind::From);
     }
 
     #[test]
@@ -3155,6 +3520,7 @@ mod tests {
             node: None,
             node_tags: vec![],
             deps: vec![],
+            relations: vec![],
             group: group.map(String::from),
             recommended,
             rationale: Some("对比取舍".into()),

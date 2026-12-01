@@ -1,12 +1,13 @@
 import { isThinking } from "@/store"
-import { getItems } from "@/store"
+import { getItems, itemOf } from "@/store"
+import { allItemViews, useArchived } from "@/data/sync"
 /* The composer every page writes with: the main conversation, an item's page and a session's.
  * Steve's own behaviour – the marked text (items, mentions, commands), the #/@// menus, drafts that survive a reload,
  * uploads, idempotent sends – inside affectUI's Chat Composer card, with Run Controls' buttons at its end: Send when
  * the other side is idle; while it works Stop (or Esc), and once something is typed 排队 (and, where a running turn
  * takes a note, 插话: Enter steers, ⌥ Enter queues). What waits for the turn sits in the card above the field. */
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
-import { AtSignIcon, BotIcon, ClipboardListIcon, FileTextIcon, FolderPlusIcon, HashIcon, PaperclipIcon, SlashIcon } from "lucide-react"
+import { AtSignIcon, BotIcon, ClipboardListIcon, FileTextIcon, FolderPlusIcon, HashIcon, PaperclipIcon, SlashIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
 import { cue } from "@/bus"
 import { useT } from "@/i18n"
@@ -16,6 +17,9 @@ import { useMentions } from "@/people/mention"
 import { readDraft, saveDraft, draftToSend, clearSentDraft } from "@/composer-draft"
 import { useUploads, PendingList, ACCEPT } from "@/attach"
 import type { RFile } from "@/api"
+import type { ItemRelationKind, ThreadRef } from "@/gen"
+import { Badge } from "@/components/affect/badge-clean"
+import { Select } from "@/components/affect/select-clean"
 import { CommandMenu } from "@/components/affect/command-menu-clean"
 import { Kbd } from "@/components/ui/kbd"
 import { ChatComposer, type ComposerAddRow } from "@/components/affect/chat-composer-clean"
@@ -23,6 +27,8 @@ import { RunActions, RunContext, runKey, type RunActionsLabels } from "@/compone
 import { ItemNo, Status, useLinger } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 
+/** Maximum structured item references per conversation message (`steve_types::MAX_THREAD_REFS`). */
+const MAX_THREAD_REFS = 10
 /** the composer's slash commands: [the token the Hub reads after "/", the command id]; label and description by id */
 export const COMMANDS: [string, "newItem" | "newProject" | "digest" | "newBot"][] = [["新事项", "newItem"], ["新项目", "newProject"], ["汇报", "digest"], ["新 Bot", "newBot"]]
 const CMD_ICON = { newItem: FileTextIcon, newProject: FolderPlusIcon, digest: ClipboardListIcon, newBot: BotIcon }
@@ -61,7 +67,7 @@ export type ComposerProps = {
   handle?: { current: ComposerHandle | null }
   draftKey?: string
   /** `clientId`: the same for every retry of one unchanged draft (send idempotency); `how`: set while `busy` */
-  placeholder: string; onSend: (t: string, files: string[], refs: RFile[], mentions: { kind: "party" | "bot"; id: string }[], clientId: string, how?: SendHow) => void | boolean | Promise<void | boolean>
+  placeholder: string; onSend: (t: string, files: string[], refs: RFile[], mentions: { kind: "party" | "bot"; id: string }[], clientId: string, how?: SendHow, itemRefs?: ThreadRef[]) => void | boolean | Promise<void | boolean>
   /** where the message goes (harness · model), a quiet label */
   model?: string
   /** the harness's mark before that label */
@@ -88,6 +94,7 @@ function ComposerInput({ placeholder, onSend, model, modelIcon, left, autoFocus,
   const tr = useT()
   const [initial] = useState(() => readDraft(draftKey))
   const [v, setV] = useState(initial.text)
+  const [itemRefs, setItemRefs] = useState<ThreadRef[]>(() => initial.itemRefs ?? [])
   const [sending, setSending] = useState(false)
   /* stop was pressed and the turn has not ended yet; a stop that never lands frees the button again */
   const [stopping, setStopping] = useState(false)
@@ -107,12 +114,13 @@ function ComposerInput({ placeholder, onSend, model, modelIcon, left, autoFocus,
   const fileInput = useRef<HTMLInputElement>(null)
   const chat = testId === "chat"
   const men = useMentions(chat && menu?.kind === "@" ? menu.q : null, initial.mentions)
-  useEffect(() => { saveDraft(draftKey, { text: v, files: up.ready, mentions: men.snapshot() }) }, [draftKey, v, up.list])
+  const archivedItems = useArchived(chat && menu?.kind === "@")
+  useEffect(() => { saveDraft(draftKey, { text: v, files: up.ready, mentions: men.snapshot(), ...(itemRefs.length ? { itemRefs } : {}) }) }, [draftKey, v, up.list, itemRefs])
   /* attachments go by id once uploaded; sending waits until every upload has finished (failed ones are just left out) */
-  const live = useRef({ v, n: up.list.length }); live.current = { v, n: up.list.length }
+  const live = useRef({ v, n: up.list.length, r: itemRefs.length }); live.current = { v, n: up.list.length, r: itemRefs.length }
   useEffect(() => {
     if (!handle) return
-    handle.current = { empty: () => !live.current.v.trim() && !live.current.n, focus: () => ta.current?.focus(), fill: (t, fs) => { setV(t); up.put(fs); requestAnimationFrame(() => { ta.current?.focus(); ta.current?.setSelectionRange(t.length, t.length) }) } }
+    handle.current = { empty: () => !live.current.v.trim() && !live.current.n && !live.current.r, focus: () => ta.current?.focus(), fill: (t, fs) => { setV(t); up.put(fs); requestAnimationFrame(() => { ta.current?.focus(); ta.current?.setSelectionRange(t.length, t.length) }) } }
     return () => { handle.current = null }
   }, [handle])
   const has = !!v.trim() || up.ready.length > 0
@@ -120,33 +128,81 @@ function ComposerInput({ placeholder, onSend, model, modelIcon, left, autoFocus,
   const send = async (how?: SendHow) => {
     const t = v.trim()
     if (disabled || (busy && !onStop) || inFlight.current || up.uploading || (!t && !up.ready.length)) return
-    const sentDraft = draftToSend(draftKey, { text: v, files: up.ready, mentions: men.snapshot() })
+    const sentDraft = draftToSend(draftKey, { text: v, files: up.ready, mentions: men.snapshot(), ...(itemRefs.length ? { itemRefs } : {}) })
     inFlight.current = true; setSending(true)
     try {
-      const sent = await onSend(t || "（附件）", up.ready.map((f) => f.id), up.ready, men.take(t), sentDraft.clientId, queues ? how ?? (steers ? "steer" : "queue") : undefined)
+      const sent = await onSend(t || "（附件）", up.ready.map((f) => f.id), up.ready, men.take(t), sentDraft.clientId, queues ? how ?? (steers ? "steer" : "queue") : undefined, itemRefs.length ? itemRefs : undefined)
       if (sent === false) return
-      if (clearSentDraft(draftKey, sentDraft)) { setV(""); up.clear(); men.clear(); setMenu(null) }
+      if (clearSentDraft(draftKey, sentDraft)) { setV(""); up.clear(); men.clear(); setItemRefs([]); setMenu(null) }
     } catch { /* the action reports its error; keep the draft for retry */ }
     finally { inFlight.current = false; setSending(false); requestAnimationFrame(() => ta.current?.focus()) }
   }
   const takeFiles = (fs: FileList | File[] | null | undefined) => { if (!disabled && !inFlight.current && fs && fs.length) { up.add(fs); return true } return false }
   const isFileDrag = (e: React.DragEvent) => [...(e.dataTransfer?.types ?? [])].includes("Files")
-  type Opt = { id: string; label: ReactNode; ins: string; cmd?: string }
+  type Opt = { id: string; label: ReactNode; ins: string; cmd?: string; item?: { id: string; title: string } }
+  const head = menu?.kind === "#" ? <><HashIcon className="size-3.5" />{tr("core:composer.headItem")}</> : menu?.kind === "@" ? <><AtSignIcon className="size-3.5" />{tr("core:composer.headMention")}</> : <><SlashIcon className="size-3.5" />{tr("core:composer.headCommand")}</>
+  const itemHead = <><HashIcon className="size-3.5" />{tr("core:composer.headItems")}</>
+  const atQ = menu?.kind === "@" ? menu.q.toLowerCase() : ""
+  const atItemPool = menu?.kind === "@"
+    ? (() => {
+        const seen = new Set<string>()
+        const pool = []
+        for (const item of getItems()) {
+          if (!seen.has(item.id)) { seen.add(item.id); pool.push(item) }
+        }
+        for (const view of [...allItemViews().filter((x) => x.archived), ...archivedItems.rows]) {
+          if (!seen.has(view.id)) { seen.add(view.id); pool.push(itemOf(view)) }
+        }
+        return pool
+      })()
+    : []
+  const atItemOpts: Opt[] = menu?.kind === "@"
+    ? atItemPool
+        .filter((i) => !itemRefs.some((r) => r.id === i.id) && (!atQ || i.id.toLowerCase().includes(atQ) || i.t.toLowerCase().includes(atQ)))
+        .slice(0, 6)
+        .map((i) => ({
+          id: "item:" + i.id,
+          ins: "",
+          item: { id: i.id, title: i.t },
+          label: <><ItemNo id={i.id} className="min-w-[7.5ch]" /><span className="min-w-0 flex-1 truncate type-callout">{i.t}</span><Status s={itemDisplayStatus(i)} /></>,
+        }))
+    : []
+  const fallbackBotOpts: Opt[] = menu?.kind === "@"
+    ? Object.keys(st.bots)
+        .filter((k) => st.bots[k].on && !st.bots[k].main && (!menu.q || st.bots[k].n.includes(menu.q)))
+        .map((k) => ({ id: "bot:" + k, ins: "@" + st.bots[k].n.replace(/\s+/g, ""), label: <><ActorAvatar actorId={k} size={18} tooltip={false} /><span className="type-callout">{formatBotName(st.bots[k].n, st.bots[k].main)}</span><span className="min-w-0 flex-1 truncate type-footnote text-muted-foreground">{tr("core:composer.handTo", { role: st.bots[k].role })}</span></> }))
+    : []
+  const atMentionOpts: Opt[] = menu?.kind === "@" ? (men.opts ?? fallbackBotOpts) : []
+  const atMentionGroups = menu?.kind === "@"
+    ? (men.opts ? men.groups(atMentionOpts) : [{ head, xs: fallbackBotOpts }])
+    : []
+  const atItemFirst = Boolean(menu?.kind === "@" && (/^[a-z]{1,6}-?\d*$/i.test(menu.q) || (atItemOpts.length > 0 && atMentionOpts.length === 0)))
+  const atGroups = menu?.kind === "@"
+    ? (atItemFirst ? [{ head: itemHead, xs: atItemOpts }, ...atMentionGroups] : [atMentionGroups[0], { head: itemHead, xs: atItemOpts }, ...atMentionGroups.slice(1)].filter(Boolean))
+    : []
   const opts: Opt[] = !menu ? [] : menu.kind === "#"
     ? getItems().filter((i) => !i.arch && (!menu.q || i.id.toLowerCase().includes(menu.q.toLowerCase()) || i.t.includes(menu.q))).slice(0, 6).map((i) => ({ id: i.id, ins: i.id, label: <><ItemNo id={i.id} className="min-w-[7.5ch]" /><span className="min-w-0 flex-1 truncate type-callout">{i.t}</span><Status s={itemDisplayStatus(i)} /></> }))
-    : menu.kind === "@" && men.opts ? men.opts
     : menu.kind === "@"
-    ? Object.keys(st.bots).filter((k) => st.bots[k].on && !st.bots[k].main && (!menu.q || st.bots[k].n.includes(menu.q))).map((k) => ({ id: k, ins: "@" + st.bots[k].n.replace(/\s+/g, ""), label: <><ActorAvatar actorId={k} size={18} tooltip={false} /><span className="type-callout">{formatBotName(st.bots[k].n, st.bots[k].main)}</span><span className="min-w-0 flex-1 truncate type-footnote text-muted-foreground">{tr("core:composer.handTo", { role: st.bots[k].role })}</span></> }))
+    ? atGroups.flatMap((g) => g.xs)
     : COMMANDS.filter(([n, c]) => !menu.q || n.includes(menu.q) || tr(`core:cmd.${c}`).toLowerCase().includes(menu.q.toLowerCase())).map(([, c]) => ({ id: c, ins: "", cmd: c, label: <><SlashIcon className="size-3.5 text-muted-foreground" /><span className="type-callout">{tr(`core:cmd.${c}`)}</span><span className="min-w-0 flex-1 truncate type-footnote text-muted-foreground">{tr(`core:cmd.${c}Desc`)}</span></> }))
   const track = (val: string, caret: number) => {
     const before = val.slice(0, caret)
-    const m = before.match(/#([^\s#@]{0,24})$/) || (chat ? before.match(/(?:^|\s)@([^\s#@]{0,12})$/) : null) || (chat ? before.match(/^\/(\S{0,12})$/) : null)
+    const m = before.match(/#([^\s#@]{0,24})$/) || (chat ? before.match(/(?:^|\s)@([^\s#@]{0,32})$/) : null) || (chat ? before.match(/^\/(\S{0,12})$/) : null)
     const kind: MenuKind | null = !m ? null : m[0].trim().startsWith("#") ? "#" : m[0].trim().startsWith("@") ? "@" : "/"
     if (kind === "#" && !menu && chat) cue("inspect")
     setMenu(m && kind ? { kind, q: m[1], start: caret - m[0].trimStart().length, end: caret } : null); setSel(0)
   }
   const insert = (o: Opt) => {
     if (!menu) return
+    if (o.item) {
+      const pickedItem = o.item
+      const rawBefore = v.slice(0, menu.start), rawAfter = v.slice(menu.end)
+      const trimmedAfter = (!rawBefore || /\s$/.test(rawBefore)) ? rawAfter.replace(/^\s+/, "") : rawAfter
+      const nv = rawBefore + trimmedAfter, pos = rawBefore.length
+      setItemRefs((prev) => (prev.some((r) => r.id === pickedItem.id) || prev.length >= MAX_THREAD_REFS ? prev : [...prev, { kind: "item", id: pickedItem.id, title: pickedItem.title }]))
+      setV(nv); setMenu(null); requestAnimationFrame(() => { ta.current?.focus(); ta.current?.setSelectionRange(pos, pos) })
+      return
+    }
     men.pick(o)
     if (o.cmd) { setV(""); setMenu(null); onCommand?.(o.cmd); return }
     const nv = v.slice(0, menu.start) + o.ins + " " + v.slice(menu.end), pos = menu.start + o.ins.length + 1
@@ -181,9 +237,48 @@ function ComposerInput({ placeholder, onSend, model, modelIcon, left, autoFocus,
   }
   const marked = markText(v, atKind, menu && [menu.start, menu.end])
   useLayoutEffect(() => { if (mirror.current && ta.current) mirror.current.scrollTop = ta.current.scrollTop })
-  const head = menu?.kind === "#" ? <><HashIcon className="size-3.5" />{tr("core:composer.headItem")}</> : menu?.kind === "@" ? <><AtSignIcon className="size-3.5" />{tr("core:composer.headMention")}</> : <><SlashIcon className="size-3.5" />{tr("core:composer.headCommand")}</>
   const mentionError = menu?.kind === "@" ? men.error : null
-  const [floating, leaving] = useLinger(menu && (opts.length > 0 || !!mentionError) && { kind: menu.kind, opts, groups: menu.kind === "@" && men.opts ? men.groups(opts) : [{ head, xs: opts }] })
+  const [floating, leaving] = useLinger(menu && (opts.length > 0 || !!mentionError) && { kind: menu.kind, opts, groups: menu.kind === "@" ? atGroups : [{ head, xs: opts }] })
+  const refCapsules = itemRefs.length > 0 && (
+    <div className="flex flex-wrap items-center gap-1.5 px-1 pb-1" data-composer-refs>
+      {itemRefs.map((r) => (
+        <Badge key={r.id} tone="info" size="md" className="max-w-full gap-1.5 pr-1" data-composer-ref={r.id}>
+          <ItemNo id={r.id} className="font-mono text-[11px]" />
+          {r.title && <span className="max-w-36 truncate">{r.title}</span>}
+          <Select
+            size="sm"
+            aria-label={tr("core:composer.itemRefRole")}
+            value={r.relation ?? "supplement"}
+            disabled={inFlight.current || sending}
+            data-ref-relation={r.id}
+            listMinWidth={96}
+            triggerClassName="h-5 rounded border-0 bg-background/60 px-1.5 py-0 text-[11px] font-medium text-foreground shadow-none"
+            onChange={(val) => {
+              const relation: ItemRelationKind | undefined =
+                val === "blocks" || val === "relates" || val === "from" ? val : undefined
+              setItemRefs((prev) => prev.map((x) => (x.id === r.id ? { ...x, relation } : x)))
+            }}
+            options={[
+              { value: "supplement", label: tr("core:composer.itemRefDefault") },
+              { value: "blocks", label: tr("core:composer.itemRefBlocks") },
+              { value: "relates", label: tr("core:composer.itemRefRelates") },
+              { value: "from", label: tr("core:composer.itemRefFrom") },
+            ]}
+          />
+          <button
+            type="button"
+            aria-label={tr("core:composer.itemRefRemove", { item: r.id })}
+            disabled={inFlight.current || sending}
+            data-ref-remove={r.id}
+            onClick={() => setItemRefs((prev) => prev.filter((x) => x.id !== r.id))}
+            className="inline-flex size-4 cursor-pointer items-center justify-center rounded-full text-current/75 hover:bg-background/50 hover:text-current"
+          >
+            <XIcon className="size-3" />
+          </button>
+        </Badge>
+      ))}
+    </div>
+  )
   /* the keys, said once in the row and only while typing: while a turn runs what Enter does, else the # reference and
    * how to send (the chat says all its menus instead) */
   const hint = queues ? (steers ? <><Kbd>⏎</Kbd>{tr("core:composer.steer")}<Kbd>{ALT.glyph}⏎</Kbd>{tr("core:composer.queue")}</> : <><Kbd>Esc</Kbd>{tr("core:composer.stop")}</>)
@@ -227,7 +322,7 @@ function ComposerInput({ placeholder, onSend, model, modelIcon, left, autoFocus,
       )}
       <input ref={fileInput} type="file" multiple accept={ACCEPT} className="hidden" data-file-input onChange={(e) => { if (e.target.files?.length) takeFiles(e.target.files); e.target.value = "" }} />
       <ChatComposer className={className} testId={testId} drop={drag > 0} disabled={disabled} onFocusField={() => ta.current?.focus()}
-        head={(queue || up.list.length > 0) ? <>{queue}{up.list.length > 0 && <PendingList list={up.list} onRemove={(key) => { if (!inFlight.current) up.remove(key) }} />}</> : undefined}
+        head={(queue || refCapsules || up.list.length > 0) ? <>{queue}{refCapsules}{up.list.length > 0 && <PendingList list={up.list} onRemove={(key) => { if (!inFlight.current) up.remove(key) }} />}</> : undefined}
         add={add} addLabel={tr("core:composer.add")} onAdd={onAdd} tools={left && <span className="contents max-sm:[&_[data-slot=tabs-list]]:h-7! max-sm:[&_[data-slot=tabs-trigger]]:px-2 max-sm:[&_[data-slot=tabs-trigger]]:type-footnote">{left}</span>}
         model={model} modelIcon={modelIcon}
         end={<>

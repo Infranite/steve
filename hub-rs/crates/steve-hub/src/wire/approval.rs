@@ -195,6 +195,7 @@ mod tests {
                 cwd: String::new(),
                 title: label.into(),
                 token: format!("tok_{label}"),
+                ..Default::default()
             })
             .unwrap()
             .id

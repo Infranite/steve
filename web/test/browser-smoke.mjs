@@ -96,6 +96,7 @@ export const SMOKE = [
   "sign-in",
   "stats-prices",
   "stream-resume",
+  "thread-routing-refs",
   "tool-approval",
   "tool-pins",
   "type-sizes",

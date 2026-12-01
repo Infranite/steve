@@ -2844,6 +2844,7 @@ impl Tx<'_> {
         let s = self.db().session_create(&NewSession {
             workspace_id: item.workspace_id.clone(),
             item_id: Some(item_id.into()),
+            cycle: item.cycle,
             bot_id: Some(bot.id.clone()),
             harness: choice.harness,
             model: choice.model,

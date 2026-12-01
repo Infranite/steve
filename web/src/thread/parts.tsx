@@ -6,7 +6,7 @@ import { lazy, Suspense, useEffect, useId, useLayoutEffect, useRef, useState, ty
 import { itemDisplayState } from "@/store"
 import { cn } from "cn"
 import { CornerDownRightIcon, FileTextIcon, LibraryIcon, RotateCcwIcon, SearchIcon, XIcon, CircleCheckIcon, BanIcon, CircleAlertIcon, MessageSquareReplyIcon, CheckIcon, ChevronDownIcon, RocketIcon, TerminalIcon, PencilIcon, GlobeIcon } from "lucide-react"
-import type { DispatchNodeSummary, OfferWarning, ThreadPlanEntry, ThreadSubtask } from "@/gen"
+import type { DispatchNodeSummary, ItemRelationKind, OfferWarning, ThreadPlanEntry, ThreadSubtask } from "@/gen"
 import { SubtaskList, type SubtaskEntry } from "@/components/subtask-list"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
@@ -374,6 +374,31 @@ function offerWarningText(w: OfferWarning, t: ReturnType<typeof useT>): string {
   }
 }
 
+function offerRelationLabel(t: ReturnType<typeof useT>, kind: ItemRelationKind): string {
+  switch (kind) {
+    case "blocks":
+      return t("thread:offer.relationKind.blocks")
+    case "relates":
+      return t("thread:offer.relationKind.relates")
+    case "from":
+      return t("thread:offer.relationKind.from")
+  }
+}
+
+function OfferRelations({ relations }: { relations?: Offer["relations"] }) {
+  const t = useT()
+  if (!relations?.length) return null
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-1.5" data-offer-relations>
+      {relations.map((r) => (
+        <Badge key={`${r.kind}:${r.item_id}`} tone={r.kind === "blocks" ? "warning" : "neutral"} size="sm">
+          {offerRelationLabel(t, r.kind)} · {r.item_id}
+        </Badge>
+      ))}
+    </div>
+  )
+}
+
 function OfferItemNotice({
   pickerId,
   offer: o,
@@ -498,6 +523,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
             {t("thread:offer.dismiss")}
           </Button>
         </div>
+        <OfferRelations relations={o.relations} />
         <OfferItemNotice pickerId={pickerId} offer={o} meta={meta} />
         {placementError && <div data-offer-error={m.id} data-offer-error-id={placementError.offerId}><BlockedPlacement blocked={placementError.blocked} /></div>}
       </div>
@@ -644,6 +670,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
                     nodes={nodes} availableTags={availableTags} busy={busy} enabledBots={enabledBots}
                     onPatch={(patch) => updateDraft(o, patch)} />
                 </div>
+                <OfferRelations relations={o.relations} />
                 <OfferItemNotice pickerId={pickerId} offer={o} meta={meta} />
                 {placementError && placementError.offerId === o.id && (
                   <div className="flex flex-col gap-1" data-offer-error={m.id} data-offer-error-id={placementError.offerId}>
@@ -772,6 +799,7 @@ function OpenOffers({ m, offers, allOffers }: { m: Msg; offers: Offer[]; allOffe
                 nodes={nodes} availableTags={availableTags} busy={busy} enabledBots={enabledBots}
                 onPatch={(patch) => updateDraft(selected, patch)} />
             </div>
+            <OfferRelations relations={selected.relations} />
             <OfferItemNotice pickerId={spickerId} offer={selected} meta={smeta} />
             {groupError && placementError && (
               <div className="flex flex-col gap-1" data-offer-error={m.id} data-offer-error-id={placementError.offerId}>
@@ -1071,3 +1099,120 @@ export function ComposerBars() {
     </div>
   )
 }
+
+/* ───────── deterministic routing feedback cards (cycle reopen / cancelled prompt / long supplement summary) ───────── */
+export function CycleReopenCards({ m }: { m: Msg }) {
+  const t = useT()
+  const items = m.cycleReopens ?? []
+  if (!items.length) return null
+  return (
+    <div className="mt-2.5 flex flex-col gap-2" data-cycle-reopens>
+      {items.map((c) => (
+        <div
+          key={c.item_id}
+          className="flex w-full max-w-[560px] flex-col gap-2 rounded-xl border border-border/70 bg-card p-3.5 shadow-[var(--lift)] anim-in"
+          data-cycle-reopen={c.item_id}
+          data-cycle-reopen-state={c.state}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => go("#/items/" + c.item_id)}
+              className="flex min-w-0 items-center gap-1.5 text-left hover:underline"
+            >
+              <ItemNo id={c.item_id} />
+              <span className="truncate type-callout font-medium text-foreground">{c.item_title}</span>
+            </button>
+            <Badge tone="info" size="sm">
+              {t("thread:route.cycleReopened", { item: c.item_id, cycle: c.new_cycle })}
+            </Badge>
+          </div>
+          {c.summary && <p className="type-callout text-muted-foreground [overflow-wrap:anywhere]">{c.summary}</p>}
+          {c.truncated && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => go("#/items/" + c.item_id)}
+                className="type-footnote text-muted-foreground hover:text-foreground hover:underline"
+                data-cycle-reopen-timeline={c.item_id}
+              >
+                {t("thread:route.openTimeline")}
+              </button>
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+export function CancelledRouteCards({ m }: { m: Msg }) {
+  const t = useT()
+  const items = m.cancelledRoutes ?? []
+  if (!items.length) return null
+  return (
+    <div className="mt-2.5 flex flex-col gap-2" data-cancelled-routes>
+      {items.map((r) => (
+        <div
+          key={r.item_id}
+          className="flex w-full max-w-[560px] flex-col gap-2 rounded-xl border border-border/70 bg-card p-3.5 shadow-[var(--lift)] anim-in"
+          data-cancelled-route={r.item_id}
+          data-cancelled-route-state={r.state}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => go("#/items/" + r.item_id)}
+              className="flex min-w-0 items-center gap-1.5 text-left hover:underline"
+            >
+              <ItemNo id={r.item_id} />
+              <span className="truncate type-callout font-medium text-foreground">{r.item_title}</span>
+            </button>
+            <Badge tone="warning" size="sm">
+              {t("thread:route.cancelledPrompt", { item: r.item_id })}
+            </Badge>
+          </div>
+          {r.summary && <p className="type-callout text-muted-foreground [overflow-wrap:anywhere]">{r.summary}</p>}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+export function SupplementSummaries({ m }: { m: Msg }) {
+  const t = useT()
+  const reopenedIds = new Set((m.cycleReopens ?? []).map((c) => c.item_id))
+  const list = (m.supplementSummaries ?? []).filter((s) => !reopenedIds.has(s.item_id))
+  if (!list.length) return null
+  return (
+    <div className="mt-2.5 flex flex-col gap-2" data-supplement-summaries>
+      {list.map((s) => (
+        <div
+          key={s.item_id}
+          className="flex w-full max-w-[560px] flex-col gap-1.5 rounded-xl border border-border/60 bg-muted/35 px-3.5 py-2.5 anim-in"
+          data-supplement-summary={s.item_id}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="flex min-w-0 items-center gap-1.5 type-callout font-medium text-foreground">
+              <ItemNo id={s.item_id} />
+              <span className="truncate">{s.item_title}</span>
+            </span>
+            <span className="type-footnote text-muted-foreground">{t("thread:route.supplementSummary", { item: s.item_id })}</span>
+          </div>
+          {s.summary && <p className="type-callout text-muted-foreground [overflow-wrap:anywhere]">{s.summary}</p>}
+          {s.truncated && (
+            <button
+              type="button"
+              onClick={() => go("#/items/" + s.item_id)}
+              className="self-start type-footnote text-muted-foreground hover:text-foreground hover:underline"
+              data-supplement-timeline={s.item_id}
+            >
+              {t("thread:route.openTimeline")}
+            </button>
+          )}
+        </div>
+      ))}
+    </div>
+  )
+}
+

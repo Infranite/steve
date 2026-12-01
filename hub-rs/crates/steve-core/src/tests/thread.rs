@@ -86,6 +86,7 @@ async fn an_explicit_target_supplements_the_item() {
             crate::thread::SayTo {
                 item: Some(i.clone()),
                 reply_to: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -882,10 +883,10 @@ async fn a_contact_field_said_in_the_conversation_is_applied_at_once() {
     assert!(important);
 }
 
-/// #52: a plain question is researched without asking the router (`route_guard = "q"`); one that
-/// names an item or asks for work still goes to the router.
+/// Obvious greetings/acknowledgements skip the router (`route_guard = "obvious"`); questions and
+/// work go through the router without text pattern matching.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_plain_question_skips_the_router() {
+async fn obvious_reply_skips_the_router_while_questions_route_through_model() {
     let k = Kit::new();
     let routed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let r2 = routed.clone();
@@ -897,12 +898,12 @@ async fn a_plain_question_skips_the_router() {
             Ok("答好了".into())
         }
     });
-    let q = k.core.say(WS, "检索是怎么打分的？", &[]).unwrap();
+    let q = k.core.say(WS, "谢谢", &[]).unwrap();
     settle(&k, 2).await;
     assert_eq!(
         routed.load(std::sync::atomic::Ordering::SeqCst),
         0,
-        "no router"
+        "obvious reply skips the router"
     );
     let log = k
         .db()
@@ -910,16 +911,23 @@ async fn a_plain_question_skips_the_router() {
         .read(|r| steve_store::thread::receipt_by_origin(r, &q))
         .unwrap()
         .expect("reply receipt");
-    assert_eq!(log.route_guard.as_deref(), Some("q"));
+    assert_eq!(log.route_guard.as_deref(), Some("obvious"));
     assert_eq!(log.route_model, None);
     steve_runtime::testkit::eventually_sync("The main conversation is no longer busy.", || {
         !k.core.main_busy(WS).unwrap()
     })
     .await;
-    // asking for work: the router decides
-    k.core.say(WS, "把检索的打分改成按时间加权", &[]).unwrap();
+    k.core.say(WS, "检索是怎么打分的？", &[]).unwrap();
     settle(&k, 4).await;
     assert_eq!(routed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    steve_runtime::testkit::eventually_sync("The main conversation is idle again.", || {
+        !k.core.main_busy(WS).unwrap()
+    })
+    .await;
+    // asking for work: the router decides
+    k.core.say(WS, "把检索的打分改成按时间加权", &[]).unwrap();
+    settle(&k, 6).await;
+    assert_eq!(routed.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 /// In your own conversation a question whose answer reached for a tool it may not use is not
@@ -1000,6 +1008,7 @@ async fn receipts_record_dispatch_refs_for_create_append_and_plain_replies() {
             crate::thread::SayTo {
                 item: Some(created_item_id.clone()),
                 reply_to: None,
+                ..Default::default()
             },
         )
         .unwrap();
