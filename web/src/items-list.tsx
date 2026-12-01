@@ -4,6 +4,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
+import { buildItemHierarchy, type ItemHierarchyRow } from "@/items-hierarchy"
 import { laneOf } from "@/item-lanes"
 import { archive, bulk, closedSt, deleteItem, DOMAIN_CATS, getItems, isKind, itemDisplayState, itemDisplayStatus, itemOf, kindOf, kindTags, st, tag, tagCatLabel, useShellStore, type Item } from "@/store"
 import { BotName, Chips, Empty, go, Group, KindTag, openSheet, Page, SectionLabel, Segmented, StatusDot } from "@/ui"
@@ -28,7 +29,7 @@ const sortLabel = (k: ItemsSort) => tr(({ updated: "views:items.sortUpdated", du
 /** finished and dropped items shown before “显示全部”; the rest are a click away */
 const CLOSED_SHOWN = 8
 /** a filter select in the toolbar: compact, and muted until it narrows the list */
-const FILTER = (set: boolean) => cn("steve-select-soft h-7 px-2 type-callout", set ? "bg-accent font-medium! text-foreground" : "text-muted-foreground"); const openGroups = new Set<string>()
+const FILTER = (set: boolean) => cn("steve-select-soft h-7 px-2 type-callout", set ? "bg-accent font-medium! text-foreground" : "text-muted-foreground"); const openGroups = new Set<string>(), collapsedParents = new Set<string>()
 /** the list, filtered: the stats page's drill-downs land here (“在事项页查看”) */
 export const showItems = (f: "all" | "wait" | "run", project?: string, bot?: string) => { filt = f; projF = project ?? "all"; botF = bot ?? "all"; tagF = "all"; kindF = "all"; q = ""; itemsView = "list"; go("#/items") }
 export const showTag = (id: string) => { if (isKind(tag(id))) kindF = id; else tagF = id; filt = "all"; itemsView = "list"; go("#/items") }
@@ -61,13 +62,16 @@ export function ItemsView() {
   /* the project, bot, kind and plan columns only when the visible items carry them (across all groups) */
   const multiProj = new Set(xs.map((i) => i.project).filter(Boolean)).size > 1, multiBot = new Set(xs.map((i) => i.b).filter(Boolean)).size > 1
   const showKind = xs.some((i) => !!kindOf(i)), showPlan = xs.some(itemShowsPlan)
-  const rowOf = (i: Item) => {
+  const toggleParent = (id: string) => { collapsedParents.has(id) ? collapsedParents.delete(id) : collapsedParents.add(id); r() }
+  const rowOf = (entry: ItemHierarchyRow) => {
+    const i = entry.item
+    const toggle = entry.descendantCount > 0 ? () => toggleParent(i.id) : undefined
     if (arch) {
-      return <div key={i.id} className="flex items-center"><div className="min-w-0 flex-1"><ItemRow i={i} proj={multiProj} bot={multiBot} kind={showKind} plan={showPlan} /></div>
+      return <div key={i.id} className="flex items-center"><div className="min-w-0 flex-1"><ItemRow i={i} proj={multiProj} bot={multiBot} kind={showKind} plan={showPlan} depth={entry.depth} childCount={entry.descendantCount} collapsed={entry.collapsed} onToggleCollapse={toggle} nestedUnderParent={entry.nestedUnderParent} /></div>
         <Button size="xs" variant="ghost" className="shrink-0 text-muted-foreground" onClick={() => archive([i.id], false)} data-unarchive={i.id}>{t("views:items.restore")}</Button>
         <Button size="xs" variant="ghost" className="shrink-0 text-destructive" onClick={() => setConfirmDel(i.id)} data-delete-item={i.id}>{t("common:action.delete")}</Button></div>
     }
-    return <ItemRow key={i.id} i={i} pick={pick(i.id)} proj={multiProj} bot={multiBot} kind={showKind} plan={showPlan} />
+    return <ItemRow key={i.id} i={i} pick={pick(i.id)} proj={multiProj} bot={multiBot} kind={showKind} plan={showPlan} depth={entry.depth} childCount={entry.descendantCount} collapsed={entry.collapsed} onToggleCollapse={toggle} nestedUnderParent={entry.nestedUnderParent} />
   }
   const runCount = open.filter((l) => l === "running").length, waitCount = open.filter((l) => l === "needs").length
   const subText = arch ? t("views:items.subArch") : t("views:items.sub", { run: runCount, wait: waitCount })
@@ -126,7 +130,7 @@ export function ItemsView() {
       )}
       <div key={itemsView}>
       {itemsView === "list" && (xs.length ? (arch || sortBy !== "updated"
-        ? <Group><VirtualList rows={xs} scroll={scroll} render={rowOf} /></Group>
+        ? <Group><VirtualList rows={buildItemHierarchy(xs, collapsedParents)} scroll={scroll} render={rowOf} /></Group>
         : <div className="flex flex-col gap-8">{groups.map(([s, l]) => {
             const g = xs.filter((i) => itemDisplayStatus(i) === s), fold = closedSt(s) && !openGroups.has(s) && g.length > CLOSED_SHOWN + 2
             return g.length ? (
@@ -134,7 +138,7 @@ export function ItemsView() {
                 <SectionLabel className="mb-1 text-tertiary" right={fold || openGroups.has(s) ? <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => { openGroups.has(s) ? openGroups.delete(s) : openGroups.add(s); r() }} data-group-more={s}>{fold ? t("views:items.showAll", { count: g.length }) : t("views:items.collapse")}</Button> : undefined}>
                   <span className="inline-flex items-center gap-2"><StatusDot s={s} />{l}</span><Count n={g.length} />
                 </SectionLabel>
-                <Group><VirtualList rows={fold ? g.slice(0, CLOSED_SHOWN) : g} scroll={scroll} render={rowOf} /></Group>
+                <Group><VirtualList rows={buildItemHierarchy(fold ? g.slice(0, CLOSED_SHOWN) : g, collapsedParents)} scroll={scroll} render={rowOf} /></Group>
               </section>) : null })}</div>)
         : <Empty title={arch ? t("views:items.emptyArch") : getItems().length ? t("views:items.emptyFiltered") : t("views:items.emptyNone")} sub={arch ? (st.cfg.archDays === "0" ? t("views:items.archManual") : t("views:items.archAuto", { count: Number(st.cfg.archDays) })) : getItems().length ? undefined : t("views:items.emptyNoneSub")} />)}
       {arch && history.more && <Button size="sm" variant="ghost" onClick={() => void history.load()}>{t("common:action.more")}</Button>}

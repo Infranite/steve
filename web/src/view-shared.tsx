@@ -1,5 +1,5 @@
 import { SessionIdentity } from "@/components/session-identity"
-import { useItemState } from "@/data/sync"
+import { useItemState, useItemView } from "@/data/sync"
 import { useTranscriptSelector } from "@/data/transcript"
 import { botName, closedSt, closeRel, depsOpen, getItem, getSession, isKind, itemDisplayStatus, kindOf, st, tag, tagLabel, useItemRuntime, WACT, waitLine, type Item, type Sess } from "@/store"
 import { doingStep } from "@/thread/live-activity"
@@ -12,9 +12,10 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { SelectContent, SelectItem, SelectTrigger, SelectValue, Select as UISelect } from "@/components/ui/select"
 import { go, ItemNo, Meta, RelNote, StatusDot } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
+import { isWorkflowChildItem, parentSubscriptionId } from "@/items-hierarchy"
 import { cn } from "cn"
-import { GitBranchIcon, StarIcon } from "lucide-react"
-import { memo, type ReactNode } from "react"
+import { ChevronRightIcon, CornerDownRightIcon, GitBranchIcon, StarIcon } from "lucide-react"
+import { memo, type CSSProperties, type ReactNode } from "react"
 import { t as tr, useT } from "@/i18n"
 
 /* the due presets the web writes are stored as these Chinese values; only their labels are translated */
@@ -116,7 +117,33 @@ function RunningSessionStep({ sid, sess, fallback }: { sid: string; sess: Sess; 
  *  plan, execution, time), then what it is doing now (plus due date and dependency chips). Finished and dropped items
  *  fold into one line, their outcome after the title. `proj` / `bot` / `kind` / `plan` off: omit that fixed column
  *  when the list is already scoped or no item has a value for it */
-export const ItemRow = memo(function ItemRow({ i, pick, proj = true, bot = true, kind: showKind = true, plan: showPlan = true, badge }: { i: Item; pick?: () => void; proj?: boolean; bot?: boolean; kind?: boolean; plan?: boolean; badge?: ReactNode }) {
+export const ItemRow = memo(function ItemRow({
+  i,
+  pick,
+  proj = true,
+  bot = true,
+  kind: showKind = true,
+  plan: showPlan = true,
+  badge,
+  depth = 0,
+  childCount = 0,
+  collapsed = false,
+  onToggleCollapse,
+  nestedUnderParent = false,
+}: {
+  i: Item
+  pick?: () => void
+  proj?: boolean
+  bot?: boolean
+  kind?: boolean
+  plan?: boolean
+  badge?: ReactNode
+  depth?: number
+  childCount?: number
+  collapsed?: boolean
+  onToggleCollapse?: () => void
+  nestedUnderParent?: boolean
+}) {
   const t = useT()
   const on = selected.has(i.id), closed = closedSt(i.st), w = i.wait
   const executions = useItemRuntime(i.id)
@@ -130,10 +157,46 @@ export const ItemRow = memo(function ItemRow({ i, pick, proj = true, bot = true,
   const activelyRunning = !closed && (work.running || !!i.dispatching || waitingSubtasks || i.phase === "closing")
   const hasPlan = itemShowsPlan(i)
   const dueChip = !closed && i.due ? <span className={cn("shrink-0 whitespace-nowrap", /今天/.test(i.due) && "text-foreground/80")} data-item-due>{t("shell:item.due", { due: dueLabel(i.due) })}</span> : null
+  const parentId = i.parent?.item
+  const parentView = useItemView(parentSubscriptionId(parentId, { closed, nestedUnderParent }))
+  const parentTitle = parentView?.title ?? ""
+  const workflowChild = isWorkflowChildItem(i)
+  const parentLabel = parentId
+    ? (parentTitle
+        ? t(workflowChild ? "shell:item.belongsToNamed" : "shell:item.forkedFromNamed", { id: parentId, title: parentTitle })
+        : t(workflowChild ? "shell:item.belongsTo" : "shell:item.forkedFrom", { id: parentId }))
+    : ""
   const extra = [
     i.ss.length > 1 && <span key="ss" className="shrink-0 whitespace-nowrap">{t("shell:item.sessions", { count: i.ss.length })}</span>,
     (i.queued ?? i.q.length) > 0 && <span key="q" className="shrink-0 whitespace-nowrap">{t("shell:item.queued", { count: i.queued ?? i.q.length })}</span>,
-    i.parent && <span key="p" className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap"><GitBranchIcon className="size-3" />{t("shell:item.forked")}</span>,
+    !nestedUnderParent && parentId && (
+      <a
+        key="p"
+        href={"#/items/" + parentId}
+        title={parentLabel}
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.stopPropagation()}
+        data-item-parent-link={parentId}
+        data-item-parent-kind={workflowChild ? "workflow" : "fork"}
+        className="inline-flex min-w-0 max-w-[var(--steve-item-parent-max-w)] shrink items-center gap-1 whitespace-nowrap text-muted-foreground hover:text-foreground hover:underline"
+      >
+        {workflowChild ? <CornerDownRightIcon className="size-3 shrink-0" /> : <GitBranchIcon className="size-3 shrink-0" />}
+        <span className="min-w-0 truncate">{parentLabel}</span>
+      </a>
+    ),
+    !nestedUnderParent && !parentId && i.parent?.s && (
+      <a
+        key="p"
+        href={"#/sessions/" + i.parent.s}
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.stopPropagation()}
+        data-item-parent-session={i.parent.s}
+        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-muted-foreground hover:text-foreground hover:underline"
+      >
+        <GitBranchIcon className="size-3 shrink-0" />
+        <span>{t("shell:item.forkedFromSession")}</span>
+      </a>
+    ),
     /* an open item names what it is still waiting for; once nothing is in its way the relation is history and stays on the item page */
     !closed && depsOpen(i).length > 0 && <span key="d" className="shrink-0 whitespace-nowrap" title={depsOpen(i).map((d) => `${d} ${getItem(d)?.t ?? ""}`).join("\n")} data-waits-on>{depsOpen(i).length > 1 ? t("shell:item.waitsOnMany", { id: depsOpen(i)[0], count: depsOpen(i).length }) : t("shell:item.waitsOn", { id: depsOpen(i)[0] })}</span>,
   ].filter(Boolean)
@@ -176,8 +239,20 @@ export const ItemRow = memo(function ItemRow({ i, pick, proj = true, bot = true,
     </span>
   )
   return (
-    <div role="button" tabIndex={0} onClick={() => (pick ? pick() : go("#/items/" + i.id))} onKeyDown={(e) => e.key === "Enter" && go("#/items/" + i.id)} data-item-row={i.id} data-item-status={displayStatus} data-item-running={activelyRunning || undefined} data-dense={closed || undefined}
-      className={cn("group relative grid w-full cursor-pointer grid-cols-[auto_auto_minmax(0,1fr)_auto] items-center gap-x-2.5 rounded-lg px-2 transition-colors duration-120 hover:bg-accent", closed ? "py-1.5" : "py-2.5", pick && on && "bg-blue/10 hover:bg-blue/10")}>
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={() => (pick ? pick() : go("#/items/" + i.id))}
+      onKeyDown={(e) => { if (e.target === e.currentTarget && e.key === "Enter") go("#/items/" + i.id) }}
+      data-item-row={i.id}
+      data-item-status={displayStatus}
+      data-item-running={activelyRunning || undefined}
+      data-item-depth={depth > 0 ? depth : undefined}
+      data-dense={closed || undefined}
+      style={depth > 0 ? ({ "--item-depth": depth } as CSSProperties) : undefined}
+      className={cn("group relative grid w-full cursor-pointer grid-cols-[auto_auto_minmax(0,1fr)_auto] items-center gap-x-2.5 rounded-lg px-2 transition-colors duration-120 hover:bg-accent", closed ? "py-1.5" : "py-2.5", pick && on && "bg-blue/10 hover:bg-blue/10")}
+    >
+      {depth > 0 && <span aria-hidden data-item-guide className="pointer-events-none absolute inset-y-1 w-px bg-border/80" />}
       <span className="col-start-1 row-start-1 flex h-[calc(22px*var(--type-scale))] items-center justify-center" data-row-indicator>
         {pick ? <Checkbox checked={on} aria-label={t("shell:item.select", { id: i.id })} data-pick={i.id} /> : <StatusDot s={displayStatus === "run" && !activelyRunning ? "prop" : displayStatus} />}
       </span>
@@ -187,6 +262,21 @@ export const ItemRow = memo(function ItemRow({ i, pick, proj = true, bot = true,
         {i.star && <StarIcon className="size-3.5 shrink-0 fill-current text-tertiary" />}
         {i.pri === "high" && !closed && <span className="inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-md bg-attention/12 px-1.5 type-footnote font-medium text-attention" data-item-pri="high">{t("shell:item.high")}</span>}
         {badge}
+        {childCount > 0 && onToggleCollapse && (
+          <button
+            type="button"
+            aria-expanded={!collapsed}
+            aria-label={t(collapsed ? "shell:item.toggleChildrenExpand" : "shell:item.toggleChildrenCollapse", { id: i.id })}
+            data-item-children-toggle={i.id}
+            data-children-collapsed={collapsed || undefined}
+            onClick={(e) => { e.stopPropagation(); onToggleCollapse() }}
+            onKeyDown={(e) => e.stopPropagation()}
+            className="inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md bg-muted/80 px-1.5 type-footnote font-medium tabular-nums text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          >
+            <ChevronRightIcon className={cn("size-3 shrink-0 transition-transform duration-180", !collapsed && "rotate-90")} aria-hidden />
+            <span>{t("shell:item.childrenCount", { count: childCount })}</span>
+          </button>
+        )}
         {closed && i.progress && <span className="min-w-0 shrink-[2] truncate type-footnote text-muted-foreground" data-item-now data-item-closed-now>{i.progress}</span>}
       </div>
       {side}
