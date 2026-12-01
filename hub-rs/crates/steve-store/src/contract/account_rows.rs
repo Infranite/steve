@@ -61,7 +61,8 @@ pub struct AccountQuery {
     pub party: Option<String>,
     /// Exclude these parties (`scope=others`).
     pub not_parties: Vec<String>,
-    pub system: Option<String>,
+    /// Restrict to rows whose raw `system_id` is in this non-empty list.
+    pub systems: Vec<String>,
 }
 
 /// `object_type` of accounts in `revisions`.
@@ -180,8 +181,10 @@ impl<C: Read> Accounts<'_, C> {
                     .is_not_in(filter.not_parties.iter().map(String::as_str)),
             );
         }
-        if let Some(system) = &filter.system {
-            q.and_where(Expr::col(("a", "system_id")).eq(system.as_str()));
+        if !filter.systems.is_empty() {
+            q.and_where(
+                Expr::col(("a", "system_id")).is_in(filter.systems.iter().map(String::as_str)),
+            );
         }
         let mut rows = self.0.all(&q, account)?;
         let ids = rows

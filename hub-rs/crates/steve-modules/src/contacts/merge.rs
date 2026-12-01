@@ -535,6 +535,11 @@ pub struct Merged {
 pub struct Proposal {
     pub id: String,
     pub from: ContactBrief,
+    /// Human-readable label for `from` (placeholder like “未知飞书用户” while `from.name` is a raw
+    /// handle or qualified `:value` tail).
+    pub from_label: String,
+    /// `true` when `from.name` is still a raw/opaque handle rather than a real display name.
+    pub from_nameless: bool,
     pub into: ContactBrief,
     pub account: Option<ProposalAccount>,
     pub reason: String,
@@ -545,7 +550,9 @@ pub struct Proposal {
 pub struct ProposalAccount {
     pub id: String,
     pub handle: String,
+    pub opaque: bool,
     pub system: String,
+    pub system_name: String,
 }
 
 /// `GET /merges`: `{proposals, unconfirmed, quiet}` (需要你判断).
@@ -567,7 +574,7 @@ pub struct PendingContact {
     pub label: String,
     /// No name yet (`label` is the placeholder).
     pub nameless: bool,
-    /// Its first account: `{system, system_name, handle}`.
+    /// Its first account: `{system, system_name, handle, opaque}`.
     pub account: Option<PendingAccount>,
     pub seen: Option<crate::contacts::Seen>,
 }
@@ -577,13 +584,46 @@ pub struct PendingAccount {
     pub system: String,
     pub system_name: String,
     pub handle: String,
+    pub opaque: bool,
 }
 
-/// The first account of a party: `(system id, system name, handle_display)`.
+/// Returns `true` when `name` is empty, matches an opaque handle pattern, or matches any handle
+/// (or qualified `:value` tail) attached to `party`'s active accounts.
+fn party_name_is_raw(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    party: &str,
+    name: &str,
+) -> ApiResult<bool> {
+    if crate::accounts::looks_like_handle(name) {
+        return Ok(true);
+    }
+    let accounts = steve_store::Accounts(r).of_party(ws, party)?;
+    for acc in accounts.iter().filter(|a| a.status == "active") {
+        let extra = steve_store::Accounts(r).handles_of(&acc.id)?;
+        let iter = [acc.handle_display.as_str(), acc.handle.as_str()]
+            .into_iter()
+            .chain(extra.iter().map(|(h, _)| h.as_str()));
+        if crate::accounts::matches_raw_handle(name, iter) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn unknown_label(system_name: Option<&str>) -> String {
+    match system_name {
+        Some(system) => steve_i18n::t!("modules.merge.unknown_user", system = system),
+        None => steve_i18n::t!("modules.merge.unknown_user_plain"),
+    }
+}
+
+/// The first account of a party with resolved platform system.
 fn first_account(
     r: &mut impl steve_store::Read,
     ws: &str,
     party: &str,
+    platforms: &crate::accounts::service::PlatformResolver,
 ) -> ApiResult<Option<PendingAccount>> {
     let Some(account) = steve_store::Accounts(r)
         .of_party(ws, party)?
@@ -593,15 +633,13 @@ fn first_account(
     else {
         return Ok(None);
     };
-    let system = account.system_id;
-    let system_name = steve_store::Systems(r)
-        .get(ws, &system)?
-        .map(|row| crate::shown::system_name(&system, row.builtin, &row.name))
-        .unwrap_or_else(|| system.clone());
+    let sys = platforms.resolve_system(r, &account)?;
+    let opaque = crate::accounts::is_opaque_handle(&account.family, &account.handle_display);
     Ok(Some(PendingAccount {
-        system,
-        system_name,
+        system: sys.id,
+        system_name: sys.name,
         handle: account.handle_display,
+        opaque,
     }))
 }
 
@@ -644,6 +682,7 @@ pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
     let (viewer, _) = svc::start(m, who)?;
     m.store.read::<_, steve_store::StoreError>(|r| {
         Ok((|| {
+            let platforms = crate::accounts::service::PlatformResolver::load(r, &viewer.ws)?;
             let rows = MergeProposals(r).pending(&viewer.ws)?;
             let mut proposals = Vec::new();
             for row in rows {
@@ -662,16 +701,44 @@ pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
                     continue;
                 };
                 let account = match account {
-                    Some(a) => steve_store::Accounts(r).get(&a)?.map(|a| ProposalAccount {
-                        id: a.id,
-                        handle: a.handle_display,
-                        system: a.system_id,
-                    }),
+                    Some(a) => match steve_store::Accounts(r).get(&a)? {
+                        Some(a) => {
+                            let sys = platforms.resolve_system(r, &a)?;
+                            let opaque =
+                                crate::accounts::is_opaque_handle(&a.family, &a.handle_display);
+                            Some(ProposalAccount {
+                                id: a.id,
+                                handle: a.handle_display,
+                                opaque,
+                                system: sys.id,
+                                system_name: sys.name,
+                            })
+                        }
+                        None => None,
+                    },
                     None => None,
+                };
+                let mut from_nameless = party_name_is_raw(r, &viewer.ws, &f.id, &f.name)?;
+                if !from_nameless && let Some(pa) = account.as_ref() {
+                    let extra = steve_store::Accounts(r).handles_of(&pa.id)?;
+                    if crate::accounts::matches_raw_handle(
+                        &f.name,
+                        std::iter::once(pa.handle.as_str())
+                            .chain(extra.iter().map(|(h, _)| h.as_str())),
+                    ) {
+                        from_nameless = true;
+                    }
+                }
+                let from_label = if from_nameless {
+                    unknown_label(account.as_ref().map(|a| a.system_name.as_str()))
+                } else {
+                    f.name.clone()
                 };
                 proposals.push(Proposal {
                     id,
                     from: svc::brief(r, &viewer, ports, &f)?,
+                    from_label,
+                    from_nameless,
                     into: svc::brief(r, &viewer, ports, &i)?,
                     account,
                     reason,
@@ -698,16 +765,10 @@ pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
                     quiet += 1;
                     continue;
                 }
-                let account = first_account(r, &viewer.ws, &p.id)?;
-                let nameless = crate::accounts::looks_like_handle(&p.name)
-                    || account.as_ref().is_some_and(|a| a.handle == p.name);
+                let account = first_account(r, &viewer.ws, &p.id, &platforms)?;
+                let nameless = party_name_is_raw(r, &viewer.ws, &p.id, &p.name)?;
                 let label = if nameless {
-                    match account.as_ref() {
-                        Some(a) => {
-                            steve_i18n::t!("modules.merge.unknown_user", system = a.system_name)
-                        }
-                        None => steve_i18n::t!("modules.merge.unknown_user_plain"),
-                    }
+                    unknown_label(account.as_ref().map(|a| a.system_name.as_str()))
                 } else {
                     p.name.clone()
                 };

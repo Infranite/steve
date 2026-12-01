@@ -1102,7 +1102,14 @@ async fn connected_accounts_stay_with_us() {
     let got = ok(&r, "GET", &format!("/accounts/{}", id(&mine)), Value::Null).await;
     assert_eq!(
         got["connection"],
-        json!({ "id": "con_1", "status": "ok", "caps": ["mail.read"], "last_sync": null })
+        json!({
+            "id": "con_1",
+            "status": "ok",
+            "caps": ["mail.read"],
+            "last_sync": null,
+            "adapter": "gmail",
+            "identity": "account",
+        })
     );
     let (s, e) = req(
         &r,
@@ -1472,4 +1479,700 @@ async fn account_patch_applies_and_undoes() {
         changes::apply(&t.modules, &me(), &cs).unwrap_err(),
         ApiError::not_found("账号")
     );
+}
+
+#[tokio::test]
+async fn plugin_accounts_resolve_real_platform_and_hide_opaque_handles_in_labels_holdings_and_pending()
+ {
+    let t = env();
+    let r = app(&t);
+    let me_id = id(&ok(&r, "GET", "/me/contact", Value::Null).await);
+    ok(
+        &r,
+        "PATCH",
+        &format!("/contacts/{me_id}"),
+        json!({ "name": "张明" }),
+    )
+    .await;
+    let colleague = id(&ok(&r, "POST", "/contacts", json!({ "name": "李四" })).await);
+
+    let (feishu_native, openlark_acc, connector_acc, colleague_ext, space_ext, unresolved_ext) = t
+        .store()
+        .write(|w| {
+            steve_store::Systems(w).upsert_declared("ext_ws", "其他聊天工具", "ext_ws", 1)?;
+            let mut accs = steve_store::Accounts(w);
+            let feishu_native = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "feishu".into(),
+                    family: "feishu_user".into(),
+                    party_id: me_id.clone(),
+                    kind: "personal".into(),
+                    handle: "on_57d81faa093cd4bd01372f0f4cb0c665".into(),
+                    handle_display: "on_57d81faa093cd4bd01372f0f4cb0c665".into(),
+                    display_name: String::new(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "sync".into(),
+                    source_label: "飞书通讯录".into(),
+                },
+            )?;
+            accs.add_handle(
+                WS,
+                "feishu_user",
+                "ou_082e2586aa11",
+                &feishu_native.id,
+                Some("con_bot"),
+            )?;
+
+            let openlark_acc = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: me_id.clone(),
+                    kind: "personal".into(),
+                    handle: "lark-1:id:7308551234".into(),
+                    handle_display: "lark-1:id:7308551234".into(),
+                    display_name: "张明".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: "你接入".into(),
+                },
+            )?;
+            let connector_acc = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: me_id.clone(),
+                    kind: "personal".into(),
+                    handle: "lark-conn-1:id:7308551234".into(),
+                    handle_display: "lark-conn-1:id:7308551234".into(),
+                    display_name: "张明".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: "你接入".into(),
+                },
+            )?;
+            let colleague_ext = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: colleague.clone(),
+                    kind: "personal".into(),
+                    handle: "lark-1:id:888888".into(),
+                    handle_display: "lark-1:id:888888".into(),
+                    display_name: "李四".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "identify".into(),
+                    source_label: "群聊".into(),
+                },
+            )?;
+            // Disconnected account with no matching live connection realm, only space_members -> space_identities
+            let space_ext = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: colleague.clone(),
+                    kind: "personal".into(),
+                    handle: "old-realm:id:777777".into(),
+                    handle_display: "old-realm:id:777777".into(),
+                    display_name: String::new(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "identify".into(),
+                    source_label: "历史群".into(),
+                },
+            )?;
+            // Truly unresolved ext_ws account (no platform declared anywhere)
+            let unresolved_ext = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: colleague.clone(),
+                    kind: "personal".into(),
+                    handle: "custom-1:id:555".into(),
+                    handle_display: "custom-1:id:555".into(),
+                    display_name: "Custom".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "identify".into(),
+                    source_label: String::new(),
+                },
+            )?;
+
+            let mut conns = steve_store::Connections(w);
+            conns.insert(&steve_store::ConnRow {
+                id: "con_openlark".into(),
+                workspace_id: WS.into(),
+                account_id: openlark_acc.id.clone(),
+                adapter: "ext_ws".into(),
+                auth: "credential".into(),
+                granted_scopes: vec![],
+                caps: vec!["msg.receive".into(), "msg.send_as_user".into()],
+                credential_item: None,
+                status: "ok".into(),
+                health: Default::default(),
+                config: json!({
+                    "platform": "feishu",
+                    "realm": "lark-1",
+                    "identity": "self",
+                    "plugin_id": "openlark",
+                    "tenant_name": "星火科技",
+                }),
+                last_sync: Some(100),
+                created_by: ME.into(),
+                revision: 1,
+                created: 1,
+                updated: 1,
+            })?;
+            conns.insert(&steve_store::ConnRow {
+                id: "con_connector".into(),
+                workspace_id: WS.into(),
+                account_id: connector_acc.id.clone(),
+                adapter: "ext_ws".into(),
+                auth: "credential".into(),
+                granted_scopes: vec![],
+                caps: vec!["cal.read".into()],
+                credential_item: None,
+                status: "ok".into(),
+                health: Default::default(),
+                config: json!({
+                    "platform": "feishu",
+                    "realm": "lark-conn-1",
+                    "identity": "self",
+                    "plugin_id": "openlark-connector",
+                }),
+                last_sync: Some(100),
+                created_by: ME.into(),
+                revision: 1,
+                created: 2,
+                updated: 2,
+            })?;
+
+            steve_store::Stewards(w).put(&steve_store::Steward::new(
+                WS,
+                "connection",
+                "con_openlark",
+                &me_id,
+                "owner",
+                "connect",
+            ))?;
+
+            steve_store::channel_spaces::registration::create(
+                w,
+                &steve_store::channel_spaces::registration::Space {
+                    ws: WS,
+                    system: "ext_ws",
+                    connection: "con_openlark",
+                    kind: "group",
+                    external: "oc_history_room",
+                    name: "历史群",
+                    member_count: 2,
+                    has_external: false,
+                    disclosure: "internal",
+                    muted: false,
+                    platform: Some("feishu"),
+                    now: 10,
+                },
+            )?;
+            let space_id = steve_store::channel_spaces::rows::by_chat(w, WS, "oc_history_room")?
+                .into_iter()
+                .next()
+                .expect("space row")
+                .id;
+            steve_store::channel_spaces::members::add(
+                w,
+                WS,
+                &space_id,
+                &space_ext.id,
+                "member",
+                10,
+            )?;
+
+            // Unconfirmed nameless user seen on lark-1
+            identify(w, WS, ME, "ext_ws", "lark-1:id:999999", &Hints::default())?;
+
+            Ok::<_, ApiError>((
+                feishu_native.id,
+                openlark_acc.id,
+                connector_acc.id,
+                colleague_ext.id,
+                space_ext.id,
+                unresolved_ext.id,
+            ))
+        })
+        .unwrap();
+
+    // 1. Owner accounts: all three Feishu accounts resolve to feishu with readable labels and handles
+    let mine = ok(&r, "GET", "/accounts?party=me", Value::Null).await;
+    let mine = mine.as_array().unwrap();
+    assert_eq!(mine.len(), 3);
+    for a in mine {
+        assert_eq!(a["system"]["id"], "feishu", "{a}");
+        assert_eq!(a["system"]["name"], "飞书", "{a}");
+        assert_eq!(a["handle_opaque"], true, "{a}");
+        assert_eq!(a["label"], "张明", "{a}");
+    }
+    let native = mine.iter().find(|a| a["id"] == feishu_native).unwrap();
+    assert_eq!(native["handles"].as_array().unwrap().len(), 2);
+    assert_eq!(native["handles"][1]["handle"], "ou_082e2586aa11");
+    assert_eq!(native["handles"][1]["connection_id"], "con_bot");
+
+    let openlark = mine.iter().find(|a| a["id"] == openlark_acc).unwrap();
+    assert_eq!(openlark["connection"]["identity"], "self");
+    assert_eq!(openlark["connection"]["plugin_id"], "openlark");
+    assert_eq!(openlark["connection"]["tenant_name"], "星火科技");
+
+    let connector = mine.iter().find(|a| a["id"] == connector_acc).unwrap();
+    assert_eq!(connector["connection"]["plugin_id"], "openlark-connector");
+
+    // 2. System filter matches resolved platform, leaving only truly unresolved accounts under ext_ws
+    let feishu_list = ok(&r, "GET", "/accounts?system=feishu", Value::Null).await;
+    let feishu_ids: Vec<&str> = feishu_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    for expected in [
+        feishu_native.as_str(),
+        openlark_acc.as_str(),
+        connector_acc.as_str(),
+        colleague_ext.as_str(),
+        space_ext.as_str(),
+    ] {
+        assert!(
+            feishu_ids.contains(&expected),
+            "missing {expected} in {feishu_ids:?}"
+        );
+    }
+    assert!(!feishu_ids.contains(&unresolved_ext.as_str()));
+
+    let ext_only = ok(&r, "GET", "/accounts?system=ext_ws", Value::Null).await;
+    let ext_ids: Vec<&str> = ext_only
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ext_ids, vec![unresolved_ext.as_str()]);
+
+    // 3. Holdings: accounts grouped under feishu and responsible connection detail hides raw handle/ext_ws
+    let h = ok(&r, "GET", "/people/me/holdings", Value::Null).await;
+    let groups = h["accounts"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{h}");
+    assert_eq!(groups[0]["system_id"], "feishu");
+    assert_eq!(groups[0]["system"], "飞书");
+    assert_eq!(groups[0]["accounts"].as_array().unwrap().len(), 3);
+    assert!(
+        groups[0]["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["opaque"] == true && a["label"] == "张明")
+    );
+
+    let conn_holding = h["responsible"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["object"]["object_id"] == "con_openlark")
+        .expect("connection holding");
+    assert_eq!(conn_holding["object"]["name"], "张明");
+    assert_eq!(conn_holding["object"]["detail"], "飞书");
+
+    // 4. Pending unconfirmed ext_ws user: resolved as 飞书 and marked nameless (no raw lark-1:id: label)
+    let pending = ok(&r, "GET", "/merges", Value::Null).await;
+    let unconfirmed = pending["unconfirmed"].as_array().unwrap();
+    let unknown = unconfirmed
+        .iter()
+        .find(|u| u["account"]["handle"] == "lark-1:id:999999")
+        .expect("unconfirmed ext_ws user");
+    assert_eq!(unknown["nameless"], true);
+    assert_eq!(unknown["label"], "未知飞书用户");
+    assert_eq!(unknown["account"]["system"], "feishu");
+    assert_eq!(unknown["account"]["system_name"], "飞书");
+    assert_eq!(unknown["account"]["opaque"], true);
+}
+
+#[tokio::test]
+async fn opaque_suffix_and_fallback_party_names_never_leak_and_platform_filter_is_scoped() {
+    let t = env();
+    let r = app(&t);
+    let me = ok(&r, "GET", "/me/contact", Value::Null).await;
+    let me_id = id(&me);
+    let confirmed = id(&ok(&r, "POST", "/contacts", json!({ "name": "王五" })).await);
+
+    let (
+        tail_party,
+        tail_acc,
+        slack_party,
+        slack_acc,
+        short_party,
+        short_acc,
+        sibling_ext_acc,
+        shared_realm_acc,
+        github_acc,
+    ) = t
+        .store()
+        .write(|w| {
+            steve_store::Systems(w).upsert_declared("ext_ws", "其他聊天工具", "ext_ws", 1)?;
+            let mut contacts = steve_store::Contacts::new(w);
+            let unconfirmed_party = |name: &str| {
+                let mut p = steve_modules::contacts::repo::NewParty::new("contact", name, ME);
+                p.contact_kind = Some("unconfirmed".into());
+                p
+            };
+            let tail_party = contacts.insert(WS, &unconfirmed_party("7308551234"))?.id;
+            let slack_party = contacts.insert(WS, &unconfirmed_party("U0123ABCD"))?.id;
+            let short_party = contacts.insert(WS, &unconfirmed_party("cli_b81"))?.id;
+
+            let mut accs = steve_store::Accounts(w);
+            // Active lark-1 connection (ok) so lark-1 resolves to feishu
+            let owner_lark = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: me_id.clone(),
+                    kind: "personal".into(),
+                    handle: "lark-1:id:100".into(),
+                    handle_display: "lark-1:id:100".into(),
+                    display_name: "主人".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: "你接入".into(),
+                },
+            )?;
+            // 1) ext_ws account whose display_name & party.name are the :value tail ("7308551234")
+            let tail_acc = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: tail_party.clone(),
+                    kind: "personal".into(),
+                    handle: "lark-1:id:7308551234".into(),
+                    handle_display: "lark-1:id:7308551234".into(),
+                    display_name: "7308551234".into(),
+                    verified: false,
+                    confidence: 1.0,
+                    source: "identify".into(),
+                    source_label: "群聊".into(),
+                },
+            )?;
+            // 2) Non-prefixed Slack opaque ID ("U0123ABCD") as party.name + sibling ext_ws account
+            let slack_acc = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "slack".into(),
+                    family: "slack_user".into(),
+                    party_id: slack_party.clone(),
+                    kind: "personal".into(),
+                    handle: "U0123ABCD".into(),
+                    handle_display: "U0123ABCD".into(),
+                    display_name: String::new(),
+                    verified: false,
+                    confidence: 1.0,
+                    source: "identify".into(),
+                    source_label: "Slack".into(),
+                },
+            )?;
+            let sibling_ext_acc = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: slack_party.clone(),
+                    kind: "personal".into(),
+                    handle: "lark-1:id:888999".into(),
+                    handle_display: "lark-1:id:888999".into(),
+                    display_name: String::new(),
+                    verified: false,
+                    confidence: 1.0,
+                    source: "identify".into(),
+                    source_label: "群聊".into(),
+                },
+            )?;
+            // 3) Short-suffix secondary handle ("cli_b81") stored in display_name & party.name
+            let short_acc = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "feishu".into(),
+                    family: "feishu_user".into(),
+                    party_id: short_party.clone(),
+                    kind: "personal".into(),
+                    handle: "on_57d81faa093cd4bd".into(),
+                    handle_display: "on_57d81faa093cd4bd".into(),
+                    display_name: "cli_b81".into(),
+                    verified: false,
+                    confidence: 1.0,
+                    source: "identify".into(),
+                    source_label: "飞书".into(),
+                },
+            )?;
+            accs.add_handle(WS, "feishu_app", "cli_b81", &short_acc.id, None)?;
+
+            // 4) Shared realm collision: revoked connection (earlier ID) vs active ok connection
+            let revoked_host = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: me_id.clone(),
+                    kind: "personal".into(),
+                    handle: "shared-realm:id:1".into(),
+                    handle_display: "shared-realm:id:1".into(),
+                    display_name: "旧连接".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let ok_host = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: me_id.clone(),
+                    kind: "personal".into(),
+                    handle: "shared-realm:id:2".into(),
+                    handle_display: "shared-realm:id:2".into(),
+                    display_name: "新连接".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "connect".into(),
+                    source_label: String::new(),
+                },
+            )?;
+            let shared_realm_acc = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "ext_ws".into(),
+                    family: "ext_ws".into(),
+                    party_id: confirmed.clone(),
+                    kind: "personal".into(),
+                    handle: "shared-realm:id:42".into(),
+                    handle_display: "shared-realm:id:42".into(),
+                    display_name: "王五".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "identify".into(),
+                    source_label: String::new(),
+                },
+            )?;
+
+            // 5) Unrelated non-opaque account for SQL system filter verification
+            let github_acc = accs.insert(
+                WS,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "github".into(),
+                    family: "github_user".into(),
+                    party_id: me_id.clone(),
+                    kind: "personal".into(),
+                    handle: "octocat".into(),
+                    handle_display: "octocat".into(),
+                    display_name: "GitHub 主号".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "me".into(),
+                    source_label: "你填的".into(),
+                },
+            )?;
+
+            let mut conns = steve_store::Connections(w);
+            conns.insert(&steve_store::ConnRow {
+                id: "con_lark".into(),
+                workspace_id: WS.into(),
+                account_id: owner_lark.id.clone(),
+                adapter: "ext_ws".into(),
+                auth: "credential".into(),
+                granted_scopes: vec![],
+                caps: vec!["msg.receive".into()],
+                credential_item: None,
+                status: "ok".into(),
+                health: Default::default(),
+                config: json!({ "platform": "feishu", "realm": "lark-1" }),
+                last_sync: Some(10),
+                created_by: ME.into(),
+                revision: 1,
+                created: 1,
+                updated: 1,
+            })?;
+            // Lexicographically earlier ID is revoked (slack), later ID is ok (feishu)
+            conns.insert(&steve_store::ConnRow {
+                id: "con_a_revoked".into(),
+                workspace_id: WS.into(),
+                account_id: revoked_host.id.clone(),
+                adapter: "ext_ws".into(),
+                auth: "credential".into(),
+                granted_scopes: vec![],
+                caps: vec![],
+                credential_item: None,
+                status: "revoked".into(),
+                health: Default::default(),
+                config: json!({ "platform": "slack", "realm": "shared-realm" }),
+                last_sync: None,
+                created_by: ME.into(),
+                revision: 1,
+                created: 1,
+                updated: 1,
+            })?;
+            conns.insert(&steve_store::ConnRow {
+                id: "con_z_active".into(),
+                workspace_id: WS.into(),
+                account_id: ok_host.id.clone(),
+                adapter: "ext_ws".into(),
+                auth: "credential".into(),
+                granted_scopes: vec![],
+                caps: vec!["msg.receive".into()],
+                credential_item: None,
+                status: "ok".into(),
+                health: Default::default(),
+                config: json!({ "platform": "feishu", "realm": "shared-realm" }),
+                last_sync: Some(20),
+                created_by: ME.into(),
+                revision: 1,
+                created: 2,
+                updated: 2,
+            })?;
+
+            // Merge proposal from short_party (whose party.name is secondary handle "cli_b81")
+            steve_store::MergeProposals(w).insert(&steve_store::NewMergeProposal {
+                id: "mp_short",
+                workspace: WS,
+                from: &short_party,
+                into: &confirmed,
+                account: &short_acc.id,
+                reason: "同群出现",
+                confidence: 0.7,
+            })?;
+
+            Ok::<_, ApiError>((
+                tail_party,
+                tail_acc.id,
+                slack_party,
+                slack_acc.id,
+                short_party,
+                short_acc.id,
+                sibling_ext_acc.id,
+                shared_realm_acc.id,
+                github_acc.id,
+            ))
+        })
+        .unwrap();
+
+    // GET /accounts: none of the raw tails / non-prefixed IDs / short secondary handles leak into label
+    let all = ok(&r, "GET", "/accounts", Value::Null).await;
+    let find_acc = |acc_id: &str| {
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == acc_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing account {acc_id}"))
+    };
+    assert_eq!(
+        find_acc(&tail_acc)["label"],
+        "",
+        "must not leak :value tail"
+    );
+    assert_eq!(
+        find_acc(&slack_acc)["label"],
+        "",
+        "must not leak raw Slack ID"
+    );
+    assert_eq!(
+        find_acc(&short_acc)["label"],
+        "",
+        "must not leak short secondary handle"
+    );
+    assert_eq!(
+        find_acc(&sibling_ext_acc)["label"],
+        "",
+        "must not leak sibling opaque party_name"
+    );
+    assert_eq!(
+        find_acc(&shared_realm_acc)["system"]["id"],
+        "feishu",
+        "non-revoked connection must beat revoked connection on realm collision"
+    );
+    assert_eq!(find_acc(&github_acc)["label"], "GitHub 主号");
+
+    // GET /accounts?system= filters strictly by resolved platform and excludes unrelated systems
+    let feishu_ids: Vec<String> = ok(&r, "GET", "/accounts?system=feishu", Value::Null)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(feishu_ids.contains(&tail_acc));
+    assert!(feishu_ids.contains(&short_acc));
+    assert!(feishu_ids.contains(&shared_realm_acc));
+    assert!(!feishu_ids.contains(&slack_acc));
+    assert!(!feishu_ids.contains(&github_acc));
+
+    let gh_ids: Vec<String> = ok(&r, "GET", "/accounts?system=github", Value::Null)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(gh_ids, vec![github_acc.clone()]);
+
+    // GET /people/:id/holdings: label stays empty for tail and short secondary handle accounts
+    for (party_id, acc_id) in [(&tail_party, &tail_acc), (&short_party, &short_acc)] {
+        let h = ok(
+            &r,
+            "GET",
+            &format!("/people/{party_id}/holdings"),
+            Value::Null,
+        )
+        .await;
+        let found = h["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["accounts"].as_array().unwrap())
+            .find(|a| a["id"] == acc_id.as_str())
+            .expect("account in holdings");
+        assert_eq!(found["opaque"], true);
+        assert_eq!(found["label"], "", "holdings label must not leak raw ID");
+    }
+
+    // GET /merges: unconfirmed AND proposals both suppress tail / raw / secondary handles
+    let merges = ok(&r, "GET", "/merges", Value::Null).await;
+    let unconfirmed = merges["unconfirmed"].as_array().unwrap();
+    for (party_id, forbidden) in [
+        (&tail_party, "7308551234"),
+        (&slack_party, "U0123ABCD"),
+        (&short_party, "cli_b81"),
+    ] {
+        let row = unconfirmed
+            .iter()
+            .find(|u| u["id"] == party_id.as_str())
+            .unwrap_or_else(|| panic!("missing unconfirmed {party_id}"));
+        assert_eq!(row["nameless"], true, "{row}");
+        assert_ne!(row["label"], forbidden, "{row}");
+    }
+    let proposal = merges["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "mp_short")
+        .expect("merge proposal");
+    assert_eq!(proposal["from_nameless"], true);
+    assert_eq!(proposal["from_label"], "未知飞书用户");
 }

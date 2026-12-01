@@ -9,7 +9,8 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { api } from "@/api"
 import { Checkbox } from "@/components/ui/checkbox"
 import { go, Group, Row, SectionLabel, Segmented, Empty } from "@/ui"
-import { looksLikeHandle, nameOf, people, type Contact, type MergeProposal, type PendingContact } from "@/api/people"
+import { nameOf, people, type Contact, type MergeProposal, type PendingContact } from "@/api/people"
+import { matchesRawHandle, proposalFromDisplay } from "@/people/identities"
 import { tm, toast } from "@/store"
 import { useHubQuery } from "@/data/use-hub-query"
 import { Loading, PEOPLE_EVENTS, act, joinList, orgLine } from "@/people/common"
@@ -88,8 +89,14 @@ export function PendingContacts() {
 }
 
 const BULK_FROM = 5
-const isNameless = (c: PendingContact) => c.nameless ?? looksLikeHandle(c.name)
-const labelOf = (c: PendingContact) => c.label ?? (isNameless(c) ? tr("people:pending.unknown") : c.name)
+const isNameless = (c: PendingContact) => c.nameless ?? matchesRawHandle(c.name, c.account ? [c.account.handle] : [])
+const labelOf = (c: PendingContact) => {
+  const handles = c.account ? [c.account.handle] : []
+  if (c.label && !matchesRawHandle(c.label, handles)) return c.label
+  return isNameless(c)
+    ? (c.account?.system_name ? tr("people:identity.unnamed", { system: c.account.system_name }) : tr("people:pending.unknown"))
+    : c.name
+}
 /** by the space they were most recently seen in; never-seen ones last */
 /* the group of people never seen in a space: a key no space name can be, labelled where it is drawn */
 const NEVER_SEEN = "\u0000never"
@@ -132,12 +139,14 @@ function ProposalCard({ m }: { m: MergeProposal }) {
   const [busy, setBusy] = useState(false)
   const run = async (p: Promise<unknown>, ok: string) => { setBusy(true); await act(p, ok); setBusy(false) }
   const merge = () => run(m.decision_id ? api.decide(m.decision_id, "merge") : people.merge(m.from.id, m.into.id), t("people:pending.mergedSplit", { name: m.into.name }))
+  const from = proposalFromDisplay(m)
+  const fromText = from.text || (m.account?.system_name ? t("people:identity.unnamed", { system: m.account.system_name }) : t("api:person.unknown"))
   return (
     /* who might be whom and why on the left, the answer on the right: one row on a desktop, stacked on a phone */
     <div className="flex flex-col gap-3 rounded-xl bg-card px-4 py-3 shadow-[var(--lift)] sm:flex-row sm:items-center" data-merge={m.id}>
       <div className="min-w-0 flex-1">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <span className="inline-flex min-w-0 items-center gap-2"><ActorAvatar actor={partyActor({ id: m.from.id, name: m.from.name, contactKind: m.from.kind, avatar: m.from.avatar, unconfirmed: m.from.kind === "unconfirmed" })} size={32} /><span className="truncate font-mono type-callout">{m.account?.handle ?? m.from.name}</span></span>
+        <span className="inline-flex min-w-0 items-center gap-2"><ActorAvatar actor={partyActor({ id: m.from.id, name: from.nameless ? "?" : fromText, contactKind: m.from.kind, avatar: m.from.avatar, unconfirmed: m.from.kind === "unconfirmed" })} size={32} /><span className={from.mono ? "truncate font-mono type-callout" : "truncate type-callout"}>{fromText}</span></span>
         <ChevronRightIcon className="size-4 text-tertiary" aria-label={t("people:pending.maybe")} />
         <a href={"#/contacts/" + m.into.id} className="inline-flex min-w-0 items-center gap-2 hover:underline"><ActorAvatar actor={partyActor({ id: m.into.id, name: m.into.name, contactKind: m.into.kind, avatar: m.into.avatar })} size={32} /><span className="type-body">{m.into.name}</span></a>
         {orgLine(m.into) && <span className="type-footnote text-muted-foreground">{orgLine(m.into)}</span>}

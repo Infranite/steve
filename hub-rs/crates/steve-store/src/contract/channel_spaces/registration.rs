@@ -1,6 +1,6 @@
 //! Creation of channel spaces and the identities that receive their messages.
 
-use sea_query::{Expr, ExprTrait, OnConflict, Order, Query};
+use sea_query::{Expr, ExprTrait, JoinType, OnConflict, Order, Query};
 use serde_json::json;
 
 use crate::contract::Q;
@@ -39,6 +39,32 @@ pub fn learned_platform(r: &mut impl Read, conn: &str) -> Result<Option<String>>
             .from("space_identities")
             .and_where(Expr::col("connection_id").eq(conn))
             .and_where(Expr::col("platform").is_not_null())
+            .limit(1),
+        |row| row.get(0),
+    )
+}
+
+/// The platform a non-native account (such as `ext_ws`) was observed on through space membership,
+/// used when the account has no active connection of its own.
+pub fn account_platform(r: &mut impl Read, ws: &str, account: &str) -> Result<Option<String>> {
+    r.one(
+        Query::select()
+            .column(("i", "platform"))
+            .from_as("space_members", "m")
+            .join_as(
+                JoinType::InnerJoin,
+                "space_identities",
+                "i",
+                Expr::col(("i", "space_id")).equals(("m", "space_id")),
+            )
+            .and_where(Expr::col(("m", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("m", "account_id")).eq(account))
+            .and_where(Expr::col(("i", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("i", "platform")).is_not_null())
+            .and_where(Expr::col(("i", "platform")).ne(""))
+            .order_by(("i", "joined"), Order::Desc)
+            .order_by(("i", "connection_id"), Order::Asc)
+            .order_by(("i", "space_id"), Order::Asc)
             .limit(1),
         |row| row.get(0),
     )

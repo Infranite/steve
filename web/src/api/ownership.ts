@@ -8,7 +8,7 @@ export type Steward = { person_id: string; person_name: string; person_avatar?: 
 export type ObjectStewards = { object: ObjectInfo; stewards: Steward[] }
 /** a write's answer: `undo` is a changeset for `POST /api/config/:id/undo` (null when nothing changed) */
 export type Changed = ObjectStewards & { ok: true; undo: string | null }
-export type AccountRef = { id: string; handle: string; name: string; kind: string; kind_label: string }
+export type AccountRef = { id: string; handle: string; opaque?: boolean; name: string; label?: string; kind: string; kind_label: string }
 export type Holding = { object: ObjectInfo; role: StewardRole; role_label: string; source: string; status: "confirmed" | "proposed"; decision_id: string | null; others: Steward[] }
 export type Holdings = { person_id: string; person_name: string; is_bot: boolean; accounts: { system_id: string; system: string; accounts: AccountRef[] }[]; responsible: Holding[]; stewards: Steward[] }
 

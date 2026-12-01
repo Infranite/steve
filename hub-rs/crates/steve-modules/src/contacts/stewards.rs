@@ -20,10 +20,11 @@ use serde_json::{Value, json};
 use steve_store::base::{Change, Viewer};
 use steve_store::{
     Accounts, BotRows, ChannelSources, Connections, Contacts, Decision, DecisionRows, DeviceRows,
-    Members, PersonaRows, Read, Stewards, Systems, W, account_rows::Account, now,
+    Members, PersonaRows, Read, Stewards, W, account_rows::Account, now,
 };
 
 use super::repo::{NewParty, Party};
+use crate::accounts::service::{PlatformResolver, resolve_readable_label};
 use crate::changes::{self, ChangeOp, OpCx, Origin, Plan, Prepared};
 use crate::decisions::{self, DecisionCx, DecisionHandler, DecisionOutcome};
 use crate::{ApiError, ApiResult, Caller, Modules};
@@ -199,43 +200,79 @@ impl ObjectInfo {
     }
 }
 
-/// A system's name as the pages show it (a built-in one in the request's language).
-fn system_name(c: &mut impl Read, ws: &str, system: &str) -> ApiResult<String> {
-    Ok(Systems(c)
-        .get(ws, system)?
-        .map(|row| crate::shown::system_name(system, row.builtin, &row.name))
-        .unwrap_or_else(|| system.to_string()))
-}
-
-fn account_info(c: &mut impl Read, ws: &str, row: Account) -> ApiResult<ObjectInfo> {
-    let name = if row.display_name.trim().is_empty() {
-        row.handle_display.clone()
+fn account_info_with(
+    c: &mut impl Read,
+    platforms: &PlatformResolver,
+    row: Account,
+) -> ApiResult<ObjectInfo> {
+    let sys = platforms.resolve_system(c, &row)?;
+    let opaque = crate::accounts::is_opaque_handle(&row.family, &row.handle_display);
+    let party_name = Contacts::new(c)
+        .party(&row.party_id)?
+        .map(|p| p.name)
+        .unwrap_or_default();
+    let extra = Accounts(c).handles_of(&row.id)?;
+    let label = resolve_readable_label(
+        c,
+        &row,
+        &party_name,
+        opaque,
+        extra.iter().map(|(h, _)| h.as_str()),
+    )?;
+    let name = if label.is_empty() {
+        sys.name.clone()
     } else {
-        row.display_name
+        label
     };
     let mut o = ObjectInfo::new("account", &row.id, name);
-    o.detail = format!(
-        "{} · {} · {}",
-        system_name(c, ws, &row.system_id)?,
-        account_kind_shown(&row.kind),
-        row.handle_display
-    );
+    o.detail = if opaque {
+        format!("{} · {}", sys.name, account_kind_shown(&row.kind))
+    } else {
+        format!(
+            "{} · {} · {}",
+            sys.name,
+            account_kind_shown(&row.kind),
+            row.handle_display
+        )
+    };
     o.kind = Some(row.kind);
     o.party_id = Some(row.party_id);
     Ok(o)
 }
 
-fn connection_info(c: &mut impl Read, row: steve_store::ConnRow) -> ApiResult<Option<ObjectInfo>> {
+fn connection_info_with(
+    c: &mut impl Read,
+    platforms: &PlatformResolver,
+    row: steve_store::ConnRow,
+) -> ApiResult<Option<ObjectInfo>> {
     let Some(account) = Accounts(c).get(&row.account_id)? else {
         return Ok(None);
     };
-    let name = if account.display_name.trim().is_empty() {
-        account.handle_display.clone()
+    let sys = platforms.resolve_system(c, &account)?;
+    let opaque = crate::accounts::is_opaque_handle(&account.family, &account.handle_display);
+    let party_name = Contacts::new(c)
+        .party(&account.party_id)?
+        .map(|p| p.name)
+        .unwrap_or_default();
+    let extra = Accounts(c).handles_of(&account.id)?;
+    let label = resolve_readable_label(
+        c,
+        &account,
+        &party_name,
+        opaque,
+        extra.iter().map(|(h, _)| h.as_str()),
+    )?;
+    let name = if label.is_empty() {
+        sys.name.clone()
     } else {
-        account.display_name
+        label
     };
     let mut o = ObjectInfo::new("connection", &row.id, name);
-    o.detail = format!("{} · {}", row.adapter, account.handle_display);
+    o.detail = if opaque {
+        sys.name
+    } else {
+        format!("{} · {}", sys.name, account.handle_display)
+    };
     o.kind = Some(row.adapter);
     o.party_id = Some(account.party_id);
     Ok(Some(o))
@@ -302,19 +339,25 @@ pub fn object_info(
     id: &str,
 ) -> ApiResult<Option<ObjectInfo>> {
     Ok(match kind {
-        "account" => Accounts(c)
-            .get(id)?
-            .filter(|a| a.workspace_id == ws && a.status != "deleted")
-            .map(|a| account_info(c, ws, a))
-            .transpose()?,
-        "connection" => {
-            let row = Connections(c)
+        "account" => {
+            let Some(a) = Accounts(c)
                 .get(id)?
-                .filter(|row| row.workspace_id == ws && row.status != "revoked");
-            match row {
-                Some(row) => connection_info(c, row)?,
-                None => None,
-            }
+                .filter(|a| a.workspace_id == ws && a.status != "deleted")
+            else {
+                return Ok(None);
+            };
+            let platforms = PlatformResolver::load(c, ws)?;
+            Some(account_info_with(c, &platforms, a)?)
+        }
+        "connection" => {
+            let Some(row) = Connections(c)
+                .get(id)?
+                .filter(|row| row.workspace_id == ws && row.status != "revoked")
+            else {
+                return Ok(None);
+            };
+            let platforms = PlatformResolver::load(c, ws)?;
+            connection_info_with(c, &platforms, row)?
         }
         "party" => Contacts::new(c)
             .party(id)?
@@ -325,6 +368,30 @@ pub fn object_info(
             .find(|o| o.object_id == id),
         _ => None,
     })
+}
+
+fn object_info_with(
+    c: &mut impl Read,
+    ws: &str,
+    platforms: &PlatformResolver,
+    kind: &str,
+    id: &str,
+) -> ApiResult<Option<ObjectInfo>> {
+    match kind {
+        "account" => Accounts(c)
+            .get(id)?
+            .filter(|a| a.workspace_id == ws && a.status != "deleted")
+            .map(|a| account_info_with(c, platforms, a))
+            .transpose(),
+        "connection" => match Connections(c)
+            .get(id)?
+            .filter(|row| row.workspace_id == ws && row.status != "revoked")
+        {
+            Some(row) => connection_info_with(c, platforms, row),
+            None => Ok(None),
+        },
+        _ => object_info(c, ws, kind, id),
+    }
 }
 
 pub(super) fn named_objects(c: &mut impl Read, ws: &str, kind: &str) -> ApiResult<Vec<ObjectInfo>> {
@@ -453,7 +520,9 @@ pub fn object_stewards(
 pub struct AccountRef {
     pub id: String,
     pub handle: String,
+    pub opaque: bool,
     pub name: String,
+    pub label: String,
     pub kind: String,
     pub kind_label: String,
 }
@@ -492,20 +561,48 @@ pub struct Holdings {
     pub stewards: Vec<StewardOut>,
 }
 
-/// A party's accounts, grouped by system in the order the systems first appear.
+/// A party's accounts, grouped by resolved platform system in deterministic order.
 pub fn accounts_of(c: &mut impl Read, ws: &str, party: &str) -> ApiResult<Vec<AccountGroup>> {
+    let platforms = PlatformResolver::load(c, ws)?;
+    accounts_of_with(c, ws, party, &platforms)
+}
+
+fn accounts_of_with(
+    c: &mut impl Read,
+    ws: &str,
+    party: &str,
+    platforms: &PlatformResolver,
+) -> ApiResult<Vec<AccountGroup>> {
+    let party_name = Contacts::new(c)
+        .party(party)?
+        .map(|p| p.name)
+        .unwrap_or_default();
     let mut rows = Accounts(c).of_party(ws, party)?;
     rows.retain(|row| row.status != "deleted");
-    rows.sort_by(|a, b| {
-        a.system_id
-            .cmp(&b.system_id)
+    let mut resolved = Vec::with_capacity(rows.len());
+    for row in rows {
+        let sys = platforms.resolve_system(c, &row)?;
+        resolved.push((sys, row));
+    }
+    resolved.sort_by(|(sa, a), (sb, b)| {
+        sa.id
+            .cmp(&sb.id)
             .then_with(|| a.created.cmp(&b.created))
+            .then_with(|| a.id.cmp(&b.id))
     });
     let mut out: Vec<AccountGroup> = Vec::new();
-    for row in rows {
+    for (sys, row) in resolved {
+        let opaque = crate::accounts::is_opaque_handle(&row.family, &row.handle_display);
+        let extra = Accounts(c).handles_of(&row.id)?;
+        let label = resolve_readable_label(
+            c,
+            &row,
+            &party_name,
+            opaque,
+            extra.iter().map(|(h, _)| h.as_str()),
+        )?;
         let Account {
             id,
-            system_id: system,
             handle_display: handle,
             display_name: name,
             kind,
@@ -514,15 +611,17 @@ pub fn accounts_of(c: &mut impl Read, ws: &str, party: &str) -> ApiResult<Vec<Ac
         let a = AccountRef {
             id,
             handle,
+            opaque,
             name,
+            label,
             kind_label: account_kind_shown(&kind),
             kind,
         };
-        match out.iter_mut().find(|g| g.system_id == system) {
+        match out.iter_mut().find(|g| g.system_id == sys.id) {
             Some(g) => g.accounts.push(a),
             None => out.push(AccountGroup {
-                system: system_name(c, ws, &system)?,
-                system_id: system,
+                system: sys.name,
+                system_id: sys.id,
                 accounts: vec![a],
             }),
         }
@@ -532,9 +631,11 @@ pub fn accounts_of(c: &mut impl Read, ws: &str, party: &str) -> ApiResult<Vec<Ac
 
 pub fn holdings_of(c: &mut impl Read, viewer: &Viewer, p: &Party) -> ApiResult<Holdings> {
     let ws = viewer.ws.as_str();
+    let platforms = PlatformResolver::load(c, ws)?;
     let mut responsible = Vec::new();
     for s in of_person(c, ws, &p.id)? {
-        let Some(object) = object_info(c, ws, &s.object_type, &s.object_id)? else {
+        let Some(object) = object_info_with(c, ws, &platforms, &s.object_type, &s.object_id)?
+        else {
             continue;
         };
         let others = of_object(c, ws, &s.object_type, &s.object_id)?
@@ -560,7 +661,7 @@ pub fn holdings_of(c: &mut impl Read, viewer: &Viewer, p: &Party) -> ApiResult<H
         person_id: p.id.clone(),
         person_name: p.name.clone(),
         is_bot: p.contact_kind.as_deref() == Some("bot"),
-        accounts: accounts_of(c, ws, &p.id)?,
+        accounts: accounts_of_with(c, ws, &p.id, &platforms)?,
         responsible,
         stewards,
     })
@@ -582,6 +683,7 @@ pub fn holdings(m: &Modules, who: &Caller, id: &str) -> ApiResult<Holdings> {
 /// connections, bot parties and service / shared-mailbox accounts.
 pub fn unowned_in(c: &mut impl Read, ws: &str) -> ApiResult<Vec<ObjectInfo>> {
     let owned = Stewards(c).confirmed_objects(ws)?;
+    let platforms = PlatformResolver::load(c, ws)?;
     let mut out = Vec::new();
     for kind in ["bot", "persona", "device"] {
         out.extend(named_objects(c, ws, kind)?);
@@ -591,14 +693,14 @@ pub fn unowned_in(c: &mut impl Read, ws: &str) -> ApiResult<Vec<ObjectInfo>> {
         .into_iter()
         .filter(|row| row.status != "revoked")
     {
-        out.extend(connection_info(c, connection)?);
+        out.extend(connection_info_with(c, &platforms, connection)?);
     }
     let mut parties = Contacts::new(c).active(&Viewer::bare(ws, "steve"), &["contact"], true)?;
     parties.retain(|p| p.contact_kind.as_deref() == Some("bot"));
     parties.sort_by(|a, b| a.name.cmp(&b.name));
     out.extend(parties.into_iter().map(party_info));
     for row in Accounts(c).service_identities(ws, &SERVICE_ACCOUNTS)? {
-        out.push(account_info(c, ws, row)?);
+        out.push(account_info_with(c, &platforms, row)?);
     }
     out.retain(|object| !owned.contains(&(object.object_type.clone(), object.object_id.clone())));
     Ok(out)

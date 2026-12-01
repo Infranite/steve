@@ -76,23 +76,122 @@ pub struct Enriched {
     pub party_id: String,
 }
 
-/// Is `name` what identification falls back to when it knows no name: empty, or a provider id
-/// (`ou_…`, `on_…`, `cli_…`, `oc_…`) rather than something a person would call themselves?
+/// Valid characters for an `ext_ws` realm segment (`[a-z0-9._-]`, 1–64 bytes).
+const MAX_REALM_LEN: usize = 64;
+
+/// Minimum length of the opaque suffix after a short provider prefix (`ou_`, `on_`, `cli_`, …).
+const MIN_OPAQUE_SUFFIX_LEN: usize = 6;
+
+/// Extracts `<realm>` from a qualified `ext_ws` handle (`<realm>:id:<value>` or
+/// `<realm>:stable:<value>`).
+pub fn ext_ws_realm(handle: &str) -> Option<&str> {
+    let (realm, rest) = handle.trim().split_once(':')?;
+    let (kind, value) = rest.split_once(':')?;
+    if matches!(kind, "id" | "stable")
+        && (1..=MAX_REALM_LEN).contains(&realm.len())
+        && !value.is_empty()
+        && !value.chars().any(char::is_whitespace)
+        && realm.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+    {
+        Some(realm)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `n` is a structured multi-segment platform identifier such as
+/// `union:<id>`, `tenant:<t>:uid:<id>`, or `app:<app>:open:<id>`.
+fn is_qualified_platform_id(n: &str) -> bool {
+    if n.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(rest) = n.strip_prefix("union:") {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = n.strip_prefix("tenant:") {
+        return rest
+            .split_once(":uid:")
+            .is_some_and(|(t, u)| !t.is_empty() && !u.is_empty());
+    }
+    if let Some(rest) = n.strip_prefix("app:") {
+        return rest
+            .split_once(":open:")
+            .is_some_and(|(a, o)| !a.is_empty() && !o.is_empty());
+    }
+    false
+}
+
+/// Is `name` what identification falls back to when it knows no name: empty, a provider id
+/// (`ou_…`, `on_…`, `cli_…`, `oc_…`), a qualified external handle (`<realm>:id:…`,
+/// `<realm>:stable:…`), or a canonical scoped id (`union:…`, `tenant:…:uid:…`, `app:…:open:…`)
+/// rather than something a person would call themselves?
 pub fn looks_like_handle(name: &str) -> bool {
     let n = name.trim();
     if n.is_empty() {
+        return true;
+    }
+    if ext_ws_realm(n).is_some() || is_qualified_platform_id(n) {
         return true;
     }
     let Some((prefix, rest)) = n.split_once('_') else {
         return false;
     };
     matches!(prefix, "ou" | "on" | "cli" | "oc" | "u" | "uid")
-        && rest.len() >= 6
+        && rest.len() >= MIN_OPAQUE_SUFFIX_LEN
         && rest.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Account handle families whose handles are opaque platform/machine identifiers rather than
+/// human-readable addresses or usernames.
+const OPAQUE_HANDLE_FAMILIES: [&str; 5] = [
+    "ext_ws",
+    "feishu_user",
+    "feishu_app",
+    "feishu_tenant",
+    "slack_user",
+];
+
+/// Account handle families whose handles are inherently human-readable (addresses, phone numbers,
+/// usernames, masked card numbers).
+const READABLE_HANDLE_FAMILIES: [&str; 4] = ["email", "phone", "github_user", "card"];
+
+/// Returns `true` when `handle` in `family` is an opaque platform/machine identifier that should
+/// be collapsed into details rather than displayed as the primary value on people pages.
+pub fn is_opaque_handle(family: &str, handle: &str) -> bool {
+    let trimmed = handle.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if READABLE_HANDLE_FAMILIES.contains(&family) {
+        return false;
+    }
+    if OPAQUE_HANDLE_FAMILIES.contains(&family) {
+        return true;
+    }
+    looks_like_handle(trimmed)
 }
 
 fn clip(s: &str, n: usize) -> String {
     s.trim().chars().take(n).collect()
+}
+
+/// Returns `true` when `name` is empty, matches a raw provider/ext_ws handle pattern, equals any
+/// handle in `handles` (case-insensitively), or equals the `:value` tail after the last `:` of a
+/// qualified handle such as `realm:id:value`.
+pub fn matches_raw_handle<'a>(name: &str, handles: impl IntoIterator<Item = &'a str>) -> bool {
+    if looks_like_handle(name) {
+        return true;
+    }
+    let name = name.trim();
+    handles.into_iter().any(|raw| {
+        let h = raw.trim();
+        !h.is_empty()
+            && (h.eq_ignore_ascii_case(name)
+                || h.rsplit_once(':')
+                    .is_some_and(|(_, v)| !v.is_empty() && v.eq_ignore_ascii_case(name)))
+    })
 }
 
 /// A name equal to one of the account's handles, or to a handle's value (what follows its last
@@ -101,12 +200,11 @@ fn is_raw(c: &mut impl Read, name: &str, account: &str) -> ApiResult<bool> {
     if looks_like_handle(name) {
         return Ok(true);
     }
-    let name = name.trim();
-    Ok(Accounts(c).handles_of(account)?.iter().any(|(h, _)| {
-        h.eq_ignore_ascii_case(name)
-            || h.rsplit_once(':')
-                .is_some_and(|(_, v)| v.eq_ignore_ascii_case(name))
-    }))
+    let handles = Accounts(c).handles_of(account)?;
+    Ok(matches_raw_handle(
+        name,
+        handles.iter().map(|(h, _)| h.as_str()),
+    ))
 }
 
 /// Revises a person with `"source": "sync"` in the change log.
@@ -615,7 +713,7 @@ fn new_external_tenant(
 
 #[cfg(test)]
 mod tests {
-    use super::looks_like_handle;
+    use super::{ext_ws_realm, is_opaque_handle, looks_like_handle};
 
     #[test]
     fn raw_handles() {
@@ -623,8 +721,38 @@ mod tests {
         assert!(looks_like_handle("ou_082e2586aa11"));
         assert!(looks_like_handle("on_57d81faa093cd4bd01372f0f4cb0c665"));
         assert!(looks_like_handle("cli_9a30915c503cd108"));
+        assert!(looks_like_handle("lark-1:id:7308551234"));
+        assert!(looks_like_handle("lark-conn-1:id:7308551234"));
+        assert!(looks_like_handle("acme:stable:u_7"));
+        assert!(looks_like_handle("union:on_57d81faa093cd4bd"));
+        assert!(looks_like_handle("tenant:1:uid:7308551234"));
+        assert!(looks_like_handle("app:cli_a5f8b3c2:open:ou_082e2586aa11"));
         assert!(!looks_like_handle("张伟"));
         assert!(!looks_like_handle("ou_bob")); // too short to be an id
         assert!(!looks_like_handle("Sarah Chen"));
+        assert!(!looks_like_handle("alice@example.test"));
+    }
+
+    #[test]
+    fn ext_ws_realm_parsing() {
+        assert_eq!(ext_ws_realm("lark-1:id:730855"), Some("lark-1"));
+        assert_eq!(ext_ws_realm("lark-conn-1:stable:abc"), Some("lark-conn-1"));
+        assert_eq!(ext_ws_realm("acme.prod:id:u_7"), Some("acme.prod"));
+        assert_eq!(ext_ws_realm("on_57d81faa093cd4bd"), None);
+        assert_eq!(ext_ws_realm("lark-1:other:730855"), None);
+        assert_eq!(ext_ws_realm("BAD:id:730855"), None);
+        assert_eq!(ext_ws_realm("lark-1:id:"), None);
+    }
+
+    #[test]
+    fn opaque_handle_by_family() {
+        assert!(is_opaque_handle("ext_ws", "lark-1:id:730855"));
+        assert!(is_opaque_handle("feishu_user", "on_57d81faa093cd4bd"));
+        assert!(is_opaque_handle("feishu_app", "cli_b81"));
+        assert!(is_opaque_handle("slack_user", "U0123ABCD"));
+        assert!(!is_opaque_handle("email", "alice@example.test"));
+        assert!(!is_opaque_handle("phone", "+8613800138000"));
+        assert!(!is_opaque_handle("github_user", "linyuan"));
+        assert!(!is_opaque_handle("card", "•••• 4821"));
     }
 }

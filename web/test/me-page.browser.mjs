@@ -26,7 +26,13 @@ await page.route('**/api/**', async route => {
   const body=route.request().postDataJSON();contact={...contact,attrs:[...contact.attrs,attr('scope1',body.key,body.value)]};data={ok:true}
  } else if(u.pathname==='/api/personas') data=[{id:'persona1',name:'Project helper'}]
  else if(u.pathname==='/api/spaces') data=[{id:'space1',name:'Project room',status:'active'}]
- else if(u.pathname==='/api/accounts') data=[{id:'mail1', system:{id:'mail',name:'Email'},handle:'morgan@example.test',source_label:'Connected',source:'manual'}, {id:'mail2',system:{id:'mail',name:'Email'},handle:'work@example.test',source_label:'Connected',source:'manual'}]
+ else if(u.pathname==='/api/accounts') data=[
+  {id:'mail1', system:{id:'mail',name:'Email'},handle:'morgan@example.test',handle_opaque:false,source_label:'Connected',source:'manual'},
+  {id:'mail2',system:{id:'mail',name:'Email'},handle:'work@example.test',handle_opaque:false,source_label:'Connected',source:'manual'},
+  {id:'fs_native',system:{id:'feishu',name:'飞书',kind:'comm'},kind:'personal',handle:'on_57d81faa093cd4bd01372f0f4cb0c665',handle_opaque:true,handles:[{handle:'on_57d81faa093cd4bd01372f0f4cb0c665',opaque:true,connection_id:null},{handle:'ou_082e2586aa11',opaque:true,connection_id:'con_bot'}],display_name:'',label:'Morgan',verified:true,source:'sync',source_label:'飞书通讯录',connection:null},
+  {id:'fs_openlark',system:{id:'feishu',name:'飞书',kind:'comm'},kind:'personal',handle:'lark-1:id:7308551234',handle_opaque:true,handles:[{handle:'lark-1:id:7308551234',opaque:true,connection_id:null}],display_name:'Morgan',label:'Morgan',verified:true,source:'connect',source_label:'你接入',connection:{id:'con_1',status:'ok',caps:['msg.receive','msg.send_as_user'],last_sync:100,adapter:'ext_ws',identity:'self',plugin_id:'openlark',tenant_name:'Acme'}},
+  {id:'fs_conn',system:{id:'feishu',name:'飞书',kind:'comm'},kind:'personal',handle:'lark-conn-1:id:7308551234',handle_opaque:true,handles:[{handle:'lark-conn-1:id:7308551234',opaque:true,connection_id:null}],display_name:'Morgan',label:'Morgan',verified:true,source:'connect',source_label:'你接入',connection:{id:'con_2',status:'ok',caps:['cal.read'],last_sync:100,adapter:'ext_ws',identity:'self',plugin_id:'openlark-connector',tenant_name:null}},
+ ]
  else if(u.pathname.includes('/holdings')) data={accounts:[],responsible:[]}
  return route.fulfill({contentType:'application/json',body:JSON.stringify(data)})
 })
@@ -38,6 +44,40 @@ try {
  assert.equal(await page.getByText('morgan@example.test',{exact:true}).count(),1,'matching account and fact share one address row')
  assert.equal(await page.locator('[data-attr="邮箱"] [data-platform-account="mail1"]').getAttribute('href'),'#/accounts/mail1')
  assert.match(await page.locator('[data-platform-account="mail2"]').innerText(),/work@example\.test/,'a different account address remains visible')
+ // P0-3: three Feishu accounts merge into one readable identity row without leaking raw IDs or 其他聊天工具
+ assert.equal(await page.locator('[data-platform-identity="feishu"]').count(),1,'three Feishu accounts merge into one row')
+ const feishuMain = await page.locator('[data-identity-main="feishu"]').innerText()
+ assert.match(feishuMain,/Morgan · Acme/)
+ assert.match(feishuMain,/以你的身份 · 运行中/)
+ assert.ok('Morgan · Acme'.length <= 30)
+ const profileBody = await page.locator('[data-me-facts]').innerText()
+ for (const forbidden of ['lark-1:id:', 'lark-conn-1:id:', 'on_57d81faa', 'ou_082e2586', '其他聊天工具']) {
+  assert.ok(!profileBody.includes(forbidden), `profile must not leak raw identifier ${forbidden}`)
+ }
+ // Opening the detail drawer reveals all merged raw handles in monospace with one-click copy
+ await page.evaluate(() => {
+  window.__copied = []
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.__copied.push(text) } } })
+ })
+ await page.locator('[data-identity-main="feishu"]').click()
+ await page.locator('[data-identity-sheet="feishu"]').waitFor()
+ for (const h of ['lark-1:id:7308551234', 'lark-conn-1:id:7308551234', 'on_57d81faa093cd4bd01372f0f4cb0c665', 'ou_082e2586aa11']) {
+  await page.locator(`[data-identity-handle-row="${h}"]`).waitFor()
+ }
+ await page.locator('[data-copy-handle="lark-1:id:7308551234"]').click()
+ await page.waitForFunction(() => window.__copied?.includes('lark-1:id:7308551234'))
+ await page.keyboard.press('Escape')
+ await page.locator('[data-identity-sheet="feishu"]').waitFor({ state: 'detached' })
+ // Assets tab shows "我的账号" with the merged Feishu row and no leaked raw IDs
+ await page.locator('[data-contact-tabs]').getByText('关联账号与资产').click()
+ await page.locator('[data-contact-tab="assets"] [data-linked-identity="feishu"]').waitFor()
+ assert.equal(await page.locator('[data-contact-tab="assets"] [data-linked-identity="feishu"]').count(),1)
+ const assetsText = await page.locator('[data-contact-tab="assets"]').innerText()
+ for (const forbidden of ['lark-1:id:', 'lark-conn-1:id:', 'on_57d81faa', 'ou_082e2586', '其他聊天工具']) {
+  assert.ok(!assetsText.includes(forbidden), `assets tab must not leak ${forbidden}`)
+ }
+ await page.locator('[data-contact-tabs]').getByText('概览与资料').click()
+ await page.locator('[data-me-facts]').waitFor()
  // Keep the original avatar contract covered while the profile layout changes.
  png=Buffer.from((await page.evaluate(()=>{const c=document.createElement('canvas');c.width=c.height=64;return c.toDataURL('image/png')})).split(',')[1],'base64')
  await page.locator('[data-avatar-input]').setInputFiles({name:'wrong.gif',mimeType:'image/gif',buffer:Buffer.from('GIF89a')})
