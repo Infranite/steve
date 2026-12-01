@@ -367,7 +367,8 @@ export default {
     actionUpgradeRunning: "正在升级到 {{to}}（{{phase}}）。",
     actionLocalDraining_other: "正在停止派新工作，等待当前 {{count}} 个回合结束后切换到 {{to}}。",
     actionLocalDrainingLong_other: "已等待 {{time}}，还有 {{count}} 个回合未结束，切换到 {{to}} 仍被阻塞（已停止派新工作）。",
-    actionLocalSwitching: "正在把本机 Node 切换到 {{to}}，被中断的会话会在重启后接着做。",
+    actionLocalSwitching: "正在把本机 Node 切换到 {{to}}，排队中的新工作会在重启后继续。",
+    actionLocalSwitchingForced: "正在强制把本机 Node 切换到 {{to}}。排队中的新工作会在重启后继续；被强制中断的运行中会话可能停留在结果未知状态，需在重启后查看并手动恢复。",
     actionUpgradeRequired: "这台 Node 需要升级：当前版本 {{from}} 低于 Hub {{to}}，协议不一致，升级后才能探测 harness 和接活。",
     actionUpgradeRequiredManual: "这台 Node 需要升级：当前版本 {{from}} 低于 Hub {{to}}，请在那台电脑运行 steve node update 后再恢复连接。",
     actionUpgradeRequiredLocal: "本机 Node 版本 {{from}} 低于 Hub {{to}}，空闲后会自动重启切到新版本。",
@@ -820,7 +821,8 @@ export default {
     nodeTo: "升级 Node 到 {{version}}",
     switchNow_one: "立即切换（中断 {{count}} 个会话）",
     switchNow_other: "立即切换（中断 {{count}} 个会话）",
-    switching: "正在切换。被中断的会话会在 Node 重启后接着做。",
+    localSwitching: "正在切换到新版本。排队中的新工作会在 Node 重启后继续。",
+    switching: "正在立即切换。排队中的新工作会在 Node 重启后继续；被强制中断的运行中会话可能停留在结果未知状态，需在重启后查看并手动恢复。",
   },
 
   add: {

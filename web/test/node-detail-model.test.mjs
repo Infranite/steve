@@ -374,8 +374,17 @@ test("nodeActionItems surfaces local Node draining with owner switchUpgradeNow a
     { hubVersion: "0.19.0", canSwitchLocal: true, now: NOW },
   )
   assert.deepEqual(
-    switchingItems.map((i) => [i.kind, i.tone, i.tab, i.command, i.switching]),
-    [["upgradeRunning", "info", "version", "openTab", true]],
+    switchingItems.map((i) => [i.kind, i.tone, i.tab, i.command, i.running, i.switching]),
+    [["upgradeRunning", "info", "version", "openTab", 2, true]],
+  )
+
+  const naturalSwitchingItems = nodeActionItems(
+    baseLocal({ running: 0, from_version: "0.18.0", to_version: "0.19.0", draining_since: NOW - 15_000, switching: true }),
+    { hubVersion: "0.19.0", canSwitchLocal: true, now: NOW },
+  )
+  assert.deepEqual(
+    naturalSwitchingItems.map((i) => [i.kind, i.tone, i.tab, i.command, i.running, i.switching]),
+    [["upgradeRunning", "info", "version", "openTab", 0, true]],
   )
 
   for (const canSwitchLocal of [false, undefined]) {

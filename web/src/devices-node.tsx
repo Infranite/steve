@@ -264,6 +264,9 @@ function ActionText({ v, item }: { v: NodeView; item: NodeActionItem }) {
       return <>{t("devices:nodeOverview.actionUpgradeFailed", { to: item.version ?? "?", from: item.from ?? "?" })}</>
     case "upgradeRunning":
       if (item.local) {
+        if (item.switching && (item.running ?? 0) > 0) {
+          return <>{t("devices:nodeOverview.actionLocalSwitchingForced", { to: item.version ?? "?" })}</>
+        }
         if (item.switching || (item.running ?? 0) <= 0) {
           return <>{t("devices:nodeOverview.actionLocalSwitching", { to: item.version ?? "?" })}</>
         }

@@ -379,7 +379,8 @@ export default {
     actionLocalDraining_other: "Paused new dispatches while waiting for {{count}} active turns to finish before switching to {{to}}.",
     actionLocalDrainingLong_one: "Waiting {{time}} with {{count}} turn still running; switch to {{to}} is paused until it finishes (no new turns are dispatched).",
     actionLocalDrainingLong_other: "Waiting {{time}} with {{count}} turns still running; switch to {{to}} is paused until they finish (no new turns are dispatched).",
-    actionLocalSwitching: "Switching the local Node to {{to}} now; stopped sessions continue after restart.",
+    actionLocalSwitching: "Switching the local Node to {{to}} now; queued new work resumes after restart.",
+    actionLocalSwitchingForced: "Switching the local Node to {{to}} now. Queued new work resumes after restart; forcibly stopped running sessions may remain outcome unknown and need to be checked or recovered manually.",
     actionUpgradeRequired: "This Node needs an upgrade: version {{from}} is older than Hub {{to}} (protocol mismatch); upgrade it before probing harnesses or taking work.",
     actionUpgradeRequiredManual: "This Node needs an upgrade: version {{from}} is older than Hub {{to}}; run steve node update on that computer.",
     actionUpgradeRequiredLocal: "The local Node runs {{from}} while the Hub runs {{to}}; it restarts automatically once idle.",
@@ -846,7 +847,8 @@ export default {
     nodeTo: "Upgrade Node to {{version}}",
     switchNow_one: "Switch now (stops {{count}} session)",
     switchNow_other: "Switch now (stops {{count}} sessions)",
-    switching: "Switching now. The stopped sessions continue after the Node restarts.",
+    localSwitching: "Switching to the new version now. Queued new work resumes after the Node restarts.",
+    switching: "Switching now. Queued new work resumes after the Node restarts; forcibly stopped running sessions may remain outcome unknown and need to be checked or recovered manually.",
   },
 
   add: {

@@ -76,12 +76,14 @@ export function NodeVersion({ v, editable, actions }: { v: NodeView; editable: b
             <span className="flex flex-col gap-1">
               <span>
                 {u.switching
-                  ? t("devices:upgrade.switching")
+                  ? u.running > 0
+                    ? t("devices:upgrade.switching")
+                    : t("devices:upgrade.localSwitching")
                   : longWait && elapsed
                     ? t("devices:upgrade.localDrainLongNote", { count: u.running, time: elapsed })
                     : u.running > 0
                       ? t("devices:upgrade.localDrainNote", { count: u.running })
-                      : t("devices:upgrade.step.switching")}
+                      : t("devices:upgrade.localSwitching")}
               </span>
               {elapsed && !longWait && !u.switching && (
                 <span className="type-footnote text-muted-foreground">

@@ -17,6 +17,10 @@ const HUB = "0.2.112"
 const FP = "9e3f5a07c21b84d60f9a77e3b10c4d52"
 const NOW = Date.now()
 const MIN = 60_000
+// Seed offline duration at exactly 1m so Math.round(d / MIN) formats as 1m before shifting.
+const INITIAL_OFFLINE_MS = 60_000
+// Advance the fake page clock by 5m to verify non-draining timestamps move from 1m to 6m.
+const CLOCK_SHIFT_MS = 5 * MIN
 
 let localUpdating = {
   running: 2,
@@ -26,7 +30,7 @@ let localUpdating = {
   switching: false,
 }
 
-let offlineSince = NOW - 65_000
+let offlineSince = NOW - INITIAL_OFFLINE_MS
 let pollRev = 0
 
 function makeNodes() {
@@ -61,7 +65,7 @@ function makeNodes() {
       running: 0,
       waiting: 0,
       last_seen: offlineSince,
-      offline: { reason: "unreachable", since: offlineSince, duration_ms: 65_000 },
+      offline: { reason: "unreachable", since: offlineSince, duration_ms: INITIAL_OFFLINE_MS },
       link: { route: "lan", via: "direct", tls: false, since: 0, latency_ms: null, latency_at: null },
       host: { hostname: "imac.local", os: "macos", os_version: "15.6", arch: "x86_64", cpus: 8, mem_total: 16 * 2 ** 30 },
       upgrade: { build: { version: HUB, commit: "def", target: "x86_64-apple-darwin" }, policy: "notify", own_policy: null, can: false, reason: "current", latest: null },
@@ -117,15 +121,34 @@ try {
   await switchBtn.getByText("立即切换（中断 2 个会话）", { exact: true }).waitFor()
   await shot(ownerPage, "local-version-owner-draining.png")
 
-  // Clicking "立即切换" calls POST /api/nodes/local/upgrade/switch (never /upgrade) and transitions UI to switching
+  // Clicking "立即切换" calls POST /api/nodes/local/upgrade/switch (never /upgrade) and transitions UI to forced switching copy
   await switchBtn.click()
   await ownerPage.waitForFunction(() => document.querySelector("[data-node-upgrade-switch]") === null)
   assert.deepEqual(writes, ["POST /api/nodes/local/upgrade/switch"])
-  await ownerPage.locator('[data-node-upgrade="builtInUpdating"]').getByText("正在切换。被中断的会话会在 Node 重启后接着做。", { exact: true }).waitFor()
+  await ownerPage.locator('[data-node-upgrade="builtInUpdating"]').getByText("正在立即切换。排队中的新工作会在 Node 重启后继续；被强制中断的运行中会话可能停留在结果未知状态，需在重启后查看并手动恢复。", { exact: true }).waitFor()
   await shot(ownerPage, "local-version-owner-switching.png")
 
+  // Forced switching on NodeDetail Overview shows truthful recovery semantics
+  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/local")
+  await ownerPage.locator('[data-node-action="upgradeRunning"]').getByText(`正在强制把本机 Node 切换到 ${HUB}。排队中的新工作会在重启后继续；被强制中断的运行中会话可能停留在结果未知状态，需在重启后查看并手动恢复。`, { exact: true }).waitFor()
+  await shot(ownerPage, "local-overview-forced-switching.png")
+
+  // Natural drained switching (running == 0) never claims sessions were forcibly interrupted
+  localUpdating = { ...localUpdating, running: 0, switching: true }
+  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/local/version")
+  await ownerPage.locator('[data-node-upgrade="builtInUpdating"]').getByText("正在切换到新版本。排队中的新工作会在 Node 重启后继续。", { exact: true }).waitFor()
+  assert.equal(await ownerPage.locator('[data-node-upgrade-switch]').count(), 0)
+  const naturalVersionText = await ownerPage.locator('[data-node-upgrade="builtInUpdating"]').innerText()
+  assert.ok(!naturalVersionText.includes("被强制中断") && !naturalVersionText.includes("结果未知"), `natural drained switching must not show interruption copy: ${naturalVersionText}`)
+  await shot(ownerPage, "local-version-natural-switching.png")
+
+  await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/local")
+  await ownerPage.locator('[data-node-action="upgradeRunning"]').getByText(`正在把本机 Node 切换到 ${HUB}，排队中的新工作会在重启后继续。`, { exact: true }).waitFor()
+  const naturalOverviewText = await ownerPage.locator('[data-node-action="upgradeRunning"]').innerText()
+  assert.ok(!naturalOverviewText.includes("被强制中断") && !naturalOverviewText.includes("结果未知"), `natural drained overview must not show interruption copy: ${naturalOverviewText}`)
+
   // 2. Owner also sees switch action on Overview and NodeDetail Overview while draining
-  localUpdating = { ...localUpdating, switching: false }
+  localUpdating = { ...localUpdating, running: 2, switching: false }
   await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/nodes/local")
   await ownerPage.locator('[data-node-action="upgradeRunning"] [data-node-action-run="switchUpgradeNow"]').waitFor()
   await ownerPage.goto(base + "/test/fixtures/devices.html?strict#/devices/overview")
@@ -154,13 +177,14 @@ try {
 
   // 4. Non-draining useNow(false) must NOT freeze timestamps at mount on OverviewTab
   localUpdating = null
+  const clockBase = Date.now()
+  offlineSince = clockBase - INITIAL_OFFLINE_MS
   const clockPage = await browser.newPage({ locale: "zh-CN", viewport: { width: 1360, height: 960 } })
   clockPage.setDefaultTimeout(12_000)
-  await clockPage.addInitScript(() => {
-    const origNow = Date.now.bind(Date)
+  await clockPage.addInitScript((baseMs) => {
     window.__nowShiftMs = 0
-    Date.now = () => origNow() + window.__nowShiftMs
-  })
+    Date.now = () => baseMs + window.__nowShiftMs
+  }, clockBase)
   await wireRoutes(clockPage)
 
   await clockPage.goto(base + "/test/fixtures/devices.html?strict#/devices/overview")
@@ -169,7 +193,7 @@ try {
   const initialOfflineText = await offlineRow.innerText()
   assert.match(initialOfflineText, /1 分钟/, `expected initial ~1m offline duration, got: ${initialOfflineText}`)
 
-  await clockPage.evaluate((delta) => { window.__nowShiftMs += delta }, 5 * MIN)
+  await clockPage.evaluate((delta) => { window.__nowShiftMs += delta }, CLOCK_SHIFT_MS)
   pollRev += 1
   await clockPage.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
   await clockPage.waitForFunction(() => {
