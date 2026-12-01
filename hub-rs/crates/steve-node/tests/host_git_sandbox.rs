@@ -854,3 +854,233 @@ async fn b2_b4_b5_and_gate8_sf1_remote_project_ops_boundary_control_plane_and_li
 
     node.shutdown().await;
 }
+
+/// PR 3: `LocalNode::check_repo_access` enforces `DirBoundary`, read-only sandboxed `.git`
+/// verification (refusing symlinked `.git` and preventing RCE from poisoned `.git/config`),
+/// anti-existence-oracle outside configured roots, and `exec: false` refusal on `RemoteGit`.
+#[tokio::test]
+async fn repo_access_check_enforces_roots_git_sandbox_and_remote_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let steve_home = base.join("steve");
+    let node_home = base.join("node");
+    let user_home = base.join("user");
+    let rw_root = base.join("rw");
+    let ro_root = base.join("ro");
+    let outside = base.join("outside");
+    for d in [
+        &steve_home,
+        &node_home,
+        &user_home,
+        &rw_root,
+        &ro_root,
+        &outside,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let git_repo = rw_root.join("repo-ok");
+    init_repo(&git_repo);
+    let plain_dir = rw_root.join("plain-dir");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    let ro_repo = ro_root.join("ro-repo");
+    init_repo(&ro_repo);
+
+    // Poisoned `.git/config` inside rw_root must still verify safely without executing commands.
+    let poisoned_repo = rw_root.join("poisoned");
+    init_repo(&poisoned_repo);
+    let marker = base.join("repo-access-rce-marker");
+    std::fs::write(
+        poisoned_repo.join(".git/config"),
+        format!(
+            "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = /bin/sh -c 'echo PWN > {}'\n\thooksPath = /tmp\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+
+    // Symlinked `.git` inside rw_root must be rejected with OutsideRoots.
+    let symlink_repo = rw_root.join("symlink-git");
+    std::fs::create_dir_all(&symlink_repo).unwrap();
+    symlink(git_repo.join(".git"), symlink_repo.join(".git")).unwrap();
+
+    let cfg = make_node_config(
+        steve_home,
+        node_home.clone(),
+        user_home,
+        vec![
+            Root {
+                id: RootId::new("rw").unwrap(),
+                display: "RW".into(),
+                path: rw_root.clone(),
+                access: RootAccess::ReadWrite,
+            },
+            Root {
+                id: RootId::new("ro").unwrap(),
+                display: "RO".into(),
+                path: ro_root.clone(),
+                access: RootAccess::ReadOnly,
+            },
+        ],
+        PolicyCeiling {
+            exec: false,
+            ..PolicyCeiling::unlimited()
+        },
+    );
+    let node = LocalNode::open(cfg).expect("open remote node");
+    let caps = node.probe(false).await.unwrap();
+    assert!(
+        caps.supports_repo_access_check(),
+        "LocalNode must advertise FEATURE_REPO_ACCESS_CHECK"
+    );
+
+    // 1) Verified Git repo inside RW root works even when exec=false.
+    let ok_git = node
+        .check_repo_access(CheckRepoAccessRequest {
+            target: RepoAccessTarget::Directory {
+                path: git_repo.display().to_string(),
+                require_git: true,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_git.outcome, RepoAccessOutcome::Verified);
+    assert!(ok_git.is_git);
+    assert_eq!(
+        ok_git.resolved_path.as_deref(),
+        Some(git_repo.to_str().unwrap())
+    );
+
+    // 2) Plain directory: verified when require_git=false, RepoNotFound when require_git=true.
+    let ok_plain = node
+        .check_repo_access(CheckRepoAccessRequest {
+            target: RepoAccessTarget::Directory {
+                path: plain_dir.display().to_string(),
+                require_git: false,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_plain.outcome, RepoAccessOutcome::Verified);
+    assert!(!ok_plain.is_git);
+
+    let need_git = node
+        .check_repo_access(CheckRepoAccessRequest {
+            target: RepoAccessTarget::Directory {
+                path: plain_dir.display().to_string(),
+                require_git: true,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(need_git.outcome, RepoAccessOutcome::Denied);
+    assert_eq!(need_git.reason, Some(RepoAccessFailureCode::RepoNotFound));
+
+    // 3) Poisoned `.git/config` does not trigger RCE; symlinked `.git` is refused.
+    let poisoned = node
+        .check_repo_access(CheckRepoAccessRequest {
+            target: RepoAccessTarget::Directory {
+                path: poisoned_repo.display().to_string(),
+                require_git: true,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(poisoned.outcome, RepoAccessOutcome::Verified);
+    assert!(!marker.exists(), "poisoned .git/config must never execute");
+
+    let sym = node
+        .check_repo_access(CheckRepoAccessRequest {
+            target: RepoAccessTarget::Directory {
+                path: symlink_repo.display().to_string(),
+                require_git: true,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(sym.outcome, RepoAccessOutcome::Denied);
+    assert_eq!(sym.reason, Some(RepoAccessFailureCode::OutsideRoots));
+
+    // 4) Missing inside RW root -> DirMissing; missing or existing outside roots / RO root / node home -> OutsideRoots.
+    let missing_in_root = node
+        .check_repo_access(CheckRepoAccessRequest {
+            target: RepoAccessTarget::Directory {
+                path: rw_root.join("missing-proj").display().to_string(),
+                require_git: false,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(missing_in_root.outcome, RepoAccessOutcome::Denied);
+    assert_eq!(
+        missing_in_root.reason,
+        Some(RepoAccessFailureCode::DirMissing)
+    );
+
+    for forbidden in [
+        outside.join("nonexistent"),
+        outside.clone(),
+        ro_repo.clone(),
+        node_home.clone(),
+    ] {
+        let resp = node
+            .check_repo_access(CheckRepoAccessRequest {
+                target: RepoAccessTarget::Directory {
+                    path: forbidden.display().to_string(),
+                    require_git: false,
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.outcome,
+            RepoAccessOutcome::Denied,
+            "expected Denied for {}",
+            forbidden.display()
+        );
+        assert_eq!(
+            resp.reason,
+            Some(RepoAccessFailureCode::OutsideRoots),
+            "expected OutsideRoots for {}",
+            forbidden.display()
+        );
+    }
+
+    // 5) RemoteGit when exec=false returns NodeExecDisabled deterministically.
+    let remote_disabled = node
+        .check_repo_access(CheckRepoAccessRequest {
+            target: RepoAccessTarget::RemoteGit {
+                remote_url: "https://github.com/org/repo.git".into(),
+                branch: Some("main".into()),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(remote_disabled.outcome, RepoAccessOutcome::Denied);
+    assert_eq!(
+        remote_disabled.reason,
+        Some(RepoAccessFailureCode::NodeExecDisabled)
+    );
+
+    // 6) Enabling exec validates URL and branch before spawning git.
+    node.set_ceiling(PolicyCeiling::unlimited());
+    for (url, branch) in [
+        ("file:///tmp/evil.git", None),
+        ("ext::sh -c id", None),
+        ("https://github.com/org/repo.git", Some("-bad-branch")),
+    ] {
+        let bad = node
+            .check_repo_access(CheckRepoAccessRequest {
+                target: RepoAccessTarget::RemoteGit {
+                    remote_url: url.into(),
+                    branch: branch.map(str::to_owned),
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(bad.outcome, RepoAccessOutcome::Denied);
+        assert_eq!(bad.reason, Some(RepoAccessFailureCode::InvalidTarget));
+    }
+
+    node.shutdown().await;
+}

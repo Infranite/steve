@@ -62,6 +62,8 @@ export default {
     workflowBudgetExhausted: "工作流周期预算已耗尽（{{scope}}：{{used}}/{{limit}}），请选择增额、中止或单会话接管。",
     workflowReviewBlocked: "工作流未通过独立终审校验（{{reason}}），请安排独立复核或由你决定是否接管。",
     workflowSingleSessionOverride: "确认跳过工作流并切换为单会话直接交付？",
+    projectNodeAccessAlert: "节点 {{node}} 对项目 {{project}} 的仓库访问已失效（{{reason}}），请在修复权限后复核或解除绑定。",
+    projectNodeBindingProposal: "是否将项目 {{project}} 绑定到节点 {{node}}？确认后会实时核实仓库访问权限再生效。",
   },
   feed: {
     viewItem: "查看事项",

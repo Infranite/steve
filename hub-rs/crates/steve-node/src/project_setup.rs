@@ -232,7 +232,7 @@ impl DirBoundary {
         }
     }
 
-    fn nearest_existing_canonical(path: &Path) -> Option<PathBuf> {
+    pub(crate) fn nearest_existing_canonical(path: &Path) -> Option<PathBuf> {
         let mut cur = path;
         loop {
             if let Ok(canon) = cur.canonicalize() {

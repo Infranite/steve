@@ -22,7 +22,7 @@ mod node_harnesses;
 pub(crate) mod node_tags;
 pub(crate) mod outputs;
 mod project_setup;
-mod projects;
+pub(crate) mod projects;
 mod sessions;
 pub mod slim;
 pub mod stats;

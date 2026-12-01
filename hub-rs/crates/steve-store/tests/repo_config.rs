@@ -1359,3 +1359,197 @@ fn git_projects_includes_hub_and_remote_devices_and_excludes_archived_or_dir() {
     );
     assert_eq!(patched.default_branch, None);
 }
+
+#[test]
+fn project_node_binding_due_checks_and_decision_tiers() {
+    let t = fresh();
+    let s = &t.store;
+
+    let active_proj = s
+        .projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "LiveProj".into(),
+                description: String::new(),
+                device_id: "hub".into(),
+                path: "/tmp/live-proj".into(),
+                kind: "git".into(),
+                worktree: true,
+                default_bot: None,
+                release: None,
+                default_branch: Some("main".into()),
+                remote_url: Some("https://github.com/example/live.git".into()),
+            },
+        )
+        .unwrap();
+    let archived_proj = s
+        .projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "OldProj".into(),
+                description: String::new(),
+                device_id: "hub".into(),
+                path: "/tmp/old-proj".into(),
+                kind: "git".into(),
+                worktree: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    s.projects()
+        .patch(
+            &archived_proj.id,
+            &ProjectPatch {
+                archived: Some(true),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+
+    s.write::<_, steve_store::StoreError>(|w| {
+        // Set local binding next_check_at = 2000 (future relative to 1000)
+        steve_store::projects::update_binding_access(
+            w,
+            &steve_store::projects::UpdateProjectNodeBindingAccess {
+                workspace_id: WS,
+                project_id: &active_proj.id,
+                node_id: "local",
+                status: steve_types::ProjectNodeBindingStatus::Active,
+                path: None,
+                access_status: steve_types::ProjectNodeAccessStatus::Verified,
+                access_reason: None,
+                access_detail: None,
+                verified_at: Some(100),
+                next_check_at: Some(2_000),
+                decision_id: None,
+            },
+        )?;
+        // Add an invalid binding due at 500
+        steve_store::projects::upsert_binding(
+            w,
+            &steve_store::projects::UpsertProjectNodeBinding {
+                project_id: &active_proj.id,
+                workspace_id: WS,
+                node_id: "nod_due",
+                status: steve_types::ProjectNodeBindingStatus::Invalid,
+                mode: steve_types::ProjectNodeBindingMode::RemoteGit,
+                path: None,
+                access_status: steve_types::ProjectNodeAccessStatus::Denied,
+                access_reason: Some(steve_types::ProjectNodeAccessReason::AuthFailed),
+                access_detail: Some("auth failed"),
+                verified_at: None,
+                next_check_at: Some(500),
+                proposed_by: None,
+                proposed_reason: None,
+                decision_id: Some("dec_alert_1"),
+            },
+        )?;
+        // Proposed binding must never be scheduled for periodic due checks.
+        steve_store::projects::upsert_binding(
+            w,
+            &steve_store::projects::UpsertProjectNodeBinding {
+                project_id: &active_proj.id,
+                workspace_id: WS,
+                node_id: "nod_prop",
+                status: steve_types::ProjectNodeBindingStatus::Proposed,
+                mode: steve_types::ProjectNodeBindingMode::RemoteGit,
+                path: None,
+                access_status: steve_types::ProjectNodeAccessStatus::Unknown,
+                access_reason: None,
+                access_detail: None,
+                verified_at: None,
+                next_check_at: Some(10),
+                proposed_by: Some("bot:steve"),
+                proposed_reason: Some("offload"),
+                decision_id: Some("dec_prop_1"),
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let (earliest, due_at_1000, by_dec, brief) = s
+        .read::<_, steve_store::StoreError>(|r| {
+            Ok((
+                steve_store::projects::next_due_check_at(r)?,
+                steve_store::projects::due_bindings_for_check(r, 1_000, 10)?,
+                steve_store::projects::binding_by_decision(r, WS, "dec_alert_1")?,
+                steve_store::projects::project(r, WS, &active_proj.id)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(earliest, Some(500));
+    assert_eq!(due_at_1000.len(), 1);
+    assert_eq!(due_at_1000[0].binding.node_id.as_str(), "nod_due");
+    assert_eq!(due_at_1000[0].default_branch.as_deref(), Some("main"));
+    assert_eq!(
+        due_at_1000[0].remote_url.as_deref(),
+        Some("https://github.com/example/live.git")
+    );
+    assert_eq!(by_dec.unwrap().node_id.as_str(), "nod_due");
+    assert_eq!(brief.unwrap().default_branch.as_deref(), Some("main"));
+
+    // Alert and proposal decision cards both surface in DecisionTier::Decide (never Folded).
+    let (alert_id, proposal_id) = s
+        .write::<_, steve_store::StoreError>(|w| {
+            let (a, _) = steve_store::DecisionRows(w).open_in(&steve_store::NewDecision {
+                workspace_id: WS.into(),
+                kind: "fail".into(),
+                subject_type: steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT.into(),
+                subject_id: format!("{}:nod_due", active_proj.id),
+                question: String::new(),
+                question_template: Some(steve_types::DecisionPrompt::ProjectNodeAccessAlert {
+                    project_id: active_proj.id.clone().into(),
+                    project_name: "LiveProj".into(),
+                    node_id: "nod_due".into(),
+                    node_name: "DueNode".into(),
+                    mode: steve_types::ProjectNodeBindingMode::RemoteGit,
+                    reason: steve_types::ProjectNodeAccessReason::AuthFailed,
+                    detail: None,
+                }),
+                options: Some(vec!["recheck".into(), "unbind".into()]),
+                requested_by: "steve".into(),
+                ..Default::default()
+            })?;
+            let (p, _) = steve_store::DecisionRows(w).open_in(&steve_store::NewDecision {
+                workspace_id: WS.into(),
+                kind: "propose".into(),
+                subject_type: steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT.into(),
+                subject_id: format!("{}:nod_prop", active_proj.id),
+                question: String::new(),
+                question_template: Some(steve_types::DecisionPrompt::ProjectNodeBindingProposal {
+                    project_id: active_proj.id.clone().into(),
+                    project_name: "LiveProj".into(),
+                    node_id: "nod_prop".into(),
+                    node_name: "PropNode".into(),
+                    mode: steve_types::ProjectNodeBindingMode::RemoteGit,
+                    path: None,
+                    proposed_by: Some("bot:steve".into()),
+                    reason: Some("offload".into()),
+                    last_error: None,
+                }),
+                options: Some(vec!["confirm".into(), "reject".into()]),
+                requested_by: "bot:steve".into(),
+                ..Default::default()
+            })?;
+            Ok((a.id, p.id))
+        })
+        .unwrap();
+
+    let views = s
+        .read(|r| {
+            use steve_store::views::Views;
+            r.decision_views().open()
+        })
+        .unwrap();
+    for id in [alert_id, proposal_id] {
+        let v = views
+            .iter()
+            .find(|d| d.id.as_str() == id)
+            .expect("decision in open views");
+        assert_eq!(v.tier, steve_types::DecisionTier::Decide);
+    }
+}

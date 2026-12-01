@@ -6,9 +6,13 @@ import type { CiFailureCategory } from "./CiFailureCategory";
 import type { CiFailureTarget } from "./CiFailureTarget";
 import type { CiSuggestedAction } from "./CiSuggestedAction";
 import type { NoExecutorItem } from "./NoExecutorItem";
+import type { NodeId } from "./NodeId";
 import type { OutboundDisclosureWarning } from "./OutboundDisclosureWarning";
 import type { PlacementBlocker } from "./PlacementBlocker";
 import type { PlacementRejection } from "./PlacementRejection";
+import type { ProjectId } from "./ProjectId";
+import type { ProjectNodeAccessReason } from "./ProjectNodeAccessReason";
+import type { ProjectNodeBindingMode } from "./ProjectNodeBindingMode";
 import type { ProposalTeam } from "./ProposalTeam";
 import type { StallBlocker } from "./StallBlocker";
 import type { WaitKind } from "./WaitKind";
@@ -17,4 +21,4 @@ import type { WfBudgetScope } from "./WfBudgetScope";
 /**
  * Machine-authored prompts carry their arguments separately from the UI text.
  */
-export type DecisionPrompt = { "code": "turn_repeated_failure" } | { "code": "turn_no_progress", minutes?: number, blocker?: StallBlocker, } | { "code": "merge_pull_request", number: number, repo: string, } | { "code": "ci_failure_proposal", repo: string, target: CiFailureTarget, head_sha?: string, url?: string, failed: Array<CiFailedCheck>, category: CiFailureCategory, suggested_action: CiSuggestedAction, configured_goal?: string, } | { "code": "open_github_issue", repo: string, title: string, public_repo: boolean, labels?: Array<string>, pat_login?: string, disclosure_warning?: OutboundDisclosureWarning, } | { "code": "no_executor", items: Array<NoExecutorItem>, rejected: Array<PlacementBlocker>, reason: PlacementRejection, team?: ProposalTeam, proposal?: BotProposal, } | { "code": "wait_timeout", wait_kind: WaitKind, subject: string, } | { "code": "workflow_script_fault", fault_code: string, } | { "code": "workflow_non_deterministic_replay" } | { "code": "workflow_budget_exhausted", scope: WfBudgetScope, used: number, limit: number, } | { "code": "workflow_review_blocked", reason: string, } | { "code": "workflow_single_session_override" };
+export type DecisionPrompt = { "code": "turn_repeated_failure" } | { "code": "turn_no_progress", minutes?: number, blocker?: StallBlocker, } | { "code": "merge_pull_request", number: number, repo: string, } | { "code": "ci_failure_proposal", repo: string, target: CiFailureTarget, head_sha?: string, url?: string, failed: Array<CiFailedCheck>, category: CiFailureCategory, suggested_action: CiSuggestedAction, configured_goal?: string, } | { "code": "open_github_issue", repo: string, title: string, public_repo: boolean, labels?: Array<string>, pat_login?: string, disclosure_warning?: OutboundDisclosureWarning, } | { "code": "no_executor", items: Array<NoExecutorItem>, rejected: Array<PlacementBlocker>, reason: PlacementRejection, team?: ProposalTeam, proposal?: BotProposal, } | { "code": "wait_timeout", wait_kind: WaitKind, subject: string, } | { "code": "workflow_script_fault", fault_code: string, } | { "code": "workflow_non_deterministic_replay" } | { "code": "workflow_budget_exhausted", scope: WfBudgetScope, used: number, limit: number, } | { "code": "workflow_review_blocked", reason: string, } | { "code": "workflow_single_session_override" } | { "code": "project_node_access_alert", project_id: ProjectId, project_name: string, node_id: NodeId, node_name: string, mode: ProjectNodeBindingMode, reason: ProjectNodeAccessReason, detail?: string | null, } | { "code": "project_node_binding_proposal", project_id: ProjectId, project_name: string, node_id: NodeId, node_name: string, mode: ProjectNodeBindingMode, path?: string | null, proposed_by?: string | null, reason?: string | null, last_error?: ProjectNodeAccessReason | null, };

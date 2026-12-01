@@ -557,6 +557,8 @@ impl Core {
                 | steve_types::orchestration::TURN_STALL
                 | steve_types::NO_EXECUTOR
                 | crate::workflow_run::WF_RUN_SUBJECT
+                | steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
+                | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT
         ) && !self
             .store()
             .store()
@@ -565,6 +567,16 @@ impl Core {
             return Err(CoreError::Status(
                 403,
                 "only the workspace owner can answer this card".into(),
+            ));
+        }
+        if matches!(
+            d.subject_type.as_str(),
+            steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
+                | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT
+        ) {
+            return Err(CoreError::Status(
+                409,
+                "project node binding decisions require live hub access verification".into(),
             ));
         }
         let revision = revision.unwrap_or(d.revision);

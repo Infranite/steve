@@ -77,8 +77,12 @@ fn is_decide_kind(d: &DecisionView) -> bool {
         // Delivery acceptance, design gate, blocking item questions & effectful actions
         "design_implementation" | "question" | "action" => true,
         "item" => matches!(d.kind.as_str(), "accept" | "propose" | "ask" | "approve"),
-        // Bot creation / placement decisions
-        "no_executor" | "handoff_unavailable" | "agents_proposal" => true,
+        // Bot creation / placement decisions & Project <-> Node binding gates
+        "no_executor"
+        | "handoff_unavailable"
+        | "agents_proposal"
+        | steve_types::PROJECT_NODE_ACCESS_ALERT_SUBJECT
+        | steve_types::PROJECT_NODE_BINDING_PROPOSAL_SUBJECT => true,
         // Failures & stalls
         "stall" | "turn_stall" | "session_start" => true,
         // High-risk flow approvals & run budget/recovery gates
