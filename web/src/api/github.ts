@@ -44,7 +44,7 @@ export type GhTrace = {
   number: number | null; base: string | null; head: string | null; event_id: string | null; runs: GhRun[]
 }
 export type GhDelivery = { id: string; received: number; event: string; action: string | null; status: "received" | "ok" | "ignored" | "failed"; error: string | null; repo_id: string | null; automation?: GhTrace | null }
-export type GhOverview = { apps: GhApp[]; connections: GhConnection[]; repos: GhRepo[]; suggestions: { project_id: string; full_name: string; gh_id: number; connection_id: string }[] }
+export type GhOverview = { apps: GhApp[]; connections: GhConnection[]; repos: GhRepo[]; suggestions: { project_id: string; full_name: string; gh_id: number; connection_id: string; repo_id?: string | null }[] }
 export type GhAvailable = { gh_id: number; full_name: string; private: boolean; linked: boolean }
 export type GhManifest = { action: string; manifest: unknown; state: string }
 

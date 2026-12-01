@@ -96,8 +96,10 @@ pub mod manifest;
 pub mod mcp;
 pub mod panel;
 pub mod poll;
+pub mod prompt;
 pub mod push;
 pub mod repos;
+pub mod resolve;
 pub mod signature;
 pub mod sync;
 
@@ -309,7 +311,7 @@ impl GitHub {
         &self.0.conns.modules().store
     }
 
-    fn now(&self) -> i64 {
+    pub(crate) fn now(&self) -> i64 {
         self.0.conns.modules().clock.now()
     }
 

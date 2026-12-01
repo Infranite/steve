@@ -62,6 +62,7 @@ pub fn register(r: &mut Registry) -> Slot {
         Box::new(crate::comment::CommentDecisions(slot.clone())),
     );
     r.item_panel(Box::new(crate::panel::GhPanels(slot.clone())));
+    r.prompt_context(Box::new(crate::prompt::GhPromptContext));
     crate::config::register(r, slot.clone());
     slot
 }
@@ -193,17 +194,55 @@ impl GitHub {
             .project_id
             .clone()
             .ok_or("事项不属于项目".to_string())?;
-        let (r, _path) = self
-            .store()
-            .read(|c| {
-                let r = steve_store::github::repo_of_project(c, &ws, &project)?;
-                let p = steve_store::projects::project(c, &ws, &project)?.map(|p| p.path);
-                Ok::<_, ApiError>((r, p))
-            })
-            .map_err(|e| e.to_string())?;
-        let r = r
-            .filter(|r| r.enabled)
-            .ok_or("项目没有关联可用的仓库".to_string())?;
+        let actor = d.resolved_by.as_deref().unwrap_or(&d.requested_by);
+        let r = match self.resolve_project_repo(&ws, actor, &project).await {
+            Ok(crate::resolve::ProjectRepoResolution::Direct(r)) => r,
+            Ok(crate::resolve::ProjectRepoResolution::Unlinked(
+                crate::resolve::UnlinkedReason::RepoDisabled {
+                    full_name, repo_id, ..
+                },
+            )) => {
+                return Err(format!(
+                    "项目关联的仓库 {full_name} 已停用，请在 #/github/{repo_id} 重新启用"
+                )
+                .into());
+            }
+            Ok(crate::resolve::ProjectRepoResolution::Unlinked(
+                crate::resolve::UnlinkedReason::RepoConnectionRevoked { full_name, .. },
+            )) => {
+                return Err(format!(
+                    "项目关联的仓库 {full_name} 所属 GitHub 连接已吊销，请在 #/github 重新连接"
+                )
+                .into());
+            }
+            Ok(crate::resolve::ProjectRepoResolution::Unlinked(
+                crate::resolve::UnlinkedReason::RepoSuggested {
+                    full_name, repo_id, ..
+                },
+            )) => {
+                return Err(format!(
+                    "项目未绑定仓库 {full_name}（不会自动重新绑定），请在 #/github/{repo_id} 确认绑定后再试"
+                )
+                .into());
+            }
+            Ok(crate::resolve::ProjectRepoResolution::Unlinked(reason)) => {
+                return Err(format!(
+                    "项目没有关联可用的仓库（{}）：{}",
+                    reason.code(),
+                    reason.message()
+                )
+                .into());
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = ?err,
+                    item = %item_id,
+                    project = %project,
+                    "github repo resolution failed"
+                );
+                return Err(Fail::unknown("无法读取项目的 GitHub 仓库绑定，稍后重试"));
+            }
+        };
         let nodes = self.git_nodes().ok_or_else(|| {
             push::PushError::NoNodeAvailable(steve_i18n::t!("github.push.no_git_nodes")).to_string()
         })?;

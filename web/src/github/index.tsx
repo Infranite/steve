@@ -22,6 +22,17 @@ import { Trans } from "react-i18next"
 import { t, useT } from "@/i18n"
 
 /* ── shared ── */
+type GhSuggestion = GhOverview["suggestions"][number]
+function applySuggestion(s: GhSuggestion): Promise<GhRepo> {
+  return s.repo_id
+    ? gh.patch(s.repo_id, { project_id: s.project_id })
+    : gh.link({ connection_id: s.connection_id, gh_id: s.gh_id, project_id: s.project_id })
+}
+function mergeLinkedRepo(repos: GhRepo[], repo: GhRepo): GhRepo[] {
+  return repos.some((x) => x.id === repo.id)
+    ? repos.map((x) => (x.id === repo.id ? repo : x))
+    : [...repos, repo]
+}
 export type Load<T> = { s: "loading" } | { s: "error"; msg: string } | { s: "ok"; v: T }
 export const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 /** GET /github, re-read on the `gh` / `connection` stream notices and when the tab comes back into view */
@@ -147,7 +158,7 @@ function IndexView() {
           {v.suggestions.length > 0 && <section><SectionLabel>{t("github:index.suggestions")}</SectionLabel>
             <Group>{v.suggestions.map((s) => (
               <Row key={s.project_id} icon={<span className={ICO}><SparklesIcon className="size-4" strokeWidth={1.5} /></span>} title={<span><Trans t={t} i18nKey="github:index.suggestTitle" values={{ repo: s.full_name, project: projectName(s.project_id) }} components={{ mono: <span className="font-medium" /> }} /></span>} sub={t("github:shared.linkHint")} data-gh-suggest={s.full_name}>
-                <Button size="sm" variant="outline" onClick={() => void gh.link({ connection_id: s.connection_id, gh_id: s.gh_id, project_id: s.project_id }).then(() => { toast(t("github:shared.linked", { name: s.full_name })); void load() }, (e) => toast(errMsg(e)))}>{t("github:shared.link")}</Button>
+                <Button size="sm" variant="outline" onClick={() => void applySuggestion(s).then(() => { toast(t("github:shared.linked", { name: s.full_name })); void load() }, (e) => toast(errMsg(e)))}>{t("github:shared.link")}</Button>
               </Row>))}</Group></section>}
           {connected && <section><SectionLabel>{t("github:index.repos", { n: v.repos.length })}</SectionLabel>
             {v.repos.length ? <Group>{v.repos.map((r) => (
@@ -304,7 +315,7 @@ export function GitHubLine({ project, ov, onOv }: { project: string; ov: GhOverv
   return r
     ? <Row icon={<GhIcon />} onClick={() => go("#/github/" + r.id)} title={r.full_name} sub={<Meta><Health r={r} /><span>{t("github:shared.openPrs", { count: r.open_prs })}</span></Meta>} data-gh-line><ChevronRightIcon className="size-4 text-tertiary" /></Row>
     : s ? <Row icon={<GhIcon />} title={<span><Trans t={t} i18nKey="github:line.suggestTitle" values={{ repo: s.full_name }} components={{ mono: <span className="font-medium" /> }} /></span>} sub={t("github:shared.linkHint")} data-gh-line>
-        <Button size="sm" variant="outline" onClick={() => void gh.link({ connection_id: s.connection_id, gh_id: s.gh_id, project_id: project }).then((x) => { toast(t("github:shared.linked", { name: x.full_name })); onOv({ ...ov, repos: [...ov.repos, x], suggestions: ov.suggestions.filter((y) => y !== s) }) }, (e) => toast(errMsg(e)))} data-gh-line-suggest>{t("github:shared.link")}</Button></Row>
+        <Button size="sm" variant="outline" onClick={() => void applySuggestion(s).then((x) => { toast(t("github:shared.linked", { name: x.full_name })); onOv({ ...ov, repos: mergeLinkedRepo(ov.repos, x), suggestions: ov.suggestions.filter((y) => y !== s) }) }, (e) => toast(errMsg(e)))} data-gh-line-suggest>{t("github:shared.link")}</Button></Row>
     : <Row icon={<GhIcon />} title={t("github:shared.noRepo")} sub={ov.connections.length ? t("github:line.linkedSub") : t("github:line.connectFirst")} data-gh-line>
         <Button size="sm" variant="outline" onClick={() => go(ov.connections.length ? "#/github?link=" + encodeURIComponent(project) : "#/github")} data-gh-line-link>{ov.connections.length ? t("github:line.linkRepo") : t("github:shared.connectGithub")}</Button></Row>
 }

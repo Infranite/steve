@@ -2,7 +2,7 @@
 //! repository hook for PATs, else polling), its settings, and the read endpoints the GitHub page uses
 //! (`GET /github`, PRs, issues, deliveries). Routes are relative to `/api`, behind the `Caller` layer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Query};
 use axum::http::StatusCode;
@@ -28,6 +28,9 @@ use steve_store::github::RepoRow;
 
 /// How long the list of repos a connection can see is reused.
 const AVAILABLE_TTL_MS: i64 = 5 * 60_000;
+/// GitHub REST path for listing repositories accessible to a PAT, including organization
+/// repositories where the token owner is a member.
+const PAT_REPOS_PATH: &str = "/user/repos?affiliation=owner,collaborator,organization_member";
 
 /// Events of a PAT repository hook: the App's list, plus `status` for legacy CI. (The
 /// installation events an App also gets have no repository-hook counterpart.)
@@ -284,6 +287,8 @@ pub struct OverviewSuggestion {
     pub full_name: String,
     pub gh_id: i64,
     pub connection_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
 }
 
 /// Typed response for `GET /github`.
@@ -361,7 +366,7 @@ impl GitHub {
     }
 
     /// The repos a connection can see (cached 5 minutes unless `fresh`). App:
-    /// `GET /installation/repositories`; PAT: `GET /user/repos?affiliation=owner,collaborator`.
+    /// `GET /installation/repositories`; PAT: `GET /user/repos?affiliation=owner,collaborator,organization_member`.
     pub async fn available(
         &self,
         ws: &str,
@@ -383,8 +388,7 @@ impl GitHub {
                     conn.get_all("/installation/repositories", Some("repositories"))
                         .await
                 } else {
-                    conn.get_all("/user/repos?affiliation=owner,collaborator", None)
-                        .await
+                    conn.get_all(PAT_REPOS_PATH, None).await
                 }
                 .map_err(gh_err)?;
                 Ok::<_, steve_modules::vault::VaultError>(
@@ -402,9 +406,12 @@ impl GitHub {
             .connections()
             .list(who)?
             .into_iter()
-            .filter(|c| c.adapter == github_app::ID || c.adapter == github_pat::ID)
+            .filter(|c| {
+                c.status != "revoked"
+                    && (c.adapter == github_app::ID || c.adapter == github_pat::ID)
+            })
             .collect();
-        let (apps, conns_out, repos, projects) = self.store().read(|c| {
+        let (apps, conns_out, repos, projects, active_projects) = self.store().read(|c| {
             let mut co = Vec::with_capacity(conns.len());
             for x in &conns {
                 let account = steve_store::connections::connection_label(c, &x.id)?
@@ -481,7 +488,11 @@ impl GitHub {
                 .filter(|(id, _, _)| !rows.iter().any(|r| r.project_id.as_deref() == Some(id)))
                 .map(|(id, _, path)| (id, path))
                 .collect();
-            Ok::<_, ApiError>((apps, co, (rows, repos), projects))
+            let active_projects: HashSet<String> = steve_store::projects::active_names(c, &ws)?
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            Ok::<_, ApiError>((apps, co, (rows, repos), projects, active_projects))
         })?;
         let (rows, repos) = repos;
         let mut suggestions: Vec<OverviewSuggestion> = Vec::new();
@@ -507,20 +518,60 @@ impl GitHub {
                     .collect();
                 ordered_conns
                     .sort_by_key(|(idx, c)| (c.adapter != github_app::ID, c.status != "ok", *idx));
+                let active_conn_ids: HashSet<&str> =
+                    ordered_conns.iter().map(|(_, c)| c.id.as_str()).collect();
+                let mut seen_projects: HashSet<String> = HashSet::new();
+                let mut seen_gh_ids: HashSet<i64> = HashSet::new();
+                let mut seen_origins: HashSet<String> = HashSet::new();
+                for (project, full) in &remotes {
+                    let norm = full.to_ascii_lowercase();
+                    if seen_projects.contains(project) || seen_origins.contains(&norm) {
+                        continue;
+                    }
+                    if let Some(r) = rows.iter().find(|r| {
+                        r.enabled
+                            && active_conn_ids.contains(r.connection_id.as_str())
+                            && r.full_name.eq_ignore_ascii_case(full)
+                            && r.project_id
+                                .as_deref()
+                                .is_none_or(|pid| !active_projects.contains(pid))
+                            && !seen_gh_ids.contains(&r.gh_id)
+                    }) {
+                        seen_projects.insert(project.clone());
+                        seen_gh_ids.insert(r.gh_id);
+                        seen_origins.insert(norm);
+                        suggestions.push(OverviewSuggestion {
+                            project_id: project.clone(),
+                            full_name: r.full_name.clone(),
+                            gh_id: r.gh_id,
+                            connection_id: r.connection_id.clone(),
+                            repo_id: Some(r.id.clone()),
+                        });
+                    }
+                }
                 for (_, c) in ordered_conns {
                     let Ok(list) = self.available(&ws, &c.id, false).await else {
                         continue;
                     };
                     for (project, full) in &remotes {
-                        if let Some(a) = list.iter().find(|a| a.full_name.to_lowercase() == *full)
-                            && !rows.iter().any(|r| r.gh_id == a.gh_id)
-                            && !suggestions.iter().any(|s| s.project_id == *project)
-                        {
+                        let norm = full.to_ascii_lowercase();
+                        if seen_projects.contains(project) || seen_origins.contains(&norm) {
+                            continue;
+                        }
+                        if let Some(a) = list.iter().find(|a| {
+                            a.full_name.eq_ignore_ascii_case(full)
+                                && !rows.iter().any(|r| r.gh_id == a.gh_id)
+                                && !seen_gh_ids.contains(&a.gh_id)
+                        }) {
+                            seen_projects.insert(project.clone());
+                            seen_gh_ids.insert(a.gh_id);
+                            seen_origins.insert(norm);
                             suggestions.push(OverviewSuggestion {
                                 project_id: project.clone(),
                                 full_name: a.full_name.clone(),
                                 gh_id: a.gh_id,
                                 connection_id: c.id.clone(),
+                                repo_id: None,
                             });
                         }
                     }
@@ -820,6 +871,10 @@ impl GitHub {
     /// `PATCH /github/repos/:id {project_id?, settings?, enabled?}`.
     pub fn patch_repo(&self, who: &Caller, id: &str, body: &Value) -> VaultResult<RepoOut> {
         let p = RepoPatch::parse(body)?;
+        if matches!(p.project_id, Some(Some(_))) {
+            let r = self.own_repo(&who.ws, id)?;
+            self.own_connection(who, &r.connection_id)?;
+        }
         let ws = who.ws.clone();
         let now = self.now();
         self.store().write(|w| {
@@ -1060,6 +1115,14 @@ pub fn patch_repo_tx(
     let before = repo_snapshot(&r);
     if let Some(project) = &p.project_id {
         if let Some(project) = project {
+            let active_conn = steve_store::connections::Connections::new(tx)
+                .source(ws, &r.connection_id)?
+                .is_some_and(|c| c.status != "revoked");
+            if !active_conn {
+                return Err(ApiError::conflict(steve_i18n::t!(
+                    "github.repo.connection_revoked"
+                )));
+            }
             check_project(tx, ws, project, Some(&r.id))?;
         }
         r.project_id = project.clone();

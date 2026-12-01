@@ -337,6 +337,7 @@ pub enum Seed {
     InsertBranchItem,
     GrantsUntil,
     SetItemActive,
+    DropGhRepos,
 }
 
 impl Seed {
@@ -371,6 +372,7 @@ impl Seed {
             Self::InsertBranchItem => "INSERT INTO items(id, workspace_id, no, title, phase, cwd, branch, project_id, created, updated) VALUES (?, ?, ?, '保留 return_to 参数', 'active', ?, ?, ?, 1, 1)",
             Self::GrantsUntil => "UPDATE grants SET until = 1",
             Self::SetItemActive => "UPDATE items SET phase = 'active' WHERE id = ?",
+            Self::DropGhRepos => "DROP TABLE gh_repos",
         }
     }
     pub fn write(self, store: &Store, args: &[&dyn FixtureValue]) -> Result<usize> {
@@ -383,7 +385,8 @@ impl Seed {
             | Self::AllowPrWrites
             | Self::FailPollMidway
             | Self::AllowPollWrites
-            | Self::InsertBots => {
+            | Self::InsertBots
+            | Self::DropGhRepos => {
                 tx.execute_batch(self.statement())?;
                 Ok(0)
             }

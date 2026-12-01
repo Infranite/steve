@@ -1530,4 +1530,9 @@ pub(super) fn describe() {
         Count,
         "Processed GitHub delivery outcomes across webhooks and polling. Labels: source (app, conn, poll), status (ok, ignored, failed)."
     );
+    describe_counter!(
+        "steve_github_repo_resolve_total",
+        Count,
+        "GitHub repository resolution attempts for project/item workflows. Label: outcome (direct, repo_suggested, no_item_context, item_not_found, no_project, project_not_found, project_archived, not_git_project, repo_disabled, repo_connection_revoked, repo_bound_elsewhere, no_github_connection, origin_unavailable, repo_not_linked_visible, repo_not_accessible, storage_error)."
+    );
 }
