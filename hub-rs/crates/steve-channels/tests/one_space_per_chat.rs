@@ -908,3 +908,112 @@ async fn rejoining_disconnected_spaces_restores_default_settings_by_kind_and_mod
         "rejoining a DM as a bot must not mute it"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delayed_or_backfill_messages_after_space_left_keep_space_left() {
+    use steve_channels::SpaceEvent;
+    use steve_store::channel_spaces::rows;
+
+    let h = setup(1000, json!({ "platform": FakeChannel::SYSTEM }));
+    let first =
+        h.ch.on_message(
+            WS,
+            &h.mine,
+            own_copy("退群前消息", T, Some("ev_before_left")),
+        )
+        .await
+        .expect("initial message");
+    let space_id = first.space_id.clone();
+
+    let left =
+        h.ch.on_space_event(
+            WS,
+            &h.mine,
+            SpaceEvent::Left {
+                space_ext_id: "G1".into(),
+                archived: false,
+            },
+        )
+        .await
+        .expect("space left event")
+        .expect("space change");
+    assert_eq!(left.space_id, space_id);
+    assert_eq!(left.status, "left");
+    let row_after_left = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row after left");
+    assert_eq!(row_after_left.status, "left");
+
+    // A delayed live message arriving after SpaceEvent::Left must not reactivate the space.
+    let delayed =
+        h.ch.on_message(
+            WS,
+            &h.mine,
+            own_copy(
+                "退群前延迟到达的消息",
+                T + 1_000,
+                Some("ev_delayed_after_left"),
+            ),
+        )
+        .await
+        .expect("delayed message after left");
+    assert_eq!(delayed.space_id, space_id);
+    let row_after_delayed = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row after delayed message");
+    assert_eq!(
+        row_after_delayed.status, "left",
+        "delayed message after SpaceEvent::Left must keep space left"
+    );
+
+    // A backfill message arriving after SpaceEvent::Left must also keep the space left.
+    let backfilled =
+        h.ch.on_message(
+            WS,
+            &h.mine,
+            own_copy("退群后的回填消息", T + 500, Some("ev_backfill_after_left")).backfill(),
+        )
+        .await
+        .expect("backfill message after left");
+    assert_eq!(backfilled.space_id, space_id);
+    let row_after_backfill = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row after backfill message");
+    assert_eq!(
+        row_after_backfill.status, "left",
+        "backfill message after SpaceEvent::Left must keep space left"
+    );
+
+    // Explicit SpaceEvent::Joined still reactivates the space.
+    let rejoined =
+        h.ch.on_space_event(
+            WS,
+            &h.mine,
+            SpaceEvent::Joined {
+                space_ext_id: "G1".into(),
+                name: Some("运维群".into()),
+                has_external: Some(false),
+            },
+        )
+        .await
+        .expect("space joined event")
+        .expect("rejoin change");
+    assert_eq!(rejoined.space_id, space_id);
+    assert_eq!(rejoined.status, "active");
+    let row_after_join = h
+        .env
+        .store()
+        .read(|r| rows::get(r, &space_id))
+        .unwrap()
+        .expect("space row after rejoin");
+    assert_eq!(row_after_join.status, "active");
+}
