@@ -892,3 +892,90 @@ async fn multiple_apps_personal_and_org_coexist() {
     assert_eq!(org_repos.len(), 1);
     assert_eq!(org_repos[0]["full_name"], json!("acme-org/core-app"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manifest_callback_rejects_mismatched_owner_and_accepts_case_insensitive_match() {
+    let h = setup().await;
+    let me = caller(WS, ME);
+    const ORG_APP_ID: u64 = 2002;
+
+    h.fake
+        .add_app(
+            App {
+                id: defaults::APP_ID,
+                slug: "steve-personal".into(),
+                name: "Steve Personal".into(),
+                owner_login: "alice-dev".into(),
+                client_id: "Iv23liPERSONAL000001".into(),
+                client_secret: defaults::CLIENT_SECRET.into(),
+                webhook_secret: defaults::WEBHOOK_SECRET.into(),
+                pem: defaults::APP_PRIVATE_KEY_PEM.into(),
+            },
+            defaults::APP_PUBLIC_KEY_PEM,
+            false,
+        )
+        .expect("personal app");
+    h.fake
+        .add_app(
+            App {
+                id: ORG_APP_ID,
+                slug: "steve-org".into(),
+                name: "Steve Org".into(),
+                owner_login: "Acme-Org".into(),
+                client_id: "Iv23liORG00000000002".into(),
+                client_secret: "org-client-secret".into(),
+                webhook_secret: "org-webhook-secret".into(),
+                pem: defaults::APP_PRIVATE_KEY_2_PEM.into(),
+            },
+            defaults::APP_PUBLIC_KEY_2_PEM,
+            true,
+        )
+        .expect("org app");
+
+    // 1. Start org flow for "acme-org", swap callback code to personal App ("alice-dev") -> rejected.
+    let v1 = start(&h, &me, json!({"owner": "acme-org"})).await;
+    let state1 = v1["state"].as_str().expect("state1");
+    let code_personal = h.fake.manifest_code_for(defaults::APP_ID);
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!("/github/app/manifest/callback?code={code_personal}&state={state1}"),
+    )
+    .await;
+    assert_eq!(s, 302);
+    assert!(
+        loc.starts_with("/#/github?error="),
+        "mismatched personal owner should redirect with error: {loc}"
+    );
+    assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(0));
+
+    // 2. Start org flow for "other-org", swap callback code to org App ("Acme-Org") -> rejected.
+    let v2 = start(&h, &me, json!({"owner": "other-org"})).await;
+    let state2 = v2["state"].as_str().expect("state2");
+    let code_org = h.fake.manifest_code_for(ORG_APP_ID);
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!("/github/app/manifest/callback?code={code_org}&state={state2}"),
+    )
+    .await;
+    assert_eq!(s, 302);
+    assert!(
+        loc.starts_with("/#/github?error="),
+        "mismatched org owner should redirect with error: {loc}"
+    );
+    assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(0));
+
+    // 3. Matching owner differing only in ASCII case ("acme-org" vs "Acme-Org") -> accepted.
+    let v3 = start(&h, &me, json!({"owner": "acme-org"})).await;
+    let state3 = v3["state"].as_str().expect("state3");
+    let code_org_ok = h.fake.manifest_code_for(ORG_APP_ID);
+    let (s, loc) = nav(
+        &h.api,
+        Some(&me),
+        &format!("/github/app/manifest/callback?code={code_org_ok}&state={state3}"),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    assert_eq!(scalar(&h, Inspect::GhAppsCount, WS), json!(1));
+}

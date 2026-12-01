@@ -141,7 +141,16 @@ struct Conversion {
     client_secret: Zeroizing<String>,
 }
 
-fn conversion(mut v: Value) -> Option<Conversion> {
+fn safe_html_url(raw: Option<&str>, web_base: &str, slug: &str) -> String {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| url::Url::parse(s).ok())
+        .filter(|u| matches!(u.scheme(), "https" | "http") && u.has_host())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| format!("{}/apps/{slug}", web_base.trim_end_matches('/')))
+}
+
+fn conversion(mut v: Value, web_base: &str) -> Option<Conversion> {
     let mut take = |k: &str| match v.get_mut(k).map(Value::take) {
         Some(Value::String(s)) if !s.is_empty() => Some(Zeroizing::new(s)),
         _ => None,
@@ -154,10 +163,7 @@ fn conversion(mut v: Value) -> Option<Conversion> {
         id: v["id"].as_i64().filter(|i| *i > 0)?,
         owner: v["owner"]["login"].as_str().unwrap_or_default().to_string(),
         client_id: v["client_id"].as_str()?.to_string(),
-        html_url: v["html_url"]
-            .as_str()
-            .map(String::from)
-            .unwrap_or_else(|| format!("https://github.com/apps/{slug}")),
+        html_url: safe_html_url(v["html_url"].as_str(), web_base, &slug),
         slug,
         pem,
         webhook_secret,
@@ -312,8 +318,16 @@ impl GitHub {
                 }
                 e => steve_i18n::t!("github.manifest.create_failed_because", error = e),
             })?;
-        let conv = conversion(r.body)
+        let conv = conversion(r.body, &self.0.env.web_base)
             .ok_or_else(|| steve_i18n::t!("github.manifest.create_failed_unreadable"))?;
+        if let Some(expected_owner) = flow.owner.as_deref()
+            && !conv.owner.eq_ignore_ascii_case(expected_owner)
+        {
+            return Err(steve_i18n::t!(
+                "github.manifest.owner_mismatch",
+                expected = expected_owner
+            ));
+        }
         let (ws, me) = (who.ws.clone(), who.me.clone());
         let gh = self.clone();
         let res =
@@ -670,5 +684,54 @@ mod tests {
             manifest_for("Lee", Some("Infranite"), "u", "o")["name"],
             "Steve · Infranite"
         );
+    }
+
+    #[test]
+    fn conversion_rejects_unsafe_html_url_schemes() {
+        let base_payload = |html_url: Value| {
+            json!({
+                "id": 42,
+                "slug": "steve-demo",
+                "owner": {"login": "acme-org"},
+                "client_id": "Iv1.test",
+                "html_url": html_url,
+                "pem": "pem-key",
+                "webhook_secret": "wh-sec",
+                "client_secret": "cl-sec",
+            })
+        };
+
+        let ok_https = conversion(
+            base_payload(json!("https://github.com/apps/steve-demo")),
+            "https://github.com",
+        )
+        .expect("https allowed");
+        assert_eq!(ok_https.html_url, "https://github.com/apps/steve-demo");
+
+        let ok_http = conversion(
+            base_payload(json!("http://127.0.0.1:8445/apps/steve-demo")),
+            "http://127.0.0.1:8445",
+        )
+        .expect("http allowed");
+        assert_eq!(ok_http.html_url, "http://127.0.0.1:8445/apps/steve-demo");
+
+        for bad in [
+            json!("javascript:alert(1)"),
+            json!("JAVASCRIPT:alert(document.cookie)"),
+            json!("  javascript:alert(1)  "),
+            json!("data:text/html,<script>alert(1)</script>"),
+            json!("file:///etc/passwd"),
+            json!("//evil.example/apps/steve-demo"),
+            json!("/apps/steve-demo"),
+            json!(""),
+            Value::Null,
+        ] {
+            let conv = conversion(base_payload(bad.clone()), "https://github.com/")
+                .expect("fallback conversion");
+            assert_eq!(
+                conv.html_url, "https://github.com/apps/steve-demo",
+                "unsafe html_url must fall back: {bad:?}"
+            );
+        }
     }
 }

@@ -21,6 +21,7 @@
 - [Pairing a separate Node](#pairing-a-separate-node)
 - [Remote Nodes](#remote-nodes)
 - [Harness setup](#harness-setup)
+- [GitHub Apps and webhooks](#github-apps-and-webhooks)
 - [Diagnostic capture and queries](#diagnostic-capture-and-queries)
 - [Conversation digest base](#conversation-digest-base)
 
@@ -1983,6 +1984,31 @@ Notification bodies are retained for 30 days, after which the recovery sweep cle
 Besides `work.item.done`, a member's own todo reminders, snooze wake-ups and morning brief are personal notifications too (topics `todo.due`, `snooze.wake` and `briefing.ready`, see "Reminders and alarms" and "Morning brief"); they need no opt-in to reach the member's Feed, and their policy decides whether they are sent.
 
 This is not the whole notification roadmap: other event types, scheduled digest generation/subscriptions, learned notification policy, escalation, upgrades and email delivery are not connected here. Feed provides reading for reports and these existing opted-in completion entries, not new subscriptions or new notification channels. Websocket/SSE notices remain their existing non-durable UI mechanisms; there is no APNs or WebPush sender.
+
+## GitHub Apps and webhooks
+
+Steve supports connecting multiple GitHub Apps (both personal-account and organization-owned) alongside fine-grained PAT connections within a workspace.
+
+### Multiple GitHub Apps (personal and organization)
+
+- **Creating additional Apps**: On **GitHub** (`#/github`), **New App** starts a manifest flow (`POST /api/github/app/manifest` with optional `{owner}`) even when another GitHub App or PAT connection already exists. Omitting `owner` targets the user's personal GitHub App settings (`/settings/apps/new`) and names the App `Steve · <workspace>`; providing an organization login targets `/organizations/<org>/settings/apps/new` and names the App `Steve · <org>` (capped at GitHub's 34-character limit).
+- **Private personal vs. organization Apps**: Manifest creation registers private Apps (`"public": false`). A private personal-account App (`target_type: "User"`) can only be installed on that personal account and cannot access organization repositories; the **GitHub** page surfaces an inline footnote and hover hint with a direct **Create org App** entry when a private personal App is installed.
+- **Coexistence and suggestions**: `GET /api/github` returns per-App metadata (`app_id`, `slug`, `owner`, `html_url`, `private`, `installed`, `connection_id`, `installed_account`, `account_type`) and per-connection targets (`app_id`, `target`, `target_type`). `GET /api/github/available?connection=<id>` lists repositories visible to each connection independently, and repository link suggestions evaluate all non-revoked, non-paused connections while preferring active `github_app` connections over `github_pat`.
+
+### Per-App credential and webhook isolation
+
+- **Manifest callback verification**: `GET /api/github/app/manifest/callback` requires an authenticated caller matching the single-use `state` (`ws` and `user`), verifies the workspace vault is initialized and unlocked before spending the one-time manifest `code`, checks case-insensitively that the converted App's `owner.login` matches any requested `owner`, and accepts only `http://` or `https://` `html_url` values with a host (otherwise falling back to `<web_base>/apps/<slug>`).
+- **Per-App vault secrets and installations**: Each App stores its private key, client secret, and webhook secret in its own workspace-scoped vault item and caches its webhook secret in memory under `app:<app_id>`. `GET /api/github/app/installed` probes each workspace App with its own App JWT until it finds the installation, then creates a `github_app` connection pinned to `app_id`, `installation_id`, `account_login`, and `account_type`.
+- **Signature verification and routing boundary (`POST /hooks/github`)**:
+  - Bodies larger than `1 MiB` (`BODY_LIMIT`) are rejected with `413 Payload Too Large` before signature verification and counted under `steve_github_webhook_total{kind="app",outcome="payload_too_large"}`.
+  - The target App is resolved from `X-GitHub-Hook-Installation-Target-ID` (when `X-GitHub-Hook-Installation-Target-Type` is `integration`), or from active non-revoked `github_app` connections (`status != 'revoked'`, `app_of_installation`) / `hook.app_id` before signature verification. Only reads occur before verification; `X-Hub-Signature-256` is verified in constant time against that specific App's `webhook_secret` before any database write or vault-use audit row (`401 Unauthorized` on mismatch).
+  - Verified App deliveries carry the verified `app_id` (without trusting unverified `payload.hook.app_id` during `ping` processing) and isolate rate limits (120 deliveries/min per installation connection or App), worker lanes, `repo_id` attribution, and `ping` timestamps by `(workspace, app_id, installation_id)` with revoked connections excluded (`status != 'revoked'`).
+
+### Unbound repository webhook safety contract
+
+- **GitHub App webhooks (`POST /hooks/github`)**: After signature verification succeeds, Steve records `gh_deliveries(status='received', repo_id=NULL)` and returns `202 Accepted` so GitHub does not retry. When the worker runs, `repo_by_gh` requires the repository to be linked in `gh_repos` **and** owned by an active connection matching the verified `(app_id, installation_id)`. Unbound repositories (or repositories belonging to a different App/installation) settle immediately as `status = 'ignored'`, `repo_id = NULL` with **zero** GitHub API calls, **zero** writes to `gh_prs`, `gh_issues`, `gh_checks`, automations, `steve-flow` signals, or SSE notices, and immediate deletion of the temporary payload in `gh_delivery_inputs` (only the lightweight receipt remains in `gh_deliveries` for 7 days; deliveries still count toward the installation's 120/min rate limit).
+- **PAT repository hooks (`POST /hooks/{connection_id}`)**: Enforces the same `1 MiB` body limit (`413` counted under `steve_github_webhook_total{kind="connection",outcome="payload_too_large"}`), verifies `gh_repos` has a linked repository on that `connection_id` before verifying the HMAC signature, and immediately returns `401 Unauthorized` with zero database writes for unbound repositories.
+- **Installation events (`installation`, `installation_repositories`)**: Only invalidate that connection's cached available repository list and toggle `enabled` / `lost_access` on repositories already linked in `gh_repos`. Unbound repositories are never auto-linked.
 
 ## GitHub repository automation
 

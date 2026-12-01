@@ -3,24 +3,24 @@ import { modReq as req, qs as q } from "@/api"
 
 export type GhSettings = { merge_method: "squash" | "merge" | "rebase"; delete_branch: boolean; ci_fail: "supplement" | "signal"; pr_review?: boolean; issue_triage?: boolean }
 export type GhApp = {
-  app_id?: number
+  app_id: number
   slug: string
   owner: string
   html_url: string
-  private?: boolean
-  installed?: boolean
-  connection_id?: string | null
-  installed_account?: string | null
-  account_type?: "User" | "Organization" | null
+  private: boolean
+  installed: boolean
+  connection_id: string | null
+  installed_account: string | null
+  account_type: "User" | "Organization" | null
 }
 export type GhConnection = {
   id: string
   kind: "app" | "pat"
   account: string
   status: string
-  app_id?: number | null
-  target?: string | null
-  target_type?: "User" | "Organization" | null
+  app_id: number | null
+  target: string | null
+  target_type: "User" | "Organization" | null
 }
 export type GhRepo = {
   id: string; full_name: string; private: boolean; default_branch: string; connection: { id: string; kind: "app" | "pat"; account: string }

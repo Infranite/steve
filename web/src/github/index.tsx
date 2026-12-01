@@ -87,11 +87,9 @@ function IndexView() {
   const [createApp, setCreateApp] = useState<{ forOrg?: boolean } | null>(null)
   const v = ov.s === "ok" ? ov.v : null
   const connected = !!v?.connections.length
-  const appConn = !!v?.connections.some((c) => c.kind === "app")
-  const isInstalled = (a: GhApp) => a.installed ?? appConn
-  const hasUninstalledApp = !!v?.apps.some((a) => !isInstalled(a))
+  const hasUninstalledApp = !!v?.apps.some((a) => !a.installed)
   const personalOnlyOwnerOf = (a: GhApp) =>
-    a.private !== false && isInstalled(a) && a.account_type === "User" ? (a.owner || a.installed_account || "") : ""
+    a.private && a.installed && a.account_type === "User" ? (a.owner || a.installed_account || "") : ""
   const personalOnlyApps = (v?.apps ?? [])
     .map((a) => ({ app: a, owner: personalOnlyOwnerOf(a) }))
     .filter((x) => x.owner)
@@ -108,7 +106,7 @@ function IndexView() {
           {(v.apps.length > 0 || connected) && <section><SectionLabel right={<Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => setCreateApp({})} data-gh-new-app><PlusIcon />{t("github:index.newApp")}</Button>}>GitHub App</SectionLabel>
             {v.apps.length > 0 ? <>
               <Group>{v.apps.map((a) => {
-                const installed = isInstalled(a)
+                const installed = a.installed
                 const personalOnlyOwner = personalOnlyOwnerOf(a)
                 const installBtn = (
                   <Button size="sm" variant={installed ? "ghost" : "default"} className="max-sm:px-2" nativeButton={false}
@@ -119,7 +117,7 @@ function IndexView() {
                   </Button>
                 )
                 return (
-                  <Row key={a.app_id ?? a.slug} icon={<GhIcon />} title={a.slug} sub={<Meta><span>{a.owner || t("github:index.personalAccount")}</span><span>{t("github:index.botIdentity", { slug: a.slug })}</span></Meta>} data-gh-app={a.slug}>
+                  <Row key={a.app_id} icon={<GhIcon />} title={a.slug} sub={<Meta><span>{a.owner || t("github:index.personalAccount")}</span><span>{t("github:index.botIdentity", { slug: a.slug })}</span></Meta>} data-gh-app={a.slug}>
                     {personalOnlyOwner
                       ? <HoverCard side="bottom" align="end" openDelay={150} width={300} content={
                           <div className="flex flex-col gap-2" data-gh-personal-hover={a.slug}>
@@ -132,7 +130,7 @@ function IndexView() {
                 )
               })}</Group>
               {personalOnlyApps.map(({ app, owner }) => (
-                <p key={app.app_id ?? app.slug} className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 px-1 type-footnote text-muted-foreground" data-gh-personal-note={app.slug}>
+                <p key={app.app_id} className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 px-1 type-footnote text-muted-foreground" data-gh-personal-note={app.slug}>
                   <span>{t(v.apps.length > 1 ? "github:index.personalOnlyNamed" : "github:index.personalOnlyHint", { slug: app.slug, owner })}</span>
                   <button type="button" className="steve-link" onClick={() => setCreateApp({ forOrg: true })} data-gh-personal-note-action>{t("github:index.newOrgApp")}</button>
                 </p>

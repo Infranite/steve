@@ -182,7 +182,7 @@ pub fn app_connection(c: &mut impl Read, ws: &str, app_id: i64) -> Result<Option
     )
 }
 
-/// Every `github_app` connection of an installation in a workspace (normally one).
+/// Every non-revoked `github_app` connection of an installation in a workspace (normally one).
 pub fn installation_connections(
     c: &mut impl Read,
     ws: &str,
@@ -195,6 +195,7 @@ pub fn installation_connections(
             .from("connections")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("adapter").eq("github_app"))
+            .and_where(Expr::col("status").ne("revoked"))
             .and_where(
                 dialect
                     .json_integer(Expr::col("config"), "installation_id")
@@ -205,7 +206,7 @@ pub fn installation_connections(
     )
 }
 
-/// Every `github_app` connection of one App's installation in a workspace.
+/// Every non-revoked `github_app` connection of one App's installation in a workspace.
 pub fn app_installation_connections(
     c: &mut impl Read,
     ws: &str,
@@ -219,6 +220,7 @@ pub fn app_installation_connections(
             .from("connections")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("adapter").eq("github_app"))
+            .and_where(Expr::col("status").ne("revoked"))
             .and_where(
                 dialect
                     .json_integer(Expr::col("config"), "app_id")
@@ -283,7 +285,7 @@ pub fn connection_label(c: &mut impl Read, id: &str) -> Result<Option<(String, S
     Ok(Some((adapter, handle, status)))
 }
 
-/// The App id of an installation, from any workspace's `github_app` connection.
+/// The App id of an installation, from any workspace's non-revoked `github_app` connection.
 pub fn app_of_installation(c: &mut impl Read, installation_id: i64) -> Result<Option<i64>> {
     let dialect = c.db().dialect();
     c.one(
@@ -291,6 +293,7 @@ pub fn app_of_installation(c: &mut impl Read, installation_id: i64) -> Result<Op
             .expr(dialect.json_integer(Expr::col("config"), "app_id"))
             .from("connections")
             .and_where(Expr::col("adapter").eq("github_app"))
+            .and_where(Expr::col("status").ne("revoked"))
             .and_where(
                 dialect
                     .json_integer(Expr::col("config"), "installation_id")
@@ -310,6 +313,7 @@ pub fn app_connections(c: &mut impl Read, ws: &str, app_id: i64) -> Result<Vec<S
             .from("connections")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("adapter").eq("github_app"))
+            .and_where(Expr::col("status").ne("revoked"))
             .and_where(
                 dialect
                     .json_integer(Expr::col("config"), "app_id")

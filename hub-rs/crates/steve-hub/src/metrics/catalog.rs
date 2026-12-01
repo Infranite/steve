@@ -1508,7 +1508,7 @@ pub(super) fn describe() {
     describe_counter!(
         "steve_github_webhook_total",
         Count,
-        "Incoming GitHub webhook requests at the HTTP boundary. Labels: kind (app, connection), outcome (accepted, duplicate, unauthorized, bad_request, rate_limited, unavailable, error)."
+        "Incoming GitHub webhook requests at the HTTP boundary. Labels: kind (app, connection), outcome (accepted, duplicate, unauthorized, bad_request, payload_too_large, rate_limited, unavailable, error)."
     );
     describe_counter!(
         "steve_github_delivery_outcome_total",

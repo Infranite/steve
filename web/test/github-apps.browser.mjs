@@ -127,15 +127,16 @@ try {
     assert.equal(await page.locator("[data-gh-connect]").count(), 0, "ConnectCard stays hidden when an App exists")
     await page.locator("[data-gh-new-app]").waitFor()
     const noteText = await page.locator('[data-gh-personal-note="steve-personal"]').innerText()
-    assert.match(noteText, /只能装在 alice-dev 账号上/)
-    assert.match(noteText, /新建一个组织的 App/)
+    assert.ok(noteText.includes("只能装在 alice-dev 账号上"), noteText)
+    assert.ok(noteText.includes("新建一个组织的 App"), noteText)
 
     const installLink = page.locator('[data-gh-app="steve-personal"] [data-gh-install-scope="personal"]')
     await installLink.waitFor()
     await installLink.hover()
     const hover = page.locator('[data-gh-personal-hover="steve-personal"]')
     await hover.waitFor()
-    assert.match(await hover.innerText(), /只能装在 alice-dev 账号上/)
+    const hoverText = await hover.innerText()
+    assert.ok(hoverText.includes("只能装在 alice-dev 账号上"), hoverText)
     await hover.locator("[data-gh-personal-new-org]").click()
 
     const dlg = page.locator("[data-gh-create-app-dialog]")
@@ -158,8 +159,10 @@ try {
       hash: "/#/github?app=created",
     })
     await page.locator("[data-gh-created]").waitFor()
-    assert.match(await page.locator('[data-gh-app="steve-personal"] [data-gh-install]').innerText(), /安装到更多仓库/)
-    assert.match(await page.locator('[data-gh-app="steve-org"] [data-gh-install]').innerText(), /安装到仓库/)
+    const personalInstallText = await page.locator('[data-gh-app="steve-personal"] [data-gh-install]').innerText()
+    assert.ok(personalInstallText.includes("安装到更多仓库"), personalInstallText)
+    const orgInstallText = await page.locator('[data-gh-app="steve-org"] [data-gh-install]').innerText()
+    assert.ok(orgInstallText.includes("安装到仓库"), orgInstallText)
     await page.close()
   }
 
@@ -191,7 +194,7 @@ try {
     await page.locator("[data-gh-add]").click()
     await dlg.waitFor()
     await dlg.locator('[data-select="gh-conn"]').click()
-    await page.getByRole("option", { name: /acme-org/ }).click()
+    await page.getByRole("option", { name: "acme-org", exact: false }).click()
     await dlg.locator('[data-gh-avail="acme-org/core-app"]').click()
     await dlg.locator("[data-gh-add-go]").click()
     await page.waitForFunction(() => location.hash.startsWith("#/github/ghr_7002"))

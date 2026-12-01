@@ -88,7 +88,10 @@ pub async fn read_body(headers: &HeaderMap, body: Body) -> Result<Bytes, Box<Res
 async fn app_hook(Extension(gh): Extension<GitHub>, headers: HeaderMap, body: Body) -> Response {
     let bytes = match read_body(&headers, body).await {
         Ok(b) => b,
-        Err(r) => return *r,
+        Err(r) => {
+            record_webhook_metric("app", "payload_too_large");
+            return *r;
+        }
     };
     gh.receive_app(&headers, &bytes).await
 }
@@ -103,7 +106,10 @@ pub async fn connection_hook(
 ) -> Response {
     let bytes = match read_body(&headers, body).await {
         Ok(b) => b,
-        Err(r) => return *r,
+        Err(r) => {
+            record_webhook_metric("connection", "payload_too_large");
+            return *r;
+        }
     };
     gh.receive_connection(&connection_id, &headers, &bytes)
         .await
@@ -420,22 +426,21 @@ impl GitHub {
         // the linked repo of this source, so the repo's 投递记录 shows it while it waits
         // (and an unbound repo or mismatched App never attaches to another connection's repo)
         let repo_id = match (&source, payload["repository"]["id"].as_i64()) {
-            (Source::App { ws, app_id }, Some(gh_id)) => {
+            (
+                Source::App {
+                    ws,
+                    app_id: Some(aid),
+                },
+                Some(gh_id),
+            ) => {
                 let inst_conns = payload["installation"]["id"]
                     .as_i64()
                     .and_then(|i| {
                         self.store()
                             .read(|c| {
-                                match app_id {
-                                    Some(aid) => {
-                                        steve_store::connections::app_installation_connections(
-                                            c, ws, *aid, i,
-                                        )
-                                    }
-                                    None => {
-                                        steve_store::connections::installation_connections(c, ws, i)
-                                    }
-                                }
+                                steve_store::connections::app_installation_connections(
+                                    c, ws, *aid, i,
+                                )
                                 .map_err(ApiError::from)
                             })
                             .ok()

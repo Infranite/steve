@@ -341,7 +341,7 @@ impl GitHub {
                 match inst {
                     None => {
                         return if event == "ping" {
-                            self.app_ping(ws, *app_id, payload)
+                            self.app_ping(ws, *app_id)
                         } else {
                             Outcome::ignored(Some(ws), None, "没有安装编号")
                         };
@@ -456,8 +456,8 @@ impl GitHub {
     }
 
     /// The App-level `ping` (no installation): every repo of the App's installations is reachable.
-    fn app_ping(&self, ws: &str, verified_app_id: Option<i64>, payload: &Value) -> Outcome {
-        let Some(app_id) = verified_app_id.or_else(|| payload["hook"]["app_id"].as_i64()) else {
+    fn app_ping(&self, ws: &str, verified_app_id: Option<i64>) -> Outcome {
+        let Some(app_id) = verified_app_id else {
             return Outcome::ok(ws, None);
         };
         let now = self.now();

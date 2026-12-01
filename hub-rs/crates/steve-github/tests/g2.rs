@@ -2212,3 +2212,529 @@ async fn webhook_for_unbound_repository_is_ignored_without_side_effects() {
     assert_eq!(d_pat.status, 401);
     assert_eq!(q(&h, Inspect::GhDeliveriesCount, &[&d_pat.id]), json!(0));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoked_app_connection_does_not_shadow_new_active_connection_webhook() {
+    let h = setup().await;
+    let me = caller(WS, ME);
+    const ORG_APP_ID: u64 = 2002;
+    const SHARED_INST: u64 = 5555;
+    const ORG_SECRET: &str = "org-webhook-secret";
+
+    h.fake
+        .add_app(
+            App {
+                id: defaults::APP_ID,
+                slug: "steve-personal".into(),
+                name: "Steve Personal".into(),
+                owner_login: "alice-dev".into(),
+                client_id: "Iv23liPERSONAL000001".into(),
+                client_secret: defaults::CLIENT_SECRET.into(),
+                webhook_secret: defaults::WEBHOOK_SECRET.into(),
+                pem: defaults::APP_PRIVATE_KEY_PEM.into(),
+            },
+            defaults::APP_PUBLIC_KEY_PEM,
+            false,
+        )
+        .expect("personal app");
+    h.fake
+        .add_app(
+            App {
+                id: ORG_APP_ID,
+                slug: "steve-org".into(),
+                name: "Steve Org".into(),
+                owner_login: "acme-org".into(),
+                client_id: "Iv23liORG00000000002".into(),
+                client_secret: "org-client-secret".into(),
+                webhook_secret: ORG_SECRET.into(),
+                pem: defaults::APP_PRIVATE_KEY_2_PEM.into(),
+            },
+            defaults::APP_PUBLIC_KEY_2_PEM,
+            true,
+        )
+        .expect("org app");
+    let org_gh_id = h.fake.add_repo("acme-org/core-app", true, "main");
+    h.fake.add_app_installation(
+        defaults::APP_ID,
+        SHARED_INST,
+        "alice-dev",
+        "User",
+        &["acme-org/core-app"],
+    );
+
+    // 1. Create and install App 1 on SHARED_INST, then mark its connection revoked.
+    let (s, v1) = call(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/github/app/manifest",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v1}");
+    let state1 = v1["state"].as_str().expect("state1");
+    let code1 = h.fake.manifest_code_for(defaults::APP_ID);
+    let (s, loc) = nav(
+        &h.api,
+        &me,
+        &format!("/github/app/manifest/callback?code={code1}&state={state1}"),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    let (s, loc) = nav(
+        &h.api,
+        &me,
+        &format!("/github/app/installed?installation_id={SHARED_INST}&setup_action=install"),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+
+    let old_conn_id = h
+        .env
+        .store()
+        .read(|c| steve_store::connections::app_connections(c, WS, defaults::APP_ID as i64))
+        .expect("old app conns")
+        .into_iter()
+        .next()
+        .expect("old conn id");
+    Seed::UpdateConnectionsStatus
+        .write(h.env.store(), &[&"revoked", &old_conn_id])
+        .expect("revoke old conn");
+
+    // 2. Install App 2 on the same SHARED_INST after the old connection was revoked.
+    h.fake.add_app_installation(
+        ORG_APP_ID,
+        SHARED_INST,
+        "acme-org",
+        "Organization",
+        &["acme-org/core-app"],
+    );
+    let (s, v2) = call(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/github/app/manifest",
+        Some(&json!({"owner": "acme-org"})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v2}");
+    let state2 = v2["state"].as_str().expect("state2");
+    let code2 = h.fake.manifest_code_for(ORG_APP_ID);
+    let (s, loc) = nav(
+        &h.api,
+        &me,
+        &format!("/github/app/manifest/callback?code={code2}&state={state2}"),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+    let (s, loc) = nav(
+        &h.api,
+        &me,
+        &format!("/github/app/installed?installation_id={SHARED_INST}&setup_action=install"),
+    )
+    .await;
+    assert_eq!((s, loc.as_str()), (302, "/#/github"));
+
+    let new_conn_id = h
+        .env
+        .store()
+        .read(|c| steve_store::connections::app_connections(c, WS, ORG_APP_ID as i64))
+        .expect("new app conns")
+        .into_iter()
+        .next()
+        .expect("new conn id");
+    assert_ne!(old_conn_id, new_conn_id);
+
+    // Every installation/App lookup skips the revoked connection.
+    let (app_of_inst, old_inst_conns, new_inst_conns, all_inst_conns, old_app_conns) = h
+        .env
+        .store()
+        .read(|c| {
+            Ok::<_, steve_store::StoreError>((
+                steve_store::connections::app_of_installation(c, SHARED_INST as i64)?,
+                steve_store::connections::app_installation_connections(
+                    c,
+                    WS,
+                    defaults::APP_ID as i64,
+                    SHARED_INST as i64,
+                )?,
+                steve_store::connections::app_installation_connections(
+                    c,
+                    WS,
+                    ORG_APP_ID as i64,
+                    SHARED_INST as i64,
+                )?,
+                steve_store::connections::installation_connections(c, WS, SHARED_INST as i64)?,
+                steve_store::connections::app_connections(c, WS, defaults::APP_ID as i64)?,
+            ))
+        })
+        .expect("connection queries");
+    assert_eq!(app_of_inst, Some(ORG_APP_ID as i64));
+    assert!(old_inst_conns.is_empty());
+    assert_eq!(new_inst_conns, vec![new_conn_id.clone()]);
+    assert_eq!(all_inst_conns, vec![new_conn_id.clone()]);
+    assert!(old_app_conns.is_empty());
+
+    let linked = link(&h, &new_conn_id, org_gh_id, None).await;
+    let org_repo_id = linked["id"].as_str().expect("repo id").to_string();
+
+    // 3. Deliver a pull_request webhook WITHOUT X-GitHub-Hook-Installation-Target-ID,
+    //    forcing hook_app() to resolve via app_of_installation().
+    let pr = h
+        .fake
+        .open_pr(
+            "acme-org/core-app",
+            "feat/no-target-header",
+            PR_SHA,
+            "PR after revoke",
+            "",
+            "someone",
+        )
+        .expect("pr");
+    let pr_json =
+        h.gh.conn(WS, &new_conn_id)
+            .expect("conn")
+            .get_if_changed(&format!("/repos/acme-org/core-app/pulls/{pr}"), None)
+            .await
+            .expect("pr json")
+            .body;
+    let payload = json!({
+        "action": "opened",
+        "number": pr,
+        "pull_request": pr_json,
+        "repository": {"id": org_gh_id, "full_name": "acme-org/core-app"},
+        "installation": {"id": SHARED_INST},
+        "sender": {"login": "bob-org", "type": "User"},
+    });
+    let body = serde_json::to_vec(&payload).expect("json");
+    let sig = steve_github::signature::sign(ORG_SECRET.as_bytes(), &body);
+    let resp = reqwest::Client::new()
+        .post(format!("{}/hooks/github", h.hooks))
+        .header("X-GitHub-Event", "pull_request")
+        .header("X-GitHub-Delivery", "d-after-revoke-no-target")
+        .header("X-Hub-Signature-256", sig)
+        .body(body)
+        .send()
+        .await
+        .expect("post webhook");
+    assert_eq!(resp.status().as_u16(), 202);
+
+    h.gh.settle().await;
+    assert_eq!(
+        q(
+            &h,
+            Inspect::GhDeliveriesStatus,
+            &[&"d-after-revoke-no-target"]
+        ),
+        json!("ok")
+    );
+    assert_eq!(q(&h, Inspect::GhPrsCount2, &[&org_repo_id]), json!(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn app_ping_ignores_unverified_payload_hook_app_id() {
+    let h = setup().await;
+    let me = caller(WS, ME);
+    const ORG_APP_ID: u64 = 2002;
+    const PERSONAL_INST: u64 = 4242;
+    const ORG_INST: u64 = 5353;
+
+    h.fake
+        .add_app(
+            App {
+                id: defaults::APP_ID,
+                slug: "steve-personal".into(),
+                name: "Steve Personal".into(),
+                owner_login: "alice-dev".into(),
+                client_id: "Iv23liPERSONAL000001".into(),
+                client_secret: defaults::CLIENT_SECRET.into(),
+                webhook_secret: defaults::WEBHOOK_SECRET.into(),
+                pem: defaults::APP_PRIVATE_KEY_PEM.into(),
+            },
+            defaults::APP_PUBLIC_KEY_PEM,
+            false,
+        )
+        .expect("personal app");
+    h.fake
+        .add_app(
+            App {
+                id: ORG_APP_ID,
+                slug: "steve-org".into(),
+                name: "Steve Org".into(),
+                owner_login: "acme-org".into(),
+                client_id: "Iv23liORG00000000002".into(),
+                client_secret: "org-client-secret".into(),
+                webhook_secret: "org-webhook-secret".into(),
+                pem: defaults::APP_PRIVATE_KEY_2_PEM.into(),
+            },
+            defaults::APP_PUBLIC_KEY_2_PEM,
+            true,
+        )
+        .expect("org app");
+    let org_gh_id = h.fake.add_repo("acme-org/core-app", true, "main");
+    h.fake
+        .add_app_installation(defaults::APP_ID, PERSONAL_INST, "alice-dev", "User", &[]);
+    h.fake.add_app_installation(
+        ORG_APP_ID,
+        ORG_INST,
+        "acme-org",
+        "Organization",
+        &["acme-org/core-app"],
+    );
+
+    for (owner, app_id, inst_id) in [
+        (None, defaults::APP_ID, PERSONAL_INST),
+        (Some("acme-org"), ORG_APP_ID, ORG_INST),
+    ] {
+        let body = match owner {
+            Some(o) => json!({"owner": o}),
+            None => json!({}),
+        };
+        let (s, v) = call(
+            &h.api,
+            Some(&me),
+            "POST",
+            "/github/app/manifest",
+            Some(&body),
+        )
+        .await;
+        assert_eq!(s, 200, "{v}");
+        let state = v["state"].as_str().expect("state");
+        let code = h.fake.manifest_code_for(app_id);
+        let (s, loc) = nav(
+            &h.api,
+            &me,
+            &format!("/github/app/manifest/callback?code={code}&state={state}"),
+        )
+        .await;
+        assert_eq!((s, loc.as_str()), (302, "/#/github?app=created"));
+        let (s, loc) = nav(
+            &h.api,
+            &me,
+            &format!("/github/app/installed?installation_id={inst_id}&setup_action=install"),
+        )
+        .await;
+        assert_eq!((s, loc.as_str()), (302, "/#/github"));
+    }
+
+    let org_conn_id = h
+        .env
+        .store()
+        .read(|c| steve_store::connections::app_connections(c, WS, ORG_APP_ID as i64))
+        .expect("org conns")
+        .into_iter()
+        .next()
+        .expect("org conn");
+    let linked = link(&h, &org_conn_id, org_gh_id, None).await;
+    let org_repo_id = linked["id"].as_str().expect("repo id").to_string();
+    assert_eq!(
+        h.env
+            .store()
+            .read(|c| steve_store::github::repo_get(c, &org_repo_id))
+            .expect("repo")
+            .expect("some")
+            .last_delivery,
+        None
+    );
+
+    // 1. Direct Source::App { app_id: None } must NOT trust payload["hook"]["app_id"].
+    let spoof_payload = json!({
+        "zen": "spoof",
+        "hook": {"id": 999, "app_id": ORG_APP_ID}
+    });
+    let out =
+        h.gh.apply(
+            &steve_github::sync::Source::App {
+                ws: WS.into(),
+                app_id: None,
+            },
+            "ping",
+            &spoof_payload,
+        )
+        .await;
+    assert_eq!(out.status, "ok");
+    assert_eq!(
+        h.env
+            .store()
+            .read(|c| steve_store::github::repo_get(c, &org_repo_id))
+            .expect("repo")
+            .expect("some")
+            .last_delivery,
+        None
+    );
+
+    // 2. Signed by App 1 (defaults::APP_ID) with spoofed payload.hook.app_id = ORG_APP_ID:
+    //    App 2's repo last_delivery remains untouched.
+    let hook_url = format!("{}/hooks/github", h.hooks);
+    let personal_sender = WebhookSender::with_target(
+        &hook_url,
+        defaults::WEBHOOK_SECRET.as_bytes().to_vec(),
+        4001,
+        "integration",
+        defaults::APP_ID,
+    );
+    let d = personal_sender
+        .send("ping", &spoof_payload)
+        .await
+        .expect("send ping");
+    assert_eq!(d.status, 202);
+    h.gh.settle().await;
+    assert_eq!(q(&h, Inspect::GhDeliveriesStatus, &[&d.id]), json!("ok"));
+    assert_eq!(
+        h.env
+            .store()
+            .read(|c| steve_store::github::repo_get(c, &org_repo_id))
+            .expect("repo")
+            .expect("some")
+            .last_delivery,
+        None
+    );
+}
+
+#[test]
+fn oversized_webhook_records_payload_too_large_metric() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct WebhookMetricSink {
+        counts: Arc<Mutex<HashMap<(String, String), u64>>>,
+    }
+
+    struct CounterHandle {
+        key: (String, String),
+        counts: Arc<Mutex<HashMap<(String, String), u64>>>,
+    }
+
+    impl metrics::CounterFn for CounterHandle {
+        fn increment(&self, value: u64) {
+            let mut map = self.counts.lock().unwrap();
+            *map.entry(self.key.clone()).or_insert(0) += value;
+        }
+        fn absolute(&self, value: u64) {
+            let mut map = self.counts.lock().unwrap();
+            map.insert(self.key.clone(), value);
+        }
+    }
+
+    impl metrics::Recorder for WebhookMetricSink {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            if key.name() == "steve_github_webhook_total" {
+                let kind = key
+                    .labels()
+                    .find(|l| l.key() == "kind")
+                    .map(|l| l.value().to_string())
+                    .unwrap_or_default();
+                let outcome = key
+                    .labels()
+                    .find(|l| l.key() == "outcome")
+                    .map(|l| l.value().to_string())
+                    .unwrap_or_default();
+                metrics::Counter::from_arc(Arc::new(CounterHandle {
+                    key: (kind, outcome),
+                    counts: self.counts.clone(),
+                }))
+            } else {
+                metrics::Counter::noop()
+            }
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let sink = WebhookMetricSink::default();
+
+    metrics::with_local_recorder(&sink, || {
+        rt.block_on(async {
+            let h = setup().await;
+            let router: Router = hooks::routes(h.gh.clone()).merge(
+                Router::new()
+                    .route(
+                        "/hooks/{connection_id}",
+                        axum::routing::post(hooks::connection_hook),
+                    )
+                    .layer(axum::Extension(h.gh.clone())),
+            );
+            let big = vec![b' '; hooks::BODY_LIMIT + 1];
+
+            for declared in [true, false] {
+                let mut app_req = Request::builder()
+                    .method("POST")
+                    .uri("/hooks/github")
+                    .header("X-GitHub-Event", "ping")
+                    .header("X-GitHub-Delivery", "d-big-app");
+                if declared {
+                    app_req = app_req.header(header::CONTENT_LENGTH, big.len());
+                }
+                let app_res = router
+                    .clone()
+                    .oneshot(app_req.body(Body::from(big.clone())).expect("app req"))
+                    .await
+                    .expect("infallible");
+                assert_eq!(app_res.status().as_u16(), 413);
+
+                let mut conn_req = Request::builder()
+                    .method("POST")
+                    .uri("/hooks/con_pat_dummy")
+                    .header("X-GitHub-Event", "push")
+                    .header("X-GitHub-Delivery", "d-big-conn");
+                if declared {
+                    conn_req = conn_req.header(header::CONTENT_LENGTH, big.len());
+                }
+                let conn_res = router
+                    .clone()
+                    .oneshot(conn_req.body(Body::from(big.clone())).expect("conn req"))
+                    .await
+                    .expect("infallible");
+                assert_eq!(conn_res.status().as_u16(), 413);
+            }
+        });
+    });
+
+    let counts = sink.counts.lock().unwrap();
+    assert_eq!(
+        counts.get(&("app".to_string(), "payload_too_large".to_string())),
+        Some(&2)
+    );
+    assert_eq!(
+        counts.get(&("connection".to_string(), "payload_too_large".to_string())),
+        Some(&2)
+    );
+}
