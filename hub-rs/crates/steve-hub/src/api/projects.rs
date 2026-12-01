@@ -256,11 +256,17 @@ pub async fn create(
             path = raw
         )));
     }
-    let path = if info.resolved_path.is_empty() {
+    let raw_path = if info.resolved_path.is_empty() {
         expand(&raw)
     } else {
         info.resolved_path
     };
+    let path = raw_path.trim_end_matches('/').to_owned();
+    if path.is_empty() || crate::wire::node_binding::root_id(FsPath::new(&path)).is_none() {
+        return Err(ApiError::bad_request(steve_i18n::t!(
+            "hub.project.binding_invalid_path"
+        )));
+    }
     ok(registration.save(&st, c, path, info.git).await?)
 }
 
@@ -454,6 +460,40 @@ fn record_binding_metric(op: &'static str, ok: bool) {
     .increment(1);
 }
 
+fn normalize_binding_path(raw: &str, is_local: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_PROJECT_PATH_LEN
+        || trimmed.chars().any(char::is_control)
+        || trimmed.split('/').any(|seg| seg == "..")
+    {
+        return None;
+    }
+    if is_local {
+        if !trimmed.starts_with('/') {
+            return None;
+        }
+        let cleaned = normalize(trimmed).trim_end_matches('/').to_owned();
+        if cleaned.is_empty() || crate::wire::node_binding::root_id(FsPath::new(&cleaned)).is_none()
+        {
+            return None;
+        }
+        return Some(cleaned);
+    }
+    if trimmed.starts_with('/') {
+        let cleaned = normalize(trimmed).trim_end_matches('/').to_owned();
+        return (!cleaned.is_empty()).then_some(cleaned);
+    }
+    let cleaned = trimmed.trim_end_matches('/');
+    if cleaned.is_empty() {
+        return None;
+    }
+    let (root, rel) = cleaned.split_once('/').unwrap_or((cleaned, ""));
+    na::RootId::new(root).ok()?;
+    na::RelPath::new(rel).ok()?;
+    Some(cleaned.to_owned())
+}
+
 /// `GET /api/projects/{id}/nodes`: list Project <-> Node bindings and workspace candidate Nodes.
 pub async fn list_nodes(
     State(st): State<AppState>,
@@ -462,7 +502,7 @@ pub async fn list_nodes(
 ) -> ApiResult {
     let store = st.backend.0.clone();
     let (ws, me, pid) = (c.ws.clone(), c.me.clone(), id.clone());
-    let (all_bindings, editable) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+    let (all_bindings, editable) = super::blocking(move || -> Result<_, ApiError> {
         store
             .read::<_, StoreError>(|r| {
                 let exists = steve_store::projects::project(r, &ws, &pid)?.is_some();
@@ -479,8 +519,7 @@ pub async fn list_nodes(
             })?
             .ok_or_else(|| ApiError::not_found(Noun::Project.missing()))
     })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))??;
+    .await?;
 
     let dispatch_nodes = st.domain.dispatch_nodes(&c.ws).await?;
     let visible_ids: std::collections::HashSet<&str> =
@@ -543,36 +582,20 @@ async fn upsert_node_inner(
     if na::NodeId::new(node_id.clone()).is_err() {
         return Err(ApiError::Invalid(vec!["node_id".into()]));
     }
-    if node_id == "local" {
+    let is_local = node_id == "local";
+    if is_local {
         require_fs_owner(&c)?;
     }
     let req: UpsertProjectNodeBindingRequest = json_body(&b)?;
     let validated_path: Option<String> = match req.mode {
         ProjectNodeBindingMode::Directory => {
-            let raw = req.path.as_deref().map(str::trim).unwrap_or("");
-            let valid = !raw.is_empty()
-                && raw.len() <= MAX_PROJECT_PATH_LEN
-                && !raw.chars().any(char::is_control)
-                && (node_id != "local" || raw.starts_with('/'));
-            if !valid {
+            let raw = req.path.as_deref().unwrap_or("");
+            let Some(cleaned) = normalize_binding_path(raw, is_local) else {
                 return Err(ApiError::bad_request(steve_i18n::t!(
                     "hub.project.binding_invalid_path"
                 )));
-            }
-            let normalized = if node_id == "local" {
-                normalize(raw)
-            } else {
-                raw.to_owned()
             };
-            if normalized == "/"
-                || (node_id == "local"
-                    && crate::wire::node_binding::root_id(FsPath::new(&normalized)).is_none())
-            {
-                return Err(ApiError::bad_request(steve_i18n::t!(
-                    "hub.project.binding_invalid_path"
-                )));
-            }
-            Some(normalized)
+            Some(cleaned)
         }
         ProjectNodeBindingMode::RemoteGit => {
             if req.path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
@@ -582,17 +605,20 @@ async fn upsert_node_inner(
         }
     };
 
-    let is_local = node_id == "local";
-    let store = st.backend.0.clone();
     let mode = req.mode;
-    let binding = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-        let out: Result<_, BindingWriteError> = store.write(|tx| {
-            if Members::new(tx).role(&c.ws, &c.me)?.as_deref() != Some("owner") {
+    // Validate workspace ownership, project state, and anti-enumeration boundaries before probing
+    // the host filesystem or checking PR-1 execution support.
+    let store_chk = st.backend.0.clone();
+    let (ws_chk, me_chk, pid_chk, nid_chk) =
+        (c.ws.clone(), c.me.clone(), id.clone(), node_id.clone());
+    super::blocking(move || -> Result<(), ApiError> {
+        let out: Result<(), BindingWriteError> = store_chk.read(|r| {
+            if Members::new(r).role(&ws_chk, &me_chk)?.as_deref() != Some("owner") {
                 return Err(
                     ApiError::Json(403, steve_i18n::t!("hub.project.binding_owner_only")).into(),
                 );
             }
-            let Some(proj) = steve_store::projects::project(tx, &c.ws, &id)? else {
+            let Some(proj) = steve_store::projects::project(r, &ws_chk, &pid_chk)? else {
                 return Err(ApiError::not_found(Noun::Project.missing()).into());
             };
             if proj.archived {
@@ -609,18 +635,18 @@ async fn upsert_node_inner(
                 )
                 .into());
             }
-            if node_id != "local" {
+            if nid_chk != "local" {
                 // Check ownership first so non-owners never observe whether another user's Node
                 // exists or is paused/revoked (#744-B7).
-                if steve_store::node_directory::owner(tx, &node_id)?.as_deref()
-                    != Some(c.me.as_str())
+                if steve_store::node_directory::owner(r, &nid_chk)?.as_deref()
+                    != Some(me_chk.as_str())
                 {
                     return Err(ApiError::not_found(steve_i18n::t!(
                         "hub.project.binding_node_not_found"
                     ))
                     .into());
                 }
-                match crate::wire::node_binding::remote_refusal(tx, &node_id, &c.ws)? {
+                match crate::wire::node_binding::remote_refusal(r, &nid_chk, &ws_chk)? {
                     None => {}
                     Some(crate::wire::node_binding::RemoteRefusal::Shared) => {
                         return Err(
@@ -642,6 +668,69 @@ async fn upsert_node_inner(
                     }
                 }
             }
+            Ok(())
+        });
+        out.map_err(Into::into)
+    })
+    .await?;
+
+    // Remote Node and RemoteGit execution are not enabled yet in PR 1: fail closed instead of
+    // storing an active binding that execution unconditionally rejects.
+    if !is_local || mode != ProjectNodeBindingMode::Directory {
+        return Err(ApiError::Json(
+            409,
+            steve_i18n::t!("hub.project.binding_exec_unsupported"),
+        ));
+    }
+
+    // Verify local host directory existence and canonicalize symlinks (blocking symlinks to `/`).
+    let raw_local = validated_path
+        .ok_or_else(|| ApiError::bad_request(steve_i18n::t!("hub.project.binding_invalid_path")))?;
+    let local = local_node(st)?;
+    let info = local
+        .describe_dir(na::DescribeDirRequest {
+            path: raw_local.clone(),
+            with_readme: false,
+        })
+        .await
+        .map_err(map_node_err)?;
+    if !info.exists || !info.is_dir {
+        return Err(ApiError::bad_request(steve_i18n::t!(
+            "hub.project.dir_missing",
+            path = raw_local
+        )));
+    }
+    let canonical_local = if info.resolved_path.is_empty() {
+        raw_local
+    } else {
+        info.resolved_path
+    }
+    .trim_end_matches('/')
+    .to_owned();
+    if canonical_local.is_empty()
+        || crate::wire::node_binding::root_id(FsPath::new(&canonical_local)).is_none()
+    {
+        return Err(ApiError::bad_request(steve_i18n::t!(
+            "hub.project.binding_invalid_path"
+        )));
+    }
+
+    let store = st.backend.0.clone();
+    let binding = super::blocking(move || -> Result<_, ApiError> {
+        let out: Result<_, BindingWriteError> = store.write(|tx| {
+            if Members::new(tx).role(&c.ws, &c.me)?.as_deref() != Some("owner") {
+                return Err(
+                    ApiError::Json(403, steve_i18n::t!("hub.project.binding_owner_only")).into(),
+                );
+            }
+            let Some(proj) = steve_store::projects::project(tx, &c.ws, &id)? else {
+                return Err(ApiError::not_found(Noun::Project.missing()).into());
+            };
+            if proj.archived {
+                return Err(
+                    ApiError::Json(409, steve_i18n::t!("hub.project.binding_archived")).into(),
+                );
+            }
             let saved = steve_store::projects::upsert_binding(
                 tx,
                 &steve_store::projects::UpsertProjectNodeBinding {
@@ -650,7 +739,7 @@ async fn upsert_node_inner(
                     node_id: &node_id,
                     status: ProjectNodeBindingStatus::Active,
                     mode,
-                    path: validated_path.as_deref(),
+                    path: Some(canonical_local.as_str()),
                     access_status: ProjectNodeAccessStatus::Unknown,
                     access_reason: None,
                     access_detail: None,
@@ -669,15 +758,14 @@ async fn upsert_node_inner(
                 &json!({
                     "node_id": node_id,
                     "mode": mode.as_str(),
-                    "path": validated_path,
+                    "path": canonical_local,
                 }),
             )?;
             Ok(saved)
         });
         out.map_err(Into::into)
     })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))??;
+    .await?;
 
     if is_local && let Some(ws) = &st.workspaces {
         let _ = ws.refresh_roots();
@@ -701,16 +789,24 @@ async fn delete_node_inner(st: &AppState, c: Ctx, id: String, node_id: String) -
         return Err(ApiError::Invalid(vec!["node_id".into()]));
     }
     let is_local = node_id == "local";
+    if is_local {
+        require_fs_owner(&c)?;
+    }
     let store = st.backend.0.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+    super::blocking(move || -> Result<(), ApiError> {
         let out: Result<(), BindingWriteError> = store.write(|tx| {
             if Members::new(tx).role(&c.ws, &c.me)?.as_deref() != Some("owner") {
                 return Err(
                     ApiError::Json(403, steve_i18n::t!("hub.project.binding_owner_only")).into(),
                 );
             }
-            if steve_store::projects::project(tx, &c.ws, &id)?.is_none() {
+            let Some(proj) = steve_store::projects::project(tx, &c.ws, &id)? else {
                 return Err(ApiError::not_found(Noun::Project.missing()).into());
+            };
+            if proj.archived {
+                return Err(
+                    ApiError::Json(409, steve_i18n::t!("hub.project.binding_archived")).into(),
+                );
             }
             if !steve_store::projects::remove_binding(tx, &c.ws, &id, &node_id)? {
                 return Err(
@@ -728,8 +824,7 @@ async fn delete_node_inner(st: &AppState, c: Ctx, id: String, node_id: String) -
         });
         out.map_err(Into::into)
     })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))??;
+    .await?;
     if is_local && let Some(ws) = &st.workspaces {
         let _ = ws.refresh_roots();
     }

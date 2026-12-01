@@ -286,6 +286,7 @@
   "hub.project.binding_node_inactive": "该 Node 当前处于暂停或未激活状态，暂时不能绑定。",
   "hub.project.binding_not_found": "该项目尚未绑定此 Node。",
   "hub.project.binding_invalid_path": "请填写有效的非根目录路径用于此 Node 绑定。",
+  "hub.project.binding_exec_unsupported": "当前仅支持激活本机目录绑定；远端 Node 与 Remote Git 项目执行尚未启用。",
   "hub.onboard.owner_only": "仅实例管理员可以开始或跳过初次见面",
   "hub.check.adapter_missing": "ACP 适配器 %{harness} 不在 %{adapter}；启动 %{harness} 任务前，先安装它的 ACP 适配器，并把它的注册项配成绝对路径（docs/deployment.md#harness-setup）",
   "hub.check.node_missing": "STEVE_NODE：Node.js 可执行文件不在 %{node}；启动 %{harness} 任务前，先安装 Node.js，或把它设成绝对路径",

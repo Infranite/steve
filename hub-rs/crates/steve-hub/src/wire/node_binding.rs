@@ -10,7 +10,11 @@ pub(crate) fn root_id(path: &Path) -> Option<RootId> {
     if !path.is_absolute() {
         return None;
     }
-    RootId::new(derived_id("host-root", path.to_str()?)).ok()
+    let trimmed = path.to_str()?.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    RootId::new(derived_id("host-root", trimmed)).ok()
 }
 fn at(path: &str) -> Option<RootPath> {
     Some(RootPath {
@@ -375,11 +379,19 @@ pub(crate) fn node_takes(
 /// directories of its items and their sessions).
 pub(crate) fn roots(store: &Store, extra: &[PathBuf]) -> Result<Vec<HostRoot>, StoreError> {
     let (rw, ro) = store.read(|r| steve_store::node_sessions::placements::roots(r))?;
-    let mut rw: Vec<PathBuf> = rw.into_iter().map(PathBuf::from).collect();
-    rw.extend(extra.iter().cloned());
+    let clean = |raw: String| -> Option<PathBuf> {
+        let trimmed = raw.trim_end_matches('/');
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    };
+    let mut rw: Vec<PathBuf> = rw.into_iter().filter_map(clean).collect();
+    rw.extend(
+        extra
+            .iter()
+            .filter_map(|p| clean(p.to_string_lossy().into_owned())),
+    );
     rw.sort();
     rw.dedup();
-    let mut ro: Vec<PathBuf> = ro.into_iter().map(PathBuf::from).collect();
+    let mut ro: Vec<PathBuf> = ro.into_iter().filter_map(clean).collect();
     ro.sort();
     ro.dedup();
     ro.retain(|p| rw.binary_search(p).is_err());
@@ -408,6 +420,20 @@ pub(crate) fn roots(store: &Store, extra: &[PathBuf]) -> Result<Vec<HostRoot>, S
 mod tests {
     use super::super::node_tools::tests::fixture;
     use super::*;
+    #[test]
+    fn root_id_ignores_trailing_slashes_and_rejects_filesystem_root() {
+        assert_eq!(
+            root_id(Path::new("/repo/core/")),
+            root_id(Path::new("/repo/core"))
+        );
+        assert_eq!(
+            root_id(Path::new("/repo/core///")),
+            root_id(Path::new("/repo/core"))
+        );
+        assert_eq!(root_id(Path::new("/")), None);
+        assert_eq!(root_id(Path::new("///")), None);
+    }
+
     #[test]
     fn changed_workspace_specs_get_stable_distinct_resources() {
         let old = PrepareKind::Scratch;

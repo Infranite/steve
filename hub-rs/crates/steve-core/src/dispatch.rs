@@ -424,14 +424,14 @@ impl Tx<'_> {
             });
             return Ok(None);
         }
-        let (team, goal, tags, node_tags, project_name, project_nodes, wf_excluded_bots) =
+        let (team, goal, tags, node_tags, project_opt, visible_project_nodes, wf_excluded_bots) =
             db.store().read::<_, CoreError>(|r| {
                 let (team, goal, tags, _) = Self::item_placement_inputs(r, &db, &item)?;
                 let node_tags = steve_store::nodes::item_tags(r, &item.id)?;
-                let (project_name, project_nodes) = match item.project_id.as_deref() {
+                let (project_opt, visible_project_nodes) = match item.project_id.as_deref() {
                     Some(pid) => (
-                        db.project(Some(pid))?.map(|p| p.name),
-                        steve_store::projects::active_binding_nodes(r, pid)?,
+                        db.project(Some(pid))?,
+                        steve_store::projects::visible_active_binding_nodes(r, ws, pid)?,
                     ),
                     None => (None, Vec::new()),
                 };
@@ -441,17 +441,26 @@ impl Tx<'_> {
                     goal,
                     tags,
                     node_tags,
-                    project_name,
-                    project_nodes,
+                    project_opt,
+                    visible_project_nodes,
                     wf_excluded_bots,
                 ))
             })?;
+        let mut project_nodes = Vec::with_capacity(visible_project_nodes.len());
+        if let Some(ref proj) = project_opt {
+            for node in visible_project_nodes {
+                if self.rt().can_execute_project_on_node(ws, proj, &node)? {
+                    project_nodes.push(node);
+                }
+            }
+        }
+        let project_name = project_opt.as_ref().map(|p| p.name.as_str());
         let prompt = dispatch_prompt(&DispatchPromptInput {
             title: &item.title,
             goal: &goal,
             tags: &tags,
             project_id: item.project_id.as_deref(),
-            project_name: project_name.as_deref(),
+            project_name,
             project_nodes: &project_nodes,
             team: team.as_ref(),
             required_node: job.required_node.as_deref(),
@@ -676,37 +685,39 @@ impl Tx<'_> {
                     }
                     let effective_node = resolved_chosen_node.as_deref().or(hard_node);
 
-                    let combined_nodes = if choice_err.is_none() && !chosen_node_tags.is_empty() {
-                        let mut merged = initial_item_tags.clone();
-                        let mut bad_tag = false;
-                        for raw in &chosen_node_tags {
-                            let Some(tag) = steve_store::nodes::tag_of(raw) else {
-                                bad_tag = true;
-                                break;
-                            };
-                            if !merged.contains(&tag) {
-                                if merged.len() >= crate::gateway::MAX_NODE_TAGS_PER_ITEM {
+                    let (merged_item_tags, combined_nodes) =
+                        if choice_err.is_none() && !chosen_node_tags.is_empty() {
+                            let mut merged = initial_item_tags.clone();
+                            let mut bad_tag = false;
+                            for raw in &chosen_node_tags {
+                                let Some(tag) = steve_store::nodes::tag_of(raw) else {
                                     bad_tag = true;
                                     break;
+                                };
+                                if !merged.contains(&tag) {
+                                    if merged.len() >= crate::gateway::MAX_NODE_TAGS_PER_ITEM {
+                                        bad_tag = true;
+                                        break;
+                                    }
+                                    merged.push(tag);
                                 }
-                                merged.push(tag);
                             }
-                        }
-                        if bad_tag {
-                            choice_err = Some(PlacementBlocked {
-                                reason: PlacementRejection::Tag,
-                                rejected: vec![PlacementBlocker {
-                                    bot: Some(chosen.clone().into()),
+                            if bad_tag {
+                                choice_err = Some(PlacementBlocked {
                                     reason: PlacementRejection::Tag,
-                                }],
-                            });
-                            None
+                                    rejected: vec![PlacementBlocker {
+                                        bot: Some(chosen.clone().into()),
+                                        reason: PlacementRejection::Tag,
+                                    }],
+                                });
+                                (None, None)
+                            } else {
+                                let matching = steve_store::nodes::with_all_tags(w, &merged)?;
+                                (Some(merged), Some(matching))
+                            }
                         } else {
-                            Some(steve_store::nodes::with_all_tags(w, &merged)?)
-                        }
-                    } else {
-                        None
-                    };
+                            (None, None)
+                        };
 
                     let validated = match choice_err {
                         Some(blocked) => Err(CoreError::Placement(blocked)),
@@ -737,6 +748,9 @@ impl Tx<'_> {
                             let bot_id = placement.explanation.bot.as_str().to_owned();
                             if bot_dispatch::initial(w, item_id)?.is_none() {
                                 bot_dispatch::record(w, ws, item_id, None, Ok(&placement))?;
+                            }
+                            if let Some(ref merged) = merged_item_tags {
+                                steve_store::nodes::set_item_tags(w, item_id, merged)?;
                             }
                             if item.project_id.is_none()
                                 && let Some(ref proj) = resolved_project
@@ -1837,13 +1851,62 @@ mod tests {
             .store()
             .read(|r| steve_store::nodes::item_tags(r, &item3.id))
             .unwrap();
-        assert!(tags3.is_empty());
+        assert_eq!(
+            tags3,
+            vec!["gpu".to_string()],
+            "model-selected node_tags must persist to item_node_tags for failover/handoff"
+        );
         let tl3 = k.db().timeline(&item3.id).unwrap();
         assert!(
             tl3.iter().any(|m| {
                 m.text.contains("\"code\":\"selected\"") && m.text.contains("\"node\":\"mbp\"")
             }),
             "selected timeline event should carry resolved node: {tl3:?}"
+        );
+
+        // 4. Shared workspace must never leak private/paused/revoked remote Node IDs into
+        //    prepare_dispatch_job prompt (#803 blocker #4).
+        steve_store::testkit::hub::api::seed_member_session(
+            k.db().store(),
+            "sub_member_dispatch_filter",
+            "Member",
+            &[WS],
+            "tok_member_dispatch_filter",
+        )
+        .unwrap();
+        let _item4 = k
+            .core
+            .create_item(CreateItem {
+                ws: WS.into(),
+                title: "Shared workspace prompt filter".into(),
+                goal: "Do not leak private remote node IDs".into(),
+                project: Some(Some(proj.id.clone())),
+                ..Default::default()
+            })
+            .unwrap();
+        let job4 = k
+            .db()
+            .store()
+            .write(|w| bot_dispatch::claim_next_dispatch(w, "dsp_shared_filter"))
+            .unwrap()
+            .expect("claimed job4");
+        let captured_prompt = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        {
+            let sink = captured_prompt.clone();
+            k.gw.set(move |prompt, _| {
+                *sink.lock().unwrap() = prompt.to_owned();
+                Ok(r#"{"bot":"review","node":"local","why":"local only"}"#.into())
+            });
+        }
+        k.core.run_dispatch_job(job4).await;
+        let prompt4 = captured_prompt.lock().unwrap().clone();
+        assert!(
+            !prompt4.contains("mbp"),
+            "shared workspace prompt must not leak remote node_id `mbp`: {prompt4}"
+        );
+        assert!(
+            prompt4.contains("local"),
+            "shared workspace prompt should still advertise local binding: {prompt4}"
         );
     }
 

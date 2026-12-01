@@ -1244,7 +1244,30 @@ fn git_projects_includes_hub_and_remote_devices_and_excludes_archived_or_dir() {
         found,
         vec![
             (hub_git.id, "HubGit".into(), "/tmp/hub-git".into()),
-            (remote_git.id, "RemoteGit".into(), "root_1/repo".into()),
+            (
+                remote_git.id.clone(),
+                "RemoteGit".into(),
+                "root_1/repo".into(),
+            ),
         ]
     );
+
+    // Projects::patch atomically trims remote_url/default_branch (whitespace -> None).
+    let patched = s
+        .projects()
+        .patch(
+            &remote_git.id,
+            &ProjectPatch {
+                remote_url: Some(Some("  https://git.example.com/org/repo.git  ".into())),
+                default_branch: Some(Some("   ".into())),
+                ..Default::default()
+            },
+            "u",
+        )
+        .unwrap();
+    assert_eq!(
+        patched.remote_url.as_deref(),
+        Some("https://git.example.com/org/repo.git")
+    );
+    assert_eq!(patched.default_branch, None);
 }

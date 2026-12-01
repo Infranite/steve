@@ -144,6 +144,26 @@ pub fn active_binding_nodes(c: &mut impl Read, project_id: &str) -> Result<Vec<S
     )
 }
 
+/// Active binding Node IDs for `project_id` filtered to Nodes visible in `ws` (`"local"` plus
+/// active remote Nodes from [`crate::node_directory::workspace_candidates`]).
+/// Prevents leaking revoked, paused, or private remote Node IDs into shared-workspace prompts.
+pub fn visible_active_binding_nodes(
+    c: &mut impl Read,
+    ws: &str,
+    project_id: &str,
+) -> Result<Vec<String>> {
+    let mut allowed: std::collections::HashSet<String> =
+        crate::node_directory::workspace_candidates(c, ws)?
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+    allowed.insert("local".to_owned());
+    Ok(active_binding_nodes(c, project_id)?
+        .into_iter()
+        .filter(|n| allowed.contains(n))
+        .collect())
+}
+
 /// Active non-archived projects in `ws` grouped by bound execution `node_id`.
 pub fn active_projects_by_node(
     c: &mut impl Read,
@@ -172,6 +192,57 @@ pub fn active_projects_by_node(
         grouped.entry(node_id).or_default().push((project_id, name));
     }
     Ok(grouped)
+}
+
+fn preferred_active_directory_binding(
+    c: &mut impl Read,
+    ws: &str,
+    project_id: &str,
+) -> Result<Option<(String, String)>> {
+    c.one(
+        Query::select()
+            .columns(["node_id", "path"])
+            .from("project_node_bindings")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("project_id").eq(project_id))
+            .and_where(Expr::col("status").eq(ProjectNodeBindingStatus::Active.as_str()))
+            .and_where(Expr::col("mode").eq(ProjectNodeBindingMode::Directory.as_str()))
+            .and_where(Expr::col("path").is_not_null())
+            .and_where(Expr::col("path").ne(""))
+            .order_by_expr(Expr::col("node_id").eq("local"), Order::Desc)
+            .order_by("node_id", Order::Asc)
+            .limit(1),
+        |r| Ok((r.get::<String>(0)?, r.get::<String>(1)?)),
+    )
+}
+
+/// Synchronize legacy `projects.device_id` and `projects.path` with the authoritative
+/// `project_node_bindings` rows inside the same write transaction so single-truth readers never
+/// drift or hit `Code::Forbidden` after local bindings change.
+fn sync_project_checkout_columns_tx(
+    w: &mut W<'_>,
+    ws: &str,
+    project_id: &str,
+    ts: i64,
+) -> Result<()> {
+    let preferred = preferred_active_directory_binding(w, ws, project_id)?;
+    let (device_id, path) = match preferred {
+        Some((nid, p)) if nid == "local" => ("hub".to_owned(), p),
+        Some((nid, p)) => (nid, p),
+        None => (String::new(), String::new()),
+    };
+    w.exec(
+        Query::update()
+            .table("projects")
+            .values([
+                ("device_id", device_id.into()),
+                ("path", path.into()),
+                ("updated", ts.into()),
+            ])
+            .and_where(Expr::col("id").eq(project_id))
+            .and_where(Expr::col("workspace_id").eq(ws)),
+    )?;
+    Ok(())
 }
 
 /// Create or update one `(project_id, node_id)` binding and emit `ConfigEvent::Project`.
@@ -221,6 +292,7 @@ pub fn upsert_binding(
                     .to_owned(),
             ),
     )?;
+    sync_project_checkout_columns_tx(w, input.workspace_id, input.project_id, ts)?;
     w.emit(ConfigEvent::Project {
         ws: input.workspace_id.into(),
         id: input.project_id.into(),
@@ -239,6 +311,7 @@ pub fn remove_binding(w: &mut W<'_>, ws: &str, project_id: &str, node_id: &str) 
             .and_where(Expr::col("node_id").eq(node_id)),
     )?;
     if deleted > 0 {
+        sync_project_checkout_columns_tx(w, ws, project_id, now())?;
         w.emit(ConfigEvent::Project {
             ws: ws.into(),
             id: project_id.into(),

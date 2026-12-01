@@ -138,6 +138,19 @@ fn project_binding_blocker(
     Ok(None)
 }
 
+/// Public read-only eligibility helper mirroring [`project_binding_blocker`] so dispatch prompts
+/// and `steve_nodes_list` only advertise `(project, node)` pairs that execution can actually run.
+pub(crate) fn can_execute_project_binding(
+    c: &mut impl Read,
+    ws: &str,
+    project_id: &str,
+    archived: bool,
+    project_ws: &str,
+    node: &str,
+) -> steve_store::Result<bool> {
+    Ok(project_binding_blocker(c, ws, project_id, archived, project_ws, node)?.is_none())
+}
+
 /// Structural constraints shared by preflight and the binding transaction: authorization, the
 /// project's active Node bindings, the item's tag, and the Node the item's other sessions are bound to.
 fn node_blocker(
@@ -655,9 +668,37 @@ impl RoutedRuntime {
                 rejected.push(Reason::BindFailed);
                 continue;
             }
+            let failed_over = explanation.is_none()
+                && routes
+                    .initial
+                    .as_ref()
+                    .is_some_and(|p| p.node.as_str() != node.as_str());
             let receipt = routes.placement(node, *priority, &choice, &rejected, explanation);
             match rt.bind_after_scoped(&plan, after, &receipt, system_context) {
                 Ok(()) => {
+                    if failed_over
+                        && let Ok(payload) =
+                            serde_json::to_string(&steve_types::DispatchEvent::Selected {
+                                bot: receipt.explanation.bot.clone(),
+                                node: Some(receipt.node.clone()),
+                                why: None,
+                            })
+                        && let Err(e) = self.store.timeline().add(
+                            &item.id,
+                            "steve",
+                            "dispatch",
+                            &payload,
+                            Some(session),
+                            &[],
+                        )
+                    {
+                        tracing::warn!(
+                            item = %item.id,
+                            session,
+                            node,
+                            "failover dispatch timeline event not recorded: {e}"
+                        );
+                    }
                     let mut eligible_count = 1usize;
                     for (_, other_node, _) in &ranked[idx + 1..] {
                         match self.route_blocker(&target, other_node) {

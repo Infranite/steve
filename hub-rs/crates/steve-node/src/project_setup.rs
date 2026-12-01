@@ -195,6 +195,15 @@ pub fn describe_dir(raw: &str, with_readme: bool) -> ApiResult<DescribeDirRespon
             readmes: vec![],
         });
     }
+    let resolved = if exists && is_dir {
+        std::fs::canonicalize(p)
+            .ok()
+            .and_then(|c| c.to_str().map(str::to_owned))
+            .unwrap_or(resolved)
+    } else {
+        resolved
+    };
+    let p = Path::new(&resolved);
     let git = is_dir && Path::new(&join_path(&resolved, ".git")).exists();
     if !with_readme {
         return Ok(DescribeDirResponse {

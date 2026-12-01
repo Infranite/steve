@@ -486,7 +486,9 @@ export function BlockedPlacement({ blocked }: { blocked: PlacementBlocked }) {
   const botSetup: PlacementRejection[] = ["bot", "excluded", "no_bindings", "no_candidates", "outside_team", "unauthorized"]
   const deviceSetup: PlacementRejection[] = ["offline", "harness", "model", "permission", "signin", "session_probe", "pending", "effort", "tag"]
   const projectSetup: PlacementRejection[] = ["project", "project_node_unbound"]
-  const fix = botSetup.includes(blocked.reason) ? "bots" : deviceSetup.includes(blocked.reason) ? "devices" : projectSetup.includes(blocked.reason) ? "projects" : undefined
+  const pickFix = (r: PlacementRejection): "bots" | "devices" | "projects" | undefined =>
+    botSetup.includes(r) ? "bots" : deviceSetup.includes(r) ? "devices" : projectSetup.includes(r) ? "projects" : undefined
+  const fix = pickFix(blocked.reason) ?? reasons.map(pickFix).find(Boolean)
   return <div role="alert" className="rounded-lg bg-muted p-3 type-footnote" data-placement-blocked={blocked.reason}>
     <p>{reasonLabel(t, blocked.reason)}</p>
     {reasons.map(reason => <p key={reason} className="text-muted-foreground">{reasonLabel(t, reason)}</p>)}

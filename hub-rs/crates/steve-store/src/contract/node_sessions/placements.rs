@@ -12,19 +12,52 @@ pub struct Directory {
 }
 
 pub fn project(r: &mut impl Read, id: &str) -> Result<Option<Directory>> {
-    r.one(
+    let Some((device, path, archived)) = r.one(
         Query::select()
             .columns(["device_id", "path", "archived"])
             .from("projects")
             .and_where(Expr::col("id").eq(id)),
         |row| {
-            Ok(Directory {
-                device: row.get(0)?,
-                path: row.get(1)?,
-                archived: row.get(2)?,
-            })
+            Ok((
+                row.get::<String>(0)?,
+                row.get::<String>(1)?,
+                row.get::<bool>(2)?,
+            ))
         },
-    )
+    )?
+    else {
+        return Ok(None);
+    };
+    if let Some((node_id, bind_path)) = r.one(
+        Query::select()
+            .columns(["node_id", "path"])
+            .from("project_node_bindings")
+            .and_where(Expr::col("project_id").eq(id))
+            .and_where(Expr::col("status").eq("active"))
+            .and_where(Expr::col("mode").eq("directory"))
+            .and_where(Expr::col("path").is_not_null())
+            .and_where(Expr::col("path").ne(""))
+            .order_by_expr(Expr::col("node_id").eq("local"), Order::Desc)
+            .order_by("node_id", Order::Asc)
+            .limit(1),
+        |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+    )? {
+        let resolved_device = if node_id == "local" {
+            "hub".to_owned()
+        } else {
+            node_id
+        };
+        return Ok(Some(Directory {
+            device: resolved_device,
+            path: bind_path,
+            archived,
+        }));
+    }
+    Ok(Some(Directory {
+        device,
+        path,
+        archived,
+    }))
 }
 
 fn archived_project() -> Expr {

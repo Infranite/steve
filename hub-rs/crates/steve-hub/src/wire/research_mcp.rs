@@ -505,7 +505,21 @@ pub fn nodes_list(
                 list.push((n.id, n.name));
             }
             let tags = steve_store::nodes::all_tags(r)?;
-            let projects = steve_store::projects::active_projects_by_node(r, ws)?;
+            let raw_projects = steve_store::projects::active_projects_by_node(r, ws)?;
+            let mut projects = std::collections::BTreeMap::new();
+            for (node_id, items) in raw_projects {
+                let mut eligible = Vec::new();
+                for (pid, pname) in items {
+                    if crate::wire::bot_dispatch::can_execute_project_binding(
+                        r, ws, &pid, false, ws, &node_id,
+                    )? {
+                        eligible.push((pid, pname));
+                    }
+                }
+                if !eligible.is_empty() {
+                    projects.insert(node_id, eligible);
+                }
+            }
             Ok::<_, steve_store::StoreError>((list, tags, projects))
         })
         .map_err(|e| e.to_string())?;

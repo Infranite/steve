@@ -430,6 +430,17 @@ pub trait AgentRuntime: Send + Sync {
         let _ = session_id;
         false
     }
+    /// Whether this runtime can execute `project` on `node` (structural project/node binding
+    /// eligibility, independent of Bot harness/model). Defaults to `true` for test runtimes;
+    /// production `RoutedRuntime` mirrors `project_binding_blocker`.
+    fn can_execute_project_on_node(
+        &self,
+        _workspace: &str,
+        _project: &steve_store::Project,
+        _node: &str,
+    ) -> crate::Result<bool> {
+        Ok(true)
+    }
     /// Gives back the worktree `session_id` works in through its backend; `keep_branch`: its
     /// branch stays. `Ok(true)`: on its way ([`crate::Core::workspace_tidied`] tells what came of
     /// it). `Ok(false)`: the backend has no worktree of it now; nothing was done.

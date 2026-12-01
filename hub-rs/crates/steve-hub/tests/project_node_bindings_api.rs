@@ -220,26 +220,107 @@ async fn project_node_bindings_crud_and_local_root_sync() {
     assert_eq!(listed["bindings"][0]["status"], "active");
     assert_eq!(listed["bindings"][0]["mode"], "directory");
 
-    // 2) Bind a paired remote Node owned by caller.
-    hub.seed_node("nod_mbp", "HOME-MBP", &hub.owner_id, false);
-    let (s, bound) = hub
+    // 2) Move `local` binding to a new existing directory with a trailing slash:
+    //    must strip trailing slash, sync projects.path + local roots + Subject::Project placement,
+    //    and reject missing paths and symlinks pointing to `/`.
+    let proj_beta_dir = hub.home.path().join("repo-beta");
+    std::fs::create_dir_all(&proj_beta_dir).unwrap();
+    let proj_beta_path = std::fs::canonicalize(&proj_beta_dir)
+        .unwrap()
+        .display()
+        .to_string();
+    let (s, moved) = hub
         .call(
             "PUT",
-            &format!("/api/projects/{pid}/nodes/nod_mbp"),
+            &format!("/api/projects/{pid}/nodes/local"),
             Some(json!({
                 "mode": "directory",
-                "path": "/srv/work/alpha",
+                "path": format!("{proj_beta_path}/"),
             })),
         )
         .await;
-    assert_eq!(s, 200, "remote node bind failed: {bound}");
-    assert_eq!(bound["node_id"], "nod_mbp");
-    assert_eq!(bound["status"], "active");
-    assert_eq!(bound["mode"], "directory");
-    assert_eq!(bound["path"], "/srv/work/alpha");
-    assert_eq!(bound["access_status"], "unknown");
+    assert_eq!(s, 200, "local directory move failed: {moved}");
+    assert_eq!(
+        moved["path"], proj_beta_path,
+        "trailing slash must be stripped on store"
+    );
+    let proj_row = hub.store.projects().get(&pid).unwrap().unwrap();
+    assert_eq!(
+        proj_row.path, proj_beta_path,
+        "projects.path must stay in single-truth sync with local binding"
+    );
+    assert_eq!(proj_row.device_id, "hub");
+    assert!(
+        hub.workspaces
+            .local_roots()
+            .unwrap()
+            .iter()
+            .any(|r| r.path == std::path::Path::new(&proj_beta_path)),
+        "new local binding path must appear in local Node roots"
+    );
+    assert!(
+        hub.workspaces
+            .placement_of(steve_hub::wire::workspaces::Subject::Project(&pid))
+            .is_ok(),
+        "Subject::Project placement must succeed after moving local binding"
+    );
 
-    // 3) Reject remote_git when project has no remote_url, and reject traversal to "/" on local.
+    let (s, err) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{pid}/nodes/local"),
+            Some(json!({ "mode": "directory", "path": "/nonexistent/steve/dir" })),
+        )
+        .await;
+    assert_eq!(s, 400, "missing local dir must return 400: {err}");
+
+    #[cfg(unix)]
+    {
+        let root_link = hub.home.path().join("symlink-to-root");
+        std::os::unix::fs::symlink("/", &root_link).unwrap();
+        let (s, err) = hub
+            .call(
+                "PUT",
+                &format!("/api/projects/{pid}/nodes/local"),
+                Some(json!({
+                    "mode": "directory",
+                    "path": root_link.display().to_string(),
+                })),
+            )
+            .await;
+        assert_eq!(
+            s, 400,
+            "symlink pointing to `/` must be canonicalized and rejected: {err}"
+        );
+    }
+
+    // 3) Remote Node binding & RemoteGit fail closed in PR 1 (preventing LLM dispatch deadlock),
+    //    while still enforcing path traversal, degenerate root, remote_url, and paused-node checks.
+    hub.seed_node("nod_mbp", "HOME-MBP", &hub.owner_id, false);
+    for bad_remote_path in ["/srv/../etc", "work/../etc", "//", "/.", "/.."] {
+        let (s, err) = hub
+            .call(
+                "PUT",
+                &format!("/api/projects/{pid}/nodes/nod_mbp"),
+                Some(json!({ "mode": "directory", "path": bad_remote_path })),
+            )
+            .await;
+        assert_eq!(
+            s, 400,
+            "remote path `{bad_remote_path}` must fail validation: {err}"
+        );
+    }
+    let (s, err) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{pid}/nodes/nod_mbp"),
+            Some(json!({ "mode": "directory", "path": "/srv/work/alpha" })),
+        )
+        .await;
+    assert_eq!(
+        s, 409,
+        "PR 1 must fail closed instead of storing unexecutable active remote binding: {err}"
+    );
     let (s, err) = hub
         .call(
             "PUT",
@@ -258,15 +339,8 @@ async fn project_node_bindings_crud_and_local_root_sync() {
         .await;
     assert_eq!(s, 400, "root path traversal must fail: {err}");
 
-    // 4) DELETE /api/projects/{id}/nodes/local unbinds local and removes it from local Node roots.
-    assert!(
-        hub.workspaces
-            .local_roots()
-            .unwrap()
-            .iter()
-            .any(|r| r.path == std::path::Path::new(&proj_path)),
-        "active local binding should expose project path in local roots"
-    );
+    // 4) DELETE /api/projects/{id}/nodes/local unbinds local, removes it from local Node roots,
+    //    and clears legacy projects.device_id/path atomically.
     let (s, deleted) = hub
         .call("DELETE", &format!("/api/projects/{pid}/nodes/local"), None)
         .await;
@@ -276,13 +350,36 @@ async fn project_node_bindings_crud_and_local_root_sync() {
             .local_roots()
             .unwrap()
             .iter()
-            .any(|r| r.path == std::path::Path::new(&proj_path)),
+            .any(|r| r.path == std::path::Path::new(&proj_beta_path)),
         "unbinding local must remove project path from local roots"
     );
+    let proj_after_unbind = hub.store.projects().get(&pid).unwrap().unwrap();
+    assert_eq!(proj_after_unbind.device_id, "");
+    assert_eq!(proj_after_unbind.path, "");
 
-    // 5) Pausing the remote Node hides it behind `unavailable_bindings` and refuses re-binding.
+    // Seed a remote binding row directly (e.g. from migration backfill) to verify pausing hides it
+    // behind `unavailable_bindings`, and re-binding a paused remote Node returns 409.
     hub.store
         .write::<_, StoreError>(|tx| {
+            steve_store::projects::upsert_binding(
+                tx,
+                &steve_store::projects::UpsertProjectNodeBinding {
+                    project_id: &pid,
+                    workspace_id: steve_store::WS,
+                    node_id: "nod_mbp",
+                    status: steve_types::ProjectNodeBindingStatus::Active,
+                    mode: steve_types::ProjectNodeBindingMode::Directory,
+                    path: Some("/srv/work/alpha"),
+                    access_status: steve_types::ProjectNodeAccessStatus::Unknown,
+                    access_reason: None,
+                    access_detail: None,
+                    verified_at: None,
+                    next_check_at: None,
+                    proposed_by: None,
+                    proposed_reason: None,
+                    decision_id: None,
+                },
+            )?;
             assert!(steve_store::nodes::set_state(
                 tx,
                 "nod_mbp",
@@ -309,7 +406,7 @@ async fn project_node_bindings_crud_and_local_root_sync() {
         .await;
     assert_eq!(s, 409, "paused remote node must return 409: {err}");
 
-    // 6) Archived projects reject binding changes with 409.
+    // 6) Archived projects reject both bind (PUT) and unbind (DELETE) with 409.
     let (s, archived) = hub
         .call(
             "PATCH",
@@ -326,6 +423,14 @@ async fn project_node_bindings_crud_and_local_root_sync() {
         )
         .await;
     assert_eq!(s, 409, "archived project must reject bind: {err}");
+    let (s, err) = hub
+        .call(
+            "DELETE",
+            &format!("/api/projects/{pid}/nodes/nod_mbp"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 409, "archived project must reject unbind: {err}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -440,7 +545,7 @@ async fn project_endpoints_enforce_owner_and_anti_enumeration_boundaries() {
         )
         .unwrap();
 
-    // Workspace owner without instance owner role still cannot bind Hub host filesystem (`local`).
+    // Workspace owner without instance owner role still cannot bind or unbind Hub host filesystem (`local`).
     let (s, err) = hub
         .call_as(
             &bob_cookie,
@@ -453,6 +558,19 @@ async fn project_endpoints_enforce_owner_and_anti_enumeration_boundaries() {
     assert_eq!(
         s, 403,
         "non-instance-owner workspace owner must not bind local host paths: {err}"
+    );
+    let (s, err) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_bob.id),
+            "DELETE",
+            &format!("/api/projects/{}/nodes/local", bob_proj.id),
+            None,
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-instance-owner workspace owner must not unbind local host paths: {err}"
     );
 
     // 3) Anti-enumeration (#744-B7): probing another user's active Node, paused Node, and a
