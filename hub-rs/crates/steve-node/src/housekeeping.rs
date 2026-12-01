@@ -338,7 +338,14 @@ fn run_git(
             .env("GIT_NO_LAZY_FETCH", "1");
     }
     if let Some(dir) = dir {
-        cmd.arg("-C").arg(dir);
+        cmd.arg("-C").arg(dir).args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "protocol.ext.allow=never",
+        ]);
     }
     cmd.args(args);
     run_bounded(

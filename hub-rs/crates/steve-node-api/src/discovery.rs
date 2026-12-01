@@ -545,6 +545,13 @@ impl Capabilities {
     pub fn supports_exec_policy_contract(&self) -> bool {
         self.has_feature(FEATURE_EXEC_POLICY_CONTRACT)
     }
+
+    /// True when the Node permits owner-initiated project directory operations (`browse_dir`,
+    /// `describe_dir`, `register_root`, `unregister_root`, `project_setup_*`), either via
+    /// colocated host mode or live `policy.json` `"exec": true` on a remote Node.
+    pub fn supports_project_ops(&self) -> bool {
+        self.has_feature(FEATURE_COLOCATED_HOST) || self.has_feature(FEATURE_REMOTE_PROJECT_OPS)
+    }
 }
 
 /// The Node writes a secret to a temporary file for a command ([`crate::SecretDelivery::File`]).
@@ -554,6 +561,9 @@ pub const FEATURE_SECRET_FILE: &str = "secret-file";
 /// `mcp.stdio_*`). Only `steve-node --local-node` sets this; remote Nodes never advertise or
 /// serve these methods.
 pub const FEATURE_COLOCATED_HOST: &str = "colocated-host-v1";
+/// The remote Node allows bounded owner project operations within its configured `roots.json`
+/// while its live `policy.json` has `"exec": true`.
+pub const FEATURE_REMOTE_PROJECT_OPS: &str = "remote-project-ops-v1";
 /// The Node implements `history.resume_probe`.
 pub const FEATURE_RESUME_PROBE: &str = "resume-probe-v1";
 /// The Node has research job execution enabled (`JobKind::Research` on `job.start`).
