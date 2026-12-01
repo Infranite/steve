@@ -7,8 +7,9 @@ name: CI
 # a run on main.
 # A pull request into main runs the Linux jobs (including `release-check`, which builds with a
 # release identity, packages release-shaped bundles and runs `ops/test-release-identity.py` against
-# the unpacked Hub; the Apple job runs only when the PR touches the apps, the web client they bundle
-# or this workflow); macOS runners are scarce and were the queue every PR waited in. A push to main
+# the unpacked Hub; the Apple job runs only when the PR touches `apple/`,
+# `scripts/build-apple-client.sh`, or this workflow); macOS runners are scarce and were the queue
+# every PR waited in. A push to main
 # and a merge queue run cover both platforms, with three macOS jobs: two Rust shards (the first also runs the
 # release and boundary scripts) and the Apple job. The web checks are the same TypeScript on both, so Linux runs them. Main pushes share one running and at most one pending run;
 # a newer push replaces the pending run without stopping the running one. Merge queue runs stay independent.
@@ -53,8 +54,8 @@ jobs:
         run: sh scripts/install-ci-zsh.sh
       - name: Boundary and release scripts
         run: sh scripts/ci-script-checks.sh
-  # Linux only: the type checks, unit tests and build are the same TypeScript on every platform, and the
-  # Apple job builds the web client again on macOS for the apps.
+  # Linux only: the type checks, unit tests and build are the same TypeScript on every platform;
+  # both `release-check` and `apple` download `ci-web-dist` instead of rebuilding the web client on macOS.
   web:
     runs-on: ubuntu-22.04
     timeout-minutes: 20
@@ -73,7 +74,7 @@ jobs:
         run: |
           npx playwright install --only-shell chromium
           npm run test:web:browser-smoke
-      - name: Upload built web assets for release-check
+      - name: Upload built web assets for release-check and apple
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ci-web-dist
@@ -131,7 +132,7 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             if gh api "repos/${{ github.repository }}/pulls/$PR/files" --paginate --jq '.[].filename' > files.txt; then
-              if grep -qE '^(apple/|web/|package(-lock)?\.json$|scripts/build-apple-client\.sh$|\.github/workflows/ci\.yml$)' files.txt; then echo "apple=true"; else echo "apple=false"; fi >> "$GITHUB_OUTPUT"
+              if grep -qE '^(apple/|scripts/build-apple-client\.sh$|\.github/workflows/ci\.yml$)' files.txt; then echo "apple=true"; else echo "apple=false"; fi >> "$GITHUB_OUTPUT"
               if grep -qE '^(web/|package(-lock)?\.json$|\.github/workflows/ci\.yml$)' files.txt; then echo "web=true"; else echo "web=false"; fi >> "$GITHUB_OUTPUT"
             else
               echo "apple=true" >> "$GITHUB_OUTPUT"
@@ -331,23 +332,25 @@ jobs:
           for k in $(seq 1 "$SHARDS"); do set -- "$@" "$RESULTS-$k/list.json"; done
           for k in $(seq 1 "$SHARDS"); do set -- "$@" --junit "$RESULTS-$k/junit.xml"; done
           python3 scripts/nextest-partitions.py "$@"
-  # The macOS and iOS apps: the Swift package's tests, then both apps built unsigned around the web
-  # client of this commit (the iOS one for the simulator, which needs no signing identity).
-  # Skipped with the Rust jobs when only release notes changed.
+  # The macOS and iOS apps: the Swift package's tests, then both apps built unsigned around the
+  # `ci-web-dist` artifact produced by the Linux `web` job (the iOS one for the simulator, which needs
+  # no signing identity). On pull requests, runs only when `apple/`, `scripts/build-apple-client.sh`,
+  # or this workflow changed; `main` pushes and `merge_group` always run it unless skipped with Rust
+  # for release-notes-only changes.
   apple:
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && needs.changes.outputs.apple != 'false' }}
+    needs: [changes, web]
+    if: ${{ !cancelled() && needs.web.result == 'success' && (needs.changes.result == 'skipped' || (needs.changes.result == 'success' && needs.changes.outputs.skip != 'true' && needs.changes.outputs.apple != 'false')) }}
     runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - name: Download built web assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          node-version: '24'
-          cache: npm
-      - run: npm ci
-      - name: Build the web client the apps bundle
-        run: npm run build:web
+          name: ci-web-dist
+          path: web/dist
+      - name: Verify bundled web assets are present
+        run: test -f web/dist/index.html
       - name: Swift package tests
         run: scripts/build-apple-client.sh test
       - name: Build SteveMac
@@ -466,24 +469,27 @@ jobs:
     steps:
       - name: Require every job on every platform
         env:
+          EVENT_NAME: ${{ github.event_name }}
           RESULTS: ${{ toJSON(needs) }}
         run: |
           python3 - <<'PY'
           import json, os
+          event_name = os.environ['EVENT_NAME']
           results = json.loads(os.environ['RESULTS'])
           assert set(results) == {'changes', 'scripts', 'web', 'browser-extended', 'rust-plan', 'rust-test', 'rust', 'apple', 'postgres-contract', 'release-check'}, results
           changes = results.pop('changes')
           assert changes['result'] in ('success', 'skipped'), changes
+          outputs = changes.get('outputs') or {}
           # Rust, PostgreSQL, Apple, release-check and extended browser tests may skip release-notes-only changes after a successful base run.
-          if changes['result'] == 'success' and changes['outputs'].get('skip') == 'true':
+          if changes['result'] == 'success' and outputs.get('skip') == 'true':
               for job in ('rust-test', 'rust', 'apple', 'postgres-contract', 'browser-extended', 'release-check'):
                   assert results.pop(job)['result'] in ('success', 'skipped'), results
           else:
-              # A pull request that does not touch the apps skips the Apple job, on the word of `changes` only.
-              if changes['result'] == 'success' and changes['outputs'].get('apple') == 'false':
+              # Only pull requests that do not touch apple/, build-apple-client.sh, or ci.yml may skip `apple`, on the word of `changes`.
+              if event_name == 'pull_request' and changes['result'] == 'success' and outputs.get('apple') == 'false':
                   assert results.pop('apple')['result'] in ('success', 'skipped'), results
               # Extended browser tests (> 30 s) run only when web files change, on the word of `changes` only.
-              if changes['result'] == 'success' and changes['outputs'].get('web') == 'false':
+              if changes['result'] == 'success' and outputs.get('web') == 'false':
                   assert results.pop('browser-extended')['result'] in ('success', 'skipped'), results
           assert all(job['result'] == 'success' for job in results.values()), results
           PY
