@@ -59,6 +59,7 @@ pub struct Route {
     pub project: Option<String>,
     pub tag_ids: Vec<String>,
     pub new_tags: Vec<NewTag>,
+    pub relations: Vec<steve_core::gateway::RouteRelation>,
     pub reply: String,
 }
 
@@ -1396,6 +1397,7 @@ impl CoreDomain {
                     description: t.description,
                 })
                 .collect(),
+            relations: r.relations,
             reply: r.reply,
         }))
     }
@@ -1831,6 +1833,7 @@ impl CoreDomain {
         })
         .await
     }
+    #[allow(clippy::too_many_arguments)]
     pub async fn say_to(
         &self,
         ws: &str,
@@ -1840,6 +1843,7 @@ impl CoreDomain {
         mentions: Vec<steve_modules::contacts::item_people::Mention>,
         item: Option<String>,
         reply_to: Option<String>,
+        item_refs: Vec<steve_types::ThreadRef>,
         client_id: Option<String>,
     ) -> BResult<()> {
         let files = refs(files)?;
@@ -1852,6 +1856,7 @@ impl CoreDomain {
         let to = steve_core::thread::SayTo {
             item: item.map(|i| i.trim().trim_start_matches('#').to_uppercase()),
             reply_to,
+            refs: item_refs,
         };
         blocking(move || {
             c.say_to_with_key(
@@ -1870,6 +1875,23 @@ impl CoreDomain {
     pub async fn stop(&self, ws: &str) -> BResult<bool> {
         let (c, ws) = (self.core.clone(), ws.to_string());
         blocking(move || c.stop(&ws)).await
+    }
+    pub async fn thread_route_action(
+        &self,
+        ws: &str,
+        msg_id: &str,
+        item_id: &str,
+        action: steve_types::ThreadRouteAction,
+        by: &str,
+    ) -> BResult<steve_types::ThreadRouteActionResponse> {
+        let (c, ws, msg_id, item_id, by) = (
+            self.core.clone(),
+            ws.to_string(),
+            msg_id.to_string(),
+            item_id.to_string(),
+            by.to_string(),
+        );
+        blocking(move || c.thread_route_action(&ws, &msg_id, &item_id, action, Some(&by))).await
     }
     pub fn thread_active(&self, ws: &str) -> bool {
         self.core.thread_active(ws)

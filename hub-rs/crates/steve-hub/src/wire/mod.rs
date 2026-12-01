@@ -62,6 +62,12 @@ use crate::error::BackendError;
 /// Localize a persisted item-gate blocker at the Hub edge.
 pub(crate) fn item_gate_reason(b: steve_store::item_gate::GateBlocker) -> String {
     match b {
+        steve_store::item_gate::GateBlocker::ItemClosed => {
+            steve_i18n::t!("hub.item_gate.item_closed")
+        }
+        steve_store::item_gate::GateBlocker::StaleCycle => {
+            steve_i18n::t!("hub.item_gate.stale_cycle")
+        }
         steve_store::item_gate::GateBlocker::ItemPaused => {
             steve_i18n::t!("hub.item_gate.item_paused")
         }

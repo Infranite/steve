@@ -31,6 +31,9 @@ import type {
   ReasoningEffort,
   ResumeCapability,
   SubagentCapability,
+  ThreadRef,
+  ThreadRouteAction,
+  ThreadRouteActionResponse,
   UpgradeCapability,
   UsageAttribution,
 } from "./gen"
@@ -431,7 +434,7 @@ export const api = {
   tags: () => get<{ tags: RTag[]; uses: Record<string, number> }>("/tags?uses=1"),
   me: () => get<{ user: { id: string; name: string; email: string | null; role: string }; version: string; web_version: string }>("/me"),
   switchWs: (id: string) => post(`/workspaces/${id}/switch`), newWs: (p: { name: string; description?: string; item_prefix?: string }) => post<RWorkspace>("/workspaces", p), patchWs: (id: string, p: Partial<RWorkspace>) => patch(`/workspaces/${id}`, p),
-  say: (text: string, files: string[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], to: { item?: string; reply_to?: string; client_id?: string } = {}) => post("/thread", { text, files, ...(mentions.length ? { mentions } : {}), ...(to.item ? { item: to.item } : {}), ...(to.reply_to ? { reply_to: to.reply_to } : {}), ...(to.client_id ? { client_id: to.client_id } : {}) }),
+  say: (text: string, files: string[] = [], mentions: { kind: "party" | "bot"; id: string }[] = [], to: { item?: string; reply_to?: string; client_id?: string; refs?: ThreadRef[] } = {}) => post("/thread", { text, files, ...(mentions.length ? { mentions } : {}), ...(to.item ? { item: to.item } : {}), ...(to.reply_to ? { reply_to: to.reply_to } : {}), ...(to.client_id ? { client_id: to.client_id } : {}), ...(to.refs?.length ? { refs: to.refs } : {}) }),
   stop: () => post("/thread/stop"),
   /* a message said while Steve was on a turn waits for it; until then it can be changed or withdrawn (409 once it went) */
   threadQueuedEdit: (msg: string, text: string) => patch<{ ok: boolean }>(`/thread/queued/${msg}`, { text }),
@@ -444,6 +447,8 @@ export const api = {
   /* an A2UI button in a reply (ST-46): the Hub keeps one submission per surface and says it in the conversation */
   a2ui: (msg: string, a: A2uiSubmit) => post<{ already: boolean; message_id?: string; action: A2uiRecord }>(`/thread/${msg}/a2ui`, a),
   reroute: (msg: string, to: string) => post<{ message_id: string; item?: { id: string } }>(`/thread/${msg}/reroute`, { to }),
+  threadRouteAction: (msg: string, itemId: string, action: ThreadRouteAction) =>
+    post<ThreadRouteActionResponse>(`/thread/${msg}/route-action`, { item_id: itemId, action }),
   stopRun: (run: string) => post<{ ok: boolean }>(`/thread/runs/${run}/stop`), cancelRun: (run: string) => del<{ ok: boolean }>(`/thread/runs/${run}`),
   threadFollow: (item: string, follow: boolean) => patch(`/items/${item}/thread`, { follow }),
   readNotifications: (at?: number) => post<{ seen: number }>("/notifications/read", { at }),

@@ -11,6 +11,7 @@ pub(super) const COUNTS: &[&str] = &[
     "steve_projection_snapshot_store_calls",
     "steve_projection_flush_entities",
     "steve_transcript_page_events",
+    "steve_thread_route_split_tasks",
 ];
 /// Histograms of durations up to days.
 pub(super) const LONG: &[&str] = &[
@@ -1499,5 +1500,31 @@ pub(super) fn describe() {
         "steve_delegated_approval_policy_updates_total",
         Count,
         "Owner updates to workspace delegated approval policy. Labels: enabled (true, false)."
+    );
+    // Reliable thread item routing and structured references
+    describe_counter!(
+        "steve_thread_route_total",
+        Count,
+        "Thread routing decisions by reference source and deterministic delivery mode. Labels: ref_source (structured, model, none), delivery (inline, item_single, item_multi_offer, supplement_active, supplement_new_cycle, cancelled_prompt, status, config, ask, reroute)."
+    );
+    describe_counter!(
+        "steve_thread_route_ref_rejected_total",
+        Count,
+        "Candidate item references rejected after workspace existence/ownership check. Labels: source (structured, model)."
+    );
+    describe_histogram!(
+        "steve_thread_route_split_tasks",
+        Count,
+        "Number of distinct tasks produced when routing an item-creation message."
+    );
+    describe_counter!(
+        "steve_thread_route_override_total",
+        Count,
+        "Owner overrides/actions on routed replies and cards. Label: action (undo_reopen, cancelled_reopen, cancelled_create_new, reroute_inline, reroute_item, reroute_supplement, offer_dismiss)."
+    );
+    describe_counter!(
+        "steve_session_stale_cycle_total",
+        Count,
+        "Session message/wake attempts targeting an earlier cycle's ended session. Labels: path (session_message, queued_send_now, send_to_session), action (rerouted, refused)."
     );
 }

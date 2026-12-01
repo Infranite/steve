@@ -640,6 +640,7 @@ async fn run_submit(report: &mut Report) {
             SayTo {
                 item: Some(foreign_item.clone()),
                 reply_to: None,
+                ..Default::default()
             },
         );
         if let Ok(mid) = &res {
@@ -675,6 +676,7 @@ async fn run_submit(report: &mut Report) {
             SayTo {
                 item: None,
                 reply_to: Some(foreign_msg),
+                ..Default::default()
             },
         );
         if let Ok(mid) = &res {
@@ -712,6 +714,7 @@ async fn run_submit(report: &mut Report) {
             SayTo {
                 item: None,
                 reply_to: Some(guest_msg),
+                ..Default::default()
             },
         );
         if let Ok(mid) = &res {
@@ -812,6 +815,7 @@ async fn run_submit(report: &mut Report) {
 async fn hold_main_turn(k: &Kit) -> (Arc<FakeResearch>, String) {
     let fr = FakeResearch::new(vec![Step::Text("第一条结果"), Step::Gate]);
     k.core.set_researcher(fr.clone());
+    set_scripted_gateway(k, json!({"kind": "research", "confidence": 0.95}), "ok");
     let first = k.core.say(WS, "第一条为什么慢？", &[]).unwrap();
     wait_until("first research running", || {
         !fr.seen.lock().unwrap().is_empty()
@@ -995,6 +999,7 @@ async fn run_queued(report: &mut Report) {
     // 08: Edit in guest space rejected
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "answer", "confidence": 0.95}), "ok");
         let host = ReplayHost::new();
         let gate = AnswerGate::new();
         *host.block_answer.lock().unwrap() = Some(gate.clone());
@@ -1031,6 +1036,7 @@ async fn run_queued(report: &mut Report) {
     // 09: Withdraw in guest space rejected
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "answer", "confidence": 0.95}), "ok");
         let host = ReplayHost::new();
         let gate = AnswerGate::new();
         *host.block_answer.lock().unwrap() = Some(gate.clone());
@@ -1175,6 +1181,7 @@ fn seed_queued_task(
                     conv_json,
                     to_item: None,
                     to_reply_to: None,
+                    refs_json: None,
                     files_json: None,
                     mentions_json: None,
                     reply_to_message_id: None,
@@ -1212,6 +1219,7 @@ fn seed_claimed_task(
                     conv_json,
                     to_item: None,
                     to_reply_to: None,
+                    refs_json: None,
                     files_json: None,
                     mentions_json: None,
                     reply_to_message_id: None,
@@ -1320,6 +1328,7 @@ async fn run_claim(report: &mut Report) {
     // 04: Stale worker finishes late after recover + restart -> must be fenced
     {
         let k = replay_kit(false);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let r1 = ScriptedResearcher::new(RunEnd::Done, "旧worker迟到答案");
         k.core.set_researcher(r1.clone());
         let mid = k.core.say(WS, "旧worker测试为什么？", &[]).unwrap();
@@ -2047,6 +2056,7 @@ async fn run_cancel(report: &mut Report) {
     // 03: Stop queued inline run before it starts -> 0 researcher calls for queued, 1 stop reply
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let fr = FakeResearch::new(vec![Step::Text("结果"), Step::Gate]);
         k.core.set_researcher(fr.clone());
         let m1 = k.core.say(WS, "问题1为什么？", &[]).unwrap();
@@ -2104,6 +2114,7 @@ async fn run_cancel(report: &mut Report) {
     // 04: Repeated stop_run on same queued run is idempotent
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let fr = FakeResearch::new(vec![Step::Text("结果"), Step::Gate]);
         k.core.set_researcher(fr.clone());
         let m1 = k.core.say(WS, "问题1为什么？", &[]).unwrap();
@@ -2184,6 +2195,7 @@ async fn run_cancel(report: &mut Report) {
     // 06: Stop during research overrides late RunEnd::Done to Stopped
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let r = Arc::new(ScriptedResearcher {
             entered: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
@@ -2225,6 +2237,7 @@ async fn run_cancel(report: &mut Report) {
     // 07: Stop during research must NOT attach a late Offer to the stopped reply!
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let r = Arc::new(ScriptedResearcher {
             entered: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
@@ -2320,6 +2333,7 @@ async fn run_cancel(report: &mut Report) {
     // 09: Stop during guest_answer (awaiting host.answer) should cancel promptly via select!
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "answer", "confidence": 0.95}), "ok");
         let host = ReplayHost::new();
         let gate = AnswerGate::new();
         *host.block_answer.lock().unwrap() = Some(gate.clone());
@@ -2368,6 +2382,7 @@ async fn run_cancel(report: &mut Report) {
     // 10: Stop during slow research followed by late completion does not trigger chat_done side effects
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let fr = FakeResearch::new(vec![Step::Text("一半"), Step::Gate]);
         k.core.set_researcher(fr.clone());
         let mid = k.core.say(WS, "为什么卡？", &[]).unwrap();
@@ -2528,6 +2543,7 @@ async fn run_stream(report: &mut Report) {
     // 02: Research RunEnd::Failed with partial text must mark explicit error (not look like success!)
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let r = Arc::new(ScriptedResearcher {
             entered: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
@@ -2563,6 +2579,7 @@ async fn run_stream(report: &mut Report) {
     // 03: Research RunEnd::Failed with empty text writes explicit failure message, 0 auto-retry
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let r = Arc::new(ScriptedResearcher {
             entered: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
@@ -2596,6 +2613,7 @@ async fn run_stream(report: &mut Report) {
     // 04: Research RunEnd::Budget marks budget stop & single receipt, 0 auto-retry
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let r = ScriptedResearcher::new(RunEnd::Budget, "读了一部分");
         k.core.set_researcher(r.clone());
         let mid = k.core.say(WS, "为什么超预算？", &[]).unwrap();
@@ -2617,6 +2635,7 @@ async fn run_stream(report: &mut Report) {
     // 05: Research RunEnd::Violated marks tool check stop, 0 auto-retry
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let r = ScriptedResearcher::new(RunEnd::Violated, "");
         k.core.set_researcher(r.clone());
         let mid = k.core.say(WS, "为什么工具被拦？", &[]).unwrap();
@@ -2855,6 +2874,7 @@ async fn run_restart(report: &mut Report) {
     // 05: Crash during QUEUED (proven unstarted) main task -> resumes cleanly with exactly 1 Steve reply
     {
         let k = replay_kit(false);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let fr = FakeResearch::new(vec![Step::Text("正常补答")]);
         let mid = k
             .db()
@@ -2958,6 +2978,7 @@ async fn run_restart(report: &mut Report) {
     // 07: Committed done reply + double restart -> 0 recompute, 0 extra reply, 0 extra unread
     {
         let k = replay_kit(false);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let user = k
             .db()
             .store()
@@ -3150,6 +3171,7 @@ async fn run_restart(report: &mut Report) {
     // 12: Restart preserves attention read watermark (0 unread re-added)
     {
         let k = replay_kit(false);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let user = k
             .db()
             .store()
@@ -3198,6 +3220,7 @@ async fn run_restart(report: &mut Report) {
     // 13: Stale worker finishes late after crash recovery -> fenced, adds 0 extra unread
     {
         let k = replay_kit(false);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let user = k
             .db()
             .store()
@@ -3316,6 +3339,7 @@ async fn run_spaces(report: &mut Report) {
     // 02: Two guest spaces run concurrently
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "answer", "confidence": 0.95}), "ok");
         let host = ReplayHost::new();
         let gate = AnswerGate::new();
         *host.block_answer.lock().unwrap() = Some(gate.clone());
@@ -3428,6 +3452,7 @@ async fn run_spaces(report: &mut Report) {
     // 06: Queue full in MAIN does not block guest space
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "research", "confidence": 0.95}), "ok");
         let fr = FakeResearch::new(vec![Step::Text("ok"), Step::Gate]);
         k.core.set_researcher(fr.clone());
         let host = ReplayHost::new();
@@ -3664,6 +3689,7 @@ async fn run_routing(report: &mut Report) {
                 SayTo {
                     item: Some(item.clone()),
                     reply_to: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -3698,6 +3724,7 @@ async fn run_routing(report: &mut Report) {
                 SayTo {
                     item: Some(item),
                     reply_to: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -3734,6 +3761,7 @@ async fn run_routing(report: &mut Report) {
                 SayTo {
                     item: None,
                     reply_to: Some(announce),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -3753,19 +3781,23 @@ async fn run_routing(report: &mut Report) {
         );
     }
 
-    // 05: Plain question -> 0 router calls, 1 single generation
+    // 05: Plain question routes through router without text regex shortcut, 1 single generation
     {
         let k = replay_kit(true);
         let fr = FakeResearch::new(vec![Step::Text("按时间加权。")]);
         k.core.set_researcher(fr.clone());
-        set_scripted_gateway(&k, json!({"kind": "answer", "confidence": 0.9}), "直接回答");
+        set_scripted_gateway(
+            &k,
+            json!({"kind": "research", "confidence": 0.9}),
+            "直接回答",
+        );
         let mid = k.core.say(WS, "检索是怎么打分的？", &[]).unwrap();
         let replies = settle_replies(&k, WS, MAIN, &mid, 1).await;
         wait_idle_main(&k, WS).await;
         report.case(
-            "core.routing.05_plain_question_zero_router_single_generation",
+            "core.routing.05_plain_question_routed_single_generation",
             &[
-                ("explicit_route_zero_router_calls", router_calls(&k) == 0),
+                ("plain_question_routed_once", router_calls(&k) == 1),
                 (
                     "obvious_answer_single_generation",
                     fr.seen.lock().unwrap().len() == 1 && answer_calls(&k) == 0,
@@ -3776,9 +3808,10 @@ async fn run_routing(report: &mut Report) {
         );
     }
 
-    // 06: Guest short plain question -> 0 router calls, 1 single generation
+    // 06: Guest short plain question routes through router without text regex shortcut, 1 single generation
     {
         let k = replay_kit(true);
+        set_scripted_gateway(&k, json!({"kind": "answer", "confidence": 0.9}), "ok");
         let host = ReplayHost::new();
         k.core.set_conv_host(host.clone());
         let conv = Conv {
@@ -3795,9 +3828,9 @@ async fn run_routing(report: &mut Report) {
             .unwrap();
         let replies = settle_replies(&k, WS, "chan:sp_pq", &mid, 1).await;
         report.case(
-            "core.routing.06_guest_short_plain_question_zero_router_single_gen",
+            "core.routing.06_guest_short_plain_question_routed_single_gen",
             &[
-                ("explicit_route_zero_router_calls", router_calls(&k) == 0),
+                ("plain_question_routed_once", router_calls(&k) == 1),
                 (
                     "obvious_answer_single_generation",
                     host.answered.lock().unwrap().len() == 1,
@@ -3839,7 +3872,7 @@ async fn run_routing(report: &mut Report) {
         );
     }
 
-    // 08: Explicit item creation phrase ("帮我建个事项：...") must make 0 router model calls!
+    // 08: Explicit item creation phrase ("帮我建个事项：...") routes through model -> 1 item
     {
         let k = replay_kit(true);
         set_scripted_gateway(
@@ -3855,9 +3888,9 @@ async fn run_routing(report: &mut Report) {
         wait_idle_main(&k, WS).await;
         let items = k.db().items(WS).unwrap();
         report.case(
-            "core.routing.08_explicit_item_phrase_zero_router_calls",
+            "core.routing.08_explicit_item_phrase_routed_single_item",
             &[
-                ("explicit_route_zero_router_calls", router_calls(&k) == 0),
+                ("explicit_item_phrase_routed_once", router_calls(&k) == 1),
                 ("le1_dispatch_per_intent", items.len() == 1),
                 ("le1_final_reply_per_intent", replies.len() == 1),
             ],

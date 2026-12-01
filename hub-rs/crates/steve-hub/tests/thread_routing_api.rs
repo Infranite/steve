@@ -113,6 +113,10 @@ serve((head, rest) => {{
     const text = line ? JSON.parse(line.slice("User message: ".length)) : ""
     if (text.includes("已开 issues #417")) return JSON.stringify(item)
     if (text.includes("强制补充")) return JSON.stringify({{kind:"supplement",confidence:0.95,item:text.match(/ST-\d+/)?.[0]}})
+    if (text.includes("安排两件事")) return JSON.stringify({{kind:"item",confidence:0.95,signals:["change"],tasks:[{{"key":"t1","title":"接口限流","goal":"实现接口限流","bot":"steve"}},{{"key":"t2","title":"监控告警","goal":"基于限流补告警","bot":"steve","deps":["t1"]}}]}})
+    if (text.includes("按模型补充到")) return JSON.stringify({{kind:"supplement",confidence:0.96,item:text.match(/ST-\d+/)?.[0],itemWhy:"正文中提到编号"}})
+    if (text.includes("假编号补充")) return JSON.stringify({{kind:"supplement",confidence:0.96,item:"ST-99999",itemWhy:"假引用"}})
+    if (text.includes("弱前置引用")) return JSON.stringify({{kind:"item",confidence:0.95,signals:["change"],title:"跟随开发",goal:"跟随开发目标",bot:"steve",relations:[{{"item":text.match(/ST-\d+/)?.[0],"kind":"blocks","why":"也许需要先做","uncertain":true}}]}})
     return JSON.stringify(all.includes('User message: "帮我把') ? item : answer)
   }}
   if (!all.includes("排队") && all.includes("慢慢说")) {{
@@ -280,23 +284,19 @@ async fn a_finished_item_never_swallows_a_main_conversation_request() {
     assert_eq!(s, 200, "{v}");
     let thread = e.settle(before + 2).await;
     let card = thread.last().unwrap();
-    assert_eq!(card["meta"]["steps"]["route"]["guard"], "closed");
-    assert!(card["meta"].get("suggest").is_none(), "{card}");
-    assert_eq!(card["meta"]["offers"][0]["state"], "open");
+    assert_eq!(
+        card["meta"]["cancelled_routes"][0]["item_id"], old,
+        "{card}"
+    );
+    assert_eq!(
+        card["meta"]["cancelled_routes"][0]["state"], "open",
+        "{card}"
+    );
+    assert_eq!(
+        card["meta"]["steps"]["route"]["delivery"],
+        "cancelled_prompt"
+    );
     assert!(card["meta"].get("error").is_none(), "{card}");
-    let (s, v) = e
-        .call(
-            "POST",
-            &format!("/api/thread/{}/offer", card["id"].as_str().unwrap()),
-            Some(json!({"take": true})),
-        )
-        .await;
-    assert_eq!(s, 200, "{v}");
-    let new = v["item"]["id"].as_str().expect("separate work");
-    assert_ne!(new, old);
-    let (s, v) = e.call("GET", &format!("/api/items/{new}"), None).await;
-    assert_eq!(s, 200);
-    assert_eq!(v["goal"], text);
     let (_, v) = e.call("GET", &format!("/api/items/{old}"), None).await;
     assert_eq!(v["phase"], "closed");
 }
@@ -886,6 +886,7 @@ async fn research_runs_get_read_only_mcp() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        refs_json: None,
                         files_json: None,
                         mentions_json: None,
                         reply_to_message_id: None,
@@ -1382,6 +1383,7 @@ async fn the_first_meeting_writes_through_its_own_tools() {
                         conv_json: None,
                         to_item: None,
                         to_reply_to: None,
+                        refs_json: None,
                         files_json: None,
                         mentions_json: None,
                         reply_to_message_id: None,
@@ -2058,4 +2060,241 @@ async fn item_node_tags_require_array_reject_legacy_tag_and_enforce_workspace_au
         .read(|r| steve_store::nodes::item_tags(r, &item_id))
         .unwrap();
     assert!(cleared_tags.is_empty());
+}
+
+#[tokio::test]
+async fn structured_refs_routing_and_validation_over_http() {
+    let e = start().await;
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+
+    let (s, item_a) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"title": "路由目标 A", "goal": "结构化引用测试 A", "project": null, "bot": "steve"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{item_a}");
+    let id_a = item_a["id"].as_str().unwrap().to_string();
+
+    // 1. Over-limit refs (> MAX_THREAD_REFS) rejected with 400.
+    let too_many: Vec<Value> = (0..=steve_types::MAX_THREAD_REFS)
+        .map(|_| json!({"kind": "item", "id": id_a}))
+        .collect();
+    let (s, err_v) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "too many refs", "refs": too_many})),
+        )
+        .await;
+    assert_eq!(s, 400, "{err_v}");
+
+    // 2. Nonexistent ref rejected with 404.
+    let (s, nf_v) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "missing ref", "refs": [{"kind": "item", "id": "ST-99999"}]})),
+        )
+        .await;
+    assert_eq!(s, 404, "{nf_v}");
+
+    // 3. Long structured supplement lands verbatim in timeline while card summary is bounded.
+    let long_text = "x".repeat(220);
+    let (s, say_res) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": long_text, "refs": [{"kind": "item", "id": id_a}]})),
+        )
+        .await;
+    assert_eq!(s, 200, "{say_res}");
+    let ms = e.settle(2).await;
+    let reply_long = &ms[1];
+    assert_eq!(reply_long["item_id"], id_a);
+    assert_eq!(
+        reply_long["meta"]["supplement_summaries"][0]["truncated"],
+        true
+    );
+    assert!(
+        reply_long["meta"]["supplement_summaries"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count()
+            <= 160
+    );
+    let (s, det_a) = e.call("GET", &format!("/api/items/{id_a}"), None).await;
+    assert_eq!(s, 200, "{det_a}");
+    assert!(
+        det_a["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ev| ev["text"].as_str() == Some(long_text.as_str())),
+        "full long supplement must be stored verbatim in item timeline"
+    );
+
+    // 4. Closed target reopens into cycle 2 with cycle_reopens card + self-From link.
+    steve_store::core_fixture::item(
+        &store,
+        &id_a,
+        steve_store::core_fixture::ItemState::Closed {
+            outcome: "completed",
+        },
+    );
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "关闭后补充开新轮", "refs": [{"kind": "item", "id": id_a}]})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(4).await;
+    assert_eq!(ms[3]["meta"]["cycle_reopens"][0]["item_id"], id_a);
+    assert_eq!(ms[3]["meta"]["cycle_reopens"][0]["new_cycle"], 2);
+    assert_eq!(store.items().get(&id_a).unwrap().unwrap().cycle, 2);
+
+    // 5. Typed Blocks ref creates blocked item without premature session launch; multi-task offers preserve sibling deps.
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({
+                "text": "帮我把新任务排在后面",
+                "refs": [{"kind": "item", "id": id_a, "relation": "blocks", "why": "先A再新任务"}]
+            })),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(6).await;
+    let blocked_item = ms[5]["item_id"].as_str().expect("created blocked item");
+    assert_ne!(blocked_item, id_a);
+    assert_eq!(store.deps().of(blocked_item).unwrap(), vec![id_a.clone()]);
+    assert!(store.sessions().of_item(blocked_item).unwrap().is_empty());
+
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "安排两件事：接口限流与监控告警"})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(8).await;
+    let offers = ms[7]["meta"]["offers"]
+        .as_array()
+        .expect("multi-task offers");
+    assert_eq!(offers.len(), 2);
+    assert_eq!(offers[1]["deps"], json!(["t1"]));
+}
+
+#[tokio::test]
+async fn cycle_isolation_session_link_and_route_action_over_http() {
+    let e = start().await;
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+
+    // 1. POST /api/thread/:id/route-action handles UndoReopen & Reopen / CreateNew over HTTP.
+    let (s, item_done) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"title": "周期撤销测试项", "goal": "第一轮已完成", "project": null, "bot": "steve"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{item_done}");
+    let done_id = item_done["id"].as_str().unwrap().to_string();
+    steve_store::core_fixture::item(
+        &store,
+        &done_id,
+        steve_store::core_fixture::ItemState::Closed {
+            outcome: "completed",
+        },
+    );
+
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "重新打开做第二轮", "refs": [{"kind": "item", "id": done_id}]})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(2).await;
+    let reopen_msg_id = ms[1]["id"].as_str().unwrap();
+    assert_eq!(store.items().get(&done_id).unwrap().unwrap().cycle, 2);
+
+    // Link an ad-hoc session to cycle-2 open item -> must sync session.cycle = 2.
+    let adhoc = store
+        .sessions()
+        .create(&steve_store::NewSession {
+            workspace_id: steve_store::WS.into(),
+            item_id: None,
+            cycle: 1,
+            bot_id: Some("steve".into()),
+            harness: "claude-code".into(),
+            cwd: "/tmp".into(),
+            title: "adhoc".into(),
+            token: steve_store::uid("tok"),
+            model: None,
+            reasoning_effort: steve_types::ReasoningEffort::Default,
+        })
+        .unwrap();
+    let (s, link_ok) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc.id),
+            Some(json!({"item": done_id})),
+        )
+        .await;
+    assert_eq!(s, 200, "{link_ok}");
+    assert_eq!(store.sessions().get(&adhoc.id).unwrap().unwrap().cycle, 2);
+
+    // UndoReopen over HTTP -> restores cycle 1 closed item, ends cycle 2 sessions, rejects double click with 409.
+    let (s, undo_res) = e
+        .call(
+            "POST",
+            &format!("/api/thread/{reopen_msg_id}/route-action"),
+            Some(json!({"item_id": done_id, "action": "undo_reopen"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{undo_res}");
+    assert_eq!(undo_res["state"], "undone");
+    assert_eq!(store.items().get(&done_id).unwrap().unwrap().cycle, 1);
+    assert!(store.items().get(&done_id).unwrap().unwrap().is_closed());
+    let (s, undo_dup) = e
+        .call(
+            "POST",
+            &format!("/api/thread/{reopen_msg_id}/route-action"),
+            Some(json!({"item_id": done_id, "action": "undo_reopen"})),
+        )
+        .await;
+    assert_eq!(s, 409, "{undo_dup}");
+
+    // Linking a session to an already closed item returns 409.
+    let adhoc2 = store
+        .sessions()
+        .create(&steve_store::NewSession {
+            workspace_id: steve_store::WS.into(),
+            item_id: None,
+            cycle: 1,
+            bot_id: Some("steve".into()),
+            harness: "claude-code".into(),
+            cwd: "/tmp".into(),
+            title: "adhoc2".into(),
+            token: steve_store::uid("tok"),
+            model: None,
+            reasoning_effort: steve_types::ReasoningEffort::Default,
+        })
+        .unwrap();
+    let (s, link_closed) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc2.id),
+            Some(json!({"item": done_id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{link_closed}");
 }

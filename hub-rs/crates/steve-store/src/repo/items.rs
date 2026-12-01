@@ -1,6 +1,7 @@
 //! Items with their goals, dependencies, timeline and artifacts.
 
-use steve_types::ItemPhase;
+use serde_json::{Map, Value};
+use steve_types::{ItemPhase, ItemRelationKind};
 
 use super::Cached;
 use rusqlite::params;
@@ -19,6 +20,9 @@ impl Store {
     }
     pub fn deps(&self) -> Deps<'_> {
         Deps(self)
+    }
+    pub fn item_relations(&self) -> ItemRelations<'_> {
+        ItemRelations(self)
     }
     pub fn timeline(&self) -> Timeline<'_> {
         Timeline(self)
@@ -328,6 +332,29 @@ impl Items<'_> {
                     .from_table("thread_dispatch_refs")
                     .and_where(Expr::col("target_item_id").eq(id)),
             )?;
+            let ws: Option<String> = w.one(
+                Query::select()
+                    .column("workspace_id")
+                    .from("items")
+                    .and_where(Expr::col("id").eq(id)),
+                |row| row.get(0),
+            )?;
+            if let Some(ref ws_id) = ws {
+                w.exec(
+                    Query::delete()
+                        .from_table("links")
+                        .and_where(Expr::col("workspace_id").eq(ws_id.as_str()))
+                        .and_where(Expr::col("subject_type").eq("item"))
+                        .and_where(Expr::col("subject_id").eq(id)),
+                )?;
+                w.exec(
+                    Query::delete()
+                        .from_table("links")
+                        .and_where(Expr::col("workspace_id").eq(ws_id.as_str()))
+                        .and_where(Expr::col("object_type").eq("item"))
+                        .and_where(Expr::col("object_id").eq(id)),
+                )?;
+            }
             w.exec(
                 Query::delete()
                     .from_table("item_deps")
@@ -338,13 +365,6 @@ impl Items<'_> {
                     .table("decisions")
                     .value("item_id", None::<String>)
                     .and_where(item()),
-            )?;
-            let ws: Option<String> = w.one(
-                Query::select()
-                    .column("workspace_id")
-                    .from("items")
-                    .and_where(Expr::col("id").eq(id)),
-                |row| row.get(0),
             )?;
             w.exec(
                 Query::delete()
@@ -506,28 +526,115 @@ impl Deps<'_> {
     }
 
     pub fn add(&self, item: &str, dep: &str) -> Result<()> {
+        self.add_with_meta(item, dep, "", "manual")?;
+        Ok(())
+    }
+
+    pub fn add_with_meta(&self, item: &str, dep: &str, reason: &str, source: &str) -> Result<bool> {
+        let reason = reason.trim();
+        let source = if source.trim().is_empty() {
+            "manual"
+        } else {
+            source.trim()
+        };
         self.0.write(|tx| {
             let added = tx.conn.execute(
-                "INSERT OR IGNORE INTO item_deps (item_id, dep_id, created) VALUES (?, ?, ?)",
-                params![item, dep, now()],
+                "INSERT OR IGNORE INTO item_deps (item_id, dep_id, created, reason, source) VALUES (?, ?, ?, ?, ?)",
+                params![item, dep, now(), reason, source],
             )?;
             if added > 0 {
                 super::dependency_waits::rearm_in(tx, item)?;
+            } else if !reason.is_empty() {
+                tx.conn.execute(
+                    "UPDATE item_deps SET reason = ?3, source = ?4 WHERE item_id = ?1 AND dep_id = ?2 AND (reason <> ?3 OR source <> ?4)",
+                    params![item, dep, reason, source],
+                )?;
             }
-            if let Some(ws) = crate::repo::one(
-                tx.conn,
-                "SELECT workspace_id FROM items WHERE id = ?",
-                [item],
-                |r| r.get::<_, String>(0),
-            )? {
-                tx.emit(steve_types::DomainEvent::from(
-                    steve_types::WorkEvent::Item {
-                        ws: ws.into(),
-                        id: item.into(),
-                    },
-                ));
+            for target_id in [item, dep] {
+                if let Some(ws) = crate::repo::one(
+                    tx.conn,
+                    "SELECT workspace_id FROM items WHERE id = ?",
+                    [target_id],
+                    |r| r.get::<_, String>(0),
+                )? {
+                    tx.emit(steve_types::DomainEvent::from(
+                        steve_types::WorkEvent::Item {
+                            ws: ws.into(),
+                            id: target_id.into(),
+                        },
+                    ));
+                }
             }
-            Ok(())
+            Ok(added > 0)
+        })
+    }
+
+    /// Atomically checks reachability for cycles and inserts `item -> dep` inside one write transaction.
+    pub fn add_checked_with_meta(
+        &self,
+        item: &str,
+        dep: &str,
+        reason: &str,
+        source: &str,
+    ) -> Result<bool> {
+        if item == dep {
+            return Err(crate::StoreError::Rejected("dep_cycle".into()));
+        }
+        let reason = reason.trim();
+        let source = if source.trim().is_empty() {
+            "manual"
+        } else {
+            source.trim()
+        };
+        self.0.write(|tx| {
+            let already: bool = tx.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM item_deps WHERE item_id = ?1 AND dep_id = ?2)",
+                [item, dep],
+                |r| r.get(0),
+            )?;
+            if !already {
+                let cycles: bool = tx.conn.query_row(
+                    "WITH RECURSIVE reach(id) AS (
+                        SELECT ?1
+                        UNION
+                        SELECT d.dep_id FROM item_deps d JOIN reach r ON d.item_id = r.id
+                    )
+                    SELECT EXISTS(SELECT 1 FROM reach WHERE id = ?2)",
+                    [dep, item],
+                    |r| r.get(0),
+                )?;
+                if cycles {
+                    return Err(crate::StoreError::Rejected("dep_cycle".into()));
+                }
+            }
+            let added = tx.conn.execute(
+                "INSERT OR IGNORE INTO item_deps (item_id, dep_id, created, reason, source) VALUES (?, ?, ?, ?, ?)",
+                params![item, dep, now(), reason, source],
+            )?;
+            if added > 0 {
+                super::dependency_waits::rearm_in(tx, item)?;
+            } else if !reason.is_empty() {
+                tx.conn.execute(
+                    "UPDATE item_deps SET reason = ?3, source = ?4 WHERE item_id = ?1 AND dep_id = ?2 AND (reason <> ?3 OR source <> ?4)",
+                    params![item, dep, reason, source],
+                )?;
+            }
+            for target_id in [item, dep] {
+                if let Some(ws) = crate::repo::one(
+                    tx.conn,
+                    "SELECT workspace_id FROM items WHERE id = ?",
+                    [target_id],
+                    |r| r.get::<_, String>(0),
+                )? {
+                    tx.emit(steve_types::DomainEvent::from(
+                        steve_types::WorkEvent::Item {
+                            ws: ws.into(),
+                            id: target_id.into(),
+                        },
+                    ));
+                }
+            }
+            Ok(added > 0)
         })
     }
 
@@ -537,20 +644,236 @@ impl Deps<'_> {
                 "DELETE FROM item_deps WHERE item_id = ? AND dep_id = ?",
                 [item, dep],
             )?;
-            if let Some(ws) = crate::repo::one(
-                w.c,
-                "SELECT workspace_id FROM items WHERE id = ?",
-                [item],
-                |r| r.get::<_, String>(0),
-            )? {
-                w.publish(steve_types::DomainEvent::from(
+            for target_id in [item, dep] {
+                if let Some(ws) = crate::repo::one(
+                    w.c,
+                    "SELECT workspace_id FROM items WHERE id = ?",
+                    [target_id],
+                    |r| r.get::<_, String>(0),
+                )? {
+                    w.publish(steve_types::DomainEvent::from(
+                        steve_types::WorkEvent::Item {
+                            ws: ws.into(),
+                            id: target_id.into(),
+                        },
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+pub struct ItemRelations<'a>(&'a Store);
+
+impl ItemRelations<'_> {
+    /// Inserts or updates a non-blocking item link (`Relates` or `From`) in `links`.
+    /// Symmetric `Relates` links are canonicalized to `(min(item, target), max(item, target))`.
+    /// Returns `true` only when a row was inserted or its props/source actually changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_link(
+        &self,
+        ws: &str,
+        item: &str,
+        target: &str,
+        kind: ItemRelationKind,
+        reason: &str,
+        source: &str,
+        extra_props: Option<Value>,
+    ) -> Result<bool> {
+        let predicate = match kind {
+            ItemRelationKind::Relates => "related",
+            ItemRelationKind::From => "from",
+            ItemRelationKind::Blocks => {
+                return Err(crate::StoreError::Rejected(
+                    "blocks relation uses item_deps".into(),
+                ));
+            }
+        };
+        let has_extra = matches!(&extra_props, Some(Value::Object(m)) if !m.is_empty());
+        let mut props_map = match extra_props {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        let reason = reason.trim();
+        if !reason.is_empty() {
+            props_map.insert("reason".into(), Value::String(reason.to_owned()));
+        }
+        let update_props = !reason.is_empty() || has_extra;
+        let props_json = to_json(&Value::Object(props_map))?;
+        let source = if source.trim().is_empty() {
+            "manual"
+        } else {
+            source.trim()
+        };
+        let ts = now();
+
+        self.0.write(|tx| {
+            let (subj, obj) = if kind == ItemRelationKind::Relates && target < item {
+                (target, item)
+            } else {
+                (item, target)
+            };
+            if kind == ItemRelationKind::Relates && subj != obj {
+                // Normalize any legacy non-canonical reversed row into `(min, max)`.
+                let legacy: Option<(String, String, i64)> = one(
+                    tx.conn,
+                    "SELECT props, source, created FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
+                    [ws, obj, subj],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                if let Some((old_props, old_src, old_created)) = legacy {
+                    tx.conn.execute(
+                        "DELETE FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
+                        [ws, obj, subj],
+                    )?;
+                    let eff_props = if update_props { &props_json } else { &old_props };
+                    let eff_src = if update_props || !source.eq("manual") {
+                        source
+                    } else {
+                        old_src.as_str()
+                    };
+                    tx.conn.execute(
+                        "INSERT OR IGNORE INTO links (workspace_id, subject_type, subject_id, predicate, object_type, object_id, props, source, confidence, created)
+                         VALUES (?1, 'item', ?2, 'related', 'item', ?3, ?4, ?5, 1.0, ?6)",
+                        params![ws, subj, obj, eff_props, eff_src, old_created],
+                    )?;
+                }
+            }
+
+            let existing: Option<(String, String)> = one(
+                tx.conn,
+                "SELECT props, source FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
+                [ws, subj, predicate, obj],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let changed = match existing {
+                None => {
+                    tx.conn.execute(
+                        "INSERT INTO links (workspace_id, subject_type, subject_id, predicate, object_type, object_id, props, source, confidence, created)
+                         VALUES (?1, 'item', ?2, ?3, 'item', ?4, ?5, ?6, 1.0, ?7)",
+                        params![ws, subj, predicate, obj, props_json, source, ts],
+                    )?;
+                    true
+                }
+                Some((old_props, old_source)) => {
+                    let next_props = if update_props {
+                        props_json.as_str()
+                    } else {
+                        old_props.as_str()
+                    };
+                    if next_props == old_props && source == old_source {
+                        false
+                    } else {
+                        tx.conn.execute(
+                            "UPDATE links SET props = ?5, source = ?6, created = ?7
+                             WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
+                            params![ws, subj, predicate, obj, next_props, source, ts],
+                        )?;
+                        true
+                    }
+                }
+            };
+
+            if changed {
+                tx.emit(steve_types::DomainEvent::from(
+                    steve_types::WorkEvent::Item {
+                        ws: ws.into(),
+                        id: item.into(),
+                    },
+                ));
+                if target != item {
+                    tx.emit(steve_types::DomainEvent::from(
+                        steve_types::WorkEvent::Item {
+                            ws: ws.into(),
+                            id: target.into(),
+                        },
+                    ));
+                }
+            }
+            Ok(changed)
+        })
+    }
+
+    /// Removes a non-blocking relation row (`Relates` or `From`) from `links`.
+    pub fn remove_link(
+        &self,
+        ws: &str,
+        item: &str,
+        target: &str,
+        kind: ItemRelationKind,
+    ) -> Result<bool> {
+        let predicate = match kind {
+            ItemRelationKind::Relates => "related",
+            ItemRelationKind::From => "from",
+            ItemRelationKind::Blocks => {
+                return Err(crate::StoreError::Rejected(
+                    "blocks relation uses item_deps".into(),
+                ));
+            }
+        };
+        self.0.write(|tx| {
+            let mut removed = tx.conn.execute(
+                "DELETE FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
+                params![ws, item, predicate, target],
+            )?;
+            if kind == ItemRelationKind::Relates {
+                removed += tx.conn.execute(
+                    "DELETE FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
+                    params![ws, target, item],
+                )?;
+            }
+            if removed > 0 {
+                tx.emit(steve_types::DomainEvent::from(
+                    steve_types::WorkEvent::Item {
+                        ws: ws.into(),
+                        id: item.into(),
+                    },
+                ));
+                if target != item {
+                    tx.emit(steve_types::DomainEvent::from(
+                        steve_types::WorkEvent::Item {
+                            ws: ws.into(),
+                            id: target.into(),
+                        },
+                    ));
+                }
+            }
+            Ok(removed > 0)
+        })
+    }
+
+    /// Removes the cycle-reopen self-link `(item, from, item)` matching `new_cycle`.
+    pub fn remove_cycle_reopen_from(&self, ws: &str, item: &str, new_cycle: i64) -> Result<bool> {
+        self.0.write(|tx| {
+            let existing: Option<String> = one(
+                tx.conn,
+                "SELECT props FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'from' AND object_type = 'item' AND object_id = ?2",
+                [ws, item],
+                |r| r.get(0),
+            )?;
+            let matches = existing.as_deref().is_some_and(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("new_cycle").and_then(serde_json::Value::as_i64))
+                    == Some(new_cycle)
+            });
+            if !matches {
+                return Ok(false);
+            }
+            let removed = tx.conn.execute(
+                "DELETE FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'from' AND object_type = 'item' AND object_id = ?2",
+                [ws, item],
+            )?;
+            if removed > 0 {
+                tx.emit(steve_types::DomainEvent::from(
                     steve_types::WorkEvent::Item {
                         ws: ws.into(),
                         id: item.into(),
                     },
                 ));
             }
-            Ok(())
+            Ok(removed > 0)
         })
     }
 }
@@ -1004,6 +1327,36 @@ pub fn lifecycle_write_in(
         },
     ));
     one(w.conn, ITEM, [id], Item::from_row)
+}
+
+/// Sets `archived` on an item inside the caller's write transaction.
+pub fn item_set_archived_in(w: &mut crate::W<'_>, id: &str, archived: bool) -> Result<()> {
+    use sea_query::{Expr, ExprTrait, Query};
+
+    w.exec(
+        Query::update()
+            .table("items")
+            .value("archived", if archived { 1_i64 } else { 0_i64 })
+            .and_where(Expr::col("id").eq(id)),
+    )?;
+    Ok(())
+}
+
+/// Reports whether `item_id` already has workflow runs or deliveries recorded for `cycle`.
+pub fn has_cycle_progress_in(r: &mut impl crate::Read, item_id: &str, cycle: i64) -> Result<bool> {
+    let conn = r.connection();
+    let progressed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wf_runs WHERE parent_item_id = ?1 AND parent_cycle = ?2)
+             OR EXISTS(SELECT 1 FROM item_delivery_refs WHERE item_id = ?1 AND cycle = ?2)
+             OR EXISTS(
+                 SELECT 1 FROM deliveries d
+                 JOIN sessions s ON s.id = d.session_id
+                 WHERE d.item_id = ?1 AND s.cycle = ?2
+             )",
+        params![item_id, cycle],
+        |row| row.get(0),
+    )?;
+    Ok(progressed)
 }
 
 /// Records a cycle that ended; `false` when this cycle was already recorded (a cycle closes once).
