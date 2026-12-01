@@ -377,4 +377,24 @@ test("nodeActionItems surfaces local Node draining with owner switchUpgradeNow a
     switchingItems.map((i) => [i.kind, i.tone, i.tab, i.command, i.switching]),
     [["upgradeRunning", "info", "version", "openTab", true]],
   )
+
+  for (const canSwitchLocal of [false, undefined]) {
+    const memberShort = nodeActionItems(
+      baseLocal({ running: 2, from_version: "0.18.0", to_version: "0.19.0", draining_since: NOW - 15_000, switching: false }),
+      { hubVersion: "0.19.0", ...(canSwitchLocal !== undefined ? { canSwitchLocal } : {}), now: NOW },
+    )
+    assert.deepEqual(
+      memberShort.map((i) => [i.kind, i.tone, i.tab, i.command]),
+      [["upgradeRunning", "info", "version", "openTab"]],
+    )
+
+    const memberLong = nodeActionItems(
+      baseLocal({ running: 2, from_version: "0.18.0", to_version: "0.19.0", draining_since: NOW - LOCAL_DRAIN_NOTICE_AFTER_MS - 1_000, switching: false }),
+      { hubVersion: "0.19.0", ...(canSwitchLocal !== undefined ? { canSwitchLocal } : {}), now: NOW },
+    )
+    assert.deepEqual(
+      memberLong.map((i) => [i.kind, i.tone, i.tab, i.command]),
+      [["upgradeRunning", "warn", "version", "openTab"]],
+    )
+  }
 })

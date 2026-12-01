@@ -812,6 +812,21 @@ pub(super) fn describe() {
         Count,
         "Whether the local Node has an active OS sandbox confinement backend (1 = confined, 0 = unconfined)."
     );
+    describe_gauge!(
+        "steve_local_node_updating",
+        Count,
+        "Whether the colocated local service Node is currently draining or switching to match the Hub (1 = updating, 0 = idle)."
+    );
+    describe_gauge!(
+        "steve_local_node_draining",
+        Count,
+        "Whether the colocated local service Node drain hold is active (1 = draining new turns, 0 = accepting turns)."
+    );
+    describe_counter!(
+        "steve_local_node_switch_total",
+        Count,
+        "Colocated local service Node replacement signals sent to match the Hub. Label: trigger (drained, forced)."
+    );
     describe_counter!(
         "steve_hub_node_policy_sync_total",
         Count,

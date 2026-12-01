@@ -2443,3 +2443,32 @@ async fn read_snapshot_does_not_halve_retryable_exhausted_errors() {
         "retryable Exhausted must not record a limit halving in:\n{rendered}"
     );
 }
+
+#[tokio::test]
+async fn stall_watchdog_still_catches_hung_turn_while_draining() {
+    let (_dir, _node, rt, _seen, clock, _execution) = start_reconciled_turn().await;
+    assert_eq!(rt.drain_and_running_turns(), 1);
+    assert!(rt.is_draining());
+    assert!(rt.is_holding());
+    assert!(
+        rt.observation_generation().is_some(),
+        "draining must keep stall watchdog observation active"
+    );
+
+    rt.observe_turns().unwrap();
+    clock.advance(super::stall::NO_PROGRESS_MS + 1_000);
+    rt.observe_turns().unwrap();
+
+    assert_eq!(
+        stall_cards(&rt),
+        1,
+        "hung turn finishing during local Node drain must still be caught by stall watchdog"
+    );
+    assert_eq!(retry_count(&rt, "cancel"), 1);
+
+    rt.set_paused(true);
+    assert!(
+        rt.observation_generation().is_none(),
+        "manual owner pause must still suspend stall watchdog observation"
+    );
+}

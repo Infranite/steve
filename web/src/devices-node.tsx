@@ -762,7 +762,7 @@ function Projects({ v }: { v: NodeView }) {
 function VersionNodeTab({ v, actions }: { v: NodeView; actions: NodeActions }) {
   return (
     <>
-      <NodeVersion v={v} editable={actions.canUpgrade} actions={actions} />
+      <NodeVersion v={v} editable={v.local ? actions.canSwitchLocal : actions.canUpgrade} actions={actions} />
       <NodeUpgradeHistory v={v} />
     </>
   )

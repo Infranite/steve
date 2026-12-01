@@ -811,8 +811,9 @@ impl NodeRuntime {
         if flag.swap(on, Ordering::SeqCst) == on || on {
             return;
         }
-        // Hold lifted: what waited in the queue meanwhile is planned now (once reconciled).
-        if self.reconciled.load(Ordering::SeqCst) {
+        // Hold lifted: what waited in the queue meanwhile is planned now (once reconciled and not
+        // still held by another independent hold flag).
+        if self.reconciled.load(Ordering::SeqCst) && !self.is_holding() {
             let me = self.clone();
             match tokio::runtime::Handle::try_current() {
                 Ok(h) => {
@@ -837,6 +838,15 @@ impl NodeRuntime {
         self.swap_hold_flag(&self.draining, on);
     }
 
+    /// Latches the drain hold while serialized with [`Self::write`] commits and returns the live
+    /// count of running/configuring turns under that same lock, preventing any TOCTOU window where
+    /// an in-flight `plan_in` commits a turn after `running_turns()` was sampled.
+    pub fn drain_and_running_turns(&self) -> usize {
+        let _commit = self.commit.lock().unwrap();
+        self.draining.store(true, Ordering::SeqCst);
+        self.running_turns()
+    }
+
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::SeqCst)
     }
@@ -846,6 +856,42 @@ impl NodeRuntime {
             || self.paused.load(Ordering::SeqCst)
             || self.draining.load(Ordering::SeqCst)
             || self.store.maintenance()
+    }
+
+    /// Whether turn stall observation should pause because the Hub is holding releases, the owner
+    /// paused the Node, or the store is in maintenance. Explicitly excludes `draining` so active
+    /// turns finishing before a local Node replacement remain guarded by the stall watchdog.
+    pub(super) fn is_stall_suspended(&self) -> bool {
+        self.holding.load(Ordering::SeqCst)
+            || self.paused.load(Ordering::SeqCst)
+            || self.store.maintenance()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_for_test<T>(
+        &self,
+        f: impl FnOnce(&mut W<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.write(f)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plan_in_for_test(
+        &self,
+        tx: &mut W<'_>,
+        session: &str,
+    ) -> Result<plan::Planned, StoreError> {
+        self.plan_in(tx, session)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_reconciled_for_test(&self, on: bool) {
+        self.reconciled.store(on, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn send_one_for_test(&self) -> bool {
+        self.send_one().await
     }
 
     /// An explicitly colocated service still needs its transport; identity is not connectivity.

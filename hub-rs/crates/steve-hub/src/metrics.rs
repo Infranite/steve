@@ -2301,4 +2301,32 @@ mod tests {
             assert!(text.contains(line), "missing `{line}` in:\n{text}");
         }
     }
+
+    #[test]
+    fn local_node_drain_and_switch_metrics_are_described_and_recorded() {
+        let recorder = recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            catalog::describe();
+            metrics::gauge!("steve_local_node_updating").set(1.0);
+            metrics::gauge!("steve_local_node_draining").set(1.0);
+            metrics::counter!("steve_local_node_switch_total", "trigger" => "drained").increment(1);
+            metrics::counter!("steve_local_node_switch_total", "trigger" => "forced").increment(2);
+        });
+        let text = handle.render();
+        for line in [
+            "# HELP steve_local_node_updating ",
+            "# TYPE steve_local_node_updating gauge",
+            "# HELP steve_local_node_draining ",
+            "# TYPE steve_local_node_draining gauge",
+            "# HELP steve_local_node_switch_total ",
+            "# TYPE steve_local_node_switch_total counter",
+            "steve_local_node_updating 1",
+            "steve_local_node_draining 1",
+            "steve_local_node_switch_total{trigger=\"drained\"} 1",
+            "steve_local_node_switch_total{trigger=\"forced\"} 2",
+        ] {
+            assert!(text.contains(line), "missing `{line}` in:\n{text}");
+        }
+    }
 }
