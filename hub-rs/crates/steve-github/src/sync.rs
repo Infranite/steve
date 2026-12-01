@@ -104,8 +104,55 @@ pub(crate) struct Effects {
     pub(crate) late: bool,
 }
 
-/// Checks whose conclusion makes the commit fail.
-const FAILING: [&str; 4] = ["failure", "timed_out", "cancelled", "action_required"];
+/// Structured GitHub check conclusion values (REST API `2022-11-28`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckConclusion {
+    Success,
+    Skipped,
+    Neutral,
+    Failure,
+    TimedOut,
+    ActionRequired,
+    Cancelled,
+    Stale,
+    Other,
+}
+
+impl CheckConclusion {
+    /// Parses GitHub's structured `conclusion` field without text heuristics.
+    pub fn parse(raw: Option<&str>) -> Option<Self> {
+        let s = raw?;
+        Some(match s {
+            "success" => Self::Success,
+            "skipped" => Self::Skipped,
+            "neutral" => Self::Neutral,
+            "failure" => Self::Failure,
+            "timed_out" => Self::TimedOut,
+            "action_required" => Self::ActionRequired,
+            "cancelled" => Self::Cancelled,
+            "stale" => Self::Stale,
+            _ => Self::Other,
+        })
+    }
+
+    /// True only for actionable CI failure conclusions.
+    pub const fn is_failure(self) -> bool {
+        matches!(self, Self::Failure | Self::TimedOut | Self::ActionRequired)
+    }
+
+    /// True when the check completed cleanly without failing, cancelling, or going stale.
+    pub const fn is_passing(self) -> bool {
+        matches!(self, Self::Success | Self::Skipped | Self::Neutral)
+    }
+}
+
+pub(crate) fn row_is_failure(c: &CheckRow) -> bool {
+    CheckConclusion::parse(c.conclusion.as_deref()).is_some_and(CheckConclusion::is_failure)
+}
+
+fn row_is_passing(c: &CheckRow) -> bool {
+    CheckConclusion::parse(c.conclusion.as_deref()).is_some_and(CheckConclusion::is_passing)
+}
 
 /// The aggregate of a commit's checks: `none|pending|success|failure`, and whether every check is
 /// done. Reruns: only the newest run per name counts (GitHub's `filter=latest`).
@@ -115,17 +162,15 @@ pub fn checks_state(rows: &[CheckRow]) -> (&'static str, bool) {
         return ("none", true);
     }
     let pending = latest.iter().any(|c| c.status != "completed");
-    let failed = latest.iter().any(|c| {
-        c.conclusion
-            .as_deref()
-            .is_some_and(|x| FAILING.contains(&x))
-    });
+    let failed = latest.iter().any(|c| row_is_failure(c));
     if failed {
         ("failure", !pending)
     } else if pending {
         ("pending", false)
-    } else {
+    } else if latest.iter().all(|c| row_is_passing(c)) {
         ("success", true)
+    } else {
+        ("none", true)
     }
 }
 
@@ -160,11 +205,7 @@ fn settled(rows: &[CheckRow]) -> Option<&'static str> {
 fn failed_list(rows: &[CheckRow]) -> Vec<Value> {
     latest_checks(rows)
         .into_iter()
-        .filter(|c| {
-            c.conclusion
-                .as_deref()
-                .is_some_and(|x| FAILING.contains(&x))
-        })
+        .filter(|c| row_is_failure(c))
         .map(|c| json!({"name": c.name, "job_id": c.job_id, "url": c.url}))
         .collect()
 }
@@ -312,10 +353,38 @@ pub fn check_from_status(repo: &RepoRow, sha: &str, v: &Value, now: i64) -> Opti
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LivePrHead {
+    open: bool,
+    head_sha: String,
+}
+
+#[derive(Default)]
+struct HeadSnapshot {
+    branch_heads: BTreeMap<String, String>,
+    pr_heads: BTreeMap<i64, LivePrHead>,
+}
+
+impl HeadSnapshot {
+    fn branch_is_superseded(&self, branch: &str, sha: &str) -> bool {
+        self.branch_heads
+            .get(branch)
+            .is_some_and(|head| head != sha)
+    }
+
+    fn pr_is_superseded(&self, number: i64, sha: &str) -> bool {
+        self.pr_heads
+            .get(&number)
+            .is_some_and(|live| !live.open || live.head_sha != sha)
+    }
+}
+
 /// The pieces of a change that need GitHub (fetched before the transaction).
 #[derive(Default)]
 struct Fetched {
     checks: Vec<CheckRow>,
+    heads: HeadSnapshot,
+    note: Option<String>,
 }
 
 impl GitHub {
@@ -407,7 +476,11 @@ impl GitHub {
             Err((e, true)) => return Outcome::failed(Some(&ws), Some(&repo.id), e),
             f => f,
         };
-        let note = fetched.as_ref().err().map(|(e, _)| e.clone());
+        let note = fetched
+            .as_ref()
+            .err()
+            .map(|(e, _)| e.clone())
+            .or_else(|| fetched.as_ref().ok().and_then(|f| f.note.clone()));
         let fetched = fetched.unwrap_or_default();
         let now = self.now();
         let flow = self.flow();
@@ -576,9 +649,109 @@ impl GitHub {
             Err(e) => Outcome::failed(Some(ws), None, e.to_string()),
         }
     }
+}
 
+fn is_transient_gh_error(e: &crate::api::GhError) -> bool {
+    matches!(
+        e,
+        crate::api::GhError::Network
+            | crate::api::GhError::Unreachable
+            | crate::api::GhError::RateLimited { .. }
+            | crate::api::GhError::Status { status: 500.., .. }
+    )
+}
+
+fn branch_ref_path(full_name: &str, branch: &str) -> String {
+    let mut url = url::Url::parse("https://api.github.com").expect("static valid url");
+    if let Ok(mut segs) = url.path_segments_mut() {
+        segs.push("repos");
+        for part in full_name.split('/').filter(|s| !s.is_empty()) {
+            segs.push(part);
+        }
+        segs.push("git");
+        segs.push("ref");
+        segs.push("heads");
+        for part in branch.split('/').filter(|s| !s.is_empty()) {
+            segs.push(part);
+        }
+    }
+    url.path().to_string()
+}
+
+fn parse_branch_head(body: &Value, branch: &str) -> Option<String> {
+    let want = format!("refs/heads/{branch}");
+    let extract = |obj: &Value| {
+        if obj["ref"].as_str() == Some(want.as_str()) {
+            obj["object"]["sha"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        } else {
+            None
+        }
+    };
+    if let Some(arr) = body.as_array() {
+        arr.iter().find_map(extract)
+    } else {
+        extract(body)
+    }
+}
+
+fn status_default_branch<'a>(
+    repo: &'a RepoRow,
+    payload: &Value,
+) -> (Option<&'a str>, Option<String>) {
+    let Some(branches) = payload["branches"].as_array() else {
+        return (None, None);
+    };
+    for entry in branches {
+        if entry["name"].as_str() == Some(repo.default_branch.as_str()) {
+            let sha = entry["commit"]["sha"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            return (Some(repo.default_branch.as_str()), sha);
+        }
+    }
+    (None, None)
+}
+
+fn poll_check_rows(repo: &RepoRow, p: &Value, sha: &str, now: i64) -> Vec<CheckRow> {
+    let mut rows: Vec<CheckRow> = p["check_runs"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| check_from_run(repo, v, now))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(st) = p["statuses"].as_array() {
+        rows.extend(
+            st.iter()
+                .filter_map(|v| check_from_status(repo, sha, v, now)),
+        );
+    }
+    rows
+}
+
+fn simulate_checks(existing: &[CheckRow], incoming: &[CheckRow], sha: &str) -> Vec<CheckRow> {
+    let mut out = existing.to_vec();
+    for r in incoming.iter().filter(|r| r.head_sha == sha) {
+        if let Some(pos) = out
+            .iter()
+            .position(|b| b.kind == r.kind && b.ext_id == r.ext_id)
+        {
+            out[pos] = r.clone();
+        } else {
+            out.push(r.clone());
+        }
+    }
+    out
+}
+
+impl GitHub {
     /// Lists GitHub has to give for a check event: the check runs of a completed suite, the jobs of
-    /// a workflow run. Errors are kept on the delivery; the payload's own data is still applied.
+    /// a workflow run, and live PR/branch head verification before emitting a check failure.
     /// `Err((message, transient))`: `transient` when GitHub did not answer or failed itself, so the
     /// delivery is tried again; otherwise the change is applied without what could not be read.
     async fn fetch(
@@ -588,53 +761,177 @@ impl GitHub {
         payload: &Value,
     ) -> Result<Fetched, (String, bool)> {
         let mut f = Fetched::default();
-        let path = match event {
+        let now = self.now();
+        let list_path = match event {
             "check_suite" if payload["check_suite"]["status"] == "completed" => {
                 let sha = s(&payload["check_suite"]["head_sha"]);
                 if sha.is_empty() {
                     return Ok(f);
                 }
-                format!("/repos/{}/commits/{sha}/check-runs", repo.full_name)
+                Some(format!(
+                    "/repos/{}/commits/{sha}/check-runs",
+                    repo.full_name
+                ))
             }
             "workflow_run" if payload["workflow_run"]["status"] == "completed" => {
                 let Some(run) = payload["workflow_run"]["id"].as_i64() else {
                     return Ok(f);
                 };
-                format!("/repos/{}/actions/runs/{run}/jobs", repo.full_name)
+                Some(format!("/repos/{}/actions/runs/{run}/jobs", repo.full_name))
+            }
+            _ => None,
+        };
+        if let Some(path) = list_path {
+            let conn = self
+                .conn(&repo.workspace_id, &repo.connection_id)
+                .map_err(|e| (e.to_string(), false))?;
+            if event == "check_suite" {
+                let list = conn
+                    .get_all(&path, Some("check_runs"))
+                    .await
+                    .map_err(|e| (format!("没取到检查列表：{e}"), is_transient_gh_error(&e)))?;
+                f.checks = list
+                    .iter()
+                    .filter_map(|v| check_from_run(repo, v, now))
+                    .collect();
+            } else {
+                let list = conn.get_all(&path, Some("jobs")).await.map_err(|e| {
+                    (
+                        format!("没取到工作流的 job：{e}"),
+                        is_transient_gh_error(&e),
+                    )
+                })?;
+                f.checks = list
+                    .iter()
+                    .filter_map(|v| check_from_job(repo, v, now))
+                    .collect();
+            }
+        }
+
+        let (sha, branch, incoming, status_branch_sha): (
+            String,
+            Option<&str>,
+            Vec<CheckRow>,
+            Option<String>,
+        ) = match event {
+            "check_run" => {
+                let sha = s(&payload["check_run"]["head_sha"]);
+                let branch = payload["check_run"]["check_suite"]["head_branch"].as_str();
+                let incoming = check_from_run(repo, &payload["check_run"], now)
+                    .into_iter()
+                    .collect();
+                (sha, branch, incoming, None)
+            }
+            "check_suite" | "workflow_run" => {
+                let key = if event == "check_suite" {
+                    "check_suite"
+                } else {
+                    "workflow_run"
+                };
+                let sha = s(&payload[key]["head_sha"]);
+                let branch = payload[key]["head_branch"].as_str();
+                let incoming = f
+                    .checks
+                    .iter()
+                    .filter(|r| r.head_sha == sha)
+                    .cloned()
+                    .collect();
+                (sha, branch, incoming, None)
+            }
+            "status" => {
+                let sha = s(&payload["sha"]);
+                let (branch, status_branch_sha) = status_default_branch(repo, payload);
+                let incoming = check_from_status(repo, &sha, payload, now)
+                    .into_iter()
+                    .collect();
+                (sha, branch, incoming, status_branch_sha)
+            }
+            "poll_checks" => {
+                let sha = s(&payload["sha"]);
+                let incoming = poll_check_rows(repo, payload, &sha, now);
+                (sha, None, incoming, None)
             }
             _ => return Ok(f),
         };
+        if sha.is_empty() || incoming.is_empty() {
+            return Ok(f);
+        }
+
+        let (existing_checks, open_prs) = self
+            .store()
+            .read(|c| {
+                let existing = steve_store::github::checks_for_sha(c, &repo.id, &sha)?;
+                let prs: Vec<PrRow> = steve_store::github::prs_with_head(c, &repo.id, &sha)?
+                    .into_iter()
+                    .filter(|p| p.state == "open")
+                    .collect();
+                Ok::<_, ApiError>((existing, prs))
+            })
+            .map_err(|e| (e.to_string(), false))?;
+        let simulated = simulate_checks(&existing_checks, &incoming, &sha);
+        let would_emit_failure =
+            settled(&simulated) == Some("failure") && settled(&existing_checks) != Some("failure");
+        if !would_emit_failure
+            || (open_prs.is_empty() && branch != Some(repo.default_branch.as_str()))
+        {
+            return Ok(f);
+        }
+
         let conn = self
             .conn(&repo.workspace_id, &repo.connection_id)
             .map_err(|e| (e.to_string(), false))?;
-        let now = self.now();
-        let transient = |e: &crate::api::GhError| {
-            matches!(
-                e,
-                crate::api::GhError::Network
-                    | crate::api::GhError::Unreachable
-                    | crate::api::GhError::RateLimited { .. }
-                    | crate::api::GhError::Status { status: 500.., .. }
-            )
-        };
-        if event == "check_suite" {
-            let list = conn
-                .get_all(&path, Some("check_runs"))
-                .await
-                .map_err(|e| (format!("没取到检查列表：{e}"), transient(&e)))?;
-            f.checks = list
-                .iter()
-                .filter_map(|v| check_from_run(repo, v, now))
-                .collect();
-        } else {
-            let list = conn
-                .get_all(&path, Some("jobs"))
-                .await
-                .map_err(|e| (format!("没取到工作流的 job：{e}"), transient(&e)))?;
-            f.checks = list
-                .iter()
-                .filter_map(|v| check_from_job(repo, v, now))
-                .collect();
+        if !open_prs.is_empty() {
+            for pr in &open_prs {
+                let pr_path = format!("/repos/{}/pulls/{}", repo.full_name, pr.number);
+                match conn.get(&pr_path).await {
+                    Ok(v) => {
+                        let open = v["state"].as_str() == Some("open");
+                        let head_sha = s(&v["head"]["sha"]);
+                        if !head_sha.is_empty() {
+                            f.heads
+                                .pr_heads
+                                .insert(pr.number, LivePrHead { open, head_sha });
+                        }
+                    }
+                    Err(crate::api::GhError::Status { status: 404, .. }) => {}
+                    Err(e) if is_transient_gh_error(&e) => {
+                        return Err((format!("没取到 PR 状态：{e}"), true));
+                    }
+                    Err(e) => {
+                        f.note.get_or_insert_with(|| format!("没取到 PR 状态：{e}"));
+                    }
+                }
+            }
+        } else if branch == Some(repo.default_branch.as_str()) {
+            let ref_path = branch_ref_path(&repo.full_name, &repo.default_branch);
+            match conn.get(&ref_path).await {
+                Ok(v) => {
+                    if let Some(head) = parse_branch_head(&v, &repo.default_branch) {
+                        f.heads
+                            .branch_heads
+                            .insert(repo.default_branch.clone(), head);
+                    }
+                }
+                Err(crate::api::GhError::Status { status: 404, .. }) => {
+                    if let Some(head) = status_branch_sha {
+                        f.heads
+                            .branch_heads
+                            .insert(repo.default_branch.clone(), head);
+                    }
+                }
+                Err(e) if is_transient_gh_error(&e) => {
+                    return Err((format!("没取到分支头提交：{e}"), true));
+                }
+                Err(e) => {
+                    f.note
+                        .get_or_insert_with(|| format!("没取到分支头提交：{e}"));
+                    if let Some(head) = status_branch_sha {
+                        f.heads
+                            .branch_heads
+                            .insert(repo.default_branch.clone(), head);
+                    }
+                }
+            }
         }
         Ok(f)
     }
@@ -651,6 +948,7 @@ impl GitHub {
         fx: &mut Effects,
     ) -> Result<(), ApiError> {
         let action = p["action"].as_str().unwrap_or_default();
+        let heads = &fetched.heads;
         match event {
             "pull_request" => {
                 let requested: Vec<String> = if action == "review_requested" {
@@ -705,7 +1003,7 @@ impl GitHub {
                     .collect();
                 rows.extend(fetched.checks);
                 let branch = p["check_run"]["check_suite"]["head_branch"].as_str();
-                self.write_checks(tx, repo, rows, branch, now, fx)?;
+                self.write_checks(tx, repo, rows, branch, heads, now, fx)?;
             }
             "check_suite" | "workflow_run" => {
                 let key = if event == "check_suite" {
@@ -722,37 +1020,20 @@ impl GitHub {
                 // `run_id`/`job_id`.
                 let mut rows = fetched.checks;
                 rows.retain(|r| r.head_sha == sha);
-                self.write_checks_for(tx, repo, &sha, rows, branch, now, fx)?;
+                self.write_checks_for(tx, repo, &sha, rows, branch, heads, now, fx)?;
             }
             "status" => {
                 let sha = s(&p["sha"]);
-                let branch = p["branches"].as_array().and_then(|b| {
-                    b.iter()
-                        .filter_map(|x| x["name"].as_str())
-                        .find(|n| *n == repo.default_branch)
-                });
+                let (branch, _) = status_default_branch(repo, p);
                 if let Some(row) = check_from_status(repo, &sha, p, now) {
-                    self.write_checks_for(tx, repo, &sha, vec![row], branch, now, fx)?;
+                    self.write_checks_for(tx, repo, &sha, vec![row], branch, heads, now, fx)?;
                 }
             }
             // The poll's view of one commit: its check runs and statuses.
             "poll_checks" => {
                 let sha = s(&p["sha"]);
-                let mut rows: Vec<CheckRow> = p["check_runs"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| check_from_run(repo, v, now))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if let Some(st) = p["statuses"].as_array() {
-                    rows.extend(
-                        st.iter()
-                            .filter_map(|v| check_from_status(repo, &sha, v, now)),
-                    );
-                }
-                self.write_checks_for(tx, repo, &sha, rows, None, now, fx)?;
+                let rows = poll_check_rows(repo, p, &sha, now);
+                self.write_checks_for(tx, repo, &sha, rows, None, heads, now, fx)?;
             }
             "issues" => self.sync_issue(tx, repo, &p["issue"], &p["sender"], now, fx)?,
             "issue_comment" if action == "created" => self.comment(tx, repo, p, fx)?,
@@ -1265,12 +1546,14 @@ impl GitHub {
     }
 
     /// Check rows that may span commits (a `check_run` event plus whatever came with it).
+    #[allow(clippy::too_many_arguments)]
     fn write_checks(
         &self,
         tx: &mut steve_store::W<'_>,
         repo: &RepoRow,
         rows: Vec<CheckRow>,
         branch: Option<&str>,
+        heads: &HeadSnapshot,
         now: i64,
         fx: &mut Effects,
     ) -> Result<(), ApiError> {
@@ -1279,13 +1562,14 @@ impl GitHub {
             by.entry(r.head_sha.clone()).or_default().push(r);
         }
         for (sha, rows) in by {
-            self.write_checks_for(tx, repo, &sha, rows, branch, now, fx)?;
+            self.write_checks_for(tx, repo, &sha, rows, branch, heads, now, fx)?;
         }
         Ok(())
     }
 
     /// Writes one commit's checks, recomputes `checks_state` of its PRs, and signals a commit whose
-    /// checks just settled: on each open PR with that head, else on the default branch.
+    /// checks just settled: on each open PR with that head (unless superseded), else on the default
+    /// branch (unless superseded).
     #[allow(clippy::too_many_arguments)]
     fn write_checks_for(
         &self,
@@ -1294,6 +1578,7 @@ impl GitHub {
         sha: &str,
         rows: Vec<CheckRow>,
         branch: Option<&str>,
+        heads: &HeadSnapshot,
         now: i64,
         fx: &mut Effects,
     ) -> Result<(), ApiError> {
@@ -1316,9 +1601,13 @@ impl GitHub {
             }
         }
         let after = steve_store::github::checks_for_sha(tx, &repo.id, sha)?;
-        let state = checks_state(&after).0;
+        let (state, after_done) = checks_state(&after);
         let outcome = settled(&after);
         let fresh = outcome.is_some() && outcome != settled(&before);
+        let non_failing_settled = !after.is_empty()
+            && state == "none"
+            && after_done
+            && (before.is_empty() || checks_state(&before) != ("none", true));
         let failed = failed_list(&after);
         let names: Vec<String> = failed
             .iter()
@@ -1327,11 +1616,7 @@ impl GitHub {
         // The rerun that failed is a new failure: key it by the failing runs.
         let fail_key = latest_checks(&after)
             .into_iter()
-            .filter(|c| {
-                c.conclusion
-                    .as_deref()
-                    .is_some_and(|x| FAILING.contains(&x))
-            })
+            .filter(|c| row_is_failure(c))
             .map(|c| c.ext_id.clone())
             .collect::<Vec<_>>()
             .join(",");
@@ -1344,6 +1629,18 @@ impl GitHub {
             .filter(|p| p.state == "open")
             .collect();
         for mut pr in prs.clone() {
+            if heads.pr_is_superseded(pr.number, sha) {
+                tracing::info!(
+                    repo = %repo.full_name,
+                    pr = pr.number,
+                    sha,
+                    "github check signal suppressed: PR head superseded"
+                );
+                if fresh && outcome == Some("failure") {
+                    record_check_signal("pr", "superseded");
+                }
+                continue;
+            }
             if pr.checks_state != state {
                 pr.checks_state = state.into();
                 pr.updated = pr.updated.max(now);
@@ -1362,9 +1659,10 @@ impl GitHub {
             }
             fx.gh.insert(pr.id.clone());
             if fresh {
-                let (ty, summary) = match outcome {
+                let (ty, metric_outcome, summary) = match outcome {
                     Some("failure") => (
                         "github.check_failed",
+                        "failed",
                         format!(
                             "{} · PR #{} 检查失败：{}",
                             repo.full_name,
@@ -1372,8 +1670,13 @@ impl GitHub {
                             names.join("、")
                         ),
                     ),
-                    _ => ("github.check_passed", format!("PR #{} 检查通过", pr.number)),
+                    _ => (
+                        "github.check_passed",
+                        "passed",
+                        format!("PR #{} 检查通过", pr.number),
+                    ),
                 };
+                record_check_signal("pr", metric_outcome);
                 fx.signals.push(self.pr_signal(
                     repo,
                     &pr,
@@ -1384,39 +1687,67 @@ impl GitHub {
                     now,
                     json!(failed),
                 ));
+            } else if non_failing_settled {
+                record_check_signal("pr", "non_failing");
             }
         }
-        if prs.is_empty() && fresh && branch == Some(repo.default_branch.as_str()) {
+        if prs.is_empty() && branch == Some(repo.default_branch.as_str()) {
             let b = &repo.default_branch;
-            let (ty, summary) = match outcome {
-                Some("failure") => (
-                    "github.check_failed",
-                    format!("{} · {b} 检查失败：{}", repo.full_name, names.join("、")),
-                ),
-                _ => (
-                    "github.check_passed",
-                    format!("{} · {b} 检查通过", repo.full_name),
-                ),
-            };
-            fx.signals.push(SignalEvent {
-                type_key: ty.into(),
-                external_id: ext(&format!("{}:{b}", repo.id)),
-                occurred: now,
-                thread_key: Some(format!("branch:{}:{b}", repo.id)),
-                group_key: Some(format!("repo:{}", repo.id)),
-                scope_ext_id: Some(repo.full_name.clone()),
-                actor: None,
-                summary: cut(&summary, 200),
-                payload: json!({
-                    "repo": repo.full_name, "number": null, "title": null,
-                    "url": format!("https://github.com/{}/commit/{sha}", repo.full_name),
-                    "head_ref": b, "head_sha": sha, "item_id": null, "failed": failed,
-                }),
-            });
-            fx.gh.insert(repo.id.clone());
+            if fresh {
+                if outcome == Some("failure") && heads.branch_is_superseded(b, sha) {
+                    tracing::info!(
+                        repo = %repo.full_name,
+                        branch = %b,
+                        sha,
+                        "github check signal suppressed: branch head superseded"
+                    );
+                    record_check_signal("branch", "superseded");
+                } else {
+                    let (ty, metric_outcome, summary) = match outcome {
+                        Some("failure") => (
+                            "github.check_failed",
+                            "failed",
+                            format!("{} · {b} 检查失败：{}", repo.full_name, names.join("、")),
+                        ),
+                        _ => (
+                            "github.check_passed",
+                            "passed",
+                            format!("{} · {b} 检查通过", repo.full_name),
+                        ),
+                    };
+                    record_check_signal("branch", metric_outcome);
+                    fx.signals.push(SignalEvent {
+                        type_key: ty.into(),
+                        external_id: ext(&format!("{}:{b}", repo.id)),
+                        occurred: now,
+                        thread_key: Some(format!("branch:{}:{b}", repo.id)),
+                        group_key: Some(format!("repo:{}", repo.id)),
+                        scope_ext_id: Some(repo.full_name.clone()),
+                        actor: None,
+                        summary: cut(&summary, 200),
+                        payload: json!({
+                            "repo": repo.full_name, "number": null, "title": null,
+                            "url": format!("https://github.com/{}/commit/{sha}", repo.full_name),
+                            "head_ref": b, "head_sha": sha, "item_id": null, "failed": failed,
+                        }),
+                    });
+                    fx.gh.insert(repo.id.clone());
+                }
+            } else if non_failing_settled {
+                record_check_signal("branch", "non_failing");
+            }
         }
         Ok(())
     }
+}
+
+fn record_check_signal(scope: &'static str, outcome: &'static str) {
+    metrics::counter!(
+        "steve_github_check_signal_total",
+        "scope" => scope,
+        "outcome" => outcome,
+    )
+    .increment(1);
 }
 
 /// Who may speak to an item through its PR: the repository's owner, members and collaborators.
@@ -1480,6 +1811,7 @@ mod tests {
     #[test]
     fn checks_state_follows_the_spec() {
         assert_eq!(checks_state(&[]), ("none", true));
+        assert_eq!(settled(&[]), None);
         let ok = row("build", "1", "completed", Some("success"));
         let skip = row("lint", "2", "completed", Some("skipped"));
         let neutral = row("docs", "3", "completed", Some("neutral"));
@@ -1487,17 +1819,52 @@ mod tests {
             checks_state(&[ok.clone(), skip.clone(), neutral.clone()]),
             ("success", true)
         );
+        assert_eq!(settled(std::slice::from_ref(&skip)), Some("success"));
+        assert_eq!(settled(std::slice::from_ref(&neutral)), Some("success"));
+        assert!(failed_list(&[ok.clone(), skip.clone(), neutral.clone()]).is_empty());
+
+        for non_failing in ["cancelled", "stale", "unknown_future_conclusion"] {
+            let c = row("plugins (macos-15)", "20", "completed", Some(non_failing));
+            assert_eq!(
+                checks_state(std::slice::from_ref(&c)),
+                ("none", true),
+                "{non_failing}"
+            );
+            assert_eq!(
+                checks_state(&[ok.clone(), c.clone()]),
+                ("none", true),
+                "{non_failing} with success"
+            );
+            assert_eq!(settled(&[ok.clone(), c.clone()]), None, "{non_failing}");
+            assert!(failed_list(&[ok.clone(), c]).is_empty(), "{non_failing}");
+        }
+
         let running = row("e2e", "4", "in_progress", None);
         assert_eq!(
             checks_state(&[ok.clone(), running.clone()]),
             ("pending", false)
         );
-        for bad in FAILING {
+        let cancelled = row("plugins (macos-15)", "21", "completed", Some("cancelled"));
+        assert_eq!(
+            checks_state(&[cancelled.clone(), running]),
+            ("pending", false)
+        );
+
+        for bad in ["failure", "timed_out", "action_required"] {
             let f = row("e2e", "5", "completed", Some(bad));
             assert_eq!(
                 checks_state(&[ok.clone(), f.clone()]),
                 ("failure", true),
                 "{bad}"
+            );
+            assert_eq!(settled(&[ok.clone(), f.clone()]), Some("failure"), "{bad}");
+            assert_eq!(
+                failed_list(&[ok.clone(), f.clone(), cancelled.clone()])
+                    .iter()
+                    .filter_map(|v| v["name"].as_str())
+                    .collect::<Vec<_>>(),
+                vec!["e2e"],
+                "only real failures appear in failed_list for {bad}"
             );
             // failure wins over pending, but is not settled yet
             assert_eq!(
@@ -1505,11 +1872,78 @@ mod tests {
                 ("failure", false)
             );
         }
+
+        // Judgement relies strictly on GitHub's structured conclusion, never check names or text.
+        let named_failure_but_cancelled = CheckRow {
+            summary: "error: build failed".into(),
+            ..row("failure", "30", "completed", Some("cancelled"))
+        };
+        assert_eq!(checks_state(&[named_failure_but_cancelled]), ("none", true));
+        let named_cancelled_but_failed = CheckRow {
+            summary: "cancelled by concurrency".into(),
+            ..row("cancelled", "31", "completed", Some("failure"))
+        };
+        assert_eq!(
+            checks_state(&[named_cancelled_but_failed]),
+            ("failure", true)
+        );
+
         let status_pending = CheckRow {
             kind: "status".into(),
             ..row("ci/legacy", "ci/legacy", "in_progress", None)
         };
         assert_eq!(checks_state(&[ok, status_pending]), ("pending", false));
+    }
+
+    #[test]
+    fn branch_ref_path_and_parse_branch_head_handle_edge_cases() {
+        assert_eq!(
+            branch_ref_path("Infranite/steve", "main"),
+            "/repos/Infranite/steve/git/ref/heads/main"
+        );
+        assert_eq!(
+            branch_ref_path("Infranite/steve", "release/v1.0#rc?a=1 b"),
+            "/repos/Infranite/steve/git/ref/heads/release/v1.0%23rc%3Fa=1%20b"
+        );
+
+        let single = json!({
+            "ref": "refs/heads/main",
+            "object": { "type": "commit", "sha": "1111111111111111111111111111111111111111" }
+        });
+        assert_eq!(
+            parse_branch_head(&single, "main").as_deref(),
+            Some("1111111111111111111111111111111111111111")
+        );
+
+        let prefix_array = json!([
+            {
+                "ref": "refs/heads/main-v2",
+                "object": { "type": "commit", "sha": "2222222222222222222222222222222222222222" }
+            },
+            {
+                "ref": "refs/heads/main",
+                "object": { "type": "commit", "sha": "3333333333333333333333333333333333333333" }
+            }
+        ]);
+        assert_eq!(
+            parse_branch_head(&prefix_array, "main").as_deref(),
+            Some("3333333333333333333333333333333333333333")
+        );
+
+        let missing_array = json!([
+            {
+                "ref": "refs/heads/main-v2",
+                "object": { "type": "commit", "sha": "2222222222222222222222222222222222222222" }
+            }
+        ]);
+        assert_eq!(parse_branch_head(&missing_array, "main"), None);
+        assert_eq!(
+            parse_branch_head(
+                &json!({"ref": "refs/heads/main", "object": {"sha": ""}}),
+                "main"
+            ),
+            None
+        );
     }
 
     #[test]

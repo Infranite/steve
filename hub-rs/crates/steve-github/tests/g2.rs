@@ -2966,3 +2966,291 @@ async fn overview_filters_revoked_connections_and_deduplicates_same_origin_proje
     assert_eq!(ov["connections"], json!([]));
     assert_eq!(ov["suggestions"], json!([]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_skipped_and_superseded_checks_do_not_emit_failure_signals() {
+    let (h, _app, repo) = ready().await;
+    let me = caller(WS, ME);
+
+    let emit_main_check_suite = |sha: String, conclusion: String| {
+        let h = &h;
+        async move {
+            let (_, mut suite) = fixture("check_suite.completed.failure").expect("fixture");
+            suite["check_suite"]["head_sha"] = json!(sha);
+            suite["check_suite"]["head_branch"] = json!("main");
+            suite["check_suite"]["conclusion"] = json!(conclusion);
+            suite["check_suite"]["pull_requests"] = json!([]);
+            assert_eq!(
+                h.fake
+                    .emit("check_suite", &suite)
+                    .await
+                    .expect("emit")
+                    .status,
+                202
+            );
+            h.gh.settle().await;
+        }
+    };
+
+    // 1. Cancelled checks on main (e.g. concurrency cancel of 10e7396) emit neither failure nor pass.
+    let cancelled_main = "10e7396158c75baf66264863063c8145ad7ca0f8";
+    h.fake.set_branch(REPO, "main", cancelled_main);
+    h.fake
+        .set_check(REPO, cancelled_main, "library", Some("success"));
+    let mac_job = h.fake.set_check(
+        REPO,
+        cancelled_main,
+        "plugins (macos-15)",
+        Some("cancelled"),
+    );
+    h.fake.set_check(
+        REPO,
+        cancelled_main,
+        "plugins (ubuntu-22.04)",
+        Some("cancelled"),
+    );
+    let (_, mut run_ev) = fixture("check_run.completed.failure").expect("fixture");
+    run_ev["check_run"]["id"] = json!(mac_job);
+    run_ev["check_run"]["name"] = json!("plugins (macos-15)");
+    run_ev["check_run"]["head_sha"] = json!(cancelled_main);
+    run_ev["check_run"]["conclusion"] = json!("cancelled");
+    run_ev["check_run"]["check_suite"]["head_branch"] = json!("main");
+    run_ev["check_run"]["check_suite"]["head_sha"] = json!(cancelled_main);
+    run_ev["check_run"]["check_suite"]["pull_requests"] = json!([]);
+    assert_eq!(
+        h.fake
+            .emit("check_run", &run_ev)
+            .await
+            .expect("emit")
+            .status,
+        202
+    );
+    h.gh.settle().await;
+    emit_main_check_suite(cancelled_main.into(), "cancelled".into()).await;
+    assert!(
+        types(&h).is_empty(),
+        "cancelled checks must not emit signals: {:?}",
+        types(&h)
+    );
+
+    // 2. Skipped check on main emits check_passed, never check_failed.
+    let skipped_main = "2222222222222222222222222222222222222222";
+    h.fake.set_branch(REPO, "main", skipped_main);
+    h.fake
+        .set_check(REPO, skipped_main, "lint", Some("skipped"));
+    emit_main_check_suite(skipped_main.into(), "success".into()).await;
+    assert_eq!(types(&h), ["github.check_passed"]);
+
+    // 3. Cancelled check on an open PR keeps checks_state at "none" and renders as skipped (not fail).
+    h.sink.clear();
+    let pr_old_sha = "3333333333333333333333333333333333333333";
+    let pr_num = h
+        .fake
+        .open_pr(
+            REPO,
+            "steve/st-346-pr",
+            pr_old_sha,
+            "test",
+            "",
+            defaults::USER,
+        )
+        .expect("pr");
+    h.gh.poll_repo(&repo).await.expect("poll");
+    h.gh.settle().await;
+    h.sink.clear();
+    h.fake
+        .set_check(REPO, pr_old_sha, "plugins (macos-15)", Some("cancelled"));
+    h.gh.poll_repo(&repo).await.expect("poll");
+    h.gh.settle().await;
+    assert!(
+        types(&h).is_empty(),
+        "cancelled PR check must not emit check_failed or check_passed: {:?}",
+        types(&h)
+    );
+    let (s, prs) = call(
+        &h.api,
+        Some(&me),
+        "GET",
+        &format!("/github/prs?repo={repo}&state=open"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{prs}");
+    let pr_view = prs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["number"] == json!(pr_num))
+        .expect("open PR in view");
+    assert_eq!(pr_view["checks_state"], json!("none"));
+    assert_eq!(pr_view["checks"][0]["state"], json!("skipped"));
+
+    // 4. Real failures (failure / timed_out / action_required) still emit check_failed and ignore cancelled peers.
+    h.sink.clear();
+    let current_main = "4444444444444444444444444444444444444444";
+    h.fake.set_branch(REPO, "main", current_main);
+    h.fake
+        .set_check(REPO, current_main, "plugins (macos-15)", Some("cancelled"));
+    h.fake.set_check(
+        REPO,
+        current_main,
+        "plugins (ubuntu-22.04)",
+        Some("timed_out"),
+    );
+    emit_main_check_suite(current_main.into(), "timed_out".into()).await;
+    assert_eq!(types(&h), ["github.check_failed"]);
+    let ev = &h.sink.events()[0].2;
+    assert_eq!(
+        ev.summary,
+        format!("{REPO} · main 检查失败：plugins (ubuntu-22.04)")
+    );
+    assert_eq!(ev.payload["failed"].as_array().map(Vec::len), Some(1));
+
+    h.sink.clear();
+    let action_req_main = "4545454545454545454545454545454545454545";
+    h.fake.set_branch(REPO, "main", action_req_main);
+    h.fake
+        .set_check(REPO, action_req_main, "deploy", Some("action_required"));
+    emit_main_check_suite(action_req_main.into(), "action_required".into()).await;
+    assert_eq!(types(&h), ["github.check_failed"]);
+
+    // 5. Superseded commit on main does not emit check_failed via check_run, check_suite, workflow_run, or status.
+    h.sink.clear();
+    let superseded_main = "5555555555555555555555555555555555555555";
+    let newer_main = "6666666666666666666666666666666666666666";
+    h.fake.set_branch(REPO, "main", newer_main);
+    let old_job = h
+        .fake
+        .set_check(REPO, superseded_main, "build", Some("failure"));
+    let old_run = h.fake.run_of(old_job).expect("run_id");
+
+    let (_, mut old_run_ev) = fixture("check_run.completed.failure").expect("fixture");
+    old_run_ev["check_run"]["id"] = json!(old_job);
+    old_run_ev["check_run"]["head_sha"] = json!(superseded_main);
+    old_run_ev["check_run"]["check_suite"]["head_branch"] = json!("main");
+    old_run_ev["check_run"]["check_suite"]["head_sha"] = json!(superseded_main);
+    old_run_ev["check_run"]["check_suite"]["pull_requests"] = json!([]);
+    assert_eq!(
+        h.fake
+            .emit("check_run", &old_run_ev)
+            .await
+            .expect("emit")
+            .status,
+        202
+    );
+    h.gh.settle().await;
+    emit_main_check_suite(superseded_main.into(), "failure".into()).await;
+
+    let (_, mut wf) = fixture("workflow_run.completed.failure").expect("fixture");
+    wf["workflow_run"]["id"] = json!(old_run);
+    wf["workflow_run"]["head_sha"] = json!(superseded_main);
+    wf["workflow_run"]["head_branch"] = json!("main");
+    wf["workflow_run"]["pull_requests"] = json!([]);
+    assert_eq!(
+        h.fake.emit("workflow_run", &wf).await.expect("emit").status,
+        202
+    );
+    h.gh.settle().await;
+
+    let old_status = json!({
+        "sha": superseded_main,
+        "context": "ci/legacy",
+        "state": "failure",
+        "target_url": "https://ci.example/old",
+        "description": "superseded failure",
+        "branches": [{"name": "main", "commit": {"sha": newer_main}}],
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID},
+        "updated_at": "2026-12-02T00:05:00Z"
+    });
+    assert_eq!(
+        h.fake
+            .emit("status", &old_status)
+            .await
+            .expect("emit")
+            .status,
+        202
+    );
+    h.gh.settle().await;
+    assert!(
+        types(&h).is_empty(),
+        "superseded main failures must not emit signals: {:?}",
+        types(&h)
+    );
+
+    // 6. Two-step settlement on main: build fails while e2e is pending, then main advances, then e2e completes.
+    let race_old = "7777777777777777777777777777777777777777";
+    let race_new = "8888888888888888888888888888888888888888";
+    h.fake.set_branch(REPO, "main", race_old);
+    let race_build = h.fake.set_check(REPO, race_old, "build", Some("failure"));
+    let race_e2e = h.fake.set_check(REPO, race_old, "e2e", None);
+    let (_, mut race_e2e_run) = fixture("check_run.completed.failure").expect("fixture");
+    race_e2e_run["action"] = json!("in_progress");
+    race_e2e_run["check_run"]["id"] = json!(race_e2e);
+    race_e2e_run["check_run"]["name"] = json!("e2e");
+    race_e2e_run["check_run"]["status"] = json!("in_progress");
+    race_e2e_run["check_run"]["conclusion"] = json!(null);
+    race_e2e_run["check_run"]["completed_at"] = json!(null);
+    race_e2e_run["check_run"]["head_sha"] = json!(race_old);
+    race_e2e_run["check_run"]["check_suite"]["head_branch"] = json!("main");
+    race_e2e_run["check_run"]["check_suite"]["head_sha"] = json!(race_old);
+    race_e2e_run["check_run"]["check_suite"]["pull_requests"] = json!([]);
+    assert_eq!(
+        h.fake
+            .emit("check_run", &race_e2e_run)
+            .await
+            .expect("emit")
+            .status,
+        202
+    );
+    h.gh.settle().await;
+    let (_, mut race_run) = fixture("check_run.completed.failure").expect("fixture");
+    race_run["check_run"]["id"] = json!(race_build);
+    race_run["check_run"]["head_sha"] = json!(race_old);
+    race_run["check_run"]["check_suite"]["head_branch"] = json!("main");
+    race_run["check_run"]["check_suite"]["head_sha"] = json!(race_old);
+    race_run["check_run"]["check_suite"]["pull_requests"] = json!([]);
+    assert_eq!(
+        h.fake
+            .emit("check_run", &race_run)
+            .await
+            .expect("emit")
+            .status,
+        202
+    );
+    h.gh.settle().await;
+    assert!(types(&h).is_empty(), "e2e still running");
+
+    h.fake.set_branch(REPO, "main", race_new);
+    h.fake.set_check(REPO, race_old, "e2e", Some("cancelled"));
+    emit_main_check_suite(race_old.into(), "failure".into()).await;
+    assert!(
+        types(&h).is_empty(),
+        "settled after main moved must not emit failure: {:?}",
+        types(&h)
+    );
+
+    // 7. Superseded PR commit before pull_request.synchronize reaches Hub does not emit check_failed.
+    let pr_new_sha = "9999999999999999999999999999999999999999";
+    h.fake.push_to_pr(REPO, pr_num, pr_new_sha);
+    h.fake
+        .set_check(REPO, pr_old_sha, "plugins (macos-15)", Some("failure"));
+    let (_, mut pr_suite) = fixture("check_suite.completed.failure").expect("fixture");
+    pr_suite["check_suite"]["head_sha"] = json!(pr_old_sha);
+    pr_suite["check_suite"]["head_branch"] = json!("steve/st-346-pr");
+    pr_suite["check_suite"]["pull_requests"] = json!([]);
+    assert_eq!(
+        h.fake
+            .emit("check_suite", &pr_suite)
+            .await
+            .expect("emit")
+            .status,
+        202
+    );
+    h.gh.settle().await;
+    assert!(
+        types(&h).is_empty(),
+        "superseded PR head must not emit failure: {:?}",
+        types(&h)
+    );
+}

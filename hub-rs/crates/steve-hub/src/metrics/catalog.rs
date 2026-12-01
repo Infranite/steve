@@ -1560,4 +1560,9 @@ pub(super) fn describe() {
         Count,
         "Conservative category tag guard strips on thread item creation. Labels: action (stripped_low_confidence, stripped_bug_on_design)."
     );
+    describe_counter!(
+        "steve_github_check_signal_total",
+        Count,
+        "GitHub CI check settlement decisions across PRs and default branches. Labels: scope (pr, branch), outcome (failed, passed, superseded, non_failing)."
+    );
 }

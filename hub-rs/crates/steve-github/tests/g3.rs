@@ -721,6 +721,135 @@ async fn a_failed_check_supplements_the_item_through_the_template() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cancelled_and_superseded_checks_never_propose_while_real_failures_still_do() {
+    let h = setup().await;
+    let bare = h.fake.bare_remote(REPO).expect("bare");
+    let main_sha_1 = git(h.work.path(), &["rev-parse", "main"]);
+
+    let emit_main_suite = |sha: String, conclusion: String| {
+        let h = &h;
+        async move {
+            let (_, mut suite) =
+                steve_github::fake::fixture("check_suite.completed.failure").expect("fixture");
+            suite["check_suite"]["head_sha"] = json!(sha);
+            suite["check_suite"]["head_branch"] = json!("main");
+            suite["check_suite"]["conclusion"] = json!(conclusion);
+            suite["check_suite"]["pull_requests"] = json!([]);
+            assert_eq!(
+                h.fake
+                    .emit("check_suite", &suite)
+                    .await
+                    .expect("emit")
+                    .status,
+                202
+            );
+            h.gh.settle().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            h.flow.run_followups().await;
+        }
+    };
+
+    // 1. Skipped checks on main must NOT propose a repair item.
+    h.fake.set_check(REPO, &main_sha_1, "lint", Some("skipped"));
+    emit_main_suite(main_sha_1.clone(), "success".into()).await;
+    assert!(
+        h.flow_core.created().is_empty(),
+        "skipped checks must not propose repair items: {:?}",
+        h.flow_core.created()
+    );
+
+    // 2. Cancelled checks on main (e.g. concurrency cancel) must NOT propose a repair item.
+    git(h.work.path(), &["checkout", "-q", "main"]);
+    let main_sha_cancelled = commit(h.work.path(), "cancelled.txt", "cancelled\n");
+    git(
+        h.work.path(),
+        &["push", "-q", &bare.display().to_string(), "main:main"],
+    );
+    h.fake
+        .set_check(REPO, &main_sha_cancelled, "library", Some("success"));
+    h.fake.set_check(
+        REPO,
+        &main_sha_cancelled,
+        "plugins (macos-15)",
+        Some("cancelled"),
+    );
+    h.fake.set_check(
+        REPO,
+        &main_sha_cancelled,
+        "plugins (ubuntu-22.04)",
+        Some("cancelled"),
+    );
+    emit_main_suite(main_sha_cancelled.clone(), "cancelled".into()).await;
+    assert!(
+        h.flow_core.created().is_empty(),
+        "cancelled checks must not propose repair items: {:?}",
+        h.flow_core.created()
+    );
+
+    // 3. Same branch advances to a newer head commit; a failure on the old commit must NOT propose.
+    let main_sha_2 = commit(h.work.path(), "second.txt", "second\n");
+    git(
+        h.work.path(),
+        &["push", "-q", &bare.display().to_string(), "main:main"],
+    );
+    h.fake.set_check(
+        REPO,
+        &main_sha_cancelled,
+        "plugins (macos-15)",
+        Some("failure"),
+    );
+    emit_main_suite(main_sha_cancelled, "failure".into()).await;
+    assert!(
+        h.flow_core.created().is_empty(),
+        "superseded old commit failure must not propose repair items: {:?}",
+        h.flow_core.created()
+    );
+
+    // 4. A real failure on the current main head MUST propose a repair item (ignoring cancelled peers).
+    h.fake
+        .set_check(REPO, &main_sha_2, "plugins (macos-15)", Some("cancelled"));
+    h.fake
+        .set_check(REPO, &main_sha_2, "plugins (ubuntu-22.04)", Some("failure"));
+    let (_, mut suite) =
+        steve_github::fake::fixture("check_suite.completed.failure").expect("fixture");
+    suite["check_suite"]["head_sha"] = json!(main_sha_2);
+    suite["check_suite"]["head_branch"] = json!("main");
+    suite["check_suite"]["conclusion"] = json!("failure");
+    suite["check_suite"]["pull_requests"] = json!([]);
+    assert_eq!(
+        h.fake
+            .emit("check_suite", &suite)
+            .await
+            .expect("emit")
+            .status,
+        202
+    );
+    h.gh.settle().await;
+    for _ in 0..100 {
+        h.flow.run_followups().await;
+        if !h.flow_core.created().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let created = h.flow_core.created();
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert!(created[0].propose, "{created:?}");
+    assert!(
+        created[0].title.starts_with(&format!(
+            "主干检查失败：{REPO} · main 检查失败：plugins (ubuntu-22.04)"
+        )),
+        "unexpected proposal title: {}",
+        created[0].title
+    );
+    assert!(
+        !created[0].title.contains("plugins (macos-15)"),
+        "cancelled check leaked into proposal title: {}",
+        created[0].title
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_worktree_whose_origin_is_elsewhere_is_not_pushed() {
     let h = setup().await;
     let id = item(&h, 1, Some(BRANCH));

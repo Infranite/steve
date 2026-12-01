@@ -81,18 +81,27 @@ fn badges(pr: &PrRow) -> Vec<String> {
 /// Check and pull-request status.
 fn foot(c: &mut impl steve_store::Read, pr: &PrRow, checks: &[&CheckRow]) -> ApiResult<String> {
     let n = |s: &str| checks.iter().filter(|k| check_state(k) == s).count();
-    let (fail, pending, ok) = (n("fail"), n("pending"), n("ok") + n("skipped"));
+    let (fail, pending) = (n("fail"), n("pending"));
+    let passing = checks
+        .iter()
+        .filter(|k| {
+            k.status == "completed"
+                && crate::sync::CheckConclusion::parse(k.conclusion.as_deref())
+                    .is_some_and(crate::sync::CheckConclusion::is_passing)
+        })
+        .count();
+    let all_passing = !checks.is_empty() && passing == checks.len();
     let mut parts = Vec::new();
-    if checks.is_empty() {
+    if checks.is_empty() || (fail == 0 && pending == 0 && !all_passing) {
         parts.push(steve_i18n::t!("github.panel.checks_none"));
     } else if fail > 0 {
         parts.push(steve_i18n::t!("github.panel.checks_failed", n = fail));
     } else if pending > 0 {
         parts.push(steve_i18n::t!("github.panel.checks_pending", n = pending));
     } else {
-        parts.push(steve_i18n::t!("github.panel.checks_passed", n = ok));
+        parts.push(steve_i18n::t!("github.panel.checks_passed", n = passing));
     }
-    let green = !checks.is_empty() && fail == 0 && pending == 0;
+    let green = all_passing && fail == 0 && pending == 0;
     match pr.state.as_str() {
         "merged" => parts.push(steve_i18n::t!("github.panel.badge_merged")),
         "closed" => parts.push(steve_i18n::t!("github.panel.badge_closed")),
@@ -300,5 +309,65 @@ mod tests {
         })
         .await;
         assert_eq!(en, ("just now".to_string(), "3 h ago".to_string()));
+    }
+
+    #[test]
+    fn cancelled_checks_are_neither_failed_nor_passed_in_panel() {
+        let mk = |name: &str, conclusion: &str, run_id: Option<i64>| CheckRow {
+            repo_id: "ghr_1".into(),
+            workspace_id: "default".into(),
+            head_sha: "abc".into(),
+            kind: "check_run".into(),
+            ext_id: name.into(),
+            name: name.into(),
+            status: "completed".into(),
+            conclusion: Some(conclusion.into()),
+            url: String::new(),
+            run_id,
+            job_id: run_id,
+            summary: String::new(),
+            started: None,
+            completed: None,
+            updated: 0,
+        };
+        let cancelled = mk("plugins (macos-15)", "cancelled", Some(101));
+        let ok = mk("library", "success", Some(102));
+        let checks = [&cancelled, &ok];
+        assert!(failed_runs(&checks).is_empty());
+        assert_eq!(row_state(&cancelled), RowState::Skipped);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            steve_store::Store::open(dir.path().join("panel.sqlite"), steve_store::NoPublisher)
+                .expect("store");
+        let pr = PrRow {
+            id: "ghp_1".into(),
+            workspace_id: "default".into(),
+            repo_id: "ghr_1".into(),
+            number: 1,
+            gh_id: 1,
+            title: "t".into(),
+            url: "https://github.com/o/r/pull/1".into(),
+            state: "open".into(),
+            draft: false,
+            head_ref: "b".into(),
+            head_sha: "abc".into(),
+            base_ref: "main".into(),
+            author_login: "u".into(),
+            author_account_id: None,
+            opened_by: "other".into(),
+            body_excerpt: String::new(),
+            checks_state: "none".into(),
+            review_state: "none".into(),
+            mergeable: None,
+            item_id: None,
+            link_source: None,
+            created: 0,
+            updated: 0,
+            merged_at: None,
+            closed_at: None,
+        };
+        let footer = store.read(|r| foot(r, &pr, &checks)).expect("foot");
+        assert_eq!(footer, steve_i18n::t!("github.panel.checks_none"));
     }
 }
