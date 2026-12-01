@@ -16,8 +16,33 @@ export type ConvMessage = ConversationMessage & { channel_message?: ChanMessage 
 
 /** what Steve did with a received message of the record (#243) */
 export type HandlingState = "answered" | "drafted" | "blocked" | "unknown" | "recalled" | "local" | "waiting" | "item" | "working" | "failed" | "skipped" | "decided" | "recorded" | "none"
+export type SkipReasonCode =
+  | "disclosure_nothing_left"
+  | "research_ineligible"
+  | "unverified_reply"
+  | "write_blocked"
+  | "composer_skip"
+  | "ask_owner"
+  | "not_as_you"
+  | "handoff_ack_suppressed"
+  | "discarded"
+  | "owner_stopped"
+export type SkipActionCode = "draft_for_approval" | "inspect_space" | "view_connection"
+export type SkipSpan = { text: string; reason: string }
+export type SkipDetail = {
+  code: SkipReasonCode
+  stage: string
+  summary?: string
+  audience_summary?: string | null
+  audience_external?: boolean | null
+  audience_member_count?: number | null
+  flagged_spans?: SkipSpan[]
+  draft_text?: string | null
+  actions?: SkipActionCode[]
+  source_message_id?: string | null
+}
 /** `main_turn`: your `/bot` command answered in your own conversation (no account of yours may answer in the chat): its turn there */
-export type Handling = { state: HandlingState; label: string; reason: string; error: string | null; item: string | null; decision: string | null; main_turn?: string | null; out_message_id?: string | null; out_status?: string | null }
+export type Handling = { state: HandlingState; label: string; reason: string; error: string | null; item: string | null; decision: string | null; main_turn?: string | null; out_message_id?: string | null; out_status?: string | null; skip?: SkipDetail | null }
 /** one message of a channel conversation's record: received ones say what Steve did with them, sent ones their send state;
  *  `turn`: the conversation message that already shows it */
 export type ConvRecord = ChanMessage & { turn: string | null; handling?: Handling; out?: { status: string; decision: string | null; error: string | null } }
@@ -38,4 +63,6 @@ export const conversationsApi = {
   read: (space: string, at: number) => modReq("POST", `/conversations/${e(space)}/read`, { at }),
   preference: (space: string, closed: boolean) => modReq("PATCH", `/conversations/${e(space)}/preferences`, { closed }),
   messages: (space: string) => modReq<{ conversation: ConvBadge; messages: ConvMessage[] }>("GET", `/conversations/${e(space)}/messages`),
+  /** promotes a disclosure-skipped reply into an owner-reviewed approval draft */
+  draftSkipped: (messageId: string) => modReq<{ message_id: string | null; decision_id: string | null; status: string }>("POST", `/chan-messages/${e(messageId)}/draft-skipped`),
 }

@@ -252,7 +252,10 @@ impl Replies {
                 .cloned()
                 .collect();
             metrics::counter!("steve_channel_reply_splits_total", "split" => "multi").increment(1);
-            let mut last = Delivered::Skipped;
+            let mut last = Delivered::skipped(crate::skip::SkipDetail::simple(
+                crate::skip::SkipReason::ComposerSkip,
+                "",
+            ));
             for part in parts {
                 let mut target = OutTarget::reply(plan);
                 target.burst_id = Some(burst_id.clone());
@@ -329,7 +332,10 @@ impl Replies {
             .write(|w| crate::conversations::link_channel_item(w, &ws, plan, &item))?;
         if !acknowledge {
             return Ok(Some(acted(
-                &Delivered::Skipped,
+                &Delivered::skipped(crate::skip::SkipDetail::simple(
+                    crate::skip::SkipReason::HandoffAckSuppressed,
+                    "",
+                )),
                 Some(item.clone()),
                 Some(format!("已转事项 {item}，没有发送回复")),
             )));
@@ -364,7 +370,10 @@ impl Replies {
                     space = plan.space_id,
                     "item acknowledgement not delivered: {e}"
                 );
-                Delivered::Skipped
+                Delivered::skipped(crate::skip::SkipDetail::simple(
+                    crate::skip::SkipReason::HandoffAckSuppressed,
+                    "",
+                ))
             }
         };
         let label = match mode {
@@ -534,7 +543,7 @@ fn acted(d: &Delivered, item: Option<String>, label: Option<String>) -> Acted {
             Delivered::Failed { .. } => "回复没有发出去".into(),
             Delivered::Blocked { .. } => "回复没有发出去：这里现在不允许发消息".into(),
             Delivered::Queued { .. } => "回复正在发出".into(),
-            Delivered::Skipped => String::new(),
+            Delivered::Skipped(_) => String::new(),
         }),
         decision_id: d.decision_id().map(String::from),
         out_message_id: d.message_id().map(String::from),

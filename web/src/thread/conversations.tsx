@@ -6,11 +6,12 @@ import { Markdown } from "@/components/markdown"
  * reply drafts waiting for you, what Steve did with a message, the read-only note, the earlier-messages control. */
 import { useCallback, useEffect, useRef, useState } from "react"
 import { cn } from "cn"
-import { LoaderIcon, ExternalLinkIcon } from "lucide-react"
-import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvMessage, type ConvRecord, type Handling, type RecordPage } from "@/api/conversations"
-import { HANDLING_TONE, handlingDetail, shownUpTo } from "@/thread/channel-record"
-import { st, msgOf, discardOut, decide, editReplyDraft, optionLabel, useHubEvents, type Msg } from "@/store"
+import { ChevronDownIcon, LoaderIcon, ExternalLinkIcon } from "lucide-react"
+import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvMessage, type ConvRecord, type Handling, type RecordPage, type SkipDetail } from "@/api/conversations"
+import { handlingDetail, handlingTone, hasSkipDetails, shownUpTo } from "@/thread/channel-record"
+import { st, msgOf, discardOut, decide, editReplyDraft, optionLabel, toast, useHubEvents, type Msg } from "@/store"
 import { Badge } from "@/components/ui/badge"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { OutContext } from "@/channels/out-context"
 import { matchesSpace } from "@/live-utils"
 import { go } from "@/ui"
@@ -190,20 +191,130 @@ const HANDLING: Record<Exclude<Handling["state"], "none">, `thread:record.${stri
   failed: "thread:record.failed", skipped: "thread:record.skipped", decided: "thread:record.decided", recorded: "thread:record.recorded",
 }
 
-/** what Steve did with a received message (#243): its state as a badge, the reason after it, and the way to its item or
- *  to the card waiting for you, or to your own conversation when it was answered there. Nothing when nothing is known. `side`: where the message sits */
-export function HandlingLine({ h, side = "end" }: { h?: Handling; side?: "start" | "end" }) {
+/** what Steve did with a received message (#243): its state as a badge, the reason after it, expandable interception
+ *  details when a safety/policy gate held back a reply, and links to its item, open card, or main conversation. */
+export function HandlingLine({ h, side = "end", spaceId, onReload }: { h?: Handling; side?: "start" | "end"; spaceId?: string; onReload?: () => void }) {
   const t = useT()
+  const [open, setOpen] = useState(false)
   if (!h || h.state === "none") return null
-  const tone = HANDLING_TONE[h.state] ?? "neutral", detail = handlingDetail(h)
-  return (
+  const tone = handlingTone(h.state, h.skip) ?? "neutral", detail = handlingDetail(h)
+  const skip = h.state === "skipped" && hasSkipDetails(h.skip) ? h.skip! : null
+  const row = (
     <div className={cn("flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 type-footnote", side === "end" ? "justify-end self-end text-right" : "self-start")} data-handling={h.state}>
       <Badge tone={tone} dot live={h.state === "working"}>{t(HANDLING[h.state] as "thread:record.answered")}</Badge>
       {h.state === "failed" && h.out_status === "sent" && <span className="text-muted-foreground">{t("thread:record.failureNoticeSent")}</span>}
       {detail && <span className={cn("min-w-0 break-words", h.state === "failed" ? "text-destructive" : "text-muted-foreground")} data-handling-detail>{detail}</span>}
+      {skip && (
+        <CollapsibleTrigger render={
+          <Button size="xs" variant="ghost" className="text-muted-foreground" data-skip-toggle>
+            {open ? t("thread:record.skipHide") : t("thread:record.skipInspect")}
+            <ChevronDownIcon className={cn("size-3.5 transition-transform", open && "rotate-180")} />
+          </Button>
+        } />
+      )}
       {h.item && <Button size="xs" variant="ghost" className="font-mono tabular-nums" onClick={() => go("#/items/" + h.item)} data-handling-item={h.item}>{h.item}</Button>}
       {h.decision && <Button size="xs" variant="outline" onClick={() => go("#/inbox")} data-handling-decision={h.decision}>{t("thread:record.open")}</Button>}
       {h.main_turn && <Button size="xs" variant="ghost" onClick={() => go("#/")} data-handling-main={h.main_turn}>{t("thread:record.inMain", { name: st.bots.steve?.n ?? "Steve" })}</Button>}
+    </div>
+  )
+  if (!skip) return row
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className={cn("flex w-full min-w-0 flex-col", side === "end" ? "items-end" : "items-start")}>
+      {row}
+      <CollapsibleContent className="mt-1.5 w-full max-w-[600px]">
+        <SkipDetailPanel skip={skip} spaceId={spaceId} onReload={onReload} />
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
+
+function SkipDetailPanel({ skip, spaceId, onReload }: { skip: SkipDetail; spaceId?: string; onReload?: () => void }) {
+  const t = useT()
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState("")
+  const [promoted, setPromoted] = useState(false)
+  const promoteToDraft = async () => {
+    if (!skip.source_message_id || busy) return
+    setBusy(true); setErr("")
+    try {
+      await conversationsApi.draftSkipped(skip.source_message_id)
+      setPromoted(true)
+      toast(t("thread:record.skipDraftCreated"))
+      onReload?.()
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : t("thread:record.skipDraftFailed"))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const actions = skip.actions ?? []
+  const canDraft = actions.includes("draft_for_approval") && !!skip.source_message_id && !promoted
+  const canSpace = actions.includes("inspect_space") && !!spaceId
+  const canConn = actions.includes("view_connection")
+  return (
+    <div className="flex flex-col gap-2.5 rounded-xl border border-border/70 bg-card/90 p-3 text-left shadow-xs" data-skip-panel={skip.code}>
+      <div className="flex flex-col gap-1" data-skip-basis>
+        <div className="type-label text-muted-foreground">{t("thread:record.skipBasisHeading")}</div>
+        {skip.audience_summary && (
+          <div className="type-footnote text-foreground/85" data-skip-audience>
+            {t("thread:record.skipAudience", { audience: skip.audience_summary })}
+          </div>
+        )}
+        {skip.audience_member_count === 0 && (
+          <div className="type-footnote text-attention" data-skip-member-hint>
+            {t("thread:record.skipMemberCountUnknown")}
+          </div>
+        )}
+        {skip.audience_external === true && (
+          <div className="type-footnote text-attention" data-skip-external-hint>
+            {t("thread:record.skipAudienceExternal")}
+          </div>
+        )}
+        {skip.summary && (
+          <div className="break-words type-footnote text-muted-foreground" data-skip-summary>{skip.summary}</div>
+        )}
+        {!!skip.flagged_spans?.length && (
+          <ul className="mt-1 flex flex-col gap-1.5" data-skip-spans>
+            {skip.flagged_spans.map((span, idx) => (
+              <li key={`${idx}:${span.text}`} className="rounded-lg bg-muted/45 px-2.5 py-1.5 type-footnote">
+                {span.text && <div className="break-words font-medium text-foreground/90">“{span.text}”</div>}
+                {span.reason && <div className="break-words text-muted-foreground">{span.reason}</div>}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+      {skip.draft_text && (
+        <div className="flex flex-col gap-1" data-skip-draft>
+          <div className="type-label text-muted-foreground">{t("thread:record.skipDraftHeading")}</div>
+          <div className="whitespace-pre-wrap break-words rounded-lg bg-muted/50 px-2.5 py-2 type-callout text-foreground/90">
+            {skip.draft_text}
+          </div>
+        </div>
+      )}
+      {err && <p role="alert" className="type-footnote text-destructive" data-skip-error>{err}</p>}
+      {(canDraft || canSpace || canConn) && (
+        <div className="flex flex-wrap items-center gap-2 pt-0.5" data-skip-actions>
+          {canDraft && (
+            <Button size="xs" variant="outline" disabled={busy} onClick={() => void promoteToDraft()} data-skip-action="draft_for_approval">
+              {busy && <LoaderIcon className="size-3 animate-spin" />}
+              {t("thread:record.skipActionDraft")}
+            </Button>
+          )}
+          {canSpace && (
+            <Button size="xs" variant="ghost" onClick={() => go("#/channels/space/" + spaceId)} data-skip-action="inspect_space">
+              <ExternalLinkIcon className="size-3" />
+              {t("thread:record.skipActionSpace")}
+            </Button>
+          )}
+          {canConn && (
+            <Button size="xs" variant="ghost" onClick={() => go("#/settings/channels")} data-skip-action="view_connection">
+              <ExternalLinkIcon className="size-3" />
+              {t("thread:record.skipActionConnection")}
+            </Button>
+          )}
+        </div>
+      )}
     </div>
   )
 }

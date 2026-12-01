@@ -28,6 +28,7 @@ pub fn routes(ch: Channels, outbox: Arc<Outbox>) -> Router<Modules> {
         )
         .route("/chan-messages/{id}/recall", post(recall))
         .route("/chan-messages/{id}/basis", get(basis))
+        .route("/chan-messages/{id}/draft-skipped", post(draft_skipped))
         .route("/conversations", get(conversations))
         .route("/conversations/channels", get(conversation_channels))
         .route(
@@ -86,6 +87,27 @@ async fn basis(
             Ok(Json(serde_json::to_value(b).map_err(ApiError::from)?))
         })
         .await
+}
+
+async fn draft_skipped(
+    Extension(ch): Extension<Channels>,
+    Extension(outbox): Extension<Arc<Outbox>>,
+    who: Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let d = outbox.draft_from_skip(&ch, &who, &id).await?;
+    Ok(Json(json!({
+        "message_id": d.message_id(),
+        "decision_id": d.decision_id(),
+        "status": match d {
+            steve_channels::Delivered::Drafted { .. } => "draft",
+            steve_channels::Delivered::Sent { .. } => "sent",
+            steve_channels::Delivered::Failed { .. } => "failed",
+            steve_channels::Delivered::Blocked { .. } => "blocked",
+            steve_channels::Delivered::Queued { .. } => "pending",
+            steve_channels::Delivered::Skipped(_) => "skipped",
+        },
+    })))
 }
 
 /// steve-core's thread as the channel module's conversation port (channels §2.12).

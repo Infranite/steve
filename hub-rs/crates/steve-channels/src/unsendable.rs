@@ -101,7 +101,7 @@ impl Channels {
             }
             // refused for good and told once already (the write block's card)
             Delivered::Blocked { .. } => {}
-            Delivered::Drafted { .. } | Delivered::Queued { .. } | Delivered::Skipped => {}
+            Delivered::Drafted { .. } | Delivered::Queued { .. } | Delivered::Skipped(_) => {}
         }
         Ok(())
     }

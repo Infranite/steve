@@ -26,6 +26,21 @@ const page1 = [
   chan("cm_a1_out", now - 33 * min, "out", "值班小运", "先看网关和上游延迟。", { turn: "sa1", out: { status: "sent", decision: null, error: null } }),
   chan("cm_a2_out", now - 32 * min, "out", "值班小运", "连接池占用 60%，未满。", { turn: "sa2", out: { status: "sent", decision: null, error: null } }),
   chan("cm_ai", now - 20 * min, "in", "你", "/ai 看下我现在的磁盘情况", { handling: h("failed", { error: "会话没有启动：模型服务暂时不可用", main_turn: "tm_ai" }) }),
+  chan("cm_skip_disc", now - 15 * min, "in", "你", "/steve 你知道我是谁吗", {
+    handling: h("skipped", {
+      skip: {
+        code: "disclosure_nothing_left",
+        stage: "disclosure",
+        audience_summary: "「测试群」的 0 位成员",
+        audience_external: false,
+        audience_member_count: 0,
+        flagged_spans: [{ text: "内部配置细节", reason: "超出受众可见范围" }],
+        draft_text: "这是仅在 Steve 可见的原草稿。",
+        actions: ["draft_for_approval", "inspect_space"],
+        source_message_id: "cm_skip_disc",
+      },
+    }),
+  }),
   chan("cm_item", now - 10 * min, "in", "李雷", "帮忙把回滚手册更新一下", { handling: h("item", { item: "ST-12" }) }),
   chan("cm_wait", now - 5 * min, "in", "韩梅梅", "明天的发布还按计划吗？", { handling: h("waiting", { decision: "dec_1" }) }),
   chan("cm_late", now - 2 * min, "out", "值班小运", "收到，稍后回复。", { out: { status: "failed", decision: "dec_2", error: "发到「运维群」的消息没有发出去：飞书暂时不可用" } }),
@@ -60,13 +75,17 @@ try {
   for (const width of [1280, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 900 }, locale: "zh-CN", reducedMotion: "reduce" })
     page.setDefaultTimeout(12000)
-    const errors = [], reads = [], lists = []
+    const errors = [], reads = [], lists = [], promoted = []
     page.on("pageerror", (e) => errors.push(e.message))
     await page.route("**/*", async (route) => {
       const req = route.request(), u = new URL(req.url())
       if (u.origin !== base) return route.abort()
       if (!u.pathname.startsWith("/api/")) return route.continue()
       const p = decodeURIComponent(u.pathname)
+      if (p === "/api/chan-messages/cm_skip_disc/draft-skipped" && req.method() === "POST") {
+        promoted.push("cm_skip_disc")
+        return route.fulfill({ json: { message_id: "cm_draft_promoted", decision_id: "dec_promoted", status: "draft" } })
+      }
       if (p === "/api/conversations/channels") return route.fulfill({ json: { channels } })
       if (p === "/api/conversations/chan:sp_ops/messages") return route.fulfill({ json: { conversation: badge, messages } })
       if (p === "/api/conversations/chan:sp_ops/record") {
@@ -118,8 +137,25 @@ try {
       assert.equal(await page.getByText("部署挂了怎么办", { exact: true }).count(), 1, "a message shows once")
       assert.equal(await page.getByText("先看部署日志，再按回滚手册处理。", { exact: true }).count(), 1, "Steve's answer once")
       const order = await page.locator("[data-im-timeline] [data-msg]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-msg")))
-      assert.deepEqual(order, ["cm_lunch", "cm_short", "cm_short_out", "cm_in1", "cm_out1", "cm_q1", "cm_q2", "cm_a1_out", "cm_a2_out", "cm_ai", "cm_item", "cm_wait", "cm_late"])
+      assert.deepEqual(order, ["cm_lunch", "cm_short", "cm_short_out", "cm_in1", "cm_out1", "cm_q1", "cm_q2", "cm_a1_out", "cm_a2_out", "cm_ai", "cm_skip_disc", "cm_item", "cm_wait", "cm_late"])
       assert.deepEqual([...new Set(await page.locator("[data-im-timeline] [data-msg]").evaluateAll((xs) => xs.map((x) => x.getAttribute("data-im-side"))))], ["them"])
+      // disclosure interception shows clear localized reason, expandable details (audience, spans, held draft), and deterministic draft action
+      const skipLine = page.locator('[data-msg="cm_skip_disc"] [data-handling="skipped"]')
+      await skipLine.waitFor()
+      assert.match(await skipLine.innerText(), /已跳过/)
+      assert.match(await skipLine.innerText(), /披露检查后未发出/)
+      assert.doesNotMatch(await skipLine.innerText(), /交给对话回答/)
+      await skipLine.locator("[data-skip-toggle]").click()
+      const skipPanel = page.locator('[data-msg="cm_skip_disc"] [data-skip-panel="disclosure_nothing_left"]')
+      await skipPanel.waitFor()
+      assert.match(await skipPanel.locator("[data-skip-audience]").innerText(), /测试群/)
+      await skipPanel.locator("[data-skip-member-hint]").waitFor()
+      assert.match(await skipPanel.locator("[data-skip-spans]").innerText(), /内部配置细节/)
+      assert.match(await skipPanel.locator("[data-skip-draft]").innerText(), /这是仅在 Steve 可见的原草稿/)
+      await fits()
+      await skipPanel.locator('[data-skip-action="draft_for_approval"]').click()
+      for (let i = 0; i < 40 && !promoted.length; i++) await page.waitForTimeout(25)
+      assert.deepEqual(promoted, ["cm_skip_disc"])
       // what Steve did, only where it changes something: the failed trigger word says why and leads to your conversation,
       // a handoff links its item, a card waits; recording a message and an answer given in the chat say nothing
       const ai = page.locator('[data-msg="cm_ai"] [data-handling="failed"]')

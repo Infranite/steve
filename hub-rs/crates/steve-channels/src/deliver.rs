@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use steve_knowledge::Hit;
 
 use crate::respond::{self, Plan};
+use crate::skip::{SkipDetail, SkipReason};
 use crate::spaces::Mode;
 use crate::{ChannelResult, Channels};
 
@@ -260,7 +261,7 @@ pub fn delivered_of(message_id: &str, status: &str, decision: Option<&str>) -> D
         // refused for good, after the one notice about it (`write_blocks`)
         ("failed", None) => Delivered::Blocked { message_id },
         ("sent" | "recalled", _) => Delivered::Sent { message_id },
-        ("discarded", _) => Delivered::Skipped,
+        ("discarded", _) => Delivered::skipped(SkipDetail::simple(SkipReason::Discarded, "")),
         // pending (claimed, or waiting for the queue) or unknown (may be out): never sent from here
         _ => Delivered::Queued { message_id },
     }
@@ -299,12 +300,27 @@ pub enum Delivered {
     /// §3.6). Kept as not sent without a card of its own: the one notice about it is already out
     /// ([`crate::write_blocks`]).
     Blocked { message_id: String },
-    /// Not said at all (a handoff acknowledgement while drafts are all there is, an automatic reply
-    /// where writes are refused).
-    Skipped,
+    /// Not said at all, carrying the strongly typed reason and interception details.
+    Skipped(Box<SkipDetail>),
 }
 
 impl Delivered {
+    /// Convenience constructor for [`Delivered::Skipped`].
+    pub fn skipped(detail: SkipDetail) -> Self {
+        Self::Skipped(Box::new(detail))
+    }
+
+    pub fn is_skipped(&self) -> bool {
+        matches!(self, Self::Skipped(_))
+    }
+
+    pub fn skip_detail(&self) -> Option<&SkipDetail> {
+        match self {
+            Self::Skipped(detail) => Some(detail),
+            _ => None,
+        }
+    }
+
     pub fn message_id(&self) -> Option<&str> {
         match self {
             Self::Drafted { message_id, .. }
@@ -312,7 +328,7 @@ impl Delivered {
             | Self::Failed { message_id, .. }
             | Self::Queued { message_id }
             | Self::Blocked { message_id } => Some(message_id),
-            Self::Skipped => None,
+            Self::Skipped(_) => None,
         }
     }
 
@@ -381,17 +397,29 @@ pub struct DraftOnly;
 #[async_trait]
 impl Outbound for DraftOnly {
     async fn deliver(&self, ch: &Channels, req: &OutRequest) -> ChannelResult<Delivered> {
-        if req.purpose == Purpose::HandoffAck
-            || req
-                .generation
-                .as_ref()
-                .is_some_and(|g| g.outcome != Outcome::Reply)
+        if req.purpose == Purpose::HandoffAck {
+            return Ok(Delivered::skipped(SkipDetail::simple(
+                SkipReason::HandoffAckSuppressed,
+                "",
+            )));
+        }
+        if let Some(g) = req
+            .generation
+            .as_ref()
+            .filter(|g| g.outcome != Outcome::Reply)
         {
-            return Ok(Delivered::Skipped);
+            return Ok(Delivered::skipped(SkipDetail::eligibility(
+                SkipReason::from_outcome(&g.outcome),
+                &g.why,
+                req.target.source_message_id.clone(),
+            )));
         }
         if let Some(why) = not_as_you(req.target.mode, req) {
             tracing::info!(space = req.target.space_id, "not drafted: {why}");
-            return Ok(Delivered::Skipped);
+            return Ok(Delivered::skipped(SkipDetail::simple(
+                SkipReason::NotAsYou,
+                why,
+            )));
         }
         let now = ch.now();
         let ws = &req.target.ws;
