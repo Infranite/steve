@@ -22,7 +22,7 @@ use steve_github::fake::{FakeGitHub, defaults};
 use steve_github::{GitHub, GitHubEnv, accept, comment, manifest, mcp, repos};
 use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
 use steve_modules::contacts::mcp::McpCx;
-use steve_modules::testkit::{ME, TestEnv, WS, call, caller};
+use steve_modules::testkit::{ME, OTHER, TestEnv, WS, call, caller};
 use steve_modules::vault::keystore::FileKeyStore;
 use steve_modules::vault::mcp::ToolOut;
 use steve_modules::vault::{SessionSink, Vault};
@@ -1642,4 +1642,389 @@ async fn disabled_repo_returns_repo_disabled_with_recovery_route() {
         err.contains("repo_disabled") && err.contains(&format!("#/github/{repo_id}")),
         "{err}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn patch_repo_enforces_connection_ownership_and_revoked_enable_guard() {
+    let h = setup().await;
+    let me = caller(WS, ME);
+    let other = caller(WS, OTHER);
+    let store = h.env.store();
+
+    let pat_gh_id = h.fake.add_repo("steve-test/pat-owned", true, "main");
+    let (s, pat_conn) = call(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/connections",
+        Some(&json!({
+            "adapter": "github_pat",
+            "fields": {"令牌": defaults::PAT},
+            "config": {"api_base": h.fake.url()}
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{pat_conn}");
+    let pat_conn_id = pat_conn["id"].as_str().expect("pat conn id").to_string();
+
+    let other_prj = store
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "PatProject".into(),
+                device_id: "hub".into(),
+                path: "/tmp/pat-project".into(),
+                kind: "git".into(),
+                ..Default::default()
+            },
+        )
+        .expect("project");
+    let extra_prj = store
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "ExtraProject".into(),
+                device_id: "hub".into(),
+                path: "/tmp/extra-project".into(),
+                kind: "git".into(),
+                ..Default::default()
+            },
+        )
+        .expect("extra project");
+
+    let (s, linked) = call(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/github/repos",
+        Some(&json!({
+            "connection_id": pat_conn_id,
+            "gh_id": pat_gh_id,
+            "project_id": other_prj.id
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{linked}");
+    let repo_id = linked["id"].as_str().expect("repo_id").to_string();
+
+    // Another workspace member cannot mutate any field on someone else's personal PAT repository.
+    for payload in [
+        json!({"project_id": null}),
+        json!({"project_id": extra_prj.id}),
+        json!({"enabled": false}),
+        json!({"enabled": true}),
+        json!({"settings": {"merge_method": "rebase"}}),
+    ] {
+        let (s, v) = call(
+            &h.api,
+            Some(&other),
+            "PATCH",
+            &format!("/github/repos/{repo_id}"),
+            Some(&payload),
+        )
+        .await;
+        assert_eq!(s, 404, "expected 404 for {payload}: {v}");
+    }
+    let unchanged = store
+        .read(|c| steve_store::github::repo_get(c, &repo_id))
+        .expect("read")
+        .expect("repo");
+    assert_eq!(unchanged.project_id.as_deref(), Some(other_prj.id.as_str()));
+    assert!(unchanged.enabled);
+    assert_eq!(unchanged.revision, 1);
+
+    // Owner disables repo, connection is revoked, then re-enabling or re-binding is refused (409),
+    // while unbinding remains allowed for the connection owner.
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{repo_id}"),
+        Some(&json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+
+    exec(
+        &h,
+        Seed::UpdateConnectionsStatus,
+        &[&"revoked", &pat_conn_id],
+    );
+
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{repo_id}"),
+        Some(&json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(
+        s, 409,
+        "re-enabling under revoked connection must fail: {v}"
+    );
+    let after_enable = store
+        .read(|c| steve_store::github::repo_get(c, &repo_id))
+        .expect("read")
+        .expect("repo");
+    assert!(!after_enable.enabled);
+
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{repo_id}"),
+        Some(&json!({"project_id": extra_prj.id})),
+    )
+    .await;
+    assert_eq!(s, 409, "re-binding under revoked connection must fail: {v}");
+
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{repo_id}"),
+        Some(&json!({"project_id": null})),
+    )
+    .await;
+    assert_eq!(
+        s, 200,
+        "owner unbind under revoked connection must succeed: {v}"
+    );
+    assert_eq!(v["project"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disabled_repo_fallback_hides_invisible_pat_and_excludes_other_active_project() {
+    let h = setup().await;
+    let me = caller(WS, ME);
+    let store = h.env.store();
+
+    let app_repo_id = store
+        .read(|c| steve_store::github::repo_of_project(c, WS, PROJECT))
+        .expect("read")
+        .expect("repo")
+        .id;
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "DELETE",
+        &format!("/github/repos/{app_repo_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+
+    // Case 1: Disabled & unbound repository on ME's personal PAT while shared org App is active.
+    let (s, pat_conn) = call(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/connections",
+        Some(&json!({
+            "adapter": "github_pat",
+            "fields": {"令牌": defaults::PAT},
+            "config": {"api_base": h.fake.url()}
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{pat_conn}");
+    let pat_conn_id = pat_conn["id"].as_str().expect("pat conn id").to_string();
+
+    let (s, pat_linked) = call(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/github/repos",
+        Some(&json!({"connection_id": pat_conn_id, "gh_id": defaults::REPO_ID})),
+    )
+    .await;
+    assert_eq!(s, 200, "{pat_linked}");
+    let pat_repo_id = pat_linked["id"].as_str().expect("pat repo id").to_string();
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{pat_repo_id}"),
+        Some(&json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+
+    let item_id = item(&h, 12, Some(PROJECT), Some(BRANCH));
+    for hidden_caller in ["svc:default", BOT, "", OTHER] {
+        let res =
+            h.gh.resolve_project_repo(WS, hidden_caller, PROJECT)
+                .await
+                .expect("resolve");
+        assert!(
+            matches!(
+                res,
+                steve_github::resolve::ProjectRepoResolution::Unlinked(
+                    steve_github::resolve::UnlinkedReason::RepoNotAccessible { .. }
+                )
+            ),
+            "expected repo_not_accessible for {hidden_caller:?} with active org app, got {res:?}"
+        );
+        let mut hidden_cx = cx(Some(&item_id), BOT);
+        hidden_cx.user = hidden_caller.to_string();
+        let status = tool(&h, &hidden_cx, mcp::STATUS, json!({}))
+            .await
+            .expect("status");
+        assert!(
+            status.text.contains("repo_not_accessible") && !status.text.contains(&pat_repo_id),
+            "status leaked invisible pat_repo_id for {hidden_caller:?}: {}",
+            status.text
+        );
+    }
+
+    let owner_res =
+        h.gh.resolve_project_repo(WS, ME, PROJECT)
+            .await
+            .expect("resolve owner");
+    assert!(
+        matches!(
+            owner_res,
+            steve_github::resolve::ProjectRepoResolution::Unlinked(
+                steve_github::resolve::UnlinkedReason::RepoDisabled { ref repo_id, .. }
+            ) if repo_id == &pat_repo_id
+        ),
+        "expected repo_disabled for PAT owner, got {owner_res:?}"
+    );
+
+    // Subcase 1b: Even when the shared org App is revoked, callers who cannot see ME's PAT get RepoNotAccessible.
+    exec(&h, Seed::UpdateConnectionsStatus, &[&"revoked", &h.conn]);
+    for hidden_caller in ["svc:default", BOT, "", OTHER] {
+        let res =
+            h.gh.resolve_project_repo(WS, hidden_caller, PROJECT)
+                .await
+                .expect("resolve");
+        assert!(
+            matches!(
+                res,
+                steve_github::resolve::ProjectRepoResolution::Unlinked(
+                    steve_github::resolve::UnlinkedReason::RepoNotAccessible { .. }
+                )
+            ),
+            "expected repo_not_accessible for {hidden_caller:?} without org app, got {res:?}"
+        );
+    }
+
+    // Case 2: Disabled repo bound to another active project -> RepoBoundElsewhere (for visible caller)
+    // and RepoNotAccessible (for invisible PAT callers).
+    let other_active = store
+        .projects()
+        .create(
+            WS,
+            &steve_store::NewProject {
+                name: "OtherActiveGit".into(),
+                device_id: "hub".into(),
+                path: "/tmp/other-active".into(),
+                kind: "git".into(),
+                ..Default::default()
+            },
+        )
+        .expect("other active git");
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{pat_repo_id}"),
+        Some(&json!({"project_id": other_active.id})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+
+    let owner_bound =
+        h.gh.resolve_project_repo(WS, ME, PROJECT)
+            .await
+            .expect("resolve owner bound elsewhere");
+    assert!(
+        matches!(
+            owner_bound,
+            steve_github::resolve::ProjectRepoResolution::Unlinked(
+                steve_github::resolve::UnlinkedReason::RepoBoundElsewhere {
+                    ref repo_id,
+                    ref other_project_id,
+                    ..
+                }
+            ) if repo_id == &pat_repo_id && other_project_id == &other_active.id
+        ),
+        "expected repo_bound_elsewhere for disabled repo bound elsewhere, got {owner_bound:?}"
+    );
+    for hidden_caller in ["svc:default", OTHER] {
+        let res =
+            h.gh.resolve_project_repo(WS, hidden_caller, PROJECT)
+                .await
+                .expect("resolve hidden bound elsewhere");
+        assert!(
+            matches!(
+                res,
+                steve_github::resolve::ProjectRepoResolution::Unlinked(
+                    steve_github::resolve::UnlinkedReason::RepoNotAccessible { .. }
+                )
+            ),
+            "expected repo_not_accessible for hidden disabled repo bound elsewhere ({hidden_caller}), got {res:?}"
+        );
+    }
+
+    // Re-verify on a workspace-visible org App repo bound to other_active and disabled.
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "DELETE",
+        &format!("/github/repos/{pat_repo_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    exec(&h, Seed::UpdateConnectionsStatus, &[&"ok", &h.conn]);
+    let (s, shared_linked) = call(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/github/repos",
+        Some(&json!({
+            "connection_id": h.conn,
+            "gh_id": defaults::REPO_ID,
+            "project_id": other_active.id
+        })),
+    )
+    .await;
+    assert_eq!(s, 200, "{shared_linked}");
+    let shared_repo_id = shared_linked["id"]
+        .as_str()
+        .expect("shared repo id")
+        .to_string();
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/github/repos/{shared_repo_id}"),
+        Some(&json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+
+    for visible_caller in [ME, OTHER, BOT] {
+        let res =
+            h.gh.resolve_project_repo(WS, visible_caller, PROJECT)
+                .await
+                .expect("resolve shared disabled bound elsewhere");
+        assert!(
+            matches!(
+                res,
+                steve_github::resolve::ProjectRepoResolution::Unlinked(
+                    steve_github::resolve::UnlinkedReason::RepoBoundElsewhere {
+                        ref repo_id,
+                        ref other_project_id,
+                        ..
+                    }
+                ) if repo_id == &shared_repo_id && other_project_id == &other_active.id
+            ),
+            "expected repo_bound_elsewhere for shared disabled repo bound elsewhere ({visible_caller}), got {res:?}"
+        );
+    }
 }

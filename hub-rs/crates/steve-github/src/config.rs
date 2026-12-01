@@ -17,7 +17,9 @@ use steve_store::base::{Change, Viewer};
 use steve_store::uid;
 
 use crate::accept::Slot;
-use crate::repos::{RepoPatch, Settings, check_project, patch_repo_tx, repo_snapshot};
+use crate::repos::{
+    RepoPatch, Settings, check_project, own_github_connection_in_tx, patch_repo_tx, repo_snapshot,
+};
 use steve_store::github::RepoRow;
 use steve_store::grants::COMMENT_CAP;
 
@@ -325,6 +327,7 @@ impl DraftTarget for RepoTarget {
             &viewer.ws,
             id.ok_or_else(|| ApiError::not_found("仓库"))?,
         )?;
+        own_github_connection_in_tx(c, &viewer.ws, &viewer.user, &r.connection_id)?;
         let s = Settings::of(&r.settings).to_json();
         let mut fields = vec![FieldSpec::new(
             "project",
@@ -376,6 +379,7 @@ impl DraftTarget for RepoTarget {
     ) -> ApiResult<Plan> {
         let ws = viewer.ws.as_str();
         let r = own_repo(c, ws, p.target_id.as_deref().unwrap_or(""))?;
+        own_github_connection_in_tx(c, ws, &viewer.user, &r.connection_id)?;
         let cur = Settings::of(&r.settings).to_json();
         let mut plan = Plan::default();
         let mut settings = Map::new();
@@ -484,6 +488,9 @@ impl DraftTarget for RepoTarget {
     ) -> ApiResult<Vec<Candidate>> {
         Ok(steve_store::github::repos(c, &viewer.ws)?
             .into_iter()
+            .filter(|r| {
+                own_github_connection_in_tx(c, &viewer.ws, &viewer.user, &r.connection_id).is_ok()
+            })
             .map(|r| Candidate {
                 code: format!("{KIND}:{}", r.id),
                 label: format!("仓库 {}", r.full_name),
@@ -517,9 +524,15 @@ impl ChangeOp for RepoPatchOp {
     ) -> ApiResult<()> {
         let id = op["id"].as_str().unwrap_or("");
         let mut r = own_repo(tx, cx.ws, id)?;
+        let conn = own_github_connection_in_tx(tx, cx.ws, cx.actor, &r.connection_id)?;
         let was = repo_snapshot(&r);
         let project = before["project_id"].as_str().map(String::from);
         if let Some(p) = &project {
+            if conn.status == "revoked" && r.project_id.as_deref() != Some(p.as_str()) {
+                return Err(ApiError::conflict(steve_i18n::t!(
+                    "github.repo.connection_revoked"
+                )));
+            }
             check_project(tx, cx.ws, p, Some(&r.id))?;
         }
         r.project_id = project;
@@ -528,6 +541,11 @@ impl ChangeOp for RepoPatchOp {
             r.settings = json!({});
         }
         if let Some(e) = before["enabled"].as_bool() {
+            if e && !r.enabled && conn.status == "revoked" {
+                return Err(ApiError::conflict(steve_i18n::t!(
+                    "github.repo.connection_revoked"
+                )));
+            }
             r.enabled = e;
         }
         let after = repo_snapshot(&r);

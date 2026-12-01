@@ -870,11 +870,9 @@ impl GitHub {
 
     /// `PATCH /github/repos/:id {project_id?, settings?, enabled?}`.
     pub fn patch_repo(&self, who: &Caller, id: &str, body: &Value) -> VaultResult<RepoOut> {
+        let r = self.own_repo(&who.ws, id)?;
+        self.own_connection(who, &r.connection_id)?;
         let p = RepoPatch::parse(body)?;
-        if matches!(p.project_id, Some(Some(_))) {
-            let r = self.own_repo(&who.ws, id)?;
-            self.own_connection(who, &r.connection_id)?;
-        }
         let ws = who.ws.clone();
         let now = self.now();
         self.store().write(|w| {
@@ -1099,6 +1097,26 @@ pub fn repo_snapshot(r: &RepoRow) -> Value {
     json!({"project_id": r.project_id, "settings": r.settings, "enabled": r.enabled})
 }
 
+/// Verifies inside an existing store handle that `connection_id` belongs to `ws`, is a GitHub
+/// connection (`github_app` or `github_pat`), and is owned/visible to `actor`. Includes revoked
+/// connections so owners can still unbind or disable their own repositories.
+pub(crate) fn own_github_connection_in_tx(
+    c: &mut impl steve_store::Read,
+    ws: &str,
+    actor: &str,
+    connection_id: &str,
+) -> Result<steve_store::connections::ConnectionSource, ApiError> {
+    let conn = steve_store::connections::Connections::new(c)
+        .source(ws, connection_id)?
+        .filter(|c| c.adapter == github_app::ID || c.adapter == github_pat::ID)
+        .ok_or_else(|| ApiError::not_found("连接"))?;
+    let viewer = steve_store::base::Viewer::bare(ws, actor);
+    if !crate::resolve::connection_visible_readonly(c, &viewer, &conn)? {
+        return Err(ApiError::not_found("连接"));
+    }
+    Ok(conn)
+}
+
 /// Applies a patch inside `tx`: checks, revision + 1 and a `revisions` row when something changed,
 /// audit `github.repo_patch`. Returns the row after and whether it changed. `404 没有这个仓库`.
 pub fn patch_repo_tx(
@@ -1112,13 +1130,11 @@ pub fn patch_repo_tx(
     let mut r = steve_store::github::repo_get(tx, id)?
         .filter(|r| r.workspace_id == ws)
         .ok_or_else(|| ApiError::not_found("仓库"))?;
+    let conn = own_github_connection_in_tx(tx, ws, actor, &r.connection_id)?;
     let before = repo_snapshot(&r);
     if let Some(project) = &p.project_id {
         if let Some(project) = project {
-            let active_conn = steve_store::connections::Connections::new(tx)
-                .source(ws, &r.connection_id)?
-                .is_some_and(|c| c.status != "revoked");
-            if !active_conn {
+            if conn.status == "revoked" {
                 return Err(ApiError::conflict(steve_i18n::t!(
                     "github.repo.connection_revoked"
                 )));
@@ -1131,6 +1147,11 @@ pub fn patch_repo_tx(
         r.settings = Settings::patched(&r.settings, m)?;
     }
     if let Some(e) = p.enabled {
+        if e && conn.status == "revoked" {
+            return Err(ApiError::conflict(steve_i18n::t!(
+                "github.repo.connection_revoked"
+            )));
+        }
         r.enabled = e;
         if e && let Some(o) = r.poll_state.as_object_mut() {
             o.remove("lost_access");

@@ -279,7 +279,7 @@ fn record_storage_error() {
 
 /// Purely read-only equivalent of `Connections::own`: checks workspace, non-deleted account party
 /// visibility for `viewer`, and personal ownership (`user_id`), without calling `ensure_base`.
-fn connection_visible_readonly(
+pub(crate) fn connection_visible_readonly(
     c: &mut impl Read,
     viewer: &Viewer,
     conn: &ConnectionSource,
@@ -519,8 +519,8 @@ impl GitHub {
         }
 
         if let Some((repo, other_pid, other_name)) = snap.workspace_repos.iter().find_map(|r| {
-            if !r.enabled
-                || !snap.active_conn_ids.contains(&r.connection_id)
+            if !snap.active_conn_ids.contains(&r.connection_id)
+                || !snap.visible_conn_ids.contains(&r.connection_id)
                 || !r.full_name.eq_ignore_ascii_case(&full_name)
             {
                 return None;
@@ -548,7 +548,11 @@ impl GitHub {
         if let Some(disabled) = snap.workspace_repos.iter().find(|r| {
             !r.enabled
                 && snap.active_conn_ids.contains(&r.connection_id)
+                && snap.visible_conn_ids.contains(&r.connection_id)
                 && r.full_name.eq_ignore_ascii_case(&full_name)
+                && r.project_id
+                    .as_deref()
+                    .is_none_or(|pid| !snap.active_projects.contains_key(pid))
         }) {
             return Ok(ProjectRepoResolution::Unlinked(
                 UnlinkedReason::RepoDisabled {
@@ -570,17 +574,13 @@ impl GitHub {
             ));
         }
 
-        let has_hidden_bindable = snap.workspace_repos.iter().any(|r| {
-            r.enabled
-                && snap.active_conn_ids.contains(&r.connection_id)
+        let has_hidden_repo = snap.workspace_repos.iter().any(|r| {
+            snap.active_conn_ids.contains(&r.connection_id)
                 && !snap.visible_conn_ids.contains(&r.connection_id)
                 && r.full_name.eq_ignore_ascii_case(&full_name)
-                && r.project_id
-                    .as_deref()
-                    .is_none_or(|pid| !snap.active_projects.contains_key(pid))
         });
 
-        if snap.visible_conn_ids.is_empty() || has_hidden_bindable {
+        if snap.visible_conn_ids.is_empty() || has_hidden_repo {
             Ok(ProjectRepoResolution::Unlinked(
                 UnlinkedReason::RepoNotAccessible {
                     project_id: project_id.to_owned(),

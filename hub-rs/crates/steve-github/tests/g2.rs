@@ -2947,6 +2947,16 @@ async fn overview_filters_revoked_connections_and_deduplicates_same_origin_proje
     );
     assert_eq!(suggs[0]["repo_id"], json!(repo_id));
 
+    // Pausing the connection excludes its unbound gh_repos row from suggestions while keeping it in connections.
+    Seed::UpdateConnectionsStatus
+        .write(store, &[&"paused", &app])
+        .expect("pause");
+    let (s, ov) = call(&h.api, Some(&me), "GET", "/github", None).await;
+    assert_eq!(s, 200, "{ov}");
+    assert_eq!(ov["connections"].as_array().map(Vec::len), Some(1));
+    assert_eq!(ov["connections"][0]["status"], json!("paused"));
+    assert_eq!(ov["suggestions"], json!([]));
+
     // Revoking the connection excludes it from overview connections and suggestions.
     Seed::UpdateConnectionsStatus
         .write(store, &[&"revoked", &app])
