@@ -497,7 +497,7 @@ function ItemProperties({
   )
 }
 
-export function ItemView({ id }: { id: string }) {
+export function ItemView({ id, headerExtra }: { id: string; headerExtra?: ReactNode }) {
   useShellStore()
   const t = useT()
   const desktop = useDesktopLayout(DESKTOP_LG_BREAKPOINT_PX)
@@ -918,7 +918,7 @@ export function ItemView({ id }: { id: string }) {
           onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== i.t) patchItem(i.id, { t: v }); setTitleEdit(false) }} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); if (e.key === "Escape") setTitleEdit(false) }} />
         : <span className="cursor-text" onDoubleClick={() => setTitleEdit(true)} data-title>{i.t}</span>}
       back={["#/items", t("views:items.title")]}
-      actions={<>{!desktop && quick(true)}{actions}</>}
+      actions={<>{headerExtra}{!desktop && quick(true)}{actions}</>}
       toolbar={desktop ? quick(false) : undefined}
       toolbarTop
       footer={footerNode}
