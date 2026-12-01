@@ -10,14 +10,24 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use steve_store::github::{RepoRow, issue_by_number, pr_by_number, repos as github_repos};
 
-/// Short ASCII technical terms that must not accidentally match an identically named project
-/// unless matched via an explicit `owner/repo` slug or exact `project_id`.
+/// Short or generic ASCII technical/workspace terms that appear routinely in task prose and
+/// must not accidentally match an identically named project unless targeted via an explicit
+/// `owner/repo` slug or exact `project_id`.
 const ASCII_NAME_STOPWORDS: &[&str] = &[
     "pr", "ui", "ux", "ci", "cd", "qa", "id", "ai", "im", "os", "db", "go", "js", "ts", "rs",
+    "api", "app", "bot", "cli", "css", "dev", "doc", "git", "hub", "log", "ops", "sdk", "sql",
+    "src", "web", "auth", "chat", "code", "core", "data", "demo", "docs", "file", "home", "item",
+    "link", "list", "logs", "mail", "main", "misc", "node", "note", "page", "path", "plan", "repo",
+    "site", "spec", "sync", "task", "temp", "test", "tool", "user", "view", "work", "build",
+    "check", "clean", "notes", "style", "tests", "theme", "tools", "client", "config", "design",
+    "mobile", "server",
 ];
 
 /// Minimum character count for matching a project or repository alias by name.
 const MIN_PROJECT_ALIAS_CHARS: usize = 2;
+
+/// Minimum valid GitHub issue or PR number (GitHub numbers start at 1; excludes `0` and versions like `0.18`).
+const MIN_GITHUB_ISSUE_NUMBER: i64 = 1;
 
 /// Maximum digit count accepted for a GitHub issue or PR number (`1..=9_999_999`).
 const MAX_GITHUB_NUMBER_DIGITS: usize = 7;
@@ -28,10 +38,12 @@ const MIN_AMBIGUOUS_PROJECTS: usize = 2;
 /// Lowercase GitHub host prefix used when scanning pasted GitHub issue/PR/repository URLs.
 const GITHUB_HOST_PREFIX: &str = "github.com/";
 
-/// Exact ASCII words preceding `#N` (or separator + `N`) that identify a GitHub issue/PR reference.
-const GITHUB_REF_PREFIXES: &[&str] = &[
-    "github", "gh", "issue", "issues", "pr", "prs", "closes", "fixes", "refs",
-];
+/// Exact ASCII noun prefixes preceding `#N` (or separator + `N`) that identify a GitHub issue/PR reference.
+const GITHUB_REF_NOUN_PREFIXES: &[&str] = &["github", "gh", "pr", "prs"];
+
+/// Exact ASCII prefixes that only identify a GitHub reference when followed directly by `#N`
+/// (so prose such as `"this fixes 2 bugs"` or `"closes 3 tabs"` is never treated as a PR/issue ref).
+const GITHUB_REF_HASH_REQUIRED_PREFIXES: &[&str] = &["issue", "issues", "closes", "fixes", "refs"];
 
 /// Two-word lowercase ASCII phrases preceding `#N` (or separator + `N`) that identify a GitHub PR reference.
 const GITHUB_REF_TWO_WORD_PREFIXES: &[&str] = &["pull request", "pull requests"];
@@ -69,7 +81,6 @@ pub enum ProjectMatch {
         candidates: Vec<ProjectCandidate>,
         reason: AmbiguityReason,
     },
-    ExplicitNone,
     None,
 }
 
@@ -93,7 +104,6 @@ pub struct ProjectCatalog {
     pub repos: Vec<RepoRow>,
     pub steve_project: Option<String>,
     pub steve_repo_name: Option<String>,
-    pub existing_item_nos: HashSet<i64>,
 }
 
 fn is_ascii_ident_boundary_blocked(ch: char) -> bool {
@@ -102,6 +112,37 @@ fn is_ascii_ident_boundary_blocked(ch: char) -> bool {
 
 fn is_repo_ident_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-')
+}
+
+fn is_non_ascii_alias_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_ascii_punctuation()
+        || matches!(
+            ch,
+            '（' | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '，'
+                | '。'
+                | '、'
+                | '：'
+                | '；'
+                | '！'
+                | '？'
+                | '—'
+                | '–'
+                | '·'
+        )
 }
 
 /// Case-insensitive ASCII token match preventing partial identifier hits like `design` inside
@@ -144,7 +185,20 @@ fn contains_alias(haystack: &str, alias: &str, allow_short: bool) -> bool {
         }
         contains_ascii_token(haystack, trimmed)
     } else {
-        trimmed.chars().count() >= MIN_PROJECT_ALIAS_CHARS && haystack.contains(trimmed)
+        if trimmed.chars().count() < MIN_PROJECT_ALIAS_CHARS {
+            return false;
+        }
+        for (abs, _) in haystack.match_indices(trimmed) {
+            let end = abs + trimmed.len();
+            let before = haystack[..abs].chars().next_back();
+            let after = haystack[end..].chars().next();
+            if before.is_none_or(is_non_ascii_alias_boundary)
+                && after.is_none_or(is_non_ascii_alias_boundary)
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -176,7 +230,18 @@ fn scan_bounded_digits(s: &str) -> Option<(i64, &str)> {
     {
         return None;
     }
+    if after.starts_with('.')
+        && after[1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
     let num = s[..end].parse::<i64>().ok()?;
+    if num < MIN_GITHUB_ISSUE_NUMBER {
+        return None;
+    }
     Some((num, after))
 }
 
@@ -270,7 +335,8 @@ fn is_bare_hash_boundary_after(ch: char) -> bool {
 }
 
 /// Extracts `(number, is_explicit_github_ref)` for GitHub issue/PR references and bare `#N` tokens.
-fn extract_hash_numbers(text: &str, existing_item_nos: &HashSet<i64>) -> Vec<(i64, bool)> {
+/// Invokes `has_item_no` lazily only when a boundary-valid bare `#N` token is encountered.
+fn extract_hash_numbers(text: &str, mut has_item_no: impl FnMut(i64) -> bool) -> Vec<(i64, bool)> {
     let mut out = Vec::new();
     let mut idx = 0usize;
     let bytes = text.as_bytes();
@@ -280,7 +346,8 @@ fn extract_hash_numbers(text: &str, existing_item_nos: &HashSet<i64>) -> Vec<(i6
             continue;
         }
         let prev_is_digit = idx > 0 && bytes[idx - 1].is_ascii_digit();
-        if prev_is_digit {
+        let prev_is_decimal = idx >= 2 && bytes[idx - 1] == b'.' && bytes[idx - 2].is_ascii_digit();
+        if prev_is_digit || prev_is_decimal {
             idx += 1;
             continue;
         }
@@ -311,20 +378,25 @@ fn extract_hash_numbers(text: &str, existing_item_nos: &HashSet<i64>) -> Vec<(i6
                     .is_none_or(|c| !c.is_ascii_alphanumeric())
             })
         });
-        let explicit_prefix = had_separator
+        let noun_prefix = had_separator
             && (two_word_prefix
-                || GITHUB_REF_PREFIXES
+                || GITHUB_REF_NOUN_PREFIXES
                     .iter()
                     .any(|p| word.eq_ignore_ascii_case(p)));
+        let hash_prefix = has_hash
+            && GITHUB_REF_HASH_REQUIRED_PREFIXES
+                .iter()
+                .any(|p| word.eq_ignore_ascii_case(p));
+        let explicit_prefix = noun_prefix || hash_prefix;
         if explicit_prefix {
             out.push((num, true));
-        } else if has_hash && !existing_item_nos.contains(&num) {
+        } else if has_hash {
             let ok_before = before
                 .chars()
                 .next_back()
                 .is_none_or(is_bare_hash_boundary_before);
             let ok_after = after.chars().next().is_none_or(is_bare_hash_boundary_after);
-            if ok_before && ok_after {
+            if ok_before && ok_after && !has_item_no(num) {
                 out.push((num, false));
             }
         }
@@ -385,11 +457,19 @@ fn finish_hits(
     }
 }
 
+/// Lazy read-only lookup query issued by [`infer_project_from_catalog`] so GitHub
+/// issue/PR checks and local task-number checks share one store handle without full scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectLookupQuery<'a> {
+    RepoIssueOrPr { repo_id: &'a str, num: i64 },
+    LocalItemNo(i64),
+}
+
 /// Pure deterministic project inference over active workspace projects and synced GitHub repos/issues/PRs.
 pub fn infer_project_from_catalog(
     text: &str,
     catalog: &ProjectCatalog,
-    mut gh_lookup: impl FnMut(&str, i64) -> bool,
+    mut lookup: impl FnMut(ProjectLookupQuery<'_>) -> bool,
 ) -> ProjectMatch {
     let active: Vec<Project> = catalog
         .projects
@@ -454,13 +534,20 @@ pub fn infer_project_from_catalog(
         return res;
     }
 
-    // Signal 2: project IDs, active project names, directory basenames, linked repo names, and Steve's own repo name.
-    let mut name_hits: Vec<(String, ProjectMatchReason)> = Vec::new();
+    // Signal 2a: explicit project IDs always take precedence over incidental name words.
+    let mut id_hits: Vec<(String, ProjectMatchReason)> = Vec::new();
     for p in &active {
         if contains_alias(text, &p.id, true) {
-            name_hits.push((p.id.clone(), ProjectMatchReason::ProjectId));
-            continue;
+            id_hits.push((p.id.clone(), ProjectMatchReason::ProjectId));
         }
+    }
+    if let Some(res) = finish_hits(&active, id_hits) {
+        return res;
+    }
+
+    // Signal 2b: active project names, directory basenames, linked repo names, and Steve's own repo name.
+    let mut name_hits: Vec<(String, ProjectMatchReason)> = Vec::new();
+    for p in &active {
         if contains_alias(text, &p.name, false) {
             name_hits.push((p.id.clone(), ProjectMatchReason::ProjectName));
             continue;
@@ -469,7 +556,6 @@ pub fn infer_project_from_catalog(
             && contains_alias(text, base, false)
         {
             name_hits.push((p.id.clone(), ProjectMatchReason::ProjectName));
-            continue;
         }
     }
     for repo in &enabled_repos {
@@ -491,7 +577,9 @@ pub fn infer_project_from_catalog(
     }
 
     // Signal 3: GitHub issue / PR numbers against synced gh_issues & gh_prs, or sole linked repo.
-    for (num, explicit) in extract_hash_numbers(text, &catalog.existing_item_nos) {
+    for (num, explicit) in
+        extract_hash_numbers(text, |num| lookup(ProjectLookupQuery::LocalItemNo(num)))
+    {
         if seen_nums.insert(num) {
             gh_numbers.push((num, explicit));
         }
@@ -501,7 +589,10 @@ pub fn infer_project_from_catalog(
     for (num, _) in &gh_numbers {
         for repo in &enabled_repos {
             if let Some(pid) = &repo.project_id
-                && gh_lookup(&repo.id, *num)
+                && lookup(ProjectLookupQuery::RepoIssueOrPr {
+                    repo_id: &repo.id,
+                    num: *num,
+                })
             {
                 issue_hits.push((pid.clone(), ProjectMatchReason::GithubIssueOrPr));
             }
@@ -541,27 +632,89 @@ pub fn infer_project_from_catalog(
     ProjectMatch::None
 }
 
-/// Resolves a user's follow-up reply to an open `project_needed` OFFER card.
-/// Returns `Some(Some(project_id))`, `Some(None)` for explicit scratch/none, or `None` if unclear.
+fn strip_reply_wrappers(mut s: &str) -> &str {
+    loop {
+        let prev = s;
+        s = s.trim().trim_end_matches(['。', '！', '!']).trim();
+        for (open, close) in [
+            ('"', '"'),
+            ('\'', '\''),
+            ('`', '`'),
+            ('“', '”'),
+            ('「', '」'),
+            ('【', '】'),
+        ] {
+            if let Some(inner) = s.strip_prefix(open).and_then(|t| t.strip_suffix(close)) {
+                s = inner.trim();
+            }
+        }
+        if s == prev {
+            return s;
+        }
+    }
+}
+
+fn parse_candidate_index(s: &str, max_len: usize) -> Option<usize> {
+    if max_len == 0 || s.is_empty() {
+        return None;
+    }
+    let body = s.strip_prefix('#').unwrap_or(s);
+    let body = body
+        .strip_suffix(['.', '、', ':', ')', '）'])
+        .unwrap_or(body)
+        .trim();
+    if body.is_empty() || !body.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let idx = body.parse::<usize>().ok()?;
+    (1..=max_len).contains(&idx).then_some(idx)
+}
+
+fn exact_pool_match(candidate_text: &str, pool: &[ProjectCandidate]) -> Option<String> {
+    if candidate_text.is_empty() {
+        return None;
+    }
+    let mut hits: Vec<String> = Vec::new();
+    for cand in pool {
+        if (cand.id.eq_ignore_ascii_case(candidate_text)
+            || cand.name.eq_ignore_ascii_case(candidate_text))
+            && !hits.contains(&cand.id)
+        {
+            hits.push(cand.id.clone());
+        }
+    }
+    (hits.len() == 1).then(|| hits.remove(0))
+}
+
+/// Resolves a user's unambiguous short follow-up reply to an open `project_needed` OFFER card.
+/// Returns `Some(Some(project_id))`, `Some(None)` for explicit `scratch`/`none`, or `None` when
+/// natural language, multi-clause text, negations, or questions should be decided by the router.
 pub fn match_project_reply(
     text: &str,
     candidates: &[ProjectCandidate],
     all_projects: &[Project],
 ) -> Option<Option<String>> {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, '?' | '？' | ',' | '，' | ';' | '；' | '\n' | '\r'))
+    {
+        return None;
+    }
+    let cleaned = strip_reply_wrappers(trimmed);
+    if cleaned.is_empty() {
         return None;
     }
     if EXPLICIT_SCRATCH_REPLIES
         .iter()
-        .any(|tok| trimmed.eq_ignore_ascii_case(tok))
+        .any(|tok| trimmed.eq_ignore_ascii_case(tok) || cleaned.eq_ignore_ascii_case(tok))
     {
         return Some(None);
     }
 
-    if let Ok(index) = trimmed.parse::<usize>()
-        && index >= 1
-        && index <= candidates.len()
+    if let Some(index) = parse_candidate_index(trimmed, candidates.len())
+        .or_else(|| parse_candidate_index(cleaned, candidates.len()))
     {
         return Some(Some(candidates[index - 1].id.clone()));
     }
@@ -579,24 +732,13 @@ pub fn match_project_reply(
         candidates.to_vec()
     };
 
-    for cand in &pool {
-        if cand.id.eq_ignore_ascii_case(trimmed) || cand.name.eq_ignore_ascii_case(trimmed) {
-            return Some(Some(cand.id.clone()));
-        }
-    }
-
-    let mut hits: Vec<String> = Vec::new();
-    for cand in &pool {
-        if (contains_alias(trimmed, &cand.id, true) || contains_alias(trimmed, &cand.name, false))
-            && !hits.contains(&cand.id)
-        {
-            hits.push(cand.id.clone());
-        }
-    }
-    if hits.len() == 1 {
-        return Some(Some(hits.remove(0)));
-    }
-    None
+    exact_pool_match(trimmed, &pool)
+        .or_else(|| {
+            (cleaned != trimmed)
+                .then(|| exact_pool_match(cleaned, &pool))
+                .flatten()
+        })
+        .map(Some)
 }
 
 impl Core {
@@ -621,33 +763,43 @@ impl Core {
                     .and_then(|p| Path::new(&p.path).file_name().and_then(|n| n.to_str()))
                     .map(str::to_string)
             });
-        let existing_item_nos: HashSet<i64> = db.items(ws)?.into_iter().map(|i| i.no).collect();
 
-        let matched = db.store().read(|c| {
-            let repos = github_repos(c, ws)?;
-            let mut cache: HashMap<(String, i64), bool> = HashMap::new();
-            let catalog = ProjectCatalog {
-                projects,
-                repos,
-                steve_project,
-                steve_repo_name,
-                existing_item_nos,
-            };
-            Ok::<_, crate::CoreError>(infer_project_from_catalog(
-                text,
-                &catalog,
-                |repo_id, num| {
-                    let key = (repo_id.to_string(), num);
-                    if let Some(&hit) = cache.get(&key) {
-                        return hit;
+        let matched =
+            db.store().read(|c| {
+                let repos = github_repos(c, ws)?;
+                let mut gh_cache: HashMap<(String, i64), bool> = HashMap::new();
+                let mut item_no_cache: HashMap<i64, bool> = HashMap::new();
+                let catalog = ProjectCatalog {
+                    projects,
+                    repos,
+                    steve_project,
+                    steve_repo_name,
+                };
+                Ok::<_, crate::CoreError>(infer_project_from_catalog(text, &catalog, |query| {
+                    match query {
+                        ProjectLookupQuery::RepoIssueOrPr { repo_id, num } => {
+                            let key = (repo_id.to_string(), num);
+                            if let Some(&hit) = gh_cache.get(&key) {
+                                return hit;
+                            }
+                            let found = issue_by_number(c, repo_id, num).ok().flatten().is_some()
+                                || pr_by_number(c, repo_id, num).ok().flatten().is_some();
+                            gh_cache.insert(key, found);
+                            found
+                        }
+                        ProjectLookupQuery::LocalItemNo(num) => {
+                            if let Some(&hit) = item_no_cache.get(&num) {
+                                return hit;
+                            }
+                            let exists = steve_store::ItemReads(c)
+                                .has_task_no(ws, num)
+                                .unwrap_or(false);
+                            item_no_cache.insert(num, exists);
+                            exists
+                        }
                     }
-                    let found = issue_by_number(c, repo_id, num).ok().flatten().is_some()
-                        || pr_by_number(c, repo_id, num).ok().flatten().is_some();
-                    cache.insert(key, found);
-                    found
-                },
-            ))
-        })?;
+                }))
+            })?;
 
         let (outcome, reason) = match &matched {
             ProjectMatch::Matched { reason, .. } => ("matched", reason.as_str()),
@@ -658,7 +810,6 @@ impl Core {
                     AmbiguityReason::ProjectWorkWithoutMatch => "project_work_without_match",
                 },
             ),
-            ProjectMatch::ExplicitNone => ("explicit_none", "explicit_no_project"),
             ProjectMatch::None => ("none", "none"),
         };
         metrics::counter!(
@@ -719,6 +870,18 @@ mod tests {
         }
     }
 
+    fn infer_with(
+        text: &str,
+        catalog: &ProjectCatalog,
+        mut gh: impl FnMut(&str, i64) -> bool,
+        mut local: impl FnMut(i64) -> bool,
+    ) -> ProjectMatch {
+        infer_project_from_catalog(text, catalog, |q| match q {
+            ProjectLookupQuery::RepoIssueOrPr { repo_id, num } => gh(repo_id, num),
+            ProjectLookupQuery::LocalItemNo(num) => local(num),
+        })
+    }
+
     #[test]
     fn resolves_st_254_st_255_st_263_to_steve_even_with_multiple_projects() {
         let catalog = ProjectCatalog {
@@ -733,7 +896,6 @@ mod tests {
             ],
             steve_project: Some("prj_steve".into()),
             steve_repo_name: Some("steve".into()),
-            existing_item_nos: HashSet::from([1, 2]),
         };
 
         for msg in [
@@ -743,7 +905,7 @@ mod tests {
         ] {
             // Even when `design` is a project name, `design/im-chat` must NOT conflict with `steve`.
             assert_eq!(
-                infer_project_from_catalog(msg, &catalog, |_, _| false),
+                infer_with(msg, &catalog, |_, _| false, |n| n == 1 || n == 2),
                 ProjectMatch::Matched {
                     project_id: "prj_steve".into(),
                     reason: ProjectMatchReason::ProjectName,
@@ -762,14 +924,14 @@ mod tests {
             repos: vec![repo("ghr_steve", "Infranite/steve", Some("prj_steve"))],
             steve_project: Some("prj_steve".into()),
             steve_repo_name: Some("steve".into()),
-            existing_item_nos: HashSet::from([1]),
         };
 
         // Registered issue lookup matches ghr_steve for #651.
-        let m651 = infer_project_from_catalog(
+        let m651 = infer_with(
             "看看 GitHub #651 是不是又复现了",
             &catalog,
             |r, n| r == "ghr_steve" && n == 651,
+            |n| n == 1,
         );
         assert_eq!(
             m651,
@@ -780,7 +942,12 @@ mod tests {
         );
 
         // Even before local poll caches #665, the sole enabled GitHub repo resolves GitHub #665.
-        let m665 = infer_project_from_catalog("把 GitHub #665 的报错修了", &catalog, |_, _| false);
+        let m665 = infer_with(
+            "把 GitHub #665 的报错修了",
+            &catalog,
+            |_, _| false,
+            |_| false,
+        );
         assert_eq!(
             m665,
             ProjectMatch::Matched {
@@ -803,14 +970,14 @@ mod tests {
             ],
             steve_project: Some("prj_steve".into()),
             steve_repo_name: Some("steve".into()),
-            existing_item_nos: HashSet::new(),
         };
 
         assert_eq!(
-            infer_project_from_catalog(
+            infer_with(
                 "https://github.com/Infranite/acme/issues/42",
                 &catalog,
-                |_, _| false
+                |_, _| false,
+                |_| false
             ),
             ProjectMatch::Matched {
                 project_id: "prj_acme".into(),
@@ -818,7 +985,7 @@ mod tests {
             }
         );
         assert_eq!(
-            infer_project_from_catalog("Infranite/steve#725", &catalog, |_, _| false),
+            infer_with("Infranite/steve#725", &catalog, |_, _| false, |_| false),
             ProjectMatch::Matched {
                 project_id: "prj_steve".into(),
                 reason: ProjectMatchReason::RepoSlug,
@@ -839,11 +1006,14 @@ mod tests {
             ],
             steve_project: None,
             steve_repo_name: None,
-            existing_item_nos: HashSet::new(),
         };
 
-        let multi =
-            infer_project_from_catalog("同步 alpha 和 beta 的构建脚本", &catalog, |_, _| false);
+        let multi = infer_with(
+            "同步 alpha 和 beta 的构建脚本",
+            &catalog,
+            |_, _| false,
+            |_| false,
+        );
         assert!(matches!(
             multi,
             ProjectMatch::Ambiguous {
@@ -852,8 +1022,12 @@ mod tests {
             }
         ));
 
-        let unclear =
-            infer_project_from_catalog("修复 GitHub #999 的 PR 冲突", &catalog, |_, _| false);
+        let unclear = infer_with(
+            "修复 GitHub #999 的 PR 冲突",
+            &catalog,
+            |_, _| false,
+            |_| false,
+        );
         assert!(matches!(
             unclear,
             ProjectMatch::Ambiguous {
@@ -872,17 +1046,235 @@ mod tests {
                 name: "beta".into(),
             },
         ];
+        // Short unambiguous replies match; natural language, negations, and questions fall back to the router.
         assert_eq!(
-            match_project_reply("选 alpha", &cands, &catalog.projects),
+            match_project_reply("alpha", &cands, &catalog.projects),
             Some(Some("prj_a".into()))
+        );
+        assert_eq!(
+            match_project_reply("「alpha」", &cands, &catalog.projects),
+            Some(Some("prj_a".into()))
+        );
+        assert_eq!(
+            match_project_reply("prj_b", &cands, &catalog.projects),
+            Some(Some("prj_b".into()))
         );
         assert_eq!(
             match_project_reply("2", &cands, &catalog.projects),
             Some(Some("prj_b".into()))
         );
         assert_eq!(
+            match_project_reply("#2", &cands, &catalog.projects),
+            Some(Some("prj_b".into()))
+        );
+        assert_eq!(
+            match_project_reply("1.", &cands, &catalog.projects),
+            Some(Some("prj_a".into()))
+        );
+        assert_eq!(
             match_project_reply("scratch", &cands, &catalog.projects),
             Some(None)
         );
+        assert_eq!(
+            match_project_reply("none", &cands, &catalog.projects),
+            Some(None)
+        );
+        for non_fast_path in [
+            "选 alpha",
+            "不要建在 alpha，算了",
+            "先不建了，帮我查一下 alpha 最近的日志",
+            "alpha 的 CI 怎么挂了？",
+            "放暂存吧",
+            "alpha?",
+            "not alpha",
+        ] {
+            assert_eq!(
+                match_project_reply(non_fast_path, &cands, &catalog.projects),
+                None,
+                "must NOT hijack natural-language reply: {non_fast_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn github_number_scan_rejects_zero_decimals_and_prose_verb_counts() {
+        let catalog = ProjectCatalog {
+            projects: vec![
+                project("prj_a", "alpha", "/code/alpha"),
+                project("prj_b", "beta", "/code/beta"),
+            ],
+            repos: vec![
+                repo("ghr_a", "org/alpha", Some("prj_a")),
+                repo("ghr_b", "org/beta", Some("prj_b")),
+            ],
+            steve_project: None,
+            steve_repo_name: None,
+        };
+
+        for prose in [
+            "PR：0.18 的问题梳理",
+            "PR 1.5 版本说明",
+            "PR #0 测试",
+            "this fixes 2 bugs in parser",
+            "closes 3 tabs automatically",
+            "issue 2 tokens on startup",
+        ] {
+            assert_eq!(
+                infer_with(prose, &catalog, |_, _| false, |_| false),
+                ProjectMatch::None,
+                "false GitHub ref on: {prose}"
+            );
+        }
+
+        for real_ref in ["PR #42.", "Fixes #42", "Closes #706", "issue #12", "PR 725"] {
+            let m = infer_with(real_ref, &catalog, |_, _| false, |_| false);
+            assert!(
+                matches!(
+                    m,
+                    ProjectMatch::Ambiguous {
+                        reason: AmbiguityReason::ProjectWorkWithoutMatch,
+                        ..
+                    }
+                ),
+                "expected GitHub ref detection for: {real_ref}, got {m:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_item_no_lookup_and_signal2_boundaries_and_stopwords() {
+        use std::cell::Cell;
+
+        let catalog = ProjectCatalog {
+            projects: vec![
+                project("prj_steve", "steve", "/code/steve"),
+                project("prj_web", "web", "/code/web"),
+                project("prj_docs", "docs", "/code/docs"),
+                project("prj_design_zh", "设计", "/code/design_zh"),
+                project("prj_finance", "财务报表", "/code/finance"),
+            ],
+            repos: vec![
+                repo("ghr_steve", "Infranite/steve", Some("prj_steve")),
+                repo("ghr_web", "Infranite/web", Some("prj_web")),
+            ],
+            steve_project: Some("prj_steve".into()),
+            steve_repo_name: Some("steve".into()),
+        };
+
+        let calls = Cell::new(0usize);
+        let res = infer_with(
+            "请为 steve 项目优化界面设计，修改 Web 颜色并更新 docs",
+            &catalog,
+            |_, _| false,
+            |_| {
+                calls.set(calls.get() + 1);
+                false
+            },
+        );
+        assert_eq!(
+            res,
+            ProjectMatch::Matched {
+                project_id: "prj_steve".into(),
+                reason: ProjectMatchReason::ProjectName,
+            }
+        );
+        assert_eq!(calls.get(), 0, "Signal 2 hit must never scan items");
+
+        // Delimited non-ASCII project name still matches accurately.
+        let zh_res = infer_with(
+            "「财务报表」加导出功能",
+            &catalog,
+            |_, _| false,
+            |_| {
+                calls.set(calls.get() + 1);
+                false
+            },
+        );
+        assert_eq!(
+            zh_res,
+            ProjectMatch::Matched {
+                project_id: "prj_finance".into(),
+                reason: ProjectMatchReason::ProjectName,
+            }
+        );
+        assert_eq!(calls.get(), 0);
+
+        // Explicit project_id beats incidental words in other projects.
+        let id_res = infer_with(
+            "请把 prj_web 与「财务报表」的接口文档对齐",
+            &catalog,
+            |_, _| false,
+            |_| {
+                calls.set(calls.get() + 1);
+                false
+            },
+        );
+        assert_eq!(
+            id_res,
+            ProjectMatch::Matched {
+                project_id: "prj_web".into(),
+                reason: ProjectMatchReason::ProjectId,
+            }
+        );
+        assert_eq!(calls.get(), 0);
+
+        // Explicit GitHub #651 never queries local item numbers.
+        let _ = infer_with(
+            "修复 GitHub #651",
+            &catalog,
+            |r, n| r == "ghr_steve" && n == 651,
+            |_| {
+                calls.set(calls.get() + 1);
+                false
+            },
+        );
+        assert_eq!(calls.get(), 0);
+
+        // Plain text without #N never queries local item numbers.
+        let _ = infer_with(
+            "普通的一句描述没有任何编号",
+            &catalog,
+            |_, _| false,
+            |_| {
+                calls.set(calls.get() + 1);
+                false
+            },
+        );
+        assert_eq!(calls.get(), 0);
+
+        // Bare `#42` triggers lazy lookup once and matches synced GitHub when not a local item no.
+        let bare = infer_with(
+            "跟进一下 #42 的进展",
+            &catalog,
+            |r, n| r == "ghr_steve" && n == 42,
+            |n| {
+                calls.set(calls.get() + 1);
+                n == 1
+            },
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            bare,
+            ProjectMatch::Matched {
+                project_id: "prj_steve".into(),
+                reason: ProjectMatchReason::GithubIssueOrPr,
+            }
+        );
+
+        // Bare `#1` that already exists as a local task number is skipped without hitting gh_lookup.
+        let calls_local = Cell::new(0usize);
+        let local_no = infer_with(
+            "看看 #1 的进展",
+            &catalog,
+            |_, _| {
+                panic!("local task number must not trigger gh_lookup");
+            },
+            |n| {
+                calls_local.set(calls_local.get() + 1);
+                n == 1
+            },
+        );
+        assert_eq!(calls_local.get(), 1);
+        assert_eq!(local_no, ProjectMatch::None);
     }
 }

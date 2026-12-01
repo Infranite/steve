@@ -1085,6 +1085,10 @@ const MAX_NODE_TAGS_PARSE_RAW: usize = 32;
 pub const MAX_OFFER_KEY_CHARS: usize = 32;
 /// Time limit for the dedicated fast item-naming / tag-triage call (#671).
 pub const ITEM_NAME_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum UTF-16 code units of user input forwarded to [`name_item_prompt`].
+/// Bounds token usage and keeps fast naming calls within [`ITEM_NAME_TIMEOUT`] when users
+/// paste long logs or stack traces, while preserving the opening request and project context.
+pub const MAX_NAME_ITEM_INPUT_CHARS: usize = 2000;
 
 /// Work an answer, research run, or item delivery leads to; the user decides whether it becomes an item.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -1361,15 +1365,33 @@ pub fn route_prompt_for(c: &RouteCtx, texts: &[String], history: &[Said], promot
                 .map(|g| format!("group={g}"))
                 .unwrap_or_else(|| "independent".to_string());
             let rec = if o.recommended { "recommended" } else { "-" };
+            let project_info = if o.project_needed {
+                if o.project_candidates.is_empty() {
+                    " · project_needed".to_string()
+                } else {
+                    let cands = o
+                        .project_candidates
+                        .iter()
+                        .map(|c| format!("{}:{}", c.id, c.name))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" · project_needed candidates=[{cands}]")
+                }
+            } else {
+                String::new()
+            };
             let rationale = o
                 .rationale
                 .as_deref()
                 .map(|r| format!(" · {}", js_json(r)))
                 .unwrap_or_default();
-            format!("  {}: {} · {} · {}{rationale}", o.id, group, rec, o.title)
+            format!(
+                "  {}: {} · {} · {}{project_info}{rationale}",
+                o.id, group, rec, o.title
+            )
         }));
         lines.push(
-            "If the user responds to this active offer card — picking an option (\"做 B\", \"选方案 B\", \"按推荐来\", \"第一个\"), dispatching independent items (\"都修了吧\", \"修 1 和 3\"), or declining (\"不用\", \"算了\", \"先不做\") — set kind to \"offer\" and \"offer_action\":{\"action\":\"take\"|\"dismiss\",\"offer_ids\":[\"<exact id>\"]}. For \"按推荐来\", pick the id marked recommended. For an exclusive group, pick AT MOST ONE id from that group. If the user says yes (\"要/做吧\") without naming which option in a multi-option exclusive group, set kind to \"ask\" with the options in \"options\" (marking the recommended one). For declining the whole card (\"不用\"), use {\"action\":\"dismiss\",\"offer_ids\":[]}. If unrelated, ignore the active offer card and route normally."
+            "If the user responds to this active offer card — picking an option (\"做 B\", \"选方案 B\", \"按推荐来\", \"第一个\"), dispatching independent items (\"都修了吧\", \"修 1 和 3\"), or declining (\"不用\", \"算了\", \"先不做\") — set kind to \"offer\" and \"offer_action\":{\"action\":\"take\"|\"dismiss\",\"offer_ids\":[\"<exact id>\"]}. For \"按推荐来\", pick the id marked recommended. For an exclusive group, pick AT MOST ONE id from that group. If the user says yes (\"要/做吧\") without naming which option in a multi-option exclusive group, set kind to \"ask\" with the options in \"options\" (marking the recommended one). For declining the whole card (\"不用\"), use {\"action\":\"dismiss\",\"offer_ids\":[]}. For an active offer marked project_needed: when the user picks a project or says no project/scratch, set kind to \"offer\", offer_action to {\"action\":\"take\",\"offer_ids\":[\"<id>\"]}, and set \"project\" to that project id (or \"explicit_no_project\": true for scratch/no project). When the user declines/cancels or asks something unrelated, set offer_action to dismiss or route normally. If unrelated, ignore the active offer card and route normally."
                 .into(),
         );
     }
@@ -1440,6 +1462,7 @@ fn route_instructions(c: &RouteCtx) -> Vec<String> {
                 .unwrap_or_default()
         )
     }));
+    head.push("Project flags: set \"explicit_no_project\": true ONLY when the user explicitly says not to attach any project (keep as scratch), in which case \"project\" must be null. Set \"project_needed\": true ONLY when a code/project item's target project is genuinely ambiguous across the workspace projects above and \"project\" is null; otherwise false.".into());
     if c.operator {
         head.push("In this conversation Steve also acts on the machine the Hub runs on, with the owner's own access (files anywhere, commands, the network). Looking at, organising, installing or checking things on this machine (\"看下本机的目录\", \"把下载目录里的截图归到一个文件夹\", \"装一下 ripgrep\", \"磁盘还剩多少\", \"上网搜一下…\") is research: Steve does it right in the conversation, never an item and never suggest. Changing a project's code or documents is still an item.".into());
     }
@@ -1458,6 +1481,7 @@ fn route_instructions(c: &RouteCtx) -> Vec<String> {
                 .map(|t| format!("  {}: {} · {}", t.id, t.name, t.description)),
         );
     }
+    head.push("is_defect_fix: set to true ONLY when the message explicitly asks to fix a defect, bug, error, crash, failure, or regression; set to false for new features, UI/UX/design/theme/styling changes, layout feedback, docs, or refactors. Only include a 'bug' tag when \"is_defect_fix\" is true and you are sure.".into());
     head.push(format!(
         "Domain tags (id: name · category · description), for items only, added after any optional kind tag. Choose existing tags that fit; only if none fits and you are sure, propose ONE new tag with category in {} and a concrete description:",
         TAG_CATS.join("/")
@@ -1708,10 +1732,7 @@ fn parse_route_value(c: &RouteCtx, text: &str, r: &Value, promote: bool) -> Opti
         .and_then(Value::as_f64)
         .filter(|x| x.is_finite())
         .map(|x| x.clamp(0.0, 1.0));
-    let is_defect_fix = r
-        .get("is_defect_fix")
-        .and_then(Value::as_bool)
-        .or_else(|| explicit_tag_conf.map(|_| false));
+    let is_defect_fix = r.get("is_defect_fix").and_then(Value::as_bool);
     let tag_ids = crate::thread::tags::guard_item_tags(
         raw_tag_ids,
         &c.tags,
@@ -2054,7 +2075,12 @@ pub fn name_item_prompt(c: &RouteCtx, text: &str) -> String {
         );
     }
     head.push("Reply with ONLY one JSON object: {\"title\":\"concise complete title\",\"tag\":\"<kind tag id or null>\",\"tag_confidence\":0.0-1.0,\"is_defect_fix\":false,\"project\":\"<project id or null>\",\"project_needed\":false,\"explicit_no_project\":false}".to_string());
-    let tail = format!("User message: {}", js_json(text));
+    let clipped = if js_len(text) > MAX_NAME_ITEM_INPUT_CHARS {
+        format!("{}…", js_head(text, MAX_NAME_ITEM_INPUT_CHARS))
+    } else {
+        text.to_string()
+    };
+    let tail = format!("User message: {}", js_json(&clipped));
     with_static(&head.join("\n"), &tail)
 }
 
@@ -3801,5 +3827,110 @@ OFFER: [{"key":1,"title":"步一","goal":"A","node_tags":["Linux","BAD TAG","t1"
             14,
             "split_offers must preserve overflow beyond 12 up to raw parse cap so offers_meta can warn"
         );
+    }
+
+    #[test]
+    fn route_prompt_documents_new_fields_and_parse_route_preserves_bug_when_flag_omitted() {
+        let mut c = ctx();
+        c.tags.push(Tag {
+            id: "tag_bug".into(),
+            workspace_id: "default".into(),
+            name: "bug".into(),
+            cat: steve_store::kinds::KIND_CAT.into(),
+            description: "Defect fix".into(),
+            created_by: "steve".into(),
+            created: 0,
+        });
+        c.active_offers = Some(ActiveOfferContext {
+            message_id: "m_offer".into(),
+            offers: vec![steve_types::ThreadOffer {
+                id: "o1".into(),
+                title: "排查故障".into(),
+                goal: "排查故障".into(),
+                project: None,
+                tags: Vec::new(),
+                bot: None,
+                node: None,
+                node_tags: Vec::new(),
+                deps: Vec::new(),
+                group: None,
+                recommended: false,
+                rationale: None,
+                why: None,
+                reason: None,
+                rejected: None,
+                warnings: Vec::new(),
+                title_fallback: false,
+                project_needed: true,
+                project_candidates: vec![steve_types::OfferProjectCandidate {
+                    id: "prj_a".into(),
+                    name: "alpha".into(),
+                }],
+                state: steve_types::OfferState::Open,
+                item: None,
+                folded: None,
+                round: None,
+            }],
+        });
+
+        let prompt = route_prompt(&c, "alpha", &[], false);
+        assert!(prompt.contains("Project flags: set \"explicit_no_project\": true"));
+        assert!(prompt.contains("\"project_needed\": true"));
+        assert!(prompt.contains("is_defect_fix: set to true ONLY"));
+        assert!(prompt.contains("project_needed candidates=[prj_a:alpha]"));
+
+        // Omitting `is_defect_fix` with high confidence MUST preserve `bug` tag.
+        let omitted = parse_route(
+            &c,
+            "登录接口返回 500 崩溃了，修一下",
+            r#"{"kind":"item","confidence":0.95,"signals":["change"],"title":"修复登录接口 500 崩溃","tags":["tag_bug"]}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(omitted.tag_ids, vec!["tag_bug"]);
+
+        // Explicit `is_defect_fix: true` preserves `bug`.
+        let explicit_true = parse_route(
+            &c,
+            "登录接口返回 500 崩溃了，修一下",
+            r#"{"kind":"item","confidence":0.95,"signals":["change"],"title":"修复登录接口 500 崩溃","is_defect_fix":true,"tags":["tag_bug"]}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(explicit_true.tag_ids, vec!["tag_bug"]);
+
+        // Explicit `is_defect_fix: false` strips `bug`.
+        let explicit_false = parse_route(
+            &c,
+            "把主色改成墨黑",
+            r#"{"kind":"item","confidence":0.95,"signals":["change"],"title":"调整主色为墨黑","is_defect_fix":false,"tags":["tag_bug"]}"#,
+            false,
+        )
+        .unwrap();
+        assert!(explicit_false.tag_ids.is_empty());
+
+        // Low confidence still strips `bug` even if `is_defect_fix` is omitted.
+        let low_conf = parse_route(
+            &c,
+            "看看登录",
+            r#"{"kind":"item","confidence":0.6,"signals":["change"],"title":"排查登录问题","tags":["tag_bug"]}"#,
+            false,
+        )
+        .unwrap();
+        assert!(low_conf.tag_ids.is_empty());
+    }
+
+    #[test]
+    fn name_item_prompt_truncates_long_user_input_to_named_limit() {
+        let c = ctx();
+        let long_text = "x".repeat(MAX_NAME_ITEM_INPUT_CHARS + 500);
+        let prompt = name_item_prompt(&c, &long_text);
+        let line = prompt
+            .lines()
+            .find(|l| l.starts_with("User message: "))
+            .expect("User message line");
+        let forwarded: String = serde_json::from_str(&line["User message: ".len()..]).unwrap();
+        assert_eq!(js_len(&forwarded), MAX_NAME_ITEM_INPUT_CHARS + 1);
+        assert!(forwarded.ends_with('…'));
     }
 }

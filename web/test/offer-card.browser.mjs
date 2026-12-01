@@ -659,6 +659,94 @@ try {
     await page.close()
   }
 
+  // Fallback project picker excludes archived projects from st.projects when project_candidates is empty.
+  {
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1280, height: 860 }, reducedMotion: "reduce" })
+    page.setDefaultTimeout(10_000)
+    page.on("pageerror", (e) => errors.push(e.message))
+    page.on("console", (m) => { if (m.type() === "error" && m.text().includes("Base UI:")) errors.push(m.text()) })
+    const fallbackProjectsMessages = [
+      messageView({ id: "u_fb", ws: "default", author: "me", text: "兜底项目列表过滤归档", created: now - 5_000 }),
+      messageView({
+        id: "m_offer_5",
+        ws: "default",
+        author: "steve",
+        text: "请选择项目。",
+        created: now - 1_000,
+        meta: {
+          origin: "u_fb",
+          offers: [{
+            id: "o1",
+            title: "兜底项目选择",
+            goal: "兜底项目选择",
+            project: null,
+            tags: [],
+            bot: null,
+            node: null,
+            node_tags: [],
+            deps: [],
+            project_needed: true,
+            project_candidates: [],
+            state: "open",
+          }],
+        },
+      }),
+    ]
+    await page.route("**/*", async (route) => {
+      const u = new URL(route.request().url())
+      if (u.origin !== base) return route.abort()
+      if (u.pathname === "/auth/hello") return route.fulfill({ json: { name: "steve", version: "fixture", api: 2, login: { token: false, oidc: false } } })
+      if (!u.pathname.startsWith("/api/")) return route.continue()
+      const p = u.pathname
+      if (p === "/api/stream") return route.continue({ url: `http://127.0.0.1:${ssePort}${u.pathname}${u.search}` })
+      if (p === "/api/shell") return route.fulfill({
+        json: {
+          modules: { feishuRegistration: false },
+          version: "fixture", web_version: "fixture", owner: true, workspace: ws, workspaces: [ws],
+          bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })),
+          projects: [
+            { id: "prj_steve", name: "steve", description: "Steve repo", device_id: "hub", path: "/code/steve", kind: "git", worktree: true, default_bot: null, release: null, archived: false, created: 0, updated: 0 },
+            { id: "prj_docs", name: "docs", description: "Docs", device_id: "hub", path: "/docs", kind: "dir", worktree: false, default_bot: null, release: null, archived: false, created: 0, updated: 0 },
+            { id: "prj_archived", name: "legacy-archived", description: "Archived", device_id: "hub", path: "/old", kind: "git", worktree: true, default_bot: null, release: null, archived: true, created: 0, updated: 0 },
+          ],
+          tags: [], tagUses: {}, settings: { onboard: "1" }, devices: [], runtimes,
+        },
+      })
+      if (p === "/api/runtimes") return route.fulfill({ json: runtimes })
+      if (p === "/api/tags") return route.fulfill({ json: { tags: [], uses: {} } })
+      if (p === "/api/devices") return route.fulfill({ json: { devices: [] } })
+      if (p === "/api/dispatch-nodes") return route.fulfill({ json: dispatchNodes })
+      if (p === "/api/snapshot") return route.fulfill({ json: snapshotViews({ item: [], session: [], decision: [], message: pageResponse(fallbackProjectsMessages, 1, null) }, { rev: 1, cursor: "fixture:1" }) })
+      if (p === "/api/summary") return route.fulfill({ json: { ws: "default", workspace_name: "默认", thinking: false, hold: null } })
+      if (p === "/api/views") return route.fulfill({ json: viewsResponse([], 1) })
+      if (p === "/api/views/page") return route.fulfill({ json: pageResponse([], 1, null) })
+      if (p === "/api/notifications") return route.fulfill({ json: [] })
+      if (p === "/api/me") return route.fulfill({ json: { user: { id: "u1", name: "Owner", email: null, role: "owner" }, version: "fixture", web_version: "fixture" } })
+      if (p === "/api/conversations/channels") return route.fulfill({ json: { channels: [] } })
+      if (p === "/api/conversations") return route.fulfill({ json: { conversations: [], has_more: false, next_offset: null, total: 0 } })
+      if (p === "/api/plugins/themes") return route.fulfill({ json: { themes: [] } })
+      return route.fulfill({ status: 200, json: {} })
+    })
+    await page.addInitScript(() => {
+      localStorage.setItem("steve-lang", "zh-CN")
+      localStorage.setItem("steve-chat-rail", "0")
+      localStorage.setItem("steve-onboarded", "1")
+    })
+    await page.goto(base + "/")
+    await page.locator('[data-offer="m_offer_5"]').waitFor()
+    await page.locator('[data-offer-project="m_offer_5"]').click()
+    const listbox5 = page.getByRole("listbox")
+    await listbox5.waitFor()
+    const listbox5Text = await listbox5.innerText()
+    assert.match(listbox5Text, /steve/)
+    assert.match(listbox5Text, /docs/)
+    assert.match(listbox5Text, /暂不关联项目/)
+    assert.doesNotMatch(listbox5Text, /legacy-archived/)
+    await listbox5.getByRole("option", { name: "docs" }).click()
+    await listbox5.waitFor({ state: "detached" })
+    await page.close()
+  }
+
   // Single-Node (local only, no tags) hides redundant NodeTargetPicker on offers.
   {
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1280, height: 860 }, reducedMotion: "reduce" })

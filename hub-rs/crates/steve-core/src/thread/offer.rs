@@ -694,9 +694,14 @@ impl Core {
                     None,
                     Some(PlacementRejection::Tag),
                 )
-            } else if project_needed && o.bot.is_none() {
-                // Do not lock executor suitability against scratch before the owner picks a project.
-                (None, None, None, None)
+            } else if project_needed {
+                // Do not pre-evaluate placement against an unset/scratch project before the owner picks one.
+                (
+                    o.bot.clone(),
+                    o.bot.as_ref().and(o.why.clone()),
+                    o.bot.as_ref().map(|_| PlacementReason::SteveSelected),
+                    None,
+                )
             } else {
                 match self.assess_offer_placement(
                     ws,

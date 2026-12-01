@@ -1548,7 +1548,7 @@ pub(super) fn describe() {
     describe_counter!(
         "steve_thread_project_infer_total",
         Count,
-        "Deterministic project inference outcomes before thread item creation. Labels: outcome (matched, ambiguous, explicit_none, none), reason."
+        "Deterministic project inference outcomes before thread item creation. Labels: outcome (matched, ambiguous, none), reason."
     );
     describe_counter!(
         "steve_thread_tag_guards_total",

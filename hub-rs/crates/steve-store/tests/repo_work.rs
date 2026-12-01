@@ -1530,3 +1530,35 @@ fn replaying_a_decision_creation_keeps_its_original_state() {
         .unwrap();
     assert_eq!(t.events.take().len(), 3);
 }
+
+#[test]
+fn has_task_no_matches_only_workspace_tasks() {
+    let t = with_steve();
+    let s = &t.store;
+    let task_item = new_item(s, WS, "task one");
+    let chat_item = s
+        .items()
+        .create(
+            WS,
+            &NewItem {
+                title: "chat thread".into(),
+                goal: "chat".into(),
+                bot_id: "steve".into(),
+                kind: Some("chat".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(chat_item.no, 0);
+
+    s.read(|r| {
+        let mut reads = steve_store::ItemReads(r);
+        assert!(reads.has_task_no(WS, task_item.no).unwrap());
+        assert!(!reads.has_task_no(WS, task_item.no + 999).unwrap());
+        assert!(!reads.has_task_no("other-ws", task_item.no).unwrap());
+        assert!(!reads.has_task_no(WS, 0).unwrap());
+        Ok::<_, StoreError>(())
+    })
+    .unwrap();
+}

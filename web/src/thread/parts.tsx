@@ -336,7 +336,7 @@ function OfferItemControls({
     d.nodeTags.length > 0
   const projectPool = o.project_candidates?.length
     ? o.project_candidates
-    : st.projects.map((p) => ({ id: p.id, name: p.name }))
+    : st.projects.filter((p) => !p.archived).map((p) => ({ id: p.id, name: p.name }))
   const projectOptions: SelectOption[] = [
     ...projectPool.map((p) => ({ value: p.id, label: p.name })),
     { value: NO_OFFER_PROJECT, label: t("thread:offer.projectNone") },

@@ -348,7 +348,11 @@ async fn create_task(
             node_tags: vec![],
             required_specialties: vec![],
             deps: vec![],
-            project: Some(r.as_ref().and_then(|r| r.project.clone())),
+            project: if r.as_ref().is_some_and(|r| r.explicit_no_project) {
+                Some(None)
+            } else {
+                r.as_ref().and_then(|r| r.project.clone()).map(Some)
+            },
             tag_ids: r.map(|r| r.tag_ids).unwrap_or_default(),
             source: [format!("A2A · {}", who.token), "a2a".into()],
             mode: "start".into(),

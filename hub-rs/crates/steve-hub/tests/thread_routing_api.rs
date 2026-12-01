@@ -113,6 +113,9 @@ serve((head, rest) => {{
     const text = line ? JSON.parse(line.slice("User message: ".length)) : ""
     if (text.includes("已开 issues #417")) return JSON.stringify(item)
     if (text.includes("强制补充")) return JSON.stringify({{kind:"supplement",confidence:0.95,item:text.match(/ST-\d+/)?.[0]}})
+    if (text.includes("A2A 暂存测试")) return JSON.stringify({{kind:"item",confidence:0.95,signals:["change"],title:"A2A 暂存测试",goal:"A2A 暂存测试",project:null,explicit_no_project:true}})
+    if (text.includes("A2A 默认项目测试")) return JSON.stringify({{kind:"item",confidence:0.95,signals:["change"],title:"A2A 默认项目测试",goal:"A2A 默认项目测试",project:null,explicit_no_project:false}})
+    if (text.includes("A2A 路由异常默认项目测试")) return "not valid json"
     return JSON.stringify(all.includes('User message: "帮我把') ? item : answer)
   }}
   if (!all.includes("排队") && all.includes("慢慢说")) {{
@@ -2219,4 +2222,121 @@ async fn project_needed_offer_requires_project_and_rename_clears_title_fallback(
         view2.get("title_fallback").is_none() || view2["title_fallback"] == json!(false),
         "{view2}"
     );
+}
+
+#[tokio::test]
+async fn a2a_message_send_respects_bot_default_project_and_explicit_no_project() {
+    let e = start().await;
+    let prj_dir = e._home.path().join("a2a_proj");
+    std::fs::create_dir_all(&prj_dir).unwrap();
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+    let prj = store
+        .projects()
+        .create(
+            "default",
+            &steve_store::NewProject {
+                name: "a2a-proj".into(),
+                description: "A2A default project".into(),
+                device_id: "hub".into(),
+                path: prj_dir.to_string_lossy().into_owned(),
+                kind: "dir".into(),
+                worktree: false,
+                default_bot: None,
+                release: None,
+            },
+        )
+        .unwrap();
+    let (sb, worker) = e
+        .call(
+            "POST",
+            "/api/bots",
+            Some(json!({
+                "name": "A2A Worker",
+                "harness": "claude-code",
+                "perm_mode": "plan",
+                "default_project": prj.id.clone()
+            })),
+        )
+        .await;
+    assert_eq!(sb, 200, "{worker}");
+    let worker_id = worker["id"].as_str().expect("worker id");
+    let owner = store.access().owner().unwrap().expect("owner");
+    let (_, token) = store
+        .access()
+        .token_create(&owner.id, "A2A route client", None)
+        .unwrap();
+    let bearer = format!("Bearer {token}");
+
+    let (s1, r1) = e
+        .call_headers(
+            "POST",
+            "/a2a",
+            &[("authorization", bearer.as_str())],
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "role": "user",
+                        "parts": [{"kind": "text", "text": "A2A 默认项目测试"}]
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(s1, 200, "{r1}");
+    let id1 = r1["result"]["id"].as_str().expect("id1");
+    let item1 = store.items().get(id1).unwrap().unwrap();
+    assert_eq!(item1.bot_id.as_deref(), Some(worker_id));
+    assert_eq!(item1.project_id.as_deref(), Some(prj.id.as_str()));
+
+    let (s2, r2) = e
+        .call_headers(
+            "POST",
+            "/a2a",
+            &[("authorization", bearer.as_str())],
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "role": "user",
+                        "parts": [{"kind": "text", "text": "A2A 暂存测试"}]
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(s2, 200, "{r2}");
+    let id2 = r2["result"]["id"].as_str().expect("id2");
+    let item2 = store.items().get(id2).unwrap().unwrap();
+    assert_eq!(item2.bot_id.as_deref(), Some(worker_id));
+    assert_eq!(item2.project_id, None);
+
+    let (s3, r3) = e
+        .call_headers(
+            "POST",
+            "/a2a",
+            &[("authorization", bearer.as_str())],
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "role": "user",
+                        "parts": [{"kind": "text", "text": "A2A 路由异常默认项目测试"}]
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(s3, 200, "{r3}");
+    let id3 = r3["result"]["id"].as_str().expect("id3");
+    let item3 = store.items().get(id3).unwrap().unwrap();
+    assert!(item3.title_fallback);
+    assert_eq!(item3.bot_id.as_deref(), Some(worker_id));
+    assert_eq!(item3.project_id.as_deref(), Some(prj.id.as_str()));
 }

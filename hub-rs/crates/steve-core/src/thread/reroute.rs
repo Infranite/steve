@@ -476,7 +476,11 @@ impl Core {
             .filter(|g| !g.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| om.text.clone());
-        let project = r.as_ref().and_then(|r| r.project.clone());
+        let project = if r.as_ref().is_some_and(|r| r.explicit_no_project) {
+            Some(None)
+        } else {
+            r.as_ref().and_then(|r| r.project.clone()).map(Some)
+        };
         let tags = r.map(|r| r.tag_ids).unwrap_or_default();
         let _one = lock(&self.0.thread.acting);
         let (item, already, disp_id) = self.thread_item_once(ThreadItem {
@@ -488,7 +492,7 @@ impl Core {
             bot: self.named_bot(ws, &om.text)?.map(|b| b.id),
             placement_reason: None,
             placement_why: None,
-            project: project.map(Some),
+            project,
             tags,
             files: files_of(&om, "files"),
             from_question: super::decide::pure_question(&om.text),
@@ -652,6 +656,11 @@ impl Core {
             .map(str::to_string)
             .unwrap_or_else(|| q.clone());
         let project = r.as_ref().and_then(|r| r.project.clone());
+        let project_req = if r.as_ref().is_some_and(|r| r.explicit_no_project) {
+            Some(None)
+        } else {
+            project.clone().map(Some)
+        };
         let tag_ids = r.as_ref().map(|r| r.tag_ids.clone()).unwrap_or_default();
         let _one = lock(&self.0.thread.acting);
         let opening = match self.opening_for(ws, &origin, &goal, Some(&m)) {
@@ -680,7 +689,7 @@ impl Core {
             title: title.clone(),
             title_fallback,
             bot,
-            project: project.clone().map(Some),
+            project: project_req,
             source: Some(("对话".into(), "chat".into())),
             tag_ids: tag_ids.clone(),
             opening,

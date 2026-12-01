@@ -723,39 +723,105 @@ impl Core {
                     &open.project_candidates,
                     &all_projects,
                 ) {
-                    let h = self.offer_action_as_with_source(
+                    let action = OfferAction::TakeOne {
+                        offer_id: Some(open.id.clone()),
+                        overrides: OfferOverride {
+                            project: Some(choice),
+                            ..Default::default()
+                        },
+                    };
+                    match self.offer_action_as_with_source(
                         ws,
                         &offer_msg.id,
-                        OfferAction::TakeOne {
-                            offer_id: Some(open.id.clone()),
-                            overrides: OfferOverride {
-                                project: Some(choice),
-                                ..Default::default()
-                            },
-                        },
+                        action,
                         conv.start,
                         user,
                         OfferActionSource::Chat,
-                    )?;
-                    return self.finish_offer_reply(task, lease, &offer_msg.id, h, steps, t0);
+                    ) {
+                        Ok(h) => {
+                            return self.finish_offer_reply(
+                                task,
+                                lease,
+                                &offer_msg.id,
+                                h,
+                                steps,
+                                t0,
+                            );
+                        }
+                        Err(
+                            ref e @ (CoreError::OfferPlacement { .. }
+                            | CoreError::Status(400 | 409, _)),
+                        ) => {
+                            let err_info = RouteInfo {
+                                kind: "answer".into(),
+                                model_kind: "answer".into(),
+                                guard: Some("offer_project".into()),
+                                confidence: Some(1.0),
+                                ..Default::default()
+                            };
+                            return self.commit_offer_action_err(
+                                task,
+                                lease,
+                                &offer_msg.id,
+                                e,
+                                &err_info,
+                                steps,
+                                t0,
+                            );
+                        }
+                        Err(e) => return Err(e),
+                    }
                 } else if confirms(text) {
                     if open.project_candidates.len() == 1 {
                         let only = open.project_candidates[0].id.clone();
-                        let h = self.offer_action_as_with_source(
+                        let action = OfferAction::TakeOne {
+                            offer_id: Some(open.id.clone()),
+                            overrides: OfferOverride {
+                                project: Some(Some(only)),
+                                ..Default::default()
+                            },
+                        };
+                        match self.offer_action_as_with_source(
                             ws,
                             &offer_msg.id,
-                            OfferAction::TakeOne {
-                                offer_id: Some(open.id.clone()),
-                                overrides: OfferOverride {
-                                    project: Some(Some(only)),
-                                    ..Default::default()
-                                },
-                            },
+                            action,
                             conv.start,
                             user,
                             OfferActionSource::Chat,
-                        )?;
-                        return self.finish_offer_reply(task, lease, &offer_msg.id, h, steps, t0);
+                        ) {
+                            Ok(h) => {
+                                return self.finish_offer_reply(
+                                    task,
+                                    lease,
+                                    &offer_msg.id,
+                                    h,
+                                    steps,
+                                    t0,
+                                );
+                            }
+                            Err(
+                                ref e @ (CoreError::OfferPlacement { .. }
+                                | CoreError::Status(400 | 409, _)),
+                            ) => {
+                                let err_info = RouteInfo {
+                                    kind: "answer".into(),
+                                    model_kind: "answer".into(),
+                                    guard: Some("offer_project".into()),
+                                    confidence: Some(1.0),
+                                    ..Default::default()
+                                };
+                                return self.commit_offer_action_err(
+                                    task,
+                                    lease,
+                                    &offer_msg.id,
+                                    e,
+                                    &err_info,
+                                    steps,
+                                    t0,
+                                );
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                     let names: Vec<&str> = open
                         .project_candidates
@@ -1769,6 +1835,45 @@ impl Core {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn commit_offer_action_err(
+        &self,
+        task: &ThreadTask,
+        lease: &str,
+        offer_msg_id: &str,
+        err: &CoreError,
+        info: &RouteInfo,
+        steps: &Mutex<Steps>,
+        t0: i64,
+    ) -> Result<()> {
+        let text = match err {
+            CoreError::Status(_, msg) => msg.clone(),
+            other => format_thread_error(other),
+        };
+        let meta = json!({
+            "origin": task.origin_message_id,
+            "reply_to": offer_msg_id,
+            "offer_ref": offer_msg_id,
+            "steps": lock(steps).json(now() - t0),
+        });
+        self.commit_simple(
+            task,
+            lease,
+            false,
+            "answered",
+            Some(&text),
+            None,
+            meta,
+            info,
+            None,
+            None,
+            ReceiptDispatch::NoDispatch,
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute_offer_reply(
         &self,
         task: &ThreadTask,
@@ -1786,10 +1891,6 @@ impl Core {
         let reply_hint = || {
             let trimmed = r.reply.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
-        };
-        let format_offer_err = |e: &CoreError| match e {
-            CoreError::Status(_, msg) => msg.clone(),
-            other => format_thread_error(other),
         };
         let (Some(offer_msg), Some(offer_reply)) = (offer_msg, r.offer_reply.as_ref()) else {
             let fallback = reply_hint().unwrap_or_else(|| steve_i18n::t!("core.message.no_offer"));
@@ -1847,27 +1948,18 @@ impl Core {
                             None,
                         )?;
                     }
-                    Err(ref e @ (CoreError::OfferPlacement { .. } | CoreError::Status(400, _))) => {
-                        let text = format_offer_err(e);
-                        let meta = json!({
-                            "origin": mid,
-                            "reply_to": offer_msg.id,
-                            "steps": lock(steps).json(now() - t0),
-                        });
-                        self.commit_simple(
+                    Err(
+                        ref
+                        e @ (CoreError::OfferPlacement { .. } | CoreError::Status(400 | 409, _)),
+                    ) => {
+                        self.commit_offer_action_err(
                             task,
                             lease,
-                            false,
-                            "answered",
-                            Some(&text),
-                            None,
-                            meta,
+                            &offer_msg.id,
+                            e,
                             info,
-                            None,
-                            None,
-                            ReceiptDispatch::NoDispatch,
-                            None,
-                            None,
+                            steps,
+                            t0,
                         )?;
                     }
                     Err(e) => return Err(e),
@@ -1875,21 +1967,30 @@ impl Core {
                 Ok(())
             }
             OfferReply::Take { offer_ids } => {
+                let project_override: Option<Option<String>> = if r.explicit_no_project {
+                    Some(None)
+                } else {
+                    r.project.clone().map(Some)
+                };
+                let make_override = || OfferOverride {
+                    project: project_override.clone(),
+                    ..Default::default()
+                };
                 let action = match offer_ids.as_slice() {
                     [] => OfferAction::TakeOne {
                         offer_id: None,
-                        overrides: OfferOverride::default(),
+                        overrides: make_override(),
                     },
                     [id] => OfferAction::TakeOne {
                         offer_id: Some(id.clone()),
-                        overrides: OfferOverride::default(),
+                        overrides: make_override(),
                     },
                     ids => OfferAction::TakeAll {
                         items: ids
                             .iter()
                             .map(|id| OfferBatchItem {
                                 offer_id: id.clone(),
-                                overrides: OfferOverride::default(),
+                                overrides: make_override(),
                             })
                             .collect(),
                     },
@@ -1958,27 +2059,18 @@ impl Core {
                             )
                         })?;
                     }
-                    Err(ref e @ (CoreError::OfferPlacement { .. } | CoreError::Status(400, _))) => {
-                        let text = format_offer_err(e);
-                        let meta = json!({
-                            "origin": mid,
-                            "reply_to": offer_msg.id,
-                            "steps": lock(steps).json(now() - t0),
-                        });
-                        self.commit_simple(
+                    Err(
+                        ref
+                        e @ (CoreError::OfferPlacement { .. } | CoreError::Status(400 | 409, _)),
+                    ) => {
+                        self.commit_offer_action_err(
                             task,
                             lease,
-                            false,
-                            "answered",
-                            Some(&text),
-                            None,
-                            meta,
+                            &offer_msg.id,
+                            e,
                             info,
-                            None,
-                            None,
-                            ReceiptDispatch::NoDispatch,
-                            None,
-                            None,
+                            steps,
+                            t0,
                         )?;
                     }
                     Err(e) => return Err(e),
@@ -2158,15 +2250,18 @@ impl Core {
         let mut explicit_no_project = false;
         let mut ask_candidates: Option<Vec<ProjectCandidate>> = None;
         match inferred {
-            ProjectMatch::ExplicitNone => {
-                resolved_project = None;
-                explicit_no_project = true;
-            }
             ProjectMatch::Matched { project_id, .. } => {
                 resolved_project = Some(project_id);
             }
             ProjectMatch::Ambiguous { candidates, .. } => {
-                ask_candidates = Some(candidates);
+                if model_explicit_no_project {
+                    resolved_project = None;
+                    explicit_no_project = true;
+                } else if let Some(pid) = model_project {
+                    resolved_project = Some(pid);
+                } else {
+                    ask_candidates = Some(candidates);
+                }
             }
             ProjectMatch::None => {
                 if model_explicit_no_project {
@@ -2279,15 +2374,6 @@ impl Core {
                 info.project = Some(project_id);
                 if let Some(step) = info.step_json.as_mut().and_then(Value::as_object_mut) {
                     step.insert("project".into(), json!(info.project));
-                }
-                Ok(None)
-            }
-            ProjectMatch::ExplicitNone => {
-                r.project = None;
-                r.explicit_no_project = true;
-                info.project = None;
-                if let Some(step) = info.step_json.as_mut().and_then(Value::as_object_mut) {
-                    step.insert("project".into(), Value::Null);
                 }
                 Ok(None)
             }

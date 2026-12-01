@@ -105,20 +105,6 @@ pub fn explicit_item(text: &str) -> bool {
     EXPLICIT.is_match(text)
 }
 
-/// Byte offset right after a leading explicit-item phrase (when preceded only by a short
-/// depth-0 preamble), so fallback titling can strip the request wrapper without scanning
-/// for arbitrary colons inside later parentheticals.
-pub fn explicit_prefix_end(text: &str) -> Option<usize> {
-    /// Caps leading preamble length before an explicit-item phrase so mid-body mentions are not stripped.
-    const MAX_LEADING_CHARS: usize = 24;
-    let m = EXPLICIT.find(text)?;
-    let before = &text[..m.start()];
-    if before.chars().count() > MAX_LEADING_CHARS || !super::title::has_balanced_brackets(before) {
-        return None;
-    }
-    Some(m.end())
-}
-
 /// The message names item `id` itself (“追加到 ST-40”, “st40 也加上”): case, “-” and “#” ignored, and
 /// “ST-4” is not named by “ST-40”.
 pub fn names_item(text: &str, id: &str) -> bool {
