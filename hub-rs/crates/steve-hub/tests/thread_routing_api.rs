@@ -2190,3 +2190,111 @@ async fn structured_refs_routing_and_validation_over_http() {
     assert_eq!(offers.len(), 2);
     assert_eq!(offers[1]["deps"], json!(["t1"]));
 }
+
+#[tokio::test]
+async fn cycle_isolation_session_link_and_route_action_over_http() {
+    let e = start().await;
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+
+    // 1. POST /api/thread/:id/route-action handles UndoReopen & Reopen / CreateNew over HTTP.
+    let (s, item_done) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"title": "周期撤销测试项", "goal": "第一轮已完成", "project": null, "bot": "steve"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{item_done}");
+    let done_id = item_done["id"].as_str().unwrap().to_string();
+    steve_store::core_fixture::item(
+        &store,
+        &done_id,
+        steve_store::core_fixture::ItemState::Closed {
+            outcome: "completed",
+        },
+    );
+
+    let (s, _) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "重新打开做第二轮", "refs": [{"kind": "item", "id": done_id}]})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let ms = e.settle(2).await;
+    let reopen_msg_id = ms[1]["id"].as_str().unwrap();
+    assert_eq!(store.items().get(&done_id).unwrap().unwrap().cycle, 2);
+
+    // Link an ad-hoc session to cycle-2 open item -> must sync session.cycle = 2.
+    let adhoc = store
+        .sessions()
+        .create(&steve_store::NewSession {
+            workspace_id: steve_store::WS.into(),
+            item_id: None,
+            cycle: 1,
+            bot_id: Some("steve".into()),
+            harness: "claude-code".into(),
+            cwd: "/tmp".into(),
+            title: "adhoc".into(),
+            token: steve_store::uid("tok"),
+            model: None,
+            reasoning_effort: steve_types::ReasoningEffort::Default,
+        })
+        .unwrap();
+    let (s, link_ok) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc.id),
+            Some(json!({"item": done_id})),
+        )
+        .await;
+    assert_eq!(s, 200, "{link_ok}");
+    assert_eq!(store.sessions().get(&adhoc.id).unwrap().unwrap().cycle, 2);
+
+    // UndoReopen over HTTP -> restores cycle 1 closed item, ends cycle 2 sessions, rejects double click with 409.
+    let (s, undo_res) = e
+        .call(
+            "POST",
+            &format!("/api/thread/{reopen_msg_id}/route-action"),
+            Some(json!({"item_id": done_id, "action": "undo_reopen"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{undo_res}");
+    assert_eq!(undo_res["state"], "undone");
+    assert_eq!(store.items().get(&done_id).unwrap().unwrap().cycle, 1);
+    assert!(store.items().get(&done_id).unwrap().unwrap().is_closed());
+    let (s, undo_dup) = e
+        .call(
+            "POST",
+            &format!("/api/thread/{reopen_msg_id}/route-action"),
+            Some(json!({"item_id": done_id, "action": "undo_reopen"})),
+        )
+        .await;
+    assert_eq!(s, 409, "{undo_dup}");
+
+    // Linking a session to an already closed item returns 409.
+    let adhoc2 = store
+        .sessions()
+        .create(&steve_store::NewSession {
+            workspace_id: steve_store::WS.into(),
+            item_id: None,
+            cycle: 1,
+            bot_id: Some("steve".into()),
+            harness: "claude-code".into(),
+            cwd: "/tmp".into(),
+            title: "adhoc2".into(),
+            token: steve_store::uid("tok"),
+            model: None,
+            reasoning_effort: steve_types::ReasoningEffort::Default,
+        })
+        .unwrap();
+    let (s, link_closed) = e
+        .call(
+            "POST",
+            &format!("/api/sessions/{}/link", adhoc2.id),
+            Some(json!({"item": done_id})),
+        )
+        .await;
+    assert_eq!(s, 409, "{link_closed}");
+}

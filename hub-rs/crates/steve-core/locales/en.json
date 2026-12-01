@@ -23,6 +23,11 @@
   "core.thread.reopened_cycle": "Started a new cycle (cycle %{cycle}) for %{id} with this supplement.",
   "core.thread.cancelled_ask": "%{id} is cancelled. Reopen it with this message, or create a new item?",
   "core.thread.item_closing_wait": "%{id} is closing right now and cannot accept supplements yet.",
+  "core.thread.undo_reopen_progressed": "%{id}'s new cycle has already progressed or delivered and cannot be undone directly.",
+  "core.thread.undo_reopen_timeline": "Undid auto-opened cycle %{cycle} and restored the closed item state.",
+  "core.thread.route_action_no_reopen": "No matching reopen record was found on this message.",
+  "core.thread.route_action_no_cancelled": "No matching cancelled-item prompt was found on this message.",
+  "core.session.stale_cycle": "This session belongs to another cycle and cannot be woken; use the current cycle's session.",
   "core.placement.no_candidates": "No enabled Bot can take this request in the selected scope.",
   "core.placement.outside_team": "This Bot is not an enabled member of the selected Team.",
   "core.placement.excluded": "This Bot is excluded from reviewing work it performed or coordinated.",
@@ -401,5 +406,6 @@
   "core.tag_cat.client": "Client",
   "core.tag_cat.topic": "Topic",
   "core.relation.reopen_from_cycle": "Cycle %{next} reopened from cycle %{prev} supplement",
+  "core.relation.from_cancelled": "Created from cancelled %{id}",
   "core.relation.blocked_superseded": "Prerequisite items added; Hub tracks readiness"
 }

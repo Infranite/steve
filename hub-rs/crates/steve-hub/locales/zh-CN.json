@@ -343,6 +343,8 @@
   "hub.session_open.effort_apply_failed": "思考强度 %{requested}（映射为 %{applied}）没能生效：%{cause}",
   "hub.session_open.effort_mismatch": "思考强度未生效：请求 %{requested}（预期 %{expected}），实际 %{actual}",
   "hub.session_open.unknown": "未知",
+  "hub.item_gate.item_closed": "事项已结束，请先重开周期后再继续",
+  "hub.item_gate.stale_cycle": "这个会话不属于当前周期，不能继续执行新回合",
   "hub.item_gate.item_paused": "事项已暂停，请先恢复后再继续",
   "hub.item_gate.dependency_wait": "事项正在等待前置事项完成，暂不能继续执行",
   "hub.item_gate.open_prerequisite": "前置事项尚未完成，暂不能继续执行",

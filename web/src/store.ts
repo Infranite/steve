@@ -23,7 +23,7 @@ import type { Cite } from "./api/knowledge"
 import { applyLook } from "./lib/motion"
 import { PERMISSION_MODES, canConfigurePermission } from "./runtime-status"
 import type { SendRecoveryInfo } from "./api/channels"
-import type { BotAccessory, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadSupplementSummary, ViewKind } from "./gen"
+import type { BotAccessory, DecisionTier, DecisionView, EffortMapping, FoldReason, ItemView, MemberIdentity, MessageView, PlacementExplanation, ReasoningEffort, SessionLiveVitals, SessionView, SessionWaiting, ThreadCancelledRoute, ThreadCycleReopen, ThreadOffer, ThreadRef, ThreadRouteAction, ThreadRouteActionResponse, ThreadSupplementSummary, ViewKind } from "./gen"
 import { applyPatch, decisionsForItem, decisionsForSession, decisionView, loadViews, onCatalog, onEntityView, onViewKinds, messageView, messageViews, openDecisions, reloadViews, resetViews, settle, settled, subscribeItemScope, viewsCursor, itemView, itemViews, sessionView, sessionViews, sessionsForItem, qc, scopeKey, readViews, readItemSessions, table, itemWork, useItemView, useSessionView, useViewGroup } from "./data/sync"
 import { chatLive, updateChat } from "./data/live"
 import { itemDisplayStatusOf, itemState } from "./item-state"
@@ -1280,6 +1280,9 @@ export async function reroute(m: Msg, to: string) {
   if (!m.id) return
   const r = await call(api.reroute(m.id, to))
   if (r) toast(to === "inline" ? t("core:toast.answerHere") : r.item ? t(to.startsWith("item:") ? "core:toast.sentTo" : "core:toast.madeItem", { id: r.item.id }) : t("core:toast.changed"))
+}
+export async function runThreadRouteAction(msgId: string, itemId: string, action: ThreadRouteAction): Promise<ThreadRouteActionResponse | undefined> {
+  return call(api.threadRouteAction(msgId, itemId, action))
 }
 /** 做成事项 on an answer: the old promote when it is a chat answer, else a correction to an item */
 export function makeItem(m: Msg) { if (m.chat) void promote(m); else void reroute(m, "item") }

@@ -167,7 +167,13 @@ export default {
   rerun: "重新回答",
   route: {
     cycleReopened: "已为 {{item}} 开新一轮（第 {{cycle}} 轮）",
+    cycleReopenUndo: "撤销",
+    cycleReopenUndone: "已撤销重开（恢复第 {{prev}} 轮关闭状态）",
     cancelledPrompt: "{{item}} 已取消：要重新打开并补充，还是基于此新建事项？",
+    cancelledReopen: "重新打开",
+    cancelledCreateNew: "新建事项",
+    cancelledReopened: "已重新打开并补充",
+    cancelledCreatedNew: "已基于取消事项新建",
     supplementSummary: "已补充到 {{item}}",
     openTimeline: "在事项时间线查看完整原文",
   },

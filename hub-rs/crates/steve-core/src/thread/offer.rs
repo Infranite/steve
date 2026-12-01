@@ -1383,6 +1383,7 @@ impl Core {
                 })?;
             }
             record_offer_action("dismiss", "auto");
+            super::record_route_override("offer_dismiss");
             return Ok(Handled {
                 message_id: msg_id.into(),
                 item: None,

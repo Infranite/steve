@@ -1487,4 +1487,14 @@ pub(super) fn describe() {
         Count,
         "Number of distinct tasks produced when routing an item-creation message."
     );
+    describe_counter!(
+        "steve_thread_route_override_total",
+        Count,
+        "Owner overrides/actions on routed replies and cards. Label: action (undo_reopen, cancelled_reopen, cancelled_create_new, reroute_inline, reroute_item, reroute_supplement, offer_dismiss)."
+    );
+    describe_counter!(
+        "steve_session_stale_cycle_total",
+        Count,
+        "Session message/wake attempts targeting an earlier cycle's ended session. Labels: path (session_message, queued_send_now, send_to_session), action (rerouted, refused)."
+    );
 }

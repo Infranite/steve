@@ -2228,6 +2228,26 @@ pub fn release_dispatch_for_item(w: &mut W<'_>, item_id: &str, at: i64) -> Resul
     )? > 0)
 }
 
+pub fn release_dispatch_by_origin_slot(
+    w: &mut W<'_>,
+    ws: &str,
+    origin_message_id: &str,
+    effect_kind: &str,
+    dispatch_slot: &str,
+    at: i64,
+) -> Result<bool> {
+    Ok(w.exec(
+        Query::update()
+            .table("thread_dispatch_refs")
+            .value("state", "rejected")
+            .value("updated", at)
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("origin_message_id").eq(origin_message_id))
+            .and_where(Expr::col("effect_kind").eq(effect_kind))
+            .and_where(Expr::col("dispatch_slot").eq(dispatch_slot)),
+    )? > 0)
+}
+
 pub fn dispatch_by_item(r: &mut impl Read, item_id: &str) -> Result<Option<DispatchRef>> {
     r.one(
         Query::select()

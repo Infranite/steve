@@ -81,6 +81,10 @@ pub(crate) fn record_route_split_tasks(count: usize) {
     metrics::histogram!("steve_thread_route_split_tasks").record(count as f64);
 }
 
+pub(crate) fn record_route_override(action: &'static str) {
+    metrics::counter!("steve_thread_route_override_total", "action" => action).increment(1);
+}
+
 static AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^@(\S+)\s*").expect("valid regex"));
 
 /// Maximum number of spaces executing thread tasks concurrently across the Hub.

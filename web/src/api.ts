@@ -32,6 +32,8 @@ import type {
   ResumeCapability,
   SubagentCapability,
   ThreadRef,
+  ThreadRouteAction,
+  ThreadRouteActionResponse,
   UpgradeCapability,
   UsageAttribution,
 } from "./gen"
@@ -445,6 +447,8 @@ export const api = {
   /* an A2UI button in a reply (ST-46): the Hub keeps one submission per surface and says it in the conversation */
   a2ui: (msg: string, a: A2uiSubmit) => post<{ already: boolean; message_id?: string; action: A2uiRecord }>(`/thread/${msg}/a2ui`, a),
   reroute: (msg: string, to: string) => post<{ message_id: string; item?: { id: string } }>(`/thread/${msg}/reroute`, { to }),
+  threadRouteAction: (msg: string, itemId: string, action: ThreadRouteAction) =>
+    post<ThreadRouteActionResponse>(`/thread/${msg}/route-action`, { item_id: itemId, action }),
   stopRun: (run: string) => post<{ ok: boolean }>(`/thread/runs/${run}/stop`), cancelRun: (run: string) => del<{ ok: boolean }>(`/thread/runs/${run}`),
   threadFollow: (item: string, follow: boolean) => patch(`/items/${item}/thread`, { follow }),
   readNotifications: (at?: number) => post<{ seen: number }>("/notifications/read", { at }),

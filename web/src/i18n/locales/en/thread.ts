@@ -176,7 +176,13 @@ export default {
   rerun: "Answer again",
   route: {
     cycleReopened: "Started a new cycle for {{item}} (cycle {{cycle}})",
+    cycleReopenUndo: "Undo",
+    cycleReopenUndone: "Reopen undone (restored cycle {{prev}})",
     cancelledPrompt: "{{item}} is cancelled: reopen with this supplement, or create a new item?",
+    cancelledReopen: "Reopen",
+    cancelledCreateNew: "Create new item",
+    cancelledReopened: "Reopened with supplement",
+    cancelledCreatedNew: "Created new item",
     supplementSummary: "Delivered to {{item}}",
     openTimeline: "View full text in item timeline",
   },

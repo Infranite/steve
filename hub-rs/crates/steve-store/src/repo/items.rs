@@ -794,6 +794,88 @@ impl ItemRelations<'_> {
             Ok(changed)
         })
     }
+
+    /// Removes a non-blocking relation row (`Relates` or `From`) from `links`.
+    pub fn remove_link(
+        &self,
+        ws: &str,
+        item: &str,
+        target: &str,
+        kind: ItemRelationKind,
+    ) -> Result<bool> {
+        let predicate = match kind {
+            ItemRelationKind::Relates => "related",
+            ItemRelationKind::From => "from",
+            ItemRelationKind::Blocks => {
+                return Err(crate::StoreError::Rejected(
+                    "blocks relation uses item_deps".into(),
+                ));
+            }
+        };
+        self.0.write(|tx| {
+            let mut removed = tx.conn.execute(
+                "DELETE FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = ?3 AND object_type = 'item' AND object_id = ?4",
+                params![ws, item, predicate, target],
+            )?;
+            if kind == ItemRelationKind::Relates {
+                removed += tx.conn.execute(
+                    "DELETE FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'related' AND object_type = 'item' AND object_id = ?3",
+                    params![ws, target, item],
+                )?;
+            }
+            if removed > 0 {
+                tx.emit(steve_types::DomainEvent::from(
+                    steve_types::WorkEvent::Item {
+                        ws: ws.into(),
+                        id: item.into(),
+                    },
+                ));
+                if target != item {
+                    tx.emit(steve_types::DomainEvent::from(
+                        steve_types::WorkEvent::Item {
+                            ws: ws.into(),
+                            id: target.into(),
+                        },
+                    ));
+                }
+            }
+            Ok(removed > 0)
+        })
+    }
+
+    /// Removes the cycle-reopen self-link `(item, from, item)` matching `new_cycle`.
+    pub fn remove_cycle_reopen_from(&self, ws: &str, item: &str, new_cycle: i64) -> Result<bool> {
+        self.0.write(|tx| {
+            let existing: Option<String> = one(
+                tx.conn,
+                "SELECT props FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'from' AND object_type = 'item' AND object_id = ?2",
+                [ws, item],
+                |r| r.get(0),
+            )?;
+            let matches = existing.as_deref().is_some_and(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("new_cycle").and_then(serde_json::Value::as_i64))
+                    == Some(new_cycle)
+            });
+            if !matches {
+                return Ok(false);
+            }
+            let removed = tx.conn.execute(
+                "DELETE FROM links WHERE workspace_id = ?1 AND subject_type = 'item' AND subject_id = ?2 AND predicate = 'from' AND object_type = 'item' AND object_id = ?2",
+                [ws, item],
+            )?;
+            if removed > 0 {
+                tx.emit(steve_types::DomainEvent::from(
+                    steve_types::WorkEvent::Item {
+                        ws: ws.into(),
+                        id: item.into(),
+                    },
+                ));
+            }
+            Ok(removed > 0)
+        })
+    }
 }
 
 pub struct Timeline<'a>(&'a Store);
@@ -1245,6 +1327,36 @@ pub fn lifecycle_write_in(
         },
     ));
     one(w.conn, ITEM, [id], Item::from_row)
+}
+
+/// Sets `archived` on an item inside the caller's write transaction.
+pub fn item_set_archived_in(w: &mut crate::W<'_>, id: &str, archived: bool) -> Result<()> {
+    use sea_query::{Expr, ExprTrait, Query};
+
+    w.exec(
+        Query::update()
+            .table("items")
+            .value("archived", if archived { 1_i64 } else { 0_i64 })
+            .and_where(Expr::col("id").eq(id)),
+    )?;
+    Ok(())
+}
+
+/// Reports whether `item_id` already has workflow runs or deliveries recorded for `cycle`.
+pub fn has_cycle_progress_in(r: &mut impl crate::Read, item_id: &str, cycle: i64) -> Result<bool> {
+    let conn = r.connection();
+    let progressed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wf_runs WHERE parent_item_id = ?1 AND parent_cycle = ?2)
+             OR EXISTS(SELECT 1 FROM item_delivery_refs WHERE item_id = ?1 AND cycle = ?2)
+             OR EXISTS(
+                 SELECT 1 FROM deliveries d
+                 JOIN sessions s ON s.id = d.session_id
+                 WHERE d.item_id = ?1 AND s.cycle = ?2
+             )",
+        params![item_id, cycle],
+        |row| row.get(0),
+    )?;
+    Ok(progressed)
 }
 
 /// Records a cycle that ended; `false` when this cycle was already recorded (a cycle closes once).
