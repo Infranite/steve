@@ -21,6 +21,7 @@ import { IntegrationRow, IntegrationSection, IntegrationSettings } from "@/compo
 import { hasExternalWritePolicy, ServiceWritePolicy } from "@/accounts/write-policy"
 import { useT } from "@/i18n"
 import { num } from "@/i18n/format"
+import { isOpaqueAccount, readableAccountText } from "@/people/identities"
 
 const SYS_I: Record<string, any> = { comm: MailIcon, code: CodeIcon, cloud: CloudIcon, finance: CreditCardIcon, calendar: CalendarIcon }
 const iconOf = (a: { system: { id: string; kind: string } }) => a.system.id === "phone" ? PhoneIcon : /feishu|slack/.test(a.system.id) ? MessageSquareIcon : SYS_I[a.system.kind] ?? KeyRoundIcon
@@ -30,10 +31,12 @@ const Failed = ({ title, err, back }: { title: string; err: string; back?: [stri
 export function AcctRow({ a, showOwner }: { a: RAccount; showOwner?: boolean }) {
   const t = useT()
   const c = a.connection
+  const opaque = isOpaqueAccount(a)
+  const titleText = readableAccountText(a, a.party.name) || a.system.name
   return (
-    <Row icon={<Tile I={iconOf(a)} />} onClick={() => go("#/accounts/" + a.id)} data-acct-row={a.handle}
-      title={<span className="inline-flex flex-wrap items-center gap-1.5">{a.display_name || a.handle}<span className="type-footnote text-muted-foreground">{a.system.name} · {kindLabel(a.kind)}</span>{!a.verified && <Pill tone="attention">{t("accounts:row.unverified")}</Pill>}</span>}
-      sub={<Meta inline>{a.handle !== a.display_name && <span className="font-mono">{a.handle}</span>}{showOwner && !a.party.is_me && <span>{a.party.name}</span>}
+    <Row icon={<Tile I={iconOf(a)} />} onClick={() => go("#/accounts/" + a.id)} data-acct-row={a.id}
+      title={<span className="inline-flex flex-wrap items-center gap-1.5">{titleText}<span className="type-footnote text-muted-foreground">{a.system.name} · {kindLabel(a.kind)}</span>{!a.verified && <Pill tone="attention">{t("accounts:row.unverified")}</Pill>}</span>}
+      sub={<Meta inline>{!opaque && a.handle !== titleText && <span className="font-mono">{a.handle}</span>}{showOwner && !a.party.is_me && <span>{a.party.name}</span>}
         {c ? <span>{c.caps.length ? t("accounts:row.connectedCaps", { caps: c.caps.map(capLabel).join(t("accounts:listSep")) }) : t("accounts:row.connected")}</span> : <span>{t("accounts:row.source", { source: a.source_label || a.source })}</span>}
         {a.vault_items.length > 0 && <span className="inline-flex items-center gap-1"><LockIcon className="size-3" aria-hidden />{t("accounts:row.vaultItems", { count: a.vault_items.length })}</span>}</Meta>}>
       {c && c.status !== "ok" && <span className="inline-flex items-center gap-1.5 type-footnote text-muted-foreground"><StatusDot s={CONN_STATUS[c.status]?.[1]} />{CONN_STATUS[c.status]?.[0]}</span>}

@@ -26,6 +26,8 @@ import { ActorAvatar } from "@/components/actor-avatar"
 import { MergeDialog } from "@/people/pending"
 import { HoldingsSection, ResponsibleSection } from "@/people/holdings"
 import { AvatarEdit } from "@/people/avatar-edit"
+import { groupPersonIdentities } from "@/people/identities"
+import { IdentityDetailSheet, IdentityStatusBadge, identityPrimaryTitle, PlatformIdentityRow } from "@/people/identity-sheet"
 import { Select } from "@/view-shared"
 
 const TOUCH_I: Record<string, any> = { mail: MailIcon, message: MessageSquareIcon, meeting: CalendarIcon, item: ListTodoIcon, event: ZapIcon }
@@ -59,11 +61,14 @@ function ContactBody({ c, reload }: { c: Contact; reload: () => void }) {
   const t = useT()
   const [del, setDel] = useState(false), [edit, setEdit] = useState(false), [merge, setMerge] = useState(false), [job, setJob] = useState(false)
   const [tab, setTab] = useState<"profile" | "assets" | "activity">("profile")
-  useEffect(() => { setTab("profile") }, [c.id])
+  const [inspectKey, setInspectKey] = useState<string | null>(null)
+  useEffect(() => { setTab("profile"); setInspectKey(null) }, [c.id])
   const items = useHubQuery(["people", "items", c.id], () => people.items(c.id), { events: ["party", "item"] })
   const tl = useHubQuery(["people", "timeline", c.id], () => people.timeline(c.id), { events: PEOPLE_EVENTS })
   const mems = useHubQuery(["people", "memories", c.id], () => people.memories(c.id), { events: PEOPLE_EVENTS })
   const accts = useHubQuery(["people", "accounts", c.id], () => people.accounts(c.id), { events: PEOPLE_EVENTS })
+  const identities = accts.data ? groupPersonIdentities(accts.data, c.name) : []
+  const inspected = inspectKey ? identities.find((x) => x.key === inspectKey) ?? null : null
   const orgId = c.org?.id
   const org = useHubQuery(["people", "org", orgId ?? null], () => (orgId ? people.org(orgId) : Promise.resolve(null)), { events: PEOPLE_EVENTS })
   const rels = c.rels.filter((r) => r !== "me"), unconfirmed = c.kind === "unconfirmed"
@@ -97,6 +102,7 @@ function ContactBody({ c, reload }: { c: Contact; reload: () => void }) {
       {edit && <EditDialog c={c} onClose={() => setEdit(false)} onSaved={() => { setEdit(false); reload() }} />}
       {job && <JobDialog c={c} onClose={() => setJob(false)} onSaved={() => { setJob(false); reload() }} />}
       {merge && <MergeDialog from={c} onClose={() => setMerge(false)} />}
+      <IdentityDetailSheet identity={inspected} onClose={() => setInspectKey(null)} />
       <div className="flex flex-col gap-8">
         {accts.error && <p role="alert" className="type-callout text-destructive">{accts.error.message}</p>}
         {c.important && !c.is_me && <p className="type-callout text-muted-foreground" data-starred-note>{t("people:contact.starredNote")}</p>}
@@ -121,7 +127,7 @@ function ContactBody({ c, reload }: { c: Contact; reload: () => void }) {
         </div>
         {tab === "profile" && (
           <div className="flex flex-col gap-6 anim-in" data-contact-tab="profile">
-            <Facts c={c} accounts={accts.data} emails={accts.data?.filter((a) => a.system.id === "mail").map((a) => a.handle) ?? null} onJob={() => setJob(true)} reload={() => { reload(); accts.reload() }} />
+            <Facts c={c} accounts={accts.data} emails={accts.data?.filter((a) => a.system.id === "mail").map((a) => a.handle) ?? null} onJob={() => setJob(true)} onInspectIdentity={setInspectKey} reload={() => { reload(); accts.reload() }} />
             <AskSteve key={c.id} ctx={ctxOf("contact", c.id)} placeholder={c.is_me ? t("people:contact.askMe") : t("people:contact.askOther", { name: first(c.name) })} />
             {c.is_me && !!c.note.trim() && <details className="rounded-xl bg-card px-4 py-3 shadow-[var(--lift)]" data-original-note>
               <summary className="cursor-pointer type-callout text-muted-foreground">{t("people:me.originalNote")}</summary>
@@ -133,7 +139,11 @@ function ContactBody({ c, reload }: { c: Contact; reload: () => void }) {
         )}
         {tab === "assets" && (
           <div className="flex flex-col gap-6 anim-in" data-contact-tab="assets">
-            {!c.is_me && !!accts.data?.length && <Section label={t("people:contact.linked")} data-linked><Panel>{accts.data.map((a) => <Row key={a.id} title={<span className="break-all">{a.handle}</span>} sub={t("people:contact.accountSub", { system: a.system.name, source: a.source_label })} onClick={() => go("#/accounts/" + a.id)} data-linked-acct={a.handle}><ChevronRightIcon className="size-4 text-tertiary" /></Row>)}</Panel></Section>}
+            {!!identities.length && (
+              <Section label={c.is_me ? t("people:contact.myAccounts") : t("people:contact.linked")} data-linked>
+                <Panel>{identities.map((id) => <PlatformIdentityRow key={id.key} identity={id} onInspect={(x) => setInspectKey(x.key)} />)}</Panel>
+              </Section>
+            )}
             {c.kind === "bot" ? <HoldingsSection person={c.id} name={first(c.name)} isMe={c.is_me} isBot /> : <ResponsibleSection person={c.id} name={first(c.name)} isMe={c.is_me} />}
             {c.teams.length > 0 && <Section label={t("people:contact.teams", { n: c.teams.length })}><Panel>{c.teams.map((g) => <Row key={g.id} icon={<ActorAvatar actor={partyActor({ id: g.id, name: g.name, type: "team" })} size={28} />} title={g.name} sub={`${label("teamKind", g.kind)} · ${label("role", g.role)}`} onClick={() => go("#/teams/" + g.id)} data-contact-team={g.name}><ChevronRightIcon className="size-4 text-tertiary" /></Row>)}</Panel></Section>}
             {mates.length > 0 && (() => { const md = disambiguateActors(mates.map((x) => ({ key: x.id, name: x.name, subtitle: x.title, fallbackId: x.id }))); return <Section label={t("people:contact.mates")}><Panel>{mates.map((x) => { const extra = md.get(x.id); return <Row key={x.id} icon={<ActorAvatar actor={partyActor({ id: x.id, name: x.name, avatar: x.avatar, subtitle: x.title })} disambiguator={extra} size={28} />} title={formatActorName(x.name, extra, (n, ex) => t("common:actor.disambiguated", { name: n, extra: ex }))} sub={x.title ?? undefined} onClick={() => go("#/contacts/" + x.id)}><ChevronRightIcon className="size-4 text-tertiary" /></Row> })}</Panel></Section> })()}
@@ -186,10 +196,10 @@ function Bio({ text, empty, onEdit }: { text: string; empty: string; onEdit: () 
 /** “Steve 记得的你”: one list of label and value. Every value changes in place (a job opens its dialog: it needs an
  *  organization), an empty one says 补充, and a detail carries its disclosure level beside it. Why an empty field could
  *  not be filled in automatically is said once under the list, not on every row. */
-function Facts({ c, accounts, emails, onJob, reload }: { c: Contact; accounts?: AccountBrief[] | null; emails: string[] | null; onJob: () => void; reload: () => void }) {
+function Facts({ c, accounts, emails, onJob, onInspectIdentity, reload }: { c: Contact; accounts?: AccountBrief[] | null; emails: string[] | null; onJob: () => void; onInspectIdentity: (key: string) => void; reload: () => void }) {
   const t = useT()
   const [adding, setAdding] = useState(false)
-  if (c.is_me) return <MeFacts c={c} accounts={accounts} onJob={onJob} reload={reload} />
+  if (c.is_me) return <MeFacts c={c} accounts={accounts} onJob={onJob} onInspectIdentity={onInspectIdentity} reload={reload} />
   const fixed: readonly string[] = c.is_me ? ME_KEYS : OTHER_KEYS
   const now = c.jobs.filter((j) => !j.to), past = c.jobs.filter((j) => j.to)
   const orgs = joinList(now.map((j) => j.org_name)), titles = joinList(now.map((j) => [j.dept, j.title].filter(Boolean).join(" · ")).filter(Boolean))
@@ -229,7 +239,7 @@ function Facts({ c, accounts, emails, onJob, reload }: { c: Contact; accounts?: 
 
 /** Structured facts, not a heuristic parser of a person's prose. Unknown custom facts stay visible.
  * Accounts/jobs are read from their owning modules; the Hub never probes the browser host or git. */
-function MeFacts({ c, accounts, onJob, reload }: { c: Contact; accounts?: AccountBrief[] | null; onJob: () => void; reload: () => void }) {
+function MeFacts({ c, accounts, onJob, onInspectIdentity, reload }: { c: Contact; accounts?: AccountBrief[] | null; onJob: () => void; onInspectIdentity: (key: string) => void; reload: () => void }) {
   const t = useT()
   const [adding, setAdding] = useState<string | null>(null)
   const [scope, setScope] = useState("persona"), [scopeId, setScopeId] = useState(""), [scopeName, setScopeName] = useState("")
@@ -286,7 +296,27 @@ function MeFacts({ c, accounts, onJob, reload }: { c: Contact; accounts?: Accoun
         <Fact label={t("people:contact.field.title")} extra={jobs.length ? source(jobs.some(j => j.source !== "manual") ? t("people:me.accountProfile") : t("people:source.manual")) : undefined}><Value label={t("people:contact.field.title")} value={joinList(jobs.map(j => j.title ?? "").filter(Boolean))} onOpen={onJob} /></Fact>
       </>}
       {g.keys.flatMap(field)}
-      {g.id === "contact" && accounts?.filter(account => !attrs.some(a => matchesAccount(a, account))).map(a => <Fact key={a.id} label={a.system.name} extra={source(t("people:me.accountProfile"))} data-platform-account={a.id}><a className="break-all type-body hover:underline" href={"#/accounts/" + a.id}>{a.handle}</a></Fact>)}
+      {g.id === "contact" && groupPersonIdentities(accounts?.filter(account => !attrs.some(a => matchesAccount(a, account))) ?? [], c.name).map(identity => (
+        <Fact key={identity.key} label={identity.system.name} extra={source(t("people:me.accountProfile"))} data-platform-account={identity.primaryAccountId} data-platform-identity={identity.system.id}>
+          {identity.opaque ? (
+            <button
+              type="button"
+              onClick={() => onInspectIdentity(identity.key)}
+              className="group/id -mx-1.5 inline-flex max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-md px-1.5 py-0.5 text-left type-body transition-colors duration-120 hover:bg-accent"
+              data-identity-main={identity.system.id}
+            >
+              <span className="truncate">{identityPrimaryTitle(identity, t)}</span>
+              {(identity.connected || identity.statusCode === "disconnected") && <IdentityStatusBadge code={identity.statusCode} />}
+              <span className="inline-flex shrink-0 items-center gap-0.5 type-footnote text-muted-foreground group-hover/id:text-foreground" data-identity-details-trigger>
+                {t("people:identity.details")}
+                <ChevronRightIcon className="size-3.5 text-tertiary" />
+              </span>
+            </button>
+          ) : (
+            <a className="break-all type-body hover:underline" href={"#/accounts/" + identity.primaryAccountId}>{identityPrimaryTitle(identity, t)}</a>
+          )}
+        </Fact>
+      ))}
       {adding === g.id ? <NewAttr party={c.id} init={{ label: "" }} onDone={() => { setAdding(null); reload() }} /> : null}
     </Panel></Section>)}
     {attrs.some(a => !allKeys.includes(a.key)) && <Section label={t("people:me.otherFacts")}><Panel>{attrs.filter(a => !allKeys.includes(a.key)).map(a => <AttrFact key={a.id} a={a} onChanged={reload} />)}</Panel></Section>}

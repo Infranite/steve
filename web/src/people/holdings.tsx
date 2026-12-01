@@ -15,6 +15,7 @@ import { useHubQuery } from "@/data/use-hub-query"
 import { Loading, Section, act, joinList, label } from "@/people/common"
 import { useT } from "@/i18n"
 import { OwnerChip, changedToast } from "@/people/owner-chip"
+import { looksLikeOpaqueHandle } from "@/people/identities"
 
 const ICON: Record<ObjectType, typeof BotIcon> = { bot: BotIcon, party: BotIcon, device: ServerIcon, persona: VenetianMaskIcon, connection: PlugIcon, account: AtSignIcon, space: UsersIcon }
 const clip = (s: string, n = 24) => (s.length > n ? s.slice(0, n) + "…" : s)
@@ -32,10 +33,15 @@ export function HoldingsSection({ person, name, isMe, isBot }: { person: string;
         {isBot && <Group><Row title={t("people:shared.owner")} sub={t("people:holdings.botOwnerSub")}><OwnerChip objectType="party" objectId={person} bare /></Row></Group>}
         <div>
           <SectionLabel>{t("people:holdings.accounts", { n: nAcc })}</SectionLabel>
-          {nAcc ? <Group>{h.accounts.flatMap((g) => g.accounts.map((a) => (
-            <Row key={a.id} title={<span className="font-mono type-callout">{a.handle}</span>}
-              sub={<Meta inline><span>{g.system}</span><span>{a.kind_label}</span>{a.name && a.name !== a.handle && <span>{a.name}</span>}</Meta>}
-              onClick={() => go("#/accounts/" + a.id)} data-holding-acct={a.handle}><ChevronRightIcon className="size-4 text-tertiary" /></Row>)))}</Group>
+          {nAcc ? <Group>{h.accounts.flatMap((g) => g.accounts.map((a) => {
+            const opaque = a.opaque ?? looksLikeOpaqueHandle(a.handle)
+            const primary = opaque ? (a.label || (a.name && !looksLikeOpaqueHandle(a.name) ? a.name : "") || t("people:identity.unnamed", { system: g.system })) : a.handle
+            return (
+              <Row key={a.id} title={<span className={opaque ? "truncate type-callout" : "font-mono type-callout"}>{primary}</span>}
+                sub={<Meta inline><span>{g.system}</span><span>{a.kind_label}</span>{!opaque && a.name && a.name !== a.handle && <span>{a.name}</span>}</Meta>}
+                onClick={() => go("#/accounts/" + a.id)} data-holding-acct={a.id}><ChevronRightIcon className="size-4 text-tertiary" /></Row>
+            )
+          }))}</Group>
             : <div className="py-1 type-callout text-muted-foreground">{t("people:holdings.noAccounts")}</div>}
         </div>
         {!isBot && <div>

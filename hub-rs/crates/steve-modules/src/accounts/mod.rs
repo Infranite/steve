@@ -37,7 +37,10 @@ use crate::contacts::{HandleSearch, PartyHooks, Ports};
 use crate::{ApiError, ApiResult, Registry};
 
 pub use api::routes;
-pub use enrich::{Enriched, Enrichment, TenantHint, enrich, looks_like_handle, tenant_org};
+pub use enrich::{
+    Enriched, Enrichment, TenantHint, enrich, ext_ws_realm, is_opaque_handle, looks_like_handle,
+    tenant_org,
+};
 pub use identify::{AnyHandle, ExtraHandle, Hints, Identified, identify, identify_any};
 
 /// Registers the module's change operations.

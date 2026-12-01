@@ -137,7 +137,7 @@ function ProposalCard({ m }: { m: MergeProposal }) {
     <div className="flex flex-col gap-3 rounded-xl bg-card px-4 py-3 shadow-[var(--lift)] sm:flex-row sm:items-center" data-merge={m.id}>
       <div className="min-w-0 flex-1">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <span className="inline-flex min-w-0 items-center gap-2"><ActorAvatar actor={partyActor({ id: m.from.id, name: m.from.name, contactKind: m.from.kind, avatar: m.from.avatar, unconfirmed: m.from.kind === "unconfirmed" })} size={32} /><span className="truncate font-mono type-callout">{m.account?.handle ?? m.from.name}</span></span>
+        <span className="inline-flex min-w-0 items-center gap-2"><ActorAvatar actor={partyActor({ id: m.from.id, name: m.from.name, contactKind: m.from.kind, avatar: m.from.avatar, unconfirmed: m.from.kind === "unconfirmed" })} size={32} />{m.account && !(m.account.opaque ?? looksLikeHandle(m.account.handle)) ? <span className="truncate font-mono type-callout">{m.account.handle}</span> : <span className="truncate type-callout">{nameOf(m.from)}</span>}</span>
         <ChevronRightIcon className="size-4 text-tertiary" aria-label={t("people:pending.maybe")} />
         <a href={"#/contacts/" + m.into.id} className="inline-flex min-w-0 items-center gap-2 hover:underline"><ActorAvatar actor={partyActor({ id: m.into.id, name: m.into.name, contactKind: m.into.kind, avatar: m.into.avatar })} size={32} /><span className="type-body">{m.into.name}</span></a>
         {orgLine(m.into) && <span className="type-footnote text-muted-foreground">{orgLine(m.into)}</span>}

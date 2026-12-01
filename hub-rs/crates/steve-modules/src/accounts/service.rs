@@ -2,14 +2,17 @@
 //! removing accounts, the systems list and the match rules. The `*_tx` functions run inside a caller's
 //! transaction, so the REST handlers, the conversational-config operations and identification share them.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 use steve_store::base::Viewer;
-use steve_store::{Accounts, Connections, Contacts, MatchRules, Read, Revisions, Systems, W};
+use steve_store::{
+    Accounts, ConnRow, Connections, Contacts, MatchRules, Read, Revisions, Systems, W,
+};
 
 use super::repo::{
-    ACCOUNT, Account, AccountPatch, AccountQuery, ConnectionBrief, ItemRef, MatchRule, NewAccount,
-    System,
+    ACCOUNT, Account, AccountPatch, AccountQuery, ItemRef, MatchRule, NewAccount, System,
 };
 use crate::contacts::repo::Party;
 use crate::contacts::service as contacts;
@@ -186,6 +189,10 @@ pub fn may_connect(p: &Party) -> bool {
 
 // ---------------------------------------------------------------- shapes
 
+/// Generic external-channel system id whose connections declare their real platform in
+/// `connections.config.platform`.
+pub const EXT_WS_SYSTEM: &str = "ext_ws";
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SystemRef {
     pub id: String,
@@ -202,6 +209,33 @@ pub struct PartyRef {
     pub is_me: bool,
 }
 
+/// One handle stored in `account_handles` for an account.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AccountHandleOut {
+    pub handle: String,
+    /// `true` when this handle is an opaque machine/platform identifier rather than a
+    /// human-readable address or username.
+    pub opaque: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+}
+
+/// Connection summary on [`AccountOut`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AccountConnectionOut {
+    pub id: String,
+    pub status: String,
+    pub caps: Vec<String>,
+    pub last_sync: Option<i64>,
+    pub adapter: String,
+    /// `self` | `bot` | `app` | `account`
+    pub identity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_name: Option<String>,
+}
+
 /// `AccountOut`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AccountOut {
@@ -211,29 +245,225 @@ pub struct AccountOut {
     pub kind: String,
     /// The display form (`•••• 4821` for a card).
     pub handle: String,
+    /// `true` when `handle` is an opaque platform/machine identifier rather than a readable
+    /// address or username.
+    pub handle_opaque: bool,
+    /// All handles attached to this account (`account_handles`), primary first.
+    pub handles: Vec<AccountHandleOut>,
     pub display_name: String,
+    /// Human-readable primary label (never an opaque raw ID when a readable name is known).
+    pub label: String,
     pub verified: bool,
     pub confidence: f64,
     pub source: String,
     pub source_label: String,
-    pub connection: Option<ConnectionBrief>,
+    pub connection: Option<AccountConnectionOut>,
     pub vault_items: Vec<ItemRef>,
     pub revision: i64,
 }
 
-fn out(r: &mut impl Read, viewer: &Viewer, a: &Account) -> ApiResult<AccountOut> {
-    let system = match Systems(r).get(&a.workspace_id, &a.system_id)? {
-        Some(s) => SystemRef {
-            name: crate::shown::system_name(&s.id, s.builtin, &s.name),
-            id: s.id,
-            kind: s.kind,
-        },
-        None => SystemRef {
-            id: a.system_id.clone(),
-            name: a.system_id.clone(),
+/// Workspace-scoped resolver that maps generic plugin (`ext_ws`) accounts to their declared
+/// platform system without per-row connection/system N+1 lookups.
+pub struct PlatformResolver {
+    ws: String,
+    conns_by_account: HashMap<String, ConnRow>,
+    realm_platforms: HashMap<String, String>,
+    systems: HashMap<String, SystemRef>,
+}
+
+impl PlatformResolver {
+    pub fn load(r: &mut impl Read, ws: &str) -> ApiResult<Self> {
+        let mut conns_by_account = HashMap::new();
+        let mut realm_platforms = HashMap::new();
+        for conn in Connections(r).list(ws)? {
+            if let Some(platform) = declared_platform(&conn)
+                && let Some(realm) = conn
+                    .config
+                    .get("realm")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                realm_platforms
+                    .entry(realm.to_string())
+                    .or_insert_with(|| platform.to_string());
+            }
+            conns_by_account.insert(conn.account_id.clone(), conn);
+        }
+        let mut systems = HashMap::new();
+        for s in Systems(r).all(ws)? {
+            systems.insert(
+                s.id.clone(),
+                SystemRef {
+                    name: crate::shown::system_name(&s.id, s.builtin, &s.name),
+                    id: s.id,
+                    kind: s.kind,
+                },
+            );
+        }
+        Ok(Self {
+            ws: ws.to_string(),
+            conns_by_account,
+            realm_platforms,
+            systems,
+        })
+    }
+
+    pub fn system_ref(&self, id: &str) -> SystemRef {
+        self.systems.get(id).cloned().unwrap_or_else(|| SystemRef {
+            id: id.to_string(),
+            name: id.to_string(),
             kind: "other".into(),
-        },
-    };
+        })
+    }
+
+    pub fn connection_of(&self, account_id: &str) -> Option<&ConnRow> {
+        self.conns_by_account.get(account_id)
+    }
+
+    pub fn connection_out(&self, account_id: &str) -> Option<AccountConnectionOut> {
+        self.conns_by_account.get(account_id).map(connection_out)
+    }
+
+    /// Resolves the platform system for `a`: for generic `ext_ws` accounts, checks (1) the
+    /// account's own connection `config.platform`, (2) any workspace connection sharing the handle
+    /// realm, and (3) `space_members` → `space_identities.platform` for contacts or disconnected
+    /// accounts. Falls back to `a.system_id` when no known platform is declared.
+    pub fn resolve_system(&self, r: &mut impl Read, a: &Account) -> ApiResult<SystemRef> {
+        if a.system_id == EXT_WS_SYSTEM {
+            if let Some(conn) = self.conns_by_account.get(&a.id)
+                && let Some(p) = declared_platform(conn)
+                && let Some(sys) = self.systems.get(p)
+            {
+                return Ok(sys.clone());
+            }
+            if let Some(realm) = crate::accounts::ext_ws_realm(&a.handle)
+                && let Some(p) = self.realm_platforms.get(realm)
+                && let Some(sys) = self.systems.get(p)
+            {
+                return Ok(sys.clone());
+            }
+            if let Some(p) =
+                steve_store::channel_spaces::registration::account_platform(r, &self.ws, &a.id)?
+                && p != EXT_WS_SYSTEM
+                && let Some(sys) = self.systems.get(&p)
+            {
+                return Ok(sys.clone());
+            }
+        }
+        Ok(self.system_ref(&a.system_id))
+    }
+}
+
+fn declared_platform(conn: &ConnRow) -> Option<&str> {
+    conn.config
+        .get(crate::accounts::connections::PLATFORM_KEY)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != EXT_WS_SYSTEM)
+}
+
+fn connection_identity(conn: &ConnRow) -> String {
+    if let Some(id) = conn
+        .config
+        .get("identity")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return id.to_string();
+    }
+    match conn.adapter.as_str() {
+        "ext_ws" | "feishu_user" => "self".into(),
+        "ext_ws.bot" | "feishu_app" => "bot".into(),
+        "github_app" => "app".into(),
+        _ => "account".into(),
+    }
+}
+
+fn connection_out(conn: &ConnRow) -> AccountConnectionOut {
+    let plugin_id = conn
+        .config
+        .get("plugin_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let tenant_name = conn
+        .config
+        .get("tenant_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !crate::accounts::looks_like_handle(s))
+        .map(str::to_string);
+    AccountConnectionOut {
+        id: conn.id.clone(),
+        status: conn.status.clone(),
+        caps: conn.caps.clone(),
+        last_sync: conn.last_sync,
+        adapter: conn.adapter.clone(),
+        identity: connection_identity(conn),
+        plugin_id,
+        tenant_name,
+    }
+}
+
+/// Human-readable primary label for an account: prefers the account's own readable display name,
+/// then a non-opaque handle, then the owning party's readable name; returns empty if none exist.
+pub fn readable_label(a: &Account, party_name: &str, handle_opaque: bool) -> String {
+    let dn = a.display_name.trim();
+    if !dn.is_empty() && dn != a.handle_display.trim() && !crate::accounts::looks_like_handle(dn) {
+        return dn.to_string();
+    }
+    if !handle_opaque {
+        let h = a.handle_display.trim();
+        if !h.is_empty() {
+            return h.to_string();
+        }
+    }
+    let pn = party_name.trim();
+    if !pn.is_empty() && !crate::accounts::looks_like_handle(pn) {
+        return pn.to_string();
+    }
+    String::new()
+}
+
+fn account_handles_out(
+    r: &mut impl Read,
+    a: &Account,
+    handle_opaque: bool,
+) -> ApiResult<Vec<AccountHandleOut>> {
+    if a.family == "card" {
+        return Ok(vec![AccountHandleOut {
+            handle: a.handle_display.clone(),
+            opaque: false,
+            connection_id: None,
+        }]);
+    }
+    let mut handles: Vec<AccountHandleOut> = Accounts(r)
+        .handles_of(&a.id)?
+        .into_iter()
+        .map(|(handle, connection_id)| AccountHandleOut {
+            opaque: crate::accounts::is_opaque_handle(&a.family, &handle),
+            handle,
+            connection_id,
+        })
+        .collect();
+    if handles.is_empty() && !a.handle_display.trim().is_empty() {
+        handles.push(AccountHandleOut {
+            handle: a.handle_display.clone(),
+            opaque: handle_opaque,
+            connection_id: None,
+        });
+    }
+    Ok(handles)
+}
+
+fn out(
+    r: &mut impl Read,
+    viewer: &Viewer,
+    platforms: &PlatformResolver,
+    a: &Account,
+) -> ApiResult<AccountOut> {
+    let system = platforms.resolve_system(r, a)?;
     let party = match steve_store::Contacts::new(r).party(&a.party_id)? {
         Some(p) => PartyRef {
             is_me: p.is_me() && p.user_id.as_deref() == Some(viewer.user.as_str()),
@@ -248,22 +478,28 @@ fn out(r: &mut impl Read, viewer: &Viewer, a: &Account) -> ApiResult<AccountOut>
             is_me: false,
         },
     };
+    let handle_opaque = crate::accounts::is_opaque_handle(&a.family, &a.handle_display);
+    let handles = account_handles_out(r, a, handle_opaque)?;
+    let label = readable_label(a, &party.name, handle_opaque);
     Ok(AccountOut {
         id: a.id.clone(),
         system,
         party,
         kind: a.kind.clone(),
         handle: a.handle_display.clone(),
+        handle_opaque,
+        handles,
         display_name: if a.display_name.is_empty() {
             a.handle_display.clone()
         } else {
             a.display_name.clone()
         },
+        label,
         verified: a.verified,
         confidence: a.confidence,
         source: a.source.clone(),
         source_label: crate::shown::source_label(&a.source_label),
-        connection: steve_store::Connections(r).brief(&a.id)?,
+        connection: platforms.connection_out(&a.id),
         vault_items: steve_store::vault_items::VaultItems(r).account_items(&a.id, &viewer.user)?,
         revision: a.revision,
     })
@@ -310,10 +546,7 @@ fn list_in(
     viewer: Viewer,
     me: Party,
 ) -> ApiResult<Vec<AccountOut>> {
-    let mut f = AccountQuery {
-        system,
-        ..Default::default()
-    };
+    let mut f = AccountQuery::default();
     if let Some(party) = party {
         let id = if party == "me" { me.id.clone() } else { party };
         let p = steve_store::Contacts::new(r)
@@ -335,11 +568,16 @@ fn list_in(
         }
         _ => {}
     }
-    steve_store::Accounts(r)
+    let platforms = PlatformResolver::load(r, &who.ws)?;
+    let mut outs: Vec<AccountOut> = steve_store::Accounts(r)
         .list(&viewer, &f)?
         .iter()
-        .map(|a| out(r, &viewer, a))
-        .collect()
+        .map(|a| out(r, &viewer, &platforms, a))
+        .collect::<ApiResult<_>>()?;
+    if let Some(want) = system {
+        outs.retain(|a| a.system.id == want);
+    }
+    Ok(outs)
 }
 
 /// `GET /accounts/:id`.
@@ -351,7 +589,8 @@ pub fn get(m: &Modules, who: &Caller, id: &str) -> ApiResult<AccountOut> {
 
 fn get_in(r: &mut impl Read, viewer: &Viewer, id: &str) -> ApiResult<AccountOut> {
     let a = own_account(r, viewer, id)?;
-    out(r, viewer, &a)
+    let platforms = PlatformResolver::load(r, &viewer.ws)?;
+    out(r, viewer, &platforms, &a)
 }
 
 pub fn own_account(r: &mut impl Read, viewer: &Viewer, id: &str) -> ApiResult<Account> {

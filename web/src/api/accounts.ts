@@ -9,10 +9,11 @@ export const mdel = <T = any>(p: string) => modReq<T>("DELETE", p)
 const e = encodeURIComponent
 
 export type RSystem = { id: string; name: string; kind: string; family: string; plugin: string | null; handle_rule: any; builtin: boolean }
-export type RConnBrief = { id: string; status: ConnStatus; caps: string[]; last_sync: number | null }
+export type RConnBrief = { id: string; status: ConnStatus; caps: string[]; last_sync: number | null; adapter?: string; identity?: string; plugin_id?: string | null; tenant_name?: string | null }
+export type RAccountHandle = { handle: string; opaque?: boolean; connection_id?: string | null }
 export type RAccount = {
   id: string; system: { id: string; name: string; kind: string }; party: { id: string; name: string; type: string; is_me: boolean }
-  kind: string; handle: string; display_name: string; verified: boolean; confidence: number; source: string; source_label: string
+  kind: string; handle: string; handle_opaque?: boolean; handles?: RAccountHandle[]; display_name: string; label?: string; verified: boolean; confidence: number; source: string; source_label: string
   connection: RConnBrief | null; vault_items: { id: string; title: string }[]; revision: number
 }
 export type ConnStatus = "ok" | "reauth" | "error" | "paused" | "revoked"

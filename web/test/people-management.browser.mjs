@@ -7,7 +7,10 @@ page.setDefaultTimeout(10000)
 
 const errors = []; page.on('pageerror', e => errors.push(e.message))
 let pending = Array.from({length: 125}, (_, i) => ({ id: 'p'+i, name: '用户'+i, label: '用户'+i, nameless: i < 120, aliases: [], rels: [], tags: [], accounts: 1, items: 0, kind: 'unconfirmed', org: null, avatar: null }))
-let fail = true, orgFail = true, accounts = []
+let fail = true, orgFail = true, accounts = [
+  { id:'fs1', system:{id:'feishu',name:'飞书',kind:'comm'}, kind:'personal', handle:'on_57d81faa093cd4bd01372f0f4cb0c665', handle_opaque:true, handles:[{handle:'on_57d81faa093cd4bd01372f0f4cb0c665',opaque:true,connection_id:null}], display_name:'', label:'同事', verified:true, source:'sync', source_label:'飞书通讯录', connection:null },
+  { id:'fs2', system:{id:'feishu',name:'飞书',kind:'comm'}, kind:'personal', handle:'lark-1:id:888888', handle_opaque:true, handles:[{handle:'lark-1:id:888888',opaque:true,connection_id:null}], display_name:'同事', label:'同事', verified:true, source:'identify', source_label:'群聊', connection:null },
+]
 let org = { id: 'o1', name: '旧组织', name_state: 'workspace', name_reason: 'permission', name_scope: 'tenant:tenant:readonly', kind: 'self', domains: [], aliases: [], tags: [], note: '', attrs: [], people: [], revision: 1 }
 let contact = { id:'c1', name:'同事', kind:'real', aliases:[], rels:[], tags:[], org:null, avatar:null, note:'', status:'active', visibility:'workspace', profile:{checked:1,next_check:null,source:'chat',fields:{name:{state:'known'},org:{state:'missing',reason:'pending'},title:{state:'missing',reason:'external'},email:{state:'missing',reason:'permission',scope:'contact:user.email:readonly'}}},jobs:[], attrs:[{ id:'a1', key:'address', label:'地址', value:'上海市浦东新区世纪大道 100 号 环球金融中心 52 层 5201 室', source_label:'手动', level:'conclusion', status:'confirmed' }], teams:[], merges:[], reports_to:[] }
 await page.route(`${base}/api/**`, async route => {
@@ -17,7 +20,7 @@ await page.route(`${base}/api/**`, async route => {
  else if (u.pathname.startsWith('/api/contacts/p') && method === 'PATCH') { const id = u.pathname.split('/').at(-1); if (id === 'p0' && fail) { status=500; data={error:'模拟失败'}; fail=false } else { pending=pending.filter(x=>x.id!==id); data={ok:true} } }
  else if (u.pathname === '/api/me/contact') data = contact
  else if (u.pathname === '/api/orgs/o1') { if(method==='PATCH') { if(orgFail) {orgFail=false; status=500; data={error:'模拟保存失败'} } else {assert.equal(body.kind,undefined); org={...org,...body}; data=org} } else data=org }
- else if (u.pathname === '/api/accounts') { if(method==='POST') {accounts.push({id:'a1',system:{id:'mail',name:'邮件'},display_name:'',source_label:'手动',...body});contact.profile.fields.email={state:'known'};data=accounts[0]} else data=accounts }
+ else if (u.pathname === '/api/accounts') { if(method==='POST') {const created = {id:'a1',system:{id:'mail',name:'邮件',kind:'comm'},handle_opaque:false,display_name:'',source_label:'手动',...body}; accounts.push(created);contact.profile.fields.email={state:'known'};data=created} else data=accounts }
  else if (u.pathname === '/api/people/c1/holdings') data={accounts:[],responsible:[]}
  else if (u.pathname === '/api/orgs') data=[org]
  else if (u.pathname === '/api/contacts/c1') { if(method==='PATCH') contact={...contact,...body}; data=contact }
@@ -54,6 +57,18 @@ try {
  /* a long value wraps in its own column on a phone: never squeezed to a character per line */
  const values = await page.locator('[data-attr] [data-value]').evaluateAll((xs) => xs.map((x) => x.getBoundingClientRect().width))
  assert.ok(values.length > 0, 'the contact shows its details'); for (const w of values) assert.ok(w > 120, `detail value squeezed to ${w}px at 390px`)
+ // Contact assets tab merges multiple Feishu handles into one readable row and keeps raw IDs in the drawer
+ await page.locator('[data-contact-tabs]').getByText('关联账号与资产').click()
+ await page.locator('[data-linked-identity="feishu"]').waitFor()
+ assert.equal(await page.locator('[data-linked-identity="feishu"]').count(), 1)
+ const linkedText = await page.locator('[data-linked]').innerText()
+ assert.ok(!linkedText.includes('lark-1:id:') && !linkedText.includes('on_57d81faa'), `linked accounts leaked raw ID: ${linkedText}`)
+ await page.locator('[data-linked-identity="feishu"]').click()
+ await page.locator('[data-identity-sheet="feishu"]').waitFor()
+ await page.locator('[data-identity-handle-row="lark-1:id:888888"]').waitFor()
+ await page.locator('[data-identity-handle-row="on_57d81faa093cd4bd01372f0f4cb0c665"]').waitFor()
+ await page.keyboard.press('Escape')
+ await page.locator('[data-identity-sheet="feishu"]').waitFor({ state: 'detached' })
  await page.setViewportSize({width:1280,height:900}); await fits()
  assert.deepEqual(errors,[]); console.log('PASS: 125 contacts, filtered selection, partial failure/retry, zero results, org save retry/self kind, contact edit/jobs, 390px/1280px layout')
 } catch(e) { console.error(await page.locator("body").innerText(),errors); throw e } finally {await browser.close()}

@@ -545,7 +545,9 @@ pub struct Proposal {
 pub struct ProposalAccount {
     pub id: String,
     pub handle: String,
+    pub opaque: bool,
     pub system: String,
+    pub system_name: String,
 }
 
 /// `GET /merges`: `{proposals, unconfirmed, quiet}` (需要你判断).
@@ -567,7 +569,7 @@ pub struct PendingContact {
     pub label: String,
     /// No name yet (`label` is the placeholder).
     pub nameless: bool,
-    /// Its first account: `{system, system_name, handle}`.
+    /// Its first account: `{system, system_name, handle, opaque}`.
     pub account: Option<PendingAccount>,
     pub seen: Option<crate::contacts::Seen>,
 }
@@ -577,13 +579,15 @@ pub struct PendingAccount {
     pub system: String,
     pub system_name: String,
     pub handle: String,
+    pub opaque: bool,
 }
 
-/// The first account of a party: `(system id, system name, handle_display)`.
+/// The first account of a party with resolved platform system.
 fn first_account(
     r: &mut impl steve_store::Read,
     ws: &str,
     party: &str,
+    platforms: &crate::accounts::service::PlatformResolver,
 ) -> ApiResult<Option<PendingAccount>> {
     let Some(account) = steve_store::Accounts(r)
         .of_party(ws, party)?
@@ -593,15 +597,13 @@ fn first_account(
     else {
         return Ok(None);
     };
-    let system = account.system_id;
-    let system_name = steve_store::Systems(r)
-        .get(ws, &system)?
-        .map(|row| crate::shown::system_name(&system, row.builtin, &row.name))
-        .unwrap_or_else(|| system.clone());
+    let sys = platforms.resolve_system(r, &account)?;
+    let opaque = crate::accounts::is_opaque_handle(&account.family, &account.handle_display);
     Ok(Some(PendingAccount {
-        system,
-        system_name,
+        system: sys.id,
+        system_name: sys.name,
         handle: account.handle_display,
+        opaque,
     }))
 }
 
@@ -644,6 +646,7 @@ pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
     let (viewer, _) = svc::start(m, who)?;
     m.store.read::<_, steve_store::StoreError>(|r| {
         Ok((|| {
+            let platforms = crate::accounts::service::PlatformResolver::load(r, &viewer.ws)?;
             let rows = MergeProposals(r).pending(&viewer.ws)?;
             let mut proposals = Vec::new();
             for row in rows {
@@ -662,11 +665,21 @@ pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
                     continue;
                 };
                 let account = match account {
-                    Some(a) => steve_store::Accounts(r).get(&a)?.map(|a| ProposalAccount {
-                        id: a.id,
-                        handle: a.handle_display,
-                        system: a.system_id,
-                    }),
+                    Some(a) => match steve_store::Accounts(r).get(&a)? {
+                        Some(a) => {
+                            let sys = platforms.resolve_system(r, &a)?;
+                            let opaque =
+                                crate::accounts::is_opaque_handle(&a.family, &a.handle_display);
+                            Some(ProposalAccount {
+                                id: a.id,
+                                handle: a.handle_display,
+                                opaque,
+                                system: sys.id,
+                                system_name: sys.name,
+                            })
+                        }
+                        None => None,
+                    },
                     None => None,
                 };
                 proposals.push(Proposal {
@@ -698,7 +711,7 @@ pub fn pending(m: &Modules, ports: &Ports, who: &Caller) -> ApiResult<Pending> {
                     quiet += 1;
                     continue;
                 }
-                let account = first_account(r, &viewer.ws, &p.id)?;
+                let account = first_account(r, &viewer.ws, &p.id, &platforms)?;
                 let nameless = crate::accounts::looks_like_handle(&p.name)
                     || account.as_ref().is_some_and(|a| a.handle == p.name);
                 let label = if nameless {
