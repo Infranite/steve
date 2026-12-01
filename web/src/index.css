@@ -70,6 +70,12 @@
   --steve-wash: #e8a58c;
   --steve-wash-opacity: 0.36;
   --steve-accent: #d46a49;
+  /* Max inline width of clickable parent-item attribution link inside ItemRow meta. */
+  --steve-item-parent-max-w: 15rem;
+  /* Per-level horizontal indent for nested child items on desktop and tablet viewports. */
+  --steve-item-indent: 1.5rem;
+  /* Horizontal offset from the row's left edge to the depth-1 vertical nesting guide line. */
+  --steve-item-guide-offset: 0.75rem;
 }
 .dark {
   --background: #111113;
@@ -388,6 +394,13 @@ details[open]::details-content { height: auto; }
 }
 @container item-row (max-width: 479.98px) {
   [data-item-col="exec"] { display: none; }
+  [data-row-indicator], [data-item-guide] { --steve-item-indent: 0.875rem; }
+}
+[data-item-row][data-item-depth] [data-row-indicator] {
+  margin-left: calc(var(--item-depth, 0) * var(--steve-item-indent));
+}
+[data-item-row][data-item-depth] [data-item-guide] {
+  left: calc(var(--steve-item-guide-offset) + (var(--item-depth, 1) - 1) * var(--steve-item-indent));
 }
 @media (width >= 40rem) {
   [data-session-time] { width: calc(4.75rem * var(--type-scale-meta)); }

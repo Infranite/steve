@@ -62,6 +62,9 @@ const rows = [
   item("ST-9999", "修复大字号下编号折行并对齐右侧多列信息（含高优先级与截止时间）", { st: "run", b: "rev", pri: "high", due: "今天 18:00", star: true, tags: ["t-refactor", "t-domain"], project: "p2", plan: [["重构网格", 1], ["对齐列轨", 0], ["补全测试", 0]], progress: "正在核对 4 位数编号与多列宽度对齐情况", ss: ["s9999a", "s9999b", "s9999c"], updated: tsYesterday }),
   item("ST-239", "#665 修复测试脚本残留本地进程", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "正在验证守护进程退出清理", ss: ["s239a"], updated: tsToday }),
   item("ST-240", "工作流父事项等子任务汇总", { st: "run", b: "dev", waitingSubtasks: true, tags: ["t-feat"], project: "p1", progress: "已拆出 3 个子任务", updated: tsToday }),
+  item("ST-242", "工作流子任务一", { st: "run", b: "dev", src: ["workflow", "script"], parent: { item: "ST-240" }, tags: ["t-feat"], project: "p1", progress: "正在验证子步骤", updated: tsToday }),
+  item("ST-243", "跨分组工作流子任务", { st: "pause", b: "dev", src: ["workflow", "script"], parent: { item: "ST-240" }, tags: ["t-feat"], project: "p1", progress: "已暂停等待主分支", updated: tsToday }),
+  item("ST-244", "未加载父标题子任务", { st: "run", b: "dev", src: ["workflow", "script"], parent: { item: "ST-304" }, tags: ["t-feat"], project: "p1", progress: "正在同步构建", updated: tsToday }),
   item("ST-241", "带凭据命令执行列表脱敏验证", { st: "run", b: "dev", tags: ["t-bug"], project: "p1", progress: "准备调用部署检查", ss: ["s241a"], updated: tsToday }),
   item("ST-235", "GitHub #651，Linux CI 上校验容器断点", { st: "done", phase: "closed", b: "dev", tags: [], project: null, progress: "已通过全部检查", ss: ["s235a"], updated: tsYesterday }),
   item("ST-231", "把升级演练做成一条命令并保留未完成步骤提示", { st: "done", phase: "closed", b: "rev", tags: ["t-bug"], project: "p1", plan: [["a", 1], ["b", 1], ["c", 1], ["d", 1], ["e", 0]], progress: "收尾待补文档", updated: tsWeekday }),
@@ -72,6 +75,16 @@ const rows = [
 ]
 rows[3].waits = [rows[3].wait!]
 seedItems(rows)
+window.addEventListener("fixture-patch-parent", (ev: Event) => {
+  const detail = (ev as CustomEvent<{ id: string; title: string; st?: Item["st"] }>).detail
+  if (!detail?.id) return
+  const existing = rows.find((r) => r.id === detail.id)
+  seedItems([
+    existing
+      ? { ...existing, t: detail.title, ...(detail.st ? { st: detail.st } : {}) }
+      : item(detail.id, detail.title, { st: detail.st ?? "pause", b: "dev", project: "p1", updated: tsToday }),
+  ])
+})
 seedSessions({
   s44a: { item: "ST-44", b: "dev", h: "Codex", harness: "codex", m: "gpt-6.1-sol", st: "run", since: now - 5_000, at: now },
   s44b: { item: "ST-44", b: "rev", h: "Claude Code", harness: "claude-code", m: "claude-opus-5-5", st: "ended", since: now - 10_000, at: now - 5_000 },

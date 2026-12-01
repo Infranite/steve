@@ -41,6 +41,24 @@ try {
     assert.match(secText, /Bearer \[REDACTED\].*api_key=\[REDACTED\]/)
     assert.match(secTitle, /Bearer \[REDACTED\].*api_key=\[REDACTED\]/)
     assert.equal(await row("ST-43").getAttribute("data-dense"), "true", "an item closed as failed folds like other closed ones")
+    // parent attribution links: distinguish workflow child vs manual fork, fallback gracefully when parent title is unloaded, and navigate on click
+    const p242 = row("ST-242").locator('[data-item-parent-link="ST-240"]')
+    assert.equal(await p242.getAttribute("data-item-parent-kind"), "workflow")
+    assert.equal((await p242.innerText()).trim(), "属于 ST-240 · 工作流父事项等子任务汇总")
+    const p28 = row("ST-28").locator('[data-item-parent-link="ST-27"]')
+    assert.equal(await p28.getAttribute("data-item-parent-kind"), "fork")
+    assert.equal((await p28.innerText()).trim(), "派生自 ST-27 · 另一项")
+    const p44 = row("ST-44").locator('[data-item-parent-link="ST-1"]')
+    assert.equal(await p44.getAttribute("data-item-parent-kind"), "fork")
+    assert.equal((await p44.innerText()).trim(), "派生自 ST-1")
+    const p244 = row("ST-244").locator('[data-item-parent-link="ST-304"]')
+    assert.equal(await p244.getAttribute("data-item-parent-kind"), "workflow")
+    assert.equal((await p244.innerText()).trim(), "属于 ST-304")
+    await p242.click()
+    assert.equal(new URL(page.url()).hash, "#/items/ST-240")
+    await p28.click()
+    assert.equal(new URL(page.url()).hash, "#/items/ST-27")
+    await page.evaluate(() => { location.hash = "" })
     // a real wait: what the card asks and the way to it, not the stale summary
     const r = row("ST-52")
     assert.match(await r.locator('[data-item-wait="approve"]').innerText(), /^审批：合并 PR #12 并打 tag 发版 等 2 件$/)
@@ -48,12 +66,31 @@ try {
     assert.equal((await r.locator("[data-item-wait-go]").innerText()).trim(), "去审批")
     assert.equal((await row("ST-53").locator("[data-item-wait-go]").innerText()).trim(), "去回答")
     // nothing reaches past the row
-    for (const id of ["ST-49", "ST-48", "ST-52", "ST-53", "ST-5", "ST-44", "ST-28", "ST-9999", "ST-239", "ST-240", "ST-241", "ST-235", "ST-231", "ST-238"]) {
+    for (const id of ["ST-49", "ST-48", "ST-52", "ST-53", "ST-5", "ST-44", "ST-28", "ST-9999", "ST-239", "ST-240", "ST-242", "ST-243", "ST-244", "ST-241", "ST-235", "ST-231", "ST-238"]) {
       const over = await row(id).evaluate(el => { const b = el.getBoundingClientRect(); return [...el.querySelectorAll("*")].filter(e => e.getBoundingClientRect().right > b.right + 1).map(e => e.outerHTML.slice(0, 80)) })
       assert.deepEqual(over, [], `${id} overflows at ${width}px`)
     }
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
     if (process.env.STEVE_TEST_SHOTS) await page.screenshot({ path: `${process.env.STEVE_TEST_SHOTS}/item-rows-${width}-${theme}.png`, fullPage: true })
+    // reactive parent title update: late parent arrival and parent rename refresh ItemRow without changing child props
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent("fixture-patch-parent", { detail: { id: "ST-304", title: "延迟到达的父事项" } }))
+    })
+    await page.waitForFunction(
+      () => (document.querySelector('[data-item-row="ST-244"] [data-item-parent-link="ST-304"]')?.textContent ?? "").trim() === "属于 ST-304 · 延迟到达的父事项",
+      undefined,
+      { timeout: 3000 },
+    )
+    assert.equal(await p244.getAttribute("title"), "属于 ST-304 · 延迟到达的父事项")
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent("fixture-patch-parent", { detail: { id: "ST-304", title: "已改名的父事项" } }))
+    })
+    await page.waitForFunction(
+      () => (document.querySelector('[data-item-row="ST-244"] [data-item-parent-link="ST-304"]')?.textContent ?? "").trim() === "属于 ST-304 · 已改名的父事项",
+      undefined,
+      { timeout: 3000 },
+    )
+    assert.equal(await p244.getAttribute("title"), "属于 ST-304 · 已改名的父事项")
     // the button takes you to the item, where its card is
     await r.locator("[data-item-wait-go]").click()
     assert.equal(new URL(page.url()).hash, "#/items/ST-52")
@@ -65,6 +102,65 @@ try {
     assert.equal(await grouped.locator('[data-items-group="run"] [data-item-row="ST-44"]').count(), 1)
     assert.equal(await grouped.locator('[data-items-group="run"] [data-item-row="ST-10"]').count(), 0)
     assert.equal(await grouped.locator('[data-items-group="fail"] [data-item-row="ST-43"]').count(), 1, "failed items have their own group")
+    // hierarchy in grouped list: ST-242 nested under ST-240, ST-243 in pause keeps clickable parent link, collapse/expand works without navigating
+    const runGroup = grouped.locator('[data-items-group="run"]')
+    const pauseGroup = grouped.locator('[data-items-group="pause"]')
+    const child242 = runGroup.locator('[data-item-row="ST-242"]')
+    await child242.waitFor()
+    assert.equal(await child242.getAttribute("data-item-depth"), "1")
+    assert.equal(await child242.locator("[data-item-parent-link]").count(), 0, "nested child suppresses redundant parent link")
+    const parent240Box = await runGroup.locator('[data-item-row="ST-240"] [data-no]').boundingBox()
+    const child242Box = await child242.locator("[data-no]").boundingBox()
+    assert.ok(child242Box.x > parent240Box.x + 8, `child ST-242 indented right of ST-240 (${child242Box.x} > ${parent240Box.x})`)
+    const toggle240 = runGroup.locator('[data-item-children-toggle="ST-240"]')
+    assert.equal((await toggle240.innerText()).trim(), "1 个子任务")
+    assert.equal(await toggle240.getAttribute("aria-expanded"), "true")
+    const cross243 = pauseGroup.locator('[data-item-row="ST-243"]')
+    await cross243.waitFor()
+    assert.equal(await cross243.getAttribute("data-item-depth"), null, "cross-group child stays root")
+    assert.equal((await cross243.locator('[data-item-parent-link="ST-240"]').innerText()).trim(), "属于 ST-240 · 工作流父事项等子任务汇总")
+    // collapse and expand ST-240 children without navigating away
+    await toggle240.click()
+    await grouped.waitForFunction(() => !document.querySelector('[data-items-group="run"] [data-item-row="ST-242"]'))
+    assert.equal(await toggle240.getAttribute("aria-expanded"), "false")
+    assert.equal(new URL(grouped.url()).hash, "", "collapse toggle stops row navigation")
+    await toggle240.click()
+    await child242.waitFor()
+    assert.equal(await toggle240.getAttribute("aria-expanded"), "true")
+    // clicking cross-group parent link navigates to parent item
+    await cross243.locator('[data-item-parent-link="ST-240"]').click()
+    assert.equal(new URL(grouped.url()).hash, "#/items/ST-240")
+    await grouped.evaluate(() => { location.hash = "" })
+    // switching to flat sort ("no") brings ST-242 and ST-243 together under ST-240
+    await grouped.locator('[data-select="sort"]').click()
+    await grouped.getByRole("option", { name: "按编号" }).click()
+    await grouped.waitForFunction(() => document.querySelector('[data-item-children-toggle="ST-240"]')?.textContent?.trim() === "2 个子任务")
+    assert.equal(await grouped.locator('[data-item-row="ST-242"]').getAttribute("data-item-depth"), "1")
+    assert.equal(await grouped.locator('[data-item-row="ST-243"]').getAttribute("data-item-depth"), "1")
+    await grouped.locator('[data-item-children-toggle="ST-240"]').click()
+    await grouped.waitForFunction(() => !document.querySelector('[data-item-row="ST-242"]') && !document.querySelector('[data-item-row="ST-243"]'))
+    await grouped.locator('[data-item-children-toggle="ST-240"]').click()
+    await grouped.waitForFunction(() => !!document.querySelector('[data-item-row="ST-242"]') && !!document.querySelector('[data-item-row="ST-243"]'))
+    await grouped.locator('[data-select="sort"]').click()
+    await grouped.getByRole("option", { name: "按更新时间" }).click()
+    await grouped.locator('[data-items-group="run"] [data-item-row="ST-44"]').waitFor()
+    // cross-group child row ST-243 updates reactively when parent ST-240 is renamed
+    await grouped.evaluate(() => {
+      window.dispatchEvent(new CustomEvent("fixture-patch-parent", { detail: { id: "ST-240", title: "工作流父事项（已改名）", st: "run" } }))
+    })
+    await grouped.waitForFunction(
+      () => (document.querySelector('[data-items-group="pause"] [data-item-row="ST-243"] [data-item-parent-link="ST-240"]')?.textContent ?? "").trim() === "属于 ST-240 · 工作流父事项（已改名）",
+      undefined,
+      { timeout: 3000 },
+    )
+    await grouped.evaluate(() => {
+      window.dispatchEvent(new CustomEvent("fixture-patch-parent", { detail: { id: "ST-240", title: "工作流父事项等子任务汇总", st: "run" } }))
+    })
+    await grouped.waitForFunction(
+      () => (document.querySelector('[data-items-group="pause"] [data-item-row="ST-243"] [data-item-parent-link="ST-240"]')?.textContent ?? "").trim() === "属于 ST-240 · 工作流父事项等子任务汇总",
+      undefined,
+      { timeout: 3000 },
+    )
     // the page's 等你 / 进行中 counts are what its filters and its board show
     const sub = await grouped.locator("h1 + div").first().innerText()
     const [, subRun, subWait] = sub.match(/(\d+) 件进行中 · (\d+) 件等你/) ?? []
@@ -160,7 +256,7 @@ try {
       const spread = (xs) => (xs.length ? Math.max(...xs) - Math.min(...xs) : 0)
       const rows = [...document.querySelectorAll("[data-item-row]")]
       const groups = [...document.querySelectorAll("[data-items-group]")]
-      const noLefts = [], noRights = [], titleLefts = [], dotOffsets = [], subLeftDiffs = []
+      const noLefts = [], noRights = [], titleLefts = [], indentedNoLefts = [], dotOffsets = [], subLeftDiffs = []
       const colLefts = { kind: [], project: [], plan: [], exec: [], time: [] }
       const colRights = { kind: [], project: [], plan: [], exec: [], time: [] }
       const wrappedNo = [], clippedNo = [], wrappedTime = [], clippedTime = [], badVis = [], execIssues = [], overflows = []
@@ -174,6 +270,7 @@ try {
       }
       for (const r of rows) {
         const id = r.dataset.itemRow
+        const isNested = Number(r.dataset.itemDepth || 0) > 0
         const rb = r.getBoundingClientRect()
         for (const el of r.querySelectorAll("*")) {
           const eb = el.getBoundingClientRect()
@@ -182,8 +279,12 @@ try {
         const no = r.querySelector("[data-no]")
         if (no) {
           const nb = no.getBoundingClientRect()
-          noLefts.push(nb.left)
-          noRights.push(nb.right)
+          if (isNested) {
+            indentedNoLefts.push(nb.left)
+          } else {
+            noLefts.push(nb.left)
+            noRights.push(nb.right)
+          }
           if (!singleLine(no)) wrappedNo.push(id)
           if (no.scrollWidth > no.clientWidth + 1) clippedNo.push(id)
         }
@@ -191,7 +292,7 @@ try {
         const dot = r.querySelector("[data-row-indicator] > span")
         if (title) {
           const tb = title.getBoundingClientRect()
-          titleLefts.push(tb.left)
+          if (!isNested) titleLefts.push(tb.left)
           if (dot) {
             const db = dot.getBoundingClientRect()
             dotOffsets.push({ id, diff: Math.abs((db.top + db.bottom) / 2 - (tb.top + tb.bottom) / 2) })
@@ -259,6 +360,11 @@ try {
         noLeftSpread: spread(noLefts),
         noRightSpread: spread(noRights),
         titleLeftSpread: spread(titleLefts),
+        rootMinNoLeft: Math.min(...noLefts),
+        indentedNoLefts,
+        st240ToggleText: document.querySelector('[data-item-children-toggle="ST-240"]')?.textContent?.trim() ?? "",
+        st244ParentText: document.querySelector('[data-item-row="ST-244"] [data-item-parent-link="ST-304"]')?.textContent?.trim() ?? "",
+        st44ParentText: document.querySelector('[data-item-row="ST-44"] [data-item-parent-link="ST-1"]')?.textContent?.trim() ?? "",
         maxDotDiff: Math.max(0, ...dotOffsets.map((x) => x.diff)),
         maxSubLeftDiff: Math.max(0, ...subLeftDiffs.map((x) => x.diff)),
         colSpreads: Object.fromEntries(Object.keys(colLefts).map((k) => [k, { n: colLefts[k].length, left: spread(colLefts[k]), right: spread(colRights[k]) }])),
@@ -283,6 +389,7 @@ try {
     assert.deepEqual(g.execIssues, [], `${c.name}: exec slot left-aligned & contained`)
     assert.ok(g.noLeftSpread <= 1 && g.noRightSpread <= 1, `${c.name}: ItemNo aligned <=1px (${g.noLeftSpread}/${g.noRightSpread})`)
     assert.ok(g.titleLeftSpread <= 1, `${c.name}: title left aligned <=1px (${g.titleLeftSpread})`)
+    assert.ok(g.indentedNoLefts.length >= 2 && g.indentedNoLefts.every((x) => x > g.rootMinNoLeft + 8), `${c.name}: nested rows indented strictly right of root rows`)
     assert.ok(g.maxDotDiff <= 1.5, `${c.name}: status dot centered <=1.5px (${g.maxDotDiff})`)
     assert.ok(g.maxSubLeftDiff <= 1, `${c.name}: sub-lines aligned to title <=1px (${g.maxSubLeftDiff})`)
     for (const [col, s] of Object.entries(g.colSpreads)) {
@@ -293,7 +400,12 @@ try {
     assert.equal(g.priOk, true, `${c.name}: high priority badge in title area`)
     assert.equal(g.dueOk, true, `${c.name}: due date in open sub-line Meta`)
     if (c.tier === "full") assert.equal(g.projTitle, "long-project-workspace-name", `${c.name}: plain ProjectChip carries full name title`)
-    if (c.locale === "en") assert.match(g.st9999TimeText, /^Yesterday \d{2}:\d{2}$/, `${c.name}: English Yesterday time rendered cleanly`)
+    if (c.locale === "en") {
+      assert.match(g.st9999TimeText, /^Yesterday \d{2}:\d{2}$/, `${c.name}: English Yesterday time rendered cleanly`)
+      assert.equal(g.st240ToggleText, "1 subtask", `${c.name}: English parent child count uses singular`)
+      assert.equal(g.st244ParentText, "Part of ST-304", `${c.name}: English workflow parent attribution fallback`)
+      assert.equal(g.st44ParentText, "Forked from ST-1", `${c.name}: English manual fork attribution fallback`)
+    }
     await page.close()
   }
   assert.deepEqual(errors, [])
