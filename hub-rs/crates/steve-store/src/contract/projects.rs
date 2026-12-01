@@ -1,5 +1,253 @@
-use crate::{Read, Result};
-use sea_query::{Expr, ExprTrait, Order, Query};
+use std::collections::BTreeMap;
+
+use crate::{Read, Result, StoreError, W, now};
+use sea_query::{Expr, ExprTrait, JoinType, OnConflict, Order, Query};
+use steve_types::{
+    ConfigEvent, Millis, ProjectNodeAccessReason, ProjectNodeAccessStatus, ProjectNodeBinding,
+    ProjectNodeBindingMode, ProjectNodeBindingStatus,
+};
+
+const BINDING_COLUMNS: [&str; 16] = [
+    "project_id",
+    "workspace_id",
+    "node_id",
+    "status",
+    "mode",
+    "path",
+    "access_status",
+    "access_reason",
+    "access_detail",
+    "verified_at",
+    "next_check_at",
+    "proposed_by",
+    "proposed_reason",
+    "decision_id",
+    "created",
+    "updated",
+];
+
+fn binding_from_row(r: &super::Row<'_>) -> Result<ProjectNodeBinding> {
+    let status_raw: String = r.get(3)?;
+    let status = ProjectNodeBindingStatus::parse(&status_raw).ok_or_else(|| {
+        StoreError::Storage(format!("invalid project binding status: {status_raw}"))
+    })?;
+    let mode_raw: String = r.get(4)?;
+    let mode = ProjectNodeBindingMode::parse(&mode_raw)
+        .ok_or_else(|| StoreError::Storage(format!("invalid project binding mode: {mode_raw}")))?;
+    let access_raw: String = r.get(6)?;
+    let access_status = ProjectNodeAccessStatus::parse(&access_raw).ok_or_else(|| {
+        StoreError::Storage(format!(
+            "invalid project binding access_status: {access_raw}"
+        ))
+    })?;
+    let access_reason = r.get::<Option<String>>(7)?.map(|raw| {
+        ProjectNodeAccessReason::parse(&raw).unwrap_or(ProjectNodeAccessReason::Unknown)
+    });
+    Ok(ProjectNodeBinding {
+        project_id: r.get::<String>(0)?.into(),
+        workspace_id: r.get::<String>(1)?.into(),
+        node_id: r.get::<String>(2)?.into(),
+        status,
+        mode,
+        path: r.get(5)?,
+        access_status,
+        access_reason,
+        access_detail: r.get(8)?,
+        verified_at: r.get::<Option<i64>>(9)?.map(Millis),
+        next_check_at: r.get::<Option<i64>>(10)?.map(Millis),
+        proposed_by: r.get(11)?,
+        proposed_reason: r.get(12)?,
+        decision_id: r.get::<Option<String>>(13)?.map(Into::into),
+        created: Millis(r.get(14)?),
+        updated: Millis(r.get(15)?),
+    })
+}
+
+/// Parameters for creating or updating one `(project_id, node_id)` binding row.
+#[derive(Debug, Clone)]
+pub struct UpsertProjectNodeBinding<'a> {
+    pub project_id: &'a str,
+    pub workspace_id: &'a str,
+    pub node_id: &'a str,
+    pub status: ProjectNodeBindingStatus,
+    pub mode: ProjectNodeBindingMode,
+    pub path: Option<&'a str>,
+    pub access_status: ProjectNodeAccessStatus,
+    pub access_reason: Option<ProjectNodeAccessReason>,
+    pub access_detail: Option<&'a str>,
+    pub verified_at: Option<i64>,
+    pub next_check_at: Option<i64>,
+    pub proposed_by: Option<&'a str>,
+    pub proposed_reason: Option<&'a str>,
+    pub decision_id: Option<&'a str>,
+}
+
+/// All Node bindings for a workspace project, ordered with `"local"` first then by `node_id`.
+pub fn bindings(c: &mut impl Read, ws: &str, project_id: &str) -> Result<Vec<ProjectNodeBinding>> {
+    c.all(
+        Query::select()
+            .columns(BINDING_COLUMNS)
+            .from("project_node_bindings")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("project_id").eq(project_id))
+            .order_by_expr(Expr::col("node_id").eq("local"), Order::Desc)
+            .order_by("node_id", Order::Asc),
+        binding_from_row,
+    )
+}
+
+/// One `(project_id, node_id)` binding regardless of status.
+pub fn binding(
+    c: &mut impl Read,
+    project_id: &str,
+    node_id: &str,
+) -> Result<Option<ProjectNodeBinding>> {
+    c.one(
+        Query::select()
+            .columns(BINDING_COLUMNS)
+            .from("project_node_bindings")
+            .and_where(Expr::col("project_id").eq(project_id))
+            .and_where(Expr::col("node_id").eq(node_id)),
+        binding_from_row,
+    )
+}
+
+/// One `(project_id, node_id)` binding only when its status is `active`.
+pub fn active_binding(
+    c: &mut impl Read,
+    project_id: &str,
+    node_id: &str,
+) -> Result<Option<ProjectNodeBinding>> {
+    c.one(
+        Query::select()
+            .columns(BINDING_COLUMNS)
+            .from("project_node_bindings")
+            .and_where(Expr::col("project_id").eq(project_id))
+            .and_where(Expr::col("node_id").eq(node_id))
+            .and_where(Expr::col("status").eq(ProjectNodeBindingStatus::Active.as_str())),
+        binding_from_row,
+    )
+}
+
+/// Execution Node IDs with an `active` binding to `project_id` (the authoritative project-side
+/// set for `Bot Nodes ∩ Project Nodes` dispatch).
+pub fn active_binding_nodes(c: &mut impl Read, project_id: &str) -> Result<Vec<String>> {
+    c.all(
+        Query::select()
+            .column("node_id")
+            .from("project_node_bindings")
+            .and_where(Expr::col("project_id").eq(project_id))
+            .and_where(Expr::col("status").eq(ProjectNodeBindingStatus::Active.as_str()))
+            .order_by_expr(Expr::col("node_id").eq("local"), Order::Desc)
+            .order_by("node_id", Order::Asc),
+        |r| r.get(0),
+    )
+}
+
+/// Active non-archived projects in `ws` grouped by bound execution `node_id`.
+pub fn active_projects_by_node(
+    c: &mut impl Read,
+    ws: &str,
+) -> Result<BTreeMap<String, Vec<(String, String)>>> {
+    let rows: Vec<(String, String, String)> = c.all(
+        Query::select()
+            .columns([("b", "node_id"), ("p", "id"), ("p", "name")])
+            .from_as("project_node_bindings", "b")
+            .join_as(
+                JoinType::InnerJoin,
+                "projects",
+                "p",
+                Expr::col(("p", "id")).eq(Expr::col(("b", "project_id"))),
+            )
+            .and_where(Expr::col(("b", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("p", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("p", "archived")).eq(0_i64))
+            .and_where(Expr::col(("b", "status")).eq(ProjectNodeBindingStatus::Active.as_str()))
+            .order_by(("p", "name"), Order::Asc)
+            .order_by(("p", "id"), Order::Asc),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let mut grouped: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (node_id, project_id, name) in rows {
+        grouped.entry(node_id).or_default().push((project_id, name));
+    }
+    Ok(grouped)
+}
+
+/// Create or update one `(project_id, node_id)` binding and emit `ConfigEvent::Project`.
+pub fn upsert_binding(
+    w: &mut W<'_>,
+    input: &UpsertProjectNodeBinding<'_>,
+) -> Result<ProjectNodeBinding> {
+    let ts = now();
+    w.exec(
+        Query::insert()
+            .into_table("project_node_bindings")
+            .columns(BINDING_COLUMNS)
+            .values_panic([
+                input.project_id.into(),
+                input.workspace_id.into(),
+                input.node_id.into(),
+                input.status.as_str().into(),
+                input.mode.as_str().into(),
+                input.path.into(),
+                input.access_status.as_str().into(),
+                input.access_reason.map(|r| r.as_str()).into(),
+                input.access_detail.into(),
+                input.verified_at.into(),
+                input.next_check_at.into(),
+                input.proposed_by.into(),
+                input.proposed_reason.into(),
+                input.decision_id.into(),
+                ts.into(),
+                ts.into(),
+            ])
+            .on_conflict(
+                OnConflict::columns(["project_id", "node_id"])
+                    .update_columns([
+                        "status",
+                        "mode",
+                        "path",
+                        "access_status",
+                        "access_reason",
+                        "access_detail",
+                        "verified_at",
+                        "next_check_at",
+                        "proposed_by",
+                        "proposed_reason",
+                        "decision_id",
+                        "updated",
+                    ])
+                    .to_owned(),
+            ),
+    )?;
+    w.emit(ConfigEvent::Project {
+        ws: input.workspace_id.into(),
+        id: input.project_id.into(),
+    });
+    binding(w, input.project_id, input.node_id)?
+        .ok_or_else(|| StoreError::Storage("project_node_binding missing after upsert".into()))
+}
+
+/// Remove one `(project_id, node_id)` binding in `ws`. Returns `true` when a row was removed.
+pub fn remove_binding(w: &mut W<'_>, ws: &str, project_id: &str, node_id: &str) -> Result<bool> {
+    let deleted = w.exec(
+        Query::delete()
+            .from_table("project_node_bindings")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("project_id").eq(project_id))
+            .and_where(Expr::col("node_id").eq(node_id)),
+    )?;
+    if deleted > 0 {
+        w.emit(ConfigEvent::Project {
+            ws: ws.into(),
+            id: project_id.into(),
+        });
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
 
 /// The columns of a project this module reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,13 +257,21 @@ pub struct ProjectBrief {
     pub path: String,
     pub archived: bool,
     pub device_id: String,
+    pub remote_url: Option<String>,
 }
 
 /// A project in a workspace.
 pub fn project(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<ProjectBrief>> {
     c.one(
         Query::select()
-            .columns(["name", "kind", "path", "archived", "device_id"])
+            .columns([
+                "name",
+                "kind",
+                "path",
+                "archived",
+                "device_id",
+                "remote_url",
+            ])
             .from("projects")
             .and_where(Expr::col("id").eq(id))
             .and_where(Expr::col("workspace_id").eq(ws)),
@@ -26,6 +282,7 @@ pub fn project(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<ProjectBr
                 path: r.get(2)?,
                 archived: r.get::<i64>(3)? != 0,
                 device_id: r.get(4)?,
+                remote_url: r.get(5)?,
             })
         },
     )

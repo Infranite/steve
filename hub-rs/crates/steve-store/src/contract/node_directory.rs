@@ -373,6 +373,39 @@ pub fn name(r: &mut impl Read, node: &str) -> Result<Option<String>> {
     )
 }
 
+/// Resolve a Node reference (exact `node_id` or unique case-insensitive display name) among
+/// `"local"` and active Nodes authorized for `ws`. Returns `None` when unknown or ambiguous.
+pub fn resolve_workspace_node(r: &mut impl Read, ws: &str, raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed == "local" {
+        return Ok(Some("local".to_owned()));
+    }
+    let candidates = workspace_candidates(r, ws)?;
+    if let Some(exact) = candidates.iter().find(|n| n.id == trimmed) {
+        return Ok(Some(exact.id.clone()));
+    }
+    let local_name = name(r, "local")?;
+    let mut matched: Option<String> = None;
+    let mut match_count = 0usize;
+    if local_name
+        .as_deref()
+        .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
+    {
+        matched = Some("local".to_owned());
+        match_count += 1;
+    }
+    for cand in &candidates {
+        if cand.name.eq_ignore_ascii_case(trimmed) {
+            matched = Some(cand.id.clone());
+            match_count += 1;
+        }
+    }
+    Ok((match_count == 1).then_some(matched).flatten())
+}
+
 pub fn host(r: &mut impl Read, node: &str) -> Result<Option<String>> {
     Ok(r.one(
         Query::select()

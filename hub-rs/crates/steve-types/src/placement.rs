@@ -31,6 +31,7 @@ placement_reasons! {
     NoBindings => "no_bindings",
     Unauthorized => "unauthorized",
     Project => "project",
+    ProjectNodeUnbound => "project_node_unbound",
     Affinity => "affinity",
     Tag => "tag",
     Offline => "offline",
@@ -184,6 +185,9 @@ pub enum DispatchEvent {
         bot: BotId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
+        node: Option<NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
         why: Option<String>,
     },
     NoCandidates {
@@ -196,6 +200,9 @@ pub enum DispatchEvent {
     },
     InvalidChoice {
         bot: BotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        node: Option<NodeId>,
         reason: PlacementRejection,
     },
     Failed {

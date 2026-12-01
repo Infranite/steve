@@ -427,6 +427,8 @@ fn request(w: &World, run: &str, ws: &str, question: &str) -> ResearchRequest {
         archived: false,
         created: 0,
         updated: 0,
+        remote_url: None,
+        default_branch: None,
     };
     ResearchRequest {
         run: run.into(),

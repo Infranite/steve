@@ -175,15 +175,23 @@ pub fn plan(
             .get(pid)
             .map_err(|_| Unreadable)?
             .ok_or(NoItem)?;
-        if p.workspace_id != s.workspace_id || p.device_id != "hub" {
+        if p.workspace_id != s.workspace_id {
             return Err(NotHere);
         }
         if p.archived {
             return Err(Archived);
         }
+        let binding = store
+            .read(|r| steve_store::projects::active_binding(r, pid, "local"))
+            .map_err(|_| Unreadable)?
+            .ok_or(NotHere)?;
+        if binding.mode != steve_types::ProjectNodeBindingMode::Directory {
+            return Err(NotHere);
+        }
+        let local_path = binding.path.as_deref().ok_or(OutsideRoots)?;
         if p.kind == "git" && p.worktree {
             PrepareKind::Worktree {
-                repository: at(&p.path).ok_or(OutsideRoots)?,
+                repository: at(local_path).ok_or(OutsideRoots)?,
                 branch: format!("steve/{}", item.id.to_lowercase()),
                 base: None,
                 at: match worktrees {
@@ -196,7 +204,7 @@ pub fn plan(
             }
         } else {
             PrepareKind::Existing {
-                dir: at(&p.path).ok_or(OutsideRoots)?,
+                dir: at(local_path).ok_or(OutsideRoots)?,
             }
         }
     } else {
@@ -248,17 +256,20 @@ fn item_worktree(
     if cwd != worktrees.join(&item.id) {
         return None;
     }
-    let p = store.projects().get(item.project_id.as_deref()?).ok()??;
-    if p.workspace_id != workspace
-        || p.device_id != "hub"
-        || p.archived
-        || p.kind != "git"
-        || !p.worktree
-    {
+    let pid = item.project_id.as_deref()?;
+    let p = store.projects().get(pid).ok()??;
+    if p.workspace_id != workspace || p.archived || p.kind != "git" || !p.worktree {
         return None;
     }
+    let binding = store
+        .read(|r| steve_store::projects::active_binding(r, pid, "local"))
+        .ok()??;
+    if binding.mode != steve_types::ProjectNodeBindingMode::Directory {
+        return None;
+    }
+    let local_path = binding.path.as_deref()?;
     Some(PrepareKind::Worktree {
-        repository: at(&p.path)?,
+        repository: at(local_path)?,
         branch: branch.to_string(),
         base: None,
         at: Some(RootPath {
@@ -286,12 +297,17 @@ fn workspace_resource(
 }
 
 /// The strict router already checked ownership, tag, project and item affinity, and checks
-/// them once more in the bind transaction. Remote projects are never mapped to scratch.
+/// them once more in the bind transaction. Project items are never mapped to Scratch.
 pub(super) fn scoped_remote_plan(
     store: &Store,
     session: &str,
     perm: Option<&str>,
 ) -> Option<Binding> {
+    let s = store.sessions().get(session).ok()??;
+    let item = store.items().get(s.item_id.as_deref()?).ok()??;
+    if item.project_id.is_some() {
+        return None;
+    }
     let mut plan = binding_for(store, session, perm, &|_| true)?;
     plan.prepare = PrepareKind::Scratch;
     Some(plan)

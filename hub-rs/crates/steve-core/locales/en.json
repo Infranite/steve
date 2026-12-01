@@ -28,6 +28,7 @@
   "core.placement.no_bindings": "No bound execution Node is allowed by this Bot and Team.",
   "core.placement.unauthorized": "The Node is not authorized for this workspace.",
   "core.placement.project": "The Node cannot use this item’s project or workspace directory.",
+  "core.placement.project_node_unbound": "The project and this Bot share no active bound execution Node. Bind the project to an eligible Node first.",
   "core.placement.affinity": "The item already has sessions or files on a different Node; it cannot move automatically.",
   "core.placement.tag": "The Node does not carry this item’s required tag.",
   "core.placement.offline": "The eligible execution Node is offline or reconnecting.",

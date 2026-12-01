@@ -46,6 +46,7 @@ pub mod knowledge;
 pub mod orchestration;
 pub mod people;
 pub mod placement;
+pub mod projects;
 pub mod raw;
 pub mod settings;
 pub mod stats;
@@ -69,6 +70,11 @@ pub use orchestration::{
     StallBlockerKind, StallEvidence, StallReason, TURN_STALL,
 };
 pub use placement::*;
+pub use projects::{
+    ProjectNodeAccessReason, ProjectNodeAccessStatus, ProjectNodeBinding, ProjectNodeBindingMode,
+    ProjectNodeBindingStatus, ProjectNodeBindingsResponse, ProjectNodeCandidate,
+    UpsertProjectNodeBindingRequest,
+};
 pub use raw::RawJson;
 pub use stream::StreamControl;
 pub use view::{

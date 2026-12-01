@@ -102,6 +102,11 @@ pub(super) fn describe() {
         Count,
         "Eligible execution Node chosen during placement or binding. Labels: stage (placement, bind), mode (balanced, tagged, pinned), eligible_nodes (single, multi)."
     );
+    describe_counter!(
+        "steve_project_node_binding_total",
+        Count,
+        "Project <-> Node binding API mutations. Labels: op (bind, unbind), outcome (ok, error)."
+    );
     describe_histogram!(
         "steve_dispatch_job_duration_seconds",
         Seconds,

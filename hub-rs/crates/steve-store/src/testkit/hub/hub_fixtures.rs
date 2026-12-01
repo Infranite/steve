@@ -158,6 +158,7 @@ pub fn seed_projects_and_items(
 ) -> Result<()> {
     store.write(|tx| {
         tx.conn.execute("INSERT INTO projects(id,workspace_id,name,path,kind,device_id,created,updated) VALUES ('p1','default','p1',?1,'git','hub',1,1)", rusqlite::params![w])?;
+        tx.conn.execute("INSERT INTO project_node_bindings(project_id,workspace_id,node_id,status,mode,path,access_status,created,updated) VALUES ('p1','default','local','active','directory',?1,'unknown',1,1)", rusqlite::params![w])?;
         tx.conn.execute("INSERT INTO items(id, workspace_id, no, title, phase, cwd, branch, project_id, created, updated) VALUES (?1, 'default', 1, 't', 'active', ?2, ?3, 'p1', 1, 1)", rusqlite::params![row2_key1, row2_w, row2_key3])?;
         Ok(())
     })

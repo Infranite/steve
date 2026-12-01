@@ -297,6 +297,7 @@ impl StoreBackend {
             worktree: p.worktree,
             default_bot: p.default_bot.clone(),
             release,
+            ..Default::default()
         };
         obj(self.0.projects().create(ws, &np).map_err(err)?)
     }

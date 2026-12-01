@@ -38,6 +38,10 @@ pub fn views(store: &Store) -> Result<()> {
             "INSERT INTO projects(id,workspace_id,name,path,worktree,created,updated) VALUES
                ('pg','team','pg','/w/git-proj',1,1,1),('pd','team','pd','/w/dir-proj',0,1,1),
                ('po','other','po','/w/other-proj',1,1,1);
+             INSERT INTO project_node_bindings(project_id,workspace_id,node_id,status,mode,path,access_status,created,updated) VALUES
+               ('pg','team','local','active','directory','/w/git-proj','unknown',1,1),
+               ('pd','team','local','active','directory','/w/dir-proj','unknown',1,1),
+               ('po','other','local','active','directory','/w/other-proj','unknown',1,1);
              INSERT INTO items(id, workspace_id, requested_by, cwd, project_id, no, title, phase, created, updated) VALUES ('i1','team','u2','/h/worktrees/ST-1','pg',1,'i1','active',1,1),('i2','team',NULL,'/w/dir-proj','pd',2,'i2','active',1,1);
              INSERT INTO sessions(id,workspace_id,item_id,cwd,harness,status,created,updated) VALUES
                ('s1','team','i1','/h/worktrees/ST-1','fixture','ready',1,1),

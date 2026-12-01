@@ -155,7 +155,9 @@ pub fn knowledge_source(r: &mut impl Read, id: &str) -> Result<Option<KnowledgeS
 pub fn roots(r: &mut impl Read) -> Result<(Vec<String>, Vec<String>)> {
     let mut rw = Vec::new();
     r.db().query(
-        "SELECT path FROM projects WHERE archived=0 AND device_id='hub'
+        "SELECT b.path FROM project_node_bindings b JOIN projects p ON p.id=b.project_id
+          WHERE p.archived=0 AND b.node_id='local' AND b.status='active' AND b.mode='directory'
+            AND b.path IS NOT NULL AND b.path <> ''
          UNION SELECT s.cwd FROM sessions s LEFT JOIN items i ON i.id=s.item_id LEFT JOIN projects p ON p.id=i.project_id
           WHERE s.status<>'ended' AND s.readonly=0 AND s.source='Steve' AND s.device_id='hub' AND (p.id IS NULL OR p.archived=0)
          UNION SELECT i.cwd FROM items i LEFT JOIN projects p ON p.id=i.project_id

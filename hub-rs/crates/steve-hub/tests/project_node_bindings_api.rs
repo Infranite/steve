@@ -1,0 +1,492 @@
+//! Project <-> Node binding API contract and security boundary tests (#744-B7).
+//! Runs the full Axum Hub router in-process via `tower::ServiceExt::oneshot` with no sockets.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
+use axum::http::Request;
+use serde_json::{Value, json};
+use steve_hub::api::AppState;
+use steve_hub::bus::Bus;
+use steve_hub::config::Config;
+use steve_hub::wire::workspaces::Workspaces;
+use steve_store::StoreError;
+use tower::ServiceExt;
+
+#[path = "support/local_node.rs"]
+mod local_node;
+
+struct TestHub {
+    home: tempfile::TempDir,
+    _local_node: Option<local_node::AttachedLocalNode>,
+    app: axum::Router,
+    cookie: String,
+    owner_id: String,
+    workspaces: Arc<Workspaces>,
+    store: steve_store::Store,
+}
+
+impl TestHub {
+    async fn start() -> Self {
+        steve_modules::net::forbid_in_this_process();
+        let home = tempfile::tempdir().expect("tmp");
+        let h = home.path().to_path_buf();
+        let mut vars: HashMap<String, String> = HashMap::new();
+        for (k, v) in [
+            ("HOME", h.display().to_string()),
+            ("STEVE_HOME", h.join("steve").display().to_string()),
+            ("STEVE_PORT", "18705".into()),
+            ("STEVE_HOST", "127.0.0.1".into()),
+            ("STEVE_PUBLIC_URL", "http://127.0.0.1:18705".into()),
+            ("STEVE_DEV_LOGIN", "1".into()),
+            ("STEVE_REPO", "/nonexistent".into()),
+            ("STEVE_VAULT_KEYSTORE", "file".into()),
+            ("STEVE_FORBID_REAL_HOSTS", "1".into()),
+            ("STEVE_LOCAL_NODE_PORT", "0".into()),
+            ("CLAUDE_CODE_EXECUTABLE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CLAUDE", "/usr/bin/false".into()),
+            ("STEVE_ADAPTER_CODEX", "/usr/bin/false".into()),
+            ("STEVE_WEB_DIR", h.join("no-web").display().to_string()),
+        ] {
+            vars.insert(k.into(), v);
+        }
+        let vars = Arc::new(vars);
+        let get = {
+            let vars = vars.clone();
+            move |k: &str| vars.get(k).cloned()
+        };
+        let cfg = Arc::new(Config::from_vars(&get).expect("config"));
+        for d in [&cfg.data_dir, &cfg.worktrees, &cfg.scratch] {
+            std::fs::create_dir_all(d).expect("dirs");
+        }
+        let bus = Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+        let w = steve_hub::wire::wire_with(&cfg, &bus, Arc::new(get.clone())).expect("wire");
+        let local_node = local_node::attach(&w, &cfg, &vars).await;
+        let store = w.modules.as_ref().expect("modules").store.clone();
+        let workspaces = w.workspaces.clone();
+        let st = AppState::new(cfg.clone(), w.backend, w.domain, bus)
+            .with_nodes(w.nodes.clone())
+            .with_workspaces(Some(w.workspaces.clone()))
+            .with_modules(w.modules);
+        st.runtimes.set_harnesses(w.harnesses.clone());
+        steve_hub::app::boot(&st).await.expect("boot");
+        local_node::start_jobs(w.jobs, &st.jobs);
+        let app = steve_hub::app::app(st, w.auth, w.mcp, w.module_routes, w.root_routes);
+
+        let login = Request::builder()
+            .method("GET")
+            .uri("/auth/dev")
+            .header("host", "127.0.0.1:18705")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18705))))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(login).await.unwrap();
+        let status = resp.status();
+        let cookie = resp
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|c| c.starts_with("steve_session="))
+            .map(|c| c.split(';').next().unwrap_or_default().to_string())
+            .unwrap_or_else(|| panic!("dev login failed ({status})"));
+
+        let owner_id = store
+            .read::<_, StoreError>(|r| steve_store::UserRows(r).first_owner())
+            .expect("owner lookup")
+            .expect("owner user id");
+        Self {
+            home,
+            _local_node: local_node,
+            app,
+            cookie,
+            owner_id,
+            workspaces,
+            store,
+        }
+    }
+
+    async fn call_as(
+        &self,
+        cookie: &str,
+        ws: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut cookie_hdr = cookie.to_string();
+        if let Some(ws) = ws {
+            cookie_hdr.push_str(&format!("; steve_ws={ws}"));
+        }
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:18705")
+            .header("cookie", cookie_hdr)
+            .header("origin", "http://127.0.0.1:18705")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 18705))));
+        if let Some(ws) = ws {
+            req = req.header("x-steve-ws", ws);
+        }
+        let body = match body {
+            Some(v) => {
+                req = req.header("content-type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let resp = self
+            .app
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let val = serde_json::from_str(&text).unwrap_or(Value::String(text));
+        (status, val)
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        self.call_as(&self.cookie, None, method, path, body).await
+    }
+
+    fn seed_node(&self, node_id: &str, name: &str, owner: &str, paused: bool) {
+        self.store
+            .write::<_, StoreError>(|tx| {
+                let code = format!("pair-{node_id}");
+                steve_store::nodes::create_pairing_as(tx, &code, owner, 1, 9999, true)?;
+                steve_store::nodes::claim_pairing(
+                    tx,
+                    &code,
+                    &steve_store::nodes::NewNode {
+                        node_id,
+                        name,
+                        pubkey: &[3u8; 32],
+                        fingerprint: node_id,
+                    },
+                    2,
+                )?;
+                if paused {
+                    assert!(steve_store::nodes::set_state(
+                        tx, node_id, owner, "active", "paused"
+                    )?);
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_node_bindings_crud_and_local_root_sync() {
+    let hub = TestHub::start().await;
+    let proj_dir = hub.home.path().join("repo-alpha");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj_path = std::fs::canonicalize(&proj_dir)
+        .unwrap()
+        .display()
+        .to_string();
+
+    // 1) POST /api/projects creates the project and atomically seeds an active `local` binding.
+    let (s, created) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({
+                "name": "Alpha",
+                "description": "alpha repo",
+                "path": proj_path,
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "project create failed: {created}");
+    let pid = created["id"].as_str().expect("project id").to_owned();
+
+    let (s, listed) = hub
+        .call("GET", &format!("/api/projects/{pid}/nodes"), None)
+        .await;
+    assert_eq!(s, 200, "{listed}");
+    assert_eq!(listed["editable"], true);
+    assert_eq!(listed["unavailable_bindings"], 0);
+    assert_eq!(listed["bindings"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["bindings"][0]["node_id"], "local");
+    assert_eq!(listed["bindings"][0]["status"], "active");
+    assert_eq!(listed["bindings"][0]["mode"], "directory");
+
+    // 2) Bind a paired remote Node owned by caller.
+    hub.seed_node("nod_mbp", "HOME-MBP", &hub.owner_id, false);
+    let (s, bound) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{pid}/nodes/nod_mbp"),
+            Some(json!({
+                "mode": "directory",
+                "path": "/srv/work/alpha",
+            })),
+        )
+        .await;
+    assert_eq!(s, 200, "remote node bind failed: {bound}");
+    assert_eq!(bound["node_id"], "nod_mbp");
+    assert_eq!(bound["status"], "active");
+    assert_eq!(bound["mode"], "directory");
+    assert_eq!(bound["path"], "/srv/work/alpha");
+    assert_eq!(bound["access_status"], "unknown");
+
+    // 3) Reject remote_git when project has no remote_url, and reject traversal to "/" on local.
+    let (s, err) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{pid}/nodes/nod_mbp"),
+            Some(json!({ "mode": "remote_git" })),
+        )
+        .await;
+    assert_eq!(s, 409, "remote_git without remote_url must fail: {err}");
+
+    let (s, err) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{pid}/nodes/local"),
+            Some(json!({ "mode": "directory", "path": "/.." })),
+        )
+        .await;
+    assert_eq!(s, 400, "root path traversal must fail: {err}");
+
+    // 4) DELETE /api/projects/{id}/nodes/local unbinds local and removes it from local Node roots.
+    assert!(
+        hub.workspaces
+            .local_roots()
+            .unwrap()
+            .iter()
+            .any(|r| r.path == std::path::Path::new(&proj_path)),
+        "active local binding should expose project path in local roots"
+    );
+    let (s, deleted) = hub
+        .call("DELETE", &format!("/api/projects/{pid}/nodes/local"), None)
+        .await;
+    assert_eq!(s, 200, "local unbind failed: {deleted}");
+    assert!(
+        !hub.workspaces
+            .local_roots()
+            .unwrap()
+            .iter()
+            .any(|r| r.path == std::path::Path::new(&proj_path)),
+        "unbinding local must remove project path from local roots"
+    );
+
+    // 5) Pausing the remote Node hides it behind `unavailable_bindings` and refuses re-binding.
+    hub.store
+        .write::<_, StoreError>(|tx| {
+            assert!(steve_store::nodes::set_state(
+                tx,
+                "nod_mbp",
+                &hub.owner_id,
+                "active",
+                "paused"
+            )?);
+            Ok(())
+        })
+        .unwrap();
+    let (s, listed) = hub
+        .call("GET", &format!("/api/projects/{pid}/nodes"), None)
+        .await;
+    assert_eq!(s, 200, "{listed}");
+    assert!(listed["bindings"].as_array().unwrap().is_empty());
+    assert_eq!(listed["unavailable_bindings"], 1);
+
+    let (s, err) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{pid}/nodes/nod_mbp"),
+            Some(json!({ "mode": "directory", "path": "/srv/work/alpha" })),
+        )
+        .await;
+    assert_eq!(s, 409, "paused remote node must return 409: {err}");
+
+    // 6) Archived projects reject binding changes with 409.
+    let (s, archived) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{pid}"),
+            Some(json!({ "archived": true })),
+        )
+        .await;
+    assert_eq!(s, 200, "{archived}");
+    let (s, err) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{pid}/nodes/local"),
+            Some(json!({ "mode": "directory", "path": proj_path })),
+        )
+        .await;
+    assert_eq!(s, 409, "archived project must reject bind: {err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_endpoints_enforce_owner_and_anti_enumeration_boundaries() {
+    let hub = TestHub::start().await;
+    let proj_dir = hub.home.path().join("repo-sec");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj_path = std::fs::canonicalize(&proj_dir)
+        .unwrap()
+        .display()
+        .to_string();
+
+    // Instance owner creates a project in default workspace + two remote Nodes (active & paused).
+    let (s, created) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({ "name": "SecProj", "path": proj_path })),
+        )
+        .await;
+    assert_eq!(s, 200, "{created}");
+    let default_pid = created["id"].as_str().expect("project id").to_owned();
+
+    hub.seed_node("nod_owner_active", "OwnerActive", &hub.owner_id, false);
+    hub.seed_node("nod_owner_paused", "OwnerPaused", &hub.owner_id, true);
+
+    // Seed Bob: non-instance-owner member in `default`, and workspace owner of a separate workspace.
+    let bob_token = "tok_bob_project_bindings";
+    let bob_id = steve_store::testkit::hub::api::seed_member_session(
+        &hub.store,
+        "sub_bob_bindings",
+        "Bob",
+        &[steve_store::WS],
+        bob_token,
+    )
+    .unwrap();
+    let bob_cookie = format!("steve_session={bob_token}");
+
+    // 1) Non-owner member cannot POST /api/projects or mutate bindings in `default`.
+    let (s, err) = hub
+        .call_as(
+            &bob_cookie,
+            Some(steve_store::WS),
+            "POST",
+            "/api/projects",
+            Some(json!({ "name": "Sneaky", "path": proj_path })),
+        )
+        .await;
+    assert_eq!(s, 403, "non-owner POST /api/projects must be 403: {err}");
+
+    let (s, err) = hub
+        .call_as(
+            &bob_cookie,
+            Some(steve_store::WS),
+            "PUT",
+            &format!("/api/projects/{default_pid}/nodes/nod_owner_active"),
+            Some(json!({ "mode": "directory", "path": "/tmp/x" })),
+        )
+        .await;
+    assert_eq!(s, 403, "non-owner PUT binding must be 403: {err}");
+
+    let (s, err) = hub
+        .call_as(
+            &bob_cookie,
+            Some(steve_store::WS),
+            "DELETE",
+            &format!("/api/projects/{default_pid}/nodes/local"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 403, "non-owner DELETE binding must be 403: {err}");
+
+    let (s, listed) = hub
+        .call_as(
+            &bob_cookie,
+            Some(steve_store::WS),
+            "GET",
+            &format!("/api/projects/{default_pid}/nodes"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{listed}");
+    assert_eq!(listed["editable"], false);
+
+    // 2) Give Bob his own workspace where Bob is workspace owner (still NOT instance owner)
+    //    and a project inside it.
+    let ws_bob = hub
+        .store
+        .workspaces()
+        .create(
+            &steve_store::NewWorkspace {
+                name: "Bob WS".into(),
+                description: None,
+                item_prefix: None,
+            },
+            &bob_id,
+        )
+        .unwrap();
+    let bob_proj = hub
+        .store
+        .projects()
+        .create(
+            &ws_bob.id,
+            &steve_store::NewProject {
+                name: "BobProj".into(),
+                path: "/srv/work/bob-proj".into(),
+                kind: "git".into(),
+                device_id: "nod_bob".into(),
+                worktree: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Workspace owner without instance owner role still cannot bind Hub host filesystem (`local`).
+    let (s, err) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_bob.id),
+            "PUT",
+            &format!("/api/projects/{}/nodes/local", bob_proj.id),
+            Some(json!({ "mode": "directory", "path": proj_path })),
+        )
+        .await;
+    assert_eq!(
+        s, 403,
+        "non-instance-owner workspace owner must not bind local host paths: {err}"
+    );
+
+    // 3) Anti-enumeration (#744-B7): probing another user's active Node, paused Node, and a
+    //    nonexistent Node must return identical 404 responses.
+    let (s_active, b_active) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_bob.id),
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_owner_active", bob_proj.id),
+            Some(json!({ "mode": "directory", "path": "/tmp/a" })),
+        )
+        .await;
+    let (s_paused, b_paused) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_bob.id),
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_owner_paused", bob_proj.id),
+            Some(json!({ "mode": "directory", "path": "/tmp/b" })),
+        )
+        .await;
+    let (s_missing, b_missing) = hub
+        .call_as(
+            &bob_cookie,
+            Some(&ws_bob.id),
+            "PUT",
+            &format!("/api/projects/{}/nodes/nod_does_not_exist", bob_proj.id),
+            Some(json!({ "mode": "directory", "path": "/tmp/c" })),
+        )
+        .await;
+    assert_eq!(s_active, 404, "other user active node: {b_active}");
+    assert_eq!(s_paused, 404, "other user paused node: {b_paused}");
+    assert_eq!(s_missing, 404, "missing node: {b_missing}");
+    assert_eq!(b_active, b_missing, "active node must not leak existence");
+    assert_eq!(b_paused, b_missing, "paused node must not leak state");
+}

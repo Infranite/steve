@@ -27,6 +27,7 @@ pub(crate) fn text(reason: Reason) -> String {
         Reason::NoBindings => steve_i18n::t!("hub.dispatch.no_bindings"),
         Reason::Unauthorized => steve_i18n::t!("hub.dispatch.unauthorized"),
         Reason::Project => steve_i18n::t!("hub.dispatch.project"),
+        Reason::ProjectNodeUnbound => steve_i18n::t!("hub.dispatch.project_node_unbound"),
         Reason::Affinity => steve_i18n::t!("hub.dispatch.affinity"),
         Reason::Tag => steve_i18n::t!("hub.dispatch.tag"),
         Reason::Offline => steve_i18n::t!("hub.dispatch.offline"),
@@ -103,8 +104,42 @@ fn compatible(
     None
 }
 
+/// Enforce Project <-> Node binding rules for one execution Node.
+/// Only `status = 'active'` bindings are eligible; on `"local"`, directory mode requires a valid
+/// absolute path; remote checkout preparation lands in a follow-up PR and fails closed here so a
+/// project item never silently falls back to Scratch or `"local"`.
+fn project_binding_blocker(
+    c: &mut impl Read,
+    ws: &str,
+    project_id: &str,
+    archived: bool,
+    project_ws: &str,
+    node: &str,
+) -> steve_store::Result<Option<Reason>> {
+    if archived || project_ws != ws {
+        return Ok(Some(Reason::Project));
+    }
+    let Some(binding) = steve_store::projects::active_binding(c, project_id, node)? else {
+        return Ok(Some(Reason::ProjectNodeUnbound));
+    };
+    if node == "local" {
+        let valid_local = binding.mode == steve_types::ProjectNodeBindingMode::Directory
+            && binding
+                .path
+                .as_deref()
+                .is_some_and(|p| node_binding::root_id(std::path::Path::new(p)).is_some());
+        if !valid_local {
+            return Ok(Some(Reason::Project));
+        }
+    } else {
+        // Remote project checkout preparation lands in PR 4; fail closed instead of running in Scratch.
+        return Ok(Some(Reason::Project));
+    }
+    Ok(None)
+}
+
 /// Structural constraints shared by preflight and the binding transaction: authorization, the
-/// project's machine, the item's tag, and the Node the item's other sessions are bound to.
+/// project's active Node bindings, the item's tag, and the Node the item's other sessions are bound to.
 fn node_blocker(
     c: &mut impl Read,
     ws: &str,
@@ -112,13 +147,15 @@ fn node_blocker(
     session: Option<&str>,
     node: &str,
 ) -> steve_store::Result<Option<Reason>> {
-    if node != "local" {
-        if !node_binding::node_takes(c, node, ws)? {
-            return Ok(Some(Reason::Unauthorized));
-        }
-        let project = bot_admin::project_attached(c, item, ws)?;
-        if project {
+    if node != "local" && !node_binding::node_takes(c, node, ws)? {
+        return Ok(Some(Reason::Unauthorized));
+    }
+    if let Some(pid) = bot_admin::item_project_id(c, item, ws)? {
+        let Some(proj) = steve_store::projects::project(c, ws, &pid)? else {
             return Ok(Some(Reason::Project));
+        };
+        if let Some(reason) = project_binding_blocker(c, ws, &pid, proj.archived, ws, node)? {
+            return Ok(Some(reason));
         }
     }
     item_node_blocker(c, item, session, node)
@@ -375,14 +412,12 @@ impl RoutedRuntime {
         if node != "local" && !self.store.read(|r| node_binding::node_takes(r, node, ws))? {
             return Ok(Some(Reason::Unauthorized));
         }
-        if project.is_some_and(|p| {
-            p.archived
-                || p.workspace_id != ws
-                || p.device_id != super::workspaces::HUB_DEVICE
-                || node != "local"
-                || node_binding::root_id(std::path::Path::new(&p.path)).is_none()
-        }) {
-            return Ok(Some(Reason::Project));
+        if let Some(p) = project
+            && let Some(reason) = self.store.read(|r| {
+                project_binding_blocker(r, ws, &p.id, p.archived, &p.workspace_id, node)
+            })?
+        {
+            return Ok(Some(reason));
         }
         let reason = self.report(node, choice, Some(mode)).0;
         // The Hub supervises its own Node. While its coordinator catches up, a binding is
@@ -565,14 +600,15 @@ impl RoutedRuntime {
         let initial_node = routes.initial.as_ref().map(|p| p.node.as_str());
         let mut ranked = Vec::with_capacity(routes.nodes.len());
         for (priority, node) in &routes.nodes {
-            let tie_rank = if initial_node == Some(node.as_str()) {
+            let is_initial = initial_node == Some(node.as_str());
+            let tie_rank = if is_initial {
                 0
             } else {
                 (*priority as u32).saturating_add(1)
             };
             let load_key =
                 steve_core::runtime::node_load_key(self.node_load_snapshot(node)?, tie_rank);
-            ranked.push((*priority, node, load_key));
+            ranked.push((*priority, node, (!is_initial, load_key)));
         }
         ranked.sort_by_key(|(_, _, key)| *key);
         let item_tags = self
@@ -707,6 +743,20 @@ impl Routes {
                 fallback: None,
                 deferred_by: None,
             });
+        // If binding landed on a different Node than initial placement selected (e.g. unpinned
+        // failover when the initial Node went offline before bind), drop any `why` written for the
+        // initial Node so the recorded receipt never contradicts actual execution.
+        if override_explanation.is_none()
+            && self
+                .initial
+                .as_ref()
+                .is_some_and(|p| p.node.as_str() != node)
+        {
+            explanation.why = None;
+            if explanation.fallback.is_none() {
+                explanation.fallback = rejected.first().copied();
+            }
+        }
         for reason in rejected {
             let blocker = PlacementBlocker {
                 bot: Some(explanation.bot.clone()),

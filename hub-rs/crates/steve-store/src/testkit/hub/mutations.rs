@@ -181,5 +181,6 @@ mutation!(
 
 mutation!(update_sessions_status_ended_id_s1, "UPDATE sessions SET status='ended' WHERE id='s1';
         INSERT INTO projects(id,workspace_id,name,path,kind,worktree,created,updated) VALUES('p1','default','project','/project','git',1,1,1);
+        INSERT INTO project_node_bindings(project_id,workspace_id,node_id,status,mode,path,access_status,created,updated) VALUES('p1','default','local','active','directory','/project','unknown',1,1);
         UPDATE items SET project_id='p1',branch='steve/i1' WHERE id='i1';
         INSERT INTO sessions(id,workspace_id,item_id,no,harness,cwd,status,created,updated) VALUES('s2','default','i1',2,'claude-code','','starting',2,2);");

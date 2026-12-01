@@ -671,6 +671,210 @@ fn projects() {
 }
 
 #[test]
+fn project_node_bindings_and_workspace_node_resolution() {
+    let t = fresh();
+    let s = &t.store;
+    let p = s
+        .projects()
+        .create(
+            WS,
+            &NewProject {
+                name: "Core".into(),
+                path: "/repo/core".into(),
+                kind: "git".into(),
+                device_id: "hub".into(),
+                worktree: true,
+                remote_url: Some("https://github.com/org/core.git".into()),
+                default_branch: Some("main".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        p.remote_url.as_deref(),
+        Some("https://github.com/org/core.git")
+    );
+    assert_eq!(p.default_branch.as_deref(), Some("main"));
+
+    // Projects::create atomically creates an initial active binding on `local`.
+    let initial = s
+        .read::<_, steve_store::StoreError>(|r| steve_store::projects::bindings(r, WS, &p.id))
+        .unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].node_id.as_str(), "local");
+    assert_eq!(initial[0].path.as_deref(), Some("/repo/core"));
+    assert_eq!(
+        initial[0].status,
+        steve_types::ProjectNodeBindingStatus::Active
+    );
+
+    // Patching project path keeps the matching directory binding in sync.
+    s.projects()
+        .patch(
+            &p.id,
+            &ProjectPatch {
+                path: Some("/repo/core-v2".into()),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+    let after_patch = s
+        .read::<_, steve_store::StoreError>(|r| steve_store::projects::binding(r, &p.id, "local"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_patch.path.as_deref(), Some("/repo/core-v2"));
+
+    // Only `active` bindings count in `active_binding_nodes` and `active_projects_by_node`.
+    s.write::<_, steve_store::StoreError>(|w| {
+        steve_store::projects::upsert_binding(
+            w,
+            &steve_store::projects::UpsertProjectNodeBinding {
+                project_id: &p.id,
+                workspace_id: WS,
+                node_id: "mbp",
+                status: steve_types::ProjectNodeBindingStatus::Active,
+                mode: steve_types::ProjectNodeBindingMode::Directory,
+                path: Some("/srv/work/core"),
+                access_status: steve_types::ProjectNodeAccessStatus::Unknown,
+                access_reason: None,
+                access_detail: None,
+                verified_at: None,
+                next_check_at: None,
+                proposed_by: None,
+                proposed_reason: None,
+                decision_id: None,
+            },
+        )?;
+        steve_store::projects::upsert_binding(
+            w,
+            &steve_store::projects::UpsertProjectNodeBinding {
+                project_id: &p.id,
+                workspace_id: WS,
+                node_id: "broken",
+                status: steve_types::ProjectNodeBindingStatus::Invalid,
+                mode: steve_types::ProjectNodeBindingMode::RemoteGit,
+                path: None,
+                access_status: steve_types::ProjectNodeAccessStatus::Denied,
+                access_reason: Some(steve_types::ProjectNodeAccessReason::AuthFailed),
+                access_detail: Some("403"),
+                verified_at: Some(123),
+                next_check_at: None,
+                proposed_by: None,
+                proposed_reason: None,
+                decision_id: None,
+            },
+        )?;
+        steve_store::projects::upsert_binding(
+            w,
+            &steve_store::projects::UpsertProjectNodeBinding {
+                project_id: &p.id,
+                workspace_id: WS,
+                node_id: "pending",
+                status: steve_types::ProjectNodeBindingStatus::Proposed,
+                mode: steve_types::ProjectNodeBindingMode::RemoteGit,
+                path: None,
+                access_status: steve_types::ProjectNodeAccessStatus::Unknown,
+                access_reason: None,
+                access_detail: None,
+                verified_at: None,
+                next_check_at: None,
+                proposed_by: Some("steve"),
+                proposed_reason: Some("idle"),
+                decision_id: None,
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let (active_nodes, by_node) = s
+        .read::<_, steve_store::StoreError>(|r| {
+            Ok((
+                steve_store::projects::active_binding_nodes(r, &p.id)?,
+                steve_store::projects::active_projects_by_node(r, WS)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(active_nodes, vec!["local", "mbp"]);
+    assert_eq!(by_node.get("mbp").unwrap().len(), 1);
+    assert_eq!(by_node.get("mbp").unwrap()[0].0, p.id);
+    assert_eq!(by_node.get("mbp").unwrap()[0].1, "Core");
+    assert!(!by_node.contains_key("broken"));
+    assert!(!by_node.contains_key("pending"));
+
+    assert!(
+        s.write::<_, steve_store::StoreError>(|w| steve_store::projects::remove_binding(
+            w, WS, &p.id, "mbp"
+        ))
+        .unwrap()
+    );
+    assert!(
+        !s.write::<_, steve_store::StoreError>(|w| steve_store::projects::remove_binding(
+            w, WS, &p.id, "mbp"
+        ))
+        .unwrap()
+    );
+    assert_eq!(
+        s.read::<_, steve_store::StoreError>(|r| steve_store::projects::active_binding_nodes(
+            r, &p.id
+        ))
+        .unwrap(),
+        vec!["local"]
+    );
+
+    // Workspace Node name resolution handles exact IDs, unique case-insensitive display names,
+    // and rejects ambiguous or nonexistent names.
+    steve_store::testkit::hub::mutations::seed_users(s).unwrap();
+    s.write::<_, steve_store::StoreError>(|w| {
+        for (id, name) in [
+            ("nod_mbp", "HOME-MBP"),
+            ("nod_dup_1", "SharedName"),
+            ("nod_dup_2", "sharedname"),
+        ] {
+            let code = format!("pair-{id}");
+            steve_store::nodes::create_pairing_as(w, &code, "u", 1, 9999, true)?;
+            steve_store::nodes::claim_pairing(
+                w,
+                &code,
+                &steve_store::nodes::NewNode {
+                    node_id: id,
+                    name,
+                    pubkey: &[0u8; 32],
+                    fingerprint: id,
+                },
+                2,
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.read::<_, steve_store::StoreError>(|r| {
+        assert_eq!(
+            steve_store::node_directory::resolve_workspace_node(r, WS, "local")?.as_deref(),
+            Some("local")
+        );
+        assert_eq!(
+            steve_store::node_directory::resolve_workspace_node(r, WS, "nod_mbp")?.as_deref(),
+            Some("nod_mbp")
+        );
+        assert_eq!(
+            steve_store::node_directory::resolve_workspace_node(r, WS, "home-mbp")?.as_deref(),
+            Some("nod_mbp")
+        );
+        assert_eq!(
+            steve_store::node_directory::resolve_workspace_node(r, WS, "SharedName")?,
+            None
+        );
+        assert_eq!(
+            steve_store::node_directory::resolve_workspace_node(r, WS, "missing")?,
+            None
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn tags() {
     let t = fresh();
     let s = &t.store;
@@ -968,6 +1172,7 @@ fn git_projects_includes_hub_and_remote_devices_and_excludes_archived_or_dir() {
                 worktree: true,
                 default_bot: None,
                 release: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -984,6 +1189,7 @@ fn git_projects_includes_hub_and_remote_devices_and_excludes_archived_or_dir() {
                 worktree: true,
                 default_bot: None,
                 release: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1000,6 +1206,7 @@ fn git_projects_includes_hub_and_remote_devices_and_excludes_archived_or_dir() {
                 worktree: true,
                 default_bot: None,
                 release: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1025,6 +1232,7 @@ fn git_projects_includes_hub_and_remote_devices_and_excludes_archived_or_dir() {
                 worktree: false,
                 default_bot: None,
                 release: None,
+                ..Default::default()
             },
         )
         .unwrap();

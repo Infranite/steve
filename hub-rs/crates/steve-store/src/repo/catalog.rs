@@ -38,6 +38,10 @@ pub struct NewProject {
     pub worktree: bool,
     pub default_bot: Option<String>,
     pub release: Option<Release>,
+    #[serde(default)]
+    pub remote_url: Option<String>,
+    #[serde(default)]
+    pub default_branch: Option<String>,
 }
 
 /// Fields of a project that may change; nullable columns use `Some(None)` for "set to null".
@@ -69,6 +73,18 @@ pub struct ProjectPatch {
     pub release: Option<Option<Release>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "double",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub remote_url: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "double",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub default_branch: Option<Option<String>>,
 }
 
 pub struct Projects<'a>(&'a Store);
@@ -108,17 +124,38 @@ impl Projects<'_> {
         self.0.write_conn(|w| {
             let (id, t) = (uid("prj"), now());
             let release = p.release.as_ref().map(to_json).transpose()?;
-            w.c.run(
-                "INSERT INTO projects (id, workspace_id, name, description, device_id, path, kind, worktree, default_bot, release, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, ws, p.name, p.description, p.device_id, p.path, p.kind, p.worktree as i64, p.default_bot, release, t, t],
+            let remote_url = p
+                .remote_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let default_branch = p
+                .default_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let transaction = w.tx()?;
+            let tx = transaction.connection();
+            tx.run(
+                "INSERT INTO projects (id, workspace_id, name, description, device_id, path, kind, worktree, default_bot, release, remote_url, default_branch, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, ws, p.name, p.description, p.device_id, p.path, p.kind, p.worktree as i64, p.default_bot, release, remote_url, default_branch, t, t],
             )?;
+            if let Some(node_id) = crate::types::project_checkout_node(&p.device_id) {
+                let bind_path = (!p.path.is_empty()).then_some(p.path.as_str());
+                tx.run(
+                    "INSERT INTO project_node_bindings (project_id, workspace_id, node_id, status, mode, path, access_status, created, updated) VALUES (?, ?, ?, 'active', 'directory', ?, 'unknown', ?, ?)",
+                    params![id, ws, node_id, bind_path, t, t],
+                )?;
+            }
+            let created = must(one(&tx, PROJECT, [&id], Project::from_row)?)?;
+            transaction.commit()?;
             w.publish(steve_types::DomainEvent::from(
                 steve_types::ConfigEvent::Project {
                     ws: ws.into(),
-                    id: id.clone().into(),
+                    id: id.into(),
                 },
             ));
-            must(one(w.c, PROJECT, [&id], Project::from_row)?)
+            Ok(created)
         })
     }
 
@@ -141,12 +178,26 @@ impl Projects<'_> {
                 .val("worktree", p.worktree)
                 .null("default_bot", p.default_bot.clone())
                 .null("release", release)
-                .val("archived", p.archived);
+                .val("archived", p.archived)
+                .null("remote_url", p.remote_url.clone())
+                .null("default_branch", p.default_branch.clone());
+            let ts = now();
             if !s.is_empty() {
                 w.c.run(
                     &format!("UPDATE projects SET {}, updated = ? WHERE id = ?", s.sql()),
-                    rusqlite::params_from_iter(s.params([now().into(), id.to_string().into()])),
+                    rusqlite::params_from_iter(s.params([ts.into(), id.to_string().into()])),
                 )?;
+                if let Some(new_path) = p.path.as_deref()
+                    && let Some(node_id) = crate::types::project_checkout_node(
+                        p.device_id.as_deref().unwrap_or(&cur.device_id),
+                    )
+                {
+                    let bind_path = (!new_path.is_empty()).then_some(new_path);
+                    w.c.run(
+                        "UPDATE project_node_bindings SET path = ?, updated = ? WHERE project_id = ? AND node_id = ? AND mode = 'directory'",
+                        params![bind_path, ts, id, node_id],
+                    )?;
+                }
             }
             revision(w.c, &cur.workspace_id, "project", id, 0, p, author)?;
             w.publish(steve_types::DomainEvent::from(
