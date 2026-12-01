@@ -14,9 +14,10 @@ use axum::body::Body;
 use axum::http::{Request, header};
 use serde_json::{Value, json};
 use steve_flow::testkit::{CoreCall as FlowCall, FakeCore};
-use steve_flow::{FlowCx, FlowSetup, GraphEngine};
+use steve_flow::{EventSink as _, FlowCx, FlowSetup, GraphEngine};
 use steve_github::fake::{FakeGitHub, defaults};
 use steve_github::{GitHub, GitHubEnv, accept, flow, hooks, manifest, repos};
+use steve_modules::Clock as _;
 use steve_modules::accounts::connections::{self, Connections, ConnectionsConfig};
 use steve_modules::testkit::{ME, TestEnv, WS, call, caller};
 use steve_modules::vault::Vault;
@@ -1531,4 +1532,314 @@ async fn pr_analysis_pins_revisions_and_reports_the_failing_step() {
     );
     assert!(failed["runs"][0]["item_id"].is_null());
     assert_eq!(h.fake.comments(REPO, n), comments);
+}
+
+fn close_item(h: &H, item_id: &str) {
+    let now = h.env.clock.now();
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            steve_store::lifecycle_write_in(
+                tx,
+                item_id,
+                &steve_store::LifecycleWrite {
+                    phase: steve_types::ItemPhase::Closed,
+                    cycle: 1,
+                    delivery_revision: 1,
+                    outcome: Some("completed".into()),
+                    closed_at: Some(now),
+                    closed_reason: Some("accepted".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .expect("close item");
+}
+
+fn latest_check_failed_signals(h: &H) -> Vec<Value> {
+    let viewer = steve_store::base::Viewer::bare(WS, ME);
+    let listed = h
+        .env
+        .store()
+        .read::<_, steve_store::StoreError>(|r| {
+            steve_flow::signals::list(
+                r,
+                &viewer,
+                &steve_flow::signals::Filter {
+                    since: 0,
+                    source: Some("github".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .expect("list signals");
+    listed["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|s| s["type"] == "github.check_failed")
+        .cloned()
+        .collect()
+}
+
+async fn settle_check_failed_signals(h: &H, expected_count: usize) -> Vec<Value> {
+    for _ in 0..100 {
+        h.gh.settle().await;
+        h.flow.run_followups().await;
+        let rows = latest_check_failed_signals(h);
+        if rows.len() >= expected_count
+            && rows
+                .iter()
+                .all(|s| s["outcome"].as_str() != Some("pending"))
+        {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    latest_check_failed_signals(h)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_check_on_a_closed_item_with_open_pr_proposes_once_and_dedupes_same_head() {
+    let h = setup().await;
+    let id = item(&h, 1, Some(BRANCH));
+    let sha = git(h.work.path(), &["rev-parse", BRANCH]);
+    let n = h
+        .fake
+        .open_pr(REPO, BRANCH, &sha, "fix: return_to", "", defaults::USER)
+        .expect("pr");
+    // Sync PR first so it links to ST-1, then close ST-1 (reproducing an ended item whose PR is still open).
+    h.gh.poll_repo(&h.repo).await.expect("initial poll");
+    h.gh.settle().await;
+    close_item(&h, &id);
+
+    // First failure on current head -> proposes a follow-up item instead of failing automation.
+    h.fake.set_check(REPO, &sha, "ci-gate", Some("failure"));
+    h.gh.poll_repo(&h.repo).await.expect("poll fail 1");
+    let rows = settle_check_failed_signals(&h, 1).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["outcome"], "item", "{rows:?}");
+    assert_eq!(rows[0]["reason"], "item_closed_proposed", "{rows:?}");
+    let proposal_id = rows[0]["work_item_id"]
+        .as_str()
+        .expect("proposal item id")
+        .to_string();
+    assert_ne!(proposal_id, id);
+    assert!(
+        h.flow_core
+            .calls()
+            .iter()
+            .all(|c| !matches!(c, FlowCall::Supplement { item, .. } if item == &id)),
+        "closed item must never be supplemented directly"
+    );
+    let created = h.flow_core.created();
+    assert_eq!(created.len(), 1);
+    assert!(
+        created[0].propose,
+        "closed-item follow-up must be a proposal"
+    );
+    assert_eq!(created[0].project.as_deref(), Some(PROJECT));
+    assert!(created[0].title.contains(&id), "{}", created[0].title);
+    assert!(
+        created[0].title.contains(&format!("#{n}")),
+        "{}",
+        created[0].title
+    );
+    assert!(
+        created[0]
+            .goal
+            .contains(steve_modules::outbound::UNTRUSTED_OPEN),
+        "external GitHub fields must stay quoted as untrusted data"
+    );
+    let follows_linked = h
+        .env
+        .store()
+        .read::<_, steve_store::StoreError>(|r| {
+            steve_store::link_repo::subject_for_object(r, WS, "item", "follows", "item", &id)
+        })
+        .expect("follows link");
+    assert_eq!(follows_linked.as_deref(), Some(proposal_id.as_str()));
+
+    // Second check failure on the SAME head commit -> deduped and linked to the existing proposal.
+    let pr_id = q(&h, Inspect::GhPrsId, &[])
+        .as_str()
+        .expect("pr id")
+        .to_string();
+    let mut second_ev = steve_flow::RawEvent::new(
+        "github",
+        "github.check_failed",
+        format!("checks:{pr_id}:{sha}:failure:extra-job"),
+        h.env.clock.now() + 1_000,
+        format!("{REPO} · PR #{n} 检查失败：ci-gate、extra-job"),
+    );
+    second_ev.thread_key = Some(format!("pr:{pr_id}"));
+    second_ev.group_key = Some(format!("repo:{}", h.repo));
+    second_ev.scope_ext_id = Some(REPO.into());
+    second_ev.payload = json!({
+        "repo": REPO,
+        "number": n,
+        "title": "fix: return_to",
+        "url": format!("https://github.com/{REPO}/pull/{n}"),
+        "head_ref": BRANCH,
+        "head_sha": sha,
+        "item_id": id,
+        "failed": [{"name": "ci-gate", "job_id": 1, "url": ""}],
+        "ci_fail": "supplement",
+    });
+    let conn_id = q(&h, Inspect::ConnectionsId2, &[])
+        .as_str()
+        .expect("conn id")
+        .to_string();
+    h.flow
+        .ingest(WS, Some(&conn_id), second_ev)
+        .await
+        .expect("ingest second fail");
+    let rows = settle_check_failed_signals(&h, 2).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let second = rows
+        .iter()
+        .find(|r| r["reason"] == "item_closed_existing_proposal")
+        .expect("deduped signal");
+    assert_eq!(second["outcome"], "linked", "{second:?}");
+    assert_eq!(second["work_item_id"], proposal_id);
+    assert_eq!(
+        h.flow_core.created().len(),
+        1,
+        "duplicate check failure on same head must not open a second proposal"
+    );
+
+    // Push a NEW commit on the same PR -> new head failure opens a fresh proposal.
+    let w = h.work.path();
+    git(w, &["checkout", "-q", BRANCH]);
+    let new_sha = commit(w, "second.txt", "second\n");
+    h.fake.push_to_pr(REPO, n, &new_sha);
+    pr_event(&h, n, "synchronize").await;
+    h.fake.set_check(REPO, &new_sha, "ci-gate", Some("failure"));
+    h.gh.poll_repo(&h.repo).await.expect("poll new head fail");
+    let rows = settle_check_failed_signals(&h, 3).await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(
+        rows.iter().all(|r| r["outcome"] != "failed"),
+        "none of the closed-item check failures may end as failed: {rows:?}"
+    );
+    assert_eq!(h.flow_core.created().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_check_on_a_closed_item_whose_pr_merged_or_closed_is_ignored() {
+    let h = setup().await;
+    let id = item(&h, 1, Some(BRANCH));
+    let sha = git(h.work.path(), &["rev-parse", BRANCH]);
+    let n = h
+        .fake
+        .open_pr(REPO, BRANCH, &sha, "fix: return_to", "", defaults::USER)
+        .expect("pr");
+    h.gh.poll_repo(&h.repo).await.expect("sync pr");
+    h.gh.settle().await;
+    close_item(&h, &id);
+
+    let pr_id = q(&h, Inspect::GhPrsId, &[])
+        .as_str()
+        .expect("pr id")
+        .to_string();
+    let conn_id = q(&h, Inspect::ConnectionsId2, &[])
+        .as_str()
+        .expect("conn id")
+        .to_string();
+
+    // Mark the PR merged in store (e.g. merged right after CI event was queued).
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            let mut pr = steve_store::github::pr_get(tx, &pr_id)?.expect("pr row");
+            pr.state = "merged".into();
+            steve_store::github::upsert_pr(tx, &pr)
+        })
+        .expect("mark merged");
+
+    let make_ev = |ext_id: &str, head_sha: &str| {
+        let mut ev = steve_flow::RawEvent::new(
+            "github",
+            "github.check_failed",
+            ext_id,
+            h.env.clock.now(),
+            format!("{REPO} · PR #{n} 检查失败：ci-gate"),
+        );
+        ev.thread_key = Some(format!("pr:{pr_id}"));
+        ev.group_key = Some(format!("repo:{}", h.repo));
+        ev.scope_ext_id = Some(REPO.into());
+        ev.payload = json!({
+            "repo": REPO,
+            "number": n,
+            "title": "fix: return_to",
+            "url": format!("https://github.com/{REPO}/pull/{n}"),
+            "head_ref": BRANCH,
+            "head_sha": head_sha,
+            "item_id": id,
+            "failed": [{"name": "ci-gate", "job_id": 1, "url": ""}],
+            "ci_fail": "supplement",
+        });
+        ev
+    };
+
+    h.flow
+        .ingest(WS, Some(&conn_id), make_ev("stale:merged", &sha))
+        .await
+        .expect("ingest merged");
+    let rows = settle_check_failed_signals(&h, 1).await;
+    assert_eq!(rows[0]["outcome"], "ignored", "{rows:?}");
+    assert_eq!(rows[0]["reason"], "pr_merged", "{rows:?}");
+    assert!(
+        rows[0]["outcome_label"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("#{n}")),
+        "{rows:?}"
+    );
+    assert!(h.flow_core.created().is_empty());
+    assert!(h.flow_core.calls().is_empty());
+
+    // Now test closed (unmerged) PR -> ignored with `pr_closed`.
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            let mut pr = steve_store::github::pr_get(tx, &pr_id)?.expect("pr row");
+            pr.state = "closed".into();
+            steve_store::github::upsert_pr(tx, &pr)
+        })
+        .expect("mark closed");
+    h.flow
+        .ingest(WS, Some(&conn_id), make_ev("stale:closed", &sha))
+        .await
+        .expect("ingest closed");
+    let rows = settle_check_failed_signals(&h, 2).await;
+    let closed_row = rows
+        .iter()
+        .find(|r| r["reason"] == "pr_closed")
+        .expect("closed ignored row");
+    assert_eq!(closed_row["outcome"], "ignored", "{closed_row:?}");
+    assert!(h.flow_core.created().is_empty());
+
+    // Now test open PR whose head moved to a newer commit -> ignored with `head_superseded`.
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            let mut pr = steve_store::github::pr_get(tx, &pr_id)?.expect("pr row");
+            pr.state = "open".into();
+            pr.head_sha = "ffffffffffffffffffffffffffffffffffffffff".into();
+            steve_store::github::upsert_pr(tx, &pr)
+        })
+        .expect("advance head");
+    h.flow
+        .ingest(WS, Some(&conn_id), make_ev("stale:superseded", &sha))
+        .await
+        .expect("ingest superseded");
+    let rows = settle_check_failed_signals(&h, 3).await;
+    let sup_row = rows
+        .iter()
+        .find(|r| r["reason"] == "head_superseded")
+        .expect("superseded ignored row");
+    assert_eq!(sup_row["outcome"], "ignored", "{sup_row:?}");
+    assert!(h.flow_core.created().is_empty());
+    assert!(h.flow_core.calls().is_empty());
 }

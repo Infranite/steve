@@ -61,5 +61,14 @@
   "github.sync.fetch_jobs_failed": "Couldn't fetch workflow jobs: %{error}",
   "github.sync.fetch_pr_failed": "Couldn't fetch pull request status: %{error}",
   "github.sync.fetch_branch_head_failed": "Couldn't fetch branch head commit: %{error}",
-  "github.sync.head_verify_retry_exhausted": "Couldn't verify live head after %{limit} concurrent updates"
+  "github.sync.head_verify_retry_exhausted": "Couldn't verify live head after %{limit} concurrent updates",
+  "github.flow.pr_merged_ignored": "PR #%{number} is already merged; check failure ignored",
+  "github.flow.pr_closed_ignored": "PR #%{number} is already closed; check failure ignored",
+  "github.flow.pr_head_superseded": "PR #%{number} has newer commits; stale check failure ignored",
+  "github.flow.item_closed_ignored": "Item %{item} has already ended; not supplemented",
+  "github.flow.item_closed_proposed": "Item %{item} has ended; proposed fix %{proposal}",
+  "github.flow.item_closed_linked_proposal": "Item %{item} has ended; linked to existing fix proposal %{proposal}",
+  "github.flow.item_closed_proposal_handled": "Item %{item} has ended; this commit was already tracked in %{proposal}",
+  "github.flow.closed_pr_proposal_title": "PR #%{number} checks failed (%{item} ended)",
+  "github.flow.closed_item_proposal_title": "PR checks failed (%{item} ended)"
 }

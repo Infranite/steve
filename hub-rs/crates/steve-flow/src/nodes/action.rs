@@ -864,8 +864,26 @@ impl Action for ItemLink {
         } else {
             format!("{src}：{summary}\n\n{text}")
         };
-        if let Err(e) = cx.flow.core.supplement(&ws, &item, &body, "auto").await {
-            return NodeOutcome::Fail(format!("补充到 {item} 失败：{e}"));
+        match cx.flow.core.supplement(&ws, &item, &body, "auto").await {
+            Ok(()) => {}
+            Err(crate::SupplementError::ItemClosed(_)) => {
+                if cfg["fallback"] == "create" {
+                    return item_create_event(cx, cfg, input).await;
+                }
+                cx.effects.outcome = Some("ignored".into());
+                cx.effects.reason = Some("item_closed".into());
+                cx.effects.label =
+                    Some(steve_i18n::t!("flow.link.item_closed_ignored", item = item));
+                return NodeOutcome::next(json!({
+                    "found": true,
+                    "ignored": true,
+                    "reason": "item_closed",
+                    "item_id": item,
+                }));
+            }
+            Err(crate::SupplementError::Other(e)) => {
+                return NodeOutcome::Fail(format!("补充到 {item} 失败：{e}"));
+            }
         }
         if let Some(e) = ev["id"].as_str() {
             let r = cx.flow.store().write(|w| {
