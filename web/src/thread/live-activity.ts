@@ -10,12 +10,22 @@ import {
 import { isActiveSubtaskStatus, subtaskOf, toolParent } from "../data/transcript-model"
 import { t } from "../i18n"
 import { steveToolIcon } from "../tool-icons"
+import { summarizeShellCommand } from "./shell-summary"
 
 const base = (p: string) => String(p || "").split("/").filter(Boolean).pop() ?? ""
 const oneLine = (s: unknown) => String(s ?? "").replace(/\s+/g, " ").trim()
 
-export type StepView = { I: LucideIcon; verb: string; subj: string; mono: boolean; full?: string }
-export type DoingStep = { text: string; concrete: boolean; isCommand: boolean }
+export type StepView = {
+  I: LucideIcon
+  verb: string
+  subj: string
+  mono: boolean
+  /** Single-line / path-folded hover text. */
+  full?: string
+  /** Verbatim command preserving full paths and multiline/heredoc structure with in-place env redaction. */
+  raw?: string
+}
+export type DoingStep = { text: string; concrete: boolean; isCommand: boolean; full?: string }
 
 /** icon, verb and subject of one tool call, chosen by unified tool category rather than harness-specific tool names */
 export function stepView(e: any[]): StepView {
@@ -27,7 +37,15 @@ export function stepView(e: any[]): StepView {
   if (e[1] === "search") return { I: SearchIcon, verb: t("core:transcript.search"), subj: oneLine(e[11] ?? e[3]), mono: true, full: e[11] != null ? String(e[11]) : undefined }
   if (e[1] === "run") {
     const cmd = String(e[11] ?? [e[2], e[3]].filter(Boolean).join(" "))
-    return { I: TerminalIcon, verb: e[10] ? oneLine(e[10]) : t("core:transcript.run"), subj: oneLine(cmd), mono: true, full: cmd }
+    const { summary, sanitizedFull, redactedCommand } = summarizeShellCommand(cmd)
+    return {
+      I: TerminalIcon,
+      verb: e[10] ? oneLine(e[10]) : t("core:transcript.run"),
+      subj: summary || oneLine(cmd),
+      mono: true,
+      full: sanitizedFull || cmd,
+      raw: redactedCommand || cmd,
+    }
   }
   return {
     I: WrenchIcon,
@@ -42,7 +60,10 @@ export function doingStep(evs: any[]): DoingStep {
   const run = evs.findLast((e) => e[0] === "tool" && e[5] === 1 && !toolParent(e))
   if (run) {
     const v = stepView(run)
-    return { text: oneLine(v.subj ? `${v.verb} ${v.subj}` : v.verb), concrete: true, isCommand: run[1] === "run" }
+    const isCommand = run[1] === "run"
+    const text = oneLine(v.subj ? `${v.verb} ${v.subj}` : v.verb)
+    const full = isCommand && v.full ? oneLine(v.verb ? `${v.verb} ${v.full}` : v.full) : undefined
+    return { text, concrete: true, isCommand, ...(full && full !== text ? { full } : {}) }
   }
   const runSub = evs.findLast((e) => {
     const s = subtaskOf(e)
@@ -54,8 +75,12 @@ export function doingStep(evs: any[]): DoingStep {
     const child = evs.findLast((e) => e[0] === "tool" && e[5] === 1 && toolParent(e) === sub.id)
     if (child) {
       const cv = stepView(child)
+      const isCommand = child[1] === "run"
       const childLabel = oneLine(cv.subj ? `${cv.verb} ${cv.subj}` : cv.verb)
-      return { text: oneLine(`${origin} · ${childLabel}`), concrete: true, isCommand: child[1] === "run" }
+      const text = oneLine(`${origin} · ${childLabel}`)
+      const childFull = isCommand && cv.full ? oneLine(cv.verb ? `${cv.verb} ${cv.full}` : cv.full) : ""
+      const full = childFull ? oneLine(`${origin} · ${childFull}`) : undefined
+      return { text, concrete: true, isCommand, ...(full && full !== text ? { full } : {}) }
     }
     return { text: oneLine(sub.title ? `${origin} · ${sub.title}` : origin), concrete: true, isCommand: false }
   }

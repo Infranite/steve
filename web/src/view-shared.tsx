@@ -15,7 +15,7 @@ import { ActorAvatar } from "@/components/actor-avatar"
 import { isWorkflowChildItem, parentSubscriptionId } from "@/items-hierarchy"
 import { cn } from "cn"
 import { ChevronRightIcon, CornerDownRightIcon, GitBranchIcon, StarIcon } from "lucide-react"
-import { memo, type CSSProperties, type ReactNode } from "react"
+import { memo, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
 import { t as tr, useT } from "@/i18n"
 
 /* the due presets the web writes are stored as these Chinese values; only their labels are translated */
@@ -72,22 +72,50 @@ export function PlanBar({ i, warn, className }: { i: Item; warn?: boolean; class
   )
 }
 
-type ListStepSlice = { text: string; concrete: boolean }
-const listStepEqual = (a: ListStepSlice, b: ListStepSlice) => a.text === b.text && a.concrete === b.concrete
+/** Pixel epsilon to ignore subpixel rounding differences when detecting horizontal overflow on live step text. */
+const LIVE_STEP_OVERFLOW_EPSILON_PX = 1
 
-function RunningStepPill({ step }: { step?: string }) {
+type ListStepSlice = { text: string; concrete: boolean; full?: string }
+const listStepEqual = (a: ListStepSlice, b: ListStepSlice) => a.text === b.text && a.concrete === b.concrete && a.full === b.full
+
+function RunningStepPill({ step, full }: { step?: string; full?: string }) {
   const t = useT()
   const badge = t("views:item.listRunning")
+  const textRef = useRef<HTMLSpanElement>(null)
+  const [overflows, setOverflows] = useState(false)
+  useLayoutEffect(() => {
+    const el = textRef.current
+    if (!el || !step) {
+      setOverflows(false)
+      return
+    }
+    const measure = () => setOverflows(el.scrollWidth > el.clientWidth + LIVE_STEP_OVERFLOW_EPSILON_PX)
+    measure()
+    if (typeof ResizeObserver === "undefined") return
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [step])
+  const hoverText = full ?? step
   return (
     <span
       className="inline-flex min-w-0 items-center gap-1.5 overflow-hidden type-callout"
-      title={step ? `${badge} · ${step}` : badge}
+      title={hoverText ? `${badge} · ${hoverText}` : badge}
       data-item-now
       data-item-live-step
     >
       <StatusDot s="run" className="size-1.5" />
       <span className="shrink-0 whitespace-nowrap font-medium text-blue">{badge}</span>
-      {step ? <span className="min-w-0 truncate text-foreground/80">· {step}</span> : null}
+      {step ? (
+        <span
+          ref={textRef}
+          className="steve-fade-end min-w-0 text-foreground/80"
+          data-item-live-text
+          data-overflow={overflows ? "" : undefined}
+        >
+          · {step}
+        </span>
+      ) : null}
     </span>
   )
 }
@@ -100,7 +128,7 @@ function RunningSessionStep({ sid, sess, fallback }: { sid: string; sess: Sess; 
       const turn = data?.turns.at(-1)?.ev
       if (!turn) return { text: "", concrete: false }
       const step = doingStep(turn)
-      return { text: step.text, concrete: step.concrete }
+      return { text: step.text, concrete: step.concrete, full: step.full }
     },
     listStepEqual,
     true,
@@ -110,7 +138,8 @@ function RunningSessionStep({ sid, sess, fallback }: { sid: string; sess: Sess; 
     || fallback
     || (sess.starting ? t("core:transcript.startingShort") : "")
     || slice.text
-  return <RunningStepPill step={step} />
+  const full = !sess.room && slice.concrete ? slice.full : undefined
+  return <RunningStepPill step={step} full={full} />
 }
 
 /** one item in a list. Open items take two lines: the title with aligned metadata columns on the right (kind, project,

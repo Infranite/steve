@@ -41,6 +41,11 @@ runInNewContext(transpile("../src/data/transcript-model.ts"), {
   },
 })
 
+const ssExports = {}
+runInNewContext(transpile("../src/thread/shell-summary.ts"), {
+  exports: ssExports,
+})
+
 const laExports = {}
 runInNewContext(transpile("../src/thread/live-activity.ts"), {
   exports: laExports,
@@ -48,6 +53,7 @@ runInNewContext(transpile("../src/thread/live-activity.ts"), {
     if (id === "../data/transcript-model") return tmExports
     if (id === "../i18n") return i18nStub
     if (id === "../tool-icons") return { __esModule: true, steveToolIcon: () => "SteveIcon" }
+    if (id === "./shell-summary") return ssExports
     if (id === "lucide-react") {
       return {
         FileTextIcon: "FileTextIcon",
@@ -173,4 +179,56 @@ test("stepView, doingStep, and faultedTextOf preserve Hub-redacted text across d
 
   const faultOut = faultedTextOf([["sys", "auth failed with\n  token=[REDACTED]", "faulted"]])
   assert.equal(faultOut, "auth failed with token=[REDACTED]")
+})
+
+test("stepView and doingStep summarize shell commands, fold paths, and preserve sanitized full command", () => {
+  const brainCmd = 'BRAIN="/Users/user/.steve/data/node/state/default-1/usr_1/bot_1/brain" API_TOKEN="secret-123" python3 /Users/user/.steve/worktrees/ST-325/scripts/check.py'
+  const brainEv = toolTuple({
+    id: "c-brain",
+    origin: "harness",
+    name: "Bash",
+    category: "exec",
+    phase: "running",
+    action: { type: "exec", command: brainCmd },
+  })
+  const brainStep = doingStep([brainEv])
+  assert.equal(brainStep.text, "运行 python3 ~/.steve/worktrees/ST-325/scripts/check.py")
+  assert.equal(brainStep.isCommand, true)
+  assert.equal(brainStep.concrete, true)
+  assert.equal(
+    brainStep.full,
+    '运行 BRAIN="~/.steve/data/…/brain" API_TOKEN=[REDACTED] python3 ~/.steve/worktrees/ST-325/scripts/check.py',
+  )
+
+  const ulimitCmd = "ulimit -n 8192 && cargo +1.99.1 test --locked --manifest-path hub-rs/Cargo.toml -p steve-core -- --test-threads=8 && cargo +1.99.1 test --locked -p steve-hub"
+  const ulimitEv = toolTuple({
+    id: "c-ulimit",
+    origin: "harness",
+    name: "Bash",
+    category: "exec",
+    phase: "running",
+    action: { type: "exec", command: ulimitCmd },
+  })
+  const ulimitStep = doingStep([ulimitEv])
+  assert.equal(
+    ulimitStep.text,
+    "运行 cargo +1.99.1 test --locked --manifest-path hub-rs/Cargo.toml -p steve-core -- --test-threads=8",
+  )
+  assert.equal(ulimitStep.full, `运行 ${ulimitCmd}`)
+})
+
+test("stepView preserves verbatim multiline/heredoc raw command and full paths while redacting secrets consistently", () => {
+  const cmd = "cat <<'EOF' > /Users/user/.steve/data/node/state/runs/r42/output.log\nhello world\nEOF\npython3 script.py API_TOKEN=supersecret123"
+  const ev = toolTuple({
+    id: "c-heredoc",
+    origin: "harness",
+    name: "Bash",
+    category: "exec",
+    phase: "succeeded",
+    action: { type: "exec", command: cmd },
+  })
+  const sv = stepView(ev)
+  assert.equal(sv.subj, "cat <<'EOF' > ~/.steve/data/…/output.log")
+  assert.equal(sv.full, "cat <<'EOF' > ~/.steve/data/…/output.log\nhello world\nEOF\npython3 script.py API_TOKEN=[REDACTED]")
+  assert.equal(sv.raw, "cat <<'EOF' > /Users/user/.steve/data/node/state/runs/r42/output.log\nhello world\nEOF\npython3 script.py API_TOKEN=[REDACTED]")
 })
