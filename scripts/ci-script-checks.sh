@@ -1,6 +1,6 @@
 #!/bin/sh
 # The boundary and release-script checks CI and release workflows share across platforms:
-# in the `scripts` job on Linux, the first macOS Rust shard (.github/workflows/ci.yml),
+# in the `scripts` job on Linux, the `rust-build-macos` job (.github/workflows/ci.yml),
 # and the release build gate (.github/workflows/release.yml). One list, so platforms cannot drift.
 set -eu
 python3 scripts/check-public-boundary.py

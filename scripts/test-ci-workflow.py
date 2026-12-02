@@ -16,12 +16,22 @@ ALL_GATE_JOBS = (
     "web",
     "browser-extended",
     "rust-plan",
-    "rust-test",
-    "rust",
+    "rust-build-linux",
+    "rust-build-macos",
+    "rust-test-linux",
+    "rust-test-macos",
+    "rust-linux",
+    "rust-macos",
     "apple",
     "postgres-contract",
     "release-check",
 )
+
+PR_SKIPPED_MACOS_RUST = {
+    "rust-build-macos": "skipped",
+    "rust-test-macos": "skipped",
+    "rust-macos": "skipped",
+}
 
 
 def extract_job_block(text, job_name):
@@ -116,27 +126,27 @@ class CiWorkflowTests(unittest.TestCase):
             self.assertIn(f"scripts/build-apple-client.sh {target}", apple)
 
     def test_gate_allows_skipped_apple_only_on_non_apple_pr_or_release_notes_skip(self):
-        # Web-only PR: apple skipped, web & browser-extended pass -> gate passes.
+        # Web-only PR: apple and macOS Rust skipped, web & browser-extended pass -> gate passes.
         self.run_gate(
             "pull_request",
             make_results(
-                {"apple": "skipped"},
+                {**PR_SKIPPED_MACOS_RUST, "apple": "skipped"},
                 changes_outputs={"skip": "false", "apple": "false", "web": "true"},
             ),
         )
-        # Rust-only PR: both apple and browser-extended skipped -> gate passes.
+        # Rust-only PR: apple, macOS Rust, and browser-extended skipped -> gate passes.
         self.run_gate(
             "pull_request",
             make_results(
-                {"apple": "skipped", "browser-extended": "skipped"},
+                {**PR_SKIPPED_MACOS_RUST, "apple": "skipped", "browser-extended": "skipped"},
                 changes_outputs={"skip": "false", "apple": "false", "web": "false"},
             ),
         )
-        # Apple PR: apple runs and succeeds -> gate passes.
+        # Apple PR: apple runs and succeeds, macOS Rust skipped -> gate passes.
         self.run_gate(
             "pull_request",
             make_results(
-                {"browser-extended": "skipped"},
+                {**PR_SKIPPED_MACOS_RUST, "browser-extended": "skipped"},
                 changes_outputs={"skip": "false", "apple": "true", "web": "false"},
             ),
         )
@@ -145,8 +155,12 @@ class CiWorkflowTests(unittest.TestCase):
             "push",
             make_results(
                 {
-                    "rust-test": "skipped",
-                    "rust": "skipped",
+                    "rust-build-linux": "skipped",
+                    "rust-build-macos": "skipped",
+                    "rust-test-linux": "skipped",
+                    "rust-test-macos": "skipped",
+                    "rust-linux": "skipped",
+                    "rust-macos": "skipped",
                     "apple": "skipped",
                     "postgres-contract": "skipped",
                     "browser-extended": "skipped",
@@ -164,7 +178,7 @@ class CiWorkflowTests(unittest.TestCase):
                 "apple_pr_skipped",
                 "pull_request",
                 make_results(
-                    {"apple": "skipped"},
+                    {**PR_SKIPPED_MACOS_RUST, "apple": "skipped"},
                     changes_outputs={"skip": "false", "apple": "true", "web": "false"},
                 ),
             ),
@@ -172,7 +186,7 @@ class CiWorkflowTests(unittest.TestCase):
                 "apple_pr_cancelled",
                 "pull_request",
                 make_results(
-                    {"apple": "cancelled"},
+                    {**PR_SKIPPED_MACOS_RUST, "apple": "cancelled"},
                     changes_outputs={"skip": "false", "apple": "true", "web": "false"},
                 ),
             ),
@@ -180,7 +194,7 @@ class CiWorkflowTests(unittest.TestCase):
                 "non_apple_pr_web_failed",
                 "pull_request",
                 make_results(
-                    {"web": "failure", "apple": "skipped", "release-check": "skipped"},
+                    {**PR_SKIPPED_MACOS_RUST, "web": "failure", "apple": "skipped", "release-check": "skipped"},
                     changes_outputs={"skip": "false", "apple": "false", "web": "true"},
                 ),
             ),
@@ -188,7 +202,7 @@ class CiWorkflowTests(unittest.TestCase):
                 "non_apple_pr_apple_failed",
                 "pull_request",
                 make_results(
-                    {"apple": "failure"},
+                    {**PR_SKIPPED_MACOS_RUST, "apple": "failure"},
                     changes_outputs={"skip": "false", "apple": "false", "web": "false"},
                 ),
             ),
@@ -216,7 +230,7 @@ class CiWorkflowTests(unittest.TestCase):
             (
                 "changes_failed",
                 "pull_request",
-                make_results({"apple": "skipped"}, changes_result="failure"),
+                make_results({**PR_SKIPPED_MACOS_RUST, "apple": "skipped"}, changes_result="failure"),
             ),
         ]
         for name, event_name, results in failing_cases:

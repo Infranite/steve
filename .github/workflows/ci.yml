@@ -1,6 +1,8 @@
 name: CI
-# Each platform runs the Rust tests in parallel shards, one runner each (RUST_TEST_SHARDS below); a last
-# job per platform proves that together they ran every test exactly once and it passed on its first try.
+# Each platform builds the Rust tests once (`rust-build-*`, `cargo nextest archive`) and runs them in
+# parallel shards (`rust-test-*`, `--archive-file --partition`, shard counts in RUST_TEST_SHARDS below);
+# a verification job per platform (`rust-*`) proves that together they ran every test exactly once and
+# passed on the first try.
 # Every job has a time limit of two to several times its longest run, so one that hangs is stopped
 # there instead of holding a runner for GitHub's six hours. When GitHub cannot give a macOS job a runner
 # at all it cancels the job itself, with no step run; the `CI rerun` workflow (ci-rerun.yml) reruns such
@@ -10,8 +12,8 @@ name: CI
 # the unpacked Hub; the Apple job runs only when the PR touches `apple/`,
 # `scripts/build-apple-client.sh`, or this workflow); macOS runners are scarce and were the queue
 # every PR waited in. A push to main
-# and a merge queue run cover both platforms, with three macOS jobs: two Rust shards (the first also runs the
-# release and boundary scripts) and the Apple job. The web checks are the same TypeScript on both, so Linux runs them. Main pushes share one running and at most one pending run;
+# and a merge queue run cover both platforms: macOS runs `rust-build-macos` (which also runs the
+# release and boundary scripts), two archive-only Rust test shards (`max-parallel: 2`), and the Apple job. The web checks are the same TypeScript on both, so Linux runs them. Main pushes share one running and at most one pending run;
 # a newer push replaces the pending run without stopping the running one. Merge queue runs stay independent.
 # cut-release.py releases the newest main commit whose own push run passed, with its release notes on top,
 # so nothing reaches a release untested on macOS. Branch rules on main
@@ -28,8 +30,8 @@ permissions:
   contents: read
 env:
   # How many runners share each platform's Rust tests (`--partition hash:k/N`). Linux runners are
-  # plentiful; macOS ones are scarce (and run only on main), so it takes fewer of them.
-  RUST_TEST_SHARDS: '{"ubuntu-22.04": 4, "macos-15": 3}'
+  # plentiful; macOS ones are scarce (and run only on main), so it builds once and runs 2 shards.
+  RUST_TEST_SHARDS: '{"ubuntu-22.04": 4, "macos-15": 2}'
   # Tests start real Hubs and Nodes, which refuse to prepare workspaces below the disk floor
   # (default 10 GiB free). Hosted runners, macOS ones especially, can have less than that once the
   # build is done, so every session-opening test would wait out its deadline instead. Tests set
@@ -39,7 +41,7 @@ concurrency:
   group: ci-${{ github.event_name == 'push' && 'main' || github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  # The same checks run on macOS in the first macOS Rust shard, which saves a macOS runner.
+  # The same checks run on macOS in `rust-build-macos` before compiling, which saves a macOS runner.
   scripts:
     runs-on: ubuntu-22.04
     timeout-minutes: 10
@@ -151,74 +153,54 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/skip-rust-jobs.py
-  # The Rust tests of each platform run in parallel shards (`--partition hash:k/N`, N from RUST_TEST_SHARDS):
-  # every shard compiles the workspace's tests from its own checkout and runs its share, and `rust` proves
-  # from every shard's list and report that each test ran exactly once and passed on its first try.
-  # Nothing is handed between runners but lists and reports.
+  # Each platform builds the workspace tests once (`rust-build-*`) with `cargo nextest archive`,
+  # records the full test inventory (`full.json`), runs doctests on the compiled workspace, and
+  # uploads the `.tar.zst` archive. The `rust-test-*` shards download that archive, run their
+  # `--partition hash:k/N` share without compiling, and `rust-*` verifies via `nextest-partitions.py`
+  # that the archive shards covered the full build inventory exactly once and passed on the first try.
   rust-plan:
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     outputs:
-      shards: ${{ steps.plan.outputs.shards }}
+      linux_shards: ${{ steps.plan.outputs.linux_shards }}
+      macos_shards: ${{ steps.plan.outputs.macos_shards }}
     steps:
-      - name: The shard matrix of every platform this run tests
+      - name: The shard matrices derived from RUST_TEST_SHARDS
         id: plan
-        env:
-          RUNNERS: ${{ github.event_name == 'pull_request' && '["ubuntu-22.04"]' || '["ubuntu-22.04", "macos-15"]' }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           shards = json.loads(os.environ['RUST_TEST_SHARDS'])
-          print('shards=' + json.dumps([dict(runner=runner, shard=k, shards=shards[runner])
-                                        for runner in json.loads(os.environ['RUNNERS'])
-                                        for k in range(1, shards[runner] + 1)]))
+          for key, runner in (('linux_shards', 'ubuntu-22.04'), ('macos_shards', 'macos-15')):
+              n = shards[runner]
+              print(f'{key}=' + json.dumps([dict(shard=k, shards=n) for k in range(1, n + 1)]))
           PY
-  rust-test:
-    name: rust-test (${{ matrix.runner }}, ${{ matrix.shard }}/${{ matrix.shards }})
-    needs: [changes, rust-plan]
-    # Only `skip=true` from `changes` skips the Rust jobs: they run when it was skipped itself or did not finish.
-    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && needs.rust-plan.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.rust-plan.outputs.shards) }}
-    runs-on: ${{ matrix.runner }}
+  rust-build-linux:
+    name: rust-build (ubuntu-22.04)
+    needs: changes
+    # Only `skip=true` from `changes` skips the Rust jobs: they run when `changes` was skipped (`merge_group`).
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     # Linux builds without debug info: that halved compiling the workspace's tests (464 s with line
     # tables, 213 s without, on otherwise identical runners). Panic messages still carry file and line,
-    # and a backtrace, when RUST_BACKTRACE asks for one, still names functions (symbols stay). macOS keeps
-    # line tables: its linker leaves them in the object files anyway, and without them Cargo strips the
-    # debug info of the standard library from every test binary, which made the integration tests slower
-    # to build there (their units took 696 s of build time with line tables, 929 to 1248 s without).
+    # and a backtrace, when RUST_BACKTRACE asks for one, still names functions (symbols stay).
     env:
-      MACOSX_DEPLOYMENT_TARGET: '14.0'
       CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: ${{ startsWith(matrix.runner, 'ubuntu') && '0' || 'line-tables-only' }}
-      CARGO_PROFILE_TEST_DEBUG: ${{ startsWith(matrix.runner, 'ubuntu') && '0' || 'line-tables-only' }}
-      PARTITION: hash:${{ matrix.shard }}/${{ matrix.shards }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13'
-      # The `scripts` job's checks, on macOS, before compiling: they need nothing built and fail within a minute.
-      - name: Boundary and release scripts (macOS)
-        if: runner.os == 'macOS' && matrix.shard == 1
-        run: sh scripts/ci-script-checks.sh
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '24'
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: 1.99.1
           components: rustfmt
-      # Formatting needs no build, so one shard checks it before compiling and fails within seconds.
+      # Formatting needs no build, so check it before compiling and fail within seconds.
       - name: Rust formatting (cargo fmt --check)
-        if: runner.os == 'Linux' && matrix.shard == 1
         run: cargo fmt --manifest-path hub-rs/Cargo.toml --all --check
-      - name: Install Linux test prerequisites
-        if: runner.os == 'Linux'
-        run: sh scripts/install-ci-zsh.sh
       # The key names everything that decides how dependencies are built: platform, toolchain, lockfile,
       # every manifest (profiles, features) and this file (its env sets profile options). main saves a
       # cache only for a key that has none, and starts that one from nothing so it holds no leftovers.
@@ -230,8 +212,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             hub-rs/target/debug
-          key: rust-test-v1-${{ matrix.runner }}-${{ runner.arch }}-1.99.1-${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml', '.github/workflows/ci.yml') }}
-          restore-keys: ${{ github.event_name == 'pull_request' && format('rust-test-v1-{0}-{1}-1.99.1-', matrix.runner, runner.arch) || '' }}
+          key: rust-test-v1-ubuntu-22.04-${{ runner.arch }}-1.99.1-${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml', '.github/workflows/ci.yml') }}
+          restore-keys: ${{ github.event_name == 'pull_request' && format('rust-test-v1-ubuntu-22.04-{0}-1.99.1-', runner.arch) || '' }}
       - name: Always rebuild workspace packages from this checkout
         run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
       - name: Restore cached nextest archive
@@ -248,20 +230,191 @@ jobs:
         run: python3 scripts/install-nextest.py
       - name: Save cached nextest archive on main
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        if: ${{ !cancelled() && matrix.shard == 1 && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.install-nextest.outcome == 'success' && steps.nextest-cache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.install-nextest.outcome == 'success' && steps.nextest-cache.outputs.cache-hit != 'true' }}
         with:
           path: ~/.cache/steve-ci-tools/nextest
           key: ${{ steps.nextest-cache.outputs.cache-primary-key }}
-      # The full list is this build's whole inventory; the shard's list differs from it only in which
-      # tests the partition selects.
-      - name: Compile all Rust tests and record the inventory
+      - name: Compile, archive Rust tests, and record the full inventory
         id: rust-build
         run: |
+          mkdir -p ci-build-artifacts
+          cargo nextest archive --locked --manifest-path hub-rs/Cargo.toml --workspace --profile ci --timings --archive-file rust-test-archive.tar.zst
+          cargo nextest list --locked --manifest-path hub-rs/Cargo.toml --workspace --profile ci --message-format json > ci-build-artifacts/full.json
+          cp hub-rs/target/cargo-timings/cargo-timing.html ci-build-artifacts/
+      # Doctests need the compiled `.rlib`s, so run them once here right after compiling.
+      - name: Rust doctests (reuse the compiled workspace)
+        run: cargo test --locked --manifest-path hub-rs/Cargo.toml --workspace --doc
+      - name: Upload compiled Rust test archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rust-archive-ubuntu-22.04
+          path: rust-test-archive.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload full test inventory and build timings
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rust-build-ubuntu-22.04
+          path: ci-build-artifacts/
+          retention-days: 7
+          if-no-files-found: error
+      # Only third-party dependencies enter the trusted cache. Workspace artifacts always come
+      # from this checkout, even when cache fingerprints or file timestamps would allow reuse.
+      - name: Keep only dependency artifacts in the cache
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rust-build.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true' }}
+        run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rust-build.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true' }}
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            hub-rs/target/debug
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+  rust-build-macos:
+    name: rust-build (macos-15)
+    needs: changes
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (needs.changes.result == 'skipped' || (needs.changes.result == 'success' && needs.changes.outputs.skip != 'true')) }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    # macOS keeps line tables: its linker leaves them in the object files anyway, and without them
+    # Cargo strips the debug info of the standard library from every test binary, which made the
+    # integration tests slower to build there.
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
+      CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      # The `scripts` job's checks, on macOS, before compiling: they need nothing built and fail within a minute.
+      - name: Boundary and release scripts (macOS)
+        run: sh scripts/ci-script-checks.sh
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: rust-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            hub-rs/target/debug
+          key: rust-test-v1-macos-15-${{ runner.arch }}-1.99.1-${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml', '.github/workflows/ci.yml') }}
+      - name: Always rebuild workspace packages from this checkout
+        run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
+      - name: Restore cached nextest archive
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: nextest-cache
+        with:
+          path: ~/.cache/steve-ci-tools/nextest
+          key: ci-tool-nextest-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-nextest.py', 'scripts/github_asset.py') }}
+      - name: Install checksum-pinned nextest from the official release
+        id: install-nextest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          STEVE_CI_TOOL_CACHE: ~/.cache/steve-ci-tools/nextest
+        run: python3 scripts/install-nextest.py
+      - name: Save cached nextest archive on main
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.install-nextest.outcome == 'success' && steps.nextest-cache.outputs.cache-hit != 'true' }}
+        with:
+          path: ~/.cache/steve-ci-tools/nextest
+          key: ${{ steps.nextest-cache.outputs.cache-primary-key }}
+      - name: Compile, archive Rust tests, and record the full inventory
+        id: rust-build
+        run: |
+          mkdir -p ci-build-artifacts
+          cargo nextest archive --locked --manifest-path hub-rs/Cargo.toml --workspace --profile ci --timings --archive-file rust-test-archive.tar.zst
+          cargo nextest list --locked --manifest-path hub-rs/Cargo.toml --workspace --profile ci --message-format json > ci-build-artifacts/full.json
+          cp hub-rs/target/cargo-timings/cargo-timing.html ci-build-artifacts/
+      - name: Rust doctests (reuse the compiled workspace)
+        run: cargo test --locked --manifest-path hub-rs/Cargo.toml --workspace --doc
+      - name: Upload compiled Rust test archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rust-archive-macos-15
+          path: rust-test-archive.tar.zst
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error
+      - name: Upload full test inventory and build timings
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rust-build-macos-15
+          path: ci-build-artifacts/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Keep only dependency artifacts in the cache
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rust-build.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true' }}
+        run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rust-build.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true' }}
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            hub-rs/target/debug
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+  rust-test-linux:
+    name: rust-test (ubuntu-22.04, ${{ matrix.shard }}/${{ matrix.shards }})
+    needs: [changes, rust-plan, rust-build-linux]
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && needs.rust-plan.result == 'success' && needs.rust-build-linux.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.rust-plan.outputs.linux_shards) }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      PARTITION: hash:${{ matrix.shard }}/${{ matrix.shards }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - name: Install Linux test prerequisites
+        run: sh scripts/install-ci-zsh.sh
+      - name: Restore cached nextest archive
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: nextest-cache
+        with:
+          path: ~/.cache/steve-ci-tools/nextest
+          key: ci-tool-nextest-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-nextest.py', 'scripts/github_asset.py') }}
+      - name: Install checksum-pinned nextest from the official release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          STEVE_CI_TOOL_CACHE: ~/.cache/steve-ci-tools/nextest
+        run: python3 scripts/install-nextest.py
+      - name: Download compiled Rust test archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: rust-archive-ubuntu-22.04
+      # Extract once into `hub-rs/` so `hub-rs/target/debug/*` matches compile-time `CARGO_BIN_EXE_*`
+      # paths and `junit.xml` lands at `hub-rs/target/nextest/ci/junit.xml`; remove the multi-GB
+      # `.tar.zst` immediately and reuse the extracted metadata for `cargo nextest run`.
+      - name: Extract archive and record shard test list
+        id: rust-list
+        run: |
           mkdir -p ci-artifacts
-          cargo nextest run --locked --manifest-path hub-rs/Cargo.toml --workspace --profile ci --no-run --timings
-          cargo nextest list --locked --manifest-path hub-rs/Cargo.toml --workspace --profile ci --message-format json > ci-artifacts/full.json
-          cargo nextest list --locked --manifest-path hub-rs/Cargo.toml --workspace --profile ci --partition "$PARTITION" --message-format json > ci-artifacts/list.json
-          cp hub-rs/target/cargo-timings/cargo-timing.html ci-artifacts/
+          cargo nextest list \
+            --archive-file rust-test-archive.tar.zst \
+            --extract-to hub-rs --extract-overwrite \
+            --workspace-remap hub-rs \
+            --config-file hub-rs/.config/nextest.toml \
+            --profile ci --partition "$PARTITION" \
+            --message-format json > ci-artifacts/list.json
+          rm -f rust-test-archive.tar.zst
       - name: Restore cached restic archives
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: restic-cache
@@ -287,78 +440,204 @@ jobs:
         id: rust-tests
         env:
           STEVE_BACKUP_ENGINE: ${{ github.workspace }}/hub-rs/target/debug/restic
-          STEVE_TEST_REQUIRE_SANDBOX: ${{ runner.os == 'macOS' && '1' || '0' }}
-        run: cargo nextest run --locked --manifest-path hub-rs/Cargo.toml --workspace --profile ci --retries 0 --no-fail-fast --partition "$PARTITION"
+          STEVE_TEST_REQUIRE_SANDBOX: '0'
+        run: |
+          # `cargo nextest archive` packs binaries under `target/debug/` without the empty
+          # `target/tmp/` directory Cargo creates for compile-time `env!("CARGO_TARGET_TMPDIR")`.
+          mkdir -p hub-rs/target/tmp
+          cargo nextest run \
+            --binaries-metadata hub-rs/target/nextest/binaries-metadata.json \
+            --cargo-metadata hub-rs/target/nextest/cargo-metadata.json \
+            --target-dir-remap hub-rs/target \
+            --workspace-remap hub-rs \
+            --config-file hub-rs/.config/nextest.toml \
+            --profile ci --retries 0 --no-fail-fast \
+            --partition "$PARTITION"
       - name: Rust test report (first-attempt failures remain failures)
         if: ${{ !cancelled() && steps.rust-tests.outcome != 'skipped' }}
         run: |
           python3 scripts/nextest-summary.py hub-rs/target/nextest/ci/junit.xml
           cp hub-rs/target/nextest/ci/junit.xml ci-artifacts/
-      # The doctests are not partitioned: the first shard of each platform runs all of them.
-      - name: Rust doctests (reuse the compiled workspace)
-        if: ${{ !cancelled() && steps.rust-build.outcome == 'success' && matrix.shard == 1 }}
-        run: cargo test --locked --manifest-path hub-rs/Cargo.toml --workspace --doc
       # Run confinement and workflow-step suites under real Linux bubblewrap after the sharded
       # junit.xml is captured in ci-artifacts/. Enabling bubblewrap globally for all Linux shards
       # awaits separate fixes in unrelated remote-node/exec/usage tests.
-      - name: Linux bubblewrap sandbox tests (reuse the compiled workspace)
-        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.shard == 1 && steps.rust-build.outcome == 'success' }}
+      - name: Linux bubblewrap sandbox tests (reuse extracted binaries)
+        if: ${{ !cancelled() && matrix.shard == 1 && steps.rust-tests.outcome != 'skipped' }}
         env:
+          STEVE_BACKUP_ENGINE: ${{ github.workspace }}/hub-rs/target/debug/restic
           STEVE_TEST_REQUIRE_SANDBOX: '1'
         run: |
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 bubblewrap
           bwrap --version
           bwrap --unshare-net --unshare-ipc --unshare-pid --unshare-uts --die-with-parent --ro-bind / / --dev /dev --proc /proc -- /usr/bin/true
-          cargo nextest run --locked --manifest-path hub-rs/Cargo.toml --no-fail-fast --retries 0 --failure-output immediate-final -p steve-confine
-          cargo nextest run --locked --manifest-path hub-rs/Cargo.toml --no-fail-fast --retries 0 --failure-output immediate-final -p steve-node-cli --test policy_sandbox
-          cargo nextest run --locked --manifest-path hub-rs/Cargo.toml --no-fail-fast --retries 0 --failure-output immediate-final -p steve-hub --test workflow_step --test workflow_run_e2e
+          cargo nextest run \
+            --binaries-metadata hub-rs/target/nextest/binaries-metadata.json \
+            --cargo-metadata hub-rs/target/nextest/cargo-metadata.json \
+            --target-dir-remap hub-rs/target \
+            --workspace-remap hub-rs \
+            --config-file hub-rs/.config/nextest.toml \
+            --no-fail-fast --retries 0 --failure-output immediate-final \
+            -E 'package(steve-confine) | (package(steve-node-cli) & kind(test) & binary(policy_sandbox)) | (package(steve-hub) & kind(test) & (binary(workflow_step) | binary(workflow_run_e2e)))'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() && steps.rust-tests.outcome != 'skipped' }}
         with:
-          name: rust-shard-${{ matrix.runner }}-${{ matrix.shard }}
+          name: rust-shard-ubuntu-22.04-${{ matrix.shard }}
           path: ci-artifacts/
           retention-days: 7
           if-no-files-found: error
-      # Only third-party dependencies enter the trusted cache. Workspace artifacts always come
-      # from this checkout, even when cache fingerprints or file timestamps would allow reuse.
-      # A failing test does not keep a built dependency set from being cached. Every shard builds
-      # the same dependencies; the first one saves them.
-      - name: Keep only dependency artifacts in the cache
-        if: ${{ !cancelled() && matrix.shard == 1 && github.event_name == 'push' && steps.rust-build.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true' }}
-        run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        if: ${{ !cancelled() && matrix.shard == 1 && github.event_name == 'push' && steps.rust-build.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true' }}
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            hub-rs/target/debug
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
-  # Proves for each platform that its shards together ran the entire test inventory, each test exactly
-  # once and passing on its first try: every shard's build must list the same binaries and tests as the
-  # first shard's. It reads only lists and reports, so it runs on Linux for both platforms.
-  rust:
-    needs: [changes, rust-test]
-    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
+  rust-test-macos:
+    name: rust-test (macos-15, ${{ matrix.shard }}/${{ matrix.shards }})
+    needs: [changes, rust-plan, rust-build-macos]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.outputs.skip != 'true' && needs.rust-plan.result == 'success' && needs.rust-build-macos.result == 'success' }}
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
-        runner: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-22.04"]' || '["ubuntu-22.04", "macos-15"]') }}
+        include: ${{ fromJSON(needs.rust-plan.outputs.macos_shards) }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      PARTITION: hash:${{ matrix.shard }}/${{ matrix.shards }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      - name: Restore cached nextest archive
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: nextest-cache
+        with:
+          path: ~/.cache/steve-ci-tools/nextest
+          key: ci-tool-nextest-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-nextest.py', 'scripts/github_asset.py') }}
+      - name: Install checksum-pinned nextest from the official release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          STEVE_CI_TOOL_CACHE: ~/.cache/steve-ci-tools/nextest
+        run: python3 scripts/install-nextest.py
+      - name: Download compiled Rust test archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: rust-archive-macos-15
+      - name: Extract archive and record shard test list
+        id: rust-list
+        run: |
+          mkdir -p ci-artifacts
+          cargo nextest list \
+            --archive-file rust-test-archive.tar.zst \
+            --extract-to hub-rs --extract-overwrite \
+            --workspace-remap hub-rs \
+            --config-file hub-rs/.config/nextest.toml \
+            --profile ci --partition "$PARTITION" \
+            --message-format json > ci-artifacts/list.json
+          rm -f rust-test-archive.tar.zst
+      - name: Restore cached restic archives
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: restic-cache
+        with:
+          path: ~/.cache/steve-ci-tools/restic
+          key: ci-tool-restic-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/package-release.py', 'scripts/github_asset.py') }}
+      - name: Stage the bundled backup engine for end-to-end tests
+        id: stage-restic
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          STEVE_CI_TOOL_CACHE: ~/.cache/steve-ci-tools/restic
+        run: |
+          target=$(rustc -vV | sed -n 's/^host: //p')
+          python3 scripts/package-release.py restic --target "$target" --out hub-rs/target/debug
+      - name: Save cached restic archives on main
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: ${{ !cancelled() && matrix.shard == 1 && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.stage-restic.outcome == 'success' && steps.restic-cache.outputs.cache-hit != 'true' }}
+        with:
+          path: ~/.cache/steve-ci-tools/restic
+          key: ${{ steps.restic-cache.outputs.cache-primary-key }}
+      - name: Rust tests
+        id: rust-tests
+        env:
+          STEVE_BACKUP_ENGINE: ${{ github.workspace }}/hub-rs/target/debug/restic
+          STEVE_TEST_REQUIRE_SANDBOX: '1'
+        run: |
+          # `cargo nextest archive` packs binaries under `target/debug/` without the empty
+          # `target/tmp/` directory Cargo creates for compile-time `env!("CARGO_TARGET_TMPDIR")`.
+          mkdir -p hub-rs/target/tmp
+          cargo nextest run \
+            --binaries-metadata hub-rs/target/nextest/binaries-metadata.json \
+            --cargo-metadata hub-rs/target/nextest/cargo-metadata.json \
+            --target-dir-remap hub-rs/target \
+            --workspace-remap hub-rs \
+            --config-file hub-rs/.config/nextest.toml \
+            --profile ci --retries 0 --no-fail-fast \
+            --partition "$PARTITION"
+      - name: Rust test report (first-attempt failures remain failures)
+        if: ${{ !cancelled() && steps.rust-tests.outcome != 'skipped' }}
+        run: |
+          python3 scripts/nextest-summary.py hub-rs/target/nextest/ci/junit.xml
+          cp hub-rs/target/nextest/ci/junit.xml ci-artifacts/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() && steps.rust-tests.outcome != 'skipped' }}
+        with:
+          name: rust-shard-macos-15-${{ matrix.shard }}
+          path: ci-artifacts/
+          retention-days: 7
+          if-no-files-found: error
+  # Proves for each platform that its shards together ran the entire test inventory from `rust-build-*`,
+  # each test exactly once and passing on its first try. Reads only JSON/XML on Linux.
+  rust-linux:
+    name: rust (ubuntu-22.04)
+    needs: [changes, rust-build-linux, rust-test-linux]
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && needs.rust-build-linux.result == 'success' && needs.rust-test-linux.result == 'success' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: rust-shard-${{ matrix.runner }}-*
+          name: rust-build-ubuntu-22.04
+          path: rust-results/rust-build-ubuntu-22.04
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: rust-shard-ubuntu-22.04-*
           path: rust-results
       - name: Verify the entire test inventory ran exactly once and passed on the first try
         env:
-          SHARDS: ${{ fromJSON(env.RUST_TEST_SHARDS)[matrix.runner] }}
-          RESULTS: rust-results/rust-shard-${{ matrix.runner }}
+          SHARDS: ${{ fromJSON(env.RUST_TEST_SHARDS)['ubuntu-22.04'] }}
+          FULL: rust-results/rust-build-ubuntu-22.04/full.json
+          RESULTS: rust-results/rust-shard-ubuntu-22.04
         run: |
-          set -- "$RESULTS-1/full.json"
+          set -- "$FULL"
+          for k in $(seq 1 "$SHARDS"); do set -- "$@" "$RESULTS-$k/list.json"; done
+          for k in $(seq 1 "$SHARDS"); do set -- "$@" --junit "$RESULTS-$k/junit.xml"; done
+          python3 scripts/nextest-partitions.py "$@"
+  rust-macos:
+    name: rust (macos-15)
+    needs: [changes, rust-build-macos, rust-test-macos]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.outputs.skip != 'true' && needs.rust-build-macos.result == 'success' && needs.rust-test-macos.result == 'success' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: rust-build-macos-15
+          path: rust-results/rust-build-macos-15
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: rust-shard-macos-15-*
+          path: rust-results
+      - name: Verify the entire test inventory ran exactly once and passed on the first try
+        env:
+          SHARDS: ${{ fromJSON(env.RUST_TEST_SHARDS)['macos-15'] }}
+          FULL: rust-results/rust-build-macos-15/full.json
+          RESULTS: rust-results/rust-shard-macos-15
+        run: |
+          set -- "$FULL"
           for k in $(seq 1 "$SHARDS"); do set -- "$@" "$RESULTS-$k/list.json"; done
           for k in $(seq 1 "$SHARDS"); do set -- "$@" --junit "$RESULTS-$k/junit.xml"; done
           python3 scripts/nextest-partitions.py "$@"
@@ -502,7 +781,7 @@ jobs:
     # Always runs, so a cancelled run reports a failed gate: branch rules take a skipped required check
     # as passed. A superseded run's failure stays on its own commit and never touches the newer one's.
     if: ${{ always() }}
-    needs: [changes, scripts, web, browser-extended, rust-plan, rust-test, rust, apple, postgres-contract, release-check]
+    needs: [changes, scripts, web, browser-extended, rust-plan, rust-build-linux, rust-build-macos, rust-test-linux, rust-test-macos, rust-linux, rust-macos, apple, postgres-contract, release-check]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -515,14 +794,27 @@ jobs:
           import json, os
           event_name = os.environ['EVENT_NAME']
           results = json.loads(os.environ['RESULTS'])
-          assert set(results) == {'changes', 'scripts', 'web', 'browser-extended', 'rust-plan', 'rust-test', 'rust', 'apple', 'postgres-contract', 'release-check'}, results
+          expected = {
+              'changes', 'scripts', 'web', 'browser-extended', 'rust-plan',
+              'rust-build-linux', 'rust-build-macos',
+              'rust-test-linux', 'rust-test-macos',
+              'rust-linux', 'rust-macos',
+              'apple', 'postgres-contract', 'release-check',
+          }
+          assert set(results) == expected, results
           changes = results.pop('changes')
           assert changes['result'] in ('success', 'skipped'), changes
           outputs = changes.get('outputs') or {}
+          # Pull requests run Linux Rust jobs only; macOS Rust runs on main pushes and merge_group.
+          if event_name == 'pull_request':
+              for job in ('rust-build-macos', 'rust-test-macos', 'rust-macos'):
+                  assert results.pop(job)['result'] in ('success', 'skipped'), results
           # Rust, PostgreSQL, Apple, release-check and extended browser tests may skip release-notes-only changes after a successful base run.
           if changes['result'] == 'success' and outputs.get('skip') == 'true':
-              for job in ('rust-test', 'rust', 'apple', 'postgres-contract', 'browser-extended', 'release-check'):
-                  assert results.pop(job)['result'] in ('success', 'skipped'), results
+              for job in ('rust-build-linux', 'rust-build-macos', 'rust-test-linux', 'rust-test-macos',
+                          'rust-linux', 'rust-macos', 'apple', 'postgres-contract', 'browser-extended', 'release-check'):
+                  if job in results:
+                      assert results.pop(job)['result'] in ('success', 'skipped'), results
           else:
               # Only pull requests that do not touch apple/, build-apple-client.sh, or ci.yml may skip `apple`, on the word of `changes`.
               if event_name == 'pull_request' and changes['result'] == 'success' and outputs.get('apple') == 'false':
