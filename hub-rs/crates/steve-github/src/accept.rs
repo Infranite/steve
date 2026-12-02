@@ -1116,18 +1116,38 @@ impl GitHub {
             }
             if reconcile {
                 let status_path = format!("/repos/{}/actions/runs/{run}", repo.full_name);
-                if let Ok(run_body) = conn.get(&status_path).await
-                    && matches!(
-                        run_body["status"].as_str(),
-                        Some("queued" | "in_progress" | "requested" | "waiting" | "pending")
-                    )
-                {
-                    completed.insert(run);
-                    reconciled_any = true;
-                    let done_list: Vec<i64> = completed.iter().copied().collect();
-                    let _ =
-                        self.effect_intent(&d.id, &json!({"tried": true, "rerun_done": done_list}));
-                    continue;
+                match conn.get(&status_path).await {
+                    Ok(run_body) => {
+                        if matches!(
+                            run_body["status"].as_str(),
+                            Some("queued" | "in_progress" | "requested" | "waiting" | "pending")
+                        ) {
+                            completed.insert(run);
+                            reconciled_any = true;
+                            let done_list: Vec<i64> = completed.iter().copied().collect();
+                            let _ = self.effect_intent(
+                                &d.id,
+                                &json!({"tried": true, "rerun_done": done_list}),
+                            );
+                            continue;
+                        }
+                    }
+                    Err(
+                        err @ (GhError::Network
+                        | GhError::Decode
+                        | GhError::Unreachable
+                        | GhError::RateLimited { .. }),
+                    ) => {
+                        metrics::counter!("steve_github_ci_rerun_total", "outcome" => "unknown")
+                            .increment(1);
+                        return Ran::Unknown(err.to_string());
+                    }
+                    Err(GhError::Status { status, .. }) if status >= 500 => {
+                        metrics::counter!("steve_github_ci_rerun_total", "outcome" => "unknown")
+                            .increment(1);
+                        return Ran::Unknown(format!("GitHub 返回 {status}"));
+                    }
+                    Err(_) => {}
                 }
             }
             let _ = self.effect_sending(&d.id);

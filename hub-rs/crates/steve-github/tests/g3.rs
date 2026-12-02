@@ -910,7 +910,9 @@ async fn cancelled_and_superseded_checks_never_propose_while_real_failures_still
             assert_eq!(failed.len(), 1, "{failed:?}");
             assert_eq!(failed[0].name, "plugins (ubuntu-22.04)");
             assert_eq!(failed[0].conclusion.as_deref(), Some("failure"));
-            assert_eq!(*category, steve_types::CiFailureCategory::CodeFailure);
+            // Unannotated `failure` with no platform infra evidence classifies as `Unknown`
+            // (treated as a real failure -> `FixCode`) under B-46 Rule ③ instead of guessing.
+            assert_eq!(*category, steve_types::CiFailureCategory::Unknown);
             assert_eq!(*suggested_action, steve_types::CiSuggestedAction::FixCode);
             assert_eq!(*configured_goal, None);
         }
