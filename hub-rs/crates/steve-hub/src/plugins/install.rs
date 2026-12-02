@@ -284,6 +284,10 @@ pub(super) enum AuthScope {
 
 impl AuthScope {
     pub(super) fn from_address(address: &Address) -> Self {
+        Self::from_address_with_loopback(address, cfg!(test))
+    }
+
+    pub(super) fn from_address_with_loopback(address: &Address, allow_loopback_http: bool) -> Self {
         match address {
             Address::Dir(_) => AuthScope::None,
             Address::GitHub { owner, repo } => AuthScope::GitHubRepo {
@@ -291,15 +295,17 @@ impl AuthScope {
                 repo: repo.clone(),
             },
             Address::Url(u) => match reqwest::Url::parse(u) {
-                Ok(url) => match url.host_str() {
-                    Some(h) => AuthScope::SameOrigin {
-                        scheme: url.scheme().to_owned(),
-                        host: norm_host(h),
-                        port: url.port_or_known_default(),
-                    },
-                    None => AuthScope::None,
-                },
-                Err(_) => AuthScope::None,
+                Ok(url) if super::index::bearer_scheme_allowed(&url, allow_loopback_http) => {
+                    match url.host_str() {
+                        Some(h) => AuthScope::SameOrigin {
+                            scheme: url.scheme().to_owned(),
+                            host: norm_host(h),
+                            port: url.port_or_known_default(),
+                        },
+                        None => AuthScope::None,
+                    }
+                }
+                Ok(_) | Err(_) => AuthScope::None,
             },
         }
     }
@@ -311,6 +317,10 @@ impl AuthScope {
         match self {
             AuthScope::None => false,
             AuthScope::SameOrigin { scheme, host, port } => {
+                #[cfg(not(test))]
+                if url.scheme() != "https" {
+                    return false;
+                }
                 url.scheme() == scheme
                     && url.host_str().is_some_and(|h| norm_host(h) == *host)
                     && url.port_or_known_default() == *port
@@ -322,16 +332,29 @@ impl AuthScope {
                 let Some(host) = url.host_str().map(norm_host) else {
                     return false;
                 };
+                let lower_path = url.path().to_ascii_lowercase();
+                if lower_path.contains("%2f")
+                    || lower_path.contains("%5c")
+                    || lower_path.contains("%00")
+                {
+                    return false;
+                }
                 let segments: Vec<&str> = url
                     .path_segments()
-                    .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+                    .map(Iterator::collect)
                     .unwrap_or_default();
+                if segments
+                    .iter()
+                    .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+                {
+                    return false;
+                }
                 if host == "raw.githubusercontent.com" {
                     segments.len() >= 3
                         && segments[0].eq_ignore_ascii_case(owner)
                         && segments[1].eq_ignore_ascii_case(repo)
                 } else if host == "api.github.com" {
-                    segments.len() >= 3
+                    segments.len() >= 4
                         && segments[0].eq_ignore_ascii_case("repos")
                         && segments[1].eq_ignore_ascii_case(owner)
                         && segments[2].eq_ignore_ascii_case(repo)
@@ -423,6 +446,9 @@ fn build_client(policy: NetPolicy) -> reqwest::Result<reqwest::Client> {
         .user_agent("Steve-plugins/2")
         // Redirects are followed manually in `get_with_auth` so each hop is SSRF-checked and
         // Bearer credentials are strictly scoped and permanently stripped after leaving scope.
+        // Note: if `HTTPS_PROXY` is set in the Hub environment, `StoreDnsGuard` resolves and
+        // enforces `policy` on the proxy host itself (while target-host resolution happens on the
+        // proxy); loopback dev stores disable proxies via `.no_proxy()`.
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(Arc::new(StoreDnsGuard::new(policy.clone())))
         .connect_timeout(CONNECT_TIMEOUT);
@@ -942,6 +968,13 @@ pub(crate) mod tests {
         for bad in [
             "https://raw.githubusercontent.com/org/priv-other/HEAD/steve-store.json",
             "https://api.github.com/repos/other/priv/releases/assets/42",
+            "https://api.github.com/repos/org/priv",
+            "https://api.github.com//repos/org/priv/releases/assets/42",
+            "https://api.github.com/repos//org/priv/releases/assets/42",
+            "https://raw.githubusercontent.com//org/priv/HEAD/steve-store.json",
+            "https://raw.githubusercontent.com/org/priv%2f..%2fother/HEAD/steve-store.json",
+            "https://api.github.com/repos/org/priv/contents/a%5cb",
+            "https://api.github.com/repos/org/priv/contents/a%00b",
             "https://objects.githubusercontent.com/pre-signed/archive.tar.gz",
             "https://evil.example/archive.tar.gz",
             "http://api.github.com/repos/org/priv/releases/assets/42",
@@ -953,6 +986,17 @@ pub(crate) mod tests {
                 "must refuse {bad}"
             );
         }
+
+        let loopback = Address::Url("http://127.0.0.1:9000/steve-store.json".into());
+        assert_eq!(
+            AuthScope::from_address_with_loopback(&loopback, false),
+            AuthScope::None,
+            "production auth scope must never send Bearer tokens over plaintext http://127.0.0.1"
+        );
+        assert!(
+            AuthScope::from_address_with_loopback(&loopback, true)
+                .allows(&reqwest::Url::parse("http://127.0.0.1:9000/a.tar.gz").unwrap())
+        );
 
         let custom = Address::Url("https://plugins.example:8443/v2/steve-store.json".into());
         let custom_scope = AuthScope::from_address(&custom);

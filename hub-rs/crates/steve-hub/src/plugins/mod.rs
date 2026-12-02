@@ -790,13 +790,17 @@ impl Plugins {
         )
         .record(elapsed);
 
-        // Phase 3: commit result atomically under a brief lock, verifying the store still exists.
+        // Phase 3: commit result atomically under a brief lock, verifying the exact store record
+        // still exists (including `added` and `auth_item`, preventing a stale sync from clobbering
+        // a store that was removed and re-added at the same address).
         let _g = self.0.change.lock().await;
         let mut stores = self.stores()?;
-        let Some(rec) = stores
-            .iter_mut()
-            .find(|s| s.id == id && s.address == snapshot.address)
-        else {
+        let Some(rec) = stores.iter_mut().find(|s| {
+            s.id == id
+                && s.address == snapshot.address
+                && s.added == snapshot.added
+                && s.auth_item == snapshot.auth_item
+        }) else {
             return Ok(None);
         };
         match outcome {
@@ -1141,7 +1145,14 @@ impl Plugins {
             current: new_ver.clone(),
             previous: prev_slot.clone(),
         };
-        write_json(&dir.join("installed.json"), &done)?;
+        if let Err(e) = write_json(&dir.join("installed.json"), &done) {
+            if is_version_change && !active.is_empty() {
+                for i in &active {
+                    self.0.runner.restart(self.spec(i)).await;
+                }
+            }
+            return Err(e.into());
+        }
         self.write_lockfile()?;
         prune_versions(
             &dir,
@@ -1232,6 +1243,9 @@ impl Plugins {
             .installed(store, plugin)
             .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.not_installed")))?;
         if let Some(want) = target_version {
+            if want.len() > index::MAX_VERSION_BYTES {
+                return Err(Refused::rule("rollback version is too long"));
+            }
             let want_ver = semver::Version::parse(want)
                 .map_err(|_| Refused::rule(format!("invalid rollback version {want:?}")))?;
             if want_ver >= cur.current.version.semver() {

@@ -700,7 +700,7 @@ export default {
     removeStoreSub: "Steve stops reading this library; you can add it again later. It can't be removed while plugins from it are installed.",
     add: "Add library",
     addPlaceholder: "https://github.com/<owner>/<repo>, https://…/steve-store.json, or a directory on the Hub's machine",
-    addSub: "A GitHub repository, the https:// address of an index file (steve-store.json), or an absolute directory on the Hub's machine. Steve reads the index first and adds the library only if that works. Channel plugins are programs that run on the Hub's machine: add only libraries you trust.",
+    addSub: "A GitHub repository, the https:// address of an index file (steve-store.json), or an absolute directory on the Hub's machine. Steve reads the index first and adds the library only if that works. Provider and driver plugins are programs that run on the Hub's machine: add only libraries you trust.",
     added: "Library added",
     kindProvider: "Provider",
     kindDriver: "Driver",

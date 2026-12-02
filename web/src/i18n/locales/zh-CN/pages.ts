@@ -680,7 +680,7 @@ export default {
     removeStoreSub: "Steve 不再读取这个库，之后可以再添加。还装着这个库里的插件时不能移除。",
     add: "添加插件库",
     addPlaceholder: "https://github.com/<owner>/<repo>、https://…/steve-store.json，或 Hub 所在机器上的目录",
-    addSub: "可以是 GitHub 仓库、索引文件（steve-store.json）的 https:// 地址，或 Hub 所在机器上的绝对目录。Steve 先读取索引，读得到才添加。渠道插件是在 Hub 所在机器上运行的程序，只添加你信任的库。",
+    addSub: "可以是 GitHub 仓库、索引文件（steve-store.json）的 https:// 地址，或 Hub 所在机器上的绝对目录。Steve 先读取索引，读得到才添加。外部接入和驱动插件是在 Hub 所在机器上运行的程序，只添加你信任的库。",
     added: "已添加插件库",
     kindProvider: "外部接入",
     kindDriver: "驱动",

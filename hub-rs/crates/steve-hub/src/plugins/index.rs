@@ -41,7 +41,7 @@ const MAX_COMPANION_ARG_BYTES: usize = 256;
 const MAX_SOCKET_NAME_BYTES: usize = 80;
 const MAX_HEALTH_PATH_BYTES: usize = 128;
 /// Maximum byte length of a SemVer string (`version`, `latest`, `min_hub`) in a store index.
-const MAX_VERSION_BYTES: usize = 64;
+pub(super) const MAX_VERSION_BYTES: usize = 64;
 const MAX_ARCHIVE_BYTES_DECL: u64 = super::install::MAX_ARCHIVE_BYTES;
 
 fn is_forbidden_hint_char(c: char) -> bool {
@@ -69,6 +69,10 @@ pub enum Address {
 
 pub(super) fn loopback_http(url: &reqwest::Url) -> bool {
     url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+}
+
+pub(super) fn bearer_scheme_allowed(url: &reqwest::Url, allow_loopback_http: bool) -> bool {
+    url.scheme() == "https" || (allow_loopback_http && loopback_http(url))
 }
 
 fn name_ok(s: &str) -> bool {
@@ -135,11 +139,17 @@ impl Address {
     }
 
     /// Whether a bearer token may be attached when fetching this library's index and artifacts.
+    /// Production builds strictly require `https://` (or GitHub); plain `http://127.0.0.1` /
+    /// `http://[::1]` is permitted only under `cfg(test)`.
     pub fn supports_bearer_auth(&self) -> bool {
+        self.supports_bearer_auth_with_loopback(cfg!(test))
+    }
+
+    pub(super) fn supports_bearer_auth_with_loopback(&self, allow_loopback_http: bool) -> bool {
         match self {
             Address::GitHub { .. } => true,
             Address::Url(u) => reqwest::Url::parse(u)
-                .is_ok_and(|url| url.scheme() == "https" || loopback_http(&url)),
+                .is_ok_and(|url| bearer_scheme_allowed(&url, allow_loopback_http)),
             Address::Dir(_) => false,
         }
     }
@@ -214,6 +224,8 @@ impl Address {
         }
         let rel = Path::new(reference);
         if reference.is_empty()
+            || reference.contains(':')
+            || reference.contains('\\')
             || rel.is_absolute()
             || rel
                 .components()
@@ -225,9 +237,11 @@ impl Address {
             Location::File(index) => Ok(Location::File(
                 index.parent().context("index has no directory")?.join(rel),
             )),
-            Location::Url(index) => Ok(Location::Url(
-                reqwest::Url::parse(&index)?.join(reference)?.to_string(),
-            )),
+            Location::Url(index) => {
+                let joined = reqwest::Url::parse(&index)?.join(reference)?;
+                super::install::check_artifact_url(self, &joined)?;
+                Ok(Location::Url(joined.to_string()))
+            }
         }
     }
 }
@@ -757,6 +771,9 @@ pub fn parse(bytes: &[u8]) -> Result<Index> {
                 ))
             }
         }
+        if p.latest.len() > MAX_VERSION_BYTES {
+            bail!(at("latest version is too long"))
+        }
         if semver::Version::parse(&p.latest).is_err() {
             bail!(at("its latest version is not a semantic version"))
         }
@@ -764,9 +781,6 @@ pub fn parse(bytes: &[u8]) -> Result<Index> {
             bail!(at(&format!(
                 "must list between 1 and {MAX_VERSIONS} versions"
             )))
-        }
-        if p.latest.len() > MAX_VERSION_BYTES {
-            bail!(at("latest version is too long"))
         }
         let mut seen_versions = BTreeSet::new();
         for v in &p.versions {
@@ -1073,7 +1087,12 @@ mod tests {
         ] {
             assert!(Address::parse(bad).is_err(), "{bad}");
         }
-        assert!(Address::parse("http://127.0.0.1:8000/steve-store.json").is_ok());
+        let loopback = Address::parse("http://127.0.0.1:8000/steve-store.json").unwrap();
+        assert!(loopback.supports_bearer_auth_with_loopback(true));
+        assert!(
+            !loopback.supports_bearer_auth_with_loopback(false),
+            "production builds must refuse bearer tokens on plaintext http://127.0.0.1 stores"
+        );
         // Owner-configured self-hosted intranet HTTPS store is allowed (not loopback/metadata).
         assert!(Address::parse("https://192.168.1.50/steve-store.json").is_ok());
     }
@@ -1090,6 +1109,9 @@ mod tests {
             "/etc/passwd",
             "",
             "https://plugins.example/echo.tar.gz",
+            "http:169.254.169.254/echo.tar.gz",
+            "dist\\echo.tar.gz",
+            "//evil.example/echo.tar.gz",
         ] {
             assert!(dir.artifact_location(bad).is_err(), "{bad}");
         }
@@ -1110,6 +1132,11 @@ mod tests {
             "https://169.254.169.254/latest/meta-data",
             "https://10.0.0.1/echo.tar.gz",
             "https://user:pass@cdn.example/echo.tar.gz",
+            "http:169.254.169.254/foo",
+            "https:evil.example/echo.tar.gz",
+            "dist\\echo.tar.gz",
+            "//evil.example/echo.tar.gz",
+            "a:b.tar.gz",
         ] {
             assert!(url.artifact_location(bad).is_err(), "{bad}");
         }

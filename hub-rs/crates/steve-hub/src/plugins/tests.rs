@@ -1618,6 +1618,170 @@ async fn failed_upgrade_preserves_previous_rollback_cache_and_installed_json() {
 }
 
 #[tokio::test]
+async fn concurrent_reconcile_cannot_hijack_upgrade_readiness_or_drop_rollback_cache() {
+    let home = tempfile::tempdir().unwrap();
+    let steve_home = home.path().join("steve");
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = who();
+    vault.init(&caller.ws, &caller.me).unwrap();
+
+    // Install A (0.1.0), then upgrade to B (0.2.0) whose process actually listens on
+    // `STEVE_PLUGIN_LISTEN` and takes ~350ms to exit on SIGTERM.
+    let slow_exit_b: &[u8] = br#"#!/bin/sh
+exec python3 -c '
+import os, signal, socket, time
+host, port = os.environ["STEVE_PLUGIN_LISTEN"].rsplit(":", 1)
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((host, int(port)))
+s.listen(8)
+with open(os.path.join(os.environ["STEVE_PLUGIN_DATA"], "b_runs.txt"), "a") as f:
+    f.write("run\n")
+stopping = False
+def on_term(_sig, _frame):
+    global stopping
+    stopping = True
+signal.signal(signal.SIGTERM, on_term)
+s.settimeout(0.05)
+while not stopping:
+    try:
+        conn, _ = s.accept()
+        conn.close()
+    except socket.timeout:
+        pass
+time.sleep(0.35)
+s.close()
+'
+"#;
+    let dir = library_with_versions(
+        home.path(),
+        "library",
+        &[("0.1.0", b"#!/bin/sh\nexec cat >/dev/null\n")],
+    );
+    let p = Plugins::new(
+        &steve_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+    )
+    .unwrap();
+    p.add_store(&caller, dir.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    p.install(&caller, "library", "echo", None).await.unwrap();
+
+    library_with_versions(
+        home.path(),
+        "library",
+        &[
+            ("0.2.0", slow_exit_b),
+            ("0.1.0", b"#!/bin/sh\nexec cat >/dev/null\n"),
+        ],
+    );
+    p.refresh(&caller, "library").await.unwrap();
+    p.install(&caller, "library", "echo", None).await.unwrap();
+
+    let secret_item = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:echo",
+            None,
+            vec![(
+                VAULT_HUB_TOKEN_KEY.to_string(),
+                Zeroizing::new("tok-race-guard".to_string()),
+            )],
+        )
+        .unwrap();
+    let inst = Instance {
+        id: "inst_upgrade_race".into(),
+        store: "library".into(),
+        plugin: "echo".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: run::free_port().unwrap(),
+        config: BTreeMap::new(),
+        secret_item,
+        connection: Some("conn_upgrade_race".into()),
+        created: now(),
+    };
+    write_json(&p.instance_dir(&inst.id).join("instance.json"), &inst).unwrap();
+    p.0.runner.ensure(p.spec(&inst));
+    p.0.runner
+        .ready(&inst.id, inst.port, Duration::from_secs(5))
+        .await
+        .expect("B must bind and listen on STEVE_PLUGIN_LISTEN");
+
+    // Publish broken C (0.3.0) while a background task hammers `ensure(spec(B))` like `reconcile`.
+    library_with_versions(
+        home.path(),
+        "library",
+        &[
+            ("0.3.0", b"#!/bin/sh\necho broken-v3-race >&2\nexit 1\n"),
+            ("0.2.0", slow_exit_b),
+            ("0.1.0", b"#!/bin/sh\nexec cat >/dev/null\n"),
+        ],
+    );
+    p.refresh(&caller, "library").await.unwrap();
+
+    let stop_reconcile = tokio_util::sync::CancellationToken::new();
+    let p_bg = p.clone();
+    let inst_bg = inst.clone();
+    let cancel_bg = stop_reconcile.clone();
+    let bg = tokio::spawn(async move {
+        let mut calls = 0usize;
+        while !cancel_bg.is_cancelled() {
+            p_bg.0.runner.ensure(p_bg.spec(&inst_bg));
+            calls += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        calls
+    });
+
+    let err = p
+        .install(&caller, "library", "echo", None)
+        .await
+        .expect_err("broken candidate C must fail readiness even under concurrent reconcile");
+    stop_reconcile.cancel();
+    let calls = bg.await.unwrap();
+    assert!(calls >= 5, "expected concurrent ensure calls, got {calls}");
+
+    match &err {
+        Refused::Rule(502, msg) => assert!(msg.contains("broken-v3-race"), "{msg}"),
+        other => panic!("expected 502 auto-rollback, got {other:?}"),
+    }
+    // B must come back online cleanly after auto-rollback, with exactly 2 starts total (initial +
+    // auto-rollback restore, never re-launched during C's stop window).
+    p.0.runner
+        .ready(&inst.id, inst.port, Duration::from_secs(5))
+        .await
+        .expect("B must be restored after auto-rollback");
+    let b_runs = p.instance_dir(&inst.id).join("data/b_runs.txt");
+    assert_eq!(
+        std::fs::read_to_string(&b_runs)
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        2,
+        "B must only start once initially and once on auto-rollback"
+    );
+    let after = p.installed("library", "echo").unwrap();
+    assert_eq!(after.current.version.version, "0.2.0");
+    assert_eq!(
+        after.previous.as_ref().map(|v| v.version.version.as_str()),
+        Some("0.1.0"),
+        "rollback cache A must stay intact"
+    );
+    let root = p.plugin_dir("library", "echo");
+    assert!(root.join("0.1.0/bin/echo").is_file());
+    assert!(root.join("0.2.0/bin/echo").is_file());
+    assert!(!root.join("0.3.0").exists());
+
+    p.stop_all().await;
+}
+
+#[tokio::test]
 async fn rollback_explicit_version_refuses_upgrades_and_same_version() {
     let home = tempfile::tempdir().unwrap();
     let steve_home = home.path().join("steve");
@@ -1641,7 +1805,14 @@ async fn rollback_explicit_version_refuses_upgrades_and_same_version() {
         .await
         .unwrap();
 
-    // Upgrading or re-installing same version through /rollback is refused
+    // Upgrading, re-installing same version, or passing an overlong version through /rollback is refused
+    let overlong = format!("0.1.0+{}", "a".repeat(index::MAX_VERSION_BYTES));
+    assert!(matches!(
+        p.rollback(&caller, "library", "echo", Some(&overlong))
+            .await
+            .unwrap_err(),
+        Refused::Rule(400, _)
+    ));
     assert!(matches!(
         p.rollback(&caller, "library", "echo", Some("0.3.0"))
             .await
