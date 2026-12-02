@@ -45,7 +45,7 @@ Fs	steve-core/src/orchestrator.rs	7
 Fs	steve-core/src/release.rs	11
 Fs	steve-core/src/workspace.rs	2
 Fs	steve-hub/src/access.rs	4
-Fs	steve-hub/src/admin/paths.rs	19
+Fs	steve-hub/src/admin/paths.rs	20
 Fs	steve-hub/src/admin/routes.rs	1
 Fs	steve-hub/src/api/files.rs	1
 Fs	steve-hub/src/api/outputs.rs	11

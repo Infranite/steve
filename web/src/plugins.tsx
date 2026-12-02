@@ -12,9 +12,10 @@
  * manifest the client registers (plugin-themes.ts) and then a choice in 外观.
  * Data: GET /plugins (hub-rs steve-hub plugins/api.rs); the caller's accounts only name and link their connections. */
 import { useEffect, useState } from "react"
-import { CircleAlertIcon, DownloadIcon, ExternalLinkIcon, LockIcon, MoreHorizontalIcon, PaletteIcon, PlugIcon, RefreshCwIcon, TrashIcon } from "lucide-react"
+import { CircleAlertIcon, DownloadIcon, ExternalLinkIcon, LockIcon, MoreHorizontalIcon, PaletteIcon, PlugIcon, RefreshCwIcon, SlidersHorizontalIcon, TrashIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
@@ -57,7 +58,10 @@ const accountHref = (a: RAccount | undefined) => (a ? "#/accounts/" + a.id : "#/
 /** a connection that is not doing its job: its process is down */
 const troubled = (c: Instance) => c.status.state === "waiting" || c.status.state === "stopped"
 
-type Dlg = { k: "connect"; s: Store; p: Plugin } | { k: "connected"; connection: string }
+type Dlg =
+  | { k: "connect"; s: Store; p: Plugin }
+  | { k: "companion"; s: Store; p: Plugin }
+  | { k: "connected"; connection: string }
 
 export function PluginsSettingsPane() {
   const t = useT()
@@ -66,8 +70,15 @@ export function PluginsSettingsPane() {
     return { v, mine }
   }, { events: ["connection"] })
   const [dlg, setDlg] = useState<Dlg | null>(null)
-  /* a plugin process's state has no event of its own: while one of the caller's is starting or waiting, look again */
-  const unsettled = !!L.data && L.data.v.stores.some((s) => s.plugins.some((p) => p.connections.some((c) => c.status.state === "starting" || c.status.state === "waiting")))
+  /* a plugin or companion process's state has no event of its own: while one is starting or waiting, look again */
+  const unsettled = !!L.data && L.data.v.stores.some((s) => s.plugins.some((p) => {
+    const compState = p.installed?.companion?.status?.state
+    if (compState === "starting" || compState === "waiting") return true
+    return p.connections.some((c) =>
+      c.status.state === "starting" || c.status.state === "waiting" ||
+      c.companion_status?.state === "starting" || c.companion_status?.state === "waiting",
+    )
+  }))
   const { reload } = L
   useEffect(() => { if (!unsettled) return; const h = setInterval(() => void reload(), 5000); return () => clearInterval(h) }, [unsettled, reload])
   /* what is installed changed: the theme plugins are read again, so a new skin is a choice in 外观 at once (and on
@@ -100,7 +111,9 @@ export function PluginsSettingsPane() {
 
       <Section label={t("pages:plugins.installedSection")} data-plugins-installed>
         {installed.length ? <div className="flex flex-col gap-3">{installed.map(({ s, p }) => (
-          <InstalledCard key={s.id + "/" + p.id} s={s} p={p} v={v} mine={mine} changed={changed} onConnect={() => setDlg({ k: "connect", s, p })} />))}</div>
+          <InstalledCard key={s.id + "/" + p.id} s={s} p={p} v={v} mine={mine} changed={changed}
+            onConnect={() => setDlg({ k: "connect", s, p })}
+            onConfigureCompanion={() => setDlg({ k: "companion", s, p })} />))}</div>
           : <Blank data-plugins-none>{t(v.owner ? "pages:plugins.noneOwner" : "pages:plugins.noneOther")}</Blank>}
       </Section>
 
@@ -118,6 +131,7 @@ export function PluginsSettingsPane() {
         </div>
       </Section>
       {dlg?.k === "connect" && <ConnectDialog s={dlg.s} p={dlg.p} onClose={() => setDlg(null)} done={async (connection) => { await reload(); setDlg({ k: "connected", connection }) }} />}
+      {dlg?.k === "companion" && <CompanionConfigDialog s={dlg.s} p={dlg.p} onClose={() => setDlg(null)} done={async () => { setDlg(null); await changed() }} />}
       {dlg?.k === "connected" && <ConnectedDialog href={accountHref(accountOf(mine, dlg.connection))} onClose={() => setDlg(null)} />}
     </div>
   )
@@ -125,13 +139,22 @@ export function PluginsSettingsPane() {
 
 /** an installed plugin: what it is, where it came from, and – a channel – the caller's connections through it and
  *  connecting another; – a theme – whether the client took its manifest and where it is chosen */
-function InstalledCard({ s, p, v, mine, changed, onConnect }: { s: Store; p: Plugin; v: View; mine: RAccount[]; changed: () => Promise<void>; onConnect: () => void }) {
+function InstalledCard({ s, p, v, mine, changed, onConnect, onConfigureCompanion }: {
+  s: Store; p: Plugin; v: View; mine: RAccount[]; changed: () => Promise<void>; onConnect: () => void; onConfigureCompanion: () => void
+}) {
   const t = useT()
-  const [busy, act] = useBusy(), [rm, setRm] = useState(false)
+  const [busy, act] = useBusy(), [rm, setRm] = useState(false), [purgeData, setPurgeData] = useState(false)
   const name = nameOf(p), inst = p.installed!, I = kindIcon(p)
+  const sharedComp = inst.companion?.scope === "shared" ? inst.companion : null
+  const sharedCompState = sharedComp?.status?.state ?? "stopped"
+  const connectBlockedByCompanion = sharedComp !== null && !sharedComp.configured
   const canUpdate = v.owner && p.update && p.listed && !p.unsupported && p.available
   const update = async () => { if (await act(() => pluginsApi.install(s.id, p.id), t("pages:plugins.updated", { name }))) await changed() }
-  const uninstall = async () => { if (await act(() => pluginsApi.uninstall(s.id, p.id), t("pages:plugins.uninstalled", { name }))) { setRm(false); await changed() } }
+  const uninstall = async () => {
+    if (await act(() => pluginsApi.uninstall(s.id, p.id, inst.has_companion ? purgeData : false), t("pages:plugins.uninstalled", { name }))) {
+      setRm(false); setPurgeData(false); await changed()
+    }
+  }
   return (
     <>
       <IntegrationSettings name={name} logo={<I className="size-5" />} data-plugin={p.id} data-plugin-installed={inst.version} data-plugin-update={p.update} data-plugin-kind={p.kind}
@@ -139,10 +162,17 @@ function InstalledCard({ s, p, v, mine, changed, onConnect }: { s: Store; p: Plu
         meta={<Meta one><span className="font-mono" data-plugin-version>{inst.version}</span><span className="truncate">{t("pages:plugins.from", { name: storeName(s) })}</span>
           {p.homepage && /^https?:\/\//.test(p.homepage) && <a href={p.homepage} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 hover:text-foreground hover:underline" data-plugin-homepage>{t("pages:plugins.homepage")}<ExternalLinkIcon className="size-3" aria-hidden /></a>}</Meta>}
         aside={<span className="flex shrink-0 items-center gap-1">
-          {p.kind === "provider" && !p.unsupported && <Button size="sm" disabled={busy} onClick={onConnect} data-plugin-connect>{t("pages:plugins.connect")}</Button>}
+          {p.kind === "provider" && !p.unsupported && (
+            <Button size="sm" disabled={busy || connectBlockedByCompanion}
+              title={connectBlockedByCompanion ? t(v.owner ? "pages:plugins.companionNotConfiguredOwner" : "pages:plugins.companionNotConfiguredOther") : undefined}
+              onClick={onConnect} data-plugin-connect>{t("pages:plugins.connect")}</Button>
+          )}
           {v.owner && <DropdownMenu>
             <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" className="text-muted-foreground" aria-label={t("pages:plugins.more", { name })} data-plugin-more />}><MoreHorizontalIcon /></DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-36"><DropdownMenuItem variant="destructive" onClick={() => setRm(true)} data-plugin-uninstall><TrashIcon />{t("pages:plugins.uninstall")}</DropdownMenuItem></DropdownMenuContent>
+            <DropdownMenuContent align="end" className="min-w-36">
+              {sharedComp && <DropdownMenuItem onClick={onConfigureCompanion} data-plugin-companion-menu><SlidersHorizontalIcon />{t(sharedComp.configured ? "pages:plugins.companionReconfigure" : "pages:plugins.companionConfigure")}</DropdownMenuItem>}
+              <DropdownMenuItem variant="destructive" onClick={() => { setPurgeData(false); setRm(true) }} data-plugin-uninstall><TrashIcon />{t("pages:plugins.uninstall")}</DropdownMenuItem>
+            </DropdownMenuContent>
           </DropdownMenu>}
         </span>}>
         <IntegrationSection>
@@ -151,11 +181,32 @@ function InstalledCard({ s, p, v, mine, changed, onConnect }: { s: Store; p: Plu
           {canUpdate && <IntegrationRow title={t("pages:plugins.updateTo", { version: p.version })} hint={t("pages:plugins.updateFrom", { version: inst.version })} data-plugin-update-row>
             <Button size="sm" variant="outline" disabled={busy} onClick={() => void update()} data-plugin-install>{busy ? <Spinner className="size-3.5" /> : <DownloadIcon />}{t("pages:plugins.update")}</Button>
           </IntegrationRow>}
+          {sharedComp && <div className="flex flex-col gap-1" data-plugin-companion={sharedComp.id} data-companion-configured={sharedComp.configured} data-companion-state={sharedCompState}>
+            <IntegrationRow title={t("pages:plugins.companionTitle", { id: sharedComp.id })}
+              hint={sharedComp.configured
+                ? <span className="inline-flex flex-wrap items-center gap-1.5">
+                    <StatusDot s={DOT[sharedCompState] ?? "idle"} />
+                    {t(`pages:plugins.state.${DOT[sharedCompState] ? sharedCompState : "stopped"}`)}
+                    {sharedComp.endpoint && <span className="font-mono text-muted-foreground" data-plugin-companion-endpoint>{sharedComp.endpoint}</span>}
+                  </span>
+                : t(v.owner ? "pages:plugins.companionNotConfiguredOwner" : "pages:plugins.companionNotConfiguredOther")}>
+              {v.owner && <Button size="sm" variant={sharedComp.configured ? "outline" : "default"} disabled={busy} onClick={onConfigureCompanion} data-plugin-companion-configure>
+                {t(sharedComp.configured ? "pages:plugins.companionReconfigure" : "pages:plugins.companionConfigure")}
+              </Button>}
+            </IntegrationRow>
+            {sharedComp.status?.error && <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-attention/10 px-3 py-2 font-mono type-footnote text-foreground/85" data-plugin-companion-error>{sharedComp.status.error}</pre>}
+          </div>}
           {isTheme(p) ? <ThemeState s={s} p={p} /> : <Connections p={p} mine={mine} />}
         </IntegrationSection>
       </IntegrationSettings>
-      <AlertDialog open={rm} onOpenChange={setRm}><AlertDialogContent>
+      <AlertDialog open={rm} onOpenChange={(o) => { setRm(o); if (!o) setPurgeData(false) }}><AlertDialogContent>
         <AlertDialogHeader><AlertDialogTitle>{t("pages:plugins.uninstallTitle", { name })}</AlertDialogTitle><AlertDialogDescription>{t(isTheme(p) ? "pages:plugins.uninstallThemeSub" : "pages:plugins.uninstallSub")}</AlertDialogDescription></AlertDialogHeader>
+        {inst.has_companion && <div className="py-1">
+          <Checkbox checked={purgeData} onCheckedChange={setPurgeData} disabled={busy}
+            label={t("pages:plugins.uninstallPurgeData")}
+            description={t("pages:plugins.uninstallPurgeDataSub")}
+            data-plugin-uninstall-purge />
+        </div>}
         <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel><AlertDialogAction variant="destructive" disabled={busy} onClick={() => void uninstall()} data-plugin-uninstall-confirm>{t("pages:plugins.uninstall")}</AlertDialogAction></AlertDialogFooter>
       </AlertDialogContent></AlertDialog>
     </>
@@ -168,13 +219,20 @@ function Connections({ p, mine }: { p: Plugin; mine: RAccount[] }) {
   if (!p.connections.length) return <IntegrationRow title={t("pages:plugins.noConnection")} hint={t("pages:plugins.noConnectionSub")} data-plugin-connections="0" />
   return <>{p.connections.map((c) => {
     const a = accountOf(mine, c.connection)
+    const compState = c.companion_status?.state
     return (
       <div key={c.instance} className="flex flex-col gap-1" data-plugin-connection={c.instance} data-connection-state={c.status.state}>
         <IntegrationRow title={a ? a.display_name || a.handle : t("pages:plugins.myConnection")}
-          hint={<span className="inline-flex items-center gap-1.5"><StatusDot s={DOT[c.status.state] ?? "idle"} />{t(`pages:plugins.state.${DOT[c.status.state] ? c.status.state : "stopped"}`)}</span>}>
+          hint={<span className="inline-flex flex-wrap items-center gap-1.5">
+            <StatusDot s={DOT[c.status.state] ?? "idle"} />{t(`pages:plugins.state.${DOT[c.status.state] ? c.status.state : "stopped"}`)}
+            {compState && <span className="inline-flex items-center gap-1 text-muted-foreground" data-connection-companion-state={compState}>
+              · <StatusDot s={DOT[compState] ?? "idle"} />{t("pages:plugins.companionStatusLabel", { state: t(`pages:plugins.state.${DOT[compState] ? compState : "stopped"}`) })}
+            </span>}
+          </span>}>
           <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => go(accountHref(a))} data-plugin-connection-open>{t("pages:plugins.manage")}<Chevron /></Button>
         </IntegrationRow>
         {c.status.error && <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-attention/10 px-3 py-2 font-mono type-footnote text-foreground/85" data-connection-error>{c.status.error}</pre>}
+        {c.companion_status?.error && <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-attention/10 px-3 py-2 font-mono type-footnote text-foreground/85" data-connection-companion-error>{c.companion_status.error}</pre>}
       </div>)
   })}</>
 }
@@ -274,21 +332,34 @@ function AddStore({ reload }: { reload: () => Promise<void> }) {
   )
 }
 
-/** the settings the installed plugin asks for; secret ones are password fields, and no value is kept once sent.
- *  The Hub starts the plugin before it answers, which can take some twenty seconds; its refusal may carry the end of
- *  the plugin's log, so the line breaks are kept. */
+/** the settings the installed plugin (and any per-instance companion daemon) asks for; secret ones are password
+ *  fields, and no value is kept once sent. The Hub starts the plugin before it answers, which can take some twenty
+ *  seconds; its refusal may carry the end of the plugin's log, so the line breaks are kept. */
 function ConnectDialog({ s, p, onClose, done }: { s: Store; p: Plugin; onClose: () => void; done: (connection: string) => void | Promise<void> }) {
   const t = useT()
   const fields = p.installed?.config ?? []
-  const [vals, setVals] = useState<Record<string, string>>({}), [busy, setBusy] = useState(false), [err, setErr] = useState(""), [noVault, setNoVault] = useState(false)
+  const perInstanceComp = p.installed?.companion?.scope === "per_instance" ? p.installed.companion : null
+  const compFields = perInstanceComp?.config ?? []
+  const [vals, setVals] = useState<Record<string, string>>({})
+  const [compVals, setCompVals] = useState<Record<string, string>>({})
+  const [busy, setBusy] = useState(false), [err, setErr] = useState(""), [noVault, setNoVault] = useState(false)
   /* the connection's secrets live in the system vault: connecting needs an enabled vault */
   useEffect(() => { vaultApi.status().then((x) => setNoVault(!x.initialized), () => {}) }, [])
-  const filled = fields.every((f) => f.required === false || (vals[f.key] ?? "").trim())
+  const filled = fields.every((f) => f.required === false || (vals[f.key] ?? "").trim()) &&
+    compFields.every((f) => f.required === false || (compVals[f.key] ?? "").trim())
   const submit = async () => {
     setBusy(true); setErr("")
     const config: Record<string, string> = {}
     for (const f of fields) if ((vals[f.key] ?? "").trim()) config[f.key] = vals[f.key]
-    try { const r = await pluginsApi.connect(s.id, p.id, config); setVals({}); await done(r.connection) }
+    let companionConfig: Record<string, string> | undefined
+    if (perInstanceComp) {
+      companionConfig = {}
+      for (const f of compFields) if ((compVals[f.key] ?? "").trim()) companionConfig[f.key] = compVals[f.key]
+    }
+    try {
+      const r = await pluginsApi.connect(s.id, p.id, config, undefined, companionConfig)
+      setVals({}); setCompVals({}); await done(r.connection)
+    }
     catch (x) { if (x instanceof Unauthenticated) report(x); else setErr((x as Error).message) }
     finally { setBusy(false) }
   }
@@ -306,19 +377,91 @@ function ConnectDialog({ s, p, onClose, done }: { s: Store; p: Plugin; onClose: 
       <DialogContent className="sm:max-w-[480px]" data-plugin-connect-dialog={p.id}>
         <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>{t("pages:plugins.connectSub")}</DialogDescription></DialogHeader>
         <form className="contents" autoComplete="off" onSubmit={(ev) => { ev.preventDefault(); if (!busy && filled) void submit() }}>
-          <FieldGroup className="gap-4">{fields.map((f) => (
+          {fields.length > 0 && <FieldGroup className="gap-4">{fields.map((f) => (
             <Field key={f.key}>
               <FieldLabel htmlFor={"pf-" + f.key}>{say(f.label) || f.key}{f.secret && <LockIcon className="ml-1 inline size-3 text-muted-foreground" aria-label={t("accounts:connect.secret")} />}{f.required === false && <span className="ml-1 font-normal text-muted-foreground">{t("accounts:connect.optional")}</span>}</FieldLabel>
               <Input id={"pf-" + f.key} className="font-mono" type={f.secret ? "password" : "text"} autoComplete="off" spellCheck={false} required={f.required !== false} disabled={busy}
                 value={vals[f.key] ?? ""} onChange={(ev) => setVals({ ...vals, [f.key]: ev.target.value })} data-plugin-field={f.key} />
               {f.hint && <FieldDescription>{say(f.hint)}</FieldDescription>}
-            </Field>))}</FieldGroup>
+            </Field>))}</FieldGroup>}
+          {compFields.length > 0 && <div className="flex flex-col gap-3 border-t border-border/60 pt-3" data-plugin-companion-fields>
+            <div className="flex flex-col gap-0.5">
+              <p className="type-callout font-medium">{t("pages:plugins.companionPerInstanceHeading")}</p>
+              <p className="type-footnote text-muted-foreground">{t("pages:plugins.companionPerInstanceSub")}</p>
+            </div>
+            <FieldGroup className="gap-4">{compFields.map((f) => (
+              <Field key={f.key}>
+                <FieldLabel htmlFor={"pcf-" + f.key}>{say(f.label) || f.key}{f.secret && <LockIcon className="ml-1 inline size-3 text-muted-foreground" aria-label={t("accounts:connect.secret")} />}{f.required === false && <span className="ml-1 font-normal text-muted-foreground">{t("accounts:connect.optional")}</span>}</FieldLabel>
+                <Input id={"pcf-" + f.key} className="font-mono" type={f.secret ? "password" : "text"} autoComplete="off" spellCheck={false} required={f.required !== false} disabled={busy}
+                  value={compVals[f.key] ?? ""} onChange={(ev) => setCompVals({ ...compVals, [f.key]: ev.target.value })} data-plugin-companion-field={f.key} />
+                {f.hint && <FieldDescription>{say(f.hint)}</FieldDescription>}
+              </Field>))}</FieldGroup>
+          </div>}
           <button type="submit" hidden />
         </form>
         {busy && <p className="type-footnote text-muted-foreground" data-plugin-connecting>{t("pages:plugins.connecting")}</p>}
         {err && <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-destructive/10 px-3 py-2 font-sans type-footnote text-destructive" role="alert" data-plugin-connect-error>{err}</pre>}
         <DialogFooter><Button variant="outline" disabled={busy} onClick={onClose}>{t("common:action.cancel")}</Button>
           <Button disabled={busy || !filled} onClick={() => void submit()} data-plugin-connect-go>{busy && <Spinner />}{t("pages:plugins.connectGo")}</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+/** owner only: configures and starts (or reconfigures) a plugin's shared companion daemon */
+function CompanionConfigDialog({ s, p, onClose, done }: { s: Store; p: Plugin; onClose: () => void; done: () => void | Promise<void> }) {
+  const t = useT()
+  const comp = p.installed?.companion
+  const fields = comp?.config ?? []
+  const [vals, setVals] = useState<Record<string, string>>({})
+  const [busy, setBusy] = useState(false), [err, setErr] = useState(""), [noVault, setNoVault] = useState(false)
+  useEffect(() => { vaultApi.status().then((x) => setNoVault(!x.initialized), () => {}) }, [])
+  const filled = fields.every((f) => f.required === false || (vals[f.key] ?? "").trim())
+  const name = nameOf(p)
+  const title = t("pages:plugins.companionDialogTitle", { name })
+  const submit = async () => {
+    setBusy(true); setErr("")
+    const config: Record<string, string> = {}
+    for (const f of fields) if ((vals[f.key] ?? "").trim()) config[f.key] = vals[f.key]
+    try {
+      await pluginsApi.configureCompanion(s.id, p.id, config)
+      setVals({})
+      toast(t("pages:plugins.companionSaved", { name }))
+      await done()
+    }
+    catch (x) { if (x instanceof Unauthenticated) report(x); else setErr((x as Error).message) }
+    finally { setBusy(false) }
+  }
+  if (noVault) return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-[440px]" data-plugin-companion-dialog="no-vault">
+        <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>{t("accounts:connect.noVault")}</DialogDescription></DialogHeader>
+        <DialogFooter><Button variant="outline" onClick={onClose}>{t("common:action.cancel")}</Button><Button onClick={() => { onClose(); go("#/vault") }} data-go-enable-vault>{t("accounts:connect.enableVault")}</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+  return (
+    <Dialog open onOpenChange={(o) => !o && !busy && onClose()}>
+      <DialogContent className="sm:max-w-[480px]" data-plugin-companion-dialog={p.id}>
+        <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>{t("pages:plugins.companionDialogSub")}</DialogDescription></DialogHeader>
+        <form className="contents" autoComplete="off" onSubmit={(ev) => { ev.preventDefault(); if (!busy && filled) void submit() }}>
+          {fields.length > 0 ? (
+            <FieldGroup className="gap-4">{fields.map((f) => (
+              <Field key={f.key}>
+                <FieldLabel htmlFor={"cf-" + f.key}>{say(f.label) || f.key}{f.secret && <LockIcon className="ml-1 inline size-3 text-muted-foreground" aria-label={t("accounts:connect.secret")} />}{f.required === false && <span className="ml-1 font-normal text-muted-foreground">{t("accounts:connect.optional")}</span>}</FieldLabel>
+                <Input id={"cf-" + f.key} className="font-mono" type={f.secret ? "password" : "text"} autoComplete="off" spellCheck={false} required={f.required !== false} disabled={busy}
+                  value={vals[f.key] ?? ""} onChange={(ev) => setVals({ ...vals, [f.key]: ev.target.value })} data-plugin-companion-field={f.key} />
+                {f.hint && <FieldDescription>{say(f.hint)}</FieldDescription>}
+              </Field>))}</FieldGroup>
+          ) : (
+            <p className="type-footnote text-muted-foreground" data-plugin-companion-nofields>{t("pages:plugins.companionDialogNoFields")}</p>
+          )}
+          <button type="submit" hidden />
+        </form>
+        {busy && <p className="type-footnote text-muted-foreground" data-plugin-companion-starting>{t("pages:plugins.companionStarting")}</p>}
+        {err && <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-destructive/10 px-3 py-2 font-sans type-footnote text-destructive" role="alert" data-plugin-companion-submit-error>{err}</pre>}
+        <DialogFooter><Button variant="outline" disabled={busy} onClick={onClose}>{t("common:action.cancel")}</Button>
+          <Button disabled={busy || !filled} onClick={() => void submit()} data-plugin-companion-go>{busy && <Spinner />}{t("pages:plugins.companionDialogGo")}</Button></DialogFooter>
       </DialogContent>
     </Dialog>
   )

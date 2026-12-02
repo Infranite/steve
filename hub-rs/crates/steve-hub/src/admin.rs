@@ -4,7 +4,7 @@ mod paths;
 mod routes;
 
 pub use paths::socket_path;
-pub(crate) use paths::{ReadyFile, ensure_private_dir};
+pub(crate) use paths::{ReadyFile, ensure_private_dir, tighten_owned_socket, unlink_owned_socket};
 pub(crate) use routes::StorageStatus;
 use std::{
     io,

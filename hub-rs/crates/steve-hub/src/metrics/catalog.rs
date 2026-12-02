@@ -1204,6 +1204,22 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Requests to a channel service. Labels: plugin, method, result (ok or reason).",
     ),
+    MetricSpec::histogram(
+        "steve_plugin_companion_health_seconds",
+        Seconds,
+        Buckets::Default,
+        "Time until a bundled companion daemon passed its readiness probe. Labels: plugin, companion.",
+    ),
+    MetricSpec::counter(
+        "steve_plugin_companion_lifecycle_total",
+        Count,
+        "Bundled companion daemon lifecycle transitions. Labels: plugin, companion, op (start, configure, upgrade, rollback, stop), result (ok, error, auto_rollback).",
+    ),
+    MetricSpec::counter(
+        "steve_plugin_companion_restarts_total",
+        Count,
+        "Bundled companion daemon processes that exited and are started again. Labels: plugin, companion.",
+    ),
     MetricSpec::gauge(
         "steve_plugin_inbound_backlog",
         Count,
