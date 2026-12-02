@@ -19,7 +19,11 @@
 //! 2. Once, at the top of the crate's `lib.rs` (not in a module): `steve_i18n::init!();`. It loads the crate's
 //!    `locales/zh-CN.json` and `locales/en.json` at compile time and rebuilds the crate when either changes.
 //! 3. Put each string in both files, flat keys, one object per file, sorted alphabetically by key
-//!    (run `python3 scripts/format-locales.py`; CI enforces this with `--check`):
+//!    (run `python3 scripts/format-locales.py`; CI enforces this with `--check`). When rebasing an
+//!    in-flight branch that hits conflicts on `locales/*.json`, run
+//!    `python3 scripts/format-locales.py --resolve-conflicts` to perform a key-level 3-way semantic
+//!    merge, review with `git diff`, then `git add hub-rs/crates/*/locales/*.json && git rebase --continue`
+//!    (same-key value conflicts fail closed and stay marked for manual resolution; see `CONTRIBUTING.md`):
 //!    ```json
 //!    { "hub.error.invalid": "参数不对：%{fields}", "hub.tag.duplicate": "已有同名标签" }
 //!    ```

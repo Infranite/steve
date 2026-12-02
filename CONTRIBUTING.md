@@ -34,6 +34,8 @@ npm run test:web
 
 CI enforces Rust formatting: run `cargo fmt --all` in `hub-rs/` with the pinned toolchain (`cargo +1.99.1 fmt --all`) before you push.
 
+Crate locale catalogs (`hub-rs/crates/*/locales/*.json`) are kept sorted alphabetically by key in canonical format. After adding or editing keys, run `python3 scripts/format-locales.py` (CI enforces this with `python3 scripts/format-locales.py --check`). When rebasing an in-flight pull request (`git fetch origin && git rebase origin/main`), if `hub-rs/crates/*/locales/*.json` conflicts due to the full catalog reorder, run `python3 scripts/format-locales.py --resolve-conflicts` to perform a key-level 3-way semantic merge and restore sorted formatting, review the result with `git diff`, and continue with `git add hub-rs/crates/*/locales/*.json && git rebase --continue`. If both sides modified the same key to different values, the script fails closed and leaves conflict markers intact; resolve those conflicting keys by hand and re-run `python3 scripts/format-locales.py`.
+
 The backup integration tests and supervisor fixtures use the same verified restic binary as a release. Before running those tests on a supported release platform, stage it next to both test executables from the repository root.
 
 ```sh
