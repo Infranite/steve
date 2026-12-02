@@ -496,4 +496,46 @@ async fn a_connector_declaring_calendar_v1_is_a_calendar_source() {
     assert_eq!(linked_cal["count"], 1);
     assert_eq!(linked_cal["active"], 1);
     assert_eq!(linked_cal["href"], "#/calendar");
+    assert_eq!(ext_conn["available_caps"], json!(["cal.read"]));
+    assert_eq!(ext_conn["capabilities"][0]["state"], "on");
+
+    // Turning cal.read off via PATCH stops calendar sync and flips the area to off.
+    let (s, patched) = e
+        .call(
+            "PATCH",
+            &format!("/api/connections/{conn}"),
+            Some(json!({"caps": []})),
+        )
+        .await;
+    assert_eq!(s, 200, "{patched}");
+    assert_eq!(patched["caps"], json!([]));
+    let (_, x_off) = e.call("GET", "/api/connections/integrations", None).await;
+    let ext_off = x_off["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["connections"].as_array().into_iter().flatten())
+        .find(|c| c["id"] == conn)
+        .expect("connector connection after disable");
+    assert_eq!(ext_off["capabilities"][0]["state"], "off");
+    assert_eq!(ext_off["available_caps"], json!(["cal.read"]));
+    let (s, sync_off) = e
+        .call("POST", &format!("/api/calendar/sources/{conn}/sync"), None)
+        .await;
+    assert_eq!(s, 404, "{sync_off}");
+
+    // Turning cal.read back on restores the capability and re-enables sync.
+    let (s, patched_on) = e
+        .call(
+            "PATCH",
+            &format!("/api/connections/{conn}"),
+            Some(json!({"caps": ["cal.read"]})),
+        )
+        .await;
+    assert_eq!(s, 200, "{patched_on}");
+    assert_eq!(patched_on["caps"], json!(["cal.read"]));
+    let (s, sync_on) = e
+        .call("POST", &format!("/api/calendar/sources/{conn}/sync"), None)
+        .await;
+    assert_eq!(s, 200, "{sync_on}");
 }

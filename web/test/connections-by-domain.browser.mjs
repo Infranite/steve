@@ -17,7 +17,7 @@ if (shots) mkdirSync(shots, { recursive: true })
 const now = Date.now()
 const okHealth = { last_ok: now - 60_000, last_error: "", error_at: 0 }
 
-function makeFixture(capsChat, pausedChat) {
+function makeFixture(capsChat, pausedChat, capsCal, capsGh) {
   const openlarkChat = {
     id: "con_29eaf",
     account_id: "acc_chat",
@@ -57,10 +57,10 @@ function makeFixture(capsChat, pausedChat) {
     installed: true,
     health: okHealth,
     last_sync: now - 180_000,
-    caps: ["msg.receive"],
-    available_caps: ["msg.receive", "msg.send_as_user"],
+    caps: [...capsCal],
+    available_caps: ["cal.read"],
     capabilities: [
-      { area: "calendar", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["cal.read"] },
+      { area: "calendar", state: capsCal.includes("cal.read") ? "on" : "off", missing_scopes: [], suggested_scopes: [], caps: capsCal.includes("cal.read") ? ["cal.read"] : [] },
     ],
     owner: { party_id: "p_me", name: "张明", is_me: true },
     linked: [{ domain: "calendar", count: 19, active: 6, href: "#/calendar" }],
@@ -100,10 +100,10 @@ function makeFixture(capsChat, pausedChat) {
     installed: true,
     health: okHealth,
     last_sync: now - 300_000,
-    caps: ["repo.read", "repo.write"],
+    caps: [...capsGh],
     available_caps: ["repo.read", "repo.write"],
     capabilities: [
-      { area: "repo", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["repo.read", "repo.write"] },
+      { area: "repo", state: capsGh.length > 0 ? "on" : "off", missing_scopes: [], suggested_scopes: [], caps: [...capsGh] },
     ],
     linked: [{ domain: "repo", count: 4, active: 4, href: "#/github" }],
   }
@@ -126,7 +126,44 @@ function makeFixture(capsChat, pausedChat) {
     capabilities: [
       { area: "channel", state: "missing", missing_scopes: ["im:chat:readonly"], suggested_scopes: [], caps: [] },
     ],
+    detail: {
+      app_id: "cli_demo",
+      domain: "feishu",
+      app_name: "值班助手",
+      console_url: "https://open.feishu.cn/app/cli_demo",
+      permissions_url: "https://open.feishu.cn/app/cli_demo/auth",
+      publish_url: "https://open.feishu.cn/app/cli_demo/version",
+      missing: [{ scope: "im:chat:readonly", purpose: "群信息", level: "required", status: "missing" }],
+    },
     linked: [{ domain: "im", count: 5, href: "#/channels/acc/con_bot" }],
+  }
+  const feishuSelf = {
+    id: "con_feishu_me",
+    account_id: "acc_feishu_me",
+    adapter: "feishu_user",
+    adapter_name: "飞书个人授权",
+    provider: "feishu",
+    provider_name: "飞书 / Lark",
+    identity: "self",
+    name: "张明（原生）",
+    handle: "ou_me_1",
+    status: "ok",
+    installed: true,
+    health: okHealth,
+    last_sync: now - 120_000,
+    caps: ["msg.receive"],
+    available_caps: ["msg.receive", "msg.send_as_user"],
+    capabilities: [
+      { area: "channel", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["msg.receive"] },
+      { area: "send_as_you", state: "missing", missing_scopes: ["im:message.send_as_user"], suggested_scopes: [], caps: [] },
+    ],
+    detail: {
+      app_connection: "con_bot",
+      requested: ["im:message.send_as_user"],
+      granted: [],
+      missing: [{ scope: "im:message.send_as_user", purpose: "以你的名义发消息", level: "required", status: "missing" }],
+    },
+    linked: [{ domain: "im", count: 3, href: "#/channels/acc/con_feishu_me" }],
   }
   return {
     areas: [
@@ -150,9 +187,12 @@ function makeFixture(capsChat, pausedChat) {
         id: "feishu",
         name: "飞书 / Lark",
         status: "supported",
-        adapters: [{ id: "feishu_app", name: "机器人", identity: "bot", auth: "credential", device: false, capabilities: [], pairing: null, channel: null }],
+        adapters: [
+          { id: "feishu_app", name: "机器人", identity: "bot", auth: "credential", device: false, capabilities: [], pairing: null, channel: null },
+          { id: "feishu_user", name: "你本人", identity: "self", auth: "oauth", device: true, capabilities: [], pairing: { with: ["feishu_app"], required: true }, channel: null },
+        ],
         areas: [{ area: "channel", state: "supported" }, { area: "calendar", state: "supported" }],
-        connections: [openlarkChat, botWarn, openlarkCal],
+        connections: [openlarkChat, botWarn, feishuSelf, openlarkCal],
       },
       {
         id: "ics",
@@ -190,7 +230,7 @@ function makeFixture(capsChat, pausedChat) {
     installations: [
       { id: "con_29eaf", provider: "feishu", provider_name: "飞书 / Lark", name: "张明", status: "ok", missing: 0, identities: [{ kind: "you", connection: openlarkChat }] },
       { id: "con_43a8", provider: "feishu", provider_name: "飞书 / Lark", name: "张明", status: "ok", missing: 0, identities: [{ kind: "you", connection: openlarkCal }] },
-      { id: "con_bot", provider: "feishu", provider_name: "飞书 / Lark", name: "值班助手", status: "ok", missing: 1, identities: [{ kind: "steve", connection: botWarn }] },
+      { id: "con_bot", provider: "feishu", provider_name: "飞书 / Lark", name: "值班助手", status: "ok", missing: 2, identities: [{ kind: "steve", connection: botWarn }, { kind: "you", connection: feishuSelf }] },
       { id: "con_ics", provider: "ics", provider_name: "ICS 日历", name: "节假日订阅", status: "ok", missing: 0, identities: [{ kind: "you", connection: icsConn }] },
       { id: "con_gh", provider: "github", provider_name: "GitHub", name: "acme-bot[bot]", status: "ok", missing: 0, identities: [{ kind: "steve", connection: ghConn }] },
     ],
@@ -212,7 +252,10 @@ const calSource = {
 
 async function run({ width, scheme, lang }) {
   let capsChat = ["msg.receive"]
+  let capsCal = ["cal.read"]
+  let capsGh = ["repo.read"]
   let pausedChat = false
+  let failNextTriggerPatch = false
   let chanState = {
     connection_id: "con_29eaf",
     mode: "self",
@@ -226,6 +269,8 @@ async function run({ width, scheme, lang }) {
     ai_mark: true,
   }
   const patches = []
+  const ghPatches = []
+  const calPatches = []
   const channelPatches = []
   const errors = []
   const page = await browser.newPage({ locale: lang, viewport: { width, height: 960 }, colorScheme: scheme, reducedMotion: "reduce" })
@@ -240,7 +285,7 @@ async function run({ width, scheme, lang }) {
     const m = req.method(), p = u.pathname.slice(4)
     const json = (v, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(v) })
 
-    if (p === "/connections/integrations" && m === "GET") return json(makeFixture(capsChat, pausedChat))
+    if (p === "/connections/integrations" && m === "GET") return json(makeFixture(capsChat, pausedChat, capsCal, capsGh))
     if (p === "/connections/con_29eaf" && m === "PATCH") {
       const body = req.postDataJSON()
       patches.push(body)
@@ -248,10 +293,26 @@ async function run({ width, scheme, lang }) {
       if (typeof body?.paused === "boolean") pausedChat = body.paused
       return json({ id: "con_29eaf", status: pausedChat ? "paused" : "ok", caps: capsChat })
     }
+    if (p === "/connections/con_43a8" && m === "PATCH") {
+      const body = req.postDataJSON()
+      calPatches.push(body)
+      if (Array.isArray(body?.caps)) capsCal = [...body.caps]
+      return json({ id: "con_43a8", status: "ok", caps: capsCal })
+    }
+    if (p === "/connections/con_gh" && m === "PATCH") {
+      const body = req.postDataJSON()
+      ghPatches.push(body)
+      if (Array.isArray(body?.caps)) capsGh = [...body.caps]
+      return json({ id: "con_gh", status: "ok", caps: capsGh })
+    }
     if (p === "/channels" && m === "GET") {
       return json({ accounts: [chanState] })
     }
     if (p === "/channels/con_29eaf" && m === "PATCH") {
+      if (failNextTriggerPatch) {
+        failNextTriggerPatch = false
+        return json({ error: "save failed" }, 500)
+      }
       const body = req.postDataJSON()
       channelPatches.push(body)
       if (body?.trigger) chanState = { ...chanState, trigger: { ...chanState.trigger, ...body.trigger } }
@@ -317,7 +378,7 @@ async function run({ width, scheme, lang }) {
     // Switch to By Account view and verify deduplicated list.
     await page.locator('[data-view-opt="account"]').click()
     await page.locator('[data-connections-view="account"]').waitFor()
-    assert.equal(await page.locator("[data-account-row]").count(), 5)
+    assert.equal(await page.locator("[data-account-row]").count(), 6)
     await fits("overview-account")
     await shot("after-02-connections-by-account")
 
@@ -333,8 +394,59 @@ async function run({ width, scheme, lang }) {
     assert.equal(await page.locator("[data-trigger-words]").count(), 0, "calendar-only connection must never render trigger prefixes")
     assert.equal(await page.locator('[data-linked-card="calendar"]').count(), 1)
     assert.equal(await page.locator('[data-connection-detail="con_43a8"] [data-conn-attention]').count(), 0)
+
+    // Calendar-only ext_ws connection exposes cal.read toggle and persists via PATCH.
+    const calToggle = page.locator('[data-cap-toggle="cal.read"]')
+    await calToggle.waitFor()
+    await calToggle.click()
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-cap-toggle="cal.read"]')
+      return (el?.checked === false || el?.getAttribute("aria-checked") === "false") && !el?.disabled
+    })
+    assert.deepEqual(calPatches.at(-1)?.caps, [])
+    await calToggle.click()
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-cap-toggle="cal.read"]')
+      return (el?.checked === true || el?.getAttribute("aria-checked") === "true") && !el?.disabled
+    })
+    assert.deepEqual(calPatches.at(-1)?.caps, ["cal.read"])
     await fits("detail-calendar")
     await shot("after-03-detail-calendar-only")
+
+    // Read-only GitHub connection splits repo.read & repo.write: off->on never escalates to repo.write.
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations/connections/con_gh?focus=repo`)
+    await page.locator('[data-connection-detail="con_gh"]').waitFor()
+    const repoRead = page.locator('[data-cap-toggle="repo.read"]')
+    const repoWrite = page.locator('[data-cap-toggle="repo.write"]')
+    await repoRead.waitFor()
+    await repoWrite.waitFor()
+    const isChecked = (sel) => page.evaluate((s) => {
+      const el = document.querySelector(s)
+      return el?.checked === true || el?.getAttribute("aria-checked") === "true"
+    }, sel)
+    assert.equal(await isChecked('[data-cap-toggle="repo.read"]'), true)
+    assert.equal(await isChecked('[data-cap-toggle="repo.write"]'), false)
+    await repoRead.click()
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-cap-toggle="repo.read"]')
+      return (el?.checked === false || el?.getAttribute("aria-checked") === "false") && !el?.disabled
+    })
+    assert.deepEqual(ghPatches.at(-1)?.caps, [])
+    await repoRead.click()
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-cap-toggle="repo.read"]')
+      return (el?.checked === true || el?.getAttribute("aria-checked") === "true") && !el?.disabled
+    })
+    assert.deepEqual(ghPatches.at(-1)?.caps, ["repo.read"])
+    assert.equal(ghPatches.some((b) => Array.isArray(b.caps) && b.caps.includes("repo.write")), false)
+    await fits("detail-gh-readonly")
+
+    // Native Feishu personal connection falls back to paired app's console_url and grant link.
+    await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations/connections/con_feishu_me`)
+    await page.locator('[data-connection-detail="con_feishu_me"]').waitFor()
+    assert.equal(await page.locator('a[href="https://open.feishu.cn/app/cli_demo"]').count(), 1, "toolbar console link must resolve via paired app")
+    assert.equal(await page.locator("[data-user-grant-link]").count(), 1, "UserPermissionsBlock must show console grant link via paired app")
+    await fits("detail-feishu-self")
 
     // Open IM-only Feishu connection detail: trigger prefixes are visible & editable even while trigger is OFF.
     await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations/connections/con_29eaf?focus=im`)
@@ -345,6 +457,14 @@ async function run({ width, scheme, lang }) {
     assert.equal(await page.locator('[data-detail-section="im"]').count(), 1)
     assert.equal(await page.locator('[data-detail-section="calendar"]').count(), 0, "IM-only connection must not render Calendar section")
     assert.equal(await page.locator('[data-linked-card="im"]').count(), 1)
+
+    // Failed trigger word save preserves user input instead of clearing it.
+    failNextTriggerPatch = true
+    await page.locator("[data-trigger-word-input]").fill("keepme")
+    await page.locator("[data-trigger-word-add]").click()
+    await page.waitForFunction(() => !document.querySelector("[data-trigger-word-input]")?.disabled)
+    assert.equal(await page.locator("[data-trigger-word-input]").inputValue(), "keepme")
+    assert.equal(await page.locator('[data-trigger-word-chip="/keepme"]').count(), 0)
 
     // Add a trigger prefix without leading slash while trigger is still OFF, then remove /ai.
     await page.locator("[data-trigger-word-input]").fill("steve")

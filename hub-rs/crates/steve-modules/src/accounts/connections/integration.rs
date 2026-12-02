@@ -50,14 +50,15 @@ pub const DOMAINS: [(&str, &[&str]); 7] = [
     ("tasks", &["tasks", "approval", "minutes"]),
 ];
 
-/// Canonical capability domain of an area (`channel` / `send_as_you` -> `im`, etc.).
-pub fn domain_of_area(area: &str) -> &'static str {
+/// Canonical capability domain of an area (`channel` / `send_as_you` -> `Some("im")`, etc.).
+/// Returns `None` for unknown area identifiers instead of silently bucketing them into `"im"`.
+pub fn domain_of_area(area: &str) -> Option<&'static str> {
     for (domain, areas) in DOMAINS {
         if areas.contains(&area) {
-            return domain;
+            return Some(domain);
         }
     }
-    "im"
+    None
 }
 
 /// The area a capability code belongs to (`events` has none: it feeds the others).
@@ -718,57 +719,52 @@ impl Connections {
             .modules()
             .store
             .read::<_, steve_store::StoreError>(|c| {
+                let conn_ids: Vec<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
+                let mut party_ids: Vec<&str> = items
+                    .iter()
+                    .map(|(_, pid)| pid.as_str())
+                    .filter(|pid| !pid.is_empty())
+                    .collect();
+                party_ids.sort_unstable();
+                party_ids.dedup();
+
+                let parties = steve_store::parties::names_and_users(c, &party_ids)?;
+                let spaces_by_conn =
+                    steve_store::channel_spaces::active_counts_for_connections(c, &ws, &conn_ids)?;
+                let cals_by_conn = steve_store::calendar::CalendarRepo::new(c)
+                    .counts_for_connections(&ws, &me, &conn_ids)?;
+                let repos_by_conn = steve_store::github::repo_counts_for_connections(c, &conn_ids)?;
+                let folders_by_conn =
+                    steve_store::mail::folder_counts_for_connections(c, &conn_ids)?;
+                let unread_by_conn =
+                    steve_store::mail::unread_counts_for_connections(c, &conn_ids)?;
+                let teams_by_conn =
+                    steve_store::Teams(c).chart_counts_for_connections(&ws, &conn_ids)?;
+
                 let mut out = HashMap::with_capacity(items.len());
                 for (conn_id, party_id) in &items {
-                    let owner = if party_id.is_empty() {
-                        None
-                    } else {
-                        let name = steve_store::parties::Parties::new(c)
-                            .name(party_id)?
-                            .unwrap_or_default();
-                        let user_id = steve_store::parties::user_id(c, party_id)?;
+                    let owner = parties.get(party_id.as_str()).and_then(|(name, user_id)| {
                         (!name.is_empty()).then(|| OwnerRef {
                             party_id: party_id.clone(),
-                            name,
+                            name: name.clone(),
                             is_me: user_id.as_deref() == Some(me.as_str()),
                         })
-                    };
-                    let spaces =
-                        steve_store::channel_spaces::active_for_connection(c, &ws, conn_id)?.max(0)
-                            as u64;
-                    let cals =
-                        steve_store::calendar::CalendarRepo::new(c).of_connection(conn_id)?;
-                    let mut cal_total = 0u64;
-                    let mut cal_enabled = 0u64;
-                    let mut cal_errors = 0u64;
-                    for cal in cals.iter().filter(|x| !x.gone && x.owner_user == me) {
-                        cal_total += 1;
-                        if cal.enabled {
-                            cal_enabled += 1;
-                            if cal.sync_state == "error" {
-                                cal_errors += 1;
-                            }
-                        }
-                    }
-                    let repos = steve_store::github::repos_of_connection(c, conn_id)?;
-                    let repo_total = repos.len() as u64;
-                    let repo_enabled = repos.iter().filter(|r| r.enabled).count() as u64;
-                    let mail_folders = steve_store::mail::folders(c, conn_id)?.len() as u64;
-                    let mail_unread = steve_store::mail::unread_of(c, conn_id)?.max(0) as u64;
-                    let teams = steve_store::Teams(c).chart(&ws, conn_id)?.len() as u64;
+                    });
+                    let cal = cals_by_conn.get(conn_id).copied().unwrap_or_default();
+                    let repo = repos_by_conn.get(conn_id).copied().unwrap_or_default();
                     out.insert(
                         conn_id.clone(),
                         ConnFacts {
                             owner,
-                            spaces,
-                            cal_total,
-                            cal_enabled,
-                            cal_errors,
-                            repo_total,
-                            repo_enabled,
-                            mail_folders,
-                            mail_unread,
-                            teams,
+                            spaces: spaces_by_conn.get(conn_id).copied().unwrap_or(0),
+                            cal_total: cal.total,
+                            cal_enabled: cal.enabled,
+                            cal_errors: cal.errors,
+                            repo_total: repo.total,
+                            repo_enabled: repo.enabled,
+                            mail_folders: folders_by_conn.get(conn_id).copied().unwrap_or(0),
+                            mail_unread: unread_by_conn.get(conn_id).copied().unwrap_or(0),
+                            teams: teams_by_conn.get(conn_id).copied().unwrap_or(0),
                         },
                     );
                 }
@@ -1134,17 +1130,18 @@ mod platform_tests {
 
     #[test]
     fn domain_mapping_and_legacy_calendar_reconcile() {
-        assert_eq!(domain_of_area("channel"), "im");
-        assert_eq!(domain_of_area("send_as_you"), "im");
-        assert_eq!(domain_of_area("calendar"), "calendar");
-        assert_eq!(domain_of_area("docs"), "docs");
-        assert_eq!(domain_of_area("sheets"), "docs");
-        assert_eq!(domain_of_area("directory"), "directory");
-        assert_eq!(domain_of_area("mail"), "mail");
-        assert_eq!(domain_of_area("repo"), "repo");
-        assert_eq!(domain_of_area("tasks"), "tasks");
-        assert_eq!(domain_of_area("approval"), "tasks");
-        assert_eq!(domain_of_area("minutes"), "tasks");
+        assert_eq!(domain_of_area("channel"), Some("im"));
+        assert_eq!(domain_of_area("send_as_you"), Some("im"));
+        assert_eq!(domain_of_area("calendar"), Some("calendar"));
+        assert_eq!(domain_of_area("docs"), Some("docs"));
+        assert_eq!(domain_of_area("sheets"), Some("docs"));
+        assert_eq!(domain_of_area("directory"), Some("directory"));
+        assert_eq!(domain_of_area("mail"), Some("mail"));
+        assert_eq!(domain_of_area("repo"), Some("repo"));
+        assert_eq!(domain_of_area("tasks"), Some("tasks"));
+        assert_eq!(domain_of_area("approval"), Some("tasks"));
+        assert_eq!(domain_of_area("minutes"), Some("tasks"));
+        assert_eq!(domain_of_area("unknown_area"), None);
 
         // Legacy ext_ws calendar connector (no connector field in config yet, 19 calendars, 0 spaces)
         let mut caps = vec![

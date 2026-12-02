@@ -1,12 +1,15 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
+  areaAvailableCodes,
   buildConnectionsModel,
   connectionAttention,
   displayableHandle,
+  domainsOfConnection,
   filterAccountConnections,
   filterDomainSections,
   shouldShowBrowseControls,
+  toggleSingleCap,
 } from "../src/integrations/connections-model.ts"
 import {
   MAX_TRIGGER_WORDS,
@@ -246,4 +249,64 @@ test("triggerScopeKind and triggerWhoKind classify Hub trigger arrays determinis
   assert.equal(triggerWhoKind(["me"]), "me")
   assert.equal(triggerWhoKind(["*"]), "anyone")
   assert.equal(triggerWhoKind(["p_1", "p_2"]), "some")
+})
+
+test("atomic capability toggles never silently grant write caps when re-enabling read-only connections", () => {
+  const repoCap = { area: "repo", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["repo.read"] }
+  const available = ["repo.read", "repo.write"]
+  assert.deepEqual(areaAvailableCodes(repoCap, available), ["repo.read", "repo.write"])
+
+  // Disabling repo.read then re-enabling repo.read preserves read-only and never adds repo.write.
+  const afterOff = toggleSingleCap(["repo.read"], available, "repo.read", false)
+  assert.deepEqual(afterOff, [])
+  const afterOn = toggleSingleCap(afterOff, available, "repo.read", true)
+  assert.deepEqual(afterOn, ["repo.read"])
+  assert.equal(afterOn.includes("repo.write"), false)
+
+  // Un-available capability codes are rejected.
+  assert.deepEqual(toggleSingleCap(["cal.read"], ["cal.read"], "cal.write", true), ["cal.read"])
+})
+
+test("Feishu bot missing only directory scopes badges directory without badging healthy IM", () => {
+  const ig = sampleIntegrations()
+  const bot = {
+    ...ig.providers[0].connections[0],
+    id: "con_bot_dir",
+    adapter: "feishu_app",
+    identity: "bot",
+    caps: ["msg.receive", "msg.send"],
+    available_caps: ["msg.receive", "msg.send", "directory.read"],
+    capabilities: [
+      { area: "channel", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["msg.receive", "msg.send"] },
+      { area: "directory", state: "missing", missing_scopes: ["contact:department.base:readonly"], suggested_scopes: [], caps: [] },
+    ],
+    detail: {
+      app_id: "cli_1",
+      domain: "feishu",
+      console_url: "https://open.feishu.cn/app/cli_1",
+      permissions_url: "https://open.feishu.cn/app/cli_1/auth",
+      publish_url: "https://open.feishu.cn/app/cli_1/version",
+      missing: [
+        { scope: "contact:department.base:readonly", purpose: "组织架构同步", level: "directory", status: "missing" },
+      ],
+    },
+    linked: [{ domain: "im", count: 8, href: "#/channels/acc/con_bot_dir" }],
+  }
+  assert.equal(connectionAttention(bot, "im"), null)
+  assert.deepEqual(connectionAttention(bot, "directory"), { kind: "missing", count: 1 })
+  assert.deepEqual(connectionAttention(bot), { kind: "missing", count: 1 })
+})
+
+test("connections with an off capability still project into that domain so users can re-enable it", () => {
+  const ig = sampleIntegrations()
+  const hybrid = {
+    ...ig.providers[0].connections[0],
+    id: "con_hybrid_off",
+    capabilities: [
+      { area: "channel", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["msg.receive"] },
+      { area: "calendar", state: "off", missing_scopes: [], suggested_scopes: [], caps: [] },
+    ],
+    linked: [{ domain: "im", count: 4, href: "#/channels/acc/con_hybrid_off" }],
+  }
+  assert.deepEqual(domainsOfConnection(hybrid, ig.providers[0]), ["im", "calendar"])
 })

@@ -1,5 +1,7 @@
 //! Calendar cache repositories. Provider data and ownership policy are handled by callers.
 
+use std::collections::HashMap;
+
 use sea_query::{Expr, ExprTrait, Func, LikeExpr, OnConflict, Order, Query, SelectStatement};
 use serde::Serialize;
 
@@ -276,6 +278,14 @@ pub struct Meeting<'a> {
     pub key: &'a str,
 }
 
+/// Aggregate live calendar counts for one connection and owner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CalConnectionCounts {
+    pub total: u64,
+    pub enabled: u64,
+    pub errors: u64,
+}
+
 impl<C: Read> CalendarRepo<'_, C> {
     pub fn calendar(&mut self, id: &str) -> Result<Option<CalRow>> {
         self.0.one(
@@ -295,6 +305,50 @@ impl<C: Read> CalendarRepo<'_, C> {
                 ]),
             CalRow::from_row,
         )
+    }
+
+    pub fn counts_for_connections(
+        &mut self,
+        ws: &str,
+        owner_user: &str,
+        conns: &[&str],
+    ) -> Result<HashMap<String, CalConnectionCounts>> {
+        if conns.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids = self.0.db().dialect().text_array(conns)?;
+        let rows = self.0.all(
+            Query::select()
+                .column("connection_id")
+                .expr(Expr::cust("count(*)"))
+                .expr(Func::count(Expr::case(
+                    Expr::col("enabled").ne(0_i64),
+                    1_i64,
+                )))
+                .expr(Func::count(Expr::case(
+                    Expr::col("enabled")
+                        .ne(0_i64)
+                        .and(Expr::col("sync_state").eq("error")),
+                    1_i64,
+                )))
+                .from(CALENDARS)
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("owner_user").eq(owner_user))
+                .and_where(Expr::col("gone").eq(0_i64))
+                .and_where(Expr::col("connection_id").in_subquery(ids))
+                .group_by_col("connection_id"),
+            |r| {
+                Ok((
+                    r.get::<String>(0)?,
+                    CalConnectionCounts {
+                        total: u64::try_from(r.get::<i64>(1)?).unwrap_or(0),
+                        enabled: u64::try_from(r.get::<i64>(2)?).unwrap_or(0),
+                        errors: u64::try_from(r.get::<i64>(3)?).unwrap_or(0),
+                    },
+                ))
+            },
+        )?;
+        Ok(rows.into_iter().collect())
     }
 
     pub fn of_user(&mut self, ws: &str, user: &str) -> Result<Vec<CalRow>> {

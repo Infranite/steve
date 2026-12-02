@@ -87,6 +87,25 @@ export function missingPermissionsCount(c: IConnection): number {
   return scopes.size
 }
 
+/** Domain a detail-level missing permission row belongs to, preventing e.g. missing Feishu
+ * directory scopes from badging a healthy IM row. */
+function missingRowDomain(row: MissingRow, fallback: DomainId): DomainId {
+  if (row.level === "directory" || row.scope.startsWith("contact:")) return "directory"
+  if (row.scope.startsWith("calendar:") || row.scope.startsWith("cal.")) return "calendar"
+  if (row.scope.startsWith("mail:") || row.scope.startsWith("mail.")) return "mail"
+  if (
+    row.scope.startsWith("docs:")
+    || row.scope.startsWith("docx:")
+    || row.scope.startsWith("drive:")
+    || row.scope.startsWith("wiki:")
+    || row.scope.startsWith("sheets:")
+    || row.scope.startsWith("bitable:")
+  ) return "docs"
+  if (row.scope.startsWith("task:") || row.scope.startsWith("approval:") || row.scope.startsWith("vc:")) return "tasks"
+  if (row.scope.startsWith("im:") || row.scope.startsWith("msg.")) return "im"
+  return fallback
+}
+
 /** Abnormal attention state for a connection, or `null` when healthy (healthy rows show no badge). */
 export function connectionAttention(c: IConnection, domain?: DomainId): ConnectionAttention | null {
   if (!c.installed) return { kind: "not_installed" }
@@ -109,11 +128,15 @@ export function connectionAttention(c: IConnection, domain?: DomainId): Connecti
         for (const s of cap.missing_scopes) missingInDomain.add(s)
       }
     }
+    const detailMissing = (c.detail as { missing?: MissingRow[] } | undefined)?.missing
+    if (Array.isArray(detailMissing)) {
+      const fallback = primaryDomainOf(c)
+      for (const row of detailMissing) {
+        if (missingRowDomain(row, fallback) === domain) missingInDomain.add(row.scope)
+      }
+    }
     if (missingInDomain.size > 0) return { kind: "missing", count: missingInDomain.size }
     if (domainCaps.some((cap) => cap.state === "missing")) return { kind: "missing", count: 1 }
-    // Detail-level missing permissions (e.g. Feishu app bot check) belong to IM / primary domain
-    const totalMissing = missingPermissionsCount(c)
-    if (totalMissing > 0 && domain === primaryDomainOf(c)) return { kind: "missing", count: totalMissing }
     return null
   }
 
@@ -132,22 +155,18 @@ function primaryDomainOf(c: IConnection): DomainId {
 
 /**
  * Capability domains into which `c` projects.
- * - Prefers active (`on` or `missing`) capabilities and domains with real linked objects (`count > 0`).
- * - Falls back to non-planned capabilities or the provider's supported domains when everything is
- *   switched off or the adapter is not installed, so a connection never disappears from management.
+ * - Includes every non-planned capability (`on`, `missing`, AND `off`) so turning a capability off
+ *   never hides the connection from that domain's filter when the user wants to re-enable it.
+ * - Also includes domains with real linked objects (`count > 0`), and falls back to the provider's
+ *   supported domains when the adapter is uninstalled so a connection never disappears.
  */
 export function domainsOfConnection(c: IConnection, provider: IProvider): DomainId[] {
   const set = new Set<DomainId>()
   for (const cap of c.capabilities) {
-    if (cap.state === "on" || cap.state === "missing") set.add(domainOfArea(cap.area))
+    if (cap.state !== "planned") set.add(domainOfArea(cap.area))
   }
   for (const link of c.linked ?? []) {
     if (link.count > 0) set.add(link.domain)
-  }
-  if (set.size === 0) {
-    for (const cap of c.capabilities) {
-      if (cap.state !== "planned") set.add(domainOfArea(cap.area))
-    }
   }
   if (set.size === 0) {
     for (const a of provider.areas) {
@@ -310,6 +329,39 @@ export function siblingConnections(x: Integrations, target: ResolvedConnection):
 /** Non-planned capability states of a connection belonging to a given domain. */
 export function capabilitiesInDomain(c: IConnection, domain: DomainId): CapState[] {
   return c.capabilities.filter((cap) => cap.state !== "planned" && domainOfArea(cap.area) === domain)
+}
+
+const AREA_CAP_MATCHERS: Partial<Record<AreaId, (code: string) => boolean>> = {
+  channel: (code) => code === "msg.receive" || code === "msg.send",
+  send_as_you: (code) => code === "msg.send_as_user",
+  calendar: (code) => code.startsWith("cal."),
+  mail: (code) => code.startsWith("mail."),
+  repo: (code) => code.startsWith("repo."),
+  directory: (code) => code.startsWith("directory."),
+}
+
+/**
+ * Atomic capability codes toggleable for `cap.area`, strictly filtered against `availableCaps`.
+ * Rendering one switch per code guarantees that disabling and re-enabling a read-only connection
+ * never silently grants a write capability (such as `repo.write`, `mail.send`, or `msg.send`).
+ */
+export function areaAvailableCodes(cap: CapState, availableCaps: readonly string[]): string[] {
+  const match = AREA_CAP_MATCHERS[cap.area]
+  if (!match) return []
+  return availableCaps.filter(match)
+}
+
+/** Pure transition for toggling a single atomic capability code against `availableCaps`. */
+export function toggleSingleCap(
+  enabledCaps: readonly string[],
+  availableCaps: readonly string[],
+  code: string,
+  on: boolean,
+): string[] {
+  if (!availableCaps.includes(code)) return [...enabledCaps]
+  return on
+    ? (enabledCaps.includes(code) ? [...enabledCaps] : [...enabledCaps, code])
+    : enabledCaps.filter((c) => c !== code)
 }
 
 /** Whether `handle` is worth displaying beside `name` (skips duplicates and opaque internal ids). */

@@ -340,6 +340,13 @@ impl<T: ConnectionProvider> ConnectionProvider for LocalizedCalendar<T> {
     fn available_caps(&self, granted_scopes: &[String]) -> Vec<String> {
         self.inner.available_caps(granted_scopes)
     }
+    fn available_caps_for(
+        &self,
+        granted_scopes: &[String],
+        config: &serde_json::Value,
+    ) -> Vec<String> {
+        self.inner.available_caps_for(granted_scopes, config)
+    }
     fn integration(&self) -> steve_modules::accounts::connections::Integration {
         let mut i = self.inner.integration();
         i.provider_name = self.display_name();
@@ -348,6 +355,28 @@ impl<T: ConnectionProvider> ConnectionProvider for LocalizedCalendar<T> {
             c.note = Some(note.clone());
         }
         i
+    }
+    fn integration_for(
+        &self,
+        config: &serde_json::Value,
+    ) -> steve_modules::accounts::connections::Integration {
+        let mut i = self.inner.integration_for(config);
+        i.provider_name = self.display_name();
+        let note = self.localized_note();
+        for c in &mut i.capabilities {
+            c.note = Some(note.clone());
+        }
+        i
+    }
+    fn connection_capabilities(
+        &self,
+        integration: &steve_modules::accounts::connections::Integration,
+        enabled: &[String],
+        available: &[String],
+        config: &serde_json::Value,
+    ) -> Vec<steve_modules::accounts::connections::CapState> {
+        self.inner
+            .connection_capabilities(integration, enabled, available, config)
     }
     fn integration_detail(
         &self,

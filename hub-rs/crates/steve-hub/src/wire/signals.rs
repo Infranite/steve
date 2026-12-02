@@ -136,11 +136,31 @@ impl ConnectionProvider for GithubSource {
     fn integration(&self) -> Integration {
         self.0.integration()
     }
+    fn integration_for(&self, config: &serde_json::Value) -> Integration {
+        self.0.integration_for(config)
+    }
+    fn connection_capabilities(
+        &self,
+        integration: &Integration,
+        enabled: &[String],
+        available: &[String],
+        config: &serde_json::Value,
+    ) -> Vec<steve_modules::accounts::connections::CapState> {
+        self.0
+            .connection_capabilities(integration, enabled, available, config)
+    }
     fn token_kind(&self) -> TokenKind {
         self.0.token_kind()
     }
     fn available_caps(&self, granted_scopes: &[String]) -> Vec<String> {
         self.0.available_caps(granted_scopes)
+    }
+    fn available_caps_for(
+        &self,
+        granted_scopes: &[String],
+        config: &serde_json::Value,
+    ) -> Vec<String> {
+        self.0.available_caps_for(granted_scopes, config)
     }
     fn reauth_question(&self, account: &str) -> String {
         self.0.reauth_question(account)

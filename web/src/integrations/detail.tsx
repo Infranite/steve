@@ -5,7 +5,6 @@ import { useEffect, useState } from "react"
 import { Trans } from "react-i18next"
 import {
   ArrowUpRightIcon,
-  BanIcon,
   CalendarIcon,
   ChevronRightIcon,
   ContactRoundIcon,
@@ -20,46 +19,30 @@ import {
   PlugIcon,
   RefreshCwIcon,
   TriangleAlertIcon,
-  XIcon,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Spinner } from "@/components/ui/spinner"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Badge } from "@/components/affect/badge-clean"
 import { IntegrationRow } from "@/components/affect/integration-settings-clean"
-import { Disclosure, Empty, go, Group, Page, Row, SectionLabel, Segmented } from "@/ui"
+import { Disclosure, Empty, go, Group, Page, Row, SectionLabel } from "@/ui"
 import { Select } from "@/view-shared"
 import { t as tr, useT } from "@/i18n"
 import { tm, toast } from "@/store"
 import { useBusy } from "@/accounts/load"
 import { useHubQuery } from "@/data/use-hub-query"
 import { hasExternalWritePolicy, ServiceWritePolicy } from "@/accounts/write-policy"
-import { accountsApi, CONN_STATUS } from "@/api/accounts"
+import { accountsApi, capLabel, CONN_STATUS } from "@/api/accounts"
 import {
-  attentionOf,
   channelsApi,
-  isDm,
-  spaceTitle,
-  TRIGGER_ALL_DMS,
-  TRIGGER_EVERYWHERE,
   type ChannelAccount,
   type Rule,
   type Space,
   type Trigger,
 } from "@/api/channels"
-import { ScopePicker } from "@/channels/account"
-import {
-  MAX_IGNORE_PREFIXES,
-  MAX_IGNORE_PREFIX_LEN,
-  MAX_TRIGGER_WORDS,
-  SEND_DELAY_OPTIONS_S,
-  TRIGGER_SCOPE_PREVIEW_MAX,
-  prepareTriggerWordAdd,
-  triggerScopeKind,
-  triggerWhoKind,
-} from "@/channels/trigger-model"
+import { TriggerAdvancedControls, TriggerWordsEditor } from "@/channels/trigger-controls"
+import { SEND_DELAY_OPTIONS_S } from "@/channels/trigger-model"
 import {
   areaLabel,
   domainLabel,
@@ -77,10 +60,12 @@ import {
   type MissingRow,
 } from "@/api/integrations"
 import {
+  areaAvailableCodes,
   capabilitiesInDomain,
   displayableHandle,
   findResolvedConnection,
   siblingConnections,
+  toggleSingleCap,
   type ConnectionAttention,
   type ResolvedConnection,
 } from "@/integrations/connections-model"
@@ -216,15 +201,103 @@ const Blocked = ({ children, ...rest }: { children: React.ReactNode; [k: string]
   </div>
 )
 
-function capabilityCodesOf(cap: CapState, available: string[]): string[] {
-  if (cap.caps.length > 0) return cap.caps
-  if (cap.area === "channel") return available.filter((c) => c === "msg.receive" || c === "msg.send")
-  if (cap.area === "send_as_you") return available.filter((c) => c === "msg.send_as_user")
-  if (cap.area === "calendar") return available.filter((c) => c.startsWith("cal."))
-  if (cap.area === "mail") return available.filter((c) => c.startsWith("mail."))
-  if (cap.area === "repo") return available.filter((c) => c.startsWith("repo."))
-  if (cap.area === "directory") return available.filter((c) => c.startsWith("directory."))
-  return []
+/** Renders one switch per atomic capability code so disabling and re-enabling a read-only
+ * connection never silently grants a write capability (e.g. `repo.write`, `mail.send`, `msg.send`). */
+function CapAreaRows({
+  cap,
+  installed,
+  availableCaps,
+  enabledCaps,
+  capBusy,
+  onToggle,
+  link,
+  sectionDomain,
+  preferCapLabel = false,
+}: {
+  cap: CapState
+  installed: boolean
+  availableCaps: readonly string[]
+  enabledCaps: readonly string[]
+  capBusy: boolean
+  onToggle: (code: string, on: boolean) => void
+  link?: { href: string; label: string }
+  sectionDomain?: DomainId
+  preferCapLabel?: boolean
+}) {
+  const t = useT()
+  const codes = areaAvailableCodes(cap, availableCaps)
+  const missingBadge = cap.state === "missing" ? <Badge tone="warning" dot>{t("integrations:inst.cap.missing")}</Badge> : null
+  const missingSub = cap.state === "missing" && cap.missing_scopes.length > 0 ? cap.missing_scopes.join(", ") : undefined
+  const linkEl = link ? (
+    <a href={link.href} className="inline-flex items-center gap-0.5 type-footnote text-blue hover:underline">
+      {link.label}<ArrowUpRightIcon className="size-3" />
+    </a>
+  ) : null
+
+  if (installed && codes.length > 1) {
+    return (
+      <>
+        {codes.map((code, idx) => (
+          <Row
+            key={`${cap.area}:${code}`}
+            title={
+              <span className="inline-flex flex-wrap items-center gap-2">
+                <span>{capLabel(code)}</span>
+                {idx === 0 && missingBadge}
+              </span>
+            }
+            sub={idx === 0 ? missingSub : undefined}
+            data-detail-section={idx === 0 ? sectionDomain : undefined}
+            data-cap-area={cap.area}
+            data-cap-code={code}
+            data-cap-state={cap.state}
+          >
+            <div className="flex items-center gap-2.5">
+              {idx === 0 && linkEl}
+              <Switch
+                checked={enabledCaps.includes(code)}
+                disabled={capBusy || cap.state === "missing"}
+                onCheckedChange={(on) => onToggle(code, on)}
+                aria-label={capLabel(code)}
+                data-cap-toggle={code}
+              />
+            </div>
+          </Row>
+        ))}
+      </>
+    )
+  }
+
+  const singleCode = installed && codes.length === 1 ? codes[0] : null
+  const titleText = preferCapLabel && singleCode ? capLabel(singleCode) : areaLabel(cap.area)
+  return (
+    <Row
+      title={
+        <span className="inline-flex flex-wrap items-center gap-2">
+          <span>{titleText}</span>
+          {missingBadge}
+        </span>
+      }
+      sub={missingSub}
+      data-detail-section={sectionDomain}
+      data-cap-area={cap.area}
+      data-cap-code={singleCode ?? undefined}
+      data-cap-state={cap.state}
+    >
+      <div className="flex items-center gap-2.5">
+        {linkEl}
+        {singleCode && (
+          <Switch
+            checked={enabledCaps.includes(singleCode)}
+            disabled={capBusy || cap.state === "missing"}
+            onCheckedChange={(on) => onToggle(singleCode, on)}
+            aria-label={titleText}
+            data-cap-toggle={singleCode}
+          />
+        )}
+      </div>
+    </Row>
+  )
 }
 
 export function ConnectionDetailView({
@@ -268,7 +341,6 @@ function DetailBody({
   const name = c.name || c.handle
   const isBot = c.identity === "bot" || c.identity === "app"
   const kind: "steve" | "you" = isBot ? "steve" : "you"
-  const app = appOf(c)
   const service = viaService(c, p)
   const nativeFeishu = resolved.providerId === "feishu" && !service
   const imCaps = capabilitiesInDomain(c, "im")
@@ -281,7 +353,11 @@ function DetailBody({
   const hasIm = imCaps.length > 0
   const hasCal = calCaps.length > 0
   const siblings = siblingConnections(x, resolved)
-  const appConn = siblings.find((s) => s.connection.identity === "bot" || s.connection.identity === "app")?.connection
+  const userDetail = userOf(c)
+  const appConn =
+    (userDetail?.app_connection ? findResolvedConnection(x, userDetail.app_connection)?.connection : undefined)
+    ?? siblings.find((s) => s.connection.identity === "bot" || s.connection.identity === "app")?.connection
+  const app = appOf(c) ?? appOf(appConn)
 
   const C = useHubQuery(
     ["integrations", "channels", "detail", c.id],
@@ -312,12 +388,10 @@ function DetailBody({
   const enabledCaps = localCaps ?? c.caps ?? c.capabilities.flatMap((cap) => (cap.state === "on" ? cap.caps : []))
   const availableCaps = c.available_caps ?? []
 
-  const toggleCapCodes = async (codes: string[], on: boolean) => {
-    if (codes.length === 0) return
+  const toggleCapCode = async (code: string, on: boolean) => {
+    if (!availableCaps.includes(code)) return
     const prev = enabledCaps
-    const next = on
-      ? [...new Set([...prev, ...codes])]
-      : prev.filter((x) => !codes.includes(x))
+    const next = toggleSingleCap(prev, availableCaps, code, on)
     setLocalCaps(next)
     const ok = await actCap(() => accountsApi.patchConnection(c.id, { caps: next }), t("common:state.saved"))
     if (ok) reload()
@@ -455,37 +529,17 @@ function DetailBody({
               </a>
             </div>
             <Group>
-              {imCaps.map((cap) => {
-                const codes = capabilityCodesOf(cap, availableCaps)
-                const toggleable = c.installed && codes.length > 0 && codes.every((code) => availableCaps.includes(code))
-                const checked = codes.length > 0 ? codes.every((code) => enabledCaps.includes(code)) : cap.state === "on"
-                return (
-                  <Row
-                    key={cap.area}
-                    title={
-                      <span className="inline-flex flex-wrap items-center gap-2">
-                        <span>{areaLabel(cap.area)}</span>
-                        {cap.state === "missing" && (
-                          <Badge tone="warning" dot>{t("integrations:inst.cap.missing")}</Badge>
-                        )}
-                      </span>
-                    }
-                    sub={cap.state === "missing" && cap.missing_scopes.length > 0 ? cap.missing_scopes.join(", ") : undefined}
-                    data-cap-area={cap.area}
-                    data-cap-state={cap.state}
-                  >
-                    {toggleable && (
-                      <Switch
-                        checked={checked}
-                        disabled={capBusy || cap.state === "missing"}
-                        onCheckedChange={(on) => void toggleCapCodes(codes, on)}
-                        aria-label={areaLabel(cap.area)}
-                        data-cap-toggle={codes[0]}
-                      />
-                    )}
-                  </Row>
-                )
-              })}
+              {imCaps.map((cap) => (
+                <CapAreaRows
+                  key={cap.area}
+                  cap={cap}
+                  installed={c.installed}
+                  availableCaps={availableCaps}
+                  enabledCaps={enabledCaps}
+                  capBusy={capBusy}
+                  onToggle={(code, on) => void toggleCapCode(code, on)}
+                />
+              ))}
               {c.identity === "self" && hasExternalWritePolicy(c.detail) && (
                 <IntegrationRow
                   title={t("accounts:writePolicy.hub")}
@@ -512,18 +566,21 @@ function DetailBody({
                 {t("integrations:detail.openCalendar")}<ArrowUpRightIcon className="size-3" />
               </a>
             </div>
-            {availableCaps.includes("cal.read") && (
+            {calCaps.some((cap) => areaAvailableCodes(cap, availableCaps).length > 0) && (
               <div className="mb-2">
                 <Group>
-                  <Row title={t("api:cap.calRead")} data-cap-area="calendar">
-                    <Switch
-                      checked={enabledCaps.includes("cal.read")}
-                      disabled={capBusy}
-                      onCheckedChange={(on) => void toggleCapCodes(["cal.read"], on)}
-                      aria-label={t("api:cap.calRead")}
-                      data-cap-toggle="cal.read"
+                  {calCaps.map((cap) => (
+                    <CapAreaRows
+                      key={cap.area}
+                      cap={cap}
+                      installed={c.installed}
+                      availableCaps={availableCaps}
+                      enabledCaps={enabledCaps}
+                      capBusy={capBusy}
+                      onToggle={(code, on) => void toggleCapCode(code, on)}
+                      preferCapLabel
                     />
-                  </Row>
+                  ))}
                 </Group>
               </div>
             )}
@@ -537,42 +594,20 @@ function DetailBody({
             <Group>
               {otherCaps.map((cap) => {
                 const domain = domainOfArea(cap.area)
-                const codes = capabilityCodesOf(cap, availableCaps)
-                const toggleable = c.installed && codes.length > 0 && codes.every((code) => availableCaps.includes(code))
-                const checked = codes.length > 0 ? codes.every((code) => enabledCaps.includes(code)) : cap.state === "on"
                 const href = DOMAIN_LINK_HREF[domain]
                 const linkKey = DOMAIN_LINK_LABEL[domain]
                 return (
-                  <Row
+                  <CapAreaRows
                     key={cap.area}
-                    title={
-                      <span className="inline-flex flex-wrap items-center gap-2">
-                        <span>{areaLabel(cap.area)}</span>
-                        {cap.state === "missing" && <Badge tone="warning" dot>{t("integrations:inst.cap.missing")}</Badge>}
-                      </span>
-                    }
-                    sub={cap.state === "missing" && cap.missing_scopes.length > 0 ? cap.missing_scopes.join(", ") : undefined}
-                    data-detail-section={domain}
-                    data-cap-area={cap.area}
-                    data-cap-state={cap.state}
-                  >
-                    <div className="flex items-center gap-2.5">
-                      {href && linkKey && (
-                        <a href={href} className="inline-flex items-center gap-0.5 type-footnote text-blue hover:underline">
-                          {t(`integrations:detail.${linkKey}`)}<ArrowUpRightIcon className="size-3" />
-                        </a>
-                      )}
-                      {toggleable && (
-                        <Switch
-                          checked={checked}
-                          disabled={capBusy || cap.state === "missing"}
-                          onCheckedChange={(on) => void toggleCapCodes(codes, on)}
-                          aria-label={areaLabel(cap.area)}
-                          data-cap-toggle={codes[0]}
-                        />
-                      )}
-                    </div>
-                  </Row>
+                    cap={cap}
+                    installed={c.installed}
+                    availableCaps={availableCaps}
+                    enabledCaps={enabledCaps}
+                    capBusy={capBusy}
+                    onToggle={(code, on) => void toggleCapCode(code, on)}
+                    sectionDomain={domain}
+                    link={href && linkKey ? { href, label: t(`integrations:detail.${linkKey}`) } : undefined}
+                  />
                 )
               })}
             </Group>
@@ -624,8 +659,6 @@ function DetailBody({
   )
 }
 
-type TriggerScope = "all" | "dms" | "some"
-
 function ChannelSettingsBlock({
   kind,
   c,
@@ -644,10 +677,6 @@ function ChannelSettingsBlock({
   const [aiMark, setAiMark] = useState(chan.aiMark)
   const [delay, setDelay] = useState<string>(chan.sendDelay.set === null ? "default" : String(chan.sendDelay.set))
   const [trigger, setTrigger] = useState<Trigger | null>(chan.trigger)
-  const [word, setWord] = useState("")
-  const [prefix, setPrefix] = useState("")
-  const [picking, setPicking] = useState(false)
-  const [some, setSome] = useState(false)
   const [allSpaces, setAllSpaces] = useState<Space[] | null>(null)
 
   useEffect(() => {
@@ -694,34 +723,17 @@ function ChannelSettingsBlock({
     else setDelay(old)
   }
 
-  const saveTrigger = async (patch: Partial<Trigger>, toastMsg?: string): Promise<boolean> => {
+  const saveTrigger = async (patch: Partial<Trigger>): Promise<boolean> => {
     if (!trigger) return false
     const old = trigger
     setTrigger({ ...old, ...patch })
-    const ok = await act(() => channelsApi.patchAccount(c.id, { trigger: patch }), toastMsg)
+    const ok = await act(() => channelsApi.patchAccount(c.id, { trigger: patch }), t("channels:account.triggerSaved"))
     if (ok) {
       onChanged()
       return true
     }
     setTrigger(old)
     return false
-  }
-
-  const addTriggerWord = async () => {
-    if (!trigger) return
-    const res = prepareTriggerWordAdd(word, trigger.words)
-    if (!res.ok) {
-      if (res.reason === "invalid") toast(t("channels:trigger.invalid"))
-      if (res.reason !== "invalid") setWord("")
-      return
-    }
-    const ok = await saveTrigger({ words: [...trigger.words, res.word] }, t("channels:account.triggerSaved"))
-    if (ok) setWord("")
-  }
-
-  const removeTriggerWord = (w: string) => {
-    if (!trigger) return
-    void saveTrigger({ words: trigger.words.filter((x) => x !== w) }, t("channels:account.triggerSaved"))
   }
 
   const options = [
@@ -732,27 +744,7 @@ function ChannelSettingsBlock({
     { v: "default", l: t("channels:account.sendDelayDefault", { n: chan.sendDelay.def }) },
     ...SEND_DELAY_OPTIONS_S.map((n) => ({ v: String(n), l: t("channels:account.sendDelaySeconds", { n }) })),
   ]
-
   const spaces = allSpaces ?? chan.spaces
-  const scope: TriggerScope = trigger ? (some ? "some" : triggerScopeKind(trigger.where, TRIGGER_EVERYWHERE, TRIGGER_ALL_DMS)) : "all"
-  const chosen = trigger ? trigger.where.filter((x) => x !== TRIGGER_ALL_DMS && x !== TRIGGER_EVERYWHERE) : []
-  const byId = new Map(spaces.map((x) => [x.id, x]))
-  const blocked = spaces.filter((x) => attentionOf(x) === "blocked")
-  const blockedHere = scope === "all" ? blocked : scope === "dms" ? blocked.filter(isDm) : blocked.filter((x) => chosen.includes(x.id))
-  const word0 = trigger?.words[0] ?? "/bot"
-  const whoKind = trigger ? triggerWhoKind(trigger.who) : "me"
-
-  const setScope = (next: TriggerScope) => {
-    if (next === "some") {
-      setSome(true)
-      if (!chosen.length) setPicking(true)
-      return
-    }
-    setSome(false)
-    void saveTrigger({ where: [next === "all" ? TRIGGER_EVERYWHERE : TRIGGER_ALL_DMS] }, t("channels:account.triggerSaved"))
-  }
-
-  const ignorePrefixes = trigger?.ignore_prefixes ?? []
 
   return (
     <div className="mt-4 flex flex-col gap-2" data-channel-settings>
@@ -762,7 +754,7 @@ function ChannelSettingsBlock({
           {noSend ? (
             <span className="type-callout text-muted-foreground" data-default-locked>{t("integrations:inst.recordOnly")}</span>
           ) : v !== undefined ? (
-            <Select align="end" testId={"default-role-" + kind} value={v} onChange={(nv) => void savePreset(nv)} options={options} />
+            <Select align="end" testId={"default-role-" + kind} disabled={busy} value={v} onChange={(nv) => void savePreset(nv)} options={options} />
           ) : null}
           {busy && <Spinner className="size-3" />}
         </Row>
@@ -784,7 +776,7 @@ function ChannelSettingsBlock({
               <Switch
                 checked={trigger.on}
                 disabled={busy}
-                onCheckedChange={(on) => void saveTrigger({ on }, t("channels:account.triggerSaved"))}
+                onCheckedChange={(on) => void saveTrigger({ on })}
                 aria-label={t("integrations:detail.triggerEnable")}
                 data-trigger-on
               />
@@ -792,53 +784,7 @@ function ChannelSettingsBlock({
 
             <div className="flex min-w-0 flex-col gap-2 px-2 py-2.5 sm:flex-row sm:items-center sm:justify-between" data-trigger-words>
               <span className="shrink-0 type-body">{t("integrations:detail.triggerWords")}</span>
-              <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:justify-end">
-                {trigger.words.map((w) => (
-                  <span
-                    key={w}
-                    className="inline-flex h-7 items-center gap-1 rounded-full bg-muted pl-2.5 pr-1 type-footnote font-mono"
-                    data-trigger-word-chip={w}
-                  >
-                    <span>{w}</span>
-                    <button
-                      type="button"
-                      aria-label={t("channels:trigger.removeWord", { word: w })}
-                      disabled={busy}
-                      onClick={() => removeTriggerWord(w)}
-                      className="flex size-4 items-center justify-center rounded-full hover:bg-background"
-                      data-trigger-word-remove={w}
-                    >
-                      <XIcon className="size-3" />
-                    </button>
-                  </span>
-                ))}
-                <form
-                  className="inline-flex items-center gap-1"
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    void addTriggerWord()
-                  }}
-                >
-                  <Input
-                    aria-label={t("channels:trigger.addAria")}
-                    className="h-7 w-24 rounded-full font-mono md:type-footnote"
-                    placeholder={t("channels:trigger.addPlaceholder")}
-                    value={word}
-                    disabled={busy || trigger.words.length >= MAX_TRIGGER_WORDS}
-                    onChange={(e) => setWord(e.target.value)}
-                    data-trigger-word-input
-                  />
-                  <Button
-                    type="submit"
-                    size="xs"
-                    variant="outline"
-                    disabled={busy || !word.trim() || trigger.words.length >= MAX_TRIGGER_WORDS}
-                    data-trigger-word-add
-                  >
-                    {t("channels:trigger.addPrefix")}
-                  </Button>
-                </form>
-              </div>
+              <TriggerWordsEditor words={trigger.words} busy={busy} onSave={saveTrigger} showAddButton />
             </div>
           </>
         )}
@@ -859,6 +805,7 @@ function ChannelSettingsBlock({
           <Select
             align="end"
             testId="detail-send-delay"
+            disabled={busy}
             value={delay}
             onChange={(nv) => void saveDelay(nv)}
             options={delayOptions}
@@ -870,196 +817,10 @@ function ChannelSettingsBlock({
         <Disclosure label={t("integrations:detail.triggerMore")} data-trigger-more-toggle>
           <div className="pt-2" data-trigger-advanced>
             <Group>
-              <div className="flex min-w-0 flex-col gap-2 px-2 py-2.5" data-trigger-scope={scope}>
-                <div className="type-body">{t("channels:trigger.where")}</div>
-                <Segmented
-                  full
-                  className="w-full"
-                  size="sm"
-                  value={scope}
-                  onChange={setScope}
-                  options={[
-                    ["all", t("channels:trigger.scopeAll")],
-                    ["dms", t("channels:trigger.scopeDms")],
-                    ["some", t("channels:trigger.scopeSome")],
-                  ] as const}
-                />
-                {scope === "some" && (
-                  <div className="flex min-w-0 flex-wrap items-center gap-1" data-trigger-chosen>
-                    {chosen.slice(0, TRIGGER_SCOPE_PREVIEW_MAX).map((id) => {
-                      const sp = byId.get(id)
-                      const label = sp ? spaceTitle(sp) : t("channels:trigger.goneSpace")
-                      return (
-                        <span
-                          key={id}
-                          className="inline-flex h-6 min-w-0 max-w-[12rem] items-center gap-1 rounded-full bg-primary/10 pl-2.5 pr-1 type-footnote font-medium text-primary"
-                          title={label}
-                          data-trigger-where={label}
-                        >
-                          <span className="truncate">{label}</span>
-                          <button
-                            type="button"
-                            aria-label={t("channels:trigger.removeWhere", { name: label })}
-                            disabled={busy}
-                            onClick={() => {
-                              const rest = chosen.filter((y) => y !== id)
-                              void saveTrigger({ where: rest.length ? rest : [TRIGGER_EVERYWHERE] }, t("channels:account.triggerSaved"))
-                              if (!rest.length) setSome(false)
-                            }}
-                            className="flex size-4 shrink-0 items-center justify-center rounded-full hover:bg-primary/15"
-                          >
-                            <XIcon className="size-3" />
-                          </button>
-                        </span>
-                      )
-                    })}
-                    {chosen.length > TRIGGER_SCOPE_PREVIEW_MAX && (
-                      <button
-                        type="button"
-                        onClick={() => setPicking(true)}
-                        className="h-6 rounded-full bg-muted px-2.5 type-footnote tabular-nums text-muted-foreground hover:text-foreground"
-                        data-trigger-more
-                      >
-                        +{chosen.length - TRIGGER_SCOPE_PREVIEW_MAX}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setPicking(true)}
-                      className="h-6 rounded-full border border-dashed px-2.5 type-footnote text-muted-foreground hover:border-solid hover:text-foreground"
-                      data-trigger-pick
-                    >
-                      {t(chosen.length ? "channels:trigger.change" : "channels:trigger.pick")}
-                    </button>
-                  </div>
-                )}
-                {blockedHere.length > 0 && (
-                  <div className="flex items-start gap-1.5 rounded-lg bg-attention/10 px-3 py-2 type-footnote" data-trigger-blocked>
-                    <BanIcon className="mt-px size-3.5 shrink-0 text-attention" aria-hidden />
-                    <span className="min-w-0">
-                      {blockedHere.length === 1
-                        ? t("channels:trigger.blockedOne", { n: 1, name: spaceTitle(blockedHere[0]), word: word0 })
-                        : t("channels:trigger.blockedMany", { count: blockedHere.length, word: word0 })}
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              <div className="flex min-w-0 flex-col gap-2 px-2 py-2.5" data-trigger-who={whoKind}>
-                <div className="type-body">{t("channels:trigger.who")}</div>
-                <Segmented
-                  full
-                  className="w-full"
-                  size="sm"
-                  value={whoKind}
-                  onChange={(next) => {
-                    if (next !== "some") {
-                      void saveTrigger({ who: [next === "anyone" ? "*" : "me"] }, t("channels:account.triggerSaved"))
-                    }
-                  }}
-                  options={[
-                    ["me", t("channels:trigger.whoMe")],
-                    ["anyone", t("channels:trigger.whoAnyone")],
-                    ...(whoKind === "some" ? [["some", t("channels:trigger.whoSome", { count: trigger.who.filter((x) => x !== "me").length })] as const] : []),
-                  ] as any}
-                />
-              </div>
-
-              <div className="flex min-w-0 flex-col gap-2 px-2 py-2.5" data-trigger-reply={trigger.reply ?? "thread"}>
-                <div className="type-body">{t("channels:trigger.reply")}</div>
-                <Segmented
-                  full
-                  className="w-full"
-                  size="sm"
-                  value={trigger.reply ?? "thread"}
-                  onChange={(next) => void saveTrigger({ reply: next }, t("channels:account.triggerSaved"))}
-                  options={[
-                    ["thread", t("channels:trigger.replyThread")],
-                    ["quote", t("channels:trigger.replyQuote")],
-                    ["message", t("channels:trigger.replyMessage")],
-                  ] as const}
-                />
-              </div>
-
-              <Row title={t("channels:trigger.mark")}>
-                <Switch
-                  aria-label={t("channels:trigger.markAria")}
-                  checked={trigger.mark}
-                  disabled={busy}
-                  onCheckedChange={(on) => void saveTrigger({ mark: on }, t("channels:account.triggerSaved"))}
-                  data-trigger-mark
-                />
-              </Row>
-
-              <div className="flex min-w-0 flex-col gap-2 px-2 py-2.5" data-trigger-ignore>
-                <div className="type-body">{t("channels:trigger.ignorePrefixes")}</div>
-                {ignorePrefixes.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {ignorePrefixes.map((p) => (
-                      <span key={p} className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-muted px-2 py-1 type-footnote">
-                        <span className="break-all font-mono">{p}</span>
-                        <button
-                          type="button"
-                          aria-label={t("channels:trigger.removePrefix", { prefix: p })}
-                          disabled={busy}
-                          onClick={() => void saveTrigger({ ignore_prefixes: ignorePrefixes.filter((x) => x !== p) }, t("channels:account.triggerSaved"))}
-                        >
-                          <XIcon className="size-3" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-                <form
-                  className="flex min-w-0 gap-2"
-                  onSubmit={(e) => {
-                    e.preventDefault()
-                    const trimmed = prefix.trim()
-                    if (!trimmed || ignorePrefixes.includes(trimmed) || ignorePrefixes.length >= MAX_IGNORE_PREFIXES) return
-                    void saveTrigger({ ignore_prefixes: [...ignorePrefixes, trimmed] }, t("channels:account.triggerSaved")).then((ok) => {
-                      if (ok) setPrefix("")
-                    })
-                  }}
-                >
-                  <Input
-                    className="min-w-0 flex-1"
-                    aria-label={t("channels:trigger.ignorePrefixes")}
-                    value={prefix}
-                    maxLength={MAX_IGNORE_PREFIX_LEN}
-                    disabled={busy}
-                    onChange={(e) => setPrefix(e.target.value)}
-                    data-trigger-prefix
-                  />
-                  <Button
-                    type="submit"
-                    size="sm"
-                    variant="outline"
-                    disabled={busy || !prefix.trim() || ignorePrefixes.length >= MAX_IGNORE_PREFIXES || ignorePrefixes.includes(prefix.trim())}
-                    data-trigger-prefix-add
-                  >
-                    {t("channels:trigger.addPrefix")}
-                  </Button>
-                </form>
-              </div>
+              <TriggerAdvancedControls trigger={trigger} spaces={spaces} busy={busy} onSave={saveTrigger} />
             </Group>
           </div>
         </Disclosure>
-      )}
-
-      {picking && trigger && (
-        <ScopePicker
-          spaces={spaces}
-          chosen={chosen}
-          onClose={() => setPicking(false)}
-          onSave={async (ids) => {
-            const ok = await saveTrigger({ where: ids.length ? ids : [TRIGGER_EVERYWHERE] }, t("channels:account.triggerSaved"))
-            if (ok) {
-              setPicking(false)
-              setSome(ids.length > 0)
-            }
-          }}
-          busy={busy}
-        />
       )}
     </div>
   )

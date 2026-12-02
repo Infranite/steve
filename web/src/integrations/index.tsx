@@ -79,10 +79,12 @@ export const ProviderGlyph = ({ id }: { id: string }) => {
 
 const join = (xs: string[]) => xs.join(tr("integrations:list.sep"))
 
+const INTEGRATIONS_EVENTS = ["connection", "account", "calendar", "channel", "space", "gh", "mail", "party"] as const
+
 /** #/integrations, #/integrations/connections/:id(?focus=...), and #/integrations/:provider */
 export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
   const t = useT()
-  const L = useHubQuery(["integrations", "all"], () => integrationsApi.all(), { events: ["connection", "account"] })
+  const L = useHubQuery(["integrations", "all"], () => integrationsApi.all(), { events: INTEGRATIONS_EVENTS })
   const back: [string, string] | undefined = id ? ["#/integrations", t("integrations:page.title")] : undefined
   if (L.loading) {
     return (

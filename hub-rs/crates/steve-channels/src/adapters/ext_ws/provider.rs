@@ -892,7 +892,7 @@ fn resource_area(resource: &str) -> Option<&'static str> {
     }
 }
 
-fn connector_cap_specs(manifest: &crate::connector::Manifest) -> Vec<CapSpec> {
+fn connector_cap_specs(manifest: &crate::connector::Manifest, identity: Identity) -> Vec<CapSpec> {
     let mut specs: Vec<CapSpec> = Vec::new();
     let mut push_cap = |area: &str, cap: &str| {
         if let Some(existing) = specs.iter_mut().find(|s| s.area == area) {
@@ -922,6 +922,9 @@ fn connector_cap_specs(manifest: &crate::connector::Manifest) -> Vec<CapSpec> {
         }
     }
     for op in &manifest.operations {
+        if identity == Identity::Bot && op.as_you() {
+            continue;
+        }
         let Some(resources) = op.annotations["steve"]["resources"].as_array() else {
             continue;
         };
@@ -934,6 +937,25 @@ fn connector_cap_specs(manifest: &crate::connector::Manifest) -> Vec<CapSpec> {
         }
     }
     specs
+}
+
+fn ext_ws_has_messaging(config: &Value, derived: &[CapSpec]) -> bool {
+    let has_non_channel = derived.iter().any(|c| c.area != "channel");
+    match config.get(CHANNEL_MESSAGING).and_then(Value::as_bool) {
+        Some(v) => v,
+        None => !has_non_channel,
+    }
+}
+
+impl ExtWs {
+    /// Runtime write capability code gating non-read-only connector operations
+    /// (mirrors `connector::connector_tools`).
+    fn write_gate_cap(&self) -> &'static str {
+        match self.identity {
+            Identity::Self_ => "msg.send_as_user",
+            Identity::Bot => "msg.send",
+        }
+    }
 }
 
 #[async_trait]
@@ -964,6 +986,43 @@ impl ConnectionProvider for ExtWs {
         match self.identity {
             Identity::Self_ => &["msg.receive", "msg.send_as_user"],
             Identity::Bot => &["msg.receive", "msg.send"],
+        }
+    }
+
+    fn available_caps_for(&self, granted_scopes: &[String], config: &Value) -> Vec<String> {
+        let Some(manifest) = config
+            .get("connector")
+            .filter(|v| !v.is_null())
+            .and_then(|v| crate::connector::Manifest::parse(v).ok())
+        else {
+            return self.available_caps(granted_scopes);
+        };
+        let derived = connector_cap_specs(&manifest, self.identity);
+        let messaging = ext_ws_has_messaging(config, &derived);
+        let has_write_op = manifest
+            .operations
+            .iter()
+            .any(|op| !op.read_only() && !(self.identity == Identity::Bot && op.as_you()));
+        let mut out = if messaging {
+            self.available_caps(granted_scopes)
+        } else if has_write_op {
+            vec![self.write_gate_cap().to_string()]
+        } else {
+            Vec::new()
+        };
+        for spec in &derived {
+            for cap in &spec.caps {
+                if steve_modules::accounts::connections::CAPS.contains(&cap.as_str())
+                    && !out.iter().any(|existing| existing == cap)
+                {
+                    out.push(cap.clone());
+                }
+            }
+        }
+        if out.is_empty() {
+            self.available_caps(granted_scopes)
+        } else {
+            out
         }
     }
 
@@ -1028,12 +1087,8 @@ impl ConnectionProvider for ExtWs {
         else {
             return base;
         };
-        let derived = connector_cap_specs(&manifest);
-        let has_non_channel = derived.iter().any(|c| c.area != "channel");
-        let messaging = match config.get(CHANNEL_MESSAGING).and_then(Value::as_bool) {
-            Some(v) => v,
-            None => !has_non_channel,
-        };
+        let derived = connector_cap_specs(&manifest, self.identity);
+        let messaging = ext_ws_has_messaging(config, &derived);
         let mut specs: Vec<CapSpec> = if messaging {
             base.capabilities
         } else {
@@ -1058,24 +1113,64 @@ impl ConnectionProvider for ExtWs {
         available: &[String],
         config: &Value,
     ) -> Vec<CapState> {
+        let write_gate = self.write_gate_cap();
+        let write_allowed = available.iter().any(|c| c == write_gate);
+        let write_enabled = write_allowed && enabled.iter().any(|c| c == write_gate);
         integration
             .capabilities
             .iter()
             .map(|spec| {
-                if spec.area == "channel"
-                    || spec.area == "send_as_you"
-                    || spec.caps.iter().any(|c| available.contains(c))
-                {
-                    cap_state(spec, enabled, available, config)
-                } else {
-                    CapState {
+                if spec.area == "channel" || spec.area == "send_as_you" {
+                    return cap_state(spec, enabled, available, config);
+                }
+                if spec.planned {
+                    return CapState {
                         area: spec.area.clone(),
-                        state: if spec.planned { "planned" } else { "on" },
+                        state: "planned",
                         missing_scopes: Vec::new(),
                         suggested_scopes: Vec::new(),
-                        caps: spec.caps.clone(),
+                        caps: Vec::new(),
                         note: spec.note.clone(),
+                    };
+                }
+                let mut any_allowed = false;
+                let mut live_caps = Vec::new();
+                for cap in &spec.caps {
+                    if steve_modules::accounts::connections::CAPS.contains(&cap.as_str()) {
+                        if available.iter().any(|c| c == cap) {
+                            any_allowed = true;
+                            if enabled.iter().any(|c| c == cap) {
+                                live_caps.push(cap.clone());
+                            }
+                        }
+                    } else if cap.ends_with(".write") {
+                        // Runtime connector dispatch gates non-read-only operations on
+                        // `msg.send_as_user` (self) or `msg.send` (bot).
+                        if write_allowed {
+                            any_allowed = true;
+                            if write_enabled {
+                                live_caps.push(cap.clone());
+                            }
+                        }
+                    } else {
+                        any_allowed = true;
+                        live_caps.push(cap.clone());
                     }
+                }
+                let state = if !live_caps.is_empty() {
+                    "on"
+                } else if any_allowed {
+                    "off"
+                } else {
+                    "missing"
+                };
+                CapState {
+                    area: spec.area.clone(),
+                    state,
+                    missing_scopes: Vec::new(),
+                    suggested_scopes: Vec::new(),
+                    caps: live_caps,
+                    note: spec.note.clone(),
                 }
             })
             .collect()
@@ -1877,19 +1972,146 @@ mod integration_projection_tests {
                 ]
             }
         });
+        let available = ext.available_caps_for(&[], &cfg);
+        assert_eq!(available, vec!["cal.read"]);
         let integ = ext.integration_for(&cfg);
         let areas: Vec<&str> = integ.capabilities.iter().map(|c| c.area.as_str()).collect();
         assert_eq!(areas, ["calendar"]);
-        let states = ext.connection_capabilities(
-            &integ,
-            &["msg.receive".into()],
-            &["msg.receive".into(), "msg.send_as_user".into()],
-            &cfg,
-        );
+        let states = ext.connection_capabilities(&integ, &["cal.read".into()], &available, &cfg);
         assert_eq!(states.len(), 1);
         assert_eq!(states[0].area, "calendar");
         assert_eq!(states[0].state, "on");
         assert_eq!(states[0].caps, vec!["cal.read"]);
+        let disabled = ext.connection_capabilities(&integ, &[], &available, &cfg);
+        assert_eq!(disabled[0].state, "off");
+        assert!(disabled[0].caps.is_empty());
+    }
+
+    #[test]
+    fn connector_write_operations_respect_runtime_send_gate() {
+        let write_only_cfg = json!({
+            "channel_messaging": false,
+            "connector": {
+                "version": 2,
+                "id": "docs-writer",
+                "operations": [
+                    {
+                        "name": "edit_doc",
+                        "description": "Edit doc",
+                        "capability": "write",
+                        "bindings": { "doc_id": "reference" },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "doc_id": { "type": "string" } },
+                            "required": ["doc_id"],
+                            "additionalProperties": false
+                        },
+                        "annotations": {
+                            "readOnlyHint": false,
+                            "steve": { "resources": ["document"], "asYou": false }
+                        }
+                    }
+                ]
+            }
+        });
+        assert!(
+            crate::connector::Manifest::parse(&write_only_cfg["connector"]).is_ok(),
+            "test fixture must be a valid connector manifest"
+        );
+        // Self identity gates connector writes behind `msg.send_as_user`.
+        let self_ext = ExtWs::new();
+        let self_avail = self_ext.available_caps_for(&[], &write_only_cfg);
+        assert_eq!(self_avail, vec!["msg.send_as_user"]);
+        let self_integ = self_ext.integration_for(&write_only_cfg);
+        let off = self_ext.connection_capabilities(&self_integ, &[], &self_avail, &write_only_cfg);
+        assert_eq!(off[0].area, "docs");
+        assert_eq!(off[0].state, "off");
+        assert!(off[0].caps.is_empty());
+        let missing = self_ext.connection_capabilities(&self_integ, &[], &[], &write_only_cfg);
+        assert_eq!(missing[0].state, "missing");
+        assert!(missing[0].caps.is_empty());
+        let on = self_ext.connection_capabilities(
+            &self_integ,
+            &["msg.send_as_user".into()],
+            &self_avail,
+            &write_only_cfg,
+        );
+        assert_eq!(on[0].state, "on");
+        assert_eq!(on[0].caps, vec!["docs.write"]);
+
+        // Bot identity gates connector writes behind `msg.send` (and omits asYou=true ops).
+        let bot_ext = ExtWs::bot();
+        let bot_avail = bot_ext.available_caps_for(&[], &write_only_cfg);
+        assert_eq!(bot_avail, vec!["msg.send"]);
+        let bot_integ = bot_ext.integration_for(&write_only_cfg);
+        let bot_off = bot_ext.connection_capabilities(&bot_integ, &[], &bot_avail, &write_only_cfg);
+        assert_eq!(bot_off[0].state, "off");
+        let bot_on = bot_ext.connection_capabilities(
+            &bot_integ,
+            &["msg.send".into()],
+            &bot_avail,
+            &write_only_cfg,
+        );
+        assert_eq!(bot_on[0].state, "on");
+        assert_eq!(bot_on[0].caps, vec!["docs.write"]);
+
+        // Mixed read + write ops keep read live when write gate is off, without claiming write.
+        let mixed_cfg = json!({
+            "channel_messaging": true,
+            "connector": {
+                "version": 2,
+                "id": "docs-mixed",
+                "operations": [
+                    {
+                        "name": "read_doc",
+                        "description": "Read doc",
+                        "capability": "read",
+                        "bindings": { "doc_id": "reference" },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "doc_id": { "type": "string" } },
+                            "required": ["doc_id"],
+                            "additionalProperties": false
+                        },
+                        "annotations": {
+                            "readOnlyHint": true,
+                            "steve": { "resources": ["document"] }
+                        }
+                    },
+                    {
+                        "name": "write_doc",
+                        "description": "Write doc",
+                        "capability": "write",
+                        "bindings": { "doc_id": "reference" },
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "doc_id": { "type": "string" } },
+                            "required": ["doc_id"],
+                            "additionalProperties": false
+                        },
+                        "annotations": {
+                            "readOnlyHint": false,
+                            "steve": { "resources": ["document"] }
+                        }
+                    }
+                ]
+            }
+        });
+        assert!(
+            crate::connector::Manifest::parse(&mixed_cfg["connector"]).is_ok(),
+            "mixed fixture must be a valid connector manifest"
+        );
+        let mixed_avail = self_ext.available_caps_for(&[], &mixed_cfg);
+        let mixed_integ = self_ext.integration_for(&mixed_cfg);
+        let read_only = self_ext.connection_capabilities(
+            &mixed_integ,
+            &["msg.receive".into()],
+            &mixed_avail,
+            &mixed_cfg,
+        );
+        let docs = read_only.iter().find(|c| c.area == "docs").expect("docs");
+        assert_eq!(docs.state, "on");
+        assert_eq!(docs.caps, vec!["docs.read"]);
     }
 
     #[test]

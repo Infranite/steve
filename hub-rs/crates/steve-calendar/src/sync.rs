@@ -533,7 +533,8 @@ impl Calendar {
             .0
             .m
             .store
-            .read(|r| Connections::new(r).source(ws, conn))?;
+            .read(|r| steve_store::Connections(r).get(conn))?
+            .filter(|r| r.workspace_id == ws);
         let Some(row) = row else { return Ok(None) };
         let Some(src) = self.source(&row.adapter) else {
             return Ok(None);
@@ -541,11 +542,12 @@ impl Calendar {
         if !matches!(row.status.as_str(), "ok" | "error") {
             return Ok(None);
         }
-        let builtin = self
-            .connections()
-            .provider(&row.adapter)
-            .is_some_and(|p| p.caps().contains(&"cal.read"));
-        if builtin && !row.caps.iter().any(|c| c == "cal.read") {
+        let checks_cal_read = self.connections().provider(&row.adapter).is_some_and(|p| {
+            p.available_caps_for(&row.granted_scopes, &row.config)
+                .iter()
+                .any(|c| c == "cal.read")
+        });
+        if checks_cal_read && !row.caps.iter().any(|c| c == "cal.read") {
             return Ok(None);
         }
         let cx = self.connections().cx(ws, conn).map_err(api)?;

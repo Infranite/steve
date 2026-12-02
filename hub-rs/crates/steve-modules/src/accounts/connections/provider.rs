@@ -487,6 +487,14 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         self.caps().iter().map(|c| c.to_string()).collect()
     }
 
+    /// Connection-specific `available_caps` derived from granted scopes and stored `config`
+    /// (for adapters such as `ext_ws` whose connector manifest declares per-connection profiles
+    /// like `calendar.v1`). Defaults to [`Self::available_caps`].
+    fn available_caps_for(&self, granted_scopes: &[String], config: &Value) -> Vec<String> {
+        let _ = config;
+        self.available_caps(granted_scopes)
+    }
+
     /// How it appears on the 接入 page: its provider, whose identity a connection is, and the
     /// capability areas it supports today or plans. Default: provider = [`Self::system`], one
     /// supported area per cap family of [`Self::caps`].
