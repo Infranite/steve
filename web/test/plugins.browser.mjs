@@ -62,6 +62,10 @@ function view(owner) {
               { id: "im.read", risk: "read", label: text("Read conversations", "读取会话") },
               { id: "im.act_as_user", risk: "act_as_user", label: text("Send as you", "以你的身份发言") },
             ],
+            domains: ["im"],
+            linked_totals: [
+              { domain: "im", count: 12, href: "#/channels/acc/c1" },
+            ],
             has_companion: true,
             version: "0.2.0",
             latest: "0.2.0",
@@ -80,6 +84,7 @@ function view(owner) {
               previous_version: "0.0.9",
               installed: 1,
               has_companion: true,
+              private_data_bytes: 254_000,
               config: [
                 { key: "address", label: "Gateway", required: true, secret: false },
                 { key: "token", label: "Token", required: true, secret: true },
@@ -92,7 +97,13 @@ function view(owner) {
               },
             },
             connections: [
-              { instance: "i1", connection: "c1", status: { state: "waiting", error: "dial tcp 127.0.0.1:443: connection refused" } },
+              {
+                instance: "i1",
+                connection: "c1",
+                account_name: "张明",
+                status: { state: "waiting", error: "dial tcp 127.0.0.1:443: connection refused" },
+                linked: [{ domain: "im", count: 12, href: "#/channels/acc/c1" }],
+              },
             ],
           }),
           plugin({
@@ -101,6 +112,10 @@ function view(owner) {
             summary: text("Calendar search and events", "搜索日历与事件"),
             kind: "provider",
             platform: "calendar",
+            capabilities: [
+              { id: "calendar.read", risk: "read", label: text("Read calendars", "同步日历") },
+            ],
+            domains: ["calendar"],
             identities: ["self"],
             version: "1.0.0",
             installed: {
@@ -202,8 +217,13 @@ try {
     assert.equal(await page.locator('[data-plugin-store-failed="local"]').count(), 1, "failed library is surfaced")
     assert.equal(await page.locator("[data-plugin-connect]").count(), 0, "no connect button on plugins page")
 
-    /* Installed tab: grouped by kind, companion status, update strip with changelog, destination link */
+    /* Installed tab: grouped by kind by default, capability pills & linked summary on cards, healthy cards show NO health badge */
     const im = page.locator('[data-plugins-installed] [data-plugin="example-im"]')
+    assert.equal(await im.locator('[data-plugin-health="waiting"]').count(), 1, "abnormal plugin surfaces health badge")
+    assert.equal(await im.locator('[data-plugin-card-capabilities] [data-plugin-cap="im.read"]').count(), 1)
+    assert.equal(await im.locator('[data-plugin-card-linked] [data-plugin-linked-item="im"]').count(), 1)
+    assert.match(await im.locator("[data-plugin-conn-count]").innerText(), /1 条连接/)
+    assert.match(await im.locator("[data-plugin-private-data]").innerText(), /248 KB/)
     assert.equal(await im.locator('[data-connection-state="waiting"]').count(), 1)
     assert.match(await im.locator("[data-connection-error]").innerText(), /connection refused/)
     assert.match(await im.locator("[data-plugin-update-row]").innerText(), /0\.2\.0/)
@@ -211,7 +231,19 @@ try {
     assert.equal(await im.locator('[data-plugin-companion="example-gw"][data-companion-state="unconfigured"]').count(), 1)
 
     const calendar = page.locator('[data-plugins-installed] [data-plugin="calendar"]')
+    assert.equal(await calendar.locator("[data-plugin-health]").count(), 0, "healthy idle plugin renders no status badge")
+    assert.equal(await calendar.locator('[data-plugin-card-capabilities] [data-plugin-cap="calendar.read"]').count(), 1)
     assert.equal(await calendar.locator('[data-plugin-destination="integrations"]').count(), 1)
+
+    /* Installed capability chip filter & By-domain grouping toggle */
+    await page.locator('[data-installed-facet="calendar"]').click()
+    assert.equal(await page.locator('[data-plugins-installed] [data-plugin="calendar"]').count(), 1)
+    assert.equal(await page.locator('[data-plugins-installed] [data-plugin="example-im"]').count(), 0)
+    await page.locator('[data-installed-facet="all"]').click()
+    await page.locator('[data-groupby-opt="domain"]').click()
+    assert.equal(await page.locator('[data-plugins-domain-group="im"] [data-plugin="example-im"]').count(), 1)
+    assert.equal(await page.locator('[data-plugins-domain-group="calendar"] [data-plugin="calendar"]').count(), 1)
+    await page.locator('[data-groupby-opt="kind"]').click()
 
     /* Owner configures shared companion daemon via PUT /companion */
     await im.locator("[data-plugin-companion-configure]").click()
@@ -227,11 +259,12 @@ try {
       { method: "PUT", path: "/api/plugins/installed/local/example-im/companion", search: "", body: { config: { upstream_key: "fixture-secret" } } },
     )
 
-    /* Detail sheet: capabilities, read-only config preview, version history, rollback */
+    /* Detail sheet: capabilities, linked data, read-only config preview, version history, rollback */
     await im.locator("[data-plugin-detail]").click()
     const sheet = page.locator('[data-plugin-detail-sheet="example-im"]')
     await sheet.waitFor()
     assert.equal(await sheet.locator("[data-plugin-capabilities]").count(), 1)
+    assert.equal(await sheet.locator('[data-plugin-detail-linked] [data-plugin-detail-linked-item="im"]').count(), 1)
     assert.equal(await sheet.locator("[data-plugin-config-preview]").count(), 1)
     assert.equal(await sheet.locator('[data-plugin-version-row="0.2.0"]').count(), 1)
     await sheet.locator("[data-plugin-rollback]").click()
@@ -267,11 +300,16 @@ try {
     await page.locator('[data-plugin="ocean"] [data-plugin-theme="ocean"]').waitFor()
     assert.match(await page.locator('[data-plugin="broken"] [data-plugin-theme="refused"]').innerText(), /primary/)
 
-    /* Store tab: official store expanded by default, unread notice, search/filter, install & refresh themes */
+    /* Store tab: official store expanded by default, capability domain chips, unread notice, search/filter, install & refresh themes */
     await page.locator('[data-plugins-tab="store"]').click()
     const store = page.locator("[data-plugins-store]")
     await store.waitFor()
     assert.equal(await store.locator('[data-store-catalog="infranite-steve-extensions"][data-store-expanded="true"]').count(), 1)
+    assert.equal(await store.locator('[data-store-domain="im"]').count(), 1)
+    await store.locator('[data-store-domain="calendar"]').click()
+    assert.equal(await store.locator('[data-plugin="calendar"]').count(), 1)
+    assert.equal(await store.locator('[data-plugin="example-im"]').count(), 0)
+    await store.locator('[data-store-domain="all"]').click()
     assert.equal(await store.locator('[data-plugin="dusk"] [data-plugin-install]').count(), 1)
     assert.equal(await store.locator('[data-plugin="later"] [data-plugin-install]').count(), 0)
     assert.equal(await store.locator('[data-plugin="later"] [data-plugin-why="unsupported"]').count(), 1)

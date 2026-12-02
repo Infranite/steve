@@ -6,7 +6,9 @@ import type {
   Plugin,
   PluginCapabilityRisk,
   PluginCompanionScope,
+  PluginDomainId,
   PluginInstance,
+  PluginLinkedSummary,
   PluginState,
   PluginStore,
   PluginText,
@@ -17,6 +19,9 @@ import type {
 export type PluginTab = "installed" | "store" | "sources"
 export type PluginKindFilter = "all" | "provider" | "driver" | "theme"
 export type PluginKindGroupKey = "provider" | "driver" | "theme" | "other"
+export type PluginInstalledGroupBy = "kind" | "domain"
+export type PluginCapabilityFacet = "all" | PluginDomainId | "driver" | "theme"
+export type PluginDomainGroupKey = PluginDomainId | "driver" | "theme" | "other"
 export type PluginEntry = { store: PluginStore; plugin: Plugin }
 
 export type PluginHealthKind =
@@ -76,14 +81,48 @@ export type TabIndicators = {
 
 const KIND_ORDER: readonly PluginKindGroupKey[] = ["provider", "driver", "theme", "other"]
 
+/** Canonical capability domain display order shared with Connections (#/integrations). */
+export const PLUGIN_DOMAIN_ORDER: readonly PluginDomainId[] = [
+  "im",
+  "calendar",
+  "docs",
+  "directory",
+  "mail",
+  "repo",
+  "tasks",
+]
+
+const FACET_ORDER: readonly Exclude<PluginCapabilityFacet, "all">[] = [
+  ...PLUGIN_DOMAIN_ORDER,
+  "driver",
+  "theme",
+]
+
+const DOMAIN_GROUP_ORDER: readonly PluginDomainGroupKey[] = [
+  ...PLUGIN_DOMAIN_ORDER,
+  "driver",
+  "theme",
+  "other",
+]
+
 /** Polling cadence (ms) while a plugin instance or companion daemon is starting or backing off. */
 export const PLUGIN_UNSETTLED_POLL_MS = 5000
 
+/** Maximum capability pills rendered directly on an installed plugin card before collapsing into `+N`. */
+export const INSTALLED_CARD_CAPABILITY_LIMIT = 4
+
 /** Maximum capability pills rendered directly on a store catalog card before collapsing into `+N`. */
-export const STORE_CARD_CAPABILITY_LIMIT = 2
+export const STORE_CARD_CAPABILITY_LIMIT = 3
 
 /** Maximum theme validation errors shown inline on a refused theme card. */
 export const THEME_REFUSED_ERROR_LIMIT = 3
+
+/** Minimum installed plugins before surfacing Installed tab search & grouping controls. */
+export const INSTALLED_BROWSE_THRESHOLD = 2
+
+const BYTES_PER_KB = 1024
+const BYTES_PER_MB = BYTES_PER_KB * 1024
+const BYTES_PER_GB = BYTES_PER_MB * 1024
 
 /** Stable composite identifier for a plugin scoped to its source store. */
 export const pluginEntryKey = (storeId: string, pluginId: string): string => `${storeId}/${pluginId}`
@@ -115,6 +154,113 @@ export function kindGroupOf(kind: string): PluginKindGroupKey {
   return kind === "provider" || kind === "driver" || kind === "theme" ? kind : "other"
 }
 
+/** Map a declared capability id (e.g. `im.receive`, `calendar.read`) to its canonical capability domain. */
+export function domainOfCapabilityId(id: string): PluginDomainId | null {
+  const prefix = id.split(".")[0]?.toLowerCase() ?? ""
+  switch (prefix) {
+    case "im":
+    case "channel":
+    case "msg":
+    case "chat":
+    case "messaging":
+      return "im"
+    case "calendar":
+    case "cal":
+      return "calendar"
+    case "docs":
+    case "doc":
+    case "wiki":
+    case "drive":
+    case "search":
+    case "sheets":
+    case "knowledge":
+      return "docs"
+    case "directory":
+    case "contacts":
+    case "org":
+      return "directory"
+    case "mail":
+    case "email":
+    case "imap":
+      return "mail"
+    case "repo":
+    case "git":
+    case "github":
+      return "repo"
+    case "tasks":
+    case "task":
+    case "meetings":
+    case "minutes":
+    case "approvals":
+    case "approval":
+    case "okr":
+      return "tasks"
+    default:
+      return null
+  }
+}
+
+/** Derive a plugin's ordered capability domains from Hub `domains`, declared capabilities, and linked summaries. */
+export function domainsOfPlugin(plugin: Plugin): PluginDomainId[] {
+  const found = new Set<PluginDomainId>()
+  for (const d of plugin.domains ?? []) {
+    if ((PLUGIN_DOMAIN_ORDER as readonly string[]).includes(d)) found.add(d)
+  }
+  for (const c of plugin.capabilities ?? []) {
+    const d = domainOfCapabilityId(c.id)
+    if (d) found.add(d)
+  }
+  for (const l of plugin.linked_totals ?? []) {
+    if (l.count > 0 || (l.errors ?? 0) > 0) found.add(l.domain)
+  }
+  for (const conn of plugin.connections) {
+    for (const l of conn.linked ?? []) {
+      if (l.count > 0 || (l.errors ?? 0) > 0) found.add(l.domain)
+    }
+  }
+  if (found.size === 0 && plugin.kind === "provider" && plugin.platform) {
+    const fallback = domainOfCapabilityId(plugin.platform)
+    if (fallback) found.add(fallback)
+  }
+  return PLUGIN_DOMAIN_ORDER.filter((d) => found.has(d))
+}
+
+/** Return the filter facets matched by a plugin (capability domains for providers; `driver` / `theme` for software types). */
+export function facetsOfPlugin(plugin: Plugin): Exclude<PluginCapabilityFacet, "all">[] {
+  if (plugin.kind === "driver") return ["driver"]
+  if (plugin.kind === "theme") return ["theme"]
+  return domainsOfPlugin(plugin)
+}
+
+/** Compute only the filter chips actually represented in `entries`, with accurate counts, in canonical order. */
+export function availableFilterFacets(
+  entries: PluginEntry[],
+): { id: Exclude<PluginCapabilityFacet, "all">; count: number }[] {
+  const counts = new Map<Exclude<PluginCapabilityFacet, "all">, number>()
+  for (const { plugin } of entries) {
+    for (const f of new Set(facetsOfPlugin(plugin))) {
+      counts.set(f, (counts.get(f) ?? 0) + 1)
+    }
+  }
+  return FACET_ORDER
+    .map((id) => ({ id, count: counts.get(id) ?? 0 }))
+    .filter((item) => item.count > 0)
+}
+
+/** Compute only the capability domains actually represented in store `entries`, with counts, in canonical order. */
+export function availableStoreDomains(entries: PluginEntry[]): { id: PluginDomainId; count: number }[] {
+  const counts = new Map<PluginDomainId, number>()
+  for (const { plugin } of entries) {
+    if (!plugin.listed) continue
+    for (const d of new Set(domainsOfPlugin(plugin))) {
+      counts.set(d, (counts.get(d) ?? 0) + 1)
+    }
+  }
+  return PLUGIN_DOMAIN_ORDER
+    .map((id) => ({ id, count: counts.get(id) ?? 0 }))
+    .filter((item) => item.count > 0)
+}
+
 /** Group installed plugins by kind in fixed display order, omitting empty groups. */
 export function groupInstalledByKind(entries: PluginEntry[]): { kind: PluginKindGroupKey; entries: PluginEntry[] }[] {
   const buckets = new Map<PluginKindGroupKey, PluginEntry[]>()
@@ -128,16 +274,41 @@ export function groupInstalledByKind(entries: PluginEntry[]): { kind: PluginKind
     .filter((group) => group.entries.length > 0)
 }
 
-/** Filter listed store plugins by search text, kind chip, and optional source store id. */
-export function filterStoreEntries(
+/** Group installed plugins by capability domain (multi-domain providers appear under each domain they serve). */
+export function groupInstalledByDomain(
   entries: PluginEntry[],
-  opts: { query: string; kind: PluginKindFilter; storeId: string | null; locale: string },
+): { key: PluginDomainGroupKey; entries: PluginEntry[] }[] {
+  const buckets = new Map<PluginDomainGroupKey, PluginEntry[]>()
+  for (const key of DOMAIN_GROUP_ORDER) buckets.set(key, [])
+  for (const entry of entries) {
+    if (!entry.plugin.installed) continue
+    const facets = facetsOfPlugin(entry.plugin)
+    if (facets.length === 0) {
+      buckets.get("other")!.push(entry)
+    } else {
+      for (const f of facets) buckets.get(f)!.push(entry)
+    }
+  }
+  return DOMAIN_GROUP_ORDER
+    .map((key) => ({ key, entries: buckets.get(key)! }))
+    .filter((group) => group.entries.length > 0)
+}
+
+/** Filter installed plugins by search text and capability/type chip. */
+export function filterInstalledEntries(
+  entries: PluginEntry[],
+  opts: {
+    query: string
+    facet: PluginCapabilityFacet
+    locale: string
+    facetLabels?: Partial<Record<Exclude<PluginCapabilityFacet, "all">, string>>
+  },
 ): PluginEntry[] {
   const q = opts.query.trim().toLowerCase()
-  return entries.filter(({ store, plugin }) => {
-    if (!plugin.listed) return false
-    if (opts.storeId && store.id !== opts.storeId) return false
-    if (opts.kind !== "all" && plugin.kind !== opts.kind) return false
+  return entries.filter(({ plugin }) => {
+    if (!plugin.installed) return false
+    const facets = facetsOfPlugin(plugin)
+    if (opts.facet !== "all" && !facets.includes(opts.facet)) return false
     if (!q) return true
     const haystack = [
       plugin.id,
@@ -147,12 +318,112 @@ export function filterStoreEntries(
       resolvePluginText(plugin.summary, "en"),
       plugin.platform ?? "",
       resolvePluginText(plugin.platform_name, opts.locale),
+      ...facets.flatMap((f) => [f, opts.facetLabels?.[f] ?? ""]),
+      ...(plugin.capabilities ?? []).flatMap((c) => [c.id, resolvePluginText(c.label, opts.locale)]),
+      ...plugin.connections.map((c) => c.account_name ?? ""),
+    ]
+      .join(" ")
+      .toLowerCase()
+    return haystack.includes(q)
+  })
+}
+
+/** Filter listed store plugins by search text, kind chip, capability domain chip, and optional source store id. */
+export function filterStoreEntries(
+  entries: PluginEntry[],
+  opts: {
+    query: string
+    kind: PluginKindFilter
+    domain?: PluginDomainId | "all"
+    storeId: string | null
+    locale: string
+    domainLabels?: Partial<Record<PluginDomainId, string>>
+  },
+): PluginEntry[] {
+  const q = opts.query.trim().toLowerCase()
+  const domain = opts.domain ?? "all"
+  return entries.filter(({ store, plugin }) => {
+    if (!plugin.listed) return false
+    if (opts.storeId && store.id !== opts.storeId) return false
+    if (opts.kind !== "all" && plugin.kind !== opts.kind) return false
+    const domains = domainsOfPlugin(plugin)
+    if (domain !== "all" && !domains.includes(domain)) return false
+    if (!q) return true
+    const haystack = [
+      plugin.id,
+      resolvePluginText(plugin.name, opts.locale),
+      resolvePluginText(plugin.name, "en"),
+      resolvePluginText(plugin.summary, opts.locale),
+      resolvePluginText(plugin.summary, "en"),
+      plugin.platform ?? "",
+      resolvePluginText(plugin.platform_name, opts.locale),
+      ...domains.flatMap((d) => [d, opts.domainLabels?.[d] ?? ""]),
       ...(plugin.capabilities ?? []).flatMap((c) => [c.id, resolvePluginText(c.label, opts.locale)]),
     ]
       .join(" ")
       .toLowerCase()
     return haystack.includes(q)
   })
+}
+
+/** Aggregate linked summaries for a plugin (preferring Hub `linked_totals`, falling back to per-connection `linked`). */
+export function pluginLinkedTotals(plugin: Plugin): PluginLinkedSummary[] {
+  if (plugin.linked_totals && plugin.linked_totals.length > 0) {
+    return plugin.linked_totals.filter((l) => l.count > 0 || (l.errors ?? 0) > 0)
+  }
+  const byDomain = new Map<PluginDomainId, { count: number; active?: number; errors?: number; href: string; sources: number }>()
+  for (const conn of plugin.connections) {
+    for (const item of conn.linked ?? []) {
+      if (item.count <= 0 && (item.errors ?? 0) <= 0) continue
+      const cur = byDomain.get(item.domain)
+      if (!cur) {
+        byDomain.set(item.domain, {
+          count: item.count,
+          active: item.active,
+          errors: item.errors,
+          href: item.href,
+          sources: 1,
+        })
+      } else {
+        cur.count += item.count
+        cur.sources += 1
+        if (item.active !== undefined) cur.active = (cur.active ?? 0) + item.active
+        if (item.errors !== undefined) cur.errors = (cur.errors ?? 0) + item.errors
+      }
+    }
+  }
+  return PLUGIN_DOMAIN_ORDER.flatMap((domain) => {
+    const acc = byDomain.get(domain)
+    if (!acc) return []
+    const href = domain === "im" && acc.sources > 1 ? "#/channels" : acc.href
+    return [{ domain, count: acc.count, active: acc.active, errors: acc.errors, href }]
+  })
+}
+
+/** Whether an installed plugin's health warrants surfacing a status badge (healthy states stay quiet). */
+export function isAbnormalHealth(health: PluginHealthKind, themeRefused = false): boolean {
+  if (themeRefused) return true
+  return health === "waiting" || health === "stopped" || health === "needs_config" || health === "starting"
+}
+
+/** Whether a process state is abnormal and should surface on a connection/companion row. */
+export function isAbnormalProcessState(state: PluginState): boolean {
+  return state !== "running"
+}
+
+/** Canonical link from a plugin connection row to Connection Detail (#/integrations/connections/:id). */
+export function connectionDetailHref(connectionId: string | null, fallbackAccountId?: string): string {
+  if (connectionId) return `#/integrations/connections/${encodeURIComponent(connectionId)}`
+  if (fallbackAccountId) return `#/accounts/${encodeURIComponent(fallbackAccountId)}`
+  return "#/integrations"
+}
+
+/** Format a private data byte footprint into compact human-readable units. */
+export function formatBytesCompact(bytes: number): string {
+  if (bytes < BYTES_PER_KB) return `${bytes} B`
+  if (bytes < BYTES_PER_MB) return `${Math.max(1, Math.round(bytes / BYTES_PER_KB))} KB`
+  if (bytes < BYTES_PER_GB) return `${(bytes / BYTES_PER_MB).toFixed(1)} MB`
+  return `${(bytes / BYTES_PER_GB).toFixed(1)} GB`
 }
 
 /** Summarize an installed plugin's bundled companion daemon state, if any. */

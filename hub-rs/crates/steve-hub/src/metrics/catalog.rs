@@ -1120,6 +1120,16 @@ pub(super) fn describe() {
         Count,
         "Plugin upstream reconnects reported via metrics.report. Labels: plugin."
     );
+    describe_counter!(
+        "steve_plugins_list_queries_total",
+        Count,
+        "GET /api/plugins listing queries handled. Labels: result (ok, error)."
+    );
+    describe_histogram!(
+        "steve_plugins_list_duration_seconds",
+        Seconds,
+        "Duration of building the GET /api/plugins view with capability domains and linked data summaries."
+    );
     // Built-in integrations (steve-mail, steve-calendar, Feishu)
     describe_counter!(
         "steve_mail_sync_total",

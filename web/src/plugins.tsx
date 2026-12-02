@@ -11,15 +11,22 @@
 import { useEffect, useMemo, useState } from "react"
 import {
   ArrowUpRightIcon,
+  CalendarIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   CircleAlertIcon,
+  ContactRoundIcon,
   CpuIcon,
   DownloadIcon,
   ExternalLinkIcon,
+  FileTextIcon,
+  GitPullRequestIcon,
   HardDriveIcon,
   HistoryIcon,
+  ListChecksIcon,
   LockIcon,
+  MailIcon,
+  MessagesSquareIcon,
   MoreHorizontalIcon,
   PaletteIcon,
   PlugIcon,
@@ -66,6 +73,8 @@ import {
   pluginsApi,
   type Plugin,
   type PluginConfigField,
+  type PluginDomainId,
+  type PluginLinkedSummary,
   type PluginState,
   type PluginStore,
   type PluginText,
@@ -79,32 +88,47 @@ import { t as tr, useT, lang } from "@/i18n"
 import { ago, date } from "@/i18n/format"
 import { syncPluginThemes, usePluginTheme } from "@/plugin-themes"
 import {
+  INSTALLED_BROWSE_THRESHOLD,
+  INSTALLED_CARD_CAPABILITY_LIMIT,
   PLUGIN_UNSETTLED_POLL_MS,
   STORE_CARD_CAPABILITY_LIMIT,
   THEME_REFUSED_ERROR_LIMIT,
+  availableFilterFacets,
+  availableStoreDomains,
   canInstallPlugin,
   canSwitchVersion,
   canUpgradePlugin,
   capabilityRiskTone,
   collectAttentionItems,
+  connectionDetailHref,
   countTabIndicators,
+  domainsOfPlugin,
+  filterInstalledEntries,
   filterStoreEntries,
   flattenStorePlugins,
+  formatBytesCompact,
+  groupInstalledByDomain,
   groupInstalledByKind,
   hasUnsettledRuntime,
+  isAbnormalHealth,
+  isAbnormalProcessState,
   latestChangelog,
   orderedStores,
   pluginDestination,
   pluginEntryKey,
   pluginHealth,
+  pluginLinkedTotals,
   resolvePluginText,
   storeInstalledCount,
   summarizeCompanion,
   summarizeUninstallImpact,
   versionHistory,
   type CompanionSummary,
+  type PluginCapabilityFacet,
+  type PluginDomainGroupKey,
   type PluginEntry,
   type PluginHealthKind,
+  type PluginInstalledGroupBy,
   type PluginKindFilter,
   type PluginKindGroupKey,
   type PluginTab,
@@ -140,38 +164,91 @@ const nameOf = (p: Plugin) => say(p.name) || p.id
 const storeName = (s: PluginStore) => say(s.name) || (s.official ? tr("pages:plugins.officialName") : s.id)
 const accountOf = (mine: RAccount[], connection: string | null) =>
   connection ? mine.find((a) => a.connection?.id === connection) : undefined
-const accountHref = (a: RAccount | undefined) => (a ? "#/accounts/" + a.id : "#/integrations")
 
-type HealthKey =
-  | "pages:plugins.health.running"
+const DOMAIN_ICONS: Record<PluginDomainId, typeof PlugIcon> = {
+  im: MessagesSquareIcon,
+  calendar: CalendarIcon,
+  docs: FileTextIcon,
+  directory: ContactRoundIcon,
+  mail: MailIcon,
+  repo: GitPullRequestIcon,
+  tasks: ListChecksIcon,
+}
+
+function DomainGlyph({ domain, className = "size-3.5" }: { domain: PluginDomainId; className?: string }) {
+  const Icon = DOMAIN_ICONS[domain] ?? PlugIcon
+  return <Icon className={className} strokeWidth={1.6} aria-hidden />
+}
+
+function FacetGlyph({ facet, className = "size-3.5" }: { facet: Exclude<PluginCapabilityFacet, "all">; className?: string }) {
+  if (facet === "driver") return <HardDriveIcon className={className} strokeWidth={1.6} aria-hidden />
+  if (facet === "theme") return <PaletteIcon className={className} strokeWidth={1.6} aria-hidden />
+  return <DomainGlyph domain={facet} className={className} />
+}
+
+function domainGroupLabel(key: PluginDomainGroupKey, t: ReturnType<typeof useT>): string {
+  if (key === "driver") return t("pages:plugins.groupDriver")
+  if (key === "theme") return t("pages:plugins.groupTheme")
+  if (key === "other") return t("pages:plugins.groupOther")
+  return t(`pages:plugins.domain.${key}`)
+}
+
+function formatLinked(link: PluginLinkedSummary, t: ReturnType<typeof useT>): string {
+  let base: string
+  switch (link.domain) {
+    case "im":
+      base = t("pages:plugins.linked.im", { count: link.count })
+      break
+    case "calendar":
+      base = link.active !== undefined && link.active !== link.count
+        ? t("pages:plugins.linked.calendarActive", { active: link.active, count: link.count })
+        : t("pages:plugins.linked.calendar", { count: link.count })
+      break
+    case "repo":
+      base = t("pages:plugins.linked.repo", { count: link.count })
+      break
+    case "mail":
+      base = link.active && link.active > 0
+        ? `${t("pages:plugins.linked.mail", { count: link.count })} · ${t("pages:plugins.linked.mailUnread", { count: link.active })}`
+        : t("pages:plugins.linked.mail", { count: link.count })
+      break
+    case "directory":
+      base = t("pages:plugins.linked.directory", { count: link.count })
+      break
+    default:
+      base = String(link.count)
+  }
+  return link.errors && link.errors > 0
+    ? `${base} · ${t("pages:plugins.linked.syncErrors", { count: link.errors })}`
+    : base
+}
+
+type AbnormalHealthKey =
   | "pages:plugins.health.starting"
   | "pages:plugins.health.waiting"
   | "pages:plugins.health.stopped"
   | "pages:plugins.health.needsConfig"
-  | "pages:plugins.health.theme"
   | "pages:plugins.health.refused"
-  | "pages:plugins.health.idle"
 
-function healthBadgeSpec(health: PluginHealthKind): {
-  tone: "neutral" | "info" | "success" | "warning" | "danger"
+function abnormalHealthBadgeSpec(health: PluginHealthKind, themeRefused: boolean): {
+  tone: "info" | "warning" | "danger"
   live?: boolean
-  key: HealthKey
-} {
+  key: AbnormalHealthKey
+  code: string
+} | null {
+  if (!isAbnormalHealth(health, themeRefused)) return null
+  if (themeRefused) return { tone: "warning", key: "pages:plugins.health.refused", code: "refused" }
   switch (health) {
-    case "running":
-      return { tone: "success", live: true, key: "pages:plugins.health.running" }
     case "starting":
-      return { tone: "info", live: true, key: "pages:plugins.health.starting" }
+      return { tone: "info", live: true, key: "pages:plugins.health.starting", code: "starting" }
     case "waiting":
-      return { tone: "warning", key: "pages:plugins.health.waiting" }
+      return { tone: "warning", key: "pages:plugins.health.waiting", code: "waiting" }
     case "stopped":
-      return { tone: "danger", key: "pages:plugins.health.stopped" }
+      return { tone: "danger", key: "pages:plugins.health.stopped", code: "stopped" }
     case "needs_config":
-      return { tone: "warning", key: "pages:plugins.health.needsConfig" }
-    case "theme":
-      return { tone: "success", key: "pages:plugins.health.theme" }
+      return { tone: "warning", key: "pages:plugins.health.needsConfig", code: "needs_config" }
     default:
-      return { tone: "neutral", key: "pages:plugins.health.idle" }
+      return null
   }
 }
 
@@ -320,13 +397,15 @@ export function PluginsSettingsPane() {
                 tone="attention"
                 data-plugin-down={connection.instance}
                 action={
-                  <Button size="xs" variant="ghost" onClick={() => go(accountHref(acct))}>
-                    {t(acct ? "pages:plugins.toAccount" : "pages:plugins.toIntegrations")}
+                  <Button size="xs" variant="ghost" onClick={() => go(connectionDetailHref(connection.connection, acct?.id))}>
+                    {t(connection.connection || acct ? "pages:plugins.toAccount" : "pages:plugins.toIntegrations")}
                   </Button>
                 }
               >
                 <span className="font-medium">
-                  {acct ? `${nameOf(plugin)} · ${acct.display_name || acct.handle}` : nameOf(plugin)}
+                  {connection.account_name || (acct ? acct.display_name || acct.handle : "")
+                    ? `${nameOf(plugin)} · ${connection.account_name || acct?.display_name || acct?.handle}`
+                    : nameOf(plugin)}
                 </span>
                 {t("pages:plugins.colon")}
                 {t(`pages:plugins.state.${connection.status.state}`)}
@@ -490,7 +569,37 @@ function InstalledTab({
   onRequestCompanion: (e: PluginEntry) => void
 }) {
   const t = useT()
-  const groups = useMemo(() => groupInstalledByKind(installed), [installed])
+  const [query, setQuery] = useState("")
+  const [facet, setFacet] = useState<PluginCapabilityFacet>("all")
+  const [groupBy, setGroupBy] = useState<PluginInstalledGroupBy>("kind")
+
+  const facets = useMemo(() => availableFilterFacets(installed), [installed])
+  const facetLabels = useMemo<Partial<Record<Exclude<PluginCapabilityFacet, "all">, string>>>(() => {
+    const out: Partial<Record<Exclude<PluginCapabilityFacet, "all">, string>> = {}
+    for (const f of facets) out[f.id] = domainGroupLabel(f.id, t)
+    return out
+  }, [facets, t])
+
+  const filtered = useMemo(
+    () =>
+      filterInstalledEntries(installed, {
+        query,
+        facet,
+        locale: lang(),
+        facetLabels,
+      }),
+    [installed, query, facet, facetLabels],
+  )
+  const kindGroups = useMemo(() => groupInstalledByKind(filtered), [filtered])
+  const domainGroups = useMemo(() => groupInstalledByDomain(filtered), [filtered])
+
+  const hasFilter = query.trim().length > 0 || facet !== "all"
+  const showBrowse = installed.length >= INSTALLED_BROWSE_THRESHOLD
+
+  const groupByOptions: SegmentOption<PluginInstalledGroupBy>[] = [
+    { value: "kind", label: t("pages:plugins.groupByKind"), data: { "data-groupby-opt": "kind" } },
+    { value: "domain", label: t("pages:plugins.groupByDomain"), data: { "data-groupby-opt": "domain" } },
+  ]
 
   if (!installed.length) {
     return (
@@ -511,29 +620,137 @@ function InstalledTab({
   }
 
   return (
-    <div className="flex flex-col gap-7" data-plugins-installed>
-      {groups.map((group) => (
-        <Section
-          key={group.kind}
-          label={`${t(groupLabelKey(group.kind))} · ${group.entries.length}`}
-          data-plugins-group={group.kind}
-        >
-          <div className="flex flex-col gap-3">
-            {group.entries.map((entry) => (
-              <InstalledCard
-                key={pluginEntryKey(entry.store.id, entry.plugin.id)}
-                entry={entry}
-                v={v}
-                mine={mine}
-                changed={changed}
-                onOpenDetail={() => onOpenDetail(entry)}
-                onRequestUninstall={() => onRequestUninstall(entry)}
-                onRequestCompanion={() => onRequestCompanion(entry)}
-              />
-            ))}
+    <div className="flex flex-col gap-6" data-plugins-installed data-installed-groupby={groupBy}>
+      {showBrowse && (
+        <div className="flex flex-col gap-2.5" data-installed-browse>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              className="min-w-[180px] flex-1"
+              value={query}
+              onChange={(ev) => setQuery(ev.target.value)}
+              onClear={() => setQuery("")}
+              clearable
+              prefix={<SearchIcon className="size-3.5" />}
+              placeholder={t("pages:plugins.searchPlaceholder")}
+              aria-label={t("pages:plugins.searchPlaceholder")}
+              data-installed-search
+            />
+            <SegmentedControl
+              variant="tray"
+              size="sm"
+              value={groupBy}
+              onChange={setGroupBy}
+              options={groupByOptions}
+              aria-label={t("pages:plugins.groupByAria")}
+              data={{ "data-installed-groupby-toggle": "" }}
+            />
           </div>
-        </Section>
-      ))}
+
+          {facets.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("pages:plugins.filterDomainAria")} data-installed-domain-chips>
+              <button
+                type="button"
+                onClick={() => setFacet("all")}
+                className={
+                  "inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 type-footnote transition-colors " +
+                  (facet === "all"
+                    ? "bg-foreground text-background font-medium"
+                    : "bg-card text-muted-foreground shadow-[var(--lift)] hover:text-foreground")
+                }
+                data-installed-facet="all"
+              >
+                {t("pages:plugins.filterAll")}
+              </button>
+              {facets.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setFacet(f.id)}
+                  className={
+                    "inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 type-footnote transition-colors " +
+                    (facet === f.id
+                      ? "bg-foreground text-background font-medium"
+                      : "bg-card text-muted-foreground shadow-[var(--lift)] hover:text-foreground")
+                  }
+                  data-installed-facet={f.id}
+                >
+                  <FacetGlyph facet={f.id} className="size-3.5" />
+                  <span>{domainGroupLabel(f.id, t)}</span>
+                  <span className="tabular-nums opacity-70">{f.count}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {filtered.length === 0 && hasFilter ? (
+        <EmptyState
+          icon={<SearchIcon />}
+          title={t("pages:plugins.noMatchesTitle")}
+          text={t("pages:plugins.noMatchesSub")}
+          action={
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setQuery("")
+                setFacet("all")
+              }}
+              data-installed-reset-filters
+            >
+              {t("pages:plugins.resetFilters")}
+            </Button>
+          }
+          data-installed-no-matches
+        />
+      ) : groupBy === "kind" ? (
+        kindGroups.map((group) => (
+          <Section
+            key={group.kind}
+            label={`${t(groupLabelKey(group.kind))} · ${group.entries.length}`}
+            data-plugins-group={group.kind}
+          >
+            <div className="flex flex-col gap-3">
+              {group.entries.map((entry) => (
+                <InstalledCard
+                  key={pluginEntryKey(entry.store.id, entry.plugin.id)}
+                  entry={entry}
+                  v={v}
+                  mine={mine}
+                  changed={changed}
+                  onOpenDetail={() => onOpenDetail(entry)}
+                  onRequestUninstall={() => onRequestUninstall(entry)}
+                  onRequestCompanion={() => onRequestCompanion(entry)}
+                />
+              ))}
+            </div>
+          </Section>
+        ))
+      ) : (
+        domainGroups.map((group) => (
+          <Section
+            key={group.key}
+            label={`${domainGroupLabel(group.key, t)} · ${group.entries.length}`}
+            data-plugins-domain-group={group.key}
+          >
+            <div className="flex flex-col gap-3">
+              {group.entries.map((entry) => (
+                <InstalledCard
+                  key={`${group.key}:${pluginEntryKey(entry.store.id, entry.plugin.id)}`}
+                  entry={entry}
+                  v={v}
+                  mine={mine}
+                  changed={changed}
+                  onOpenDetail={() => onOpenDetail(entry)}
+                  onRequestUninstall={() => onRequestUninstall(entry)}
+                  onRequestCompanion={() => onRequestCompanion(entry)}
+                />
+              ))}
+            </div>
+          </Section>
+        ))
+      )}
     </div>
   )
 }
@@ -564,13 +781,15 @@ function InstalledCard({
   const I = kindIcon(p)
   const canUpdate = canUpgradePlugin(p, v.owner)
   const themeState = usePluginTheme(s.id, p.id)
+  const themeRefused = isTheme(p) && Boolean(themeState?.errors)
   const rawHealth = pluginHealth(p)
-  const health =
-    isTheme(p) && themeState?.errors
-      ? { tone: "warning" as const, key: "pages:plugins.health.refused" as const, live: undefined }
-      : healthBadgeSpec(rawHealth)
+  const abnormalBadge = abnormalHealthBadgeSpec(rawHealth, themeRefused)
   const companion = summarizeCompanion(p)
   const changelog = latestChangelog(p, lang())
+  const caps = p.capabilities ?? []
+  const domains = domainsOfPlugin(p)
+  const linkedTotals = pluginLinkedTotals(p)
+  const privateBytes = inst.private_data_bytes ?? 0
 
   const runUpgrade = async () => {
     setBusy(true)
@@ -612,20 +831,17 @@ function InstalledCard({
       data-plugin-update={p.update}
       data-plugin-kind={p.kind}
       badge={
-        <span className="inline-flex items-center gap-1.5">
-          <Badge variant="secondary" size="sm">
-            {t(kindKey(p), { kind: p.kind })}
-          </Badge>
+        abnormalBadge ? (
           <Badge
-            tone={health.tone}
+            tone={abnormalBadge.tone}
             size="sm"
             dot
-            live={health.live}
-            data-plugin-health={isTheme(p) && themeState?.errors ? "refused" : rawHealth}
+            live={abnormalBadge.live}
+            data-plugin-health={abnormalBadge.code}
           >
-            {t(health.key)}
+            {t(abnormalBadge.key)}
           </Badge>
-        </span>
+        ) : undefined
       }
       meta={
         <Meta one>
@@ -650,7 +866,7 @@ function InstalledCard({
       aside={
         <span className="flex shrink-0 items-center gap-1">
           <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={onOpenDetail} data-plugin-detail>
-            {t("pages:plugins.detailsAndVersions")}
+            {t("pages:plugins.viewDetail")}
           </Button>
           {v.owner && (
             <DropdownMenu>
@@ -699,6 +915,32 @@ function InstalledCard({
         <p className="type-callout text-muted-foreground" data-plugin-summary>
           {say(p.summary)}
         </p>
+
+        {(caps.length > 0 || domains.length > 0) && (
+          <div className="flex flex-wrap items-center gap-1.5" data-plugin-card-capabilities>
+            {caps.length > 0 ? (
+              <>
+                {caps.slice(0, INSTALLED_CARD_CAPABILITY_LIMIT).map((cap) => (
+                  <Badge key={cap.id} tone={capabilityRiskTone(cap.risk)} size="sm" data-plugin-cap={cap.id}>
+                    {say(cap.label) || cap.id}
+                  </Badge>
+                ))}
+                {caps.length > INSTALLED_CARD_CAPABILITY_LIMIT && (
+                  <span className="type-footnote text-muted-foreground">
+                    +{caps.length - INSTALLED_CARD_CAPABILITY_LIMIT}
+                  </span>
+                )}
+              </>
+            ) : (
+              domains.map((d) => (
+                <Badge key={d} variant="secondary" size="sm" data-plugin-domain-tag={d}>
+                  {t(`pages:plugins.domain.${d}`)}
+                </Badge>
+              ))
+            )}
+          </div>
+        )}
+
         {!p.listed && (
           <p className="type-footnote text-attention" data-plugin-why="unlisted">
             {t("pages:plugins.unlisted")}
@@ -739,9 +981,9 @@ function InstalledCard({
         {isTheme(p) ? (
           <ThemeState s={s} p={p} />
         ) : p.kind === "driver" ? (
-          <DriverState p={p} />
+          <DriverState p={p} privateBytes={privateBytes} />
         ) : (
-          <ProviderConnections p={p} mine={mine} />
+          <ProviderConnections p={p} mine={mine} linkedTotals={linkedTotals} privateBytes={privateBytes} />
         )}
       </IntegrationSection>
     </IntegrationSettings>
@@ -767,9 +1009,7 @@ function CompanionRow({
         <StatusDot s="wait" />
         {t(owner ? "pages:plugins.companionUnconfiguredOwner" : "pages:plugins.companionUnconfiguredOther")}
       </span>
-    ) : companion.state === "per_instance" ? (
-      <span>{t("pages:plugins.companionPerInstanceHint")}</span>
-    ) : (
+    ) : companion.state === "per_instance" || companion.state === "running" ? undefined : (
       <span className="inline-flex flex-wrap items-center gap-1.5">
         <StatusDot s={DOT[companion.state] ?? "idle"} />
         <span>{t(`pages:plugins.state.${companion.state}`)}</span>
@@ -785,9 +1025,7 @@ function CompanionRow({
             <CpuIcon className="size-3.5 text-muted-foreground" aria-hidden />
             <span>{t("pages:plugins.companionLabel")}</span>
             <span className="font-mono type-footnote text-muted-foreground">{companion.id}</span>
-            <Badge variant="secondary" size="sm">
-              {scopeLabel}
-            </Badge>
+            <span className="type-footnote text-tertiary">· {scopeLabel}</span>
           </span>
         }
         hint={hint}
@@ -810,28 +1048,75 @@ function CompanionRow({
   )
 }
 
-function ProviderConnections({ p, mine }: { p: Plugin; mine: RAccount[] }) {
+function ProviderConnections({
+  p,
+  mine,
+  linkedTotals,
+  privateBytes,
+}: {
+  p: Plugin
+  mine: RAccount[]
+  linkedTotals: PluginLinkedSummary[]
+  privateBytes: number
+}) {
   const t = useT()
-  if (!p.connections.length) {
-    return (
-      <IntegrationRow
-        title={t("pages:plugins.noActiveConnections")}
-        hint={t("pages:plugins.connectInIntegrationsHint")}
-        data-plugin-connections="0"
+  return (
+    <div className="flex flex-col gap-1" data-plugin-connections={p.connections.length}>
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted/40 px-3 py-2"
+        data-plugin-card-linked
       >
-        <Button size="sm" variant="outline" onClick={() => go("#/integrations")} data-plugin-destination="integrations">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 type-footnote">
+          <span className="font-medium text-foreground" data-plugin-conn-count>
+            {p.connections.length > 0
+              ? t("pages:plugins.connectionsCount", { count: p.connections.length })
+              : t("pages:plugins.noActiveConnections")}
+          </span>
+          {linkedTotals.map((link) => (
+            <a
+              key={link.domain}
+              href={link.href}
+              className={
+                "inline-flex items-center gap-0.5 hover:underline " +
+                (link.errors ? "text-attention" : "text-blue")
+              }
+              data-plugin-linked-item={link.domain}
+            >
+              <span>{formatLinked(link, t)}</span>
+              <ArrowUpRightIcon className="size-3" aria-hidden />
+            </a>
+          ))}
+          {privateBytes > 0 && (
+            <span className="text-muted-foreground tabular-nums" data-plugin-private-data>
+              {t("pages:plugins.privateData", { size: formatBytesCompact(privateBytes) })}
+            </span>
+          )}
+        </div>
+        <Button
+          size="xs"
+          variant={p.connections.length === 0 ? "outline" : "ghost"}
+          className={p.connections.length > 0 ? "text-muted-foreground" : undefined}
+          onClick={() => go("#/integrations")}
+          data-plugin-destination="integrations"
+        >
           {t("pages:plugins.toIntegrations")}
           <ArrowUpRightIcon className="size-3.5" aria-hidden />
         </Button>
-      </IntegrationRow>
-    )
-  }
+      </div>
 
-  return (
-    <>
       {p.connections.map((c) => {
         const acct = accountOf(mine, c.connection)
         const err = c.status.error || c.companion_status?.error
+        const connLabel = c.account_name || (acct ? acct.display_name || acct.handle : "") || t("pages:plugins.myConnection")
+        /* Only repeat per-connection linked counts when a plugin carries multiple connections;
+         * for a single connection the summary bar directly above already displays its linked items. */
+        const connLinked =
+          p.connections.length > 1
+            ? (c.linked ?? []).filter((l) => l.count > 0 || (l.errors ?? 0) > 0)
+            : []
+        const connAbnormal = isAbnormalProcessState(c.status.state)
+        const compAbnormal = Boolean(c.companion_status && isAbnormalProcessState(c.companion_status.state))
+        const hasHint = connLinked.length > 0 || connAbnormal || compAbnormal
         return (
           <div
             key={c.instance}
@@ -840,27 +1125,38 @@ function ProviderConnections({ p, mine }: { p: Plugin; mine: RAccount[] }) {
             data-connection-state={c.status.state}
           >
             <IntegrationRow
-              title={acct ? acct.display_name || acct.handle : t("pages:plugins.myConnection")}
+              title={connLabel}
               hint={
-                <span className="inline-flex flex-wrap items-center gap-1.5">
-                  <StatusDot s={DOT[c.status.state] ?? "idle"} />
-                  <span>{t(`pages:plugins.state.${DOT[c.status.state] ? c.status.state : "stopped"}`)}</span>
-                  {c.companion_status && (
-                    <Badge
-                      tone={c.companion_status.state === "running" ? "success" : c.companion_status.state === "waiting" ? "warning" : "neutral"}
-                      size="sm"
-                    >
-                      {t("pages:plugins.companionShort")}: {t(`pages:plugins.stateShort.${c.companion_status.state}`)}
-                    </Badge>
-                  )}
-                </span>
+                hasHint ? (
+                  <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+                    {connLinked.length > 0 && (
+                      <span className="text-muted-foreground">
+                        {connLinked.map((l) => formatLinked(l, t)).join(" · ")}
+                      </span>
+                    )}
+                    {connAbnormal && (
+                      <span className="inline-flex items-center gap-1.5 text-attention">
+                        <StatusDot s={DOT[c.status.state] ?? "idle"} />
+                        <span>{t(`pages:plugins.state.${DOT[c.status.state] ? c.status.state : "stopped"}`)}</span>
+                      </span>
+                    )}
+                    {compAbnormal && c.companion_status && (
+                      <Badge
+                        tone={c.companion_status.state === "waiting" ? "warning" : "neutral"}
+                        size="sm"
+                      >
+                        {t("pages:plugins.companionShort")}: {t(`pages:plugins.stateShort.${c.companion_status.state}`)}
+                      </Badge>
+                    )}
+                  </span>
+                ) : undefined
               }
             >
               <Button
                 size="xs"
                 variant="ghost"
                 className="text-muted-foreground"
-                onClick={() => go(accountHref(acct))}
+                onClick={() => go(connectionDetailHref(c.connection, acct?.id))}
                 data-plugin-connection-open
               >
                 {t("pages:plugins.manage")}
@@ -878,31 +1174,26 @@ function ProviderConnections({ p, mine }: { p: Plugin; mine: RAccount[] }) {
           </div>
         )
       })}
-      <IntegrationRow
-        title={t("pages:plugins.manageInIntegrations")}
-        hint={t("pages:plugins.connectInIntegrationsHint")}
-      >
-        <Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => go("#/integrations")} data-plugin-destination="integrations">
-          {t("pages:plugins.toIntegrations")}
-          <ArrowUpRightIcon className="size-3.5" aria-hidden />
-        </Button>
-      </IntegrationRow>
-    </>
+    </div>
   )
 }
 
-function DriverState({ p }: { p: Plugin }) {
+function DriverState({ p, privateBytes }: { p: Plugin; privateBytes: number }) {
   const t = useT()
   const dest = pluginDestination(p)
+  if (!dest && privateBytes === 0) return null
   return (
-    <IntegrationRow title={t("pages:plugins.driverReady")} hint={t("pages:plugins.driverReadySub")}>
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted/40 px-3 py-2">
+      <span className="type-footnote text-muted-foreground tabular-nums">
+        {privateBytes > 0 ? t("pages:plugins.privateData", { size: formatBytesCompact(privateBytes) }) : ""}
+      </span>
       {dest && (
-        <Button size="sm" variant="outline" onClick={() => go(dest.href)} data-plugin-destination={dest.kind}>
+        <Button size="xs" variant="outline" onClick={() => go(dest.href)} data-plugin-destination={dest.kind}>
           {t("pages:plugins.toData")}
           <ArrowUpRightIcon className="size-3.5" aria-hidden />
         </Button>
       )}
-    </IntegrationRow>
+    </div>
   )
 }
 
@@ -924,15 +1215,12 @@ function ThemeState({ s, p }: { s: PluginStore; p: Plugin }) {
     )
   }
   return (
-    <IntegrationRow
-      title={t("pages:plugins.themeReady")}
-      hint={t("pages:plugins.themeReadySub")}
-      data-plugin-theme={st?.id ?? "pending"}
-    >
-      <Button size="sm" variant="outline" onClick={() => go("#/settings/look")} data-plugin-theme-open>
+    <div className="flex items-center justify-end" data-plugin-theme={st?.id ?? "pending"}>
+      <Button size="xs" variant="outline" onClick={() => go("#/settings/look")} data-plugin-theme-open>
         {t("pages:plugins.themeOpen")}
+        <ArrowUpRightIcon className="size-3.5" aria-hidden />
       </Button>
-    </IntegrationRow>
+    </div>
   )
 }
 
@@ -956,21 +1244,31 @@ function StoreTab({
   const t = useT()
   const [query, setQuery] = useState("")
   const [kindFilter, setKindFilter] = useState<PluginKindFilter>("all")
+  const [domainFilter, setDomainFilter] = useState<PluginDomainId | "all">("all")
   const [storeFilter, setStoreFilter] = useState<string>("all")
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
 
   const stores = useMemo(() => orderedStores(v.stores), [v.stores])
+  const storeDomains = useMemo(() => availableStoreDomains(all), [all])
+  const domainLabels = useMemo<Partial<Record<PluginDomainId, string>>>(() => {
+    const out: Partial<Record<PluginDomainId, string>> = {}
+    for (const d of storeDomains) out[d.id] = t(`pages:plugins.domain.${d.id}`)
+    return out
+  }, [storeDomains, t])
+
   const filtered = useMemo(
     () =>
       filterStoreEntries(all, {
         query,
         kind: kindFilter,
+        domain: domainFilter,
         storeId: storeFilter === "all" ? null : storeFilter,
         locale: lang(),
+        domainLabels,
       }),
-    [all, query, kindFilter, storeFilter],
+    [all, query, kindFilter, domainFilter, storeFilter, domainLabels],
   )
-  const hasFilter = query.trim().length > 0 || kindFilter !== "all" || storeFilter !== "all"
+  const hasFilter = query.trim().length > 0 || kindFilter !== "all" || domainFilter !== "all" || storeFilter !== "all"
 
   const kindOptions: SegmentOption<PluginKindFilter>[] = [
     { value: "all", label: t("pages:plugins.filterAll"), data: { "data-store-filter": "all" } },
@@ -978,6 +1276,11 @@ function StoreTab({
     { value: "driver", label: t("pages:plugins.kindDriver"), data: { "data-store-filter": "driver" } },
     { value: "theme", label: t("pages:plugins.kindTheme"), data: { "data-store-filter": "theme" } },
   ]
+
+  const onKindChange = (next: PluginKindFilter) => {
+    setKindFilter(next)
+    if (next === "driver" || next === "theme") setDomainFilter("all")
+  }
 
   if (!stores.length) {
     return (
@@ -1000,10 +1303,11 @@ function StoreTab({
 
   const visibleStores = stores.filter((s) => storeFilter === "all" || s.id === storeFilter)
   const toggleStore = (id: string) => setCollapsed((prev) => ({ ...prev, [id]: !prev[id] }))
+  const showDomainChips = storeDomains.length > 0 && kindFilter !== "driver" && kindFilter !== "theme"
 
   return (
     <div className="flex flex-col gap-5" data-plugins-store>
-      <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <Input
             className="min-w-[180px] flex-1"
@@ -1038,7 +1342,7 @@ function StoreTab({
             variant="buttons"
             size="sm"
             value={kindFilter}
-            onChange={setKindFilter}
+            onChange={onKindChange}
             options={kindOptions}
             aria-label={t("pages:plugins.filterKindAria")}
             data={{ "data-plugins-kind-filter": "" }}
@@ -1047,6 +1351,42 @@ function StoreTab({
             {t("pages:plugins.storeCatalogSummary", { count: filtered.length })}
           </span>
         </div>
+
+        {showDomainChips && (
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("pages:plugins.filterDomainAria")} data-store-domain-chips>
+            <button
+              type="button"
+              onClick={() => setDomainFilter("all")}
+              className={
+                "inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 type-footnote transition-colors " +
+                (domainFilter === "all"
+                  ? "bg-foreground text-background font-medium"
+                  : "bg-card text-muted-foreground shadow-[var(--lift)] hover:text-foreground")
+              }
+              data-store-domain="all"
+            >
+              {t("pages:plugins.filterAll")}
+            </button>
+            {storeDomains.map((d) => (
+              <button
+                key={d.id}
+                type="button"
+                onClick={() => setDomainFilter(d.id)}
+                className={
+                  "inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 type-footnote transition-colors " +
+                  (domainFilter === d.id
+                    ? "bg-foreground text-background font-medium"
+                    : "bg-card text-muted-foreground shadow-[var(--lift)] hover:text-foreground")
+                }
+                data-store-domain={d.id}
+              >
+                <DomainGlyph domain={d.id} className="size-3.5" />
+                <span>{t(`pages:plugins.domain.${d.id}`)}</span>
+                <span className="tabular-nums opacity-70">{d.count}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {!v.owner && <p className="type-footnote text-muted-foreground">{t("pages:plugins.ownerOnly")}</p>}
@@ -1139,6 +1479,7 @@ function StoreTab({
               onClick={() => {
                 setQuery("")
                 setKindFilter("all")
+                setDomainFilter("all")
                 setStoreFilter("all")
               }}
               data-plugins-reset-filters
@@ -1177,6 +1518,7 @@ function StorePluginCard({
   const canInstall = canInstallPlugin(p, v.owner)
   const canUpdate = canUpgradePlugin(p, v.owner)
   const caps = p.capabilities ?? []
+  const domains = domainsOfPlugin(p)
   const note = latestChangelog(p, lang())
   const latestVer = p.latest || p.version
 
@@ -1206,16 +1548,18 @@ function StorePluginCard({
         }
         description={
           <span className="mt-1 flex flex-wrap items-center gap-1">
-            <Badge variant="secondary" size="sm">
-              {t(kindKey(p), { kind: p.kind })}
-            </Badge>
+            {caps.length === 0 && domains.length === 0 && (
+              <Badge variant="secondary" size="sm">
+                {t(kindKey(p), { kind: p.kind })}
+              </Badge>
+            )}
             {p.installed ? (
               canUpdate ? (
                 <Badge tone="warning" size="sm">
                   {t("pages:plugins.upgradable", { version: latestVer })}
                 </Badge>
               ) : (
-                <Badge tone="success" size="sm">
+                <Badge variant="secondary" size="sm">
                   {t("pages:plugins.badgeInstalled")}
                 </Badge>
               )
@@ -1233,17 +1577,27 @@ function StorePluginCard({
         <p className="line-clamp-2 type-callout text-muted-foreground" data-plugin-summary>
           {say(p.summary)}
         </p>
-        {caps.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1">
-            {caps.slice(0, STORE_CARD_CAPABILITY_LIMIT).map((c) => (
-              <Badge key={c.id} tone={capabilityRiskTone(c.risk)} size="sm">
-                {say(c.label) || c.id}
-              </Badge>
-            ))}
-            {caps.length > STORE_CARD_CAPABILITY_LIMIT && (
-              <span className="type-footnote text-muted-foreground">
-                +{caps.length - STORE_CARD_CAPABILITY_LIMIT}
-              </span>
+        {(caps.length > 0 || domains.length > 0) && (
+          <div className="flex flex-wrap items-center gap-1" data-store-card-capabilities>
+            {caps.length > 0 ? (
+              <>
+                {caps.slice(0, STORE_CARD_CAPABILITY_LIMIT).map((c) => (
+                  <Badge key={c.id} tone={capabilityRiskTone(c.risk)} size="sm">
+                    {say(c.label) || c.id}
+                  </Badge>
+                ))}
+                {caps.length > STORE_CARD_CAPABILITY_LIMIT && (
+                  <span className="type-footnote text-muted-foreground">
+                    +{caps.length - STORE_CARD_CAPABILITY_LIMIT}
+                  </span>
+                )}
+              </>
+            ) : (
+              domains.map((d) => (
+                <Badge key={d} variant="secondary" size="sm">
+                  {t(`pages:plugins.domain.${d}`)}
+                </Badge>
+              ))
             )}
           </div>
         )}
@@ -1341,8 +1695,6 @@ function SourcesTab({ v, reload }: { v: PluginsView; reload: () => Promise<void>
 
   return (
     <div className="flex flex-col gap-6" data-plugins-sources>
-      <Notice tone="info">{t("pages:plugins.syncScheduleNote")}</Notice>
-
       <Section label={`${t("pages:plugins.librariesSection")} · ${stores.length}`}>
         {stores.length > 0 ? (
           <Panel>
@@ -1623,6 +1975,8 @@ function PluginDetailSheet({
   const companion = summarizeCompanion(p)
   const versions = versionHistory(p)
   const caps = p.capabilities ?? []
+  const linkedTotals = pluginLinkedTotals(p)
+  const privateBytes = inst?.private_data_bytes ?? 0
   const identities = p.identities ?? []
   const configPreview = inst?.config?.length ? inst.config : p.config
   const companionConfigPreview = inst?.companion?.config ?? []
@@ -1665,6 +2019,12 @@ function PluginDetailSheet({
               <SheetTitle className="truncate">{name}</SheetTitle>
               <SheetDescription className="mt-0.5 flex flex-wrap items-center gap-1.5">
                 <span className="font-mono">{p.id}</span>
+                {inst && (
+                  <>
+                    <span>·</span>
+                    <span className="font-mono">v{inst.version}</span>
+                  </>
+                )}
                 <span>·</span>
                 <span>{t(kindKey(p), { kind: p.kind })}</span>
                 <span>·</span>
@@ -1719,7 +2079,7 @@ function PluginDetailSheet({
               )
             ) : (
               <>
-                {canUpdate ? (
+                {canUpdate && (
                   <Button
                     size="sm"
                     disabled={!!busyKey}
@@ -1735,10 +2095,6 @@ function PluginDetailSheet({
                     {busyKey === "upgrade" ? <Spinner className="size-3.5" /> : <DownloadIcon className="size-3.5" />}
                     {t("pages:plugins.upgradeTo", { version: p.version })}
                   </Button>
-                ) : (
-                  <Badge tone="success" size="md">
-                    {t("pages:plugins.currentVersionBadge", { version: inst.version })}
-                  </Badge>
                 )}
 
                 {v.owner && inst.previous_version && (
@@ -1851,67 +2207,94 @@ function PluginDetailSheet({
             </div>
           )}
 
+          {/* Linked data & private footprint (when installed) */}
+          {inst && (linkedTotals.length > 0 || privateBytes > 0) && (
+            <div className="flex flex-col gap-2" data-plugin-detail-linked>
+              <h4 className="type-footnote font-medium text-muted-foreground">{t("pages:plugins.sectionLinked")}</h4>
+              <div className="flex flex-wrap items-center gap-2">
+                {linkedTotals.map((link) => (
+                  <a
+                    key={link.domain}
+                    href={link.href}
+                    onClick={onClose}
+                    className={
+                      "inline-flex items-center gap-1 rounded-lg bg-muted/60 px-3 py-1.5 type-footnote font-medium hover:bg-accent " +
+                      (link.errors ? "text-attention" : "text-foreground")
+                    }
+                    data-plugin-detail-linked-item={link.domain}
+                  >
+                    <DomainGlyph domain={link.domain} className="size-3.5 text-muted-foreground" />
+                    <span>{formatLinked(link, t)}</span>
+                    <ArrowUpRightIcon className="size-3 text-tertiary" aria-hidden />
+                  </a>
+                ))}
+                {privateBytes > 0 && (
+                  <span className="inline-flex items-center rounded-lg bg-muted/60 px-3 py-1.5 type-footnote text-muted-foreground tabular-nums">
+                    {t("pages:plugins.privateData", { size: formatBytesCompact(privateBytes) })}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Bundled companion daemon */}
-          {(companion || p.has_companion || inst?.has_companion) && (
+          {companion && (
             <div className="flex flex-col gap-2" data-plugin-detail-companion>
               <div className="flex items-center justify-between gap-2">
                 <h4 className="type-footnote font-medium text-muted-foreground">
                   {t("pages:plugins.sectionCompanion")}
                 </h4>
-                {v.owner && companion?.scope === "shared" && (
+                {v.owner && companion.scope === "shared" && (
                   <Button size="xs" variant="outline" onClick={() => onRequestCompanion(entry)}>
                     {t(companion.configured ? "pages:plugins.reconfigure" : "pages:plugins.configure")}
                   </Button>
                 )}
               </div>
-              {companion ? (
-                <Panel>
-                  <Row
-                    title={companion.id}
-                    sub={t(
-                      companion.scope === "shared"
-                        ? "pages:plugins.companionScopeSharedSub"
-                        : "pages:plugins.companionScopePerInstanceSub",
-                    )}
-                  >
+              <Panel>
+                <Row
+                  title={companion.id}
+                  sub={t(
+                    companion.scope === "shared"
+                      ? "pages:plugins.companionScopeShared"
+                      : "pages:plugins.companionScopePerInstance",
+                  )}
+                >
+                  {(companion.state === "unconfigured" ||
+                    companion.state === "waiting" ||
+                    companion.state === "stopped" ||
+                    companion.state === "starting") && (
                     <Badge
                       tone={
-                        companion.state === "running"
-                          ? "success"
-                          : companion.state === "waiting" || companion.state === "unconfigured"
-                            ? "warning"
-                            : companion.state === "stopped"
-                              ? "danger"
-                              : "neutral"
+                        companion.state === "waiting" || companion.state === "unconfigured"
+                          ? "warning"
+                          : companion.state === "stopped"
+                            ? "danger"
+                            : "info"
                       }
                       size="sm"
                       dot
-                      live={companion.state === "running" || companion.state === "starting"}
+                      live={companion.state === "starting"}
                     >
                       {companion.state === "unconfigured"
                         ? t("pages:plugins.health.needsConfig")
-                        : companion.state === "per_instance"
-                          ? t("pages:plugins.companionScopePerInstance")
-                          : t(`pages:plugins.stateShort.${companion.state}`)}
+                        : t(`pages:plugins.stateShort.${companion.state}`)}
                     </Badge>
-                  </Row>
-                  {companion.endpoint && (
-                    <Row
-                      title={t("pages:plugins.companionEndpoint")}
-                      sub={<span className="break-all font-mono">{companion.endpoint}</span>}
-                    />
                   )}
-                  {companion.error && (
-                    <div className="px-4 py-2.5">
-                      <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-attention/10 px-3 py-2 font-mono type-footnote text-foreground/85">
-                        {companion.error}
-                      </pre>
-                    </div>
-                  )}
-                </Panel>
-              ) : (
-                <p className="type-footnote text-muted-foreground">{t("pages:plugins.companionBundledNote")}</p>
-              )}
+                </Row>
+                {companion.endpoint && (
+                  <Row
+                    title={t("pages:plugins.companionEndpoint")}
+                    sub={<span className="break-all font-mono">{companion.endpoint}</span>}
+                  />
+                )}
+                {companion.error && (
+                  <div className="px-4 py-2.5">
+                    <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-attention/10 px-3 py-2 font-mono type-footnote text-foreground/85">
+                      {companion.error}
+                    </pre>
+                  </div>
+                )}
+              </Panel>
             </div>
           )}
 
@@ -1930,7 +2313,6 @@ function PluginDetailSheet({
                   <ConfigPreviewList fields={companionConfigPreview} />
                 </>
               )}
-              <p className="type-footnote text-tertiary">{t("pages:plugins.configPreviewNote")}</p>
             </div>
           )}
 
@@ -1943,19 +2325,31 @@ function PluginDetailSheet({
               <Panel>
                 {p.connections.map((c) => {
                   const acct = accountOf(mine, c.connection)
+                  const connLabel = c.account_name || (acct ? acct.display_name || acct.handle : "") || t("pages:plugins.myConnection")
+                  const connLinked = (c.linked ?? []).filter((l) => l.count > 0 || (l.errors ?? 0) > 0)
+                  const connAbnormal = isAbnormalProcessState(c.status.state)
                   return (
                     <Row
                       key={c.instance}
-                      title={acct ? acct.display_name || acct.handle : t("pages:plugins.myConnection")}
+                      title={connLabel}
                       sub={
-                        <span className="inline-flex items-center gap-1.5">
-                          <StatusDot s={DOT[c.status.state] ?? "idle"} />
-                          {t(`pages:plugins.state.${DOT[c.status.state] ? c.status.state : "stopped"}`)}
-                        </span>
+                        connLinked.length > 0 || connAbnormal ? (
+                          <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            {connLinked.length > 0 && (
+                              <span>{connLinked.map((l) => formatLinked(l, t)).join(" · ")}</span>
+                            )}
+                            {connAbnormal && (
+                              <span className="inline-flex items-center gap-1.5 text-attention">
+                                <StatusDot s={DOT[c.status.state] ?? "idle"} />
+                                {t(`pages:plugins.state.${DOT[c.status.state] ? c.status.state : "stopped"}`)}
+                              </span>
+                            )}
+                          </span>
+                        ) : undefined
                       }
                       onClick={() => {
                         onClose()
-                        go(accountHref(acct))
+                        go(connectionDetailHref(c.connection, acct?.id))
                       }}
                     >
                       <Chevron />

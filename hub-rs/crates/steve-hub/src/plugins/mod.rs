@@ -60,6 +60,7 @@ pub mod companion;
 pub mod index;
 mod install;
 pub mod run;
+mod summary;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -2791,8 +2792,28 @@ impl Plugins {
     /// cache info) and the caller's own instances. Addresses and read errors are the owner's to
     /// see (a directory library's address is a path on the Hub's machine).
     pub fn list(&self, who: &Caller, owner: bool) -> Result<Value> {
+        let started = Instant::now();
+        let result = self.list_inner(who, owner);
+        metrics::counter!(
+            "steve_plugins_list_queries_total",
+            "result" => if result.is_ok() { "ok" } else { "error" }
+        )
+        .increment(1);
+        metrics::histogram!("steve_plugins_list_duration_seconds")
+            .record(started.elapsed().as_secs_f64());
+        result
+    }
+
+    fn list_inner(&self, who: &Caller, owner: bool) -> Result<Value> {
         let instances = self.instances();
         let hub_ver = self.hub_version();
+        let caller_conn_ids: Vec<&str> = instances
+            .iter()
+            .filter(|i| i.ws == who.ws && i.me == who.me)
+            .filter_map(|i| i.connection.as_deref())
+            .collect();
+        let conn_facts =
+            summary::collect_connection_facts(&self.0.store, &who.ws, &caller_conn_ids);
         let mut stores = Vec::new();
         for s in self.stores()? {
             let mut plugins: Vec<Value> = Vec::new();
@@ -2802,17 +2823,30 @@ impl Plugins {
                 let done = installed.iter().find(|d| d.current.plugin.id == p.id);
                 let compat = p.compatible_version(hub_ver);
                 let shown = compat.unwrap_or_else(|| p.latest_version());
-                let mine: Vec<Value> = instances
+                let mine_instances: Vec<&Instance> = instances
                     .iter()
                     .filter(|i| {
                         i.store == s.id && i.plugin == p.id && i.ws == who.ws && i.me == who.me
                     })
+                    .collect();
+                let mut per_conn_linked: Vec<&[summary::LinkedSummary]> = Vec::new();
+                let mine: Vec<Value> = mine_instances
+                    .iter()
                     .map(|i| {
+                        let facts = i.connection.as_deref().and_then(|cid| conn_facts.get(cid));
+                        let linked = facts.map(|f| f.linked.as_slice()).unwrap_or(&[]);
+                        if !linked.is_empty() {
+                            per_conn_linked.push(linked);
+                        }
                         let mut item = json!({
                             "instance": i.id,
                             "connection": i.connection,
                             "status": self.status(&i.id),
+                            "linked": linked,
                         });
+                        if let Some(name) = facts.and_then(|f| f.account_name.as_deref()) {
+                            item["account_name"] = json!(name);
+                        }
                         if self
                             .companion_state(&self.instance_companion_dir(&i.id))
                             .is_some()
@@ -2823,6 +2857,8 @@ impl Plugins {
                         item
                     })
                     .collect();
+                let linked_totals = summary::aggregate_linked_totals(per_conn_linked);
+                let domains = summary::domains_of_plugin(&p.capabilities, &linked_totals);
                 let versions: Vec<Value> = p
                     .versions
                     .iter()
@@ -2843,6 +2879,14 @@ impl Plugins {
                     listed && compat.is_some_and(|cv| cv.semver() > d.current.version.semver())
                 });
                 let installed_view = done.map(|d| {
+                    let mut data_dirs: Vec<PathBuf> =
+                        vec![self.daemon_dir(&s.id, &p.id).join("data")];
+                    for inst in &mine_instances {
+                        data_dirs.push(self.instance_dir(&inst.id).join("data"));
+                        data_dirs.push(self.instance_companion_dir(&inst.id).join("data"));
+                    }
+                    let data_refs: Vec<&Path> = data_dirs.iter().map(PathBuf::as_path).collect();
+                    let private_data_bytes = summary::measure_private_data_bytes(&data_refs);
                     let companion_view = d.current.version.companion.as_ref().map(|comp| {
                         match comp.scope {
                             CompanionScope::Shared => {
@@ -2878,6 +2922,7 @@ impl Plugins {
                         "config": d.current.version.config,
                         "has_companion": d.current.version.companion.is_some(),
                         "companion": companion_view,
+                        "private_data_bytes": private_data_bytes,
                     })
                 });
                 json!({
@@ -2889,6 +2934,8 @@ impl Plugins {
                     "platform_name": p.platform_name,
                     "identities": p.identities,
                     "capabilities": p.capabilities,
+                    "domains": domains,
+                    "linked_totals": linked_totals,
                     "version": shown.version,
                     "latest": p.latest,
                     "homepage": p.homepage,

@@ -2444,3 +2444,205 @@ cat >/dev/null
     }
     rp.stop_all().await;
 }
+
+#[tokio::test]
+async fn list_reports_domains_linked_totals_and_private_data_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let store = test_store(&home);
+    let vault = test_vault(&home, &store);
+    let caller = Caller {
+        ws: "default".into(),
+        me: "usr_owner".into(),
+    };
+
+    // Build a v2 library plugin declaring both IM and Calendar capabilities.
+    let lib_dir = tmp.path().join("lib");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    let tar_bytes = {
+        let mut buf = Vec::new();
+        {
+            let gz = flate2::write::GzEncoder::new(&mut buf, flate2::Compression::default());
+            let mut ar = tar::Builder::new(gz);
+            let data = b"#!/bin/sh\ncat >/dev/null\n";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o755);
+            h.set_cksum();
+            ar.append_data(&mut h, "suite", &data[..]).unwrap();
+            ar.into_inner().unwrap().finish().unwrap();
+        }
+        buf
+    };
+    let archive = lib_dir.join("suite.tar.gz");
+    std::fs::write(&archive, &tar_bytes).unwrap();
+    use sha2::Digest as _;
+    let hash = hex::encode(sha2::Sha256::digest(&tar_bytes));
+    let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let target = match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("aarch64", "macos") => "aarch64-apple-darwin".to_string(),
+        ("x86_64", "macos") => "x86_64-apple-darwin".to_string(),
+        ("x86_64", "linux") => "x86_64-unknown-linux-gnu".to_string(),
+        ("aarch64", "linux") => "aarch64-unknown-linux-gnu".to_string(),
+        _ => target,
+    };
+    let index = json!({
+        "store": 2,
+        "id": "sumlib",
+        "name": "Summary Lib",
+        "plugins": [{
+            "id": "suite",
+            "kind": "provider",
+            "name": "Suite",
+            "summary": "Multi-domain provider",
+            "platform": "example",
+            "identities": ["self"],
+            "capabilities": [
+                { "id": "im.receive", "risk": "read", "label": "Chats" },
+                { "id": "calendar.read", "risk": "read", "label": "Calendar" }
+            ],
+            "latest": "0.1.0",
+            "versions": [{
+                "version": "0.1.0",
+                "protocol": 1,
+                "entry": "suite",
+                "artifacts": {
+                    target: { "url": "suite.tar.gz", "sha256": hash }
+                }
+            }]
+        }]
+    });
+    std::fs::write(lib_dir.join("steve-store.json"), index.to_string()).unwrap();
+
+    let p = Plugins::new(&home, Some("off".into()), store.clone(), vault).unwrap();
+    let store_id = p
+        .add_store(&caller, &lib_dir.to_string_lossy(), None)
+        .await
+        .unwrap()
+        .id;
+    p.install(&caller, &store_id, "suite", None).await.unwrap();
+
+    // Seed an account, connection, and two calendars (one enabled, one disabled) in steve-store.
+    let conn_id = "con_suite_1";
+    store
+        .write(|w| -> steve_store::Result<()> {
+            let party = w.contacts().insert(
+                &caller.ws,
+                &steve_store::NewParty::new("person", "Lin Zhou", &caller.me),
+            )?;
+            let acct = steve_store::Accounts(w).insert(
+                &caller.ws,
+                &steve_store::account_rows::NewAccount {
+                    system_id: "feishu".into(),
+                    family: "im".into(),
+                    party_id: party.id,
+                    kind: "personal".into(),
+                    handle: "lin.zhou".into(),
+                    handle_display: "lin.zhou".into(),
+                    display_name: "Lin Zhou".into(),
+                    verified: true,
+                    confidence: 1.0,
+                    source: "test".into(),
+                    source_label: "test".into(),
+                },
+            )?;
+            steve_store::Connections(w).insert(&steve_store::ConnRow {
+                id: conn_id.into(),
+                workspace_id: caller.ws.clone(),
+                account_id: acct.id,
+                adapter: "ext_ws".into(),
+                auth: "credential".into(),
+                granted_scopes: vec![],
+                caps: vec!["cal.read".into()],
+                credential_item: None,
+                status: "ok".into(),
+                health: steve_store::HealthState::default(),
+                config: json!({}),
+                last_sync: Some(1_000),
+                created_by: caller.me.clone(),
+                revision: 1,
+                created: 1_000,
+                updated: 1_000,
+            })?;
+            let mut cal_repo = steve_store::calendar::CalendarRepo::new(w);
+            for (i, enabled) in [(1, true), (2, false)] {
+                cal_repo.insert_calendar(
+                    &steve_store::calendar::CalRow {
+                        id: format!("cal_{i}"),
+                        workspace_id: caller.ws.clone(),
+                        connection_id: conn_id.into(),
+                        owner_user: caller.me.clone(),
+                        ext_id: format!("ext_cal_{i}"),
+                        name: format!("Calendar {i}"),
+                        color: None,
+                        kind: "primary".into(),
+                        role: "owner".into(),
+                        share: "private".into(),
+                        party_id: None,
+                        party_set: false,
+                        detail: "full".into(),
+                        enabled,
+                        tz: None,
+                        sync_cursor: None,
+                        synced_at: Some(1_000),
+                        full_at: None,
+                        sync_state: "ok".into(),
+                        sync_error: None,
+                        gone: false,
+                    },
+                    1_000,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Seed one plugin instance linked to `conn_id` plus private data files (daemon + instance).
+    let inst = Instance {
+        id: "inst_suite_1".into(),
+        store: store_id.clone(),
+        plugin: "suite".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 1,
+        config: BTreeMap::new(),
+        secret_item: None,
+        connection: Some(conn_id.into()),
+        created: 1,
+    };
+    let inst_dir = p.instance_dir(&inst.id);
+    std::fs::create_dir_all(inst_dir.join("data")).unwrap();
+    write_json(&inst_dir.join("instance.json"), &inst).unwrap();
+    std::fs::write(inst_dir.join("data/cursor.json"), b"1234567890").unwrap();
+    let daemon_data = p.daemon_dir(&store_id, "suite").join("data");
+    std::fs::create_dir_all(&daemon_data).unwrap();
+    std::fs::write(daemon_data.join("state.bin"), b"abcdef").unwrap();
+
+    let out = p.list(&caller, true).unwrap();
+    let plugin_json = &out["stores"][0]["plugins"][0];
+    assert_eq!(plugin_json["domains"], json!(["im", "calendar"]));
+    assert_eq!(
+        plugin_json["linked_totals"],
+        json!([{
+            "domain": "calendar",
+            "count": 2,
+            "active": 1,
+            "href": "#/calendar"
+        }])
+    );
+    assert_eq!(plugin_json["installed"]["private_data_bytes"], json!(16));
+    assert_eq!(
+        plugin_json["connections"][0]["account_name"],
+        json!("Lin Zhou")
+    );
+    assert_eq!(
+        plugin_json["connections"][0]["linked"],
+        json!([{
+            "domain": "calendar",
+            "count": 2,
+            "active": 1,
+            "href": "#/calendar"
+        }])
+    );
+}

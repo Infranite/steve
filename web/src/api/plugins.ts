@@ -6,11 +6,21 @@ export type PluginText = string | Record<string, string>
 export type PluginConfigField = { key: string; label: PluginText; hint?: PluginText; secret: boolean; required: boolean }
 export type PluginState = "starting" | "running" | "waiting" | "stopped"
 export type PluginProcessStatus = { state: PluginState; pid?: number; error?: string }
+export type PluginDomainId = "im" | "calendar" | "docs" | "directory" | "mail" | "repo" | "tasks"
+export type PluginLinkedSummary = {
+  domain: PluginDomainId
+  count: number
+  active?: number
+  errors?: number
+  href: string
+}
 export type PluginInstance = {
   instance: string
   connection: string | null
+  account_name?: string | null
   status: PluginProcessStatus
   companion_status?: PluginProcessStatus
+  linked?: PluginLinkedSummary[]
 }
 export type PluginCompanionScope = "shared" | "per_instance"
 export type PluginCompanionInfo = {
@@ -36,7 +46,8 @@ export type PluginVersionSummary = {
 export type Plugin = {
   id: string; name: PluginText; summary: PluginText; kind: string; version: string; latest?: string
   platform?: string | null; platform_name?: PluginText | null; identities?: ("self" | "bot")[]
-  capabilities?: PluginCapability[]; has_companion?: boolean; versions?: PluginVersionSummary[]
+  capabilities?: PluginCapability[]; domains?: PluginDomainId[]; linked_totals?: PluginLinkedSummary[]
+  has_companion?: boolean; versions?: PluginVersionSummary[]
   homepage: string | null; config: PluginConfigField[]
   /** false: installed, and the library no longer lists it */
   listed: boolean
@@ -51,6 +62,7 @@ export type Plugin = {
     config: PluginConfigField[]
     has_companion?: boolean
     companion?: PluginCompanionInfo | null
+    private_data_bytes?: number
   } | null
   update: boolean
   /** the caller's own */

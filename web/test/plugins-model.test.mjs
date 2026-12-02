@@ -258,3 +258,89 @@ test("pluginDestination routes strictly by platform-agnostic kind", () => {
   })
   assert.equal(m.pluginDestination(makePlugin({ kind: "unknown" })), null)
 })
+
+test("domainsOfPlugin, facets, and groupInstalledByDomain classify multi-capability plugins cleanly", () => {
+  const multi = makePlugin({
+    id: "workspace-suite",
+    name: { en: "Workspace Suite", "zh-CN": "协同套件" },
+    capabilities: [
+      { id: "im.receive", risk: "read" },
+      { id: "calendar.read", risk: "read" },
+      { id: "docs.read", risk: "read" },
+    ],
+    installed: { version: "0.2.0", installed: 1, config: [], private_data_bytes: 254_000 },
+    connections: [
+      {
+        instance: "i1",
+        connection: "con_1",
+        account_name: "林舟",
+        status: { state: "running" },
+        linked: [
+          { domain: "im", count: 12, href: "#/channels/acc/con_1" },
+          { domain: "calendar", count: 19, active: 6, href: "#/calendar" },
+        ],
+      },
+    ],
+  })
+  const drv = makePlugin({
+    id: "s3-driver",
+    kind: "driver",
+    installed: { version: "1.0.0", installed: 1, config: [] },
+  })
+  const thm = makePlugin({
+    id: "ocean",
+    kind: "theme",
+    installed: { version: "1.0.0", installed: 1, config: [] },
+  })
+  const store = makeStore({ id: "official", official: true, plugins: [multi, drv, thm] })
+  const entries = m.flattenStorePlugins({ target: "aarch64-apple-darwin", owner: true, stores: [store] })
+
+  assert.deepEqual(m.domainsOfPlugin(multi), ["im", "calendar", "docs"])
+  assert.deepEqual(m.availableFilterFacets(entries), [
+    { id: "im", count: 1 },
+    { id: "calendar", count: 1 },
+    { id: "docs", count: 1 },
+    { id: "driver", count: 1 },
+    { id: "theme", count: 1 },
+  ])
+  assert.deepEqual(
+    m.groupInstalledByDomain(entries).map((g) => [g.key, g.entries.map((e) => e.plugin.id)]),
+    [
+      ["im", ["workspace-suite"]],
+      ["calendar", ["workspace-suite"]],
+      ["docs", ["workspace-suite"]],
+      ["driver", ["s3-driver"]],
+      ["theme", ["ocean"]],
+    ],
+  )
+  assert.deepEqual(
+    m.filterInstalledEntries(entries, { query: "林舟", facet: "calendar", locale: "zh-CN" }).map((e) => e.plugin.id),
+    ["workspace-suite"],
+  )
+  assert.deepEqual(
+    m.filterStoreEntries(entries, { query: "", kind: "all", domain: "docs", storeId: null, locale: "zh-CN" }).map((e) => e.plugin.id),
+    ["workspace-suite"],
+  )
+  assert.deepEqual(m.pluginLinkedTotals(multi), [
+    { domain: "im", count: 12, active: undefined, errors: undefined, href: "#/channels/acc/con_1" },
+    { domain: "calendar", count: 19, active: 6, errors: undefined, href: "#/calendar" },
+  ])
+})
+
+test("abnormal-only health and process state helpers keep healthy states quiet", () => {
+  assert.equal(m.isAbnormalHealth("running"), false)
+  assert.equal(m.isAbnormalHealth("idle"), false)
+  assert.equal(m.isAbnormalHealth("theme"), false)
+  assert.equal(m.isAbnormalHealth("theme", true), true)
+  assert.equal(m.isAbnormalHealth("waiting"), true)
+  assert.equal(m.isAbnormalHealth("stopped"), true)
+  assert.equal(m.isAbnormalHealth("needs_config"), true)
+  assert.equal(m.isAbnormalHealth("starting"), true)
+  assert.equal(m.isAbnormalProcessState("running"), false)
+  assert.equal(m.isAbnormalProcessState("waiting"), true)
+  assert.equal(m.connectionDetailHref("con_29eaf", "acc_1"), "#/integrations/connections/con_29eaf")
+  assert.equal(m.connectionDetailHref(null, "acc_1"), "#/accounts/acc_1")
+  assert.equal(m.formatBytesCompact(512), "512 B")
+  assert.equal(m.formatBytesCompact(254_000), "248 KB")
+  assert.equal(m.formatBytesCompact(2_621_440), "2.5 MB")
+})
