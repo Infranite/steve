@@ -639,7 +639,7 @@ fn gather_from_snapshot(
     let (conn_account, _) = bindings::connection_account(r, ws, &plan.connection_id)?;
     let owner_uid = owner_user(r, ws, &plan.connection_id)?;
     let audience_eval =
-        crate::disclosure::evaluate_space_audience(r, &space, &conn_account, &owner_uid)?;
+        crate::disclosure::evaluate_space_audience(r, &space, &conn_account, &owner_uid, now)?;
     let internal_name = if audience_eval.scope == crate::disclosure::AudienceScope::Private {
         Some(personas::owner_internal_name(r, ws, &plan.connection_id)?)
     } else {
@@ -999,7 +999,7 @@ fn conversation(
             // Never inject skipped/interception history into external or multi-member spaces:
             // doing so creates an existence oracle that violates Layer 1 SAFETY_RULES.
             let allow_skipped =
-                crate::conversations::owner_only(r, &plan.ws, space, &plan.connection_id)?;
+                crate::conversations::owner_only(r, &plan.ws, space, &plan.connection_id, now)?;
             let skipped = if allow_skipped {
                 context::recent_skipped(r, &plan.ws, &space.id, t, before)?
                     .iter()

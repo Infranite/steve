@@ -298,8 +298,8 @@ pub fn unknown_block() -> String {
 
 /// The block for answering `plan`'s message: [`build`] rendered, or, when its facts can't be told,
 /// logged and [`unknown_block`].
-pub fn render_for(r: &mut impl steve_store::Read, plan: &Plan) -> String {
-    render_for_with_eval(r, plan, None)
+pub fn render_for(r: &mut impl steve_store::Read, plan: &Plan, now: i64) -> String {
+    render_for_with_eval(r, plan, None, now)
 }
 
 /// [`render_for`] reusing an already computed [`crate::disclosure::AudienceEvaluation`] to avoid
@@ -309,15 +309,16 @@ pub(crate) fn render_for_eval(
     plan: &Plan,
     eval: &crate::disclosure::AudienceEvaluation,
 ) -> String {
-    render_for_with_eval(r, plan, Some(eval))
+    render_for_with_eval(r, plan, Some(eval), 0)
 }
 
 fn render_for_with_eval(
     r: &mut impl steve_store::Read,
     plan: &Plan,
     eval: Option<&crate::disclosure::AudienceEvaluation>,
+    now: i64,
 ) -> String {
-    match build_with_eval(r, plan, eval) {
+    match build_with_eval(r, plan, eval, now) {
         Ok(x) => x.render(),
         Err(e) => {
             tracing::warn!(message = %plan.message_id, "identity block not built, identity unknown: {e}");
@@ -327,14 +328,15 @@ fn render_for_with_eval(
 }
 
 /// The identity block's facts for answering `plan`'s message.
-pub fn build(r: &mut impl steve_store::Read, plan: &Plan) -> ChannelResult<ImContext> {
-    build_with_eval(r, plan, None)
+pub fn build(r: &mut impl steve_store::Read, plan: &Plan, now: i64) -> ChannelResult<ImContext> {
+    build_with_eval(r, plan, None, now)
 }
 
 fn build_with_eval(
     r: &mut impl steve_store::Read,
     plan: &Plan,
     precomputed: Option<&crate::disclosure::AudienceEvaluation>,
+    now: i64,
 ) -> ChannelResult<ImContext> {
     let ws = &plan.ws;
     let space = steve_store::channel_spaces::rows::get_in_workspace(r, ws, &plan.space_id)?
@@ -369,8 +371,13 @@ fn build_with_eval(
         Some(e) => e,
         None => {
             let owner_user = crate::compose::owner_user(r, ws, &plan.connection_id)?;
-            owned_eval =
-                crate::disclosure::evaluate_space_audience(r, &space, &account_id, &owner_user)?;
+            owned_eval = crate::disclosure::evaluate_space_audience(
+                r,
+                &space,
+                &account_id,
+                &owner_user,
+                now,
+            )?;
             &owned_eval
         }
     };

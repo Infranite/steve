@@ -22,6 +22,8 @@ pub struct Space {
     pub bot_count: Option<i64>,
     /// Connection whose adapter tracks live membership events and last verified counts.
     pub membership_verified_conn: Option<String>,
+    /// Timestamp (ms) when `membership_verified_conn` last verified counts (`None` = unverified).
+    pub membership_verified_at: Option<i64>,
     pub has_external: bool,
     pub status: String,
     pub last_message: Option<i64>,
@@ -161,6 +163,7 @@ fn select() -> SelectStatement {
             ("s", "connection_id"),
             ("s", "bot_count"),
             ("s", "membership_verified_conn"),
+            ("s", "membership_verified_at"),
         ])
         .expr(voice_expr())
         .take()
@@ -183,7 +186,8 @@ fn read(row: &Row<'_>) -> Result<Space> {
         via: row.get::<Option<String>>(12)?.unwrap_or_default(),
         bot_count: row.get(13)?,
         membership_verified_conn: row.get(14)?,
-        connection_id: row.get::<Option<String>>(15)?.unwrap_or_default(),
+        membership_verified_at: row.get(15)?,
+        connection_id: row.get::<Option<String>>(16)?.unwrap_or_default(),
     })
 }
 

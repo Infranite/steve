@@ -683,9 +683,13 @@ fn own_reader(store: &Store, origin: &str) -> Result<bool, String> {
         .read(|r| -> steve_channels::ChannelResult<bool> {
             match steve_store::channel_spaces::rows::get_in_workspace(r, &m.workspace_id, space_id)?
             {
-                Some(space) => {
-                    steve_channels::conversations::owner_only(r, &m.workspace_id, &space, conn)
-                }
+                Some(space) => steve_channels::conversations::owner_only(
+                    r,
+                    &m.workspace_id,
+                    &space,
+                    conn,
+                    steve_store::now(),
+                ),
                 None => Ok(false),
             }
         })

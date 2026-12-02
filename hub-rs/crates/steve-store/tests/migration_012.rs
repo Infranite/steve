@@ -119,6 +119,10 @@ fn spaces_reference_connections_with_set_null() {
                 cols.iter().any(|col| col == "membership_verified_conn"),
                 "{cols:?}"
             );
+            assert!(
+                cols.iter().any(|col| col == "membership_verified_at"),
+                "{cols:?}"
+            );
             // the children still point at `spaces`, not at the temporary name
             for child in ["space_members", "space_settings", "chan_messages"] {
                 assert!(

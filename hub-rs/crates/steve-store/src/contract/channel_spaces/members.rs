@@ -275,7 +275,7 @@ pub fn people(r: &mut impl Read, space: &str) -> Result<Vec<AudienceMember>> {
 }
 
 /// Whether `space` records any bot account/party that is neither `sender_account` nor one of this
-/// workspace's own non-revoked connections (e.g. an external or third-party bot that reads the chat).
+/// workspace's own healthy (`"ok"`) connections (e.g. an external or third-party bot that reads the chat).
 pub fn has_foreign_bot(
     r: &mut impl Read,
     ws: &str,
@@ -287,7 +287,7 @@ pub fn has_foreign_bot(
         .from_as("connections", "c")
         .and_where(Expr::col(("c", "workspace_id")).eq(ws))
         .and_where(Expr::col(("c", "account_id")).equals(("m", "account_id")))
-        .and_where(Expr::col(("c", "status")).ne("revoked"))
+        .and_where(Expr::col(("c", "status")).eq("ok"))
         .take();
     Ok(r.one(
         member_accounts(space)
@@ -307,7 +307,7 @@ pub fn has_foreign_bot(
     .is_some())
 }
 
-/// Number of this workspace's own non-revoked bot connections currently active in `space`.
+/// Number of this workspace's own healthy (`"ok"`) bot connections currently active in `space`.
 pub fn own_active_bot_count(r: &mut impl Read, ws: &str, space: &str) -> Result<i64> {
     Ok(r.one(
         Query::select()
@@ -320,7 +320,7 @@ pub fn own_active_bot_count(r: &mut impl Read, ws: &str, space: &str) -> Result<
                 Expr::col(("c", "id"))
                     .equals(("i", "connection_id"))
                     .and(Expr::col(("c", "workspace_id")).eq(ws))
-                    .and(Expr::col(("c", "status")).ne("revoked")),
+                    .and(Expr::col(("c", "status")).eq("ok")),
             )
             .join_as(
                 JoinType::InnerJoin,

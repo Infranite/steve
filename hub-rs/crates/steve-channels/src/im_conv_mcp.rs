@@ -123,6 +123,7 @@ impl Channels {
         let conn = m.meta["chan"]["connection"].as_str().map(str::to_string);
         // only the owner reads it: marked so when the turn came, and still so now
         let marked = m.meta["chan"]["owner_only"] == json!(true);
+        let now = self.now();
         self.store().read(|r| -> ChannelResult<Option<Scope>> {
             let Some(space) = steve_store::channel_spaces::rows::get_in_workspace(r, ws, space_id)?
             else {
@@ -130,7 +131,7 @@ impl Channels {
             };
             let conn = conn.unwrap_or_else(|| space.connection_id.clone());
             let owner_only =
-                marked && conversations::owner_only(r, ws, &space, &conn).unwrap_or(false);
+                marked && conversations::owner_only(r, ws, &space, &conn, now).unwrap_or(false);
             Ok(Some(Scope {
                 ws: ws.to_string(),
                 space_id: space.id.clone(),

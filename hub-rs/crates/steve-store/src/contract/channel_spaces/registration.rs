@@ -103,6 +103,7 @@ pub fn create(w: &mut W<'_>, n: &Space<'_>) -> Result<bool> {
                 "member_count",
                 "bot_count",
                 "membership_verified_conn",
+                "membership_verified_at",
                 "has_external",
                 "created",
                 "updated",
@@ -118,6 +119,7 @@ pub fn create(w: &mut W<'_>, n: &Space<'_>) -> Result<bool> {
                 n.member_count.into(),
                 n.bot_count.into(),
                 n.membership_verified_conn.into(),
+                n.membership_verified_conn.map(|_| n.now).into(),
                 i64::from(n.has_external).into(),
                 n.now.into(),
                 n.now.into(),
@@ -308,10 +310,18 @@ pub fn describe(
     membership_verified_conn: Option<&str>,
     now: i64,
 ) -> Result<()> {
+    let external = w.db().dialect().greatest(
+        Expr::col("has_external"),
+        Expr::val(i64::from(has_external)),
+    );
+    let verified_at = membership_verified_conn.map(|_| now);
     let mut update = Query::update();
     update
         .table("spaces")
-        .value("has_external", i64::from(has_external))
+        .value("has_external", external)
+        .value("bot_count", bot_count)
+        .value("membership_verified_conn", membership_verified_conn)
+        .value("membership_verified_at", verified_at)
         .value("updated", now)
         .and_where(Expr::col("id").eq(space));
     if !name.is_empty() {
@@ -319,12 +329,6 @@ pub fn describe(
     }
     if members > 0 {
         update.value("member_count", members);
-    }
-    if let Some(bots) = bot_count {
-        update.value("bot_count", bots);
-    }
-    if let Some(conn) = membership_verified_conn {
-        update.value("membership_verified_conn", conn);
     }
     w.exec(&update)?;
     Ok(())
@@ -339,22 +343,70 @@ pub fn reset_membership(w: &mut W<'_>, space: &str, now: i64) -> Result<()> {
             .value("member_count", 0i64)
             .value("bot_count", Option::<i64>::None)
             .value("membership_verified_conn", Option::<String>::None)
+            .value("membership_verified_at", Option::<i64>::None)
             .value("updated", now)
             .and_where(Expr::col("id").eq(space)),
     )?;
     Ok(())
 }
 
-/// Clears `membership_verified_conn` (fail-closed) when a live membership refresh fails.
+/// Clears `membership_verified_conn` and `membership_verified_at` (fail-closed) when a live
+/// membership refresh fails or an unverified change occurs.
 pub fn clear_membership_verified(w: &mut W<'_>, space: &str, now: i64) -> Result<()> {
     w.exec(
         Query::update()
             .table("spaces")
             .value("membership_verified_conn", Option::<String>::None)
+            .value("membership_verified_at", Option::<i64>::None)
             .value("updated", now)
             .and_where(Expr::col("id").eq(space)),
     )?;
     Ok(())
+}
+
+/// Clears live membership verification on every non-DM space verified by `conn` (fail-closed when
+/// `conn` leaves healthy `"ok"` status, reconnects after a drop, runs `sync_bot_chats`, or
+/// disconnects).
+pub fn clear_membership_verified_for_connection(
+    w: &mut W<'_>,
+    conn: &str,
+    now: i64,
+) -> Result<u64> {
+    w.exec(
+        Query::update()
+            .table("spaces")
+            .value("membership_verified_conn", Option::<String>::None)
+            .value("membership_verified_at", Option::<i64>::None)
+            .value("updated", now)
+            .and_where(Expr::col("membership_verified_conn").eq(conn))
+            .and_where(Expr::col("kind").ne("dm")),
+    )
+}
+
+/// Marks `conn` as having left `space` (`space_identities.left_at = now`).
+pub fn leave_identity(w: &mut W<'_>, space: &str, conn: &str, now: i64) -> Result<bool> {
+    Ok(w.exec(
+        Query::update()
+            .table("space_identities")
+            .value("left_at", now)
+            .and_where(Expr::col("space_id").eq(space))
+            .and_where(Expr::col("connection_id").eq(conn))
+            .and_where(Expr::col("left_at").is_null()),
+    )? != 0)
+}
+
+/// Whether any identity row still actively sees `space` (`left_at IS NULL`).
+pub fn has_active_identity(r: &mut impl Read, space: &str) -> Result<bool> {
+    Ok(r.one(
+        Query::select()
+            .column("space_id")
+            .from("space_identities")
+            .and_where(Expr::col("space_id").eq(space))
+            .and_where(Expr::col("left_at").is_null())
+            .limit(1),
+        |_| Ok(()),
+    )?
+    .is_some())
 }
 
 /// Clears `bot_count` to unknown (`NULL`) when an unverified bot membership change occurs without
@@ -401,11 +453,15 @@ pub fn count_members(
                 .into()
         }
     };
+    let external = w.db().dialect().greatest(
+        Expr::col("has_external"),
+        Expr::val(i64::from(has_external)),
+    );
     w.exec(
         Query::update()
             .table("spaces")
             .value("member_count", next)
-            .value("has_external", i64::from(has_external))
+            .value("has_external", external)
             .value("updated", now)
             .and_where(Expr::col("id").eq(space)),
     )?;
@@ -435,32 +491,6 @@ pub fn set_state(w: &mut W<'_>, space: &str, state: State, now: i64) -> Result<b
         update.and_where(Expr::col("status").ne(status));
     }
     Ok(w.exec(&update)? != 0)
-}
-
-/// The first description with a member count fills the information left absent on discovery.
-pub fn fill_member_count(
-    w: &mut W<'_>,
-    space: &str,
-    count: i64,
-    external: bool,
-    now: i64,
-) -> Result<()> {
-    let external = w
-        .db()
-        .dialect()
-        .greatest(Expr::col("has_external"), Expr::val(i64::from(external)));
-    w.exec(
-        Query::update()
-            .table("spaces")
-            .values([
-                ("member_count", Expr::val(count)),
-                ("has_external", external),
-                ("updated", Expr::val(now)),
-            ])
-            .and_where(Expr::col("id").eq(space))
-            .and_where(Expr::col("member_count").eq(0i64)),
-    )?;
-    Ok(())
 }
 
 pub fn name_direct_message(w: &mut W<'_>, ws: &str, space: &str, name: &str) -> Result<()> {

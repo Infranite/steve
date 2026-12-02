@@ -447,12 +447,28 @@ impl Feed<'_> {
                         self.hook.name_account(self.run, &me);
                     }
                     self.subscribe().await?;
+                    let now = self.hook.channels.now();
+                    let _ = self.hook.channels.store().write(|w| {
+                        steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
+                            w,
+                            self.conn(),
+                            now,
+                        )
+                    });
                     cx.report(Health::Ok).await;
                 }
                 Ok(())
             }
             SessionStatus::Expired | SessionStatus::Locked => {
                 self.sub = None;
+                let now = self.hook.channels.now();
+                let _ = self.hook.channels.store().write(|w| {
+                    steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
+                        w,
+                        self.conn(),
+                        now,
+                    )
+                });
                 let mut msg = if st.status == SessionStatus::Expired {
                     steve_i18n::t!("channels.ext_ws.session_expired")
                 } else {

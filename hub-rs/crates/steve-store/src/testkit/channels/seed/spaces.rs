@@ -562,8 +562,24 @@ pub fn set_space_membership_verified_conn(
 ) -> Result<()> {
     project_write(store, |c| {
         c.execute(
-            "UPDATE spaces SET membership_verified_conn = ?2 WHERE id = ?1",
+            "UPDATE spaces SET membership_verified_conn = ?2, \
+             membership_verified_at = CASE WHEN ?2 IS NULL THEN NULL ELSE updated END \
+             WHERE id = ?1",
             params![space, conn],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn set_space_membership_verified_at(
+    store: &Store,
+    space: &str,
+    verified_at: Option<i64>,
+) -> Result<()> {
+    project_write(store, |c| {
+        c.execute(
+            "UPDATE spaces SET membership_verified_at = ?2 WHERE id = ?1",
+            params![space, verified_at],
         )?;
         Ok(())
     })

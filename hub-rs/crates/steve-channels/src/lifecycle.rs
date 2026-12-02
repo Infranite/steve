@@ -530,9 +530,13 @@ impl ConnectionRuntime {
         };
         let Some(state) = state else {
             // gone: its supervisor stops the run and ends
+            clear_verified_for_conn(&self.inner, id);
             lock(&self.inner.sups).remove(id);
             return;
         };
+        if state.status != "ok" {
+            clear_verified_for_conn(&self.inner, id);
+        }
         let Some(reg) = self.inner.hooks.get(&state.adapter) else {
             return;
         };
@@ -540,6 +544,9 @@ impl ConnectionRuntime {
             fp: reg.hook.fingerprint(&state),
             state,
         });
+        if desired.is_none() {
+            clear_verified_for_conn(&self.inner, id);
+        }
         let mut sups = lock(&self.inner.sups);
         match sups.get(id) {
             Some(tx) => {
@@ -678,6 +685,7 @@ async fn supervise(inner: Arc<Inner>, id: String, mut rx: watch::Receiver<Option
                     }
                     Some(h) => {
                         tracing::warn!(conn = id, "connection runtime: run failed: {h:?}");
+                        clear_verified_for_conn(&inner, &id);
                         c.cx.report(h).await;
                         retry = Some((c.fp, Instant::now() + backoff.supervised(&mut attempt, ran, &mut rand::rng())));
                     }
@@ -786,7 +794,22 @@ async fn stop_run(inner: &Inner, id: &str, mut c: Current, grace: Duration) {
         let _ = c.task.await;
     }
     lock(&inner.running).remove(id);
+    clear_verified_for_conn(inner, id);
     tracing::info!(conn = id, "connection runtime: stopped");
+}
+
+fn clear_verified_for_conn(inner: &Inner, id: &str) {
+    let now = inner.channels.now();
+    if let Err(e) = inner.channels.store().write(|w| {
+        steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
+            w, id, now,
+        )
+    }) {
+        tracing::warn!(
+            conn = id,
+            "connection runtime: failed to clear membership verification: {e}"
+        );
+    }
 }
 
 #[cfg(test)]

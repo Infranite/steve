@@ -524,8 +524,10 @@ impl Channels {
     ) -> DescribedInbound {
         // What the adapter can tell about a new space and its members (best effort: a failure
         // falls back to what the payload says).
+        let now = self.now();
         let adapter = self.adapter(&facts.adapter);
-        let tracks_membership = adapter
+        let mut info_conn = conn.to_string();
+        let mut tracks_membership = adapter
             .as_ref()
             .is_some_and(|a| a.features().membership_events);
         let cx = adapter
@@ -541,12 +543,16 @@ impl Channels {
         let mut members: Vec<MemberInfo> = Vec::new();
         // Re-verify non-DM groups whose counts are unknown (`0`), single-member (`1`, Private
         // candidate that could silently admit a newcomer), missing `bot_count` or live tracking,
-        // or rejoining after leaving/disconnecting.
+        // past the explicit verification TTL (covers 2+ member Workspace groups against silent
+        // third-party bots), or rejoining after leaving/disconnecting.
         let refresh = existing.as_ref().is_some_and(|s| {
             s.kind != "dm"
                 && (s.member_count <= 1
                     || s.bot_count.is_none()
                     || s.membership_verified_conn.is_none()
+                    || s.membership_verified_at.is_none_or(|at| {
+                        now.saturating_sub(at) >= crate::disclosure::MEMBERSHIP_VERIFY_TTL_MS
+                    })
                     || s.status == "left"
                     || s.via.is_empty())
         });
@@ -563,6 +569,83 @@ impl Channels {
                 match a.members(cx, &msg.space_ext_id).await {
                     Ok(m) => members = m,
                     Err(e) => tracing::warn!(conn, "channel inbound: members failed: {e}"),
+                }
+            }
+        }
+        // Dual-connection spaces (e.g. `feishu_app` + `feishu_user`): when the receiving connection
+        // has no adapter or does not track live membership, try refreshing via the space's active
+        // live-tracking connection so stale counts are either re-verified or cleared fail-closed.
+        if refresh
+            && (info.is_none() || !tracks_membership)
+            && let Some(s) = existing
+        {
+            let mut candidates: Vec<String> = Vec::new();
+            if let Some(vc) = s.membership_verified_conn.as_deref()
+                && vc != conn
+            {
+                candidates.push(vc.to_string());
+            }
+            if !s.connection_id.is_empty()
+                && s.connection_id != conn
+                && !candidates.iter().any(|c| c == &s.connection_id)
+            {
+                candidates.push(s.connection_id.clone());
+            }
+            if let Ok(recs) = self
+                .store()
+                .read(|r| steve_store::channel_spaces::registration::receivers(r, &s.id))
+            {
+                for rec in recs {
+                    if rec.connection != conn && !candidates.iter().any(|c| c == &rec.connection) {
+                        candidates.push(rec.connection);
+                    }
+                }
+            }
+            for alt_conn in &candidates {
+                let alt_conn = alt_conn.as_str();
+                let live_ok = self
+                    .store()
+                    .read(|r| {
+                        steve_store::channel_spaces::registration::live_tracking_identity(
+                            r, ws, &s.id, alt_conn,
+                        )
+                    })
+                    .unwrap_or(false);
+                if !live_ok {
+                    continue;
+                }
+                let Ok(alt_facts) = self.facts(ws, alt_conn) else {
+                    continue;
+                };
+                let Some(alt_adapter) = self.adapter(&alt_facts.adapter) else {
+                    continue;
+                };
+                if !alt_adapter.features().membership_events {
+                    continue;
+                }
+                let Ok(alt_cx) = self.connections().cx(ws, alt_conn) else {
+                    continue;
+                };
+                match alt_adapter.space_info(&alt_cx, &msg.space_ext_id).await {
+                    Ok(i) => {
+                        info = Some(i);
+                        info_conn = alt_conn.to_string();
+                        tracks_membership = true;
+                        if members.is_empty() && alt_adapter.features().members {
+                            match alt_adapter.members(&alt_cx, &msg.space_ext_id).await {
+                                Ok(m) => members = m,
+                                Err(e) => tracing::warn!(
+                                    conn = alt_conn,
+                                    "channel inbound: dual-conn members failed: {e}"
+                                ),
+                            }
+                        }
+                        break;
+                    }
+                    Err(e) => tracing::warn!(
+                        conn = alt_conn,
+                        "channel inbound: dual-conn space_info failed: {e}"
+                    ),
                 }
             }
         }
@@ -592,6 +675,7 @@ impl Channels {
             fresh_info,
             refresh_attempted: refresh,
             tracks_membership,
+            info_conn,
         }
     }
 
@@ -793,6 +877,7 @@ impl Channels {
             fresh_info: described.fresh_info,
             refresh_attempted: described.refresh_attempted,
             tracks_membership: described.tracks_membership,
+            info_conn: &described.info_conn,
             now,
             history,
             mode,
@@ -871,6 +956,7 @@ struct DescribedInbound {
     fresh_info: bool,
     refresh_attempted: bool,
     tracks_membership: bool,
+    info_conn: String,
 }
 
 struct InboundWrite<'a> {
@@ -884,6 +970,7 @@ struct InboundWrite<'a> {
     fresh_info: bool,
     refresh_attempted: bool,
     tracks_membership: bool,
+    info_conn: &'a str,
     now: i64,
     history: Option<History>,
     mode: Mode,
@@ -928,6 +1015,7 @@ impl InboundWrite<'_> {
             fresh_info,
             refresh_attempted,
             tracks_membership,
+            info_conn,
             now,
             history,
             mode,
@@ -936,7 +1024,7 @@ impl InboundWrite<'_> {
         let actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
         let verified_conn =
             (fresh_info && tracks_membership && info.member_count > 0 && info.bot_count.is_some())
-                .then_some(conn);
+                .then_some(info_conn);
         // 1. the space
         let (mut space, created) = spaces::locate_or_create(
             w,
@@ -965,6 +1053,9 @@ impl InboundWrite<'_> {
         let mut refreshed = false;
         if !created {
             if fresh_info {
+                // `registration::describe` preserves `has_external` monotonically (`greatest`)
+                // and explicitly writes `bot_count` / `membership_verified_conn` / `verified_at`
+                // (clearing stale values to NULL when not verified).
                 steve_store::channel_spaces::registration::describe(
                     w,
                     &space.id,
@@ -975,21 +1066,11 @@ impl InboundWrite<'_> {
                     verified_conn,
                     now,
                 )?;
-                if space.kind != "dm"
-                    && verified_conn.is_none()
-                    && space.membership_verified_conn.as_deref() == Some(conn)
-                {
-                    steve_store::channel_spaces::registration::clear_membership_verified(
-                        w, &space.id, now,
-                    )?;
-                }
                 refreshed = true;
-            } else if refresh_attempted
-                && space.kind != "dm"
-                && space.membership_verified_conn.as_deref() == Some(conn)
-            {
-                // Refreshing a single-member/unverified group failed on its tracking connection:
-                // fail closed by clearing live verification until a fresh snapshot succeeds.
+            } else if refresh_attempted && space.kind != "dm" {
+                // Refreshing a non-DM group failed (whether via the receiving connection or a
+                // dual-connection tracking adapter): unconditionally fail closed by clearing live
+                // verification until a fresh snapshot succeeds.
                 steve_store::channel_spaces::registration::clear_membership_verified(
                     w, &space.id, now,
                 )?;

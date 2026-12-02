@@ -1249,7 +1249,11 @@ async fn a_group_with_only_you_recorded_is_not_owner_only() {
                 let space = steve_store::channel_spaces::rows::get(r, &space_id)?.expect("space");
                 let (bot, _) = steve_channels::bindings::connection_account(r, WS, &h.bot)?;
                 Ok(steve_channels::disclosure::evaluate_space_audience(
-                    r, &space, &bot, ME,
+                    r,
+                    &space,
+                    &bot,
+                    ME,
+                    h.ch.now(),
                 )?)
             })
             .unwrap();
@@ -1283,7 +1287,11 @@ async fn a_group_with_only_you_recorded_is_not_owner_only() {
                 let space = steve_store::channel_spaces::rows::get(r, &space_id)?.expect("space");
                 let (bot, _) = steve_channels::bindings::connection_account(r, WS, &h.bot)?;
                 Ok(steve_channels::disclosure::evaluate_space_audience(
-                    r, &space, &bot, ME,
+                    r,
+                    &space,
+                    &bot,
+                    ME,
+                    h.ch.now(),
                 )?)
             })
             .unwrap();
@@ -1554,7 +1562,10 @@ async fn an_incomplete_member_list_widens_nothing() {
             .read(|r| -> steve_channels::ChannelResult<Vec<String>> {
                 let space = steve_store::channel_spaces::rows::get(r, &id)?.expect("space");
                 let (bot, _) = steve_channels::bindings::connection_account(r, WS, &h.bot)?;
-                Ok(steve_channels::disclosure::space_audience(r, &space, &bot, ME)?.scopes)
+                Ok(
+                    steve_channels::disclosure::space_audience(r, &space, &bot, ME, h.ch.now())?
+                        .scopes,
+                )
             })
             .unwrap()
     };
@@ -4961,6 +4972,8 @@ async fn skip_gate_regressions_owner_only_context_write_block_dm_count_and_previ
                     external: "C_MSG_ONLY",
                     name: "仅对话消息群",
                     member_count: 2,
+                    bot_count: None,
+                    membership_verified_conn: None,
                     has_external: false,
                     disclosure: "internal",
                     muted: false,
@@ -5465,7 +5478,13 @@ async fn verified_owner_only_group_and_owner_trigger_assistant_voice() {
             .read(|r| -> steve_channels::ChannelResult<_> {
                 let space = steve_store::channel_spaces::rows::get(r, &space_id)?.expect("space");
                 let (me_acc, _) = steve_channels::bindings::connection_account(r, WS, &h.me)?;
-                Ok(disclosure::evaluate_space_audience(r, &space, &me_acc, ME)?)
+                Ok(disclosure::evaluate_space_audience(
+                    r,
+                    &space,
+                    &me_acc,
+                    ME,
+                    h.ch.now(),
+                )?)
             })
             .unwrap()
     };
@@ -5633,7 +5652,13 @@ async fn verified_owner_only_group_and_owner_trigger_assistant_voice() {
             .read(|r| -> steve_channels::ChannelResult<_> {
                 let space = steve_store::channel_spaces::rows::get(r, &self_dm_id)?.expect("space");
                 let (me_acc, _) = steve_channels::bindings::connection_account(r, WS, &h.me)?;
-                Ok(disclosure::evaluate_space_audience(r, &space, &me_acc, ME)?)
+                Ok(disclosure::evaluate_space_audience(
+                    r,
+                    &space,
+                    &me_acc,
+                    ME,
+                    h.ch.now(),
+                )?)
             })
             .unwrap()
     };
@@ -5676,7 +5701,11 @@ async fn verified_owner_only_group_and_owner_trigger_assistant_voice() {
             let space = steve_store::channel_spaces::rows::get(r, &col_space_id)?.expect("space");
             let (bot_acc, _) = steve_channels::bindings::connection_account(r, WS, &h.bot)?;
             Ok(disclosure::evaluate_space_audience(
-                r, &space, &bot_acc, "u_li",
+                r,
+                &space,
+                &bot_acc,
+                "u_li",
+                h.ch.now(),
             )?)
         })
         .unwrap();
@@ -5750,7 +5779,13 @@ async fn owner_only_gate_regressions_fail_closed_bots_counts_refresh_and_trigger
             .read(|r| -> steve_channels::ChannelResult<_> {
                 let space = steve_store::channel_spaces::rows::get(r, sid)?.expect("space");
                 let (acc, _) = steve_channels::bindings::connection_account(r, WS, conn)?;
-                Ok(disclosure::evaluate_space_audience(r, &space, &acc, owner)?)
+                Ok(disclosure::evaluate_space_audience(
+                    r,
+                    &space,
+                    &acc,
+                    owner,
+                    h.ch.now(),
+                )?)
             })
             .unwrap()
     };
@@ -6269,4 +6304,612 @@ async fn owner_only_gate_regressions_fail_closed_bots_counts_refresh_and_trigger
         generated.generation
     );
     assert!(generated.generation.revised.is_empty());
+}
+
+/// PR #807 rework regressions (4 privacy-boundary bypass blockers + 3 should-fixes):
+/// - B1a: `SpaceEvent::Left` writes `space_identities.left_at` and removes the leaving bot's
+///   member row so `own_active_bot_count` drops immediately and cannot mask a silent third-party bot.
+/// - B1b: `own_active_bot_count` counts ONLY `status = 'ok'` connections (excludes `paused` /
+///   `error` / `reauth`).
+/// - B2: Dual-connection (`feishu_app` + adapterless `feishu_user`) 1-person group receiving via
+///   the adapterless connection refreshes via the live-tracking bot adapter, and unconditionally
+///   clears `membership_verified_conn` when refresh fails.
+/// - B3a: Explicit `MEMBERSHIP_VERIFY_TTL_MS` covers 2+ member `Workspace` groups; once expired,
+///   audience fails closed to `MembershipUnverified` and next inbound re-verifies `space_info`
+///   (catching silent third-party bots).
+/// - B3b & SF1: `sync_spaces` (reconnect), `Connections::patch` (pause), and
+///   `channel_spaces::disconnect` clear `membership_verified_conn` + `membership_verified_at`.
+/// - B4: `MembersRemoved` with `info == None` never subtracts removed bots from human
+///   `member_count`; `MembersAdded` (`n == 0`) / `MembersRemoved` / `Updated` without fresh
+///   `space_info` and `registration::describe(..., None, None)` explicitly clear verification and
+///   `bot_count`.
+/// - SF2: `has_external` stays monotonic (`greatest`) across `inbound` / `registration::describe`.
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_only_privacy_boundary_rework_regressions() {
+    use steve_channels::channel::{HandleRef, MemberInfo, SpaceEvent};
+    use steve_channels::disclosure::{
+        self, AudienceReason, AudienceScope, MEMBERSHIP_VERIFY_TTL_MS,
+    };
+    use steve_store::channel_spaces::{members as member_repo, registration, rows as space_rows};
+
+    let h = setup(true).await;
+    set_trigger(
+        &h,
+        json!({"on": true, "words": ["/ai"], "where": ["*"], "who": ["*"], "reply": "thread", "mark": true}),
+    );
+
+    let load_space = |sid: &str| {
+        h.ch.store()
+            .read(|r| space_rows::get(r, sid))
+            .unwrap()
+            .expect("space")
+    };
+    let eval_space = |sid: &str, conn: &str, owner: &str| {
+        h.ch.store()
+            .read(|r| -> steve_channels::ChannelResult<_> {
+                let space = space_rows::get(r, sid)?.expect("space");
+                let (acc, _) = steve_channels::bindings::connection_account(r, WS, conn)?;
+                Ok(disclosure::evaluate_space_audience(
+                    r,
+                    &space,
+                    &acc,
+                    owner,
+                    h.ch.now(),
+                )?)
+            })
+            .unwrap()
+    };
+
+    // --- B1a + B1b: dual-bot group (`h.bot` + `bot_b`) ---
+    let (bot_b, bot_b_acc) = bot_connection(&h.env, "uhelper", "助手二号");
+    h.fake.space(
+        "G_DUAL_BOT",
+        "双机器人单人群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    h.fake.set_space_counts("G_DUAL_BOT", 1, Some(2), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_DUAL_BOT", "db_1", "upx", "你好", true, false),
+    )
+    .await;
+    let dual_bot_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_DUAL_BOT")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Attach `bot_b` as a second own bot identity in the same space.
+    h.env
+        .store()
+        .write(|w| {
+            let now = h.ch.now();
+            registration::see(w, WS, &dual_bot_id, &bot_b, Some(FakeChannel::SYSTEM), now)?;
+            member_repo::add(w, WS, &dual_bot_id, &bot_b_acc, "bot", now)?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    // Both own bots are status='ok' and active -> own_active_bot_count = 2 matches bot_count = 2.
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| member_repo::own_active_bot_count(r, WS, &dual_bot_id))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        eval_space(&dual_bot_id, &h.bot, ME).scope,
+        AudienceScope::Private
+    );
+
+    // B1b: non-'ok' connections (`paused`, `error`, `reauth`) must NOT count as own active bots.
+    for non_ok in ["paused", "error", "reauth"] {
+        seed::connections::set_connection_status(h.env.store(), &bot_b, non_ok).unwrap();
+        assert_eq!(
+            h.env
+                .store()
+                .read(|r| member_repo::own_active_bot_count(r, WS, &dual_bot_id))
+                .unwrap(),
+            1,
+            "B1b: status={non_ok} must be excluded from own_active_bot_count"
+        );
+        let ev = eval_space(&dual_bot_id, &h.bot, ME);
+        assert_eq!(ev.scope, AudienceScope::SpaceOnly);
+        assert_eq!(
+            ev.reason,
+            AudienceReason::ForeignBotPresent,
+            "B1b: status={non_ok} own bot must not mask silent third-party bot"
+        );
+    }
+    seed::connections::set_connection_status_ok(h.env.store(), &bot_b).unwrap();
+    assert_eq!(
+        eval_space(&dual_bot_id, &h.bot, ME).scope,
+        AudienceScope::Private
+    );
+
+    // B1a: `bot_b` leaves (`SpaceEvent::Left`) while `h.bot` remains; a silent third-party bot
+    // replaces `bot_b` so Feishu still reports `bot_count = 2`.
+    h.ch.on_space_event(
+        WS,
+        &bot_b,
+        SpaceEvent::Left {
+            space_ext_id: "G_DUAL_BOT".into(),
+            archived: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        load_space(&dual_bot_id).status,
+        "active",
+        "B1a: space stays active for remaining bot h.bot"
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| member_repo::own_active_bot_count(r, WS, &dual_bot_id))
+            .unwrap(),
+        1,
+        "B1a: space_left must set left_at so own_active_bot_count drops 2 -> 1"
+    );
+    // Next message on `h.bot` refreshes `bot_count = Some(2)` (silent third-party bot took the slot).
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_DUAL_BOT", "db_2", "upx", "再查一下", true, false),
+    )
+    .await;
+    let ev_after_left = eval_space(&dual_bot_id, &h.bot, ME);
+    assert_eq!(ev_after_left.scope, AudienceScope::SpaceOnly);
+    assert_eq!(
+        ev_after_left.reason,
+        AudienceReason::ForeignBotPresent,
+        "B1a: departed own bot must NEVER mask a silent third-party bot"
+    );
+
+    // --- B2: dual-connection (`h.bot` live-tracking + adapterless `h.me`) ---
+    h.fake.space(
+        "G_DUAL_CONN",
+        "双连接独享群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    h.fake.set_space_counts("G_DUAL_CONN", 1, Some(1), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_DUAL_CONN", "dc_1", "upx", "建群验证", true, false),
+    )
+    .await;
+    let dual_conn_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_DUAL_CONN")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        load_space(&dual_conn_id)
+            .membership_verified_conn
+            .as_deref(),
+        Some(h.bot.as_str())
+    );
+    assert_eq!(
+        eval_space(&dual_conn_id, &h.me, ME).scope,
+        AudienceScope::Private
+    );
+    // Switch `h.me` to an adapterless id (mirroring `feishu_user` / `ext_ws` without `ChannelAdapter`),
+    // keeping its `app_connection = h.bot` installation link intact.
+    seed::connections::set_connection_adapter_only(h.env.store(), &h.me, "feishu_user_no_adapter")
+        .unwrap();
+    // B2a: healthy `h.bot` is queried via dual-connection refresh when `h.me` receives inbound;
+    // a newcomer (`member_count = 2`) is caught immediately and demotes from Private.
+    h.fake.set_space_counts("G_DUAL_CONN", 2, Some(1), false);
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_DUAL_CONN", "dc_2", "upx", "/ai 检查成员", false, false),
+    )
+    .await;
+    let after_dc_refresh = load_space(&dual_conn_id);
+    assert_eq!(
+        after_dc_refresh.member_count, 2,
+        "B2a: adapterless inbound must refresh via live-tracking connection h.bot"
+    );
+    assert_eq!(
+        after_dc_refresh.membership_verified_conn.as_deref(),
+        Some(h.bot.as_str())
+    );
+    let ev_dc_demoted = eval_space(&dual_conn_id, &h.me, ME);
+    assert_eq!(ev_dc_demoted.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_dc_demoted.reason, AudienceReason::MembersIncomplete);
+
+    // B2b: back to 1-person verified by `h.bot` (after TTL refresh), then `h.bot`'s `space_info`
+    // fails -> inbound via adapterless `h.me` MUST unconditionally clear `membership_verified_conn`!
+    h.fake.set_space_counts("G_DUAL_CONN", 1, Some(1), false);
+    h.env.clock.advance(MEMBERSHIP_VERIFY_TTL_MS);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_DUAL_CONN", "dc_3", "upx", "恢复一人", true, false),
+    )
+    .await;
+    assert_eq!(
+        eval_space(&dual_conn_id, &h.me, ME).scope,
+        AudienceScope::Private
+    );
+    *h.fake.fail_space_info.lock().unwrap() = true;
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_DUAL_CONN", "dc_4", "upx", "/ai 刷新失败", false, false),
+    )
+    .await;
+    *h.fake.fail_space_info.lock().unwrap() = false;
+    let after_dc_fail = load_space(&dual_conn_id);
+    assert!(
+        after_dc_fail.membership_verified_conn.is_none()
+            && after_dc_fail.membership_verified_at.is_none(),
+        "B2b: failed dual-conn refresh must unconditionally clear membership_verified_conn/_at"
+    );
+    let ev_dc_fail = eval_space(&dual_conn_id, &h.me, ME);
+    assert_eq!(ev_dc_fail.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_dc_fail.reason, AudienceReason::MembershipUnverified);
+    // Restore `h.me` adapter for remaining scenarios.
+    seed::connections::set_connection_adapter_only(h.env.store(), &h.me, FakeChannel::ID).unwrap();
+
+    // --- B3a: explicit verification TTL covering 2+ member `Workspace` groups ---
+    seed::people::seed_user_u_li(h.env.store(), WS).unwrap();
+    seed::people::seed_workspace_member(h.env.store(), WS).unwrap();
+    h.fake.space(
+        "G_WS_TTL",
+        "内部双人群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人"), ("uli", "李雷")],
+    );
+    h.fake.set_space_counts("G_WS_TTL", 2, Some(1), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_WS_TTL", "i1", "uli", "同步下进度", true, false),
+    )
+    .await;
+    seed::people::set_party_user_id_u_li_for_an_incomplete_member_list_widens_no(h.env.store())
+        .unwrap();
+    let ws_ttl_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_WS_TTL")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ev_ws_fresh = eval_space(&ws_ttl_id, &h.bot, ME);
+    assert_eq!(ev_ws_fresh.scope, AudienceScope::Workspace);
+    assert_eq!(ev_ws_fresh.reason, AudienceReason::WorkspaceComplete);
+
+    // Advance clock past `MEMBERSHIP_VERIFY_TTL_MS` -> fails closed even for 2+ member group!
+    h.env.clock.advance(MEMBERSHIP_VERIFY_TTL_MS);
+    let ev_ws_stale = eval_space(&ws_ttl_id, &h.bot, ME);
+    assert_eq!(ev_ws_stale.scope, AudienceScope::SpaceOnly);
+    assert_eq!(
+        ev_ws_stale.reason,
+        AudienceReason::MembershipUnverified,
+        "B3a: expired verification TTL must fail closed on 2+ member Workspace groups"
+    );
+    // Silent third-party bot joined while TTL expired -> next inbound re-verifies and catches it.
+    h.fake.set_space_counts("G_WS_TTL", 2, Some(2), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_WS_TTL", "wt_2", "upx", "再发一条", true, false),
+    )
+    .await;
+    let ev_ws_bot = eval_space(&ws_ttl_id, &h.bot, ME);
+    assert_eq!(ev_ws_bot.scope, AudienceScope::SpaceOnly);
+    assert_eq!(
+        ev_ws_bot.reason,
+        AudienceReason::ForeignBotPresent,
+        "B3a: TTL-triggered inbound refresh must detect silent third-party bot in 2+ member group"
+    );
+    // After the third-party bot is removed and TTL elapses again, refresh restores Workspace.
+    h.fake.set_space_counts("G_WS_TTL", 2, Some(1), false);
+    h.env.clock.advance(MEMBERSHIP_VERIFY_TTL_MS);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_WS_TTL", "wt_3", "upx", "第三方机器人已移除", true, false),
+    )
+    .await;
+    let ev_ws_ok = eval_space(&ws_ttl_id, &h.bot, ME);
+    assert_eq!(ev_ws_ok.scope, AudienceScope::Workspace);
+    assert_eq!(ev_ws_ok.reason, AudienceReason::WorkspaceComplete);
+
+    // --- B3b + SF1: sync_spaces (reconnect), pause (`Connections::patch`), and `disconnect` ---
+    h.ch.sync_spaces(WS, &h.bot, &[]).await.unwrap();
+    let after_sync = load_space(&ws_ttl_id);
+    assert!(
+        after_sync.membership_verified_conn.is_none()
+            && after_sync.membership_verified_at.is_none(),
+        "B3b: sync_spaces (reconnect) must clear membership_verified_conn/_at"
+    );
+    assert_eq!(
+        eval_space(&ws_ttl_id, &h.bot, ME).reason,
+        AudienceReason::MembershipUnverified
+    );
+
+    // Re-verify via inbound, then pause `h.bot` via `Connections::patch` -> clears verification atomically.
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_WS_TTL", "wt_4", "upx", "重新核验", true, false),
+    )
+    .await;
+    assert_eq!(
+        eval_space(&ws_ttl_id, &h.bot, ME).scope,
+        AudienceScope::Workspace
+    );
+    h.ch.connections()
+        .patch(&caller(WS, ME), &h.bot, Some(true), None)
+        .unwrap();
+    let after_pause = load_space(&ws_ttl_id);
+    assert!(
+        after_pause.membership_verified_conn.is_none()
+            && after_pause.membership_verified_at.is_none(),
+        "B3b: pausing connection must clear membership_verified_conn/_at atomically"
+    );
+    h.ch.connections()
+        .patch(&caller(WS, ME), &h.bot, Some(false), None)
+        .unwrap();
+
+    // SF1: multi-connection group verified by `bot_b` -> `channel_spaces::disconnect(bot_b)`
+    // clears `membership_verified_conn` & `_at` even while `h.bot` remains active.
+    h.fake.space(
+        "G_DISC",
+        "多连接断连群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人"), ("uli", "李雷")],
+    );
+    h.fake.set_space_counts("G_DISC", 2, Some(1), false);
+    push(
+        &h,
+        &bot_b,
+        msg("G_DISC", "gd_1", "upx", "验证", true, false),
+    )
+    .await;
+    let disc_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_DISC")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.env
+        .store()
+        .write(|w| {
+            let now = h.ch.now();
+            registration::see(w, WS, &disc_id, &h.bot, Some(FakeChannel::SYSTEM), now)?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    assert_eq!(
+        load_space(&disc_id).membership_verified_conn.as_deref(),
+        Some(bot_b.as_str())
+    );
+    h.env
+        .store()
+        .write(|w| steve_store::channel_spaces::disconnect(w, WS, &bot_b, h.ch.now()))
+        .unwrap();
+    let after_disc = load_space(&disc_id);
+    assert_eq!(after_disc.status, "active");
+    assert!(
+        after_disc.membership_verified_conn.is_none()
+            && after_disc.membership_verified_at.is_none(),
+        "SF1: disconnect must clear membership_verified_conn/_at on multi-connection spaces"
+    );
+
+    // --- B4: membership.rs fallbacks + registration::describe explicit NULL ---
+    h.fake.space(
+        "G_B4_REM",
+        "移除机器人群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人"), ("uli", "李雷")],
+    );
+    h.fake.set_space_counts("G_B4_REM", 2, Some(2), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_B4_REM", "b4_1", "upx", "建群", true, false),
+    )
+    .await;
+    let b4_rem_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_B4_REM")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Add a third-party bot member to `space_members`.
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::MembersAdded {
+            space_ext_id: "G_B4_REM".into(),
+            members: vec![MemberInfo {
+                handle: FakeChannel::handle("uextbot"),
+                aliases: vec![],
+                name: "第三方机器人".into(),
+                role: "bot".into(),
+                external: false,
+            }],
+            has_external: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(load_space(&b4_rem_id).member_count, 2);
+    assert_eq!(
+        load_space(&b4_rem_id).membership_verified_conn.as_deref(),
+        Some(h.bot.as_str())
+    );
+    // Remove the third-party bot while `space_info` fails -> human `member_count` MUST stay 2
+    // (never 2 -> 1), and verification + `bot_count` MUST be cleared!
+    *h.fake.fail_space_info.lock().unwrap() = true;
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::MembersRemoved {
+            space_ext_id: "G_B4_REM".into(),
+            members: vec![HandleRef::new(FakeChannel::SYSTEM, "uextbot")],
+            has_external: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    *h.fake.fail_space_info.lock().unwrap() = false;
+    let after_bot_rem = load_space(&b4_rem_id);
+    assert_eq!(
+        after_bot_rem.member_count, 2,
+        "B4: removing a bot when space_info fails must NEVER decrement human member_count"
+    );
+    assert!(
+        after_bot_rem.membership_verified_conn.is_none()
+            && after_bot_rem.membership_verified_at.is_none()
+            && after_bot_rem.bot_count.is_none(),
+        "B4: MembersRemoved without fresh space_info must clear verification and bot_count"
+    );
+
+    // B4: `MembersAdded` with `info == None && n == 0` (already-known member) and `Updated` with
+    // `info == None` must BOTH clear verification and `bot_count` on non-DM spaces.
+    h.fake.space(
+        "G_B4_ADD",
+        "回退清空群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    h.fake.set_space_counts("G_B4_ADD", 1, Some(1), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_B4_ADD", "b4a_1", "upx", "建群", true, false),
+    )
+    .await;
+    let b4_add_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_B4_ADD")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        eval_space(&b4_add_id, &h.bot, ME).scope,
+        AudienceScope::Private
+    );
+    *h.fake.fail_space_info.lock().unwrap() = true;
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::MembersAdded {
+            space_ext_id: "G_B4_ADD".into(),
+            members: vec![MemberInfo {
+                handle: FakeChannel::handle("upx"),
+                aliases: vec![],
+                name: "主人".into(),
+                role: "member".into(),
+                external: false,
+            }],
+            has_external: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    *h.fake.fail_space_info.lock().unwrap() = false;
+    let after_add_zero = load_space(&b4_add_id);
+    assert!(
+        after_add_zero.membership_verified_conn.is_none()
+            && after_add_zero.membership_verified_at.is_none()
+            && after_add_zero.bot_count.is_none(),
+        "B4: MembersAdded with info=None and n=0 must still clear verification and bot_count"
+    );
+
+    // Re-verify, then `Updated` with `fail_space_info = true` must clear verification & bot_count.
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_B4_ADD", "b4a_2", "upx", "重新核验", true, false),
+    )
+    .await;
+    assert!(load_space(&b4_add_id).membership_verified_conn.is_some());
+    *h.fake.fail_space_info.lock().unwrap() = true;
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::Updated {
+            space_ext_id: "G_B4_ADD".into(),
+            name: Some("改名后的群".into()),
+            has_external: None,
+        },
+    )
+    .await
+    .unwrap();
+    *h.fake.fail_space_info.lock().unwrap() = false;
+    let after_upd_fail = load_space(&b4_add_id);
+    assert_eq!(after_upd_fail.name, "改名后的群");
+    assert!(
+        after_upd_fail.membership_verified_conn.is_none()
+            && after_upd_fail.membership_verified_at.is_none()
+            && after_upd_fail.bot_count.is_none(),
+        "B4: SpaceEvent::Updated with info=None must clear verification and bot_count via describe"
+    );
+
+    // B4 direct contract: `registration::describe(..., None, None)` explicitly writes NULLs.
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_B4_ADD", "b4a_3", "upx", "再核验", true, false),
+    )
+    .await;
+    assert!(load_space(&b4_add_id).bot_count.is_some());
+    assert!(load_space(&b4_add_id).membership_verified_conn.is_some());
+    h.env
+        .store()
+        .write(|w| registration::describe(w, &b4_add_id, "", 1, None, false, None, h.ch.now()))
+        .unwrap();
+    let after_desc_none = load_space(&b4_add_id);
+    assert!(
+        after_desc_none.bot_count.is_none()
+            && after_desc_none.membership_verified_conn.is_none()
+            && after_desc_none.membership_verified_at.is_none(),
+        "B4: registration::describe must write explicit NULL when bot_count/verified_conn are None"
+    );
+
+    // --- SF2: `has_external` stays monotonic across inbound / registration::describe ---
+    h.fake.space(
+        "G_EXT_MONO",
+        "外部群单调性",
+        SpaceKind::Group,
+        true,
+        &[("upx", "主人")],
+    );
+    h.fake.set_space_counts("G_EXT_MONO", 1, Some(1), true);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_EXT_MONO", "em_1", "upx", "首次入站", true, false),
+    )
+    .await;
+    let ext_mono_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_EXT_MONO")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(load_space(&ext_mono_id).has_external);
+    // Provider's next `space_info` omits/returns `has_external = false`.
+    h.fake.set_space_counts("G_EXT_MONO", 1, Some(1), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_EXT_MONO", "em_2", "upx", "再次刷新", true, false),
+    )
+    .await;
+    assert!(
+        load_space(&ext_mono_id).has_external,
+        "SF2: inbound registration::describe must keep has_external monotonic (never clear 1 -> 0)"
+    );
 }

@@ -1083,6 +1083,12 @@ fn private(a: &Audience) -> bool {
 /// Maximum member names rendered in [`Audience::description`].
 const AUDIENCE_SHOWN_MAX: usize = 8;
 
+/// Maximum age of a non-DM space's live membership verification snapshot (`member_count` +
+/// `bot_count`). Because providers like Feishu do not push third-party bot join/leave events and
+/// transient disconnects can drop membership webhooks, non-DM spaces must re-verify within this
+/// window or fail closed to [`AudienceReason::MembershipUnverified`].
+pub const MEMBERSHIP_VERIFY_TTL_MS: i64 = 5 * 60 * 1000;
+
 /// Effective visibility scope derived deterministically for a space's audience.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudienceScope {
@@ -1165,6 +1171,7 @@ pub fn evaluate_space_audience(
     space: &crate::spaces::SpaceRow,
     sender_account: &str,
     owner: &str,
+    now: i64,
 ) -> steve_store::Result<AudienceEvaluation> {
     use steve_store::channel_spaces::{members, registration};
     let people = members::people(r, &space.id)?;
@@ -1274,8 +1281,12 @@ pub fn evaluate_space_audience(
     let bot_count_required = space.kind != "dm" || (!sender_is_bot && expected_people == 1);
     let membership_live = if space.kind == "dm" {
         true
-    } else if let Some(conn) = space.membership_verified_conn.as_deref() {
-        registration::live_tracking_identity(r, &space.workspace_id, &space.id, conn)?
+    } else if let (Some(conn), Some(verified_at)) = (
+        space.membership_verified_conn.as_deref(),
+        space.membership_verified_at,
+    ) {
+        now.saturating_sub(verified_at) < MEMBERSHIP_VERIFY_TTL_MS
+            && registration::live_tracking_identity(r, &space.workspace_id, &space.id, conn)?
     } else {
         false
     };
@@ -1403,8 +1414,9 @@ pub fn space_audience(
     space: &crate::spaces::SpaceRow,
     sender_account: &str,
     owner: &str,
+    now: i64,
 ) -> steve_store::Result<Audience> {
-    Ok(evaluate_space_audience(r, space, sender_account, owner)?.audience)
+    Ok(evaluate_space_audience(r, space, sender_account, owner, now)?.audience)
 }
 
 #[cfg(test)]

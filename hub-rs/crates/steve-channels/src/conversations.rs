@@ -388,10 +388,11 @@ pub fn owner_only(
     ws: &str,
     space: &spaces::SpaceRow,
     conn: &str,
+    now: i64,
 ) -> ChannelResult<bool> {
     let (account, _) = crate::bindings::connection_account(r, ws, conn)?;
     let owner = crate::compose::owner_user(r, ws, conn)?;
-    let eval = crate::disclosure::evaluate_space_audience(r, space, &account, &owner)?;
+    let eval = crate::disclosure::evaluate_space_audience(r, space, &account, &owner, now)?;
     Ok(eval.scope == crate::disclosure::AudienceScope::Private)
 }
 
@@ -556,13 +557,14 @@ impl Channels {
         if plan.mode == Mode::Own && !command {
             return Ok(None);
         }
+        let now = self.now();
         let (open, owner_only) = self.store().read(|r| -> ChannelResult<_> {
             let space =
                 steve_store::channel_spaces::rows::get_in_workspace(r, &plan.ws, &plan.space_id)?;
             let open = !space.as_ref().is_some_and(|s| s.has_external)
                 && (plan.mode == Mode::Bot || command);
             let owner_only = match &space {
-                Some(space) if open => owner_only(r, &plan.ws, space, &plan.connection_id)?,
+                Some(space) if open => owner_only(r, &plan.ws, space, &plan.connection_id, now)?,
                 _ => false,
             };
             Ok((open, owner_only))
@@ -769,11 +771,12 @@ impl Channels {
         let Some(space_id) = space_of_conv(conv) else {
             return String::new();
         };
+        let now = self.now();
         // who speaks as whom, where, to whom: from the turn's source message (none: no block)
         let block = match self.turn_source(ws, origin) {
             Ok(Some((_, plan, _))) if plan.space_id == space_id => self
                 .store()
-                .read(|r| -> ChannelResult<_> { Ok(crate::im_context::render_for(r, &plan)) })
+                .read(|r| -> ChannelResult<_> { Ok(crate::im_context::render_for(r, &plan, now)) })
                 .map(|b| format!("{b}\n\n{CONV_TOOLS_NOTE}\n\n"))
                 .unwrap_or_else(|e| {
                     tracing::warn!(origin, "identity block not built, identity unknown: {e}");
@@ -793,6 +796,7 @@ impl Channels {
 
     /// [`Channels::conv_research_context`] after the identity block.
     fn conv_research_card(&self, ws: &str, space_id: &str, origin: &str) -> String {
+        let now = self.now();
         let turn = self.store().messages().get(origin).ok().flatten();
         let r = self.store().read(|r| -> ChannelResult<String> {
             let Some(space) = steve_store::channel_spaces::rows::get_in_workspace(r, ws, space_id)? else {
@@ -813,7 +817,7 @@ impl Channels {
             let (account, _) = bindings::connection_account(r, ws, &space.connection_id)?;
             let owner_uid = crate::compose::owner_user(r, ws, &space.connection_id)?;
             let eval =
-                crate::disclosure::evaluate_space_audience(r, &space, &account, &owner_uid)?;
+                crate::disclosure::evaluate_space_audience(r, &space, &account, &owner_uid, now)?;
             let own = eval.scope == crate::disclosure::AudienceScope::Private;
             let card = crate::conversation_card::build(
                 r,
