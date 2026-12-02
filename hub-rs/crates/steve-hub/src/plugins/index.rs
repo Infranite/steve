@@ -40,6 +40,8 @@ const MAX_COMPANION_ARGS: usize = 16;
 const MAX_COMPANION_ARG_BYTES: usize = 256;
 const MAX_SOCKET_NAME_BYTES: usize = 80;
 const MAX_HEALTH_PATH_BYTES: usize = 128;
+/// Maximum byte length of a SemVer string (`version`, `latest`, `min_hub`) in a store index.
+const MAX_VERSION_BYTES: usize = 64;
 const MAX_ARCHIVE_BYTES_DECL: u64 = super::install::MAX_ARCHIVE_BYTES;
 
 fn is_forbidden_hint_char(c: char) -> bool {
@@ -65,7 +67,7 @@ pub enum Address {
     Dir(PathBuf),
 }
 
-fn loopback_http(url: &reqwest::Url) -> bool {
+pub(super) fn loopback_http(url: &reqwest::Url) -> bool {
     url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
 }
 
@@ -107,6 +109,7 @@ impl Address {
         if url.scheme() != "https" && !loopback_http(&url) {
             bail!("a library address is https://")
         }
+        super::install::check_store_address_url(&url)?;
         if url.host_str() == Some("github.com") {
             let parts: Vec<&str> = url.path().trim_matches('/').split('/').collect();
             if let [owner, repo] = parts[..] {
@@ -124,6 +127,11 @@ impl Address {
             bail!("the address of a library that is not on GitHub is its index file (….json)")
         }
         Ok(Address::Url(url.to_string()))
+    }
+
+    /// Whether this library is a local loopback `http://127.0.0.1` or `http://[::1]` test/dev store.
+    pub fn is_loopback_http(&self) -> bool {
+        matches!(self, Address::Url(u) if reqwest::Url::parse(u).is_ok_and(|url| loopback_http(&url)))
     }
 
     /// Whether a bearer token may be attached when fetching this library's index and artifacts.
@@ -191,13 +199,17 @@ impl Address {
     pub fn artifact_location(&self, reference: &str) -> Result<Location> {
         if reference.contains("://") {
             let url = reqwest::Url::parse(reference).context("artifact address")?;
-            if url.scheme() != "https" && !loopback_http(&url) {
+            if !url.username().is_empty() || url.password().is_some() {
+                bail!("an artifact address carries no credential")
+            }
+            if url.scheme() != "https" && !(self.is_loopback_http() && loopback_http(&url)) {
                 bail!("an artifact address is https://")
             }
             if matches!(self, Address::Dir(_)) {
                 // a directory library is self-contained: what it installs is what is in it
                 bail!("a directory library names its artifacts by relative path")
             }
+            super::install::check_artifact_url(self, &url)?;
             return Ok(Location::Url(url.to_string()));
         }
         let rel = Path::new(reference);
@@ -521,11 +533,10 @@ impl Plugin {
         self.versions.iter().find(|v| v.version == ver)
     }
 
-    /// The release named by `latest` (guaranteed present after [`parse`]).
-    pub fn latest_version(&self) -> &PluginVersion {
-        self.version(&self.latest)
-            .or_else(|| self.versions.first())
-            .expect("parsed plugin always has at least one version")
+    /// The release named by `latest` (guaranteed present after [`parse`], `None` only on a
+    /// manually constructed or corrupted struct with empty `versions`).
+    pub fn latest_version(&self) -> Option<&PluginVersion> {
+        self.version(&self.latest).or_else(|| self.versions.first())
     }
 
     /// Highest SemVer release in `versions` compatible with this Hub's protocol and version.
@@ -547,7 +558,8 @@ impl Plugin {
         if self.compatible_version(hub_version).is_some() {
             return None;
         }
-        self.latest_version().unsupported(&self.kind, hub_version)
+        self.latest_version()
+            .map_or(Some("protocol"), |v| v.unsupported(&self.kind, hub_version))
     }
 }
 
@@ -584,7 +596,7 @@ fn cap_id_ok(s: &str) -> bool {
         })
 }
 
-fn entry_ok(s: &str) -> bool {
+pub(super) fn entry_ok(s: &str) -> bool {
     let p = Path::new(s);
     !s.is_empty()
         && s.len() <= 200
@@ -602,6 +614,8 @@ fn socket_name_ok(s: &str) -> bool {
 
 fn health_path_ok(s: &str) -> bool {
     s.starts_with('/')
+        && !s.starts_with("//")
+        && !s.contains('\\')
         && s.len() <= MAX_HEALTH_PATH_BYTES
         && !s.chars().any(|c| c.is_control() || c.is_whitespace())
 }
@@ -751,9 +765,12 @@ pub fn parse(bytes: &[u8]) -> Result<Index> {
                 "must list between 1 and {MAX_VERSIONS} versions"
             )))
         }
+        if p.latest.len() > MAX_VERSION_BYTES {
+            bail!(at("latest version is too long"))
+        }
         let mut seen_versions = BTreeSet::new();
         for v in &p.versions {
-            if semver::Version::parse(&v.version).is_err() {
+            if v.version.len() > MAX_VERSION_BYTES || semver::Version::parse(&v.version).is_err() {
                 bail!(at(&format!(
                     "version {:?} is not a semantic version",
                     v.version
@@ -769,7 +786,7 @@ pub fn parse(bytes: &[u8]) -> Result<Index> {
                 )))
             }
             if let Some(min_hub) = &v.min_hub
-                && semver::Version::parse(min_hub).is_err()
+                && (min_hub.len() > MAX_VERSION_BYTES || semver::Version::parse(min_hub).is_err())
             {
                 bail!(at(&format!(
                     "version {:?} min_hub is not a semantic version",
@@ -882,7 +899,7 @@ mod tests {
         assert_eq!(p.identities, vec![Identity::Self_]);
         assert_eq!(p.capabilities.len(), 2);
         assert_eq!(p.capabilities[1].risk, CapabilityRisk::ActAsUser);
-        assert_eq!(p.latest_version().version, "0.2.0");
+        assert_eq!(p.latest_version().unwrap().version, "0.2.0");
         assert_eq!(p.unsupported(None), None);
         assert!(p.runs());
         assert!(p.is_executable());
@@ -941,7 +958,7 @@ mod tests {
             "config": [{"key": "endpoint", "label": "Endpoint"}]
         });
         let p = &parsed(&v).unwrap().plugins[0];
-        let comp = p.latest_version().companion.as_ref().unwrap();
+        let comp = p.latest_version().unwrap().companion.as_ref().unwrap();
         assert_eq!(comp.id, "gateway");
         assert_eq!(comp.scope, CompanionScope::Shared);
         assert_eq!(
@@ -951,13 +968,18 @@ mod tests {
             }
         );
 
-        // Invalid companion paths are refused
+        // Invalid companion paths are refused (including scheme-relative "//..." and backslash)
         v["plugins"][0]["versions"][0]["companion"]["entry"] = "../outside".into();
         assert!(parsed(&v).is_err());
         v["plugins"][0]["versions"][0]["companion"]["entry"] = "bin/echo-gateway".into();
+        for bad_path in ["no-leading-slash", "//evil.example/health", "/\\evil"] {
+            v["plugins"][0]["versions"][0]["companion"]["health"] =
+                serde_json::json!({"kind": "http", "path": bad_path});
+            assert!(parsed(&v).is_err(), "expected error for {bad_path:?}");
+        }
         v["plugins"][0]["versions"][0]["companion"]["health"] =
-            serde_json::json!({"kind": "http", "path": "no-leading-slash"});
-        assert!(parsed(&v).is_err());
+            serde_json::json!({"kind": "http", "path": "/healthz"});
+        assert!(parsed(&v).is_ok());
 
         // Driver kind is recognized and executable, not directly account-connectable
         let mut drv = sample();
@@ -983,6 +1005,7 @@ mod tests {
         assert_eq!(t.unsupported(None), None);
         assert_eq!(
             t.latest_version()
+                .unwrap()
                 .artifact("x86_64-unknown-linux-gnu")
                 .unwrap()
                 .url,
@@ -1040,10 +1063,19 @@ mod tests {
             "https://github.com/Infranite",
             "relative/dir/deeper",
             "ftp://plugins.example/steve-store.json",
+            "https://127.0.0.1/steve-store.json",
+            "https://localhost/steve-store.json",
+            "https://[::1]/steve-store.json",
+            "https://169.254.169.254/steve-store.json",
+            "https://[fd00:ec2::254]/steve-store.json",
+            "https://[::ffff:169.254.169.254]/steve-store.json",
+            "https://metadata.google.internal/steve-store.json",
         ] {
             assert!(Address::parse(bad).is_err(), "{bad}");
         }
         assert!(Address::parse("http://127.0.0.1:8000/steve-store.json").is_ok());
+        // Owner-configured self-hosted intranet HTTPS store is allowed (not loopback/metadata).
+        assert!(Address::parse("https://192.168.1.50/steve-store.json").is_ok());
     }
 
     #[test]
@@ -1071,10 +1103,16 @@ mod tests {
                 .unwrap(),
             Location::Url("https://cdn.example/echo.tar.gz".into())
         );
-        assert!(
-            url.artifact_location("http://cdn.example/echo.tar.gz")
-                .is_err()
-        );
+        for bad in [
+            "http://cdn.example/echo.tar.gz",
+            "http://127.0.0.1:9000/echo.tar.gz",
+            "https://127.0.0.1/echo.tar.gz",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/echo.tar.gz",
+            "https://user:pass@cdn.example/echo.tar.gz",
+        ] {
+            assert!(url.artifact_location(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1124,5 +1162,34 @@ mod tests {
         bad_sz["plugins"][0]["versions"][0]["artifacts"]["aarch64-apple-darwin"]["size_bytes"] =
             0.into();
         assert!(parsed(&bad_sz).is_err());
+
+        // Overlong SemVer strings for version / min_hub are refused
+        let long_ver = format!("1.0.0+{}", "a".repeat(MAX_VERSION_BYTES));
+        let mut bad_ver = sample();
+        bad_ver["plugins"][0]["latest"] = long_ver.clone().into();
+        bad_ver["plugins"][0]["versions"][0]["version"] = long_ver.clone().into();
+        assert!(parsed(&bad_ver).is_err());
+
+        let mut bad_min_hub = sample();
+        bad_min_hub["plugins"][0]["versions"][0]["min_hub"] = long_ver.into();
+        assert!(parsed(&bad_min_hub).is_err());
+
+        // Empty versions vector never panics in latest_version() / unsupported()
+        let empty_plugin = Plugin {
+            id: "empty".into(),
+            kind: KIND_PROVIDER.into(),
+            name: Text::One("Empty".into()),
+            summary: Text::One("Empty".into()),
+            platform: Some("example".into()),
+            platform_name: None,
+            identities: vec![Identity::Self_],
+            capabilities: vec![],
+            homepage: None,
+            revoke_hint: None,
+            latest: "0.1.0".into(),
+            versions: vec![],
+        };
+        assert!(empty_plugin.latest_version().is_none());
+        assert!(empty_plugin.unsupported(None).is_some());
     }
 }

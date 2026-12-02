@@ -414,7 +414,7 @@ async fn bad_upgrade_automatically_rolls_back_to_previous_version() {
         me: caller.me.clone(),
         port: 1,
         config: BTreeMap::new(),
-        secret_item: Some(secret_item),
+        secret_item,
         connection: Some("conn_rb_1".into()),
         created: now(),
     };
@@ -1281,13 +1281,15 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
         )
         .unwrap();
 
+    let ready_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let ready_port = ready_listener.local_addr().unwrap().port();
     let inst = Instance {
         id: "inst_vault_1".into(),
         store: "lib".into(),
         plugin: "secret-check".into(),
         ws: caller.ws.clone(),
         me: caller.me.clone(),
-        port: 1,
+        port: ready_port,
         config: BTreeMap::from([("address".into(), "wss://gw.example".into())]),
         secret_item: secret_item.clone(),
         connection: Some("conn_vault_1".into()),
@@ -1496,4 +1498,341 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
     );
 
     p.stop_all().await;
+    drop(ready_listener);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_upgrade_preserves_previous_rollback_cache_and_installed_json() {
+    let home = tempfile::tempdir().unwrap();
+    let steve_home = home.path().join("steve");
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = who();
+    vault.init(&caller.ws, &caller.me).unwrap();
+
+    // Install A (0.1.0), then upgrade to B (0.2.0) so rollback cache has current=0.2.0, previous=0.1.0
+    let dir = library_with_versions(
+        home.path(),
+        "library",
+        &[("0.1.0", b"#!/bin/sh\nexec cat >/dev/null\n")],
+    );
+    let p = Plugins::new(
+        &steve_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+    )
+    .unwrap();
+    p.add_store(&caller, dir.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    p.install(&caller, "library", "echo", None).await.unwrap();
+
+    library_with_versions(
+        home.path(),
+        "library",
+        &[
+            ("0.2.0", b"#!/bin/sh\nexec cat >/dev/null\n"),
+            ("0.1.0", b"#!/bin/sh\nexec cat >/dev/null\n"),
+        ],
+    );
+    p.refresh(&caller, "library").await.unwrap();
+    let at_b = p.install(&caller, "library", "echo", None).await.unwrap();
+    assert_eq!(at_b.current.version.version, "0.2.0");
+    assert_eq!(at_b.previous.as_ref().unwrap().version.version, "0.1.0");
+
+    // Attach a running instance on B (0.2.0)
+    let secret_item = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin:echo",
+            None,
+            vec![(
+                VAULT_HUB_TOKEN_KEY.to_string(),
+                Zeroizing::new("tok-rb-cache".to_string()),
+            )],
+        )
+        .unwrap();
+    let inst = Instance {
+        id: "inst_rb_cache".into(),
+        store: "library".into(),
+        plugin: "echo".into(),
+        ws: caller.ws.clone(),
+        me: caller.me.clone(),
+        port: 1,
+        config: BTreeMap::new(),
+        secret_item,
+        connection: Some("conn_rb_cache".into()),
+        created: now(),
+    };
+    write_json(&p.instance_dir(&inst.id).join("instance.json"), &inst).unwrap();
+    p.0.runner.ensure(p.spec(&inst));
+    for _ in 0..50 {
+        if matches!(p.status(&inst.id), Status::Running { .. }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Attempt upgrade to broken C (0.3.0)
+    library_with_versions(
+        home.path(),
+        "library",
+        &[
+            ("0.3.0", b"#!/bin/sh\necho broken-v3 >&2\nexit 1\n"),
+            ("0.2.0", b"#!/bin/sh\nexec cat >/dev/null\n"),
+            ("0.1.0", b"#!/bin/sh\nexec cat >/dev/null\n"),
+        ],
+    );
+    p.refresh(&caller, "library").await.unwrap();
+    let err = p
+        .install(&caller, "library", "echo", None)
+        .await
+        .unwrap_err();
+    match &err {
+        Refused::Rule(502, msg) => assert!(msg.contains("broken-v3"), "{msg}"),
+        other => panic!("expected 502 auto-rollback, got {other:?}"),
+    }
+
+    // B (0.2.0) AND previous A (0.1.0) MUST remain completely intact; failed C (0.3.0) is removed
+    let after = p.installed("library", "echo").unwrap();
+    assert_eq!(after.current.version.version, "0.2.0");
+    assert_eq!(
+        after.previous.as_ref().map(|v| v.version.version.as_str()),
+        Some("0.1.0"),
+        "failed upgrade must NEVER discard previous rollback target A"
+    );
+    let root = p.plugin_dir("library", "echo");
+    assert!(root.join("0.2.0/bin/echo").is_file());
+    assert!(root.join("0.1.0/bin/echo").is_file());
+    assert!(!root.join("0.3.0").exists());
+
+    // Manual rollback from B -> A still works immediately from local cache
+    let rolled = p.rollback(&caller, "library", "echo", None).await.unwrap();
+    assert_eq!(rolled.current.version.version, "0.1.0");
+    assert_eq!(rolled.previous.as_ref().unwrap().version.version, "0.2.0");
+
+    p.stop_all().await;
+}
+
+#[tokio::test]
+async fn rollback_explicit_version_refuses_upgrades_and_same_version() {
+    let home = tempfile::tempdir().unwrap();
+    let steve_home = home.path().join("steve");
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = who();
+    let dir = library_with_versions(
+        home.path(),
+        "library",
+        &[
+            ("0.3.0", b"#!/bin/sh\ncat\n"),
+            ("0.2.0", b"#!/bin/sh\ncat\n"),
+            ("0.1.0", b"#!/bin/sh\ncat\n"),
+        ],
+    );
+    let p = Plugins::new(&steve_home, Some("off".into()), store, vault).unwrap();
+    p.add_store(&caller, dir.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    p.install(&caller, "library", "echo", Some("0.2.0"))
+        .await
+        .unwrap();
+
+    // Upgrading or re-installing same version through /rollback is refused
+    assert!(matches!(
+        p.rollback(&caller, "library", "echo", Some("0.3.0"))
+            .await
+            .unwrap_err(),
+        Refused::Rule(400, _)
+    ));
+    assert!(matches!(
+        p.rollback(&caller, "library", "echo", Some("0.2.0"))
+            .await
+            .unwrap_err(),
+        Refused::Rule(400, _)
+    ));
+    // Explicit older version succeeds without dropping change lock
+    let rb = p
+        .rollback(&caller, "library", "echo", Some("0.1.0"))
+        .await
+        .unwrap();
+    assert_eq!(rb.current.version.version, "0.1.0");
+}
+
+#[tokio::test]
+async fn remove_store_destroys_vault_before_updating_stores_json_and_propagates_error() {
+    let home = tempfile::tempdir().unwrap();
+    let steve_home = home.path().join("steve");
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+    let caller = who();
+    vault.init(&caller.ws, &caller.me).unwrap();
+
+    let p = Plugins::new(
+        &steve_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+    )
+    .unwrap();
+    let item_id = vault
+        .create_credential(
+            &caller.ws,
+            &caller.me,
+            "plugin-store:priv-lib",
+            None,
+            vec![(
+                VAULT_STORE_TOKEN_KEY.to_string(),
+                Zeroizing::new("pat-123".to_string()),
+            )],
+        )
+        .unwrap();
+    let rec = StoreRec {
+        id: "priv-lib".into(),
+        address: "https://plugins.example/steve-store.json".into(),
+        added: now(),
+        checked: None,
+        error: None,
+        etag: None,
+        private: true,
+        auth_item: Some(item_id.clone()),
+        auth_ws: Some(caller.ws.clone()),
+        index: None,
+    };
+    write_json(&p.stores_file(), &vec![rec]).unwrap();
+
+    // Simulated Vault destruction failure must propagate 500 AND keep the store in stores.json
+    let err = p
+        .remove_store_with(&caller, "priv-lib", |_, _, _| async {
+            anyhow::bail!("simulated vault error")
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Refused::Rule(500, _)), "{err:?}");
+    assert_eq!(p.stores().unwrap().len(), 1);
+    assert!(
+        vault
+            .with_credential(&caller.ws, &item_id, "test", "verify", |_| ())
+            .is_ok(),
+        "vault item still intact prior to retry"
+    );
+
+    // Real remove_store destroys Vault item first and then removes store from stores.json
+    p.remove_store(&caller, "priv-lib").await.unwrap();
+    assert!(p.stores().unwrap().is_empty());
+    assert!(
+        vault
+            .with_credential(&caller.ws, &item_id, "test", "verify", |_| ())
+            .is_err(),
+        "vault item must be destroyed on remove_store"
+    );
+}
+
+#[tokio::test]
+async fn sync_stores_does_not_hold_change_lock_during_http_request() {
+    use axum::Router;
+    use axum::routing::get;
+
+    let home = tempfile::tempdir().unwrap();
+    let steve_home = home.path().join("steve");
+    let store = test_store(home.path());
+    let vault = test_vault(home.path(), &store);
+
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let entered_srv = entered.clone();
+    let release_srv = release.clone();
+    let body = json!({
+        "store": 2,
+        "name": "Slow",
+        "plugins": []
+    })
+    .to_string();
+    let app = Router::new().route(
+        "/steve-store.json",
+        get(move || {
+            let entered_srv = entered_srv.clone();
+            let release_srv = release_srv.clone();
+            let body = body.clone();
+            async move {
+                entered_srv.notify_one();
+                release_srv.notified().await;
+                body
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let p = Plugins::new(&steve_home, Some("off".into()), store, vault).unwrap();
+    let rec = StoreRec {
+        id: "slow".into(),
+        address: format!("http://127.0.0.1:{port}/steve-store.json"),
+        added: now(),
+        checked: None,
+        error: None,
+        etag: None,
+        private: false,
+        auth_item: None,
+        auth_ws: None,
+        index: None,
+    };
+    write_json(&p.stores_file(), &vec![rec]).unwrap();
+
+    let p_sync = p.clone();
+    let sync_task = tokio::spawn(async move {
+        p_sync.sync_stores(false).await;
+    });
+    // Wait until HTTP request is actively in flight on the server
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("HTTP request must reach local test server");
+    // `change` lock MUST NOT be held while the HTTP fetch is in progress
+    let guard =
+        p.0.change
+            .try_lock()
+            .expect("sync_stores must not hold change lock across HTTP I/O");
+    drop(guard);
+
+    release.notify_one();
+    sync_task.await.unwrap();
+    let synced = p.stores().unwrap();
+    assert!(synced[0].error.is_none());
+    assert!(synced[0].checked.is_some());
+    assert!(synced[0].index.is_some());
+    srv.abort();
+}
+
+#[test]
+fn strip_url_queries_and_write_private_cleanup_work() {
+    assert_eq!(
+        strip_url_queries(
+            "download failed for https://objects.githubusercontent.com/a.tar.gz?X-Amz-Signature=secret&exp=1#frag (403)"
+        ),
+        "download failed for https://objects.githubusercontent.com/a.tar.gz (403)"
+    );
+    assert_eq!(
+        strip_url_queries("plain error without urls"),
+        "plain error without urls"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("target-is-nonempty-dir");
+    std::fs::create_dir_all(blocker.join("child")).unwrap();
+    assert!(write_private(&blocker, b"hello").is_err());
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "write_private must remove temporary file on failure: {leftovers:?}"
+    );
 }

@@ -254,7 +254,7 @@ struct SecretRef {
 
 struct Inner {
     dir: PathBuf,
-    client: reqwest::Client,
+    http: install::HttpPool,
     target: String,
     hub_version: Option<semver::Version>,
     /// The first library of an installation whose list was never changed.
@@ -288,19 +288,34 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         o.mode(0o600);
     }
     let mut f = o.open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)
+    let res = (|| -> std::io::Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn write_json<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
     write_private(path, &serde_json::to_vec_pretty(v)?)
 }
 
+fn read_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    std::fs::read(path)
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(
-        &std::fs::read(path).with_context(|| path.display().to_string())?,
+        &read_bytes(path).with_context(|| path.display().to_string())?,
     )?)
+}
+
+fn remove_dir_tree(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_dir_all(path)
 }
 
 fn subdirs(dir: &Path) -> Vec<String> {
@@ -320,9 +335,37 @@ fn subdirs(dir: &Path) -> Vec<String> {
 fn prune_versions(dir: &Path, keep_a: &str, keep_b: Option<&str>) {
     for old in subdirs(dir) {
         if old != keep_a && keep_b != Some(old.as_str()) {
-            let _ = std::fs::remove_dir_all(dir.join(old));
+            let _ = remove_dir_tree(&dir.join(old));
         }
     }
+}
+
+/// Strips `?query` and `#fragment` components from any `http://` / `https://` URLs embedded in
+/// transport error strings so pre-signed download query strings are never persisted to `stores.json`
+/// or the plugin audit table.
+fn strip_url_queries(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest
+        .find("https://")
+        .into_iter()
+        .chain(rest.find("http://"))
+        .min()
+    {
+        out.push_str(&rest[..pos]);
+        let url_part = &rest[pos..];
+        let end = url_part
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | '<' | '>' | ',')
+            })
+            .unwrap_or(url_part.len());
+        let token = &url_part[..end];
+        let cut = token.find(['?', '#']).unwrap_or(token.len());
+        out.push_str(&token[..cut]);
+        rest = &url_part[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn record_lifecycle_metric(plugin: &str, op: &'static str, result: &'static str) {
@@ -354,7 +397,7 @@ impl Plugins {
             option_env!("STEVE_BUILD_VERSION").and_then(|v| semver::Version::parse(v).ok());
         let plugins = Plugins(Arc::new(Inner {
             dir: home.join("plugins"),
-            client: install::client()?,
+            http: install::HttpPool::new()?,
             target: env!("STEVE_BUILD_TARGET").to_string(),
             hub_version,
             first,
@@ -481,12 +524,21 @@ impl Plugins {
         )
     }
 
-    /// The libraries: the stored list, or the first library of an installation that never
+    /// The libraries: the stored v2 list, or the first library of an installation that never
     /// changed it (not yet read until the startup auto-sync or owner refresh).
     pub fn stores(&self) -> Result<Vec<StoreRec>> {
         let file = self.stores_file();
-        if file.exists() {
-            return read_json(&file);
+        match read_bytes(&file) {
+            Ok(bytes) => {
+                return serde_json::from_slice(&bytes).with_context(|| {
+                    format!(
+                        "{} is not a valid v2 plugin library file; remove it or reinstall libraries",
+                        file.display()
+                    )
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| file.display().to_string()),
         }
         Ok(self
             .0
@@ -552,15 +604,15 @@ impl Plugins {
         bearer: Option<&str>,
         etag: Option<&str>,
     ) -> Result<Option<(Index, Option<String>)>> {
-        match install::read_index(&self.0.client, &address.index_location(), bearer, etag).await? {
+        match install::read_index(&self.0.http, address, bearer, etag).await? {
             FetchedIndex::NotModified => Ok(None),
             FetchedIndex::Body { bytes, etag } => Ok(Some((index::parse(&bytes)?, etag))),
         }
     }
 
-    /// Adds a library: its v2 index is read first, and an address without a readable index is not
-    /// added. For private HTTPS/GitHub libraries, `auth_token` is stored encrypted in the system
-    /// Vault and never written to `stores.json`.
+    /// Adds a library: its v2 index is read first (without holding `change` across network I/O),
+    /// and an address without a readable index is not added. For private HTTPS/GitHub libraries,
+    /// `auth_token` is stored encrypted in the system Vault and never written to `stores.json`.
     pub async fn add_store(
         &self,
         who: &Caller,
@@ -588,6 +640,28 @@ impl Plugins {
             }
             None => None,
         };
+        // Pre-check duplicates & capacity under a brief lock, then release before network fetch.
+        {
+            let _g = self.0.change.lock().await;
+            let stores = self.stores()?;
+            if stores.iter().any(|s| s.address == address.display()) {
+                return Err(Refused::conflict(steve_i18n::t!(
+                    "hub.plugins.library_twice"
+                )));
+            }
+            if stores.len() >= MAX_STORES {
+                return Err(Refused::rule(steve_i18n::t!(
+                    "hub.plugins.too_many_libraries"
+                )));
+            }
+        }
+        let Some((index, etag)) = self
+            .fetch_index(&address, auth_token.as_deref().map(String::as_str), None)
+            .await
+            .map_err(|e| Refused::rule(strip_url_queries(&format!("{e:#}"))))?
+        else {
+            return Err(Refused::rule("unexpected 304 when adding library"));
+        };
         let _g = self.0.change.lock().await;
         let mut stores = self.stores()?;
         if stores.iter().any(|s| s.address == address.display()) {
@@ -600,12 +674,6 @@ impl Plugins {
                 "hub.plugins.too_many_libraries"
             )));
         }
-        let Some((index, etag)) = self
-            .fetch_index(&address, auth_token.as_deref().map(String::as_str), None)
-            .await?
-        else {
-            return Err(Refused::rule("unexpected 304 when adding library"));
-        };
         let slug = address.slug();
         let mut id = slug.clone();
         let mut n = 2;
@@ -648,8 +716,14 @@ impl Plugins {
         };
         stores.push(rec.clone());
         if let Err(e) = write_json(&self.stores_file(), &stores) {
-            if let Some(item_id) = auth_item.as_deref() {
-                self.destroy_secret_item(&who.ws, &who.me, item_id).await;
+            if let Some(item_id) = auth_item.as_deref()
+                && let Err(de) = self.destroy_secret_item(&who.ws, &who.me, item_id).await
+            {
+                tracing::error!(
+                    store = %rec.id,
+                    item = %item_id,
+                    "private library vault token orphaned after stores.json write failure: {de:#}"
+                );
             }
             return Err(e.into());
         }
@@ -666,62 +740,80 @@ impl Plugins {
         Ok(rec)
     }
 
-    async fn sync_one_locked(
+    /// Syncs a single library without holding `self.0.change` across network I/O.
+    async fn sync_one(
         &self,
         id: &str,
         respect_test_guard: bool,
     ) -> Result<Option<StoreRec>, Refused> {
-        let mut stores = self.stores()?;
-        let rec = stores
-            .iter_mut()
-            .find(|s| s.id == id)
-            .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")))?;
-        let address = Address::parse(&rec.address)?;
+        // Phase 1: snapshot store metadata under a brief lock.
+        let snapshot = {
+            let _g = self.0.change.lock().await;
+            let stores = self.stores()?;
+            stores
+                .into_iter()
+                .find(|s| s.id == id)
+                .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")))?
+        };
+        let address = Address::parse(&snapshot.address)?;
         if respect_test_guard
             && let index::Location::Url(u) = address.index_location()
             && steve_modules::net::check_url(&u).is_err()
         {
             return Ok(None);
         }
-        let bearer = self.store_bearer(rec).await?;
+        // Phase 2: fetch bearer token and HTTP index with ZERO `change` lock held.
+        let bearer = self.store_bearer(&snapshot).await?;
         let started = Instant::now();
-        let sync_result = match self
+        let outcome = self
             .fetch_index(
                 &address,
                 bearer.as_deref().map(String::as_str),
-                rec.etag.as_deref(),
+                snapshot.etag.as_deref(),
             )
-            .await
-        {
-            Ok(Some((index, etag))) => {
-                rec.index = Some(index);
-                rec.etag = etag;
-                rec.checked = Some(now());
-                rec.error = None;
-                "ok"
-            }
-            Ok(None) => {
-                rec.checked = Some(now());
-                rec.error = None;
-                "not_modified"
-            }
-            Err(e) => {
-                rec.error = Some(format!("{e:#}"));
-                "error"
-            }
-        };
+            .await;
         let elapsed = started.elapsed().as_secs_f64();
+        let sync_result = match &outcome {
+            Ok(Some(_)) => "ok",
+            Ok(None) => "not_modified",
+            Err(_) => "error",
+        };
         metrics::counter!(
             "steve_plugin_store_sync_total",
-            "store" => rec.id.clone(),
+            "store" => snapshot.id.clone(),
             "result" => sync_result
         )
         .increment(1);
         metrics::histogram!(
             "steve_plugin_store_sync_seconds",
-            "store" => rec.id.clone()
+            "store" => snapshot.id.clone()
         )
         .record(elapsed);
+
+        // Phase 3: commit result atomically under a brief lock, verifying the store still exists.
+        let _g = self.0.change.lock().await;
+        let mut stores = self.stores()?;
+        let Some(rec) = stores
+            .iter_mut()
+            .find(|s| s.id == id && s.address == snapshot.address)
+        else {
+            return Ok(None);
+        };
+        match outcome {
+            Ok(Some((index, etag))) => {
+                rec.index = Some(index);
+                rec.etag = etag;
+                rec.checked = Some(now());
+                rec.error = None;
+            }
+            Ok(None) => {
+                rec.checked = Some(now());
+                rec.error = None;
+            }
+            Err(e) => {
+                rec.error = Some(strip_url_queries(&format!("{e:#}")));
+            }
+        }
         let out = rec.clone();
         write_json(&self.stores_file(), &stores)?;
         Ok(Some(out))
@@ -730,9 +822,8 @@ impl Plugins {
     /// Reads a library's index again (manual owner action; audited). A failed read is recorded on
     /// the library and the index it had stays, so what is installed keeps its description.
     pub async fn refresh(&self, who: &Caller, id: &str) -> Result<StoreRec, Refused> {
-        let _g = self.0.change.lock().await;
         let out = self
-            .sync_one_locked(id, false)
+            .sync_one(id, false)
             .await?
             .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.no_library")))?;
         self.audit(
@@ -750,7 +841,7 @@ impl Plugins {
     }
 
     /// Background library sync (startup unread sync and 6-hour ETag refresh). Skips external URLs
-    /// when outbound real-host guard is active, and does not write noisy manual-refresh audit rows.
+    /// when outbound real-host guard is active, and never holds `change` across HTTP requests.
     pub async fn sync_stores(&self, only_unread: bool) {
         let ids: Vec<(String, bool)> = match self.stores() {
             Ok(list) => list
@@ -766,15 +857,31 @@ impl Plugins {
             if only_unread && checked {
                 continue;
             }
-            let _g = self.0.change.lock().await;
-            if let Err(e) = self.sync_one_locked(&id, true).await {
+            if let Err(e) = self.sync_one(&id, true).await {
                 tracing::debug!(store = %id, "plugin store auto-sync skipped/failed: {e:?}");
             }
         }
     }
 
-    /// Removes a library nothing is installed from, destroying any private Vault auth token.
+    /// Removes a library nothing is installed from, destroying any private Vault auth token BEFORE
+    /// removing the library record from `stores.json` so a Vault failure never orphans a PAT.
     pub async fn remove_store(&self, who: &Caller, id: &str) -> Result<(), Refused> {
+        self.remove_store_with(who, id, |ws, actor, item| async move {
+            self.destroy_secret_item(&ws, &actor, &item).await
+        })
+        .await
+    }
+
+    async fn remove_store_with<F, Fut>(
+        &self,
+        who: &Caller,
+        id: &str,
+        destroy: F,
+    ) -> Result<(), Refused>
+    where
+        F: FnOnce(String, String, String) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let _g = self.0.change.lock().await;
         let mut stores = self.stores()?;
         let Some(removed) = stores.iter().find(|s| s.id == id).cloned() else {
@@ -785,13 +892,13 @@ impl Plugins {
                 "hub.plugins.library_in_use"
             )));
         }
+        if let (Some(item_id), Some(ws)) = (removed.auth_item.clone(), removed.auth_ws.clone()) {
+            destroy(ws, who.me.clone(), item_id)
+                .await
+                .map_err(|e| Refused::Rule(500, format!("{e:#}")))?;
+        }
         stores.retain(|s| s.id != id);
         write_json(&self.stores_file(), &stores)?;
-        if let (Some(item_id), Some(ws)) =
-            (removed.auth_item.as_deref(), removed.auth_ws.as_deref())
-        {
-            self.destroy_secret_item(ws, &who.me, item_id).await;
-        }
         self.audit(
             &who.ws,
             &who.me,
@@ -829,8 +936,9 @@ impl Plugins {
 
     /// Installs the latest compatible version (or `requested_version` when specified), retaining
     /// the previous version in the rollback cache. When upgrading a plugin with running instances,
-    /// verifies restarted instances become ready and automatically rolls back to `previous` on
-    /// startup failure.
+    /// probes the candidate version BEFORE committing `installed.json` or pruning old rollback
+    /// versions, and automatically restores the previous version (preserving its rollback history)
+    /// if readiness fails.
     pub async fn install(
         &self,
         who: &Caller,
@@ -838,7 +946,19 @@ impl Plugins {
         plugin: &str,
         requested_version: Option<&str>,
     ) -> Result<Installed, Refused> {
-        let _g = self.0.change.lock().await;
+        let guard = self.0.change.lock().await;
+        self.install_locked(who, store, plugin, requested_version, &guard)
+            .await
+    }
+
+    async fn install_locked(
+        &self,
+        who: &Caller,
+        store: &str,
+        plugin: &str,
+        requested_version: Option<&str>,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<Installed, Refused> {
         if let Some(other_store) = self.find_plugin_in_other_store(store, plugin) {
             return Err(Refused::conflict(steve_i18n::t!(
                 "hub.plugins.id_conflict",
@@ -879,8 +999,9 @@ impl Plugins {
         let dir = self.plugin_dir(store, plugin);
         let extras = target_ver.extra_executables();
         if let Err(e) = install::install(
-            &self.0.client,
+            &self.0.http,
             InstallArgs {
+                address: &address,
                 at: &at,
                 sha256: &artifact.sha256,
                 expected_size: artifact.size_bytes,
@@ -905,7 +1026,7 @@ impl Plugins {
                 "install"
             };
             record_lifecycle_metric(plugin, op, "error");
-            return Err(e.into());
+            return Err(Refused::rule(strip_url_queries(&format!("{e:#}"))));
         }
         let new_ver = InstalledVersion {
             plugin: p.meta(),
@@ -920,32 +1041,29 @@ impl Plugins {
             Some(prev) => prev.previous.clone(),
             None => None,
         };
-        let done = Installed {
-            store: store.to_owned(),
-            current: new_ver.clone(),
-            previous: prev_slot.clone(),
-        };
-        write_json(&dir.join("installed.json"), &done)?;
-        self.write_lockfile()?;
-        prune_versions(
-            &dir,
-            &done.current.version.version,
-            done.previous.as_ref().map(|v| v.version.version.as_str()),
-        );
-
-        // Restart active instances and automatically roll back on bad upgrade
+        let is_version_change = previous
+            .as_ref()
+            .is_some_and(|prev| prev.current.version.version != new_ver.version.version);
         let active: Vec<Instance> = self
             .instances()
             .into_iter()
             .filter(|i| i.store == store && i.plugin == plugin && i.connection.is_some())
             .collect();
-        for i in &active {
-            self.0.runner.restart(self.spec(i)).await;
-        }
-        let is_version_change = previous
-            .as_ref()
-            .is_some_and(|prev| prev.current.version.version != done.current.version.version);
+
+        // Probe candidate version BEFORE mutating `installed.json` or pruning old rollback versions:
+        // if candidate readiness fails, `installed.json` (including its cached `previous` version)
+        // and the prior rollback cache remain completely intact.
         if is_version_change && !active.is_empty() {
+            for i in &active {
+                self.0
+                    .runner
+                    .restart(self.spec_for_version(
+                        i,
+                        &new_ver.version.version,
+                        &new_ver.version.entry,
+                    ))
+                    .await;
+            }
             let mut failed: Option<(String, String)> = None;
             for i in &active {
                 if let Err(why) = self
@@ -964,27 +1082,33 @@ impl Plugins {
                     break;
                 }
             }
-            if let Some((inst_id, detail)) = failed
-                && let Some(prev_ver) = prev_slot.clone()
-            {
+            if let Some((inst_id, detail)) = failed {
+                let prev_version_str = previous
+                    .as_ref()
+                    .map(|prev| prev.current.version.version.clone())
+                    .unwrap_or_default();
                 tracing::warn!(
                     store,
                     plugin,
                     instance = %inst_id,
-                    from = %prev_ver.version.version,
-                    to = %done.current.version.version,
+                    from = %prev_version_str,
+                    to = %new_ver.version.version,
                     "plugin upgrade failed readiness; rolling back automatically"
                 );
-                let restored = Installed {
-                    store: store.to_owned(),
-                    current: prev_ver.clone(),
-                    previous: None,
-                };
-                write_json(&dir.join("installed.json"), &restored)?;
-                self.write_lockfile()?;
-                prune_versions(&dir, &prev_ver.version.version, None);
                 for i in &active {
                     self.0.runner.restart(self.spec(i)).await;
+                }
+                let keep_cur = previous
+                    .as_ref()
+                    .map(|prev| prev.current.version.version.as_str());
+                let keep_prev = previous
+                    .as_ref()
+                    .and_then(|prev| prev.previous.as_ref())
+                    .map(|pv| pv.version.version.as_str());
+                if keep_cur != Some(new_ver.version.version.as_str())
+                    && keep_prev != Some(new_ver.version.version.as_str())
+                {
+                    let _ = remove_dir_tree(&dir.join(&new_ver.version.version));
                 }
                 record_lifecycle_metric(plugin, "upgrade", "auto_rollback");
                 self.audit(
@@ -993,9 +1117,9 @@ impl Plugins {
                     audit::PluginAuditEvent::Upgrade(audit::UpgradeDetail {
                         plugin: plugin.to_owned(),
                         store: store.to_owned(),
-                        from: prev_ver.version.version.clone(),
-                        to: done.current.version.version.clone(),
-                        sha256: done.current.sha256.clone(),
+                        from: prev_version_str.clone(),
+                        to: new_ver.version.version.clone(),
+                        sha256: new_ver.sha256.clone(),
                         auto_rollback: true,
                     }),
                 )
@@ -1004,11 +1128,29 @@ impl Plugins {
                     502,
                     steve_i18n::t!(
                         "hub.plugins.upgrade_rolled_back",
-                        to = done.current.version.version,
-                        from = prev_ver.version.version,
+                        to = new_ver.version.version,
+                        from = prev_version_str,
                         detail = detail
                     ),
                 ));
+            }
+        }
+
+        let done = Installed {
+            store: store.to_owned(),
+            current: new_ver.clone(),
+            previous: prev_slot.clone(),
+        };
+        write_json(&dir.join("installed.json"), &done)?;
+        self.write_lockfile()?;
+        prune_versions(
+            &dir,
+            &done.current.version.version,
+            done.previous.as_ref().map(|v| v.version.version.as_str()),
+        );
+        if !is_version_change && !active.is_empty() {
+            for i in &active {
+                self.0.runner.restart(self.spec(i)).await;
             }
         }
         tracing::info!(
@@ -1076,7 +1218,8 @@ impl Plugins {
     }
 
     /// Rolls an installed plugin back to its locally cached `previous` version (instant, zero
-    /// network download) or to an explicit historical version listed in its store's `versions[]`.
+    /// network download) or to an explicit older historical version listed in its store's
+    /// `versions[]`, holding `change` continuously with no TOCTOU lock drop.
     pub async fn rollback(
         &self,
         who: &Caller,
@@ -1084,10 +1227,19 @@ impl Plugins {
         plugin: &str,
         target_version: Option<&str>,
     ) -> Result<Installed, Refused> {
-        let _g = self.0.change.lock().await;
+        let guard = self.0.change.lock().await;
         let cur = self
             .installed(store, plugin)
             .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.not_installed")))?;
+        if let Some(want) = target_version {
+            let want_ver = semver::Version::parse(want)
+                .map_err(|_| Refused::rule(format!("invalid rollback version {want:?}")))?;
+            if want_ver >= cur.current.version.semver() {
+                return Err(Refused::rule(
+                    "rollback version must be older than the currently installed version",
+                ));
+            }
+        }
         let dir = self.plugin_dir(store, plugin);
         let cached_prev = cur
             .previous
@@ -1098,9 +1250,9 @@ impl Plugins {
             Some(want) => cached_prev.is_some_and(|p| p.version.version == want),
         };
         if !use_cached {
-            drop(_g);
-            let want = target_version.expect("target_version is Some when use_cached is false");
-            return self.install(who, store, plugin, Some(want)).await;
+            return self
+                .install_locked(who, store, plugin, target_version, &guard)
+                .await;
         }
         let Some(prev) = cached_prev.cloned() else {
             return Err(Refused::rule(steve_i18n::t!("hub.plugins.no_previous")));
@@ -1158,7 +1310,7 @@ impl Plugins {
                 "hub.plugins.plugin_in_use"
             )));
         }
-        std::fs::remove_dir_all(self.plugin_dir(store, plugin))?;
+        remove_dir_tree(&self.plugin_dir(store, plugin))?;
         self.write_lockfile()?;
         tracing::info!(store, plugin, "plugin uninstalled");
         record_lifecycle_metric(plugin, "uninstall", "ok");
@@ -1233,6 +1385,14 @@ impl Plugins {
     }
 
     fn spec(&self, i: &Instance) -> Spec {
+        self.build_spec(i, None)
+    }
+
+    fn spec_for_version(&self, i: &Instance, version: &str, entry: &str) -> Spec {
+        self.build_spec(i, Some((version.to_owned(), entry.to_owned())))
+    }
+
+    fn build_spec(&self, i: &Instance, version_override: Option<(String, String)>) -> Spec {
         self.record_instance_secret(i);
         let this = self.clone();
         let (store, plugin) = (i.store.clone(), i.plugin.clone());
@@ -1269,6 +1429,9 @@ impl Plugins {
             dir: self.instance_dir(&i.id),
             port: i.port,
             exe: Box::new(move || {
+                if let Some((ver, entry)) = &version_override {
+                    return Ok(this.plugin_dir(&store, &plugin).join(ver).join(entry));
+                }
                 let done = this
                     .installed(&store, &plugin)
                     .ok_or_else(|| anyhow!("{store}/{plugin} is not installed"))?;
@@ -1322,7 +1485,7 @@ impl Plugins {
             return Err(e);
         }
         self.forget_instance_secret(id);
-        if let Err(e) = std::fs::remove_dir_all(self.instance_dir(id))
+        if let Err(e) = remove_dir_tree(&self.instance_dir(id))
             && e.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(instance = id, "plugin instance not removed: {e}");
@@ -1453,26 +1616,34 @@ impl Plugins {
         identity: Option<Identity>,
         values: BTreeMap<String, Zeroizing<String>>,
     ) -> Result<Value, Refused> {
-        let done = self
-            .installed(store, plugin)
-            .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.not_installed")))?;
+        let (done, chosen_identity, checked) = {
+            // Coordinate with in-flight install/upgrade/uninstall so `connect()` never reads an
+            // unverified upgrade candidate or races with plugin removal.
+            let _g = self.0.change.lock().await;
+            let done = self
+                .installed(store, plugin)
+                .ok_or_else(|| Refused::NotFound(steve_i18n::t!("hub.plugins.not_installed")))?;
+            let meta = &done.current.plugin;
+            let ver = &done.current.version;
+            if !meta.runs() {
+                return Err(Refused::rule(steve_i18n::t!("hub.plugins.not_connectable")));
+            }
+            let chosen_identity = identity.unwrap_or_else(|| meta.default_identity());
+            if !meta.identities.contains(&chosen_identity) {
+                let label = match chosen_identity {
+                    Identity::Self_ => "self",
+                    Identity::Bot => "bot",
+                };
+                return Err(Refused::rule(steve_i18n::t!(
+                    "hub.plugins.identity_unsupported",
+                    identity = label
+                )));
+            }
+            let checked = Self::check_values(&ver.config, values)?;
+            (done, chosen_identity, checked)
+        };
         let meta = &done.current.plugin;
         let ver = &done.current.version;
-        if !meta.runs() {
-            return Err(Refused::rule(steve_i18n::t!("hub.plugins.not_connectable")));
-        }
-        let chosen_identity = identity.unwrap_or_else(|| meta.default_identity());
-        if !meta.identities.contains(&chosen_identity) {
-            let label = match chosen_identity {
-                Identity::Self_ => "self",
-                Identity::Bot => "bot",
-            };
-            return Err(Refused::rule(steve_i18n::t!(
-                "hub.plugins.identity_unsupported",
-                identity = label
-            )));
-        }
-        let checked = Self::check_values(&ver.config, values)?;
         let token = Zeroizing::new(format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
@@ -1509,20 +1680,33 @@ impl Plugins {
             created: now(),
         };
         let dir = self.instance_dir(&inst.id);
-        if let Err(e) = write_json(&dir.join("instance.json"), &inst) {
-            if let Err(de) = self
-                .destroy_secret_item(&inst.ws, &inst.me, &secret_item)
-                .await
-            {
-                tracing::error!(
-                    instance = %inst.id,
-                    item = %secret_item,
-                    "plugin vault secret orphaned after instance.json write failure: {de:#}"
-                );
-            } else {
-                let _ = self.drop_instance(&inst.id).await;
+        {
+            // Re-check under `change` before persisting `instance.json` so `uninstall` cannot
+            // delete the plugin directory concurrently and `upgrade` sees the new instance.
+            let _g = self.0.change.lock().await;
+            if self.installed(store, plugin).is_none() {
+                let _ = self
+                    .destroy_secret_item(&inst.ws, &inst.me, &secret_item)
+                    .await;
+                return Err(Refused::NotFound(steve_i18n::t!(
+                    "hub.plugins.not_installed"
+                )));
             }
-            return Err(e.into());
+            if let Err(e) = write_json(&dir.join("instance.json"), &inst) {
+                if let Err(de) = self
+                    .destroy_secret_item(&inst.ws, &inst.me, &secret_item)
+                    .await
+                {
+                    tracing::error!(
+                        instance = %inst.id,
+                        item = %secret_item,
+                        "plugin vault secret orphaned after instance.json write failure: {de:#}"
+                    );
+                } else {
+                    let _ = self.drop_instance(&inst.id).await;
+                }
+                return Err(e.into());
+            }
         }
         self.0.runner.ensure(self.spec(&inst));
         if let Err(why) = self.0.runner.ready(&inst.id, inst.port, READY_WITHIN).await {
@@ -1668,37 +1852,64 @@ impl Plugins {
         }
     }
 
+    /// Background library ETag sync task (independent of `reconcile` so slow/failing remote
+    /// libraries can never delay disconnect cleanup or process supervision).
+    async fn run_store_sync_loop(self, cancel: tokio_util::sync::CancellationToken) {
+        let mut did_startup_sync = false;
+        let mut next_sync = tokio::time::Instant::now() + STORE_SYNC_STARTUP_DELAY;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep_until(next_sync) => {}
+            }
+            if !self.0.auto_sync.load(Ordering::Relaxed) {
+                next_sync = tokio::time::Instant::now() + STORE_SYNC_INTERVAL;
+                continue;
+            }
+            let only_unread = !did_startup_sync;
+            did_startup_sync = true;
+            next_sync = tokio::time::Instant::now() + STORE_SYNC_INTERVAL;
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = steve_runtime::round("plugins.store_sync", self.sync_stores(only_unread)) => {}
+            }
+        }
+    }
+
     /// The job the Hub runs: reconciles now, whenever a connection changes (`events`, the bus's
-    /// `connection` events), every 20 seconds, and auto-syncs plugin libraries after startup and
-    /// every 6 hours with ETag conditional requests.
+    /// `connection` events), and every 20 seconds, while running library ETag auto-sync in a
+    /// separate cancellable task.
     pub async fn supervise(
         self,
         modules: Modules,
         mut events: tokio::sync::mpsc::Receiver<steve_types::Notification>,
     ) {
-        struct Scope(run::Runner);
+        let sync_cancel = tokio_util::sync::CancellationToken::new();
+        struct Scope {
+            runner: run::Runner,
+            sync_cancel: tokio_util::sync::CancellationToken,
+        }
         impl Drop for Scope {
             fn drop(&mut self) {
-                self.0.cancel_all();
+                self.sync_cancel.cancel();
+                self.runner.cancel_all();
             }
         }
-        let _scope = Scope(self.0.runner.clone());
+        let _scope = Scope {
+            runner: self.0.runner.clone(),
+            sync_cancel: sync_cancel.clone(),
+        };
+        let sync_plugins = self.clone();
+        let sync_token = sync_cancel.clone();
+        tokio::spawn(async move {
+            sync_plugins.run_store_sync_loop(sync_token).await;
+        });
         let mut open = true;
-        let mut did_startup_sync = false;
-        let mut next_sync = tokio::time::Instant::now() + STORE_SYNC_STARTUP_DELAY;
         loop {
             steve_runtime::round("plugins.supervise", self.reconcile(&modules)).await;
-            if self.0.auto_sync.load(Ordering::Relaxed) && tokio::time::Instant::now() >= next_sync
-            {
-                let only_unread = !did_startup_sync;
-                did_startup_sync = true;
-                next_sync = tokio::time::Instant::now() + STORE_SYNC_INTERVAL;
-                steve_runtime::round("plugins.store_sync", self.sync_stores(only_unread)).await;
-            }
             let wait = Duration::from_secs(20);
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
-                _ = tokio::time::sleep_until(next_sync), if self.0.auto_sync.load(Ordering::Relaxed) => {}
                 ev = events.recv(), if open => open = ev.is_some(),
             }
             // one pass answers every change that is already waiting
@@ -1755,10 +1966,10 @@ impl Plugins {
             let mut plugins: Vec<Value> = Vec::new();
             let listed: Vec<&Plugin> = s.index.iter().flat_map(|i| &i.plugins).collect();
             let installed = self.installed_in(&s.id);
-            let entry = |p: &Plugin, listed: bool| {
+            let entry = |p: &Plugin, listed: bool| -> Option<Value> {
                 let done = installed.iter().find(|d| d.current.plugin.id == p.id);
                 let compat = p.compatible_version(hub_ver);
-                let shown = compat.unwrap_or_else(|| p.latest_version());
+                let shown = compat.or_else(|| p.latest_version())?;
                 let mine: Vec<Value> = instances
                     .iter()
                     .filter(|i| {
@@ -1791,7 +2002,7 @@ impl Plugins {
                 let update = done.is_some_and(|d| {
                     listed && compat.is_some_and(|cv| cv.semver() > d.current.version.semver())
                 });
-                json!({
+                Some(json!({
                     "id": p.id,
                     "name": p.name,
                     "summary": p.summary,
@@ -1818,10 +2029,12 @@ impl Plugins {
                     })),
                     "update": update,
                     "connections": mine,
-                })
+                }))
             };
             for p in &listed {
-                plugins.push(entry(p, true));
+                if let Some(item) = entry(p, true) {
+                    plugins.push(item);
+                }
             }
             // installed from an index that no longer lists it: still there, still running
             for d in &installed {
@@ -1840,7 +2053,9 @@ impl Plugins {
                         latest: d.current.version.version.clone(),
                         versions: vec![d.current.version.clone()],
                     };
-                    plugins.push(entry(&synthetic, false));
+                    if let Some(item) = entry(&synthetic, false) {
+                        plugins.push(item);
+                    }
                 }
             }
             let mut v = json!({
@@ -1881,7 +2096,7 @@ fn read_theme(file: &Path) -> Result<Value> {
         anyhow::bail!("the theme manifest is larger than 64 KiB")
     }
     let v: Value =
-        serde_json::from_slice(&std::fs::read(file)?).context("the theme manifest is not JSON")?;
+        serde_json::from_slice(&read_bytes(file)?).context("the theme manifest is not JSON")?;
     if !v.get("id").is_some_and(Value::is_string) {
         anyhow::bail!("the theme manifest is not an object with an id")
     }
