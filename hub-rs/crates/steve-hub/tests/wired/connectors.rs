@@ -496,19 +496,23 @@ async fn a_connector_declaring_calendar_v1_is_a_calendar_source() {
     assert_eq!(linked_cal["count"], 1);
     assert_eq!(linked_cal["active"], 1);
     assert_eq!(linked_cal["href"], "#/calendar");
-    assert_eq!(ext_conn["available_caps"], json!(["cal.read"]));
+    assert_eq!(
+        ext_conn["available_caps"],
+        json!(["msg.receive", "cal.read"])
+    );
     assert_eq!(ext_conn["capabilities"][0]["state"], "on");
 
-    // Turning cal.read off via PATCH stops calendar sync and flips the area to off.
+    // Turning cal.read off via PATCH stops calendar sync and flips the area to off while
+    // keeping msg.receive available for the ext_ws changes feed.
     let (s, patched) = e
         .call(
             "PATCH",
             &format!("/api/connections/{conn}"),
-            Some(json!({"caps": []})),
+            Some(json!({"caps": ["msg.receive"]})),
         )
         .await;
     assert_eq!(s, 200, "{patched}");
-    assert_eq!(patched["caps"], json!([]));
+    assert_eq!(patched["caps"], json!(["msg.receive"]));
     let (_, x_off) = e.call("GET", "/api/connections/integrations", None).await;
     let ext_off = x_off["providers"]
         .as_array()
@@ -518,7 +522,10 @@ async fn a_connector_declaring_calendar_v1_is_a_calendar_source() {
         .find(|c| c["id"] == conn)
         .expect("connector connection after disable");
     assert_eq!(ext_off["capabilities"][0]["state"], "off");
-    assert_eq!(ext_off["available_caps"], json!(["cal.read"]));
+    assert_eq!(
+        ext_off["available_caps"],
+        json!(["msg.receive", "cal.read"])
+    );
     let (s, sync_off) = e
         .call("POST", &format!("/api/calendar/sources/{conn}/sync"), None)
         .await;
@@ -529,11 +536,11 @@ async fn a_connector_declaring_calendar_v1_is_a_calendar_source() {
         .call(
             "PATCH",
             &format!("/api/connections/{conn}"),
-            Some(json!({"caps": ["cal.read"]})),
+            Some(json!({"caps": ["msg.receive", "cal.read"]})),
         )
         .await;
     assert_eq!(s, 200, "{patched_on}");
-    assert_eq!(patched_on["caps"], json!(["cal.read"]));
+    assert_eq!(patched_on["caps"], json!(["msg.receive", "cal.read"]));
     let (s, sync_on) = e
         .call("POST", &format!("/api/calendar/sources/{conn}/sync"), None)
         .await;

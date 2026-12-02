@@ -1003,12 +1003,16 @@ impl ConnectionProvider for ExtWs {
             .operations
             .iter()
             .any(|op| !op.read_only() && !(self.identity == Identity::Bot && op.as_you()));
+        // Every `ext_ws` connection speaks the `me` + `changes` protocol whose long-connection
+        // lifecycle (`ext_ws::decl().receive_cap`) is gated on `msg.receive`. Always retain
+        // `msg.receive` so connector-only services keep their `changes` feed live and callers
+        // can disable write capabilities via `PATCH {"caps": ["msg.receive"]}`.
         let mut out = if messaging {
             self.available_caps(granted_scopes)
         } else if has_write_op {
-            vec![self.write_gate_cap().to_string()]
+            vec!["msg.receive".to_string(), self.write_gate_cap().to_string()]
         } else {
-            Vec::new()
+            vec!["msg.receive".to_string()]
         };
         for spec in &derived {
             for cap in &spec.caps {
@@ -1019,11 +1023,7 @@ impl ConnectionProvider for ExtWs {
                 }
             }
         }
-        if out.is_empty() {
-            self.available_caps(granted_scopes)
-        } else {
-            out
-        }
+        out
     }
 
     fn auth(&self) -> AuthKind {
@@ -1973,16 +1973,22 @@ mod integration_projection_tests {
             }
         });
         let available = ext.available_caps_for(&[], &cfg);
-        assert_eq!(available, vec!["cal.read"]);
+        assert_eq!(available, vec!["msg.receive", "cal.read"]);
         let integ = ext.integration_for(&cfg);
         let areas: Vec<&str> = integ.capabilities.iter().map(|c| c.area.as_str()).collect();
         assert_eq!(areas, ["calendar"]);
-        let states = ext.connection_capabilities(&integ, &["cal.read".into()], &available, &cfg);
+        let states = ext.connection_capabilities(
+            &integ,
+            &["msg.receive".into(), "cal.read".into()],
+            &available,
+            &cfg,
+        );
         assert_eq!(states.len(), 1);
         assert_eq!(states[0].area, "calendar");
         assert_eq!(states[0].state, "on");
         assert_eq!(states[0].caps, vec!["cal.read"]);
-        let disabled = ext.connection_capabilities(&integ, &[], &available, &cfg);
+        let disabled =
+            ext.connection_capabilities(&integ, &["msg.receive".into()], &available, &cfg);
         assert_eq!(disabled[0].state, "off");
         assert!(disabled[0].caps.is_empty());
     }
@@ -2018,21 +2024,32 @@ mod integration_projection_tests {
             crate::connector::Manifest::parse(&write_only_cfg["connector"]).is_ok(),
             "test fixture must be a valid connector manifest"
         );
-        // Self identity gates connector writes behind `msg.send_as_user`.
+        // Self identity gates connector writes behind `msg.send_as_user` while keeping
+        // `msg.receive` available for the `ext_ws` changes feed and receive-only patching.
         let self_ext = ExtWs::new();
         let self_avail = self_ext.available_caps_for(&[], &write_only_cfg);
-        assert_eq!(self_avail, vec!["msg.send_as_user"]);
+        assert_eq!(self_avail, vec!["msg.receive", "msg.send_as_user"]);
         let self_integ = self_ext.integration_for(&write_only_cfg);
-        let off = self_ext.connection_capabilities(&self_integ, &[], &self_avail, &write_only_cfg);
+        let off = self_ext.connection_capabilities(
+            &self_integ,
+            &["msg.receive".into()],
+            &self_avail,
+            &write_only_cfg,
+        );
         assert_eq!(off[0].area, "docs");
         assert_eq!(off[0].state, "off");
         assert!(off[0].caps.is_empty());
-        let missing = self_ext.connection_capabilities(&self_integ, &[], &[], &write_only_cfg);
+        let missing = self_ext.connection_capabilities(
+            &self_integ,
+            &["msg.receive".into()],
+            &["msg.receive".into()],
+            &write_only_cfg,
+        );
         assert_eq!(missing[0].state, "missing");
         assert!(missing[0].caps.is_empty());
         let on = self_ext.connection_capabilities(
             &self_integ,
-            &["msg.send_as_user".into()],
+            &["msg.receive".into(), "msg.send_as_user".into()],
             &self_avail,
             &write_only_cfg,
         );
@@ -2042,13 +2059,18 @@ mod integration_projection_tests {
         // Bot identity gates connector writes behind `msg.send` (and omits asYou=true ops).
         let bot_ext = ExtWs::bot();
         let bot_avail = bot_ext.available_caps_for(&[], &write_only_cfg);
-        assert_eq!(bot_avail, vec!["msg.send"]);
+        assert_eq!(bot_avail, vec!["msg.receive", "msg.send"]);
         let bot_integ = bot_ext.integration_for(&write_only_cfg);
-        let bot_off = bot_ext.connection_capabilities(&bot_integ, &[], &bot_avail, &write_only_cfg);
+        let bot_off = bot_ext.connection_capabilities(
+            &bot_integ,
+            &["msg.receive".into()],
+            &bot_avail,
+            &write_only_cfg,
+        );
         assert_eq!(bot_off[0].state, "off");
         let bot_on = bot_ext.connection_capabilities(
             &bot_integ,
-            &["msg.send".into()],
+            &["msg.receive".into(), "msg.send".into()],
             &bot_avail,
             &write_only_cfg,
         );
