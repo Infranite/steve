@@ -12,6 +12,17 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_EXECUTABLE })
 const base = process.env.STEVE_TEST_WEB || "http://127.0.0.1:5195"
 const shots = process.env.STEVE_TEST_SHOTS; if (shots) mkdirSync(shots, { recursive: true })
+// Fixed UTC clock shared by `run()` and `startupHistory()` so "today" formatting and
+// fixture timestamps never depend on host wall clock or timezone (e.g. midnight crossings).
+const FIXED_NOW_MS = Date.UTC(2030, 10, 20, 9, 0, 0)
+const FIXED_NOW = new Date(FIXED_NOW_MS)
+const FAILED_SIGNAL_AT_MS = FIXED_NOW_MS - 60_000
+const isSameUtcDay = (aMs, bMs) => {
+  const a = new Date(aMs), b = new Date(bMs)
+  return a.getUTCFullYear() === b.getUTCFullYear()
+    && a.getUTCMonth() === b.getUTCMonth()
+    && a.getUTCDate() === b.getUTCDate()
+}
 
 const graph = {
   nodes: [
@@ -35,8 +46,9 @@ const emptySignals = {
   items: [],
 }
 const run = async ({ width, height, scheme }) => {
-  const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height }, colorScheme: scheme, reducedMotion: "reduce" })
+  const page = await browser.newPage({ locale: "zh-CN", timezoneId: "UTC", viewport: { width, height }, colorScheme: scheme, reducedMotion: "reduce" })
   page.setDefaultTimeout(10000)
+  await page.clock.setFixedTime(FIXED_NOW)
   const errors = []; page.on("pageerror", (e) => errors.push(e.message))
   let hosts = ["nas.local"], sigs = null, sources = []; const created = [], dry = []
   await page.route("**/*", async (route) => {
@@ -50,7 +62,13 @@ const run = async ({ width, height, scheme }) => {
     else if (p === "/flows/flw_1/runs") data = []
     else if (p === "/flows/flw_1/dry-run") { dry.push(route.request().postDataJSON()); data = dryRun }
     else if (p === "/schedules" && method === "POST") { created.push(route.request().postDataJSON()); data = { id: "flw_s", next_at: null, ...created.at(-1) } }
-    else if (p === "/signals") data = sigs ?? emptySignals
+    else if (p === "/signals") {
+      if (!sigs) data = emptySignals
+      else if (u.searchParams.get("range") === "today") {
+        const items = sigs.items.filter((item) => isSameUtcDay(item.received, FIXED_NOW_MS))
+        data = items.length ? { ...sigs, items } : emptySignals
+      } else data = sigs
+    }
     else if (p === "/signals/ev_1") data = { ...sigs.items[0], runs: [{ ...dryRun, id: "run_1", dry_run: false }] }
     else if (p === "/sources") data = sources
     else if (p === "/flows/parse-when" || p === "/schedules/parse") data = { cron: "0 9 * * 1", tz: "Asia/Taipei", describe: "每周一 09:00", next: [], by: "rule" }
@@ -169,9 +187,10 @@ const run = async ({ width, height, scheme }) => {
       by_flow: [{ flow_id: "flw_1", failed: 1, blocked: 0 }],
       blocked_groups: [],
       items: [{ id: "ev_1", source: "mail", type: "mail.received", summary: "AWS 账单", group_key: null, group_label: null, thread_key: null, connection: null, actor: null,
-        outcome: "failed", outcome_label: "处理失败", reason, handled_by: null, flow: { id: "flw_1", name: "分支对不上", kind: "flow" }, work_item_id: null, decision_id: null, received: Date.now(), raw_available: false }],
+        outcome: "failed", outcome_label: "处理失败", reason, handled_by: null, flow: { id: "flw_1", name: "分支对不上", kind: "flow" }, work_item_id: null, decision_id: null, received: FAILED_SIGNAL_AT_MS, raw_available: false }],
     }
     await page.reload(); await page.locator('[data-sig-group="failed"]').waitFor()
+    assert.equal(await page.evaluate(() => Date.now()), FIXED_NOW_MS)
     assert.equal(await page.locator('[data-sig-group="failed"]').innerText(), "系统失败\n1")
     await page.locator('[data-sig-row="ev_1"]').click()
     const box = page.locator("[data-sig-reason] [data-clamp] > span").first()
@@ -183,10 +202,15 @@ const run = async ({ width, height, scheme }) => {
     // 处理过程 names each step by the node's title, not its id
     await page.locator("[data-sig-runs]").click(); await page.locator("[data-step-title]").first().waitFor()
     assert.deepEqual(await page.locator("[data-run-steps] li [data-step-title]").allInnerTexts(), ["手动", "是不是", "忽略一"])
-    // the flow failed today: on a phone the count is a line under the description, not a pill beside it
+    // the flow failed today: on a phone the count is a line under the description, not a pill beside it.
+    // `/api/signals?range=today` resolves independently from `/api/flows?kind=flow`, so wait for the
+    // responsive failure marker to become visible instead of snapshotting `.isVisible()` right after `[data-rule-row]`.
     await page.goto(base + "/test/fixtures/auto.html#/auto/rules"); await page.locator('[data-rule-row="flw_1"]').waitFor()
-    assert.equal(await page.locator(width < 640 ? "[data-flow-failed-line]" : "[data-flow-failed]").isVisible(), true)
-    assert.equal(await page.locator(width < 640 ? "[data-flow-failed]" : "[data-flow-failed-line]").isVisible(), false)
+    const shownMarker = page.locator(width < 640 ? "[data-flow-failed-line]" : "[data-flow-failed]")
+    const hiddenMarker = page.locator(width < 640 ? "[data-flow-failed]" : "[data-flow-failed-line]")
+    await shownMarker.waitFor({ state: "visible" })
+    assert.equal(await shownMarker.isVisible(), true)
+    assert.equal(await hiddenMarker.isVisible(), false)
     await fits(); await shot("flow-failed")
     assert.deepEqual(errors, [])
   } catch (e) { await shot("failed"); throw e } finally { await page.close() }
@@ -204,7 +228,7 @@ const schedule = { id: "digest_schedule", name: "摘要汇报", when: "每天 09
 const startupHistory = async ({ width, height, scheme, locale }) => {
   const page = await browser.newPage({ locale, timezoneId: "UTC", viewport: { width, height }, colorScheme: scheme, reducedMotion: "reduce" })
   page.setDefaultTimeout(10000)
-  await page.clock.setFixedTime(new Date(Date.UTC(2030, 10, 20, 9)))
+  await page.clock.setFixedTime(FIXED_NOW)
   const errors = [], writes = []; page.on("pageerror", (e) => errors.push(e.message))
   // The API projects this persisted code for the requesting reader. The UI displays the
   // returned explanation unchanged while repeated-count and total-budget semantics stay fixed.
