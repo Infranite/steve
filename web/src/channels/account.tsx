@@ -25,11 +25,16 @@ import { ActorAvatar } from "@/components/actor-avatar"
 import { PermissionList, SelfButtons } from "@/integrations/feishu"
 import { integrationsApi, type IAdapter } from "@/api/integrations"
 import { receiveNote, selfSidesFor } from "@/integrations/sides"
+import {
+  MAX_IGNORE_PREFIXES,
+  MAX_IGNORE_PREFIX_LEN,
+  SEND_DELAY_OPTIONS_S,
+  TRIGGER_SCOPE_PREVIEW_MAX,
+  prepareTriggerWordAdd,
+  triggerScopeKind,
+  triggerWhoKind,
+} from "@/channels/trigger-model"
 import { useT } from "@/i18n"
-
-const TRIGGER_WORD = /^\/[A-Za-z0-9_]{1,20}$/
-/** the undo windows an account can choose (seconds; the Hub takes 0–60) */
-const SEND_DELAYS = [0, 3, 5, 10, 20, 30, 60]
 
 export function AccountView({ id }: { id: string }) {
   const t = useT()
@@ -84,7 +89,7 @@ export function AccountView({ id }: { id: string }) {
             <Row title={t("channels:account.sendDelayTitle")} sub={t("channels:account.sendDelaySub")}>
             <Select align="end" testId="acc-send-delay" value={a.sendDelay.set === null ? "default" : String(a.sendDelay.set)}
               onChange={(v) => void patch({ send_delay_s: v === "default" ? null : Number(v) }, t("channels:account.sendDelaySaved"))}
-              options={[{ v: "default", l: t("channels:account.sendDelayDefault", { n: a.sendDelay.def }) }, ...SEND_DELAYS.map((n) => ({ v: String(n), l: t("channels:account.sendDelaySeconds", { n }) }))]} /></Row></Group>
+              options={[{ v: "default", l: t("channels:account.sendDelayDefault", { n: a.sendDelay.def }) }, ...SEND_DELAY_OPTIONS_S.map((n) => ({ v: String(n), l: t("channels:account.sendDelaySeconds", { n }) }))]} /></Row></Group>
         </section>
         {me && <TriggerSection a={a} onSave={(x) => patch({ trigger: x }, t("channels:account.triggerSaved"))} busy={busy} />}
         {side && <section><SectionLabel>{t("channels:word.you")}</SectionLabel>
@@ -98,12 +103,7 @@ export function AccountView({ id }: { id: string }) {
   )
 }
 
-const SCOPE_MAX = 6
 type Scope = "all" | "dms" | "some"
-/** who may use the words: you, anyone where they work, or chosen contacts (set through the API) */
-const whoOf = (who: string[] | undefined): "me" | "anyone" | "some" =>
-  !who?.length || (who.length === 1 && who[0] === "me") ? "me" : who.includes("*") ? "anyone" : "some"
-const scopeOf = (where: string[]): Scope => !where.length || where.includes(TRIGGER_EVERYWHERE) ? "all" : where.length === 1 && where[0] === TRIGGER_ALL_DMS ? "dms" : "some"
 
 export function TriggerSection({ a, onSave, busy }: { a: { connection: Pick<ChannelAccount["connection"], "id">; trigger: Trigger | null; spaces: Space[] }; onSave: (t: Partial<Trigger>) => Promise<boolean>; busy: boolean }) {
   const t = useT()
@@ -116,9 +116,18 @@ export function TriggerSection({ a, onSave, busy }: { a: { connection: Pick<Chan
   const tr = a.trigger
   if (!tr) return <section><SectionLabel>{t("channels:trigger.label")}</SectionLabel>
     <div className="rounded-xl bg-muted/60 px-4 py-3.5 type-callout text-muted-foreground">{t("channels:trigger.unsupported")}</div></section>
-  const add = () => { const w = word.trim().startsWith("/") ? word.trim() : "/" + word.trim(); if (!TRIGGER_WORD.test(w)) { toast(t("channels:trigger.invalid")); return } if (!tr.words.includes(w) && tr.words.length < 10) void onSave({ words: [...tr.words, w] }); setWord("") }
+  const add = () => {
+    const res = prepareTriggerWordAdd(word, tr.words)
+    if (!res.ok) {
+      if (res.reason === "invalid") toast(t("channels:trigger.invalid"))
+      if (res.reason !== "invalid") setWord("")
+      return
+    }
+    void onSave({ words: [...tr.words, res.word] })
+    setWord("")
+  }
   const spaces = all ?? a.spaces
-  const scope: Scope = some ? "some" : scopeOf(tr.where)
+  const scope: Scope = some ? "some" : triggerScopeKind(tr.where, TRIGGER_EVERYWHERE, TRIGGER_ALL_DMS)
   const chosen = tr.where.filter((x) => x !== TRIGGER_ALL_DMS && x !== TRIGGER_EVERYWHERE)
   const byId = new Map(spaces.map((x) => [x.id, x]))
   const blocked = spaces.filter((x) => attentionOf(x) === "blocked")
@@ -132,19 +141,18 @@ export function TriggerSection({ a, onSave, busy }: { a: { connection: Pick<Chan
     <section data-trigger><SectionLabel>{t("channels:trigger.label")}</SectionLabel>
       <Group>
         <Row title={t("channels:trigger.enable")} sub={t("channels:trigger.enableSub")}><Switch aria-label={t("channels:trigger.enable")} checked={tr.on} disabled={busy} onCheckedChange={(v) => void onSave({ on: v })} data-trigger-on /></Row>
-        {/* off: the switch alone; the words, where and the mark only matter once it is on */}
-        {tr.on && <Row title={t("channels:trigger.words")} sub={t("channels:trigger.wordsSub")}>
+        <Row title={t("channels:trigger.words")} sub={t("channels:trigger.wordsSub")}>
           <span className="flex flex-wrap items-center justify-end gap-1">{tr.words.map((w) => <span key={w} className="inline-flex h-6 items-center gap-1 rounded-full bg-muted pl-2.5 pr-1 type-footnote font-mono">{w}<button type="button" aria-label={t("channels:trigger.removeWord", { word: w })} disabled={busy} onClick={() => void onSave({ words: tr.words.filter((x) => x !== w) })} className="flex size-4 items-center justify-center rounded-full hover:bg-background"><XIcon className="size-3" /></button></span>)}
-            <Input aria-label={t("channels:trigger.addAria")} className="h-7 w-24 rounded-full md:type-footnote" placeholder={t("channels:trigger.addPlaceholder")} value={word} onChange={(e) => setWord(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && word.trim()) { e.preventDefault(); add() } }} data-trigger-word /></span></Row>}
+            <Input aria-label={t("channels:trigger.addAria")} className="h-7 w-24 rounded-full md:type-footnote" placeholder={t("channels:trigger.addPlaceholder")} value={word} onChange={(e) => setWord(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && word.trim()) { e.preventDefault(); add() } }} data-trigger-word /></span></Row>
         {tr.on && <div className="flex min-w-0 flex-col gap-2 px-2 py-2.5" data-trigger-scope={scope}>
           <div className="type-body">{t("channels:trigger.where")}</div>
           <Segmented full className="w-full" size="sm" value={scope} onChange={setScope} options={[["all", t("channels:trigger.scopeAll")], ["dms", t("channels:trigger.scopeDms")], ["some", t("channels:trigger.scopeSome")]] as const} />
           {scope === "some" && <div className="flex min-w-0 flex-wrap items-center gap-1" data-trigger-chosen>
-            {chosen.slice(0, SCOPE_MAX).map((id) => { const x = byId.get(id); const name = x ? spaceTitle(x) : t("channels:trigger.goneSpace"); return (
+            {chosen.slice(0, TRIGGER_SCOPE_PREVIEW_MAX).map((id) => { const x = byId.get(id); const name = x ? spaceTitle(x) : t("channels:trigger.goneSpace"); return (
               <span key={id} className="inline-flex h-6 min-w-0 max-w-[12rem] items-center gap-1 rounded-full bg-primary/10 pl-2.5 pr-1 type-footnote font-medium text-primary" title={name} data-trigger-where={name}>
                 <span className="truncate">{name}</span>
                 <button type="button" aria-label={t("channels:trigger.removeWhere", { name })} disabled={busy} onClick={() => { const rest = chosen.filter((y) => y !== id); void onSave({ where: rest.length ? rest : [TRIGGER_EVERYWHERE] }); if (!rest.length) setSome(false) }} className="flex size-4 shrink-0 items-center justify-center rounded-full hover:bg-primary/15"><XIcon className="size-3" /></button></span>) })}
-            {chosen.length > SCOPE_MAX && <button type="button" onClick={() => setPicking(true)} className="h-6 rounded-full bg-muted px-2.5 type-footnote tabular-nums text-muted-foreground hover:text-foreground" data-trigger-more>+{chosen.length - SCOPE_MAX}</button>}
+            {chosen.length > TRIGGER_SCOPE_PREVIEW_MAX && <button type="button" onClick={() => setPicking(true)} className="h-6 rounded-full bg-muted px-2.5 type-footnote tabular-nums text-muted-foreground hover:text-foreground" data-trigger-more>+{chosen.length - TRIGGER_SCOPE_PREVIEW_MAX}</button>}
             <button type="button" onClick={() => setPicking(true)} className="h-6 rounded-full border border-dashed px-2.5 type-footnote text-muted-foreground hover:border-solid hover:text-foreground" data-trigger-pick>{t(chosen.length ? "channels:trigger.change" : "channels:trigger.pick")}</button>
             {!chosen.length && <span className="type-footnote text-muted-foreground">{t("channels:trigger.notPicked")}</span>}
           </div>}
@@ -152,11 +160,11 @@ export function TriggerSection({ a, onSave, busy }: { a: { connection: Pick<Chan
           {blockedHere.length > 0 && <div className="flex items-start gap-1.5 rounded-lg bg-attention/10 px-3 py-2 type-footnote anim-in" data-trigger-blocked>
             <BanIcon className="mt-px size-3.5 shrink-0 text-attention" aria-hidden /><span className="min-w-0">{blockedHere.length === 1 ? t("channels:trigger.blockedOne", { n: 1, name: spaceTitle(blockedHere[0]), word: word0 }) : t("channels:trigger.blockedMany", { count: blockedHere.length, word: word0 })}</span></div>}
         </div>}
-        {tr.on && <div className="flex min-w-0 flex-col gap-2 px-2 py-2.5" data-trigger-who={whoOf(tr.who)}>
+        {tr.on && <div className="flex min-w-0 flex-col gap-2 px-2 py-2.5" data-trigger-who={triggerWhoKind(tr.who)}>
           <div className="type-body">{t("channels:trigger.who")}</div>
-          <Segmented full className="w-full" size="sm" value={whoOf(tr.who)} onChange={(v) => { if (v !== "some") void onSave({ who: [v === "anyone" ? "*" : "me"] }) }}
-            options={[["me", t("channels:trigger.whoMe")], ["anyone", t("channels:trigger.whoAnyone")], ...(whoOf(tr.who) === "some" ? [["some", t("channels:trigger.whoSome", { count: tr.who.filter((x) => x !== "me").length })] as const] : [])] as any} />
-          <div className="type-footnote text-muted-foreground">{t(whoOf(tr.who) === "me" ? "channels:trigger.whoHintMe" : "channels:trigger.whoHintOthers")}</div>
+          <Segmented full className="w-full" size="sm" value={triggerWhoKind(tr.who)} onChange={(v) => { if (v !== "some") void onSave({ who: [v === "anyone" ? "*" : "me"] }) }}
+            options={[["me", t("channels:trigger.whoMe")], ["anyone", t("channels:trigger.whoAnyone")], ...(triggerWhoKind(tr.who) === "some" ? [["some", t("channels:trigger.whoSome", { count: tr.who.filter((x) => x !== "me").length })] as const] : [])] as any} />
+          <div className="type-footnote text-muted-foreground">{t(triggerWhoKind(tr.who) === "me" ? "channels:trigger.whoHintMe" : "channels:trigger.whoHintOthers")}</div>
         </div>}
         {tr.on && <div className="flex min-w-0 flex-col gap-2 px-2 py-2.5" data-trigger-reply={tr.reply ?? "thread"}>
           <div className="type-body">{t("channels:trigger.reply")}</div>
@@ -171,8 +179,8 @@ export function TriggerSection({ a, onSave, busy }: { a: { connection: Pick<Chan
             <span className="break-all font-mono">{p}</span><button type="button" aria-label={t("channels:trigger.removePrefix", { prefix: p })} disabled={busy} onClick={() => void onSave({ ignore_prefixes: (tr.ignore_prefixes ?? []).filter((x) => x !== p) })}><XIcon className="size-3" /></button>
           </span>)}</div>
           <form className="flex min-w-0 gap-2" onSubmit={(e) => { e.preventDefault(); const p = prefix.trim(); if (p && !(tr.ignore_prefixes ?? []).includes(p)) void onSave({ ignore_prefixes: [...(tr.ignore_prefixes ?? []), p] }).then((ok) => { if (ok) setPrefix("") }) }}>
-            <Input className="min-w-0 flex-1" aria-label={t("channels:trigger.ignorePrefixes")} value={prefix} maxLength={100} disabled={busy} onChange={(e) => setPrefix(e.target.value)} data-trigger-prefix />
-            <Button type="submit" size="sm" variant="outline" disabled={busy || !prefix.trim() || (tr.ignore_prefixes ?? []).length >= 20 || (tr.ignore_prefixes ?? []).includes(prefix.trim())} data-trigger-prefix-add>{t("channels:trigger.addPrefix")}</Button>
+            <Input className="min-w-0 flex-1" aria-label={t("channels:trigger.ignorePrefixes")} value={prefix} maxLength={MAX_IGNORE_PREFIX_LEN} disabled={busy} onChange={(e) => setPrefix(e.target.value)} data-trigger-prefix />
+            <Button type="submit" size="sm" variant="outline" disabled={busy || !prefix.trim() || (tr.ignore_prefixes ?? []).length >= MAX_IGNORE_PREFIXES || (tr.ignore_prefixes ?? []).includes(prefix.trim())} data-trigger-prefix-add>{t("channels:trigger.addPrefix")}</Button>
           </form>
         </div>}
         {tr.on && <Row title={t("channels:trigger.mark")} sub={t("channels:trigger.markSub")}><Switch aria-label={t("channels:trigger.markAria")} checked={tr.mark} disabled={busy} onCheckedChange={(v) => void onSave({ mark: v })} /></Row>}
@@ -184,7 +192,7 @@ export function TriggerSection({ a, onSave, busy }: { a: { connection: Pick<Chan
 }
 
 /** the full list of spaces for 指定群, searchable; blocked ones cannot be chosen (屏蔽 wins over trigger words) */
-function ScopePicker({ spaces, chosen, onClose, onSave, busy }: { spaces: Space[]; chosen: string[]; onClose: () => void; onSave: (ids: string[]) => void; busy: boolean }) {
+export function ScopePicker({ spaces, chosen, onClose, onSave, busy }: { spaces: Space[]; chosen: string[]; onClose: () => void; onSave: (ids: string[]) => void; busy: boolean }) {
   const t = useT()
   const [q, setQ] = useState(""), [sel, setSel] = useState<string[]>(chosen)
   const groups = spaces.filter((x) => !isDm(x) && x.status === "active")

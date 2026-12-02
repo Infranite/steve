@@ -447,5 +447,9 @@ export default {
     plugin: "插件",
     disconnect: "断开连接",
     activeCount_other: "{{count}} 本启用",
+    channelSettings: "渠道设置",
+    triggerEnable: "指令触发",
+    triggerWords: "触发前缀",
+    triggerMore: "更多触发设置",
   },
 }

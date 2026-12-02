@@ -470,5 +470,9 @@ export default {
     disconnect: "Disconnect",
     activeCount_one: "{{count}} enabled",
     activeCount_other: "{{count}} enabled",
+    channelSettings: "Channel settings",
+    triggerEnable: "Command trigger",
+    triggerWords: "Trigger prefixes",
+    triggerMore: "More trigger settings",
   },
 }

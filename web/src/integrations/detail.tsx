@@ -5,6 +5,7 @@ import { useEffect, useState } from "react"
 import { Trans } from "react-i18next"
 import {
   ArrowUpRightIcon,
+  BanIcon,
   CalendarIcon,
   ChevronRightIcon,
   ContactRoundIcon,
@@ -19,14 +20,16 @@ import {
   PlugIcon,
   RefreshCwIcon,
   TriangleAlertIcon,
+  XIcon,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Spinner } from "@/components/ui/spinner"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Badge } from "@/components/affect/badge-clean"
 import { IntegrationRow } from "@/components/affect/integration-settings-clean"
-import { Empty, go, Group, Page, Row, SectionLabel } from "@/ui"
+import { Disclosure, Empty, go, Group, Page, Row, SectionLabel, Segmented } from "@/ui"
 import { Select } from "@/view-shared"
 import { t as tr, useT } from "@/i18n"
 import { tm, toast } from "@/store"
@@ -34,7 +37,29 @@ import { useBusy } from "@/accounts/load"
 import { useHubQuery } from "@/data/use-hub-query"
 import { hasExternalWritePolicy, ServiceWritePolicy } from "@/accounts/write-policy"
 import { accountsApi, CONN_STATUS } from "@/api/accounts"
-import { channelsApi, type ChannelAccount, type Rule, type Space } from "@/api/channels"
+import {
+  attentionOf,
+  channelsApi,
+  isDm,
+  spaceTitle,
+  TRIGGER_ALL_DMS,
+  TRIGGER_EVERYWHERE,
+  type ChannelAccount,
+  type Rule,
+  type Space,
+  type Trigger,
+} from "@/api/channels"
+import { ScopePicker } from "@/channels/account"
+import {
+  MAX_IGNORE_PREFIXES,
+  MAX_IGNORE_PREFIX_LEN,
+  MAX_TRIGGER_WORDS,
+  SEND_DELAY_OPTIONS_S,
+  TRIGGER_SCOPE_PREVIEW_MAX,
+  prepareTriggerWordAdd,
+  triggerScopeKind,
+  triggerWhoKind,
+} from "@/channels/trigger-model"
 import {
   areaLabel,
   domainLabel,
@@ -473,14 +498,8 @@ function DetailBody({
                 </IntegrationRow>
               )}
               <ServiceWritePolicy detail={c.detail} />
-              {chan && <ChannelDefaults kind={kind} c={c} chan={chan} />}
-              {kind === "steve" && chan?.persona && (
-                <Row title={t("integrations:inst.persona")} onClick={() => go("#/channels/personas/" + chan.persona!.id)} data-persona>
-                  <span className="type-callout text-muted-foreground">{chan.persona.name}</span>
-                  <ChevronRightIcon className="size-4 text-tertiary" />
-                </Row>
-              )}
             </Group>
+            {chan && <ChannelSettingsBlock kind={kind} c={c} chan={chan} onChanged={() => void C.reload()} />}
             {siblingChan && chan && <SharedVoiceNote bot={isBot ? chan : siblingChan} me={isBot ? siblingChan : chan} />}
           </section>
         )}
@@ -605,52 +624,444 @@ function DetailBody({
   )
 }
 
-function ChannelDefaults({ kind, c, chan }: { kind: "steve" | "you"; c: IConnection; chan: ChannelAccount }) {
+type TriggerScope = "all" | "dms" | "some"
+
+function ChannelSettingsBlock({
+  kind,
+  c,
+  chan,
+  onChanged,
+}: {
+  kind: "steve" | "you"
+  c: IConnection
+  chan: ChannelAccount
+  onChanged: () => void
+}) {
   const t = useT()
   const [busy, act] = useBusy()
   const presets = kind === "steve" ? BOT_PRESETS : SELF_PRESETS
-  const cur = presetOf(presets, chan.rules)
-  const [v, setV] = useState(cur)
-  const [botOn, setBotOn] = useState(!!chan.trigger?.on)
+  const [v, setV] = useState(() => presetOf(presets, chan.rules))
+  const [aiMark, setAiMark] = useState(chan.aiMark)
+  const [delay, setDelay] = useState<string>(chan.sendDelay.set === null ? "default" : String(chan.sendDelay.set))
+  const [trigger, setTrigger] = useState<Trigger | null>(chan.trigger)
+  const [word, setWord] = useState("")
+  const [prefix, setPrefix] = useState("")
+  const [picking, setPicking] = useState(false)
+  const [some, setSome] = useState(false)
+  const [allSpaces, setAllSpaces] = useState<Space[] | null>(null)
+
+  useEffect(() => {
+    setV(presetOf(presets, chan.rules))
+    setAiMark(chan.aiMark)
+    setDelay(chan.sendDelay.set === null ? "default" : String(chan.sendDelay.set))
+    setTrigger(chan.trigger)
+  }, [chan, presets])
+
+  useEffect(() => {
+    if (kind !== "you" || !chan.trigger) return
+    let live = true
+    channelsApi.spaces().then((xs) => live && setAllSpaces(xs), () => live && setAllSpaces(chan.spaces))
+    return () => { live = false }
+  }, [c.id, kind, chan.trigger !== null])
+
   const caps = (area: string) => c.capabilities.find((a) => a.area === area)
   const sendAsYou = !!caps("send_as_you")?.caps.includes("msg.send_as_user")
   const noSend = kind === "you" && !sendAsYou
 
-  const save = async (nv: string) => {
+  const savePreset = async (nv: string) => {
     const pr = presets.find((x) => x.v === nv)
     if (!pr) return
     const old = v
     setV(nv)
-    if (!(await act(() => channelsApi.patchAccount(c.id, { rules: pr.rules }), t("common:state.saved")))) setV(old)
+    const ok = await act(() => channelsApi.patchAccount(c.id, { rules: pr.rules }), t("common:state.saved"))
+    if (ok) onChanged()
+    else setV(old)
   }
-  const toggleBot = async (on: boolean) => {
-    setBotOn(on)
-    if (!(await act(() => channelsApi.patchAccount(c.id, { trigger: { on } })))) setBotOn(!on)
+
+  const saveAiMark = async (on: boolean) => {
+    const old = aiMark
+    setAiMark(on)
+    const ok = await act(() => channelsApi.patchAccount(c.id, { ai_mark: on }), t(on ? "channels:account.aiMarkOn" : "channels:account.aiMarkOff"))
+    if (ok) onChanged()
+    else setAiMark(old)
   }
+
+  const saveDelay = async (nv: string) => {
+    const old = delay
+    setDelay(nv)
+    const ok = await act(() => channelsApi.patchAccount(c.id, { send_delay_s: nv === "default" ? null : Number(nv) }), t("channels:account.sendDelaySaved"))
+    if (ok) onChanged()
+    else setDelay(old)
+  }
+
+  const saveTrigger = async (patch: Partial<Trigger>, toastMsg?: string): Promise<boolean> => {
+    if (!trigger) return false
+    const old = trigger
+    setTrigger({ ...old, ...patch })
+    const ok = await act(() => channelsApi.patchAccount(c.id, { trigger: patch }), toastMsg)
+    if (ok) {
+      onChanged()
+      return true
+    }
+    setTrigger(old)
+    return false
+  }
+
+  const addTriggerWord = async () => {
+    if (!trigger) return
+    const res = prepareTriggerWordAdd(word, trigger.words)
+    if (!res.ok) {
+      if (res.reason === "invalid") toast(t("channels:trigger.invalid"))
+      if (res.reason !== "invalid") setWord("")
+      return
+    }
+    const ok = await saveTrigger({ words: [...trigger.words, res.word] }, t("channels:account.triggerSaved"))
+    if (ok) setWord("")
+  }
+
+  const removeTriggerWord = (w: string) => {
+    if (!trigger) return
+    void saveTrigger({ words: trigger.words.filter((x) => x !== w) }, t("channels:account.triggerSaved"))
+  }
+
   const options = [
     ...presets.map((x) => ({ v: x.v as string, l: t(`integrations:inst.preset.${x.v}`) })),
     ...(v === "custom" ? [{ v: "custom", l: t("integrations:inst.preset.custom") }] : []),
   ]
+  const delayOptions = [
+    { v: "default", l: t("channels:account.sendDelayDefault", { n: chan.sendDelay.def }) },
+    ...SEND_DELAY_OPTIONS_S.map((n) => ({ v: String(n), l: t("channels:account.sendDelaySeconds", { n }) })),
+  ]
+
+  const spaces = allSpaces ?? chan.spaces
+  const scope: TriggerScope = trigger ? (some ? "some" : triggerScopeKind(trigger.where, TRIGGER_EVERYWHERE, TRIGGER_ALL_DMS)) : "all"
+  const chosen = trigger ? trigger.where.filter((x) => x !== TRIGGER_ALL_DMS && x !== TRIGGER_EVERYWHERE) : []
+  const byId = new Map(spaces.map((x) => [x.id, x]))
+  const blocked = spaces.filter((x) => attentionOf(x) === "blocked")
+  const blockedHere = scope === "all" ? blocked : scope === "dms" ? blocked.filter(isDm) : blocked.filter((x) => chosen.includes(x.id))
+  const word0 = trigger?.words[0] ?? "/bot"
+  const whoKind = trigger ? triggerWhoKind(trigger.who) : "me"
+
+  const setScope = (next: TriggerScope) => {
+    if (next === "some") {
+      setSome(true)
+      if (!chosen.length) setPicking(true)
+      return
+    }
+    setSome(false)
+    void saveTrigger({ where: [next === "all" ? TRIGGER_EVERYWHERE : TRIGGER_ALL_DMS] }, t("channels:account.triggerSaved"))
+  }
+
+  const ignorePrefixes = trigger?.ignore_prefixes ?? []
+
   return (
-    <>
-      <Row title={kind === "steve" ? t("integrations:inst.defaultNew") : t("integrations:inst.defaultAny")} data-default-role={v}>
-        {noSend ? (
-          <span className="type-callout text-muted-foreground" data-default-locked>{t("integrations:inst.recordOnly")}</span>
-        ) : v !== undefined ? (
-          <Select align="end" testId={"default-role-" + kind} value={v} onChange={(nv) => void save(nv)} options={options} />
-        ) : null}
-        {busy && <Spinner className="size-3" />}
-      </Row>
-      {kind === "you" && (
-        <Row
-          title={<span><Trans t={t} i18nKey="integrations:inst.botCommand" components={{ code: <code className="font-mono" /> }} /></span>}
-          sub={botOn && c.status !== "ok" ? <Blocked data-blocked="trigger">{t("integrations:inst.botCommandBlocked", { status: CONN_STATUS[c.status]?.[0] ?? c.status })}</Blocked> : undefined}
-          data-bot-trigger={botOn ? "on" : "off"}
-        >
-          <Switch checked={botOn} disabled={busy} onCheckedChange={(on) => void toggleBot(on)} aria-label={t("integrations:inst.botCommandAria")} />
+    <div className="mt-4 flex flex-col gap-2" data-channel-settings>
+      <SectionLabel className="mb-0">{t("integrations:detail.channelSettings")}</SectionLabel>
+      <Group>
+        <Row title={kind === "steve" ? t("integrations:inst.defaultNew") : t("integrations:inst.defaultAny")} data-default-role={v}>
+          {noSend ? (
+            <span className="type-callout text-muted-foreground" data-default-locked>{t("integrations:inst.recordOnly")}</span>
+          ) : v !== undefined ? (
+            <Select align="end" testId={"default-role-" + kind} value={v} onChange={(nv) => void savePreset(nv)} options={options} />
+          ) : null}
+          {busy && <Spinner className="size-3" />}
         </Row>
+
+        {kind === "steve" && chan.persona && (
+          <Row title={t("integrations:inst.persona")} onClick={() => go("#/channels/personas/" + chan.persona!.id)} data-persona>
+            <span className="type-callout text-muted-foreground">{chan.persona.name}</span>
+            <ChevronRightIcon className="size-4 text-tertiary" />
+          </Row>
+        )}
+
+        {kind === "you" && trigger && (
+          <>
+            <Row
+              title={t("integrations:detail.triggerEnable")}
+              sub={trigger.on && c.status !== "ok" ? <Blocked data-blocked="trigger">{t("integrations:inst.botCommandBlocked", { status: CONN_STATUS[c.status]?.[0] ?? c.status })}</Blocked> : undefined}
+              data-bot-trigger={trigger.on ? "on" : "off"}
+            >
+              <Switch
+                checked={trigger.on}
+                disabled={busy}
+                onCheckedChange={(on) => void saveTrigger({ on }, t("channels:account.triggerSaved"))}
+                aria-label={t("integrations:detail.triggerEnable")}
+                data-trigger-on
+              />
+            </Row>
+
+            <div className="flex min-w-0 flex-col gap-2 px-2 py-2.5 sm:flex-row sm:items-center sm:justify-between" data-trigger-words>
+              <span className="shrink-0 type-body">{t("integrations:detail.triggerWords")}</span>
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:justify-end">
+                {trigger.words.map((w) => (
+                  <span
+                    key={w}
+                    className="inline-flex h-7 items-center gap-1 rounded-full bg-muted pl-2.5 pr-1 type-footnote font-mono"
+                    data-trigger-word-chip={w}
+                  >
+                    <span>{w}</span>
+                    <button
+                      type="button"
+                      aria-label={t("channels:trigger.removeWord", { word: w })}
+                      disabled={busy}
+                      onClick={() => removeTriggerWord(w)}
+                      className="flex size-4 items-center justify-center rounded-full hover:bg-background"
+                      data-trigger-word-remove={w}
+                    >
+                      <XIcon className="size-3" />
+                    </button>
+                  </span>
+                ))}
+                <form
+                  className="inline-flex items-center gap-1"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    void addTriggerWord()
+                  }}
+                >
+                  <Input
+                    aria-label={t("channels:trigger.addAria")}
+                    className="h-7 w-24 rounded-full font-mono md:type-footnote"
+                    placeholder={t("channels:trigger.addPlaceholder")}
+                    value={word}
+                    disabled={busy || trigger.words.length >= MAX_TRIGGER_WORDS}
+                    onChange={(e) => setWord(e.target.value)}
+                    data-trigger-word-input
+                  />
+                  <Button
+                    type="submit"
+                    size="xs"
+                    variant="outline"
+                    disabled={busy || !word.trim() || trigger.words.length >= MAX_TRIGGER_WORDS}
+                    data-trigger-word-add
+                  >
+                    {t("channels:trigger.addPrefix")}
+                  </Button>
+                </form>
+              </div>
+            </div>
+          </>
+        )}
+
+        {kind === "you" && (
+          <Row title={t("channels:account.aiMarkTitle")}>
+            <Switch
+              aria-label={t("channels:account.aiMarkTitle")}
+              checked={aiMark}
+              disabled={busy}
+              onCheckedChange={(on) => void saveAiMark(on)}
+              data-detail-ai-mark
+            />
+          </Row>
+        )}
+
+        <Row title={t("channels:account.sendDelayTitle")}>
+          <Select
+            align="end"
+            testId="detail-send-delay"
+            value={delay}
+            onChange={(nv) => void saveDelay(nv)}
+            options={delayOptions}
+          />
+        </Row>
+      </Group>
+
+      {kind === "you" && trigger && (
+        <Disclosure label={t("integrations:detail.triggerMore")} data-trigger-more-toggle>
+          <div className="pt-2" data-trigger-advanced>
+            <Group>
+              <div className="flex min-w-0 flex-col gap-2 px-2 py-2.5" data-trigger-scope={scope}>
+                <div className="type-body">{t("channels:trigger.where")}</div>
+                <Segmented
+                  full
+                  className="w-full"
+                  size="sm"
+                  value={scope}
+                  onChange={setScope}
+                  options={[
+                    ["all", t("channels:trigger.scopeAll")],
+                    ["dms", t("channels:trigger.scopeDms")],
+                    ["some", t("channels:trigger.scopeSome")],
+                  ] as const}
+                />
+                {scope === "some" && (
+                  <div className="flex min-w-0 flex-wrap items-center gap-1" data-trigger-chosen>
+                    {chosen.slice(0, TRIGGER_SCOPE_PREVIEW_MAX).map((id) => {
+                      const sp = byId.get(id)
+                      const label = sp ? spaceTitle(sp) : t("channels:trigger.goneSpace")
+                      return (
+                        <span
+                          key={id}
+                          className="inline-flex h-6 min-w-0 max-w-[12rem] items-center gap-1 rounded-full bg-primary/10 pl-2.5 pr-1 type-footnote font-medium text-primary"
+                          title={label}
+                          data-trigger-where={label}
+                        >
+                          <span className="truncate">{label}</span>
+                          <button
+                            type="button"
+                            aria-label={t("channels:trigger.removeWhere", { name: label })}
+                            disabled={busy}
+                            onClick={() => {
+                              const rest = chosen.filter((y) => y !== id)
+                              void saveTrigger({ where: rest.length ? rest : [TRIGGER_EVERYWHERE] }, t("channels:account.triggerSaved"))
+                              if (!rest.length) setSome(false)
+                            }}
+                            className="flex size-4 shrink-0 items-center justify-center rounded-full hover:bg-primary/15"
+                          >
+                            <XIcon className="size-3" />
+                          </button>
+                        </span>
+                      )
+                    })}
+                    {chosen.length > TRIGGER_SCOPE_PREVIEW_MAX && (
+                      <button
+                        type="button"
+                        onClick={() => setPicking(true)}
+                        className="h-6 rounded-full bg-muted px-2.5 type-footnote tabular-nums text-muted-foreground hover:text-foreground"
+                        data-trigger-more
+                      >
+                        +{chosen.length - TRIGGER_SCOPE_PREVIEW_MAX}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setPicking(true)}
+                      className="h-6 rounded-full border border-dashed px-2.5 type-footnote text-muted-foreground hover:border-solid hover:text-foreground"
+                      data-trigger-pick
+                    >
+                      {t(chosen.length ? "channels:trigger.change" : "channels:trigger.pick")}
+                    </button>
+                  </div>
+                )}
+                {blockedHere.length > 0 && (
+                  <div className="flex items-start gap-1.5 rounded-lg bg-attention/10 px-3 py-2 type-footnote" data-trigger-blocked>
+                    <BanIcon className="mt-px size-3.5 shrink-0 text-attention" aria-hidden />
+                    <span className="min-w-0">
+                      {blockedHere.length === 1
+                        ? t("channels:trigger.blockedOne", { n: 1, name: spaceTitle(blockedHere[0]), word: word0 })
+                        : t("channels:trigger.blockedMany", { count: blockedHere.length, word: word0 })}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex min-w-0 flex-col gap-2 px-2 py-2.5" data-trigger-who={whoKind}>
+                <div className="type-body">{t("channels:trigger.who")}</div>
+                <Segmented
+                  full
+                  className="w-full"
+                  size="sm"
+                  value={whoKind}
+                  onChange={(next) => {
+                    if (next !== "some") {
+                      void saveTrigger({ who: [next === "anyone" ? "*" : "me"] }, t("channels:account.triggerSaved"))
+                    }
+                  }}
+                  options={[
+                    ["me", t("channels:trigger.whoMe")],
+                    ["anyone", t("channels:trigger.whoAnyone")],
+                    ...(whoKind === "some" ? [["some", t("channels:trigger.whoSome", { count: trigger.who.filter((x) => x !== "me").length })] as const] : []),
+                  ] as any}
+                />
+              </div>
+
+              <div className="flex min-w-0 flex-col gap-2 px-2 py-2.5" data-trigger-reply={trigger.reply ?? "thread"}>
+                <div className="type-body">{t("channels:trigger.reply")}</div>
+                <Segmented
+                  full
+                  className="w-full"
+                  size="sm"
+                  value={trigger.reply ?? "thread"}
+                  onChange={(next) => void saveTrigger({ reply: next }, t("channels:account.triggerSaved"))}
+                  options={[
+                    ["thread", t("channels:trigger.replyThread")],
+                    ["quote", t("channels:trigger.replyQuote")],
+                    ["message", t("channels:trigger.replyMessage")],
+                  ] as const}
+                />
+              </div>
+
+              <Row title={t("channels:trigger.mark")}>
+                <Switch
+                  aria-label={t("channels:trigger.markAria")}
+                  checked={trigger.mark}
+                  disabled={busy}
+                  onCheckedChange={(on) => void saveTrigger({ mark: on }, t("channels:account.triggerSaved"))}
+                  data-trigger-mark
+                />
+              </Row>
+
+              <div className="flex min-w-0 flex-col gap-2 px-2 py-2.5" data-trigger-ignore>
+                <div className="type-body">{t("channels:trigger.ignorePrefixes")}</div>
+                {ignorePrefixes.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {ignorePrefixes.map((p) => (
+                      <span key={p} className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-muted px-2 py-1 type-footnote">
+                        <span className="break-all font-mono">{p}</span>
+                        <button
+                          type="button"
+                          aria-label={t("channels:trigger.removePrefix", { prefix: p })}
+                          disabled={busy}
+                          onClick={() => void saveTrigger({ ignore_prefixes: ignorePrefixes.filter((x) => x !== p) }, t("channels:account.triggerSaved"))}
+                        >
+                          <XIcon className="size-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <form
+                  className="flex min-w-0 gap-2"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    const trimmed = prefix.trim()
+                    if (!trimmed || ignorePrefixes.includes(trimmed) || ignorePrefixes.length >= MAX_IGNORE_PREFIXES) return
+                    void saveTrigger({ ignore_prefixes: [...ignorePrefixes, trimmed] }, t("channels:account.triggerSaved")).then((ok) => {
+                      if (ok) setPrefix("")
+                    })
+                  }}
+                >
+                  <Input
+                    className="min-w-0 flex-1"
+                    aria-label={t("channels:trigger.ignorePrefixes")}
+                    value={prefix}
+                    maxLength={MAX_IGNORE_PREFIX_LEN}
+                    disabled={busy}
+                    onChange={(e) => setPrefix(e.target.value)}
+                    data-trigger-prefix
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || !prefix.trim() || ignorePrefixes.length >= MAX_IGNORE_PREFIXES || ignorePrefixes.includes(prefix.trim())}
+                    data-trigger-prefix-add
+                  >
+                    {t("channels:trigger.addPrefix")}
+                  </Button>
+                </form>
+              </div>
+            </Group>
+          </div>
+        </Disclosure>
       )}
-    </>
+
+      {picking && trigger && (
+        <ScopePicker
+          spaces={spaces}
+          chosen={chosen}
+          onClose={() => setPicking(false)}
+          onSave={async (ids) => {
+            const ok = await saveTrigger({ where: ids.length ? ids : [TRIGGER_EVERYWHERE] }, t("channels:account.triggerSaved"))
+            if (ok) {
+              setPicking(false)
+              setSome(ids.length > 0)
+            }
+          }}
+          busy={busy}
+        />
+      )}
+    </div>
   )
 }
 

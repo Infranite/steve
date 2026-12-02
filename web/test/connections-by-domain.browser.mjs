@@ -213,7 +213,20 @@ const calSource = {
 async function run({ width, scheme, lang }) {
   let capsChat = ["msg.receive"]
   let pausedChat = false
+  let chanState = {
+    connection_id: "con_29eaf",
+    mode: "self",
+    permissions: null,
+    persona: null,
+    rules: [{ when: { kind: "all" }, act: "record" }],
+    trigger: { on: false, words: ["/ai", "/bot"], where: ["*"], who: ["me"], reply: "thread", mark: true, ignore_prefixes: [] },
+    receive: null,
+    send_delay_s: null,
+    send_delay_default_s: 10,
+    ai_mark: true,
+  }
   const patches = []
+  const channelPatches = []
   const errors = []
   const page = await browser.newPage({ locale: lang, viewport: { width, height: 960 }, colorScheme: scheme, reducedMotion: "reduce" })
   page.setDefaultTimeout(10000)
@@ -236,11 +249,16 @@ async function run({ width, scheme, lang }) {
       return json({ id: "con_29eaf", status: pausedChat ? "paused" : "ok", caps: capsChat })
     }
     if (p === "/channels" && m === "GET") {
-      return json({
-        accounts: [
-          { connection_id: "con_29eaf", mode: "self", permissions: null, persona: null, rules: [{ when: { kind: "all" }, act: "record" }], trigger: { on: true, words: ["/bot"], where: ["*"], who: ["me"], reply: "thread", mark: true }, receive: null, send_delay_s: null, send_delay_default_s: 10 },
-        ],
-      })
+      return json({ accounts: [chanState] })
+    }
+    if (p === "/channels/con_29eaf" && m === "PATCH") {
+      const body = req.postDataJSON()
+      channelPatches.push(body)
+      if (body?.trigger) chanState = { ...chanState, trigger: { ...chanState.trigger, ...body.trigger } }
+      if (Array.isArray(body?.rules)) chanState = { ...chanState, rules: body.rules }
+      if (typeof body?.ai_mark === "boolean") chanState = { ...chanState, ai_mark: body.ai_mark }
+      if (body && "send_delay_s" in body) chanState = { ...chanState, send_delay_s: body.send_delay_s }
+      return json(chanState)
     }
     if (p === "/connections" && m === "GET") {
       return json([
@@ -310,19 +328,46 @@ async function run({ width, scheme, lang }) {
     await page.locator('[data-calendar-section="con_43a8"]').waitFor()
     assert.equal(await page.locator('[data-detail-section="calendar"]').count(), 1)
     assert.equal(await page.locator('[data-detail-section="im"]').count(), 0, "calendar-only connection must never render IM section")
-    assert.equal(await page.locator("[data-bot-trigger]").count(), 0, "calendar-only connection must never render /bot switch")
+    assert.equal(await page.locator("[data-channel-settings]").count(), 0, "calendar-only connection must never render channel settings")
+    assert.equal(await page.locator("[data-bot-trigger]").count(), 0, "calendar-only connection must never render trigger switch")
+    assert.equal(await page.locator("[data-trigger-words]").count(), 0, "calendar-only connection must never render trigger prefixes")
     assert.equal(await page.locator('[data-linked-card="calendar"]').count(), 1)
     assert.equal(await page.locator('[data-connection-detail="con_43a8"] [data-conn-attention]').count(), 0)
     await fits("detail-calendar")
     await shot("after-03-detail-calendar-only")
 
-    // Open IM-only Feishu connection detail and toggle msg.send_as_user live.
+    // Open IM-only Feishu connection detail: trigger prefixes are visible & editable even while trigger is OFF.
     await page.goto(`${base}/test/fixtures/connections-by-domain.html${q}#/integrations/connections/con_29eaf?focus=im`)
     await page.locator('[data-connection-detail="con_29eaf"]').waitFor()
-    await page.locator("[data-bot-trigger]").waitFor()
+    await page.locator('[data-bot-trigger="off"]').waitFor()
+    await page.locator('[data-trigger-word-chip="/ai"]').waitFor()
+    await page.locator('[data-trigger-word-chip="/bot"]').waitFor()
     assert.equal(await page.locator('[data-detail-section="im"]').count(), 1)
     assert.equal(await page.locator('[data-detail-section="calendar"]').count(), 0, "IM-only connection must not render Calendar section")
     assert.equal(await page.locator('[data-linked-card="im"]').count(), 1)
+
+    // Add a trigger prefix without leading slash while trigger is still OFF, then remove /ai.
+    await page.locator("[data-trigger-word-input]").fill("steve")
+    await page.locator("[data-trigger-word-add]").click()
+    await page.locator('[data-trigger-word-chip="/steve"]').waitFor()
+    assert.ok(channelPatches.some((b) => JSON.stringify(b?.trigger?.words) === JSON.stringify(["/ai", "/bot", "/steve"])))
+    await page.locator('[data-trigger-word-remove="/ai"]').click()
+    await page.locator('[data-trigger-word-chip="/ai"]').waitFor({ state: "detached" })
+    assert.ok(channelPatches.some((b) => JSON.stringify(b?.trigger?.words) === JSON.stringify(["/bot", "/steve"])))
+
+    // Toggle command trigger ON, toggle [AI] mark OFF, and adjust reply style inside More trigger settings.
+    await page.locator("[data-trigger-on]").click()
+    await page.locator('[data-bot-trigger="on"]').waitFor()
+    assert.ok(channelPatches.some((b) => b?.trigger?.on === true))
+
+    await page.locator("[data-detail-ai-mark]").click()
+    await page.waitForFunction(() => {
+      const el = document.querySelector("[data-detail-ai-mark]")
+      return el?.checked === false && !el?.disabled
+    })
+    assert.ok(channelPatches.some((b) => b?.ai_mark === false))
+
+    // Toggle msg.send_as_user capability live.
     const sendToggle = page.locator('[data-cap-toggle="msg.send_as_user"]')
     await sendToggle.waitFor()
     await sendToggle.click()
@@ -333,6 +378,14 @@ async function run({ width, scheme, lang }) {
     assert.ok(patches.some((b) => Array.isArray(b.caps) && b.caps.includes("msg.send_as_user")))
     await fits("detail-im")
     await shot("after-04-detail-im")
+
+    // Expand More trigger settings and verify reply style update + zero overflow.
+    await page.locator("[data-trigger-more-toggle] button").click()
+    await page.locator('[data-trigger-reply="thread"]').waitFor()
+    await page.locator('[data-trigger-reply] [data-seg="quote"]').click()
+    await page.locator('[data-trigger-reply="quote"]').waitFor()
+    assert.ok(channelPatches.some((b) => b?.trigger?.reply === "quote"))
+    await fits("detail-im-advanced")
 
     assert.deepEqual(errors, [])
   } finally {

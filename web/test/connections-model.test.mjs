@@ -8,6 +8,12 @@ import {
   filterDomainSections,
   shouldShowBrowseControls,
 } from "../src/integrations/connections-model.ts"
+import {
+  MAX_TRIGGER_WORDS,
+  prepareTriggerWordAdd,
+  triggerScopeKind,
+  triggerWhoKind,
+} from "../src/channels/trigger-model.ts"
 
 const okHealth = { last_ok: 1000, last_error: "", error_at: 0 }
 
@@ -218,4 +224,26 @@ test("displayableHandle hides duplicate names and opaque ext_ws handles", () => 
   assert.equal(displayableHandle(ig.providers[0].connections[0]), null)
   assert.equal(displayableHandle(ig.providers[1].connections[0]), null)
   assert.equal(displayableHandle({ ...ig.providers[1].connections[0], handle: "alice@example.com" }), "alice@example.com")
+})
+
+test("prepareTriggerWordAdd normalizes leading slash and enforces Hub limits", () => {
+  assert.deepEqual(prepareTriggerWordAdd("  steve ", ["/ai", "/bot"]), { ok: true, word: "/steve" })
+  assert.deepEqual(prepareTriggerWordAdd("/ops_1", []), { ok: true, word: "/ops_1" })
+  assert.deepEqual(prepareTriggerWordAdd("   ", ["/bot"]), { ok: false, reason: "empty" })
+  assert.deepEqual(prepareTriggerWordAdd("/bot", ["/ai", "/bot"]), { ok: false, reason: "duplicate" })
+  assert.deepEqual(prepareTriggerWordAdd("bad word!", []), { ok: false, reason: "invalid" })
+  assert.deepEqual(prepareTriggerWordAdd("/" + "a".repeat(21), []), { ok: false, reason: "invalid" })
+  const full = Array.from({ length: MAX_TRIGGER_WORDS }, (_, i) => `/w${i}`)
+  assert.deepEqual(prepareTriggerWordAdd("/extra", full), { ok: false, reason: "limit" })
+})
+
+test("triggerScopeKind and triggerWhoKind classify Hub trigger arrays deterministically", () => {
+  assert.equal(triggerScopeKind([], "*", "dm:*"), "all")
+  assert.equal(triggerScopeKind(["*"], "*", "dm:*"), "all")
+  assert.equal(triggerScopeKind(["dm:*"], "*", "dm:*"), "dms")
+  assert.equal(triggerScopeKind(["spc_1"], "*", "dm:*"), "some")
+  assert.equal(triggerWhoKind(undefined), "me")
+  assert.equal(triggerWhoKind(["me"]), "me")
+  assert.equal(triggerWhoKind(["*"]), "anyone")
+  assert.equal(triggerWhoKind(["p_1", "p_2"]), "some")
 })
