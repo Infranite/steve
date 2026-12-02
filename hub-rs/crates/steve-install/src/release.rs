@@ -2234,6 +2234,12 @@ where
         runtime.check_interrupted()?;
         phase = "probe";
         changed.probed = db.is_file();
+        if changed.probed {
+            // Persist `Probed` before launching the candidate probe so a power loss or SIGKILL
+            // mid-migration leaves the durable journal in a touched-database state.
+            journal.stage = MacosUpgradeStage::Probed;
+            save_macos_journal(home, &mut journal)?;
+        }
         runtime.probe_with_env_tracked(&staged, version, &effective_env, &mut |pid| {
             journal.probe_pid = pid;
             journal.probe_exe = pid.and_then(|p| {

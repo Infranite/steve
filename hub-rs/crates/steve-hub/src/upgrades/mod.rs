@@ -1502,12 +1502,16 @@ pub(super) fn clear_abandoned_maintenance_with(
             // `succeeded`, `planned`, and any unknown stage.
             _ => UpgradeClearEligibility::Ineligible,
         };
-        if matches!(
-            stage,
-            "probed" | "switched" | "started" | "committed_failed"
-        ) {
+        let probe_in_flight = !journal["probe_pid"].is_null();
+        if probe_in_flight
+            || matches!(
+                stage,
+                "probed" | "switched" | "started" | "committed_failed"
+            )
+        {
             tracing::warn!(
                 stage,
+                probe_in_flight,
                 "keeping persisted upgrade.maintenance on startup: unconfirmed macOS upgrade touched the database or started candidate; inspect state or lift manually via DELETE /internal/upgrade/drain"
             );
             return false;

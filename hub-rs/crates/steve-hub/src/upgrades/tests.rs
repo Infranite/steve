@@ -1502,26 +1502,37 @@ fn clear_abandoned_maintenance_refuses_all_unsafe_post_mutation_and_manual_drain
         assert!(store.maintenance());
     }
 
-    // Case 2: releases/.macos-rollback.json in stage="probed" (DB already touched by probe)
-    // MUST stay in maintenance.
-    {
+    // Case 2: releases/.macos-rollback.json in stage="probed" OR stage="backed_up" with a
+    // non-null probe_pid (mid-probe crash/power loss) MUST stay in maintenance.
+    for (case_name, payload) in [
+        (
+            "stage=probed",
+            json!({
+                "stage": "probed",
+                "started": "20261203-040000",
+                "updated": "20261203-040001"
+            }),
+        ),
+        (
+            "stage=backed_up with non-null probe_pid",
+            json!({
+                "stage": "backed_up",
+                "probe_pid": 42424,
+                "started": "20261203-040000",
+                "updated": "20261203-040001"
+            }),
+        ),
+    ] {
         let (dir, cfg, store, _u) = maintenance_test_env();
         store.maintenance_set(true).unwrap();
         let maint_ts = store.maintenance_updated_at().unwrap().unwrap();
         fs::create_dir_all(dir.path().join("releases")).unwrap();
-        atomic(
-            &dir.path().join("releases/.macos-rollback.json"),
-            &json!({
-                "stage": "probed",
-                "updated_at_ms": maint_ts + 500,
-                "started": "20261203-040000",
-                "updated": "20261203-040001"
-            }),
-        )
-        .unwrap();
+        let mut body = payload;
+        body["updated_at_ms"] = json!(maint_ts + 500);
+        atomic(&dir.path().join("releases/.macos-rollback.json"), &body).unwrap();
         assert!(
             !clear_abandoned_maintenance_with(&cfg, &store, false),
-            "macos-rollback stage=probed touched the DB and must keep maintenance"
+            "macos-rollback ({case_name}) touched the DB and must keep maintenance"
         );
         assert!(store.maintenance());
     }
