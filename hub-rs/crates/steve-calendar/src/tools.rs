@@ -41,13 +41,13 @@ pub fn tools() -> Vec<Value> {
     vec![
         tool(
             AGENDA,
-            "Read the owner's calendar for a range (default: today) from Steve's calendar cache: every meeting once (also_in names the other calendars it is in), cancelled ones left out, overlapping events in conflicts_with, local times in the owner's time zone. calendars says how fresh each calendar is. Only the owner's own calendars; other people's free/busy is for steve_calendar_find_time.",
+            "Read the owner's calendar for a range (default: today) from Steve's calendar cache: own managed calendars and subscribed calendars, every meeting once (also_in names the other calendars it is in), cancelled ones left out, overlapping personal meetings in conflicts_with, local times in the owner's time zone. calendars says how fresh each calendar is. Subscribed calendars are shown for context without blocking free time; other people's free/busy is for steve_calendar_find_time.",
             json!({"from": {"type": "string", "description": TIME}, "to": {"type": "string", "description": format!("{TIME} A date means through the end of that day.")}}),
             &[],
         ),
         tool(
             SEARCH,
-            "Find events in the owner's calendars by words in the title, place, organizer or description start. Default range: 30 days back to 180 days ahead.",
+            "Find events in the owner's managed and subscribed calendars by words in the title, place, organizer or description start. Default range: 30 days back to 180 days ahead.",
             json!({"query": {"type": "string", "minLength": 1, "maxLength": 200}, "from": {"type": "string", "description": TIME}, "to": {"type": "string", "description": TIME}}),
             &["query"],
         ),

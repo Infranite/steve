@@ -6,10 +6,11 @@
 //! 3. Otherwise the same organizer, a start within a minute and the same normalized title.
 //! 4. Two occurrences the owner said are not the same are never joined directly.
 //!
-//! The shown occurrence: one the owner may change, then one with a meeting link, then one with
-//! details over a busy-only one, then the smallest id. A group keeps the meeting id its members had
-//! (the shown one's first), so what hangs on a meeting stays when an occurrence joins or leaves;
-//! a new group gets one from its occurrences' ids.
+//! The shown occurrence: one on the viewer's own managed calendar (`is_mine`), then one the owner
+//! may change, then one with a meeting link, then one with details over a busy-only one, then the
+//! smallest id. A group keeps the meeting id its members had (the shown one's first), so what hangs
+//! on a meeting stays when an occurrence joins or leaves; a new group gets one from its
+//! occurrences' ids.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -26,6 +27,9 @@ pub struct Item {
     pub organizer: Option<String>,
     pub start_ms: i64,
     pub title: Option<String>,
+    /// True when the occurrence belongs to one of the viewer's own managed calendars (`Mine`).
+    /// Always preferred over subscribed overlays when choosing a meeting's primary occurrence.
+    pub is_mine: bool,
     pub can_modify: bool,
     pub has_link: bool,
     pub busy_only: bool,
@@ -164,7 +168,8 @@ fn meeting_of_group(items: &[Item], g: Vec<usize>, taken: &mut HashSet<String>) 
         .copied()
         .min_by(|a, b| {
             let (x, y) = (&items[*a], &items[*b]);
-            (!x.can_modify, !x.has_link, x.busy_only, &x.id).cmp(&(
+            (!x.is_mine, !x.can_modify, !x.has_link, x.busy_only, &x.id).cmp(&(
+                !y.is_mine,
                 !y.can_modify,
                 !y.has_link,
                 y.busy_only,
@@ -232,6 +237,7 @@ mod tests {
             organizer: org.map(str::to_string),
             start_ms: start,
             title: Some(title.into()),
+            is_mine: true,
             can_modify: false,
             has_link: false,
             busy_only: false,
@@ -299,5 +305,21 @@ mod tests {
         c.party = "bo".into();
         let no: HashSet<_> = [("e2".to_string(), "e1".to_string())].into();
         assert_eq!(meetings(&[a, b, c], &no).len(), 3);
+    }
+
+    #[test]
+    fn managed_calendar_occurrence_beats_subscribed_even_when_subscribed_has_link_or_smaller_id() {
+        let mut sub = it("e0_sub", "allhands", Some("u-ah"), None, 0, "All-Hands");
+        sub.is_mine = false;
+        sub.can_modify = true;
+        sub.has_link = true;
+        let mut mine = it("e9_mine", "primary", Some("u-ah"), None, 0, "All-Hands");
+        mine.is_mine = true;
+        let ms = meetings(&[sub, mine], &HashSet::new());
+        assert_eq!(ms.len(), 1);
+        assert_eq!(
+            ms[0].primary, "e9_mine",
+            "Mine must remain primary so personal RSVP, busy_for_me, and conflicts are preserved"
+        );
     }
 }

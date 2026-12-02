@@ -17,29 +17,37 @@ const local = (ms) => { const d = new Date(ms + 8 * 3_600_000); return `${d.getU
 const ws = { id: "ws_1", name: "Sample space", description: "", item_prefix: "ST", sort: 0, created: 0 }
 const state = { version: "fixture", web_version: "fixture", owner: false, workspace: ws, workspaces: [ws], items: [], decisions: [], recent: [], bots: [], allBots: [], projects: [], tags: [], tagUses: {}, thread: [], settings: { theme: "light" }, sessions: [], devices: [], runtimes: [], notifications: [], notifySeen: 0 }
 
-const cal = (id, name, extra = {}) => ({ id, connection_id: "conn_ics", name, color: null, kind: "primary", role: "owner", share: "private", party_id: "p_me", party_name: "Morgan", party_set: true, mine: true, detail: "full", enabled: true, tz: TZ, synced_at: NOW - 2 * 60_000, sync_state: "ok", sync_error: null, gone: false, ...extra })
+const cal = (id, name, extra = {}) => ({ id, connection_id: "conn_ics", name, color: null, color_set: false, kind: "primary", role: "owner", share: "private", party_id: "p_me", party_name: "Morgan", party_set: true, mine: true, scope: "mine", detail: "full", enabled: true, tz: TZ, synced_at: NOW - 2 * 60_000, sync_state: "ok", sync_error: null, gone: false, ...extra })
 function sources() {
   return [
     { connection_id: "conn_ics", adapter: "ics", status: "active", features: [], ics: { subscribed: true, file: null }, calendars: [cal("cal_work", "工作"), cal("cal_home", "个人")] },
     { connection_id: "conn_team", adapter: "ics", status: "active", features: [], ics: { subscribed: true, file: null }, calendars: [
       cal("cal_team", "团队", { connection_id: "conn_team", sync_state: "error", sync_error: "连接超时", synced_at: NOW - 3 * 3_600_000 }),
-      cal("cal_chen", "陈默 · 工作", { connection_id: "conn_team", party_id: "p_chen", party_name: "陈默", mine: false, detail: "busy", role: "free_busy" }),
-      cal("cal_shared", "共享 · 会议室", { connection_id: "conn_team", party_id: null, party_name: null, party_set: false, mine: false, detail: "busy" }),
+      cal("cal_allhands", "全员大会 All-Hands", { connection_id: "conn_team", color: "#ef4444", kind: "subscribed", role: "reader", party_id: null, party_name: null, party_set: false, mine: false, scope: "subscribed", detail: "full" }),
+      cal("cal_holidays", "中国大陆公共日历", { connection_id: "conn_team", color: "#10b981", kind: "subscribed", role: "reader", party_id: null, party_name: null, party_set: false, mine: false, scope: "subscribed", detail: "full" }),
+      cal("cal_chen", "陈默 · 工作", { connection_id: "conn_team", party_id: "p_chen", party_name: "陈默", mine: false, scope: "person", detail: "busy", role: "free_busy" }),
+      cal("cal_fb_unassigned", "未关联忙闲日历", { connection_id: "conn_team", party_id: null, party_name: null, party_set: false, mine: false, scope: "unassigned", detail: "busy", role: "free_busy" }),
     ] },
   ]
 }
-const NAMES = { cal_work: "工作", cal_home: "个人", cal_team: "团队" }
+const CAL_META = {
+  cal_work: { name: "工作", scope: "mine", color: null },
+  cal_home: { name: "个人", scope: "mine", color: null },
+  cal_team: { name: "团队", scope: "mine", color: null },
+  cal_allhands: { name: "全员大会 All-Hands", scope: "subscribed", color: "#ef4444" },
+  cal_holidays: { name: "中国大陆公共日历", scope: "subscribed", color: "#10b981" },
+}
 let seq = 0
 const ev = (d, h, m, h2, m2, title, extra = {}) => {
-  const s = at(d, h, m), e = at(d, h2, m2), c = extra.cal ?? "cal_work"
-  return { id: extra.id ?? "ev_" + ++seq, meeting_id: null, calendar: { id: c, name: NAMES[c] }, title, all_day: false, start_ms: s, end_ms: e, start: local(s), end: local(e), status: "confirmed", busy_only: false, version: 1, ...extra, cal: undefined }
+  const s = at(d, h, m), e = at(d, h2, m2), c = extra.cal ?? "cal_work", meta = CAL_META[c]
+  return { id: extra.id ?? "ev_" + ++seq, meeting_id: null, calendar: { id: c, name: meta.name, color: meta.color, scope: meta.scope }, title, all_day: false, start_ms: s, end_ms: e, start: local(s), end: local(e), status: "confirmed", busy_only: false, version: 1, ...extra, cal: undefined }
 }
 function events() {
   seq = 0
   const xs = []
   for (const d of [16, 17, 18, 19, 20]) xs.push(ev(d, 9, 30, 9, 45, "站会 · 平台组", { attendees: 6, location: "3 楼小会议室" }))
   xs.push(ev(16, 11, 0, 12, 0, "招聘面试 · 后端"), ev(16, 15, 0, 16, 0, "合作周会", { cal: "cal_team" }))
-  xs.push(ev(17, 13, 0, 14, 0, "1:1 陈默"))
+  xs.push(ev(17, 13, 0, 14, 0, "1:1 陈默"), ev(17, 15, 0, 16, 0, "季度 All-Hands", { id: "ev_ah", cal: "cal_allhands", my_rsvp: "needs_action" }))
   xs.push(ev(18, 10, 30, 11, 30, "远帆资本 · Q4 沟通", { id: "ev_yf", meeting_url: "https://meet.example/q4", location: "线上", attendees: 4, also_in: ["团队"], organizer: { name: null, email: null, party_id: "p_me", me: true } }))
   xs.push(ev(18, 12, 0, 13, 0, "午饭 · 林舟", { cal: "cal_home" }))
   xs.push(ev(18, 14, 0, 15, 0, "Hub 协调器评审", { id: "ev_hub", conflicts_with: ["ev_nb"] }))
@@ -47,7 +55,7 @@ function events() {
   xs.push(ev(18, 16, 0, 17, 0, "专注 · 写 Q4 复盘初稿"))
   xs.push(ev(18, 19, 0, 20, 0, "家长会", { cal: "cal_home" }))
   xs.push(ev(19, 10, 0, 11, 0, "设计评审 · 待办页"), ev(19, 13, 30, 14, 0, "供应商介绍", { my_rsvp: "declined" }), ev(19, 15, 0, 16, 0, "季度预算", { cal: "cal_team" }))
-  xs.push(ev(20, 11, 0, 12, 0, "周会 · 平台组"), { ...ev(20, 0, 0, 0, 0, "发布日"), all_day: true, start: "2026-11-20", end: "2026-11-20" })
+  xs.push(ev(20, 11, 0, 12, 0, "周会 · 平台组"), { ...ev(20, 0, 0, 0, 0, "发布日", { cal: "cal_holidays" }), all_day: true, start: "2026-11-20", end: "2026-11-20" })
   xs.push(ev(21, 10, 0, 12, 0, "羽毛球", { cal: "cal_home" }))
   return xs
 }
@@ -70,7 +78,7 @@ const todos = () => { n = 0; return [
 const errors = []
 /* mode: "full" (the fixture above), "none" (no source yet), "fail" (calendar API returns 404) */
 async function open({ theme = "light", width = 1440, hash = "/#/calendar", lang = "zh-CN", mode = "full", zone = TZ } = {}) {
-  const m = { calls: [], events: events(), todos: todos() }
+  const m = { calls: [], sources: sources(), events: events(), todos: todos() }
   const page = await browser.newPage({ viewport: { width, height: 1000 }, colorScheme: theme, reducedMotion: "reduce", locale: lang, timezoneId: zone })
   page.setDefaultTimeout(12000)
   await page.clock.setFixedTime(NOW)
@@ -89,9 +97,24 @@ async function open({ theme = "light", width = 1440, hash = "/#/calendar", lang 
     if (path === "/api/digest/todos") return json({ todos: m.todos })
     if (path.startsWith("/api/calendar/")) {
       if (mode === "fail") return json({}, 404)
-      if (path === "/api/calendar/sources") return json(mode === "none" ? [] : sources())
+      if (path === "/api/calendar/sources") return json(mode === "none" ? [] : m.sources)
       const sync = /^\/api\/calendar\/sources\/([^/]+)\/sync$/.exec(path)
-      if (sync) return json(sources().find((s) => s.connection_id === sync[1]))
+      if (sync) return json(m.sources.find((s) => s.connection_id === sync[1]))
+      const editCal = /^\/api\/calendar\/calendars\/([^/]+)$/.exec(path)
+      if (editCal && method === "PATCH") {
+        const cid = decodeURIComponent(editCal[1])
+        for (const s of m.sources) {
+          const hit = s.calendars.find((c) => c.id === cid)
+          if (hit) {
+            if ("color" in (body ?? {})) {
+              hit.color = body.color
+              hit.color_set = body.color != null
+            }
+            return json(hit)
+          }
+        }
+        return json({ error: "not found" }, 404)
+      }
       if (path === "/api/calendar/events") {
         const from = url.searchParams.get("from") ?? "2026-11-18", to = url.searchParams.get("to") ?? from
         const inRange = m.events.filter((e) => (e.all_day ? e.end >= from && e.start <= to : e.start.slice(0, 10) <= to && e.end.slice(0, 10) >= from))
@@ -182,11 +205,25 @@ try {
       assert.equal(await page.locator('[data-cal-allday-cell="2026-11-20"] [data-cal-mark="goal"]').count(), 1)
       assert.equal(await page.locator('[data-cal-allday-cell="2026-11-16"] [data-cal-mark="todo"]').getAttribute("class").then((c) => c.includes("text-destructive")), true, "overdue in red")
       assert.equal(await page.locator('[data-cal-source-state="error"]').innerText(), "同步失败")
+      assert.equal(await page.locator('[data-cal-sources-subscribed] [data-cal-source="cal_allhands"] [data-cal-source-toggle]').count(), 1, "subscribed calendars sit under Subscribed with toggles")
+      assert.equal(await page.locator('[data-cal-event="ev_ah"]').count(), 1, "subscribed events render by default")
+      assert.equal(await page.locator('[data-cal-event="ev_ah"]').getAttribute("data-cal-invite"), null, "subscribed events are not marked as personal invites awaiting reply")
       assert.equal(await page.locator('[data-cal-source="cal_chen"] [data-cal-source-toggle]').count(), 0, "a contact's calendar gives free/busy only and is not drawn")
       assert.equal(await page.locator('[data-cal-month-day="2026-11-18"]').getAttribute("aria-current"), "date")
-      assert.equal(await page.locator('[data-cal-sources-nobody] [data-cal-source="cal_shared"]').count(), 1, "a calendar nobody was named for is listed apart")
+      assert.equal(await page.locator('[data-cal-sources-unassigned] [data-cal-source="cal_fb_unassigned"]').count(), 1, "an unassigned free/busy-only calendar stays apart")
       await shot(page, `calendar-week-1440-${theme}`)
-      /* hiding a calendar hides its events, and stays hidden */
+      /* hiding a subscribed calendar hides its events and persists in localStorage */
+      await page.locator('[data-cal-source-toggle="cal_allhands"]').click()
+      await page.waitForFunction(() => !document.querySelector('[data-cal-event="ev_ah"]'))
+      assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("steve-cal-hidden"))), ["cal_allhands"])
+      await page.locator('[data-cal-source-toggle="cal_allhands"]').click()
+      await page.locator('[data-cal-event="ev_ah"]').waitFor()
+      /* changing a subscribed calendar's color calls PATCH with hex and updates */
+      await page.locator('[data-cal-color-trigger="cal_allhands"]').click({ force: true })
+      await page.locator('[data-cal-color-popover="cal_allhands"] [data-cal-color-opt="#8b5cf6"]').click()
+      await page.waitForFunction(() => true)
+      assert.ok(m.calls.some((c) => c.method === "PATCH" && c.path === "/api/calendar/calendars/cal_allhands" && c.body?.color === "#8b5cf6"), "color picker persists custom hex via PATCH")
+      /* hiding a managed calendar hides its events, and stays hidden */
       const homes = await page.locator('[data-cal-event]').filter({ hasText: "羽毛球" }).count()
       assert.equal(homes, 1)
       await page.locator('[data-cal-source-toggle="cal_home"]').click()

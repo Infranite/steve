@@ -2,14 +2,19 @@
  * their calendars — whose each is, how much Steve keeps, on or off, how fresh — sync now, an .ics file for an ICS
  * source; and what is cached of them: the agenda over a range, one event with everyone in it, free time. */
 import { modReq, qs } from "@/api"
-import type { Agenda, EventDetail, FreeTime } from "@/calendar/model"
+import type { Agenda, CalendarScope, EventDetail, FreeTime } from "@/calendar/model"
 
+export type { CalendarScope }
 export type CalSyncState = "new" | "ok" | "error"
+export type CalOwnershipPatch =
+  | { kind: "mine" }
+  | { kind: "subscribed" }
+  | { kind: "person"; party_id: string }
 export type CalCalendar = {
-  id: string; connection_id: string; name: string; color: string | null
+  id: string; connection_id: string; name: string; color: string | null; color_set: boolean
   kind: string; role: "free_busy" | "reader" | "writer" | "owner" | string; share: string
-  /** the person whose calendar it is; `mine`: the caller's own */
-  party_id: string | null; party_name: string | null; party_set: boolean; mine: boolean
+  /** the person whose calendar it is; `mine`: managed by viewer; `scope`: full classification */
+  party_id: string | null; party_name: string | null; party_set: boolean; mine: boolean; scope: CalendarScope
   /** what Steve keeps: everything, or only busy times */
   detail: "full" | "busy"
   enabled: boolean; tz: string | null
@@ -21,7 +26,12 @@ export type CalSource = {
   ics: { subscribed: boolean; file: string | null } | null
   report?: { changed: number; deleted: number; errors: [string, string][]; skipped: boolean }
 }
-export type CalEdit = { enabled?: boolean; party_id?: string | null; detail?: "full" | "busy" }
+export type CalEdit = {
+  enabled?: boolean
+  ownership?: CalOwnershipPatch
+  detail?: "full" | "busy"
+  color?: string | null
+}
 
 const enc = encodeURIComponent
 export const calendarApi = {

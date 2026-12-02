@@ -41,6 +41,76 @@ use steve_modules::accounts::connections::Connections;
 
 pub use profile::{CalendarSource, Features, SourceError};
 
+/// How a calendar relates to its viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarScope {
+    /// The viewer's own managed calendar: shown by default, full details kept, participates in
+    /// busy/free, `find_time`, and personal conflict detection.
+    Mine,
+    /// A calendar the viewer subscribed to (public holidays, broadcast/team/freeze calendars, ICS
+    /// feeds): shown by default with full details; does not block busy/free or personal conflicts.
+    Subscribed,
+    /// Another person's personal calendar: used for free/busy and finding common time.
+    Person,
+    /// A free/busy-only calendar not yet matched to a contact (has no event titles to display).
+    Unassigned,
+}
+
+impl CalendarScope {
+    /// Deterministic classification from person binding, viewer contact id, and source access role.
+    pub fn classify(party_id: Option<&str>, me: Option<&str>, role: &str) -> Self {
+        match party_id {
+            Some(p) if me == Some(p) => Self::Mine,
+            Some(_) => Self::Person,
+            None if role == "free_busy" => Self::Unassigned,
+            None => Self::Subscribed,
+        }
+    }
+
+    /// Whether events from this calendar appear in the viewer's own agenda and search.
+    pub const fn visible_in_agenda(self) -> bool {
+        matches!(self, Self::Mine | Self::Subscribed)
+    }
+
+    /// Default detail retention level for a calendar in this scope.
+    pub fn default_detail(self, role: &str) -> CalendarDetail {
+        if role == "free_busy" {
+            return CalendarDetail::Busy;
+        }
+        match self {
+            Self::Mine | Self::Subscribed => CalendarDetail::Full,
+            Self::Person | Self::Unassigned => CalendarDetail::Busy,
+        }
+    }
+}
+
+/// How much event data Steve caches for a calendar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarDetail {
+    Full,
+    Busy,
+}
+
+impl CalendarDetail {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Busy => "busy",
+        }
+    }
+}
+
+/// Validates and canonicalizes a hex color (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`).
+pub fn normalize_hex_color(raw: &str) -> Option<String> {
+    let hex = raw.trim().strip_prefix('#')?;
+    if !matches!(hex.len(), 3 | 4 | 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("#{}", hex.to_ascii_lowercase()))
+}
+
 /// A short, stable id from `parts` (hex of a SHA-256 over them, 24 characters).
 pub fn hash(parts: &[&str]) -> String {
     let mut h = Sha256::new();
