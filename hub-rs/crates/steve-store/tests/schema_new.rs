@@ -3176,3 +3176,117 @@ fn migration_155_persists_and_clears_title_fallback() {
     let view2 = views2.iter().find(|v| v.id.as_str() == item.id).unwrap();
     assert!(!view2.title_fallback);
 }
+
+#[test]
+fn migration_158_upgrades_subscribed_calendars_and_adds_color_set() {
+    use steve_store::calendar::{CalendarRepo, CalendarSettings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steve_158.sqlite3");
+    steve_store::db::testkit::migrate_to(&path, 157).unwrap();
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute(
+            "INSERT INTO workspaces (id, name, description, item_prefix, sort, created)
+             VALUES ('default', 'Default', '', 'ST', 0, 1)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO parties (id, workspace_id, type, name, status, source, created_by, created, updated)
+             VALUES ('p_me', 'default', 'contact', 'Owner', 'active', 'me', 'u1', 1, 1)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO accounts (id, workspace_id, system_id, family, party_id, kind, handle, handle_display, source, created, updated)
+             VALUES ('acc_1', 'default', 'ext_ws', 'other', 'p_me', 'calendar', 'cal1', 'cal1', 'connect', 1, 1)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO connections (id, workspace_id, adapter, auth, account_id, created_by, status, caps, created, updated)
+             VALUES ('conn_1', 'default', 'ext_ws', 'credential', 'acc_1', 'u1', 'ok', '[\"cal.read\"]', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let insert_cal = |id: &str, role: &str, party: Option<&str>, party_set: i64, cur: &str| {
+            c.execute(
+                "INSERT INTO cal_calendars
+                 (id, workspace_id, connection_id, owner_user, ext_id, name, color, kind, role, share,
+                  party_id, party_set, detail, enabled, tz, sync_cursor, synced_at, full_at, sync_state, gone, created, updated)
+                 VALUES (?1, 'default', 'conn_1', 'u1', ?1, ?1, '#3b82f6', 'shared', ?2, 'private',
+                         ?3, ?4, 'busy', 1, 'Asia/Shanghai', ?5, 1000, 1000, 'ok', 0, 1, 1)",
+                rusqlite::params![id, role, party, party_set, cur],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO cal_events
+                 (id, calendar_id, workspace_id, owner_user, ext_id, version, fingerprint,
+                  start_ms, end_ms, all_day, status, busy_only, origin, created, updated)
+                 VALUES (?1, ?2, 'default', 'u1', ?1, 1, 'fp', 100, 200, 0, 'confirmed', 1, 'source', 1, 1)",
+                rusqlite::params![format!("ev_{id}"), id],
+            )
+            .unwrap();
+        };
+        insert_cal("cal_sub", "reader", None, 0, "cur_sub");
+        insert_cal("cal_fb", "free_busy", None, 0, "cur_fb");
+        insert_cal("cal_col", "reader", Some("p_col"), 0, "cur_col");
+        insert_cal("cal_manual_busy", "reader", None, 1, "cur_man");
+    }
+
+    let store = Store::open(&path, NoPublisher).unwrap();
+    assert!(store.schema_compat().unwrap().schema >= 158);
+
+    store
+        .read(|r| {
+            let mut repo = CalendarRepo::new(r);
+            let sub = repo.calendar("cal_sub")?.expect("cal_sub");
+            assert_eq!(sub.detail, "full");
+            assert_eq!(sub.sync_cursor, None);
+            assert_eq!(sub.full_at, None);
+            assert!(!sub.color_set);
+            assert!(repo.events_of("cal_sub")?.is_empty());
+
+            let fb = repo.calendar("cal_fb")?.expect("cal_fb");
+            assert_eq!(fb.detail, "busy");
+            assert_eq!(fb.sync_cursor.as_deref(), Some("cur_fb"));
+            assert_eq!(fb.full_at, Some(1000));
+            assert_eq!(repo.events_of("cal_fb")?.len(), 1);
+
+            let col = repo.calendar("cal_col")?.expect("cal_col");
+            assert_eq!(col.detail, "busy");
+            assert_eq!(col.sync_cursor.as_deref(), Some("cur_col"));
+            assert_eq!(repo.events_of("cal_col")?.len(), 1);
+
+            let manual = repo.calendar("cal_manual_busy")?.expect("cal_manual_busy");
+            assert_eq!(manual.detail, "busy");
+            assert_eq!(manual.sync_cursor.as_deref(), Some("cur_man"));
+            assert_eq!(repo.events_of("cal_manual_busy")?.len(), 1);
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+
+    store
+        .write(|tx| {
+            CalendarRepo::new(tx).set_settings(
+                "cal_sub",
+                CalendarSettings {
+                    enabled: true,
+                    party: None,
+                    party_set: false,
+                    detail: "full",
+                    color: Some("#10b981"),
+                    color_set: true,
+                },
+                2000,
+            )
+        })
+        .unwrap();
+    let updated = store
+        .read(|r| CalendarRepo::new(r).calendar("cal_sub"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.color.as_deref(), Some("#10b981"));
+    assert!(updated.color_set);
+}

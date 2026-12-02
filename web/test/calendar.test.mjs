@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
-  agendaDays, awaitsReply, dayIn, daysBetween, daysOf, eventDays, hmIn, hoursOf, isDay, isoWeekday, layoutDay, marksOn,
+  agendaDays, awaitsReply, CALENDAR_PALETTE, dayIn, daysBetween, daysOf, eventDays, groupCalendars, hmIn, hoursOf, isDay, isMeeting, isoWeekday, layoutDay, marksOn,
   minutesOn, mondayOf, sameClock, monthGrid, nextMeeting, plusDays, rangeOf, safeUrl, step, summarize, todoDay, colorOf,
 } from "../src/calendar/model.ts"
 
@@ -146,8 +146,43 @@ test("colours and links", () => {
   assert.equal(colorOf("#3e63dd", 0), "#3e63dd")
   assert.equal(colorOf(null, 0), "var(--series-1)")
   assert.equal(colorOf("red; background: url(x)", 6), "var(--series-2)")
+  assert.ok(CALENDAR_PALETTE.length >= 8 && CALENDAR_PALETTE.every((c) => /^#[0-9a-f]{6}$/.test(c)))
   assert.equal(safeUrl("https://meet.example/abc"), "https://meet.example/abc")
   assert.equal(safeUrl("javascript:alert(1)"), null)
   assert.equal(safeUrl("file:///etc/passwd"), null)
   assert.equal(safeUrl(null), null)
+})
+
+test("subscribed calendars stay visible without counting as personal meetings, invites, or next meeting", () => {
+  const mine = ev(at(18, 14), at(18, 15), { id: "mine", calendar: { id: "cal1", name: "Work", scope: "mine" } })
+  const sub = ev(at(18, 10, 30), at(18, 11, 30), {
+    id: "sub",
+    calendar: { id: "cal_sub", name: "All-Hands", color: "#ef4444", scope: "subscribed" },
+    my_rsvp: "needs_action",
+  })
+  assert.equal(isMeeting(mine), true)
+  assert.equal(isMeeting(sub), false)
+  assert.equal(awaitsReply(sub), false)
+  assert.equal(nextMeeting([sub, mine], NOW)?.id, "mine")
+  const s = summarize([sub, mine], [], "2026-11-18", TZ, NOW)
+  assert.equal(s.meetings, 1)
+  assert.equal(s.invites.length, 0)
+  // Both still appear in the day's timeline layout and agenda
+  assert.equal(layoutDay([sub, mine], "2026-11-18", TZ).length, 2)
+  assert.deepEqual(agendaDays([sub, mine], ["2026-11-18"], TZ)[0][1].map((e) => e.id), ["sub", "mine"])
+})
+
+test("groupCalendars splits managed, subscribed, contact free/busy, and unassigned free/busy", () => {
+  const items = [
+    { c: { id: "m1", scope: "mine", party_id: "p_me", party_name: "Me" } },
+    { c: { id: "s1", scope: "subscribed", party_id: null, party_name: null } },
+    { c: { id: "s2", scope: "subscribed", party_id: null, party_name: null } },
+    { c: { id: "p1", scope: "person", party_id: "p_ada", party_name: "Ada" } },
+    { c: { id: "u1", scope: "unassigned", party_id: null, party_name: null } },
+  ]
+  const g = groupCalendars(items)
+  assert.deepEqual(g.managed.map((x) => x.c.id), ["m1"])
+  assert.deepEqual(g.subscribed.map((x) => x.c.id), ["s1", "s2"])
+  assert.deepEqual([...g.others.keys()], ["Ada"])
+  assert.deepEqual(g.unassigned.map((x) => x.c.id), ["u1"])
 })

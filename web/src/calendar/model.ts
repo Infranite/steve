@@ -10,11 +10,13 @@
 import { isOverdue, type Todo } from "../todos/model.ts"
 
 /* ───────── what the Hub answers ───────── */
+export type CalendarScope = "mine" | "subscribed" | "person" | "unassigned"
 export type CalRange = { from: string; to: string; tz: string; from_ms: number; to_ms: number }
 export type Organizer = { name: string | null; email: string | null; party_id: string | null; me: boolean }
 /** one meeting as the agenda shows it: the occurrence in its main calendar, `also_in` the other calendars that have it */
 export type CalEvent = {
-  id: string; meeting_id: string | null; calendar: { id: string; name: string }
+  id: string; meeting_id: string | null
+  calendar: { id: string; name: string; color?: string | null; scope?: CalendarScope }
   title: string | null; all_day: boolean; start_ms: number; end_ms: number
   /** local "YYYY-MM-DD HH:MM", or for an all-day event its first and last day (inclusive) */
   start: string; end: string | null
@@ -23,7 +25,10 @@ export type CalEvent = {
   my_rsvp?: "accepted" | "declined" | "tentative" | "needs_action" | string
   organizer?: Organizer; also_in?: string[]; attendees?: number; conflicts_with?: string[]
 }
-export type CalStatus = { id: string; name: string; state: "new" | "ok" | "error" | string; as_of: string | null; error: string | null }
+export type CalStatus = {
+  id: string; name: string; scope?: CalendarScope; color?: string | null
+  state: "new" | "ok" | "error" | string; as_of: string | null; error: string | null
+}
 export type Agenda = { range: CalRange; events: CalEvent[]; calendars: CalStatus[] }
 export type Attendee = { party_id: string | null; email: string | null; name: string | null; ext_ref: string | null; rsvp: string | null; organizer: boolean; optional: boolean; is_self: boolean }
 /** one event read on its own: everyone in it, and how fresh its calendar is */
@@ -102,12 +107,16 @@ export function eventDays(e: CalEvent, tz: string): [string, string] {
 }
 export const onDay = (e: CalEvent, day: string, tz: string) => { const [a, b] = eventDays(e, tz); return a <= day && day <= b }
 
-/** an invitation you have not answered yet */
-export const awaitsReply = (e: Pick<CalEvent, "my_rsvp" | "status">) => e.my_rsvp === "needs_action" && e.status !== "cancelled"
+/** whether an event belongs to a calendar the viewer manages (not a read-only subscribed overlay) */
+export const isPersonalCalendar = (e: Pick<CalEvent, "calendar">) => e.calendar.scope !== "subscribed"
+/** an invitation you have not answered yet (personal calendars only) */
+export const awaitsReply = (e: Pick<CalEvent, "calendar" | "my_rsvp" | "status">) =>
+  isPersonalCalendar(e) && e.my_rsvp === "needs_action" && e.status !== "cancelled"
 /** you said no: drawn faded, never busy, never the next meeting */
 export const declined = (e: Pick<CalEvent, "my_rsvp">) => e.my_rsvp === "declined"
-/** what the page calls a meeting: timed, not cancelled, not declined */
-export const isMeeting = (e: CalEvent) => !e.all_day && e.status !== "cancelled" && !declined(e)
+/** what the page calls a personal meeting: managed calendar, timed, not cancelled, not declined */
+export const isMeeting = (e: CalEvent) =>
+  isPersonalCalendar(e) && !e.all_day && e.status !== "cancelled" && !declined(e)
 
 /* ───────── a day's timeline ───────── */
 /** the hours a day's timeline always shows; an earlier or later event widens it to its whole hour */
@@ -202,6 +211,38 @@ export function agendaDays(events: CalEvent[], days: string[], tz: string): [str
 /** a calendar's colour: the source's own, else the n-th of the series colours */
 export const SERIES = 5
 export const colorOf = (color: string | null | undefined, n: number) => (color && /^#[0-9a-f]{3,8}$/i.test(color) ? color : `var(--series-${(n % SERIES) + 1})`)
+
+/** curated quiet palette for custom calendar colors across light and dark themes */
+export const CALENDAR_PALETTE = [
+  "#3b82f6",
+  "#10b981",
+  "#f59e0b",
+  "#ef4444",
+  "#8b5cf6",
+  "#ec4899",
+  "#06b6d4",
+  "#f97316",
+  "#6366f1",
+  "#64748b",
+] as const
+
+export type CalendarGroupEntry<T> = { c: { id: string; scope: CalendarScope; party_id: string | null; party_name: string | null }; item: T }
+/** partitions calendars into managed (mine), subscribed, per-contact free/busy, and unassigned free/busy */
+export function groupCalendars<T extends { c: { id: string; scope: CalendarScope; party_id: string | null; party_name: string | null } }>(all: T[]) {
+  const managed: T[] = []
+  const subscribed: T[] = []
+  const others = new Map<string, T[]>()
+  const unassigned: T[] = []
+  for (const x of all) {
+    if (x.c.scope === "mine") managed.push(x)
+    else if (x.c.scope === "subscribed") subscribed.push(x)
+    else if (x.c.scope === "person") {
+      const label = x.c.party_name ?? x.c.party_id ?? ""
+      others.set(label, [...(others.get(label) ?? []), x])
+    } else unassigned.push(x)
+  }
+  return { managed, subscribed, others, unassigned }
+}
 
 /** a meeting link the page may open: http(s) only, never a script or a file */
 export const safeUrl = (u: string | null | undefined) => (u && /^https?:\/\/[^\s]+$/i.test(u.trim()) ? u.trim() : null)

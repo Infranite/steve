@@ -615,7 +615,7 @@ async fn cursor_changes_one_meeting_in_two_calendars_settings_and_tools() {
         .call(
             "PATCH",
             &format!("/calendar/calendars/{work}"),
-            Some(json!({"party_id": ada})),
+            Some(json!({"ownership": {"kind": "person", "party_id": ada}})),
         )
         .await;
     assert_eq!(s, 200, "{v}");
@@ -623,9 +623,10 @@ async fn cursor_changes_one_meeting_in_two_calendars_settings_and_tools() {
         (
             v["detail"].as_str(),
             v["mine"].as_bool(),
+            v["scope"].as_str(),
             v["party_set"].as_bool()
         ),
-        (Some("busy"), Some(false), Some(true))
+        (Some("busy"), Some(false), Some("person"), Some(true))
     );
     assert!(h.events(&work).iter().all(|e| e.title.is_none()));
     let (_, v) = h
@@ -786,4 +787,509 @@ async fn a_calendar_zone_change_reloads_cached_all_day_events() {
     let event = h.events(&calendar.id).pop().unwrap();
     assert_eq!(event.start_ms, at("2026-03-08T00:00:00-08:00"));
     assert_eq!(event.end_ms, at("2026-03-09T00:00:00-07:00"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscribed_calendars_show_full_events_without_blocking_busy_or_conflicts_and_keep_custom_color()
+ {
+    let h = setup().await;
+    h.env.clock.set(at("2026-11-18T08:00:00+08:00"));
+    let bob = h.contact("Bob", "bob@example.com");
+
+    *h.script.calendars.lock().unwrap() = vec![
+        RemoteCalendar {
+            id: "primary".into(),
+            name: "Primary".into(),
+            color: Some("#3b82f6".into()),
+            kind: Some("primary".into()),
+            role: Some("owner".into()),
+            owner: Some(Person {
+                me: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        RemoteCalendar {
+            id: "allhands".into(),
+            name: "All-Hands".into(),
+            color: Some("#ef4444".into()),
+            kind: Some("shared".into()),
+            role: Some("reader".into()),
+            owner: Some(Person {
+                me: false,
+                name: Some("All-Hands".into()),
+                ext_ref: Some("ext-cal:allhands".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        RemoteCalendar {
+            id: "freeze".into(),
+            name: "CN Freeze".into(),
+            color: Some("#22c55e".into()),
+            kind: Some("subscribed".into()),
+            role: Some("reader".into()),
+            owner: Some(Person {
+                me: false,
+                name: Some("CN Freeze".into()),
+                ext_ref: Some("ext-cal:freeze".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        RemoteCalendar {
+            id: "mystery_fb".into(),
+            name: "Mystery FreeBusy".into(),
+            color: Some("#64748b".into()),
+            kind: Some("shared".into()),
+            role: Some("free_busy".into()),
+            owner: Some(Person {
+                me: false,
+                name: Some("Mystery".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    ];
+
+    // Synced in alphabetical order by name: All-Hands, CN Freeze, Mystery FreeBusy, Primary
+    let allhands_events = vec![
+        ev(
+            "ah-1",
+            "ah-1",
+            "2026-11-19T10:00:00+08:00",
+            60,
+            "Company All-Hands",
+        ),
+        ev(
+            "ah-2",
+            "ah-2",
+            "2026-11-19T14:00:00+08:00",
+            60,
+            "Infra Town Hall",
+        ),
+    ];
+    let freeze_events = vec![RemoteEvent {
+        id: "fr-1".into(),
+        title: Some("CN S Freeze".into()),
+        start: When::day("2026-11-19"),
+        end: When::day("2026-11-21"),
+        ..Default::default()
+    }];
+    let mystery_events = vec![ev(
+        "fb-1",
+        "fb-1",
+        "2026-11-19T11:00:00+08:00",
+        60,
+        "Secret",
+    )];
+    let primary_events = vec![
+        ev("p-1", "p-1", "2026-11-19T10:00:00+08:00", 60, "1:1 Sync"),
+        ev("p-2", "p-2", "2026-11-19T16:00:00+08:00", 60, "Arch A"),
+        ev("p-3", "p-3", "2026-11-19T16:30:00+08:00", 60, "Arch B"),
+    ];
+    *h.script.changes.lock().unwrap() = vec![
+        Changes {
+            events: allhands_events.clone(),
+            cursor: Some("ah-c1".into()),
+            ..Default::default()
+        },
+        Changes {
+            events: freeze_events.clone(),
+            cursor: Some("fr-c1".into()),
+            ..Default::default()
+        },
+        Changes {
+            events: mystery_events.clone(),
+            cursor: Some("fb-c1".into()),
+            ..Default::default()
+        },
+        Changes {
+            events: primary_events.clone(),
+            cursor: Some("p-c1".into()),
+            ..Default::default()
+        },
+    ];
+
+    let conn = h.connect("cal_script", &[]).await;
+    let r = h.cal.sync_connection(WS, &conn, false).await.unwrap();
+    assert!(r.errors.is_empty(), "{r:?}");
+
+    let (s, src) = h
+        .call("GET", &format!("/calendar/sources/{conn}"), None)
+        .await;
+    assert_eq!(s, 200, "{src}");
+    let prim = cal_named(&src, "Primary");
+    let ah = cal_named(&src, "All-Hands");
+    let fr = cal_named(&src, "CN Freeze");
+    let fb = cal_named(&src, "Mystery FreeBusy");
+    assert_eq!(
+        (
+            prim["scope"].as_str(),
+            prim["mine"].as_bool(),
+            prim["detail"].as_str()
+        ),
+        (Some("mine"), Some(true), Some("full"))
+    );
+    assert_eq!(
+        (
+            ah["scope"].as_str(),
+            ah["mine"].as_bool(),
+            ah["detail"].as_str()
+        ),
+        (Some("subscribed"), Some(false), Some("full"))
+    );
+    assert_eq!(
+        (
+            fr["scope"].as_str(),
+            fr["mine"].as_bool(),
+            fr["detail"].as_str()
+        ),
+        (Some("subscribed"), Some(false), Some("full"))
+    );
+    assert_eq!(
+        (
+            fb["scope"].as_str(),
+            fb["mine"].as_bool(),
+            fb["detail"].as_str()
+        ),
+        (Some("unassigned"), Some(false), Some("busy"))
+    );
+
+    // Agenda includes primary + subscribed calendars with full details, excludes unassigned free/busy
+    let (s, ag) = h
+        .call(
+            "GET",
+            "/calendar/events?from=2026-11-19&to=2026-11-19",
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{ag}");
+    let ts = titles(&ag);
+    assert!(ts.contains(&"1:1 Sync".to_string()), "{ts:?}");
+    assert!(ts.contains(&"Company All-Hands".to_string()), "{ts:?}");
+    assert!(ts.contains(&"Infra Town Hall".to_string()), "{ts:?}");
+    assert!(ts.contains(&"CN S Freeze".to_string()), "{ts:?}");
+    assert!(!ts.contains(&"Secret".to_string()), "{ts:?}");
+    assert_eq!(ag["calendars"].as_array().unwrap().len(), 3, "{ag}");
+
+    // Event carries calendar scope & color; subscribed overlap does NOT mark personal meeting conflicting
+    let one_on_one = find(&ag, "1:1 Sync");
+    let ah_ev = find(&ag, "Company All-Hands");
+    assert_eq!(one_on_one["calendar"]["scope"], "mine");
+    assert_eq!(one_on_one["calendar"]["color"], "#3b82f6");
+    assert_eq!(ah_ev["calendar"]["scope"], "subscribed");
+    assert_eq!(ah_ev["calendar"]["color"], "#ef4444");
+    assert!(
+        one_on_one.get("conflicts_with").is_none(),
+        "subscribed event must not mark personal meeting as conflicting: {one_on_one}"
+    );
+    assert!(ah_ev.get("conflicts_with").is_none());
+    // Personal overlapping events still detect conflicts
+    let arch_a = find(&ag, "Arch A");
+    let arch_b = find(&ag, "Arch B");
+    assert_eq!(arch_a["conflicts_with"], json!([arch_b["id"]]));
+
+    // Search includes subscribed calendars
+    let (_, sr) = h.call("GET", "/calendar/search?q=Town%20Hall", None).await;
+    assert_eq!(titles(&sr), ["Infra Town Hall"]);
+
+    // Free/busy & find_time ignore subscribed events (14:00 is free even though Infra Town Hall is at 14:00)
+    let (_, my_fb) = h
+        .call(
+            "GET",
+            "/calendar/freebusy?party=me&from=2026-11-19&to=2026-11-19",
+            None,
+        )
+        .await;
+    assert_eq!(my_fb["busy"].as_array().unwrap().len(), 2, "{my_fb}");
+    let (_, slots) = h
+        .call(
+            "POST",
+            "/calendar/find-time",
+            Some(json!({"duration_min": 60, "from": "2026-11-19T14:00", "to": "2026-11-19T15:30"})),
+        )
+        .await;
+    assert_eq!(slots["slots"][0]["start"], "2026-11-19 14:00", "{slots}");
+
+    // Custom color persists across resyncs and rejects invalid CSS strings
+    let ah_id = ah["id"].as_str().unwrap().to_string();
+    let (s, _) = h
+        .call(
+            "PATCH",
+            &format!("/calendar/calendars/{ah_id}"),
+            Some(json!({"color": "red; background:url(x)"})),
+        )
+        .await;
+    assert_eq!(s, 400);
+    let (s, edited) = h
+        .call(
+            "PATCH",
+            &format!("/calendar/calendars/{ah_id}"),
+            Some(json!({"color": "#9333EA"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{edited}");
+    assert_eq!(
+        (edited["color"].as_str(), edited["color_set"].as_bool()),
+        (Some("#9333ea"), Some(true))
+    );
+    // Resync with source color still #ef4444 keeps custom #9333ea (empty changes preserves cursors/events)
+    h.env.clock.advance(6 * 60_000);
+    h.cal.sync_connection(WS, &conn, false).await.unwrap();
+    let (_, src2) = h
+        .call("GET", &format!("/calendar/sources/{conn}"), None)
+        .await;
+    assert_eq!(cal_named(&src2, "All-Hands")["color"], "#9333ea");
+
+    // Resetting color to null restores source color on sync
+    let (s, reset) = h
+        .call(
+            "PATCH",
+            &format!("/calendar/calendars/{ah_id}"),
+            Some(json!({"color": null})),
+        )
+        .await;
+    assert_eq!(s, 200, "{reset}");
+    assert_eq!(reset["color_set"], false);
+    h.cal.sync_connection(WS, &conn, false).await.unwrap();
+    let (_, src3) = h
+        .call("GET", &format!("/calendar/sources/{conn}"), None)
+        .await;
+    assert_eq!(cal_named(&src3, "All-Hands")["color"], "#ef4444");
+
+    // Switching subscribed -> mine counts its events as busy; switching back to subscribed stops blocking
+    let (s, promoted) = h
+        .call(
+            "PATCH",
+            &format!("/calendar/calendars/{ah_id}"),
+            Some(json!({"ownership": {"kind": "mine"}})),
+        )
+        .await;
+    assert_eq!(s, 200, "{promoted}");
+    assert_eq!(
+        (
+            promoted["scope"].as_str(),
+            promoted["mine"].as_bool(),
+            promoted["detail"].as_str()
+        ),
+        (Some("mine"), Some(true), Some("full"))
+    );
+    let (_, my_fb2) = h
+        .call(
+            "GET",
+            "/calendar/freebusy?party=me&from=2026-11-19&to=2026-11-19",
+            None,
+        )
+        .await;
+    assert_eq!(my_fb2["busy"].as_array().unwrap().len(), 3, "{my_fb2}");
+
+    let (s, demoted) = h
+        .call(
+            "PATCH",
+            &format!("/calendar/calendars/{ah_id}"),
+            Some(json!({"ownership": {"kind": "subscribed"}})),
+        )
+        .await;
+    assert_eq!(s, 200, "{demoted}");
+    assert_eq!(
+        (
+            demoted["scope"].as_str(),
+            demoted["mine"].as_bool(),
+            demoted["detail"].as_str()
+        ),
+        (Some("subscribed"), Some(false), Some("full"))
+    );
+    let (_, my_fb3) = h
+        .call(
+            "GET",
+            "/calendar/freebusy?party=me&from=2026-11-19&to=2026-11-19",
+            None,
+        )
+        .await;
+    assert_eq!(my_fb3["busy"].as_array().unwrap().len(), 2, "{my_fb3}");
+
+    // Free/busy-only calendar cannot become subscribed, but can be assigned to a contact
+    let fb_id = fb["id"].as_str().unwrap().to_string();
+    let (s, _) = h
+        .call(
+            "PATCH",
+            &format!("/calendar/calendars/{fb_id}"),
+            Some(json!({"ownership": {"kind": "subscribed"}})),
+        )
+        .await;
+    assert_eq!(s, 400);
+    let (s, bound) = h
+        .call(
+            "PATCH",
+            &format!("/calendar/calendars/{fb_id}"),
+            Some(json!({"ownership": {"kind": "person", "party_id": bob}})),
+        )
+        .await;
+    assert_eq!(s, 200, "{bound}");
+    assert_eq!(
+        (
+            bound["scope"].as_str(),
+            bound["party_id"].as_str(),
+            bound["detail"].as_str()
+        ),
+        (Some("person"), Some(bob.as_str()), Some("busy"))
+    );
+    let (_, bob_fb) = h
+        .call(
+            "GET",
+            &format!("/calendar/freebusy?party={bob}&from=2026-11-19&to=2026-11-19"),
+            None,
+        )
+        .await;
+    assert_eq!(bob_fb["known"], true);
+    assert_eq!(bob_fb["busy"].as_array().unwrap().len(), 1, "{bob_fb}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_meeting_across_managed_and_subscribed_calendars_dedups_with_mine_as_primary() {
+    let h = setup().await;
+    h.env.clock.set(at("2026-11-18T08:00:00+08:00"));
+
+    *h.script.calendars.lock().unwrap() = vec![
+        RemoteCalendar {
+            id: "primary".into(),
+            name: "Primary".into(),
+            kind: Some("primary".into()),
+            role: Some("owner".into()),
+            owner: Some(Person {
+                me: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        RemoteCalendar {
+            id: "sub_a".into(),
+            name: "Company All-Hands".into(),
+            kind: Some("subscribed".into()),
+            role: Some("reader".into()),
+            ..Default::default()
+        },
+        RemoteCalendar {
+            id: "sub_b".into(),
+            name: "Engineering Broadcasts".into(),
+            kind: Some("subscribed".into()),
+            role: Some("reader".into()),
+            ..Default::default()
+        },
+    ];
+
+    // Same All-Hands appears in Primary (Mine, accepted) AND Sub A (Subscribed, with meeting link);
+    // Primary also has an overlapping personal meeting at 10:30 to verify conflicts survive dedup.
+    let mut mine_ah = ev(
+        "z-mine-ah",
+        "uid-allhands",
+        "2026-11-19T10:00:00+08:00",
+        60,
+        "Q4 All-Hands",
+    );
+    mine_ah.my_rsvp = Some("accepted".into());
+    let mine_clash = ev(
+        "m-clash",
+        "uid-clash",
+        "2026-11-19T10:30:00+08:00",
+        30,
+        "1:1 Check-in",
+    );
+    let mut sub_a_ah = ev(
+        "a-sub-ah",
+        "uid-allhands",
+        "2026-11-19T10:00:00+08:00",
+        60,
+        "Q4 All-Hands",
+    );
+    sub_a_ah.meeting_url = Some("https://meet.google.com/abc-defg-hij".into());
+    // Same Town Hall appears in TWO subscribed calendars (Sub A & Sub B)
+    let sub_a_town = ev(
+        "a-town",
+        "uid-townhall",
+        "2026-11-19T15:00:00+08:00",
+        60,
+        "Infra Town Hall",
+    );
+    let sub_b_town = ev(
+        "b-town",
+        "uid-townhall",
+        "2026-11-19T15:00:00+08:00",
+        60,
+        "Infra Town Hall",
+    );
+
+    *h.script.changes.lock().unwrap() = vec![
+        Changes {
+            events: vec![sub_b_town],
+            cursor: Some("b1".into()),
+            ..Default::default()
+        },
+        Changes {
+            events: vec![sub_a_ah, sub_a_town],
+            cursor: Some("a1".into()),
+            ..Default::default()
+        },
+        Changes {
+            events: vec![mine_ah, mine_clash],
+            cursor: Some("p1".into()),
+            ..Default::default()
+        },
+    ];
+
+    let conn = h.connect("cal_script", &[]).await;
+    let r = h.cal.sync_connection(WS, &conn, false).await.unwrap();
+    assert!(r.errors.is_empty(), "{r:?}");
+
+    let (s, ag) = h
+        .call(
+            "GET",
+            "/calendar/events?from=2026-11-19&to=2026-11-19",
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{ag}");
+    let evs = ag["events"].as_array().unwrap();
+    assert_eq!(
+        evs.len(),
+        3,
+        "deduped across Mine+Subscribed and Subscribed+Subscribed: {evs:?}"
+    );
+
+    // Q4 All-Hands appears once with Mine as primary, preserving personal RSVP and conflict
+    let ah = find(&ag, "Q4 All-Hands");
+    assert_eq!(ah["calendar"]["scope"], "mine", "{ah}");
+    assert_eq!(ah["calendar"]["name"], "Primary", "{ah}");
+    assert_eq!(ah["my_rsvp"], "accepted", "{ah}");
+    let ah_also = ah["also_in"].as_array().unwrap();
+    assert_eq!(ah_also.len(), 1, "{ah}");
+    assert!(
+        matches!(
+            ah_also[0].as_str(),
+            Some("Company All-Hands" | "Engineering Broadcasts")
+        ),
+        "{ah}"
+    );
+    let checkin = find(&ag, "1:1 Check-in");
+    assert_eq!(
+        ah["conflicts_with"],
+        json!([checkin["id"]]),
+        "Mine primary preserves conflict detection: {ah}"
+    );
+    assert_eq!(checkin["conflicts_with"], json!([ah["id"]]));
+
+    // Infra Town Hall appears once across the two subscribed calendars, and does not add personal busy
+    let town = find(&ag, "Infra Town Hall");
+    assert_eq!(town["calendar"]["scope"], "subscribed", "{town}");
+    assert_eq!(town["also_in"].as_array().unwrap().len(), 1, "{town}");
+    let (_, fb) = h
+        .call(
+            "GET",
+            "/calendar/freebusy?party=me&from=2026-11-19&to=2026-11-19",
+            None,
+        )
+        .await;
+    // Busy merges 10:00-11:00 and 10:30-11:00 into 1 personal block; 15:00 subscribed Town Hall excluded
+    assert_eq!(fb["busy"].as_array().unwrap().len(), 1, "{fb}");
 }

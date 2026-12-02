@@ -247,6 +247,7 @@ CREATE TABLE cal_calendars (
     ext_id TEXT NOT NULL,
     name TEXT NOT NULL,
     color TEXT,
+    color_set BIGINT NOT NULL DEFAULT 0,
     kind TEXT NOT NULL DEFAULT 'primary',
     role TEXT NOT NULL DEFAULT 'reader',
     share TEXT NOT NULL DEFAULT 'private',

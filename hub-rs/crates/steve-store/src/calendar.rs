@@ -27,6 +27,7 @@ pub struct CalRow {
     pub ext_id: String,
     pub name: String,
     pub color: Option<String>,
+    pub color_set: bool,
     pub kind: String,
     pub role: String,
     pub share: String,
@@ -46,7 +47,7 @@ pub struct CalRow {
     pub gone: bool,
 }
 
-const CAL_COLS: [&str; 21] = [
+const CAL_COLS: [&str; 22] = [
     "id",
     "workspace_id",
     "connection_id",
@@ -54,6 +55,7 @@ const CAL_COLS: [&str; 21] = [
     "ext_id",
     "name",
     "color",
+    "color_set",
     "kind",
     "role",
     "share",
@@ -80,20 +82,21 @@ impl CalRow {
             ext_id: r.get(4)?,
             name: r.get(5)?,
             color: r.get(6)?,
-            kind: r.get(7)?,
-            role: r.get(8)?,
-            share: r.get(9)?,
-            party_id: r.get(10)?,
-            party_set: r.get(11)?,
-            detail: r.get(12)?,
-            enabled: r.get(13)?,
-            tz: r.get(14)?,
-            sync_cursor: r.get(15)?,
-            synced_at: r.get(16)?,
-            sync_state: r.get(17)?,
-            sync_error: r.get(18)?,
-            gone: r.get(19)?,
-            full_at: r.get(20)?,
+            color_set: r.get(7)?,
+            kind: r.get(8)?,
+            role: r.get(9)?,
+            share: r.get(10)?,
+            party_id: r.get(11)?,
+            party_set: r.get(12)?,
+            detail: r.get(13)?,
+            enabled: r.get(14)?,
+            tz: r.get(15)?,
+            sync_cursor: r.get(16)?,
+            synced_at: r.get(17)?,
+            sync_state: r.get(18)?,
+            sync_error: r.get(19)?,
+            gone: r.get(20)?,
+            full_at: r.get(21)?,
         })
     }
 }
@@ -500,6 +503,7 @@ pub struct CalendarSettings<'a> {
     pub party_set: bool,
     pub detail: &'a str,
     pub color: Option<&'a str>,
+    pub color_set: bool,
 }
 
 impl CalendarRepo<'_, W<'_>> {
@@ -515,6 +519,7 @@ impl CalendarRepo<'_, W<'_>> {
                     "ext_id",
                     "name",
                     "color",
+                    "color_set",
                     "kind",
                     "role",
                     "share",
@@ -534,6 +539,7 @@ impl CalendarRepo<'_, W<'_>> {
                     r.ext_id.as_str().into(),
                     r.name.as_str().into(),
                     r.color.as_deref().into(),
+                    i64::from(r.color_set).into(),
                     r.kind.as_str().into(),
                     r.role.as_str().into(),
                     r.share.as_str().into(),
@@ -549,8 +555,9 @@ impl CalendarRepo<'_, W<'_>> {
         Ok(())
     }
 
-    /// Refreshes source metadata. When the zone changes, the next pull must normalize all dates again.
-    pub fn refresh_calendar(&mut self, r: &CalRow, zone_changed: bool, now: i64) -> Result<()> {
+    /// Refreshes source metadata. When `invalidate_sync` is set (zone changed or detail widened),
+    /// the next pull runs a full window so dates and details are rebuilt cleanly.
+    pub fn refresh_calendar(&mut self, r: &CalRow, invalidate_sync: bool, now: i64) -> Result<()> {
         let mut q = Query::update();
         q.table(CALENDARS)
             .value("name", r.name.as_str())
@@ -564,7 +571,7 @@ impl CalendarRepo<'_, W<'_>> {
             .value("gone", 0_i64)
             .value("updated", now)
             .and_where(Expr::col("id").eq(&r.id));
-        if zone_changed {
+        if invalidate_sync {
             q.value("sync_cursor", None::<String>)
                 .value("full_at", None::<i64>);
         }
@@ -631,11 +638,17 @@ impl CalendarRepo<'_, W<'_>> {
                 .value("party_id", s.party)
                 .value("party_set", i64::from(s.party_set))
                 .value("color", s.color)
+                .value("color_set", i64::from(s.color_set))
                 .value("updated", now)
                 .value(
                     "sync_cursor",
                     Expr::case(Expr::col("detail").eq(s.detail), Expr::col("sync_cursor"))
                         .finally(None::<String>),
+                )
+                .value(
+                    "full_at",
+                    Expr::case(Expr::col("detail").eq(s.detail), Expr::col("full_at"))
+                        .finally(None::<i64>),
                 )
                 .value("detail", s.detail)
                 .and_where(Expr::col("id").eq(id)),

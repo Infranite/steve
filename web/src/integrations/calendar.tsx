@@ -18,7 +18,9 @@ import { toast } from "@/store"
 import { useBusy } from "@/accounts/load"
 import { useHubQuery } from "@/data/use-hub-query"
 import { people, type ContactBrief } from "@/api/people"
-import { calendarApi, type CalCalendar, type CalSource } from "@/api/calendar"
+import { calendarApi, type CalCalendar, type CalOwnershipPatch, type CalSource } from "@/api/calendar"
+import { CalendarColorPicker } from "@/calendar/color-picker"
+import { colorOf } from "@/calendar/model"
 
 /** how fresh a calendar is, in one line */
 function freshness(c: CalCalendar, t: ReturnType<typeof useT>) {
@@ -29,8 +31,8 @@ function freshness(c: CalCalendar, t: ReturnType<typeof useT>) {
   return t("integrations:calendar.asOf", { asOf })
 }
 
-/** whose calendar it is: you, or a contact */
-function PersonPick({ c, onPick, disabled }: { c: CalCalendar; onPick: (party: string | null) => void; disabled?: boolean }) {
+/** how a calendar relates to you: managed by you, subscribed by you, or another contact's (for free/busy) */
+function OwnershipPick({ c, onPick, disabled }: { c: CalCalendar; onPick: (next: CalOwnershipPatch) => void; disabled?: boolean }) {
   const t = useT()
   const [open, setOpen] = useState(false), [q, setQ] = useState(""), [found, setFound] = useState<ContactBrief[] | null>(null)
   useEffect(() => {
@@ -39,14 +41,48 @@ function PersonPick({ c, onPick, disabled }: { c: CalCalendar; onPick: (party: s
     const h = setTimeout(() => { people.contacts({ q: q.trim() || undefined, limit: 30 }).then((xs) => { if (live) setFound(xs) }, () => { if (live) setFound([]) }) }, q ? 150 : 0)
     return () => { live = false; clearTimeout(h) }
   }, [open, q])
-  const label = c.mine ? t("integrations:calendar.mine") : c.party_name ?? t("integrations:calendar.nobody")
+  const label = c.scope === "mine"
+    ? t("integrations:calendar.mine")
+    : c.scope === "subscribed"
+      ? t("integrations:calendar.subscribed")
+      : c.scope === "person"
+        ? (c.party_name ?? c.party_id ?? t("integrations:calendar.unassigned"))
+        : t("integrations:calendar.unassigned")
   const xs = (found ?? []).filter((p) => p.kind !== "bot" && !p.is_me)
+  const scopeContent = (title: string, desc: string) => (
+    <span className="flex min-w-0 flex-1 flex-col leading-tight">
+      <span className="truncate text-[13px] text-foreground">{title}</span>
+      <span className="truncate text-[11px] text-muted-foreground">{desc}</span>
+    </span>
+  )
+  const ownCommands = [
+    {
+      id: "__mine",
+      label: t("integrations:calendar.mine"),
+      content: scopeContent(t("integrations:calendar.mine"), t("integrations:calendar.mineHint")),
+      trailing: c.scope === "mine" ? <CheckIcon className="size-4" /> : undefined,
+      data: { "data-calendar-person-opt": "mine" },
+    },
+    ...(c.role !== "free_busy" ? [{
+      id: "__subscribed",
+      label: t("integrations:calendar.subscribed"),
+      content: scopeContent(t("integrations:calendar.subscribed"), t("integrations:calendar.subscribedHint")),
+      trailing: c.scope === "subscribed" ? <CheckIcon className="size-4" /> : undefined,
+      data: { "data-calendar-person-opt": "subscribed" },
+    }] : []),
+  ]
+  const peopleCommands = xs.map((p) => ({
+    id: p.id,
+    label: p.name,
+    trailing: c.scope === "person" && c.party_id === p.id ? <CheckIcon className="size-4" /> : undefined,
+    data: { "data-calendar-person-opt": p.name },
+  }))
   return (
     <Popover open={open} onOpenChange={(o) => { setOpen(o); if (!o) setQ("") }}>
       <PopoverTrigger render={<Button variant="outline" size="xs" disabled={disabled} className="h-6 max-w-[200px] gap-1 rounded-full px-2 font-normal" aria-label={t("integrations:calendar.whoseAria", { name: c.name, who: label })} data-calendar-person={c.id} />}>
         <UserRoundIcon className="size-3.5 shrink-0 text-muted-foreground" /><span className="truncate">{label}</span>
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-[min(300px,calc(100vw-24px))] gap-0 rounded-2xl p-0">
+      <PopoverContent align="start" className="w-[min(320px,calc(100vw-24px))] gap-0 rounded-2xl p-0">
         <div className="border-b px-3 py-2 type-footnote text-muted-foreground">{t("integrations:calendar.whoseOf", { name: c.name })}</div>
         <CommandMenu
           bare
@@ -56,23 +92,15 @@ function PersonPick({ c, onPick, disabled }: { c: CalCalendar; onPick: (party: s
           onQueryChange={setQ}
           onClose={() => setOpen(false)}
           labels={{ placeholder: t("integrations:calendar.search"), empty: found ? t("integrations:calendar.noMatch") : t("integrations:calendar.loading") }}
-          groups={[{
-            id: "people",
-            label: "",
-            commands: [
-              { id: "__me", label: t("integrations:calendar.mine"), trailing: c.mine ? <CheckIcon className="size-4" /> : undefined, data: { "data-calendar-person-opt": "me" } },
-              ...xs.map((p) => ({
-                id: p.id,
-                label: p.name,
-                trailing: !c.mine && c.party_id === p.id ? <CheckIcon className="size-4" /> : undefined,
-                data: { "data-calendar-person-opt": p.name },
-              })),
-            ],
-          }]}
+          groups={[
+            { id: "self", label: t("integrations:calendar.groupMine"), commands: ownCommands },
+            ...(peopleCommands.length > 0 ? [{ id: "people", label: t("integrations:calendar.groupPeople"), commands: peopleCommands }] : []),
+          ]}
           onRun={(id) => {
             setOpen(false)
-            if (id === "__me") { if (!c.mine) onPick(null) }
-            else if (c.party_id !== id) onPick(id)
+            if (id === "__mine") { if (c.scope !== "mine") onPick({ kind: "mine" }) }
+            else if (id === "__subscribed") { if (c.scope !== "subscribed") onPick({ kind: "subscribed" }) }
+            else if (c.scope !== "person" || c.party_id !== id) onPick({ kind: "person", party_id: id })
           }}
         />
       </PopoverContent>
@@ -80,24 +108,29 @@ function PersonPick({ c, onPick, disabled }: { c: CalCalendar; onPick: (party: s
   )
 }
 
-function CalendarRow({ c, onChange }: { c: CalCalendar; onChange: (x: CalCalendar) => void }) {
+function CalendarRow({ c, index, onChange }: { c: CalCalendar; index: number; onChange: (x: CalCalendar) => void }) {
   const t = useT()
   const [busy, act] = useBusy()
   const edit = async (e: Parameters<typeof calendarApi.edit>[1], ok?: string) => { const x = await act(() => calendarApi.edit(c.id, e), ok); if (x) onChange(x) }
   const busyOnly = c.role === "free_busy"
+  const swatch = colorOf(c.color, index)
+  const ownershipToast = (next: CalOwnershipPatch) =>
+    next.kind === "mine" ? t("integrations:calendar.boundMine")
+      : next.kind === "subscribed" ? t("integrations:calendar.boundSubscribed")
+        : t("integrations:calendar.boundOther")
   return (
-    <Row title={<span className="inline-flex min-w-0 items-center gap-2"><span className="size-2.5 shrink-0 rounded-full" style={{ background: c.color ?? "var(--muted-foreground)" }} aria-hidden /><span className="truncate">{c.name}</span></span>}
+    <Row title={<span className="inline-flex min-w-0 items-center gap-1.5"><CalendarColorPicker id={c.id} name={c.name} color={swatch} colorSet={c.color_set} disabled={busy} onPick={(color) => void edit({ color })} /><span className="truncate">{c.name}</span></span>}
       sub={<span className="flex flex-col gap-1.5">
         <span className={c.enabled && c.sync_state === "error" ? "text-attention" : undefined} data-calendar-state={c.sync_state}>{freshness(c, t)}</span>
         {c.enabled && <span className="flex flex-wrap items-center gap-1.5">
-          <PersonPick c={c} disabled={busy} onPick={(party) => void edit({ party_id: party }, party ? t("integrations:calendar.boundOther") : t("integrations:calendar.boundMine"))} />
+          <OwnershipPick c={c} disabled={busy} onPick={(ownership) => void edit({ ownership }, ownershipToast(ownership))} />
           <Select value={c.detail} testId={"calendar-detail-" + c.id} disabled={busy} label={t("integrations:calendar.detailAria", { name: c.name })}
             onChange={(v) => void edit({ detail: v as "full" | "busy" })}
             options={[{ v: "full", l: t("integrations:calendar.detailFull"), disabled: busyOnly }, { v: "busy", l: t("integrations:calendar.detailBusy") }]} />
           {busy && <Spinner className="size-3" />}
         </span>}
       </span>}
-      data-calendar={c.id} data-calendar-detail={c.detail} data-calendar-mine={c.mine}>
+      data-calendar={c.id} data-calendar-detail={c.detail} data-calendar-mine={c.mine} data-calendar-scope={c.scope}>
       <Switch checked={c.enabled} disabled={busy} onCheckedChange={(on) => void edit({ enabled: on })} aria-label={t("integrations:calendar.enableAria", { name: c.name })} />
     </Row>
   )
@@ -130,7 +163,7 @@ export function CalendarSection({ conn }: { conn: string }) {
     <section data-calendar-section={conn}>
       <SectionLabel><span className="inline-flex items-center gap-1.5"><CalendarIcon className="size-3.5" aria-hidden />{t("integrations:calendar.title")}</span></SectionLabel>
       {cals.length > 0
-        ? <Group>{cals.map((c) => <CalendarRow key={c.id} c={c} onChange={(nc) => setX({ ...x, calendars: x.calendars.map((y) => (y.id === nc.id ? nc : y)) })} />)}</Group>
+        ? <Group>{cals.map((c, i) => <CalendarRow key={c.id} c={c} index={i} onChange={(nc) => setX({ ...x, calendars: x.calendars.map((y) => (y.id === nc.id ? nc : y)) })} />)}</Group>
         : <div className="px-1 type-callout text-muted-foreground" data-calendar-empty>{needsFile ? t("integrations:calendar.noFile") : t("integrations:calendar.none")}</div>}
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <Button size="sm" variant="outline" disabled={busy} onClick={() => void sync()} data-calendar-sync><RefreshCwIcon />{t("integrations:calendar.syncNow")}</Button>

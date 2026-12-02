@@ -30,7 +30,7 @@ use steve_runtime::tz::Zone;
 use crate::profile::{
     Busy, Changes, RemoteCalendar, RemoteEvent, SourceError, When, Window, feature,
 };
-use crate::{Calendar, hash, ics, lock, merge};
+use crate::{Calendar, CalendarDetail, CalendarScope, hash, ics, lock, merge, normalize_hex_color};
 use steve_store::calendar::{AttRow, CalRow, CalendarRepo, EventRow, Meeting, Written};
 use steve_store::{
     Read, StoreError, accounts::Accounts, connections::Connections, parties::Parties,
@@ -660,16 +660,6 @@ impl Calendar {
                 if ext.is_empty() || ext.len() > 1024 || !seen.insert(ext.to_string()) {
                     continue;
                 }
-                let party = match &r.owner {
-                    Some(o) if !o.me => o
-                        .email
-                        .as_deref()
-                        .map(|e| party_of_email(tx, ws, e))
-                        .transpose()?
-                        .flatten(),
-                    _ => account_party.clone().or(me.clone()),
-                };
-                let mine = party.is_some() && party == me;
                 let pick = |v: Option<&str>, ok: &[&str], def: &str| {
                     v.filter(|v| ok.contains(v)).unwrap_or(def).to_string()
                 };
@@ -678,6 +668,23 @@ impl Calendar {
                     &["free_busy", "reader", "writer", "owner"],
                     "reader",
                 );
+                let party = match &r.owner {
+                    Some(o) if o.me => account_party.clone().or(me.clone()),
+                    Some(o) => o
+                        .email
+                        .as_deref()
+                        .map(|e| party_of_email(tx, ws, e))
+                        .transpose()?
+                        .flatten(),
+                    None if r.kind.as_deref() == Some("subscribed") => None,
+                    None => account_party.clone().or(me.clone()),
+                };
+                let scope = CalendarScope::classify(party.as_deref(), me.as_deref(), &role);
+                let default_kind = match scope {
+                    CalendarScope::Mine => "primary",
+                    CalendarScope::Subscribed => "subscribed",
+                    CalendarScope::Person | CalendarScope::Unassigned => "shared",
+                };
                 let mut cal = CalRow {
                     id: format!("cal_{}", hash(&[conn, ext])),
                     workspace_id: ws.into(),
@@ -686,26 +693,19 @@ impl Calendar {
                     ext_id: ext.into(),
                     name: cut(Some(&r.name), 200)
                         .unwrap_or_else(|| ext.chars().take(200).collect()),
-                    color: r
-                        .color
-                        .as_deref()
-                        .filter(|c| c.len() <= 32)
-                        .map(str::to_string),
+                    color: r.color.as_deref().and_then(normalize_hex_color),
+                    color_set: false,
                     kind: pick(
                         r.kind.as_deref(),
                         &["primary", "shared", "team", "subscribed"],
-                        if mine { "primary" } else { "shared" },
+                        default_kind,
                     ),
                     share: pick(
                         r.share.as_deref(),
                         &["private", "busy", "details"],
                         "private",
                     ),
-                    detail: if mine && role != "free_busy" {
-                        "full".into()
-                    } else {
-                        "busy".into()
-                    },
+                    detail: scope.default_detail(&role).as_str().into(),
                     role,
                     party_id: party,
                     party_set: false,
@@ -724,21 +724,31 @@ impl Calendar {
                         true
                     }
                     Some(h) => {
-                        // the owner's choices stay: the person, how much is kept, the colour they set
+                        // Preserve explicit user overrides: ownership binding, detail level, custom color.
                         if h.party_set {
                             cal.party_id = h.party_id.clone();
                         }
+                        let effective_scope = CalendarScope::classify(
+                            cal.party_id.as_deref(),
+                            me.as_deref(),
+                            &cal.role,
+                        );
+                        let role_became_readable = h.role == "free_busy" && cal.role != "free_busy";
                         cal.detail = if cal.role == "free_busy" {
-                            "busy".into()
+                            CalendarDetail::Busy.as_str().into()
+                        } else if role_became_readable && !h.party_set {
+                            effective_scope.default_detail(&cal.role).as_str().into()
                         } else {
                             h.detail.clone()
                         };
-                        if h.party_set || h.color.is_some() && cal.color.is_none() {
+                        if h.color_set {
                             cal.color = h.color.clone();
                         }
+                        cal.color_set = h.color_set;
                         if cal.detail == "busy" && h.detail != "busy" {
                             CalendarRepo::new(tx).strip_details(&cal.id, now)?;
                         }
+                        let detail_widened = cal.detail == "full" && h.detail != "full";
                         let differs = (
                             &h.name,
                             &h.color,
@@ -761,7 +771,11 @@ impl Calendar {
                             false,
                         );
                         if differs {
-                            CalendarRepo::new(tx).refresh_calendar(&cal, h.tz != cal.tz, now)?;
+                            CalendarRepo::new(tx).refresh_calendar(
+                                &cal,
+                                h.tz != cal.tz || detail_widened,
+                                now,
+                            )?;
                         }
                         differs
                     }
@@ -850,32 +864,40 @@ impl Calendar {
     }
 
     /// Recomputes which occurrences of `owner`'s calendars are one meeting ([`merge`]).
+    /// Own managed (`Mine`) and subscribed (`Subscribed`) calendars share the viewer's agenda
+    /// deduplication bucket so the same meeting shown across them appears once (always preferring
+    /// `Mine` as primary to preserve personal RSVP, busy status, and conflicts), while other
+    /// people's calendars stay partitioned by their own `party_id`.
     pub(crate) fn rematch(&self, ws: &str, owner: &str) -> ApiResult<()> {
         let now = self.now();
         self.0.m.store.write(|tx| {
+            let me = Parties::new(tx).active_user(ws, owner)?;
+            let viewer_bucket = me.clone().unwrap_or_else(|| "viewer:agenda".into());
             let cals = CalendarRepo::new(tx).of_user(ws, owner)?;
-            let party: HashMap<String, String> = cals
-                .iter()
-                .map(|c| {
-                    (
-                        c.id.clone(),
+            let mut items = Vec::new();
+            for c in cals.iter().filter(|c| !c.gone) {
+                let scope = CalendarScope::classify(c.party_id.as_deref(), me.as_deref(), &c.role);
+                let (party_bucket, is_mine) = match scope {
+                    CalendarScope::Mine => (viewer_bucket.clone(), true),
+                    CalendarScope::Subscribed => (viewer_bucket.clone(), false),
+                    CalendarScope::Person => (
                         c.party_id
                             .clone()
                             .unwrap_or_else(|| format!("cal:{}", c.id)),
-                    )
-                })
-                .collect();
-            let mut items = Vec::new();
-            for c in cals.iter().filter(|c| !c.gone) {
+                        false,
+                    ),
+                    CalendarScope::Unassigned => (format!("cal:{}", c.id), false),
+                };
                 for e in CalendarRepo::new(tx).events_of(&c.id)? {
                     items.push(merge::Item {
-                        party: party[&c.id].clone(),
+                        party: party_bucket.clone(),
                         calendar: c.id.clone(),
                         ical_uid: e.ical_uid.clone(),
                         original_start: e.original_start.clone(),
                         organizer: e.organizer_party.clone().or(e.organizer_email.clone()),
                         start_ms: e.start_ms,
                         title: e.title.clone(),
+                        is_mine,
                         can_modify: e.can_modify,
                         has_link: e.meeting_url.is_some(),
                         busy_only: e.busy_only,

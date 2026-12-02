@@ -15,7 +15,7 @@ import { Button } from "@/components/ui/button"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { useT } from "@/i18n"
 import { ago } from "@/i18n/format"
-import { useStore } from "@/store"
+import { useStore, toast } from "@/store"
 import { useMinute, useTodos } from "@/todos/data"
 import { dueDay, isOverdue, type Todo } from "@/todos/model"
 import { Empty, go, Loading, Page, Segmented } from "@/ui"
@@ -68,6 +68,12 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
 
   const [hidden, setHidden] = useState(readHidden)
   const toggle = (id: string) => setHidden((h) => { const n = new Set(h); if (!n.delete(id)) n.add(id); try { localStorage.setItem(HIDDEN_KEY, JSON.stringify([...n])) } catch { /* private mode */ } return n })
+  const changeColor = (id: string, color: string | null) => {
+    void calendarApi.edit(id, { color }).then(
+      () => void loadSources(),
+      (e) => toast((e as Error).message || t("core:error.generic")),
+    )
+  }
   const colors: Colors = useMemo(() => { const m = new Map<string, string>(); let n = 0; for (const s of sources ?? []) for (const c of s.calendars) m.set(c.id, colorOf(c.color, n++)); return m }, [sources])
   const events: CalEvent[] = (ag.agenda?.events ?? []).filter((e) => !hidden.has(e.calendar.id))
   const todos: Todo[] = todosState.todos ?? []
@@ -90,10 +96,10 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
   )
   const back: [string, string] = [href(view, d), t("calendar:title")]
 
-  /* how fresh the copy is: the oldest of your calendars, and how many failed */
-  const own = (sources ?? []).flatMap((s) => s.calendars).filter((c) => c.enabled && !c.gone && c.mine)
-  const synced = own.map((c) => c.synced_at).filter((x): x is number => x != null)
-  const failed = own.filter((c) => c.sync_state === "error").length
+  /* how fresh the copy is: the oldest of your visible (managed + subscribed) calendars, and how many failed */
+  const visibleCals = (sources ?? []).flatMap((s) => s.calendars).filter((c) => c.enabled && !c.gone && (c.scope === "mine" || c.scope === "subscribed"))
+  const synced = visibleCals.map((c) => c.synced_at).filter((x): x is number => x != null)
+  const failed = visibleCals.filter((c) => c.sync_state === "error").length
   const sub = connected ? (
     <span className="flex flex-wrap gap-x-2" data-cal-fresh>
       <span>{synced.length ? t("calendar:fresh.asOf", { ago: ago(Math.min(...synced), { now }) }) : t("calendar:fresh.notYet")}</span>
@@ -147,8 +153,8 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
       </div>
     )
     else if (view === "week") body = (
-      <div className={event ? "grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]" : "grid gap-6 lg:grid-cols-[208px_minmax(0,1fr)]"} data-cal-view="week">
-        {!event && <aside className="flex min-w-0 flex-col gap-6" data-cal-rail><MiniMonth key={d} day={d} today={today} shown={days} nav={nav} /><SourcesRail sources={sources} colors={colors} hidden={hidden} onToggle={toggle} now={now} /></aside>}
+      <div className={event ? "grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]" : "grid gap-6 lg:grid-cols-[224px_minmax(0,1fr)]"} data-cal-view="week">
+        {!event && <aside className="flex min-w-0 flex-col gap-6" data-cal-rail><MiniMonth key={d} day={d} today={today} shown={days} nav={nav} /><SourcesRail sources={sources} colors={colors} hidden={hidden} onToggle={toggle} onColor={changeColor} now={now} /></aside>}
         {grid(days)}
         {panel}
       </div>

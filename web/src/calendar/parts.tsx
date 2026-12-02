@@ -4,16 +4,18 @@
  * colour), an invitation you have not answered dashed, a conflict with a red edge, a declined meeting faded, the
  * current time as a red line. */
 import { useState, type CSSProperties } from "react"
-import { ChevronLeftIcon, ChevronRightIcon, FlagIcon, SquareIcon } from "lucide-react"
+import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, FlagIcon, SquareIcon } from "lucide-react"
 import { cn } from "cn"
 import { Checkbox } from "@/components/ui/checkbox"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { useT } from "@/i18n"
 import { ago } from "@/i18n/format"
 import type { CalSource } from "@/api/calendar"
 import type { Todo } from "@/todos/model"
+import { CalendarColorPicker } from "./color-picker"
 import { daysLabel, dayLong, monthLabel, weekdayLabel, weekdayNarrow } from "./format"
 import {
-  awaitsReply, dayIn, declined, hmIn, hoursOf, layoutDay, marksOn, monthGrid, onDay, plusDays, zoned,
+  awaitsReply, dayIn, declined, groupCalendars, hmIn, hoursOf, layoutDay, marksOn, monthGrid, onDay, plusDays, zoned,
   type CalEvent, type DayMark, type Placed,
 } from "./model"
 
@@ -21,7 +23,8 @@ import {
 export type Nav = { day: (d: string) => string; event: (id: string) => string; selected?: string }
 /** the colour of each calendar by id */
 export type Colors = Map<string, string>
-const colorFor = (colors: Colors, e: Pick<CalEvent, "calendar">) => colors.get(e.calendar.id) ?? "var(--series-other)"
+const colorFor = (colors: Colors, e: Pick<CalEvent, "calendar">) =>
+  colors.get(e.calendar.id) ?? (e.calendar.color && /^#[0-9a-f]{3,8}$/i.test(e.calendar.color) ? e.calendar.color : "var(--series-other)")
 
 /** an event's title; a calendar that keeps busy times only has none */
 export function useTitle() {
@@ -47,20 +50,20 @@ export const ALL_DAY_SHOWN = 3
 function Block({ p, from, color, nav, tz, narrow }: { p: Placed; from: number; color: string; nav: Nav; tz: string; narrow: boolean }) {
   const t = useT(), title = useTitle()
   const e = p.e, h = ((p.bottom - p.top) / 60) * HOUR_PX
-  const invite = awaitsReply(e), clash = !!e.conflicts_with?.length, no = declined(e)
+  const invite = awaitsReply(e), clash = !!e.conflicts_with?.length, no = declined(e), subscribed = e.calendar.scope === "subscribed"
   const style: CSSProperties = {
     top: ((p.top - from * 60) / 60) * HOUR_PX + 1, height: Math.max(h - 2, 14),
     left: `calc(${(p.col / p.cols) * 100}% + 2px)`, width: `calc(${100 / p.cols}% - 4px)`,
-    ...(invite ? { borderColor: color } : { ...tint(color), borderLeftColor: color }),
+    ...(invite ? { borderColor: color } : { ...tint(color, subscribed ? 12 : 16), borderLeftColor: color }),
   }
   return (
     <a href={nav.event(e.id)} style={style}
       className={cn("absolute z-[1] flex min-w-0 overflow-hidden rounded-md px-1.5 text-left", h < 30 ? "flex-row items-center" : "flex-col py-0.5", "text-foreground outline-none transition-shadow duration-120 hover:shadow-[var(--lift-hover)] focus-visible:ring-2 focus-visible:ring-ring",
-        invite ? "border border-dashed bg-card/60" : "border-l-[3px]",
+        invite ? "border border-dashed bg-card/60" : subscribed ? "border-l-2" : "border-l-[3px]",
         clash && "shadow-[inset_-2px_0_0_var(--destructive)]", no && "opacity-55",
         nav.selected === e.id && "ring-2 ring-primary")}
       title={`${title(e)} · ${hmIn(e.start_ms, tz)}–${hmIn(e.end_ms, tz)}${invite ? " · " + t("calendar:grid.invite") : ""}${clash ? " · " + t("calendar:grid.conflict") : ""}`}
-      data-cal-event={e.id} data-cal-invite={invite || undefined} data-cal-conflict={clash || undefined} data-cal-declined={no || undefined}>
+      data-cal-event={e.id} data-cal-scope={e.calendar.scope ?? "mine"} data-cal-invite={invite || undefined} data-cal-conflict={clash || undefined} data-cal-declined={no || undefined}>
       <span className={cn("truncate type-label font-medium", h < 30 && "leading-none", no && "line-through")}>{title(e)}</span>
       {h >= 34 && !narrow && <span className="truncate type-label text-muted-foreground tabular-nums">{p.cutStart ? "…" : hmIn(e.start_ms, tz)}–{p.cutEnd ? "…" : hmIn(e.end_ms, tz)}{invite ? " · " + t("calendar:grid.invite") : ""}</span>}
     </a>
@@ -242,46 +245,103 @@ function fresh(c: CalSource["calendars"][number], t: ReturnType<typeof useT>, no
   if (!c.synced_at) return { text: t("calendar:rail.notYet"), bad: false }
   return { text: ago(c.synced_at, { now }), bad: false }
 }
-/** The sources by person: your calendars (each can be hidden from the page; the 接入 page turns one off), then each
- *  contact's, which give free/busy for finding time and are not drawn, then the ones nobody was named for yet (not
- *  drawn either until 接入 says whose they are). Every calendar says how fresh it is. */
-export function SourcesRail({ sources, colors, hidden, onToggle, now }: { sources: CalSource[]; colors: Colors; hidden: Set<string>; onToggle: (id: string) => void; now: number }) {
+/** The calendar rail grouped into Managed (mine), Subscribed (default shown, toggleable & colorable),
+ *  each contact's free/busy calendars (used for finding common time), and any unassigned free/busy-only calendars. */
+export function SourcesRail({
+  sources,
+  colors,
+  hidden,
+  onToggle,
+  onColor,
+  now,
+}: {
+  sources: CalSource[]
+  colors: Colors
+  hidden: Set<string>
+  onToggle: (id: string) => void
+  onColor?: (id: string, color: string | null) => void
+  now: number
+}) {
   const t = useT()
+  const [managedOpen, setManagedOpen] = useState(true)
+  const [subscribedOpen, setSubscribedOpen] = useState(true)
   const all = sources.flatMap((s) => s.calendars.filter((c) => !c.gone).map((c) => ({ c, s })))
-  const mine = all.filter((x) => x.c.mine), nobody = all.filter((x) => !x.c.mine && !x.c.party_id)
-  const others = new Map<string, typeof all>()
-  for (const x of all) if (!x.c.mine && x.c.party_id) others.set(x.c.party_name ?? x.c.party_id, [...(others.get(x.c.party_name ?? x.c.party_id) ?? []), x])
+  const { managed, subscribed, others, unassigned } = groupCalendars(all)
+
   const line = ({ c, s }: (typeof all)[number], toggle: boolean) => {
     const f = fresh(c, t, now), color = colors.get(c.id) ?? "var(--series-other)"
     return (
-      <li key={c.id} className="flex min-h-8 items-center gap-2 px-1" data-cal-source={c.id}>
-        {toggle ? <span className="flex shrink-0" style={{ "--aui-primary": color } as CSSProperties}><Checkbox checked={!hidden.has(c.id) && c.enabled} disabled={!c.enabled} onCheckedChange={() => onToggle(c.id)} aria-label={t("calendar:rail.show", { name: c.name })} data-cal-source-toggle={c.id} /></span>
-          : <span className="size-2.5 shrink-0 rounded-full" style={{ backgroundColor: color }} aria-hidden />}
+      <li key={c.id} className="group flex min-h-8 items-center gap-1.5 rounded-md px-1 hover:bg-accent/50" data-cal-source={c.id} data-cal-source-scope={c.scope}>
+        {toggle ? (
+          <span className="flex shrink-0" style={{ "--aui-primary": color } as CSSProperties}>
+            <Checkbox
+              checked={!hidden.has(c.id) && c.enabled}
+              disabled={!c.enabled}
+              onCheckedChange={() => onToggle(c.id)}
+              aria-label={t("calendar:rail.show", { name: c.name })}
+              data-cal-source-toggle={c.id}
+            />
+          </span>
+        ) : (
+          <span className="size-2.5 shrink-0 rounded-full" style={{ backgroundColor: color }} aria-hidden />
+        )}
         <a href={"#/integrations/" + s.adapter} className="min-w-0 flex-1 truncate type-footnote text-foreground/85 hover:text-foreground" title={c.name}>{c.name}</a>
+        {toggle && onColor && (
+          <CalendarColorPicker
+            id={c.id}
+            name={c.name}
+            color={color}
+            colorSet={c.color_set}
+            onPick={(hex) => onColor(c.id, hex)}
+            triggerClassName="opacity-70 transition-opacity [@media(hover:hover)]:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 data-[popup-open]:opacity-100"
+          />
+        )}
         <span className={cn("shrink-0 type-label", f.bad ? "text-destructive" : "text-tertiary")} title={c.sync_error ?? undefined} data-cal-source-state={c.sync_state}>{f.text}</span>
       </li>
     )
   }
+
   return (
     <div className="flex flex-col gap-4" data-cal-sources>
-      <section>
-        <div className="mb-1 px-1 type-label text-tertiary">{t("calendar:rail.mine")}</div>
-        {mine.length ? <ul>{mine.map((x) => line(x, true))}</ul> : <p className="px-1 type-footnote text-muted-foreground">{t("calendar:rail.noneMine")}</p>}
-      </section>
+      <Collapsible open={managedOpen} onOpenChange={setManagedOpen} data-cal-sources-managed>
+        <CollapsibleTrigger className="mb-1 flex w-full items-center gap-1 px-1 text-left type-label text-tertiary hover:text-foreground">
+          <ChevronDownIcon className={cn("size-3.5 shrink-0 transition-transform", !managedOpen && "-rotate-90")} aria-hidden />
+          <span className="flex-1">{t("calendar:rail.managed")}</span>
+        </CollapsibleTrigger>
+        <CollapsibleContent>
+          {managed.length ? <ul>{managed.map((x) => line(x, true))}</ul> : <p className="px-1 type-footnote text-muted-foreground">{t("calendar:rail.noneMine")}</p>}
+        </CollapsibleContent>
+      </Collapsible>
+
+      {subscribed.length > 0 && (
+        <Collapsible open={subscribedOpen} onOpenChange={setSubscribedOpen} data-cal-sources-subscribed>
+          <CollapsibleTrigger className="mb-1 flex w-full items-center gap-1 px-1 text-left type-label text-tertiary hover:text-foreground">
+            <ChevronDownIcon className={cn("size-3.5 shrink-0 transition-transform", !subscribedOpen && "-rotate-90")} aria-hidden />
+            <span className="flex-1">{t("calendar:rail.subscribed")}</span>
+            <span className="tabular-nums text-tertiary/80">{subscribed.length}</span>
+          </CollapsibleTrigger>
+          <CollapsibleContent>
+            <ul className="max-h-[420px] overflow-y-auto pr-0.5">{subscribed.map((x) => line(x, true))}</ul>
+          </CollapsibleContent>
+        </Collapsible>
+      )}
+
       {[...others].map(([name, xs]) => (
-        <section key={name}>
+        <section key={name} data-cal-sources-others>
           <div className="mb-0.5 px-1 type-label text-tertiary">{t("calendar:rail.others", { name })}</div>
           <p className="mb-1 px-1 type-label text-muted-foreground">{t("calendar:rail.othersNote")}</p>
           <ul>{xs.map((x) => line(x, false))}</ul>
         </section>
       ))}
-      {nobody.length > 0 && (
-        <section data-cal-sources-nobody>
-          <div className="mb-0.5 px-1 type-label text-tertiary">{t("calendar:rail.nobody")}</div>
-          <p className="mb-1 px-1 type-label text-muted-foreground">{t("calendar:rail.nobodyNote")}</p>
-          <ul>{nobody.map((x) => line(x, false))}</ul>
+
+      {unassigned.length > 0 && (
+        <section data-cal-sources-unassigned>
+          <div className="mb-0.5 px-1 type-label text-tertiary">{t("calendar:rail.unassigned")}</div>
+          <p className="mb-1 px-1 type-label text-muted-foreground">{t("calendar:rail.unassignedNote")}</p>
+          <ul>{unassigned.map((x) => line(x, false))}</ul>
         </section>
       )}
+
       <a href="#/integrations" className="inline-flex items-center gap-1 px-1 type-footnote text-muted-foreground hover:text-foreground" data-cal-manage>{t("calendar:rail.manage")}</a>
     </div>
   )

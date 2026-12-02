@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use steve_modules::{ApiError, ApiResult};
 
-use crate::{Settings, ics};
+use crate::{CalendarScope, Settings, ics};
 use steve_store::calendar::{CalRow, CalendarRepo, EventRow};
 use steve_store::{
     Read,
@@ -153,13 +153,33 @@ impl Mine {
             all: CalendarRepo::new(c).of_user(ws, user)?,
         })
     }
-    /// Enabled calendars of `party` (none: the owner's own).
+    /// Scope of `c` for this viewer.
+    pub fn scope(&self, c: &CalRow) -> CalendarScope {
+        CalendarScope::classify(c.party_id.as_deref(), self.me.as_deref(), &c.role)
+    }
+    /// Enabled calendars bound to `party` (`None`: the viewer's own managed calendars).
+    /// Used for busy/free and `find_time`.
     pub fn of(&self, party: Option<&str>) -> Vec<String> {
         let want = party.or(self.me.as_deref());
         self.all
             .iter()
             .filter(|c| c.enabled && !c.gone && want.is_some() && c.party_id.as_deref() == want)
             .map(|c| c.id.clone())
+            .collect()
+    }
+    /// Enabled calendars displayed in the viewer's agenda and search: own managed + subscribed.
+    pub fn visible(&self) -> Vec<String> {
+        self.all
+            .iter()
+            .filter(|c| c.enabled && !c.gone && self.scope(c).visible_in_agenda())
+            .map(|c| c.id.clone())
+            .collect()
+    }
+    fn mine_ids(&self) -> HashSet<&str> {
+        self.all
+            .iter()
+            .filter(|c| c.enabled && !c.gone && self.scope(c) == CalendarScope::Mine)
+            .map(|c| c.id.as_str())
             .collect()
     }
     fn name(&self, id: &str) -> String {
@@ -174,11 +194,28 @@ impl Mine {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct EventCalendarRef<'a> {
+    id: &'a str,
+    name: String,
+    color: Option<&'a str>,
+    scope: CalendarScope,
+}
+
 /// An event as the API and the tools show it.
 pub fn view(e: &EventRow, mine: &Mine, tz: Tz) -> Value {
+    let cal = mine.cal(&e.calendar_id);
+    let cal_ref = EventCalendarRef {
+        id: &e.calendar_id,
+        name: mine.name(&e.calendar_id),
+        color: cal.and_then(|c| c.color.as_deref()),
+        scope: cal
+            .map(|c| mine.scope(c))
+            .unwrap_or(CalendarScope::Subscribed),
+    };
     let mut v = json!({
         "id": e.id, "meeting_id": e.meeting_id,
-        "calendar": {"id": e.calendar_id, "name": mine.name(&e.calendar_id)},
+        "calendar": cal_ref,
         "title": e.title, "all_day": e.all_day,
         "start_ms": e.start_ms, "end_ms": e.end_ms,
         "status": e.status, "busy_only": e.busy_only, "version": e.version,
@@ -213,15 +250,21 @@ pub fn view(e: &EventRow, mine: &Mine, tz: Tz) -> Value {
     v
 }
 
-fn busy_for_me(e: &EventRow) -> bool {
+fn is_busy_event(e: &EventRow) -> bool {
     !e.all_day && e.status != "cancelled" && e.my_rsvp.as_deref() != Some("declined")
 }
 
-/// The owner's agenda over `r`: one row per meeting (the shown occurrence, `also_in` the other
-/// calendars), cancelled ones left out, and which timed events overlap (`conflicts_with`).
+fn busy_for_me(e: &EventRow, mine_ids: &HashSet<&str>) -> bool {
+    mine_ids.contains(e.calendar_id.as_str()) && is_busy_event(e)
+}
+
+/// The owner's agenda over `r`: one row per meeting across own managed and subscribed calendars
+/// (the shown occurrence, `also_in` the other calendars), cancelled ones left out, and overlapping
+/// personal timed events marked in `conflicts_with`.
 pub fn agenda(c: &mut impl Read, ws: &str, user: &str, r: &Range, tz: Tz) -> ApiResult<Value> {
     let mine = Mine::load(c, ws, user)?;
-    let cals = mine.of(None);
+    let cals = mine.visible();
+    let mine_ids = mine.mine_ids();
     let (fd, td) = r.dates(tz);
     let events = CalendarRepo::new(c).in_range(&cals, r.from_ms, r.to_ms, &fd, &td)?;
     let primaries: HashMap<_, _> = CalendarRepo::new(c)
@@ -231,14 +274,29 @@ pub fn agenda(c: &mut impl Read, ws: &str, user: &str, r: &Range, tz: Tz) -> Api
     let present: HashSet<&str> = events.iter().map(|e| e.id.as_str()).collect();
     let mut also: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut shown: Vec<&EventRow> = Vec::new();
+    let mut fallback_primary: HashMap<&str, String> = HashMap::new();
     for e in events.iter().filter(|e| e.status != "cancelled") {
-        let primary = e.meeting_id.as_ref().and_then(|m| primaries.get(m));
-        match primary {
-            Some(p) if p != &e.id && present.contains(p.as_str()) => also
-                .entry(p.clone())
-                .or_default()
-                .push(mine.name(&e.calendar_id)),
-            _ => shown.push(e),
+        let Some(m) = e.meeting_id.as_deref() else {
+            shown.push(e);
+            continue;
+        };
+        match primaries.get(m) {
+            Some(p) if p != &e.id && present.contains(p.as_str()) => {
+                also.entry(p.clone())
+                    .or_default()
+                    .push(mine.name(&e.calendar_id));
+            }
+            Some(p) if p == &e.id => shown.push(e),
+            _ => {
+                if let Some(p) = fallback_primary.get(m) {
+                    also.entry(p.clone())
+                        .or_default()
+                        .push(mine.name(&e.calendar_id));
+                } else {
+                    fallback_primary.insert(m, e.id.clone());
+                    shown.push(e);
+                }
+            }
         }
     }
     let mut out = Vec::new();
@@ -251,11 +309,14 @@ pub fn agenda(c: &mut impl Read, ws: &str, user: &str, r: &Range, tz: Tz) -> Api
         if n > 0 {
             v["attendees"] = json!(n);
         }
-        if busy_for_me(e) {
+        if busy_for_me(e, &mine_ids) {
             let clash: Vec<&str> = shown
                 .iter()
                 .filter(|o| {
-                    o.id != e.id && busy_for_me(o) && o.start_ms < e.end_ms && o.end_ms > e.start_ms
+                    o.id != e.id
+                        && busy_for_me(o, &mine_ids)
+                        && o.start_ms < e.end_ms
+                        && o.end_ms > e.start_ms
                 })
                 .map(|o| o.id.as_str())
                 .collect();
@@ -268,17 +329,31 @@ pub fn agenda(c: &mut impl Read, ws: &str, user: &str, r: &Range, tz: Tz) -> Api
     Ok(json!({"range": r, "events": out, "calendars": status(&mine, &cals, tz)}))
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct AgendaCalendarStatus<'a> {
+    id: &'a str,
+    name: &'a str,
+    scope: CalendarScope,
+    color: Option<&'a str>,
+    state: &'a str,
+    as_of: Option<String>,
+    error: Option<&'a str>,
+}
+
 /// Which calendars the answer came from and how fresh each is.
-fn status(mine: &Mine, ids: &[String], tz: Tz) -> Value {
-    json!(
-        ids.iter()
-            .filter_map(|id| mine.cal(id))
-            .map(
-                |c| json!({"id": c.id, "name": c.name, "state": c.sync_state,
-            "as_of": c.synced_at.map(|t| local(t, tz)), "error": c.sync_error})
-            )
-            .collect::<Vec<_>>()
-    )
+fn status<'a>(mine: &'a Mine, ids: &[String], tz: Tz) -> Vec<AgendaCalendarStatus<'a>> {
+    ids.iter()
+        .filter_map(|id| mine.cal(id))
+        .map(|c| AgendaCalendarStatus {
+            id: &c.id,
+            name: &c.name,
+            scope: mine.scope(c),
+            color: c.color.as_deref(),
+            state: &c.sync_state,
+            as_of: c.synced_at.map(|t| local(t, tz)),
+            error: c.sync_error.as_deref(),
+        })
+        .collect()
 }
 
 pub fn search(
@@ -295,7 +370,7 @@ pub fn search(
         return Err(ApiError::invalid("query"));
     }
     let mine = Mine::load(c, ws, user)?;
-    let cals = mine.of(None);
+    let cals = mine.visible();
     let found = CalendarRepo::new(c).search(&cals, q, r.from_ms, r.to_ms, limit)?;
     Ok(
         json!({"range": r, "query": q, "events": found.iter().map(|e| view(e, &mine, tz)).collect::<Vec<_>>()}),
@@ -359,7 +434,7 @@ pub fn busy(
     let mut xs: Vec<(i64, i64)> = CalendarRepo::new(c)
         .in_range(&cals, from, to, "9999", "0000")?
         .iter()
-        .filter(|e| busy_for_me(e))
+        .filter(|e| is_busy_event(e))
         .map(|e| (e.start_ms.max(from), e.end_ms.min(to)))
         .filter(|(s, e)| e > s)
         .collect();

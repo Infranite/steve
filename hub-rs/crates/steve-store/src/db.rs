@@ -328,6 +328,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/156.sql"),
     // 157: enforce mode/path invariant on project_node_bindings via CHECK constraint.
     include_str!("../migrations/157.sql"),
+    // 158: track user-chosen calendar colors (`color_set`) and upgrade subscribed calendars to full detail.
+    include_str!("../migrations/158.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

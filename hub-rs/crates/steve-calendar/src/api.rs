@@ -6,9 +6,9 @@
 //! - `POST /calendar/sources/{conn}/sync`: sync now (right after another sync, the cache answers).
 //! - `PUT /calendar/sources/{conn}/ics {name, text}`: the `.ics` file of an ICS connection without
 //!   a subscription address; synced at once.
-//! - `PATCH /calendar/calendars/{id} {enabled?, party_id?, detail?, color?}`: whose calendar it is
-//!   (`null`: the caller's own), how much is kept (`full` | `busy`; another person's defaults to
-//!   `busy`), on or off.
+//! - `PATCH /calendar/calendars/{id} {enabled?, ownership?, detail?, color?}`: ownership (`mine`,
+//!   `subscribed`, or another contact `person`), how much is kept (`full` | `busy`), custom color
+//!   (hex string or `null` to restore source color), on or off.
 //! - `GET /calendar/events?from&to`, `GET /calendar/events/{id}`, `GET /calendar/search?q&from&to`,
 //!   `GET /calendar/freebusy?party&from&to`, `POST /calendar/find-time {people, duration_min, from?,
 //!   to?}`: [`crate::query`].
@@ -16,7 +16,7 @@
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use steve_modules::{ApiError, ApiResult, Body, Caller, Modules};
 
@@ -24,7 +24,7 @@ use crate::profile::Features;
 use crate::query::{self, Range};
 use crate::sources::IcsSource;
 use crate::sync::api;
-use crate::{Calendar, ics};
+use crate::{Calendar, CalendarDetail, CalendarScope, ics, normalize_hex_color};
 use steve_store::calendar::{CalRow, CalendarRepo, CalendarSettings};
 use steve_store::{Read, connections::Connections, parties::Parties};
 
@@ -47,16 +47,30 @@ pub fn routes(cal: Calendar) -> Router<Modules> {
         .with_state(cal)
 }
 
-/// A calendar with the name of its person.
-fn cal_view(c: &mut impl Read, me: Option<&str>, x: &CalRow) -> ApiResult<Value> {
-    let mut v = serde_json::to_value(x)?;
-    let name: Option<String> = match &x.party_id {
+/// Strongly typed calendar view emitted by `/calendar/sources`, `/calendar/calendars`,
+/// and `PATCH /calendar/calendars/{id}`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CalendarView {
+    #[serde(flatten)]
+    pub row: CalRow,
+    pub party_name: Option<String>,
+    pub mine: bool,
+    pub scope: CalendarScope,
+}
+
+/// A calendar with its resolved scope and contact name.
+fn cal_view(c: &mut impl Read, me: Option<&str>, x: &CalRow) -> ApiResult<CalendarView> {
+    let party_name: Option<String> = match &x.party_id {
         Some(p) => Parties::new(c).name(p)?,
         None => None,
     };
-    v["party_name"] = json!(name);
-    v["mine"] = json!(x.party_id.is_some() && x.party_id.as_deref() == me);
-    Ok(v)
+    let scope = CalendarScope::classify(x.party_id.as_deref(), me, &x.role);
+    Ok(CalendarView {
+        row: x.clone(),
+        party_name,
+        mine: scope == CalendarScope::Mine,
+        scope,
+    })
 }
 
 impl Calendar {
@@ -189,7 +203,7 @@ async fn upload(
     Ok(Json(v))
 }
 
-async fn calendars(State(cal): State<Calendar>, who: Caller) -> ApiResult<Json<Value>> {
+async fn calendars(State(cal): State<Calendar>, who: Caller) -> ApiResult<Json<Vec<CalendarView>>> {
     cal.modules()
         .blocking(move |m| {
             m.store.read(|c| {
@@ -199,10 +213,41 @@ async fn calendars(State(cal): State<Calendar>, who: Caller) -> ApiResult<Json<V
                     .iter()
                     .map(|x| cal_view(c, me.as_deref(), x))
                     .collect::<ApiResult<Vec<_>>>()?;
-                Ok(Json(json!(xs)))
+                Ok(Json(xs))
             })
         })
         .await
+}
+
+/// Target ownership of a calendar for `PATCH /calendar/calendars/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OwnershipPatch {
+    /// The caller's own managed calendar (`party_id = me`, default `detail = full`).
+    Mine,
+    /// A subscribed calendar belonging to no person (`party_id = None`, default `detail = full`).
+    Subscribed,
+    /// Another person's personal calendar (`party_id = Some(party_id)`, default `detail = busy`).
+    Person { party_id: String },
+}
+
+/// Tri-state color patch: omitted = unchanged, `null` = reset to source color, string = custom hex.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ColorPatch {
+    #[default]
+    Unchanged,
+    Reset,
+    Set(String),
+}
+
+fn deserialize_color_patch<'de, D>(deserializer: D) -> Result<ColorPatch, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match Option::<String>::deserialize(deserializer)? {
+        None => ColorPatch::Reset,
+        Some(raw) => ColorPatch::Set(raw),
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -210,19 +255,18 @@ async fn calendars(State(cal): State<Calendar>, who: Caller) -> ApiResult<Json<V
 pub struct Edit {
     #[serde(default)]
     pub enabled: Option<bool>,
-    /// A contact id; `null`: the caller's own.
     #[serde(default)]
-    pub party_id: Option<Value>,
+    pub ownership: Option<OwnershipPatch>,
     #[serde(default)]
-    pub detail: Option<String>,
-    #[serde(default)]
-    pub color: Option<Value>,
+    pub detail: Option<CalendarDetail>,
+    #[serde(default, deserialize_with = "deserialize_color_patch")]
+    pub color: ColorPatch,
 }
 
 impl Calendar {
     /// The owner changes a calendar's settings. Another person's calendar keeps only times unless
     /// `detail: "full"` is asked for; turning details off drops them from the cache at once.
-    pub async fn edit(&self, who: &Caller, id: &str, e: Edit) -> ApiResult<Value> {
+    pub async fn edit(&self, who: &Caller, id: &str, e: Edit) -> ApiResult<CalendarView> {
         let now = self.now();
         let (who2, id2) = (who.clone(), id.to_string());
         let (cal, resync) = self
@@ -234,27 +278,36 @@ impl Calendar {
                         .filter(|c| c.workspace_id == who2.ws && c.owner_user == who2.me)
                         .ok_or_else(|| ApiError::not_found("日历"))?;
                     let me = Parties::new(tx).active_user(&who2.ws, &who2.me)?;
-                    let (party, party_set) = match &e.party_id {
+                    let cur_scope =
+                        CalendarScope::classify(cur.party_id.as_deref(), me.as_deref(), &cur.role);
+                    let (party, party_set) = match &e.ownership {
                         None => (cur.party_id.clone(), cur.party_set),
-                        Some(Value::Null) => (me.clone(), true),
-                        Some(Value::String(p)) => {
-                            if !Parties::new(tx).is_active(&who2.ws, p)? {
+                        Some(OwnershipPatch::Mine) => (me.clone(), true),
+                        Some(OwnershipPatch::Subscribed) => {
+                            if cur.role == "free_busy" {
+                                return Err(ApiError::typed(
+                                    steve_types::CalendarReason::free_busy_only(
+                                        "The source shows only free/busy for this calendar; it cannot be shown as a subscribed calendar",
+                                    ),
+                                ));
+                            }
+                            (None, true)
+                        }
+                        Some(OwnershipPatch::Person { party_id }) => {
+                            if !Parties::new(tx).is_active(&who2.ws, party_id)? {
                                 return Err(ApiError::invalid("party_id"));
                             }
-                            (Some(p.clone()), true)
+                            (Some(party_id.clone()), true)
                         }
-                        Some(_) => return Err(ApiError::invalid("party_id")),
                     };
-                    let mine = party.is_some() && party == me;
-                    let detail = match e.detail.as_deref() {
-                        Some(d @ ("full" | "busy")) => d.to_string(),
-                        Some(_) => return Err(ApiError::invalid("detail")),
-                        None if e.party_id.is_some() && party != cur.party_id => {
-                            if mine {
-                                "full".into()
-                            } else {
-                                "busy".into()
-                            }
+                    let new_scope =
+                        CalendarScope::classify(party.as_deref(), me.as_deref(), &cur.role);
+                    let detail = match e.detail {
+                        Some(d) => d.as_str().to_string(),
+                        None if e.ownership.is_some()
+                            && (party != cur.party_id || new_scope != cur_scope) =>
+                        {
+                            new_scope.default_detail(&cur.role).as_str().to_string()
                         }
                         None => cur.detail.clone(),
                     };
@@ -263,11 +316,14 @@ impl Calendar {
                             "The source shows only free/busy for this calendar; its details cannot be kept",
                         )));
                     }
-                    let color = match &e.color {
-                        None => cur.color.clone(),
-                        Some(Value::Null) => None,
-                        Some(Value::String(c)) if c.len() <= 32 => Some(c.clone()),
-                        Some(_) => return Err(ApiError::invalid("color")),
+                    let (color, color_set, color_reset) = match &e.color {
+                        ColorPatch::Unchanged => (cur.color.clone(), cur.color_set, false),
+                        ColorPatch::Reset => (None, false, cur.color_set || cur.color.is_some()),
+                        ColorPatch::Set(raw) => {
+                            let hex = normalize_hex_color(raw)
+                                .ok_or_else(|| ApiError::invalid("color"))?;
+                            (Some(hex), true, false)
+                        }
                     };
                     let enabled = e.enabled.unwrap_or(cur.enabled);
                     CalendarRepo::new(tx).set_settings(
@@ -278,6 +334,7 @@ impl Calendar {
                             party_set,
                             detail: &detail,
                             color: color.as_deref(),
+                            color_set,
                         },
                         now,
                     )?;
@@ -288,8 +345,9 @@ impl Calendar {
                         id: cur.id.clone().into(),
                         ws: who2.ws.clone().into(),
                     });
-                    let resync =
-                        (detail == "full" && cur.detail != "full") || (enabled && !cur.enabled);
+                    let resync = (detail == "full" && cur.detail != "full")
+                        || (enabled && !cur.enabled)
+                        || color_reset;
                     Ok((
                         CalendarRepo::new(tx)
                             .calendar(&cur.id)?
@@ -321,7 +379,7 @@ async fn edit(
     who: Caller,
     Path(id): Path<String>,
     Body(e): Body<Edit>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<CalendarView>> {
     Ok(Json(cal.edit(&who, &id, e).await?))
 }
 
