@@ -1,10 +1,11 @@
-import { lazy, Suspense } from "react"
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react"
 import { ChartNoAxesColumnIcon, ExternalLinkIcon, ImageIcon, SquarePenIcon } from "lucide-react"
 import { cardLink } from "@/channels/card-link"
 import { isAttachmentPlaceholder, isRenderedMedia } from "@/channels/attachment-placeholder"
-import { MessageResource } from "@/channels/message-resource"
+import { downloadChannelResource, MessageResource, readChannelImageUrl } from "@/channels/message-resource"
 import { providerAppName } from "@/channels/open-in-app"
 import { formatRichText, isRichText } from "@/channels/rich-text"
+import { ImageViewer, type ImageViewerItem } from "@/components/image-viewer"
 import type { ChanMessage, ChanReaction } from "@/api/channels"
 import { useT } from "@/i18n"
 
@@ -116,15 +117,52 @@ export function ChannelMessageBody({ message: m, provider }: {
   provider?: string | null
 }) {
   const t = useT()
+  const [viewerIndex, setViewerIndex] = useState<number | null>(null)
+  const [previewMap, setPreviewMap] = useState<Record<number, string>>({})
+  useEffect(() => { setViewerIndex(null); setPreviewMap({}) }, [m.id])
+  const setPreviewFor = useCallback((attIndex: number, url: string | undefined) => {
+    setPreviewMap((prev) => {
+      if (url === prev[attIndex]) return prev
+      const next = { ...prev }
+      if (url) next[attIndex] = url
+      else delete next[attIndex]
+      return next
+    })
+  }, [])
+  const attachments = useMemo(
+    () => (Array.isArray(m.attachments) ? m.attachments.filter((a) => a && typeof a === "object") : []),
+    [m.attachments],
+  )
+  const imageEntries = useMemo(() => {
+    const out: { attIndex: number; key: string; url: string; name: string }[] = []
+    attachments.forEach((a, i) => {
+      if (!isRenderedMedia(a) || a.type !== "image") return
+      const expected = `/api/chan-messages/${encodeURIComponent(m.id)}/resources/${i}`
+      if (a.url !== expected) return
+      out.push({ attIndex: i, key: `${m.id}:${i}`, url: expected, name: a.name || t("channels:body.image") })
+    })
+    return out
+  }, [attachments, m.id, t])
+  const viewerItems = useMemo<ImageViewerItem[]>(
+    () =>
+      imageEntries.map((entry) => ({
+        key: entry.key,
+        name: entry.name,
+        src: previewMap[entry.attIndex],
+        load: (signal) => readChannelImageUrl(entry.url, signal),
+        onDownload: () => downloadChannelResource(entry.url, entry.name, new AbortController().signal),
+      })),
+    [imageEntries, previewMap],
+  )
   if (m.purged || m.text === null) return <p className="type-body text-muted-foreground" data-message-purged>{t("channels:body.purged")}</p>
   if (m.status === "recalled") return <p className="type-body text-muted-foreground">{t("channels:body.recalled")}</p>
   const app = providerAppName(m.open_provider ?? provider, m.open_url) || t("channels:word.feishu")
-  const attachments = Array.isArray(m.attachments) ? m.attachments.filter(a => a && typeof a === "object") : []
   const card = attachments.find((a): a is CardAttachment => a.type === "card")
   const media = attachments.filter(isRenderedMedia)
   /* suppress only known stand-in placeholders ("[image]", "[图片]", etc.) when their attachment is rendered */
   const text = m.text && !card && isAttachmentPlaceholder(m.text, media) ? null : m.text
   const rich = !card && !!text && isRichText(text)
+  const galleryIndexByAtt = new Map(imageEntries.map((entry, idx) => [entry.attIndex, idx]))
   return <div className="flex min-w-0 max-w-full flex-col gap-2" data-channel-body>
     {card ? <Card card={card} text={m.text} app={app} />
       : rich ? <div className="min-w-0 type-body" data-message-rich><Md text={formatRichText(text ?? "")} /></div>
@@ -136,8 +174,28 @@ export function ChannelMessageBody({ message: m, provider }: {
       const url = a.url === expected ? expected : undefined
       const name = a.name || t(a.type === "image" ? "channels:body.image" : a.kind === "audio" ? "channels:body.audio" : a.kind === "video" ? "channels:body.video" : "channels:body.file")
       const why = unavailableKey(a.unavailable)
-      return <MessageResource key={`${m.id}:${i}`} url={url} name={name} image={a.type === "image"} unavailable={why ? t(why, { app }) : undefined} />
+      const galleryPos = galleryIndexByAtt.get(i)
+      return (
+        <MessageResource
+          key={`${m.id}:${i}`}
+          url={url}
+          name={name}
+          image={a.type === "image"}
+          unavailable={why ? t(why, { app }) : undefined}
+          onPreview={galleryPos !== undefined ? () => setViewerIndex(galleryPos) : undefined}
+          onPreviewReady={galleryPos !== undefined ? (u) => setPreviewFor(i, u) : undefined}
+        />
+      )
     })}
+    {viewerItems.length > 0 && (
+      <ImageViewer
+        open={viewerIndex !== null}
+        onOpenChange={(open) => { if (!open) setViewerIndex(null) }}
+        items={viewerItems}
+        index={viewerIndex ?? 0}
+        onIndexChange={setViewerIndex}
+      />
+    )}
     <ReactionPills reactions={m.reactions} />
   </div>
 }

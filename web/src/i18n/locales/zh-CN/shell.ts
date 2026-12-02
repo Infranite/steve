@@ -627,7 +627,6 @@ export default {
     uploading: "上传中…",
     remove: "移除 {{name}}",
     zoom: "放大查看 {{name}}",
-    download: "下载",
   },
   /* graph.tsx: the relation graph */
   graph: {

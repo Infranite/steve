@@ -8,6 +8,7 @@ import { Card, CardContent, CardHeader } from "@/components/affect/card-clean"
 import { Switch } from "@/components/affect/switch-clean"
 import { Button } from "@/components/ui/button"
 import { Empty } from "@/components/ui/empty"
+import { ImageViewer } from "@/components/image-viewer"
 import { Spinner } from "@/components/ui/spinner"
 import { currentHub, hubUrl } from "@/hub"
 import { useT } from "@/i18n"
@@ -75,8 +76,10 @@ function HtmlPreview({ d, url, shared, onChange }: { d: Delivery; url: string; s
 function Content({ d, shared, onChange }: { d: Delivery; shared: boolean; onChange: (d: Delivery) => void }) {
   const t = useT(), base = shared ? location.origin : currentHub()
   const content = deliveryContent(d, base), url = content && (shared ? content : scoped(content))
+  const download = webUrl(d.download_url, base)
+  const downloadUrl = download ? (shared ? download : scoped(download)) : undefined
   const form = d.preview?.type === "text" && deliveryForm(d) !== "html" ? "text" : deliveryForm(d)
-  const [text, setText] = useState<Delivery["preview"]>(null), [error, setError] = useState("")
+  const [text, setText] = useState<Delivery["preview"]>(null), [error, setError] = useState(""), [viewerOpen, setViewerOpen] = useState(false)
   const resolve = useCallback((ref: string) => url ? packageUrl(ref, url, d.entrypoint) : null, [url, d.entrypoint])
   useEffect(() => {
     const controller = new AbortController()
@@ -92,7 +95,28 @@ function Content({ d, shared, onChange }: { d: Delivery; shared: boolean; onChan
   if (!url) return <CannotPreview reason={t("pages:delivery.invalidUrl")} />
   if (error) return <div role="alert"><CannotPreview reason={error} /></div>
   if (form === "html") return <HtmlPreview d={d} url={url} shared={shared} onChange={onChange} />
-  if (form === "image") return <img src={url} alt={d.title || d.name} onError={() => setError(t("pages:delivery.contentError"))} className="mx-auto block max-h-[75dvh] max-w-full rounded-lg object-contain" referrerPolicy="no-referrer" data-delivery-image />
+  if (form === "image") {
+    const label = d.title || d.name
+    return <>
+      <img
+        src={url}
+        alt={label}
+        title={t("common:imageViewer.view", { name: label })}
+        onClick={() => setViewerOpen(true)}
+        onError={() => setError(t("pages:delivery.contentError"))}
+        className="mx-auto block max-h-[75dvh] max-w-full cursor-zoom-in rounded-lg object-contain"
+        referrerPolicy="no-referrer"
+        data-delivery-image
+      />
+      <ImageViewer
+        open={viewerOpen}
+        onOpenChange={setViewerOpen}
+        items={[{ key: d.id, name: label, src: url, meta: size(d.size), downloadUrl }]}
+        index={0}
+        onIndexChange={() => {}}
+      />
+    </>
+  }
   if (form === "pdf") return <iframe title={d.name} src={url} referrerPolicy="no-referrer" className="block h-[75dvh] min-h-72 w-full rounded-xl ring-1 ring-border" data-delivery-pdf />
   /* the Hub answers byte ranges, so players seek and Safari plays */
   if (form === "video") return <video src={url} controls playsInline preload="metadata" onError={() => setError(t("pages:delivery.contentError"))} className="mx-auto block max-h-[75dvh] w-full rounded-xl bg-black" data-delivery-video />

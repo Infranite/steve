@@ -649,7 +649,6 @@ export default {
     uploading: "Uploading…",
     remove: "Remove {{name}}",
     zoom: "Enlarge {{name}}",
-    download: "Download",
   },
   graph: {
     modeLabel: "Relation view",

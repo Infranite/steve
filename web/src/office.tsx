@@ -1,4 +1,5 @@
 import { unzip, resolve, type Zip } from "@/unzip"
+import { ImageViewer } from "@/components/image-viewer"
 import { Segmented } from "@/ui"
 import { cn } from "cn"
 import { useEffect, useState, type ReactNode } from "react"
@@ -201,17 +202,17 @@ export async function readOffice(buf: ArrayBuffer, name: string, px: Pics): Prom
 }
 
 /* ── rendering ── */
-function Runs({ runs }: { runs: Run[] }) {
+function Runs({ runs, onOpenImage }: { runs: Run[]; onOpenImage?: (src: string) => void }) {
   return <>{runs.map((r, n) => "br" in r ? <br key={n} />
-    : "img" in r ? <img key={n} src={r.img} alt="" className="my-2 inline-block max-h-[50vh] max-w-full rounded" />
+    : "img" in r ? <img key={n} src={r.img} alt="" onClick={onOpenImage ? () => onOpenImage(r.img) : undefined} className={cn("my-2 inline-block max-h-[50vh] max-w-full rounded", onOpenImage && "cursor-zoom-in")} />
     : (() => { const t = <span key={n} className={cn(r.b && "font-semibold", r.i && "italic", r.u && "underline", r.s && "line-through", "whitespace-pre-wrap")}>{r.t}</span>
       return r.href ? <a key={n} href={r.href} target="_blank" rel="noopener noreferrer" className="text-blue underline">{t}</a> : t })())}</>
 }
 const H: Record<string, string> = { title: "text-[26px] font-semibold leading-tight mt-2 mb-3", h1: "text-[22px] font-semibold mt-5 mb-2", h2: "text-[19px] font-semibold mt-4 mb-1.5", h3: "text-[17px] font-semibold mt-3 mb-1", h4: "font-semibold mt-3 mb-1", h5: "font-semibold mt-2", h6: "font-semibold mt-2" }
-function Blocks({ blocks }: { blocks: Block[] }) {
+function Blocks({ blocks, onOpenImage }: { blocks: Block[]; onOpenImage?: (src: string) => void }) {
   return <>{blocks.map((b, n) => b.kind === "table"
-    ? <div key={n} className="my-3 overflow-x-auto"><table className="w-full border-collapse type-footnote"><tbody>{b.rows.map((r, k) => <tr key={k}>{r.map((c, j) => <td key={j} className="border px-2 py-1 align-top"><Blocks blocks={c} /></td>)}</tr>)}</tbody></table></div>
-    : <p key={n} className={cn("min-h-[1lh] break-words", H[b.style] ?? "my-1.5", b.list != null && "relative pl-5 before:absolute before:left-1.5 before:content-['•'] before:text-muted-foreground")} style={b.list ? { marginLeft: b.list * 20 } : undefined}><Runs runs={b.runs} /></p>)}</>
+    ? <div key={n} className="my-3 overflow-x-auto"><table className="w-full border-collapse type-footnote"><tbody>{b.rows.map((r, k) => <tr key={k}>{r.map((c, j) => <td key={j} className="border px-2 py-1 align-top"><Blocks blocks={c} onOpenImage={onOpenImage} /></td>)}</tr>)}</tbody></table></div>
+    : <p key={n} className={cn("min-h-[1lh] break-words", H[b.style] ?? "my-1.5", b.list != null && "relative pl-5 before:absolute before:left-1.5 before:content-['•'] before:text-muted-foreground")} style={b.list ? { marginLeft: b.list * 20 } : undefined}><Runs runs={b.runs} onOpenImage={onOpenImage} /></p>)}</>
 }
 function Sheets({ sheets }: { sheets: Sheet[] }) {
   const [at, setAt] = useState(sheets[0]?.name ?? ""), t = useT()
@@ -234,7 +235,7 @@ function Sheets({ sheets }: { sheets: Sheet[] }) {
     </div>
   )
 }
-function Slides({ slides }: { slides: Slide[] }) {
+function Slides({ slides, onOpenImage }: { slides: Slide[]; onOpenImage?: (src: string) => void }) {
   const t = useT()
   if (!slides.length) return <div className="py-8 text-center type-footnote text-muted-foreground">{t("shell:office.noSlides")}</div>
   return (
@@ -243,9 +244,9 @@ function Slides({ slides }: { slides: Slide[] }) {
         <section key={s.n} className="rounded-xl border px-5 py-4" data-ann-at={t("shell:office.annSlide", { n: s.n })} data-office-slide={s.n}>
           <div className="mb-2 type-footnote tabular-nums text-muted-foreground">{s.n} / {slides.length}</div>
           {s.title && <h3 className="mb-2 text-[19px] font-semibold leading-snug">{s.title}</h3>}
-          {s.parts.map((p, n) => p.kind === "img" ? <img key={n} src={p.src} alt="" className="my-2 max-h-[45vh] max-w-full rounded" />
+          {s.parts.map((p, n) => p.kind === "img" ? <img key={n} src={p.src} alt="" onClick={onOpenImage ? () => onOpenImage(p.src) : undefined} className={cn("my-2 max-h-[45vh] max-w-full rounded", onOpenImage && "cursor-zoom-in")} />
             : p.kind === "table" ? <div key={n} className="my-2 overflow-x-auto"><table className="w-full border-collapse type-footnote"><tbody>{p.rows.map((r, k) => <tr key={k}>{r.map((c, j) => <td key={j} className="border px-2 py-1 align-top">{c}</td>)}</tr>)}</tbody></table></div>
-            : <div key={n} className="my-1.5">{p.paras.map((x, k) => <p key={k} className={cn("break-words", x.level > 0 || p.paras.length > 1 ? "relative pl-5 before:absolute before:left-1.5 before:content-['•'] before:text-muted-foreground" : "")} style={x.level ? { marginLeft: x.level * 20 } : undefined}><Runs runs={x.runs} /></p>)}</div>)}
+            : <div key={n} className="my-1.5">{p.paras.map((x, k) => <p key={k} className={cn("break-words", x.level > 0 || p.paras.length > 1 ? "relative pl-5 before:absolute before:left-1.5 before:content-['•'] before:text-muted-foreground" : "")} style={x.level ? { marginLeft: x.level * 20 } : undefined}><Runs runs={x.runs} onOpenImage={onOpenImage} /></p>)}</div>)}
           {!s.title && !s.parts.length && <div className="type-footnote text-tertiary">{t("shell:office.emptySlide")}</div>}
         </section>
       ))}
@@ -255,20 +256,37 @@ function Slides({ slides }: { slides: Slide[] }) {
 
 /** fetches the file and renders it; failures say what went wrong and leave the download */
 export function OfficeView({ url, name, fallback, credentials = "include" }: { url: string; name: string; fallback: (reason: string) => ReactNode; credentials?: RequestCredentials }) {
-  const [doc, setDoc] = useState<OfficeDoc | null>(null), [err, setErr] = useState(""), t = useT()
+  const [doc, setDoc] = useState<OfficeDoc | null>(null), [imageUrls, setImageUrls] = useState<string[]>([]), [viewerIndex, setViewerIndex] = useState<number | null>(null), [err, setErr] = useState(""), t = useT()
   useEffect(() => {
     let live = true; const px = pics()
-    setDoc(null); setErr("")
+    setDoc(null); setImageUrls([]); setViewerIndex(null); setErr("")
     fetch(url, { credentials, signal: AbortSignal.timeout(30_000) }).then((r) => { if (!r.ok) throw new Error(t("shell:office.fetchFailed", { status: r.status })); return r.arrayBuffer() })
-      .then((b) => readOffice(b, name, px)).then((d) => live && setDoc(d), (e: Error) => live && setErr(e.message || t("shell:office.parseFailed")))
+      .then((b) => readOffice(b, name, px)).then((d) => { if (!live) return; setDoc(d); setImageUrls([...px.urls]) }, (e: Error) => live && setErr(e.message || t("shell:office.parseFailed")))
     return () => { live = false; px.urls.forEach((u) => URL.revokeObjectURL(u)) }
   }, [url, name, credentials])
+  const openImage = (src: string) => {
+    const idx = imageUrls.indexOf(src)
+    if (idx >= 0) setViewerIndex(idx)
+  }
   if (err) return <>{fallback(t("shell:office.cantOpen", { name, error: err }))}</>
   if (!doc) return <div className="py-16 text-center type-footnote text-muted-foreground">{t("shell:office.loading", { name })}</div>
   return (
     <div className="min-w-0" data-office={doc.type}>
-      {doc.type === "docx" ? <article className="max-h-[60vh] overflow-auto rounded-xl border px-5 py-4 type-body" data-ann-at="">{doc.blocks.length ? <Blocks blocks={doc.blocks} /> : <div className="type-footnote text-muted-foreground">{t("shell:office.emptyDoc")}</div>}</article>
-        : doc.type === "xlsx" ? <Sheets sheets={doc.sheets} /> : <Slides slides={doc.slides} />}
+      {doc.type === "docx" ? <article className="max-h-[60vh] overflow-auto rounded-xl border px-5 py-4 type-body" data-ann-at="">{doc.blocks.length ? <Blocks blocks={doc.blocks} onOpenImage={openImage} /> : <div className="type-footnote text-muted-foreground">{t("shell:office.emptyDoc")}</div>}</article>
+        : doc.type === "xlsx" ? <Sheets sheets={doc.sheets} /> : <Slides slides={doc.slides} onOpenImage={openImage} />}
+      {imageUrls.length > 0 && (
+        <ImageViewer
+          open={viewerIndex !== null}
+          onOpenChange={(o) => { if (!o) setViewerIndex(null) }}
+          items={imageUrls.map((src, i) => ({
+            key: `${i}:${src}`,
+            name: imageUrls.length > 1 ? `${name} (${i + 1})` : name,
+            src,
+          }))}
+          index={viewerIndex ?? 0}
+          onIndexChange={setViewerIndex}
+        />
+      )}
     </div>
   )
 }

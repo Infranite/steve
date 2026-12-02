@@ -10,6 +10,7 @@ import { useT } from "@/i18n"
 import { currentHub } from "@/hub"
 import { unresolvedReplyMarker, unresolvedReplyPath, markdownImageSource, replyDeliveryUrl, replyFileReason, replyImageHint, type MarkdownImageSource } from "@/markdown-images"
 import { Button } from "@/components/ui/button"
+import { ImageViewer, type ImageViewerItem } from "@/components/image-viewer"
 import { streamingBlockParser } from "@/streaming-markdown"
 
 /* A2UI blocks (ST-46) draw with the app's controls and the stats chart: loaded the first time a reply carries one */
@@ -129,18 +130,46 @@ function A2uiCode(props: CodeProps) {
 type ImageProps = ComponentProps<DefaultComponents["img"]>
 function MarkdownImage({ source, reason, ...props }: ImageProps & { source: MarkdownImageSource | null; reason?: ReturnType<typeof replyFileReason> }) {
   const t = useT(), root = useRef<HTMLSpanElement>(null), [failed, setFailed] = useState(false), [attempt, setAttempt] = useState(0)
+  const [viewer, setViewer] = useState<{ items: ImageViewerItem[]; index: number } | null>(null)
   // Cached failures may have completed before React attached the event handlers.
   useEffect(() => {
     const img = root.current?.querySelector("img")
     if (img?.complete && !img.naturalWidth) setFailed(true)
   }, [attempt])
+  const openViewer = (e: React.MouseEvent<HTMLSpanElement>) => {
+    if (!source || failed) return
+    if ((e.target as Element | null)?.closest("button, a")) return
+    const own = root.current?.querySelector<HTMLImageElement>("img")
+    if (!own || !own.complete || !own.naturalWidth) return
+    const container = root.current?.closest(".md")
+    const imgs = container
+      ? [...container.querySelectorAll<HTMLImageElement>("[data-md-image] img")].filter((img) => img.complete && img.naturalWidth > 0)
+      : [own]
+    const items: ImageViewerItem[] = imgs.map((img, i) => ({
+      key: `${i}:${img.currentSrc || img.src}`,
+      name: img.alt || t("common:imageViewer.unnamed"),
+      src: img.currentSrc || img.src,
+      authenticated: img.crossOrigin === "use-credentials",
+    }))
+    const idx = Math.max(0, imgs.indexOf(own))
+    setViewer({ items, index: idx })
+  }
   return <span ref={root} className="inline-block max-w-full align-middle [&_[data-streamdown=image-wrapper]]:max-w-full" data-md-image>
-    {source && <span hidden={failed}>
-      <defaultComponents.img {...props} key={attempt} src={source.src} className={cn("h-auto", props.className)}
+    {source && <span hidden={failed} onClick={openViewer}>
+      <defaultComponents.img {...props} key={attempt} src={source.src} className={cn("h-auto cursor-zoom-in", props.className)}
         // CORS with credentials also permits the Hub's CORP-protected images in a separately served client.
         crossOrigin={source.authenticated ? "use-credentials" : props.crossOrigin}
         onLoad={(e) => { setFailed(false); props.onLoad?.(e) }} onError={(e) => { setFailed(true); props.onError?.(e) }} />
     </span>}
+    {viewer && (
+      <ImageViewer
+        open
+        onOpenChange={(o) => { if (!o) setViewer(null) }}
+        items={viewer.items}
+        index={viewer.index}
+        onIndexChange={(index) => setViewer((prev) => (prev ? { ...prev, index } : null))}
+      />
+    )}
     {(!source || failed) && <span className="my-3 inline-flex max-w-full flex-wrap items-center gap-2 rounded-md border px-3 py-2 type-footnote text-muted-foreground" data-md-image-error>
       <span role="status" className="min-w-0 break-words">
         {props.alt && <span className="mr-2 font-medium text-foreground">{props.alt}</span>}

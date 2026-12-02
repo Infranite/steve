@@ -2,7 +2,7 @@ import { hubUrl } from "@/hub"
 import { useEffect, useRef, useState } from "react"
 import { DownloadIcon, FileIcon, ImageIcon, RefreshCwIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
+import { ImageViewer } from "@/components/image-viewer"
 import { Spinner } from "@/components/ui/spinner"
 import { wsHeaders } from "@/api"
 import { t, useT } from "@/i18n"
@@ -52,12 +52,44 @@ async function readResource(url: string, signal: AbortSignal, image: boolean): P
   return new Blob(parts, { type: image ? mime : "application/octet-stream" })
 }
 
-export function MessageResource({ url, name, image = false, unavailable }: { url?: string; name: string; image?: boolean; unavailable?: string }) {
+const RESOURCE_TIMEOUT_MS = 30_000
+
+/** Fetches an authenticated channel image resource and returns an object URL (caller must revoke). */
+export async function readChannelImageUrl(url: string, signal: AbortSignal): Promise<string> {
+  const blob = await readResource(url, AbortSignal.any([signal, AbortSignal.timeout(RESOURCE_TIMEOUT_MS)]), true)
+  return URL.createObjectURL(blob)
+}
+
+/** Downloads an authenticated channel resource with a safe filename. */
+export async function downloadChannelResource(url: string, name: string, signal: AbortSignal): Promise<void> {
+  const blob = await readResource(url, AbortSignal.any([signal, AbortSignal.timeout(RESOURCE_TIMEOUT_MS)]), false)
+  if (signal.aborted) return
+  const href = URL.createObjectURL(blob), a = document.createElement("a")
+  a.href = href; a.download = name.replace(/[\\/\u0000-\u001f\u007f]/g, "_") || t("channels:resource.file"); a.click()
+  setTimeout(() => URL.revokeObjectURL(href), 1000)
+}
+
+export function MessageResource({
+  url,
+  name,
+  image = false,
+  unavailable,
+  onPreview,
+  onPreviewReady,
+}: {
+  url?: string
+  name: string
+  image?: boolean
+  unavailable?: string
+  onPreview?: () => void
+  onPreviewReady?: (objectUrl: string | undefined) => void
+}) {
   const tr = useT()
   const [preview, setPreview] = useState<string>(), [error, setError] = useState(""), [busy, setBusy] = useState(false)
   const [retryable, setRetryable] = useState(false)
   const [attempt, setAttempt] = useState(0), [open, setOpen] = useState(false), [visible, setVisible] = useState(false)
   const root = useRef<HTMLDivElement>(null), download = useRef<AbortController | null>(null)
+  const onReadyRef = useRef(onPreviewReady); onReadyRef.current = onPreviewReady
   useEffect(() => {
     if (!image || !root.current) return
     const observer = new IntersectionObserver(([entry]) => { if (entry.isIntersecting) { setVisible(true); observer.disconnect() } }, { rootMargin: "200px" })
@@ -69,29 +101,29 @@ export function MessageResource({ url, name, image = false, unavailable }: { url
     if (!url || !image || !visible) return
     const controller = new AbortController(); let objectUrl: string | undefined
     setBusy(true)
-    readResource(url, AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]), true).then(blob => {
+    readResource(url, AbortSignal.any([controller.signal, AbortSignal.timeout(RESOURCE_TIMEOUT_MS)]), true).then(blob => {
       if (controller.signal.aborted) return
       objectUrl = URL.createObjectURL(blob); setPreview(objectUrl)
     }).catch(e => { if (!controller.signal.aborted) { setError(e.name === "TimeoutError" ? t("channels:resource.imageTimeout") : e instanceof TypeError ? t("channels:resource.network") : e.message || t("channels:resource.imageFailed")); setRetryable(e instanceof ResourceFailure ? e.retry : e.name === "TimeoutError" || e instanceof TypeError) } })
       .finally(() => { if (!controller.signal.aborted) setBusy(false) })
     return () => { controller.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl) }
   }, [url, image, visible, attempt])
+  useEffect(() => {
+    onReadyRef.current?.(error ? undefined : preview)
+    return () => { onReadyRef.current?.(undefined) }
+  }, [preview, error])
   useEffect(() => () => { download.current?.abort() }, [url])
   const save = async () => {
     if (!url || busy) return
     const controller = new AbortController(); download.current = controller
     setBusy(true); setError("")
     try {
-      const blob = await readResource(url, AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]), false)
-      if (controller.signal.aborted) return
-      const href = URL.createObjectURL(blob), a = document.createElement("a")
-      a.href = href; a.download = name.replace(/[\\/\u0000-\u001f\u007f]/g, "_") || t("channels:resource.file"); a.click()
-      setTimeout(() => URL.revokeObjectURL(href), 1000)
+      await downloadChannelResource(url, name, controller.signal)
     } catch (e) { if (!controller.signal.aborted) setError(e instanceof TypeError ? t("channels:resource.network") : e instanceof Error ? e.message : t("channels:resource.downloadFailed")) }
     finally { if (!controller.signal.aborted) setBusy(false) }
   }
   return <div ref={root} className="min-w-0 max-w-full rounded-xl bg-muted/60 p-2.5" data-message-resource={image ? "image" : "file"}>
-    {image && preview && !error && <button type="button" onClick={() => setOpen(true)} aria-label={tr("channels:resource.view", { name })} className="mb-2 block max-w-full rounded-lg focus-visible:ring-2 focus-visible:ring-ring">
+    {image && preview && !error && <button type="button" onClick={() => (onPreview ? onPreview() : setOpen(true))} aria-label={tr("channels:resource.view", { name })} className="mb-2 block max-w-full cursor-zoom-in rounded-lg focus-visible:ring-2 focus-visible:ring-ring">
       <img src={preview} alt={name} className="max-h-64 max-w-full rounded-lg object-contain" onError={() => setError(t("channels:resource.undecodable"))} />
     </button>}
     <div className="flex min-w-0 items-center gap-2 type-footnote">
@@ -105,9 +137,14 @@ export function MessageResource({ url, name, image = false, unavailable }: { url
     {error && <div role="status" className="mt-1 flex flex-wrap items-center gap-1 type-footnote text-muted-foreground">
       <span>{error}</span>{image && retryable && <Button size="xs" variant="ghost" onClick={() => setAttempt(x => x + 1)}><RefreshCwIcon />{tr("common:action.retry")}</Button>}
     </div>}
-    {image && <Dialog open={open} onOpenChange={setOpen}><DialogContent className="max-w-[min(92vw,1000px)]">
-      <DialogTitle className="break-all">{name}</DialogTitle>
-      {preview && <img src={preview} alt={name} className="max-h-[75vh] max-w-full object-contain" />}
-    </DialogContent></Dialog>}
+    {image && !onPreview && (
+      <ImageViewer
+        open={open}
+        onOpenChange={setOpen}
+        items={preview ? [{ key: url ?? name, name, src: preview, onDownload: url ? save : undefined }] : []}
+        index={0}
+        onIndexChange={() => {}}
+      />
+    )}
   </div>
 }
