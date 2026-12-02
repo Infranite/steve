@@ -44,11 +44,13 @@ export function useSources() {
 }
 
 /* ───────── the agenda of a view ───────── */
-export type AgendaState = { agenda: Agenda | null; error: string | null; loading: boolean }
+export type AgendaState = { agenda: Agenda | null; error: string | null; loading: boolean; ready: boolean }
 /** the events of the days `view` shows around `day`, in the reader's zone. The query is whole days, which the Hub reads
  *  in that zone; until its first answer the browser's zone stands in, and the page reads again if they differ. */
 export function useAgenda(view: View, day: string | null, on = true): AgendaState & { reload: () => void } {
-  const [s, setS] = useState<AgendaState>({ agenda: null, error: null, loading: true })
+  const [s, setS] = useState<{ agenda: Agenda | null; error: string | null; loading: boolean; loadedKey: string | null }>({
+    agenda: null, error: null, loading: true, loadedKey: null,
+  })
   const ws = st.workspace?.id ?? null
   const userTz = useUserTimezone()?.effective ?? ""
   const key = day ? `${ws}|${view}|${day}|${userTz}` : null
@@ -56,13 +58,16 @@ export function useAgenda(view: View, day: string | null, on = true): AgendaStat
   const load = () => {
     if (!day || !on) return
     const n = ++seq.current
+    const reqKey = key
     setS((x) => ({ ...x, loading: true }))
-    calendarApi.events(rangeOf(view, day)).then(seen).then((agenda) => { if (n === seq.current) setS({ agenda, error: null, loading: false }) },
-      (e) => { if (n === seq.current) setS((x) => ({ agenda: x.agenda, error: failure(e), loading: false })) })
+    calendarApi.events(rangeOf(view, day)).then(seen).then(
+      (agenda) => { if (n === seq.current) setS({ agenda, error: null, loading: false, loadedKey: reqKey }) },
+      (e) => { if (n === seq.current) setS((x) => ({ agenda: x.agenda, error: failure(e), loading: false, loadedKey: x.loadedKey })) },
+    )
   }
   useEffect(() => { setS((x) => ({ ...x, agenda: x.agenda && key ? x.agenda : null })); load() }, [key, on]) // eslint-disable-line react-hooks/exhaustive-deps
   useHubEvents(["calendar", "settings"], load, 400)
-  return { ...s, reload: load }
+  return { agenda: s.agenda, error: s.error, loading: s.loading, ready: !!(s.agenda && key && s.loadedKey === key), reload: load }
 }
 
 /** the free times of `day` the summary offers (the Hub's find-time: working hours, its grid, not before now) */

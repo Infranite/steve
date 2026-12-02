@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
-  agendaDays, awaitsReply, BANNER_DURATION_MS, CALENDAR_PALETTE, dayIn, daysBetween, daysOf, eventDays, firstOfMonth, groupCalendars, hmIn, hoursOf, isBannerEvent, isDay, isMeeting, isoWeekday, isoWeekNumber, lastOfMonth, layoutDay, layoutMonth, layoutMonthWeek, layoutSpan, marksOn,
-  minutesOn, mondayOf, MONTH_CELL_MAX_ROWS, sameClock, monthGrid, monthWeeks, nextMeeting, plusDays, plusMonths, rangeOf, safeUrl, step, summarize, todoDay, colorOf,
+  agendaDays, awaitsReply, BANNER_DURATION_MS, CALENDAR_PALETTE, dayIn, daysBetween, daysOf, eventDays, firstOfMonth, FULL_DAY_HOURS, groupCalendars, hmIn, initialScrollMinutes, isBannerEvent, isDay, isMeeting, isoWeekday, isoWeekNumber, lastOfMonth, layoutDay, layoutMonth, layoutMonthWeek, layoutSpan, layoutTimeGrid, marksOn,
+  minutesOn, mondayOf, MONTH_CELL_MAX_ROWS, sameClock, monthGrid, monthWeeks, nextMeeting, plusDays, plusMonths, rangeOf, safeUrl, step, summarize, todoDay, tzOffsetForRange, tzOffsetLabel, colorOf,
 } from "../src/calendar/model.ts"
 
 /* every event and todo below is synthetic; the reader's zone is Asia/Shanghai (UTC+8, no daylight saving) unless a
@@ -85,16 +85,59 @@ test("overlapping events share the width; the next group starts over", () => {
   assert.deepEqual([p.a.cols, p.b.cols, p.c.cols], [3, 3, 3])
   assert.deepEqual([p.d.col, p.d.cols], [0, 1], "starts when c ends: a group of its own")
   assert.deepEqual([p.e.top, p.e.bottom], [9 * 60, 9 * 60 + 22], "a short event still gets room")
-  /* a column freed inside a group is used again */
-  const f = ev(at(18, 10), at(18, 11), { id: "f" }), g = ev(at(18, 10), at(18, 10, 30), { id: "g" }), h = ev(at(18, 10, 30), at(18, 11), { id: "h" })
-  const q = Object.fromEntries(layoutDay([f, g, h], "2026-11-18", TZ).map((y) => [y.e.id, y]))
-  assert.deepEqual([q.f.col, q.g.col, q.h.col, q.h.cols], [0, 1, 1, 2])
+  /* a column freed inside a group is used again, and blocks expand rightward into free adjacent columns */
+  const f = ev(at(18, 10), at(18, 12), { id: "f" }), g = ev(at(18, 10), at(18, 11), { id: "g" }), h = ev(at(18, 10, 30), at(18, 11), { id: "h" }), k = ev(at(18, 11), at(18, 12), { id: "k" })
+  const q = Object.fromEntries(layoutDay([f, g, h, k], "2026-11-18", TZ).map((y) => [y.e.id, y]))
+  assert.deepEqual([q.f.col, q.f.cols, q.f.span], [0, 3, 1])
+  assert.deepEqual([q.g.col, q.g.cols, q.g.span], [1, 3, 1])
+  assert.deepEqual([q.h.col, q.h.cols, q.h.span], [2, 3, 1])
+  assert.deepEqual([q.k.col, q.k.cols, q.k.span], [1, 3, 2], "expands across free col 2 after h ends")
 })
 
-test("the timeline shows 08:00–20:00, widened to every event's whole hours", () => {
-  assert.deepEqual(hoursOf([[]]), [8, 20])
-  const early = layoutDay([ev(at(18, 6, 30), at(18, 7)), ev(at(18, 21), at(18, 22, 15))], "2026-11-18", TZ)
-  assert.deepEqual(hoursOf([early]), [6, 23])
+test("24-hour scrollable timeline defaults to 07:30, pulls earlier for dawn events, and formats GMT offset", () => {
+  assert.equal(FULL_DAY_HOURS, 24)
+  assert.equal(initialScrollMinutes([[]]), 7 * 60 + 30)
+  const daytime = layoutDay([ev(at(18, 10), at(18, 11))], "2026-11-18", TZ)
+  assert.equal(initialScrollMinutes([daytime]), 7 * 60 + 30)
+  const early = layoutDay([ev(at(18, 6, 30), at(18, 7))], "2026-11-18", TZ)
+  assert.equal(initialScrollMinutes([early]), 5 * 60 + 30)
+  const midnight = layoutDay([ev(at(18, 0, 15), at(18, 1))], "2026-11-18", TZ)
+  assert.equal(initialScrollMinutes([midnight]), 0)
+  assert.equal(tzOffsetLabel("Asia/Shanghai", NOW), "GMT+8")
+  assert.equal(tzOffsetLabel("America/New_York", Date.UTC(2026, 0, 15, 12)), "GMT-5")
+  assert.equal(tzOffsetLabel("America/New_York", Date.UTC(2026, 6, 15, 12)), "GMT-4")
+  assert.equal(tzOffsetLabel("Not/AZone", NOW), "GMT")
+
+  // tzOffsetForRange: browsing across DST seasons reflects the viewed range's offset, not today's
+  const winterNow = Date.UTC(2026, 0, 15, 17, 0) // 2026-01-15 12:00 EST (GMT-5)
+  const summerNow = Date.UTC(2026, 6, 15, 16, 0) // 2026-07-15 12:00 EDT (GMT-4)
+  assert.equal(tzOffsetForRange(daysOf("week", "2026-01-15"), "2026-01-15", "America/New_York", winterNow), "GMT-5")
+  assert.equal(tzOffsetForRange(daysOf("week", "2026-07-15"), "2026-01-15", "America/New_York", winterNow), "GMT-4")
+  assert.equal(tzOffsetForRange(["2026-03-09"], "2026-01-15", "America/New_York", winterNow), "GMT-4")
+  assert.equal(tzOffsetForRange(["2026-11-02"], "2026-07-15", "America/New_York", summerNow), "GMT-5")
+
+  // DST transition days (23h spring-forward 2026-03-08, 25h fall-back 2026-11-01 in America/New_York)
+  const springEv = ev(Date.UTC(2026, 2, 8, 6, 30), Date.UTC(2026, 2, 8, 7, 30), { id: "dst_spring" }) // 01:30 EST -> 03:30 EDT
+  assert.deepEqual(minutesOn(springEv, "2026-03-08", "America/New_York"), [90, 210, false, false])
+  const fallEv = ev(Date.UTC(2026, 10, 1, 14, 0), Date.UTC(2026, 10, 1, 15, 0), { id: "dst_fall" }) // 09:00 EST -> 10:00 EST
+  assert.deepEqual(minutesOn(fallEv, "2026-11-01", "America/New_York"), [540, 600, false, false])
+  assert.equal(layoutDay([fallEv], "2026-11-01", "America/New_York").length, 1)
+
+  // layoutTimeGrid single-pass bucketing matches per-day layoutDay + layoutSpan + marksOn
+  const wkDays = daysOf("week", "2026-11-18")
+  const mixEvents = [
+    allDay("2026-11-16", "2026-11-18", { id: "g_span" }),
+    ev(at(18, 10), at(18, 11), { id: "g_a" }),
+    ev(at(18, 10, 30), at(18, 11, 30), { id: "g_b" }),
+    ev(at(18, 22), at(19, 1), { id: "g_overnight" }),
+    ev(at(19, 9), at(19, 10), { id: "g_cancel", status: "cancelled" }),
+  ]
+  const mixTodos = [todo({ due_date: "2026-11-16", id: "g_td" }), todo({ kind: "goal", target_date: "2026-11-20", id: "g_goal" })]
+  assert.deepEqual(layoutTimeGrid(mixEvents, mixTodos, wkDays, TZ, NOW), {
+    placed: wkDays.map((d) => layoutDay(mixEvents, d, TZ)),
+    span: layoutSpan(mixEvents, wkDays, TZ),
+    marks: wkDays.map((d) => marksOn(mixTodos, d, TZ, NOW)),
+  })
 })
 
 test("the all-day row: todos due that day in the reader's zone, overdue marked, goals' target days first", () => {
