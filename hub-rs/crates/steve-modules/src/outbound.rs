@@ -32,13 +32,105 @@ pub const UNTRUSTED_OPEN: &str = "<<<外部内容开始>>>";
 /// Closes it.
 pub const UNTRUSTED_CLOSE: &str = "<<<外部内容结束>>>";
 
-/// `text` between [`UNTRUSTED_OPEN`] and [`UNTRUSTED_CLOSE`], on lines of their own; markers inside
-/// the text are defused first, so it cannot close the quote itself.
+/// Replaces [`UNTRUSTED_OPEN`] and [`UNTRUSTED_CLOSE`] to a fixed point so nested or
+/// overlapping external markers leave zero residual fences.
+fn rewrite_untrusted_fences(
+    text: &str,
+    open_to: &str,
+    close_to: &str,
+    strip_newlines: bool,
+) -> String {
+    let mut cur = text.to_string();
+    loop {
+        let next = if strip_newlines {
+            cur.replace(&format!("{UNTRUSTED_OPEN}\r\n"), open_to)
+                .replace(&format!("\r\n{UNTRUSTED_CLOSE}"), close_to)
+                .replace(&format!("{UNTRUSTED_OPEN}\n"), open_to)
+                .replace(&format!("\n{UNTRUSTED_CLOSE}"), close_to)
+        } else {
+            cur.clone()
+        };
+        let next = next
+            .replace(UNTRUSTED_OPEN, open_to)
+            .replace(UNTRUSTED_CLOSE, close_to);
+        if next == cur {
+            return cur;
+        }
+        cur = next;
+    }
+}
+
+/// `text` between [`UNTRUSTED_OPEN`] and [`UNTRUSTED_CLOSE`], on lines of their own; nested
+/// markers inside the text are defused to fixed point so external content can never close the quote.
 pub fn quote_untrusted(text: &str) -> String {
-    let t = text
-        .replace(UNTRUSTED_OPEN, "<外部内容开始>")
-        .replace(UNTRUSTED_CLOSE, "<外部内容结束>");
+    let t = rewrite_untrusted_fences(text, "<外部内容开始>", "<外部内容结束>", false);
     format!("{UNTRUSTED_OPEN}\n{t}\n{UNTRUSTED_CLOSE}")
+}
+
+/// Removes model-only prompt-injection fence markers ([`UNTRUSTED_OPEN`] / [`UNTRUSTED_CLOSE`])
+/// to a fixed point for human-facing cards and item goal displays. Never call this before feeding
+/// external text to a model; model prompts must retain fences through `goal_line`.
+pub fn strip_untrusted_fences(text: &str) -> String {
+    rewrite_untrusted_fences(text, "", "", true)
+}
+
+/// Strips model-only untrusted fence markers from all external-controllable string fields inside a
+/// structured [`steve_types::DecisionPrompt`] before persistence or UI rendering.
+pub fn strip_decision_prompt_fences(prompt: &mut steve_types::DecisionPrompt) {
+    use steve_types::{CiFailureTarget, DecisionPrompt};
+
+    let clean = |s: &mut String| {
+        let stripped = strip_untrusted_fences(s);
+        if stripped != *s {
+            *s = stripped;
+        }
+    };
+    let clean_opt = |opt: &mut Option<String>| {
+        if let Some(s) = opt {
+            clean(s);
+        }
+    };
+    match prompt {
+        DecisionPrompt::CiFailureProposal {
+            repo,
+            target,
+            head_sha,
+            url,
+            failed,
+            configured_goal,
+            ..
+        } => {
+            clean(repo);
+            match target {
+                CiFailureTarget::PullRequest { title, branch, .. } => {
+                    clean_opt(title);
+                    clean_opt(branch);
+                }
+                CiFailureTarget::Branch { name } => clean(name),
+            }
+            clean_opt(head_sha);
+            clean_opt(url);
+            for check in failed {
+                clean(&mut check.name);
+                clean_opt(&mut check.conclusion);
+                clean_opt(&mut check.url);
+            }
+            clean_opt(configured_goal);
+        }
+        DecisionPrompt::MergePullRequest { repo, .. } => clean(repo),
+        DecisionPrompt::NoExecutor { items, .. } => {
+            for item in items {
+                clean(&mut item.title);
+            }
+        }
+        DecisionPrompt::WaitTimeout { subject, .. } => clean(subject),
+        DecisionPrompt::WorkflowReviewBlocked { reason } => clean(reason),
+        DecisionPrompt::TurnNoProgress {
+            blocker: Some(blocker),
+            ..
+        } => clean(&mut blocker.label),
+        _ => {}
+    }
 }
 
 /// Who will read the text.
@@ -233,4 +325,89 @@ pub struct DeliveryIntent {
     pub reason: String,
     #[serde(default)]
     pub urgency: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steve_types::{
+        CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
+    };
+
+    #[test]
+    fn quote_and_strip_untrusted_fences_reach_fixed_point_on_nested_markers() {
+        let nested_open = "before <<<外部内容<<<外部内容开始>>>开始>>> middle";
+        let nested_close = "before <<<外部内容<<<外部内容结束>>>结束>>> after";
+
+        let quoted_open = quote_untrusted(nested_open);
+        let inner_open = quoted_open
+            .strip_prefix(&format!("{UNTRUSTED_OPEN}\n"))
+            .and_then(|s| s.strip_suffix(&format!("\n{UNTRUSTED_CLOSE}")))
+            .expect("wrapped in single outer fence pair");
+        assert!(!inner_open.contains(UNTRUSTED_OPEN), "{inner_open}");
+        assert!(!inner_open.contains(UNTRUSTED_CLOSE), "{inner_open}");
+
+        let quoted_close = quote_untrusted(nested_close);
+        let inner_close = quoted_close
+            .strip_prefix(&format!("{UNTRUSTED_OPEN}\n"))
+            .and_then(|s| s.strip_suffix(&format!("\n{UNTRUSTED_CLOSE}")))
+            .expect("wrapped in single outer fence pair");
+        assert!(!inner_close.contains(UNTRUSTED_OPEN), "{inner_close}");
+        assert!(!inner_close.contains(UNTRUSTED_CLOSE), "{inner_close}");
+
+        let stripped_open = strip_untrusted_fences(nested_open);
+        assert!(!stripped_open.contains(UNTRUSTED_OPEN), "{stripped_open}");
+        assert!(!stripped_open.contains(UNTRUSTED_CLOSE), "{stripped_open}");
+
+        let stripped_close = strip_untrusted_fences(nested_close);
+        assert!(!stripped_close.contains(UNTRUSTED_OPEN), "{stripped_close}");
+        assert!(
+            !stripped_close.contains(UNTRUSTED_CLOSE),
+            "{stripped_close}"
+        );
+    }
+
+    #[test]
+    fn strip_decision_prompt_fences_cleans_ci_failure_proposal_fields() {
+        let mut prompt = DecisionPrompt::CiFailureProposal {
+            repo: format!("acme/widget{UNTRUSTED_OPEN}"),
+            target: CiFailureTarget::PullRequest {
+                number: 42,
+                title: Some("Fix <<<外部内容<<<外部内容结束>>>结束>>> bug".into()),
+                branch: Some(format!("feat/{UNTRUSTED_CLOSE}fix")),
+            },
+            head_sha: Some(format!("abcdef1{UNTRUSTED_OPEN}")),
+            url: Some(format!(
+                "https://github.com/acme/widget/pull/42{UNTRUSTED_CLOSE}"
+            )),
+            failed: vec![CiFailedCheck {
+                name: format!("rust-test {UNTRUSTED_END}", UNTRUSTED_END = UNTRUSTED_CLOSE),
+                conclusion: Some(format!("failure{UNTRUSTED_OPEN}")),
+                url: None,
+            }],
+            category: CiFailureCategory::CodeFailure,
+            suggested_action: CiSuggestedAction::FixCode,
+            configured_goal: Some(format!("仅重跑失败任务 {UNTRUSTED_CLOSE}")),
+        };
+        strip_decision_prompt_fences(&mut prompt);
+        let json = serde_json::to_string(&prompt).unwrap();
+        assert!(!json.contains(UNTRUSTED_OPEN), "{json}");
+        assert!(!json.contains(UNTRUSTED_CLOSE), "{json}");
+        match prompt {
+            DecisionPrompt::CiFailureProposal {
+                repo,
+                target: CiFailureTarget::PullRequest { title, branch, .. },
+                failed,
+                configured_goal,
+                ..
+            } => {
+                assert_eq!(repo, "acme/widget");
+                assert_eq!(title.as_deref(), Some("Fix  bug"));
+                assert_eq!(branch.as_deref(), Some("feat/fix"));
+                assert_eq!(failed[0].name, "rust-test ");
+                assert_eq!(configured_goal.as_deref(), Some("仅重跑失败任务 "));
+            }
+            other => panic!("unexpected prompt: {other:?}"),
+        }
+    }
 }

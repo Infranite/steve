@@ -68,13 +68,15 @@ pub use context_handoff::{
 pub use error::{CoreError, HandoffError, Result};
 pub use gateway::{ModelGateway, OneModel, SharedGateway, SingleModelGateway, Tier};
 pub use orchestrator::{
-    CreateItem, DecisionCommand, Forked, ItemAction, SendNow, SupplementMode, design_pending,
+    CreateItem, DecisionCommand, Forked, GoalTrustParts, ItemAction, SendNow, SupplementMode,
+    compose_fenced_goal, design_pending, split_goal_trust, supports_inline_untrusted_fences,
 };
 pub use quota::has_quota_reset;
 pub use runtime::{
     AgentRuntime, Answered, Check, DelegatedPermissionSettlement, Flushed, McpEndpoint, ModeState,
     Output, PermissionAction, PermissionAnswer, Prompted, Released, Running, Stop, TurnEnd,
 };
+pub use steve_modules::outbound::{strip_decision_prompt_fences, strip_untrusted_fences};
 pub use thread::ProjectCandidate;
 pub use workflow_run::{
     ChildResultError, MAX_BUDGET_ALLOWANCE_DELTA, MAX_CONCURRENT_WORKFLOW_STEPS,

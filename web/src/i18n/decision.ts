@@ -1,5 +1,19 @@
+import type { CiFailedCheck } from "../gen/CiFailedCheck.ts"
 import type { Said } from "../gen/Said.ts"
 import { t } from "./index.ts"
+
+const CI_HEADLINE_MAX_CHECKS = 3
+
+function formatCiChecks(failed: ReadonlyArray<CiFailedCheck>): string {
+  const names = failed.map((c) => c.name.trim()).filter(Boolean)
+  if (names.length === 0) return t("views:decision.ciFailureChecksUnknown")
+  const sep = t("views:decision.ciFailureChecksSep")
+  if (names.length <= CI_HEADLINE_MAX_CHECKS) return names.join(sep)
+  return t("views:decision.ciFailureChecksMore", {
+    names: names.slice(0, CI_HEADLINE_MAX_CHECKS).join(sep),
+    total: names.length,
+  })
+}
 
 export function decisionText(said: Said): string {
   if (said.kind === "raw") return said.text
@@ -20,6 +34,43 @@ export function decisionText(said: Said): string {
         : t("views:decision.turnNoProgress")
     }
     case "merge_pull_request": return t("views:decision.mergePullRequest", { number: prompt.number, repo: prompt.repo })
+    case "ci_failure_proposal": {
+      const checks = formatCiChecks(prompt.failed)
+      const category = t(`views:decision.ciFailureCategory.${prompt.category}`)
+      if (prompt.configured_goal?.trim()) {
+        if (prompt.target.kind === "pull_request") {
+          return t("views:decision.ciFailureProposalPrWithGoal", {
+            repo: prompt.repo,
+            number: prompt.target.number,
+            checks,
+            category,
+          })
+        }
+        return t("views:decision.ciFailureProposalBranchWithGoal", {
+          repo: prompt.repo,
+          branch: prompt.target.name,
+          checks,
+          category,
+        })
+      }
+      const action = t(`views:decision.ciSuggestedAction.${prompt.suggested_action}`)
+      if (prompt.target.kind === "pull_request") {
+        return t("views:decision.ciFailureProposalPr", {
+          repo: prompt.repo,
+          number: prompt.target.number,
+          checks,
+          category,
+          action,
+        })
+      }
+      return t("views:decision.ciFailureProposalBranch", {
+        repo: prompt.repo,
+        branch: prompt.target.name,
+        checks,
+        category,
+        action,
+      })
+    }
     case "no_executor": return t("views:decision.noExecutor", { count: prompt.items.length })
     case "wait_timeout": return t("views:decision.waitTimeout", {
       kind: t(`views:decision.waitKind.${prompt.wait_kind}`),

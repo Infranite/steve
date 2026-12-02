@@ -1325,6 +1325,8 @@ impl CoreDomain {
             parent: None,
             tag_ids: p.tag_ids,
             propose: p.mode == "propose",
+            proposal_prompt: None,
+            proposal_draft: None,
             opening: p.opening,
             files: vec![],
             actor: Some(p.actor),
@@ -1506,14 +1508,20 @@ impl CoreDomain {
         let c = self.core.clone();
         blocking(move || c.lifecycle_tick()).await
     }
-    pub async fn revise_goal(&self, id: &str, text: &str, actor: &str) -> BResult<()> {
+    pub async fn revise_goal(
+        &self,
+        id: &str,
+        text: &str,
+        actor: &str,
+        preserve_untrusted: bool,
+    ) -> BResult<()> {
         let (c, id, text, actor) = (
             self.core.clone(),
             id.to_string(),
             text.to_string(),
             actor.to_string(),
         );
-        blocking(move || c.revise_goal(&id, &text, &actor)).await
+        blocking(move || c.revise_goal_with_trust(&id, &text, &actor, preserve_untrusted)).await
     }
     pub async fn supplement(
         &self,

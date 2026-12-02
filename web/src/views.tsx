@@ -732,7 +732,7 @@ export function ItemView({ id }: { id: string }) {
       <DropdownMenuContent align="end" className="min-w-40">
         <DropdownMenuItem onClick={() => star(i.id)} data-star><StarIcon className={cn(i.star && "fill-current")} />{i.star ? t("views:item.unstar") : t("views:item.star")}</DropdownMenuItem>
         <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={() => { setG(i.goals[i.goals.length - 1]); setEditing(true) }}>{t("views:item.editGoal")}</DropdownMenuItem>
+        <DropdownMenuItem onClick={() => { setG(i.goalTrust?.hasUntrusted ? i.goalTrust.editableText : (i.goals[i.goals.length - 1] ?? "")); setEditing(true) }}>{t("views:item.editGoal")}</DropdownMenuItem>
         <DropdownMenuItem onClick={startTitleEdit} data-item-rename>{t("views:item.rename")}</DropdownMenuItem>
         <DropdownMenuItem onClick={() => openSheet("graph", { k: id })}>{t("views:item.viewGraph")}</DropdownMenuItem>
         <DropdownMenuItem onClick={() => setDebugOpen(true)} data-item-debug>{t("views:debug.open")}</DropdownMenuItem>
@@ -795,7 +795,13 @@ export function ItemView({ id }: { id: string }) {
         <span className="type-label text-tertiary" data-goal-heading>{t("views:item.sectionGoal")}</span>
       </div>
       {editing ? (
-        <Field><Textarea className="min-h-24 rounded-lg" value={gtxt} onChange={(e) => setG(e.target.value)} data-goal-input autoFocus />
+        <Field><Textarea className="min-h-24 rounded-lg" value={gtxt} onChange={(e) => setG(e.target.value)} placeholder={i.goalTrust?.hasUntrusted ? t("views:item.goalEditPlaceholder") : undefined} data-goal-input autoFocus />
+          {i.goalTrust?.hasUntrusted && i.goalTrust.untrustedContext && (
+            <div className="rounded-lg border border-border/75 bg-background/60 px-3 py-2 type-footnote text-muted-foreground" data-goal-untrusted-context>
+              <div className="mb-1 text-foreground/80">{t("views:item.untrustedContextNote")}</div>
+              <pre className="max-h-36 overflow-auto whitespace-pre-wrap break-words font-sans text-muted-foreground">{i.goalTrust.untrustedContext}</pre>
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-2"><Button size="sm" onClick={() => { saveGoal(i.id, gtxt.trim()); setEditing(false) }}>{t("views:item.saveAs", { n: i.goals.length + 1 })}</Button><Button size="sm" variant="ghost" onClick={() => setEditing(false)}>{t("common:action.cancel")}</Button><FieldDescription className="type-footnote">{t("views:item.goalHint")}</FieldDescription></div></Field>
       ) : (
         <Collapsible className="group/goal">
@@ -804,7 +810,7 @@ export function ItemView({ id }: { id: string }) {
             {/* a first goal has no version worth naming; a revised one says which and opens the earlier ones */}
             {i.goals.length > 1 && <span>{t("views:item.goalVersion", { n: i.goals.length })}</span>}
             {i.goals.length > 1 && <CollapsibleTrigger className="hover:text-foreground">{t("views:item.history")}</CollapsibleTrigger>}
-            <button type="button" className="opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/goal:opacity-100 [@media(hover:none)]:opacity-100" data-edit-goal onClick={() => { setG(i.goals[i.goals.length - 1]); setEditing(true) }}>{t("views:item.edit")}</button>
+            <button type="button" className="opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/goal:opacity-100 [@media(hover:none)]:opacity-100" data-edit-goal onClick={() => { setG(i.goalTrust?.hasUntrusted ? i.goalTrust.editableText : (i.goals[i.goals.length - 1] ?? "")); setEditing(true) }}>{t("views:item.edit")}</button>
           </GoalText>
         </Collapsible>
       )}

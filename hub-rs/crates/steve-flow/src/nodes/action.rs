@@ -136,6 +136,8 @@ async fn item_create(cx: &FlowCx, run: &RunRow, cfg: &Value) -> FlowResult<Actio
             .unwrap_or_default(),
         source: ("定时".into(), "sched".into()),
         propose,
+        proposal_prompt: None,
+        proposal_draft: None,
         accept_auto: cfg["accept"] == "auto",
         run_id: run.id.clone(),
     };
@@ -639,11 +641,25 @@ fn check_mode(cfg: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Maximum characters pulled from an event's text body into an item goal or proposal card.
+const EVENT_TEXT_MAX_CHARS: usize = 4000;
+/// Maximum characters for an auto-generated item title.
+const EVENT_TITLE_MAX_CHARS: usize = 80;
+/// Maximum characters retained in the collapsible raw-JSON details of a CI failure proposal card.
+const CI_RAW_DETAIL_MAX_CHARS: usize = 16_384;
+
 fn cut(s: &str, n: usize) -> String {
     s.trim().chars().take(n).collect()
 }
 
-/// The original text of an event for an item's goal (≤ 4000 characters).
+fn non_empty_str(v: &Value) -> Option<String> {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// The original text of an event for an item's model-facing goal (≤ [`EVENT_TEXT_MAX_CHARS`]).
 fn event_text(ev: &Value) -> String {
     let p = &ev["payload"];
     let t = p["text"]
@@ -651,7 +667,108 @@ fn event_text(ev: &Value) -> String {
         .map(String::from)
         .or_else(|| (!p.is_null()).then(|| p.to_string()))
         .unwrap_or_default();
-    cut(&t, 4000)
+    cut(&t, EVENT_TEXT_MAX_CHARS)
+}
+
+/// Human-facing text of an event for proposal cards: uses `payload.text` when present
+/// and avoids dumping raw JSON payloads directly onto the card body.
+fn event_display_text(ev: &Value) -> String {
+    ev["payload"]["text"]
+        .as_str()
+        .map(|t| cut(t, EVENT_TEXT_MAX_CHARS))
+        .unwrap_or_default()
+}
+
+/// Builds a typed [`steve_types::DecisionPrompt::CiFailureProposal`] and clean pretty-printed raw
+/// JSON details (for the card's collapsible drawer, without model-only untrusted fences) when `ev`
+/// is a structured `github.check_failed` event. When the flow configured an explicit `goal`, it is
+/// attached as `configured_goal` so the owner sees the exact instruction that will run on approval.
+fn ci_failure_proposal(
+    ev: &Value,
+    configured_goal: Option<&str>,
+) -> Option<(steve_types::DecisionPrompt, String)> {
+    use steve_modules::outbound::{strip_decision_prompt_fences, strip_untrusted_fences};
+    use steve_types::{
+        CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionPrompt,
+    };
+
+    if ev["source"].as_str() != Some("github") || ev["type"].as_str() != Some("github.check_failed")
+    {
+        return None;
+    }
+    let p = &ev["payload"];
+    let repo = non_empty_str(&p["repo"])?;
+    let head_ref = non_empty_str(&p["head_ref"]);
+    let target = match p["number"].as_i64() {
+        Some(number) => CiFailureTarget::PullRequest {
+            number,
+            title: non_empty_str(&p["title"]),
+            branch: head_ref,
+        },
+        None => CiFailureTarget::Branch { name: head_ref? },
+    };
+    let failed: Vec<CiFailedCheck> = p["failed"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let name = non_empty_str(&item["name"])?;
+                    Some(CiFailedCheck {
+                        name,
+                        conclusion: non_empty_str(&item["conclusion"]),
+                        url: non_empty_str(&item["url"]),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let category = p
+        .get("category")
+        .and_then(|v| serde_json::from_value::<CiFailureCategory>(v.clone()).ok())
+        .unwrap_or_else(|| {
+            if !failed.is_empty()
+                && failed
+                    .iter()
+                    .all(|c| c.conclusion.as_deref() == Some("timed_out"))
+            {
+                CiFailureCategory::Timeout
+            } else if failed
+                .iter()
+                .any(|c| c.conclusion.as_deref() == Some("failure"))
+            {
+                CiFailureCategory::CodeFailure
+            } else {
+                CiFailureCategory::Unknown
+            }
+        });
+    let suggested_action = p
+        .get("suggested_action")
+        .and_then(|v| serde_json::from_value::<CiSuggestedAction>(v.clone()).ok())
+        .unwrap_or(match category {
+            CiFailureCategory::Infrastructure => CiSuggestedAction::RerunFailedJobs,
+            CiFailureCategory::Timeout => CiSuggestedAction::Investigate,
+            CiFailureCategory::CodeFailure | CiFailureCategory::Unknown => {
+                CiSuggestedAction::FixCode
+            }
+        });
+    let configured_goal = configured_goal
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(|g| cut(&strip_untrusted_fences(g), EVENT_TEXT_MAX_CHARS));
+    let mut prompt = DecisionPrompt::CiFailureProposal {
+        repo,
+        target,
+        head_sha: non_empty_str(&p["head_sha"]),
+        url: non_empty_str(&p["url"]),
+        failed,
+        category,
+        suggested_action,
+        configured_goal,
+    };
+    strip_decision_prompt_fences(&mut prompt);
+    let raw_json = serde_json::to_string_pretty(p).unwrap_or_else(|_| p.to_string());
+    let clean_raw = strip_untrusted_fences(&raw_json);
+    Some((prompt, cut(&clean_raw, CI_RAW_DETAIL_MAX_CHARS)))
 }
 
 /// User-configured routes are constraints for item dispatch.
@@ -696,7 +813,7 @@ pub async fn item_create_event(cx: &mut RunCx<'_>, cfg: &Value, input: &Value) -
             .read(|c| crate::flows::name_of(c, &cx.run.flow_id))
             .unwrap_or_default()
     } else {
-        cut(&title, 80)
+        cut(&title, EVENT_TITLE_MAX_CHARS)
     };
     let src = ev["source"].as_str().unwrap_or("manual");
     // what an outside event brings (its text, the values a goal template pulls from it) goes between
@@ -722,6 +839,35 @@ pub async fn item_create_event(cx: &mut RunCx<'_>, cfg: &Value, input: &Value) -
             })
         });
     let propose = cfg["mode"] == "propose";
+    let (proposal_prompt, proposal_draft) = if propose {
+        let configured_display_goal = cfg["goal"]
+            .as_str()
+            .map(|g| cx.render(g, input))
+            .map(|g| steve_modules::outbound::strip_untrusted_fences(&g))
+            .filter(|g| !g.trim().is_empty());
+        if let Some((prompt, raw_json)) =
+            ci_failure_proposal(&ev, configured_display_goal.as_deref())
+        {
+            (Some(prompt), Some(raw_json))
+        } else {
+            let display_goal = configured_display_goal.unwrap_or_else(|| {
+                let text = event_display_text(&ev);
+                if text.is_empty() {
+                    summary.clone()
+                } else {
+                    format!("{summary}\n\n{text}")
+                }
+            });
+            (
+                None,
+                Some(steve_modules::outbound::strip_untrusted_fences(
+                    &display_goal,
+                )),
+            )
+        }
+    } else {
+        (None, None)
+    };
     let req = ItemRequest {
         requester: None,
         ws: ws.clone(),
@@ -737,6 +883,8 @@ pub async fn item_create_event(cx: &mut RunCx<'_>, cfg: &Value, input: &Value) -
         tag_ids: super::str_list(cfg, "tags").unwrap_or_default(),
         source: (source_label(src).to_string(), "sig".into()),
         propose,
+        proposal_prompt,
+        proposal_draft,
         accept_auto: cfg["accept"] == "auto",
         run_id: cx.run.id.clone(),
     };

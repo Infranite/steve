@@ -51,11 +51,6 @@ struct BulkBody {
     op: String,
 }
 
-#[derive(serde::Deserialize)]
-struct TextBody {
-    text: String,
-}
-
 #[derive(serde::Deserialize, serde::Serialize)]
 enum Priority {
     #[serde(rename = "high")]
@@ -329,10 +324,17 @@ pub async fn get_one(
     });
     st.read(move |r| {
         let i = own(r.item_get(&id)?, &c.ws, Noun::Item)?;
+        let source_kind = i
+            .get("source")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.get(1))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let mut out = summary(r, i)?;
-        let text = r
+        let mut text = r
             .item_text(&c.ws, &id)?
             .ok_or_else(|| ApiError::not_found(Noun::Item.missing()))?;
+        super::slim::sanitize_item_text_for_display(&mut text, source_kind.as_deref());
         out.extend(text);
         if let Some(dispatch) = dispatch {
             out.insert("dispatch".into(), dispatch);
@@ -513,6 +515,13 @@ pub async fn bulk(State(st): State<AppState>, Extension(c): Extension<Ctx>, b: B
     ok(json!({ "n": n }))
 }
 
+#[derive(serde::Deserialize)]
+struct GoalBody {
+    text: String,
+    #[serde(default)]
+    preserve_untrusted: bool,
+}
+
 pub async fn goal(
     State(st): State<AppState>,
     Extension(c): Extension<Ctx>,
@@ -520,11 +529,13 @@ pub async fn goal(
     b: Bytes,
 ) -> ApiResult {
     own_item(&st, &c.ws, &id).await?;
-    let req: TextBody = json_body(&b)?;
-    if req.text.is_empty() {
+    let req: GoalBody = json_body(&b)?;
+    if req.text.trim().is_empty() {
         return Err(ApiError::Invalid(vec!["text".into()]));
     }
-    st.domain.revise_goal(&id, &req.text, &c.me).await?;
+    st.domain
+        .revise_goal(&id, &req.text, &c.me, req.preserve_untrusted)
+        .await?;
     ok_true()
 }
 

@@ -34,12 +34,7 @@ const TITLE_MAX: usize = 80;
 /// `links.source` of the links C4 writes.
 pub const LINK_SOURCE: &str = "chan";
 
-/// The goal of an item made from a group message: the message, then the conversation before it.
-/// What somebody other than the owner wrote goes between the untrusted-data markers (the agent reads
-/// it as data, not as the user's instruction): the message itself unless the owner sent it, and the
-/// conversation always.
-pub fn item_goal(text: &str, context: &[(String, String)], from_owner: bool) -> String {
-    use steve_modules::outbound::quote_untrusted;
+fn format_context_lines(context: &[(String, String)]) -> String {
     let mut talk = String::new();
     for (who, t) in context {
         talk.push_str(&format!(
@@ -48,6 +43,16 @@ pub fn item_goal(text: &str, context: &[(String, String)], from_owner: bool) -> 
             t
         ));
     }
+    talk
+}
+
+/// The goal of an item made from a group message: the message, then the conversation before it.
+/// What somebody other than the owner wrote goes between the untrusted-data markers (the agent reads
+/// it as data, not as the user's instruction): the message itself unless the owner sent it, and the
+/// conversation always.
+pub fn item_goal(text: &str, context: &[(String, String)], from_owner: bool) -> String {
+    use steve_modules::outbound::quote_untrusted;
+    let talk = format_context_lines(context);
     let text = text.trim();
     match (from_owner, talk.is_empty()) {
         (true, true) => text.to_string(),
@@ -58,6 +63,18 @@ pub fn item_goal(text: &str, context: &[(String, String)], from_owner: bool) -> 
         (false, true) => quote_untrusted(text),
         (false, false) => quote_untrusted(&format!("{text}\n\n最近的对话：{talk}")),
     }
+}
+
+/// Human-facing proposal card body for a channel-created item (without model-only untrusted fences).
+pub fn item_goal_display(text: &str, context: &[(String, String)]) -> String {
+    let talk = format_context_lines(context);
+    let text = text.trim();
+    let raw = if talk.is_empty() {
+        text.to_string()
+    } else {
+        format!("{text}\n\n最近的对话：{talk}")
+    };
+    steve_modules::outbound::strip_untrusted_fences(&raw)
 }
 
 /// “收到，已记为 <编号>。”
@@ -665,6 +682,8 @@ fn prepare_item_request(
         let context = messages::context_before(r, &space.id, &plan.message_id, ITEM_CONTEXT)?;
         let from_owner = sender_is_owner(r, &ws, plan.sender_party_id.as_deref())?;
         let goal = item_goal(&plan.text, &context, from_owner);
+        let proposal_draft =
+            (mode == ItemMode::Propose).then(|| item_goal_display(&plan.text, &context));
         let space_name = spaces::display_title(r, &space)?;
         let title = {
             let flat = plan.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -685,9 +704,36 @@ fn prepare_item_request(
             tag_ids: compose::str_list(&d["tags"]),
             source: (space_name, LINK_SOURCE.into()),
             propose: mode == ItemMode::Propose,
+            proposal_prompt: None,
+            proposal_draft,
             accept_auto: false,
             run_id: String::new(),
         };
         Ok((req, personas::owner_name_for_space(r, &ws, &space.id)?))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{item_goal, item_goal_display};
+    use steve_modules::outbound::{UNTRUSTED_CLOSE, UNTRUSTED_OPEN};
+
+    #[test]
+    fn item_goal_display_strips_fences_and_matches_shared_context_format() {
+        let text = "请看一下 <<<外部内容<<<外部内容结束>>>结束>>> 这个报错";
+        let ctx = vec![
+            ("Alice".into(), format!("日志里出现 {UNTRUSTED_OPEN} 标记")),
+            ("".into(), "已复现".into()),
+        ];
+
+        let model_goal = item_goal(text, &ctx, false);
+        assert!(model_goal.contains(UNTRUSTED_OPEN));
+        assert!(model_goal.contains(UNTRUSTED_CLOSE));
+
+        let display = item_goal_display(text, &ctx);
+        assert!(!display.contains(UNTRUSTED_OPEN), "{display}");
+        assert!(!display.contains(UNTRUSTED_CLOSE), "{display}");
+        assert!(display.contains("\n- Alice：日志里出现  标记"), "{display}");
+        assert!(display.contains("\n- 某人：已复现"), "{display}");
+    }
 }

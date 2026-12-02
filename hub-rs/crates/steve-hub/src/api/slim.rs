@@ -4,8 +4,10 @@
 
 use serde_json::{Map, Value};
 use steve_node_api::{Action, Part, ToolView};
+use steve_types::{DecisionView, Said};
 
 use crate::js::{slice, utf16_len};
+use crate::wire::store::Obj;
 
 const MAX: usize = 4000;
 
@@ -101,6 +103,78 @@ pub fn ev_out(kind: &str, mut d: Value) -> Value {
     slim_value(d)
 }
 
+/// Strips model-only untrusted-content fences from human-facing decision display text before
+/// serving or streaming. Preserves `chan_message` reply drafts verbatim so optimistic-concurrency
+/// draft edits keep matching, and never masks or redacts user/tool text.
+pub fn strip_decision_view_fences(d: &mut DecisionView) {
+    match &mut d.question {
+        Said::Raw { text } => {
+            *text = steve_core::strip_untrusted_fences(text);
+        }
+        Said::Key { template } => {
+            steve_core::strip_decision_prompt_fences(template);
+        }
+    }
+    if d.subject_type != "chan_message" && !d.draft.is_empty() {
+        d.draft = steve_core::strip_untrusted_fences(&d.draft);
+    }
+}
+
+/// Strips model-only untrusted-content fences from a raw `Decision` JSON object returned by
+/// decision settle routes. Never masks or redacts user/tool text.
+pub fn strip_decision_obj_fences(o: &mut Obj) {
+    let is_chan_message = o.get("subject_type").and_then(Value::as_str) == Some("chan_message");
+    if let Some(Value::String(q)) = o.get_mut("question") {
+        *q = steve_core::strip_untrusted_fences(q);
+    }
+    if let Some(qt) = o.get_mut("question_template")
+        && let Ok(mut prompt) = serde_json::from_value::<steve_types::DecisionPrompt>(qt.clone())
+    {
+        steve_core::strip_decision_prompt_fences(&mut prompt);
+        if let Ok(encoded) = serde_json::to_value(prompt) {
+            *qt = encoded;
+        }
+    }
+    if !is_chan_message
+        && let Some(Value::String(draft)) = o.get_mut("draft")
+        && !draft.is_empty()
+    {
+        *draft = steve_core::strip_untrusted_fences(draft);
+    }
+}
+
+/// Strips model-only untrusted-content fences from human-facing `goalsList` entries in item
+/// detail responses for inline-fenced sources (`source.1 ∈ {"sig", "chan"}`), while explicitly
+/// preserving trust provenance (`has_untrusted`, `editable_text`, `untrusted_context`) so goal
+/// editing never escalates untrusted external content into trusted user instructions. Leaves
+/// stored prompt-fenced goals in SQLite untouched for agents, and leaves non-inline sources
+/// (`chat`, `manual`, `mail`, etc.) verbatim.
+pub fn sanitize_item_text_for_display(text: &mut Obj, source_kind: Option<&str>) {
+    if !source_kind.is_some_and(steve_core::supports_inline_untrusted_fences) {
+        return;
+    }
+    if let Some(Value::Array(goals)) = text.get_mut("goalsList") {
+        for g in goals {
+            let Some(obj) = g.as_object_mut() else {
+                continue;
+            };
+            let Some(raw) = obj.get("text").and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            let parts = steve_core::split_goal_trust(&raw);
+            let display = steve_core::strip_untrusted_fences(&raw);
+            obj.insert("text".into(), Value::String(display));
+            if !parts.untrusted.is_empty() {
+                obj.insert("has_untrusted".into(), Value::Bool(true));
+                obj.insert("editable_text".into(), Value::String(parts.user));
+                obj.insert(
+                    "untrusted_context".into(),
+                    Value::String(parts.untrusted.join("\n\n")),
+                );
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +393,132 @@ mod tests {
         let text = out["tool"]["result"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("token=xyz_999  "), "{text}");
         assert_eq!(utf16_len(text), MAX + 1);
+    }
+
+    #[test]
+    fn decision_and_item_display_sanitizers_strip_model_only_untrusted_fences() {
+        use steve_modules::outbound::{UNTRUSTED_CLOSE, UNTRUSTED_OPEN, quote_untrusted};
+        use steve_types::{
+            CiFailedCheck, CiFailureCategory, CiFailureTarget, CiSuggestedAction, DecisionId,
+            DecisionPrompt, DecisionStatus, DecisionTier, DecisionView, Millis, Said, WorkspaceId,
+        };
+
+        let fenced = format!("处理：{}", quote_untrusted("{\"repo\":\"acme/widget\"}"));
+        let mut view = DecisionView {
+            id: DecisionId::from("d_fence"),
+            ws: WorkspaceId::from("default"),
+            kind: "propose".into(),
+            subject_type: "item".into(),
+            subject_id: "ST-1".into(),
+            item_id: None,
+            session_id: None,
+            question: Said::Raw {
+                text: quote_untrusted("先给你方案"),
+            },
+            draft: fenced.clone(),
+            options: vec!["yes".into(), "no".into()],
+            status: DecisionStatus::Open,
+            result: None,
+            requested_by: "steve".into(),
+            resolved_by: None,
+            created: Millis(1),
+            resolved: None,
+            undo_until: None,
+            space_id: None,
+            tier: DecisionTier::Decide,
+            folded: None,
+            revision: 1,
+            wait: None,
+        };
+        strip_decision_view_fences(&mut view);
+        assert_eq!(view.draft, "处理：{\"repo\":\"acme/widget\"}");
+        assert!(!view.draft.contains(UNTRUSTED_OPEN));
+        assert!(!view.draft.contains(UNTRUSTED_CLOSE));
+        assert_eq!(
+            view.question,
+            Said::Raw {
+                text: "先给你方案".into()
+            }
+        );
+
+        // Structured DecisionPrompt (Said::Key) must also have embedded fence markers stripped.
+        let mut key_view = view.clone();
+        key_view.question = Said::Key {
+            template: DecisionPrompt::CiFailureProposal {
+                repo: "acme/widget".into(),
+                target: CiFailureTarget::PullRequest {
+                    number: 42,
+                    title: Some(format!("Fix {UNTRUSTED_CLOSE} bug")),
+                    branch: Some(format!("feat/{UNTRUSTED_OPEN}branch")),
+                },
+                head_sha: Some("abcdef1".into()),
+                url: None,
+                failed: vec![CiFailedCheck {
+                    name: format!("lint {UNTRUSTED_CLOSE}"),
+                    conclusion: Some("failure".into()),
+                    url: None,
+                }],
+                category: CiFailureCategory::CodeFailure,
+                suggested_action: CiSuggestedAction::FixCode,
+                configured_goal: Some(format!("仅重跑 {UNTRUSTED_OPEN}")),
+            },
+        };
+        strip_decision_view_fences(&mut key_view);
+        let key_json = serde_json::to_string(&key_view.question).unwrap();
+        assert!(!key_json.contains(UNTRUSTED_OPEN), "{key_json}");
+        assert!(!key_json.contains(UNTRUSTED_CLOSE), "{key_json}");
+
+        let mut dec_obj = Obj::new();
+        dec_obj.insert("subject_type".into(), json!("item"));
+        dec_obj.insert(
+            "question_template".into(),
+            json!({
+                "code": "ci_failure_proposal",
+                "repo": "acme/widget",
+                "target": { "kind": "branch", "name": format!("main{UNTRUSTED_CLOSE}") },
+                "failed": [],
+                "category": "code_failure",
+                "suggested_action": "fix_code"
+            }),
+        );
+        strip_decision_obj_fences(&mut dec_obj);
+        let dec_obj_json = serde_json::to_string(&dec_obj).unwrap();
+        assert!(!dec_obj_json.contains(UNTRUSTED_CLOSE), "{dec_obj_json}");
+
+        let mut item_text = Obj::new();
+        item_text.insert(
+            "goalsList".into(),
+            json!([
+                {"version": 1, "text": fenced, "created": 1},
+                {"version": 2, "text": "纯用户目标", "created": 2}
+            ]),
+        );
+        sanitize_item_text_for_display(&mut item_text, Some("sig"));
+        assert_eq!(
+            item_text["goalsList"][0]["text"],
+            json!("处理：{\"repo\":\"acme/widget\"}")
+        );
+        assert_eq!(item_text["goalsList"][0]["has_untrusted"], json!(true));
+        assert_eq!(item_text["goalsList"][0]["editable_text"], json!("处理："));
+        assert_eq!(
+            item_text["goalsList"][0]["untrusted_context"],
+            json!("{\"repo\":\"acme/widget\"}")
+        );
+        assert_eq!(item_text["goalsList"][1]["text"], json!("纯用户目标"));
+        assert!(item_text["goalsList"][1].get("has_untrusted").is_none());
+
+        // Non-inline sources (`chat`, `manual`, `mail`) must keep text verbatim and never split out
+        // `editable_text` even when the body contains literal fence markers.
+        for non_inline in [Some("chat"), Some("manual"), Some("mail"), None] {
+            let mut raw_item = Obj::new();
+            raw_item.insert(
+                "goalsList".into(),
+                json!([{"version": 1, "text": fenced, "created": 1}]),
+            );
+            sanitize_item_text_for_display(&mut raw_item, non_inline);
+            assert_eq!(raw_item["goalsList"][0]["text"], json!(fenced));
+            assert!(raw_item["goalsList"][0].get("has_untrusted").is_none());
+            assert!(raw_item["goalsList"][0].get("editable_text").is_none());
+        }
     }
 }
