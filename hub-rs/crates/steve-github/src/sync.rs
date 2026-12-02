@@ -218,17 +218,55 @@ fn settled(rows: &[CheckRow]) -> Option<&'static str> {
 }
 
 /// Formats actionable failing checks into the structured `payload.failed` array.
-fn failed_entries(failing: &[&CheckRow]) -> Vec<Value> {
+const MAX_PAYLOAD_ANNOTATIONS_PER_CHECK: usize = 5;
+const MAX_PAYLOAD_ANNOTATION_CHARS: usize = 300;
+
+fn failed_entries(
+    failing: &[&CheckRow],
+    annotations: Option<&BTreeMap<String, Vec<crate::ci_triage::CheckAnnotation>>>,
+) -> Vec<Value> {
     failing
         .iter()
         .map(|c| {
-            json!({
-                "name": c.name,
-                "conclusion": c.conclusion,
-                "job_id": c.job_id,
-                "run_id": c.run_id,
-                "url": c.url,
-            })
+            let mut obj = serde_json::Map::new();
+            obj.insert("name".into(), json!(c.name));
+            obj.insert("conclusion".into(), json!(c.conclusion));
+            obj.insert("job_id".into(), json!(c.job_id));
+            obj.insert("run_id".into(), json!(c.run_id));
+            obj.insert("url".into(), json!(c.url));
+            if let Some(anns) = annotations.and_then(|m| m.get(&c.ext_id)) {
+                let compact: Vec<Value> = anns
+                    .iter()
+                    .filter(|a| !a.message.trim().is_empty() || !a.title.trim().is_empty())
+                    .take(MAX_PAYLOAD_ANNOTATIONS_PER_CHECK)
+                    .map(|a| {
+                        let mut a_obj = serde_json::Map::new();
+                        if !a.path.is_empty() {
+                            a_obj.insert("path".into(), json!(cut(&a.path, 200)));
+                        }
+                        if !a.annotation_level.is_empty() {
+                            a_obj.insert("level".into(), json!(a.annotation_level));
+                        }
+                        if !a.title.is_empty() {
+                            a_obj.insert(
+                                "title".into(),
+                                json!(cut(&a.title, MAX_PAYLOAD_ANNOTATION_CHARS)),
+                            );
+                        }
+                        if !a.message.is_empty() {
+                            a_obj.insert(
+                                "message".into(),
+                                json!(cut(&a.message, MAX_PAYLOAD_ANNOTATION_CHARS)),
+                            );
+                        }
+                        Value::Object(a_obj)
+                    })
+                    .collect();
+                if !compact.is_empty() {
+                    obj.insert("annotations".into(), Value::Array(compact));
+                }
+            }
+            Value::Object(obj)
         })
         .collect()
 }
@@ -239,7 +277,7 @@ fn failed_list(rows: &[CheckRow]) -> Vec<Value> {
         .into_iter()
         .filter(|c| row_is_failure(c))
         .collect();
-    failed_entries(&failing)
+    failed_entries(&failing, None)
 }
 
 /// ISO 8601 → Unix ms.
@@ -968,6 +1006,70 @@ fn simulate_checks(existing: &[CheckRow], incoming: &[CheckRow], sha: &str) -> V
     out
 }
 
+async fn inspect_actions_run(
+    conn: &crate::api::GhConn,
+    repo: &RepoRow,
+    rid: i64,
+    now: i64,
+    f: &mut Fetched,
+    failing_run_ids: &mut Vec<String>,
+    cancelled_run_ids: &mut Vec<String>,
+) {
+    let run_path = format!("/repos/{}/actions/runs/{rid}", repo.full_name);
+    if let Ok(run_body) = conn.get(&run_path).await {
+        let status = run_body["status"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let conclusion = run_body["conclusion"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let run_attempt = run_body["run_attempt"].as_u64();
+        if status.is_some() || conclusion.is_some() || run_attempt.is_some() {
+            f.live_runs.insert(
+                rid,
+                crate::ci_triage::LiveRunState {
+                    status,
+                    conclusion,
+                    run_attempt,
+                },
+            );
+        }
+    }
+    if !f.run_jobs.contains_key(&rid) {
+        let jobs_path = format!(
+            "/repos/{}/actions/runs/{rid}/jobs?filter=latest",
+            repo.full_name
+        );
+        if let Ok(job_list) = conn.get_all(&jobs_path, Some("jobs")).await {
+            let mut rows = Vec::with_capacity(job_list.len());
+            for v in &job_list {
+                if let Some(id) = v["id"].as_i64() {
+                    let has_steps = v["steps"].as_array().is_some_and(|a| !a.is_empty());
+                    f.job_has_steps.insert(id.to_string(), has_steps);
+                }
+                if let Some(row) = check_from_job(repo, v, now) {
+                    if crate::ci_triage::is_actionable_failure(&row)
+                        && !failing_run_ids.contains(&row.ext_id)
+                    {
+                        failing_run_ids.push(row.ext_id.clone());
+                    } else if row.status == "completed"
+                        && row.conclusion.as_deref() == Some("cancelled")
+                        && !cancelled_run_ids.contains(&row.ext_id)
+                    {
+                        cancelled_run_ids.push(row.ext_id.clone());
+                    }
+                    rows.push(row);
+                }
+            }
+            f.run_jobs.insert(rid, rows);
+        }
+    }
+}
+
 impl GitHub {
     async fn verify_heads(
         &self,
@@ -1242,6 +1344,7 @@ impl GitHub {
         };
 
         let mut failing_actions_runs: BTreeSet<i64> = BTreeSet::new();
+        let mut cancelled_rows_by_ext: BTreeMap<String, CheckRow> = BTreeMap::new();
         if !sha.is_empty() && !incoming.is_empty() {
             let (existing_checks, open_prs) = self
                 .store()
@@ -1265,9 +1368,11 @@ impl GitHub {
                     }
                 } else if row.status == "completed"
                     && row.conclusion.as_deref() == Some("cancelled")
-                    && !cancelled_run_ids.contains(&row.ext_id)
                 {
-                    cancelled_run_ids.push(row.ext_id.clone());
+                    if !cancelled_run_ids.contains(&row.ext_id) {
+                        cancelled_run_ids.push(row.ext_id.clone());
+                    }
+                    cancelled_rows_by_ext.insert(row.ext_id.clone(), row.clone());
                 }
             }
             let targets = failure_head_targets(repo, &sha, branch, &open_prs, &simulated);
@@ -1296,68 +1401,27 @@ impl GitHub {
         //    `run_attempt` — matching `ops/cut-release.py` taking the run's latest attempt) and
         //    latest-attempt job list (for `scripts/rerun-unacquired.py`'s `not j.get("steps")`
         //    guard, cancelled siblings, and stale Attempt 1 `CI gate` detection).
+        let mut inspected_runs: BTreeSet<i64> = BTreeSet::new();
         for rid in failing_actions_runs
             .iter()
             .copied()
             .take(crate::ci_triage::MAX_RUNS_INSPECT_PER_SYNC)
         {
-            let run_path = format!("/repos/{}/actions/runs/{rid}", repo.full_name);
-            if let Ok(run_body) = conn.get(&run_path).await {
-                let status = run_body["status"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let conclusion = run_body["conclusion"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let run_attempt = run_body["run_attempt"].as_u64();
-                if status.is_some() || conclusion.is_some() || run_attempt.is_some() {
-                    f.live_runs.insert(
-                        rid,
-                        crate::ci_triage::LiveRunState {
-                            status,
-                            conclusion,
-                            run_attempt,
-                        },
-                    );
-                }
-            }
-            if !f.run_jobs.contains_key(&rid) {
-                let jobs_path = format!(
-                    "/repos/{}/actions/runs/{rid}/jobs?filter=latest",
-                    repo.full_name
-                );
-                if let Ok(job_list) = conn.get_all(&jobs_path, Some("jobs")).await {
-                    let mut rows = Vec::with_capacity(job_list.len());
-                    for v in &job_list {
-                        if let Some(id) = v["id"].as_i64() {
-                            let has_steps = v["steps"].as_array().is_some_and(|a| !a.is_empty());
-                            f.job_has_steps.insert(id.to_string(), has_steps);
-                        }
-                        if let Some(row) = check_from_job(repo, v, now) {
-                            if crate::ci_triage::is_actionable_failure(&row)
-                                && !failing_run_ids.contains(&row.ext_id)
-                            {
-                                failing_run_ids.push(row.ext_id.clone());
-                            } else if row.status == "completed"
-                                && row.conclusion.as_deref() == Some("cancelled")
-                                && !cancelled_run_ids.contains(&row.ext_id)
-                            {
-                                cancelled_run_ids.push(row.ext_id.clone());
-                            }
-                            rows.push(row);
-                        }
-                    }
-                    f.run_jobs.insert(rid, rows);
-                }
-            }
+            inspected_runs.insert(rid);
+            inspect_actions_run(
+                &conn,
+                repo,
+                rid,
+                now,
+                &mut f,
+                &mut failing_run_ids,
+                &mut cancelled_run_ids,
+            )
+            .await;
         }
 
-        // 1. Failing and cancelled check-run annotations (Rule ③ typed infrastructure classifier
-        //    and `scripts/rerun-unacquired.py` unacquired-runner detection).
+        // 1. Failing and cancelled check-run annotations (Rule ③ typed infrastructure classifier,
+        //    timeout-minutes cancelled job evidence, and `scripts/rerun-unacquired.py` detection).
         let mut seen_ann: BTreeSet<String> = BTreeSet::new();
         for ext_id in failing_run_ids
             .iter()
@@ -1379,6 +1443,43 @@ impl GitHub {
                     f.annotations.insert(ext_id.clone(), parsed);
                 }
             }
+        }
+
+        // 1b. If a workflow run had no failing gate check yet one of its cancelled jobs hit
+        //     `timeout-minutes`, inspect its live run state and latest-attempt jobs too so
+        //     superseded attempts are still suppressed and timeout evidence is complete.
+        let mut timeout_cancelled_runs: BTreeSet<i64> = BTreeSet::new();
+        for (ext_id, row) in &cancelled_rows_by_ext {
+            let Some(rid) = row.run_id else {
+                continue;
+            };
+            if inspected_runs.contains(&rid) {
+                continue;
+            }
+            let anns = f.annotations.get(ext_id).map(Vec::as_slice).unwrap_or(&[]);
+            let (title, summary) = f
+                .output_text
+                .get(ext_id)
+                .map(|(t, s)| (t.as_deref(), s.as_deref()))
+                .unwrap_or((None, None));
+            if crate::ci_triage::has_max_execution_time_evidence(row, title, summary, anns) {
+                timeout_cancelled_runs.insert(rid);
+            }
+        }
+        for rid in timeout_cancelled_runs
+            .into_iter()
+            .take(crate::ci_triage::MAX_RUNS_INSPECT_PER_SYNC.saturating_sub(inspected_runs.len()))
+        {
+            inspect_actions_run(
+                &conn,
+                repo,
+                rid,
+                now,
+                &mut f,
+                &mut failing_run_ids,
+                &mut cancelled_run_ids,
+            )
+            .await;
         }
 
         // 2. Repository-declared required/gate checks (Rule ⑤: rulesets + classic branch protection).
@@ -2333,7 +2434,7 @@ impl GitHub {
                             }],
                         });
                     }
-                    let failed = failed_entries(&failing);
+                    let failed = failed_entries(&failing, Some(&fetched.annotations));
                     let names: Vec<&str> = failing.iter().map(|c| c.name.as_str()).collect();
                     let evidence = build_evidence(&failing, fetched);
                     let classification = classify_ci_failure(&evidence);
@@ -2526,7 +2627,8 @@ impl GitHub {
                                 if is_sha_superseded(sha, live_head) {
                                     fx.check_metrics.push(("branch", "superseded"));
                                 } else {
-                                    let failed = failed_entries(&failing);
+                                    let failed =
+                                        failed_entries(&failing, Some(&fetched.annotations));
                                     let names: Vec<&str> =
                                         failing.iter().map(|c| c.name.as_str()).collect();
                                     let evidence = build_evidence(&failing, fetched);

@@ -38,6 +38,10 @@ pub const MAX_RUNS_INSPECT_PER_SYNC: usize = 4;
 /// Substring written by GitHub Actions on the platform annotation when a job waited out its queue
 /// without acquiring a hosted runner (matches `scripts/rerun-unacquired.py::UNACQUIRED`).
 pub const UNACQUIRED_ANNOTATION: &str = "not acquired by Runner";
+/// Substring written by GitHub Actions on the platform annotation when a job is cancelled because
+/// it exceeded its configured `timeout-minutes` (or runner maximum execution time), e.g.
+/// `"The job has exceeded the maximum execution time of 45m0s"`.
+pub const MAX_EXECUTION_TIME_ANNOTATION: &str = "has exceeded the maximum execution time of";
 /// Default workflow gate check that runs with `if: always()` even on cancelled/unacquired runs
 /// (matches `scripts/rerun-unacquired.py::GATE`).
 pub const DEFAULT_GATE_CHECK: &str = "CI gate";
@@ -104,7 +108,6 @@ pub enum InfraReason {
     RunnerNotAcquired,
     RunnerLostCommunication,
     RunnerShutdown,
-    RunnerMaxExecutionTime,
     ActionsServiceError,
     ArtifactServiceError,
     ActionDownloadError,
@@ -118,7 +121,6 @@ impl InfraReason {
             Self::RunnerNotAcquired => "runner_not_acquired",
             Self::RunnerLostCommunication => "runner_lost_communication",
             Self::RunnerShutdown => "runner_shutdown",
-            Self::RunnerMaxExecutionTime => "runner_max_execution_time",
             Self::ActionsServiceError => "actions_service_error",
             Self::ArtifactServiceError => "artifact_service_error",
             Self::ActionDownloadError => "action_download_error",
@@ -157,10 +159,6 @@ const INFRA_RULES: &[InfraRule] = &[
     InfraRule {
         reason: InfraReason::RunnerShutdown,
         needle: "the runner has received a shutdown signal",
-    },
-    InfraRule {
-        reason: InfraReason::RunnerMaxExecutionTime,
-        needle: "has exceeded the maximum execution time of",
     },
     InfraRule {
         reason: InfraReason::ActionsServiceError,
@@ -290,7 +288,39 @@ fn match_infra_text(text: &str) -> Option<InfraReason> {
         .map(|rule| rule.reason)
 }
 
+fn contains_max_execution_time_phrase(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .contains(MAX_EXECUTION_TIME_ANNOTATION)
+}
+
+/// True when structured platform annotations or check output report that the job hit its execution
+/// time limit (`timeout-minutes` / runner maximum execution time).
+pub fn has_max_execution_time_evidence(
+    check: &CheckRow,
+    output_title: Option<&str>,
+    output_summary: Option<&str>,
+    annotations: &[CheckAnnotation],
+) -> bool {
+    annotations.iter().any(|a| {
+        a.is_platform_path()
+            && (contains_max_execution_time_phrase(&a.title)
+                || contains_max_execution_time_phrase(&a.message))
+    }) || contains_max_execution_time_phrase(&check.summary)
+        || output_title.is_some_and(contains_max_execution_time_phrase)
+        || output_summary.is_some_and(contains_max_execution_time_phrase)
+}
+
 fn classify_one(ev: &CheckEvidence<'_>) -> PerCheckClass {
+    if ev.check.conclusion.as_deref() == Some("timed_out")
+        || has_max_execution_time_evidence(
+            ev.check,
+            ev.output_title,
+            ev.output_summary,
+            ev.annotations,
+        )
+    {
+        return PerCheckClass::TimedOut;
+    }
     for ann in ev.annotations {
         if ann.is_platform_path()
             && let Some(reason) =
@@ -305,9 +335,6 @@ fn classify_one(ev: &CheckEvidence<'_>) -> PerCheckClass {
     {
         return PerCheckClass::Infrastructure(reason);
     }
-    if ev.check.conclusion.as_deref() == Some("timed_out") {
-        return PerCheckClass::TimedOut;
-    }
     if ev
         .annotations
         .iter()
@@ -321,8 +348,9 @@ fn classify_one(ev: &CheckEvidence<'_>) -> PerCheckClass {
 /// Classifies a commit's actionable failing checks deterministically.
 /// - All checks matched as infrastructure -> `Infrastructure` + `RerunFailedJobs` (if Actions `run_id`
 ///   exists, else `Investigate`).
-/// - All checks `timed_out` (or mix with infrastructure) -> `Timeout` + `RerunFailedJobs` (if Actions
-///   `run_id` exists, else `Investigate`).
+/// - All checks timed out (`conclusion == "timed_out"` or cancelled at `timeout-minutes` with
+///   [`MAX_EXECUTION_TIME_ANNOTATION`], optionally alongside infrastructure) -> `Timeout` +
+///   `Investigate`.
 /// - Any source-file failure annotation -> `CodeFailure` + `FixCode`.
 /// - Otherwise (unsure) -> `Unknown` + `FixCode` (treated as a real failure).
 pub fn classify_ci_failure(evidence: &[CheckEvidence<'_>]) -> CiClassification {
@@ -391,11 +419,7 @@ pub fn classify_ci_failure(evidence: &[CheckEvidence<'_>]) -> CiClassification {
     }) {
         return CiClassification {
             category: CiFailureCategory::Timeout,
-            suggested_action: if can_rerun {
-                CiSuggestedAction::RerunFailedJobs
-            } else {
-                CiSuggestedAction::Investigate
-            },
+            suggested_action: CiSuggestedAction::Investigate,
             infra_reasons,
             rerun_run_ids,
         };
@@ -528,22 +552,53 @@ fn is_unacquired_job(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>) -> bool {
         })
 }
 
-enum RunVerdict {
+/// True when `c` is a GitHub Actions job that was marked `conclusion = "cancelled"` because it
+/// exceeded its execution time limit (`timeout-minutes` / [`MAX_EXECUTION_TIME_ANNOTATION`]),
+/// distinct from unacquired runners and manually cancelled jobs.
+pub fn is_timeout_cancelled_job(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>) -> bool {
+    if c.status != "completed" || c.run_id.is_none() || c.conclusion.as_deref() != Some("cancelled")
+    {
+        return false;
+    }
+    let Some(cx) = ctx else {
+        return false;
+    };
+    if is_unacquired_job(c, ctx) {
+        return false;
+    }
+    let anns = cx
+        .annotations
+        .and_then(|m| m.get(&c.ext_id))
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let (title, summary) = cx
+        .output_text
+        .and_then(|m| m.get(&c.ext_id))
+        .map(|(t, s)| (t.as_deref(), s.as_deref()))
+        .unwrap_or((None, None));
+    has_max_execution_time_evidence(c, title, summary, anns)
+}
+
+enum RunVerdict<'a> {
     /// A newer attempt of this workflow run is currently queued or running on GitHub.
     Pending,
     /// This run's latest attempt is not an actionable failure (superseded by a newer attempt,
     /// manually cancelled, or unacquired runner matching `scripts/rerun-unacquired.py`).
     Suppressed,
     /// This run's latest attempt genuinely failed; `stale_ext_ids` lists failing check-run IDs
-    /// belonging to an earlier attempt that are absent from the latest attempt's jobs.
-    Active { stale_ext_ids: BTreeSet<String> },
+    /// belonging to an earlier attempt that are absent from the latest attempt's jobs, and
+    /// `timeout_jobs` lists latest-attempt sibling jobs cancelled at `timeout-minutes`.
+    Active {
+        stale_ext_ids: BTreeSet<String>,
+        timeout_jobs: Vec<&'a CheckRow>,
+    },
 }
 
-fn inspect_failing_run(
+fn inspect_failing_run<'a>(
     rid: i64,
-    latest: &[&CheckRow],
-    ctx: Option<&RunTriageContext<'_>>,
-) -> RunVerdict {
+    latest: &[&'a CheckRow],
+    ctx: Option<&RunTriageContext<'a>>,
+) -> RunVerdict<'a> {
     let live = ctx.and_then(|cx| cx.live_runs).and_then(|m| m.get(&rid));
     let fetched_jobs = ctx.and_then(|cx| cx.run_jobs).and_then(|m| m.get(&rid));
 
@@ -551,8 +606,11 @@ fn inspect_failing_run(
     //    - If the latest attempt is still queued/in_progress, do NOT emit a failure from an earlier
     //      attempt (e.g. Attempt 1's `CI gate` failure while Attempt 2 is running).
     //    - If the incoming webhook was for an earlier `run_attempt` than live `run_attempt`, ignore.
-    //    - If the latest attempt completed as non-failure (`success`, `cancelled`, `skipped`, etc.),
-    //      suppress the run.
+    //    - If the latest attempt completed as a non-failure other than `cancelled` (`success`,
+    //      `skipped`, `neutral`, etc.), suppress immediately. For `conclusion == "cancelled"`,
+    //      inspect the latest attempt's jobs first so a job cancelled at `timeout-minutes` is
+    //      distinguished from manual/concurrency cancellation.
+    let mut live_completed_cancelled = false;
     if let Some(run) = live {
         if let Some(status) = run.status.as_deref()
             && !status.eq_ignore_ascii_case("completed")
@@ -573,40 +631,40 @@ fn inspect_failing_run(
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("completed"))
             && let Some(concl) = run.conclusion.as_deref()
-            && CheckConclusion::parse(Some(concl)).is_some_and(|c| !c.is_failure())
         {
-            return RunVerdict::Suppressed;
+            if concl.eq_ignore_ascii_case("cancelled") {
+                live_completed_cancelled = true;
+            } else if CheckConclusion::parse(Some(concl)).is_some_and(|c| !c.is_failure()) {
+                return RunVerdict::Suppressed;
+            }
         }
     }
 
-    // 2. Live latest-attempt jobs (`GET /actions/runs/{rid}/jobs`, GitHub defaults to `filter=latest`):
+    // 2. Live latest-attempt jobs (`GET /actions/runs/{rid}/jobs?filter=latest`):
     //    - Any job not yet completed means the latest attempt is still running -> Pending.
-    //    - Zero actionable failures in the latest attempt's jobs -> earlier failure was superseded.
-    //    - Any stored failing check row whose `ext_id` is absent from the latest attempt's jobs is
-    //      from an earlier attempt (e.g. Attempt 1's `CI gate`) and must not emit a failure.
+    //    - Zero actionable failures and zero timeout-cancelled jobs in the latest attempt ->
+    //      earlier failure was superseded.
+    //    - Any stored failing/timeout row whose `ext_id` is absent from the latest attempt's jobs
+    //      is from an earlier attempt (e.g. Attempt 1's `CI gate`) and must not emit a failure.
     let mut stale_ext_ids: BTreeSet<String> = BTreeSet::new();
-    let run_checks: Vec<&CheckRow> = if let Some(jobs) = fetched_jobs
+    let has_fetched_jobs = fetched_jobs.is_some_and(|jobs| !jobs.is_empty());
+    let run_checks: Vec<&'a CheckRow> = if let Some(jobs) = fetched_jobs
         && !jobs.is_empty()
     {
         if jobs.iter().any(|j| j.status != "completed") {
             return RunVerdict::Pending;
         }
-        if !jobs.iter().any(is_actionable_failure) {
-            return RunVerdict::Suppressed;
-        }
         let latest_job_ids: BTreeSet<&str> = jobs.iter().map(|j| j.ext_id.as_str()).collect();
-        for row in latest
-            .iter()
-            .copied()
-            .filter(|c| c.run_id == Some(rid) && is_actionable_failure(c))
-        {
+        for row in latest.iter().copied().filter(|c| {
+            c.run_id == Some(rid) && (is_actionable_failure(c) || is_timeout_cancelled_job(c, ctx))
+        }) {
             if !latest_job_ids.contains(row.ext_id.as_str()) {
                 stale_ext_ids.insert(row.ext_id.clone());
             }
         }
         // Prefer stored rows for matching latest-attempt `ext_id`s so `output.title` summaries
         // from check-runs are preserved, while excluding stale earlier-attempt rows.
-        let mut by_ext: BTreeMap<&str, &CheckRow> = BTreeMap::new();
+        let mut by_ext: BTreeMap<&str, &'a CheckRow> = BTreeMap::new();
         for job in jobs {
             by_ext.insert(job.ext_id.as_str(), job);
         }
@@ -626,11 +684,29 @@ fn inspect_failing_run(
             .collect()
     };
 
+    let timeout_jobs: Vec<&'a CheckRow> = run_checks
+        .iter()
+        .copied()
+        .filter(|c| is_timeout_cancelled_job(c, ctx))
+        .collect();
+    if has_fetched_jobs
+        && !run_checks.iter().any(|c| is_actionable_failure(c))
+        && timeout_jobs.is_empty()
+    {
+        return RunVerdict::Suppressed;
+    }
+    if live_completed_cancelled && timeout_jobs.is_empty() {
+        return RunVerdict::Suppressed;
+    }
+
     if is_run_suppressed_non_failure(&run_checks, ctx) {
         return RunVerdict::Suppressed;
     }
 
-    RunVerdict::Active { stale_ext_ids }
+    RunVerdict::Active {
+        stale_ext_ids,
+        timeout_jobs,
+    }
 }
 
 fn is_run_suppressed_non_failure(
@@ -783,7 +859,7 @@ pub fn evaluate_checks_for_signal<'a>(
 pub fn evaluate_checks_for_signal_with_context<'a>(
     rows: &'a [CheckRow],
     required_contexts: Option<&BTreeSet<String>>,
-    ctx: Option<&RunTriageContext<'_>>,
+    ctx: Option<&RunTriageContext<'a>>,
 ) -> SignalCheckOutcome<'a> {
     let latest = latest_checks(rows);
     let scoped = filter_gate_checks(&latest, required_contexts);
@@ -793,16 +869,17 @@ pub fn evaluate_checks_for_signal_with_context<'a>(
     if scoped.iter().any(|c| c.status != "completed") {
         return SignalCheckOutcome::Pending;
     }
-    let failing: Vec<&CheckRow> = scoped
+    let failing: Vec<&'a CheckRow> = scoped
         .iter()
         .copied()
-        .filter(|c| is_actionable_failure(c))
+        .filter(|c| is_actionable_failure(c) || is_timeout_cancelled_job(c, ctx))
         .collect();
     if !failing.is_empty() {
         let failing_run_ids: BTreeSet<i64> = failing.iter().filter_map(|c| c.run_id).collect();
         let mut pending_runs: BTreeSet<i64> = BTreeSet::new();
         let mut suppressed_runs: BTreeSet<i64> = BTreeSet::new();
         let mut stale_attempt_ext_ids: BTreeSet<String> = BTreeSet::new();
+        let mut extra_timeout_jobs: Vec<&'a CheckRow> = Vec::new();
         for rid in failing_run_ids {
             match inspect_failing_run(rid, &latest, ctx) {
                 RunVerdict::Pending => {
@@ -811,12 +888,16 @@ pub fn evaluate_checks_for_signal_with_context<'a>(
                 RunVerdict::Suppressed => {
                     suppressed_runs.insert(rid);
                 }
-                RunVerdict::Active { stale_ext_ids } => {
+                RunVerdict::Active {
+                    stale_ext_ids,
+                    timeout_jobs,
+                } => {
                     stale_attempt_ext_ids.extend(stale_ext_ids);
+                    extra_timeout_jobs.extend(timeout_jobs);
                 }
             }
         }
-        let kept: Vec<&CheckRow> = failing
+        let mut kept: Vec<&'a CheckRow> = failing
             .into_iter()
             .filter(|c| match c.run_id {
                 Some(rid) => {
@@ -827,7 +908,16 @@ pub fn evaluate_checks_for_signal_with_context<'a>(
                 None => true,
             })
             .collect();
+        let mut kept_ids: BTreeSet<&str> = kept.iter().map(|c| c.ext_id.as_str()).collect();
+        for job in extra_timeout_jobs {
+            if kept_ids.insert(job.ext_id.as_str()) {
+                kept.push(job);
+            }
+        }
         if !kept.is_empty() {
+            kept.sort_by(|a, b| {
+                (a.kind.as_str(), a.name.as_str()).cmp(&(b.kind.as_str(), b.name.as_str()))
+            });
             return SignalCheckOutcome::Failed { failing: kept };
         }
         if !pending_runs.is_empty() {
@@ -2529,5 +2619,211 @@ mod tests {
             &(MAX_EMITTED_CI_FAILURES + 9).to_string(),
         );
         assert!(has_emitted_ci_failure(&state, &newest));
+    }
+
+    #[test]
+    fn timeout_cancelled_jobs_are_included_in_evidence_and_classified_as_timeout_investigate() {
+        let mut req = BTreeSet::new();
+        req.insert("CI gate".to_owned());
+
+        let web_ok = check("web", "1", "completed", Some("success"), Some(881));
+        let timed_out_job = check(
+            "rust-test (ubuntu-22.04, 4/4)",
+            "143716803912",
+            "completed",
+            Some("cancelled"),
+            Some(881),
+        );
+        let gate_fail = check(
+            "CI gate",
+            "143748856866",
+            "completed",
+            Some("failure"),
+            Some(881),
+        );
+
+        let timeout_ann = vec![CheckAnnotation {
+            path: ".github".into(),
+            annotation_level: "failure".into(),
+            title: String::new(),
+            message: "The job has exceeded the maximum execution time of 45m0s".into(),
+        }];
+        let gate_ann = vec![CheckAnnotation {
+            path: ".github".into(),
+            annotation_level: "failure".into(),
+            title: String::new(),
+            message: "Process completed with exit code 1.".into(),
+        }];
+        let mut anns = BTreeMap::new();
+        anns.insert(timed_out_job.ext_id.clone(), timeout_ann.clone());
+        anns.insert(gate_fail.ext_id.clone(), gate_ann.clone());
+
+        let mut steps = BTreeMap::new();
+        steps.insert(web_ok.ext_id.clone(), true);
+        steps.insert(timed_out_job.ext_id.clone(), true);
+        steps.insert(gate_fail.ext_id.clone(), true);
+
+        let mut live_failed = BTreeMap::new();
+        live_failed.insert(
+            881,
+            LiveRunState {
+                status: Some("completed".into()),
+                conclusion: Some("failure".into()),
+                run_attempt: Some(1),
+            },
+        );
+        let mut run_jobs = BTreeMap::new();
+        run_jobs.insert(
+            881,
+            vec![web_ok.clone(), timed_out_job.clone(), gate_fail.clone()],
+        );
+
+        let ctx = RunTriageContext {
+            annotations: Some(&anns),
+            job_has_steps: Some(&steps),
+            live_runs: Some(&live_failed),
+            run_jobs: Some(&run_jobs),
+            ..Default::default()
+        };
+
+        // 1) #881 exact scenario: `rust-test (ubuntu-22.04, 4/4)` (cancelled at 45m0s) + `CI gate`
+        //    (failure) -> both are in `failing` in canonical `(kind, name)` order, classified as Timeout + Investigate!
+        let rows = [web_ok.clone(), timed_out_job.clone(), gate_fail.clone()];
+        let SignalCheckOutcome::Failed { failing } =
+            evaluate_checks_for_signal_with_context(&rows, Some(&req), Some(&ctx))
+        else {
+            panic!("expected Failed outcome for #881 timeout-minutes run");
+        };
+        let names: Vec<&str> = failing.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["CI gate", "rust-test (ubuntu-22.04, 4/4)"]);
+
+        let evidence: Vec<CheckEvidence<'_>> = failing
+            .iter()
+            .map(|c| CheckEvidence {
+                check: c,
+                output_title: None,
+                output_summary: None,
+                annotations: anns.get(&c.ext_id).map(Vec::as_slice).unwrap_or(&[]),
+            })
+            .collect();
+        let classified = classify_ci_failure(&evidence);
+        assert_eq!(classified.category, CiFailureCategory::Timeout);
+        assert_eq!(classified.suggested_action, CiSuggestedAction::Investigate);
+        assert!(classified.infra_reasons.is_empty());
+
+        // 2) Out-of-order `check_run` for `CI gate` ONLY in stored rows while `ctx.run_jobs` has
+        //    the timed-out sibling -> STILL surfaces both `CI gate` and `rust-test (ubuntu-22.04, 4/4)`!
+        let gate_only = [gate_fail.clone()];
+        let SignalCheckOutcome::Failed { failing: ooo } =
+            evaluate_checks_for_signal_with_context(&gate_only, Some(&req), Some(&ctx))
+        else {
+            panic!("expected Failed for out-of-order CI gate check_run");
+        };
+        let ooo_names: Vec<&str> = ooo.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(ooo_names, vec!["CI gate", "rust-test (ubuntu-22.04, 4/4)"]);
+
+        // 3) Workflow WITHOUT `CI gate` where `rust-test` hit `timeout-minutes` and GitHub marked
+        //    `workflow_run.conclusion = "cancelled"` -> still surfaces Timeout + Investigate!
+        let mut live_cancelled = BTreeMap::new();
+        live_cancelled.insert(
+            881,
+            LiveRunState {
+                status: Some("completed".into()),
+                conclusion: Some("cancelled".into()),
+                run_attempt: Some(1),
+            },
+        );
+        let mut run_jobs_no_gate = BTreeMap::new();
+        run_jobs_no_gate.insert(881, vec![web_ok.clone(), timed_out_job.clone()]);
+        let ctx_no_gate = RunTriageContext {
+            annotations: Some(&anns),
+            job_has_steps: Some(&steps),
+            live_runs: Some(&live_cancelled),
+            run_jobs: Some(&run_jobs_no_gate),
+            ..Default::default()
+        };
+        let no_gate_rows = [web_ok.clone(), timed_out_job.clone()];
+        let SignalCheckOutcome::Failed {
+            failing: no_gate_failing,
+        } = evaluate_checks_for_signal_with_context(&no_gate_rows, None, Some(&ctx_no_gate))
+        else {
+            panic!("expected Failed for single-job timeout-minutes run without CI gate");
+        };
+        assert_eq!(
+            no_gate_failing
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["rust-test (ubuntu-22.04, 4/4)"]
+        );
+
+        // 4) Manual cancel (`workflow_run.conclusion = "cancelled"`, NO timeout annotation) stays suppressed!
+        let empty_anns: BTreeMap<String, Vec<CheckAnnotation>> = BTreeMap::new();
+        let ctx_manual_cancel = RunTriageContext {
+            annotations: Some(&empty_anns),
+            job_has_steps: Some(&steps),
+            live_runs: Some(&live_cancelled),
+            run_jobs: Some(&run_jobs),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_checks_for_signal_with_context(&rows, Some(&req), Some(&ctx_manual_cancel)),
+            SignalCheckOutcome::CancelledOrNeutral
+        );
+
+        // 5) Source-file failure annotation containing the timeout phrase is NOT misclassified as Timeout!
+        let code_row = check("unit-test", "99", "completed", Some("failure"), Some(881));
+        let code_ann = [CheckAnnotation {
+            path: "src/ci_triage.rs".into(),
+            annotation_level: "failure".into(),
+            title: "assertion failed".into(),
+            message: "expected \"has exceeded the maximum execution time of 45m0s\"".into(),
+        }];
+        let code_cls = classify_ci_failure(&[CheckEvidence {
+            check: &code_row,
+            output_title: None,
+            output_summary: None,
+            annotations: &code_ann,
+        }]);
+        assert_eq!(code_cls.category, CiFailureCategory::CodeFailure);
+        assert_eq!(code_cls.suggested_action, CiSuggestedAction::FixCode);
+
+        // 6) Mixed real code failure + timeout-cancelled job -> CodeFailure + FixCode wins!
+        let mixed_cls = classify_ci_failure(&[
+            CheckEvidence {
+                check: &code_row,
+                output_title: None,
+                output_summary: None,
+                annotations: &code_ann,
+            },
+            CheckEvidence {
+                check: &timed_out_job,
+                output_title: None,
+                output_summary: None,
+                annotations: &timeout_ann,
+            },
+            CheckEvidence {
+                check: &gate_fail,
+                output_title: None,
+                output_summary: None,
+                annotations: &gate_ann,
+            },
+        ]);
+        assert_eq!(mixed_cls.category, CiFailureCategory::CodeFailure);
+        assert_eq!(mixed_cls.suggested_action, CiSuggestedAction::FixCode);
+
+        // 7) Explicit `conclusion = "timed_out"` also classifies as Timeout + Investigate!
+        let explicit_timeout = check("e2e", "100", "completed", Some("timed_out"), Some(881));
+        let explicit_cls = classify_ci_failure(&[CheckEvidence {
+            check: &explicit_timeout,
+            output_title: None,
+            output_summary: None,
+            annotations: &[],
+        }]);
+        assert_eq!(explicit_cls.category, CiFailureCategory::Timeout);
+        assert_eq!(
+            explicit_cls.suggested_action,
+            CiSuggestedAction::Investigate
+        );
     }
 }
