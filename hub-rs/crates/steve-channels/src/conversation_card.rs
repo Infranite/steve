@@ -94,7 +94,9 @@ pub fn relation(
 }
 
 /// The card for a turn in `space` sent by contact `asker` (with display name `asker_name`), Steve
-/// speaking as `speaker`.
+/// speaking as `speaker`. `expected_people` comes from [`crate::disclosure::AudienceEvaluation`]
+/// (`0` when the provider count is unknown).
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     r: &mut impl steve_store::Read,
     ws: &str,
@@ -103,14 +105,22 @@ pub fn build(
     asker_name: &str,
     speaker: &str,
     owner_only: bool,
+    expected_people: i64,
 ) -> crate::ChannelResult<Card> {
     // members, Steve's own identities (bot accounts) left out; your own account is a connection too
-    // (Steve reads your chats through it) and stays: you read the answer
+    // (Steve reads your chats through it) and stays: you read the answer. Deduplicate by party so
+    // multiple accounts of the same person do not inflate the recorded count.
     let members = steve_store::channel_spaces::members::people(r, &space.id)?;
-    // the provider counts people (Feishu `user_count`): set against the people recorded
-    let recorded = members.len() as i64;
+    let mut seen = std::collections::BTreeSet::new();
     let mut others = vec![];
     for member in members {
+        let key = match &member.party {
+            Some(p) if !p.is_empty() => format!("p:{p}"),
+            _ => format!("a:{}", member.account),
+        };
+        if !seen.insert(key) {
+            continue;
+        }
         if asker.is_some() && member.party.as_deref() == asker {
             continue;
         }
@@ -119,6 +129,7 @@ pub fn build(
             relation: relation(r, ws, member.party.as_deref())?,
         });
     }
+    let recorded = seen.len() as i64;
     let asker_rel = relation(r, ws, asker)?;
     let may_start = asker_rel == Relation::Owner;
     let asker = asker.map(|_| Person {
@@ -135,7 +146,7 @@ pub fn build(
         group,
         asker,
         others,
-        unrecorded: (space.people() - recorded).max(0),
+        unrecorded: (expected_people - recorded).max(0),
         external: space.has_external,
         speaker: speaker.into(),
         owner_only,

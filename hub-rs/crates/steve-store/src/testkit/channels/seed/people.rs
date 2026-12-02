@@ -72,10 +72,13 @@ pub fn seed_untracked_or_as_you_text_to_your_own_people_is_checked_by_the(
         c.execute_batch(r#"INSERT INTO users (id, workspace_id, subject, name, role, created)
            SELECT 'usr_' || p.id, 'default', 'sub_' || p.id, p.name, 'member', 1 FROM parties p
             WHERE p.user_id IS NULL AND p.id IN (SELECT a.party_id FROM accounts a JOIN space_members sm ON sm.account_id = a.id JOIN spaces s ON s.id = sm.space_id WHERE s.external_id = 'C_DEV');"#)?;
+        c.execute_batch(r#"INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, created)
+           SELECT 'default', 'usr_' || p.id, 'member', 1 FROM parties p
+            WHERE p.user_id IS NULL AND p.id IN (SELECT a.party_id FROM accounts a JOIN space_members sm ON sm.account_id = a.id JOIN spaces s ON s.id = sm.space_id WHERE s.external_id = 'C_DEV');"#)?;
         c.execute_batch(r#"UPDATE parties SET user_id = coalesce(user_id, 'usr_' || id)
             WHERE id IN (SELECT a.party_id FROM accounts a JOIN space_members sm ON sm.account_id = a.id JOIN spaces s ON s.id = sm.space_id WHERE s.external_id = 'C_DEV');"#)?;
         c.execute_batch(r#"UPDATE spaces SET member_count = (SELECT count(*) FROM space_members sm JOIN accounts a ON a.id = sm.account_id
-            WHERE sm.space_id = spaces.id AND a.kind NOT IN ('app_bot', 'bot')), has_external = 0 WHERE external_id = 'C_DEV';"#)?;
+            WHERE sm.space_id = spaces.id AND a.kind NOT IN ('app_bot', 'bot')), bot_count = coalesce(bot_count, 0), has_external = 0 WHERE external_id = 'C_DEV';"#)?;
         Ok(())
     })
 }

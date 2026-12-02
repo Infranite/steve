@@ -429,7 +429,7 @@ async fn a_channel_service_platform_is_localized_searchable_and_used_in_context_
     let ctx = steve_i18n::with(steve_i18n::EN, || {
         h.env
             .store()
-            .read(|r| steve_channels::im_context::build(r, &plan))
+            .read(|r| steve_channels::im_context::build(r, &plan, h.ch.now()))
             .expect("im_context")
     });
     assert_eq!(ctx.platform, "Feishu");

@@ -1827,6 +1827,7 @@ impl ChannelAdapter for ExtWs {
             name: chat.name.unwrap_or_else(|| ext_id.into()),
             kind: chat.kind.unwrap_or(SpaceKind::Group),
             member_count: chat.member_count.unwrap_or(0),
+            bot_count: chat.bot_count,
             has_external: chat.has_external,
         })
     }

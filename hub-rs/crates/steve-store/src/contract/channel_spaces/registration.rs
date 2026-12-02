@@ -78,6 +78,8 @@ pub struct Space<'a> {
     pub external: &'a str,
     pub name: &'a str,
     pub member_count: i64,
+    pub bot_count: Option<i64>,
+    pub membership_verified_conn: Option<&'a str>,
     pub has_external: bool,
     pub disclosure: &'a str,
     pub muted: bool,
@@ -99,6 +101,9 @@ pub fn create(w: &mut W<'_>, n: &Space<'_>) -> Result<bool> {
                 "external_id",
                 "name",
                 "member_count",
+                "bot_count",
+                "membership_verified_conn",
+                "membership_verified_at",
                 "has_external",
                 "created",
                 "updated",
@@ -112,6 +117,9 @@ pub fn create(w: &mut W<'_>, n: &Space<'_>) -> Result<bool> {
                 n.external.into(),
                 n.name.into(),
                 n.member_count.into(),
+                n.bot_count.into(),
+                n.membership_verified_conn.into(),
+                n.membership_verified_conn.map(|_| n.now).into(),
                 i64::from(n.has_external).into(),
                 n.now.into(),
                 n.now.into(),
@@ -297,13 +305,23 @@ pub fn describe(
     space: &str,
     name: &str,
     members: i64,
+    bot_count: Option<i64>,
     has_external: bool,
+    membership_verified_conn: Option<&str>,
     now: i64,
 ) -> Result<()> {
+    let external = w.db().dialect().greatest(
+        Expr::col("has_external"),
+        Expr::val(i64::from(has_external)),
+    );
+    let verified_at = membership_verified_conn.map(|_| now);
     let mut update = Query::update();
     update
         .table("spaces")
-        .value("has_external", i64::from(has_external))
+        .value("has_external", external)
+        .value("bot_count", bot_count)
+        .value("membership_verified_conn", membership_verified_conn)
+        .value("membership_verified_at", verified_at)
         .value("updated", now)
         .and_where(Expr::col("id").eq(space));
     if !name.is_empty() {
@@ -313,6 +331,94 @@ pub fn describe(
         update.value("member_count", members);
     }
     w.exec(&update)?;
+    Ok(())
+}
+
+/// Resets stored membership counts and live verification state to unknown (fail-closed) when
+/// leaving or rejoining a previously abandoned non-DM space.
+pub fn reset_membership(w: &mut W<'_>, space: &str, now: i64) -> Result<()> {
+    w.exec(
+        Query::update()
+            .table("spaces")
+            .value("member_count", 0i64)
+            .value("bot_count", Option::<i64>::None)
+            .value("membership_verified_conn", Option::<String>::None)
+            .value("membership_verified_at", Option::<i64>::None)
+            .value("updated", now)
+            .and_where(Expr::col("id").eq(space)),
+    )?;
+    Ok(())
+}
+
+/// Clears `membership_verified_conn` and `membership_verified_at` (fail-closed) when a live
+/// membership refresh fails or an unverified change occurs.
+pub fn clear_membership_verified(w: &mut W<'_>, space: &str, now: i64) -> Result<()> {
+    w.exec(
+        Query::update()
+            .table("spaces")
+            .value("membership_verified_conn", Option::<String>::None)
+            .value("membership_verified_at", Option::<i64>::None)
+            .value("updated", now)
+            .and_where(Expr::col("id").eq(space)),
+    )?;
+    Ok(())
+}
+
+/// Clears live membership verification on every non-DM space verified by `conn` (fail-closed when
+/// `conn` leaves healthy `"ok"` status, reconnects after a drop, runs `sync_bot_chats`, or
+/// disconnects).
+pub fn clear_membership_verified_for_connection(
+    w: &mut W<'_>,
+    conn: &str,
+    now: i64,
+) -> Result<u64> {
+    w.exec(
+        Query::update()
+            .table("spaces")
+            .value("membership_verified_conn", Option::<String>::None)
+            .value("membership_verified_at", Option::<i64>::None)
+            .value("updated", now)
+            .and_where(Expr::col("membership_verified_conn").eq(conn))
+            .and_where(Expr::col("kind").ne("dm")),
+    )
+}
+
+/// Marks `conn` as having left `space` (`space_identities.left_at = now`).
+pub fn leave_identity(w: &mut W<'_>, space: &str, conn: &str, now: i64) -> Result<bool> {
+    Ok(w.exec(
+        Query::update()
+            .table("space_identities")
+            .value("left_at", now)
+            .and_where(Expr::col("space_id").eq(space))
+            .and_where(Expr::col("connection_id").eq(conn))
+            .and_where(Expr::col("left_at").is_null()),
+    )? != 0)
+}
+
+/// Whether any identity row still actively sees `space` (`left_at IS NULL`).
+pub fn has_active_identity(r: &mut impl Read, space: &str) -> Result<bool> {
+    Ok(r.one(
+        Query::select()
+            .column("space_id")
+            .from("space_identities")
+            .and_where(Expr::col("space_id").eq(space))
+            .and_where(Expr::col("left_at").is_null())
+            .limit(1),
+        |_| Ok(()),
+    )?
+    .is_some())
+}
+
+/// Clears `bot_count` to unknown (`NULL`) when an unverified bot membership change occurs without
+/// a fresh provider `space_info` snapshot.
+pub fn clear_bot_count(w: &mut W<'_>, space: &str, now: i64) -> Result<()> {
+    w.exec(
+        Query::update()
+            .table("spaces")
+            .value("bot_count", Option::<i64>::None)
+            .value("updated", now)
+            .and_where(Expr::col("id").eq(space)),
+    )?;
     Ok(())
 }
 
@@ -328,19 +434,34 @@ pub fn count_members(
     has_external: bool,
     now: i64,
 ) -> Result<()> {
+    // Only apply incremental updates when `member_count > 0` (already known). Never turn an
+    // unknown `0` into `1` on a partial `MembersAdded` event.
     let members = Expr::col("member_count");
-    let next = match delta {
-        MembershipChange::Add(count) => members.add(count),
-        MembershipChange::Remove(count) => w
-            .db()
-            .dialect()
-            .greatest(members.sub(count), Expr::cust("0")),
+    let next: Expr = match delta {
+        MembershipChange::Add(count) => {
+            Expr::case(Expr::col("member_count").gt(0i64), members.add(count))
+                .finally(0i64)
+                .into()
+        }
+        MembershipChange::Remove(count) => {
+            let decreased = w
+                .db()
+                .dialect()
+                .greatest(members.sub(count), Expr::cust("0"));
+            Expr::case(Expr::col("member_count").gt(0i64), decreased)
+                .finally(0i64)
+                .into()
+        }
     };
+    let external = w.db().dialect().greatest(
+        Expr::col("has_external"),
+        Expr::val(i64::from(has_external)),
+    );
     w.exec(
         Query::update()
             .table("spaces")
             .value("member_count", next)
-            .value("has_external", i64::from(has_external))
+            .value("has_external", external)
             .value("updated", now)
             .and_where(Expr::col("id").eq(space)),
     )?;
@@ -370,32 +491,6 @@ pub fn set_state(w: &mut W<'_>, space: &str, state: State, now: i64) -> Result<b
         update.and_where(Expr::col("status").ne(status));
     }
     Ok(w.exec(&update)? != 0)
-}
-
-/// The first description with a member count fills the information left absent on discovery.
-pub fn fill_member_count(
-    w: &mut W<'_>,
-    space: &str,
-    count: i64,
-    external: bool,
-    now: i64,
-) -> Result<()> {
-    let external = w
-        .db()
-        .dialect()
-        .greatest(Expr::col("has_external"), Expr::val(i64::from(external)));
-    w.exec(
-        Query::update()
-            .table("spaces")
-            .values([
-                ("member_count", Expr::val(count)),
-                ("has_external", external),
-                ("updated", Expr::val(now)),
-            ])
-            .and_where(Expr::col("id").eq(space))
-            .and_where(Expr::col("member_count").eq(0i64)),
-    )?;
-    Ok(())
 }
 
 pub fn name_direct_message(w: &mut W<'_>, ws: &str, space: &str, name: &str) -> Result<()> {
@@ -436,4 +531,32 @@ pub fn routed_identity(r: &mut impl Read, ws: &str, space: &str, conn: &str) -> 
     Ok(connections::Connections::new(r)
         .source(ws, conn)?
         .is_some_and(|row| matches!(row.status.as_str(), "ok" | "error" | "paused" | "reauth")))
+}
+
+/// Whether `conn` still actively sees `space` (`left_at IS NULL`) and is in healthy `"ok"` status
+/// so its live membership-event stream can be trusted for group audience verification.
+pub fn live_tracking_identity(
+    r: &mut impl Read,
+    ws: &str,
+    space: &str,
+    conn: &str,
+) -> Result<bool> {
+    let has_identity = r
+        .one(
+            Query::select()
+                .column("space_id")
+                .from("space_identities")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("space_id").eq(space))
+                .and_where(Expr::col("connection_id").eq(conn))
+                .and_where(Expr::col("left_at").is_null()),
+            |_| Ok(()),
+        )?
+        .is_some();
+    if !has_identity {
+        return Ok(false);
+    }
+    Ok(connections::Connections::new(r)
+        .source(ws, conn)?
+        .is_some_and(|row| row.status == "ok"))
 }

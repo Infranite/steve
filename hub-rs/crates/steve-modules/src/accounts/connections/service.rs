@@ -1843,6 +1843,11 @@ impl Connections {
             }
             if (r.status.clone(), r.caps.clone()) != before {
                 ConnectionRows(tx).update(&r, now)?;
+                if r.status != before.0 {
+                    steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
+                        tx, &r.id, now,
+                    )?;
+                }
                 // resumed, or a capability turned on: what comes from before now is history
                 let resumed = before.0 == "paused" && r.status != "paused";
                 if resumed || r.caps.iter().any(|c| !before.1.contains(c)) {
@@ -2316,6 +2321,9 @@ impl Connections {
             ConnectionRows(tx).set_health(id, &r.status, &r.health, now)?;
             if (r.status.clone(), r.health.fails) != before {
                 if r.status != before.0 {
+                    steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
+                        tx, id, now,
+                    )?;
                     tracing::info!(connection = %id, status = %r.status, "connection status changed");
                 }
                 tx.emit(steve_types::DomainEvent::from(steve_types::ChannelsEvent::Connection { id: { let value: String = id.into(); steve_types::ConnectionId::from(value) },

@@ -299,3 +299,23 @@ pub fn set_api_base(store: &Store, connection: &str, base: &str) -> Result<()> {
         Ok(())
     })
 }
+
+pub fn set_connection_status(store: &Store, connection: &str, status: &str) -> Result<()> {
+    project_write(store, |c| {
+        c.execute(
+            "UPDATE connections SET status = ?2 WHERE id = ?1",
+            params![connection, status],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn set_connection_adapter_only(store: &Store, connection: &str, adapter: &str) -> Result<()> {
+    project_write(store, |c| {
+        c.execute(
+            "UPDATE connections SET adapter = ?2 WHERE id = ?1",
+            params![connection, adapter],
+        )?;
+        Ok(())
+    })
+}

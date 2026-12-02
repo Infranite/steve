@@ -589,6 +589,8 @@ pub struct NewSpace<'a> {
     pub external_id: &'a str,
     pub name: &'a str,
     pub member_count: i64,
+    pub bot_count: Option<i64>,
+    pub membership_verified_conn: Option<&'a str>,
     pub has_external: bool,
     pub muted: bool,
     pub now: i64,
@@ -599,9 +601,10 @@ pub struct NewSpace<'a> {
 /// Finds or creates the space and ensures its `space_settings` row exists (`configured=0`,
 /// `muted=n.muted`). Rejoining an abandoned historical space (whose settings were deleted and
 /// `spaces.connection_id` cleared when its prior connection disconnected) backfills
-/// `spaces.connection_id` when NULL, restores default settings, and reactivates `left` spaces so
-/// inbound messages, outbound routing, and space views continue without losing history. Returns
-/// the current row and whether a new space row was created now.
+/// `spaces.connection_id` when NULL, restores default settings, resets stale non-DM membership
+/// counts to unknown (fail-closed), and reactivates `left` spaces so inbound messages, outbound
+/// routing, and space views continue without losing history. Returns the current row and whether
+/// a new space row was created now.
 pub fn locate_or_create(
     w: &mut steve_store::W<'_>,
     n: &NewSpace,
@@ -629,16 +632,22 @@ pub fn locate_or_create(
         )?;
         let reactivated = s.status == "left"
             && registration::set_state(w, &s.id, registration::State::Active, n.now)?;
+        // Rejoining an abandoned or left non-DM space invalidates pre-disconnect membership counts
+        // until the active adapter refreshes them (fail-closed).
+        let reset_counts = (attached || reactivated) && kind != SpaceKind::Dm;
+        if reset_counts {
+            registration::reset_membership(w, &s.id, n.now)?;
+        }
         if restored && muted {
             metrics::counter!("steve_channel_new_group_silent_total").increment(1);
         }
-        if saw || attached || restored || reactivated {
+        if saw || attached || restored || reactivated || reset_counts {
             w.emit(steve_types::ChannelsEvent::Space {
                 ws: n.ws.into(),
                 id: s.id.clone().into(),
             });
         }
-        let space = if saw || attached || reactivated {
+        let space = if saw || attached || reactivated || reset_counts {
             steve_store::channel_spaces::rows::get(w, &s.id)?
                 .ok_or_else(|| ApiError::not_found("空间"))?
         } else {
@@ -656,6 +665,8 @@ pub fn locate_or_create(
             external: n.external_id,
             name: n.name,
             member_count: n.member_count,
+            bot_count: n.bot_count,
+            membership_verified_conn: n.membership_verified_conn,
             has_external: n.has_external,
             disclosure: default_disclosure(n.kind, n.has_external),
             muted: n.muted,

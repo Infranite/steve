@@ -690,7 +690,8 @@ fn shown(c: &mut impl steve_store::Read, plan: &Plan) -> ChannelResult<Vec<(Stri
         return Ok(Vec::new());
     };
     let who = |m: &context::Msg| match m.side {
-        Side::Owner | Side::OwnerViaSteve => "我".to_string(),
+        Side::Owner => "我".to_string(),
+        Side::OwnerViaSteve => "我（经 Steve 发出）".to_string(),
         Side::OwnerAuto => "我的账号（自动回复）".to_string(),
         Side::Persona => format!("{}（机器人）", or_someone(&m.name)),
         Side::Other => or_someone(&m.name),

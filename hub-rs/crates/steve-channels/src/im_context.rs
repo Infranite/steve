@@ -176,8 +176,8 @@ pub enum Mark {
 impl Mark {
     fn text(self) -> &'static str {
         match self {
-            Self::Added => "发出时系统在开头加 [AI]；正文不写前缀、署名，不自称 AI 或真人。",
-            Self::Off => "按触发词设置，发出时不加 [AI]；正文不写前缀、署名，不自称 AI 或真人。",
+            Self::Added => "发出时系统在开头加 [AI]；正文不写前缀或署名。",
+            Self::Off => "按触发词设置，发出时不加 [AI]；正文不写前缀或署名。",
             Self::OwnerApproves => {
                 "回复先成为草稿，主人确认后以本人名义发出；正文不写前缀、署名，不自称 AI 或真人。"
             }
@@ -298,8 +298,27 @@ pub fn unknown_block() -> String {
 
 /// The block for answering `plan`'s message: [`build`] rendered, or, when its facts can't be told,
 /// logged and [`unknown_block`].
-pub fn render_for(r: &mut impl steve_store::Read, plan: &Plan) -> String {
-    match build(r, plan) {
+pub fn render_for(r: &mut impl steve_store::Read, plan: &Plan, now: i64) -> String {
+    render_for_with_eval(r, plan, None, now)
+}
+
+/// [`render_for`] reusing an already computed [`crate::disclosure::AudienceEvaluation`] to avoid
+/// duplicate queries and duplicate metric increments in the same turn.
+pub(crate) fn render_for_eval(
+    r: &mut impl steve_store::Read,
+    plan: &Plan,
+    eval: &crate::disclosure::AudienceEvaluation,
+) -> String {
+    render_for_with_eval(r, plan, Some(eval), 0)
+}
+
+fn render_for_with_eval(
+    r: &mut impl steve_store::Read,
+    plan: &Plan,
+    eval: Option<&crate::disclosure::AudienceEvaluation>,
+    now: i64,
+) -> String {
+    match build_with_eval(r, plan, eval, now) {
         Ok(x) => x.render(),
         Err(e) => {
             tracing::warn!(message = %plan.message_id, "identity block not built, identity unknown: {e}");
@@ -309,7 +328,16 @@ pub fn render_for(r: &mut impl steve_store::Read, plan: &Plan) -> String {
 }
 
 /// The identity block's facts for answering `plan`'s message.
-pub fn build(r: &mut impl steve_store::Read, plan: &Plan) -> ChannelResult<ImContext> {
+pub fn build(r: &mut impl steve_store::Read, plan: &Plan, now: i64) -> ChannelResult<ImContext> {
+    build_with_eval(r, plan, None, now)
+}
+
+fn build_with_eval(
+    r: &mut impl steve_store::Read,
+    plan: &Plan,
+    precomputed: Option<&crate::disclosure::AudienceEvaluation>,
+    now: i64,
+) -> ChannelResult<ImContext> {
     let ws = &plan.ws;
     let space = steve_store::channel_spaces::rows::get_in_workspace(r, ws, &plan.space_id)?
         .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
@@ -338,12 +366,26 @@ pub fn build(r: &mut impl steve_store::Read, plan: &Plan) -> ChannelResult<ImCon
         Mode::Own => crate::compose::own_name(r, ws, &plan.connection_id, &space.id)?,
         Mode::Bot => personas::owner_name_for_space(r, ws, &space.id)?,
     };
-    let owner_only = crate::conversations::owner_only(r, ws, &space, &plan.connection_id)?;
+    let owned_eval;
+    let eval = match precomputed {
+        Some(e) => e,
+        None => {
+            let owner_user = crate::compose::owner_user(r, ws, &plan.connection_id)?;
+            owned_eval = crate::disclosure::evaluate_space_audience(
+                r,
+                &space,
+                &account_id,
+                &owner_user,
+                now,
+            )?;
+            &owned_eval
+        }
+    };
     let AudienceFacts {
         external,
         unknown,
         disclosure,
-    } = audience_facts(r, plan, &space, owner_only)?;
+    } = audience_facts(r, plan, &space, eval)?;
     let is_owner = crate::conversations::sender_is_owner(r, ws, plan.sender_party_id.as_deref())?;
     // what the message said, as stored (before notes were added for the composer)
     let stored = crate::inbound::stored(r, &plan.message_id).ok();
@@ -392,7 +434,7 @@ pub fn build(r: &mut impl steve_store::Read, plan: &Plan) -> ChannelResult<ImCon
         chat_id: space.id.clone(),
         chat_name: crate::spaces::display_title(r, &space)?,
         chat_kind,
-        members: space.people(),
+        members: eval.expected_people,
         has_external: space.has_external,
         external,
         unknown,
@@ -437,17 +479,20 @@ fn audience_facts(
     r: &mut impl steve_store::Read,
     plan: &Plan,
     space: &spaces::SpaceRow,
-    owner_only: bool,
+    eval: &crate::disclosure::AudienceEvaluation,
 ) -> ChannelResult<AudienceFacts> {
+    use crate::disclosure::AudienceScope;
     let ws = &plan.ws;
+    let owner_only = eval.scope == AudienceScope::Private;
     let card = crate::conversation_card::build(
         r,
         ws,
-        &space,
+        space,
         plan.sender_party_id.as_deref(),
         &plan.sender_name,
         "",
         owner_only,
+        eval.expected_people,
     )?;
     let mut external = vec![];
     let mut unknown = card.unrecorded;
@@ -485,14 +530,15 @@ fn audience_facts(
         }
         Relation::Owner | Relation::Colleague => false,
     };
-    let disclosure = if sender_outside {
-        Disclosure::Public
-    } else if owner_only {
-        Disclosure::Private
-    } else if space.has_external || !external.is_empty() || unknown > 0 {
+    let disclosure = if sender_outside || space.has_external || !external.is_empty() || unknown > 0
+    {
         Disclosure::Public
     } else {
-        Disclosure::Internal
+        match eval.scope {
+            AudienceScope::Private => Disclosure::Private,
+            AudienceScope::Workspace => Disclosure::Internal,
+            AudienceScope::SpaceOnly => Disclosure::Public,
+        }
     };
     Ok(AudienceFacts {
         external,

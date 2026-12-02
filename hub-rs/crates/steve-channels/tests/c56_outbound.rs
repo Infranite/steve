@@ -306,6 +306,8 @@ async fn setup_full(as_user: Option<Arc<dyn ActAsUser>>, decl: Option<ChannelDec
                         external_id: ext,
                         name,
                         member_count: 0,
+                        bot_count: None,
+                        membership_verified_conn: None,
                         has_external: false,
                         muted: false,
                         now,

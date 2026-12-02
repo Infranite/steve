@@ -891,7 +891,7 @@ fn later_of(
             &row.space_id,
             row.persona_id.as_deref(),
         )?;
-        let audience = disclosure::space_audience(r, &p.space, &p.account, &p.owner_user)?;
+        let audience = disclosure::space_audience(r, &p.space, &p.account, &p.owner_user, now)?;
         // the same knowledge the first check had (retrieved pieces and memories), read again
         let entries = b.entries.as_array().cloned().unwrap_or_default();
         let (knowledge, complete) =
@@ -1523,7 +1523,7 @@ async fn send_chosen(
     let now = ch.now();
     let (p, audience, said, seen) = ch.store().read(|r| -> ChannelResult<_> {
         let p = place(r, &t.ws, &t.connection_id, &t.space_id, None)?;
-        let a = disclosure::space_audience(r, &p.space, &p.account, &p.owner_user)?;
+        let a = disclosure::space_audience(r, &p.space, &p.account, &p.owner_user, now)?;
         let seen = seen_of(r, ws, &t.space_id, message, p.mode, now)?;
         Ok((p, a, audience_said(r, &t)?, seen))
     })?;
@@ -2464,7 +2464,7 @@ fn prepare_delivery(
             &t.space_id,
             t.persona_id.as_deref(),
         )?;
-        let a = disclosure::space_audience(r, &p.space, &p.account, &p.owner_user)?;
+        let a = disclosure::space_audience(r, &p.space, &p.account, &p.owner_user, now)?;
         let k = knowledge_of(r, req.generation.as_ref())?;
         let said = audience_said(r, t)?;
         let seen = match &t.source_message_id {
@@ -3895,11 +3895,12 @@ impl Outbox {
                 &crate::conversations::conv_space(&plan.space_id),
                 &msg,
             )?;
+            let now = ch.now();
             let mine = plan.mode == Mode::Bot
                 && replied
                 && match steve_store::channel_spaces::rows::get(r, &plan.space_id)? {
                     Some(s) => {
-                        crate::conversations::owner_only(r, &plan.ws, &s, &plan.connection_id)?
+                        crate::conversations::owner_only(r, &plan.ws, &s, &plan.connection_id, now)?
                     }
                     None => false,
                 };

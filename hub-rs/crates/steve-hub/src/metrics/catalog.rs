@@ -1516,6 +1516,11 @@ pub(super) fn describe() {
         "Deterministic owner recovery actions invoked on skipped channel replies. Labels: action (draft_for_approval), result (ok, reused, forbidden, error)."
     );
     describe_counter!(
+        "steve_channel_audience_evaluation_total",
+        Count,
+        "Deterministic channel space audience evaluations. Labels: scope (private, workspace, space_only), reason (owner_only, workspace_complete, has_external, foreign_bot_present, bot_count_unknown, membership_unverified, member_count_unknown, members_incomplete, no_recorded_members, non_workspace_member)."
+    );
+    describe_counter!(
         "steve_window_cache_requests_total",
         Count,
         "In-process read-projection window cache lookups and issuances. Labels: cache (attention, feed), result (hit, reuse, issue, miss, expired)."

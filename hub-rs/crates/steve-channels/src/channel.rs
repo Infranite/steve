@@ -25,6 +25,9 @@ pub struct ChannelFeatures {
     pub members: bool,
     /// Emoji reactions on messages (the “收到 → 完成” lifecycle, [`ReactionKind`]).
     pub reactions: bool,
+    /// The adapter pushes live membership changes (`MembersAdded` / `MembersRemoved`) and reports
+    /// authoritative `member_count` + `bot_count` in `space_info`.
+    pub membership_events: bool,
 }
 
 /// The reactions Steve puts on a message it answers. Each adapter maps
@@ -202,6 +205,8 @@ pub struct SpaceInfo {
     pub name: String,
     pub kind: SpaceKind,
     pub member_count: i64,
+    /// Provider-reported bot count (`None` = unknown / unverified by provider).
+    pub bot_count: Option<i64>,
     pub has_external: bool,
 }
 

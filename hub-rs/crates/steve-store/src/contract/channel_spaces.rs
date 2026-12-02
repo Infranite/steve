@@ -329,6 +329,9 @@ pub fn disconnect(w: &mut W<'_>, ws: &str, conn: &str, now: i64) -> Result<()> {
             .and_where(Expr::col("connection_id").eq(conn))
             .and_where(Expr::col("left_at").is_null()),
     )?;
+    // Clear live membership verification on any space verified by the disconnecting connection
+    // (including multi-connection spaces that remain active via another identity).
+    registration::clear_membership_verified_for_connection(w, conn, now)?;
     let remaining = identities()
         .and_where(Expr::col(("i", "left_at")).is_null())
         .take();

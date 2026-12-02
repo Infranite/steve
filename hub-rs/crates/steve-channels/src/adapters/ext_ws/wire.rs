@@ -984,6 +984,7 @@ pub struct Chat {
     pub kind: Option<crate::channel::SpaceKind>,
     pub name: Option<String>,
     pub member_count: Option<i64>,
+    pub bot_count: Option<i64>,
     pub has_external: bool,
 }
 
@@ -995,6 +996,10 @@ impl Chat {
             name: text_field(v, "name", 256),
             member_count: v
                 .get("member_count")
+                .and_then(Value::as_i64)
+                .filter(|n| *n >= 0),
+            bot_count: v
+                .get("bot_count")
                 .and_then(Value::as_i64)
                 .filter(|n| *n >= 0),
             has_external: v

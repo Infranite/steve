@@ -225,7 +225,8 @@ pub fn label(name: &str, side: Side, mode: Mode, owner: &str) -> String {
         (Side::Owner, Mode::Own) => format!("{you}（我）"),
         (Side::OwnerViaSteve, Mode::Own) => format!("{you}（我，经 Steve 发出）"),
         (Side::OwnerAuto, Mode::Own) => format!("{you}（我的账号上另一个助手自动发的）"),
-        (Side::Owner | Side::OwnerViaSteve, Mode::Bot) => format!("{you}（主人）"),
+        (Side::Owner, Mode::Bot) => format!("{you}（主人）"),
+        (Side::OwnerViaSteve, Mode::Bot) => format!("{you}（主人，经 Steve 代发）"),
         (Side::OwnerAuto, Mode::Bot) => format!("{you}（主人账号上的自动回复）"),
         (Side::Persona, _) => format!("{}（你发出的）", some(name)),
     }
@@ -262,7 +263,7 @@ pub fn owner_block(names: &[String], mode: Mode) -> String {
                 ));
             }
             s.push_str(
-                "对话里标「（主人）」的是主人自己说的，标「（你发出的）」的是你这个身份发过的消息。",
+                "对话里标「（主人）」的是主人自己说的，标「（主人，经 Steve 代发）」的是经 Steve 替主人发出的，标「（你发出的）」的是你这个身份发过的消息。",
             );
             s
         }
@@ -785,9 +786,15 @@ fn msg_of(row: dialogue::Record, mine: &Mine, mode: Mode) -> Msg {
     } = row;
     let yours = party.as_ref().is_some_and(|p| mine.parties.contains(p))
         || account.as_ref().is_some_and(|a| mine.accounts.contains(a));
+    let is_bot_account = matches!(kind.as_str(), "bot" | "app_bot") || contact_kind == "bot";
+    let other_human = !yours && !is_bot_account && (account.is_some() || party.is_some());
     let side = if dir == "out" {
-        if mode == Mode::Own && persona.is_none() && on_behalf == "none" {
-            Side::OwnerViaSteve
+        if on_behalf == "proxy" || (mode == Mode::Own && persona.is_none() && on_behalf == "none") {
+            if other_human {
+                Side::Other
+            } else {
+                Side::OwnerViaSteve
+            }
         } else {
             Side::Persona
         }
@@ -811,8 +818,7 @@ fn msg_of(row: dialogue::Record, mine: &Mine, mode: Mode) -> Msg {
         at,
         name,
         side,
-        bot: side == Side::Other
-            && (matches!(kind.as_str(), "bot" | "app_bot") || contact_kind == "bot"),
+        bot: side == Side::Other && is_bot_account,
         text: typed(&text, &attachments),
         thread_key: thread,
         external_id: external,
@@ -1212,6 +1218,10 @@ mod tests {
             label("小助", Side::Persona, Mode::Bot, "主人"),
             "小助（你发出的）"
         );
+        assert_eq!(
+            label("", Side::OwnerViaSteve, Mode::Bot, "主人"),
+            "主人（主人，经 Steve 代发）"
+        );
         let b = owner_block(
             &["主人".into(), "7300000000000000001".into(), "Lee".into()],
             Mode::Own,
@@ -1219,6 +1229,72 @@ mod tests {
         assert!(b.starts_with("我在这里的名字：主人、Lee。"), "{b}");
         assert!(!b.contains("730000"), "{b}");
         assert!(b.contains("（我，经 Steve 发出）"));
+    }
+
+    #[test]
+    fn outbound_proxy_messages_are_attributed_to_owner_via_steve() {
+        let base = |dir: &str, on_behalf: &str, persona: Option<&str>| dialogue::Record {
+            id: "cm_1".into(),
+            direction: dir.into(),
+            account: Some("acc_owner".into()),
+            party: Some("pty_owner".into()),
+            persona: persona.map(String::from),
+            on_behalf: on_behalf.into(),
+            text: "已帮你查完".into(),
+            attachments: Value::Array(vec![]),
+            mentions: Value::Array(vec![]),
+            display_name: "主人".into(),
+            party_name: "主人".into(),
+            handle: "u_owner".into(),
+            account_kind: "personal".into(),
+            contact_kind: String::new(),
+            persona_name: persona.map(|_| "小助".to_string()).unwrap_or_default(),
+            at: 1_000,
+            created: 1_000,
+            thread: None,
+            external: Some("om_1".into()),
+            reply_to: None,
+        };
+        let mine = Mine {
+            accounts: vec!["acc_owner".into()],
+            parties: vec!["pty_owner".into()],
+        };
+
+        let proxy_own = msg_of(base("out", "proxy", None), &mine, Mode::Own);
+        assert_eq!(proxy_own.side, Side::OwnerViaSteve);
+        assert_eq!(
+            label(&proxy_own.name, proxy_own.side, Mode::Own, "主人"),
+            "主人（我，经 Steve 发出）"
+        );
+
+        let proxy_bot = msg_of(base("out", "proxy", None), &mine, Mode::Bot);
+        assert_eq!(proxy_bot.side, Side::OwnerViaSteve);
+        assert_eq!(
+            label(&proxy_bot.name, proxy_bot.side, Mode::Bot, "主人"),
+            "主人（主人，经 Steve 代发）"
+        );
+
+        let draft_own = msg_of(base("out", "none", None), &mine, Mode::Own);
+        assert_eq!(draft_own.side, Side::OwnerViaSteve);
+
+        let persona_bot = msg_of(base("out", "persona", Some("per_1")), &mine, Mode::Bot);
+        assert_eq!(persona_bot.side, Side::Persona);
+        assert_eq!(
+            label(&persona_bot.name, persona_bot.side, Mode::Bot, "主人"),
+            "小助（你发出的）"
+        );
+
+        let mut other_member_proxy = base("out", "proxy", None);
+        other_member_proxy.account = Some("acc_colleague".into());
+        other_member_proxy.party = Some("pty_colleague".into());
+        other_member_proxy.display_name = "李雷".into();
+        other_member_proxy.party_name = "李雷".into();
+        let other = msg_of(other_member_proxy, &mine, Mode::Own);
+        assert_eq!(
+            other.side,
+            Side::Other,
+            "another workspace member's proxy reply must not be attributed to the owner"
+        );
     }
 
     #[test]

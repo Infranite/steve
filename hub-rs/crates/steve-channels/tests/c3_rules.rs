@@ -259,6 +259,8 @@ async fn setup_with_groups(preseed_bot_groups: bool) -> H {
                             external_id: ext,
                             name,
                             member_count: 0,
+                            bot_count: None,
+                            membership_verified_conn: None,
                             has_external: external,
                             muted: false,
                             now,

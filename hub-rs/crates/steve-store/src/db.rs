@@ -332,6 +332,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/158.sql"),
     // 159: single user time zone source (`users.timezone`), legacy UTC repair, drop duplicate tz fields.
     include_str!("../migrations/159.sql"),
+    // 160: persist provider-reported bot_count and live membership verification metadata on spaces.
+    include_str!("../migrations/160.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

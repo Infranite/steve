@@ -56,14 +56,33 @@ impl ConnectionHook for BotHook {
                 Err(e) => tracing::warn!(conn = id, "feishu: bot chats not synced: {e}"),
             }
         };
-        // connected (again): healthy
+        let clear_verified =
+            || {
+                let now = self.channels.now();
+                if let Err(e) = self.channels.store().write(|w| {
+                steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
+                    w, id, now,
+                )
+            }) {
+                tracing::warn!(conn = id, "feishu: failed to clear membership verification: {e}");
+            }
+            };
+        // connected (again): invalidate any pre-disconnect membership verification before reporting
+        // healthy so events missed while offline cannot keep stale Private/Workspace scopes alive.
         let mut state = lc.ws.subscribe();
         let healthy = async {
+            let mut was_up = false;
             loop {
                 let up = matches!(*state.borrow_and_update(), WsState::Connected { .. });
                 if up {
+                    if !was_up {
+                        clear_verified();
+                    }
                     cx.report(Health::Ok).await;
+                } else if was_up {
+                    clear_verified();
                 }
+                was_up = up;
                 if state.changed().await.is_err() {
                     return std::future::pending::<()>().await;
                 }
@@ -73,6 +92,7 @@ impl ConnectionHook for BotHook {
             _ = async { tokio::join!(sync, healthy) } => {}
             _ = run.stop.cancelled() => {}
         }
+        clear_verified();
         // queued messages are still processed before the run returns
         let _ = lc.stop().await;
         Ok(())

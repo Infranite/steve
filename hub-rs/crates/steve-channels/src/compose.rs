@@ -218,6 +218,9 @@ pub struct Layers {
     pub owner: String,
     /// Your own account: what the composer may answer is settled in code ([`crate::decide::settle`]).
     pub own: bool,
+    /// The owner explicitly invoked Steve with a trigger word on their own account (answer as
+    /// Steve's assistant, bypassing first-person `H_DECIDE` and owner-impersonation `voice_verdict`).
+    pub owner_trigger: bool,
     /// The message is to you by its facts (a private chat, an @ of you, a reply to you).
     pub addressed: bool,
     /// The message asks something.
@@ -385,7 +388,7 @@ pub fn prompt(l: &Layers) -> String {
         p.push_str(r.trim());
         p.push_str("\n\n");
     }
-    if l.own && l.instruction.as_deref().is_none_or(|i| i.trim().is_empty()) {
+    if l.own && !l.owner_trigger && l.instruction.as_deref().is_none_or(|i| i.trim().is_empty()) {
         p.push_str(H_DECIDE);
         p.push('\n');
         p.push_str(DECIDE_RULES);
@@ -500,11 +503,64 @@ pub fn persona_layer(p: &PersonaRow, owner: &str) -> String {
     lines.join("\n")
 }
 
-/// Layer 3 on your own account.
+/// Layer 3 on your own account when drafting as the owner.
 pub fn self_layer(owner: &str) -> String {
     format!(
         "你替{owner}本人起草，用{owner}的口吻写，“我”就是{owner}。不要提到 Steve，也不要说自己是 AI。"
     )
+}
+
+/// Layer 3 when the owner invokes Steve via a trigger word on their own account:
+/// answer directly as Steve's AI assistant instead of role-playing as the owner.
+pub fn assistant_trigger_layer(owner: &str) -> String {
+    format!(
+        "你是 Steve，{owner}的 AI 助手。这次是{owner}用触发词直接叫你回答，请以助手口吻直接回应（不要假装成{owner}本人说话）。回复虽经由{owner}的账号发出，但系统会按设置处理标记；正文直接给答案，不要自行加前缀或署名，也仍需遵守本聊天的可见范围与披露规则。"
+    )
+}
+
+/// Whether `plan` is a trigger-word invocation sent by THIS personal connection's workspace owner.
+/// Scoped strictly to `plan.connection_id`'s owner (who must hold active `"owner"` role in
+/// `workspace_members`), never matching arbitrary non-owner workspace members via `Party::is_me`.
+fn is_owner_trigger(r: &mut impl steve_store::Read, plan: &Plan) -> ChannelResult<bool> {
+    if plan.mode != Mode::Own || plan.trigger.is_none() {
+        return Ok(false);
+    }
+    let owner_uid = owner_user(r, &plan.ws, &plan.connection_id)?;
+    if steve_store::Members::new(r)
+        .role(&plan.ws, &owner_uid)?
+        .as_deref()
+        != Some("owner")
+    {
+        return Ok(false);
+    }
+    let (conn_account, _) = bindings::connection_account(r, &plan.ws, &plan.connection_id)?;
+    if plan.sender_account_id.as_deref() == Some(conn_account.as_str()) {
+        return Ok(true);
+    }
+    let conn_party = steve_store::accounts::owned_party(r, &plan.ws, &conn_account)?;
+    if let Some(sp) = plan.sender_party_id.as_deref().filter(|p| !p.is_empty()) {
+        if conn_party.as_deref() == Some(sp) {
+            return Ok(true);
+        }
+        if steve_store::parties::linked_user(r, &plan.ws, sp)?.as_deref()
+            == Some(owner_uid.as_str())
+        {
+            return Ok(true);
+        }
+    }
+    if let Some(sa) = plan.sender_account_id.as_deref().filter(|a| !a.is_empty())
+        && let Some(sp) = steve_store::accounts::owned_party(r, &plan.ws, sa)?
+    {
+        if conn_party.as_deref() == Some(sp.as_str()) {
+            return Ok(true);
+        }
+        if steve_store::parties::linked_user(r, &plan.ws, &sp)?.as_deref()
+            == Some(owner_uid.as_str())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The personal account's user, or the person who connected the bot.
@@ -580,19 +636,24 @@ fn gather_from_snapshot(
         Mode::Own => own_name(r, ws, &plan.connection_id, &plan.space_id)?,
         Mode::Bot => personas::owner_name_in(r, ws, None, Some(&plan.space_id))?,
     };
-    let internal_name = if crate::conversations::owner_only(r, ws, &space, &plan.connection_id)? {
+    let (conn_account, _) = bindings::connection_account(r, ws, &plan.connection_id)?;
+    let owner_uid = owner_user(r, ws, &plan.connection_id)?;
+    let audience_eval =
+        crate::disclosure::evaluate_space_audience(r, &space, &conn_account, &owner_uid, now)?;
+    let internal_name = if audience_eval.scope == crate::disclosure::AudienceScope::Private {
         Some(personas::owner_internal_name(r, ws, &plan.connection_id)?)
     } else {
         None
     };
-    let viewer = viewer(r, ws, &plan.connection_id)?;
+    let viewer = Viewer::bare(ws, &owner_uid);
+    let owner_trigger = is_owner_trigger(r, plan)?;
 
     // 2–3: the persona and the Bot behind it
     let GatheredIdentity {
         persona: persona_text,
         bot,
         model,
-    } = gather_identity(r, plan, opts, &space, &set, &owner)?;
+    } = gather_identity(r, plan, opts, &space, &set, &owner, owner_trigger)?;
 
     // 4–5
     let account_duty = spaces::channel_settings(r, ws, &plan.connection_id)?
@@ -638,9 +699,11 @@ fn gather_from_snapshot(
         Vec::new()
     };
 
-    // 3, on your own account: your messages and habits in this situation, your verdicts on drafts
+    // 3, on your own account: your messages and habits in this situation, your verdicts on drafts.
+    // Omitted when the owner triggers Steve directly: Steve replies as an assistant, not mimicking
+    // the owner's personal voice or injecting the owner-impersonation writing rules.
     let voice = match plan.mode {
-        Mode::Own => Some(crate::voice::gather(
+        Mode::Own if !owner_trigger => Some(crate::voice::gather(
             r,
             ws,
             &plan.connection_id,
@@ -649,7 +712,7 @@ fn gather_from_snapshot(
             crate::voice::Situation::of(space.kind == "dm", talk.why),
             talk.at,
         )?),
-        Mode::Bot => None,
+        _ => None,
     };
 
     // 7: retrieval as the owner, the sender and the space as anchors
@@ -667,9 +730,9 @@ fn gather_from_snapshot(
         })
         .collect();
 
-    // a trigger word: who speaks as whom, where, to whom, first
+    // a trigger word: who speaks as whom, where, to whom, first (reusing the turn's audience eval)
     let im_context = if plan.trigger.is_some() {
-        crate::im_context::render_for(r, plan)
+        crate::im_context::render_for_eval(r, plan, &audience_eval)
     } else {
         String::new()
     };
@@ -712,6 +775,7 @@ fn gather_from_snapshot(
         instruction: opts.instruction.clone(),
         now: now_text(now, &crate::im_mcp::tz_of(r, ws)),
         own: plan.mode == Mode::Own,
+        owner_trigger,
         addressed: crate::decide::addressed(talk.why),
         question: crate::decide::asks(&plan.text),
         owner_names: talk.names,
@@ -731,11 +795,13 @@ fn gather_identity(
     space: &SpaceRow,
     set: &spaces::SpaceSettings,
     owner: &str,
+    owner_trigger: bool,
 ) -> ChannelResult<GatheredIdentity> {
     let ws = &plan.ws;
     let defaults_bot = set.item_defaults["bot_id"].as_str().map(String::from);
     let (persona_text, persona_bot) = match plan.mode {
-        Mode::Own => (self_layer(&owner), None),
+        Mode::Own if owner_trigger => (assistant_trigger_layer(owner), None),
+        Mode::Own => (self_layer(owner), None),
         Mode::Bot => {
             let p = match &opts.persona_id {
                 Some(id) => Some(
@@ -933,7 +999,7 @@ fn conversation(
             // Never inject skipped/interception history into external or multi-member spaces:
             // doing so creates an existence oracle that violates Layer 1 SAFETY_RULES.
             let allow_skipped =
-                crate::conversations::owner_only(r, &plan.ws, space, &plan.connection_id)?;
+                crate::conversations::owner_only(r, &plan.ws, space, &plan.connection_id, now)?;
             let skipped = if allow_skipped {
                 context::recent_skipped(r, &plan.ws, &space.id, t, before)?
                     .iter()
@@ -1091,10 +1157,10 @@ pub fn parse(answer: &str) -> Option<(Outcome, String, bool, String)> {
 pub fn seen(l: &Layers) -> crate::decide::Seen {
     crate::decide::Seen {
         own: l.own,
-        instructed: l
-            .instruction
-            .as_deref()
-            .is_some_and(|i| !i.trim().is_empty()),
+        instructed: l.owner_trigger
+            || l.instruction
+                .as_deref()
+                .is_some_and(|i| !i.trim().is_empty()),
         addressed: l.addressed,
         question: l.question,
         owner_names: l.owner_names.clone(),
@@ -1257,7 +1323,7 @@ impl Composer {
     ) -> ChannelResult<Reply> {
         let Some(feedback) = voice_verdict(
             plan.mode,
-            instructed(opts),
+            instructed(opts) || first.owner_trigger,
             &first.reply,
             first.style.as_ref(),
         ) else {
@@ -1319,6 +1385,7 @@ impl Composer {
                 },
                 unreadable: true,
                 style: None,
+                owner_trigger: layers.owner_trigger,
                 about,
             });
         }
@@ -1359,6 +1426,7 @@ impl Composer {
                     },
                     unreadable: true,
                     style: None,
+                    owner_trigger: layers.owner_trigger,
                     about,
                 });
             }
@@ -1403,6 +1471,7 @@ impl Composer {
                 && media.images.is_empty()
                 && media.cached_descriptions == 0,
             style: layers.voice.and_then(|v| v.style).map(|(_, s)| s),
+            owner_trigger: layers.owner_trigger,
             about,
         })
     }
@@ -1413,6 +1482,7 @@ struct Once {
     reply: Reply,
     unreadable: bool,
     style: Option<crate::voice::Style>,
+    owner_trigger: bool,
     /// What the gates know about the message (whose account, to you, asking): for [`settle_wide`].
     about: Layers,
 }

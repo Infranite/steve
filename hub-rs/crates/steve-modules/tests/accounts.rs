@@ -1676,6 +1676,8 @@ async fn plugin_accounts_resolve_real_platform_and_hide_opaque_handles_in_labels
                     external: "oc_history_room",
                     name: "历史群",
                     member_count: 2,
+                    bot_count: None,
+                    membership_verified_conn: None,
                     has_external: false,
                     disclosure: "internal",
                     muted: false,

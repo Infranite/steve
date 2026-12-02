@@ -166,6 +166,8 @@ fn activate_bot_group(h: &H, ext: &str, name: &str, external: bool) {
                     external_id: ext,
                     name,
                     member_count: 0,
+                    bot_count: None,
+                    membership_verified_conn: None,
                     has_external: external,
                     muted: false,
                     now,
@@ -1216,14 +1218,13 @@ async fn your_private_chat_with_the_bot_is_owner_only() {
     assert!(turns[1].1.owner_only, "still only you");
 }
 
-/// A group whose member list could not be read looks like "the bot and you": it is still not your private
-/// chat (only a one-to-one chat is).
+/// A group whose member list/count could not be read (or is incomplete) fails closed even if only
+/// the owner is recorded so far: never `owner_only`, with an explicit incomplete reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_group_with_only_you_recorded_is_not_owner_only() {
     let h = setup(true).await;
     let t = h.thread.clone().unwrap();
-    h.fake
-        .space("G_ME", "新群", SpaceKind::Group, false, &[("upx", "我")]);
+    // Do not register G_ME in FakeChannel so space_info/members cannot be read (member_count stays 0).
     activate_bot_group(&h, "G_ME", "新群", false);
     push(
         &h,
@@ -1233,7 +1234,76 @@ async fn a_group_with_only_you_recorded_is_not_owner_only() {
     .await;
     let turns = t.turns.lock().unwrap().clone();
     assert_eq!(turns.len(), 1, "{turns:?}");
-    assert!(!turns[0].1.owner_only);
+    assert!(
+        !turns[0].1.owner_only,
+        "unknown member_count must fail closed"
+    );
+    let space_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_ME")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let eval_unknown =
+        h.ch.store()
+            .read(|r| -> steve_channels::ChannelResult<_> {
+                let space = steve_store::channel_spaces::rows::get(r, &space_id)?.expect("space");
+                let (bot, _) = steve_channels::bindings::connection_account(r, WS, &h.bot)?;
+                Ok(steve_channels::disclosure::evaluate_space_audience(
+                    r,
+                    &space,
+                    &bot,
+                    ME,
+                    h.ch.now(),
+                )?)
+            })
+            .unwrap();
+    assert_eq!(
+        eval_unknown.scope,
+        steve_channels::disclosure::AudienceScope::SpaceOnly
+    );
+    assert_eq!(
+        eval_unknown.reason,
+        steve_channels::disclosure::AudienceReason::MemberCountUnknown
+    );
+    assert!(!eval_unknown.complete);
+
+    // Provider reports 3 people but only the owner is recorded: still fails closed.
+    seed::spaces::set_space_member_count_and_external(h.env.store(), &space_id, 3, false).unwrap();
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_ME", "g2", "upx", "再看下", true, false),
+    )
+    .await;
+    let turns = t.turns.lock().unwrap().clone();
+    assert_eq!(turns.len(), 2, "{turns:?}");
+    assert!(
+        !turns[1].1.owner_only,
+        "incomplete member list must fail closed"
+    );
+    let eval_incomplete =
+        h.ch.store()
+            .read(|r| -> steve_channels::ChannelResult<_> {
+                let space = steve_store::channel_spaces::rows::get(r, &space_id)?.expect("space");
+                let (bot, _) = steve_channels::bindings::connection_account(r, WS, &h.bot)?;
+                Ok(steve_channels::disclosure::evaluate_space_audience(
+                    r,
+                    &space,
+                    &bot,
+                    ME,
+                    h.ch.now(),
+                )?)
+            })
+            .unwrap();
+    assert_eq!(
+        eval_incomplete.scope,
+        steve_channels::disclosure::AudienceScope::SpaceOnly
+    );
+    assert_eq!(
+        eval_incomplete.reason,
+        steve_channels::disclosure::AudienceReason::MembersIncomplete
+    );
+    assert!(!eval_incomplete.complete);
 }
 
 /// "收到" goes on in the background: a slow reaction API never keeps the message from reaching the
@@ -1492,7 +1562,10 @@ async fn an_incomplete_member_list_widens_nothing() {
             .read(|r| -> steve_channels::ChannelResult<Vec<String>> {
                 let space = steve_store::channel_spaces::rows::get(r, &id)?.expect("space");
                 let (bot, _) = steve_channels::bindings::connection_account(r, WS, &h.bot)?;
-                Ok(steve_channels::disclosure::space_audience(r, &space, &bot, ME)?.scopes)
+                Ok(
+                    steve_channels::disclosure::space_audience(r, &space, &bot, ME, h.ch.now())?
+                        .scopes,
+                )
             })
             .unwrap()
     };
@@ -4899,6 +4972,8 @@ async fn skip_gate_regressions_owner_only_context_write_block_dm_count_and_previ
                     external: "C_MSG_ONLY",
                     name: "仅对话消息群",
                     member_count: 2,
+                    bot_count: None,
+                    membership_verified_conn: None,
                     has_external: false,
                     disclosure: "internal",
                     muted: false,
@@ -5348,4 +5423,1528 @@ async fn direct_draft_and_disclosure_lifecycle_steps_stay_in_sync() {
     let d_empty = disc_of(&find_conv_msg(&h_rw, &in_rw2.space_id, &out_rw2));
     assert_eq!(d_empty["status"], "failed", "{d_empty}");
     assert_eq!(d_empty["result"]["delivery"], "discarded", "{d_empty}");
+}
+
+/// Verified 1-person owner-only group on `Mode::Own`:
+/// 1. `evaluate_space_audience` keeps the human sender in `parties`, grants `private` + `owner_only`,
+///    skips the check model on owner-visible facts, and renders `<disclosure level="private"/>`.
+/// 2. Owner trigger word on `Mode::Own` switches to Steve's assistant voice (no `self_layer`, no
+///    owner-impersonation `voice` rules), while someone else's trigger keeps `self_layer`.
+/// 3. Incomplete membership (`member_count = 0`), `has_external`, foreign bot, unverified Own DM,
+///    and non-owner 1-person group all fail closed with deterministic reasons.
+#[tokio::test(flavor = "multi_thread")]
+async fn verified_owner_only_group_and_owner_trigger_assistant_voice() {
+    use steve_channels::compose::{self, H_STYLE, H_WRITE};
+    use steve_channels::disclosure::{self, AudienceReason, AudienceScope};
+    use steve_modules::outbound::{CheckCx, KnowledgeUse, OutboundCheck, Verdict};
+
+    let h = setup(true).await;
+    h.fake.space(
+        "G_SOLO",
+        "个人备忘群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    set_trigger(
+        &h,
+        json!({"on": true, "words": ["/ai"], "where": ["*"], "who": ["*"], "reply": "thread", "mark": true}),
+    );
+    let t = h.thread.clone().unwrap();
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_SOLO", "solo1", "upx", "/ai 你知道我是谁吗", false, false),
+    )
+    .await;
+
+    let (turn, tt) = t.turns.lock().unwrap().last().unwrap().clone();
+    assert!(tt.owner_only, "verified 1-person owner group is owner_only");
+    assert!(tt.research, "owner_only group allows research");
+
+    let space_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_SOLO")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let owner_party =
+        inspect::messages::message_sender_party_id_by_external(h.env.store(), "solo1")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+    let eval_solo = |h: &H| {
+        h.ch.store()
+            .read(|r| -> steve_channels::ChannelResult<_> {
+                let space = steve_store::channel_spaces::rows::get(r, &space_id)?.expect("space");
+                let (me_acc, _) = steve_channels::bindings::connection_account(r, WS, &h.me)?;
+                Ok(disclosure::evaluate_space_audience(
+                    r,
+                    &space,
+                    &me_acc,
+                    ME,
+                    h.ch.now(),
+                )?)
+            })
+            .unwrap()
+    };
+
+    let ev = eval_solo(&h);
+    assert_eq!(ev.scope, AudienceScope::Private);
+    assert_eq!(ev.reason, AudienceReason::OwnerOnly);
+    assert!(ev.complete);
+    assert_eq!(ev.recorded_people, 1);
+    assert_eq!(ev.expected_people, 1);
+    assert!(
+        ev.audience.parties.contains(&owner_party),
+        "human sender must not be subtracted from audience parties: {:?}",
+        ev.audience.parties
+    );
+    assert!(ev.audience.scopes.iter().any(|s| s == "workspace"));
+    assert!(ev.audience.scopes.iter().any(|s| s == "private"));
+    assert!(
+        ev.audience.description.contains("1 位成员")
+            && ev.audience.description.contains("仅主人本人"),
+        "{}",
+        ev.audience.description
+    );
+
+    // Identity block reports private disclosure.
+    let research_ctx = research_of(&h, &turn);
+    let block = block_of(&research_ctx);
+    assert!(block.contains("<disclosure level=\"private\"/>"), "{block}");
+
+    // Composer prompt for owner's trigger word uses assistant voice, NOT self_layer or owner-voice rules.
+    let owner_name = h
+        .env
+        .store()
+        .read::<_, steve_store::StoreError>(|r| Ok(steve_channels::personas::owner_name(r, WS)))
+        .unwrap()
+        .unwrap();
+    let p = composed_prompt(&h, &turn).await;
+    assert!(
+        p.contains(&compose::assistant_trigger_layer(&owner_name)),
+        "expected assistant trigger layer in prompt: {p}"
+    );
+    assert!(
+        !p.contains(&compose::self_layer(&owner_name)),
+        "owner trigger must not use self_layer: {p}"
+    );
+    assert!(
+        !p.contains(H_WRITE) && !p.contains(H_STYLE),
+        "owner trigger must not inject owner-impersonation voice rules: {p}"
+    );
+
+    // Private audience skips the disclosure check model (never falsely flags owner's own name).
+    let disclosure_check = Disclosure::new();
+    disclosure_check.bind(h.env.store().clone(), h.env.gateway.clone());
+    h.env.gateway.prompts.lock().unwrap().clear();
+    h.env.gateway.script(
+        CHECK_HEAD,
+        r#"{"verdict": "leak", "spans": [{"text": "主人", "reason": "内部细节", "basis": "internal_detail"}]}"#,
+    );
+    let check_res = disclosure_check
+        .check(
+            &CheckCx {
+                ws: WS.into(),
+                actor: "me".into(),
+                ..Default::default()
+            },
+            &ev.audience,
+            &format!("你是{owner_name}，这个账号就是你的。"),
+            &[KnowledgeUse {
+                source_type: "memory".into(),
+                source_id: "m_owner".into(),
+                source_label: "个人上下文".into(),
+                level: steve_store::base::Level::Reasoning,
+                visibility: "private".into(),
+                text: format!("主人叫{owner_name}"),
+                seq: None,
+            }],
+        )
+        .await;
+    assert_eq!(check_res.verdict, Verdict::Pass, "{check_res:?}");
+    assert!(
+        h.env
+            .gateway
+            .prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|pr| !pr.starts_with(CHECK_HEAD)),
+        "owner-only group must bypass check model"
+    );
+
+    // Someone else's trigger word on owner's account still uses self_layer (not assistant_trigger_layer).
+    h.env.gateway.script(
+        "你是一道隐私关卡",
+        r#"{"verdict": "safe", "why": "工作问题"}"#,
+    );
+    push(
+        &h,
+        &h.me.clone(),
+        msg(
+            "C_OPS",
+            "other_trig",
+            "ulilei",
+            "/ai 查下进度",
+            false,
+            false,
+        ),
+    )
+    .await;
+    let (other_turn, _) = t.turns.lock().unwrap().last().unwrap().clone();
+    let other_prompt = composed_prompt(&h, &other_turn).await;
+    assert!(
+        !other_prompt.contains("你是 Steve，"),
+        "non-owner trigger must not switch to owner-assistant layer: {other_prompt}"
+    );
+
+    // Fail-closed: unknown member_count -> SpaceOnly + MemberCountUnknown, and <steve_im_context> -> public.
+    seed::spaces::set_space_member_count_and_external(h.env.store(), &space_id, 0, false).unwrap();
+    let ev_unknown = eval_solo(&h);
+    assert_eq!(ev_unknown.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_unknown.reason, AudienceReason::MemberCountUnknown);
+    assert!(!ev_unknown.complete);
+    assert!(
+        ev_unknown.audience.description.contains("成员人数未知")
+            && !ev_unknown.audience.description.contains("都是本公司的人"),
+        "{}",
+        ev_unknown.audience.description
+    );
+    let block_unknown = block_of(&research_of(&h, &turn));
+    assert!(
+        block_unknown.contains("<disclosure level=\"public\"/>"),
+        "incomplete membership must fail closed in im_context: {block_unknown}"
+    );
+
+    // Fail-closed: has_external = true even when member_count = 1.
+    seed::spaces::set_space_member_count_and_external(h.env.store(), &space_id, 1, true).unwrap();
+    let ev_ext = eval_solo(&h);
+    assert_eq!(ev_ext.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_ext.reason, AudienceReason::HasExternal);
+
+    // Fail-closed: foreign bot present even when member_count = 1 and has_external = false.
+    seed::spaces::set_space_member_count_and_external(h.env.store(), &space_id, 1, false).unwrap();
+    let mut foreign_bot_msg = msg("G_SOLO", "bot1", "uforeignbot", "告警通知", false, false);
+    foreign_bot_msg.sender.is_bot = true;
+    push(&h, &h.me.clone(), foreign_bot_msg).await;
+    let ev_bot = eval_solo(&h);
+    assert_eq!(ev_bot.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_bot.reason, AudienceReason::ForeignBotPresent);
+
+    // Fail-closed: Mode::Own DM with member_count = 0 and only owner recorded must NOT be private
+    // (cannot distinguish self-DM from an unpopulated 2-person DM); setting member_count = 1 unlocks private.
+    h.fake.space("D_SELF_CHECK", "", SpaceKind::Dm, false, &[]);
+    push(
+        &h,
+        &h.me.clone(),
+        msg("D_SELF_CHECK", "ds1", "upx", "/ai 测试自聊", false, false),
+    )
+    .await;
+    let self_dm_id = inspect::spaces::space_id_by_external_value(h.env.store(), "D_SELF_CHECK")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let eval_self_dm = |h: &H| {
+        h.ch.store()
+            .read(|r| -> steve_channels::ChannelResult<_> {
+                let space = steve_store::channel_spaces::rows::get(r, &self_dm_id)?.expect("space");
+                let (me_acc, _) = steve_channels::bindings::connection_account(r, WS, &h.me)?;
+                Ok(disclosure::evaluate_space_audience(
+                    r,
+                    &space,
+                    &me_acc,
+                    ME,
+                    h.ch.now(),
+                )?)
+            })
+            .unwrap()
+    };
+    let ev_dm_unverified = eval_self_dm(&h);
+    assert_eq!(ev_dm_unverified.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_dm_unverified.reason, AudienceReason::MemberCountUnknown);
+    seed::spaces::set_space_member_count_and_external(h.env.store(), &self_dm_id, 1, false)
+        .unwrap();
+    let ev_dm_verified = eval_self_dm(&h);
+    assert_eq!(ev_dm_verified.scope, AudienceScope::Private);
+    assert_eq!(ev_dm_verified.reason, AudienceReason::OwnerOnly);
+
+    // Non-owner workspace member in a verified 1-person group gets Workspace, NEVER Private.
+    seed::people::seed_user_u_li(h.env.store(), WS).unwrap();
+    seed::people::seed_workspace_member(h.env.store(), WS).unwrap();
+    h.fake.space(
+        "G_COL",
+        "同事单人群",
+        SpaceKind::Group,
+        false,
+        &[("uli", "李雷")],
+    );
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_COL", "i1", "uli", "你好", true, false),
+    )
+    .await;
+    seed::people::set_party_user_id_u_li_for_an_incomplete_member_list_widens_no(h.env.store())
+        .unwrap();
+    let col_space_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_COL")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ev_col = h
+        .ch
+        .store()
+        .read(|r| -> steve_channels::ChannelResult<_> {
+            let space = steve_store::channel_spaces::rows::get(r, &col_space_id)?.expect("space");
+            let (bot_acc, _) = steve_channels::bindings::connection_account(r, WS, &h.bot)?;
+            Ok(disclosure::evaluate_space_audience(
+                r,
+                &space,
+                &bot_acc,
+                "u_li",
+                h.ch.now(),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(ev_col.scope, AudienceScope::Workspace);
+    assert_eq!(ev_col.reason, AudienceReason::WorkspaceComplete);
+    assert!(!ev_col.audience.scopes.iter().any(|s| s == "private"));
+}
+
+/// PR #807 gate regressions:
+/// - B2: silent third-party bots (`bot_count > own_bots` or `bot_count = None`) fail closed on
+///   groups and `Mode::Own` 1-human DMs.
+/// - B3: unknown `member_count = 0` is NEVER backfilled from partial `members.len()` in inbound or
+///   `SpaceEvent::Joined`.
+/// - B4: `im_context` derives `<disclosure>` from `eval.scope` (never emitting `internal` when
+///   `eval.scope == SpaceOnly` despite `eval.complete == true`).
+/// - B5: non-owner workspace member's trigger word (`Party::is_me() == true`) NEVER gets
+///   `assistant_trigger_layer`.
+/// - B6: `MembersAdded` on unknown `member_count = 0` without fresh `space_info` leaves
+///   `member_count = 0` (never increments `0 -> 1`).
+/// - B7: 1-person group refreshes on subsequent messages, failed refresh or untracked adapter
+///   fails closed (`MembershipUnverified`), and rejoining an abandoned/`left` group resets counts.
+/// - SF2/SF3: multi-account same `party_id` is deduplicated; bot DM with `member_count >= 2`
+///   fails closed; `parties.contact_kind = 'bot'` triggers `ForeignBotPresent`; removed
+///   `workspace_members` row triggers `NonWorkspaceMember`.
+/// - SF4: bare owner trigger (`/ai` with empty instruction) skips `H_DECIDE` and `voice_verdict`.
+/// - F3: 1-person owner-only group research card says "仅你本人所在的群聊" and assistant voice.
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_only_gate_regressions_fail_closed_bots_counts_refresh_and_triggers() {
+    use steve_channels::channel::{MemberInfo, SpaceEvent};
+    use steve_channels::compose::{self, ComposeOpts, Composer, H_DECIDE, H_STYLE, H_WRITE};
+    use steve_channels::deliver::Outcome;
+    use steve_channels::disclosure::{self, AudienceReason, AudienceScope};
+
+    let h = setup(true).await;
+    set_trigger(
+        &h,
+        json!({"on": true, "words": ["/ai"], "where": ["*"], "who": ["*"], "reply": "thread", "mark": true}),
+    );
+    let t = h.thread.clone().unwrap();
+
+    // 1. B2 + B4 + F3: verified 1-person group on Mode::Own, then silent third-party bot and
+    //    unknown bot_count both fail closed AND im_context emits `public` (never `internal`).
+    h.fake.space(
+        "G_GATE",
+        "主人独享群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_GATE", "gg1", "upx", "/ai 检查权限", false, false),
+    )
+    .await;
+    let (turn_g, tt_g) = t.turns.lock().unwrap().last().unwrap().clone();
+    assert!(tt_g.owner_only);
+    let research_g = research_of(&h, &turn_g);
+    assert!(
+        research_g.contains("仅你本人所在的群聊")
+            && research_g.contains("以 Steve 助手口吻直接回答"),
+        "F3: 1-person owner group research card should reflect group + assistant voice:\n{research_g}"
+    );
+    let gate_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_GATE")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let eval_space = |h: &H, sid: &str, conn: &str, owner: &str| {
+        h.ch.store()
+            .read(|r| -> steve_channels::ChannelResult<_> {
+                let space = steve_store::channel_spaces::rows::get(r, sid)?.expect("space");
+                let (acc, _) = steve_channels::bindings::connection_account(r, WS, conn)?;
+                Ok(disclosure::evaluate_space_audience(
+                    r,
+                    &space,
+                    &acc,
+                    owner,
+                    h.ch.now(),
+                )?)
+            })
+            .unwrap()
+    };
+
+    // B2: silent third-party bot (`bot_count = Some(1)`, own_bots = 0) -> ForeignBotPresent + public
+    seed::spaces::set_space_bot_count(h.env.store(), &gate_id, Some(1)).unwrap();
+    let ev_silent_bot = eval_space(&h, &gate_id, &h.me, ME);
+    assert!(ev_silent_bot.complete, "human list is complete");
+    assert_eq!(ev_silent_bot.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_silent_bot.reason, AudienceReason::ForeignBotPresent);
+    let block_silent_bot = block_of(&research_of(&h, &turn_g));
+    assert!(
+        block_silent_bot.contains("<disclosure level=\"public\"/>"),
+        "B4: ForeignBotPresent must emit public even when complete=true: {block_silent_bot}"
+    );
+
+    // B2: unknown `bot_count = None` -> BotCountUnknown + public
+    seed::spaces::set_space_bot_count(h.env.store(), &gate_id, None).unwrap();
+    let ev_bot_unknown = eval_space(&h, &gate_id, &h.me, ME);
+    assert_eq!(ev_bot_unknown.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_bot_unknown.reason, AudienceReason::BotCountUnknown);
+    let block_bot_unknown = block_of(&research_of(&h, &turn_g));
+    assert!(
+        block_bot_unknown.contains("<disclosure level=\"public\"/>"),
+        "B4: BotCountUnknown must emit public: {block_bot_unknown}"
+    );
+
+    // Restore valid bot_count = 0, then verify B2 on bot-joined group (own_bots = 1):
+    // bot_count = 1 passes (only our bot), bot_count = 2 fails (silent third-party bot).
+    seed::spaces::set_space_bot_count(h.env.store(), &gate_id, Some(0)).unwrap();
+    h.fake.space(
+        "G_BOT_SOLO",
+        "机器人单人群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    h.fake.set_space_counts("G_BOT_SOLO", 1, Some(1), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_BOT_SOLO", "bs1", "upx", "你好", true, false),
+    )
+    .await;
+    let bot_solo_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_BOT_SOLO")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ev_own_bot_only = eval_space(&h, &bot_solo_id, &h.bot, ME);
+    assert_eq!(ev_own_bot_only.scope, AudienceScope::Private);
+    seed::spaces::set_space_bot_count(h.env.store(), &bot_solo_id, Some(2)).unwrap();
+    let ev_extra_bot = eval_space(&h, &bot_solo_id, &h.bot, ME);
+    assert_eq!(ev_extra_bot.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_extra_bot.reason, AudienceReason::ForeignBotPresent);
+
+    // B2 on Mode::Own 1-human DM: unknown bot_count or silent third-party bot (1) fails closed.
+    h.fake.space("D_OWN_BOT", "", SpaceKind::Dm, false, &[]);
+    h.fake.set_space_counts("D_OWN_BOT", 1, None, false);
+    push(
+        &h,
+        &h.me.clone(),
+        msg("D_OWN_BOT", "dob1", "upx", "/ai 测试", false, false),
+    )
+    .await;
+    let dm_own_id = inspect::spaces::space_id_by_external_value(h.env.store(), "D_OWN_BOT")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        eval_space(&h, &dm_own_id, &h.me, ME).reason,
+        AudienceReason::BotCountUnknown
+    );
+    seed::spaces::set_space_bot_count(h.env.store(), &dm_own_id, Some(1)).unwrap();
+    assert_eq!(
+        eval_space(&h, &dm_own_id, &h.me, ME).reason,
+        AudienceReason::ForeignBotPresent
+    );
+    seed::spaces::set_space_bot_count(h.env.store(), &dm_own_id, Some(0)).unwrap();
+    assert_eq!(
+        eval_space(&h, &dm_own_id, &h.me, ME).scope,
+        AudienceScope::Private
+    );
+
+    // 2. B3: `member_count = 0` from space_info with non-empty `members` must NEVER be backfilled
+    //    from `members.len()` (both inbound and SpaceEvent::Joined).
+    h.fake.space(
+        "G_PARTIAL",
+        "部分名单群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    h.fake.set_space_counts("G_PARTIAL", 0, Some(0), false);
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_PARTIAL", "gp1", "upx", "/ai 查下", false, false),
+    )
+    .await;
+    let (_, tt_partial) = t.turns.lock().unwrap().last().unwrap().clone();
+    assert!(
+        !tt_partial.owner_only,
+        "B3: partial members must fail closed"
+    );
+    assert_eq!(
+        inspect::spaces::space_member_count_by_external(h.env.store(), "G_PARTIAL").unwrap(),
+        json!(0),
+        "B3: inbound must not overwrite member_count=0 with members.len()"
+    );
+    h.fake.space(
+        "G_PARTIAL_JOIN",
+        "入群无人数",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    h.fake.set_space_counts("G_PARTIAL_JOIN", 0, Some(0), false);
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::Joined {
+            space_ext_id: "G_PARTIAL_JOIN".into(),
+            name: Some("入群无人数".into()),
+            has_external: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        inspect::spaces::space_member_count_by_external(h.env.store(), "G_PARTIAL_JOIN").unwrap(),
+        json!(0),
+        "B3: SpaceEvent::Joined must not overwrite member_count=0 with members.len()"
+    );
+
+    // 3. B6: `MembersAdded` when `member_count == 0` and `space_info` fails must keep 0 (not 0+1=1).
+    *h.fake.fail_space_info.lock().unwrap() = true;
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::MembersAdded {
+            space_ext_id: "G_PARTIAL_JOIN".into(),
+            members: vec![MemberInfo {
+                handle: FakeChannel::handle("ulilei"),
+                aliases: vec![],
+                name: "李雷".into(),
+                role: "member".into(),
+                external: false,
+            }],
+            has_external: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    *h.fake.fail_space_info.lock().unwrap() = false;
+    assert_eq!(
+        inspect::spaces::space_member_count_by_external(h.env.store(), "G_PARTIAL_JOIN").unwrap(),
+        json!(0),
+        "B6: count_members must never turn unknown 0 into 1"
+    );
+
+    // 4. B5: non-owner workspace member (`Party::is_me() == true`) sending `/ai` on owner's account
+    //    must NEVER receive `assistant_trigger_layer`.
+    seed::people::seed_user_u_li(h.env.store(), WS).unwrap();
+    seed::people::seed_workspace_member(h.env.store(), WS).unwrap();
+    h.fake.space(
+        "G_TEAM",
+        "协作群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人"), ("uli", "李雷")],
+    );
+    h.env.gateway.script(
+        "你是一道隐私关卡",
+        r#"{"verdict": "safe", "why": "工作问题"}"#,
+    );
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_TEAM", "i1", "uli", "先认识一下", false, false),
+    )
+    .await;
+    seed::people::set_party_user_id_u_li_for_an_incomplete_member_list_widens_no(h.env.store())
+        .unwrap();
+    // Prove `uli`'s party truly has `Party::is_me() == true` (non-owner workspace member).
+    let li_party_id = inspect::messages::message_sender_party_id_by_external(h.env.store(), "i1")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        h.env
+            .store()
+            .read(|r| steve_store::Contacts::new(r).party(&li_party_id))
+            .unwrap()
+            .unwrap()
+            .is_me(),
+        "test setup must link uli to workspace member u_li"
+    );
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_TEAM", "tm1", "uli", "/ai 查下今天进度", false, false),
+    )
+    .await;
+    let (li_turn, _) = t.turns.lock().unwrap().last().unwrap().clone();
+    let li_prompt = composed_prompt(&h, &li_turn).await;
+    assert!(
+        !li_prompt.contains("你是 Steve，") && li_prompt.contains("is_owner=\"false\""),
+        "B5: non-owner workspace member trigger must NOT use assistant_trigger_layer:\n{li_prompt}"
+    );
+
+    // 5. SF3 (removed from workspace_members -> NonWorkspaceMember) + B4 (im_context -> public).
+    let team_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_TEAM")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        eval_space(&h, &team_id, &h.me, ME).scope,
+        AudienceScope::Workspace
+    );
+    seed::people::remove_workspace_member(h.env.store(), WS, "u_li").unwrap();
+    let ev_removed = eval_space(&h, &team_id, &h.me, ME);
+    assert!(ev_removed.complete);
+    assert_eq!(ev_removed.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_removed.reason, AudienceReason::NonWorkspaceMember);
+    let block_non_ws = block_of(&research_of(&h, &li_turn));
+    assert!(
+        block_non_ws.contains("<disclosure level=\"public\"/>"),
+        "B4 + SF3: NonWorkspaceMember must emit public in im_context: {block_non_ws}"
+    );
+
+    // 6. B7:
+    //    (a) 1-person group refreshes on next message when a newcomer silently joins -> no longer owner_only.
+    //    (b) Failed refresh on 1-person group clears live tracking -> MembershipUnverified.
+    //    (c) Untracked adapter (`membership_events = false`) never grants Private on a group.
+    //    (d) Rejoining a `left`/abandoned group resets stale member_count=1 -> 0.
+    h.fake.set_space_counts("G_GATE", 2, Some(0), false);
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_GATE", "gg2", "upx", "/ai 新人进群测试", false, false),
+    )
+    .await;
+    let (_, tt_after_join) = t.turns.lock().unwrap().last().unwrap().clone();
+    assert!(
+        !tt_after_join.owner_only,
+        "B7(a): 1-person group must refresh on inbound and drop owner_only once count becomes 2"
+    );
+    assert_eq!(
+        inspect::spaces::space_member_count_by_external(h.env.store(), "G_GATE").unwrap(),
+        json!(2)
+    );
+
+    // Reset G_GATE back to 1-person verified, then fail space_info on next message -> fail closed.
+    h.fake.set_space_counts("G_GATE", 1, Some(0), false);
+    seed::spaces::set_space_member_count_and_external(h.env.store(), &gate_id, 1, false).unwrap();
+    *h.fake.fail_space_info.lock().unwrap() = true;
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_GATE", "gg3", "upx", "/ai 刷新失败测试", false, false),
+    )
+    .await;
+    *h.fake.fail_space_info.lock().unwrap() = false;
+    let (_, tt_fail_refresh) = t.turns.lock().unwrap().last().unwrap().clone();
+    assert!(!tt_fail_refresh.owner_only);
+    assert_eq!(
+        eval_space(&h, &gate_id, &h.me, ME).reason,
+        AudienceReason::MembershipUnverified
+    );
+
+    // B7(c): adapter with `membership_events = false` (ext_ws / feishu_user) fails closed.
+    *h.fake.disable_membership_events.lock().unwrap() = true;
+    h.fake.space(
+        "G_UNTRACKED",
+        "无变更事件群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_UNTRACKED", "gu1", "upx", "/ai 测试", false, false),
+    )
+    .await;
+    *h.fake.disable_membership_events.lock().unwrap() = false;
+    let (_, tt_untracked) = t.turns.lock().unwrap().last().unwrap().clone();
+    assert!(!tt_untracked.owner_only);
+    let untracked_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_UNTRACKED")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        eval_space(&h, &untracked_id, &h.me, ME).reason,
+        AudienceReason::MembershipUnverified
+    );
+
+    // B7(d): rejoining an abandoned/`left` non-DM space resets stale member_count=1 -> 0.
+    h.fake.space(
+        "G_REJOIN",
+        "重连测试群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_REJOIN", "gr1", "upx", "/ai 首次", false, false),
+    )
+    .await;
+    let rejoin_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_REJOIN")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        eval_space(&h, &rejoin_id, &h.me, ME).scope,
+        AudienceScope::Private
+    );
+    seed::spaces::clear_space_connection_id(h.env.store(), &rejoin_id).unwrap();
+    *h.fake.fail_space_info.lock().unwrap() = true;
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_REJOIN", "gr2", "upx", "/ai 重连后", false, false),
+    )
+    .await;
+    *h.fake.fail_space_info.lock().unwrap() = false;
+    let (_, tt_rejoin) = t.turns.lock().unwrap().last().unwrap().clone();
+    assert!(
+        !tt_rejoin.owner_only,
+        "B7(d): rejoined abandoned group without fresh space_info must fail closed"
+    );
+    assert_eq!(
+        inspect::spaces::space_member_count_by_external(h.env.store(), "G_REJOIN").unwrap(),
+        json!(0)
+    );
+
+    // 7. SF2 (deduplicate multi-account same party + Bot DM member_count >= 2) & SF3 (`contact_kind='bot'`).
+    h.fake.space(
+        "G_DEDUP",
+        "多账号去重群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_DEDUP", "gd1", "upx", "/ai 去重", false, false),
+    )
+    .await;
+    let dedup_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_DEDUP")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let owner_party = inspect::messages::message_sender_party_id_by_external(h.env.store(), "gd1")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    seed::spaces::seed_secondary_account_for_party_in_space(
+        h.env.store(),
+        WS,
+        &dedup_id,
+        &owner_party,
+        "upx_alt",
+    )
+    .unwrap();
+    seed::spaces::set_space_member_count_and_external(h.env.store(), &dedup_id, 2, false).unwrap();
+    let ev_dedup = eval_space(&h, &dedup_id, &h.me, ME);
+    assert_eq!(
+        ev_dedup.recorded_people, 1,
+        "SF2: same party_id must count once"
+    );
+    assert!(!ev_dedup.complete);
+    assert_eq!(ev_dedup.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_dedup.reason, AudienceReason::MembersIncomplete);
+
+    // SF2: Bot DM with `member_count >= 2` and only 1 recorded human fails closed.
+    h.fake
+        .space("D_BOT_TWO", "", SpaceKind::Dm, false, &[("upx", "主人")]);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("D_BOT_TWO", "db2", "upx", "你好", false, false),
+    )
+    .await;
+    let bot_two_id = inspect::spaces::space_id_by_external_value(h.env.store(), "D_BOT_TWO")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    seed::spaces::set_space_member_count_and_external(h.env.store(), &bot_two_id, 2, false)
+        .unwrap();
+    let ev_bot_two = eval_space(&h, &bot_two_id, &h.bot, ME);
+    assert_eq!(ev_bot_two.expected_people, 2);
+    assert_eq!(ev_bot_two.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_bot_two.reason, AudienceReason::MembersIncomplete);
+
+    // SF3: `parties.contact_kind = 'bot'` (even with personal account kind) -> ForeignBotPresent.
+    h.fake.space(
+        "G_PARTY_BOT",
+        "联系人标记机器人群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_PARTY_BOT", "gpb1", "upx", "/ai 检查", false, false),
+    )
+    .await;
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_PARTY_BOT", "gpb2", "upartybot", "通知", false, false),
+    )
+    .await;
+    let pbot_space = inspect::spaces::space_id_by_external_value(h.env.store(), "G_PARTY_BOT")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pbot_party = inspect::messages::message_sender_party_id_by_external(h.env.store(), "gpb2")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    seed::spaces::set_party_contact_kind(h.env.store(), &pbot_party, "bot").unwrap();
+    let ev_party_bot = eval_space(&h, &pbot_space, &h.me, ME);
+    assert_eq!(ev_party_bot.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_party_bot.reason, AudienceReason::ForeignBotPresent);
+
+    // 8. SF4: bare `/ai` trigger (no instruction body) skips H_DECIDE and voice_verdict.
+    h.fake.space(
+        "G_BARE",
+        "纯触发词群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_BARE", "gb_ctx", "upx", "帮我看下这个报错", false, false),
+    )
+    .await;
+    let bare_msg = push(
+        &h,
+        &h.me.clone(),
+        msg("G_BARE", "gb_trig", "upx", "/ai", false, false),
+    )
+    .await;
+    let bare_plan = steve_channels::respond::Plan {
+        ws: WS.into(),
+        connection_id: h.me.clone(),
+        mode: steve_channels::spaces::Mode::Own,
+        space_id: bare_msg.space_id.clone(),
+        space_name: "纯触发词群".into(),
+        message_id: bare_msg.message_id.clone(),
+        external_id: "gb_trig".into(),
+        thread_key: None,
+        text: "/ai".into(),
+        sender_account_id: bare_msg.sender_account_id.clone(),
+        sender_party_id: bare_msg.sender_party_id.clone(),
+        sender_name: "主人".into(),
+        act: steve_channels::rules::Act::Reply,
+        rule: None,
+        muted: false,
+        trigger: Some(String::new()),
+        burst_message_ids: vec![bare_msg.message_id.clone()],
+    };
+    let bare_layers = compose::gather(
+        h.env.store(),
+        h.ch.knowledge_store(),
+        &bare_plan,
+        &ComposeOpts::default(),
+        h.ch.now(),
+    )
+    .unwrap();
+    assert!(bare_layers.owner_trigger);
+    let bare_prompt = compose::prompt(&bare_layers);
+    assert!(
+        bare_prompt.contains("你是 Steve，"),
+        "SF4: bare /ai must use assistant_trigger_layer:\n{bare_prompt}"
+    );
+    assert!(
+        !bare_prompt.contains(H_DECIDE)
+            && !bare_prompt.contains(H_WRITE)
+            && !bare_prompt.contains(H_STYLE),
+        "SF4: bare /ai must skip H_DECIDE and owner-impersonation voice blocks:\n{bare_prompt}"
+    );
+    // Reply text that would normally trigger `voice::problems` (AI list/opener) must NOT be
+    // downgraded to `Outcome::AskOwner` / `Reason::Voice` on a bare owner trigger.
+    h.env.gateway.script(
+        "你是 Steve，",
+        r#"{"outcome":"reply","text":"好的，我来帮你分析一下：\n1. 先看日志\n2. 再核对配置","needs_approval":false,"why":"助手回复"}"#,
+    );
+    let generated = Composer::new()
+        .generate(&h.ch, &bare_plan, &ComposeOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        generated.generation.outcome,
+        Outcome::Reply,
+        "SF4: bare /ai must bypass voice_verdict and stay Outcome::Reply: {:?}",
+        generated.generation
+    );
+    assert!(generated.generation.revised.is_empty());
+}
+
+/// PR #807 rework regressions (4 privacy-boundary bypass blockers + 3 should-fixes):
+/// - B1a: `SpaceEvent::Left` writes `space_identities.left_at` and removes the leaving bot's
+///   member row so `own_active_bot_count` drops immediately and cannot mask a silent third-party bot.
+/// - B1b: `own_active_bot_count` counts ONLY `status = 'ok'` connections (excludes `paused` /
+///   `error` / `reauth`).
+/// - B2: Dual-connection (`feishu_app` + adapterless `feishu_user`) 1-person group receiving via
+///   the adapterless connection refreshes via the live-tracking bot adapter, and unconditionally
+///   clears `membership_verified_conn` when refresh fails.
+/// - B3a: Explicit `MEMBERSHIP_VERIFY_TTL_MS` covers 2+ member `Workspace` groups; once expired,
+///   audience fails closed to `MembershipUnverified` and next inbound re-verifies `space_info`
+///   (catching silent third-party bots).
+/// - B3b & SF1: `sync_spaces` (reconnect), `Connections::patch` (pause), and
+///   `channel_spaces::disconnect` clear `membership_verified_conn` + `membership_verified_at`.
+/// - B4: `MembersRemoved` with `info == None` never subtracts removed bots from human
+///   `member_count`; `MembersAdded` (`n == 0`) / `MembersRemoved` / `Updated` without fresh
+///   `space_info` and `registration::describe(..., None, None)` explicitly clear verification and
+///   `bot_count`.
+/// - SF2: `has_external` stays monotonic (`greatest`) across `inbound` / `registration::describe`.
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_only_privacy_boundary_rework_regressions() {
+    use steve_channels::channel::{HandleRef, MemberInfo, SpaceEvent};
+    use steve_channels::disclosure::{
+        self, AudienceReason, AudienceScope, MEMBERSHIP_VERIFY_TTL_MS,
+    };
+    use steve_store::channel_spaces::{members as member_repo, registration, rows as space_rows};
+
+    let h = setup(true).await;
+    set_trigger(
+        &h,
+        json!({"on": true, "words": ["/ai"], "where": ["*"], "who": ["*"], "reply": "thread", "mark": true}),
+    );
+
+    let load_space = |sid: &str| {
+        h.ch.store()
+            .read(|r| space_rows::get(r, sid))
+            .unwrap()
+            .expect("space")
+    };
+    let eval_space = |sid: &str, conn: &str, owner: &str| {
+        h.ch.store()
+            .read(|r| -> steve_channels::ChannelResult<_> {
+                let space = space_rows::get(r, sid)?.expect("space");
+                let (acc, _) = steve_channels::bindings::connection_account(r, WS, conn)?;
+                Ok(disclosure::evaluate_space_audience(
+                    r,
+                    &space,
+                    &acc,
+                    owner,
+                    h.ch.now(),
+                )?)
+            })
+            .unwrap()
+    };
+
+    // --- B1a + B1b: dual-bot group (`h.bot` + `bot_b`) ---
+    let (bot_b, bot_b_acc) = bot_connection(&h.env, "uhelper", "助手二号");
+    h.fake.space(
+        "G_DUAL_BOT",
+        "双机器人单人群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    h.fake.set_space_counts("G_DUAL_BOT", 1, Some(2), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_DUAL_BOT", "db_1", "upx", "你好", true, false),
+    )
+    .await;
+    let dual_bot_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_DUAL_BOT")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Attach `bot_b` as a second own bot identity in the same space.
+    h.env
+        .store()
+        .write(|w| {
+            let now = h.ch.now();
+            registration::see(w, WS, &dual_bot_id, &bot_b, Some(FakeChannel::SYSTEM), now)?;
+            member_repo::add(w, WS, &dual_bot_id, &bot_b_acc, "bot", now)?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    // Both own bots are status='ok' and active -> own_active_bot_count = 2 matches bot_count = 2.
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| member_repo::own_active_bot_count(r, WS, &dual_bot_id))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        eval_space(&dual_bot_id, &h.bot, ME).scope,
+        AudienceScope::Private
+    );
+
+    // B1b: non-'ok' connections (`paused`, `error`, `reauth`) must NOT count as own active bots.
+    for non_ok in ["paused", "error", "reauth"] {
+        seed::connections::set_connection_status(h.env.store(), &bot_b, non_ok).unwrap();
+        assert_eq!(
+            h.env
+                .store()
+                .read(|r| member_repo::own_active_bot_count(r, WS, &dual_bot_id))
+                .unwrap(),
+            1,
+            "B1b: status={non_ok} must be excluded from own_active_bot_count"
+        );
+        let ev = eval_space(&dual_bot_id, &h.bot, ME);
+        assert_eq!(ev.scope, AudienceScope::SpaceOnly);
+        assert_eq!(
+            ev.reason,
+            AudienceReason::ForeignBotPresent,
+            "B1b: status={non_ok} own bot must not mask silent third-party bot"
+        );
+    }
+    seed::connections::set_connection_status_ok(h.env.store(), &bot_b).unwrap();
+    assert_eq!(
+        eval_space(&dual_bot_id, &h.bot, ME).scope,
+        AudienceScope::Private
+    );
+
+    // B1a: `bot_b` leaves (`SpaceEvent::Left`) while `h.bot` remains; a silent third-party bot
+    // replaces `bot_b` so Feishu still reports `bot_count = 2`.
+    h.ch.on_space_event(
+        WS,
+        &bot_b,
+        SpaceEvent::Left {
+            space_ext_id: "G_DUAL_BOT".into(),
+            archived: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        load_space(&dual_bot_id).status,
+        "active",
+        "B1a: space stays active for remaining bot h.bot"
+    );
+    assert_eq!(
+        h.env
+            .store()
+            .read(|r| member_repo::own_active_bot_count(r, WS, &dual_bot_id))
+            .unwrap(),
+        1,
+        "B1a: space_left must set left_at so own_active_bot_count drops 2 -> 1"
+    );
+    // Next message on `h.bot` refreshes `bot_count = Some(2)` (silent third-party bot took the slot).
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_DUAL_BOT", "db_2", "upx", "再查一下", true, false),
+    )
+    .await;
+    let ev_after_left = eval_space(&dual_bot_id, &h.bot, ME);
+    assert_eq!(ev_after_left.scope, AudienceScope::SpaceOnly);
+    assert_eq!(
+        ev_after_left.reason,
+        AudienceReason::ForeignBotPresent,
+        "B1a: departed own bot must NEVER mask a silent third-party bot"
+    );
+
+    // --- B2: dual-connection (`h.bot` live-tracking + adapterless `h.me`) ---
+    h.fake.space(
+        "G_DUAL_CONN",
+        "双连接独享群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    h.fake.set_space_counts("G_DUAL_CONN", 1, Some(1), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_DUAL_CONN", "dc_1", "upx", "建群验证", true, false),
+    )
+    .await;
+    let dual_conn_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_DUAL_CONN")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        load_space(&dual_conn_id)
+            .membership_verified_conn
+            .as_deref(),
+        Some(h.bot.as_str())
+    );
+    assert_eq!(
+        eval_space(&dual_conn_id, &h.me, ME).scope,
+        AudienceScope::Private
+    );
+    // Switch `h.me` to an adapterless id (mirroring `feishu_user` / `ext_ws` without `ChannelAdapter`),
+    // keeping its `app_connection = h.bot` installation link intact.
+    seed::connections::set_connection_adapter_only(h.env.store(), &h.me, "feishu_user_no_adapter")
+        .unwrap();
+    // B2a: healthy `h.bot` is queried via dual-connection refresh when `h.me` receives inbound;
+    // a newcomer (`member_count = 2`) is caught immediately and demotes from Private.
+    h.fake.set_space_counts("G_DUAL_CONN", 2, Some(1), false);
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_DUAL_CONN", "dc_2", "upx", "/ai 检查成员", false, false),
+    )
+    .await;
+    let after_dc_refresh = load_space(&dual_conn_id);
+    assert_eq!(
+        after_dc_refresh.member_count, 2,
+        "B2a: adapterless inbound must refresh via live-tracking connection h.bot"
+    );
+    assert_eq!(
+        after_dc_refresh.membership_verified_conn.as_deref(),
+        Some(h.bot.as_str())
+    );
+    let ev_dc_demoted = eval_space(&dual_conn_id, &h.me, ME);
+    assert_eq!(ev_dc_demoted.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_dc_demoted.reason, AudienceReason::MembersIncomplete);
+
+    // B2b: back to 1-person verified by `h.bot` (after TTL refresh), then `h.bot`'s `space_info`
+    // fails -> inbound via adapterless `h.me` MUST unconditionally clear `membership_verified_conn`!
+    h.fake.set_space_counts("G_DUAL_CONN", 1, Some(1), false);
+    h.env.clock.advance(MEMBERSHIP_VERIFY_TTL_MS);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_DUAL_CONN", "dc_3", "upx", "恢复一人", true, false),
+    )
+    .await;
+    assert_eq!(
+        eval_space(&dual_conn_id, &h.me, ME).scope,
+        AudienceScope::Private
+    );
+    *h.fake.fail_space_info.lock().unwrap() = true;
+    push(
+        &h,
+        &h.me.clone(),
+        msg("G_DUAL_CONN", "dc_4", "upx", "/ai 刷新失败", false, false),
+    )
+    .await;
+    *h.fake.fail_space_info.lock().unwrap() = false;
+    let after_dc_fail = load_space(&dual_conn_id);
+    assert!(
+        after_dc_fail.membership_verified_conn.is_none()
+            && after_dc_fail.membership_verified_at.is_none(),
+        "B2b: failed dual-conn refresh must unconditionally clear membership_verified_conn/_at"
+    );
+    let ev_dc_fail = eval_space(&dual_conn_id, &h.me, ME);
+    assert_eq!(ev_dc_fail.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_dc_fail.reason, AudienceReason::MembershipUnverified);
+    // Restore `h.me` adapter for remaining scenarios.
+    seed::connections::set_connection_adapter_only(h.env.store(), &h.me, FakeChannel::ID).unwrap();
+
+    // --- B3a: explicit verification TTL covering 2+ member `Workspace` groups ---
+    seed::people::seed_user_u_li(h.env.store(), WS).unwrap();
+    seed::people::seed_workspace_member(h.env.store(), WS).unwrap();
+    h.fake.space(
+        "G_WS_TTL",
+        "内部双人群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人"), ("uli", "李雷")],
+    );
+    h.fake.set_space_counts("G_WS_TTL", 2, Some(1), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_WS_TTL", "i1", "uli", "同步下进度", true, false),
+    )
+    .await;
+    seed::people::set_party_user_id_u_li_for_an_incomplete_member_list_widens_no(h.env.store())
+        .unwrap();
+    let ws_ttl_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_WS_TTL")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ev_ws_fresh = eval_space(&ws_ttl_id, &h.bot, ME);
+    assert_eq!(ev_ws_fresh.scope, AudienceScope::Workspace);
+    assert_eq!(ev_ws_fresh.reason, AudienceReason::WorkspaceComplete);
+
+    // Advance clock past `MEMBERSHIP_VERIFY_TTL_MS` -> fails closed even for 2+ member group!
+    h.env.clock.advance(MEMBERSHIP_VERIFY_TTL_MS);
+    let ev_ws_stale = eval_space(&ws_ttl_id, &h.bot, ME);
+    assert_eq!(ev_ws_stale.scope, AudienceScope::SpaceOnly);
+    assert_eq!(
+        ev_ws_stale.reason,
+        AudienceReason::MembershipUnverified,
+        "B3a: expired verification TTL must fail closed on 2+ member Workspace groups"
+    );
+    // Silent third-party bot joined while TTL expired -> next inbound re-verifies and catches it.
+    h.fake.set_space_counts("G_WS_TTL", 2, Some(2), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_WS_TTL", "wt_2", "upx", "再发一条", true, false),
+    )
+    .await;
+    let ev_ws_bot = eval_space(&ws_ttl_id, &h.bot, ME);
+    assert_eq!(ev_ws_bot.scope, AudienceScope::SpaceOnly);
+    assert_eq!(
+        ev_ws_bot.reason,
+        AudienceReason::ForeignBotPresent,
+        "B3a: TTL-triggered inbound refresh must detect silent third-party bot in 2+ member group"
+    );
+    // After the third-party bot is removed and TTL elapses again, refresh restores Workspace.
+    h.fake.set_space_counts("G_WS_TTL", 2, Some(1), false);
+    h.env.clock.advance(MEMBERSHIP_VERIFY_TTL_MS);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_WS_TTL", "wt_3", "upx", "第三方机器人已移除", true, false),
+    )
+    .await;
+    let ev_ws_ok = eval_space(&ws_ttl_id, &h.bot, ME);
+    assert_eq!(ev_ws_ok.scope, AudienceScope::Workspace);
+    assert_eq!(ev_ws_ok.reason, AudienceReason::WorkspaceComplete);
+
+    // SF1 (`fb-807b.md`): when TTL expires and `space_info()` succeeds while `members()` fails,
+    // inbound refresh must fail closed (clear `membership_verified_conn/_at`) instead of renewing
+    // Workspace trust on stale `space_members` rows.
+    h.env.clock.advance(MEMBERSHIP_VERIFY_TTL_MS);
+    *h.fake.fail_members.lock().unwrap() = true;
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_WS_TTL", "wt_3b", "upx", "成员列表拉取失败", true, false),
+    )
+    .await;
+    *h.fake.fail_members.lock().unwrap() = false;
+    let after_members_fail = load_space(&ws_ttl_id);
+    assert!(
+        after_members_fail.membership_verified_conn.is_none()
+            && after_members_fail.membership_verified_at.is_none(),
+        "members() failure during refresh must clear verification fail-closed: {after_members_fail:?}"
+    );
+    let ev_members_fail = eval_space(&ws_ttl_id, &h.bot, ME);
+    assert_eq!(ev_members_fail.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_members_fail.reason, AudienceReason::MembershipUnverified);
+    // Once `members()` succeeds again, the next inbound refresh restores Workspace verification.
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_WS_TTL", "wt_3c", "upx", "成员列表恢复", true, false),
+    )
+    .await;
+    let ev_members_recovered = eval_space(&ws_ttl_id, &h.bot, ME);
+    assert_eq!(ev_members_recovered.scope, AudienceScope::Workspace);
+    assert_eq!(
+        ev_members_recovered.reason,
+        AudienceReason::WorkspaceComplete
+    );
+
+    // --- B3b + SF1: sync_spaces (reconnect), pause (`Connections::patch`), and `disconnect` ---
+    h.ch.sync_spaces(WS, &h.bot, &[]).await.unwrap();
+    let after_sync = load_space(&ws_ttl_id);
+    assert!(
+        after_sync.membership_verified_conn.is_none()
+            && after_sync.membership_verified_at.is_none(),
+        "B3b: sync_spaces (reconnect) must clear membership_verified_conn/_at"
+    );
+    assert_eq!(
+        eval_space(&ws_ttl_id, &h.bot, ME).reason,
+        AudienceReason::MembershipUnverified
+    );
+
+    // Re-verify via inbound, then pause `h.bot` via `Connections::patch` -> clears verification atomically.
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_WS_TTL", "wt_4", "upx", "重新核验", true, false),
+    )
+    .await;
+    assert_eq!(
+        eval_space(&ws_ttl_id, &h.bot, ME).scope,
+        AudienceScope::Workspace
+    );
+    h.ch.connections()
+        .patch(&caller(WS, ME), &h.bot, Some(true), None)
+        .unwrap();
+    let after_pause = load_space(&ws_ttl_id);
+    assert!(
+        after_pause.membership_verified_conn.is_none()
+            && after_pause.membership_verified_at.is_none(),
+        "B3b: pausing connection must clear membership_verified_conn/_at atomically"
+    );
+    h.ch.connections()
+        .patch(&caller(WS, ME), &h.bot, Some(false), None)
+        .unwrap();
+
+    // SF1: multi-connection group verified by `bot_b` -> `channel_spaces::disconnect(bot_b)`
+    // clears `membership_verified_conn` & `_at` even while `h.bot` remains active.
+    h.fake.space(
+        "G_DISC",
+        "多连接断连群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人"), ("uli", "李雷")],
+    );
+    h.fake.set_space_counts("G_DISC", 2, Some(1), false);
+    push(
+        &h,
+        &bot_b,
+        msg("G_DISC", "gd_1", "upx", "验证", true, false),
+    )
+    .await;
+    let disc_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_DISC")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.env
+        .store()
+        .write(|w| {
+            let now = h.ch.now();
+            registration::see(w, WS, &disc_id, &h.bot, Some(FakeChannel::SYSTEM), now)?;
+            Ok::<_, steve_store::StoreError>(())
+        })
+        .unwrap();
+    assert_eq!(
+        load_space(&disc_id).membership_verified_conn.as_deref(),
+        Some(bot_b.as_str())
+    );
+    h.env
+        .store()
+        .write(|w| steve_store::channel_spaces::disconnect(w, WS, &bot_b, h.ch.now()))
+        .unwrap();
+    let after_disc = load_space(&disc_id);
+    assert_eq!(after_disc.status, "active");
+    assert!(
+        after_disc.membership_verified_conn.is_none()
+            && after_disc.membership_verified_at.is_none(),
+        "SF1: disconnect must clear membership_verified_conn/_at on multi-connection spaces"
+    );
+
+    // --- B4: membership.rs fallbacks + registration::describe explicit NULL ---
+    h.fake.space(
+        "G_B4_REM",
+        "移除机器人群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人"), ("uli", "李雷")],
+    );
+    h.fake.set_space_counts("G_B4_REM", 2, Some(2), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_B4_REM", "b4_1", "upx", "建群", true, false),
+    )
+    .await;
+    let b4_rem_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_B4_REM")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Add a third-party bot member to `space_members`.
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::MembersAdded {
+            space_ext_id: "G_B4_REM".into(),
+            members: vec![MemberInfo {
+                handle: FakeChannel::handle("uextbot"),
+                aliases: vec![],
+                name: "第三方机器人".into(),
+                role: "bot".into(),
+                external: false,
+            }],
+            has_external: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(load_space(&b4_rem_id).member_count, 2);
+    assert_eq!(
+        load_space(&b4_rem_id).membership_verified_conn.as_deref(),
+        Some(h.bot.as_str())
+    );
+    // Remove the third-party bot while `space_info` fails -> human `member_count` MUST stay 2
+    // (never 2 -> 1), and verification + `bot_count` MUST be cleared!
+    *h.fake.fail_space_info.lock().unwrap() = true;
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::MembersRemoved {
+            space_ext_id: "G_B4_REM".into(),
+            members: vec![HandleRef::new(FakeChannel::SYSTEM, "uextbot")],
+            has_external: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    *h.fake.fail_space_info.lock().unwrap() = false;
+    let after_bot_rem = load_space(&b4_rem_id);
+    assert_eq!(
+        after_bot_rem.member_count, 2,
+        "B4: removing a bot when space_info fails must NEVER decrement human member_count"
+    );
+    assert!(
+        after_bot_rem.membership_verified_conn.is_none()
+            && after_bot_rem.membership_verified_at.is_none()
+            && after_bot_rem.bot_count.is_none(),
+        "B4: MembersRemoved without fresh space_info must clear verification and bot_count"
+    );
+
+    // B4: `MembersAdded` with `info == None && n == 0` (already-known member) and `Updated` with
+    // `info == None` must BOTH clear verification and `bot_count` on non-DM spaces.
+    h.fake.space(
+        "G_B4_ADD",
+        "回退清空群",
+        SpaceKind::Group,
+        false,
+        &[("upx", "主人")],
+    );
+    h.fake.set_space_counts("G_B4_ADD", 1, Some(1), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_B4_ADD", "b4a_1", "upx", "建群", true, false),
+    )
+    .await;
+    let b4_add_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_B4_ADD")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        eval_space(&b4_add_id, &h.bot, ME).scope,
+        AudienceScope::Private
+    );
+    *h.fake.fail_space_info.lock().unwrap() = true;
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::MembersAdded {
+            space_ext_id: "G_B4_ADD".into(),
+            members: vec![MemberInfo {
+                handle: FakeChannel::handle("upx"),
+                aliases: vec![],
+                name: "主人".into(),
+                role: "member".into(),
+                external: false,
+            }],
+            has_external: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    *h.fake.fail_space_info.lock().unwrap() = false;
+    let after_add_zero = load_space(&b4_add_id);
+    assert!(
+        after_add_zero.membership_verified_conn.is_none()
+            && after_add_zero.membership_verified_at.is_none()
+            && after_add_zero.bot_count.is_none(),
+        "B4: MembersAdded with info=None and n=0 must still clear verification and bot_count"
+    );
+
+    // Re-verify, then `Updated` with `fail_space_info = true` must clear verification & bot_count.
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_B4_ADD", "b4a_2", "upx", "重新核验", true, false),
+    )
+    .await;
+    assert!(load_space(&b4_add_id).membership_verified_conn.is_some());
+    *h.fake.fail_space_info.lock().unwrap() = true;
+    h.ch.on_space_event(
+        WS,
+        &h.bot,
+        SpaceEvent::Updated {
+            space_ext_id: "G_B4_ADD".into(),
+            name: Some("改名后的群".into()),
+            has_external: None,
+        },
+    )
+    .await
+    .unwrap();
+    *h.fake.fail_space_info.lock().unwrap() = false;
+    let after_upd_fail = load_space(&b4_add_id);
+    assert_eq!(after_upd_fail.name, "改名后的群");
+    assert!(
+        after_upd_fail.membership_verified_conn.is_none()
+            && after_upd_fail.membership_verified_at.is_none()
+            && after_upd_fail.bot_count.is_none(),
+        "B4: SpaceEvent::Updated with info=None must clear verification and bot_count via describe"
+    );
+
+    // B4 direct contract: `registration::describe(..., None, None)` explicitly writes NULLs.
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_B4_ADD", "b4a_3", "upx", "再核验", true, false),
+    )
+    .await;
+    assert!(load_space(&b4_add_id).bot_count.is_some());
+    assert!(load_space(&b4_add_id).membership_verified_conn.is_some());
+    h.env
+        .store()
+        .write(|w| registration::describe(w, &b4_add_id, "", 1, None, false, None, h.ch.now()))
+        .unwrap();
+    let after_desc_none = load_space(&b4_add_id);
+    assert!(
+        after_desc_none.bot_count.is_none()
+            && after_desc_none.membership_verified_conn.is_none()
+            && after_desc_none.membership_verified_at.is_none(),
+        "B4: registration::describe must write explicit NULL when bot_count/verified_conn are None"
+    );
+
+    // --- SF2: `has_external` stays monotonic across inbound / registration::describe ---
+    h.fake.space(
+        "G_EXT_MONO",
+        "外部群单调性",
+        SpaceKind::Group,
+        true,
+        &[("upx", "主人")],
+    );
+    h.fake.set_space_counts("G_EXT_MONO", 1, Some(1), true);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_EXT_MONO", "em_1", "upx", "首次入站", true, false),
+    )
+    .await;
+    let ext_mono_id = inspect::spaces::space_id_by_external_value(h.env.store(), "G_EXT_MONO")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(load_space(&ext_mono_id).has_external);
+    // Provider's next `space_info` omits/returns `has_external = false`.
+    h.fake.set_space_counts("G_EXT_MONO", 1, Some(1), false);
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_EXT_MONO", "em_2", "upx", "再次刷新", true, false),
+    )
+    .await;
+    assert!(
+        load_space(&ext_mono_id).has_external,
+        "SF2: inbound registration::describe must keep has_external monotonic (never clear 1 -> 0)"
+    );
 }

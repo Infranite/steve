@@ -282,6 +282,9 @@ impl Upserting<'_, '_> {
         ConnectionRows(tx).update(&c, now)?;
         // connected again: what it missed meanwhile is history, not news
         ConnectionRows(tx).set_enabled_at(&c.id, now)?;
+        steve_store::channel_spaces::registration::clear_membership_verified_for_connection(
+            tx, &c.id, now,
+        )?;
         conns.settle_decision(tx, ws, &c.id, json!({"reauthorized": true}))?;
         tx.audit(
             ws,

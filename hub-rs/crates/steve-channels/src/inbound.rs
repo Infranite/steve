@@ -362,6 +362,7 @@ fn info_from(msg: &InboundMessage) -> SpaceInfo {
         name,
         kind,
         member_count: 0,
+        bot_count: None,
         has_external: msg.sender.external,
     }
 }
@@ -434,7 +435,7 @@ impl Channels {
             });
         }
 
-        let (info, members, sender_name) = self
+        let described = self
             .describe_inbound(ws, conn, &facts, &msg, existing.as_ref(), known)
             .await;
 
@@ -452,27 +453,18 @@ impl Channels {
             precision,
         )
         .or(msg.backfill.then_some(History::Backfill));
-        let written = store.write(|w| {
-            self.write(
-                w,
-                ws,
-                conn,
-                &facts,
-                &msg,
-                &info,
-                &members,
-                sender_name.as_deref(),
-                now,
-                history,
-            )
-        })?;
+        let written =
+            store.write(|w| self.write(w, ws, conn, &facts, &msg, &described, now, history))?;
         let mut inbound = written.inbound;
         if inbound.duplicate {
             // another identity's copy of a message stored first from a bot's (or your own account's
             // copy, again): only your own account's copy says whether it is meant for you
             // (crate::starred; once per message and user)
             if inbound.next != Next::Record(LABEL_ECHO) && history.is_none() {
-                let copy = crate::starred::OwnCopy::of(&msg, msg.space_kind.unwrap_or(info.kind));
+                let copy = crate::starred::OwnCopy::of(
+                    &msg,
+                    msg.space_kind.unwrap_or(described.info.kind),
+                );
                 self.starred_elsewhere(ws, conn, &inbound, copy);
             }
             return Ok(inbound);
@@ -529,10 +521,15 @@ impl Channels {
         msg: &InboundMessage,
         existing: Option<&spaces::SpaceRow>,
         known: bool,
-    ) -> (SpaceInfo, Vec<MemberInfo>, Option<String>) {
+    ) -> DescribedInbound {
         // What the adapter can tell about a new space and its members (best effort: a failure
         // falls back to what the payload says).
+        let now = self.now();
         let adapter = self.adapter(&facts.adapter);
+        let mut info_conn = conn.to_string();
+        let mut tracks_membership = adapter
+            .as_ref()
+            .is_some_and(|a| a.features().membership_events);
         let cx = adapter
             .as_ref()
             .and_then(|_| match self.connections().cx(ws, conn) {
@@ -543,29 +540,133 @@ impl Channels {
                 }
             });
         let mut info: Option<SpaceInfo> = None;
+        let mut info_supports_members = false;
         let mut members: Vec<MemberInfo> = Vec::new();
-        // a group known without its member count (found by a chat list sync, which has none) is looked
-        // at once more: who is in it decides what may be said there
-        let refresh = existing
-            .as_ref()
-            .is_some_and(|s| s.kind != "dm" && s.member_count == 0);
+        let mut members_fetched = false;
+        // Re-verify non-DM groups whose counts are unknown (`0`), single-member (`1`, Private
+        // candidate that could silently admit a newcomer), missing `bot_count` or live tracking,
+        // past the explicit verification TTL (covers 2+ member Workspace groups against silent
+        // third-party bots), or rejoining after leaving/disconnecting.
+        let refresh = existing.as_ref().is_some_and(|s| {
+            s.kind != "dm"
+                && (s.member_count <= 1
+                    || s.bot_count.is_none()
+                    || s.membership_verified_conn.is_none()
+                    || s.membership_verified_at.is_none_or(|at| {
+                        now.saturating_sub(at) >= crate::disclosure::MEMBERSHIP_VERIFY_TTL_MS
+                    })
+                    || s.status == "left"
+                    || s.via.is_empty())
+        });
         let need_members =
             existing.is_none() || refresh || (msg.sender.display_name.is_none() && !known);
         if let (Some(a), Some(cx)) = (&adapter, &cx) {
             if existing.is_none() || refresh {
                 match a.space_info(cx, &msg.space_ext_id).await {
-                    Ok(i) => info = Some(i),
+                    Ok(i) => {
+                        info = Some(i);
+                        info_supports_members = a.features().members;
+                    }
                     Err(e) => tracing::warn!(conn, "channel inbound: space_info failed: {e}"),
                 }
             }
             if need_members && a.features().members {
                 match a.members(cx, &msg.space_ext_id).await {
-                    Ok(m) => members = m,
+                    Ok(m) => {
+                        members = m;
+                        members_fetched = true;
+                    }
                     Err(e) => tracing::warn!(conn, "channel inbound: members failed: {e}"),
                 }
             }
         }
-        let mut info = info.unwrap_or_else(|| info_from(&msg));
+        // Dual-connection spaces (e.g. `feishu_app` + `feishu_user`): when the receiving connection
+        // has no adapter or does not track live membership, try refreshing via the space's active
+        // live-tracking connection so stale counts are either re-verified or cleared fail-closed.
+        if refresh
+            && (info.is_none() || !tracks_membership)
+            && let Some(s) = existing
+        {
+            let mut candidates: Vec<String> = Vec::new();
+            if let Some(vc) = s.membership_verified_conn.as_deref()
+                && vc != conn
+            {
+                candidates.push(vc.to_string());
+            }
+            if !s.connection_id.is_empty()
+                && s.connection_id != conn
+                && !candidates.iter().any(|c| c == &s.connection_id)
+            {
+                candidates.push(s.connection_id.clone());
+            }
+            if let Ok(recs) = self
+                .store()
+                .read(|r| steve_store::channel_spaces::registration::receivers(r, &s.id))
+            {
+                for rec in recs {
+                    if rec.connection != conn && !candidates.iter().any(|c| c == &rec.connection) {
+                        candidates.push(rec.connection);
+                    }
+                }
+            }
+            for alt_conn in &candidates {
+                let alt_conn = alt_conn.as_str();
+                let live_ok = self
+                    .store()
+                    .read(|r| {
+                        steve_store::channel_spaces::registration::live_tracking_identity(
+                            r, ws, &s.id, alt_conn,
+                        )
+                    })
+                    .unwrap_or(false);
+                if !live_ok {
+                    continue;
+                }
+                let Ok(alt_facts) = self.facts(ws, alt_conn) else {
+                    continue;
+                };
+                let Some(alt_adapter) = self.adapter(&alt_facts.adapter) else {
+                    continue;
+                };
+                if !alt_adapter.features().membership_events {
+                    continue;
+                }
+                let Ok(alt_cx) = self.connections().cx(ws, alt_conn) else {
+                    continue;
+                };
+                match alt_adapter.space_info(&alt_cx, &msg.space_ext_id).await {
+                    Ok(i) => {
+                        info = Some(i);
+                        info_conn = alt_conn.to_string();
+                        tracks_membership = true;
+                        info_supports_members = alt_adapter.features().members;
+                        if !members_fetched && alt_adapter.features().members {
+                            match alt_adapter.members(&alt_cx, &msg.space_ext_id).await {
+                                Ok(m) => {
+                                    members = m;
+                                    members_fetched = true;
+                                }
+                                Err(e) => tracing::warn!(
+                                    conn = alt_conn,
+                                    "channel inbound: dual-conn members failed: {e}"
+                                ),
+                            }
+                        }
+                        break;
+                    }
+                    Err(e) => tracing::warn!(
+                        conn = alt_conn,
+                        "channel inbound: dual-conn space_info failed: {e}"
+                    ),
+                }
+            }
+        }
+        let fresh_info = info.is_some();
+        // When the adapter providing `space_info` also supports member enumeration, require
+        // `members()` to succeed on the same snapshot before marking/renewing live verification;
+        // otherwise fail closed so stale pre-disconnect `space_members` rows cannot grant Workspace.
+        let members_verified = !info_supports_members || members_fetched;
+        let mut info = info.unwrap_or_else(|| info_from(msg));
         info.has_external |= msg.sender.external;
         let sender_name = msg.sender.display_name.clone().or_else(|| {
             members
@@ -580,11 +681,19 @@ impl Channels {
         if info.kind == SpaceKind::Dm && info.name.trim().is_empty() {
             info.name = sender_name.clone().unwrap_or_else(|| "私聊".into());
         }
-        if info.member_count == 0 && !members.is_empty() {
-            info.member_count = members.len() as i64;
-        }
+        // Never backfill an unknown `member_count == 0` from `members.len()`: partial/truncated or
+        // visibility-filtered member lists must stay unknown so audience evaluation fails closed.
 
-        (info, members, sender_name)
+        DescribedInbound {
+            info,
+            members,
+            sender_name,
+            fresh_info,
+            members_verified,
+            refresh_attempted: refresh,
+            tracks_membership,
+            info_conn,
+        }
     }
 
     fn supersede_on_owner_message(
@@ -759,9 +868,7 @@ impl Channels {
         conn: &str,
         facts: &ConnFacts,
         msg: &InboundMessage,
-        info: &SpaceInfo,
-        members: &[MemberInfo],
-        sender_name: Option<&str>,
+        described: &DescribedInbound,
         now: i64,
         history: Option<History>,
     ) -> ChannelResult<Written> {
@@ -781,9 +888,14 @@ impl Channels {
             conn,
             facts,
             msg,
-            info,
-            members,
-            sender_name,
+            info: &described.info,
+            members: &described.members,
+            sender_name: described.sender_name.as_deref(),
+            fresh_info: described.fresh_info,
+            members_verified: described.members_verified,
+            refresh_attempted: described.refresh_attempted,
+            tracks_membership: described.tracks_membership,
+            info_conn: &described.info_conn,
             now,
             history,
             mode,
@@ -855,6 +967,17 @@ impl Channels {
     }
 }
 
+struct DescribedInbound {
+    info: SpaceInfo,
+    members: Vec<MemberInfo>,
+    sender_name: Option<String>,
+    fresh_info: bool,
+    members_verified: bool,
+    refresh_attempted: bool,
+    tracks_membership: bool,
+    info_conn: String,
+}
+
 struct InboundWrite<'a> {
     ws: &'a str,
     conn: &'a str,
@@ -863,6 +986,11 @@ struct InboundWrite<'a> {
     info: &'a SpaceInfo,
     members: &'a [MemberInfo],
     sender_name: Option<&'a str>,
+    fresh_info: bool,
+    members_verified: bool,
+    refresh_attempted: bool,
+    tracks_membership: bool,
+    info_conn: &'a str,
     now: i64,
     history: Option<History>,
     mode: Mode,
@@ -904,14 +1032,25 @@ impl InboundWrite<'_> {
             msg,
             info,
             members,
+            fresh_info,
+            members_verified,
+            refresh_attempted,
+            tracks_membership,
+            info_conn,
             now,
             history,
             mode,
             ..
         } = *self;
         let actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
+        let verified_conn = (fresh_info
+            && tracks_membership
+            && members_verified
+            && info.member_count > 0
+            && info.bot_count.is_some())
+        .then_some(info_conn);
         // 1. the space
-        let (space, created) = spaces::locate_or_create(
+        let (mut space, created) = spaces::locate_or_create(
             w,
             &NewSpace {
                 ws,
@@ -921,6 +1060,8 @@ impl InboundWrite<'_> {
                 external_id: &msg.space_ext_id,
                 name: &info.name,
                 member_count: info.member_count,
+                bot_count: info.bot_count,
+                membership_verified_conn: verified_conn,
                 has_external: info.has_external,
                 muted: spaces::default_new_space_muted(mode, info.kind),
                 now,
@@ -933,18 +1074,38 @@ impl InboundWrite<'_> {
             space.name.clone()
         };
         let decision_id = None;
-        // a group seen before without its member count: now that it is known, record it and its members
-        let filled = !created && space.member_count == 0 && info.member_count > 0;
-        if filled {
-            steve_store::channel_spaces::registration::fill_member_count(
-                w,
-                &space.id,
-                info.member_count,
-                info.has_external,
-                now,
-            )?;
+        let mut refreshed = false;
+        if !created {
+            if fresh_info {
+                // `registration::describe` preserves `has_external` monotonically (`greatest`)
+                // and explicitly writes `bot_count` / `membership_verified_conn` / `verified_at`
+                // (clearing stale values to NULL when not verified).
+                steve_store::channel_spaces::registration::describe(
+                    w,
+                    &space.id,
+                    info.name.trim(),
+                    info.member_count,
+                    info.bot_count,
+                    info.has_external,
+                    verified_conn,
+                    now,
+                )?;
+                refreshed = true;
+            } else if refresh_attempted && space.kind != "dm" {
+                // Refreshing a non-DM group failed (whether via the receiving connection or a
+                // dual-connection tracking adapter): unconditionally fail closed by clearing live
+                // verification until a fresh snapshot succeeds.
+                steve_store::channel_spaces::registration::clear_membership_verified(
+                    w, &space.id, now,
+                )?;
+                refreshed = true;
+            }
+            if refreshed {
+                space = steve_store::channel_spaces::rows::get(w, &space.id)?
+                    .ok_or_else(|| ApiError::not_found("空间"))?;
+            }
         }
-        if created || filled {
+        if created || (fresh_info && !members.is_empty()) {
             steve_store::channel_spaces::members::add(
                 w,
                 ws,

@@ -300,8 +300,9 @@ fn rerunning_the_module_migrations_changes_nothing() {
         .find(|m| m.contains("DROP TABLE IF EXISTS lanes;"))
         .unwrap();
     c.execute_batch(dropped).unwrap();
-    // Replaying the early module SQL also recreates the tables retired by 121 and 127. Replay only
-    // their drops here; production never reapplies those migrations to an up-to-date store.
+    // Replaying the early module SQL also recreates the tables retired by 121 and 127, and 012
+    // rebuilds `spaces` to v12's column list (dropping columns added by 160). Replay those post-v34
+    // adjustments here; production never reapplies earlier migrations to an up-to-date store.
     c.execute_batch(
         "DROP TABLE IF EXISTS yolo_actions;
          DROP TABLE IF EXISTS yolo_windows;
@@ -312,6 +313,11 @@ fn rerunning_the_module_migrations_changes_nothing() {
          DROP TABLE IF EXISTS thread_items;",
     )
     .unwrap();
+    let spaces_audience = db::MIGRATIONS
+        .iter()
+        .find(|m| m.contains("ADD COLUMN membership_verified_conn"))
+        .unwrap();
+    c.execute_batch(spaces_audience).unwrap();
     drop(c);
     assert_eq!(schema_of(&path), before);
     db::migrate(&Connection::open(&path).unwrap()).unwrap();

@@ -61,26 +61,47 @@ fn mode_of(
     Ok(mode)
 }
 
+/// Returns `true` when `account_id` is a bot account or belongs to a bot party.
+fn is_bot_account(r: &mut impl Read, account_id: &str) -> ChannelResult<bool> {
+    let Some(acc) = steve_store::Accounts(r).get(account_id)? else {
+        return Ok(false);
+    };
+    if matches!(acc.kind.as_str(), "bot" | "app_bot") {
+        return Ok(true);
+    }
+    Ok(steve_store::Contacts::new(r)
+        .party(&acc.party_id)?
+        .is_some_and(|p| p.kind == "bot" || p.contact_kind.as_deref() == Some("bot")))
+}
+
 /// The space's row after an update.
 fn reload(w: &mut W<'_>, id: &str) -> ChannelResult<SpaceRow> {
     steve_store::channel_spaces::rows::get(w, id)?
         .ok_or_else(|| steve_modules::ApiError::not_found("空间"))
 }
 
-/// Name, count and external flag from a fresh `space_info` (empty names are not written).
-fn apply_info(w: &mut W<'_>, id: &str, info: &SpaceInfo, now: i64) -> ChannelResult<()> {
+/// Name, counts, external flag and live tracking connection from a fresh `space_info` (empty names are not written).
+fn apply_info(
+    w: &mut W<'_>,
+    id: &str,
+    info: &SpaceInfo,
+    verified_conn: Option<&str>,
+    now: i64,
+) -> ChannelResult<()> {
     registration::describe(
         w,
         id,
         info.name.trim(),
         info.member_count,
+        info.bot_count,
         info.has_external,
+        verified_conn,
         now,
     )?;
     Ok(())
 }
 
-/// Adds identified members; returns how many rows were new.
+/// Adds identified members; returns `(total_added, humans_added)`.
 #[allow(clippy::too_many_arguments)]
 fn add_members(
     w: &mut W<'_>,
@@ -90,14 +111,15 @@ fn add_members(
     space: &SpaceRow,
     members: &[MemberInfo],
     now: i64,
-) -> ChannelResult<usize> {
+) -> ChannelResult<(usize, usize)> {
     let actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
     let label = if space.name.is_empty() {
         "渠道成员".to_string()
     } else {
         space.name.clone()
     };
-    let mut n = 0;
+    let mut total = 0;
+    let mut humans = 0;
     for m in members {
         if let Some(id) = identify_with_aliases(
             w,
@@ -112,10 +134,13 @@ fn add_members(
         ) && id.account_id != facts.account_id
             && member_repo::add(w, ws, &space.id, &id.account_id, &m.role, now)?
         {
-            n += 1;
+            total += 1;
+            if m.role != "bot" && !is_bot_account(w, &id.account_id)? {
+                humans += 1;
+            }
         }
     }
-    Ok(n)
+    Ok((total, humans))
 }
 
 /// The account of a handle already known in `ws` (people leaving are not identified anew).
@@ -158,7 +183,8 @@ async fn described_members(
 }
 
 impl Channels {
-    /// What the adapter of `conn` says about a space and its members (best effort).
+    /// What the adapter of `conn` says about a space and its members (best effort), plus whether
+    /// the adapter pushes live membership events.
     async fn describe(
         &self,
         adapter: &str,
@@ -166,15 +192,16 @@ impl Channels {
         conn: &str,
         ext_id: &str,
         with_members: bool,
-    ) -> (Option<SpaceInfo>, Option<Vec<MemberInfo>>) {
+    ) -> (Option<SpaceInfo>, Option<Vec<MemberInfo>>, bool) {
         let Some(a) = self.adapter(adapter) else {
-            return (None, None);
+            return (None, None, false);
         };
+        let tracks_membership = a.features().membership_events;
         let cx = match self.connections().cx(ws, conn) {
             Ok(cx) => cx,
             Err(e) => {
                 tracing::warn!(conn, "channel space event: no connection context: {e}");
-                return (None, None);
+                return (None, None, tracks_membership);
             }
         };
         let info = match a.space_info(&cx, ext_id).await {
@@ -189,7 +216,7 @@ impl Channels {
         } else {
             None
         };
-        (info, members)
+        (info, members, tracks_membership)
     }
 
     /// Applies one space event received through connection `conn` of `ws`. `Ok(None)` when the
@@ -263,16 +290,33 @@ impl Channels {
             ..
         } = *cx;
 
-        let (info, members) = self.describe(&facts.adapter, ws, conn, ext, true).await;
-        let info = info.unwrap_or_else(|| SpaceInfo {
+        let (info, members, tracks_membership) =
+            self.describe(&facts.adapter, ws, conn, ext, true).await;
+        let fresh_info = info.is_some();
+        let mut info = info.unwrap_or_else(|| SpaceInfo {
             name: name.clone().unwrap_or_default(),
             kind: SpaceKind::Group,
             member_count: 0,
+            bot_count: None,
             has_external: has_external.unwrap_or(false),
         });
+        info.has_external |= has_external == Some(true);
         let members = members.unwrap_or_default();
         store
-            .write(|w| self.joined(w, ws, conn, facts, ext, &info, &members, now))
+            .write(|w| {
+                self.joined(
+                    w,
+                    ws,
+                    conn,
+                    facts,
+                    ext,
+                    &info,
+                    &members,
+                    fresh_info,
+                    tracks_membership,
+                    now,
+                )
+            })
             .map(Some)
     }
 
@@ -284,6 +328,8 @@ impl Channels {
         let SpaceEventCx {
             store,
             ws,
+            conn,
+            facts,
             existing,
             now,
             ..
@@ -291,24 +337,36 @@ impl Channels {
         store
             .write(|w| {
                 let s = existing.ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
-                let status = if archived {
-                    registration::State::Archived
-                } else {
-                    registration::State::Left
-                };
-                if registration::set_state(w, &s.id, status, now)? {
-                    w.emit(steve_types::ChannelsEvent::Space {
-                        id: s.id.clone().into(),
-                        ws: ws.into(),
-                    });
+                // Mark this connection's identity as left and remove its bot member row so
+                // `own_active_bot_count` drops immediately and cannot mask a silent third-party bot.
+                registration::leave_identity(w, &s.id, conn, now)?;
+                member_repo::remove(w, &s.id, &facts.account_id)?;
+                if s.kind != "dm" {
+                    registration::reset_membership(w, &s.id, now)?;
                 }
-                // nothing left to set up there: an open “新群” card goes away
-                crate::space_decisions::expire_for_space(
-                    w,
-                    ws,
-                    &s.id,
-                    if archived { "disbanded" } else { "left" },
-                )?;
+                let still_active = !archived && registration::has_active_identity(w, &s.id)?;
+                if !still_active {
+                    let status = if archived {
+                        registration::State::Archived
+                    } else {
+                        registration::State::Left
+                    };
+                    if registration::set_state(w, &s.id, status, now)? {
+                        w.emit(steve_types::ChannelsEvent::Space {
+                            id: s.id.clone().into(),
+                            ws: ws.into(),
+                        });
+                    }
+                    // nothing left to set up there: an open “新群” card goes away
+                    crate::space_decisions::expire_for_space(
+                        w,
+                        ws,
+                        &s.id,
+                        if archived { "disbanded" } else { "left" },
+                    )?;
+                } else {
+                    registration::emit(w, ws, &s.id);
+                }
                 Ok(SpaceChange::of(
                     &steve_store::channel_spaces::rows::get(w, &s.id)?
                         .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?,
@@ -333,13 +391,14 @@ impl Channels {
             now,
         } = *cx;
 
-        let (info, _) = self.describe(&facts.adapter, ws, conn, ext, false).await;
+        let (info, _, tracks_membership) =
+            self.describe(&facts.adapter, ws, conn, ext, false).await;
         store
             .write(|w| {
                 let s = existing
                     .as_ref()
                     .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
-                let n = add_members(w, ws, conn, facts, s, &members, now)?;
+                let (n, humans_added) = add_members(w, ws, conn, facts, s, &members, now)?;
                 match &info {
                     Some(i) => {
                         // a newcomer of another organization makes it external whatever
@@ -347,19 +406,29 @@ impl Channels {
                         let mut i = i.clone();
                         i.has_external |=
                             members.iter().any(|m| m.external) || has_external == Some(true);
-                        apply_info(w, &s.id, &i, now)?
+                        let verified_conn =
+                            (tracks_membership && i.member_count > 0 && i.bot_count.is_some())
+                                .then_some(conn);
+                        apply_info(w, &s.id, &i, verified_conn, now)?
                     }
                     None => {
-                        // no fresh count: the provider's flag, else any external newcomer
+                        // no fresh count: only increment human count when already known (> 0)
+                        // and fail closed by clearing live verification and bot_count on non-DM spaces.
                         let ext_now = has_external.unwrap_or(s.has_external)
                             || members.iter().any(|m| m.external);
                         registration::count_members(
                             w,
                             &s.id,
-                            registration::MembershipChange::Add(n as i64),
+                            registration::MembershipChange::Add(humans_added as i64),
                             ext_now,
                             now,
                         )?;
+                        if s.kind != "dm" {
+                            registration::clear_membership_verified(w, &s.id, now)?;
+                            registration::clear_bot_count(w, &s.id, now)?;
+                        } else if members.iter().any(|m| m.role == "bot") {
+                            registration::clear_bot_count(w, &s.id, now)?;
+                        }
                     }
                 }
                 registration::emit(w, ws, &s.id);
@@ -386,30 +455,51 @@ impl Channels {
             now,
         } = *cx;
 
-        let (info, _) = self.describe(&facts.adapter, ws, conn, ext, false).await;
+        let (info, _, tracks_membership) =
+            self.describe(&facts.adapter, ws, conn, ext, false).await;
         store
             .write(|w| {
                 let s = existing
                     .as_ref()
                     .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
                 let mut n = 0;
+                let mut humans_removed = 0;
                 for h in &members {
                     if let Some(account) = known_account(w, ws, h)?
                         && account != facts.account_id
                     {
-                        n += usize::from(member_repo::remove(w, &s.id, &account)?);
+                        let bot = is_bot_account(w, &account)?;
+                        if member_repo::remove(w, &s.id, &account)? {
+                            n += 1;
+                            if !bot {
+                                humans_removed += 1;
+                            }
+                        }
                     }
                 }
                 match &info {
-                    Some(i) => apply_info(w, &s.id, i, now)?,
+                    Some(i) => {
+                        let mut i = i.clone();
+                        i.has_external |= has_external == Some(true);
+                        let verified_conn =
+                            (tracks_membership && i.member_count > 0 && i.bot_count.is_some())
+                                .then_some(conn);
+                        apply_info(w, &s.id, &i, verified_conn, now)?
+                    }
                     None => {
+                        // Never count removed bots against human `member_count`, and fail closed
+                        // by clearing verification and `bot_count` on non-DM spaces until refreshed.
                         registration::count_members(
                             w,
                             &s.id,
-                            registration::MembershipChange::Remove(n as i64),
+                            registration::MembershipChange::Remove(humans_removed as i64),
                             has_external.unwrap_or(s.has_external),
                             now,
                         )?;
+                        if s.kind != "dm" {
+                            registration::clear_membership_verified(w, &s.id, now)?;
+                            registration::clear_bot_count(w, &s.id, now)?;
+                        }
                     }
                 }
                 registration::emit(w, ws, &s.id);
@@ -436,13 +526,16 @@ impl Channels {
             now,
         } = *cx;
 
-        let (info, _) = self.describe(&facts.adapter, ws, conn, ext, false).await;
+        let (info, _, tracks_membership) =
+            self.describe(&facts.adapter, ws, conn, ext, false).await;
+        let fresh_info = info.is_some();
         let mut info = info.unwrap_or_else(|| {
             let s = existing;
             SpaceInfo {
                 name: String::new(),
                 kind: SpaceKind::Group,
                 member_count: 0,
+                bot_count: None,
                 has_external: has_external.unwrap_or_else(|| s.is_some_and(|s| s.has_external)),
             }
         });
@@ -450,12 +543,16 @@ impl Channels {
         if let Some(n) = name.filter(|n| !n.trim().is_empty()) {
             info.name = n;
         }
+        info.has_external |= has_external == Some(true);
+        let verified_conn =
+            (fresh_info && tracks_membership && info.member_count > 0 && info.bot_count.is_some())
+                .then_some(conn);
         store
             .write(|w| {
                 let s = existing
                     .as_ref()
                     .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
-                apply_info(w, &s.id, &info, now)?;
+                apply_info(w, &s.id, &info, verified_conn, now)?;
                 registration::emit(w, ws, &s.id);
                 Ok(SpaceChange::of(&reload(w, &s.id)?))
             })
@@ -472,16 +569,18 @@ impl Channels {
         ext: &str,
         info: &SpaceInfo,
         members: &[MemberInfo],
+        fresh_info: bool,
+        tracks_membership: bool,
         now: i64,
     ) -> ChannelResult<SpaceChange> {
         let mode = mode_of(w, ws, conn, facts, now)?;
         let system = facts_system(w, &facts.account_id)?;
-        let member_count = if info.member_count == 0 {
-            members.len() as i64
-        } else {
-            info.member_count
-        };
+        // Never backfill an unknown `member_count == 0` from `members.len()` (fail-closed).
+        let member_count = info.member_count;
         let has_external = info.has_external || members.iter().any(|m| m.external);
+        let verified_conn =
+            (fresh_info && tracks_membership && member_count > 0 && info.bot_count.is_some())
+                .then_some(conn);
         let (space, created) = spaces::locate_or_create(
             w,
             &NewSpace {
@@ -492,6 +591,8 @@ impl Channels {
                 external_id: ext,
                 name: &info.name,
                 member_count,
+                bot_count: info.bot_count,
+                membership_verified_conn: verified_conn,
                 has_external,
                 muted: spaces::default_new_space_muted(mode, info.kind),
                 now,
@@ -501,6 +602,9 @@ impl Channels {
         if !created {
             // added back after leaving (or a space first seen through a message): refresh it
             registration::set_state(w, &space.id, registration::State::Active, now)?;
+            if !fresh_info && space.kind != "dm" {
+                registration::reset_membership(w, &space.id, now)?;
+            }
             apply_info(
                 w,
                 &space.id,
@@ -508,13 +612,15 @@ impl Channels {
                     name: info.name.clone(),
                     kind: info.kind,
                     member_count,
+                    bot_count: info.bot_count,
                     has_external,
                 },
+                verified_conn,
                 now,
             )?;
         }
         member_repo::add(w, ws, &space.id, &facts.account_id, "bot", now)?;
-        let n = add_members(w, ws, conn, facts, &space, members, now)?;
+        let (n, _) = add_members(w, ws, conn, facts, &space, members, now)?;
         let space = reload(w, &space.id)?;
         // New bot groups default to silent record (`muted = true`, `configured = false`) and never
         // push a 4-choice ask card into Inbox (#213); users can change the rule with one click on
@@ -530,7 +636,8 @@ impl Channels {
 
     /// Creates the spaces of the groups connection `conn` is already in:
     /// `configured=0`, default silent record for bot groups, no Inbox ask decision each.
-    /// Known spaces are left as they are. Returns how many were created.
+    /// Known spaces are left as they are, with prior live membership verification cleared so
+    /// offline membership changes cannot leak stale `Private` / `Workspace` scopes.
     pub async fn sync_spaces(
         &self,
         ws: &str,
@@ -541,6 +648,9 @@ impl Channels {
         let facts = self.facts(ws, conn)?;
         let now = self.now();
         store.write(|w| {
+            // Re-syncing chats after connect/reconnect invalidates pre-disconnect verification
+            // until each space gets a fresh `space_info` snapshot.
+            registration::clear_membership_verified_for_connection(w, conn, now)?;
             let mode = mode_of(w, ws, conn, &facts, now)?;
             let system = facts_system(w, &facts.account_id)?;
             let mut n = 0;
@@ -558,6 +668,8 @@ impl Channels {
                         external_id: ext,
                         name: &info.name,
                         member_count: info.member_count,
+                        bot_count: info.bot_count,
+                        membership_verified_conn: None,
                         has_external: info.has_external,
                         muted: spaces::default_new_space_muted(mode, info.kind),
                         now,
