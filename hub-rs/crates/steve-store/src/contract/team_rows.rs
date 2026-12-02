@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use sea_query::{
     CommonTableExpression, Expr, ExprTrait, Func, JoinType, OnConflict, Order, Query, UnionType,
     WithClause,
@@ -170,6 +172,42 @@ impl<C: Read> Teams<'_, C> {
                 })
             },
         )
+    }
+
+    pub fn chart_counts_for_connections(
+        &mut self,
+        ws: &str,
+        connections: &[&str],
+    ) -> Result<HashMap<String, u64>> {
+        if connections.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids = self.0.db().dialect().text_array(connections)?;
+        let rows = self.0.all(
+            Query::select()
+                .column(("d", "sync_connection"))
+                .expr(Expr::cust("count(*)"))
+                .from_as("team_details", "d")
+                .join_as(
+                    JoinType::InnerJoin,
+                    "parties",
+                    "p",
+                    Expr::col(("p", "id")).equals(("d", "party_id")),
+                )
+                .and_where(Expr::col(("d", "workspace_id")).eq(ws))
+                .and_where(Expr::col(("d", "kind")).eq("chart"))
+                .and_where(Expr::col(("d", "sync_connection")).in_subquery(ids))
+                .and_where(Expr::col(("d", "external_id")).is_not_null())
+                .and_where(Expr::col(("p", "status")).is_in(["active", "dissolved"]))
+                .group_by_col(("d", "sync_connection")),
+            |row| {
+                Ok((
+                    row.get::<String>(0)?,
+                    u64::try_from(row.get::<i64>(1)?).unwrap_or(0),
+                ))
+            },
+        )?;
+        Ok(rows.into_iter().collect())
     }
 
     pub fn members(&mut self, ws: &str, team: &str) -> Result<Vec<(String, String, String)>> {

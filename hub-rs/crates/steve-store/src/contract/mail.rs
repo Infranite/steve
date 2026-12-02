@@ -1,5 +1,7 @@
 //! Mail folders, messages and drafts.
 
+use std::collections::HashMap;
+
 use sea_query::{Expr, ExprTrait, Func, Iden, LikeExpr, OnConflict, Order, Query};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -440,6 +442,32 @@ pub fn folders(c: &mut impl Read, conn: &str) -> Result<Vec<FolderState>> {
             })
         },
     )
+}
+
+pub fn folder_counts_for_connections(
+    c: &mut impl Read,
+    conns: &[&str],
+) -> Result<HashMap<String, u64>> {
+    use MailFolders::*;
+    if conns.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = c.db().dialect().text_array(conns)?;
+    let rows = c.all(
+        Query::select()
+            .column(ConnectionId)
+            .expr(Expr::cust("count(*)"))
+            .from(Table)
+            .and_where(Expr::col(ConnectionId).in_subquery(ids))
+            .group_by_col(ConnectionId),
+        |r| {
+            Ok((
+                r.get::<String>(0)?,
+                u64::try_from(r.get::<i64>(1)?).unwrap_or(0),
+            ))
+        },
+    )?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Adds a folder the provider listed, or updates its name and role.
@@ -1322,6 +1350,31 @@ pub fn unread_of(c: &mut impl Read, conn: &str) -> Result<i64> {
     )?
     .flatten()
     .unwrap_or(0))
+}
+
+pub fn unread_counts_for_connections(
+    c: &mut impl Read,
+    conns: &[&str],
+) -> Result<HashMap<String, u64>> {
+    if conns.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = c.db().dialect().text_array(conns)?;
+    let rows = c.all(
+        Query::select()
+            .column("connection_id")
+            .expr(Func::sum(Expr::col("unread")))
+            .from("mail_threads")
+            .and_where(Expr::col("connection_id").in_subquery(ids))
+            .group_by_col("connection_id"),
+        |r| {
+            Ok((
+                r.get::<String>(0)?,
+                u64::try_from(r.get::<Option<i64>>(1)?.unwrap_or(0)).unwrap_or(0),
+            ))
+        },
+    )?;
+    Ok(rows.into_iter().collect())
 }
 /// A folder of the mail UI, applied before cursor and limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]

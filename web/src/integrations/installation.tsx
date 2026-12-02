@@ -19,7 +19,7 @@ import { useBusy } from "@/accounts/load"
 import { accountsApi, CONN_STATUS, connStatusOf } from "@/api/accounts"
 import { selfSideOf } from "@/integrations/sides"
 import { channelsApi, type ChannelAccount, type Rule, type Space } from "@/api/channels"
-import { areaLabel, feishuGrantUrl, viaService, type FeishuAppDetail, type FeishuUserDetail, type IAdapter, type IConnection, type IInstallation, type IProvider, type MissingRow } from "@/api/integrations"
+import { areaLabel, connectionHref, feishuGrantUrl, viaService, type FeishuAppDetail, type FeishuUserDetail, type IAdapter, type IConnection, type IInstallation, type IProvider, type MissingRow } from "@/api/integrations"
 import { ProviderGlyph } from "@/integrations/index"
 import { IntegrationRow, IntegrationSection, IntegrationSettings } from "@/components/affect/integration-settings-clean"
 import { FeishuConnectDialog, SelfButtons } from "@/integrations/feishu"
@@ -79,8 +79,8 @@ export function InstallationCard({ inst, p, chans, onChange }: { inst: IInstalla
     <IntegrationSettings name={inst.name} logo={<ProviderGlyph id={p.id} />} data-installation={inst.id} data-installation-missing={inst.missing}
       badge={inst.missing > 0 ? <Badge variant="secondary" className="bg-attention/12 text-attention" data-missing-badge>{t("integrations:inst.missingBadge", { count: inst.missing })}</Badge> : undefined}
       meta={<span className="inline-flex flex-wrap items-center gap-x-1.5" data-installation-name={inst.name}>
-        <span className="inline-flex items-center gap-1"><StatusDot s={dot} />{s}</span>
-        <span className="text-tertiary">·</span><span>{service ? t("integrations:inst.viaService") : feishu ? (app?.domain === "lark" ? t("integrations:inst.larkApp") : t("integrations:inst.feishuApp")) : p.name}</span>
+        {inst.status !== "ok" && <><span className="inline-flex items-center gap-1"><StatusDot s={dot} />{s}</span><span className="text-tertiary">·</span></>}
+        <span>{service ? (inst.identities[0]?.connection.plugin_id ?? p.name) : feishu ? (app?.domain === "lark" ? t("integrations:inst.larkApp") : t("integrations:inst.feishuApp")) : p.name}</span>
         {app && <><span className="text-tertiary">·</span><span className="font-mono">{app.app_id}</span></>}</span>}
       aside={app && <a className="group hidden shrink-0 items-center gap-1 rounded-md type-callout text-blue sm:inline-flex" href={app.console_url} target="_blank" rel="noreferrer noopener"><span className="steve-link">{t("integrations:inst.console")}</span><ExternalLinkIcon className="size-3" /></a>}
       footer={<div className="flex w-full flex-wrap items-center justify-between gap-2 px-1">
@@ -89,7 +89,6 @@ export function InstallationCard({ inst, p, chans, onChange }: { inst: IInstalla
       </div>}>
       {leave && <DisconnectDialog title={leave.title} name={inst.name} leaving={leave.leaving} onClose={() => setLeave(null)} onDone={() => { setLeave(null); onChange() }}
         keptNote={feishu ? t("integrations:inst.keptNoteFeishu") : undefined} />}
-      {feishu && !service && <IntegrationSection data-who-works><div className="type-callout text-muted-foreground">{t("integrations:inst.whoWorks")}</div></IntegrationSection>}
       {(["steve", "you"] as const).map((k) => {
         const c = k === "steve" ? steve : you
         if (c) return <IntegrationSection key={k}><Identity kind={k} c={c} p={p} chan={chanOf(c)} app={app} appConn={steve} onLeave={() => setLeave({ title: t("integrations:inst.disconnectWhat", { what: label(k) }), leaving: [{ id: c.id, label: label(k), stops: stops(k) }] })} /></IntegrationSection>
@@ -130,48 +129,42 @@ function Identity({ kind, c, p, chan, app, appConn, onLeave }: { kind: "steve" |
   const hubWriteOn = c.capabilities.some((a) => a.area === "send_as_you" && a.state === "on")
   const name = c.name || c.handle
   const live = c.capabilities.filter((a) => a.state !== "planned"), planned = c.capabilities.filter((a) => a.state === "planned")
-  const channelHref = live.some((a) => a.area === "channel") ? "#/channels/acc/" + c.id : "#/accounts/" + c.account_id
-  const title = kind === "steve" ? (feishu ? t("integrations:inst.titleSteveBot") : t("integrations:inst.titleSteve")) : feishu ? t("integrations:inst.titleYouFeishu") : t("integrations:inst.titleYou")
-  const what = service ? t("integrations:inst.whatYouService", { name })
-    : feishu
-    ? kind === "steve"
-      ? t("integrations:inst.whatSteveFeishu", { name })
-      : <Trans t={t} i18nKey="integrations:inst.whatYouFeishu" values={{ name }} components={{ code: <code className="font-mono" /> }} />
-    : kind === "steve" ? t("integrations:inst.whatSteve", { name }) : t("integrations:inst.whatYou", { name })
+  const hasChannel = live.some((a) => a.area === "channel")
+  const channelHref = hasChannel ? "#/channels/acc/" + c.id : connectionHref(c.id)
+  const title = kind === "steve" ? (feishu ? t("integrations:inst.titleSteveBot") : t("integrations:inst.titleSteve")) : name
   return (
     <div className="flex flex-col gap-4 py-1" data-identity={kind} data-identity-state="on" data-conn={c.id}>
-      <div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5"><span className="type-headline">{title}</span>
-          {/* the card's header says the state; an identity repeats it only when it differs */}
           {(c.status !== "ok" || !c.installed) && <span className="inline-flex items-center gap-1 type-footnote text-muted-foreground"><StatusDot s={dot} />{s}</span>}</div>
-        <Line className="mt-1">{what}</Line>
+        <a href={connectionHref(c.id)} className="type-footnote text-blue hover:underline" data-open-connection-detail={c.id}>{t("integrations:directory.manage")}</a>
       </div>
       {!c.installed && <Blocked data-blocked="not_installed">{t("api:notInstalledNote")}</Blocked>}
       {c.installed && c.status === "reauth" && <Blocked data-blocked="reauth">{kind === "you" ? t("integrations:inst.reauthYou") : t("integrations:inst.reauthSteve")}</Blocked>}
       {c.status === "paused" && <Blocked data-blocked="paused">{t("integrations:inst.paused")}</Blocked>}
       {c.status === "error" && <Blocked data-blocked="error">{c.health.last_error ? t("integrations:inst.errorWith", { error: c.health.last_error }) : t("integrations:inst.errorPlain")}</Blocked>}
       <Group>
-        {c.identity === "self" && hasExternalWritePolicy(c.detail) && <IntegrationRow title={t("accounts:writePolicy.hub")}
+        {hasChannel && c.identity === "self" && hasExternalWritePolicy(c.detail) && <IntegrationRow title={t("accounts:writePolicy.hub")}
           hint={t(hubWriteOn ? "accounts:writePolicy.hubOnNote" : "accounts:writePolicy.hubOffNote")} data-hub-write-policy={hubWriteOn ? "on" : "off"}>
           <a href={"#/accounts/" + c.account_id} className="inline-flex items-center gap-1 type-footnote text-muted-foreground hover:text-foreground">{t("accounts:writePolicy.manage")}<ChevronRightIcon className="size-4 text-tertiary" /></a>
         </IntegrationRow>}
-        <ServiceWritePolicy detail={c.detail} />
-        {feishu && chan && <Defaults kind={kind} c={c} chan={chan} />}
-        {kind === "steve" && feishu && chan?.persona && <Row title={t("integrations:inst.persona")} sub={t("integrations:inst.personaSub")} onClick={() => go("#/channels/personas/" + chan.persona!.id)} data-persona>
+        {hasChannel && <ServiceWritePolicy detail={c.detail} />}
+        {hasChannel && feishu && chan && <Defaults kind={kind} c={c} chan={chan} />}
+        {hasChannel && kind === "steve" && feishu && chan?.persona && <Row title={t("integrations:inst.persona")} onClick={() => go("#/channels/personas/" + chan.persona!.id)} data-persona>
           <span className="type-callout text-muted-foreground">{chan.persona.name}</span><ChevronRightIcon className="size-4 text-tertiary" /></Row>}
-        <Row title={feishu ? t("integrations:inst.perGroup") : t("integrations:inst.settings")} sub={feishu ? t("integrations:inst.perGroupSub") : undefined} onClick={() => go(channelHref)} data-identity-settings>
-          <ChevronRightIcon className="size-4 text-tertiary" /></Row>
+        {hasChannel && <Row title={feishu ? t("integrations:inst.perGroup") : t("integrations:inst.settings")} onClick={() => go(channelHref)} data-identity-settings>
+          <ChevronRightIcon className="size-4 text-tertiary" /></Row>}
         <Row title={t("integrations:inst.owner")} data-conn-owner><OwnerChip objectType="connection" objectId={c.id} /></Row>
       </Group>
       <Capabilities c={c} kind={kind} feishu={feishu} planned={planned.map((a) => areaLabel(a.area))} />
-      {c.installed && live.some((a) => a.area === "calendar") && <CalendarSection conn={c.id} />}
+      {c.installed && live.some((a) => a.area === "calendar") && <CalendarSection conn={c.id} bare />}
       {native && c.installed && (kind === "steve" ? <BotPermissions c={c} app={app} /> : <UserPermissions c={c} app={app} appConn={appConn} side={selfSideOf(p.adapters) as IAdapter | null} />)}
       {!native && missingOf(c).length > 0 && <Blocked>{t("integrations:inst.missingScopes", { list: join(missingOf(c).map((m) => m.scope)) })}</Blocked>}
       {c.warning && <Blocked data-blocked="warning">{c.warning}</Blocked>}
       {clean && <CleanupDialog target={{ connection_id: c.id }} name={name} onClose={() => setClean(false)} onDone={() => setClean(false)} />}
       <div className="flex flex-wrap gap-1">
         <Button size="sm" variant="ghost" className="-ml-2 text-destructive" onClick={onLeave} data-disconnect-identity={kind}>{kind === "steve" ? (feishu ? t("integrations:inst.disconnectBot") : t("integrations:inst.disconnectPlain")) : t("integrations:inst.disconnectYou")}</Button>
-        {live.some((a) => a.area === "channel") && <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => setClean(true)} data-cleanup-identity={kind}>{t("integrations:inst.cleanup")}</Button>}
+        {hasChannel && <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => setClean(true)} data-cleanup-identity={kind}>{t("integrations:inst.cleanup")}</Button>}
       </div>
     </div>
   )

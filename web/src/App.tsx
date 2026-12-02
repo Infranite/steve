@@ -289,7 +289,7 @@ function WorkspacePage({ a, b, c, d, workspace, session }: { a: string; b?: stri
     a.split("?")[0] === "knowledge" ? <KnowledgeView sub={b} id={c} /> :
     a === "devices" ? <DevicesRoute b={b} c={c} d={d} /> :
     a.split("?")[0] === "github" ? <GitHubView repo={b?.split("?")[0]} /> :
-    a === "integrations" ? <IntegrationsRoute id={b} /> :
+    a.split("?")[0] === "integrations" ? <IntegrationsRoute id={b} sub={c} /> :
     a === "channels" ? <ChannelsRoute b={b} id={c} /> :
     a.split("?")[0] === "signals" ? <SignalsView /> : a === "auto" ? <AutoRoute b={b} c={c} /> :
     a === "mail" || a.startsWith("mail?") ? (b === "t" && c ? <ThreadView key={c} id={c} /> : <MailView />) :

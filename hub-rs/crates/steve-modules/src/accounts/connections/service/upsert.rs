@@ -52,8 +52,8 @@ impl Connections {
         let existing = run.existing(&account, personal_of, &u, &h)?;
         let pair = run.pair(existing.as_ref(), &mut u)?;
         let version = version_value(p.config_version());
-        let available = p.available_caps(&u.scopes);
         let config = Upserting::config(&u, pair.clone(), version.clone());
+        let available = p.available_caps_for(&u.scopes, &config);
         let health = HealthState {
             last_ok: now,
             expires_at: u.expires_at,

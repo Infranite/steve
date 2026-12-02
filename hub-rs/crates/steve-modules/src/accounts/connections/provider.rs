@@ -487,11 +487,42 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         self.caps().iter().map(|c| c.to_string()).collect()
     }
 
+    /// Connection-specific `available_caps` derived from granted scopes and stored `config`
+    /// (for adapters such as `ext_ws` whose connector manifest declares per-connection profiles
+    /// like `calendar.v1`). Defaults to [`Self::available_caps`].
+    fn available_caps_for(&self, granted_scopes: &[String], config: &Value) -> Vec<String> {
+        let _ = config;
+        self.available_caps(granted_scopes)
+    }
+
     /// How it appears on the 接入 page: its provider, whose identity a connection is, and the
     /// capability areas it supports today or plans. Default: provider = [`Self::system`], one
     /// supported area per cap family of [`Self::caps`].
     fn integration(&self) -> Integration {
         Integration::from_caps(self.system(), self.name(), self.caps())
+    }
+
+    /// Connection-specific integration capabilities derived from stored `config` (e.g. a connector
+    /// manifest declaring `calendar.v1` or document operations). Defaults to [`Self::integration`].
+    fn integration_for(&self, config: &Value) -> Integration {
+        let _ = config;
+        self.integration()
+    }
+
+    /// Evaluates the capability states for one connection. Defaults to checking every area in
+    /// `integration.capabilities` against `enabled`, `available`, and `config`.
+    fn connection_capabilities(
+        &self,
+        integration: &Integration,
+        enabled: &[String],
+        available: &[String],
+        config: &Value,
+    ) -> Vec<super::integration::CapState> {
+        integration
+            .capabilities
+            .iter()
+            .map(|spec| super::integration::cap_state(spec, enabled, available, config))
+            .collect()
     }
 
     /// Extra, provider-specific facts for the 接入 page (`ConnectionInfo.detail`), from the

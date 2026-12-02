@@ -9,6 +9,9 @@
 //! (`available_caps`), and the permission check `verify` stored in `connections.config.permissions`
 //! (`[{scope, status}]`, status `missing` = 未开通). Nothing here talks to a provider.
 
+use std::collections::HashMap;
+use std::time::Instant;
+
 use serde::Serialize;
 use serde_json::Value;
 
@@ -34,17 +37,46 @@ pub const AREAS: [(&str, &str); 11] = [
     ("directory", "通讯录"),
 ];
 
+/// Canonical top-level capability domains in display order: `(domain_id, member_areas)`.
+/// Every capability area maps deterministically to one domain so Connections views never branch on
+/// vendor names.
+pub const DOMAINS: [(&str, &[&str]); 7] = [
+    ("im", &["channel", "send_as_you"]),
+    ("calendar", &["calendar"]),
+    ("docs", &["docs", "sheets"]),
+    ("directory", &["directory"]),
+    ("mail", &["mail"]),
+    ("repo", &["repo"]),
+    ("tasks", &["tasks", "approval", "minutes"]),
+];
+
+/// Canonical capability domain of an area (`channel` / `send_as_you` -> `Some("im")`, etc.).
+/// Returns `None` for unknown area identifiers instead of silently bucketing them into `"im"`.
+pub fn domain_of_area(area: &str) -> Option<&'static str> {
+    for (domain, areas) in DOMAINS {
+        if areas.contains(&area) {
+            return Some(domain);
+        }
+    }
+    None
+}
+
 /// The area a capability code belongs to (`events` has none: it feeds the others).
 pub fn area_of(cap: &str) -> Option<&'static str> {
-    if cap == "msg.send_as_user" {
+    if cap == "msg.send_as_user" || cap == "im.send" || cap == "im.react" || cap == "im.recall" {
         return Some("send_as_you");
     }
     match cap.split('.').next().unwrap_or("") {
-        "msg" => Some("channel"),
+        "msg" | "im" => Some("channel"),
         "mail" => Some("mail"),
-        "cal" => Some("calendar"),
+        "cal" | "calendar" => Some("calendar"),
         "directory" => Some("directory"),
         "repo" => Some("repo"),
+        "doc" | "docs" | "search" => Some("docs"),
+        "sheet" | "sheets" => Some("sheets"),
+        "task" | "tasks" => Some("tasks"),
+        "approval" | "approvals" => Some("approval"),
+        "minutes" | "meeting" | "meetings" | "okr" => Some("minutes"),
         _ => None,
     }
 }
@@ -178,11 +210,20 @@ const ORDER: [&str; 3] = ["feishu", "github", "mail"];
 #[derive(Debug, Clone, Serialize)]
 pub struct IntegrationsOut {
     pub areas: Vec<AreaOut>,
+    /// Canonical capability domains in display order.
+    pub domains: Vec<DomainOut>,
     pub providers: Vec<ProviderOut>,
     /// The same connections as installation → identity → capability.
     pub installations: Vec<InstallationOut>,
     /// `<origin>/auth/connect/callback` for every public origin: the redirect URI to register.
     pub callback_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DomainOut {
+    pub id: &'static str,
+    pub label: String,
+    pub areas: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -208,6 +249,41 @@ fn area_label(id: &str) -> String {
         "directory" => t!("modules.integration.area.directory"),
         x => x.to_string(),
     }
+}
+
+/// A canonical capability domain's label in the request's language.
+fn domain_label(id: &str) -> String {
+    use steve_i18n::t;
+    match id {
+        "im" => t!("modules.integration.domain.im"),
+        "calendar" => t!("modules.integration.domain.calendar"),
+        "docs" => t!("modules.integration.domain.docs"),
+        "directory" => t!("modules.integration.domain.directory"),
+        "mail" => t!("modules.integration.domain.mail"),
+        "repo" => t!("modules.integration.domain.repo"),
+        "tasks" => t!("modules.integration.domain.tasks"),
+        x => x.to_string(),
+    }
+}
+
+/// Owner party of a connection's account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OwnerRef {
+    pub party_id: String,
+    pub name: String,
+    pub is_me: bool,
+}
+
+/// Real linked objects a connection currently serves within one capability domain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LinkedSummary {
+    pub domain: &'static str,
+    pub count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub errors: Option<u64>,
+    pub href: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -252,6 +328,10 @@ pub struct ConnectionInfo {
     pub account_id: String,
     pub adapter: String,
     pub adapter_name: String,
+    pub provider: String,
+    pub provider_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
     pub identity: String,
     pub name: String,
     pub handle: String,
@@ -259,7 +339,13 @@ pub struct ConnectionInfo {
     pub status: String,
     pub health: HealthOut,
     pub last_sync: Option<i64>,
+    pub caps: Vec<String>,
+    pub available_caps: Vec<String>,
     pub capabilities: Vec<CapState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<OwnerRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked: Vec<LinkedSummary>,
     /// A warning `verify` left (Feishu: no refresh token).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -488,11 +574,208 @@ pub fn cap_state(
     out
 }
 
+#[derive(Default)]
+struct ConnFacts {
+    owner: Option<OwnerRef>,
+    spaces: u64,
+    cal_total: u64,
+    cal_enabled: u64,
+    cal_errors: u64,
+    repo_total: u64,
+    repo_enabled: u64,
+    mail_folders: u64,
+    mail_unread: u64,
+    teams: u64,
+}
+
+fn plugin_id_of(config: &Value) -> Option<String> {
+    config
+        .get("plugin_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            config
+                .get("connector")
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn has_live_area(caps: &[CapState], area: &str) -> bool {
+    caps.iter().any(|c| c.area == area && c.state != "planned")
+}
+
+fn reconcile_ext_ws_capabilities(
+    adapter: &str,
+    config: &Value,
+    facts: &ConnFacts,
+    capabilities: &mut Vec<CapState>,
+) {
+    if !matches!(adapter, "ext_ws" | "ext_ws.bot") || facts.cal_total == 0 {
+        return;
+    }
+    if !capabilities.iter().any(|c| c.area == "calendar") {
+        capabilities.push(CapState {
+            area: "calendar".into(),
+            state: "on",
+            missing_scopes: Vec::new(),
+            suggested_scopes: Vec::new(),
+            caps: vec!["cal.read".into()],
+            note: None,
+        });
+    }
+    let explicitly_messaging =
+        config.get("channel_messaging").and_then(Value::as_bool) == Some(true);
+    let has_connector = config.get("connector").is_some_and(|v| !v.is_null());
+    if !explicitly_messaging && facts.spaces == 0 && !has_connector {
+        capabilities.retain(|c| c.area != "channel" && c.area != "send_as_you");
+    }
+}
+
+fn build_linked(conn_id: &str, caps: &[CapState], facts: &ConnFacts) -> Vec<LinkedSummary> {
+    let mut linked = Vec::new();
+    if has_live_area(caps, "channel") || facts.spaces > 0 {
+        linked.push(LinkedSummary {
+            domain: "im",
+            count: facts.spaces,
+            active: None,
+            errors: None,
+            href: format!("#/channels/acc/{conn_id}"),
+        });
+    }
+    if has_live_area(caps, "calendar") || facts.cal_total > 0 {
+        linked.push(LinkedSummary {
+            domain: "calendar",
+            count: facts.cal_total,
+            active: Some(facts.cal_enabled),
+            errors: (facts.cal_errors > 0).then_some(facts.cal_errors),
+            href: "#/calendar".into(),
+        });
+    }
+    if has_live_area(caps, "repo") || facts.repo_total > 0 {
+        linked.push(LinkedSummary {
+            domain: "repo",
+            count: facts.repo_total,
+            active: Some(facts.repo_enabled),
+            errors: None,
+            href: "#/github".into(),
+        });
+    }
+    if has_live_area(caps, "mail") || facts.mail_folders > 0 {
+        linked.push(LinkedSummary {
+            domain: "mail",
+            count: facts.mail_folders,
+            active: (facts.mail_unread > 0).then_some(facts.mail_unread),
+            errors: None,
+            href: "#/mail".into(),
+        });
+    }
+    if has_live_area(caps, "directory") || facts.teams > 0 {
+        linked.push(LinkedSummary {
+            domain: "directory",
+            count: facts.teams,
+            active: None,
+            errors: None,
+            href: "#/orgs".into(),
+        });
+    }
+    linked
+}
+
 impl Connections {
     /// `GET /connections/integrations`: the providers with their adapters, and the caller's
-    /// connections with the state of every area.
+    /// connections with the state of every area and real linked summaries per capability domain.
     pub fn integrations(&self, who: &Caller) -> VaultResult<IntegrationsOut> {
+        let started = Instant::now();
+        let res = self.build_integrations(who);
+        let result_label = if res.is_ok() { "ok" } else { "error" };
+        metrics::counter!(
+            "steve_connections_integrations_queries_total",
+            "result" => result_label
+        )
+        .increment(1);
+        metrics::histogram!("steve_connections_integrations_duration_seconds")
+            .record(started.elapsed().as_secs_f64());
+        res
+    }
+
+    fn collect_facts(
+        &self,
+        who: &Caller,
+        rows: &[(ConnRow, Account)],
+    ) -> VaultResult<HashMap<String, ConnFacts>> {
+        if rows.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ws = who.ws.clone();
+        let me = who.me.clone();
+        let items: Vec<(String, String)> = rows
+            .iter()
+            .map(|(r, a)| (r.id.clone(), a.party_id.clone()))
+            .collect();
+        let map = self
+            .modules()
+            .store
+            .read::<_, steve_store::StoreError>(|c| {
+                let conn_ids: Vec<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
+                let mut party_ids: Vec<&str> = items
+                    .iter()
+                    .map(|(_, pid)| pid.as_str())
+                    .filter(|pid| !pid.is_empty())
+                    .collect();
+                party_ids.sort_unstable();
+                party_ids.dedup();
+
+                let parties = steve_store::parties::names_and_users(c, &party_ids)?;
+                let spaces_by_conn =
+                    steve_store::channel_spaces::active_counts_for_connections(c, &ws, &conn_ids)?;
+                let cals_by_conn = steve_store::calendar::CalendarRepo::new(c)
+                    .counts_for_connections(&ws, &me, &conn_ids)?;
+                let repos_by_conn = steve_store::github::repo_counts_for_connections(c, &conn_ids)?;
+                let folders_by_conn =
+                    steve_store::mail::folder_counts_for_connections(c, &conn_ids)?;
+                let unread_by_conn =
+                    steve_store::mail::unread_counts_for_connections(c, &conn_ids)?;
+                let teams_by_conn =
+                    steve_store::Teams(c).chart_counts_for_connections(&ws, &conn_ids)?;
+
+                let mut out = HashMap::with_capacity(items.len());
+                for (conn_id, party_id) in &items {
+                    let owner = parties.get(party_id.as_str()).and_then(|(name, user_id)| {
+                        (!name.is_empty()).then(|| OwnerRef {
+                            party_id: party_id.clone(),
+                            name: name.clone(),
+                            is_me: user_id.as_deref() == Some(me.as_str()),
+                        })
+                    });
+                    let cal = cals_by_conn.get(conn_id).copied().unwrap_or_default();
+                    let repo = repos_by_conn.get(conn_id).copied().unwrap_or_default();
+                    out.insert(
+                        conn_id.clone(),
+                        ConnFacts {
+                            owner,
+                            spaces: spaces_by_conn.get(conn_id).copied().unwrap_or(0),
+                            cal_total: cal.total,
+                            cal_enabled: cal.enabled,
+                            cal_errors: cal.errors,
+                            repo_total: repo.total,
+                            repo_enabled: repo.enabled,
+                            mail_folders: folders_by_conn.get(conn_id).copied().unwrap_or(0),
+                            mail_unread: unread_by_conn.get(conn_id).copied().unwrap_or(0),
+                            teams: teams_by_conn.get(conn_id).copied().unwrap_or(0),
+                        },
+                    );
+                }
+                Ok(out)
+            })?;
+        Ok(map)
+    }
+
+    fn build_integrations(&self, who: &Caller) -> VaultResult<IntegrationsOut> {
         let rows = self.visible(who)?;
+        let facts_map = self.collect_facts(who, &rows)?;
         let mut providers: Vec<ProviderOut> = Vec::new();
         let slot = |providers: &mut Vec<ProviderOut>, id: &str, name: &str| -> usize {
             if let Some(i) = providers.iter().position(|p| p.id == id) {
@@ -529,12 +812,14 @@ impl Connections {
             });
         }
         let mut grouped = Vec::new();
+        let default_facts = ConnFacts::default();
         for (r, a) in &rows {
+            let facts = facts_map.get(&r.id).unwrap_or(&default_facts);
             let Some(p) = self.provider(&r.adapter) else {
                 // its adapter is not installed: listed under the provider of its system when
                 // there is one, so it can be seen and disconnected
-                let info = uninstalled(r, a);
                 let k = slot(&mut providers, &a.system_id, &a.system_id);
+                let info = uninstalled(r, a, &providers[k].id, &providers[k].name, facts);
                 grouped.push((
                     r.id.clone(),
                     providers[k].id.clone(),
@@ -544,10 +829,10 @@ impl Connections {
                 providers[k].connections.push(info);
                 continue;
             };
-            let mut i = p.integration();
+            let mut i = p.integration_for(&r.config);
             listed_under(&mut i, &r.config, &known);
             let k = slot(&mut providers, &i.provider, &i.provider_name);
-            let info = self.info(p.as_ref(), &i, r, a);
+            let info = self.info(p.as_ref(), &i, r, a, facts);
             let key = installation_key(&r.id, &r.config);
             // an installation whose holder isn't visible (or is gone) stands on its own
             let key = if rows.iter().any(|(x, _)| x.id == key) {
@@ -577,6 +862,14 @@ impl Connections {
                     label: area_label(id),
                 })
                 .collect(),
+            domains: DOMAINS
+                .iter()
+                .map(|(id, areas)| DomainOut {
+                    id,
+                    label: domain_label(id),
+                    areas: areas.to_vec(),
+                })
+                .collect(),
             providers,
             callback_urls: self.callback_urls(),
         })
@@ -588,19 +881,21 @@ impl Connections {
         i: &Integration,
         r: &ConnRow,
         a: &Account,
+        facts: &ConnFacts,
     ) -> ConnectionInfo {
         let available = self.available_of(r);
-        let capabilities: Vec<CapState> = i
-            .capabilities
-            .iter()
-            .map(|s| cap_state(s, &r.caps, &available, &r.config))
-            .collect();
+        let mut capabilities = p.connection_capabilities(i, &r.caps, &available, &r.config);
+        reconcile_ext_ws_capabilities(&r.adapter, &r.config, facts, &mut capabilities);
         let detail = p.integration_detail(&r.config, &capabilities);
+        let linked = build_linked(&r.id, &capabilities, facts);
         ConnectionInfo {
             id: r.id.clone(),
             account_id: r.account_id.clone(),
             adapter: r.adapter.clone(),
             adapter_name: p.display_name(),
+            provider: i.provider.clone(),
+            provider_name: i.provider_name.clone(),
+            plugin_id: plugin_id_of(&r.config),
             identity: i.identity.clone(),
             name: if a.display_name.is_empty() {
                 a.handle_display.clone()
@@ -619,7 +914,11 @@ impl Connections {
                 error_at: r.health.error_at,
             },
             last_sync: r.last_sync,
+            caps: r.caps.clone(),
+            available_caps: available,
             capabilities,
+            owner: facts.owner.clone(),
+            linked,
             warning: r
                 .config
                 .get("warning")
@@ -633,12 +932,22 @@ impl Connections {
 
 /// A connection whose adapter is not installed, as the page lists it: its name, handle, status
 /// and health; no areas, no provider facts.
-fn uninstalled(r: &ConnRow, a: &Account) -> ConnectionInfo {
+fn uninstalled(
+    r: &ConnRow,
+    a: &Account,
+    provider: &str,
+    provider_name: &str,
+    facts: &ConnFacts,
+) -> ConnectionInfo {
+    let linked = build_linked(&r.id, &[], facts);
     ConnectionInfo {
         id: r.id.clone(),
         account_id: r.account_id.clone(),
         adapter: r.adapter.clone(),
         adapter_name: r.adapter.clone(),
+        provider: provider.into(),
+        provider_name: provider_name.into(),
+        plugin_id: plugin_id_of(&r.config),
         identity: String::new(),
         name: if a.display_name.is_empty() {
             a.handle_display.clone()
@@ -657,7 +966,11 @@ fn uninstalled(r: &ConnRow, a: &Account) -> ConnectionInfo {
             error_at: r.health.error_at,
         },
         last_sync: r.last_sync,
+        caps: r.caps.clone(),
+        available_caps: Vec::new(),
         capabilities: Vec::new(),
+        owner: facts.owner.clone(),
+        linked,
         warning: None,
         detail: None,
         installed: false,
@@ -813,5 +1126,63 @@ mod platform_tests {
             listed_under(&mut i, &config, &known);
             assert_eq!(i.provider, "ext_ws", "{config}");
         }
+    }
+
+    #[test]
+    fn domain_mapping_and_legacy_calendar_reconcile() {
+        assert_eq!(domain_of_area("channel"), Some("im"));
+        assert_eq!(domain_of_area("send_as_you"), Some("im"));
+        assert_eq!(domain_of_area("calendar"), Some("calendar"));
+        assert_eq!(domain_of_area("docs"), Some("docs"));
+        assert_eq!(domain_of_area("sheets"), Some("docs"));
+        assert_eq!(domain_of_area("directory"), Some("directory"));
+        assert_eq!(domain_of_area("mail"), Some("mail"));
+        assert_eq!(domain_of_area("repo"), Some("repo"));
+        assert_eq!(domain_of_area("tasks"), Some("tasks"));
+        assert_eq!(domain_of_area("approval"), Some("tasks"));
+        assert_eq!(domain_of_area("minutes"), Some("tasks"));
+        assert_eq!(domain_of_area("unknown_area"), None);
+
+        // Legacy ext_ws calendar connector (no connector field in config yet, 19 calendars, 0 spaces)
+        let mut caps = vec![
+            CapState {
+                area: "channel".into(),
+                state: "on",
+                missing_scopes: vec![],
+                suggested_scopes: vec![],
+                caps: vec!["msg.receive".into()],
+                note: None,
+            },
+            CapState {
+                area: "send_as_you".into(),
+                state: "off",
+                missing_scopes: vec![],
+                suggested_scopes: vec![],
+                caps: vec![],
+                note: None,
+            },
+        ];
+        let facts = ConnFacts {
+            cal_total: 19,
+            cal_enabled: 6,
+            cal_errors: 1,
+            ..Default::default()
+        };
+        reconcile_ext_ws_capabilities(
+            "ext_ws",
+            &json!({"plugin_id": "openlark-connector"}),
+            &facts,
+            &mut caps,
+        );
+        let areas: Vec<&str> = caps.iter().map(|c| c.area.as_str()).collect();
+        assert_eq!(areas, ["calendar"]);
+
+        let linked = build_linked("con_43a8", &caps, &facts);
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].domain, "calendar");
+        assert_eq!(linked[0].count, 19);
+        assert_eq!(linked[0].active, Some(6));
+        assert_eq!(linked[0].errors, Some(1));
+        assert_eq!(linked[0].href, "#/calendar");
     }
 }

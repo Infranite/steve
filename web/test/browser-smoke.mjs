@@ -43,6 +43,7 @@ export const SMOKE = [
   "command-audit",
   "composer-run",
   "config-cards",
+  "connections-by-domain",
   "conversations",
   "debug",
   "decision-ask-markdown",

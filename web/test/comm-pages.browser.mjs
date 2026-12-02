@@ -96,10 +96,12 @@ const run = async ({ width, scheme }) => {
     assert.equal(await page.locator('[data-spaces-group="recent"] [data-space-row="值班群"]').count(), 1)
     assert.equal(await page.locator('[data-space-row="告警推送"]').count(), 0)
     await fits(); await shot("account-spaces")
-    // 连接 with two services: no search or categories, and the one with missing permissions in the notice
+    // 连接 with one connected service: no browse/search clutter, missing permission in notice, no ghost ext_ws card
     await page.goto(base + "/test/fixtures/comm-pages.html?view=integrations" + q); await page.locator("[data-integrations-attention]").waitFor()
-    assert.equal(await page.locator("[data-adc-search]").count(), 0)
-    assert.equal(await page.locator('[data-provider-row="feishu"]').count(), 1)
+    assert.equal(await page.locator("[data-connections-browse]").count(), 0)
+    assert.equal(await page.locator('[data-domain-section="im"]').count(), 1)
+    assert.equal(await page.locator('[data-connection-row="conn_bot"]').count(), 1)
+    assert.equal(await page.locator('[data-attention-connection="conn_bot"]').count(), 1)
     await fits(); await shot("integrations")
     assert.deepEqual(writes, [])
     assert.deepEqual(errors, [])

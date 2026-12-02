@@ -2380,6 +2380,38 @@ mod tests {
     }
 
     #[test]
+    fn connections_integrations_metrics_are_described_and_recorded() {
+        let recorder = recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            catalog::describe();
+            metrics::counter!(
+                "steve_connections_integrations_queries_total",
+                "result" => "ok"
+            )
+            .increment(2);
+            metrics::counter!(
+                "steve_connections_integrations_queries_total",
+                "result" => "error"
+            )
+            .increment(1);
+            metrics::histogram!("steve_connections_integrations_duration_seconds").record(0.015);
+        });
+        let text = handle.render();
+        for line in [
+            "# HELP steve_connections_integrations_queries_total ",
+            "# TYPE steve_connections_integrations_queries_total counter",
+            "# HELP steve_connections_integrations_duration_seconds ",
+            "# TYPE steve_connections_integrations_duration_seconds histogram",
+            "steve_connections_integrations_queries_total{result=\"ok\"} 2",
+            "steve_connections_integrations_queries_total{result=\"error\"} 1",
+            "steve_connections_integrations_duration_seconds_count 1",
+        ] {
+            assert!(text.contains(line), "missing `{line}` in:\n{text}");
+        }
+    }
+
+    #[test]
     fn github_check_signal_metric_is_described_and_recorded() {
         let recorder = recorder();
         let handle = recorder.handle();

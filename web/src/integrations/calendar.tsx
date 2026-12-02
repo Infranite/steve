@@ -137,7 +137,7 @@ function CalendarRow({ c, index, onChange }: { c: CalCalendar; index: number; on
 }
 
 /** a connection's calendars; nothing when it is no calendar source */
-export function CalendarSection({ conn }: { conn: string }) {
+export function CalendarSection({ conn, bare }: { conn: string; bare?: boolean }) {
   const t = useT()
   const L = useHubQuery(["calendar", "source", conn], () => calendarApi.source(conn), { events: ["calendar"] })
   const [x, setX] = useState<CalSource | null>(null)
@@ -161,7 +161,7 @@ export function CalendarSection({ conn }: { conn: string }) {
   }
   return (
     <section data-calendar-section={conn}>
-      <SectionLabel><span className="inline-flex items-center gap-1.5"><CalendarIcon className="size-3.5" aria-hidden />{t("integrations:calendar.title")}</span></SectionLabel>
+      {!bare && <SectionLabel><span className="inline-flex items-center gap-1.5"><CalendarIcon className="size-3.5" aria-hidden />{t("integrations:calendar.title")}</span></SectionLabel>}
       {cals.length > 0
         ? <Group>{cals.map((c, i) => <CalendarRow key={c.id} c={c} index={i} onChange={(nc) => setX({ ...x, calendars: x.calendars.map((y) => (y.id === nc.id ? nc : y)) })} />)}</Group>
         : <div className="px-1 type-callout text-muted-foreground" data-calendar-empty>{needsFile ? t("integrations:calendar.noFile") : t("integrations:calendar.none")}</div>}
@@ -174,7 +174,7 @@ export function CalendarSection({ conn }: { conn: string }) {
         </>}
         {busy && <Spinner className="size-3" />}
       </div>
-      <div className="mt-2 px-1 type-footnote text-muted-foreground">{t("integrations:calendar.note")}</div>
+      {!bare && <div className="mt-2 px-1 type-footnote text-muted-foreground">{t("integrations:calendar.note")}</div>}
     </section>
   )
 }

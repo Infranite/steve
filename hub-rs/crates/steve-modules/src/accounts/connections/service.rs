@@ -711,10 +711,10 @@ impl Connections {
             .collect()
     }
 
-    /// `available_caps` of a row (its provider's view of the granted scopes).
+    /// `available_caps` of a row (its provider's view of the granted scopes and connection config).
     pub(super) fn available_of(&self, r: &ConnRow) -> Vec<String> {
         match self.provider(&r.adapter) {
-            Some(p) => p.available_caps(&r.granted_scopes),
+            Some(p) => p.available_caps_for(&r.granted_scopes, &r.config),
             None => r.caps.clone(),
         }
     }
@@ -1813,7 +1813,7 @@ impl Connections {
             let before = (r.status.clone(), r.caps.clone());
             if let Some(c) = &caps {
                 let available = match self.provider(&r.adapter) {
-                    Some(p) => p.available_caps(&r.granted_scopes),
+                    Some(p) => p.available_caps_for(&r.granted_scopes, &r.config),
                     None => r.caps.clone(),
                 };
                 let mut ck = Check::new();

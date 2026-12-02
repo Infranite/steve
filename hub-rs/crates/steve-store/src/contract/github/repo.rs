@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::{DELIVERY_COLS, DeliveryRow};
 use crate::contract::{Q, Row};
 use crate::{Read, Result, W};
@@ -545,6 +547,13 @@ pub fn repos(c: &mut impl Read, ws: &str) -> Result<Vec<RepoRow>> {
     )
 }
 
+/// Aggregate repository counts for one GitHub connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RepoConnectionCounts {
+    pub total: u64,
+    pub enabled: u64,
+}
+
 pub fn repos_of_connection(c: &mut impl Read, connection: &str) -> Result<Vec<RepoRow>> {
     c.all(
         Query::select()
@@ -555,6 +564,38 @@ pub fn repos_of_connection(c: &mut impl Read, connection: &str) -> Result<Vec<Re
             .order_by("id", Order::Asc),
         repo_row,
     )
+}
+
+pub fn repo_counts_for_connections(
+    c: &mut impl Read,
+    connections: &[&str],
+) -> Result<HashMap<String, RepoConnectionCounts>> {
+    if connections.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = c.db().dialect().text_array(connections)?;
+    let rows = c.all(
+        Query::select()
+            .column("connection_id")
+            .expr(Func::count(Expr::col(Asterisk)))
+            .expr(Func::count(Expr::case(
+                Expr::col("enabled").ne(0_i64),
+                1_i64,
+            )))
+            .from("gh_repos")
+            .and_where(Expr::col("connection_id").in_subquery(ids))
+            .group_by_col("connection_id"),
+        |r| {
+            Ok((
+                r.get::<String>(0)?,
+                RepoConnectionCounts {
+                    total: u64::try_from(r.get::<i64>(1)?).unwrap_or(0),
+                    enabled: u64::try_from(r.get::<i64>(2)?).unwrap_or(0),
+                },
+            ))
+        },
+    )?;
+    Ok(rows.into_iter().collect())
 }
 
 pub fn set_last_delivery(c: &mut W<'_>, id: &str, at: i64) -> Result<()> {

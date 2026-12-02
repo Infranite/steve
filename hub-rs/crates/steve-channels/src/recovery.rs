@@ -55,7 +55,7 @@ impl Permission {
             .provider(&row.adapter)
             .ok_or_else(|| ApiError::rule("渠道服务不可用"))?;
         if !provider
-            .available_caps(&row.granted_scopes)
+            .available_caps_for(&row.granted_scopes, &row.config)
             .iter()
             .any(|c| c == spaces::SEND_AS_USER_CAP)
         {
@@ -219,7 +219,7 @@ pub fn propose(ch: &Channels, who: &Caller, message: &str) -> ApiResult<changes:
             .ok_or_else(|| ApiError::rule("渠道服务不可用"))?;
         if row.caps.iter().any(|c| c == spaces::SEND_AS_USER_CAP)
             || !provider
-                .available_caps(&row.granted_scopes)
+                .available_caps_for(&row.granted_scopes, &row.config)
                 .iter()
                 .any(|c| c == spaces::SEND_AS_USER_CAP)
         {

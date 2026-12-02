@@ -1,5 +1,7 @@
 //! Connection membership in the channel spaces a workspace retains.
 
+use std::collections::HashMap;
+
 use sea_query::{Expr, ExprTrait, Func, JoinType, Order, Query, SelectStatement};
 
 use crate::{Read, Result, W};
@@ -164,6 +166,66 @@ pub fn active_for_connection(r: &mut impl Read, ws: &str, conn: &str) -> Result<
         |row| row.get(0),
     )?
     .unwrap_or_default())
+}
+
+pub fn active_counts_for_connections(
+    r: &mut impl Read,
+    ws: &str,
+    conns: &[&str],
+) -> Result<HashMap<String, u64>> {
+    if conns.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut out = HashMap::with_capacity(conns.len());
+    let ids = r.db().dialect().text_array(conns)?;
+    let via_identities = r.all(
+        Query::select()
+            .column(("i", "connection_id"))
+            .expr(Func::count_distinct(Expr::col(("s", "id"))))
+            .from_as("spaces", "s")
+            .join_as(
+                JoinType::InnerJoin,
+                "space_identities",
+                "i",
+                Expr::col(("i", "space_id")).equals(("s", "id")),
+            )
+            .and_where(Expr::col(("s", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("s", "status")).eq("active"))
+            .and_where(Expr::col(("i", "left_at")).is_null())
+            .and_where(Expr::col(("i", "connection_id")).in_subquery(ids))
+            .group_by_col(("i", "connection_id")),
+        |row| {
+            Ok((
+                row.get::<String>(0)?,
+                u64::try_from(row.get::<i64>(1)?).unwrap_or(0),
+            ))
+        },
+    )?;
+    for (conn, count) in via_identities {
+        *out.entry(conn).or_insert(0) += count;
+    }
+    let ids = r.db().dialect().text_array(conns)?;
+    let via_original = r.all(
+        Query::select()
+            .column(("s", "connection_id"))
+            .expr(Expr::cust("count(*)"))
+            .from_as("spaces", "s")
+            .and_where(Expr::col(("s", "workspace_id")).eq(ws))
+            .and_where(Expr::col(("s", "status")).eq("active"))
+            .and_where(Expr::col(("s", "connection_id")).in_subquery(ids))
+            .and_where(Expr::exists(identities()).not())
+            .group_by_col(("s", "connection_id")),
+        |row| {
+            Ok((
+                row.get::<String>(0)?,
+                u64::try_from(row.get::<i64>(1)?).unwrap_or(0),
+            ))
+        },
+    )?;
+    for (conn, count) in via_original {
+        *out.entry(conn).or_insert(0) += count;
+    }
+    Ok(out)
 }
 
 pub fn recent_visible_chats(

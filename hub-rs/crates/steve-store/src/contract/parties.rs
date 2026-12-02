@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use sea_query::{Expr, ExprTrait, Order, Query, SelectStatement};
 
 use crate::{Read, Result};
@@ -23,6 +25,26 @@ pub fn names(r: &mut impl Read, ids: &[&str]) -> Result<Vec<(String, String)>> {
         parties(["id", "name"]).and_where(Expr::col("id").in_subquery(ids)),
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
+}
+
+pub fn names_and_users(
+    r: &mut impl Read,
+    ids: &[&str],
+) -> Result<HashMap<String, (String, Option<String>)>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = r.db().dialect().text_array(ids)?;
+    let rows = r.all(
+        parties(["id", "name", "user_id"]).and_where(Expr::col("id").in_subquery(ids)),
+        |row| {
+            Ok((
+                row.get::<String>(0)?,
+                (row.get::<String>(1)?, row.get::<Option<String>>(2)?),
+            ))
+        },
+    )?;
+    Ok(rows.into_iter().collect())
 }
 
 pub(crate) fn bot_ids(r: &mut impl Read, ids: &[&str]) -> Result<Vec<String>> {
