@@ -333,6 +333,9 @@ async fn check_candidate_with_timeouts(
         return Ok(());
     }
     let mut c = candidate_std_command(&bin, Some((cfg, bundle, manifest)));
+    if std::env::var_os(crate::check::VERIFY_HARNESSES_ENV).is_none() {
+        c.env(crate::check::VERIFY_HARNESSES_ENV, "1");
+    }
     c.arg("--check-config");
     let out = run_candidate_command(
         &cfg.home,
@@ -341,11 +344,79 @@ async fn check_candidate_with_timeouts(
         check_config_timeout,
     )
     .await?;
+    let report = serde_json::from_slice::<Value>(&out.stdout).ok();
     if out.status.success() {
-        return Ok(());
+        let mut harness_errors = Vec::new();
+        if let Some(harnesses) = report
+            .as_ref()
+            .and_then(|v| v.get("harnesses"))
+            .and_then(Value::as_object)
+        {
+            if let Some(items) = harnesses
+                .get("verified_harnesses")
+                .and_then(Value::as_array)
+            {
+                for item in items {
+                    if item.get("status").and_then(Value::as_str) != Some("ready") {
+                        let h = item
+                            .get("harness")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let s = item
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("failed");
+                        let detail = item.get("error").and_then(Value::as_str).unwrap_or("");
+                        if detail.is_empty() {
+                            harness_errors
+                                .push(format!("core harness {h} verification failed ({s})"));
+                        } else {
+                            harness_errors.push(format!(
+                                "core harness {h} verification failed ({s}): {detail}"
+                            ));
+                        }
+                    }
+                }
+            }
+            if harness_errors.is_empty()
+                && let Some(items) = harnesses
+                    .get("incompatible_harnesses")
+                    .and_then(Value::as_array)
+            {
+                for item in items {
+                    let h = item
+                        .get("harness")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    let comp = item
+                        .get("component")
+                        .and_then(Value::as_str)
+                        .unwrap_or("component");
+                    let inst = item
+                        .get("installed")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    let min = item
+                        .get("minimum")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    harness_errors.push(format!("{h}/{comp} version {inst} < minimum {min}"));
+                }
+            }
+        }
+        if harness_errors.is_empty() {
+            return Ok(());
+        }
+        bail!(
+            "{}",
+            steve_i18n::t!(
+                "hub.upgrade.preflight_failed",
+                version = manifest.version,
+                errors = harness_errors.join("; ")
+            )
+        );
     }
-    let errors = serde_json::from_slice::<Value>(&out.stdout)
-        .ok()
+    let errors = report
         .and_then(|v| v["errors"].as_array().cloned())
         .map(|e| {
             e.iter()
@@ -538,7 +609,17 @@ async fn healthy(cfg: &Config, client: &reqwest::Client, version: &str, id: Opti
         None => cfg!(debug_assertions),
     };
     let node_ok = match v.get("node").filter(|n| n["enabled"] == true) {
-        Some(node) => node.get("linked").and_then(Value::as_bool) != Some(false),
+        Some(node) => {
+            if id.is_none()
+                && node.get("router_harness_ready").and_then(Value::as_bool) == Some(false)
+            {
+                tracing::warn!(
+                    version = %version,
+                    "post-upgrade healthz reported router_harness_ready=false; inspect Devices or Settings -> Models"
+                );
+            }
+            node.get("linked").and_then(Value::as_bool) != Some(false)
+        }
         None => true,
     };
     identity_ok
@@ -1630,5 +1711,39 @@ server.serve_forever()
         assert!(vault_probe_timeout(1) > KEYHELPER_TIMEOUT);
         assert!(vault_probe_timeout(3) > KEYHELPER_TIMEOUT * 3);
         assert_eq!(vault_probe_timeout(50), VAULT_PROBE_MAX_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn check_candidate_rejects_unready_verified_harness_even_when_exit_zero() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg = Config::from_vars(|k| match k {
+            "STEVE_HOME" => Some(home.path().to_string_lossy().into()),
+            "STEVE_ADAPTER_CLAUDE" | "STEVE_ADAPTER_CODEX" => Some("unused".into()),
+            _ => None,
+        })
+        .unwrap();
+        let dir = home.path().join("cand");
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let bin = dir.join("bin/steve-hub");
+        fs::write(
+            &bin,
+            "#!/bin/sh\nif [ \"$1\" = --build-info ]; then\n  printf '{\"check_config\":true}'\n  exit 0\nfi\nprintf '{\"ok\":true,\"errors\":[],\"warnings\":[],\"harnesses\":{\"missing_adapters\":[],\"missing_node\":false,\"missing_tailcat\":false,\"resolved_adapters\":[\"claude-code\"],\"verified_harnesses\":[{\"harness\":\"claude-code\",\"status\":\"version_too_old\",\"cli_version\":\"2.1.326\",\"minimum_version\":\"2.1.328\",\"error\":\"too old\"}]}}'\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = check_candidate_with_timeouts(
+            &cfg,
+            &dir,
+            &fixture("0.22.1"),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("unready verified harness must fail upgrade preflight");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("claude-code") && msg.contains("version_too_old"),
+            "{msg}"
+        );
     }
 }

@@ -319,10 +319,16 @@ fn classify_deliver_error(stopped: bool, err: &ApiError) -> DeliverFailure {
             | GatewayError::LocalNodeUpdating
             | GatewayError::Startup(_)
             | GatewayError::Other(_) => DeliverFailure::RetrySession,
+            GatewayError::HarnessUnavailable(u)
+                if u.reason == steve_modules::gateway::HarnessUnavailableReason::Installing =>
+            {
+                DeliverFailure::RetrySession
+            }
             GatewayError::NeedsTools
             | GatewayError::MissingCapability
             | GatewayError::UnsupportedMultimodal(_)
-            | GatewayError::ToolDenied => {
+            | GatewayError::ToolDenied
+            | GatewayError::HarnessUnavailable(_) => {
                 DeliverFailure::DeadLetter(DeadLetterReason::GatewayRejected)
             }
         },

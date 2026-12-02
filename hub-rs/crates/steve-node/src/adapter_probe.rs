@@ -409,10 +409,23 @@ impl AdapterProbes {
 }
 
 /// The adapter part of `id`'s capability record.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn info(
     cfg: &AcpConfig,
     id: &str,
     p: &Probe,
+    service_path: &str,
+    login_env: Option<&LoginShellEnv>,
+    refresh_command: &str,
+) -> AdapterInfo {
+    info_with_cli(cfg, id, p, "", service_path, login_env, refresh_command)
+}
+
+fn info_with_cli(
+    cfg: &AcpConfig,
+    id: &str,
+    p: &Probe,
+    cli_version: &str,
     service_path: &str,
     login_env: Option<&LoginShellEnv>,
     refresh_command: &str,
@@ -429,6 +442,12 @@ pub(crate) fn info(
         .unwrap_or(spec.name);
     let missing_command = (p.status == ProbeStatus::AdapterMissing)
         .then(|| missing_command_diagnostic(cfg, id, service_path, login_env, refresh_command));
+    let minimum_cli_version = p.minimum_cli_version.clone();
+    let cli_requirement_met = minimum_cli_version.as_deref().and_then(|min| {
+        let detected = (!cli_version.is_empty()).then_some(cli_version);
+        steve_node_api::requirement_met(detected, Some(min))
+            .or_else(|| p.session.is_none().then_some(false))
+    });
     AdapterInfo {
         title,
         builtin: spec.builtin,
@@ -477,6 +496,8 @@ pub(crate) fn info(
         fork_command: spec.properties.fork_cli,
         capabilities: Some(steve_acp::adapter::capabilities_for(id)),
         missing_command,
+        minimum_cli_version,
+        cli_requirement_met,
     }
 }
 
@@ -494,7 +515,10 @@ pub(crate) fn apply(
     if p.status == ProbeStatus::Ready {
         h.images = p.image;
         h.resume = p.load_session;
-        if h.version.is_empty() {
+        // Separate ACP wrappers (e.g. claude-agent-acp) report their own package version in
+        // `agentInfo.version`; keep `h.version` strictly for the harness CLI version unless
+        // the adapter is itself the single CLI binary.
+        if h.version.is_empty() && !steve_acp::adapters::has_separate_cli(&h.name) {
             h.version = p.version.clone().unwrap_or_default();
         }
         if let Some(o) = &p.session
@@ -503,10 +527,11 @@ pub(crate) fn apply(
             h.models = o.models.iter().map(|m| m.id.clone()).collect();
         }
     }
-    h.adapter = Some(info(
+    h.adapter = Some(info_with_cli(
         cfg,
         &h.name,
         p,
+        &h.version,
         service_path,
         login_env,
         refresh_command,
@@ -1226,5 +1251,93 @@ exec /bin/sh -c "$script"
             !node_home.exists(),
             "probe_adapters must not recreate missing node_home"
         );
+    }
+
+    #[tokio::test]
+    async fn separate_cli_version_is_not_overwritten_and_probe_minimum_is_classified() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake-claude-acp");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"claude-agent-acp","version":"0.112.0"},"agentCapabilities":{"loadSession":true}}}\n'
+      ;;
+    *'"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error: The Claude Code that CLAUDE_CODE_EXECUTABLE names (/opt/homebrew/bin/claude) is too old: it cannot take a session'\''s MCP servers and settings over stdin. Update it to 2.1.328 or newer."}}\n'
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cfg = AcpConfig {
+            adapters: HashMap::from([("claude-code".into(), fake)]),
+            declared: HashMap::new(),
+            node: PathBuf::from("/usr/bin/false"),
+            claude_executable: PathBuf::from("/opt/homebrew/bin/claude"),
+            claude_config_dir: None,
+            steve_home: dir.path().to_path_buf(),
+            codex_home: dir.path().join("codex"),
+            user_home: dir.path().to_path_buf(),
+            version: "test".into(),
+        };
+        let probes = AdapterProbes::default();
+        let got = probes.get(&cfg, dir.path(), true).await;
+        let mut cap = HarnessCapability {
+            name: "claude-code".into(),
+            version: "2.1.326 (Claude Code)".into(),
+            sessions: true,
+            jobs: true,
+            models: vec![],
+            resume: false,
+            cancel: true,
+            permissions: true,
+            images: false,
+            read_attached: false,
+            enforcement: vec![],
+            adapter: None,
+            setup: None,
+        };
+        apply(
+            &cfg,
+            &mut cap,
+            got.get("claude-code"),
+            "/usr/bin:/bin",
+            None,
+            "steve hub refresh-env",
+        );
+        assert_eq!(cap.version, "2.1.326 (Claude Code)");
+        let ad = cap.adapter.expect("adapter info");
+        assert_eq!(ad.version.as_deref(), Some("0.112.0"));
+        assert_eq!(ad.minimum_cli_version.as_deref(), Some("2.1.328"));
+        assert_eq!(ad.cli_requirement_met, Some(false));
+
+        // Even when CLI version was empty, separate ACP wrapper must not overwrite cap.version.
+        let mut empty_cap = HarnessCapability {
+            version: String::new(),
+            adapter: None,
+            ..cap
+        };
+        apply(
+            &cfg,
+            &mut empty_cap,
+            got.get("claude-code"),
+            "/usr/bin:/bin",
+            None,
+            "steve hub refresh-env",
+        );
+        assert!(
+            empty_cap.version.is_empty(),
+            "separate ACP adapter version must not overwrite empty CLI version"
+        );
+        let ad2 = empty_cap.adapter.expect("adapter info");
+        assert_eq!(ad2.minimum_cli_version.as_deref(), Some("2.1.328"));
+        assert_eq!(ad2.cli_requirement_met, Some(false));
     }
 }

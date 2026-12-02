@@ -9,7 +9,9 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
-pub use steve_modules::gateway::{GatewayError, TimeoutPhase};
+pub use steve_modules::gateway::{
+    GatewayError, HarnessUnavailable, HarnessUnavailableReason, TimeoutPhase,
+};
 pub use steve_node_api::UsageReport;
 pub use steve_node_api::{Image, OneShotError};
 pub use steve_store::ModelUsage;
@@ -356,6 +358,84 @@ pub enum RouteError {
 impl RouteError {
     pub fn is_local_node_updating(&self) -> bool {
         matches!(self, Self::ModelCall(GatewayError::LocalNodeUpdating))
+    }
+}
+
+/// Map a typed [`HarnessUnavailable`] failure to a stable error code and localized, actionable
+/// owner-facing explanation naming the concrete cause and where to fix it.
+pub fn describe_harness_unavailable(u: &HarnessUnavailable) -> (&'static str, String) {
+    match u.reason {
+        HarnessUnavailableReason::CliTooOld | HarnessUnavailableReason::ComponentTooOld => {
+            let minimum = u.minimum_version.as_deref().unwrap_or("unknown");
+            let text = match u.detected_version.as_deref().filter(|s| !s.is_empty()) {
+                Some(detected) => steve_i18n::t!(
+                    "core.thread.route_failed_cli_too_old",
+                    harness = u.harness,
+                    detected = detected,
+                    minimum = minimum
+                ),
+                None => steve_i18n::t!(
+                    "core.thread.route_failed_version_too_old",
+                    harness = u.harness,
+                    minimum = minimum
+                ),
+            };
+            ("route_harness_too_old", text)
+        }
+        HarnessUnavailableReason::AuthRequired => (
+            "route_harness_auth",
+            steve_i18n::t!("core.thread.route_failed_auth", harness = u.harness),
+        ),
+        HarnessUnavailableReason::AdapterMissing | HarnessUnavailableReason::NotInstalled => (
+            "route_harness_missing",
+            steve_i18n::t!("core.thread.route_failed_missing", harness = u.harness),
+        ),
+        HarnessUnavailableReason::Installing => (
+            "route_harness_installing",
+            steve_i18n::t!("core.thread.route_failed_installing", harness = u.harness),
+        ),
+        HarnessUnavailableReason::InitializeFailed
+        | HarnessUnavailableReason::SessionProbeFailed
+        | HarnessUnavailableReason::SetupUnavailable => (
+            "route_harness_unavailable",
+            steve_i18n::t!(
+                "core.thread.route_failed_harness_unavailable",
+                harness = u.harness
+            ),
+        ),
+    }
+}
+
+/// Format a [`RouteError`] for user-visible chat replies or HTTP errors without leaking raw
+/// model output or internal paths. Guests always receive a privacy-safe generic message.
+pub fn describe_route_error(err: &RouteError, guest: bool) -> (&'static str, String) {
+    if err.is_local_node_updating() {
+        return (
+            "local_node_updating",
+            steve_i18n::t!("core.node.local_updating"),
+        );
+    }
+    if guest {
+        return (
+            "route_failed",
+            steve_i18n::t!("core.thread.route_failed_guest"),
+        );
+    }
+    match err {
+        RouteError::ModelCall(GatewayError::HarnessUnavailable(u)) => {
+            describe_harness_unavailable(u)
+        }
+        RouteError::ModelCall(GatewayError::Timeout(_)) => (
+            "route_timeout",
+            steve_i18n::t!("core.thread.route_failed_timeout"),
+        ),
+        RouteError::ModelCall(GatewayError::Startup(_)) => (
+            "route_startup",
+            steve_i18n::t!("core.thread.route_failed_startup"),
+        ),
+        RouteError::ModelCall(_) | RouteError::UnusableOutput(_) => {
+            ("route_failed", steve_i18n::t!("core.thread.route_failed"))
+        }
     }
 }
 
@@ -3944,5 +4024,69 @@ OFFER: [{"key":1,"title":"步一","goal":"A","node_tags":["Linux","BAD TAG","t1"
         let forwarded: String = serde_json::from_str(&line["User message: ".len()..]).unwrap();
         assert_eq!(js_len(&forwarded), MAX_NAME_ITEM_INPUT_CHARS + 1);
         assert!(forwarded.ends_with('…'));
+    }
+
+    #[test]
+    fn describe_route_error_gives_actionable_owner_guidance_and_sanitizes_guests() {
+        let too_old = RouteError::ModelCall(GatewayError::HarnessUnavailable(Box::new(
+            HarnessUnavailable {
+                harness: "claude-code".into(),
+                node: "local".into(),
+                reason: HarnessUnavailableReason::CliTooOld,
+                detected_version: Some("2.1.326".into()),
+                minimum_version: Some("2.1.328".into()),
+            },
+        )));
+        let (code, zh) =
+            steve_i18n::with(steve_i18n::ZH_CN, || describe_route_error(&too_old, false));
+        assert_eq!(code, "route_harness_too_old");
+        assert!(
+            zh.contains("claude-code")
+                && zh.contains("2.1.326")
+                && zh.contains("2.1.328")
+                && zh.contains("设备")
+                && zh.contains("设置 → 模型"),
+            "{zh}"
+        );
+
+        let (en_code, en) =
+            steve_i18n::with(steve_i18n::EN, || describe_route_error(&too_old, false));
+        assert_eq!(en_code, "route_harness_too_old");
+        assert!(
+            en.contains("claude-code")
+                && en.contains("2.1.326")
+                && en.contains("2.1.328")
+                && en.contains("Devices")
+                && en.contains("Settings → Models"),
+            "{en}"
+        );
+
+        let (guest_code, guest_msg) =
+            steve_i18n::with(steve_i18n::ZH_CN, || describe_route_error(&too_old, true));
+        assert_eq!(guest_code, "route_failed");
+        assert!(!guest_msg.contains("2.1.326") && !guest_msg.contains("claude-code"));
+
+        let auth = RouteError::ModelCall(GatewayError::HarnessUnavailable(Box::new(
+            HarnessUnavailable {
+                harness: "codex".into(),
+                node: "local".into(),
+                reason: HarnessUnavailableReason::AuthRequired,
+                detected_version: None,
+                minimum_version: None,
+            },
+        )));
+        let (auth_code, auth_msg) =
+            steve_i18n::with(steve_i18n::EN, || describe_route_error(&auth, false));
+        assert_eq!(auth_code, "route_harness_auth");
+        assert!(
+            auth_msg.contains("codex") && auth_msg.contains("Devices"),
+            "{auth_msg}"
+        );
+
+        let timeout = RouteError::ModelCall(GatewayError::Timeout(TimeoutPhase::Execution));
+        let (t_code, t_msg) =
+            steve_i18n::with(steve_i18n::EN, || describe_route_error(&timeout, false));
+        assert_eq!(t_code, "route_timeout");
+        assert!(t_msg.contains("Settings → Models"), "{t_msg}");
     }
 }

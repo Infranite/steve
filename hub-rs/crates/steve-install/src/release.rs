@@ -591,14 +591,30 @@ impl Runtime {
             return Ok(());
         }
         let mut command = self.hub_command_with_env(candidate, env, working_dir);
+        if enforce_harnesses && !env.contains_key("STEVE_CHECK_VERIFY_HARNESSES") {
+            command.env("STEVE_CHECK_VERIFY_HARNESSES", "1");
+        }
         command.arg("--check-config").stdin(Stdio::null());
         let output = signing::output(&mut command, "check_config", CHECK_CONFIG_TIMEOUT)?;
         let report: Value = serde_json::from_slice(&output.stdout)
             .context("candidate returned no configuration report")?;
-        ensure!(
-            output.status.success() && report["ok"] == true,
-            "candidate configuration check failed; current Hub has not been drained or stopped"
-        );
+        if !(output.status.success() && report["ok"] == true) {
+            let detail = report
+                .get("errors")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "see candidate --check-config output".into());
+            anyhow::bail!(
+                "candidate configuration check failed ({detail}); current Hub has not been drained or stopped"
+            );
+        }
         if enforce_harnesses
             && let Some(harnesses) = report.get("harnesses").and_then(Value::as_object)
         {
@@ -615,9 +631,47 @@ impl Runtime {
                 .and_then(Value::as_array)
                 .map(|items| items.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
+            let incompatible: Vec<String> = harnesses
+                .get("incompatible_harnesses")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let h = item.get("harness")?.as_str()?;
+                            let c = item.get("component")?.as_str()?;
+                            let min = item.get("minimum")?.as_str()?;
+                            let inst = item
+                                .get("installed")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown");
+                            Some(format!("{h}/{c} ({inst} < {min})"))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let unready_verified: Vec<String> = harnesses
+                .get("verified_harnesses")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|item| item.get("status").and_then(Value::as_str) != Some("ready"))
+                        .filter_map(|item| {
+                            let h = item.get("harness")?.as_str()?;
+                            let s = item.get("status")?.as_str()?;
+                            Some(format!("{h}:{s}"))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             ensure!(
-                !missing_node && !missing_tailcat && missing_adapters.is_empty(),
-                "candidate service environment cannot resolve configured harnesses/Node/tailcat (missing_node={missing_node}, missing_tailcat={missing_tailcat}, missing_adapters={missing_adapters:?}, PATH={})",
+                !missing_node
+                    && !missing_tailcat
+                    && missing_adapters.is_empty()
+                    && incompatible.is_empty()
+                    && unready_verified.is_empty(),
+                "candidate service environment cannot satisfy configured harnesses/Node/tailcat (missing_node={missing_node}, missing_tailcat={missing_tailcat}, missing_adapters={missing_adapters:?}, incompatible={incompatible:?}, verified_failed={unready_verified:?}, PATH={})",
                 env.get("PATH").map(String::as_str).unwrap_or("")
             );
         }
@@ -919,6 +973,15 @@ fn restore_at(
     (ok, steps)
 }
 
+const ROUTER_UNREADY_UPGRADE_WARNING: &str = "post-upgrade health check reported that the configured router harness is not ready on the local Node; inspect Devices or Settings -> Models";
+
+fn warn_if_router_unready(health: &Value, receipt: &mut Value) {
+    if health["node"]["router_harness_ready"].as_bool() == Some(false) {
+        eprintln!("warning: {ROUTER_UNREADY_UPGRADE_WARNING}");
+        receipt["warnings"] = json!([ROUTER_UNREADY_UPGRADE_WARNING]);
+    }
+}
+
 pub fn deploy(
     home: &Path,
     candidate: &Path,
@@ -1071,6 +1134,7 @@ fn deploy_with(
     let exit_code = match transaction {
         Ok(health) => {
             receipt["ok"] = true.into();
+            warn_if_router_unready(&health, &mut receipt);
             receipt["health"] = health;
             receipt["db_after"] = json!(inspect_schema(&db)?);
             receipt["finished"] = self::stamp().into();
@@ -1953,6 +2017,7 @@ where
             save_macos_journal(home, &mut journal)?;
             receipt["ok"] = true.into();
             receipt["plist_rewritten"] = plist_rewritten.into();
+            warn_if_router_unready(&health, &mut receipt);
             receipt["health"] = health;
             receipt["db_after"] = json!(inspect_schema(&db)?);
             receipt["finished"] = self::stamp().into();
@@ -4454,5 +4519,41 @@ exit 0
         assert_eq!(prune(home, &[], false).unwrap(), preview);
         assert!(protect.exists() && unknown.exists() && uuid_dir.exists());
         assert!(prune(home, &[], false).unwrap().is_empty());
+    }
+    #[test]
+    fn check_config_with_env_rejects_unready_verified_or_incompatible_harnesses() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cand = dir.path().join("cand");
+        fs::create_dir_all(cand.join("bin")).unwrap();
+        let hub = cand.join("bin/steve-hub");
+        let saw_verify = dir.path().join("saw-verify");
+        fs::write(
+            &hub,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"${{STEVE_CHECK_VERIFY_HARNESSES:-}}\" > '{}'\nprintf '{{\"ok\":true,\"errors\":[],\"warnings\":[],\"harnesses\":{{\"missing_adapters\":[],\"missing_node\":false,\"missing_tailcat\":false,\"resolved_adapters\":[\"claude-code\"],\"incompatible_harnesses\":[{{\"harness\":\"claude-code\",\"component\":\"cli\",\"installed\":\"2.1.326\",\"minimum\":\"2.1.328\"}}],\"verified_harnesses\":[{{\"harness\":\"claude-code\",\"status\":\"version_too_old\"}}]}}}}'\nexit 0\n",
+                saw_verify.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&hub, fs::Permissions::from_mode(0o755)).unwrap();
+        let rt = Runtime::new(&home).unwrap();
+        let err = rt
+            .check_config_with_env(
+                &cand,
+                &json!({"check_config": true}),
+                &BTreeMap::new(),
+                None,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(fs::read_to_string(&saw_verify).unwrap(), "1");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("2.1.326 < 2.1.328") && msg.contains("claude-code:version_too_old"),
+            "{msg}"
+        );
     }
 }

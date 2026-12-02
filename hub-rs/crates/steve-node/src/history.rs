@@ -499,6 +499,15 @@ impl Probes {
         *self.0.lock().await = None;
     }
 
+    pub(crate) async fn cached(&self) -> HashMap<String, Probed> {
+        self.0
+            .lock()
+            .await
+            .as_ref()
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) async fn get(&self, d: &DiscoveryConfig, fresh: bool) -> HashMap<String, Probed> {
         let mut last = self.0.lock().await;
         if !fresh

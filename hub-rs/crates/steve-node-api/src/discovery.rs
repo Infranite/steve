@@ -51,6 +51,12 @@ pub struct HarnessComponent {
     pub package: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Minimum required version declared for this component, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<String>,
+    /// Whether `version` satisfies `minimum` (`None` when no minimum is declared or version is unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_met: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// Evidence for this expected component's integrity, independent of session readiness.
@@ -166,6 +172,12 @@ pub struct AdapterInfo {
     /// Diagnostic context when the adapter command cannot be resolved from the service's `PATH`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_command: Option<steve_types::devices::MissingCommandDiagnostic>,
+    /// Minimum underlying CLI version required by the adapter (from spec or scratch session probe).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_cli_version: Option<String>,
+    /// Whether the detected underlying CLI version satisfies `minimum_cli_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_requirement_met: Option<bool>,
 }
 
 pub use steve_types::devices::{
@@ -297,6 +309,43 @@ pub struct MissingNode {
     pub node: String,
 }
 
+/// One harness component whose installed version is below the declared or adapter-required minimum.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncompatibleHarness {
+    pub harness: String,
+    pub component: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<String>,
+    pub minimum: String,
+}
+
+/// Result of actively probing one configured harness during upgrade/config preflight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessVerifyStatus {
+    Ready,
+    AdapterMissing,
+    InitializeFailed,
+    VersionTooOld,
+    AuthRequired,
+    SessionFailed,
+}
+
+/// Active session-probe summary for one core harness verified during `steve-node harness-probe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedHarness {
+    pub harness: String,
+    pub status: HarnessVerifyStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Typed harness and Node.js preflight summary produced by `steve-node harness-probe`
 /// (backed by `steve-acp`) and consumed by `steve-hub --check-config`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +356,10 @@ pub struct HarnessPreflight {
     pub missing_node: Vec<MissingNode>,
     #[serde(default)]
     pub resolved_adapters: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incompatible_harnesses: Vec<IncompatibleHarness>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_harnesses: Vec<VerifiedHarness>,
 }
 
 /// Maximum number of per-session vitals snapshots reported in a single [`NodeVitals`] payload.

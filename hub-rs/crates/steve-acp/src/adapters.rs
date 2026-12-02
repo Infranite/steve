@@ -128,6 +128,14 @@ pub struct UpdateComponent {
     /// True for the harness's own CLI entry (where Homebrew or self-update applies),
     /// false for a separate ACP wrapper package.
     pub is_cli: bool,
+    /// Minimum required version declared for this component, when any.
+    pub minimum: Option<&'static str>,
+}
+
+/// Whether built-in harness `id` runs through a separate ACP wrapper around an independent CLI
+/// executable (so `agentInfo.version` is the adapter version rather than the CLI version).
+pub fn has_separate_cli(id: &str) -> bool {
+    matches!(id, "claude-code" | "codex")
 }
 
 /// Official self-update subcommand verified for a harness CLI.
@@ -579,6 +587,7 @@ pub fn update_components(cfg: &crate::AcpConfig, id: &str) -> Vec<UpdateComponen
             package: None,
             command: cfg.adapters.get(id).cloned(),
             is_cli: false,
+            minimum: None,
         }];
     };
     let mut result: Vec<_> = components(id)
@@ -593,6 +602,7 @@ pub fn update_components(cfg: &crate::AcpConfig, id: &str) -> Vec<UpdateComponen
             package: Some(c.package),
             command: cfg.component_command(id, c),
             is_cli: c.id != "adapter",
+            minimum: c.minimum,
         })
         .collect();
     let cli = match id {
@@ -617,6 +627,7 @@ pub fn update_components(cfg: &crate::AcpConfig, id: &str) -> Vec<UpdateComponen
                 package: Some(package),
                 command,
                 is_cli: true,
+                minimum: None,
             },
         );
     } else if result.is_empty() {
@@ -626,6 +637,7 @@ pub fn update_components(cfg: &crate::AcpConfig, id: &str) -> Vec<UpdateComponen
             package: None,
             command: cfg.adapters.get(id).cloned(),
             is_cli: true,
+            minimum: None,
         });
     } else if result.len() == 1 {
         result[0].name = format!("{} CLI / ACP", b.name);
@@ -851,6 +863,8 @@ pub struct Probe {
     pub session_error: Option<String>,
     /// The adapter explicitly rejected session/new with ACP authentication required.
     pub session_auth_required: bool,
+    /// Minimum underlying CLI version extracted from a version-too-old `session/new` error.
+    pub minimum_cli_version: Option<String>,
 }
 
 impl Probe {
@@ -870,6 +884,7 @@ impl Probe {
             session: None,
             session_error: None,
             session_auth_required: false,
+            minimum_cli_version: None,
         }
     }
 
@@ -926,6 +941,7 @@ impl Probe {
             session: None,
             session_error: None,
             session_auth_required: false,
+            minimum_cli_version: None,
         }
     }
 }
@@ -1126,6 +1142,10 @@ pub async fn probe(cfg: &crate::AcpConfig, id: &str, cwd: &Path, timeout: Durati
         Err(e) => {
             // ACP AuthenticationRequired (rather than guess from translated error messages).
             p.session_auth_required = e.auth_required();
+            if !p.session_auth_required {
+                p.minimum_cli_version =
+                    steve_node_api::parse_minimum_version_from_error(&e.message);
+            }
             p.session_error = Some(if p.session_auth_required {
                 "adapter requires authentication".into()
             } else {
@@ -2437,6 +2457,7 @@ mod upgrade_spec_tests {
             package,
             command: None,
             is_cli,
+            minimum: None,
         }
     }
 

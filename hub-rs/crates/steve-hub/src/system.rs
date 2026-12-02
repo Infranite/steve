@@ -467,7 +467,7 @@ fn rows(cfg: &Config, harnesses: Option<&[steve_node_api::HarnessCapability]>) -
                 (reported.is_none() && !steve_harness_spec::components(id).is_empty()).then(|| steve_node_api::HarnessSetup {
                     state: steve_node_api::SetupState::Unknown,
                     components: steve_harness_spec::components(id).iter().map(|c| steve_node_api::HarnessComponent {
-                        id: c.id.into(), name: c.name.into(), package: c.package.into(), version: None, path: None, status: steve_node_api::ComponentStatus::Unknown, detected: None,
+                        id: c.id.into(), name: c.name.into(), package: c.package.into(), version: None, minimum: c.minimum.map(String::from), requirement_met: None, path: None, status: steve_node_api::ComponentStatus::Unknown, detected: None,
                     }).collect(),
                     can_install: false,
                     blocked_reason: None,
@@ -1340,6 +1340,8 @@ mod tests {
                 fork_command: None,
                 capabilities: None,
                 missing_command: None,
+                minimum_cli_version: None,
+                cli_requirement_met: None,
             }),
         };
         let mut no_session = reported.clone();

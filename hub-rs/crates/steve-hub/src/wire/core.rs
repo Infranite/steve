@@ -183,11 +183,27 @@ fn cerr(e: CoreError) -> BackendError {
             status: 503,
             message: steve_i18n::t!("hub.node.local_updating"),
         },
-        CoreError::Route(e) => {
-            tracing::error!("route failed: {e}");
+        CoreError::Gateway(steve_core::gateway::GatewayError::HarnessUnavailable(u)) => {
+            tracing::error!("gateway harness unavailable: {u:?}");
+            let (_, message) = steve_core::gateway::describe_harness_unavailable(&u);
             BackendError {
                 status: 503,
-                message: steve_i18n::t!("hub.route.failed"),
+                message,
+            }
+        }
+        CoreError::Route(e) => {
+            tracing::error!("route failed: {e}");
+            let message = match &e {
+                steve_core::gateway::RouteError::ModelCall(
+                    steve_core::gateway::GatewayError::HarnessUnavailable(_)
+                    | steve_core::gateway::GatewayError::Timeout(_)
+                    | steve_core::gateway::GatewayError::Startup(_),
+                ) => steve_core::gateway::describe_route_error(&e, false).1,
+                _ => steve_i18n::t!("hub.route.failed"),
+            };
+            BackendError {
+                status: 503,
+                message,
             }
         }
         e => BackendError::msg(e.to_string()),
@@ -2777,6 +2793,41 @@ mod routed_tests {
         assert!(
             en.message
                 .contains("Message routing is temporarily unavailable"),
+            "{en:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_harness_unavailable_maps_to_actionable_503() {
+        let make_err = || {
+            steve_core::CoreError::Route(steve_core::gateway::RouteError::ModelCall(
+                steve_core::gateway::GatewayError::HarnessUnavailable(Box::new(
+                    steve_core::gateway::HarnessUnavailable {
+                        harness: "claude-code".into(),
+                        node: "local".into(),
+                        reason: steve_core::gateway::HarnessUnavailableReason::CliTooOld,
+                        detected_version: Some("2.1.326".into()),
+                        minimum_version: Some("2.1.328".into()),
+                    },
+                )),
+            ))
+        };
+        let zh = steve_i18n::scope(steve_i18n::ZH_CN, async { super::cerr(make_err()) }).await;
+        assert_eq!(zh.status, 503);
+        assert!(
+            zh.message.contains("claude-code")
+                && zh.message.contains("2.1.326")
+                && zh.message.contains("2.1.328")
+                && zh.message.contains("设备"),
+            "{zh:?}"
+        );
+        let en = steve_i18n::scope(steve_i18n::EN, async { super::cerr(make_err()) }).await;
+        assert_eq!(en.status, 503);
+        assert!(
+            en.message.contains("claude-code")
+                && en.message.contains("2.1.326")
+                && en.message.contains("2.1.328")
+                && en.message.contains("Devices"),
             "{en:?}"
         );
     }

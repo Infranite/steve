@@ -8,4 +8,12 @@ import type { UpgradeMethod } from "./UpgradeMethod";
 /**
  * HTTP view of one harness component's update state on a Node.
  */
-export type HarnessComponentUpdateView = { id: string, name: string, package?: string, managed: boolean, source: ComponentInstallSource, upgrade_method: UpgradeMethod, upgrade_command?: string, can_upgrade: boolean, state: ComponentUpdateState, installed?: string, latest?: string, checked?: number, reason?: ComponentUpdateReason, };
+export type HarnessComponentUpdateView = { id: string, name: string, package?: string, managed: boolean, source: ComponentInstallSource, upgrade_method: UpgradeMethod, upgrade_command?: string, can_upgrade: boolean, state: ComponentUpdateState, installed?: string, 
+/**
+ * Minimum version required by Steve or the harness's ACP adapter, when known.
+ */
+minimum?: string, 
+/**
+ * Whether `installed` satisfies `minimum` (`None` when no minimum is known or version is unreadable).
+ */
+requirement_met?: boolean, latest?: string, checked?: number, reason?: ComponentUpdateReason, };

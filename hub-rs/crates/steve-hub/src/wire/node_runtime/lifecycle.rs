@@ -625,11 +625,49 @@ pub fn health(
             .map(|status| matches!(status, ConfinementStatus::Confined { .. })),
         None => None,
     };
+    let router_harness_ready = local
+        .and_then(|n| n.node.cached_capabilities())
+        .filter(|caps| !caps.harnesses.is_empty())
+        .map(|caps| {
+            let router_harness = store
+                .read(|r| -> Result<String, StoreError> {
+                    for key in ["models.route", "models.lightweight"] {
+                        if let Some(raw) =
+                            steve_store::WorkspaceSettings(r).get(steve_store::WS, key)?
+                            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                            && let Some(h) = val
+                                .get("harness")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        {
+                            return Ok(h.to_string());
+                        }
+                    }
+                    if let Some(main_id) = steve_store::BotRows(r).main()?
+                        && let Some(h) = steve_store::BotRows(r).harness(&main_id)?
+                        && !h.trim().is_empty()
+                    {
+                        return Ok(h);
+                    }
+                    Ok(steve_harness_spec::DEFAULT_ADAPTER.0.to_string())
+                })
+                .unwrap_or_else(|_| steve_harness_spec::DEFAULT_ADAPTER.0.to_string());
+            let found = caps.harnesses.iter().find(|h| h.name == router_harness);
+            super::node_jobs::check_harness_capability(
+                caps.node.as_str(),
+                &router_harness,
+                found,
+                false,
+            )
+            .is_ok()
+        });
     Ok(json!({
         "enabled": local.is_some(),
         "remote": remote,
         "linked": local.is_some() && linked,
         "confined": confined,
+        "router_harness_ready": router_harness_ready,
         "reconciled": local.map(|n| n.is_reconciled()),
         "stopped": local.is_some_and(|n| n.is_stopped()),
         "holding": local.is_some_and(|n| n.is_holding()),

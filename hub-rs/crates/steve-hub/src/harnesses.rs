@@ -638,9 +638,14 @@ pub(crate) fn merge(
     h.ready = Some(
         adapter.status == AdapterStatus::Ready
             && adapter.session.is_some()
-            && reported
-                .and_then(|r| r.setup.as_ref())
-                .is_none_or(|s| s.state == steve_node_api::SetupState::Ready),
+            && adapter.cli_requirement_met != Some(false)
+            && reported.and_then(|r| r.setup.as_ref()).is_none_or(|s| {
+                s.state == steve_node_api::SetupState::Ready
+                    && !s
+                        .components
+                        .iter()
+                        .any(|c| c.requirement_met == Some(false))
+            }),
     );
     // Setup may have revoked an otherwise successful ACP snapshot (for example during
     // installation). Do not retain its models/modes in the independent model catalogue.
@@ -747,6 +752,8 @@ pub(crate) async fn ready_locally(harnesses: &[&str], models: &[&str]) -> Arc<Hu
                 fork_command: None,
                 capabilities: None,
                 missing_command: None,
+                minimum_cli_version: None,
+                cli_requirement_met: None,
             }),
         })
         .collect();
@@ -794,6 +801,8 @@ mod tests {
                 fork_command: None,
                 capabilities: None,
                 missing_command: None,
+                minimum_cli_version: None,
+                cli_requirement_met: None,
             }),
         }
     }

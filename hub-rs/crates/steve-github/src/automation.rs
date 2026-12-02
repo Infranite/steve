@@ -584,7 +584,7 @@ impl Action for Analyze {
         let title = cut(live["title"].as_str().unwrap_or(""), 120);
         let body = cut(live["body"].as_str().unwrap_or(""), 6_000);
         let (prompt, tier) = analysis_request(subject.kind, &bot, &title, &body, &evidence);
-        let answer = match run_analysis_model(cx, &ws, tier, &prompt).await {
+        let answer = match run_analysis_model(cx, &ws, tier, &prompt, store).await {
             Ok(answer) => answer,
             Err(failure) => return failure,
         };
@@ -1087,12 +1087,105 @@ fn analysis_request(
     (prompt, tier)
 }
 
+const HARNESS_BLOCK_DEDUPE_KEY: &str = "github.analysis.harness_block";
+
+fn harness_blocked_label(u: &steve_modules::gateway::HarnessUnavailable) -> String {
+    use steve_modules::gateway::HarnessUnavailableReason;
+    match u.reason {
+        HarnessUnavailableReason::CliTooOld | HarnessUnavailableReason::ComponentTooOld => {
+            let minimum = u.minimum_version.as_deref().unwrap_or("unknown");
+            match u.detected_version.as_deref().filter(|s| !s.is_empty()) {
+                Some(detected) => steve_i18n::t!(
+                    "github.analysis.blocked_cli_too_old",
+                    harness = u.harness,
+                    detected = detected,
+                    minimum = minimum
+                ),
+                None => steve_i18n::t!(
+                    "github.analysis.blocked_version_too_old",
+                    harness = u.harness,
+                    minimum = minimum
+                ),
+            }
+        }
+        HarnessUnavailableReason::AuthRequired => {
+            steve_i18n::t!("github.analysis.blocked_auth", harness = u.harness)
+        }
+        HarnessUnavailableReason::AdapterMissing | HarnessUnavailableReason::NotInstalled => {
+            steve_i18n::t!("github.analysis.blocked_missing", harness = u.harness)
+        }
+        HarnessUnavailableReason::Installing => {
+            steve_i18n::t!("github.analysis.blocked_installing", harness = u.harness)
+        }
+        HarnessUnavailableReason::InitializeFailed
+        | HarnessUnavailableReason::SessionProbeFailed
+        | HarnessUnavailableReason::SetupUnavailable => {
+            steve_i18n::t!("github.analysis.blocked_unavailable", harness = u.harness)
+        }
+    }
+}
+
+fn record_harness_block_notice_once(
+    store: &steve_store::Store,
+    ws: &str,
+    u: &steve_modules::gateway::HarnessUnavailable,
+    label: &str,
+    now: i64,
+) {
+    let sig = format!(
+        "{}:{}:{}:{}",
+        u.node,
+        u.harness,
+        u.reason.code(),
+        u.minimum_version.as_deref().unwrap_or("")
+    );
+    let _ = store.write(|tx| -> Result<(), steve_store::StoreError> {
+        let prev = steve_store::WorkspaceSettings(tx).get(ws, HARNESS_BLOCK_DEDUPE_KEY)?;
+        if prev.as_deref() == Some(sig.as_str()) {
+            return Ok(());
+        }
+        steve_store::WorkspaceSettings(tx).set(ws, HARNESS_BLOCK_DEDUPE_KEY, &sig, now)?;
+        let params = json!({
+            "node": u.node,
+            "harness": u.harness,
+            "reason": u.reason.code(),
+            "detected_version": u.detected_version,
+            "minimum_version": u.minimum_version,
+            "fix": "devices",
+        });
+        let _ = steve_store::notify::notify_in_with_code(
+            tx,
+            ws,
+            "system",
+            "warn",
+            label,
+            "github.analysis.harness_blocked",
+            &params,
+            None,
+        );
+        Ok(())
+    });
+}
+
+fn clear_harness_block_notice(store: &steve_store::Store, ws: &str, now: i64) {
+    let _ = store.write(|tx| -> Result<(), steve_store::StoreError> {
+        if steve_store::WorkspaceSettings(tx)
+            .get(ws, HARNESS_BLOCK_DEDUPE_KEY)?
+            .is_some_and(|v| !v.is_empty())
+        {
+            steve_store::WorkspaceSettings(tx).set(ws, HARNESS_BLOCK_DEDUPE_KEY, "", now)?;
+        }
+        Ok(())
+    });
+}
+
 /// Run the tool-free analysis with its original accounting tag, deadline and failure stages.
 async fn run_analysis_model(
-    cx: &RunCx<'_>,
+    cx: &mut RunCx<'_>,
     ws: &str,
     tier: Tier,
     prompt: &str,
+    store: &steve_store::Store,
 ) -> Result<steve_modules::GatewayOut, NodeOutcome> {
     let fail = |stage, message| Err(analysis_failed(stage, message));
     let model = gateway::tagged(
@@ -1105,8 +1198,38 @@ async fn run_analysis_model(
     )
     .await;
     match model {
-        Ok(out) if !out.text.trim().is_empty() => Ok(out),
+        Ok(out) if !out.text.trim().is_empty() => {
+            clear_harness_block_notice(store, ws, cx.now());
+            Ok(out)
+        }
         Ok(_) => fail("Bot 分析", "模型没有返回报告".into()),
+        Err(steve_modules::gateway::GatewayError::LocalNodeUpdating) => Err(NodeOutcome::Retry(
+            steve_i18n::t!("github.analysis.local_node_updating"),
+        )),
+        Err(steve_modules::gateway::GatewayError::HarnessUnavailable(u)) => {
+            let reason_code = format!("harness_{}", u.reason.code());
+            let label = harness_blocked_label(&u);
+            record_harness_block_notice_once(store, ws, &u, &label, cx.now());
+            metrics::counter!(
+                "steve_github_analysis_blocked_total",
+                "reason" => u.reason.code()
+            )
+            .increment(1);
+            cx.effects.outcome = Some("ignored".into());
+            cx.effects.reason = Some(reason_code.clone());
+            cx.effects.label = Some(label.clone());
+            cx.effects.skipped = true;
+            Err(NodeOutcome::next(json!({
+                "blocked": true,
+                "reason": reason_code,
+                "harness": u.harness,
+                "node": u.node,
+                "detected_version": u.detected_version,
+                "minimum_version": u.minimum_version,
+                "fix": "devices",
+                "label": label,
+            })))
+        }
         Err(e) => fail("Bot 分析", e.to_string()),
     }
 }
@@ -1927,5 +2050,136 @@ mod tests {
         let head_only = fake_decision(Some(&format!("automation:ST-7:{head}:{digest}")));
         assert_eq!(decision_pinned_pr_revs(&head_only, "ST-7"), None);
         assert!(!decision_matches_subject(&head_only, "ST-7", &s1));
+    }
+}
+
+#[cfg(test)]
+mod harness_block_tests {
+    use super::*;
+    use steve_modules::gateway::{GatewayError, HarnessUnavailable, HarnessUnavailableReason};
+
+    #[tokio::test]
+    async fn harness_unavailable_blocks_without_failing_and_dedupes_owner_notice() {
+        let env = steve_flow::testkit::FlowEnv::new();
+        let store = env.env.store().clone();
+        let graph = steve_flow::graph::Graph::from_value(&json!({
+            "nodes": [{"id": "n", "kind": "trigger", "config": {}}],
+            "edges": []
+        }))
+        .unwrap();
+        let run = steve_flow::runs::RunRow {
+            id: "r1".into(),
+            workspace_id: "default".into(),
+            flow_id: "f1".into(),
+            flow_version: 1,
+            trigger_kind: "event".into(),
+            status: "running".into(),
+            outcome: None,
+            outcome_label: String::new(),
+            cursor: None,
+            context: json!({}),
+            error: None,
+            retry_at: None,
+            attempts: 0,
+            work_item_id: None,
+            cost: 0.0,
+            started: 1,
+            ended: None,
+            event_id: Some("ev1".into()),
+            dry_run: false,
+            parent_run: None,
+            depth: 0,
+        };
+        let node = graph.nodes[0].clone();
+        let err_too_old = || {
+            GatewayError::HarnessUnavailable(Box::new(HarnessUnavailable {
+                harness: "claude-code".into(),
+                node: "local".into(),
+                reason: HarnessUnavailableReason::CliTooOld,
+                detected_version: Some("2.1.326".into()),
+                minimum_version: Some("2.1.328".into()),
+            }))
+        };
+        let count_notices = || -> usize {
+            steve_store::notify::list_recent(&store, "default", 20)
+                .unwrap()
+                .into_iter()
+                .filter(|n| n.code.as_deref() == Some("github.analysis.harness_blocked"))
+                .count()
+        };
+
+        // 1. First blocked run: settles as ignored/blocked (not Fail) and emits 1 owner notice.
+        env.env.gateway.fail_with(err_too_old());
+        let mut cx = RunCx {
+            flow: &env.flow,
+            run: run.clone(),
+            graph: &graph,
+            node: &node,
+            dry_run: false,
+            sender: Value::Null,
+            effects: steve_flow::nodes::Effects::default(),
+        };
+        let outcome = run_analysis_model(&mut cx, "default", Tier::Smart, "review", &store)
+            .await
+            .unwrap_err();
+        assert!(matches!(outcome, NodeOutcome::Next { .. }), "{outcome:?}");
+        assert_eq!(cx.effects.outcome.as_deref(), Some("ignored"));
+        assert_eq!(cx.effects.reason.as_deref(), Some("harness_cli_too_old"));
+        assert!(cx.effects.skipped);
+        assert_eq!(count_notices(), 1);
+
+        // 2. Repeated blocked run with same failure signature: still only 1 owner notice.
+        env.env.gateway.fail_with(err_too_old());
+        let mut cx2 = RunCx {
+            flow: &env.flow,
+            run: run.clone(),
+            graph: &graph,
+            node: &node,
+            dry_run: false,
+            sender: Value::Null,
+            effects: steve_flow::nodes::Effects::default(),
+        };
+        let _ = run_analysis_model(&mut cx2, "default", Tier::Smart, "review", &store)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            count_notices(),
+            1,
+            "duplicate harness block must not spam notices"
+        );
+
+        // 3. After a successful run clears the dedupe key, a later block notifies again once.
+        env.env.gateway.reply("all clear");
+        let mut cx3 = RunCx {
+            flow: &env.flow,
+            run: run.clone(),
+            graph: &graph,
+            node: &node,
+            dry_run: false,
+            sender: Value::Null,
+            effects: steve_flow::nodes::Effects::default(),
+        };
+        run_analysis_model(&mut cx3, "default", Tier::Smart, "review", &store)
+            .await
+            .expect("ok");
+
+        env.env.gateway.fail_with(err_too_old());
+        let mut cx4 = RunCx {
+            flow: &env.flow,
+            run,
+            graph: &graph,
+            node: &node,
+            dry_run: false,
+            sender: Value::Null,
+            effects: steve_flow::nodes::Effects::default(),
+        };
+        let _ = run_analysis_model(&mut cx4, "default", Tier::Smart, "review", &store)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            count_notices(),
+            2,
+            "notice should fire again after recovery"
+        );
     }
 }

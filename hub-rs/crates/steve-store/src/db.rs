@@ -356,32 +356,74 @@ impl crate::Store {
 
 /// Read the on-disk compatibility stamp, including committed WAL frames.
 pub fn inspect_schema(path: &Path) -> Result<Compat> {
-    if !path
-        .try_exists()
-        .map_err(|e| StoreError::Storage(e.to_string()))?
-    {
-        return Ok(Compat {
+    if_exists(
+        path,
+        Compat {
             schema: 0,
             min_reader: 0,
-        });
-    }
-    inspect_header(path, |c| {
-        let (schema, stamp) = read_schema(c)?;
-        if schema != 0 && stamp.is_none() {
-            return Err(StoreError::Storage(format!(
-                "database schema {schema} has no schema_compat stamp; nothing was changed"
-            )));
+        },
+        |c| {
+            let (schema, stamp) = read_schema(c)?;
+            if schema != 0 && stamp.is_none() {
+                return Err(StoreError::Storage(format!(
+                    "database schema {schema} has no schema_compat stamp; nothing was changed"
+                )));
+            }
+            Ok(Compat {
+                schema,
+                min_reader: stamp.unwrap_or(0),
+            })
+        },
+    )
+}
+
+/// Read-only inspection of harnesses configured for core model purposes (`models.route`,
+/// `models.lightweight`, and the main bot's harness) without migrating or mutating the database.
+/// Returns an empty list when the database file or relevant tables do not exist yet.
+pub fn inspect_core_harnesses(path: &Path) -> Result<Vec<String>> {
+    if_exists(path, Vec::new(), |c| {
+        let mut out = Vec::new();
+        let mut push_unique = |h: String| {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        };
+        if let Ok(mut stmt) = c.prepare(
+            "SELECT value FROM settings WHERE key IN ('models.route', 'models.lightweight') ORDER BY workspace_id, key",
+        ) && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        {
+            for raw in rows.flatten() {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && let Some(h) = val.get("harness").and_then(serde_json::Value::as_str)
+                {
+                    push_unique(h.to_string());
+                }
+            }
         }
-        Ok(Compat {
-            schema,
-            min_reader: stamp.unwrap_or(0),
-        })
+        if let Ok(mut stmt) = c.prepare(
+            "SELECT harness FROM bots WHERE main = 1 AND deleted = 0 ORDER BY updated LIMIT 1",
+        ) && let Ok(Some(h)) = stmt.query_row([], |r| r.get::<_, String>(0)).optional()
+        {
+            push_unique(h);
+        }
+        Ok(out)
     })
 }
 
 /// Identify the version of a database that will only be used to make a migrated copy.
 pub fn inspect_schema_version(path: &Path) -> Result<i64> {
     inspect_header(path, schema_version)
+}
+
+fn if_exists<T>(path: &Path, default: T, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    if !path
+        .try_exists()
+        .map_err(|e| StoreError::Storage(e.to_string()))?
+    {
+        return Ok(default);
+    }
+    inspect_header(path, read)
 }
 
 fn inspect_header<T>(path: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -479,6 +521,29 @@ fn inspect_schema_reads_uncheckpointed_commits() {
         }
     );
     assert!(path.with_extension("sqlite3-wal").exists());
+}
+
+#[cfg(test)]
+#[test]
+fn inspect_core_harnesses_reads_route_lightweight_and_main_bot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite3");
+    assert!(inspect_core_harnesses(&path).unwrap().is_empty());
+
+    let c = Connection::open(&path).unwrap();
+    migrate(&c).unwrap();
+    c.execute_batch(
+        "INSERT OR REPLACE INTO settings (workspace_id, key, value, updated) VALUES
+            ('default', 'models.route', '{\"harness\":\"codex\",\"models\":[\"gpt-5\"]}', 1),
+            ('default', 'models.lightweight', '{\"harness\":\"gemini-cli\",\"models\":[]}', 1);
+         INSERT INTO bots (id, workspace_id, name, main, harness, updated, deleted) VALUES
+            ('bot_main', 'default', 'Steve', 1, 'claude-code', 1, 0);",
+    )
+    .unwrap();
+    drop(c);
+
+    let got = inspect_core_harnesses(&path).unwrap();
+    assert_eq!(got, vec!["gemini-cli", "codex", "claude-code"]);
 }
 
 /// Read [`Compat`] off a connection. A database no build stamped yet (before 0.2.14) is readable only by

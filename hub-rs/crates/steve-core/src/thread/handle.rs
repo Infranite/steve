@@ -400,40 +400,66 @@ impl Core {
         guest: bool,
         err: &crate::CoreError,
     ) -> Result<()> {
-        let local_updating = matches!(
-            err,
+        let (error_code, reply_text, detail) = match err {
             crate::CoreError::Gateway(crate::gateway::GatewayError::LocalNodeUpdating)
-                | crate::CoreError::Route(crate::gateway::RouteError::ModelCall(
-                    crate::gateway::GatewayError::LocalNodeUpdating,
-                ))
-        );
-        let (error_code, reply_text, detail) = if local_updating {
-            tracing::warn!(
-                run = %task.id,
-                ws = %task.workspace_id,
-                "thread router deferred: local node updating"
-            );
-            (
-                "local_node_updating",
-                steve_i18n::t!("core.node.local_updating"),
-                "local_node_updating".to_string(),
-            )
-        } else {
-            let detail = err.to_string();
-            tracing::error!(
-                run = %task.id,
-                ws = %task.workspace_id,
-                "thread router failed: {detail}"
-            );
-            (
-                "route_failed",
-                if guest {
-                    steve_i18n::t!("core.thread.route_failed_guest")
+            | crate::CoreError::Route(crate::gateway::RouteError::ModelCall(
+                crate::gateway::GatewayError::LocalNodeUpdating,
+            )) => {
+                tracing::warn!(
+                    run = %task.id,
+                    ws = %task.workspace_id,
+                    "thread router deferred: local node updating"
+                );
+                (
+                    "local_node_updating",
+                    steve_i18n::t!("core.node.local_updating"),
+                    "local_node_updating".to_string(),
+                )
+            }
+            crate::CoreError::Route(route_err) => {
+                let detail = err.to_string();
+                tracing::error!(
+                    run = %task.id,
+                    ws = %task.workspace_id,
+                    "thread router failed: {detail}"
+                );
+                let (code, text) = crate::gateway::describe_route_error(route_err, guest);
+                (code, text, detail)
+            }
+            crate::CoreError::Gateway(crate::gateway::GatewayError::HarnessUnavailable(u)) => {
+                let detail = err.to_string();
+                tracing::error!(
+                    run = %task.id,
+                    ws = %task.workspace_id,
+                    "thread router failed: {detail}"
+                );
+                let (code, text) = if guest {
+                    (
+                        "route_failed",
+                        steve_i18n::t!("core.thread.route_failed_guest"),
+                    )
                 } else {
-                    steve_i18n::t!("core.thread.route_failed")
-                },
-                detail,
-            )
+                    crate::gateway::describe_harness_unavailable(u)
+                };
+                (code, text, detail)
+            }
+            _ => {
+                let detail = err.to_string();
+                tracing::error!(
+                    run = %task.id,
+                    ws = %task.workspace_id,
+                    "thread router failed: {detail}"
+                );
+                (
+                    "route_failed",
+                    if guest {
+                        steve_i18n::t!("core.thread.route_failed_guest")
+                    } else {
+                        steve_i18n::t!("core.thread.route_failed")
+                    },
+                    detail,
+                )
+            }
         };
         let mut meta = Map::new();
         meta.insert("origin".into(), json!(task.origin_message_id));

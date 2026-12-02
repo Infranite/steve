@@ -21,6 +21,10 @@ pub struct HarnessCheck {
     pub missing_node: bool,
     pub missing_tailcat: bool,
     pub resolved_adapters: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incompatible_harnesses: Vec<steve_node_api::IncompatibleHarness>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_harnesses: Vec<steve_node_api::VerifiedHarness>,
 }
 
 /// What `--check-config` prints (one JSON line); `ok` is false when any error was found.
@@ -36,6 +40,11 @@ pub struct Report {
     /// Typed adapter/Node.js availability under the caller's `PATH`.
     pub harnesses: HarnessCheck,
 }
+
+/// Environment flag enabling active scratch-session verification of configured core/router
+/// harnesses during `--check-config` (set by upgrade preflight so version/session incompatibilities
+/// block an upgrade before the serving Hub is drained).
+pub const VERIFY_HARNESSES_ENV: &str = "STEVE_CHECK_VERIFY_HARNESSES";
 
 /// Every environment check of a real start, on `get` (the process environment in production).
 pub fn check(get: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Report {
@@ -71,6 +80,7 @@ pub fn check(get: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Re
             errors.push(format!("STEVE_METRICS_LISTEN: {e}"));
         }
     }
+    let verify_core = vars(VERIFY_HARNESSES_ENV).as_deref() == Some("1");
     let mut warnings = Vec::new();
     let mut harnesses = HarnessCheck::default();
     match crate::wire::node_mode(&vars, cfg.diagnostic()) {
@@ -78,7 +88,8 @@ pub fn check(get: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Re
         Ok(None) => {}
         // the local Node's runs in the OS sandbox (never a reason not to start)
         Ok(_) => {
-            let (node_warnings, checked) = local_node_checks(&cfg, &vars);
+            let (node_errors, node_warnings, checked) = local_node_checks(&cfg, &vars, verify_core);
+            errors.extend(node_errors);
             warnings.extend(node_warnings);
             harnesses = checked;
             if let Err(why) = steve_confine::confinement(
@@ -124,7 +135,7 @@ pub fn check(get: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Re
 /// Setup guidance shared by preflight and a normal boot. No harness is spawned and no login
 /// contents are inspected: the operator, not Steve, authenticates each principal's harness.
 pub(crate) fn local_node_warnings(cfg: &Config, vars: &crate::wire::Vars) -> Vec<String> {
-    local_node_checks(cfg, vars).0
+    local_node_checks(cfg, vars, false).1
 }
 
 fn is_executable_file(p: &std::path::Path) -> bool {
@@ -175,6 +186,8 @@ fn check_tailcat(
 
 /// Timeout for invoking the sibling `steve-node harness-probe` binary during offline preflight.
 const HARNESS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Extended timeout when `steve-node harness-probe --verify` runs scratch `session/new` probes.
+const HARNESS_VERIFY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 /// Per-stream output cap for `steve-node harness-probe` (a compact JSON preflight summary; 1 MiB
 /// bounds unexpected output without truncating valid reports).
 const HARNESS_PROBE_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -195,11 +208,24 @@ fn sibling_steve_node() -> Option<std::path::PathBuf> {
     None
 }
 
-/// Delegates offline harness & Node.js resolution to `steve-node harness-probe` (which uses
-/// `steve-acp` as the single source of truth) so `steve-hub` never duplicates adapter discovery.
+/// Core/router harnesses configured in the database (read-only), falling back to the primary
+/// built-in harness when no database or explicit configuration exists yet.
+fn core_harnesses_to_verify(cfg: &Config) -> Vec<String> {
+    let configured = steve_store::db::inspect_core_harnesses(&cfg.db_path()).unwrap_or_default();
+    if configured.is_empty() {
+        vec![steve_harness_spec::DEFAULT_ADAPTER.0.to_string()]
+    } else {
+        configured
+    }
+}
+
+/// Delegates harness & Node.js resolution (and optional scratch-session verification of core
+/// harnesses) to `steve-node harness-probe` (backed by `steve-acp`) so `steve-hub` never
+/// duplicates adapter discovery.
 fn probe_harnesses_via_node(
     cfg: &Config,
     vars: &crate::wire::Vars,
+    verify: &[String],
 ) -> Option<steve_node_api::HarnessPreflight> {
     if let Some(bin) = sibling_steve_node() {
         let mut cmd = std::process::Command::new(&bin);
@@ -207,6 +233,9 @@ fn probe_harnesses_via_node(
             .env_clear()
             .env("STEVE_HOME", &cfg.home)
             .env("STEVE_HARNESS_MANIFEST", &cfg.harness_manifest);
+        for id in verify {
+            cmd.arg("--verify").arg(id);
+        }
         for key in ["HOME", "PATH", "STEVE_NODE"] {
             if let Some(v) = vars(key) {
                 cmd.env(key, v);
@@ -217,34 +246,54 @@ fn probe_harnesses_via_node(
                 cmd.env(env_var, v);
             }
         }
+        // Forward harness-declared executable and state-dir environment overrides so
+        // `steve-node harness-probe` checks the exact CLI and state directory the service runs.
+        for b in steve_harness_spec::builtins() {
+            if let Some(exec_env) = b.properties.executable_env.as_deref()
+                && let Some(v) = vars(exec_env)
+            {
+                cmd.env(exec_env, v);
+            }
+            if let Some(state) = &b.properties.state
+                && let Some(v) = vars(&state.env)
+            {
+                cmd.env(&state.env, v);
+            }
+        }
+        let timeout = if verify.is_empty() {
+            HARNESS_PROBE_TIMEOUT
+        } else {
+            HARNESS_VERIFY_PROBE_TIMEOUT
+        };
         if let Ok(out) = steve_runtime::process::run_bounded(
             &mut cmd,
             "steve-node harness-probe",
             steve_runtime::process::BoundedOptions {
                 max_output_bytes: HARNESS_PROBE_MAX_OUTPUT_BYTES,
-                ..steve_runtime::process::BoundedOptions::capture(
-                    "harness_probe",
-                    HARNESS_PROBE_TIMEOUT,
-                )
+                ..steve_runtime::process::BoundedOptions::capture("harness_probe", timeout)
             },
         ) && out.status.success()
             && let Ok(report) =
                 serde_json::from_slice::<steve_node_api::HarnessPreflight>(&out.stdout)
+            && (verify.is_empty() || !report.verified_harnesses.is_empty())
         {
             return Some(report);
         }
     }
     #[cfg(test)]
     {
-        return Some(steve_node_cli::local_node::probe_harnesses(|k| {
-            if k == "STEVE_HOME" {
-                Some(cfg.home.to_string_lossy().into_owned())
-            } else if k == "STEVE_HARNESS_MANIFEST" {
-                Some(cfg.harness_manifest.to_string_lossy().into_owned())
-            } else {
-                vars(k)
-            }
-        }));
+        return Some(steve_node_cli::local_node::probe_harnesses_sync(
+            |k| {
+                if k == "STEVE_HOME" {
+                    Some(cfg.home.to_string_lossy().into_owned())
+                } else if k == "STEVE_HARNESS_MANIFEST" {
+                    Some(cfg.harness_manifest.to_string_lossy().into_owned())
+                } else {
+                    vars(k)
+                }
+            },
+            verify,
+        ));
     }
     #[cfg(not(test))]
     {
@@ -252,10 +301,32 @@ fn probe_harnesses_via_node(
     }
 }
 
-fn local_node_checks(cfg: &Config, vars: &crate::wire::Vars) -> (Vec<String>, HarnessCheck) {
+fn verify_status_code(status: steve_node_api::HarnessVerifyStatus) -> &'static str {
+    use steve_node_api::HarnessVerifyStatus;
+    match status {
+        HarnessVerifyStatus::Ready => "ready",
+        HarnessVerifyStatus::AdapterMissing => "adapter_missing",
+        HarnessVerifyStatus::InitializeFailed => "initialize_failed",
+        HarnessVerifyStatus::VersionTooOld => "version_too_old",
+        HarnessVerifyStatus::AuthRequired => "auth_required",
+        HarnessVerifyStatus::SessionFailed => "session_failed",
+    }
+}
+
+fn local_node_checks(
+    cfg: &Config,
+    vars: &crate::wire::Vars,
+    verify_core: bool,
+) -> (Vec<String>, Vec<String>, HarnessCheck) {
+    let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let mut harnesses = HarnessCheck::default();
-    if let Some(preflight) = probe_harnesses_via_node(cfg, vars) {
+    let verify_list = if verify_core {
+        core_harnesses_to_verify(cfg)
+    } else {
+        Vec::new()
+    };
+    if let Some(preflight) = probe_harnesses_via_node(cfg, vars, &verify_list) {
         for missing in preflight.missing_adapters {
             harnesses.missing_adapters.push(missing.harness.clone());
             warnings.push(steve_i18n::t!(
@@ -273,13 +344,53 @@ fn local_node_checks(cfg: &Config, vars: &crate::wire::Vars) -> (Vec<String>, Ha
             ));
         }
         harnesses.resolved_adapters = preflight.resolved_adapters;
+        for incompat in &preflight.incompatible_harnesses {
+            warnings.push(steve_i18n::t!(
+                "hub.check.harness_component_too_old",
+                harness = incompat.harness,
+                component = incompat.component,
+                installed = incompat.installed.as_deref().unwrap_or("unknown"),
+                minimum = incompat.minimum
+            ));
+        }
+        harnesses.incompatible_harnesses = preflight.incompatible_harnesses;
+        for verified in &preflight.verified_harnesses {
+            let status_code = verify_status_code(verified.status);
+            metrics::counter!(
+                "steve_hub_check_config_harness_verify_total",
+                "status" => status_code
+            )
+            .increment(1);
+            if verified.status != steve_node_api::HarnessVerifyStatus::Ready {
+                let msg = match verified.status {
+                    steve_node_api::HarnessVerifyStatus::VersionTooOld => steve_i18n::t!(
+                        "hub.check.harness_too_old",
+                        harness = verified.harness,
+                        installed = verified.cli_version.as_deref().unwrap_or("unknown"),
+                        minimum = verified.minimum_version.as_deref().unwrap_or("unknown")
+                    ),
+                    steve_node_api::HarnessVerifyStatus::AuthRequired => steve_i18n::t!(
+                        "hub.check.harness_auth_required",
+                        harness = verified.harness
+                    ),
+                    _ => steve_i18n::t!(
+                        "hub.check.harness_verify_failed",
+                        harness = verified.harness,
+                        status = status_code,
+                        detail = verified.error.as_deref().unwrap_or("probe failed")
+                    ),
+                };
+                errors.push(msg);
+            }
+        }
+        harnesses.verified_harnesses = preflight.verified_harnesses;
     }
     harnesses.missing_adapters.sort();
     harnesses.resolved_adapters.sort();
     if crate::wire::principal_state(vars) {
         warnings.push(steve_i18n::t!("hub.check.principal_state"));
     }
-    (warnings, harnesses)
+    (errors, warnings, harnesses)
 }
 
 /// A start makes `d` (`create_dir_all`): it is a directory already, or its nearest existing
@@ -618,5 +729,119 @@ mod tests {
         assert!(!r_ok.harnesses.missing_node, "{r_ok:?}");
         assert!(r_ok.harnesses.missing_adapters.is_empty(), "{r_ok:?}");
         assert_eq!(r_ok.harnesses.resolved_adapters, vec!["claude-code"]);
+    }
+
+    #[test]
+    fn verify_core_harnesses_blocks_outdated_cli_and_passes_ready_adapter() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let home = tmp.path().to_string_lossy().into_owned();
+        let fake_cli = tmp.path().join("fake-claude");
+        std::fs::write(
+            &fake_cli,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.326 (Claude Code)'; exit 0; fi\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bad_adapter = tmp.path().join("bad-acp");
+        std::fs::write(
+            &bad_adapter,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"claude-agent-acp","version":"0.112.0"}}}\n'
+      ;;
+    *'"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error: The Claude Code that CLAUDE_CODE_EXECUTABLE names is too old. Update it to 2.1.328 or newer."}}\n'
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bad_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bad_report = steve_i18n::with(steve_i18n::EN, || {
+            let home_c = home.clone();
+            let cli_c = fake_cli.to_string_lossy().into_owned();
+            let ad_c = bad_adapter.to_string_lossy().into_owned();
+            check(move |k| match k {
+                "STEVE_HOME" | "HOME" => Some(home_c.clone()),
+                "STEVE_VAULT_KEYSTORE" => Some("file".into()),
+                "STEVE_ADAPTER_CLAUDE" => Some(ad_c.clone()),
+                "CLAUDE_CODE_EXECUTABLE" => Some(cli_c.clone()),
+                "STEVE_CHECK_VERIFY_HARNESSES" => Some("1".into()),
+                _ => None,
+            })
+        });
+        assert!(
+            !bad_report.ok,
+            "outdated core harness must fail check_config: {bad_report:?}"
+        );
+        assert!(
+            bad_report
+                .errors
+                .iter()
+                .any(|e| e.contains("2.1.326") && e.contains("2.1.328")),
+            "error must name detected and minimum versions: {:?}",
+            bad_report.errors
+        );
+        assert_eq!(bad_report.harnesses.verified_harnesses.len(), 1);
+        assert_eq!(
+            bad_report.harnesses.verified_harnesses[0].status,
+            steve_node_api::HarnessVerifyStatus::VersionTooOld
+        );
+        assert_eq!(bad_report.harnesses.incompatible_harnesses.len(), 1);
+        assert_eq!(
+            bad_report.harnesses.incompatible_harnesses[0].minimum,
+            "2.1.328"
+        );
+
+        let ok_adapter = tmp.path().join("ok-acp");
+        std::fs::write(
+            &ok_adapter,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"claude-agent-acp","version":"0.112.0"}}}\n'
+      ;;
+    *'"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","modes":{"availableModes":[]}}}\n'
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ok_report = steve_i18n::with(steve_i18n::EN, || {
+            let home_c = home.clone();
+            let cli_c = fake_cli.to_string_lossy().into_owned();
+            let ad_c = ok_adapter.to_string_lossy().into_owned();
+            check(move |k| match k {
+                "STEVE_HOME" | "HOME" => Some(home_c.clone()),
+                "STEVE_VAULT_KEYSTORE" => Some("file".into()),
+                "STEVE_ADAPTER_CLAUDE" => Some(ad_c.clone()),
+                "CLAUDE_CODE_EXECUTABLE" => Some(cli_c.clone()),
+                "STEVE_CHECK_VERIFY_HARNESSES" => Some("1".into()),
+                _ => None,
+            })
+        });
+        assert!(
+            ok_report.ok,
+            "ready core harness must pass check_config: {ok_report:?}"
+        );
+        assert_eq!(ok_report.harnesses.verified_harnesses.len(), 1);
+        assert_eq!(
+            ok_report.harnesses.verified_harnesses[0].status,
+            steve_node_api::HarnessVerifyStatus::Ready
+        );
     }
 }
