@@ -1,6 +1,6 @@
 import { isResearchSnapshot, liveRunFromSnapshot, researchEvent, researchProgressEvent } from "@/thread/chat-progress"
 export type { LiveRun } from "@/thread/chat-progress"
-import type { DecisionPrompt, ThreadLiveThought, ThreadPlanEntry, ThreadSubtask } from "@/gen"
+import type { ThreadLiveThought, ThreadPlanEntry, ThreadSubtask } from "@/gen"
 import { debounceMax } from "./live-utils"
 import { appendTranscript, getTranscript, recoverTranscripts, resetTranscripts, useTranscripts } from "./data/transcript"
 export { briefHead } from "./data/transcript-model"
