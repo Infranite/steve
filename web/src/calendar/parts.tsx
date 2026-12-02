@@ -3,8 +3,8 @@
  * week view, so these are Steve's own, drawn with its tokens: each calendar in its colour (the source's, else a series
  * colour), an invitation you have not answered dashed, a conflict with a red edge, a declined meeting faded, the
  * current time as a red line. */
-import { useMemo, useState, type CSSProperties } from "react"
-import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, FlagIcon, SquareIcon } from "lucide-react"
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
+import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, FlagIcon, MapPinIcon, SquareIcon } from "lucide-react"
 import { cn } from "cn"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
@@ -16,7 +16,7 @@ import { isOverdue, type Todo } from "@/todos/model"
 import { CalendarColorPicker } from "./color-picker"
 import { dayLabel, daysLabel, dayLong, monthLabel, weekdayLabel, weekdayNarrow } from "./format"
 import {
-  awaitsReply, dayIn, declined, eventDays, groupCalendars, hmIn, hoursOf, isBannerEvent, layoutDay, layoutMonth, layoutSpan, marksOn, monthGrid, onDay, plusDays, zoned,
+  awaitsReply, dayIn, declined, eventDays, FULL_DAY_HOURS, groupCalendars, hmIn, initialScrollMinutes, isBannerEvent, isoWeekNumber, layoutMonth, layoutTimeGrid, marksOn, monthGrid, onDay, plusDays, tzOffsetForRange, zoned,
   type CalEvent, type DayMark, type MonthDayCell, type Placed, type SpanBar,
 } from "./model"
 
@@ -44,29 +44,92 @@ export const tint = (color: string, pct = 16): CSSProperties => ({ backgroundCol
 
 /* ───────── the timeline ───────── */
 /** an hour's height in the timeline (px) */
-export const HOUR_PX = 48
+export const HOUR_PX = 52
 /** how many items an all-day cell shows before "还有 N 项" */
 export const ALL_DAY_SHOWN = 3
+/** block height thresholds (px) controlling 1-line, 2-line, and 3-line (with room) layouts */
+const BLOCK_COMPACT_PX = 30
+const BLOCK_ROOM_ROW_PX = 50
+/** minutes around the current time where integer hour labels fade so the live clock label never collides */
+const NOW_LABEL_CLEARANCE_MIN = 16
+/** localStorage key persisting sidebar calendar group collapse state across reloads and views */
+const RAIL_GROUPS_KEY = "steve-cal-rail-groups"
 
-function Block({ p, from, color, nav, tz, narrow }: { p: Placed; from: number; color: string; nav: Nav; tz: string; narrow: boolean }) {
+function readRailGroups(): { managed: boolean; subscribed: boolean } {
+  try {
+    const raw = JSON.parse(localStorage.getItem(RAIL_GROUPS_KEY) ?? "{}") as Partial<{ managed: boolean; subscribed: boolean }>
+    return { managed: raw.managed !== false, subscribed: raw.subscribed !== false }
+  } catch {
+    return { managed: true, subscribed: true }
+  }
+}
+
+function writeRailGroups(next: { managed: boolean; subscribed: boolean }) {
+  try { localStorage.setItem(RAIL_GROUPS_KEY, JSON.stringify(next)) } catch { /* private mode */ }
+}
+
+function inviteStyle(color: string): CSSProperties {
+  return {
+    borderColor: `color-mix(in srgb, ${color} 48%, transparent)`,
+    backgroundImage: `repeating-linear-gradient(-45deg, transparent, transparent 5px, color-mix(in srgb, ${color} 6%, transparent) 5px, color-mix(in srgb, ${color} 6%, transparent) 10px)`,
+  }
+}
+
+function Block({ p, color, nav, tz, narrow }: { p: Placed; color: string; nav: Nav; tz: string; narrow: boolean }) {
   const t = useT(), title = useTitle()
   const e = p.e, h = ((p.bottom - p.top) / 60) * HOUR_PX
   const invite = awaitsReply(e), clash = !!e.conflicts_with?.length, no = declined(e), subscribed = e.calendar.scope === "subscribed"
+  const startClock = p.cutStart ? "…" : hmIn(e.start_ms, tz)
+  const endClock = p.cutEnd ? "…" : hmIn(e.end_ms, tz)
+  const timeRange = `${startClock}–${endClock}`
+  const loc = e.location?.trim() || null
   const style: CSSProperties = {
-    top: ((p.top - from * 60) / 60) * HOUR_PX + 1, height: Math.max(h - 2, 14),
-    left: `calc(${(p.col / p.cols) * 100}% + 2px)`, width: `calc(${100 / p.cols}% - 4px)`,
-    ...(invite ? { borderColor: color } : { ...tint(color, subscribed ? 12 : 16), borderLeftColor: color }),
+    top: (p.top / 60) * HOUR_PX + 1,
+    height: Math.max(h - 2, 16),
+    left: `calc(${(p.col / p.cols) * 100}% + 2px)`,
+    width: `calc(${(p.span / p.cols) * 100}% - 4px)`,
+    ...(no
+      ? { backgroundColor: "color-mix(in srgb, var(--muted) 55%, var(--card))", borderLeftColor: `color-mix(in srgb, ${color} 40%, transparent)` }
+      : invite
+        ? inviteStyle(color)
+        : { ...tint(color, subscribed ? 10 : 14), borderLeftColor: color }),
   }
+  const tip = `${title(e)} · ${hmIn(e.start_ms, tz)}–${hmIn(e.end_ms, tz)}${loc ? " · " + loc : ""} · ${e.calendar.name}${invite ? " · " + t("calendar:grid.invite") : ""}${clash ? " · " + t("calendar:grid.conflict") : ""}`
   return (
     <a href={nav.event(e.id)} style={style}
-      className={cn("absolute z-[1] flex min-w-0 overflow-hidden rounded-md px-1.5 text-left", h < 30 ? "flex-row items-center" : "flex-col py-0.5", "text-foreground outline-none transition-shadow duration-120 hover:shadow-[var(--lift-hover)] focus-visible:ring-2 focus-visible:ring-ring",
-        invite ? "border border-dashed bg-card/60" : subscribed ? "border-l-2" : "border-l-[3px]",
-        clash && "shadow-[inset_-2px_0_0_var(--destructive)]", no && "opacity-55",
-        nav.selected === e.id && "ring-2 ring-primary")}
-      title={`${title(e)} · ${hmIn(e.start_ms, tz)}–${hmIn(e.end_ms, tz)}${invite ? " · " + t("calendar:grid.invite") : ""}${clash ? " · " + t("calendar:grid.conflict") : ""}`}
+      className={cn(
+        "absolute z-[1] flex min-w-0 overflow-hidden rounded-md px-1.5 text-left text-foreground outline-none transition-shadow duration-120 hover:shadow-[var(--lift-hover)] focus-visible:ring-2 focus-visible:ring-ring",
+        h < BLOCK_COMPACT_PX ? "flex-row items-center gap-1" : "flex-col py-0.5",
+        no ? "border-l-2 opacity-50" : invite ? "border border-dashed bg-card/85" : subscribed ? "border-l-2" : "border-l-[3px]",
+        clash && "ring-1 ring-destructive/45",
+        nav.selected === e.id && "ring-2 ring-primary",
+      )}
+      title={tip}
       data-cal-event={e.id} data-cal-scope={e.calendar.scope ?? "mine"} data-cal-invite={invite || undefined} data-cal-conflict={clash || undefined} data-cal-declined={no || undefined}>
-      <span className={cn("truncate type-label font-medium", h < 30 && "leading-none", no && "line-through")}>{title(e)}</span>
-      {h >= 34 && !narrow && <span className="truncate type-label text-muted-foreground tabular-nums">{p.cutStart ? "…" : hmIn(e.start_ms, tz)}–{p.cutEnd ? "…" : hmIn(e.end_ms, tz)}{invite ? " · " + t("calendar:grid.invite") : ""}</span>}
+      {clash && h >= BLOCK_COMPACT_PX && <span className="pointer-events-none absolute top-1 right-1 size-1.5 rounded-full bg-destructive" aria-hidden />}
+      <span className={cn("truncate type-label font-medium", h < BLOCK_COMPACT_PX ? "min-w-0 flex-1 leading-none" : "leading-snug", clash && h >= BLOCK_COMPACT_PX && "pr-2.5", no && "line-through")}>{title(e)}</span>
+      {h < BLOCK_COMPACT_PX && !narrow && (
+        <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{startClock}</span>
+      )}
+      {h < BLOCK_COMPACT_PX && clash && <span className="size-1.5 shrink-0 rounded-full bg-destructive" aria-hidden />}
+      {h >= BLOCK_COMPACT_PX && h < BLOCK_ROOM_ROW_PX && !narrow && (
+        <span className="truncate text-[11px] leading-tight text-muted-foreground tabular-nums">
+          {timeRange}{loc ? ` · ${loc}` : invite ? ` · ${t("calendar:grid.invite")}` : ""}
+        </span>
+      )}
+      {h >= BLOCK_ROOM_ROW_PX && !narrow && (
+        <>
+          <span className="truncate text-[11px] leading-tight text-muted-foreground tabular-nums">
+            {timeRange}{invite ? ` · ${t("calendar:grid.invite")}` : ""}
+          </span>
+          {loc && (
+            <span className="mt-0.5 flex min-w-0 items-center gap-0.5 text-[11px] leading-tight text-muted-foreground/90" data-cal-event-loc>
+              <MapPinIcon className="size-2.5 shrink-0 opacity-70" aria-hidden />
+              <span className="truncate">{loc}</span>
+            </span>
+          )}
+        </>
+      )}
     </a>
   )
 }
@@ -137,19 +200,55 @@ function MarkChip({ x, compact = false, style }: { x: DayMark; compact?: boolean
     <SquareIcon className="size-3 shrink-0" aria-hidden /><span className="truncate">{x.todo.text}</span></a>
 }
 
-/** The timeline of `days` side by side: their heads, a spanning all-day banner for all-day / multi-day events plus
- *  todo deadlines and goals' target days, then the hours (08:00–20:00, widened to every timed event). */
-export function TimeGrid({ days, events, todos, tz, now, nav, colors }: { days: string[]; events: CalEvent[]; todos: Todo[]; tz: string; now: number; nav: Nav; colors: Colors }) {
+/** The timeline of `days` side by side: sticky header with GMT offset + spanning all-day banner,
+ *  then a scrollable 24-hour grid that auto-scrolls to working hours with a live current-time clock label. */
+export function TimeGrid({
+  days,
+  events,
+  todos,
+  tz,
+  now,
+  nav,
+  colors,
+  ready = true,
+}: {
+  days: string[]
+  events: CalEvent[]
+  todos: Todo[]
+  tz: string
+  now: number
+  nav: Nav
+  colors: Colors
+  ready?: boolean
+}) {
   const t = useT()
-  const placed = days.map((d) => layoutDay(events, d, tz)), [h0, h1] = hoursOf(placed)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const lastScrolledRef = useRef<string | null>(null)
   const today = dayIn(now, tz), z = zoned(now, tz), nowMin = z.hour * 60 + z.minute
-  const span = layoutSpan(events, days, tz)
-  const marks = days.map((d) => marksOn(todos, d, tz, now))
+  const showsToday = days.includes(today)
+  const daysKey = days.join(",")
+  const overdueTick = todos.reduce(
+    (n, x) => (x.state === "open" && x.kind === "todo" && (x.due != null || x.due_date != null) && isOverdue(x, now) ? n + 1 : n),
+    0,
+  )
+  const { placed, span, marks } = useMemo(
+    () => layoutTimeGrid(events, todos, days, tz, now),
+    // `today` + `overdueTick` capture every time-dependent transition (`isOverdue`) so clicks and quiet minute ticks hit cache.
+    [events, todos, daysKey, tz, today, overdueTick], // eslint-disable-line react-hooks/exhaustive-deps
+  )
   const hasAllDay = span.bars.length > 0 || marks.some((xs) => xs.length > 0)
-  const narrow = days.length >= 5
-  const cols: CSSProperties = { gridTemplateColumns: `3rem repeat(${days.length}, minmax(0, 1fr))` }
+  const narrow = days.length >= 3
+  const cols: CSSProperties = { gridTemplateColumns: `3.25rem repeat(${days.length}, minmax(0, 1fr))` }
   const dayCols: CSSProperties = { gridTemplateColumns: `repeat(${days.length}, minmax(0, 1fr))` }
   const [more, setMore] = useState(false)
+
+  const scrollKey = `${days[0] ?? ""}:${days.length}:${tz}`
+  useLayoutEffect(() => {
+    const el = scrollRef.current
+    if (!el || !ready || lastScrolledRef.current === scrollKey) return
+    el.scrollTop = (initialScrollMinutes(placed) / 60) * HOUR_PX
+    lastScrolledRef.current = scrollKey
+  }, [scrollKey, ready, placed])
 
   const visibleBars = more ? span.bars : span.bars.filter((b) => b.row < ALL_DAY_SHOWN)
   const colHiddenBars = days.map((_, i) =>
@@ -166,98 +265,125 @@ export function TimeGrid({ days, events, todos, tz, now, nav, colors }: { days: 
   const colHiddenTotal = days.map((_, i) => (more ? 0 : colHiddenBars[i] + colMarks[i].hidden))
   const canCollapse = span.rows > ALL_DAY_SHOWN || marks.some((xs, i) => xs.length > Math.max(0, ALL_DAY_SHOWN - colVisibleBarCount[i]))
   const hasMarksOrMore = colMarks.some((m) => m.shown.length > 0) || colHiddenTotal.some((n) => n > 0)
+  const gridHeight = FULL_DAY_HOURS * HOUR_PX
 
   return (
     <div className="min-w-0 overflow-hidden rounded-xl border bg-card" data-cal-grid={days.length}>
-      <div className="grid border-b" style={cols}>
-        <span />
-        {days.map((d) => (
-          <a key={d} href={nav.day(d)} className="flex min-w-0 items-center gap-1.5 border-l px-2 py-2 hover:bg-accent/50" aria-current={d === today ? "date" : undefined} data-cal-day-head={d}>
-            <span className={cn("type-footnote", d === today ? "font-medium text-foreground" : "text-muted-foreground")}>{weekdayLabel(d)}</span>
-            <span className={cn("inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 type-headline tabular-nums", d === today ? "bg-primary font-semibold text-primary-foreground" : "text-foreground")} data-cal-day-num={d}>{Number(d.slice(8))}</span>
-          </a>
-        ))}
-      </div>
-      {hasAllDay && (
-        <div className="grid border-b" style={{ gridTemplateColumns: "3rem minmax(0, 1fr)" }} data-cal-allday-row>
-          <div className="flex flex-col items-end justify-between px-1.5 py-1.5">
-            <span className="text-right type-label text-tertiary">{t("calendar:grid.allDay")}</span>
-            {more && canCollapse && (
-              <button
-                type="button"
-                className="mt-1 type-label text-muted-foreground hover:text-foreground"
-                onClick={() => setMore(false)}
-                data-cal-allday-less
-              >
-                {t("calendar:grid.less")}
-              </button>
-            )}
+      <div ref={scrollRef} className="max-h-[min(700px,calc(100vh-210px))] min-h-[320px] overflow-y-auto" data-cal-scroll>
+        <div className="sticky top-0 z-[4] bg-card">
+          <div className="grid border-b" style={cols}>
+            <span className="flex items-center justify-end pr-1.5 text-[11px] font-medium tabular-nums text-tertiary" title={tz} data-cal-tz-badge>
+              {tzOffsetForRange(days, today, tz, now)}
+            </span>
+            {days.map((d) => (
+              <a key={d} href={nav.day(d)} className="flex min-w-0 items-center gap-1.5 border-l px-2 py-2 hover:bg-accent/50" aria-current={d === today ? "date" : undefined} data-cal-day-head={d}>
+                <span className={cn("type-footnote", d === today ? "font-medium text-foreground" : "text-muted-foreground")}>{weekdayLabel(d)}</span>
+                <span className={cn("inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 type-headline tabular-nums", d === today ? "bg-primary font-semibold text-primary-foreground" : "text-foreground")} data-cal-day-num={d}>{Number(d.slice(8))}</span>
+              </a>
+            ))}
           </div>
-          <div className="relative min-w-0">
-            <div className="pointer-events-none absolute inset-0 grid" style={dayCols} aria-hidden>
-              {days.map((d) => (
-                <span key={d} className={cn("border-l", d === today && "bg-primary/[0.03]")} />
-              ))}
-            </div>
-            {visibleBars.length > 0 && (
-              <div className="relative z-[1] grid gap-y-1 py-1" style={dayCols} data-cal-allday-spans>
-                {visibleBars.map((bar) => (
-                  <SpanChip key={bar.e.id} bar={bar} colors={colors} nav={nav} tz={tz} />
-                ))}
+          {hasAllDay && (
+            <div className="grid border-b" style={{ gridTemplateColumns: "3.25rem minmax(0, 1fr)" }} data-cal-allday-row>
+              <div className="flex flex-col items-end justify-between px-1.5 py-1.5">
+                <span className="text-right type-label text-tertiary">{t("calendar:grid.allDay")}</span>
+                {more && canCollapse && (
+                  <button
+                    type="button"
+                    className="mt-1 type-label text-muted-foreground hover:text-foreground"
+                    onClick={() => setMore(false)}
+                    data-cal-allday-less
+                  >
+                    {t("calendar:grid.less")}
+                  </button>
+                )}
               </div>
-            )}
-            {hasMarksOrMore && (
-              <div className={cn("relative z-[1] grid", visibleBars.length > 0 ? "pb-1" : "py-1")} style={dayCols}>
-                {days.map((d, i) => (
-                  <div key={d} className="flex min-w-0 flex-col gap-0.5 px-1" data-cal-allday-cell={d}>
-                    {colMarks[i].shown.map((m) => (
-                      <MarkChip key={m.kind + m.todo.id} x={m} />
+              <div className="relative min-w-0">
+                <div className="pointer-events-none absolute inset-0 grid" style={dayCols} aria-hidden>
+                  {days.map((d) => (
+                    <span key={d} className={cn("border-l", d === today && "bg-primary/[0.03]")} />
+                  ))}
+                </div>
+                {visibleBars.length > 0 && (
+                  <div className="relative z-[1] grid gap-y-1 py-1" style={dayCols} data-cal-allday-spans>
+                    {visibleBars.map((bar) => (
+                      <SpanChip key={bar.e.id} bar={bar} colors={colors} nav={nav} tz={tz} />
                     ))}
-                    {colHiddenTotal[i] > 0 && (
-                      <button
-                        type="button"
-                        className="px-1 text-left type-label text-muted-foreground hover:text-foreground"
-                        onClick={() => setMore(true)}
-                        data-cal-allday-more
-                      >
-                        {t("calendar:grid.more", { count: colHiddenTotal[i] })}
-                      </button>
-                    )}
                   </div>
-                ))}
+                )}
+                {hasMarksOrMore && (
+                  <div className={cn("relative z-[1] grid", visibleBars.length > 0 ? "pb-1" : "py-1")} style={dayCols}>
+                    {days.map((d, i) => (
+                      <div key={d} className="flex min-w-0 flex-col gap-0.5 px-1" data-cal-allday-cell={d}>
+                        {colMarks[i].shown.map((m) => (
+                          <MarkChip key={m.kind + m.todo.id} x={m} />
+                        ))}
+                        {colHiddenTotal[i] > 0 && (
+                          <button
+                            type="button"
+                            className="px-1 text-left type-label text-muted-foreground hover:text-foreground"
+                            onClick={() => setMore(true)}
+                            data-cal-allday-more
+                          >
+                            {t("calendar:grid.more", { count: colHiddenTotal[i] })}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
+            </div>
+          )}
+        </div>
+        <div className="grid" style={cols}>
+          <div className="relative" style={{ height: gridHeight }}>
+            {Array.from({ length: FULL_DAY_HOURS }, (_, h) => {
+              const hide = showsToday && Math.abs(h * 60 - nowMin) < NOW_LABEL_CLEARANCE_MIN
+              return (
+                <span
+                  key={h}
+                  className={cn("absolute right-1.5 text-[11px] tabular-nums text-tertiary", h > 0 && "-translate-y-1/2", hide && "opacity-0")}
+                  style={{ top: h * HOUR_PX + (h ? 0 : 2) }}
+                >
+                  {String(h).padStart(2, "0")}:00
+                </span>
+              )
+            })}
+            {showsToday && (
+              <span
+                className="pointer-events-none absolute right-1 z-[3] -translate-y-1/2 rounded bg-card px-0.5 text-[11px] font-semibold tabular-nums text-destructive"
+                style={{ top: (nowMin / 60) * HOUR_PX }}
+                data-cal-now-label
+              >
+                {hmIn(now, tz)}
+              </span>
             )}
           </div>
+          {days.map((d, i) => (
+            <div key={d} className={cn("relative border-l", d === today && "bg-primary/[0.03]")} style={{ height: gridHeight }} data-cal-col={d}>
+              {Array.from({ length: FULL_DAY_HOURS - 1 }, (_, k) => <span key={k} className="pointer-events-none absolute inset-x-0 border-t border-border/70" style={{ top: (k + 1) * HOUR_PX }} aria-hidden />)}
+              {placed[i].map((p) => <Block key={p.e.id} p={p} color={colorFor(colors, p.e)} nav={nav} tz={tz} narrow={narrow && p.cols > 1 && p.span === 1} />)}
+              {d === today && (
+                <div className="pointer-events-none absolute inset-x-0 z-[2] border-t-[1.5px] border-destructive" style={{ top: (nowMin / 60) * HOUR_PX }} data-cal-now aria-label={t("calendar:grid.now")}>
+                  <span className="absolute -left-1 -top-[4.5px] size-2 rounded-full bg-destructive" />
+                </div>
+              )}
+            </div>
+          ))}
         </div>
-      )}
-      <div className="grid" style={cols}>
-        <div className="relative" style={{ height: (h1 - h0) * HOUR_PX }}>
-          {Array.from({ length: h1 - h0 }, (_, i) => <span key={i} className={cn("absolute right-1.5 type-label tabular-nums text-tertiary", i > 0 && "-translate-y-1/2")} style={{ top: i * HOUR_PX + (i ? 0 : 2) }}>{String(h0 + i).padStart(2, "0")}:00</span>)}
-        </div>
-        {days.map((d, i) => (
-          <div key={d} className={cn("relative border-l", d === today && "bg-primary/[0.03]")} style={{ height: (h1 - h0) * HOUR_PX }} data-cal-col={d}>
-            {Array.from({ length: h1 - h0 - 1 }, (_, k) => <span key={k} className="pointer-events-none absolute inset-x-0 border-t border-border/70" style={{ top: (k + 1) * HOUR_PX }} aria-hidden />)}
-            {placed[i].map((p) => <Block key={p.e.id} p={p} from={h0} color={colorFor(colors, p.e)} nav={nav} tz={tz} narrow={narrow && p.cols > 1} />)}
-            {d === today && nowMin >= h0 * 60 && nowMin <= h1 * 60 && (
-              <div className="pointer-events-none absolute inset-x-0 z-[2] border-t-2 border-destructive" style={{ top: ((nowMin - h0 * 60) / 60) * HOUR_PX }} data-cal-now aria-label={t("calendar:grid.now")}>
-                <span className="absolute -left-1 -top-[5px] size-2 rounded-full bg-destructive" />
-              </div>
-            )}
-          </div>
-        ))}
       </div>
     </div>
   )
 }
 
-/** the marks under the grid: what dashed, a red edge and faded mean */
+/** the marks under the grid: what dashed, a conflict dot and faded mean */
 export function Legend() {
   const t = useT()
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-1 type-footnote text-muted-foreground" data-cal-legend>
-      <span className="inline-flex items-center gap-1.5"><span className="h-3 w-4 rounded-[3px] border border-dashed border-muted-foreground" aria-hidden />{t("calendar:legend.invite")}</span>
-      <span className="inline-flex items-center gap-1.5"><span className="h-3 w-4 rounded-[3px] bg-muted shadow-[inset_-2px_0_0_var(--destructive)]" aria-hidden />{t("calendar:legend.conflict")}</span>
-      <span className="inline-flex items-center gap-1.5"><span className="h-3 w-4 rounded-[3px] bg-muted opacity-55" aria-hidden />{t("calendar:legend.declined")}</span>
+      <span className="inline-flex items-center gap-1.5"><span className="h-3 w-4 rounded-[3px] border border-dashed border-muted-foreground/60" aria-hidden />{t("calendar:legend.invite")}</span>
+      <span className="inline-flex items-center gap-1.5"><span className="relative h-3 w-4 rounded-[3px] bg-muted ring-1 ring-destructive/50" aria-hidden><span className="absolute top-0.5 right-0.5 size-1 rounded-full bg-destructive" /></span>{t("calendar:legend.conflict")}</span>
+      <span className="inline-flex items-center gap-1.5"><span className="h-3 w-4 rounded-[3px] bg-muted opacity-50" aria-hidden />{t("calendar:legend.declined")}</span>
       <span className="inline-flex items-center gap-1.5"><SquareIcon className="size-3" aria-hidden />{t("calendar:legend.due")}</span>
     </div>
   )
@@ -298,7 +424,6 @@ function MonthTimedRow({
       onClick={onSelect}
       className={cn(
         "mx-1 flex h-[21px] min-w-0 items-center gap-1 overflow-hidden rounded-[4px] px-1 text-left text-[12px] leading-none text-foreground outline-none hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-ring",
-        clash && "shadow-[inset_-2px_0_0_var(--destructive)]",
         no && "opacity-50",
         nav.selected === e.id && "bg-accent ring-1 ring-primary",
       )}
@@ -315,7 +440,8 @@ function MonthTimedRow({
         aria-hidden
       />
       <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{clock}</span>
-      <span className={cn("truncate", no && "line-through")}>{title(e)}</span>
+      <span className={cn("min-w-0 flex-1 truncate", no && "line-through")}>{title(e)}</span>
+      {clash && <span className="size-1.5 shrink-0 rounded-full bg-destructive" aria-hidden />}
     </a>
   )
 }
@@ -584,7 +710,7 @@ export function WeekStrip({ days, today, start, nav }: { days: string[]; today: 
 }
 
 /* ───────── the week view's rail ───────── */
-/** a month to jump around in: the days a view shows are marked, today circled; its own arrows change the month only */
+/** a month to jump around in: ISO week numbers, the days a view shows marked, today circled; its own arrows flip the month */
 export function MiniMonth({ day, today, shown, nav }: { day: string; today: string; shown: string[]; nav: Nav }) {
   const t = useT()
   const [anchor, setAnchor] = useState(day.slice(0, 8) + "01")
@@ -597,14 +723,18 @@ export function MiniMonth({ day, today, shown, nav }: { day: string; today: stri
         <button type="button" className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground" onClick={() => flip(-1)} aria-label={t("calendar:rail.prevMonth")} data-cal-month-prev><ChevronLeftIcon className="size-4" /></button>
         <button type="button" className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground" onClick={() => flip(1)} aria-label={t("calendar:rail.nextMonth")} data-cal-month-next><ChevronRightIcon className="size-4" /></button>
       </div>
-      <div className="grid grid-cols-7 text-center">
+      <div className="grid grid-cols-[1.125rem_repeat(7,minmax(0,1fr))] text-center">
+        <span />
         {weeks[0].map((d) => <span key={d} className="py-1 type-label text-tertiary">{weekdayNarrow(d)}</span>)}
-        {weeks.flat().map((d) => (
-          <a key={d} href={nav.day(d)} aria-label={dayLong(d)} aria-current={d === today ? "date" : undefined}
-            className={cn("mx-auto my-0.5 flex size-7 items-center justify-center rounded-md type-footnote tabular-nums hover:bg-accent",
-              d.slice(0, 7) !== month ? "text-tertiary/70" : "text-foreground/85", shownSet.has(d) && "bg-muted", d === today && "bg-primary font-semibold text-primary-foreground hover:bg-primary")}
-            data-cal-month-day={d}>{Number(d.slice(8))}</a>
-        ))}
+        {weeks.flatMap((w) => [
+          <span key={"w" + w[0]} className="my-0.5 flex items-center justify-center text-[10px] tabular-nums text-tertiary/65" title={t("calendar:grid.weekNum", { n: isoWeekNumber(w[0]) })}>{isoWeekNumber(w[0])}</span>,
+          ...w.map((d) => (
+            <a key={d} href={nav.day(d)} aria-label={dayLong(d)} aria-current={d === today ? "date" : undefined}
+              className={cn("mx-auto my-0.5 flex size-6 items-center justify-center rounded-md text-[12px] tabular-nums hover:bg-accent",
+                d.slice(0, 7) !== month ? "text-tertiary/70" : "text-foreground/85", shownSet.has(d) && "bg-muted", d === today && "bg-primary font-semibold text-primary-foreground hover:bg-primary")}
+              data-cal-month-day={d}>{Number(d.slice(8))}</a>
+          )),
+        ])}
       </div>
     </div>
   )
@@ -618,7 +748,8 @@ function fresh(c: CalSource["calendars"][number], t: ReturnType<typeof useT>, no
   return { text: ago(c.synced_at, { now }), bad: false }
 }
 /** The calendar rail grouped into Managed (mine), Subscribed (default shown, toggleable & colorable),
- *  each contact's free/busy calendars (used for finding common time), and any unassigned free/busy-only calendars. */
+ *  each contact's free/busy calendars (used for finding common time), and any unassigned free/busy-only calendars.
+ *  Group collapse states and per-calendar visibility persist across reloads and views via localStorage. */
 export function SourcesRail({
   sources,
   colors,
@@ -635,10 +766,17 @@ export function SourcesRail({
   now: number
 }) {
   const t = useT()
-  const [managedOpen, setManagedOpen] = useState(true)
-  const [subscribedOpen, setSubscribedOpen] = useState(true)
+  const [groups, setGroups] = useState(readRailGroups)
+  const setGroupOpen = (k: "managed" | "subscribed", open: boolean) => {
+    setGroups((prev) => {
+      const next = { ...prev, [k]: open }
+      writeRailGroups(next)
+      return next
+    })
+  }
   const all = sources.flatMap((s) => s.calendars.filter((c) => !c.gone).map((c) => ({ c, s })))
   const { managed, subscribed, others, unassigned } = groupCalendars(all)
+  const subscribedVisible = subscribed.filter((x) => x.c.enabled && !hidden.has(x.c.id)).length
 
   const line = ({ c, s }: (typeof all)[number], toggle: boolean) => {
     const f = fresh(c, t, now), color = colors.get(c.id) ?? "var(--series-other)"
@@ -675,9 +813,9 @@ export function SourcesRail({
 
   return (
     <div className="flex flex-col gap-4" data-cal-sources>
-      <Collapsible open={managedOpen} onOpenChange={setManagedOpen} data-cal-sources-managed>
-        <CollapsibleTrigger className="mb-1 flex w-full items-center gap-1 px-1 text-left type-label text-tertiary hover:text-foreground">
-          <ChevronDownIcon className={cn("size-3.5 shrink-0 transition-transform", !managedOpen && "-rotate-90")} aria-hidden />
+      <Collapsible open={groups.managed} onOpenChange={(o) => setGroupOpen("managed", o)} data-cal-sources-managed>
+        <CollapsibleTrigger className="mb-1 flex w-full items-center gap-1 px-1 text-left type-label text-tertiary hover:text-foreground" data-cal-group-trigger="managed">
+          <ChevronDownIcon className={cn("size-3.5 shrink-0 transition-transform", !groups.managed && "-rotate-90")} aria-hidden />
           <span className="flex-1">{t("calendar:rail.managed")}</span>
         </CollapsibleTrigger>
         <CollapsibleContent>
@@ -686,14 +824,16 @@ export function SourcesRail({
       </Collapsible>
 
       {subscribed.length > 0 && (
-        <Collapsible open={subscribedOpen} onOpenChange={setSubscribedOpen} data-cal-sources-subscribed>
-          <CollapsibleTrigger className="mb-1 flex w-full items-center gap-1 px-1 text-left type-label text-tertiary hover:text-foreground">
-            <ChevronDownIcon className={cn("size-3.5 shrink-0 transition-transform", !subscribedOpen && "-rotate-90")} aria-hidden />
+        <Collapsible open={groups.subscribed} onOpenChange={(o) => setGroupOpen("subscribed", o)} data-cal-sources-subscribed>
+          <CollapsibleTrigger className="mb-1 flex w-full items-center gap-1 px-1 text-left type-label text-tertiary hover:text-foreground" data-cal-group-trigger="subscribed">
+            <ChevronDownIcon className={cn("size-3.5 shrink-0 transition-transform", !groups.subscribed && "-rotate-90")} aria-hidden />
             <span className="flex-1">{t("calendar:rail.subscribed")}</span>
-            <span className="tabular-nums text-tertiary/80">{subscribed.length}</span>
+            <span className="tabular-nums text-tertiary/80" data-cal-subscribed-count>
+              {subscribedVisible < subscribed.length ? `${subscribedVisible}/${subscribed.length}` : subscribed.length}
+            </span>
           </CollapsibleTrigger>
           <CollapsibleContent>
-            <ul className="max-h-[420px] overflow-y-auto pr-0.5">{subscribed.map((x) => line(x, true))}</ul>
+            <ul className="max-h-[min(420px,calc(100vh-380px))] overflow-y-auto pr-0.5">{subscribed.map((x) => line(x, true))}</ul>
           </CollapsibleContent>
         </Collapsible>
       )}

@@ -149,7 +149,7 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
         <EventBody key={event} id={event} tz={zone} now={now} colors={colors} />
       </aside>
     )
-    const grid = (ds: string[]) => <div className="flex min-w-0 flex-col gap-3"><TimeGrid days={ds} events={events} todos={todos} tz={zone} now={now} nav={view === "day" ? nav : gridNav} colors={colors} /><Legend /></div>
+    const grid = (ds: string[]) => <div className="flex min-w-0 flex-col gap-3"><TimeGrid days={ds} events={events} todos={todos} tz={zone} now={now} nav={view === "day" ? nav : gridNav} colors={colors} ready={ag.ready} /><Legend /></div>
     const agenda = <AgendaList days={days} events={events} todos={todos} tz={zone} now={now} nav={nav} colors={colors} />
     const strip = <WeekStrip days={daysOf("week", d)} today={today} start={d} nav={nav} />
     if (mobile) body = (

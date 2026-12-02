@@ -63,6 +63,21 @@ export const hmIn = (ms: number, tz: string) => { const z = zoned(ms, tz); retur
 export const sameClock = (ms: number, a: string, b: string) => { const x = zoned(ms, a), y = zoned(ms, b); return x.day === y.day && x.hour === y.hour && x.minute === y.minute }
 /** the browser's own zone */
 export const browserTz = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" } catch { return "UTC" } }
+/** short GMT offset label for `tz` at `ms` (e.g., "GMT+8", "GMT-5"), derived purely from Hub-resolved `range.tz` */
+export function tzOffsetLabel(tz: string, ms: number): string {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "shortOffset" }).formatToParts(new Date(ms))
+    return parts.find((p) => p.type === "timeZoneName")?.value ?? "GMT"
+  } catch {
+    return "GMT"
+  }
+}
+/** GMT offset label for a viewed range (`days`): uses `now` when today is visible, else UTC noon of `days[0]`
+ *  so browsing across DST boundaries displays the viewed range's actual offset instead of today's. */
+export function tzOffsetForRange(days: string[], today: string, tz: string, now: number): string {
+  const refMs = days.includes(today) ? now : (days[0] ? dateForName(days[0]).getTime() : now)
+  return tzOffsetLabel(tz, refMs)
+}
 
 const utc = (day: string) => { const [y, m, d] = day.split("-").map(Number); return Date.UTC(y, m - 1, d) }
 const ymd = (ms: number) => { const d = new Date(ms); return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}` }
@@ -150,9 +165,12 @@ export const isMeeting = (e: CalEvent) =>
   isPersonalCalendar(e) && !e.all_day && e.status !== "cancelled" && !declined(e)
 
 /* ───────── a day's timeline ───────── */
-/** the hours a day's timeline always shows; an earlier or later event widens it to its whole hour */
-export const DAY_FROM_HOUR = 8
-export const DAY_TO_HOUR = 20
+/** full 24-hour grid span rendered inside the scrollable timeline viewport */
+export const FULL_DAY_HOURS = 24
+/** default working-hours start to scroll the 24-hour timeline to */
+export const DEFAULT_SCROLL_HOUR = 8
+/** top breathing room above the first visible hour when auto-scrolling (minutes) */
+export const SCROLL_LEAD_MIN = 30
 /** the shortest block drawn, in minutes, so a 5-minute event still has room for its title */
 export const MIN_BLOCK_MIN = 22
 /** timed events spanning at least one full day render in the top banner instead of crowding the time grid */
@@ -407,7 +425,7 @@ export function layoutMonth(
   return weeks.map((w) => buildMonthWeek(w, indexed, marksByDay, maxRows))
 }
 
-export type Placed = { e: CalEvent; top: number; bottom: number; col: number; cols: number; cutStart: boolean; cutEnd: boolean }
+export type Placed = { e: CalEvent; top: number; bottom: number; col: number; cols: number; span: number; cutStart: boolean; cutEnd: boolean }
 /** where a timed event sits on `day`, in minutes after local midnight (end exclusive), clipped to the day */
 export function minutesOn(e: CalEvent, day: string, tz: string): [number, number, boolean, boolean] {
   const s = zoned(e.start_ms, tz), last = zoned(Math.max(e.start_ms, e.end_ms - 1), tz)
@@ -416,29 +434,66 @@ export function minutesOn(e: CalEvent, day: string, tz: string): [number, number
   const b = cutEnd ? 24 * 60 : e.end_ms <= e.start_ms ? a : last.hour * 60 + last.minute + 1
   return [a, Math.max(b, a), cutStart, cutEnd]
 }
-/** the timed events of `day` side by side: events that overlap share the width in columns, each takes the first free
- *  column, and a group of overlapping events keeps one column count */
-export function layoutDay(events: CalEvent[], day: string, tz: string): Placed[] {
-  const xs = events.filter((e) => !isBannerEvent(e) && e.status !== "cancelled" && onDay(e, day, tz)).map((e) => {
+function layoutDayTimed(dayEvents: CalEvent[], day: string, tz: string): Placed[] {
+  const xs = dayEvents.map((e) => {
     const [top, bottom, cutStart, cutEnd] = minutesOn(e, day, tz)
-    return { e, top, bottom: Math.max(bottom, top + MIN_BLOCK_MIN), col: 0, cols: 1, cutStart, cutEnd }
+    return { e, top, bottom: Math.max(bottom, top + MIN_BLOCK_MIN), col: 0, cols: 1, span: 1, cutStart, cutEnd }
   }).sort((x, y) => x.top - y.top || y.bottom - x.bottom || x.e.id.localeCompare(y.e.id))
-  let group: Placed[] = [], ends: number[] = [], groupEnd = -1
-  const close = () => { for (const p of group) p.cols = ends.length; group = []; ends = [] }
+  let group: Placed[] = [], ends: number[] = [], byCol: Placed[][] = [], groupEnd = -1
+  const close = () => {
+    const cols = ends.length
+    for (const p of group) {
+      p.cols = cols
+      let span = 1
+      while (p.col + span < cols) {
+        const colItems = byCol[p.col + span]
+        const blocked = colItems.some((o) => o.top < p.bottom && o.bottom > p.top)
+        if (blocked) break
+        span++
+      }
+      p.span = span
+    }
+    group = []; ends = []; byCol = []
+  }
   for (const p of xs) {
     if (p.top >= groupEnd) { close(); groupEnd = -1 }
     let col = ends.findIndex((end) => end <= p.top)
-    if (col < 0) { col = ends.length; ends.push(p.bottom) } else ends[col] = p.bottom
+    if (col < 0) { col = ends.length; ends.push(p.bottom); byCol.push([p]) }
+    else { ends[col] = p.bottom; byCol[col].push(p) }
     p.col = col; group.push(p); groupEnd = Math.max(groupEnd, p.bottom)
   }
   close()
   return xs
 }
-/** the hours the timelines of `days` show: [DAY_FROM_HOUR, DAY_TO_HOUR], widened to every event's whole hours */
-export function hoursOf(placed: Placed[][]): [number, number] {
-  let a = DAY_FROM_HOUR, b = DAY_TO_HOUR
-  for (const p of placed.flat()) { a = Math.min(a, Math.floor(p.top / 60)); b = Math.max(b, Math.ceil(Math.min(p.bottom, 24 * 60) / 60)) }
-  return [a, b]
+/** the timed events of `day` side by side: overlapping events share columns, each takes the first free column,
+ *  a cluster keeps one column count, and blocks expand rightward into any adjacent columns free during their interval */
+export function layoutDay(events: CalEvent[], day: string, tz: string): Placed[] {
+  return layoutDayTimed(events.filter((e) => !isBannerEvent(e) && e.status !== "cancelled" && onDay(e, day, tz)), day, tz)
+}
+/** Single-pass layout for a multi-day `TimeGrid` (1, 3, or 7 days): buckets events and todos once across the range. */
+export function layoutTimeGrid(
+  events: CalEvent[],
+  todos: Todo[],
+  days: string[],
+  tz: string,
+  now: number,
+): { placed: Placed[][]; span: SpanLayout; marks: DayMark[][] } {
+  const firstDay = days[0] ?? "", lastDay = days[days.length - 1] ?? ""
+  const indexed = indexEventsByDay(events, firstDay, lastDay, tz)
+  const marksByDay = indexMarksByDay(todos, firstDay, lastDay, tz, now)
+  const placed = days.map((d) => layoutDayTimed(indexed.timedByDay.get(d) ?? [], d, tz))
+  const span = layoutSpanIndexed(indexed.banners, days)
+  const marks = days.map((d) => marksByDay.get(d) ?? [])
+  return { placed, span, marks }
+}
+/** Initial scroll offset (in minutes from midnight) for the 24-hour timeline: 07:30 by default,
+ *  or 30 minutes before the earliest event's whole hour when an event starts before 08:00. */
+export function initialScrollMinutes(placed: Placed[][]): number {
+  let earliest = DEFAULT_SCROLL_HOUR * 60
+  for (const p of placed.flat()) {
+    if (p.top < earliest) earliest = Math.floor(p.top / 60) * 60
+  }
+  return Math.max(0, earliest - SCROLL_LEAD_MIN)
 }
 
 /* ───────── deadlines on the calendar ───────── */
