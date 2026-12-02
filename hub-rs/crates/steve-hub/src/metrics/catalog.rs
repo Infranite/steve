@@ -1207,6 +1207,11 @@ pub(super) fn describe() {
         Count,
         "Research and channel turn steps persisted to message metadata. Labels: space_kind (main, guest), kind (thought, plan, tool, subtask, disclosure)."
     );
+    describe_counter!(
+        "steve_thread_stop_requests_total",
+        Count,
+        "User stop requests for main and guest channel conversations. Labels: space_kind (main, guest), outcome (cancelling_active, stopped_queued, cleared_reaction, idle)."
+    );
     describe_histogram!(
         "steve_model_call_seconds",
         Seconds,

@@ -55,6 +55,8 @@ const e = encodeURIComponent
 
 export type ConvPage = { conversations: ConvRow[]; total?: number; has_more?: boolean; next_offset?: number | null }
 export type ConvState = "open" | "closed" | "all" | "replied"
+export type StopConversationOutcome = "cancelling_active" | "stopped_queued" | "cleared_reaction" | "idle"
+export type StopConversationRes = { ok: boolean; stopped: boolean; outcome: StopConversationOutcome }
 export const conversationsApi = {
   page: (q: string, state: ConvState, offset = 0, connection = "") => modReq<ConvPage>("GET", `/conversations?q=${e(q)}&state=${state}&offset=${offset}&limit=50${connection ? `&connection=${e(connection)}` : ""}`),
   /** the channel switcher */
@@ -62,6 +64,7 @@ export const conversationsApi = {
   /** a page of the record, oldest first */
   record: (space: string, before?: RecordPage["next"], limit = 100) => modReq<RecordPage>("GET", `/conversations/${e(space)}/record?limit=${limit}${before ? `&before=${before.before}&before_id=${e(before.before_id)}` : ""}`),
   read: (space: string, at: number) => modReq("POST", `/conversations/${e(space)}/read`, { at }),
+  stop: (space: string, body?: { turn?: string; message_id?: string }) => modReq<StopConversationRes>("POST", `/conversations/${e(space)}/stop`, body ?? {}),
   preference: (space: string, closed: boolean) => modReq("PATCH", `/conversations/${e(space)}/preferences`, { closed }),
   messages: (space: string) => modReq<{ conversation: ConvBadge; messages: ConvMessage[] }>("GET", `/conversations/${e(space)}/messages`),
   /** promotes a disclosure-skipped reply into an owner-reviewed approval draft */

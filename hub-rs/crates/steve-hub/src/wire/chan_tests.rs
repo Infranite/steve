@@ -171,6 +171,8 @@ struct ChannelFixture {
     store: steve_store::Store,
     bus: tokio::sync::broadcast::Sender<steve_store::BusEvent>,
     core: Core,
+    modules: Modules,
+    outbox: Arc<Outbox>,
     channels: Channels,
     fake: Arc<FakeChannel>,
     me: String,
@@ -242,6 +244,8 @@ fn channel_fixture(gateway: Arc<dyn steve_core::ModelGateway>) -> ChannelFixture
         store,
         bus,
         core,
+        modules,
+        outbox,
         channels,
         fake,
         me,
@@ -1009,4 +1013,416 @@ async fn channel_research_and_inline_answers_persist_steps_and_disclosure_withou
         "{partial_steps}"
     );
     assert!(h4.core.thread_live(WS).is_none());
+}
+
+struct BlockingResearcher {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl steve_core::thread::Researcher for BlockingResearcher {
+    async fn research(
+        &self,
+        req: steve_core::thread::ResearchRequest,
+        _: &dyn steve_core::thread::ResearchSink,
+    ) -> steve_core::thread::ResearchOutcome {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        while !req.stop.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        steve_core::thread::ResearchOutcome {
+            text: RESEARCH_TEXT.into(),
+            end: steve_core::thread::RunEnd::Stopped,
+            model: Some("scripted-research".into()),
+            ..Default::default()
+        }
+    }
+}
+
+async fn post_stop(
+    h: &ChannelFixture,
+    who: steve_modules::Caller,
+    conv: &str,
+    body: Option<&str>,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let app = super::chan::routes(h.channels.clone(), h.outbox.clone(), h.core.clone())
+        .with_state(h.modules.clone());
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(format!("/conversations/{conv}/stop"));
+    let req_body = match body {
+        Some(raw) => {
+            builder = builder.header("content-type", "application/json");
+            Body::from(raw.to_string())
+        }
+        None => Body::empty(),
+    };
+    let mut req = builder.body(req_body).unwrap();
+    req.extensions_mut().insert(who);
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    (status, json)
+}
+
+fn record_of(h: &ChannelFixture, conv: &str, message_id: &str) -> serde_json::Value {
+    let page = steve_channels::conv_record::record(
+        &h.store,
+        WS,
+        &steve_store::base::Viewer::bare(WS, ME),
+        conv,
+        &steve_channels::conv_record::RecordQuery::default(),
+    )
+    .unwrap();
+    page["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == message_id)
+        .cloned()
+        .unwrap_or_else(|| panic!("record {message_id} not found in {page}"))
+}
+
+async fn blocking_research_fixture() -> (ChannelFixture, Arc<std::sync::atomic::AtomicUsize>) {
+    let models = Arc::new(Models {
+        research: true,
+        reply: Some(RESEARCH_REPLY),
+        ..Default::default()
+    });
+    let h = channel_fixture(Arc::new(SingleModelGateway {
+        one: One(models),
+        fast: vec!["scripted".into()],
+        smart: vec!["scripted".into()],
+        models: None,
+    }));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    assert!(h.core.set_researcher(Arc::new(BlockingResearcher {
+        calls: calls.clone(),
+    })));
+    h.fake.space(
+        "C_STOP",
+        "取消回复测试群",
+        SpaceKind::Group,
+        false,
+        &[("ulilei", "李雷")],
+    );
+    h.store
+        .write(|tx| {
+            steve_channels::spaces::ensure_channel_settings(
+                tx,
+                WS,
+                &h.me,
+                steve_channels::spaces::Mode::Own,
+                1,
+            )?;
+            fixtures::set_channel_trigger(
+                tx,
+                &h.me,
+                &json!({
+                    "on": true, "words": ["/ai"], "where": ["*"], "who": ["me"], "reply": "thread", "mark": true
+                }),
+            )?;
+            Ok::<_, steve_channels::ChannelError>(())
+        })
+        .unwrap();
+    (h, calls)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_stop_cancels_active_research_and_clears_processing_reaction() {
+    let (h, calls) = blocking_research_fixture().await;
+    let inbound = h
+        .channels
+        .on_message(
+            WS,
+            &h.me,
+            FakeChannel::message(
+                "C_STOP",
+                "stop-1",
+                "upx",
+                "/ai 总结下这个群里最近 2 天的发言",
+            ),
+        )
+        .await
+        .unwrap();
+    let conv = steve_channels::conversations::conv_space(&inbound.space_id);
+    eventually_sync("research started", || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+
+    // While running, the record shows `working` and the provider holds the ack reaction.
+    eventually_sync("ack reaction placed", || {
+        !h.fake.reactions.lock().unwrap().is_empty()
+    })
+    .await;
+    let before = record_of(&h, &conv, &inbound.message_id);
+    assert_eq!(before["handling"]["state"], "working");
+    let turn_id = before["turn"].as_str().unwrap().to_string();
+
+    let (status, body) = post_stop(
+        &h,
+        caller(WS, ME),
+        &conv,
+        Some(&json!({"turn": turn_id, "message_id": inbound.message_id}).to_string()),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["stopped"], true);
+    assert_eq!(body["outcome"], "cancelling_active");
+
+    // Wait for the stopped reply to commit and the processing reaction to be cleared.
+    eventually_sync("stopped reply settled and reaction cleared", || {
+        let settled = h
+            .store
+            .messages()
+            .list(WS, &conv, 50)
+            .unwrap()
+            .iter()
+            .any(|m| {
+                m.author == "steve"
+                    && m.meta["origin"] == turn_id
+                    && m.meta["stopped"] == true
+                    && m.meta["chan_out"]["status"] == "skipped"
+            });
+        let reaction_cleared = h
+            .store
+            .read(|r| steve_store::channel_message_repo::reactions::get(r, &inbound.message_id))
+            .unwrap()
+            .is_some_and(|r| r.state == "cleared");
+        settled && reaction_cleared
+    })
+    .await;
+
+    assert!(
+        h.fake.sent.lock().unwrap().is_empty(),
+        "stopped turn never sends"
+    );
+    assert!(
+        h.fake.reactions.lock().unwrap().is_empty(),
+        "provider ack reaction is removed"
+    );
+    let after = record_of(&h, &conv, &inbound.message_id);
+    assert_eq!(after["handling"]["state"], "skipped");
+    assert_eq!(after["handling"]["label"], "已停止回答");
+
+    // Repeating stop once settled is idempotent and reports idle.
+    let (status2, body2) = post_stop(
+        &h,
+        caller(WS, ME),
+        &conv,
+        Some(&json!({"turn": turn_id, "message_id": inbound.message_id}).to_string()),
+    )
+    .await;
+    assert_eq!(status2, axum::http::StatusCode::OK);
+    assert_eq!(body2["stopped"], false);
+    assert_eq!(body2["outcome"], "idle");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_stop_cancels_queued_turn_without_disturbing_active_turn() {
+    let (h, calls) = blocking_research_fixture().await;
+    let m1 = h
+        .channels
+        .on_message(
+            WS,
+            &h.me,
+            FakeChannel::message("C_STOP", "q-1", "upx", "/ai 先查第一条"),
+        )
+        .await
+        .unwrap();
+    let conv = steve_channels::conversations::conv_space(&m1.space_id);
+    eventually_sync("first turn active in researcher", || {
+        calls.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+
+    // Second message queues behind the first active research turn in the same space.
+    let m2 = h
+        .channels
+        .on_message(
+            WS,
+            &h.me,
+            FakeChannel::message("C_STOP", "q-2", "upx", "/ai 再查第二条"),
+        )
+        .await
+        .unwrap();
+    eventually_sync("second turn queued with ack", || {
+        h.fake.reactions.lock().unwrap().len() == 2
+            && record_of(&h, &conv, &m2.message_id)["turn"].is_string()
+    })
+    .await;
+    let turn2 = record_of(&h, &conv, &m2.message_id)["turn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Stop only the queued second turn.
+    let (status, body) = post_stop(
+        &h,
+        caller(WS, ME),
+        &conv,
+        Some(&json!({"turn": turn2, "message_id": m2.message_id}).to_string()),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(body["stopped"], true);
+    assert_eq!(body["outcome"], "stopped_queued");
+
+    eventually_sync("queued turn settled and its reaction cleared", || {
+        let settled = h
+            .store
+            .messages()
+            .list(WS, &conv, 50)
+            .unwrap()
+            .iter()
+            .any(|m| {
+                m.author == "steve"
+                    && m.meta["origin"] == turn2
+                    && m.meta["stopped"] == true
+                    && m.meta["chan_out"]["code"] == "owner_stopped"
+            });
+        let cleared = h
+            .store
+            .read(|r| steve_store::channel_message_repo::reactions::get(r, &m2.message_id))
+            .unwrap()
+            .is_some_and(|r| r.state == "cleared");
+        settled && cleared
+    })
+    .await;
+    assert_eq!(
+        record_of(&h, &conv, &m2.message_id)["handling"]["state"],
+        "skipped"
+    );
+    // The active first turn is still running and keeps its own ack reaction.
+    assert_eq!(
+        record_of(&h, &conv, &m1.message_id)["handling"]["state"],
+        "working"
+    );
+    assert_eq!(h.fake.reactions.lock().unwrap().len(), 1);
+
+    // Space-wide stop (empty body) stops the active first turn; the cancelled second turn never executes.
+    let (status1, body1) = post_stop(&h, caller(WS, ME), &conv, None).await;
+    assert_eq!(status1, axum::http::StatusCode::OK);
+    assert_eq!(body1["stopped"], true);
+    assert_eq!(body1["outcome"], "cancelling_active");
+    eventually_sync("first turn stopped and all reactions cleared", || {
+        h.fake.reactions.lock().unwrap().is_empty()
+            && record_of(&h, &conv, &m1.message_id)["handling"]["state"] == "skipped"
+    })
+    .await;
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "stopped queued turn never started research"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channel_stop_clears_orphaned_ack_reaction_and_enforces_access_and_scope() {
+    let (h, _calls) = blocking_research_fixture().await;
+    h.fake.space(
+        "C_OTHER",
+        "另一个群",
+        SpaceKind::Group,
+        false,
+        &[("ulilei", "李雷")],
+    );
+    // Two ordinary messages (no trigger word -> no thread turn created).
+    // `m1` is from the owner (`upx`) so `react_ack` places a real `ack` reaction on `FakeChannel`.
+    let m1 = h
+        .channels
+        .on_message(
+            WS,
+            &h.me,
+            FakeChannel::message("C_STOP", "orph-1", "upx", "普通消息一"),
+        )
+        .await
+        .unwrap();
+    let m2 = h
+        .channels
+        .on_message(
+            WS,
+            &h.me,
+            FakeChannel::message("C_OTHER", "orph-2", "upx", "普通消息二"),
+        )
+        .await
+        .unwrap();
+    let conv1 = steve_channels::conversations::conv_space(&m1.space_id);
+
+    // Simulate an orphaned `ack` reaction left behind without an active thread task.
+    h.channels.react_ack(&m1.message_id).await;
+    eventually_sync("orphaned ack recorded", || {
+        h.store
+            .read(|r| steve_store::channel_message_repo::reactions::get(r, &m1.message_id))
+            .unwrap()
+            .is_some_and(|r| r.state == "ack")
+    })
+    .await;
+    assert_eq!(
+        record_of(&h, &conv1, &m1.message_id)["handling"]["state"],
+        "working"
+    );
+
+    // 1. Service caller is forbidden.
+    let (st_svc, _) = post_stop(&h, caller(WS, "svc:worker"), &conv1, None).await;
+    assert_eq!(st_svc, axum::http::StatusCode::FORBIDDEN);
+
+    // 2. Non-member caller gets 404.
+    let (st_outsider, _) = post_stop(&h, caller(WS, "u_outsider"), &conv1, None).await;
+    assert_eq!(st_outsider, axum::http::StatusCode::NOT_FOUND);
+
+    // 3. Cross-space message_id gets 404.
+    let (st_cross, _) = post_stop(
+        &h,
+        caller(WS, ME),
+        &conv1,
+        Some(&json!({"message_id": m2.message_id}).to_string()),
+    )
+    .await;
+    assert_eq!(st_cross, axum::http::StatusCode::NOT_FOUND);
+
+    // 4. Malformed JSON or unknown field gets 400.
+    let (st_bad, _) = post_stop(&h, caller(WS, ME), &conv1, Some("{not json")).await;
+    assert_eq!(st_bad, axum::http::StatusCode::BAD_REQUEST);
+    let (st_extra, _) = post_stop(&h, caller(WS, ME), &conv1, Some(r#"{"unknown":1}"#)).await;
+    assert_eq!(st_extra, axum::http::StatusCode::BAD_REQUEST);
+
+    // 5. Authorized owner clears the orphaned ack reaction.
+    let (st_ok, body) = post_stop(
+        &h,
+        caller(WS, ME),
+        &conv1,
+        Some(&json!({"message_id": m1.message_id}).to_string()),
+    )
+    .await;
+    assert_eq!(st_ok, axum::http::StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["stopped"], true);
+    assert_eq!(body["outcome"], "cleared_reaction");
+    assert!(h.fake.reactions.lock().unwrap().is_empty());
+    assert_eq!(
+        record_of(&h, &conv1, &m1.message_id)["handling"]["state"],
+        "skipped"
+    );
+
+    // 6. Second call is idempotent -> idle.
+    let (st_idle, body_idle) = post_stop(
+        &h,
+        caller(WS, ME),
+        &conv1,
+        Some(&json!({"message_id": m1.message_id}).to_string()),
+    )
+    .await;
+    assert_eq!(st_idle, axum::http::StatusCode::OK);
+    assert_eq!(body_idle["stopped"], false);
+    assert_eq!(body_idle["outcome"], "idle");
 }

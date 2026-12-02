@@ -2459,4 +2459,41 @@ mod tests {
             assert!(text.contains(line), "missing `{line}` in:\n{text}");
         }
     }
+
+    #[test]
+    fn thread_stop_request_metrics_are_described_and_recorded() {
+        let recorder = recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            catalog::describe();
+            for (space_kind, outcome) in [
+                ("main", "cancelling_active"),
+                ("main", "idle"),
+                ("guest", "cancelling_active"),
+                ("guest", "stopped_queued"),
+                ("guest", "cleared_reaction"),
+                ("guest", "idle"),
+            ] {
+                metrics::counter!(
+                    "steve_thread_stop_requests_total",
+                    "space_kind" => space_kind,
+                    "outcome" => outcome,
+                )
+                .increment(1);
+            }
+        });
+        let text = handle.render();
+        for line in [
+            "# HELP steve_thread_stop_requests_total ",
+            "# TYPE steve_thread_stop_requests_total counter",
+            "steve_thread_stop_requests_total{space_kind=\"guest\",outcome=\"cancelling_active\"} 1",
+            "steve_thread_stop_requests_total{space_kind=\"main\",outcome=\"cancelling_active\"} 1",
+            "steve_thread_stop_requests_total{space_kind=\"guest\",outcome=\"cleared_reaction\"} 1",
+            "steve_thread_stop_requests_total{space_kind=\"guest\",outcome=\"idle\"} 1",
+            "steve_thread_stop_requests_total{space_kind=\"main\",outcome=\"idle\"} 1",
+            "steve_thread_stop_requests_total{space_kind=\"guest\",outcome=\"stopped_queued\"} 1",
+        ] {
+            assert!(text.contains(line), "missing `{line}` in:\n{text}");
+        }
+    }
 }

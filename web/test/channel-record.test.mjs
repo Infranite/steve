@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { isAttachmentPlaceholder, isRenderedMedia } from "../src/channels/attachment-placeholder.ts"
-import { answersOf, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, outStatusText, shownUpTo, skipConnectionHref, skipReasonLabel } from "../src/thread/channel-record.ts"
+import { answersOf, canStopHandling, handlingDetail, handlingTone, handlingWorthSaying, hasSkipBasis, hasSkipDetails, IM_RUN_GAP_MS, imMine, imTimeline, isInterceptionSkip, outStatusText, shownUpTo, skipConnectionHref, skipReasonLabel } from "../src/thread/channel-record.ts"
 
 const rec = (id, created, direction = "in", turn = null, handling) => ({ id, created, direction, turn, handling })
 const msg = (id, created) => ({ id, created })
@@ -193,4 +193,16 @@ test("typed skip details render localized interception headlines without leaking
   assert.equal(skipConnectionHref("con/a b"), "#/channels/acc/con%2Fa%20b")
   assert.equal(skipConnectionHref(null), "#/channels")
   assert.equal(skipConnectionHref(""), "#/channels")
+})
+
+test("canStopHandling allows stopping active channel work but excludes outbox-pending and main-thread turns", () => {
+  assert.equal(canStopHandling({ state: "working" }), true)
+  assert.equal(canStopHandling({ state: "working", out_status: null, main_turn: null }), true)
+  assert.equal(canStopHandling({ state: "working", out_status: "pending" }), false)
+  assert.equal(canStopHandling({ state: "working", main_turn: "m_main_1" }), false)
+  for (const state of ["answered", "drafted", "blocked", "unknown", "recalled", "local", "waiting", "item", "failed", "skipped", "decided", "recorded", "none"]) {
+    assert.equal(canStopHandling({ state }), false, state)
+  }
+  assert.equal(canStopHandling(null), false)
+  assert.equal(canStopHandling(undefined), false)
 })

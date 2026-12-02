@@ -1208,6 +1208,49 @@ pub fn request_stop_space(
     Ok((changed > 0).then_some(task_id))
 }
 
+/// Finds the active (`claimed`) or waiting (`queued`) task for a specific origin message in
+/// `(ws, space)`.
+pub fn active_or_queued_task_for_origin(
+    r: &mut impl Read,
+    ws: &str,
+    space: &str,
+    origin_message_id: &str,
+) -> Result<Option<String>> {
+    r.one(
+        Query::select()
+            .column("id")
+            .from("thread_reply_tasks")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("space").eq(space))
+            .and_where(Expr::col("origin_message_id").eq(origin_message_id))
+            .and_where(Expr::col("status").is_in(["claimed", "queued"]))
+            .order_by("created", Order::Desc)
+            .order_by("id", Order::Desc)
+            .limit(1),
+        |r| r.get(0),
+    )
+}
+
+/// Finds the oldest waiting (`queued`) task in `(ws, space)`.
+pub fn first_queued_task_in_space(
+    r: &mut impl Read,
+    ws: &str,
+    space: &str,
+) -> Result<Option<String>> {
+    r.one(
+        Query::select()
+            .column("id")
+            .from("thread_reply_tasks")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("space").eq(space))
+            .and_where(Expr::col("status").eq("queued"))
+            .order_by("created", Order::Asc)
+            .order_by("id", Order::Asc)
+            .limit(1),
+        |r| r.get(0),
+    )
+}
+
 pub fn request_stop_task(
     w: &mut W<'_>,
     ws: &str,

@@ -934,7 +934,24 @@ impl Channels {
                 why,
                 Some(plan.message_id.clone()),
             );
-            self.mark_not_sent(&m, &detail)?;
+            let stopped = m.meta.get("stopped").is_some_and(|v| v == true);
+            let claimed = self.store().write(|tx| -> ChannelResult<bool> {
+                let claimed = claim_not_sent(tx, &m, &detail)?;
+                if claimed && stopped {
+                    crate::respond::note_message_event(
+                        tx,
+                        &plan.message_id,
+                        "recorded",
+                        "已停止回答",
+                        why,
+                        None,
+                    )?;
+                }
+                Ok(claimed)
+            })?;
+            if claimed {
+                crate::skip::record_skip_metric(detail.code);
+            }
             return Ok(None);
         }
         // the composer's answer to this turn, when this message is it
@@ -1015,9 +1032,25 @@ impl Channels {
             self.react_finish(&plan.message_id, Finish::Clear).await;
             let detail = SkipDetail {
                 source_message_id: Some(plan.message_id.clone()),
-                ..SkipDetail::simple(SkipReason::OwnerStopped, "")
+                ..SkipDetail::simple(SkipReason::OwnerStopped, "已停止回答")
             };
-            self.mark_not_sent(&m, &detail)?;
+            let claimed = self.store().write(|tx| -> ChannelResult<bool> {
+                let claimed = claim_not_sent(tx, &m, &detail)?;
+                if claimed {
+                    crate::respond::note_message_event(
+                        tx,
+                        &plan.message_id,
+                        "recorded",
+                        "已停止回答",
+                        "你停止了本次回复",
+                        None,
+                    )?;
+                }
+                Ok(claimed)
+            })?;
+            if claimed {
+                crate::skip::record_skip_metric(detail.code);
+            }
             return Ok(None);
         }
         let Some(out) = self.responder().outbound() else {
@@ -1905,6 +1938,116 @@ pub fn set_closed(
         id,
         closed,
     )?)
+}
+
+/// Result of authorizing a channel-conversation stop request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedStop {
+    pub space_id: String,
+    /// Origin turn id to target inside `conv`, when scoped to a specific turn/message.
+    pub target_turn: Option<String>,
+    /// True when the request targeted a specific `message_id` that has no turn in `conv`, so
+    /// stopping must not touch unrelated turns in `conv` and should only clear a stale reaction.
+    pub reaction_only: bool,
+}
+
+/// Authorizes a human workspace member to stop an in-progress reply in channel conversation
+/// `conv`, resolving its underlying `space_id` and (when `message_id` is supplied without `turn`)
+/// any matching turn in `conv`. Rejects service callers, non-members, invisible spaces, and any
+/// `message_id` that does not belong to `(ws, space_id)`.
+pub fn authorize_stop(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    viewer: &steve_store::base::Viewer,
+    conv: &str,
+    turn: Option<&str>,
+    message_id: Option<&str>,
+) -> ChannelResult<AuthorizedStop> {
+    if viewer.is_service() {
+        return Err(steve_modules::ApiError::forbidden(steve_i18n::t!(
+            "channels.error.not_member"
+        )));
+    }
+    let space_id = shown_space(r, ws, viewer, conv)?;
+    if let Some(mid) = message_id
+        && steve_store::ChannelSources(r)
+            .message_space(ws, mid)?
+            .as_deref()
+            != Some(space_id)
+    {
+        return Err(steve_modules::ApiError::not_found("message"));
+    }
+    let (target_turn, reaction_only) = if let Some(t) = turn {
+        (Some(t.to_string()), false)
+    } else if let Some(mid) = message_id {
+        match steve_store::channel_message_repo::records::first_turn_for_message(r, ws, mid)? {
+            Some((tid, tspace)) if tspace == conv => (Some(tid), false),
+            _ => (None, true),
+        }
+    } else {
+        (None, false)
+    };
+    Ok(AuthorizedStop {
+        space_id: space_id.to_string(),
+        target_turn,
+        reaction_only,
+    })
+}
+
+impl Channels {
+    /// Clears an orphaned `ack` ("working") reaction on inbound `message_id` in `(ws, space_id)`
+    /// when no thread task remains active/queued for it and no outbound reply is already pending,
+    /// drafted, or sent. Returns `true` if a stale `ack` reaction was cleared.
+    pub async fn clear_stale_ack_reaction(
+        &self,
+        ws: &str,
+        space_id: &str,
+        message_id: &str,
+    ) -> ChannelResult<bool> {
+        let should_clear = self.store().read(|r| -> ChannelResult<bool> {
+            if steve_store::ChannelSources(r)
+                .message_space(ws, message_id)?
+                .as_deref()
+                != Some(space_id)
+            {
+                return Ok(false);
+            }
+            let Some(reaction) = steve_store::channel_message_repo::reactions::get(r, message_id)?
+            else {
+                return Ok(false);
+            };
+            if reaction.state != "ack" {
+                return Ok(false);
+            }
+            if let Some(answer_id) =
+                steve_store::channel_message_repo::outbound::latest_answer(r, ws, message_id)?
+                && let Some((status, _)) = out_state(r, ws, &answer_id)?
+                && matches!(status.as_str(), "pending" | "sent" | "draft")
+            {
+                return Ok(false);
+            }
+            if let Some((turn_id, turn_space)) =
+                steve_store::channel_message_repo::records::first_turn_for_message(
+                    r, ws, message_id,
+                )?
+                && steve_store::thread::active_or_queued_task_for_origin(
+                    r,
+                    ws,
+                    &turn_space,
+                    &turn_id,
+                )?
+                .is_some()
+            {
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        if !should_clear {
+            return Ok(false);
+        }
+        self.react_finish(message_id, Finish::Clear).await;
+        Ok(true)
+    }
 }
 
 /// `GET /conversations/:space/messages`: the conversation (≤500, oldest first) and its badge.
