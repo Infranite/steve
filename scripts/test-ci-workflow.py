@@ -414,6 +414,79 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("github.event.workflow_run.conclusion == 'cancelled'", rel_rerun_job)
         self.assertIn('scripts/rerun-unacquired.py "$RUN_ID" "$ATTEMPT"', rel_rerun_job)
 
+    def test_rust_and_playwright_cache_keys_sharing_and_single_writer_rules(self):
+        self.assertRegex(self.text, r"(?m)^  RUST_CACHE_VERSION:\s*'v\d+'")
+
+        linux_key = (
+            "key: rust-deps-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-"
+            "${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml') }}"
+        )
+        linux_restore = "restore-keys: rust-deps-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-"
+        macos_key = (
+            "key: rust-deps-${{ env.RUST_CACHE_VERSION }}-macos-15-${{ runner.arch }}-1.99.1-"
+            "${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml') }}"
+        )
+        macos_restore = "restore-keys: rust-deps-${{ env.RUST_CACHE_VERSION }}-macos-15-${{ runner.arch }}-1.99.1-"
+
+        # No Rust cache key may hash `.github/workflows/ci.yml` or maintain a separate `rust-release-check` cache.
+        self.assertNotIn("'.github/workflows/ci.yml'", self.text)
+        self.assertNotIn("rust-release-check-", self.text)
+
+        # Single writers on main: rust-build-linux and rust-build-macos, both with unconditional restore-keys.
+        for job_name, expected_key, expected_restore in (
+            ("rust-build-linux", linux_key, linux_restore),
+            ("rust-build-macos", macos_key, macos_restore),
+        ):
+            body = extract_job_block(self.text, job_name)
+            self.assertIn(expected_key, body)
+            self.assertIn(expected_restore, body)
+            self.assertEqual(
+                body.count("cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev"),
+                2,
+                f"{job_name} must clean workspace crates both after restore and before saving cache",
+            )
+            self.assertIn("actions/cache/save@", body)
+
+        # Self-hosted macOS runs use a persistent target dir and must never upload/restore GitHub caches.
+        for mac_job in ("rust-build-macos", "rust-test-macos"):
+            body = extract_job_block(self.text, mac_job)
+            cache_steps = re.findall(
+                r"(?m)^      - (?:name: .*\n        )?uses: actions/cache/(?:restore|save)@.*(?:\n(?:        .*|\s*))*",
+                body,
+            )
+            self.assertTrue(cache_steps, f"expected hosted cache steps in {mac_job}")
+            for step in cache_steps:
+                self.assertIn(
+                    "needs.rust-plan.outputs.macos_self_hosted != 'true'",
+                    step,
+                    f"cache step in {mac_job} must be skipped on self-hosted macOS:\n{step}",
+                )
+
+        # Read-only Linux consumers: release-check and postgres-contract reuse the exact same Linux cache key.
+        for job_name in ("release-check", "postgres-contract"):
+            body = extract_job_block(self.text, job_name)
+            self.assertIn("toolchain: 1.99.1", body)
+            self.assertIn("CARGO_PROFILE_DEV_DEBUG: '0'", body)
+            self.assertIn(linux_key, body)
+            self.assertIn(linux_restore, body)
+            self.assertIn("cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev", body)
+            self.assertNotIn("actions/cache/save@", body, f"{job_name} must be a read-only cache consumer")
+
+        # Playwright Chromium shell cache: keyed by exact installed Playwright version, single writer in `web`.
+        pw_key = "key: playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright-version.outputs.version }}"
+        web = extract_job_block(self.text, "web")
+        self.assertIn("path: ~/.cache/ms-playwright", web)
+        self.assertIn(pw_key, web)
+        self.assertIn("if: ${{ steps.playwright-cache.outputs.cache-hit != 'true' }}", web)
+        self.assertIn("actions/cache/save@", web)
+        self.assertIn("steps.install-playwright.outcome == 'success'", web)
+
+        extended = extract_job_block(self.text, "browser-extended")
+        self.assertIn("path: ~/.cache/ms-playwright", extended)
+        self.assertIn(pw_key, extended)
+        self.assertIn("if: ${{ steps.playwright-cache.outputs.cache-hit != 'true' }}", extended)
+        self.assertNotIn("actions/cache/save@", extended)
+
 
 if __name__ == "__main__":
     unittest.main()

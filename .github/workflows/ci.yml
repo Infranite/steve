@@ -33,6 +33,13 @@ on:
 permissions:
   contents: read
 env:
+  # Bump manually whenever any of the following change (the key no longer hashes ci.yml):
+  # - Rust toolchain (bump together with dtolnay/rust-toolchain and the key version string);
+  # - Cargo build/profile env vars or flags (CARGO_PROFILE_*, RUSTFLAGS, MACOSX_DEPLOYMENT_TARGET,
+  #   or .cargo/config.toml);
+  # - cached paths/layout, or periodic slimming to clear stale third-party artifacts accumulated
+  #   via incremental restore-keys.
+  RUST_CACHE_VERSION: 'v2'
   # How many runners share each platform's Rust tests (`--partition hash:k/N`). Linux runners are
   # plentiful; macOS ones are scarce (and run only on main), so it builds once and runs 2 shards.
   RUST_TEST_SHARDS: '{"ubuntu-22.04": 4, "macos-15": 2}'
@@ -94,13 +101,30 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check && npm run test:web
+      - name: Read installed Playwright version
+        id: playwright-version
+        run: echo "version=$(node --input-type=commonjs -p "require('./node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Restore cached Playwright Chromium shell
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright-version.outputs.version }}
+      - name: Install Playwright Chromium shell
+        id: install-playwright
+        if: ${{ steps.playwright-cache.outputs.cache-hit != 'true' }}
+        run: npx playwright install --only-shell chromium
+      - name: Save cached Playwright Chromium shell on main
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.install-playwright.outcome == 'success' && steps.playwright-cache.outputs.cache-hit != 'true' }}
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
       # Fast browser tests (<= CI_SMOKE_THRESHOLD_S = 30 s on CI, SMOKE in web/test/browser-smoke.mjs):
       # they answer the API themselves and need no Hub. Slow browser tests (> 30 s on CI) run in `browser-extended` below.
       - name: Browser smoke tests
         timeout-minutes: 10
-        run: |
-          npx playwright install --only-shell chromium
-          npm run test:web:browser-smoke
+        run: npm run test:web:browser-smoke
   # Slow browser tests (> CI_SMOKE_THRESHOLD_S = 30 s on CI, EXTENDED in web/test/browser-smoke.mjs):
   # sharded across parallel Linux runners by test count so each shard stays under 8 minutes; run only when web files change.
   browser-extended:
@@ -121,11 +145,21 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - name: Read installed Playwright version
+        id: playwright-version
+        run: echo "version=$(node --input-type=commonjs -p "require('./node_modules/playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Restore cached Playwright Chromium shell
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright-version.outputs.version }}
+      - name: Install Playwright Chromium shell
+        if: ${{ steps.playwright-cache.outputs.cache-hit != 'true' }}
+        run: npx playwright install --only-shell chromium
       - name: Extended browser tests (${{ matrix.shard }}/${{ matrix.shards }})
         timeout-minutes: 10
-        run: |
-          npx playwright install --only-shell chromium
-          npm run test:web:browser-extended -- --shard=${{ matrix.shard }}/${{ matrix.shards }}
+        run: npm run test:web:browser-extended -- --shard=${{ matrix.shard }}/${{ matrix.shards }}
   # A push or pull request that changed only release notes (cut-release.py's release pull request, and the
   # merge commit that brings it into main) repeats the Rust jobs of the commit it stands on. This job waits for CI on that commit
   # and, when it passed, lets them be skipped. Merge queue runs do not run it, and always run the Rust jobs.
@@ -244,10 +278,12 @@ jobs:
       # Formatting needs no build, so check it before compiling and fail within seconds.
       - name: Rust formatting (cargo fmt --check)
         run: cargo fmt --manifest-path hub-rs/Cargo.toml --all --check
-      # The key names everything that decides how dependencies are built: platform, toolchain, lockfile,
-      # every manifest (profiles, features) and this file (its env sets profile options). main saves a
-      # cache only for a key that has none, and starts that one from nothing so it holds no leftovers.
-      # A pull request whose key has no cache yet starts from main's newest one for its platform.
+      # Keyed by platform, toolchain, lockfile, manifests, and manual `RUST_CACHE_VERSION` (not
+      # `.github/workflows/ci.yml`, so unrelated workflow edits never invalidate Rust caches).
+      # Both `main` pushes and PRs use `restore-keys` so minor dependency changes rebuild
+      # incrementally; workspace crates are cleaned after restore and before save, and
+      # `rust-build-linux` is the single writer on `main` (shared read-only by `release-check`
+      # and `postgres-contract`).
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: rust-cache
         with:
@@ -255,8 +291,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             hub-rs/target/debug
-          key: rust-test-v1-ubuntu-22.04-${{ runner.arch }}-1.99.1-${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml', '.github/workflows/ci.yml') }}
-          restore-keys: ${{ github.event_name == 'pull_request' && format('rust-test-v1-ubuntu-22.04-{0}-1.99.1-', runner.arch) || '' }}
+          key: rust-deps-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml') }}
+          restore-keys: rust-deps-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-
       - name: Always rebuild workspace packages from this checkout
         run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
       - name: Restore cached nextest archive
@@ -354,7 +390,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             hub-rs/target/debug
-          key: rust-test-v1-macos-15-${{ runner.arch }}-1.99.1-${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml', '.github/workflows/ci.yml') }}
+          key: rust-deps-${{ env.RUST_CACHE_VERSION }}-macos-15-${{ runner.arch }}-1.99.1-${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml') }}
+          restore-keys: rust-deps-${{ env.RUST_CACHE_VERSION }}-macos-15-${{ runner.arch }}-1.99.1-
       - name: Always rebuild workspace packages from this checkout
         run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
       - name: Restore cached nextest archive
@@ -747,11 +784,27 @@ jobs:
           --health-retries 12
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: 1.99.1
+      # Read-only reuse of the shared Linux Rust dependency cache written by `rust-build-linux`.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: rust-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            hub-rs/target/debug
+          key: rust-deps-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml') }}
+          restore-keys: rust-deps-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-
+      - name: Always rebuild workspace packages from this checkout
+        run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
       - name: Migrate and run storage contracts against PostgreSQL
         working-directory: hub-rs
         env:
           STEVE_TEST_POSTGRES_URL: "host=127.0.0.1 port=${{ job.services.postgres.ports[5432] }} dbname=steve_contract user=steve_contract connect_timeout=5"
           CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_PROFILE_TEST_DEBUG: '0'
         run: cargo test --locked -p steve-store --lib -- --ignored contract::postgres::tests::postgres_contract
   # Exercise the release pipeline on Linux in pull requests too: build the binaries with a compile-time
@@ -780,6 +833,9 @@ jobs:
         with:
           name: ci-web-dist
           path: web/dist
+      # Read-only reuse of the shared Linux Rust dependency cache written by `rust-build-linux`
+      # (same toolchain, `CARGO_PROFILE_DEV_DEBUG=0`, and `hub-rs/target/debug`), eliminating a
+      # separate multi-GB release-check cache and avoiding concurrent save races on `main`.
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: rust-cache
         with:
@@ -787,8 +843,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             hub-rs/target/debug
-          key: rust-release-check-v1-ubuntu-22.04-${{ runner.arch }}-1.99.1-${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml', '.github/workflows/ci.yml') }}
-          restore-keys: ${{ github.event_name == 'pull_request' && format('rust-release-check-v1-ubuntu-22.04-{0}-1.99.1-', runner.arch) || '' }}
+          key: rust-deps-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-${{ hashFiles('hub-rs/Cargo.lock', 'hub-rs/Cargo.toml', 'hub-rs/crates/*/Cargo.toml') }}
+          restore-keys: rust-deps-${{ env.RUST_CACHE_VERSION }}-ubuntu-22.04-${{ runner.arch }}-1.99.1-
       - name: Always rebuild workspace packages from this checkout
         run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
       - name: Build CLI, Hub, Node and keyhelper with release identity
@@ -824,17 +880,6 @@ jobs:
           python3 scripts/package-release.py verify \
             --version "$RELEASE_CHECK_VERSION" --commit "$GITHUB_SHA" --target "$TARGET" \
             --out release-assets --installer
-      - name: Keep only dependency artifacts in the cache
-        if: ${{ !cancelled() && github.event_name == 'push' && steps.build.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true' }}
-        run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile dev
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        if: ${{ !cancelled() && github.event_name == 'push' && steps.build.outcome == 'success' && steps.rust-cache.outputs.cache-hit != 'true' }}
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            hub-rs/target/debug
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
   test:
     name: CI gate
     # Always runs, so a cancelled run reports a failed gate: branch rules take a skipped required check
