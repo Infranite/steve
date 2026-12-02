@@ -796,6 +796,7 @@ impl ConnectionUsage for Uses {
             }],
             spaces: 2,
             sources: Vec::new(),
+            upstream_credential: None,
         })
     }
 }
@@ -955,7 +956,11 @@ async fn credential_health_backoff_caps_pause_and_disconnect() {
     assert_eq!(s, 200);
     assert_eq!(v["ok"], true);
     assert_eq!(v["usage"]["flows"][0]["id"], "flw_1");
-    assert!(fp.calls().iter().any(|c| c == &format!("revoke:{con}")));
+    assert_eq!(v["upstream_revoke"]["status"], "revoked");
+    assert!(
+        fp.calls().iter().any(|c| c == &format!("revoke:{con}")),
+        "default disconnect must attempt upstream credential revocation"
+    );
     let it = fixture::retained_credential(h.env.store(), &item2)
         .unwrap()
         .expect("item");
@@ -1172,5 +1177,424 @@ async fn app_bot_connect_makes_an_owned_bot_party() {
     assert_eq!(
         fixture::party_steward(h2.env.store(), &bot).unwrap(),
         Some(vec![json!("ct_zhang"), json!("sync")])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnect_reports_upstream_revoke_outcomes_and_usage_metadata() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use steve_modules::accounts::connections::{ConnCx, UpstreamCredentialInfo, UpstreamRevoke};
+
+    enum Outcome {
+        Revoked,
+        Unsupported(&'static str),
+        Failed(&'static str),
+        Error(&'static str),
+    }
+
+    struct RevokeProvider {
+        inner: FakeProvider,
+        supports_revoke: bool,
+        hint: Option<&'static str>,
+        outcome: Outcome,
+        revoke_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ConnectionProvider for RevokeProvider {
+        fn id(&self) -> &str {
+            self.inner.id()
+        }
+        fn system(&self) -> &str {
+            self.inner.system()
+        }
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn auth(&self) -> steve_modules::accounts::connections::AuthKind {
+            self.inner.auth()
+        }
+        fn fields(&self) -> &[steve_modules::accounts::connections::FieldDef] {
+            self.inner.fields()
+        }
+        fn caps(&self) -> &[&'static str] {
+            self.inner.caps()
+        }
+        async fn verify(&self, cx: &ConnCx) -> Result<AccountInfo, ProviderError> {
+            self.inner.verify(cx).await
+        }
+        async fn health(&self, cx: &ConnCx) -> Health {
+            self.inner.health(cx).await
+        }
+        fn upstream_credential_info(&self, _config: &Value) -> UpstreamCredentialInfo {
+            UpstreamCredentialInfo {
+                supports_revoke: self.supports_revoke,
+                manual_hint: self.hint.map(str::to_string),
+            }
+        }
+        async fn revoke(&self, _cx: &ConnCx) -> Result<UpstreamRevoke, ProviderError> {
+            self.revoke_calls.fetch_add(1, Ordering::SeqCst);
+            match self.outcome {
+                Outcome::Revoked => Ok(UpstreamRevoke::revoked()),
+                Outcome::Unsupported(hint) => Ok(UpstreamRevoke::unsupported(Some(hint.into()))),
+                Outcome::Failed(err) => {
+                    Ok(UpstreamRevoke::failed(self.hint.map(str::to_string), err))
+                }
+                Outcome::Error(err) => Err(ProviderError::Transient(err.into())),
+            }
+        }
+    }
+
+    // 1. Explicit opt-out (?revoke_upstream=false) NEVER revokes upstream credentials,
+    //    even when the provider supports automatic revocation.
+    {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(RevokeProvider {
+            inner: FakeProvider::credential(AccountInfo::new("cli_optout", "Bot optout")),
+            supports_revoke: true,
+            hint: Some("example-gateway cred revoke <id>"),
+            outcome: Outcome::Revoked,
+            revoke_calls: calls.clone(),
+        });
+        let h = setup(vec![provider as Arc<dyn ConnectionProvider>]);
+        let me = caller(WS, ME);
+        let (s, v, _) = send(
+            &h.api,
+            Some(&me),
+            "POST",
+            "/connections",
+            Some(json!({
+                "adapter": "fake_cred",
+                "fields": {"app_id": "cli_optout", "App Secret": "PLAINTEXT-secret"}
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(s, 200, "{v}");
+        let id = v["id"].as_str().expect("conn id").to_string();
+
+        let (s, del, _) = send(
+            &h.api,
+            Some(&me),
+            "DELETE",
+            &format!("/connections/{id}?revoke_upstream=false"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 200, "{del}");
+        assert_eq!(del["ok"], json!(true));
+        assert_eq!(del["upstream_revoke"]["status"], json!("skipped"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "opt-out disconnect must not invoke upstream revoke"
+        );
+        let (s, _, _) = send(
+            &h.api,
+            Some(&me),
+            "GET",
+            &format!("/connections/{id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 404, "local connection must still be deleted");
+        let audits = h
+            .env
+            .store()
+            .audit_page(WS, ME, None, 50)
+            .expect("audit")
+            .entries;
+        let del_audit = audits
+            .iter()
+            .find(|e| e.action == "connection.delete" && e.target == id)
+            .expect("connection.delete audit entry");
+        assert_eq!(del_audit.detail["upstream_revoke"], json!("skipped"));
+    }
+
+    // 2. Default disconnect (without query param) invokes provider.revoke and records typed status
+    //    (plus error in audit on failure) without ever blocking local disconnect.
+    let cases = [
+        (
+            "revoked",
+            true,
+            None,
+            Outcome::Revoked,
+            "revoked",
+            None,
+            None,
+        ),
+        (
+            "unsupported",
+            false,
+            Some("example-gateway cred revoke <id>"),
+            Outcome::Unsupported("example-gateway cred revoke <id>"),
+            "unsupported",
+            Some("example-gateway cred revoke <id>"),
+            None,
+        ),
+        (
+            "failed",
+            true,
+            Some("example-gateway cred revoke <id>"),
+            Outcome::Failed("gateway unreachable"),
+            "failed",
+            Some("example-gateway cred revoke <id>"),
+            Some("gateway unreachable"),
+        ),
+        (
+            "error_never_blocks",
+            true,
+            Some("revoke manually in console"),
+            Outcome::Error("upstream 503"),
+            "failed",
+            Some("revoke manually in console"),
+            Some("upstream 503"),
+        ),
+    ];
+
+    for (label, supports_revoke, hint, outcome, want_status, want_hint, want_err) in cases {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let info = AccountInfo::new(format!("cli_{label}"), format!("Bot {label}"));
+        let provider = Arc::new(RevokeProvider {
+            inner: FakeProvider::credential(info),
+            supports_revoke,
+            hint,
+            outcome,
+            revoke_calls: calls.clone(),
+        });
+        let h = setup(vec![provider as Arc<dyn ConnectionProvider>]);
+        let me = caller(WS, ME);
+
+        let (s, v, _) = send(
+            &h.api,
+            Some(&me),
+            "POST",
+            "/connections",
+            Some(json!({
+                "adapter": "fake_cred",
+                "fields": {"app_id": format!("cli_{label}"), "App Secret": "PLAINTEXT-secret"}
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(s, 200, "{label}: {v}");
+        let id = v["id"].as_str().expect("conn id").to_string();
+
+        let (s, usage, _) = send(
+            &h.api,
+            Some(&me),
+            "GET",
+            &format!("/connections/{id}/usage"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 200, "{label}: {usage}");
+        assert_eq!(
+            usage["upstream_credential"]["supports_revoke"],
+            json!(supports_revoke),
+            "{label}: {usage}"
+        );
+        assert_eq!(
+            usage["upstream_credential"]["manual_hint"].as_str(),
+            hint,
+            "{label}: {usage}"
+        );
+
+        let (s, del, _) = send(
+            &h.api,
+            Some(&me),
+            "DELETE",
+            &format!("/connections/{id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 200, "{label} disconnect must succeed: {del}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "{label}: revoke called once"
+        );
+        assert_eq!(del["ok"], json!(true), "{label}: {del}");
+        assert_eq!(
+            del["upstream_revoke"]["status"],
+            json!(want_status),
+            "{label}: {del}"
+        );
+        assert_eq!(
+            del["upstream_revoke"]["manual_hint"].as_str(),
+            want_hint,
+            "{label}: {del}"
+        );
+        if let Some(err_sub) = want_err {
+            assert!(
+                del["upstream_revoke"]["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains(err_sub)),
+                "{label}: {del}"
+            );
+        } else {
+            assert!(
+                del["upstream_revoke"].get("error").is_none(),
+                "{label}: {del}"
+            );
+        }
+
+        // local connection is always removed even when upstream revocation fails
+        let (s, _, _) = send(
+            &h.api,
+            Some(&me),
+            "GET",
+            &format!("/connections/{id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 404, "{label}: connection must be gone after disconnect");
+
+        let audits = h
+            .env
+            .store()
+            .audit_page(WS, ME, None, 50)
+            .expect("audit")
+            .entries;
+        let del_audit = audits
+            .iter()
+            .find(|e| e.action == "connection.delete" && e.target == id)
+            .expect("connection.delete audit entry");
+        assert_eq!(
+            del_audit.detail["upstream_revoke"],
+            json!(want_status),
+            "{label}: {del_audit:?}"
+        );
+        if let Some(expected_err) = want_err {
+            assert!(
+                del_audit.detail["upstream_revoke_error"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(expected_err)),
+                "{label}: expected upstream_revoke_error containing {expected_err:?}, got {del_audit:?}"
+            );
+        } else {
+            assert!(
+                del_audit.detail.get("upstream_revoke_error").is_none(),
+                "{label}: unexpected upstream_revoke_error in {del_audit:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_disconnect_lifecycle_paths_never_revoke_upstream() {
+    let fp = Arc::new(FakeProvider::credential(AccountInfo::new(
+        "cli_stay", "Stay Bot",
+    )));
+    let h = setup(vec![fp.clone() as Arc<dyn ConnectionProvider>]);
+    let me = caller(WS, ME);
+
+    let (s, v, _) = send(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/connections",
+        Some(json!({
+            "adapter": "fake_cred",
+            "fields": {"app_id": "cli_stay", "App Secret": "secret-1"}
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let id = v["id"].as_str().expect("conn id").to_string();
+
+    // Pause and resume
+    let (s, _, _) = send(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/connections/{id}"),
+        Some(json!({"paused": true})),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (s, _, _) = send(
+        &h.api,
+        Some(&me),
+        "PATCH",
+        &format!("/connections/{id}"),
+        Some(json!({"paused": false})),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+
+    // Health check failure and recovery (e.g. network drop/reconnect)
+    fp.next_health(Health::Failed("temporary network drop".into()));
+    let (s, _, _) = send(
+        &h.api,
+        Some(&me),
+        "POST",
+        &format!("/connections/{id}/test"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    fp.next_health(Health::Ok);
+    let (s, _, _) = send(
+        &h.api,
+        Some(&me),
+        "POST",
+        &format!("/connections/{id}/test"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+
+    // Credential replacement and reconnect onto the same account
+    let (s, _, _) = send(
+        &h.api,
+        Some(&me),
+        "PUT",
+        &format!("/connections/{id}/credential"),
+        Some(json!({"fields": {"app_id": "cli_stay", "app_secret": "secret-2"}})),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (s, _, _) = send(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/connections",
+        Some(json!({
+            "adapter": "fake_cred",
+            "fields": {"app_id": "cli_stay", "app_secret": "secret-3"}
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+
+    // Opt-out disconnect also skips upstream revoke
+    let (s, del, _) = send(
+        &h.api,
+        Some(&me),
+        "DELETE",
+        &format!("/connections/{id}?revoke_upstream=false"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{del}");
+    assert_eq!(del["upstream_revoke"]["status"], json!("skipped"));
+    assert!(
+        !fp.calls().iter().any(|c| c.starts_with("revoke:")),
+        "pause/resume, network health failure/recovery, reauth, reconnect, and opt-out disconnect must never call revoke: {:?}",
+        fp.calls()
     );
 }

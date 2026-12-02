@@ -23,7 +23,7 @@ import { areaLabel, connectionHref, feishuGrantUrl, viaService, type FeishuAppDe
 import { ProviderGlyph } from "@/integrations/index"
 import { IntegrationRow, IntegrationSection, IntegrationSettings } from "@/components/affect/integration-settings-clean"
 import { FeishuConnectDialog, SelfButtons } from "@/integrations/feishu"
-import { CleanupDialog, DisconnectDialog, type Leaving } from "@/integrations/disconnect"
+import { CleanupDialog, type DisconnectRequest } from "@/integrations/disconnect"
 import { OwnerChip } from "../people/owner-chip"
 import { CalendarSection } from "@/integrations/calendar"
 
@@ -62,7 +62,7 @@ const Blocked = ({ children, ...rest }: { children: React.ReactNode; [k: string]
 const Line = ({ children, className = "" }: { children: React.ReactNode; className?: string }) => <div className={"type-callout text-muted-foreground " + className}>{children}</div>
 
 /* ───────── the card ───────── */
-export function InstallationCard({ inst, p, chans, onChange }: { inst: IInstallation; p: IProvider; chans: ChannelAccount[] | null; onChange: () => void }) {
+export function InstallationCard({ inst, p, chans, onDisconnect }: { inst: IInstallation; p: IProvider; chans: ChannelAccount[] | null; onDisconnect: (req: DisconnectRequest) => void }) {
   const t = useT()
   const steve = inst.identities.find((i) => i.kind === "steve")?.connection, you = inst.identities.find((i) => i.kind === "you")?.connection
   const app = appOf(steve), [s, dot] = CONN_STATUS[inst.status] ?? [inst.status, "idle"]
@@ -70,10 +70,10 @@ export function InstallationCard({ inst, p, chans, onChange }: { inst: IInstalla
   // served by a channel service: an installation of its own, with no bot to turn on
   const service = inst.identities.some((i) => viaService(i.connection, p))
   const hasAdapter = (k: "steve" | "you") => !service && p.adapters.some((a) => (a.identity === "bot" || a.identity === "app" ? "steve" : "you") === k)
-  const [leave, setLeave] = useState<{ title: string; leaving: Leaving[] } | null>(null)
   const label = (k: "steve" | "you") => (k === "steve" ? (feishu ? t("integrations:inst.steveBot") : t("integrations:inst.steveSelf")) : t("integrations:inst.you"))
   const stops = (k: "steve" | "you") => (k === "steve" ? t("integrations:inst.stopsSteve") : t("integrations:inst.stopsYou"))
   const all = inst.identities.map((i) => ({ id: i.connection.id, label: label(i.kind), stops: stops(i.kind) }))
+  const keptNote = feishu ? t("integrations:inst.keptNoteFeishu") : undefined
   const chanOf = (c?: IConnection) => (c ? chans?.find((a) => a.connection.id === c.id) ?? null : null)
   return (
     <IntegrationSettings name={inst.name} logo={<ProviderGlyph id={p.id} />} data-installation={inst.id} data-installation-missing={inst.missing}
@@ -85,13 +85,11 @@ export function InstallationCard({ inst, p, chans, onChange }: { inst: IInstalla
       aside={app && <a className="group hidden shrink-0 items-center gap-1 rounded-md type-callout text-blue sm:inline-flex" href={app.console_url} target="_blank" rel="noreferrer noopener"><span className="steve-link">{t("integrations:inst.console")}</span><ExternalLinkIcon className="size-3" /></a>}
       footer={<div className="flex w-full flex-wrap items-center justify-between gap-2 px-1">
         <Tech inst={inst} p={p} />
-        {inst.identities.length > 1 && <Button size="sm" variant="ghost" className="text-destructive" onClick={() => setLeave({ title: t(feishu ? "integrations:inst.disconnectAllFeishu" : "integrations:inst.disconnectAllOther", { name: inst.name }), leaving: all })} data-disconnect-installation>{feishu ? t("integrations:inst.disconnectAllApp") : t("integrations:inst.disconnectAllConn")}</Button>}
+        {inst.identities.length > 1 && <Button size="sm" variant="ghost" className="text-destructive" onClick={() => onDisconnect({ title: t(feishu ? "integrations:inst.disconnectAllFeishu" : "integrations:inst.disconnectAllOther", { name: inst.name }), name: inst.name, leaving: all, keptNote })} data-disconnect-installation>{feishu ? t("integrations:inst.disconnectAllApp") : t("integrations:inst.disconnectAllConn")}</Button>}
       </div>}>
-      {leave && <DisconnectDialog title={leave.title} name={inst.name} leaving={leave.leaving} onClose={() => setLeave(null)} onDone={() => { setLeave(null); onChange() }}
-        keptNote={feishu ? t("integrations:inst.keptNoteFeishu") : undefined} />}
       {(["steve", "you"] as const).map((k) => {
         const c = k === "steve" ? steve : you
-        if (c) return <IntegrationSection key={k}><Identity kind={k} c={c} p={p} chan={chanOf(c)} app={app} appConn={steve} onLeave={() => setLeave({ title: t("integrations:inst.disconnectWhat", { what: label(k) }), leaving: [{ id: c.id, label: label(k), stops: stops(k) }] })} /></IntegrationSection>
+        if (c) return <IntegrationSection key={k}><Identity kind={k} c={c} p={p} chan={chanOf(c)} app={app} appConn={steve} onLeave={() => onDisconnect({ title: t("integrations:inst.disconnectWhat", { what: label(k) }), name: inst.name, leaving: [{ id: c.id, label: label(k), stops: stops(k) }], keptNote })} /></IntegrationSection>
         if (!hasAdapter(k)) return null
         return <IntegrationSection key={k}><Enable kind={k} p={p} inst={inst} /></IntegrationSection>
       })}

@@ -131,6 +131,15 @@ pub struct Usage {
     pub flows: Vec<UsageRef>,
     pub spaces: i64,
     pub sources: Vec<UsageRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_credential: Option<super::UpstreamCredentialInfo>,
+}
+
+/// `DELETE /connections/:id` result: affected resources and upstream credential revocation outcome.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DisconnectOut {
+    pub usage: Usage,
+    pub upstream_revoke: super::UpstreamRevoke,
 }
 
 /// What other modules (flows, channels, mail, GitHub) tell about their use of a connection.
@@ -989,6 +998,13 @@ impl Connections {
                     u.spaces += v.spaces;
                     u.sources.extend(v.sources);
                 }
+                u.upstream_credential = Some(match self.provider(&r.adapter) {
+                    Some(p) => p.upstream_credential_info(&r.config),
+                    None => super::UpstreamCredentialInfo {
+                        supports_revoke: false,
+                        manual_hint: None,
+                    },
+                });
                 Ok(u)
             })())
         })?
@@ -1890,9 +1906,24 @@ impl Connections {
         Ok(self.out(&r))
     }
 
-    /// `DELETE /connections/:id`: revoke at the provider when possible, destroy the
-    /// credential (its data key), delete the row; the account stays, only recorded.
-    pub async fn disconnect(&self, who: &Caller, id: &str) -> VaultResult<Usage> {
+    /// `DELETE /connections/:id`: attempt upstream credential revocation by default, destroy the
+    /// local vault credential (its data key), and delete the connection row; the account stays,
+    /// only recorded. Callers pass `revoke_upstream = false` via [`Self::disconnect_with`] to skip
+    /// upstream revocation and delete local vault secrets only.
+    pub async fn disconnect(&self, who: &Caller, id: &str) -> VaultResult<DisconnectOut> {
+        self.disconnect_with(who, id, true).await
+    }
+
+    /// Disconnects `id`, revoking at the upstream provider unless `revoke_upstream` is `false`.
+    /// Failed or unsupported upstream revocation is recorded in audit and metrics without blocking
+    /// local disconnect. Never called by network reconnect, plugin/Hub restart, or upgrade/rollback
+    /// paths.
+    pub async fn disconnect_with(
+        &self,
+        who: &Caller,
+        id: &str,
+        revoke_upstream: bool,
+    ) -> VaultResult<DisconnectOut> {
         let usage = self.usage(who, id)?;
         let viewer = self.viewer(who)?;
         let r = self
@@ -1900,12 +1931,36 @@ impl Connections {
             .m
             .store
             .read::<_, steve_store::StoreError>(|c| Ok(self.own(c, &viewer, id)))??;
-        if let Some(p) = self.provider(&r.adapter)
-            && r.credential_item.is_some()
-            && let Err(e) = p.revoke(&self.cx_of(&r)).await
-        {
-            tracing::warn!(connection = %r.id, error = %e, "revoke at the provider failed");
-        }
+        let upstream_revoke = if let Some(p) = self.provider(&r.adapter) {
+            let info = p.upstream_credential_info(&r.config);
+            if !revoke_upstream {
+                super::UpstreamRevoke::skipped(info.manual_hint)
+            } else if r.credential_item.is_some() {
+                match p.revoke(&self.cx_of(&r)).await {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        tracing::warn!(connection = %r.id, error = %e, "revoke at the provider failed");
+                        super::UpstreamRevoke::failed(info.manual_hint, e.to_string())
+                    }
+                }
+            } else {
+                super::UpstreamRevoke::unsupported(info.manual_hint)
+            }
+        } else if !revoke_upstream {
+            super::UpstreamRevoke::skipped(None)
+        } else {
+            super::UpstreamRevoke::unsupported(None)
+        };
+        metrics::counter!(
+            "steve_connection_upstream_revoke_total",
+            "status" => upstream_revoke.status.as_str()
+        )
+        .increment(1);
+        let revoke_status = upstream_revoke.status.as_str();
+        let revoke_error = upstream_revoke
+            .error
+            .as_deref()
+            .map(|e| e.chars().take(256).collect::<String>());
         let (w, rr) = (who.clone(), r.clone());
         self.blocking(move |c| {
             c.0.m.store.write(|tx| {
@@ -1918,12 +1973,20 @@ impl Connections {
                 Accounts(tx).clear_connection_handles(&rr.id)?;
                 ConnectionRows(tx).delete(&rr.id)?;
                 c.settle_decision(tx, &rr.workspace_id, &rr.id, json!({"disconnected": true}))?;
+                let mut audit_detail = serde_json::Map::from_iter([
+                    ("adapter".into(), json!(rr.adapter)),
+                    ("account".into(), json!(rr.account_id)),
+                    ("upstream_revoke".into(), json!(revoke_status)),
+                ]);
+                if let Some(err) = revoke_error {
+                    audit_detail.insert("upstream_revoke_error".into(), json!(err));
+                }
                 tx.audit(
                     &rr.workspace_id,
                     &w.me,
                     "connection.delete",
                     &rr.id,
-                    &json!({"adapter": rr.adapter, "account": rr.account_id}),
+                    &Value::Object(audit_detail),
                 )?;
                 tx.emit(steve_types::DomainEvent::from(
                     steve_types::ChannelsEvent::Connection {
@@ -1954,7 +2017,10 @@ impl Connections {
         })
         .await?;
         self.forget_tokens(&r.id);
-        Ok(usage)
+        Ok(DisconnectOut {
+            usage,
+            upstream_revoke,
+        })
     }
 
     /// Marks a sync done (other modules).

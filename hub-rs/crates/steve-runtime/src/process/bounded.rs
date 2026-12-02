@@ -1191,6 +1191,7 @@ pub fn spawn_detached(
             stdout: to_spec(stdout),
             stderr: to_spec(stderr),
             extra_inherit_fds: &[],
+            mapped_fds: &[],
         })?;
         u32::try_from(spawned.pid)
             .map_err(|_| io::Error::other(format!("invalid detached child pid {}", spawned.pid)))
@@ -1255,6 +1256,7 @@ fn spawn_detached_bounded(
             stdout: io,
             stderr: io,
             extra_inherit_fds: &[],
+            mapped_fds: &[],
         })
         .map_err(|e| CommandError::spawn(program, e))?;
         Ok(SpawnedFds {

@@ -72,7 +72,7 @@ import {
 import { selfSideOf } from "@/integrations/sides"
 import { SelfButtons } from "@/integrations/feishu"
 import { CalendarSection } from "@/integrations/calendar"
-import { CleanupDialog, DisconnectDialog } from "@/integrations/disconnect"
+import { CleanupDialog, type DisconnectRequest } from "@/integrations/disconnect"
 import { OwnerChip } from "../people/owner-chip"
 
 const DOMAIN_ICONS: Record<DomainId, typeof PlugIcon> = {
@@ -305,11 +305,13 @@ export function ConnectionDetailView({
   focus,
   x,
   reload,
+  onDisconnect,
 }: {
   connId: string
   focus?: string
   x: Integrations
   reload: () => void
+  onDisconnect: (req: DisconnectRequest) => void
 }) {
   const t = useT()
   const resolved = findResolvedConnection(x, connId)
@@ -321,7 +323,7 @@ export function ConnectionDetailView({
       </Page>
     )
   }
-  return <DetailBody resolved={resolved} focus={focus} x={x} reload={reload} />
+  return <DetailBody resolved={resolved} focus={focus} x={x} reload={reload} onDisconnect={onDisconnect} />
 }
 
 function DetailBody({
@@ -329,11 +331,13 @@ function DetailBody({
   focus,
   x,
   reload,
+  onDisconnect,
 }: {
   resolved: ResolvedConnection
   focus?: string
   x: Integrations
   reload: () => void
+  onDisconnect: (req: DisconnectRequest) => void
 }) {
   const t = useT()
   const c = resolved.connection
@@ -372,7 +376,6 @@ function DetailBody({
   const [testBusy, actTest] = useBusy()
   const [pauseBusy, actPause] = useBusy()
   const [localCaps, setLocalCaps] = useState<string[] | null>(null)
-  const [leave, setLeave] = useState(false)
   const [clean, setClean] = useState(false)
 
   useEffect(() => {
@@ -464,16 +467,6 @@ function DetailBody({
       back={["#/integrations", t("integrations:page.title")]}
       max={760}
     >
-      {leave && (
-        <DisconnectDialog
-          title={t("integrations:inst.disconnectWhat", { what: name })}
-          name={name}
-          leaving={[{ id: c.id, label: name, stops: isBot ? t("integrations:inst.stopsSteve") : t("integrations:inst.stopsYou") }]}
-          onClose={() => setLeave(false)}
-          onDone={() => { setLeave(false); reload(); go("#/integrations") }}
-          keptNote={nativeFeishu ? t("integrations:inst.keptNoteFeishu") : undefined}
-        />
-      )}
       {clean && <CleanupDialog target={{ connection_id: c.id }} name={name} onClose={() => setClean(false)} onDone={() => setClean(false)} />}
 
       <div className="flex flex-col gap-6" data-connection-detail={c.id} data-connection-focus={focus ?? ""}>
@@ -649,7 +642,18 @@ function DetailBody({
                 {t("integrations:inst.cleanup")}
               </Button>
             )}
-            <Button size="sm" variant="ghost" className="text-destructive" onClick={() => setLeave(true)} data-disconnect-identity={kind}>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="text-destructive"
+              onClick={() => onDisconnect({
+                title: t("integrations:inst.disconnectWhat", { what: name }),
+                name,
+                leaving: [{ id: c.id, label: name, stops: isBot ? t("integrations:inst.stopsSteve") : t("integrations:inst.stopsYou") }],
+                keptNote: nativeFeishu ? t("integrations:inst.keptNoteFeishu") : undefined,
+              })}
+              data-disconnect-identity={kind}
+            >
               {t("integrations:detail.disconnect")}
             </Button>
           </div>

@@ -26,6 +26,19 @@ pub const ANY_TARGET: &str = "any";
 pub const MAX_INDEX_BYTES: usize = 1024 * 1024;
 const MAX_PLUGINS: usize = 200;
 const MAX_FIELDS: usize = 20;
+const MAX_REVOKE_HINT_BYTES: usize = 256;
+
+fn is_forbidden_hint_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
 
 /// Where a library is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,6 +275,10 @@ pub struct Plugin {
     pub entry: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub homepage: Option<String>,
+    /// Optional command or instruction for revoking upstream credentials manually when
+    /// disconnecting a plugin whose protocol does not support automatic revocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_hint: Option<String>,
     #[serde(default)]
     pub config: Vec<Field>,
     /// By the target the Hub was built for (`aarch64-apple-darwin`, …).
@@ -371,6 +388,17 @@ pub fn parse(bytes: &[u8]) -> Result<Index> {
             && !(h.starts_with("https://") && h.len() <= 500)
         {
             bail!(at("its homepage is https://"))
+        }
+        if let Some(hint) = &p.revoke_hint {
+            let trimmed = hint.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_REVOKE_HINT_BYTES
+                || trimmed.chars().any(is_forbidden_hint_char)
+            {
+                bail!(at(
+                    "its revoke_hint must be non-empty single-line text up to 256 bytes without control or bidi characters"
+                ))
+            }
         }
         if p.config.len() > MAX_FIELDS {
             bail!(at("has too many settings"))
@@ -587,5 +615,29 @@ mod tests {
             parsed(&v).unwrap().plugins[0].unsupported(),
             Some("contract")
         );
+    }
+
+    #[test]
+    fn revoke_hint_is_optional_and_bounded_single_line_text() {
+        let mut v = sample();
+        assert_eq!(parsed(&v).unwrap().plugins[0].revoke_hint, None);
+        v["plugins"][0]["revoke_hint"] = "example-gateway cred revoke <id>".into();
+        assert_eq!(
+            parsed(&v).unwrap().plugins[0].revoke_hint.as_deref(),
+            Some("example-gateway cred revoke <id>")
+        );
+        for bad in [
+            "",
+            "   ",
+            "line1\nline2",
+            "safe \u{202E}evil",
+            "safe \u{2066}evil",
+            "\x1b[31mcmd",
+            &"x".repeat(MAX_REVOKE_HINT_BYTES + 1),
+        ] {
+            let mut v = sample();
+            v["plugins"][0]["revoke_hint"] = bad.into();
+            assert!(parsed(&v).is_err(), "expected error for {bad:?}");
+        }
     }
 }

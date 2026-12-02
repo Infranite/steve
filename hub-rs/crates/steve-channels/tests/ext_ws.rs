@@ -421,6 +421,10 @@ async fn v6_a_reconnect_resumes_from_the_saved_cursor() {
     assert!(m.iter().all(|r| r[1].is_null()));
     assert_eq!(h.status(&id), "ok");
     rt.shutdown().await;
+    assert!(
+        h.fake.calls("disconnect").is_empty(),
+        "network drop, reconnect, and Hub runtime shutdown must never send disconnect/revoke RPC"
+    );
 }
 
 /// A service that gave no name at connect time names the account on a later connect; a name you
@@ -471,6 +475,10 @@ async fn the_platform_a_service_names_is_kept_current_and_never_an_account_chang
     eventually_sync("platform cleared", || platform(&h).is_null()).await;
     assert_eq!(h.status(&id), "ok");
     rt.shutdown().await;
+    assert!(
+        h.fake.calls("disconnect").is_empty(),
+        "network drop, reconnect, and Hub runtime shutdown must never send disconnect/revoke RPC"
+    );
 }
 
 /// V7: a cursor the service discarded → subscribe at now, and the time since the cursor was

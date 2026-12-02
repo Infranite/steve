@@ -2,8 +2,9 @@
  * connection or poller stopped, settings removed); its groups and messages stay unless you choose a cleanup level.
  * A cleanup always shows a dry run first (counts, what is kept and why) and needs an explicit confirmation; the Hub
  * backs up the database before it purges. Data: DELETE /connections/:id, /connections/:id/usage, /channels/cleanup*. */
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
@@ -13,10 +14,18 @@ import { toast } from "@/store"
 import { report } from "@/accounts/load"
 import { accountsApi, type RUsage } from "@/api/accounts"
 import { cleanupApi, LEVEL_TEXT, type CleanupLevel, type CleanupPlan, type CleanupTarget } from "@/api/cleanup"
+import {
+  createDisconnectProgress,
+  executeDisconnectBatch,
+  summarizeDisconnectToast,
+  type DisconnectProgress,
+} from "@/integrations/disconnect-upstream"
 import { SectionLabel, DiscChevron, SUMMARY } from "@/ui"
 
 /** one identity being disconnected: `stops` says what it no longer does */
 export type Leaving = { id: string; label: string; stops: string }
+/** parameters for opening `DisconnectDialog` from a higher-level route so SSE reloads never unmount it */
+export type DisconnectRequest = { title: string; name: string; leaving: Leaving[]; keptNote?: string }
 type Choice = "keep" | CleanupLevel
 
 function sum(plans: CleanupPlan[]): CleanupPlan {
@@ -49,14 +58,14 @@ export function PlanSummary({ plan, level }: { plan: CleanupPlan; level: Cleanup
   )
 }
 
-function Choices({ value, onChange, allowKeep }: { value: Choice; onChange: (v: Choice) => void; allowKeep: boolean }) {
+function Choices({ value, onChange, allowKeep, disabled }: { value: Choice; onChange: (v: Choice) => void; allowKeep: boolean; disabled?: boolean }) {
   const t = useT()
   const opts: Choice[] = allowKeep ? ["keep", "text", "all"] : ["text", "all"]
   return (
-    <RadioGroup value={value} onValueChange={(v) => onChange(v as Choice)} className="gap-2" aria-label={t("integrations:cleanup.history")}>
+    <RadioGroup value={value} disabled={disabled} onValueChange={(v) => !disabled && onChange(v as Choice)} className="gap-2" aria-label={t("integrations:cleanup.history")}>
       {opts.map((o) => (
-        <label key={o} className={"flex cursor-pointer items-start gap-2.5 rounded-lg px-3 py-2.5 transition-[background-color,box-shadow] duration-180 ease-(--ease-out) " + (value === o ? "bg-primary/8 ring-1 ring-primary/40" : "bg-muted/60 hover:bg-accent")} data-cleanup-choice={o}>
-          <RadioGroupItem value={o} className="mt-0.5" />
+        <label key={o} className={"flex items-start gap-2.5 rounded-lg px-3 py-2.5 transition-[background-color,box-shadow] duration-180 ease-(--ease-out) " + (disabled ? "cursor-not-allowed opacity-60 " : "cursor-pointer ") + (value === o ? "bg-primary/8 ring-1 ring-primary/40" : "bg-muted/60 hover:bg-accent")} data-cleanup-choice={o}>
+          <RadioGroupItem value={o} disabled={disabled} className="mt-0.5" />
           <span className="min-w-0"><span className={"type-body " + (o === "all" ? "text-destructive" : "")}>{LEVEL_TEXT[o][0]}</span><span className="block type-footnote text-muted-foreground">{LEVEL_TEXT[o][1]}</span></span>
         </label>))}
     </RadioGroup>
@@ -88,26 +97,77 @@ function CleanupPreview({ plan, error, retry, level }: { plan?: CleanupPlan; err
   return <div role="status" className="flex items-center gap-2 type-footnote text-muted-foreground"><Spinner className="size-3" />{t("integrations:cleanup.counting")}</div>
 }
 
+/** Shared default-checked upstream credential revocation toggle for Integrations and Account detail dialogs. */
+export function UpstreamPreDisconnectSection({
+  revokeUpstream,
+  onRevokeChange,
+  disabled,
+}: {
+  revokeUpstream: boolean
+  onRevokeChange: (checked: boolean) => void
+  disabled?: boolean
+}) {
+  const t = useT()
+  return (
+    <div className="flex flex-col gap-2 type-callout" data-disconnect-upstream>
+      <SectionLabel className="mb-0">{t("integrations:cleanup.upstreamTitle")}</SectionLabel>
+      <label className={"flex items-start gap-2.5 rounded-xl bg-muted/60 px-3.5 py-2.5 " + (disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer hover:bg-accent")}>
+        <Checkbox
+          checked={revokeUpstream}
+          disabled={disabled}
+          onCheckedChange={(v) => onRevokeChange(Boolean(v))}
+          className="mt-0.5"
+          data-disconnect-revoke-upstream
+        />
+        <span className="min-w-0 flex-1">
+          <span className="block type-body text-foreground">{t("integrations:cleanup.revokeUpstream")}</span>
+          <span className="block type-footnote text-muted-foreground">{t("integrations:cleanup.revokeUpstreamSub")}</span>
+        </span>
+      </label>
+    </div>
+  )
+}
+
 /** 断开: one identity, or the whole installation (all its identities, you first) */
 export function DisconnectDialog({ title, name, leaving, keptNote, onClose, onDone }: { title: string; name: string; leaving: Leaving[]; keptNote?: string; onClose: () => void; onDone: () => void }) {
   const t = useT()
   const [usage, setUsage] = useState<RUsage[] | null>(null), [choice, setChoice] = useState<Choice>("keep"), [typed, setTyped] = useState(""), [busy, setBusy] = useState(false)
+  const [revokeUpstream, setRevokeUpstream] = useState(true)
+  const [partialCount, setPartialCount] = useState(0)
+  const progressRef = useRef<DisconnectProgress>(createDisconnectProgress())
   useEffect(() => { Promise.all(leaving.map((l) => accountsApi.usage(l.id))).then(setUsage, () => setUsage([])) }, [])
   const targets = leaving.map((l) => ({ connection_id: l.id }))
   const preview = usePlan(targets, choice), { plan } = preview
   const used = (usage ?? []).flatMap((u) => [...u.flows.map((f) => t("integrations:cleanup.usageFlow", { name: f.name })), ...u.sources.map((x) => t("integrations:cleanup.usageSource", { name: x.name }))])
   const spaces = (usage ?? []).reduce((n, u) => n + (u.spaces || 0), 0)
   const needName = choice === "all", ok = !needName || typed.trim() === name.trim()
+  const locked = busy || partialCount > 0
+  const handleCancel = () => {
+    if (busy) return
+    if (progressRef.current.completed.size > 0) {
+      onDone()
+      return
+    }
+    onClose()
+  }
   const go = async () => {
     setBusy(true)
     try {
-      if (choice !== "keep") for (const [i, tg] of targets.entries()) await cleanupApi.run(tg, choice, plan?.previews?.[i]?.decision_ids)
-      for (const l of [...leaving].reverse()) await accountsApi.disconnect(l.id)
-      toast(choice === "keep" ? t("integrations:cleanup.disconnected") : t("integrations:cleanup.disconnectedCleaned")); onDone()
-    } catch (e) { report(e) } finally { setBusy(false) }
+      const outcomes = await executeDisconnectBatch(leaving, progressRef.current, {
+        runCleanup: choice === "keep" ? undefined : async (_id, i) => {
+          await cleanupApi.run(targets[i], choice, plan?.previews?.[i]?.decision_ids)
+        },
+        disconnect: (id) => accountsApi.disconnect(id, { revokeUpstream }),
+      })
+      toast(summarizeDisconnectToast(outcomes, choice !== "keep"))
+      onDone()
+    } catch (e) { report(e) } finally {
+      setPartialCount(progressRef.current.completed.size)
+      setBusy(false)
+    }
   }
   return (
-    <Dialog open onOpenChange={(o) => !o && !busy && onClose()}>
+    <Dialog open onOpenChange={(o) => !o && handleCancel()}>
       <DialogContent className="max-h-[90dvh] gap-4 overflow-y-auto rounded-2xl" style={{ maxWidth: 520 }} data-disconnect-dialog>
         <DialogHeader><DialogTitle className="type-headline">{title}</DialogTitle>
           <DialogDescription className="type-callout">{t("integrations:cleanup.desc")}</DialogDescription></DialogHeader>
@@ -124,13 +184,20 @@ export function DisconnectDialog({ title, name, leaving, keptNote, onClose, onDo
             {keptNote && <li>{keptNote}</li>}
           </ul>
         </div>
+        {usage && (
+          <UpstreamPreDisconnectSection
+            revokeUpstream={revokeUpstream}
+            onRevokeChange={setRevokeUpstream}
+            disabled={locked}
+          />
+        )}
         <div className="flex flex-col gap-2"><SectionLabel className="mb-0">{t("integrations:cleanup.history")}</SectionLabel>
-          <Choices value={choice} onChange={setChoice} allowKeep />
+          <Choices value={choice} onChange={setChoice} allowKeep disabled={locked} />
           {choice !== "keep" && <CleanupPreview {...preview} level={choice} />}
-          {needName && <label className="flex flex-col gap-1 type-footnote text-muted-foreground">{t("integrations:cleanup.typeToConfirm", { name })}<Input className="rounded-lg" value={typed} onChange={(e) => setTyped(e.target.value)} aria-label={t("integrations:cleanup.typeAria", { name })} data-cleanup-typed /></label>}
+          {needName && <label className="flex flex-col gap-1 type-footnote text-muted-foreground">{t("integrations:cleanup.typeToConfirm", { name })}<Input className="rounded-lg" value={typed} disabled={locked} onChange={(e) => setTyped(e.target.value)} aria-label={t("integrations:cleanup.typeAria", { name })} data-cleanup-typed /></label>}
           {choice !== "keep" && <div className="type-footnote text-muted-foreground">{t("integrations:cleanup.backupFirst")}</div>}
         </div>
-        <DialogFooter className="gap-2"><Button variant="outline" disabled={busy} onClick={onClose}>{t("common:action.cancel")}</Button>
+        <DialogFooter className="gap-2"><Button variant="outline" disabled={busy} onClick={handleCancel}>{t("common:action.cancel")}</Button>
           <Button variant="destructive" disabled={busy || !usage || !ok || (choice !== "keep" && !plan)} onClick={() => void go()} data-disconnect-confirm>{busy && <Spinner />}{choice === "keep" ? t("integrations:cleanup.disconnect") : t("integrations:cleanup.disconnectDelete")}</Button></DialogFooter>
       </DialogContent>
     </Dialog>

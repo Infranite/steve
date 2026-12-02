@@ -62,9 +62,13 @@ pub struct SpawnSpec<'a> {
     pub stdin: StdioSpec,
     pub stdout: StdioSpec,
     pub stderr: StdioSpec,
-    /// Additional caller-owned descriptors to inherit across `exec` (at distinct slots `>= 3`
-    /// with `FD_CLOEXEC` cleared in the child, e.g. an exclusive repository lock file).
+    /// Additional caller-owned descriptors to inherit across `exec` at arbitrary distinct slots
+    /// `>= 3` with `FD_CLOEXEC` cleared in the child (e.g. an exclusive repository lock file).
     pub extra_inherit_fds: &'a [RawFd],
+    /// Caller-owned descriptors mapped to exact child descriptor numbers `(src_fd, target_fd)`
+    /// (`target_fd >= 3`, distinct), with `FD_CLOEXEC` cleared in the child under
+    /// `POSIX_SPAWN_CLOEXEC_DEFAULT` (e.g. plugin secret pipes at `/dev/fd/3` and `/dev/fd/4`).
+    pub mapped_fds: &'a [(RawFd, RawFd)],
 }
 
 /// Result of [`spawn`]: direct child PID and parent-side pipe descriptors (if requested).
@@ -150,9 +154,9 @@ fn cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((read, write))
 }
 
-fn dup_cloexec_above_stdio(fd: RawFd) -> io::Result<OwnedFd> {
-    // SAFETY: `F_DUPFD_CLOEXEC` duplicates an open descriptor to a fresh slot >= 3 with CLOEXEC.
-    let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, FIRST_NON_STDIO_FD) };
+fn dup_cloexec_at_least(fd: RawFd, min_fd: RawFd) -> io::Result<OwnedFd> {
+    // SAFETY: `F_DUPFD_CLOEXEC` duplicates an open descriptor to a fresh slot >= `min_fd` with CLOEXEC.
+    let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min_fd) };
     if duped < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -196,8 +200,26 @@ pub fn spawn(spec: SpawnSpec<'_>) -> io::Result<Spawned> {
     let spawn_path_c = cstring_os(resolved_program.as_os_str())?;
     let argv0_c = cstring_os(spec.program)?;
 
-    // Keep all duplicated child-side source fds alive across `posix_spawn` at slots >= 3 so
-    // `adddup2(_, 0/1/2)` never aliases another source fd.
+    let mut used_targets: Vec<RawFd> =
+        Vec::with_capacity(spec.mapped_fds.len() + spec.extra_inherit_fds.len());
+    for &(_, target) in spec.mapped_fds {
+        if target < FIRST_NON_STDIO_FD || target == RawFd::MAX || used_targets.contains(&target) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid or duplicate mapped target fd {target}"),
+            ));
+        }
+        used_targets.push(target);
+    }
+    let min_stage_fd = used_targets
+        .iter()
+        .copied()
+        .max()
+        .map_or(FIRST_NON_STDIO_FD, |m| m + 1)
+        .max(FIRST_NON_STDIO_FD);
+
+    // Keep all duplicated child-side source fds alive across `posix_spawn` at slots >= `min_stage_fd`
+    // so `adddup2(_, 0/1/2)` and explicit `mapped_fds` never alias another source fd.
     let mut keep_alive: Vec<OwnedFd> = Vec::new();
     let mut actions = FileActions::new()?;
 
@@ -241,7 +263,7 @@ pub fn spawn(spec: SpawnSpec<'_>) -> io::Result<Spawned> {
                 } else {
                     (write, read)
                 };
-                let safe_src = dup_cloexec_above_stdio(child_end.as_raw_fd())?;
+                let safe_src = dup_cloexec_at_least(child_end.as_raw_fd(), min_stage_fd)?;
                 drop(child_end);
                 // SAFETY: `safe_src` remains alive in `keep_alive` until after `posix_spawn`.
                 unsafe { check_rc(fa_adddup2(&mut actions.0, safe_src.as_raw_fd(), target_fd))? };
@@ -250,7 +272,7 @@ pub fn spawn(spec: SpawnSpec<'_>) -> io::Result<Spawned> {
                 Ok(())
             }
             StdioSpec::Fd(fd) => {
-                let safe_src = dup_cloexec_above_stdio(fd)?;
+                let safe_src = dup_cloexec_at_least(fd, min_stage_fd)?;
                 // SAFETY: `safe_src` remains alive in `keep_alive` until after `posix_spawn`.
                 unsafe { check_rc(fa_adddup2(&mut actions.0, safe_src.as_raw_fd(), target_fd))? };
                 keep_alive.push(safe_src);
@@ -263,13 +285,20 @@ pub fn spawn(spec: SpawnSpec<'_>) -> io::Result<Spawned> {
     wire_stdio(1, spec.stdout, false, &mut parent_stdout)?;
     wire_stdio(2, spec.stderr, false, &mut parent_stderr)?;
 
-    // Duplicate extra inherited descriptors above stdio and map each to a distinct target slot
+    // Map explicit `(src_fd, target_fd)` descriptors via staged CLOEXEC copies above all targets.
+    for &(src_fd, target_fd) in spec.mapped_fds {
+        let safe_src = dup_cloexec_at_least(src_fd, min_stage_fd)?;
+        // SAFETY: `safe_src` stays alive until after `posix_spawn` and `safe_src != target_fd`.
+        unsafe { check_rc(fa_adddup2(&mut actions.0, safe_src.as_raw_fd(), target_fd))? };
+        keep_alive.push(safe_src);
+    }
+
+    // Duplicate extra inherited descriptors above all targets and map each to a distinct slot
     // >= 3 so `adddup2` clears `FD_CLOEXEC` in the child even under `POSIX_SPAWN_CLOEXEC_DEFAULT`.
     let mut extra_srcs = Vec::with_capacity(spec.extra_inherit_fds.len());
     for &fd in spec.extra_inherit_fds {
-        extra_srcs.push(dup_cloexec_above_stdio(fd)?);
+        extra_srcs.push(dup_cloexec_at_least(fd, min_stage_fd)?);
     }
-    let mut used_targets: Vec<RawFd> = Vec::with_capacity(extra_srcs.len());
     let forbidden: Vec<RawFd> = keep_alive
         .iter()
         .chain(extra_srcs.iter())
@@ -363,4 +392,123 @@ pub fn spawn(spec: SpawnSpec<'_>) -> io::Result<Spawned> {
         stdout: parent_stdout,
         stderr: parent_stderr,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn reap(pid: libc::pid_t) -> libc::c_int {
+        let mut status: libc::c_int = 0;
+        loop {
+            // SAFETY: `pid` is a direct child spawned by the test.
+            let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if rc == pid {
+                return status;
+            }
+            let err = io::Error::last_os_error();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::Interrupted,
+                "waitpid failed: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn mapped_fds_deliver_payloads_and_cloexec_closes_unmapped_fds() {
+        let (cfg_r, cfg_w) = cloexec_pipe().unwrap();
+        let (tok_r, tok_w) = cloexec_pipe().unwrap();
+        let (secret_r, secret_w) = cloexec_pipe().unwrap();
+        let mut secret_w = std::fs::File::from(secret_w);
+        secret_w.write_all(b"unmapped-secret").unwrap();
+        drop(secret_w);
+
+        let leak_fd = secret_r.as_raw_fd();
+        let script = format!(
+            "printf 'cfg='; cat /dev/fd/3; printf '\\ntok='; cat /dev/fd/4; printf '\\nleak='; if cat <&{leak_fd} 2>/dev/null; then echo OPEN; else echo CLOSED; fi"
+        );
+        let env = [
+            (OsString::from("PATH"), OsString::from("/bin:/usr/bin")),
+            (OsString::from("LC_ALL"), OsString::from("C")),
+        ];
+        let spawned = spawn(SpawnSpec {
+            program: OsStr::new("/bin/sh"),
+            args: &[OsStr::new("-c"), OsStr::new(&script)],
+            env: EnvSpec::Clear(&env),
+            cwd: None,
+            isolation: ProcessIsolation::ProcessGroup,
+            stdin: StdioSpec::Null,
+            stdout: StdioSpec::Pipe,
+            stderr: StdioSpec::Null,
+            extra_inherit_fds: &[],
+            mapped_fds: &[(cfg_r.as_raw_fd(), 3), (tok_r.as_raw_fd(), 4)],
+        })
+        .unwrap();
+        drop(cfg_r);
+        drop(tok_r);
+
+        let mut cfg_file = std::fs::File::from(cfg_w);
+        let mut tok_file = std::fs::File::from(tok_w);
+        cfg_file.write_all(br#"{"secret":"alpha"}"#).unwrap();
+        drop(cfg_file);
+        tok_file.write_all(b"bearer-beta").unwrap();
+        drop(tok_file);
+
+        let mut out = String::new();
+        std::fs::File::from(spawned.stdout.unwrap())
+            .read_to_string(&mut out)
+            .unwrap();
+        let status = reap(spawned.pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "status={status}"
+        );
+        assert!(out.contains(r#"cfg={"secret":"alpha"}"#), "{out}");
+        assert!(out.contains("tok=bearer-beta"), "{out}");
+        assert!(
+            out.contains("leak=CLOSED"),
+            "unmapped fd must be closed in child: {out}"
+        );
+        assert!(!out.contains("unmapped-secret"), "{out}");
+        drop(secret_r);
+    }
+
+    #[test]
+    fn mapped_fds_reject_stdio_and_duplicate_targets() {
+        let (r, _w) = cloexec_pipe().unwrap();
+        let env = [(OsString::from("PATH"), OsString::from("/bin:/usr/bin"))];
+        let err = spawn(SpawnSpec {
+            program: OsStr::new("/bin/sh"),
+            args: &[OsStr::new("-c"), OsStr::new("true")],
+            env: EnvSpec::Clear(&env),
+            cwd: None,
+            isolation: ProcessIsolation::ProcessGroup,
+            stdin: StdioSpec::Null,
+            stdout: StdioSpec::Null,
+            stderr: StdioSpec::Null,
+            extra_inherit_fds: &[],
+            mapped_fds: &[(r.as_raw_fd(), 2)],
+        })
+        .err()
+        .expect("target fd 2 must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let err = spawn(SpawnSpec {
+            program: OsStr::new("/bin/sh"),
+            args: &[OsStr::new("-c"), OsStr::new("true")],
+            env: EnvSpec::Clear(&env),
+            cwd: None,
+            isolation: ProcessIsolation::ProcessGroup,
+            stdin: StdioSpec::Null,
+            stdout: StdioSpec::Null,
+            stderr: StdioSpec::Null,
+            extra_inherit_fds: &[],
+            mapped_fds: &[(r.as_raw_fd(), 3), (r.as_raw_fd(), 3)],
+        })
+        .err()
+        .expect("duplicate target fd 3 must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 }

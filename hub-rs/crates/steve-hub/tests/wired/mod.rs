@@ -975,7 +975,7 @@ async fn plugin_identity_roundtrip(bot: bool) {
 
     let lib = e._home.path().join("library");
     std::fs::create_dir_all(&lib).expect("library");
-    let script = b"#!/bin/sh\necho \"$STEVE_PLUGIN_LISTEN\" > listen.txt\ncp \"$STEVE_PLUGIN_CONFIG\" config.txt\nexec cat\n";
+    let script = b"#!/bin/sh\ncat \"$STEVE_PLUGIN_CONFIG\" > config.txt.tmp && mv config.txt.tmp config.txt\ncat \"$STEVE_PLUGIN_TOKEN_FILE\" > token.txt.tmp && mv token.txt.tmp token.txt\nprintf '%s' \"$STEVE_PLUGIN_LISTEN\" > listen.txt.tmp && mv listen.txt.tmp listen.txt\nexec cat\n";
     let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
         Vec::new(),
         flate2::Compression::fast(),
@@ -1014,6 +1014,7 @@ async fn plugin_identity_roundtrip(bot: bool) {
         "id": "echo", "name": "Echo", "summary": "Says it back", "kind": "channel",
         "version": "0.1.0", "contract": 1, "entry": "bin/echo",
         "identity": if bot { "bot" } else { "self" },
+        "revoke_hint": "echo-gateway cred revoke <id>",
         "config": [{"key": "address", "label": "Address"}, {"key": "token", "label": "Token", "secret": true}],
         "artifacts": artifacts,
     }, {
@@ -1068,7 +1069,8 @@ async fn plugin_identity_roundtrip(bot: bool) {
                 if let [dir] = &dirs[..]
                     && let Ok(listen) = std::fs::read_to_string(dir.join("data/listen.txt"))
                     && let Ok(address) = listen.trim().parse()
-                    && let Ok(token) = std::fs::read_to_string(dir.join("token"))
+                    && let Ok(token) = std::fs::read_to_string(dir.join("data/token.txt"))
+                    && !token.is_empty()
                 {
                     let fake = FakeExtWs::start_at(address).await.expect("fake");
                     fake.with(|w| {
@@ -1095,21 +1097,23 @@ async fn plugin_identity_roundtrip(bot: bool) {
         v["instance"],
         dir.file_name().and_then(|n| n.to_str()).expect("id")
     );
-    // the plugin got the settings as entered, in a file only the Hub's user reads
+    // the plugin received its merged settings via in-memory pipe without writing secrets to disk
     let got: Value =
         serde_json::from_slice(&std::fs::read(dir.join("data/config.txt")).expect("config"))
             .expect("json");
     assert_eq!(got, config);
+    assert!(!dir.join("config.json").exists());
+    assert!(!dir.join("token").exists());
+    let inst_disk = std::fs::read_to_string(dir.join("instance.json")).expect("instance.json");
+    assert!(!inst_disk.contains("gateway-secret"), "{inst_disk}");
     {
         use std::os::unix::fs::PermissionsExt;
-        for f in ["config.json", "token"] {
-            let mode = std::fs::metadata(dir.join(f))
-                .expect(f)
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600, "{f}");
-        }
+        let mode = std::fs::metadata(dir.join("instance.json"))
+            .expect("instance.json")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
     // the connection is an ordinary external-channel one, on the account the service signed in as
     let (_, cs) = e.call("GET", "/api/connections", None).await;
@@ -1151,11 +1155,36 @@ async fn plugin_identity_roundtrip(bot: bool) {
         .call("DELETE", "/api/plugins/installed/library/echo", None)
         .await;
     assert_eq!(s, 409, "{v}");
-    // disconnecting is all it takes to stop the plugin and remove what it kept
+    // usage reports upstream credential disposition before disconnect
+    let (s, usage) = e
+        .call("GET", &format!("/api/connections/{connection}/usage"), None)
+        .await;
+    assert_eq!(s, 200, "{usage}");
+    assert_eq!(
+        usage["upstream_credential"]["supports_revoke"],
+        json!(false),
+        "{usage}"
+    );
+    assert_eq!(
+        usage["upstream_credential"]["manual_hint"],
+        json!("echo-gateway cred revoke <id>"),
+        "{usage}"
+    );
+    // disconnecting with opt-in upstream revoke stops the plugin, reports manual hint, and cleans up
     let (s, v) = e
-        .call("DELETE", &format!("/api/connections/{connection}"), None)
+        .call(
+            "DELETE",
+            &format!("/api/connections/{connection}?revoke_upstream=true"),
+            None,
+        )
         .await;
     assert!(s < 300, "{s} {v}");
+    assert_eq!(v["upstream_revoke"]["status"], json!("unsupported"), "{v}");
+    assert_eq!(
+        v["upstream_revoke"]["manual_hint"],
+        json!("echo-gateway cred revoke <id>"),
+        "{v}"
+    );
     for _ in 0..200 {
         if !dir.exists() {
             break;

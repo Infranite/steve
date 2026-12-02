@@ -175,13 +175,28 @@ async fn patch_one(
     to(out)
 }
 
+fn default_revoke_upstream() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct DisconnectQuery {
+    #[serde(default = "default_revoke_upstream")]
+    revoke_upstream: bool,
+}
+
 async fn delete_one(
     Extension(c): Extension<Connections>,
     who: Caller,
     Path(id): Path<String>,
+    Query(q): Query<DisconnectQuery>,
 ) -> VaultResult<Json<Value>> {
-    let usage = c.disconnect(&who, &id).await?;
-    Ok(Json(json!({ "ok": true, "usage": usage })))
+    let out = c.disconnect_with(&who, &id, q.revoke_upstream).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "usage": out.usage,
+        "upstream_revoke": out.upstream_revoke,
+    })))
 }
 
 async fn reauth(

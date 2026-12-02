@@ -443,6 +443,131 @@ pub struct Minted {
     pub expires_at: i64,
 }
 
+/// Maximum UTF-8 byte length kept for an upstream revocation error summary.
+const MAX_REVOKE_ERROR_BYTES: usize = 256;
+
+/// Outcome of handling the upstream credential when disconnecting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamRevokeStatus {
+    /// Upstream revocation was not requested (default); only local vault secrets were destroyed.
+    Skipped,
+    /// Upstream provider or plugin confirmed credential revocation.
+    Revoked,
+    /// Provider or plugin does not support automatic upstream revocation.
+    Unsupported,
+    /// Automatic revocation was attempted but failed; local disconnect still proceeded.
+    Failed,
+}
+
+impl UpstreamRevokeStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Skipped => "skipped",
+            Self::Revoked => "revoked",
+            Self::Unsupported => "unsupported",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// How upstream credentials are handled when a connection is disconnected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UpstreamRevoke {
+    pub status: UpstreamRevokeStatus,
+    /// Copyable CLI command or manual action hint (never carries secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_hint: Option<String>,
+    /// Bounded diagnostic error summary when `status == UpstreamRevokeStatus::Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl UpstreamRevoke {
+    pub fn skipped(manual_hint: Option<String>) -> Self {
+        Self {
+            status: UpstreamRevokeStatus::Skipped,
+            manual_hint,
+            error: None,
+        }
+    }
+
+    pub fn revoked() -> Self {
+        Self {
+            status: UpstreamRevokeStatus::Revoked,
+            manual_hint: None,
+            error: None,
+        }
+    }
+
+    pub fn unsupported(manual_hint: Option<String>) -> Self {
+        Self {
+            status: UpstreamRevokeStatus::Unsupported,
+            manual_hint,
+            error: None,
+        }
+    }
+
+    pub fn failed(manual_hint: Option<String>, error: impl AsRef<str>) -> Self {
+        Self {
+            status: UpstreamRevokeStatus::Failed,
+            manual_hint,
+            error: Some(bound_revoke_error(error.as_ref())),
+        }
+    }
+}
+
+/// Pre-disconnect description of how upstream credentials can be handled (`GET /connections/:id/usage`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UpstreamCredentialInfo {
+    /// Whether this provider supports automatic upstream revocation when opted in on disconnect.
+    pub supports_revoke: bool,
+    /// Copyable manual revocation command or hint when unsupported or automatic revoke fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_hint: Option<String>,
+}
+
+fn is_bidi_or_format_spoof(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn bound_revoke_error(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_REVOKE_ERROR_BYTES));
+    let mut prev_space = true;
+    for c in raw.chars() {
+        if is_bidi_or_format_spoof(c) {
+            continue;
+        }
+        let ch = if matches!(c, '\n' | '\r' | '\t') {
+            ' '
+        } else if c.is_control() {
+            continue;
+        } else {
+            c
+        };
+        if ch == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if cleaned.len() + ch.len_utf8() > MAX_REVOKE_ERROR_BYTES {
+            break;
+        }
+        cleaned.push(ch);
+    }
+    cleaned.trim_end().to_owned()
+}
+
 /// One kind of connection (an adapter). Registered once at startup with
 /// [`super::ConnectionsBuilder::provider`]; the other modules' adapter traits (`MailAdapter`,
 /// channels, directory) extend it.
@@ -632,12 +757,43 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         1
     }
 
-    /// Revokes at the provider on disconnect (best effort). Default: RFC 7009 at the spec's
-    /// `revoke_url` when there is one, else nothing.
-    async fn revoke(&self, cx: &ConnCx) -> Result<(), ProviderError> {
-        match self.oauth() {
-            Some(spec) if spec.revoke_url.is_some() => oauth::revoke(cx, spec).await,
-            _ => Ok(()),
+    /// Describes before disconnect whether this provider can revoke upstream credentials
+    /// automatically and any copyable manual revocation hint.
+    fn upstream_credential_info(&self, _config: &Value) -> UpstreamCredentialInfo {
+        UpstreamCredentialInfo {
+            supports_revoke: self.oauth().is_some_and(|spec| spec.revoke_url.is_some()),
+            manual_hint: None,
         }
+    }
+
+    /// Revokes at the provider on disconnect (best effort). Default: RFC 7009 at the spec's
+    /// `revoke_url` when there is one, else [`UpstreamRevoke::unsupported`].
+    async fn revoke(&self, cx: &ConnCx) -> Result<UpstreamRevoke, ProviderError> {
+        match self.oauth() {
+            Some(spec) if spec.revoke_url.is_some() => {
+                oauth::revoke(cx, spec).await?;
+                Ok(UpstreamRevoke::revoked())
+            }
+            _ => Ok(UpstreamRevoke::unsupported(
+                self.upstream_credential_info(cx.config()).manual_hint,
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod revoke_error_tests {
+    use super::*;
+
+    #[test]
+    fn bound_revoke_error_strips_controls_and_bidi_chars_and_bounds_utf8_bytes() {
+        let dirty = "  upstream\x1b[31m\0 failed\r\n\t\u{202E}spoof\u{2066}end  ";
+        assert_eq!(bound_revoke_error(dirty), "upstream[31m failed spoofend");
+
+        let long_cjk = "错".repeat(200);
+        let bounded = bound_revoke_error(&long_cjk);
+        assert!(bounded.len() <= MAX_REVOKE_ERROR_BYTES);
+        assert!(bounded.chars().all(|c| c == '错'));
+        assert!(!bounded.is_empty());
     }
 }

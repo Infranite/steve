@@ -22,6 +22,8 @@ import { hasExternalWritePolicy, ServiceWritePolicy } from "@/accounts/write-pol
 import { useT } from "@/i18n"
 import { num } from "@/i18n/format"
 import { accountRowDisplay, matchesRawHandle } from "@/people/identities"
+import { UpstreamPreDisconnectSection } from "@/integrations/disconnect"
+import { summarizeDisconnectToast } from "@/integrations/disconnect-upstream"
 
 const SYS_I: Record<string, any> = { comm: MailIcon, code: CodeIcon, cloud: CloudIcon, finance: CreditCardIcon, calendar: CalendarIcon }
 const iconOf = (a: { system: { id: string; kind: string } }) => a.system.id === "phone" ? PhoneIcon : /feishu|slack/.test(a.system.id) ? MessageSquareIcon : SYS_I[a.system.kind] ?? KeyRoundIcon
@@ -145,12 +147,23 @@ function AccountDetail({ id }: { id: string }) {
     return { a, c, adapter: c ? adapters.find((x) => x.id === c.adapter) ?? null : null }
   }, { events: ["account", "connection", "vault"] })
   const [rm, setRm] = useState(false), [edit, setEdit] = useState(false), [newItem, setNewItem] = useState(false), [busy, act] = useBusy()
-  if (L.loading) return <Loading title={t("accounts:page.title")} back={["#/accounts", t("accounts:page.title")]} />
-  if (L.error || !L.data) return <Failed title={t("accounts:page.title")} err={L.status === 404 ? t("accounts:detail.notFound") : (L.error?.message ?? "")} back={["#/accounts", t("accounts:page.title")]} />
+  const [disconnectReq, setDisconnectReq] = useState<{ connectionId: string; label: string; usage: RUsage } | null>(null)
+  const disconnectModal = disconnectReq ? (
+    <AccountDisconnectDialog
+      connectionId={disconnectReq.connectionId}
+      label={disconnectReq.label}
+      usage={disconnectReq.usage}
+      onClose={() => setDisconnectReq(null)}
+      onDone={() => { setDisconnectReq(null); void L.reload() }}
+    />
+  ) : null
+  if (L.loading) return <><Loading title={t("accounts:page.title")} back={["#/accounts", t("accounts:page.title")]} />{disconnectModal}</>
+  if (L.error || !L.data) return <><Failed title={t("accounts:page.title")} err={L.status === 404 ? t("accounts:detail.notFound") : (L.error?.message ?? "")} back={["#/accounts", t("accounts:page.title")]} />{disconnectModal}</>
   const { a, c, adapter } = L.data
   const mine = a.party.is_me || a.party.type === "org" || a.party.type === "team"
   const back: [string, string] = mine ? ["#/accounts", t("accounts:page.title")] : ["#/contacts/" + a.party.id, a.party.name]
   return (
+    <>
     <Page title={a.display_name || a.handle} back={back} max={680} sub={<Meta><span>{a.system.name}</span><span>{kindLabel(a.kind)}</span><span className="font-mono">{a.handle}</span></Meta>}
       actions={<><Button size="sm" variant="ghost" onClick={() => setEdit(true)} data-edit-account>{t("common:action.edit")}</Button><Button size="sm" variant="ghost" className="text-destructive" onClick={() => setRm(true)} data-rm-plain>{t("common:action.remove")}</Button></>}>
       <AlertDialog open={rm} onOpenChange={setRm}><AlertDialogContent>
@@ -163,13 +176,86 @@ function AccountDetail({ id }: { id: string }) {
         <Section label={t("accounts:detail.owner")}><Panel><Row title={a.party.name} sub={t(a.verified ? "accounts:detail.verifiedSource" : "accounts:detail.unverifiedSource", { source: a.source_label || a.source })} onClick={() => go("#/contacts/" + a.party.id)} controls={!a.verified}>
           {!a.verified && <Button size="xs" variant="outline" disabled={busy} onClick={(e) => { e.stopPropagation(); void act(() => accountsApi.patchAccount(a.id, { verified: true }), t("accounts:detail.verified")).then((r) => r && L.reload()) }} data-verify-account>{t("common:action.confirm")}</Button>}
           <Chevron /></Row></Panel></Section>
-        {mine && <Section label={t("accounts:detail.connection")}>{c ? <Connection c={c} adapter={adapter} label={a.display_name || a.handle} mine={mine} onChange={L.reload} />
+        {mine && <Section label={t("accounts:detail.connection")}>{c ? <Connection c={c} adapter={adapter} mine={mine} onChange={L.reload} onDisconnect={(usage) => setDisconnectReq({ connectionId: c.id, label: a.display_name || a.handle, usage })} />
           : <Blank>{a.system.kind === "finance" ? t("accounts:detail.notConnectedFinance") : t("accounts:detail.notConnected")}</Blank>}</Section>}
         {mine && <Section label={t("accounts:detail.vaultSection", { n: num(a.vault_items.length) })} right={<Button size="xs" variant="ghost" className="text-muted-foreground" onClick={() => setNewItem(true)} data-new-vault-for-account><PlusIcon />{t("accounts:detail.newVaultItem")}</Button>}>
           {a.vault_items.length ? <Panel>{a.vault_items.map((v) => <Row key={v.id} icon={<Tile I={KeyRoundIcon} />} title={v.title} onClick={() => go("#/vault/" + v.id)} data-vault-row={v.title}><Chevron /></Row>)}</Panel>
             : <Empty title={t("accounts:detail.vaultEmpty")} sub={t("accounts:detail.vaultEmptySub")} />}</Section>}
       </div>
     </Page>
+    {disconnectModal}
+    </>
+  )
+}
+
+function AccountDisconnectDialog({
+  connectionId,
+  label,
+  usage,
+  onClose,
+  onDone,
+}: {
+  connectionId: string
+  label: string
+  usage: RUsage
+  onClose: () => void
+  onDone: () => void
+}) {
+  const t = useT()
+  const [busy, setBusy] = useState(false)
+  const [revokeUpstream, setRevokeUpstream] = useState(true)
+  const used = [
+    ...usage.flows.map((f) => t("accounts:conn.usedFlow", { name: f.name })),
+    ...usage.sources.map((x) => t("accounts:conn.usedSource", { name: x.name })),
+    ...(usage.spaces ? [t("accounts:conn.usedSpaces", { count: usage.spaces })] : []),
+  ]
+  const confirm = async () => {
+    setBusy(true)
+    try {
+      const res = await accountsApi.disconnect(connectionId, { revokeUpstream })
+      toast(summarizeDisconnectToast(
+        [{ id: connectionId, label, upstreamRevoke: res?.upstream_revoke }],
+        false,
+      ))
+      onDone()
+    } catch (e) {
+      report(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <AlertDialog open onOpenChange={(o) => { if (!o && !busy) onClose() }}>
+      <AlertDialogContent data-disconnect-dialog>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{t("accounts:conn.disconnectTitle", { label })}</AlertDialogTitle>
+          <AlertDialogDescription>{used.length ? t("accounts:conn.disconnectDesc") : t("accounts:conn.disconnectDescUnused")}</AlertDialogDescription>
+        </AlertDialogHeader>
+        {used.length > 0 && (
+          <div className="type-callout" data-usage>
+            <div className="mb-1.5 text-muted-foreground">{t("accounts:conn.willStop")}</div>
+            <ul className="list-disc pl-5">{used.map((u) => <li key={u}>{u}</li>)}</ul>
+          </div>
+        )}
+        <UpstreamPreDisconnectSection
+          revokeUpstream={revokeUpstream}
+          onRevokeChange={setRevokeUpstream}
+          disabled={busy}
+        />
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={busy}>{t("common:action.cancel")}</AlertDialogCancel>
+          <AlertDialogAction
+            variant="destructive"
+            disabled={busy}
+            onClick={(e) => { e.preventDefault(); void confirm() }}
+            data-disconnect-confirm
+          >
+            {busy && <Spinner />}
+            {t("accounts:conn.disconnect")}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   )
 }
 
@@ -196,9 +282,9 @@ const adapterIcon = (id: string) => { const I = ADAPTER_I.find(([r]) => r.test(i
 /** one connection as an affectUI settings card: the switch is whether it receives; a mailbox's settings and the
  * capabilities it may use are its sections. Everything saves at once except a mailbox's two texts, which have their own
  * save bar; pausing waits until those are saved or discarded, so folding the card never hides an unsaved edit */
-function Connection({ c, adapter, label, mine, onChange }: { c: RConnection; adapter: RAdapter | null; label: string; mine: boolean; onChange: () => void }) {
+function Connection({ c, adapter, mine, onChange, onDisconnect }: { c: RConnection; adapter: RAdapter | null; mine: boolean; onChange: () => void; onDisconnect: (usage: RUsage) => void }) {
   const t = useT()
-  const [busy, act] = useBusy(), [cred, setCred] = useState<string[] | null>(null), [usage, setUsage] = useState<RUsage | null>(null), [asking, setAsking] = useState(false)
+  const [busy, act] = useBusy(), [cred, setCred] = useState<string[] | null>(null), [asking, setAsking] = useState(false)
   const m = useMailSettings(mine && MAIL_ADAPTERS.includes(c.adapter) ? c.id : null)
   const [s, dot] = connStatusOf(c)
   const personalWrites = hasExternalWritePolicy(c.detail) && c.available_caps.includes("msg.send_as_user")
@@ -210,19 +296,13 @@ function Connection({ c, adapter, label, mine, onChange }: { c: RConnection; ada
   }
   /* from the 待处理 card: “重新授权” lands here with /reauth and goes on directly */
   useEffect(() => { if (reauthFor === c.account_id) { reauthFor = null; void reauth() } }, [])
-  const askDisconnect = async () => { setAsking(true); try { setUsage(await accountsApi.usage(c.id)) } catch (e) { report(e) } finally { setAsking(false) } }
-  const used = usage ? [...usage.flows.map((f) => t("accounts:conn.usedFlow", { name: f.name })), ...usage.sources.map((x) => t("accounts:conn.usedSource", { name: x.name })), ...(usage.spaces ? [t("accounts:conn.usedSpaces", { count: usage.spaces })] : [])] : []
+  const askDisconnect = async () => { setAsking(true); try { onDisconnect(await accountsApi.usage(c.id)) } catch (e) { report(e) } finally { setAsking(false) } }
   const toggleCap = (cap: string, on: boolean) => void act(() => accountsApi.patchConnection(c.id, { caps: on ? [...c.caps, cap] : c.caps.filter((x) => x !== cap) })).then((r) => r && onChange())
   const pause = (on: boolean) => void act(() => accountsApi.patchConnection(c.id, { paused: !on }), on ? t("accounts:conn.resumed") : t("accounts:conn.paused")).then((r) => r && onChange())
   const meta = <Meta inline><span className="inline-flex items-center gap-1" data-conn-state><StatusDot s={dot} />{s}</span>{c.last_sync ? <span>{t("accounts:conn.lastSync", { time: tm(c.last_sync) })}</span> : null}{c.health.last_ok ? <span>{t("accounts:conn.lastOk", { time: tm(c.health.last_ok) })}</span> : null}</Meta>
   return (
     <div className="flex flex-col gap-4">
       {cred && adapter && <CredentialDialog adapter={adapter} connection={c.id} only={cred} onClose={() => setCred(null)} onDone={onChange} />}
-      <AlertDialog open={!!usage} onOpenChange={(o) => !o && setUsage(null)}><AlertDialogContent>
-        <AlertDialogHeader><AlertDialogTitle>{t("accounts:conn.disconnectTitle", { label })}</AlertDialogTitle><AlertDialogDescription>{used.length ? t("accounts:conn.disconnectDesc") : t("accounts:conn.disconnectDescUnused")}</AlertDialogDescription></AlertDialogHeader>
-        {used.length > 0 && <div className="type-callout" data-usage><div className="mb-1.5 text-muted-foreground">{t("accounts:conn.willStop")}</div><ul className="list-disc pl-5">{used.map((u) => <li key={u}>{u}</li>)}</ul></div>}
-        <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={async () => { if (await act(() => accountsApi.disconnect(c.id), t("accounts:conn.disconnected"))) onChange() }} data-disconnect-confirm>{t("accounts:conn.disconnect")}</AlertDialogAction></AlertDialogFooter>
-      </AlertDialogContent></AlertDialog>
       {!c.installed && <Notice data-conn-not-installed>{t("api:notInstalledNote")}</Notice>}
       <IntegrationSettings name={adapter?.name ?? c.adapter} logo={adapterIcon(c.adapter)} meta={meta}
         pausedMeta={<span className="inline-flex items-center gap-1"><StatusDot s="pause" />{t("accounts:conn.pausedSub")}</span>}
