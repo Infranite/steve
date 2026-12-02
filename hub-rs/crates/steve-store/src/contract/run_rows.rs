@@ -200,6 +200,14 @@ fn retry_due(dialect: super::Dialect, now: i64) -> sea_query::Condition {
         )
 }
 
+/// Minimal typed outcome metadata projected from `flow_runs.context` without loading full payloads.
+#[derive(Debug, Clone, Default)]
+pub struct RunOutcomeMeta {
+    pub skip_reason: Option<String>,
+    pub input_skip_reason: Option<String>,
+    pub blocker_json: Option<String>,
+}
+
 impl<C: Read> RunRows<'_, C> {
     pub fn work_items(&mut self, ws: &str, flow: &str) -> Result<Vec<String>> {
         self.0.all(
@@ -338,6 +346,53 @@ impl<C: Read> RunRows<'_, C> {
                 ))
             },
         )
+    }
+
+    /// Batch-loads only the minimal `skip_reason` / `blocker` JSON fields for the given run ids
+    /// in `ws`, avoiding loading full `flow_runs.context` blobs into memory.
+    pub fn outcome_meta_by_ids<'a>(
+        &mut self,
+        ws: &str,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<std::collections::HashMap<String, RunOutcomeMeta>> {
+        let mut unique: Vec<&str> = ids.into_iter().collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut out = std::collections::HashMap::with_capacity(unique.len());
+        let dialect = self.0.db().dialect();
+        let ctx = Expr::col("context");
+        let valid = ctx
+            .clone()
+            .is_not_null()
+            .and(dialect.json_valid(ctx.clone()));
+        let field = |path: &'static str| -> sea_query::SimpleExpr {
+            Expr::case(valid.clone(), dialect.json_path(ctx.clone(), path)).into()
+        };
+        for chunk in unique.chunks(500) {
+            for (id, meta) in self.0.all(
+                Query::select()
+                    .column("id")
+                    .expr(field("$.skip_reason"))
+                    .expr(field("$.input.skip_reason"))
+                    .expr(field("$.blocker"))
+                    .from("flow_runs")
+                    .and_where(Expr::col("workspace_id").eq(ws))
+                    .and_where(Expr::col("id").is_in(chunk.iter().copied())),
+                |row| {
+                    Ok((
+                        row.get::<String>(0)?,
+                        RunOutcomeMeta {
+                            skip_reason: row.get(1)?,
+                            input_skip_reason: row.get(2)?,
+                            blocker_json: row.get(3)?,
+                        },
+                    ))
+                },
+            )? {
+                out.insert(id, meta);
+            }
+        }
+        Ok(out)
     }
 
     pub fn interrupted(&mut self, schedules: bool) -> Result<Vec<String>> {
@@ -866,8 +921,51 @@ fn emit_run(w: &mut W<'_>, ws: &str, flow: &str, run: &str) {
     }));
 }
 
+/// Builds a purged `flow_runs.context` JSON string that drops all raw event/step data while
+/// preserving minimal typed outcome classification (`skip_reason`, `blocker`) so repair links and
+/// skip groupings remain intact after `keepRaw` retention sweeps.
+fn purged_outcome_context(raw: &str) -> Option<String> {
+    let ctx: Value = serde_json::from_str(raw).ok()?;
+    let skip_reason = ctx
+        .get("skip_reason")
+        .or_else(|| ctx.get("input").and_then(|v| v.get("skip_reason")))
+        .and_then(Value::as_str)
+        .and_then(steve_types::SignalSkipReason::parse);
+    let blocker = ctx
+        .get("blocker")
+        .and_then(|v| serde_json::from_value::<steve_types::SignalBlocker>(v.clone()).ok());
+    if skip_reason.is_none() && blocker.is_none() {
+        return None;
+    }
+    let mut kept = serde_json::Map::new();
+    kept.insert("purged".into(), Value::Bool(true));
+    if let Some(sr) = skip_reason {
+        kept.insert("skip_reason".into(), Value::String(sr.as_str().into()));
+    }
+    if let Some(b) = blocker
+        && let Ok(v) = serde_json::to_value(b)
+    {
+        kept.insert("blocker".into(), v);
+    }
+    Some(Value::Object(kept).to_string())
+}
+
 impl RunRows<'_, crate::W<'_>> {
     pub fn purge_event_data(&mut self, events: &[String], marker: &str) -> Result<u64> {
+        let preserved: Vec<(String, String)> = self
+            .0
+            .all(
+                Query::select()
+                    .columns(["id", "context"])
+                    .from("flow_runs")
+                    .and_where(Expr::col("event_id").is_in(events.iter().map(String::as_str)))
+                    .and_where(Expr::col("outcome").is_in(["ignored", "blocked"])),
+                |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+            )?
+            .into_iter()
+            .filter_map(|(id, raw)| purged_outcome_context(&raw).map(|compact| (id, compact)))
+            .collect();
+
         let runs = Query::select()
             .column("id")
             .from("flow_runs")
@@ -880,12 +978,24 @@ impl RunRows<'_, crate::W<'_>> {
                 .value("output", marker)
                 .and_where(Expr::col("run_id").in_subquery(runs)),
         )?;
-        self.0.exec(
-            Query::update()
-                .table("flow_runs")
-                .value("context", marker)
-                .and_where(Expr::col("event_id").is_in(events.iter().map(String::as_str))),
-        )
+
+        let mut bulk = Query::update();
+        bulk.table("flow_runs")
+            .value("context", marker)
+            .and_where(Expr::col("event_id").is_in(events.iter().map(String::as_str)));
+        if !preserved.is_empty() {
+            bulk.and_where(Expr::col("id").is_not_in(preserved.iter().map(|(id, _)| id.as_str())));
+        }
+        let mut updated = self.0.exec(&bulk)?;
+        for (id, compact) in preserved {
+            updated += self.0.exec(
+                Query::update()
+                    .table("flow_runs")
+                    .value("context", compact)
+                    .and_where(Expr::col("id").eq(id)),
+            )?;
+        }
+        Ok(updated)
     }
 }
 

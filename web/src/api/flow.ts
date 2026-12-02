@@ -1,21 +1,49 @@
 /* Signals, flows, schedules and event sources (steve-flow, signals-automation.md §4 and schedules.md §8). */
 import { modReq as req, qs } from "@/api"
 import { lazy } from "@/api/accounts"
+import type {
+  BlockedSignalGroup,
+  FlowSignalCounts,
+  SignalBlockKind,
+  SignalBlocker,
+  SignalOutcome,
+  SignalRepairTarget,
+  SignalSkipReason,
+  SignalStats,
+} from "@/gen"
 import { t } from "@/i18n"
 
-export type Outcome = "pending" | "need" | "item" | "linked" | "digest" | "ignored" | "recorded" | "failed"
+export type {
+  BlockedSignalGroup,
+  FlowSignalCounts,
+  SignalBlockKind,
+  SignalBlocker,
+  SignalOutcome,
+  SignalRepairTarget,
+  SignalSkipReason,
+  SignalStats,
+}
+
+export type Outcome = SignalOutcome
 export type Signal = {
   id: string; source: string; type: string; summary: string; group_key: string | null; group_label: string | null; thread_key: string | null
   connection: { id: string; name: string } | null; actor: { party_id: string; name: string } | null
   outcome: Outcome; outcome_label: string; reason: string; handled_by: string | null
+  skip_reason?: SignalSkipReason | null; blocker?: SignalBlocker | null
   flow: { id: string; name: string; kind: string } | null; work_item_id: string | null; decision_id: string | null
   raw_available: boolean; occurred: number; received: number
 }
-export type SignalList = { stats: { total: number; need: number; item: number; quiet: number }; items: Signal[] }
+export type SignalList = {
+  stats: SignalStats
+  by_flow: FlowSignalCounts[]
+  blocked_groups: BlockedSignalGroup[]
+  items: Signal[]
+}
 export type Step = { seq: number; node_id: string; status: "ok" | "skipped" | "waiting" | "failed"; branch: string | null; input: any; output: any; ms: number; error: string | null }
 export type Run = {
   id: string; flow_id: string; flow_version: number; status: "running" | "waiting" | "done" | "failed" | "cancelled" | "skipped"; dry_run: boolean; event_id: string | null
-  outcome: Outcome | null; outcome_label: string; error?: string | null; steps?: Step[]; started: number; ended: number | null
+  outcome: Outcome | null; outcome_label: string; skip_reason?: SignalSkipReason | null; blocker?: SignalBlocker | null
+  error?: string | null; steps?: Step[]; started: number; ended: number | null
 }
 export type SignalDetail = Signal & { runs: Run[] }
 

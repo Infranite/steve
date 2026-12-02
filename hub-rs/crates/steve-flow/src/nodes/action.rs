@@ -1187,12 +1187,14 @@ impl Action for Ignore {
     }
     async fn run(&self, cx: &mut RunCx<'_>, cfg: &Value, input: &Value) -> NodeOutcome {
         let reason = cx.render(cfg["reason"].as_str().unwrap_or(""), input);
-        cx.effects.outcome = Some("ignored".into());
-        cx.effects.label = Some("已忽略".into());
-        if !reason.trim().is_empty() {
-            cx.effects.reason = Some(reason.trim().to_string());
-        }
-        NodeOutcome::next(json!({ "ignored": true, "reason": reason }))
+        cx.effects.set_ignored(
+            steve_types::SignalSkipReason::RuleSkipped,
+            "已忽略",
+            Some(reason.trim().to_string()),
+        );
+        NodeOutcome::next(
+            json!({ "ignored": true, "reason": reason, "skip_reason": "rule_skipped" }),
+        )
     }
 }
 

@@ -55,6 +55,12 @@ impl StepWrite {
                 r.context[k] = json!(v);
             }
         }
+        if let Some(skip_reason) = effects.skip_reason {
+            r.context["skip_reason"] = json!(skip_reason);
+        }
+        if let Some(blocker) = &effects.blocker {
+            r.context["blocker"] = json!(blocker);
+        }
     }
     fn add(
         &self,
@@ -86,6 +92,31 @@ impl StepWrite {
         match &self.step {
             Step::Advance { .. } => self.advance(tx, r, ours, &self.step)?,
             Step::Wait(w) => self.wait(tx, r, ours, w)?,
+            Step::Blocked(b) => {
+                let output = json!({
+                    "blocked": true,
+                    "blocker": b.blocker,
+                    "label": b.label,
+                    "reason": b.reason,
+                });
+                self.add(tx, r, "skipped", &output, None, None)?;
+                r.context["steps"][&self.cursor] = output.clone();
+                r.context["input"] = output;
+                r.context["blocker"] = json!(b.blocker);
+                if let Some(reason) = b.reason.as_deref().filter(|s| !s.trim().is_empty()) {
+                    r.context["reason"] = json!(reason);
+                }
+                if ours {
+                    r.status = "done".into();
+                    r.cursor = None;
+                    r.attempts = 0;
+                    r.retry_at = None;
+                    r.outcome = Some(steve_types::SignalOutcome::Blocked.as_str().into());
+                    r.outcome_label = label_with_prefix(r, &b.label);
+                    r.error = None;
+                    r.ended = Some(now);
+                }
+            }
             Step::Retry(e) => {
                 self.add(tx, r, "failed", &Value::Null, None, Some(e))?;
                 if ours {

@@ -1,4 +1,4 @@
-use sea_query::{Expr, ExprTrait, Order, Query};
+use sea_query::{Expr, ExprTrait, JoinType, Order, Query};
 
 use crate::{Read, Result, W};
 
@@ -384,6 +384,24 @@ pub struct SignalFilter<'a> {
     pub matching_sources: &'a [&'a str],
 }
 
+/// Upper bound on distinct `(blocker, label, reason)` groups returned by SQL aggregation in `GET /signals`.
+pub const MAX_BLOCKED_GROUPS: u64 = 200;
+
+pub struct BlockedSignalRow {
+    pub blocker_json: Option<String>,
+    pub label: String,
+    pub reason: String,
+    pub count: i64,
+    pub latest: i64,
+}
+
+pub struct SignalListRows {
+    pub counts: Vec<(String, i64)>,
+    pub by_flow: Vec<(String, String, i64)>,
+    pub blocked_rows: Vec<BlockedSignalRow>,
+    pub rows: Vec<SignalRow>,
+}
+
 pub struct SignalRow {
     pub id: String,
     pub source: String,
@@ -399,6 +417,7 @@ pub struct SignalRow {
     pub reason: String,
     pub handled_by: Option<String>,
     pub flow: Option<String>,
+    pub run: Option<String>,
     pub item: Option<String>,
     pub decision: Option<String>,
     pub raw_available: bool,
@@ -422,11 +441,12 @@ fn signal(row: &super::Row<'_>) -> Result<SignalRow> {
         reason: row.get(11)?,
         handled_by: row.get(12)?,
         flow: row.get(13)?,
-        item: row.get(14)?,
-        decision: row.get(15)?,
-        raw_available: row.get(16)?,
-        occurred: row.get(17)?,
-        received: row.get(18)?,
+        run: row.get(14)?,
+        item: row.get(15)?,
+        decision: row.get(16)?,
+        raw_available: row.get(17)?,
+        occurred: row.get(18)?,
+        received: row.get(19)?,
     })
 }
 
@@ -446,6 +466,7 @@ fn with_projection(q: &mut sea_query::SelectStatement) -> &mut sea_query::Select
         "reason",
         "handled_by",
         "flow_id",
+        "run_id",
         "work_item_id",
         "decision_id",
     ])
@@ -489,7 +510,7 @@ impl<C: Read> SignalRows<'_, C> {
         viewer: &crate::base::Viewer,
         filter: &SignalFilter<'_>,
         limit: u64,
-    ) -> Result<(Vec<(String, i64)>, Vec<SignalRow>)> {
+    ) -> Result<SignalListRows> {
         use sea_query::{Cond, Func};
 
         let dialect = self.0.db().dialect();
@@ -499,15 +520,14 @@ impl<C: Read> SignalRows<'_, C> {
             q.and_where(Expr::col("source").eq(source));
         }
         if let Some(text) = filter.text {
-            let matched = ["summary", "group_key", "outcome_label"].into_iter().fold(
-                Cond::any(),
-                |condition, col| {
+            let matched = ["summary", "group_key", "outcome_label", "reason"]
+                .into_iter()
+                .fold(Cond::any(), |condition, col| {
                     condition.add(dialect.contains(
                         Func::cust("lower").arg(Expr::col(col)).into(),
                         Expr::value(text),
                     ))
-                },
-            );
+                });
             let matched = if filter.matching_sources.is_empty() {
                 matched
             } else {
@@ -522,8 +542,84 @@ impl<C: Read> SignalRows<'_, C> {
                 .group_by_col("outcome"),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let by_flow = self.0.all(
+            q.clone()
+                .columns(["flow_id", "outcome"])
+                .expr(Func::count(Expr::col("id")))
+                .and_where(Expr::col("flow_id").is_not_null())
+                .and_where(Expr::col("outcome").is_in(["failed", "blocked"]))
+                .group_by_columns(["flow_id", "outcome"]),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let has_blocked = counts
+            .iter()
+            .any(|(outcome, count)| outcome == "blocked" && *count > 0);
+        let blocked_rows = if has_blocked {
+            let blocked_events = q
+                .clone()
+                .columns(["id", "outcome_label", "reason", "received", "run_id"])
+                .and_where(Expr::col("outcome").eq("blocked"))
+                .take();
+            let run_ctx = Expr::col(("r", "context"));
+            let valid = run_ctx
+                .clone()
+                .is_not_null()
+                .and(dialect.json_valid(run_ctx.clone()));
+            let blocker_expr: sea_query::SimpleExpr =
+                Expr::case(valid, dialect.json_field(run_ctx, "blocker")).into();
+            let count_expr = Func::count(Expr::col(("e", "id")));
+            let latest_expr = Func::max(Expr::col(("e", "received")));
+            self.0.all(
+                Query::select()
+                    .expr(blocker_expr.clone())
+                    .columns([("e", "outcome_label"), ("e", "reason")])
+                    .expr(count_expr.clone())
+                    .expr(latest_expr.clone())
+                    .from_subquery(blocked_events, "e")
+                    .join_as(
+                        JoinType::LeftJoin,
+                        "flow_runs",
+                        "r",
+                        Expr::col(("r", "id"))
+                            .equals(("e", "run_id"))
+                            .and(Expr::col(("r", "workspace_id")).eq(viewer.ws.as_str())),
+                    )
+                    .add_group_by([
+                        blocker_expr,
+                        Expr::col(("e", "outcome_label")).into(),
+                        Expr::col(("e", "reason")).into(),
+                    ])
+                    .order_by_expr(count_expr.into(), Order::Desc)
+                    .order_by_expr(latest_expr.into(), Order::Desc)
+                    .limit(MAX_BLOCKED_GROUPS),
+                |row| {
+                    Ok(BlockedSignalRow {
+                        blocker_json: row.get(0)?,
+                        label: row.get(1)?,
+                        reason: row.get(2)?,
+                        count: row.get(3)?,
+                        latest: row.get(4)?,
+                    })
+                },
+            )?
+        } else {
+            Vec::new()
+        };
         if let Some(outcome) = filter.outcome {
-            q.and_where(Expr::col("outcome").eq(outcome));
+            let outcomes: Vec<&str> = outcome
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            match outcomes.as_slice() {
+                [] => {}
+                [single] => {
+                    q.and_where(Expr::col("outcome").eq(*single));
+                }
+                many => {
+                    q.and_where(Expr::col("outcome").is_in(many.iter().copied()));
+                }
+            }
         }
         let rows = self.0.all(
             with_projection(&mut q)
@@ -532,7 +628,12 @@ impl<C: Read> SignalRows<'_, C> {
                 .limit(limit),
             signal,
         )?;
-        Ok((counts, rows))
+        Ok(SignalListRows {
+            counts,
+            by_flow,
+            blocked_rows,
+            rows,
+        })
     }
 }
 

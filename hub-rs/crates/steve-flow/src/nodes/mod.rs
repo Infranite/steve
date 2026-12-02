@@ -61,6 +61,15 @@ pub struct WaitSpec {
     pub output: Value,
 }
 
+/// Structured payload when a node stops cleanly because an external environment precondition is
+/// not satisfied (Node offline/updating, harness missing/outdated/unauth, connection reauth).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedOutcome {
+    pub blocker: steve_types::SignalBlocker,
+    pub label: String,
+    pub reason: Option<String>,
+}
+
 /// What a node did.
 #[derive(Debug, Clone)]
 pub enum NodeOutcome {
@@ -70,6 +79,8 @@ pub enum NodeOutcome {
         branch: Option<String>,
     },
     Wait(Box<WaitSpec>),
+    /// External environment precondition is unmet; stops the run cleanly as `blocked` (never `failed`).
+    Blocked(Box<BlockedOutcome>),
     /// Worth one more try in 10 minutes (a model call failed).
     Retry(String),
     Fail(String),
@@ -89,12 +100,24 @@ impl NodeOutcome {
             branch: Some(label.into()),
         }
     }
+
+    pub fn blocked(
+        blocker: steve_types::SignalBlocker,
+        label: impl Into<String>,
+        reason: Option<String>,
+    ) -> Self {
+        Self::Blocked(Box::new(BlockedOutcome {
+            blocker,
+            label: label.into(),
+            reason,
+        }))
+    }
 }
 
 /// What a node changes on its run besides its output; written with its step.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Effects {
-    /// `flow_runs.outcome` (`need | item | linked | digest | ignored | report …`).
+    /// `flow_runs.outcome` (`need | item | linked | blocked | digest | ignored | report …`).
     pub outcome: Option<String>,
     pub label: Option<String>,
     pub item_id: Option<String>,
@@ -104,9 +127,45 @@ pub struct Effects {
     pub reason: Option<String>,
     /// `context.handled_by`.
     pub handled_by: Option<String>,
+    /// Structured skip classification when `outcome == ignored`.
+    pub skip_reason: Option<steve_types::SignalSkipReason>,
+    /// Structured external environment blocker when `outcome == blocked`.
+    pub blocker: Option<steve_types::SignalBlocker>,
     pub cost: f64,
     /// Deterministic gate skipped the action (e.g. `report` with no changes since last run).
     pub skipped: bool,
+}
+
+impl Effects {
+    /// Records an intentional skip (`outcome = ignored`) with its structured [`steve_types::SignalSkipReason`].
+    pub fn set_ignored(
+        &mut self,
+        skip_reason: steve_types::SignalSkipReason,
+        label: impl Into<String>,
+        reason: Option<String>,
+    ) {
+        self.outcome = Some(steve_types::SignalOutcome::Ignored.as_str().into());
+        self.label = Some(label.into());
+        self.skip_reason = Some(skip_reason);
+        if let Some(reason) = reason.filter(|r| !r.trim().is_empty()) {
+            self.reason = Some(reason);
+        }
+    }
+
+    /// Records an external environment block (`outcome = blocked`) with its typed [`steve_types::SignalBlocker`].
+    pub fn set_blocked(
+        &mut self,
+        blocker: steve_types::SignalBlocker,
+        label: impl Into<String>,
+        reason: Option<String>,
+    ) {
+        self.outcome = Some(steve_types::SignalOutcome::Blocked.as_str().into());
+        self.label = Some(label.into());
+        self.blocker = Some(blocker);
+        if let Some(reason) = reason.filter(|r| !r.trim().is_empty()) {
+            self.reason = Some(reason);
+        }
+    }
 }
 
 /// What a node runs with.

@@ -140,9 +140,10 @@ pub use party_rows::{ContactQuery, NewParty, Party, PartyPatch};
 pub use passkey_rows::{PasskeyInfo, PasskeyRows};
 pub use project_rows::{ProjectRows, TagRows};
 pub use revisions::Revisions;
-pub use run_rows::{NewRun, NewStep, RunRow, RunRows, RunStep, StartupRecord};
+pub use run_rows::{NewRun, NewStep, RunOutcomeMeta, RunRow, RunRows, RunStep, StartupRecord};
 pub use signal_rows::{
-    NewCorrection, NewSignal, SignalFilter, SignalRow, SignalRows, SignalTriage,
+    BlockedSignalRow, MAX_BLOCKED_GROUPS, NewCorrection, NewSignal, SignalFilter, SignalListRows,
+    SignalRow, SignalRows, SignalTriage,
 };
 pub(crate) use sqlite::Sqlite;
 pub use steward_rows::{Key as StewardKey, Steward, Stewards};

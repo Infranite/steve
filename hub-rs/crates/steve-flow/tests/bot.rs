@@ -186,6 +186,10 @@ async fn configured_bot_brings_its_duty_and_rules() {
     assert!(p.contains("你的职责：运维值班"));
     assert!(p.contains("只看告警，别的都忽略"));
     assert_eq!(e.signal_row(&evt).handled_by.unwrap(), "ops");
+    let (st, detail) = api(&e, WS, "GET", &format!("/signals/{evt}"), None).await;
+    assert_eq!(st, 200, "{detail}");
+    assert_eq!(detail["skip_reason"], "rule_skipped");
+    assert_eq!(detail["runs"][0]["skip_reason"], "rule_skipped");
     // a bot of another workspace cannot be referenced
     let mut cfg = bot_cfg();
     cfg["bot_id"] = json!("w2bot");
@@ -253,6 +257,203 @@ async fn gateway_timeout_fails_the_plan_without_scheduling_another_model_call() 
     e.env.clock.advance(10 * 60 * 1000);
     assert!(steve_flow::testkit::claim_due(&e.flow).unwrap().is_empty());
     assert_eq!(e.env.gateway.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn local_node_updating_settles_as_blocked_with_typed_blocker_and_not_failed() {
+    use steve_modules::gateway::GatewayError;
+
+    let e = env();
+    let flow_id = flow(&e, triage(bot_cfg())).await;
+    e.env.gateway.fail_with(GatewayError::LocalNodeUpdating);
+    let evt = ingest(&e, "m_blk", "Sarah：请帮我看下 PR", "").await;
+    eventually_sync("the blocked gateway plan settles", || {
+        outcome(&e, &evt) == "blocked"
+    })
+    .await;
+    let run = run_of(&e, &evt);
+    let row = e.run_row(&run);
+    assert_eq!(row.status, "done");
+    assert_eq!(row.outcome.as_deref(), Some("blocked"));
+    assert!(row.error.is_none());
+
+    let (st, list) = api(&e, WS, "GET", "/signals", None).await;
+    assert_eq!(st, 200, "{list}");
+    assert_eq!(list["stats"]["failed"], 0);
+    assert_eq!(list["stats"]["blocked"], 1);
+    assert_eq!(
+        list["by_flow"],
+        json!([{"flow_id": flow_id, "failed": 0, "blocked": 1}])
+    );
+    assert_eq!(list["blocked_groups"][0]["count"], 1);
+    assert_eq!(
+        list["blocked_groups"][0]["blocker"],
+        json!({
+            "kind": "node_unavailable",
+            "code": "local_node_updating",
+            "repair": "devices"
+        })
+    );
+
+    let (st, detail) = api(&e, WS, "GET", &format!("/signals/{evt}"), None).await;
+    assert_eq!(st, 200, "{detail}");
+    assert_eq!(detail["outcome"], "blocked");
+    assert_eq!(detail["outcome_label"], "本机 Node 正在更新");
+    assert_ne!(detail["outcome_label"], detail["reason"]);
+    assert_eq!(detail["blocker"]["code"], "local_node_updating");
+    assert_eq!(detail["runs"][0]["blocker"]["code"], "local_node_updating");
+}
+
+#[tokio::test]
+async fn blocked_child_flow_propagates_inline_and_on_wait_resume_without_running_downstream() {
+    use steve_modules::gateway::GatewayError;
+
+    // Case 1: Inline blocked child (call_child path).
+    {
+        let e = env();
+        let child = flow(
+            &e,
+            json!({
+                "nodes": [
+                    {"id": "t", "kind": "trigger", "config": {"source": "manual"}},
+                    {"id": "b", "kind": "bot", "config": bot_cfg(), "on_fail": "stop"},
+                    {"id": "n", "kind": "action", "config": {"action": "notify", "text": "child done"}}
+                ],
+                "edges": [
+                    {"from": "t", "to": "b"},
+                    {"from": "b", "to": "n", "label": "需要回复"}
+                ]
+            }),
+        )
+        .await;
+        let _parent = flow(
+            &e,
+            json!({
+                "nodes": [
+                    {"id": "t", "kind": "trigger", "config": {"source": "mail", "types": ["mail.new"]}},
+                    {"id": "c", "kind": "flow", "config": {"flow_id": child}},
+                    {"id": "n", "kind": "action", "config": {"action": "notify", "text": "parent downstream"}}
+                ],
+                "edges": [
+                    {"from": "t", "to": "c"},
+                    {"from": "c", "to": "n"}
+                ]
+            }),
+        )
+        .await;
+        e.env.gateway.fail_with(GatewayError::LocalNodeUpdating);
+        let evt = ingest(&e, "child_inline_blk", "内联子流受阻", "").await;
+        eventually_sync("inline blocked child propagates to parent", || {
+            outcome(&e, &evt) == "blocked"
+        })
+        .await;
+        let parent_run = e
+            .event_runs(&evt)
+            .into_iter()
+            .find(|r| r.parent_run.is_none())
+            .expect("parent run");
+        assert_eq!(parent_run.status, "done");
+        assert_eq!(parent_run.outcome.as_deref(), Some("blocked"));
+        assert_eq!(
+            parent_run.context["blocker"]["code"],
+            json!("local_node_updating")
+        );
+        let steps = e
+            .env
+            .store()
+            .read(|r| steve_store::RunRows(r).steps(&parent_run.id))
+            .unwrap();
+        let step_ids: Vec<&str> = steps.iter().map(|s| s.node_id.as_str()).collect();
+        assert_eq!(
+            step_ids,
+            vec!["t", "c"],
+            "downstream notify node must not execute after blocked child"
+        );
+    }
+
+    // Case 2: Child waits first, then blocks after resuming (resume_waiting_parent path).
+    {
+        let e = env();
+        let child = flow(
+            &e,
+            json!({
+                "nodes": [
+                    {"id": "t", "kind": "trigger", "config": {"source": "manual"}},
+                    {"id": "w", "kind": "wait", "config": {"mode": "delay", "delay": "5m"}},
+                    {"id": "b", "kind": "bot", "config": bot_cfg(), "on_fail": "stop"},
+                    {"id": "n", "kind": "action", "config": {"action": "notify", "text": "child done"}}
+                ],
+                "edges": [
+                    {"from": "t", "to": "w"},
+                    {"from": "w", "to": "b"},
+                    {"from": "b", "to": "n", "label": "需要回复"}
+                ]
+            }),
+        )
+        .await;
+        let _parent = flow(
+            &e,
+            json!({
+                "nodes": [
+                    {"id": "t", "kind": "trigger", "config": {"source": "mail", "types": ["mail.new"]}},
+                    {"id": "c", "kind": "flow", "config": {"flow_id": child}},
+                    {"id": "n", "kind": "action", "config": {"action": "notify", "text": "parent downstream"}}
+                ],
+                "edges": [
+                    {"from": "t", "to": "c"},
+                    {"from": "c", "to": "n"}
+                ]
+            }),
+        )
+        .await;
+        e.env.gateway.fail_with(GatewayError::LocalNodeUpdating);
+        let evt = ingest(&e, "child_wait_blk", "等待后子流受阻", "").await;
+        eventually_sync("parent parks waiting on child", || {
+            e.event_runs(&evt)
+                .iter()
+                .find(|r| r.parent_run.is_none())
+                .is_some_and(|r| r.status == "waiting")
+        })
+        .await;
+        let child_run = e
+            .event_runs(&evt)
+            .into_iter()
+            .find(|r| r.parent_run.is_some())
+            .expect("child run")
+            .id;
+        e.env.clock.advance(6 * 60_000);
+        let due = steve_flow::testkit::claim_due(&e.flow).unwrap();
+        assert_eq!(due, vec![child_run.clone()]);
+        steve_flow::scheduler::drive(&e.flow, &child_run)
+            .await
+            .unwrap();
+        eventually_sync("waiting parent propagates child block on resume", || {
+            outcome(&e, &evt) == "blocked"
+        })
+        .await;
+        let parent_run = e
+            .event_runs(&evt)
+            .into_iter()
+            .find(|r| r.parent_run.is_none())
+            .expect("parent run");
+        assert_eq!(parent_run.status, "done");
+        assert_eq!(parent_run.outcome.as_deref(), Some("blocked"));
+        assert_eq!(
+            parent_run.context["blocker"]["code"],
+            json!("local_node_updating")
+        );
+        let steps = e
+            .env
+            .store()
+            .read(|r| steve_store::RunRows(r).steps(&parent_run.id))
+            .unwrap();
+        let step_ids: Vec<&str> = steps.iter().map(|s| s.node_id.as_str()).collect();
+        assert_eq!(
+            step_ids,
+            vec!["t", "c", "c"],
+            "downstream notify node must not execute after waiting child blocks"
+        );
+    }
 }
 
 #[tokio::test]

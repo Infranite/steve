@@ -31,7 +31,9 @@ use steve_store::{
 use crate::exec::{MAX_RETRIES, RETRY_AFTER_MS, RunExecutor, RunStatus};
 use crate::graph::{Graph, OnFail};
 use crate::nodes::approve::SUBJECT as STEP_SUBJECT;
-use crate::nodes::{DRY_EFFECT, NodeOutcome, RunCx, WaitSpec, flow::MAX_DEPTH, skipped, wait};
+use crate::nodes::{
+    BlockedOutcome, DRY_EFFECT, NodeOutcome, RunCx, WaitSpec, flow::MAX_DEPTH, skipped, wait,
+};
 use crate::runs::{NewRun, NewStep, RunRow};
 use crate::{FlowCx, FlowError, FlowResult, flows, signals};
 
@@ -175,6 +177,45 @@ fn settle_run_event(cx: &FlowCx, run_id: &str, run: &RunRow) {
     }
 }
 
+/// Extracts a structured blocked outcome from a completed child run so parent flows propagate
+/// environment preconditions instead of treating a blocked child as a normal success.
+fn child_blocked_outcome(run: &RunRow) -> Option<BlockedOutcome> {
+    if run.outcome.as_deref() != Some(steve_types::SignalOutcome::Blocked.as_str()) {
+        return None;
+    }
+    let blocker = signals::extract_blocker(Some(&run.context)).unwrap_or_else(|| {
+        steve_types::SignalBlocker {
+            kind: steve_types::SignalBlockKind::Environment,
+            code: "child_flow_blocked".into(),
+            repair: steve_types::SignalRepairTarget::Devices,
+            adapter: None,
+            harness: None,
+            node: None,
+        }
+    });
+    let label = if run.outcome_label.trim().is_empty() {
+        run.context
+            .get("input")
+            .and_then(|v| v.get("label"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    } else {
+        run.outcome_label.clone()
+    };
+    let reason = run
+        .context
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from);
+    Some(BlockedOutcome {
+        blocker,
+        label,
+        reason,
+    })
+}
+
 /// Resume only the persisted wait for this finished child, then drive its parent.
 async fn resume_waiting_parent(cx: &FlowCx, run: &RunRow) {
     let ended = matches!(run.status.as_str(), "done" | "failed" | "cancelled");
@@ -188,7 +229,17 @@ async fn resume_waiting_parent(cx: &FlowCx, run: &RunRow) {
                 return Ok(false);
             }
             let res = if run.status == "done" {
-                json!({ "output": run.context.get("input").cloned().unwrap_or(Value::Null) })
+                if let Some(blocked) = child_blocked_outcome(run) {
+                    json!({
+                        "blocked": {
+                            "blocker": blocked.blocker,
+                            "label": blocked.label,
+                            "reason": blocked.reason,
+                        }
+                    })
+                } else {
+                    json!({ "output": run.context.get("input").cloned().unwrap_or(Value::Null) })
+                }
             } else {
                 let name = FlowRows(w).identity(&run.flow_id)?.map_or_else(String::new, |(name, _)| name);
                 json!({ "error": format!("子流程「{name}」没有完成：{}", crate::runs::display_text(&run).error.unwrap_or_else(|| run.status.clone())) })
@@ -345,6 +396,7 @@ enum Step {
         status: &'static str,
     },
     Wait(Box<WaitSpec>),
+    Blocked(Box<BlockedOutcome>),
     Retry(String),
     Fail(String),
     /// You did not approve the effect: the run ends here.
@@ -373,6 +425,7 @@ fn step_of(g: &Graph, node: &crate::graph::Node, o: NodeOutcome) -> Step {
             }
         }
         NodeOutcome::Wait(w) => Step::Wait(w),
+        NodeOutcome::Blocked(b) => Step::Blocked(b),
         NodeOutcome::Retry(e) => Step::Retry(e),
         NodeOutcome::Fail(e) => match node.on_fail() {
             OnFail::Stop => Step::Fail(e),
@@ -619,7 +672,11 @@ pub async fn call_child(cx: &mut RunCx<'_>, flow_id: &str, input: Value) -> Node
         .flatten();
     match (st, row) {
         (RunStatus::Done, Some(r)) => {
-            NodeOutcome::next(r.context.get("input").cloned().unwrap_or(Value::Null))
+            if let Some(blocked) = child_blocked_outcome(&r) {
+                NodeOutcome::Blocked(Box::new(blocked))
+            } else {
+                NodeOutcome::next(r.context.get("input").cloned().unwrap_or(Value::Null))
+            }
         }
         (RunStatus::Waiting, _) => NodeOutcome::Wait(Box::new(WaitSpec {
             mode: "flow",

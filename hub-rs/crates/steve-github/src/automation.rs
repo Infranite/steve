@@ -315,10 +315,13 @@ fn existing_item(
     )?)
 }
 
-fn skipped(cx: &mut RunCx<'_>, why: &str) -> NodeOutcome {
-    cx.effects.outcome = Some("ignored".into());
-    cx.effects.label = Some(why.into());
-    NodeOutcome::next(json!({"skipped": why}))
+fn skipped(
+    cx: &mut RunCx<'_>,
+    skip_reason: steve_types::SignalSkipReason,
+    why: &str,
+) -> NodeOutcome {
+    cx.effects.set_ignored(skip_reason, why, None);
+    NodeOutcome::next(json!({"skipped": why, "skip_reason": skip_reason}))
 }
 
 fn linked_result(cx: &mut RunCx<'_>, item: String) -> NodeOutcome {
@@ -357,14 +360,26 @@ impl Action for Analyze {
     async fn run(&self, cx: &mut RunCx<'_>, _: &Value, _: &Value) -> NodeOutcome {
         let fail = analysis_failed;
         let Some(event) = cx.event_id().map(str::to_owned) else {
-            return skipped(cx, "没有 GitHub 连接器事件");
+            return skipped(
+                cx,
+                steve_types::SignalSkipReason::RuleSkipped,
+                "没有 GitHub 连接器事件",
+            );
         };
         let ws = cx.ws().to_owned();
         let Ok(subject) = serde_json::from_value::<Subject>(cx.event()["payload"].clone()) else {
-            return skipped(cx, "没有可分析的 GitHub 对象");
+            return skipped(
+                cx,
+                steve_types::SignalSkipReason::RuleSkipped,
+                "没有可分析的 GitHub 对象",
+            );
         };
         if cx.event()["source"] != "github" || cx.event()["type"] != subject.kind.event() {
-            return skipped(cx, "不是 GitHub 分析事件");
+            return skipped(
+                cx,
+                steve_types::SignalSkipReason::RuleSkipped,
+                "不是 GitHub 分析事件",
+            );
         }
         let Some(gh) = self.0.upgrade().map(GitHub) else {
             return fail("GitHub 连接器", "连接器已停止".into());
@@ -379,7 +394,11 @@ impl Action for Analyze {
             return linked_result(cx, item);
         }
         let Some(repo) = repo.filter(|r| r.enabled && subject.kind.enabled(r) && admitted) else {
-            return skipped(cx, "仓库或分析开关已关闭，或投递记录已过期");
+            return skipped(
+                cx,
+                steve_types::SignalSkipReason::RuleSkipped,
+                "仓库或分析开关已关闭，或投递记录已过期",
+            );
         };
         let bot = match pick_analysis_bot(store, &ws, cx.event()) {
             Ok(bot) => bot,
@@ -395,7 +414,11 @@ impl Action for Analyze {
             Err(e) => return fail("读取 GitHub 对象", e.to_string()),
         };
         if !subject.live_matches(&live) {
-            return skipped(cx, "对象已关闭、转为草稿或提交已变更");
+            return skipped(
+                cx,
+                steve_types::SignalSkipReason::TargetStale,
+                "对象已关闭、转为草稿或提交已变更",
+            );
         }
         let evidence = match analysis_evidence(&subject, &repo, &conn, store, &ws).await {
             Ok(evidence) => evidence,
@@ -415,7 +438,11 @@ impl Action for Analyze {
         if subject.kind == Kind::PrReview {
             match conn.get(&path).await {
                 Ok(v) if !subject.live_matches(&v) => {
-                    return skipped(cx, "分析期间 PR 已更新或关闭，未保存旧结论");
+                    return skipped(
+                        cx,
+                        steve_types::SignalSkipReason::TargetStale,
+                        "分析期间 PR 已更新或关闭，未保存旧结论",
+                    );
                 }
                 Ok(_) => {}
                 Err(e) => return fail("复核 PR 版本", e.to_string()),
@@ -438,7 +465,11 @@ impl Action for Analyze {
         );
         match saved {
             Ok(Some(id)) => linked_result(cx, id),
-            Ok(None) => skipped(cx, "提交或仓库设置已变更，没有生成事项"),
+            Ok(None) => skipped(
+                cx,
+                steve_types::SignalSkipReason::TargetStale,
+                "提交或仓库设置已变更，没有生成事项",
+            ),
             Err(e) => fail("保存分析事项", e.to_string()),
         }
     }

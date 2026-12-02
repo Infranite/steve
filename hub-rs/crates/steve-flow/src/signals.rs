@@ -2,15 +2,19 @@
 //! SSE): the list with its stats, one signal with its runs, the original, the outcome
 //! rule over several runs, and the coalesced `signal` SSE event.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use steve_store::base::Viewer;
 use steve_store::{
-    Connections, Contacts, FlowRows, Read, RunRows, SignalFilter, SignalRow, SignalRows,
-    SignalTriage, Store, StoreError, W,
+    BlockedSignalRow, Connections, Contacts, FlowRows, Read, RunRows, SignalFilter, SignalRow,
+    SignalRows, SignalTriage, Store, StoreError, W,
+};
+use steve_types::{
+    BlockedSignalGroup, FlowSignalCounts, SignalBlocker, SignalOutcome, SignalSkipReason,
+    SignalStats,
 };
 
 use crate::runs;
@@ -23,7 +27,9 @@ pub const RAW_GONE: &str = "原文已过保留期限，只剩处理结果和摘�
 pub const COALESCE: Duration = Duration::from_millis(500);
 
 /// Outcomes from heaviest to lightest; `failed` only when nothing else came out.
-pub const OUTCOME_ORDER: [&str; 6] = ["need", "item", "linked", "digest", "ignored", "recorded"];
+pub const OUTCOME_ORDER: [&str; 7] = [
+    "need", "item", "linked", "blocked", "digest", "ignored", "recorded",
+];
 
 /// Chinese name of a source code, for `q` and item sources (“邮件”).
 pub fn source_label(source: &str) -> &str {
@@ -184,6 +190,118 @@ pub struct Filter {
     pub outcome: Option<String>,
 }
 
+/// Extracts the structured skip classification for an `ignored` run from its persisted context.
+/// Domain actions declare `skip_reason` directly via [`crate::nodes::Effects::set_ignored`]; the
+/// core flow engine never guesses from domain-specific string tables.
+pub fn classify_skip_reason(context: Option<&Value>) -> Option<SignalSkipReason> {
+    let ctx = context?;
+    if let Some(sr) = ctx.get("skip_reason").and_then(Value::as_str)
+        && let Some(parsed) = SignalSkipReason::parse(sr)
+    {
+        return Some(parsed);
+    }
+    ctx.get("input")
+        .and_then(|v| v.get("skip_reason"))
+        .and_then(Value::as_str)
+        .and_then(SignalSkipReason::parse)
+}
+
+fn classify_skip_reason_meta(
+    meta: Option<&steve_store::RunOutcomeMeta>,
+) -> Option<SignalSkipReason> {
+    let meta = meta?;
+    meta.skip_reason
+        .as_deref()
+        .and_then(SignalSkipReason::parse)
+        .or_else(|| {
+            meta.input_skip_reason
+                .as_deref()
+                .and_then(SignalSkipReason::parse)
+        })
+}
+
+/// Extracts the structured environment blocker for a `blocked` run from its persisted context.
+pub fn extract_blocker(context: Option<&Value>) -> Option<SignalBlocker> {
+    let value = context?.get("blocker")?;
+    serde_json::from_value(value.clone()).ok()
+}
+
+fn parse_blocker_json(raw: Option<&str>) -> Option<SignalBlocker> {
+    serde_json::from_str(raw?).ok()
+}
+
+fn aggregate_flow_counts(raw: Vec<(String, String, i64)>) -> Vec<FlowSignalCounts> {
+    let mut by_flow: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    for (flow_id, outcome, count) in raw {
+        let entry = by_flow.entry(flow_id).or_insert((0, 0));
+        match SignalOutcome::parse(&outcome) {
+            Some(SignalOutcome::Failed) => entry.0 += count,
+            Some(SignalOutcome::Blocked) => entry.1 += count,
+            _ => {}
+        }
+    }
+    by_flow
+        .into_iter()
+        .map(|(flow_id, (failed, blocked))| FlowSignalCounts {
+            flow_id,
+            failed,
+            blocked,
+        })
+        .collect()
+}
+
+fn aggregate_blocked_groups(rows: &[BlockedSignalRow]) -> Vec<BlockedSignalGroup> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut groups: HashMap<(Option<SignalBlocker>, String), BlockedSignalGroup> = HashMap::new();
+    for row in rows {
+        let blocker = parse_blocker_json(row.blocker_json.as_deref());
+        let fallback_label = if blocker.is_some() {
+            String::new()
+        } else {
+            row.label.clone()
+        };
+        let key = (blocker.clone(), fallback_label);
+        groups
+            .entry(key)
+            .and_modify(|g| {
+                g.count += row.count;
+                if row.latest > g.latest {
+                    g.latest = row.latest;
+                    if !row.label.is_empty() {
+                        g.label = row.label.clone();
+                    }
+                    if !row.reason.is_empty() {
+                        g.reason = row.reason.clone();
+                    }
+                } else {
+                    if g.label.is_empty() && !row.label.is_empty() {
+                        g.label = row.label.clone();
+                    }
+                    if g.reason.is_empty() && !row.reason.is_empty() {
+                        g.reason = row.reason.clone();
+                    }
+                }
+            })
+            .or_insert_with(|| BlockedSignalGroup {
+                count: row.count,
+                label: row.label.clone(),
+                reason: row.reason.clone(),
+                blocker,
+                latest: row.latest,
+            });
+    }
+    let mut out: Vec<BlockedSignalGroup> = groups.into_values().collect();
+    out.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.latest.cmp(&a.latest))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    out
+}
+
 fn projections(
     c: &mut impl Read,
     ws: &str,
@@ -193,6 +311,12 @@ fn projections(
         Connections(c).display_names(ws, rows.iter().filter_map(|r| r.connection.as_deref()))?;
     let names = Contacts::new(c).party_names(rows.iter().filter_map(|r| r.party.as_deref()))?;
     let labels = FlowRows(c).labels(ws, rows.iter().filter_map(|r| r.flow.as_deref()))?;
+    let metas = RunRows(c).outcome_meta_by_ids(
+        ws,
+        rows.iter()
+            .filter(|r| matches!(r.outcome.as_str(), "ignored" | "blocked"))
+            .filter_map(|r| r.run.as_deref()),
+    )?;
     Ok(rows.into_iter().map(|row| {
         let connection = row.connection.map(|id| json!({
             "id": id, "name": connection_names.get(&id).map_or("", String::as_str)
@@ -204,14 +328,28 @@ fn projections(
             let (name, kind) = labels.get(&id).map_or(("", "flow"), |(name, kind, _)| (name.as_str(), kind.as_str()));
             json!({"id": id, "name": name, "kind": kind})
         });
-        json!({
+        let meta = row.run.as_deref().and_then(|id| metas.get(id));
+        let skip_reason = (row.outcome == SignalOutcome::Ignored.as_str())
+            .then(|| classify_skip_reason_meta(meta))
+            .flatten();
+        let blocker = (row.outcome == SignalOutcome::Blocked.as_str())
+            .then(|| meta.and_then(|m| parse_blocker_json(m.blocker_json.as_deref())))
+            .flatten();
+        let mut obj = json!({
             "id": row.id, "source": row.source, "type": row.kind, "summary": row.summary,
             "group_key": row.group, "group_label": row.group, "thread_key": row.thread,
             "connection": connection, "actor": actor, "outcome": row.outcome, "outcome_label": row.label,
             "reason": row.reason, "handled_by": row.handled_by, "flow": flow,
             "work_item_id": row.item, "decision_id": row.decision, "raw_available": row.raw_available,
             "occurred": row.occurred, "received": row.received,
-        })
+        });
+        if let Some(sr) = skip_reason {
+            obj["skip_reason"] = json!(sr);
+        }
+        if let Some(b) = blocker {
+            obj["blocker"] = json!(b);
+        }
+        obj
     }).collect())
 }
 
@@ -230,7 +368,7 @@ pub fn list(c: &mut impl Read, viewer: &Viewer, f: &Filter) -> steve_store::Resu
         .filter(|src| source_label(src).to_lowercase().contains(text) || src.contains(text))
         .collect()
     });
-    let (counts, rows) = SignalRows(c).list(
+    let listed = SignalRows(c).list(
         viewer,
         &SignalFilter {
             since: f.since,
@@ -242,16 +380,29 @@ pub fn list(c: &mut impl Read, viewer: &Viewer, f: &Filter) -> steve_store::Resu
         MAX_LIST as u64,
     )?;
     let sum = |ks: &[&str]| -> i64 {
-        counts
+        listed
+            .counts
             .iter()
             .filter(|(k, _)| ks.contains(&k.as_str()))
             .map(|(_, n)| n)
             .sum()
     };
-    let total: i64 = counts.iter().map(|(_, n)| n).sum();
+    let stats = SignalStats {
+        total: listed.counts.iter().map(|(_, n)| n).sum(),
+        need: sum(&["need"]),
+        failed: sum(&["failed"]),
+        blocked: sum(&["blocked"]),
+        item: sum(&["item"]),
+        linked: sum(&["linked"]),
+        quiet: sum(&["ignored", "digest", "recorded"]),
+    };
+    let by_flow = aggregate_flow_counts(listed.by_flow);
+    let blocked_groups = aggregate_blocked_groups(&listed.blocked_rows);
     Ok(json!({
-        "stats": {"total": total, "need": sum(&["need"]), "item": sum(&["item"]), "quiet": sum(&["ignored", "digest", "recorded"])},
-        "items": projections(c, &viewer.ws, rows)?,
+        "stats": stats,
+        "by_flow": by_flow,
+        "blocked_groups": blocked_groups,
+        "items": projections(c, &viewer.ws, listed.rows)?,
     }))
 }
 
@@ -265,12 +416,23 @@ pub fn own(c: &mut impl Read, viewer: &Viewer, id: &str) -> steve_store::Result<
 fn run_projection(c: &mut impl Read, row: &runs::RunRow) -> steve_store::Result<Value> {
     let text = runs::display_text(row);
     let steps = RunRows(c).steps(&row.id)?;
-    Ok(json!({
+    let mut out = json!({
         "id": row.id, "flow_id": row.flow_id, "flow_version": row.flow_version,
         "status": row.status, "dry_run": row.dry_run, "event_id": row.event_id,
         "outcome": row.outcome, "outcome_label": text.outcome_label,
         "started": row.started, "ended": row.ended, "steps": steps,
-    }))
+    });
+    if row.outcome.as_deref() == Some(SignalOutcome::Ignored.as_str())
+        && let Some(sr) = classify_skip_reason(Some(&row.context))
+    {
+        out["skip_reason"] = json!(sr);
+    }
+    if row.outcome.as_deref() == Some(SignalOutcome::Blocked.as_str())
+        && let Some(b) = extract_blocker(Some(&row.context))
+    {
+        out["blocker"] = json!(b);
+    }
+    Ok(out)
 }
 
 /// `Run` with its steps.

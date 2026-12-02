@@ -253,5 +253,6 @@
   "flow.startup.metadata_unattributed": "This damaged run cannot be attributed to a startup source or configuration. It is preserved for diagnosis; it does not replace a known source budget.",
   "flow.startup.metadata_damaged": "Startup failure tracking for this run is damaged. The record remains available for diagnosis.",
   "flow.report.no_change": "No changes since last report, skipped",
-  "flow.link.item_closed_ignored": "Item %{item} has already ended; not supplemented"
+  "flow.link.item_closed_ignored": "Item %{item} has already ended; not supplemented",
+  "flow.outcome.blocked_local_node_updating": "Local Node is updating"
 }

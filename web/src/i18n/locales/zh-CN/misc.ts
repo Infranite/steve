@@ -101,12 +101,24 @@ export default {
     searchPlaceholder: "搜索信号内容、来源或处理结果",
     group: {
       need: "需要你",
-      failed: "处理失败",
+      failed: "系统失败",
+      blocked: "环境受阻",
       item: "建了事项",
       digest: "进汇报",
-      ignored: "已忽略",
+      ignored_stale: "已跳过 · 对象已变化",
+      ignored_rule: "已跳过 · 规则跳过",
+      ignored: "已跳过",
       recorded: "只记录",
       pending: "处理中",
+    },
+    skipReason: {
+      target_stale: "对象已变化",
+      rule_skipped: "规则跳过",
+    },
+    repair: {
+      devices: "前往设备页处理",
+      connections: "前往检查连接",
+      models: "前往检查模型设置",
     },
     empty: {
       noMatch: "没有匹配的信号",

@@ -89,7 +89,10 @@ pub use wait::{WaitContract, WaitKind, WaitLimits, WaitOwner, WaitTimeoutAction}
 #[cfg(test)]
 mod r#gen;
 
-pub use automation::{AutomationEvent, CalendarReason};
+pub use automation::{
+    AutomationEvent, BlockedSignalGroup, CalendarReason, FlowSignalCounts, SignalBlockKind,
+    SignalBlocker, SignalOutcome, SignalRepairTarget, SignalSkipReason, SignalStats,
+};
 pub use autonomy::{
     ApprovalMode, ApprovalPolicy, AutonomyEvent, DEFAULT_DELEGATED_CONSECUTIVE_ERRORS_LIMIT,
     DEFAULT_DELEGATED_MIN_CONFIDENCE_PCT, DELEGATED_APPROVAL_ACTOR, DelegatedApprovalBreaker,
