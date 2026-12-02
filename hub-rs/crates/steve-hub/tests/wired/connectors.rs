@@ -450,4 +450,42 @@ async fn a_connector_declaring_calendar_v1_is_a_calendar_source() {
         providers.contains(&"ics") && providers.contains(&"cal_demo"),
         "{providers:?}"
     );
+    let domains: Vec<&str> = x["domains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    assert_eq!(
+        domains,
+        ["im", "calendar", "docs", "directory", "mail", "repo", "tasks"]
+    );
+    let ext_conn = x["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|p| p["connections"].as_array().into_iter().flatten())
+        .find(|c| c["id"] == conn)
+        .expect("connector connection in integrations");
+    let areas: Vec<&str> = ext_conn["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["area"].as_str())
+        .collect();
+    assert_eq!(
+        areas,
+        ["calendar"],
+        "calendar-only connector must project into calendar only: {ext_conn}"
+    );
+    assert_eq!(ext_conn["plugin_id"], "calfix");
+    let linked_cal = ext_conn["linked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["domain"] == "calendar")
+        .expect("linked calendar summary");
+    assert_eq!(linked_cal["count"], 1);
+    assert_eq!(linked_cal["active"], 1);
+    assert_eq!(linked_cal["href"], "#/calendar");
 }

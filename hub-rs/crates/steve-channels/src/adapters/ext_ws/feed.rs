@@ -173,23 +173,37 @@ impl ExtWsHook {
         }
     }
 
-    /// The connection's `platform` follows what the service says now: a plugin that learned to say
-    /// it is listed under its platform after its next connect, with no new connection.
-    async fn keep_platform(&self, run: &ConnRun, platform: Option<String>) {
-        let now = platform.map(Value::String).unwrap_or(Value::Null);
-        if run
-            .cx
-            .config()
-            .get(provider::PLATFORM)
-            .unwrap_or(&Value::Null)
-            == &now
+    /// Keeps hello-declared connection metadata (`platform`, `connector`, `channel_messaging`)
+    /// synchronized in `connections.config` on every reconnect so upgraded plugins project into
+    /// their declared capability domains without requiring a new connection.
+    async fn keep_hello_meta(&self, run: &ConnRun, hello: &wire::Hello) {
+        let platform = hello
+            .platform
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null);
+        let connector = hello
+            .connector
+            .as_ref()
+            .and_then(|m| serde_json::to_value(m).ok())
+            .unwrap_or(Value::Null);
+        let messaging = Value::Bool(provider::hello_has_messaging(hello));
+        let cfg = run.cx.config();
+        if cfg.get(provider::PLATFORM).unwrap_or(&Value::Null) == &platform
+            && cfg.get("connector").unwrap_or(&Value::Null) == &connector
+            && cfg
+                .get(provider::CHANNEL_MESSAGING)
+                .unwrap_or(&Value::Null)
+                == &messaging
         {
             return;
         }
         run.cx
             .connections()
             .update_config(&run.state.ws, &run.state.id, move |c| {
-                c[provider::PLATFORM] = now;
+                c[provider::PLATFORM] = platform;
+                c["connector"] = connector;
+                c[provider::CHANNEL_MESSAGING] = messaging;
                 true
             })
             .await;
@@ -223,7 +237,7 @@ impl ExtWsHook {
             return End::Auth(e);
         }
         self.name_account(run, &me);
-        self.keep_platform(run, s.hello().platform.clone()).await;
+        self.keep_hello_meta(run, s.hello()).await;
         self.ext.set_live(&run.state.id, Some(s.clone()));
         let known = provider::known_systems(&run.cx);
         let mut feed = Feed {

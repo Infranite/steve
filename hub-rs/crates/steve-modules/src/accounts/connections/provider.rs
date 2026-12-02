@@ -494,6 +494,29 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         Integration::from_caps(self.system(), self.name(), self.caps())
     }
 
+    /// Connection-specific integration capabilities derived from stored `config` (e.g. a connector
+    /// manifest declaring `calendar.v1` or document operations). Defaults to [`Self::integration`].
+    fn integration_for(&self, config: &Value) -> Integration {
+        let _ = config;
+        self.integration()
+    }
+
+    /// Evaluates the capability states for one connection. Defaults to checking every area in
+    /// `integration.capabilities` against `enabled`, `available`, and `config`.
+    fn connection_capabilities(
+        &self,
+        integration: &Integration,
+        enabled: &[String],
+        available: &[String],
+        config: &Value,
+    ) -> Vec<super::integration::CapState> {
+        integration
+            .capabilities
+            .iter()
+            .map(|spec| super::integration::cap_state(spec, enabled, available, config))
+            .collect()
+    }
+
     /// Extra, provider-specific facts for the 接入 page (`ConnectionInfo.detail`), from the
     /// connection's `config` and the computed area states: e.g. Feishu's app id, the console links
     /// that preselect the missing permissions. Never secrets. Default: none.

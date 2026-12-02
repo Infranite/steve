@@ -5,7 +5,11 @@ import { t } from "@/i18n"
 import type { ConnStatus, RAdapter, RFieldDef } from "@/api/accounts"
 import type { ChannelSummary, Pairing } from "@/integrations/sides"
 
-export type AreaId = "channel" | "docs" | "sheets" | "calendar" | "tasks" | "approval" | "minutes" | "mail" | "repo" | "directory" | string
+export type AreaId = "channel" | "send_as_you" | "docs" | "sheets" | "calendar" | "tasks" | "approval" | "minutes" | "mail" | "repo" | "directory" | string
+export type DomainId = "im" | "calendar" | "docs" | "directory" | "mail" | "repo" | "tasks"
+export type IDomain = { id: DomainId; label: string; areas: AreaId[] }
+export type IOwnerRef = { party_id: string; name: string; is_me: boolean }
+export type ILinkedSummary = { domain: DomainId; count: number; active?: number; errors?: number; href: string }
 export type Identity = "bot" | "self" | "app" | "account" | string
 export type ScopeSpec = { scope: string; purpose: string; required: boolean }
 export type CapSpec = { area: AreaId; caps: string[]; scopes: ScopeSpec[]; planned: boolean; note?: string }
@@ -17,7 +21,12 @@ export type IAdapter = {
 }
 export type IConnection = {
   id: string; account_id: string; adapter: string; adapter_name: string; identity: Identity; name: string; handle: string
-  status: ConnStatus; health: { last_ok: number; last_error: string; error_at: number }; last_sync: number | null; capabilities: CapState[]; warning?: string
+  provider?: string; provider_name?: string; plugin_id?: string
+  status: ConnStatus; health: { last_ok: number; last_error: string; error_at: number }; last_sync: number | null
+  caps?: string[]; available_caps?: string[]
+  capabilities: CapState[]; warning?: string
+  owner?: IOwnerRef
+  linked?: ILinkedSummary[]
   /** provider-specific facts (Feishu: the app, the console links, what is 未开通); absent when the provider has none */
   detail?: FeishuAppDetail | FeishuUserDetail | Record<string, unknown>
   /** the Hub has its adapter */
@@ -37,11 +46,13 @@ export type IProvider = {
   id: string; name: string; status: "supported"; adapters: IAdapter[]
   areas: { area: AreaId; state: "supported" | "planned" }[]; connections: IConnection[]
 }
-export type Integrations = { areas: { id: AreaId; label: string }[]; providers: IProvider[]; callback_urls: string[]; installations: IInstallation[] }
+export type Integrations = { areas: { id: AreaId; label: string }[]; domains?: IDomain[]; providers: IProvider[]; callback_urls: string[]; installations: IInstallation[] }
 
 export const integrationsApi = {
   all: () => modReq<Integrations>("GET", "/connections/integrations"),
 }
+
+export { DOMAIN_ORDER, domainOfArea, connectionHref } from "@/integrations/connections-model"
 
 /* wording the Hub leaves to the web */
 const AREA_LABEL: Record<string, string> = lazy({
@@ -49,6 +60,16 @@ const AREA_LABEL: Record<string, string> = lazy({
   approval: () => t("api:area.approval"), minutes: () => t("api:area.minutes"), mail: () => t("api:area.mail"), repo: () => t("api:area.repo"), directory: () => t("api:area.directory"),
 })
 export const areaLabel = (a: string) => AREA_LABEL[a] ?? a
+const DOMAIN_LABEL: Record<DomainId, string> = lazy({
+  im: () => t("integrations:domain.im"),
+  calendar: () => t("integrations:domain.calendar"),
+  docs: () => t("integrations:domain.docs"),
+  directory: () => t("integrations:domain.directory"),
+  mail: () => t("integrations:domain.mail"),
+  repo: () => t("integrations:domain.repo"),
+  tasks: () => t("integrations:domain.tasks"),
+})
+export const domainLabel = (d: DomainId) => DOMAIN_LABEL[d] ?? d
 export const IDENTITY_LABEL: Record<string, string> = lazy({ bot: () => t("api:identity.bot"), self: () => t("api:identity.self"), app: () => t("api:identity.app"), account: () => t("api:identity.account") })
 export const identityLabel = (i: string) => IDENTITY_LABEL[i] ?? i
 /** an adapter of the integrations list in the shape the generic connect dialog takes */

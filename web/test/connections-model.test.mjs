@@ -1,0 +1,221 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import {
+  buildConnectionsModel,
+  connectionAttention,
+  displayableHandle,
+  filterAccountConnections,
+  filterDomainSections,
+  shouldShowBrowseControls,
+} from "../src/integrations/connections-model.ts"
+
+const okHealth = { last_ok: 1000, last_error: "", error_at: 0 }
+
+function sampleIntegrations() {
+  const openlarkChat = {
+    id: "con_29eaf",
+    account_id: "acc_1",
+    adapter: "ext_ws",
+    adapter_name: "其他聊天工具",
+    provider: "feishu",
+    provider_name: "飞书 / Lark",
+    plugin_id: "openlark",
+    identity: "self",
+    name: "林舟",
+    handle: "lark-1:id:u_1",
+    status: "ok",
+    installed: true,
+    health: okHealth,
+    last_sync: 1000,
+    caps: ["msg.receive"],
+    available_caps: ["msg.receive", "msg.send_as_user"],
+    capabilities: [
+      { area: "channel", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["msg.receive"] },
+      { area: "send_as_you", state: "off", missing_scopes: [], suggested_scopes: [], caps: [] },
+    ],
+    owner: { party_id: "p_me", name: "林舟", is_me: true },
+    linked: [{ domain: "im", count: 12, href: "#/channels/acc/con_29eaf" }],
+  }
+  const openlarkCal = {
+    id: "con_43a8",
+    account_id: "acc_2",
+    adapter: "ext_ws",
+    adapter_name: "其他聊天工具",
+    provider: "feishu",
+    provider_name: "飞书 / Lark",
+    plugin_id: "openlark-connector",
+    identity: "self",
+    name: "林舟",
+    handle: "lark-cal:id:u_1",
+    status: "ok",
+    installed: true,
+    health: okHealth,
+    last_sync: 1000,
+    caps: ["msg.receive"],
+    available_caps: ["msg.receive", "msg.send_as_user"],
+    capabilities: [
+      { area: "calendar", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["cal.read"] },
+    ],
+    owner: { party_id: "p_me", name: "林舟", is_me: true },
+    linked: [{ domain: "calendar", count: 19, active: 6, href: "#/calendar" }],
+  }
+  const ghConn = {
+    id: "con_gh",
+    account_id: "acc_gh",
+    adapter: "github_app",
+    adapter_name: "GitHub App",
+    provider: "github",
+    provider_name: "GitHub",
+    identity: "app",
+    name: "steve-infranite[bot]",
+    handle: "steve-infranite[bot]",
+    status: "ok",
+    installed: true,
+    health: okHealth,
+    last_sync: 1000,
+    caps: ["repo.read"],
+    available_caps: ["repo.read", "repo.write"],
+    capabilities: [
+      { area: "repo", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["repo.read"] },
+    ],
+    linked: [{ domain: "repo", count: 4, active: 4, href: "#/github" }],
+  }
+  return {
+    areas: [],
+    domains: [
+      { id: "im", label: "消息（IM）", areas: ["channel", "send_as_you"] },
+      { id: "calendar", label: "日历", areas: ["calendar"] },
+      { id: "docs", label: "文档与知识", areas: ["docs", "sheets"] },
+      { id: "directory", label: "通讯录与组织架构", areas: ["directory"] },
+      { id: "mail", label: "邮件", areas: ["mail"] },
+      { id: "repo", label: "代码托管", areas: ["repo"] },
+      { id: "tasks", label: "任务、会议与审批", areas: ["tasks", "approval", "minutes"] },
+    ],
+    callback_urls: [],
+    installations: [],
+    providers: [
+      {
+        id: "feishu",
+        name: "飞书 / Lark",
+        status: "supported",
+        adapters: [],
+        areas: [{ area: "channel", state: "supported" }, { area: "directory", state: "supported" }],
+        connections: [openlarkChat, openlarkCal],
+      },
+      {
+        id: "github",
+        name: "GitHub",
+        status: "supported",
+        adapters: [],
+        areas: [{ area: "repo", state: "supported" }],
+        connections: [ghConn],
+      },
+      {
+        id: "mail",
+        name: "邮箱",
+        status: "supported",
+        adapters: [],
+        areas: [{ area: "mail", state: "supported" }],
+        connections: [],
+      },
+      {
+        id: "ics",
+        name: "ICS 日历",
+        status: "supported",
+        adapters: [],
+        areas: [{ area: "calendar", state: "supported" }],
+        connections: [],
+      },
+      {
+        id: "ext_ws",
+        name: "其他聊天工具",
+        status: "supported",
+        adapters: [],
+        areas: [{ area: "channel", state: "supported" }],
+        connections: [],
+      },
+    ],
+  }
+}
+
+test("projects split Feishu openlark and openlark-connector into separate IM and Calendar domains", () => {
+  const model = buildConnectionsModel(sampleIntegrations())
+  assert.deepEqual(model.active.map((s) => s.id), ["im", "calendar", "repo"])
+  assert.deepEqual(model.active[0].entries.map((e) => e.resolved.connection.id), ["con_29eaf"])
+  assert.deepEqual(model.active[1].entries.map((e) => e.resolved.connection.id), ["con_43a8"])
+  assert.deepEqual(model.active[2].entries.map((e) => e.resolved.connection.id), ["con_gh"])
+
+  // Generic ext_ws is hidden from connectable providers when concrete providers exist for IM.
+  assert.deepEqual(model.active[0].connectableProviders.map((p) => p.id), ["feishu"])
+
+  // Unconnected domains only list domains with concrete connectable providers (directory, mail).
+  assert.deepEqual(model.unconnected.map((s) => s.id), ["directory", "mail"])
+  assert.equal(model.attention.length, 0)
+  assert.equal(shouldShowBrowseControls(model), true)
+})
+
+test("healthy connections emit no attention badge; abnormal ones emit typed attention", () => {
+  const ig = sampleIntegrations()
+  const [chat, cal] = ig.providers[0].connections
+  assert.equal(connectionAttention(chat), null)
+  assert.equal(connectionAttention(chat, "im"), null)
+  assert.equal(connectionAttention(cal, "calendar"), null)
+
+  assert.deepEqual(connectionAttention({ ...chat, status: "paused" }), { kind: "paused" })
+  assert.deepEqual(connectionAttention({ ...chat, status: "reauth" }), { kind: "reauth" })
+  assert.deepEqual(connectionAttention({ ...chat, installed: false }), { kind: "not_installed" })
+  assert.deepEqual(
+    connectionAttention({ ...cal, linked: [{ domain: "calendar", count: 19, active: 6, errors: 2, href: "#/calendar" }] }, "calendar"),
+    { kind: "sync_error", count: 2 },
+  )
+  assert.deepEqual(
+    connectionAttention({
+      ...chat,
+      capabilities: [{ area: "channel", state: "missing", missing_scopes: ["im:chat:readonly"], suggested_scopes: [], caps: [] }],
+    }, "im"),
+    { kind: "missing", count: 1 },
+  )
+})
+
+test("multi-domain connection projects across all active domains while deduplicating By Account", () => {
+  const ig = sampleIntegrations()
+  const unified = {
+    ...ig.providers[0].connections[0],
+    id: "con_unified",
+    capabilities: [
+      { area: "channel", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["msg.receive"] },
+      { area: "calendar", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["cal.read"] },
+      { area: "docs", state: "on", missing_scopes: [], suggested_scopes: [], caps: ["docs.read"] },
+    ],
+    linked: [
+      { domain: "im", count: 12, href: "#/channels/acc/con_unified" },
+      { domain: "calendar", count: 19, active: 6, href: "#/calendar" },
+    ],
+  }
+  ig.providers[0].connections = [unified]
+  ig.providers[1].connections = []
+  const model = buildConnectionsModel(ig)
+  assert.deepEqual(model.active.map((s) => s.id), ["im", "calendar", "docs"])
+  assert.equal(model.all.length, 1)
+  assert.deepEqual(model.all[0].domains, ["im", "calendar", "docs"])
+})
+
+test("filters domain sections and account list by query, domain chip, and attention", () => {
+  const ig = sampleIntegrations()
+  ig.providers[0].connections[1].linked = [{ domain: "calendar", count: 19, active: 6, errors: 1, href: "#/calendar" }]
+  const model = buildConnectionsModel(ig)
+
+  const onlyAttn = filterDomainSections(model, { query: "", domain: "all", onlyAttention: true })
+  assert.deepEqual(onlyAttn.active.map((s) => s.id), ["calendar"])
+  assert.equal(onlyAttn.unconnected.length, 0)
+
+  const byPlugin = filterAccountConnections(model, { query: "openlark-connector", domain: "all", onlyAttention: false })
+  assert.deepEqual(byPlugin.map((r) => r.connection.id), ["con_43a8"])
+})
+
+test("displayableHandle hides duplicate names and opaque ext_ws handles", () => {
+  const ig = sampleIntegrations()
+  assert.equal(displayableHandle(ig.providers[0].connections[0]), null)
+  assert.equal(displayableHandle(ig.providers[1].connections[0]), null)
+  assert.equal(displayableHandle({ ...ig.providers[1].connections[0], handle: "alice@example.com" }), "alice@example.com")
+})
