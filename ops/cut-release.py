@@ -105,6 +105,7 @@ RELEASE_NOTE_SIGNATURE_RE = re.compile(
 )
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+PARAGRAPH_BREAK_RE = re.compile(r"(\n[ \t]*\n)")
 
 ATTEMPTS = 3
 NET_TIMEOUT = 60
@@ -1658,7 +1659,66 @@ def validate_pr_upgrade_trailers(parsed_title, body, commits):
         )
 
 
-def _strip_fences_and_comments(text):
+def _strip_inline_code(text):
+    """Remove CommonMark inline code spans (`` `...` ``, ```` ``...`` ````) within each paragraph."""
+    if "`" not in text:
+        return text
+    cleaned = []
+    for chunk in PARAGRAPH_BREAK_RE.split(text):
+        if "`" not in chunk:
+            cleaned.append(chunk)
+            continue
+        out = []
+        unclosed_lengths = set()
+        i = 0
+        n = len(chunk)
+        while i < n:
+            if chunk[i] != "`":
+                out.append(chunk[i])
+                i += 1
+                continue
+            # An odd run of preceding backslashes escapes only the immediately following backtick.
+            bs = 0
+            p = i - 1
+            while p >= 0 and chunk[p] == "\\":
+                bs += 1
+                p -= 1
+            if bs % 2 == 1:
+                out.append("`")
+                i += 1
+                continue
+            j = i
+            while j < n and chunk[j] == "`":
+                j += 1
+            tick_len = j - i
+            if tick_len in unclosed_lengths:
+                out.append(chunk[i:j])
+                i = j
+                continue
+            k = j
+            closed = False
+            while k < n:
+                if chunk[k] != "`":
+                    k += 1
+                    continue
+                m = k
+                while m < n and chunk[m] == "`":
+                    m += 1
+                if m - k == tick_len:
+                    out.append(" ")
+                    i = m
+                    closed = True
+                    break
+                k = m
+            if not closed:
+                unclosed_lengths.add(tick_len)
+                out.append(chunk[i:j])
+                i = j
+        cleaned.append("".join(out))
+    return "".join(cleaned)
+
+
+def _strip_fences_and_comments(text, *, strip_inline_code=True):
     out = []
     fence = None
     for line in (text or "").splitlines():
@@ -1666,7 +1726,10 @@ def _strip_fences_and_comments(text):
         if toggled or fence is not None:
             continue
         out.append(line)
-    return HTML_COMMENT_RE.sub("", "\n".join(out))
+    stripped = HTML_COMMENT_RE.sub("", "\n".join(out))
+    if strip_inline_code:
+        stripped = _strip_inline_code(stripped)
+    return stripped
 
 
 def validate_pr_issue_link(parsed_title, body):
@@ -1677,7 +1740,7 @@ def validate_pr_issue_link(parsed_title, body):
     if not ISSUE_LINK_RE.search(stripped):
         raise Refused(
             "PR description must link a GitHub issue with `Closes #N`, `Fixes #N`, or `Resolves #N` "
-            "(outside fenced code blocks). `chore(release):` PRs are exempt."
+            "(outside code blocks, inline code, and HTML comments). `chore(release):` PRs are exempt."
         )
 
 
@@ -1702,7 +1765,9 @@ def validate_release_dir_files(all_files, added_or_modified, added_only, release
 
 def parse_protocol_bump_trailers(text):
     """Extract `Protocol-Bump:` trailer values outside fenced code blocks and HTML comments."""
-    stripped = _strip_fences_and_comments(text)
+    # Keep inline code inside `Protocol-Bump:` reasons so backticked wire type names are preserved;
+    # `PROTOCOL_BUMP_RE` is start-of-line anchored so inline-quoted `` `Protocol-Bump: ...` `` cannot match.
+    stripped = _strip_fences_and_comments(text, strip_inline_code=False)
     if not stripped:
         return []
     lines = stripped.splitlines()
