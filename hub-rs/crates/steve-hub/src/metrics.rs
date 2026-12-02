@@ -1,9 +1,10 @@
 //! Metrics, collected in memory from the Hub's start (S1). Exporting is optional: with
 //! `STEVE_METRICS=prometheus` the Hub serves `/metrics` on `STEVE_METRICS_LISTEN`, the management
 //! socket always serves the same text, and `/api/system/health` reads the same recorder. Every
-//! metric is described in [`catalog`]; labels take bounded values only (route templates, methods,
-//! results, reason codes, harnesses, plugin and Node ids), never a session, item or message id.
-//! Hot paths use static keys or handles registered once; nothing here writes to the database.
+//! metric is declared once in [`catalog::METRICS`] in strict lexicographical order; labels take
+//! bounded values only (route templates, methods, results, reason codes, harnesses, plugin and
+//! Node ids), never a session, item or message id. Hot paths use static keys or handles registered
+//! once; nothing here writes to the database.
 pub(crate) mod backup;
 mod catalog;
 pub(crate) mod health;
@@ -217,18 +218,18 @@ fn is_removable(key: &metrics::Key) -> bool {
     key.labels().any(|l| matches!(l.key(), "node" | "plugin"))
 }
 
-fn buckets_for(name: &str) -> &'static [f64] {
-    if catalog::COUNTS.contains(&name) {
-        COUNT_BUCKETS
-    } else if catalog::LONG.contains(&name) {
-        LONG_BUCKETS
-    } else if catalog::TOKENS.contains(&name) {
-        TOKEN_BUCKETS
-    } else if catalog::BYTES.contains(&name) {
-        BYTE_BUCKETS
-    } else {
-        DEFAULT_BUCKETS
+fn bucket_bounds(buckets: catalog::Buckets) -> &'static [f64] {
+    match buckets {
+        catalog::Buckets::Default => DEFAULT_BUCKETS,
+        catalog::Buckets::Count => COUNT_BUCKETS,
+        catalog::Buckets::Long => LONG_BUCKETS,
+        catalog::Buckets::Tokens => TOKEN_BUCKETS,
+        catalog::Buckets::Bytes => BYTE_BUCKETS,
     }
+}
+
+fn buckets_for(name: &str) -> &'static [f64] {
+    bucket_bounds(catalog::bucket_profile(name))
 }
 
 fn escape_label_value(out: &mut String, val: &str) {
@@ -574,25 +575,14 @@ fn recorder() -> HubRecorder {
     let mut b = PrometheusBuilder::new()
         .set_buckets(DEFAULT_BUCKETS)
         .expect("static nonempty buckets");
-    for name in catalog::COUNTS {
-        b = b
-            .set_buckets_for_metric(Matcher::Full((*name).into()), COUNT_BUCKETS)
-            .expect("static count buckets");
-    }
-    for name in catalog::LONG {
-        b = b
-            .set_buckets_for_metric(Matcher::Full((*name).into()), LONG_BUCKETS)
-            .expect("static long buckets");
-    }
-    for name in catalog::TOKENS {
-        b = b
-            .set_buckets_for_metric(Matcher::Full((*name).into()), TOKEN_BUCKETS)
-            .expect("static token buckets");
-    }
-    for name in catalog::BYTES {
-        b = b
-            .set_buckets_for_metric(Matcher::Full((*name).into()), BYTE_BUCKETS)
-            .expect("static byte buckets");
+    for spec in catalog::METRICS {
+        if let catalog::MetricKind::Histogram(buckets) = spec.kind
+            && buckets != catalog::Buckets::Default
+        {
+            b = b
+                .set_buckets_for_metric(Matcher::Full(spec.name.into()), bucket_bounds(buckets))
+                .expect("static buckets");
+        }
     }
     HubRecorder {
         inner: b.build_recorder(),
@@ -2146,33 +2136,6 @@ mod tests {
     }
 
     #[test]
-    fn github_repo_resolve_metric_is_described_and_recorded() {
-        let recorder = recorder();
-        let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, || {
-            catalog::describe();
-            metrics::counter!("steve_github_repo_resolve_total", "outcome" => "direct")
-                .increment(1);
-            metrics::counter!("steve_github_repo_resolve_total", "outcome" => "repo_suggested")
-                .increment(2);
-            metrics::counter!("steve_github_repo_resolve_total", "outcome" => "repo_connection_revoked")
-                .increment(1);
-            metrics::counter!("steve_github_repo_resolve_total", "outcome" => "storage_error")
-                .increment(1);
-        });
-        let text = handle.render();
-        for line in [
-            "# HELP steve_github_repo_resolve_total ",
-            "steve_github_repo_resolve_total{outcome=\"direct\"} 1",
-            "steve_github_repo_resolve_total{outcome=\"repo_suggested\"} 2",
-            "steve_github_repo_resolve_total{outcome=\"repo_connection_revoked\"} 1",
-            "steve_github_repo_resolve_total{outcome=\"storage_error\"} 1",
-        ] {
-            assert!(text.contains(line), "missing `{line}` in:\n{text}");
-        }
-    }
-
-    #[test]
     fn node_link_mode_and_protocol_delta_metrics_are_described_and_removable() {
         let recorder = recorder();
         let handle = recorder.handle();
@@ -2202,489 +2165,194 @@ mod tests {
         );
     }
 
+    // Catalog-wide table-driven contract tests. Adding a metric to `catalog::METRICS` is
+    // automatically covered here; do not add per-metric `*_are_described_and_recorded` tests.
     #[test]
-    fn update_check_metric_is_described_and_recorded() {
-        let recorder = recorder();
-        let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, || {
-            catalog::describe();
-            metrics::counter!("steve_update_check_total", "result" => "available").increment(1);
-            metrics::counter!("steve_update_check_total", "result" => "unavailable").increment(2);
-            metrics::counter!("steve_update_check_total", "result" => "error").increment(1);
-        });
-        let text = handle.render();
-        for line in [
-            "# HELP steve_update_check_total ",
-            "steve_update_check_total{result=\"available\"} 1",
-            "steve_update_check_total{result=\"unavailable\"} 2",
-            "steve_update_check_total{result=\"error\"} 1",
-        ] {
-            assert!(text.contains(line), "missing `{line}` in:\n{text}");
+    fn catalog_table_is_strictly_sorted_unique_and_well_formed() {
+        assert!(
+            !catalog::METRICS.is_empty(),
+            "catalog::METRICS must not be empty"
+        );
+        for pair in catalog::METRICS.windows(2) {
+            let (prev, next) = (pair[0], pair[1]);
+            assert!(
+                prev.name < next.name,
+                "catalog::METRICS must be strictly sorted and unique: `{}` must come before `{}`",
+                next.name,
+                prev.name,
+            );
         }
-    }
-
-    #[test]
-    fn plugin_secret_and_upstream_revoke_metrics_are_described_and_recorded() {
-        let recorder = recorder();
-        let handle = recorder.handle();
-        let inject_outcomes = ["ok", "error"];
-        let revoke_statuses = ["skipped", "revoked", "unsupported", "failed"];
-        metrics::with_local_recorder(&recorder, || {
-            catalog::describe();
-            for outcome in inject_outcomes {
-                metrics::counter!(
-                    "steve_plugin_secret_inject_total",
-                    "plugin" => "echo",
-                    "outcome" => outcome
-                )
-                .increment(1);
+        for spec in catalog::METRICS {
+            assert!(
+                spec.name.starts_with("steve_"),
+                "metric `{}` must start with `steve_`",
+                spec.name,
+            );
+            assert!(
+                spec.name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "metric `{}` must use lowercase ASCII snake_case",
+                spec.name,
+            );
+            assert!(
+                !spec.description.is_empty() && spec.description == spec.description.trim(),
+                "metric `{}` must have a non-empty trimmed description",
+                spec.name,
+            );
+            match spec.kind {
+                catalog::MetricKind::Counter => {
+                    assert!(
+                        spec.name.ends_with("_total"),
+                        "counter `{}` must end with `_total`",
+                        spec.name,
+                    );
+                    assert!(
+                        spec.unit.is_some(),
+                        "counter `{}` must declare a unit",
+                        spec.name,
+                    );
+                    assert_eq!(
+                        catalog::bucket_profile(spec.name),
+                        catalog::Buckets::Default,
+                        "counter `{}` must not resolve to custom histogram buckets",
+                        spec.name,
+                    );
+                }
+                catalog::MetricKind::Gauge => {
+                    assert_eq!(
+                        catalog::bucket_profile(spec.name),
+                        catalog::Buckets::Default,
+                        "gauge `{}` must not resolve to custom histogram buckets",
+                        spec.name,
+                    );
+                }
+                catalog::MetricKind::Histogram(buckets) => {
+                    assert!(
+                        spec.unit.is_some(),
+                        "histogram `{}` must declare a unit",
+                        spec.name,
+                    );
+                    assert_eq!(
+                        catalog::bucket_profile(spec.name),
+                        buckets,
+                        "bucket_profile lookup mismatch for `{}`",
+                        spec.name,
+                    );
+                    assert_eq!(
+                        buckets_for(spec.name),
+                        bucket_bounds(buckets),
+                        "buckets_for mismatch for `{}`",
+                        spec.name,
+                    );
+                    match buckets {
+                        catalog::Buckets::Bytes => assert_eq!(
+                            spec.unit,
+                            Some(metrics::Unit::Bytes),
+                            "Bytes-bucketed histogram `{}` must use Unit::Bytes",
+                            spec.name,
+                        ),
+                        catalog::Buckets::Long => assert_eq!(
+                            spec.unit,
+                            Some(metrics::Unit::Seconds),
+                            "Long-bucketed histogram `{}` must use Unit::Seconds",
+                            spec.name,
+                        ),
+                        catalog::Buckets::Count | catalog::Buckets::Tokens => assert_eq!(
+                            spec.unit,
+                            Some(metrics::Unit::Count),
+                            "Count/Tokens-bucketed histogram `{}` must use Unit::Count",
+                            spec.name,
+                        ),
+                        catalog::Buckets::Default => {}
+                    }
+                }
             }
-            for status in revoke_statuses {
-                metrics::counter!(
-                    "steve_connection_upstream_revoke_total",
-                    "status" => status
-                )
-                .increment(1);
+        }
+    }
+
+    #[test]
+    fn every_catalog_metric_is_described_and_recordable() {
+        let recorder = recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            catalog::describe();
+            for spec in catalog::METRICS {
+                match spec.kind {
+                    catalog::MetricKind::Counter => {
+                        metrics::counter!(spec.name).increment(1);
+                    }
+                    catalog::MetricKind::Gauge => {
+                        metrics::gauge!(spec.name).set(1.0);
+                    }
+                    catalog::MetricKind::Histogram(buckets) => {
+                        let sample = match buckets {
+                            catalog::Buckets::Default => 0.25,
+                            catalog::Buckets::Count => 4.0,
+                            catalog::Buckets::Long => 60.0,
+                            catalog::Buckets::Tokens => 32_000.0,
+                            catalog::Buckets::Bytes => 150_000.0,
+                        };
+                        metrics::histogram!(spec.name).record(sample);
+                    }
+                }
             }
-        });
-        let text = handle.render();
-        for line in [
-            "# HELP steve_plugin_secret_inject_total ",
-            "# TYPE steve_plugin_secret_inject_total counter",
-            "steve_plugin_secret_inject_total{plugin=\"echo\",outcome=\"ok\"} 1",
-            "steve_plugin_secret_inject_total{plugin=\"echo\",outcome=\"error\"} 1",
-            "# HELP steve_connection_upstream_revoke_total ",
-            "# TYPE steve_connection_upstream_revoke_total counter",
-            "steve_connection_upstream_revoke_total{status=\"skipped\"} 1",
-            "steve_connection_upstream_revoke_total{status=\"revoked\"} 1",
-            "steve_connection_upstream_revoke_total{status=\"unsupported\"} 1",
-            "steve_connection_upstream_revoke_total{status=\"failed\"} 1",
-        ] {
-            assert!(text.contains(line), "missing `{line}` in:\n{text}");
-        }
-    }
-
-    #[test]
-    fn placement_and_offer_metrics_are_described_and_recorded() {
-        let recorder = recorder();
-        let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, || {
-            catalog::describe();
-            metrics::counter!("steve_bot_selection_total", "reason" => "steve_selected")
-                .increment(1);
-            metrics::histogram!("steve_dispatch_job_duration_seconds", "outcome" => "selected")
-                .record(0.25);
-            metrics::counter!("steve_dispatch_job_total", "outcome" => "selected").increment(1);
-            metrics::counter!("steve_dispatch_job_total", "outcome" => "cancelled").increment(1);
-            metrics::counter!(
-                "steve_permission_oneshot_allowed_total",
-                "harness" => "antigravity",
-                "tool" => "steve_bots_list"
-            )
-            .increment(1);
-            metrics::counter!(
-                "steve_permission_refused_total",
-                "surface" => "oneshot",
-                "harness" => "claude-code",
-                "category" => "exec"
-            )
-            .increment(1);
-            metrics::counter!(
-                "steve_dispatch_invalid_choice_total",
-                "source" => "offer",
-                "reason" => "offline"
-            )
-            .increment(1);
-            metrics::counter!("steve_offer_bot_override_total", "from" => "valid").increment(1);
-            metrics::counter!(
-                "steve_offer_action_total",
-                "action" => "take",
-                "bot_override" => "explicit"
-            )
-            .increment(1);
-            metrics::counter!("steve_offer_exclusive_pick_total", "source" => "card").increment(1);
-            metrics::counter!("steve_offer_exclusive_pick_total", "source" => "chat").increment(1);
-            metrics::counter!("steve_delivery_offer_total", "outcome" => "generated").increment(1);
-            metrics::histogram!("steve_delivery_offer_duration_seconds", "outcome" => "generated")
-                .record(0.25);
-        });
-        let text = handle.render();
-        for line in [
-            "# HELP steve_bot_selection_total ",
-            "# HELP steve_dispatch_job_duration_seconds ",
-            "# HELP steve_dispatch_job_total ",
-            "# HELP steve_permission_oneshot_allowed_total ",
-            "# HELP steve_permission_refused_total ",
-            "# HELP steve_dispatch_invalid_choice_total ",
-            "# HELP steve_offer_bot_override_total ",
-            "# HELP steve_offer_action_total ",
-            "# HELP steve_offer_exclusive_pick_total ",
-            "# HELP steve_delivery_offer_total ",
-            "# HELP steve_delivery_offer_duration_seconds ",
-            "steve_bot_selection_total{reason=\"steve_selected\"} 1",
-            "steve_dispatch_job_total{outcome=\"selected\"} 1",
-            "steve_dispatch_job_total{outcome=\"cancelled\"} 1",
-            "steve_permission_oneshot_allowed_total{harness=\"antigravity\",tool=\"steve_bots_list\"} 1",
-            "steve_permission_refused_total{surface=\"oneshot\",harness=\"claude-code\",category=\"exec\"} 1",
-            "steve_dispatch_invalid_choice_total{source=\"offer\",reason=\"offline\"} 1",
-            "steve_offer_bot_override_total{from=\"valid\"} 1",
-            "steve_offer_action_total{action=\"take\",bot_override=\"explicit\"} 1",
-            "steve_offer_exclusive_pick_total{source=\"card\"} 1",
-            "steve_offer_exclusive_pick_total{source=\"chat\"} 1",
-            "steve_delivery_offer_total{outcome=\"generated\"} 1",
-            "steve_delivery_offer_duration_seconds_count{outcome=\"generated\"} 1",
-        ] {
-            assert!(text.contains(line), "missing `{line}` in:\n{text}");
-        }
-    }
-
-    #[test]
-    fn snapshot_pagination_metrics_are_described_and_recorded() {
-        let recorder = recorder();
-        let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, || {
-            catalog::describe();
-            metrics::counter!("steve_node_snapshot_pages_total", "node" => "local").increment(2);
-            metrics::counter!("steve_node_snapshot_limit_halvings_total", "node" => "local")
-                .increment(1);
-            metrics::histogram!("steve_node_snapshot_page_bytes", "node" => "local")
+            // Also verify dynamic per-node histogram series pick up custom bucket bounds.
+            metrics::histogram!("steve_node_snapshot_page_bytes", "node" => "n_bucket_check")
                 .record(150_000.0);
-            metrics::counter!("steve_node_snapshot_served_pages_total").increment(2);
-            metrics::histogram!("steve_node_snapshot_served_page_bytes").record(150_000.0);
         });
         let text = handle.render();
-        for line in [
-            "# HELP steve_node_snapshot_pages_total ",
-            "# HELP steve_node_snapshot_limit_halvings_total ",
-            "# HELP steve_node_snapshot_page_bytes ",
-            "# HELP steve_node_snapshot_served_pages_total ",
-            "# HELP steve_node_snapshot_served_page_bytes ",
-            "steve_node_snapshot_pages_total{node=\"local\"} 2",
-            "steve_node_snapshot_limit_halvings_total{node=\"local\"} 1",
-            "steve_node_snapshot_page_bytes_count{node=\"local\"} 1",
-            "steve_node_snapshot_page_bytes_bucket{node=\"local\",le=\"196608\"} 1",
-            "steve_node_snapshot_served_pages_total 2",
-            "steve_node_snapshot_served_page_bytes_count 1",
-        ] {
-            assert!(text.contains(line), "missing `{line}` in:\n{text}");
-        }
-    }
-
-    #[test]
-    fn user_timezone_updates_metric_is_described_and_recorded() {
-        let recorder = recorder();
-        let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, || {
-            catalog::describe();
-            for source in ["user", "hub"] {
-                metrics::counter!("steve_user_timezone_updates_total", "source" => source)
-                    .increment(1);
+        let lines: HashSet<&str> = text.lines().collect();
+        for spec in catalog::METRICS {
+            let help = format!("# HELP {} {}", spec.name, spec.description);
+            assert!(
+                lines.contains(help.as_str()),
+                "missing exact HELP line `{help}`",
+            );
+            let ty = match spec.kind {
+                catalog::MetricKind::Counter => "counter",
+                catalog::MetricKind::Gauge => "gauge",
+                catalog::MetricKind::Histogram(_) => "histogram",
+            };
+            let type_line = format!("# TYPE {} {}", spec.name, ty);
+            assert!(
+                lines.contains(type_line.as_str()),
+                "missing exact TYPE line `{type_line}`",
+            );
+            match spec.kind {
+                catalog::MetricKind::Counter | catalog::MetricKind::Gauge => {
+                    let sample_line = format!("{} 1", spec.name);
+                    assert!(
+                        lines.contains(sample_line.as_str()),
+                        "missing sample line `{sample_line}`",
+                    );
+                }
+                catalog::MetricKind::Histogram(buckets) => {
+                    let count_line = format!("{}_count 1", spec.name);
+                    assert!(
+                        lines.contains(count_line.as_str()),
+                        "missing histogram count line `{count_line}`",
+                    );
+                    let expected_le = match buckets {
+                        catalog::Buckets::Default => "0.5",
+                        catalog::Buckets::Count => "1024",
+                        catalog::Buckets::Long => "604800",
+                        catalog::Buckets::Tokens => "1000000",
+                        catalog::Buckets::Bytes => "196608",
+                    };
+                    let bucket_line = format!("{}_bucket{{le=\"{expected_le}\"}} 1", spec.name);
+                    assert!(
+                        lines.contains(bucket_line.as_str()),
+                        "missing histogram bucket line `{bucket_line}` for profile `{buckets:?}`",
+                    );
+                }
             }
-        });
-        let text = handle.render();
-        for line in [
-            "# HELP steve_user_timezone_updates_total ",
-            "# TYPE steve_user_timezone_updates_total counter",
-            "steve_user_timezone_updates_total{source=\"user\"} 1",
-            "steve_user_timezone_updates_total{source=\"hub\"} 1",
-        ] {
-            assert!(text.contains(line), "missing `{line}` in:\n{text}");
         }
-    }
-
-    #[test]
-    fn local_node_drain_and_switch_metrics_are_described_and_recorded() {
-        let recorder = recorder();
-        let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, || {
-            catalog::describe();
-            metrics::gauge!("steve_local_node_updating").set(1.0);
-            metrics::gauge!("steve_local_node_draining").set(1.0);
-            metrics::counter!("steve_local_node_switch_total", "trigger" => "drained").increment(1);
-            metrics::counter!("steve_local_node_switch_total", "trigger" => "forced").increment(2);
-        });
-        let text = handle.render();
-        for line in [
-            "# HELP steve_local_node_updating ",
-            "# TYPE steve_local_node_updating gauge",
-            "# HELP steve_local_node_draining ",
-            "# TYPE steve_local_node_draining gauge",
-            "# HELP steve_local_node_switch_total ",
-            "# TYPE steve_local_node_switch_total counter",
-            "steve_local_node_updating 1",
-            "steve_local_node_draining 1",
-            "steve_local_node_switch_total{trigger=\"drained\"} 1",
-            "steve_local_node_switch_total{trigger=\"forced\"} 2",
-        ] {
-            assert!(text.contains(line), "missing `{line}` in:\n{text}");
-        }
-    }
-
-    #[test]
-    fn connections_integrations_metrics_are_described_and_recorded() {
-        let recorder = recorder();
-        let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, || {
-            catalog::describe();
-            metrics::counter!(
-                "steve_connections_integrations_queries_total",
-                "result" => "ok"
-            )
-            .increment(2);
-            metrics::counter!(
-                "steve_connections_integrations_queries_total",
-                "result" => "error"
-            )
-            .increment(1);
-            metrics::histogram!("steve_connections_integrations_duration_seconds").record(0.015);
-        });
-        let text = handle.render();
-        for line in [
-            "# HELP steve_connections_integrations_queries_total ",
-            "# TYPE steve_connections_integrations_queries_total counter",
-            "# HELP steve_connections_integrations_duration_seconds ",
-            "# TYPE steve_connections_integrations_duration_seconds histogram",
-            "steve_connections_integrations_queries_total{result=\"ok\"} 2",
-            "steve_connections_integrations_queries_total{result=\"error\"} 1",
-            "steve_connections_integrations_duration_seconds_count 1",
-        ] {
-            assert!(text.contains(line), "missing `{line}` in:\n{text}");
-        }
-    }
-
-    #[test]
-    fn github_check_signal_metric_is_described_and_recorded() {
-        let recorder = recorder();
-        let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, || {
-            catalog::describe();
-            for outcome in ["failed", "passed", "superseded", "non_failing"] {
-                metrics::counter!(
-                    "steve_github_check_signal_total",
-                    "scope" => "branch",
-                    "outcome" => outcome
-                )
-                .increment(1);
-            }
-        });
-        let text = handle.render();
-        for line in [
-            "# HELP steve_github_check_signal_total ",
-            "# TYPE steve_github_check_signal_total counter",
-            "steve_github_check_signal_total{scope=\"branch\",outcome=\"failed\"} 1",
-            "steve_github_check_signal_total{scope=\"branch\",outcome=\"passed\"} 1",
-            "steve_github_check_signal_total{scope=\"branch\",outcome=\"superseded\"} 1",
-            "steve_github_check_signal_total{scope=\"branch\",outcome=\"non_failing\"} 1",
-        ] {
-            assert!(text.contains(line), "missing `{line}` in:\n{text}");
-        }
-    }
-
-    #[test]
-    fn harness_preflight_and_github_blocked_metrics_are_described_and_recorded() {
-        let recorder = recorder();
-        let handle = recorder.handle();
-        let block_reasons = [
-            "cli_too_old",
-            "component_too_old",
-            "auth_required",
-            "adapter_missing",
-            "not_installed",
-            "installing",
-            "initialize_failed",
-            "session_probe_failed",
-            "setup_unavailable",
-        ];
-        let verify_statuses = [
-            "ready",
-            "adapter_missing",
-            "initialize_failed",
-            "version_too_old",
-            "auth_required",
-            "session_failed",
-            "probe_failed",
-            "missing_result",
-        ];
-        metrics::with_local_recorder(&recorder, || {
-            catalog::describe();
-            for reason in block_reasons {
-                metrics::counter!("steve_github_analysis_blocked_total", "reason" => reason)
-                    .increment(1);
-            }
-            for status in verify_statuses {
-                metrics::counter!(
-                    "steve_hub_check_config_harness_verify_total",
-                    "status" => status
-                )
-                .increment(1);
-            }
-        });
-        let text = handle.render();
-        for header in [
-            "# HELP steve_github_analysis_blocked_total ",
-            "# TYPE steve_github_analysis_blocked_total counter",
-            "# HELP steve_hub_check_config_harness_verify_total ",
-            "# TYPE steve_hub_check_config_harness_verify_total counter",
-        ] {
-            assert!(text.contains(header), "missing `{header}` in:\n{text}");
-        }
-        for reason in block_reasons {
-            let line = format!("steve_github_analysis_blocked_total{{reason=\"{reason}\"}} 1");
-            assert!(text.contains(&line), "missing `{line}` in:\n{text}");
-        }
-        for status in verify_statuses {
-            let line =
-                format!("steve_hub_check_config_harness_verify_total{{status=\"{status}\"}} 1");
-            assert!(text.contains(&line), "missing `{line}` in:\n{text}");
-        }
-    }
-
-    #[test]
-    fn github_pr_link_metric_is_described_and_recorded() {
-        let recorder = recorder();
-        let handle = recorder.handle();
-        let outcomes = [
-            "linked",
-            "not_found",
-            "ignored_pr_merged",
-            "ignored_pr_closed",
-            "ignored_pr_missing",
-            "ignored_head_superseded",
-            "ignored_item_closed",
-            "proposed_item_closed",
-            "deduped_closed_proposal",
-            "deduped_closed_proposal_handled",
-            "failed",
-        ];
-        metrics::with_local_recorder(&recorder, || {
-            catalog::describe();
-            for outcome in outcomes {
-                metrics::counter!("steve_github_pr_link_total", "outcome" => outcome).increment(1);
-            }
-        });
-        let text = handle.render();
         assert!(
-            text.contains("# HELP steve_github_pr_link_total "),
-            "missing HELP in:\n{text}"
+            lines.contains(
+                r#"steve_node_snapshot_page_bytes_bucket{node="n_bucket_check",le="196608"} 1"#
+            ),
+            "dynamic node histogram must use BYTE_BUCKETS",
         );
-        assert!(
-            text.contains("# TYPE steve_github_pr_link_total counter"),
-            "missing TYPE in:\n{text}"
-        );
-        for outcome in outcomes {
-            let line = format!("steve_github_pr_link_total{{outcome=\"{outcome}\"}} 1");
-            assert!(text.contains(&line), "missing `{line}` in:\n{text}");
-        }
-    }
-
-    #[test]
-    fn channel_audience_evaluation_metric_is_described_and_recorded() {
-        let recorder = recorder();
-        let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, || {
-            catalog::describe();
-            metrics::counter!(
-                "steve_channel_audience_evaluation_total",
-                "scope" => "private",
-                "reason" => "owner_only"
-            )
-            .increment(1);
-            metrics::counter!(
-                "steve_channel_audience_evaluation_total",
-                "scope" => "space_only",
-                "reason" => "bot_count_unknown"
-            )
-            .increment(2);
-            metrics::counter!(
-                "steve_channel_audience_evaluation_total",
-                "scope" => "space_only",
-                "reason" => "membership_unverified"
-            )
-            .increment(1);
-        });
-        let text = handle.render();
-        for line in [
-            "# HELP steve_channel_audience_evaluation_total ",
-            "# TYPE steve_channel_audience_evaluation_total counter",
-            "steve_channel_audience_evaluation_total{scope=\"private\",reason=\"owner_only\"} 1",
-            "steve_channel_audience_evaluation_total{scope=\"space_only\",reason=\"bot_count_unknown\"} 2",
-            "steve_channel_audience_evaluation_total{scope=\"space_only\",reason=\"membership_unverified\"} 1",
-        ] {
-            assert!(text.contains(line), "missing `{line}` in:\n{text}");
-        }
-    }
-
-    #[test]
-    fn persisted_step_metrics_are_described_and_recorded() {
-        let recorder = recorder();
-        let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, || {
-            catalog::describe();
-            for (space_kind, kind) in [
-                ("main", "thought"),
-                ("guest", "thought"),
-                ("guest", "plan"),
-                ("guest", "tool"),
-                ("guest", "subtask"),
-                ("guest", "disclosure"),
-            ] {
-                metrics::counter!(
-                    "steve_thread_persisted_steps_total",
-                    "space_kind" => space_kind,
-                    "kind" => kind,
-                )
-                .increment(1);
-            }
-        });
-        let text = handle.render();
-        for line in [
-            "# HELP steve_thread_persisted_steps_total ",
-            "# TYPE steve_thread_persisted_steps_total counter",
-            "steve_thread_persisted_steps_total{space_kind=\"main\",kind=\"thought\"} 1",
-            "steve_thread_persisted_steps_total{space_kind=\"guest\",kind=\"thought\"} 1",
-            "steve_thread_persisted_steps_total{space_kind=\"guest\",kind=\"plan\"} 1",
-            "steve_thread_persisted_steps_total{space_kind=\"guest\",kind=\"tool\"} 1",
-            "steve_thread_persisted_steps_total{space_kind=\"guest\",kind=\"subtask\"} 1",
-            "steve_thread_persisted_steps_total{space_kind=\"guest\",kind=\"disclosure\"} 1",
-        ] {
-            assert!(text.contains(line), "missing `{line}` in:\n{text}");
-        }
-    }
-
-    #[test]
-    fn thread_stop_request_metrics_are_described_and_recorded() {
-        let recorder = recorder();
-        let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, || {
-            catalog::describe();
-            for (space_kind, outcome) in [
-                ("main", "cancelling_active"),
-                ("main", "idle"),
-                ("guest", "cancelling_active"),
-                ("guest", "stopped_queued"),
-                ("guest", "cleared_reaction"),
-                ("guest", "idle"),
-            ] {
-                metrics::counter!(
-                    "steve_thread_stop_requests_total",
-                    "space_kind" => space_kind,
-                    "outcome" => outcome,
-                )
-                .increment(1);
-            }
-        });
-        let text = handle.render();
-        for line in [
-            "# HELP steve_thread_stop_requests_total ",
-            "# TYPE steve_thread_stop_requests_total counter",
-            "steve_thread_stop_requests_total{space_kind=\"guest\",outcome=\"cancelling_active\"} 1",
-            "steve_thread_stop_requests_total{space_kind=\"main\",outcome=\"cancelling_active\"} 1",
-            "steve_thread_stop_requests_total{space_kind=\"guest\",outcome=\"cleared_reaction\"} 1",
-            "steve_thread_stop_requests_total{space_kind=\"guest\",outcome=\"idle\"} 1",
-            "steve_thread_stop_requests_total{space_kind=\"main\",outcome=\"idle\"} 1",
-            "steve_thread_stop_requests_total{space_kind=\"guest\",outcome=\"stopped_queued\"} 1",
-        ] {
-            assert!(text.contains(line), "missing `{line}` in:\n{text}");
-        }
     }
 }
