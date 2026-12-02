@@ -52,6 +52,9 @@ const UPDATE_HISTORY_LIMIT: usize = 10;
 const RECEIPT_START_SLACK_MS: u64 = 2_000;
 /// Maximum finish-time delta when correlating pre-`operation_id` local deploy receipts.
 const RECEIPT_FINISH_SLACK_MS: u64 = 5_000;
+/// Small tolerance between writing a pre-switch crash phase (`draining`) and the Hub recording
+/// `settings.updated` for `POST /internal/upgrade/drain`.
+const ABANDONED_DRAIN_CLOCK_SKEW_MS: u64 = 5_000;
 /// Lifetime of an unapproved agent upgrade request (24 hours).
 const APPROVAL_TTL_MS: u64 = 86_400_000;
 
@@ -266,6 +269,8 @@ pub enum OperationSource {
 #[serde(rename_all = "snake_case")]
 pub enum OperationErrorCode {
     CommittedStartupFailed,
+    DatabaseRecoveryRequired,
+    RollbackFailed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +295,11 @@ pub struct Operation {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<OperationErrorCode>,
+    /// Pre-switch phase recorded when an upgrade fails before mutating the database (`drain`,
+    /// `stop`, `backup`, etc.), so startup recovery can distinguish untouched pre-switch failures
+    /// from post-probe/post-switch failures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_phase: Option<String>,
     pub previous: Option<String>,
     /// Version that was running before this upgrade (and restored on rollback).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -580,6 +590,8 @@ struct LocalDeployReceipt {
     #[serde(default)]
     ok: Option<bool>,
     #[serde(default)]
+    phase: Option<String>,
+    #[serde(default)]
     recovered: Option<bool>,
     #[serde(default)]
     error: Option<String>,
@@ -650,6 +662,9 @@ fn parse_local_receipt(path: &Path) -> Option<ParsedLocalReceipt> {
         approved_at: None,
         error: receipt.error,
         error_code: receipt.error_code,
+        failed_phase: (!ok && phase == "failed")
+            .then_some(receipt.phase)
+            .flatten(),
         previous: receipt.previous,
         previous_version,
         target: receipt.release,
@@ -694,6 +709,9 @@ fn enrich_op_from_receipt(op: &mut Operation, receipt: &Operation) {
     }
     if op.error_code.is_none() {
         op.error_code = receipt.error_code;
+    }
+    if op.failed_phase.is_none() {
+        op.failed_phase = receipt.failed_phase.clone();
     }
 }
 
@@ -801,6 +819,7 @@ impl Updates {
         op.error = error;
         if phase != "failed" {
             op.error_code = None;
+            op.failed_phase = None;
         }
         let step = match phase {
             "staging" => "resolving",
@@ -816,10 +835,19 @@ impl Updates {
         };
         self.progress(op, step, None)
     }
+    /// Record a terminal failure with a typed error code (keeps maintenance for manual inspection).
+    pub fn fail_with_code(
+        &self,
+        op: &mut Operation,
+        code: OperationErrorCode,
+        error: String,
+    ) -> Result<()> {
+        op.error_code = Some(code);
+        self.phase(op, "failed", Some(error))
+    }
     /// Record a terminal failure after the irreversible commit boundary (new database retained).
     pub fn fail_committed(&self, op: &mut Operation, error: String) -> Result<()> {
-        op.error_code = Some(OperationErrorCode::CommittedStartupFailed);
-        self.phase(op, "failed", Some(error))
+        self.fail_with_code(op, OperationErrorCode::CommittedStartupFailed, error)
     }
     pub(super) fn progress(
         &self,
@@ -1231,6 +1259,7 @@ impl Updates {
             approved_at: approved.then(now),
             error: None,
             error_code: None,
+            failed_phase: None,
             previous: None,
             previous_version,
             target: None,
@@ -1331,15 +1360,98 @@ impl Updates {
     }
 }
 
-/// Clears persisted `upgrade.maintenance` on Hub startup when no upgrade controller is running and
-/// the durable upgrade journal shows an abandoned or failed pre-switch upgrade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpgradeClearEligibility {
+    /// Terminal failure or rollback proven to leave the old database untouched (or restored and
+    /// verified). Allowed only when `updated_at >= maintenance_updated_at`.
+    TerminalUntouched,
+    /// Non-terminal pre-switch crash (`draining` / `stopping` / `backing_up` before probe)
+    /// whose controller lock is now free and which is still the active upgrade record. Allowed
+    /// only when `updated_at + ABANDONED_DRAIN_CLOCK_SKEW_MS >= maintenance_updated_at`.
+    ActivePreSwitchCrash,
+    /// Must NOT auto-clear maintenance (post-probe/post-switch/committed/rollback failure,
+    /// `rolling_back`, `probing`, `succeeded`, or unknown failure phase).
+    Ineligible,
+}
+
+impl UpgradeClearEligibility {
+    fn is_ineligible(self) -> bool {
+        matches!(self, Self::Ineligible)
+    }
+}
+
+struct AbandonedCandidate {
+    source: &'static str,
+    id: String,
+    phase: String,
+    error_code: Option<OperationErrorCode>,
+    updated_at: u64,
+    created_at: u64,
+    eligibility: UpgradeClearEligibility,
+}
+
+fn is_untouched_pre_switch_phase(phase: &str) -> bool {
+    matches!(
+        phase,
+        "drain" | "draining" | "stop" | "stopping" | "backup" | "backing_up"
+    )
+}
+
+fn classify_operation_eligibility(op: &Operation, is_active: bool) -> UpgradeClearEligibility {
+    if op.error_code.is_some() {
+        return UpgradeClearEligibility::Ineligible;
+    }
+    match op.phase.as_str() {
+        "rolled_back" => UpgradeClearEligibility::TerminalUntouched,
+        "failed" => {
+            if op
+                .failed_phase
+                .as_deref()
+                .is_some_and(is_untouched_pre_switch_phase)
+            {
+                UpgradeClearEligibility::TerminalUntouched
+            } else {
+                UpgradeClearEligibility::Ineligible
+            }
+        }
+        "draining" | "stopping" | "backing_up"
+            if is_active && op.progress.as_ref().map(|p| p.step.as_str()) != Some("probing") =>
+        {
+            UpgradeClearEligibility::ActivePreSwitchCrash
+        }
+        _ => UpgradeClearEligibility::Ineligible,
+    }
+}
+
+/// Clears persisted `upgrade.maintenance` on Hub startup ONLY when we can prove:
+/// 1. No upgrade or rollback controller is active (all locks free, `STEVE_UPGRADE_ID` unset).
+/// 2. The database is still the untouched old version (or cleanly rolled back before commit).
+/// 3. Persisted `upgrade.maintenance` was written by that failed/abandoned upgrade rather than
+///    a later manual `POST /internal/upgrade/drain`.
 ///
-/// Manual `POST /internal/upgrade/drain` (no upgrade failure evidence) and in-progress upgrades
-/// (any active lock held or `STEVE_UPGRADE_ID` set) are preserved untouched.
+/// In all other cases (including `committed_startup_failed`, probe/rollback/DB-recovery failures,
+/// `rolling_back`, active locks, lock probe errors, or manual drain), maintenance is preserved
+/// with an explicit warning for operator inspection.
 pub(crate) fn clear_abandoned_maintenance(cfg: &Config, store: &steve_store::Store) -> bool {
-    if cfg.diagnostic() || !store.maintenance() || std::env::var_os("STEVE_UPGRADE_ID").is_some() {
+    clear_abandoned_maintenance_with(cfg, store, std::env::var_os("STEVE_UPGRADE_ID").is_some())
+}
+
+pub(super) fn clear_abandoned_maintenance_with(
+    cfg: &Config,
+    store: &steve_store::Store,
+    upgrade_id_set: bool,
+) -> bool {
+    if cfg.diagnostic() || !store.maintenance() || upgrade_id_set {
         return false;
     }
+    let maintenance_at = match store.maintenance_updated_at() {
+        Ok(Some(ts)) => ts,
+        Ok(None) => return false,
+        Err(error) => {
+            tracing::error!("read upgrade.maintenance timestamp on startup: {error}");
+            return false;
+        }
+    };
     let updates_dir = cfg.home.join("updates");
     if runner::busy(&updates_dir.join("runner.lock"))
         || runner::held(&cfg.home.join("releases/.release.lock"))
@@ -1348,66 +1460,151 @@ pub(crate) fn clear_abandoned_maintenance(cfg: &Config, store: &steve_store::Sto
         return false;
     }
 
-    let macos_abandoned = read::<Value>(&cfg.home.join("releases/.macos-rollback.json"))
+    let active_id = read::<Value>(&updates_dir.join("active.json"))
         .ok()
-        .and_then(|v| v["stage"].as_str().map(str::to_owned))
-        .is_some_and(|stage| {
-            matches!(
-                stage.as_str(),
-                "draining" | "stopped" | "backed_up" | "probed" | "rolled_back"
-            )
-        });
+        .and_then(|v| v["id"].as_str().map(str::to_owned));
 
-    let mut latest: Option<(u64, u64, String, String)> = None;
-    let mut record_candidate = |op: &Operation| {
-        if op.phase == "awaiting_approval" {
-            return;
-        }
-        let key = (
-            op.updated_at,
-            op.created_at,
-            op.id.clone(),
-            op.phase.clone(),
-        );
-        if latest
-            .as_ref()
-            .is_none_or(|cur| (key.0, key.1, &key.2) > (cur.0, cur.1, &cur.2))
-        {
-            latest = Some(key);
+    let mut latest: Option<AbandonedCandidate> = None;
+    let mut consider = |candidate: AbandonedCandidate| {
+        let replace = match &latest {
+            None => true,
+            Some(cur) => {
+                // Compare by timestamp first; on an exact millisecond tie, fail closed by letting
+                // an `Ineligible` record beat an eligible record.
+                let new_key = (
+                    candidate.updated_at,
+                    candidate.created_at,
+                    u8::from(candidate.eligibility.is_ineligible()),
+                    candidate.id.as_str(),
+                );
+                let cur_key = (
+                    cur.updated_at,
+                    cur.created_at,
+                    u8::from(cur.eligibility.is_ineligible()),
+                    cur.id.as_str(),
+                );
+                new_key > cur_key
+            }
+        };
+        if replace {
+            latest = Some(candidate);
         }
     };
+
+    let macos_path = cfg.home.join("releases/.macos-rollback.json");
+    if let Ok(journal) = read::<Value>(&macos_path)
+        && let Some(stage) = journal["stage"].as_str()
+    {
+        let eligibility = match stage {
+            "draining" | "stopped" | "backed_up" => UpgradeClearEligibility::ActivePreSwitchCrash,
+            "rolled_back" => UpgradeClearEligibility::TerminalUntouched,
+            // Explicitly exclude `probed`, `switched`, `started`, `committed_failed`,
+            // `succeeded`, `planned`, and any unknown stage.
+            _ => UpgradeClearEligibility::Ineligible,
+        };
+        if matches!(
+            stage,
+            "probed" | "switched" | "started" | "committed_failed"
+        ) {
+            tracing::warn!(
+                stage,
+                "keeping persisted upgrade.maintenance on startup: unconfirmed macOS upgrade touched the database or started candidate; inspect state or lift manually via DELETE /internal/upgrade/drain"
+            );
+            return false;
+        }
+        let updated_at = journal["updated_at_ms"]
+            .as_u64()
+            .or_else(|| journal["finished_at_ms"].as_u64())
+            .or_else(|| journal["updated"].as_str().and_then(parse_local_stamp_ms))
+            .or_else(|| file_mtime_ms(&macos_path))
+            .unwrap_or(0);
+        let created_at = journal["started"]
+            .as_str()
+            .and_then(parse_local_stamp_ms)
+            .unwrap_or(updated_at);
+        consider(AbandonedCandidate {
+            source: "macos_rollback_journal",
+            id: ".macos-rollback.json".into(),
+            phase: stage.to_owned(),
+            error_code: None,
+            updated_at,
+            created_at,
+            eligibility,
+        });
+    }
 
     for path in dir_entries(&updates_dir.join("operations")) {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(op) = read::<Operation>(&path) {
-            record_candidate(&op);
+        let Ok(op) = read::<Operation>(&path) else {
+            continue;
+        };
+        if op.phase == "awaiting_approval" {
+            continue;
         }
+        let is_active = active_id.as_deref() == Some(op.id.as_str());
+        let eligibility = classify_operation_eligibility(&op, is_active);
+        consider(AbandonedCandidate {
+            source: "operation_journal",
+            id: op.id,
+            phase: op.phase,
+            error_code: op.error_code,
+            updated_at: op.updated_at,
+            created_at: op.created_at,
+            eligibility,
+        });
     }
     for path in dir_entries(&cfg.home.join("logs/release")) {
-        if let Some(parsed) = parse_local_receipt(&path) {
-            record_candidate(&parsed.op);
-        }
+        let Some(parsed) = parse_local_receipt(&path) else {
+            continue;
+        };
+        let op = parsed.op;
+        let eligibility = classify_operation_eligibility(&op, false);
+        consider(AbandonedCandidate {
+            source: "release_receipt",
+            id: op.id,
+            phase: op.phase,
+            error_code: op.error_code,
+            updated_at: op.updated_at,
+            created_at: op.created_at,
+            eligibility,
+        });
     }
 
-    let latest_abandoned = latest.as_ref().is_some_and(|(_, _, _, phase)| {
-        matches!(
-            phase.as_str(),
-            "failed" | "rolled_back" | "draining" | "stopping" | "backing_up" | "rolling_back"
-        )
-    });
-
-    if !macos_abandoned && !latest_abandoned {
+    let Some(latest) = latest else {
+        return false;
+    };
+    let allowed = match latest.eligibility {
+        UpgradeClearEligibility::TerminalUntouched => latest.updated_at >= maintenance_at,
+        UpgradeClearEligibility::ActivePreSwitchCrash => {
+            latest
+                .updated_at
+                .saturating_add(ABANDONED_DRAIN_CLOCK_SKEW_MS)
+                >= maintenance_at
+        }
+        UpgradeClearEligibility::Ineligible => false,
+    };
+    if !allowed {
+        tracing::warn!(
+            source = latest.source,
+            phase = latest.phase.as_str(),
+            error_code = ?latest.error_code,
+            record_updated_at = latest.updated_at,
+            maintenance_updated_at = maintenance_at,
+            "keeping persisted upgrade.maintenance on startup; inspect upgrade state or lift manually via DELETE /internal/upgrade/drain"
+        );
         return false;
     }
 
     match store.maintenance_set(false) {
         Ok(()) => {
             tracing::warn!(
-                latest_phase = latest.as_ref().map(|(_, _, _, phase)| phase.as_str()),
-                macos_abandoned,
-                "cleared stale upgrade.maintenance on startup after abandoned upgrade"
+                source = latest.source,
+                phase = latest.phase.as_str(),
+                record_updated_at = latest.updated_at,
+                maintenance_updated_at = maintenance_at,
+                "cleared stale upgrade.maintenance on startup after abandoned pre-switch upgrade"
             );
             metrics::counter!("steve_upgrade_stale_maintenance_cleared_total").increment(1);
             true

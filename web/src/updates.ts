@@ -16,7 +16,7 @@ export function shortVersion(v: string): string {
 }
 
 export type UpdatePhase = "awaiting_approval" | "staging" | "ready" | "draining" | "stopping" | "backing_up" | "restarting" | "verifying" | "committed" | "succeeded" | "rolling_back" | "rolled_back_pending_health" | "rolled_back" | "failed"
-export type UpdateErrorCode = "committed_startup_failed"
+export type UpdateErrorCode = "committed_startup_failed" | "database_recovery_required" | "rollback_failed"
 export type UpdateCheckStatus = "available" | "up_to_date" | "ahead" | "unknown_current" | "no_release" | "unsupported_platform" | "unavailable" | "error"
 export type UpdateCheckErrorKind = "upstream_server" | "timeout" | "connect" | "rate_limited" | "invalid_manifest" | "invalid_release" | "other"
 export type UpdateCheck = { status: UpdateCheckStatus; checked_at: number; version: string | null; release_url: string | null; notes: string | null; error_kind?: UpdateCheckErrorKind | null; error: string | null }

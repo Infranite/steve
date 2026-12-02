@@ -1159,6 +1159,7 @@ fn status_prefers_latest_terminal_deploy_and_enriches_restored_version() {
         approved_at: Some(failed_at),
         error: Some("backup failed: restic unavailable".into()),
         error_code: None,
+        failed_phase: None,
         previous: None,
         previous_version: None,
         target: Some("/tmp/releases/0.12.0".into()),
@@ -1253,6 +1254,7 @@ fn status_hides_stale_failure_when_running_version_already_matches_target() {
         approved_at: Some(1_000),
         error: Some("backup failed".into()),
         error_code: None,
+        failed_phase: None,
         previous: Some("/Users/example/.steve/releases/0.11.0-local-aaaaaaa".into()),
         previous_version: Some("0.11.0".into()),
         target: Some("/Users/example/.steve/releases/0.12.0".into()),
@@ -1360,9 +1362,7 @@ async fn check_retry_policy_retries_5xx_and_timeout_and_stops_on_manifest_error(
     assert_eq!(manifest_hits.load(Ordering::SeqCst), 1);
 }
 
-#[test]
-fn old_hub_boot_clears_leftover_maintenance_after_failed_upgrade_and_preserves_active_or_manual_drain()
- {
+fn maintenance_test_env() -> (tempfile::TempDir, Config, steve_store::Store, Updates) {
     let dir = tempfile::tempdir().unwrap();
     let cfg = crate::config::Config::from_vars(|k: &str| match k {
         "HOME" | "STEVE_HOME" => Some(dir.path().to_string_lossy().into_owned()),
@@ -1376,26 +1376,23 @@ fn old_hub_boot_clears_leftover_maintenance_after_failed_upgrade_and_preserves_a
     fs::create_dir_all(db.parent().unwrap()).unwrap();
     let store = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
     let u = test_updates(dir.path());
+    (dir, cfg, store, u)
+}
 
-    // 1) Pure manual drain (no upgrade records): boot must preserve durable maintenance.
-    store.maintenance_set(true).unwrap();
-    assert!(!clear_abandoned_maintenance(&cfg, &store));
-    assert!(store.maintenance());
-
-    // 2) Failed upgrade operation with NO active lock held: boot clears stale maintenance.
-    let failed_id = uuid::Uuid::new_v4().to_string();
-    let failed_op = Operation {
-        id: failed_id.clone(),
-        idempotency_key: "k-failed-890".into(),
+fn sample_upgrade_op(phase: &str, updated_at: u64) -> Operation {
+    Operation {
+        id: uuid::Uuid::new_v4().to_string(),
+        idempotency_key: format!("k-{phase}-{updated_at}"),
         version: "0.23.0".into(),
-        phase: "failed".into(),
-        created_at: 1_000,
-        updated_at: 2_000,
+        phase: phase.into(),
+        created_at: updated_at.saturating_sub(1_000),
+        updated_at,
         requested_by: "owner".into(),
         approved_by: Some("owner".into()),
-        approved_at: Some(1_000),
-        error: Some("backup failed: backup_repository_locked".into()),
+        approved_at: Some(updated_at.saturating_sub(1_000)),
+        error: None,
         error_code: None,
+        failed_phase: None,
         previous: None,
         previous_version: Some("0.22.0".into()),
         target: None,
@@ -1405,21 +1402,44 @@ fn old_hub_boot_clears_leftover_maintenance_after_failed_upgrade_and_preserves_a
             source: "https://github.com/Infranite/steve.git".into(),
             commit: None,
             log: None,
-            launched_at: Some(1_000),
+            launched_at: Some(updated_at.saturating_sub(1_000)),
         }),
         backup_snapshot: None,
         progress: None,
         drain: None,
-    };
+    }
+}
+
+#[test]
+fn old_hub_boot_clears_leftover_maintenance_after_failed_upgrade_and_preserves_active_or_manual_drain()
+ {
+    let (_dir, cfg, store, u) = maintenance_test_env();
+
+    // 1) Pure manual drain (no upgrade records): boot must preserve durable maintenance.
+    store.maintenance_set(true).unwrap();
+    assert!(!clear_abandoned_maintenance_with(&cfg, &store, false));
+    assert!(store.maintenance());
+
+    // 2) Pre-switch failed upgrade recorded at or after `settings.updated` with no locks held:
+    //    boot clears stale maintenance and writes succeed again.
+    let maint_ts = store.maintenance_updated_at().unwrap().unwrap();
+    let mut failed_op = sample_upgrade_op("failed", maint_ts + 500);
+    failed_op.failed_phase = Some("backup".into());
+    failed_op.error = Some("backup failed: backup_repository_locked".into());
     u.save(&failed_op).unwrap();
-    assert!(clear_abandoned_maintenance(&cfg, &store));
+    assert!(clear_abandoned_maintenance_with(&cfg, &store, false));
     assert!(!store.maintenance());
     store
         .write(|_| Ok::<(), steve_store::StoreError>(()))
         .expect("writes must succeed once stale maintenance is cleared");
 
-    // 3) Active upgrade holding runner.lock: boot must NOT clear maintenance.
+    // 3) Active upgrade holding runner.lock or supervisor.lock: boot must NOT clear maintenance.
     store.maintenance_set(true).unwrap();
+    let maint_ts2 = store.maintenance_updated_at().unwrap().unwrap();
+    let mut newer_failed = sample_upgrade_op("failed", maint_ts2 + 500);
+    newer_failed.failed_phase = Some("backup".into());
+    u.save(&newer_failed).unwrap();
+
     let runner_lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1428,11 +1448,10 @@ fn old_hub_boot_clears_leftover_maintenance_after_failed_upgrade_and_preserves_a
         .open(u.dir().join("runner.lock"))
         .unwrap();
     runner_lock.lock().unwrap();
-    assert!(!clear_abandoned_maintenance(&cfg, &store));
+    assert!(!clear_abandoned_maintenance_with(&cfg, &store, false));
     assert!(store.maintenance());
     drop(runner_lock);
 
-    // 4) Active upgrade holding supervisor.lock: boot must NOT clear maintenance.
     let sup_lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1441,35 +1460,260 @@ fn old_hub_boot_clears_leftover_maintenance_after_failed_upgrade_and_preserves_a
         .open(u.dir().join("supervisor.lock"))
         .unwrap();
     sup_lock.lock().unwrap();
-    assert!(!clear_abandoned_maintenance(&cfg, &store));
+    assert!(!clear_abandoned_maintenance_with(&cfg, &store, false));
     assert!(store.maintenance());
     drop(sup_lock);
 
-    // 5) Once the latest upgrade succeeded, a later manual drain must be preserved.
-    let ok_op = Operation {
-        id: uuid::Uuid::new_v4().to_string(),
-        idempotency_key: "k-ok-890".into(),
-        phase: "succeeded".into(),
-        created_at: 3_000,
-        updated_at: 4_000,
-        error: None,
-        ..failed_op.clone()
-    };
+    // 4) Once the latest upgrade succeeded, a later manual drain must be preserved.
+    let ok_op = sample_upgrade_op("succeeded", maint_ts2 + 1_000);
     u.save(&ok_op).unwrap();
-    assert!(!clear_abandoned_maintenance(&cfg, &store));
+    assert!(!clear_abandoned_maintenance_with(&cfg, &store, false));
     assert!(store.maintenance());
 
-    // 6) Interrupted mid-backup upgrade with free locks clears stale maintenance.
-    let crashed_op = Operation {
-        id: uuid::Uuid::new_v4().to_string(),
-        idempotency_key: "k-crashed-890".into(),
-        phase: "backing_up".into(),
-        created_at: 5_000,
-        updated_at: 6_000,
-        error: None,
-        ..failed_op
-    };
+    // 5) Active interrupted mid-backup upgrade (not probing) with free locks clears stale maintenance.
+    let mut crashed_op = sample_upgrade_op("backing_up", maint_ts2 + 2_000);
+    crashed_op.progress = Some(Progress {
+        step: "backing_up".into(),
+        started_at: maint_ts2 + 1_500,
+        updated_at: maint_ts2 + 2_000,
+        download: None,
+    });
     u.save(&crashed_op).unwrap();
-    assert!(clear_abandoned_maintenance(&cfg, &store));
+    atomic(&u.dir().join("active.json"), &json!({"id": crashed_op.id})).unwrap();
+    assert!(clear_abandoned_maintenance_with(&cfg, &store, false));
+    assert!(!store.maintenance());
+}
+
+#[test]
+fn clear_abandoned_maintenance_refuses_all_unsafe_post_mutation_and_manual_drain_states() {
+    // Case 1: CommittedStartupFailed (post-commit degraded Hub) MUST stay in maintenance.
+    {
+        let (_dir, cfg, store, u) = maintenance_test_env();
+        store.maintenance_set(true).unwrap();
+        let maint_ts = store.maintenance_updated_at().unwrap().unwrap();
+        let mut op = sample_upgrade_op("failed", maint_ts + 500);
+        op.error_code = Some(OperationErrorCode::CommittedStartupFailed);
+        op.error = Some("committed startup failed".into());
+        u.save(&op).unwrap();
+        assert!(
+            !clear_abandoned_maintenance_with(&cfg, &store, false),
+            "committed_startup_failed must keep maintenance for operator inspection"
+        );
+        assert!(store.maintenance());
+    }
+
+    // Case 2: releases/.macos-rollback.json in stage="probed" (DB already touched by probe)
+    // MUST stay in maintenance.
+    {
+        let (dir, cfg, store, _u) = maintenance_test_env();
+        store.maintenance_set(true).unwrap();
+        let maint_ts = store.maintenance_updated_at().unwrap().unwrap();
+        fs::create_dir_all(dir.path().join("releases")).unwrap();
+        atomic(
+            &dir.path().join("releases/.macos-rollback.json"),
+            &json!({
+                "stage": "probed",
+                "updated_at_ms": maint_ts + 500,
+                "started": "20261203-040000",
+                "updated": "20261203-040001"
+            }),
+        )
+        .unwrap();
+        assert!(
+            !clear_abandoned_maintenance_with(&cfg, &store, false),
+            "macos-rollback stage=probed touched the DB and must keep maintenance"
+        );
+        assert!(store.maintenance());
+    }
+
+    // Case 3: In-app deploy crashed during candidate probe (phase="backing_up", step="probing")
+    // MUST stay in maintenance.
+    {
+        let (_dir, cfg, store, u) = maintenance_test_env();
+        store.maintenance_set(true).unwrap();
+        let maint_ts = store.maintenance_updated_at().unwrap().unwrap();
+        let mut op = sample_upgrade_op("backing_up", maint_ts + 500);
+        op.progress = Some(Progress {
+            step: "probing".into(),
+            started_at: maint_ts + 100,
+            updated_at: maint_ts + 500,
+            download: None,
+        });
+        u.save(&op).unwrap();
+        atomic(&u.dir().join("active.json"), &json!({"id": op.id})).unwrap();
+        assert!(
+            !clear_abandoned_maintenance_with(&cfg, &store, false),
+            "deploy crashed in step=probing must keep maintenance"
+        );
+        assert!(store.maintenance());
+    }
+
+    // Case 4: DatabaseRecoveryRequired, RollbackFailed, rolling_back, and unknown failed_phase
+    // MUST all stay in maintenance.
+    for (label, configure) in [
+        (
+            "database_recovery_required",
+            Box::new(|op: &mut Operation| {
+                op.phase = "failed".into();
+                op.error_code = Some(OperationErrorCode::DatabaseRecoveryRequired);
+            }) as Box<dyn Fn(&mut Operation)>,
+        ),
+        (
+            "rollback_failed",
+            Box::new(|op: &mut Operation| {
+                op.phase = "failed".into();
+                op.error_code = Some(OperationErrorCode::RollbackFailed);
+            }),
+        ),
+        (
+            "rolling_back",
+            Box::new(|op: &mut Operation| {
+                op.phase = "rolling_back".into();
+            }),
+        ),
+        (
+            "unknown_failed_phase",
+            Box::new(|op: &mut Operation| {
+                op.phase = "failed".into();
+                op.failed_phase = None;
+            }),
+        ),
+    ] {
+        let (_dir, cfg, store, u) = maintenance_test_env();
+        store.maintenance_set(true).unwrap();
+        let maint_ts = store.maintenance_updated_at().unwrap().unwrap();
+        let mut op = sample_upgrade_op("failed", maint_ts + 500);
+        configure(&mut op);
+        u.save(&op).unwrap();
+        atomic(&u.dir().join("active.json"), &json!({"id": op.id})).unwrap();
+        assert!(
+            !clear_abandoned_maintenance_with(&cfg, &store, false),
+            "{label} must keep maintenance"
+        );
+        assert!(store.maintenance());
+    }
+
+    // Case 5: Historical pre-switch failure at T1 followed by a LATER manual drain at T2 > T1
+    // MUST preserve maintenance.
+    {
+        let (_dir, cfg, store, u) = maintenance_test_env();
+        store.maintenance_set(true).unwrap();
+        let maint_ts = store.maintenance_updated_at().unwrap().unwrap();
+        let mut old_failed = sample_upgrade_op("failed", maint_ts.saturating_sub(60_000));
+        old_failed.failed_phase = Some("backup".into());
+        u.save(&old_failed).unwrap();
+        assert!(
+            !clear_abandoned_maintenance_with(&cfg, &store, false),
+            "manual drain enabled after an older failure must remain in maintenance"
+        );
+        assert!(store.maintenance());
+    }
+
+    // Case 6: Stale releases/.macos-rollback.json (stage="rolled_back" at T1) superseded by a
+    // newer succeeded deploy (T2) and later manual drain (T3) MUST preserve maintenance.
+    {
+        let (dir, cfg, store, u) = maintenance_test_env();
+        store.maintenance_set(true).unwrap();
+        let maint_ts = store.maintenance_updated_at().unwrap().unwrap();
+        fs::create_dir_all(dir.path().join("releases")).unwrap();
+        atomic(
+            &dir.path().join("releases/.macos-rollback.json"),
+            &json!({
+                "stage": "rolled_back",
+                "updated_at_ms": maint_ts.saturating_sub(120_000),
+                "started": "20261201-010000",
+                "updated": "20261201-010030"
+            }),
+        )
+        .unwrap();
+        let newer_ok = sample_upgrade_op("succeeded", maint_ts.saturating_sub(60_000));
+        u.save(&newer_ok).unwrap();
+        assert!(
+            !clear_abandoned_maintenance_with(&cfg, &store, false),
+            "stale .macos-rollback.json rolled_back must never override newer succeeded or later manual drain"
+        );
+        assert!(store.maintenance());
+    }
+}
+
+#[test]
+fn clear_abandoned_maintenance_respects_release_lock_upgrade_id_and_fail_closed_locks() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+
+    let (dir, cfg, store, u) = maintenance_test_env();
+    store.maintenance_set(true).unwrap();
+    let maint_ts = store.maintenance_updated_at().unwrap().unwrap();
+    let mut failed_op = sample_upgrade_op("failed", maint_ts + 500);
+    failed_op.failed_phase = Some("backup".into());
+    u.save(&failed_op).unwrap();
+
+    // 1) STEVE_UPGRADE_ID set (candidate Hub under supervisor verification): must NOT clear.
+    assert!(!clear_abandoned_maintenance_with(&cfg, &store, true));
+    assert!(store.maintenance());
+
+    // 2) Cross-process POSIX fcntl lock held on releases/.release.lock: must NOT clear.
+    let releases = dir.path().join("releases");
+    fs::create_dir_all(&releases).unwrap();
+    let release_lock_path = releases.join(".release.lock");
+    let mut holder = Command::new("python3")
+        .args([
+            "-c",
+            "import fcntl, sys\nf = open(sys.argv[1], 'a+')\nfcntl.lockf(f, fcntl.LOCK_EX)\nprint('LOCKED', flush=True)\nsys.stdin.read()\n",
+        ])
+        .arg(&release_lock_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn python3 release lock holder");
+    let mut stdout = std::io::BufReader::new(holder.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "LOCKED");
+
+    assert!(
+        runner::held(&release_lock_path),
+        "runner::held must detect cross-process fcntl lock"
+    );
+    assert!(
+        !clear_abandoned_maintenance_with(&cfg, &store, false),
+        "active releases/.release.lock must block startup maintenance clearing"
+    );
+    assert!(store.maintenance());
+
+    drop(holder.stdin.take());
+    let _ = holder.wait();
+    assert!(!runner::held(&release_lock_path));
+
+    // 3) Unreadable lock files fail closed (busy/held return true) rather than fail open.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked_runner = u.dir().join("runner.lock");
+        fs::write(&locked_runner, b"").unwrap();
+        fs::set_permissions(&locked_runner, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&locked_runner)
+            .is_err();
+        let busy_res = runner::busy(&locked_runner);
+        let held_res = runner::held(&locked_runner);
+        fs::set_permissions(&locked_runner, fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = fs::remove_file(&locked_runner);
+        if denied {
+            assert!(
+                busy_res,
+                "runner::busy must fail closed on permission error"
+            );
+            assert!(
+                held_res,
+                "runner::held must fail closed on permission error"
+            );
+        }
+    }
+
+    // 4) Once locks are free and upgrade_id_set=false, clearing succeeds.
+    assert!(clear_abandoned_maintenance_with(&cfg, &store, false));
     assert!(!store.maintenance());
 }

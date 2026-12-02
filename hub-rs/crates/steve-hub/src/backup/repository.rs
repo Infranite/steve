@@ -190,30 +190,10 @@ impl Repository {
             serde_json::from_slice(&repo.command(EngineCommand::Cat, &["config".as_ref()])?)?;
         ensure!(config.version == 2, "backup repository must use format v2");
         // The repository's own liveness check removes stale locks left by an interrupted
-        // restic process. It preserves locks belonging to active clients; when a lock-wait
-        // budget is configured, wait boundedly for an active restic client to clear.
-        let wait_deadline = (started + lock_wait).min(deadline);
-        loop {
-            match repo.command(EngineCommand::Unlock, &[]) {
-                Ok(_) => break,
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<super::engine::Failure>(),
-                        Some(super::engine::Failure::Locked)
-                    ) =>
-                {
-                    let Some(remaining) = wait_deadline.checked_duration_since(Instant::now())
-                    else {
-                        return Err(error);
-                    };
-                    if remaining.is_zero() {
-                        return Err(error);
-                    }
-                    std::thread::sleep(super::engine::LOCK_POLL_INTERVAL.min(remaining));
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        // restic process while preserving locks belonging to active clients (note: restic
+        // `unlock` exits 0 even when an active external lock exists; bounded waiting for
+        // active locks happens on `.restic.lock` above and on repository write/restore commands).
+        repo.command(EngineCommand::Unlock, &[])?;
         Ok(Some(repo))
     }
 

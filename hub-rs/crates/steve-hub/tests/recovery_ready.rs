@@ -546,10 +546,15 @@ async fn a_hub_restarting_after_a_failed_upgrade_clears_leftover_maintenance_and
     assert_eq!(d["maintenance"], true, "{d}");
     hub.kill();
 
-    // Record a failed upgrade operation with no active runner/release lock held, matching a
-    // failed pre-switch upgrade whose old Hub was restarted manually.
+    // Record a pre-switch failed upgrade operation timestamped AFTER the drain entered maintenance
+    // with no active runner/release lock held, matching a failed pre-switch upgrade whose old Hub
+    // was restarted manually.
     let ops = h.steve().join("updates/operations");
     std::fs::create_dir_all(&ops).expect("operations dir");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis() as u64;
     let op_id = "1375b81b-0000-4000-8000-000000000890";
     std::fs::write(
         ops.join(format!("{op_id}.json")),
@@ -558,8 +563,9 @@ async fn a_hub_restarting_after_a_failed_upgrade_clears_leftover_maintenance_and
             "idempotency_key": "upgrade-890",
             "version": "0.23.0",
             "phase": "failed",
-            "created_at": 1_000,
-            "updated_at": 2_000,
+            "failed_phase": "backup",
+            "created_at": now_ms.saturating_sub(500),
+            "updated_at": now_ms.saturating_add(1_000),
             "requested_by": "owner",
             "error": "backup failed: backup_repository_locked"
         })
@@ -586,5 +592,52 @@ async fn a_hub_restarting_after_a_failed_upgrade_clears_leftover_maintenance_and
     assert_eq!(
         status, 200,
         "writes must succeed after stale maintenance is cleared on boot: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_restarting_after_manual_drain_following_historical_failure_keeps_maintenance() {
+    let h = Home::new();
+    let token = control_token(&h);
+
+    // A historical pre-switch upgrade failure happened earlier (T1).
+    let ops = h.steve().join("updates/operations");
+    std::fs::create_dir_all(&ops).expect("operations dir");
+    let past_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis() as u64
+        - 60_000;
+    let op_id = "1375b81b-0000-4000-8000-000000000904";
+    std::fs::write(
+        ops.join(format!("{op_id}.json")),
+        json!({
+            "id": op_id,
+            "idempotency_key": "upgrade-890-historical",
+            "version": "0.23.0",
+            "phase": "failed",
+            "failed_phase": "backup",
+            "created_at": past_ms - 1_000,
+            "updated_at": past_ms,
+            "requested_by": "owner",
+            "error": "backup failed: backup_repository_locked"
+        })
+        .to_string(),
+    )
+    .expect("write historical failed operation");
+
+    // Later (T2 > T1), operator explicitly enters manual maintenance and restarts the Hub.
+    let mut hub = spawn(&h, None);
+    serving(&h).await;
+    let d = drain(&h, "POST", &token).await;
+    assert_eq!(d["maintenance"], true, "{d}");
+    hub.kill();
+
+    let _hub = spawn(&h, None);
+    serving(&h).await;
+    let d = drain(&h, "GET", &token).await;
+    assert_eq!(
+        d["maintenance"], true,
+        "manual drain enabled after an older upgrade failure must survive restart: {d}"
     );
 }

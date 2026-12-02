@@ -38,19 +38,25 @@ fn runner_lock(u: &Updates) -> PathBuf {
 }
 
 /// Whether another process holds the flock on `p` (the runner's lock).
+/// Fails closed (returns `true`) on non-`NotFound` I/O errors so permission/FD failures never
+/// falsely claim an upgrade runner is absent.
 pub(super) fn busy(p: &Path) -> bool {
     match OpenOptions::new().read(true).write(true).open(p) {
         Ok(f) => f.try_lock().is_err(),
-        Err(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
     }
 }
 
 /// Whether a live process holds the fcntl lock on `p`: ops/release.sh and ops/local-release.py both take
 /// it on `releases/.release.lock` (`zsystem flock`, `fcntl.lockf`).
+/// Fails closed (returns `true`) on non-`NotFound` open errors or `fcntl` errors.
 pub(super) fn held(p: &Path) -> bool {
     use std::os::fd::AsRawFd;
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(p) else {
-        return false;
+    let file = match OpenOptions::new().read(true).write(true).open(p) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
     };
     // SAFETY: a zeroed flock is a valid argument; F_GETLK only fills it in.
     let mut fl: libc::flock = unsafe { std::mem::zeroed() };
@@ -58,7 +64,10 @@ pub(super) fn held(p: &Path) -> bool {
     fl.l_whence = libc::SEEK_SET as libc::c_short;
     // SAFETY: the fd is open for the duration of the call and `fl` outlives it.
     let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut fl) };
-    rc == 0 && fl.l_type != libc::F_UNLCK as libc::c_short
+    if rc < 0 {
+        return true;
+    }
+    fl.l_type != libc::F_UNLCK as libc::c_short
 }
 
 /// What the runner holds a build to before it hands it the signing keychain's password. Whoever can
@@ -657,6 +666,10 @@ fn finish_deploy(u: &Updates, op: &mut Operation, spec: &Spec, code: Option<i32>
         *op = fresh;
         return Ok(());
     }
+    let pre_switch_untouched =
+        matches!(fresh.phase.as_str(), "draining" | "stopping" | "backing_up")
+            && fresh.progress.as_ref().map(|p| p.step.as_str()) != Some("probing");
+    let prior_phase = fresh.phase.clone();
     let (phase, error) = match code {
         Some(0) => ("succeeded", None),
         Some(1) if unchanged => (
@@ -673,13 +686,20 @@ fn finish_deploy(u: &Updates, op: &mut Operation, spec: &Spec, code: Option<i32>
                 log = log.as_str()
             )),
         ),
-        _ => (
-            "failed",
-            Some(steve_i18n::t!(
-                "hub.upgrade.local.not_recovered",
-                log = log.as_str()
-            )),
-        ),
+        _ => {
+            if pre_switch_untouched {
+                fresh.failed_phase = Some(prior_phase);
+            } else if !unchanged {
+                fresh.error_code = Some(OperationErrorCode::RollbackFailed);
+            }
+            (
+                "failed",
+                Some(steve_i18n::t!(
+                    "hub.upgrade.local.not_recovered",
+                    log = log.as_str()
+                )),
+            )
+        }
     };
     u.phase(&mut fresh, phase, error)?;
     *op = fresh;

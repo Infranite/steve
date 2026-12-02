@@ -759,6 +759,12 @@ async fn wait_health(
         tokio::time::sleep(HEALTH_POLL_INTERVAL).await;
     }
 }
+fn clear_persisted_maintenance(db_path: &Path, context: &str) {
+    if let Err(error) = steve_store::maintenance::clear_persisted(db_path) {
+        tracing::warn!(context, "clear persisted upgrade.maintenance: {error}");
+    }
+}
+
 async fn apply(
     cfg: &Config,
     u: &Updates,
@@ -794,8 +800,13 @@ async fn apply(
         )
     })();
     if let Err(e) = &copied {
-        if let Ok(_instance) = super::instance_lock(cfg) {
-            let _ = steve_store::maintenance::clear_persisted(&cfg.db_path());
+        match super::instance_lock(cfg) {
+            Ok(_instance) => {
+                clear_persisted_maintenance(&cfg.db_path(), "pre_upgrade_backup_failed")
+            }
+            Err(error) => tracing::warn!(
+                "skip offline clear of upgrade.maintenance after backup failure (instance.lock busy): {error:#}"
+            ),
         }
         *child = spawn(cfg, &previous, None)?;
         let old: Manifest = read(&previous.join("release.json"))?;
@@ -852,7 +863,7 @@ async fn rollback(
             saved_snapshot(op)?,
             crate::backup::ROLLBACK_RESTORE_BUDGET,
         )?;
-        let _ = steve_store::maintenance::clear_persisted(&cfg.db_path());
+        clear_persisted_maintenance(&cfg.db_path(), "rollback");
     }
     let previous = PathBuf::from(
         op.previous
@@ -904,7 +915,7 @@ pub async fn run(cfg: Config) -> Result<()> {
                     saved_snapshot(&op)?,
                     crate::backup::ROLLBACK_RESTORE_BUDGET,
                 )?;
-                let _ = steve_store::maintenance::clear_persisted(&cfg.db_path());
+                clear_persisted_maintenance(&cfg.db_path(), "supervisor_startup_rollback");
                 switch(&cfg.home, &previous)?;
                 u.phase(
                     &mut op,
@@ -913,7 +924,8 @@ pub async fn run(cfg: Config) -> Result<()> {
                 )?;
             }
             "draining" | "stopping" | "backing_up" => {
-                let _ = steve_store::maintenance::clear_persisted(&cfg.db_path());
+                clear_persisted_maintenance(&cfg.db_path(), "supervisor_startup_pre_switch");
+                op.failed_phase = Some(op.phase.clone());
                 u.phase(
                     &mut op,
                     "failed",
@@ -955,11 +967,14 @@ pub async fn run(cfg: Config) -> Result<()> {
                 }
             }
             Err(e) => {
-                u.phase(
-                    &mut op,
-                    "failed",
-                    Some(format!("version startup failed: {e:#}")),
-                )?;
+                let message = format!("version startup failed: {e:#}");
+                if op.phase == "committed" {
+                    u.fail_committed(&mut op, message)?;
+                } else if op.phase == "rolled_back_pending_health" {
+                    u.fail_with_code(&mut op, OperationErrorCode::RollbackFailed, message)?;
+                } else {
+                    u.phase(&mut op, "failed", Some(message))?;
+                }
                 return Err(e);
             }
         }
@@ -978,14 +993,17 @@ pub async fn run(cfg: Config) -> Result<()> {
                 if let Err(rb) =
                     rollback(&cfg, &u, &client, &mut child, &mut op, format!("{e:#}")).await
                 {
-                    u.phase(
+                    u.fail_with_code(
                         &mut op,
-                        "failed",
-                        Some(format!("upgrade: {e:#}; rollback: {rb:#}")),
+                        OperationErrorCode::RollbackFailed,
+                        format!("upgrade: {e:#}; rollback: {rb:#}"),
                     )?;
                     return Err(rb);
                 }
             } else {
+                if matches!(op.phase.as_str(), "draining" | "stopping" | "backing_up") {
+                    op.failed_phase = Some(op.phase.clone());
+                }
                 u.phase(&mut op, "failed", Some(format!("{e:#}")))?;
             }
         }

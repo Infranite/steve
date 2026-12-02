@@ -244,4 +244,46 @@ mod tests {
         assert_eq!(reply.code, 2);
         assert!(reply.stderr.contains("deadline exceeded"));
     }
+
+    #[tokio::test]
+    async fn admin_manual_backup_returns_503_during_maintenance_and_blocks_seal_while_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("steve.sqlite3");
+        let store = Store::open(&db, steve_store::NoPublisher).unwrap();
+
+        let permit = store
+            .try_activity("backup.admin")
+            .expect("admin backup acquires permit before maintenance");
+        store.maintenance_set(true).unwrap();
+        assert!(
+            !store.maintenance_seal(),
+            "upgrade drain must wait while backup.admin holds a permit"
+        );
+        drop(permit);
+        assert!(store.maintenance_seal());
+
+        let app = router(store, dir.path().to_path_buf(), Duration::from_secs(5));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/v1/backup")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"reason":"manual"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let reply: CliOutput = serde_json::from_slice(&body).unwrap();
+        assert_ne!(reply.code, 0);
+        assert!(
+            reply.stderr.contains("store is in maintenance"),
+            "unexpected stderr: {}",
+            reply.stderr
+        );
+    }
 }

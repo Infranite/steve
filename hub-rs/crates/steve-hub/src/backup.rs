@@ -91,6 +91,61 @@ pub fn create(home: &Path, db: &Path, purpose: Purpose) -> Result<BackupReceipt>
     create_with_lock_wait(home, db, purpose, lock_wait)
 }
 
+/// Retry `op` while restic reports `Failure::Locked` (exit 11) until `lock_wait_deadline`,
+/// updating `waited` and emitting a `Phase::LockWait` observation once if waiting occurred.
+fn retry_on_locked<T>(
+    home: &Path,
+    purpose: Option<Purpose>,
+    lock_wait_deadline: Instant,
+    op_name: &'static str,
+    mut op: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let wait_started = Instant::now();
+    let mut waited = false;
+    loop {
+        match op() {
+            Ok(value) => {
+                if waited {
+                    telemetry::emit(
+                        home,
+                        Event::Phase {
+                            phase: Phase::LockWait,
+                            purpose,
+                            elapsed: wait_started.elapsed(),
+                        },
+                    );
+                }
+                return Ok(value);
+            }
+            Err(error) if matches!(error.downcast_ref::<Failure>(), Some(Failure::Locked)) => {
+                let remaining = lock_wait_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    if waited {
+                        telemetry::emit(
+                            home,
+                            Event::Phase {
+                                phase: Phase::LockWait,
+                                purpose,
+                                elapsed: wait_started.elapsed(),
+                            },
+                        );
+                    }
+                    return Err(error);
+                }
+                waited = true;
+                tracing::info!(
+                    op = op_name,
+                    purpose = purpose.map(Purpose::code),
+                    remaining_ms = remaining.as_millis() as u64,
+                    "backup repository locked; retrying within bounded wait"
+                );
+                std::thread::sleep(engine::LOCK_POLL_INTERVAL.min(remaining));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(crate) fn create_with_lock_wait(
     home: &Path,
     db: &Path,
@@ -107,126 +162,112 @@ pub(crate) fn create_with_lock_wait(
     let overall_deadline = start + budget;
     let lock_wait_deadline = (start + lock_wait).min(overall_deadline);
     let result = (|| {
-        let mut waited_for_lock = false;
-        let lock_started = Instant::now();
-        loop {
-            let remaining_lock_wait = lock_wait_deadline.saturating_duration_since(Instant::now());
-            let attempt = (|| -> Result<BackupReceipt> {
-                let open_started = Instant::now();
-                let repo = Repository::open(home, overall_deadline, true, remaining_lock_wait)?
-                    .context("backup repository missing")?;
-                if waited_for_lock || open_started.elapsed() >= engine::LOCK_POLL_INTERVAL {
-                    telemetry::emit(
-                        home,
-                        Event::Phase {
-                            phase: Phase::LockWait,
-                            purpose: Some(purpose),
-                            elapsed: lock_started.elapsed(),
-                        },
-                    );
-                }
-                // Finish any interrupted publication before taking this request's fresh snapshot.
-                repo.recover_publication()?;
-                let stage = repo.work().join("snapshot");
-                DirBuilder::new().mode(0o700).create(&stage)?;
-                let stage = Scratch(stage);
-                let data = stage.0.join("data");
-                let snapshot_started = Instant::now();
-                let copied = (|| -> Result<_> {
-                    let copied = storage::backup_file(
-                        db,
-                        &data,
-                        &CopyOptions {
-                            deadline: Some(repo.remaining()?),
-                            ..CopyOptions::default()
-                        },
-                        &|_| {},
-                        &CancelFlag::default(),
-                    )?;
-                    let staged_db = stage.0.join(&DATABASE_ENTRY[1..]);
-                    if copied.path != staged_db {
-                        fs::rename(&copied.path, &staged_db)?;
-                    }
-                    fs::write(stage.0.join(&CHECKSUM_ENTRY[1..]), copied.sha256.as_bytes())?;
-                    Ok(copied)
-                })();
-                telemetry::emit(
-                    home,
-                    Event::Phase {
-                        phase: Phase::SqliteSnapshot,
-                        purpose: Some(purpose),
-                        elapsed: snapshot_started.elapsed(),
-                    },
-                );
-                let copied = copied?;
-                let mut required = vec![DATABASE_ENTRY.into(), CHECKSUM_ENTRY.into()];
-                let stage_started = Instant::now();
-                let staged = files::stage(home, &stage.0.join("files"), scope(purpose));
-                telemetry::emit(
-                    home,
-                    Event::Phase {
-                        phase: Phase::FileStage,
-                        purpose: Some(purpose),
-                        elapsed: stage_started.elapsed(),
-                    },
-                );
-                let staged = staged?;
-                telemetry::emit(
-                    home,
-                    Event::Staged {
-                        purpose,
-                        files: staged.files,
-                        bytes: staged.bytes,
-                        skipped_caches: staged.skipped_caches,
-                    },
-                );
-                required.extend(staged.required);
-                let database = VerifiedDatabase {
-                    sha256: copied.sha256,
-                    bytes: copied.bytes,
-                };
-                let (snapshot, written_bytes) =
-                    repo.backup(&stage.0, purpose, &required, &database)?;
-                observe_capacity(&repo.path());
-                Ok(BackupReceipt {
-                    snapshot_id: snapshot.id.clone(),
-                    purpose,
-                    created_ms: snapshot.created_ms(),
-                    database,
-                    written_bytes,
-                })
-            })();
-            match attempt {
-                Ok(receipt) => return Ok(receipt),
-                Err(error) if matches!(error.downcast_ref::<Failure>(), Some(Failure::Locked)) => {
-                    let Some(remaining) = lock_wait_deadline.checked_duration_since(Instant::now())
-                    else {
-                        if waited_for_lock || !lock_wait.is_zero() {
-                            telemetry::emit(
-                                home,
-                                Event::Phase {
-                                    phase: Phase::LockWait,
-                                    purpose: Some(purpose),
-                                    elapsed: lock_started.elapsed(),
-                                },
-                            );
-                        }
-                        return Err(error);
-                    };
-                    if remaining.is_zero() {
-                        return Err(error);
-                    }
-                    waited_for_lock = true;
-                    tracing::info!(
-                        purpose = purpose.code(),
-                        remaining_ms = remaining.as_millis() as u64,
-                        "backup repository locked; retrying within bounded wait"
-                    );
-                    std::thread::sleep(engine::LOCK_POLL_INTERVAL.min(remaining));
-                }
-                Err(error) => return Err(error),
-            }
+        let open_started = Instant::now();
+        let opened = Repository::open(home, overall_deadline, true, lock_wait);
+        let open_elapsed = open_started.elapsed();
+        if open_elapsed >= engine::LOCK_POLL_INTERVAL
+            || (!lock_wait.is_zero()
+                && matches!(
+                    opened
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<Failure>()),
+                    Some(Failure::Locked)
+                ))
+        {
+            telemetry::emit(
+                home,
+                Event::Phase {
+                    phase: Phase::LockWait,
+                    purpose: Some(purpose),
+                    elapsed: open_elapsed,
+                },
+            );
         }
+        let repo = opened?.context("backup repository missing")?;
+        // Finish any interrupted publication before taking this request's fresh snapshot.
+        retry_on_locked(
+            home,
+            Some(purpose),
+            lock_wait_deadline,
+            "recover_publication",
+            || repo.recover_publication(),
+        )?;
+        let stage = repo.work().join("snapshot");
+        DirBuilder::new().mode(0o700).create(&stage)?;
+        let stage = Scratch(stage);
+        let data = stage.0.join("data");
+        let snapshot_started = Instant::now();
+        let copied = (|| -> Result<_> {
+            let copied = storage::backup_file(
+                db,
+                &data,
+                &CopyOptions {
+                    deadline: Some(repo.remaining()?),
+                    ..CopyOptions::default()
+                },
+                &|_| {},
+                &CancelFlag::default(),
+            )?;
+            let staged_db = stage.0.join(&DATABASE_ENTRY[1..]);
+            if copied.path != staged_db {
+                fs::rename(&copied.path, &staged_db)?;
+            }
+            fs::write(stage.0.join(&CHECKSUM_ENTRY[1..]), copied.sha256.as_bytes())?;
+            Ok(copied)
+        })();
+        telemetry::emit(
+            home,
+            Event::Phase {
+                phase: Phase::SqliteSnapshot,
+                purpose: Some(purpose),
+                elapsed: snapshot_started.elapsed(),
+            },
+        );
+        let copied = copied?;
+        let mut required = vec![DATABASE_ENTRY.into(), CHECKSUM_ENTRY.into()];
+        let stage_started = Instant::now();
+        let staged = files::stage(home, &stage.0.join("files"), scope(purpose));
+        telemetry::emit(
+            home,
+            Event::Phase {
+                phase: Phase::FileStage,
+                purpose: Some(purpose),
+                elapsed: stage_started.elapsed(),
+            },
+        );
+        let staged = staged?;
+        telemetry::emit(
+            home,
+            Event::Staged {
+                purpose,
+                files: staged.files,
+                bytes: staged.bytes,
+                skipped_caches: staged.skipped_caches,
+            },
+        );
+        required.extend(staged.required);
+        let database = VerifiedDatabase {
+            sha256: copied.sha256,
+            bytes: copied.bytes,
+        };
+        // Retry only the repository backup command on external restic lock contention (exit 11) so
+        // the staged SQLite snapshot and files are reused rather than copied repeatedly.
+        let (snapshot, written_bytes) = retry_on_locked(
+            home,
+            Some(purpose),
+            lock_wait_deadline,
+            "repo_backup",
+            || repo.backup(&stage.0, purpose, &required, &database),
+        )?;
+        observe_capacity(&repo.path());
+        Ok(BackupReceipt {
+            snapshot_id: snapshot.id.clone(),
+            purpose,
+            created_ms: snapshot.created_ms(),
+            database,
+            written_bytes,
+        })
     })();
     let written = result.as_ref().ok().map(|receipt| receipt.written_bytes);
     record(
@@ -352,17 +393,48 @@ fn restore_operation<T>(
     id: &SnapshotId,
     budget: Duration,
     lock_wait: Duration,
-    restore: impl FnOnce(&Repository, Purpose) -> Result<(T, u64)>,
+    restore: impl Fn(&Repository, Purpose) -> Result<(T, u64)>,
 ) -> Result<T> {
     let _telemetry = telemetry::scope(home);
     let start = Instant::now();
+    let overall_deadline = start + budget;
+    let lock_wait_deadline = (start + lock_wait).min(overall_deadline);
     let mut purpose = None;
     let result = (|| {
-        let repo = Repository::open(home, start + budget, false, lock_wait)?
-            .context("backup_repository_missing")?;
-        let found = valid_snapshot(&repo, id)?;
+        let open_started = Instant::now();
+        let opened = Repository::open(home, overall_deadline, false, lock_wait);
+        let open_elapsed = open_started.elapsed();
+        if open_elapsed >= engine::LOCK_POLL_INTERVAL
+            || (!lock_wait.is_zero()
+                && matches!(
+                    opened
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<Failure>()),
+                    Some(Failure::Locked)
+                ))
+        {
+            telemetry::emit(
+                home,
+                Event::Phase {
+                    phase: Phase::LockWait,
+                    purpose: None,
+                    elapsed: open_elapsed,
+                },
+            );
+        }
+        let repo = opened?.context("backup_repository_missing")?;
+        let found = retry_on_locked(home, None, lock_wait_deadline, "valid_snapshot", || {
+            valid_snapshot(&repo, id)
+        })?;
         purpose = Some(found);
-        restore(&repo, found)
+        retry_on_locked(
+            home,
+            Some(found),
+            lock_wait_deadline,
+            "repo_restore",
+            || restore(&repo, found),
+        )
     })();
     let written = result.as_ref().ok().map(|(_, bytes)| *bytes);
     record(home, Operation::Restore, purpose, start, &result, written);

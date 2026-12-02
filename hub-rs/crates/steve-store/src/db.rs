@@ -437,11 +437,14 @@ pub fn inspect_schema_version(path: &Path) -> Result<i64> {
     inspect_header(path, schema_version)
 }
 
+/// Check whether `path` exists without swallowing permission or filesystem errors.
+pub(crate) fn path_exists(path: &Path) -> Result<bool> {
+    path.try_exists()
+        .map_err(|e| StoreError::Storage(e.to_string()))
+}
+
 fn if_exists<T>(path: &Path, default: T, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    if !path
-        .try_exists()
-        .map_err(|e| StoreError::Storage(e.to_string()))?
-    {
+    if !path_exists(path)? {
         return Ok(default);
     }
     inspect_header(path, read)

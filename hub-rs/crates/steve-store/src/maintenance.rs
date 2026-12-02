@@ -14,22 +14,19 @@ const CLEAR_PERSISTED_BUSY_TIMEOUT_MS: i64 = 5_000;
 /// Clear a persisted `upgrade.maintenance` flag directly in an offline installation's SQLite
 /// database when an upgrade is abandoned before committing and the Hub cannot be reached over HTTP.
 ///
-/// Returns `Ok(true)` if the persisted flag was `"true"` and was reset to `"false"`, or `Ok(false)`
-/// if the database does not exist, has no `settings` table, or was already off. Never creates a
-/// database, runs migrations, or alters `schema_version` / `schema_compat`.
+/// Callers must hold `updates/instance.lock` so no live Hub process has a divergent in-memory
+/// maintenance gate. Returns `Ok(true)` if the persisted flag was `"true"` and was atomically
+/// reset to `"false"`, or `Ok(false)` if the database does not exist, has no `settings` table, or
+/// was already off. Permission or I/O errors are returned as `Err` rather than masked. Never
+/// creates a database, runs migrations, or alters `schema_version` / `schema_compat`.
 pub fn clear_persisted(db_path: &Path) -> Result<bool> {
-    let c = match Connection::open_with_flags(
+    if !crate::db::path_exists(db_path)? {
+        return Ok(false);
+    }
+    let c = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
-        Ok(conn) => conn,
-        Err(rusqlite::Error::SqliteFailure(err, _))
-            if err.code == rusqlite::ErrorCode::CannotOpen =>
-        {
-            return Ok(false);
-        }
-        Err(err) => return Err(err.into()),
-    };
+    )?;
     c.pragma_update(None, "busy_timeout", CLEAR_PERSISTED_BUSY_TIMEOUT_MS)?;
     let has_settings: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings')",
@@ -39,22 +36,11 @@ pub fn clear_persisted(db_path: &Path) -> Result<bool> {
     if !has_settings {
         return Ok(false);
     }
-    let was_active = c
-        .query_row(
-            "SELECT value FROM settings WHERE workspace_id='__system__' AND key='upgrade.maintenance'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .is_some_and(|s| s == "true");
-    if !was_active {
-        return Ok(false);
-    }
-    c.execute(
-        "INSERT INTO settings(workspace_id,key,value,updated) VALUES('__system__','upgrade.maintenance','false',?) ON CONFLICT(workspace_id,key) DO UPDATE SET value=excluded.value,updated=excluded.updated",
+    let changed = c.execute(
+        "UPDATE settings SET value='false', updated=? WHERE workspace_id='__system__' AND key='upgrade.maintenance' AND value='true'",
         rusqlite::params![crate::now()],
     )?;
-    Ok(true)
+    Ok(changed > 0)
 }
 
 #[derive(Default)]
@@ -104,6 +90,22 @@ impl Store {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .active
+    }
+    /// Epoch-millisecond timestamp recorded when `upgrade.maintenance` was last set to `"true"`,
+    /// or `None` when persisted maintenance is not active.
+    pub fn maintenance_updated_at(&self) -> Result<Option<u64>> {
+        self.read_conn(|c| {
+            let row: Option<(String, i64)> = c
+                .query_row(
+                    "SELECT value, updated FROM settings WHERE workspace_id='__system__' AND key='upgrade.maintenance'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            Ok(row.and_then(|(val, updated)| {
+                (val == "true" && updated >= 0).then_some(updated as u64)
+            }))
+        })
     }
     pub fn maintenance_set(&self, on: bool) -> Result<()> {
         let mut g = self
@@ -242,17 +244,49 @@ mod tests {
         crate::db::testkit::set_schema(&minimal, 53, Some(53)).unwrap();
         assert!(!clear_persisted(&minimal).unwrap());
 
-        // Real migrated store with `upgrade.maintenance = true` is reset to false cleanly.
+        // Real migrated store with `upgrade.maintenance = true` is reset to false cleanly,
+        // and `maintenance_updated_at` tracks the persisted timestamp only while active.
         let db = dir.path().join("steve.sqlite3");
         let store = Store::open(&db, NoPublisher).unwrap();
+        assert_eq!(store.maintenance_updated_at().unwrap(), None);
         assert!(!clear_persisted(&db).unwrap());
+        let before = crate::now() as u64;
         store.maintenance_set(true).unwrap();
         assert!(store.maintenance());
+        let updated = store
+            .maintenance_updated_at()
+            .unwrap()
+            .expect("active maintenance records its updated timestamp");
+        assert!(updated >= before);
         drop(store);
 
         assert!(clear_persisted(&db).unwrap());
         assert!(!clear_persisted(&db).unwrap());
         let reopened = Store::open(&db, NoPublisher).unwrap();
         assert!(!reopened.maintenance());
+        assert_eq!(reopened.maintenance_updated_at().unwrap(), None);
+        drop(reopened);
+
+        // Permission-denied database must return Err rather than silently returning Ok(false).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_db = dir.path().join("unreadable.sqlite3");
+            std::fs::copy(&db, &locked_db).unwrap();
+            std::fs::set_permissions(&locked_db, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let denied_for_user = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&locked_db)
+                .is_err();
+            let res = clear_persisted(&locked_db);
+            std::fs::set_permissions(&locked_db, std::fs::Permissions::from_mode(0o600)).unwrap();
+            if denied_for_user {
+                assert!(
+                    res.is_err(),
+                    "permission error on existing DB must not be masked as Ok(false)"
+                );
+            }
+        }
     }
 }
