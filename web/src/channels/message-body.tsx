@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react"
 import { ChartNoAxesColumnIcon, ExternalLinkIcon, ImageIcon, SquarePenIcon } from "lucide-react"
 import { cardLink } from "@/channels/card-link"
+import { ContentBlocks } from "@/channels/content-blocks"
 import { isAttachmentPlaceholder, isRenderedMedia } from "@/channels/attachment-placeholder"
 import { downloadChannelResource, MessageResource, readChannelImageUrl } from "@/channels/message-resource"
 import { providerAppName } from "@/channels/open-in-app"
@@ -113,7 +114,7 @@ const unavailableKey = (code?: string) => (code && Object.hasOwn(UNAVAILABLE, co
 
 /** Shared by the space's recent messages and the read-only IM conversation. */
 export function ChannelMessageBody({ message: m, provider }: {
-  message: Pick<ChanMessage, "id" | "text" | "status" | "purged" | "attachments" | "open_url" | "open_provider" | "reactions">
+  message: Pick<ChanMessage, "id" | "text" | "status" | "purged" | "attachments" | "open_url" | "open_provider" | "reactions" | "content_v2" | "kind" | "edited_at" | "deleted_at">
   provider?: string | null
 }) {
   const t = useT()
@@ -155,16 +156,23 @@ export function ChannelMessageBody({ message: m, provider }: {
     [imageEntries, previewMap],
   )
   if (m.purged || m.text === null) return <p className="type-body text-muted-foreground" data-message-purged>{t("channels:body.purged")}</p>
-  if (m.status === "recalled") return <p className="type-body text-muted-foreground">{t("channels:body.recalled")}</p>
+  if (m.status === "recalled" || m.deleted_at != null) return <p className="type-body text-muted-foreground" data-message-recalled>{t("channels:body.recalled")}</p>
   const app = providerAppName(m.open_provider ?? provider, m.open_url) || t("channels:word.feishu")
+  if (m.kind === "system_notice") {
+    return <div className="flex min-w-0 flex-col gap-1 type-footnote text-muted-foreground" data-message-system-notice>
+      {m.content_v2?.blocks?.length ? <ContentBlocks content={m.content_v2} app={app} /> : <span className="whitespace-pre-wrap break-words">{m.text}</span>}
+    </div>
+  }
   const card = attachments.find((a): a is CardAttachment => a.type === "card")
   const media = attachments.filter(isRenderedMedia)
+  const hasV2Blocks = !card && !!m.content_v2?.blocks?.length
   /* suppress only known stand-in placeholders ("[image]", "[图片]", etc.) when their attachment is rendered */
   const text = m.text && !card && isAttachmentPlaceholder(m.text, media) ? null : m.text
-  const rich = !card && !!text && isRichText(text)
+  const rich = !card && !hasV2Blocks && !!text && isRichText(text)
   const galleryIndexByAtt = new Map(imageEntries.map((entry, idx) => [entry.attIndex, idx]))
   return <div className="flex min-w-0 max-w-full flex-col gap-2" data-channel-body>
     {card ? <Card card={card} text={m.text} app={app} />
+      : hasV2Blocks ? <ContentBlocks content={m.content_v2!} app={app} />
       : rich ? <div className="min-w-0 type-body" data-message-rich><Md text={formatRichText(text ?? "")} /></div>
       : text ? <div className="whitespace-pre-wrap break-words type-body">{text}</div>
       : !media.length && <p className="type-body text-muted-foreground">{m.status === "draft" ? t("channels:body.draftEmpty") : t("channels:body.noText")}</p>}
@@ -196,6 +204,7 @@ export function ChannelMessageBody({ message: m, provider }: {
         onIndexChange={setViewerIndex}
       />
     )}
+    {m.edited_at != null && <span className="type-footnote text-tertiary" data-message-edited>{t("channels:body.edited")}</span>}
     <ReactionPills reactions={m.reactions} />
   </div>
 }

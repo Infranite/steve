@@ -150,6 +150,7 @@ api GET /signals/x/raw
 api GET /sources
 api GET /spaces
 api GET /spaces/x
+api GET /spaces/x/avatar
 api GET /spaces/x/members
 api GET /spaces/x/messages
 api GET /stats/breakdown
@@ -347,7 +348,7 @@ decl feishu_app platform 1ms
 decl feishu_user platform 1ms
 event_source github_app
 event_source github_pat
-jobs 40
+jobs 42
 lifecycle ext_ws
 lifecycle ext_ws.bot
 lifecycle feishu_app

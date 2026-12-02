@@ -119,6 +119,24 @@ pub async fn sweep(ch: &Channels, outbox: &Outbox) -> ChannelResult<usize> {
     Ok(n)
 }
 
+/// Event-driven `WorkEvent::Item` + durable proactive outbox watcher for `channel.v2`
+/// `task_channel_bindings` alongside legacy trigger-report sweep for pre-cutover connections.
+pub fn run_with_events(
+    ch: Channels,
+    outbox: Arc<Outbox>,
+    events: tokio::sync::mpsc::Receiver<steve_types::Notification>,
+) -> steve_runtime::Task {
+    let wake = ch.proactive_wake();
+    let ch_v2 = ch.clone();
+    let legacy = run(ch, outbox);
+    steve_runtime::spawn("channels.trigger_report", async move {
+        tokio::select! {
+            _ = legacy => {}
+            _ = crate::proactive_outbox::run_proactive_outbox_loop(ch_v2, events, wake) => {}
+        }
+    })
+}
+
 /// The job: [`sweep`] every [`REPORT_EVERY`].
 pub fn run(ch: Channels, outbox: Arc<Outbox>) -> steve_runtime::Task {
     steve_runtime::every_after(

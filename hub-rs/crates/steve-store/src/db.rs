@@ -334,6 +334,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/159.sql"),
     // 160: persist provider-reported bot_count and live membership verification metadata on spaces.
     include_str!("../migrations/160.sql"),
+    // 161: channel.v2 structured content, lifecycle, space metadata, capabilities, and task-thread bindings.
+    include_str!("../migrations/161.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

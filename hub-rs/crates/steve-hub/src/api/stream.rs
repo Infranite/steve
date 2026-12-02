@@ -835,6 +835,7 @@ mod tests {
             project(&bus, "ST-3");
             bus.publish(steve_types::WorkLiveEvent::SteveDraft {
                 ws: "a".into(),
+                space: None,
                 mid: "m".into(),
                 thought: "".into(),
                 text: "x".into(),

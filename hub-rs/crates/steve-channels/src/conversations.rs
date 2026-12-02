@@ -441,6 +441,67 @@ pub fn sender_is_owner(
 pub trait Thread: Send + Sync {
     /// Stores the turn and queues it on the conversation's lane; the message id.
     fn say(&self, ws: &str, turn: Turn) -> Result<String, String>;
+
+    /// Stops any active turn running in conversation `space` (`chan:<space_id>`).
+    /// Returns `true` when an in-flight turn was signalled to stop.
+    fn stop_space(&self, _ws: &str, _space: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+}
+
+/// Outcome of stopping an active IM conversation turn (Web Stop button or Bot live-card Stop).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StopConversationOutcome {
+    /// Whether an in-flight `steve-core` thread turn was signalled to stop.
+    pub stopped: bool,
+    /// Number of open `channel.v2` live turns in this space cancelled and terminalized.
+    pub turns_cancelled: usize,
+}
+
+impl Channels {
+    /// Signals `steve-core` to cancel any active turn in the guest conversation for `hub_space_id`.
+    pub(crate) fn stop_conversation_space(&self, ws: &str, hub_space_id: &str) -> bool {
+        let Some(thread) = self.thread() else {
+            return false;
+        };
+        match thread.stop_space(ws, &conv_space(hub_space_id)) {
+            Ok(stopped) => stopped,
+            Err(err) => {
+                tracing::warn!(
+                    ws,
+                    space_id = hub_space_id,
+                    "channel conversation stop_space failed: {err}"
+                );
+                false
+            }
+        }
+    }
+
+    /// Cancels and terminalizes any open `channel.v2` Bot live turns in `hub_space_id`.
+    pub async fn cancel_v2_space_turns(&self, hub_space_id: &str) -> usize {
+        crate::inbound_v2::cancel_and_close_space_turns(self, None, hub_space_id, self.now()).await
+    }
+
+    /// Stops an active IM conversation turn (`chan:<space_id>` or `<space_id>`) on behalf of
+    /// `viewer`: verifies space visibility, cancels the running `steve-core` thread turn, and
+    /// cancels/terminalizes any open `channel.v2` live turns in that space.
+    pub async fn stop_conversation(
+        &self,
+        ws: &str,
+        viewer: &steve_store::base::Viewer,
+        conv_or_space: &str,
+    ) -> ChannelResult<StopConversationOutcome> {
+        let hub_space_id = space_of_conv(conv_or_space).unwrap_or(conv_or_space);
+        self.store()
+            .read(|r| spaces::checked_space(r, viewer, hub_space_id))?;
+
+        let stopped = self.stop_conversation_space(ws, hub_space_id);
+        let turns_cancelled = self.cancel_v2_space_turns(hub_space_id).await;
+        Ok(StopConversationOutcome {
+            stopped: stopped || turns_cancelled > 0,
+            turns_cancelled,
+        })
+    }
 }
 
 /// `meta` key of a conversation turn that keeps the composer's answer to it ([`Composed`]).
@@ -1726,12 +1787,24 @@ fn badge(r: &mut impl steve_store::Read, space: &crate::spaces::SpaceRow) -> Cha
     )?;
     let mode = crate::arbiter::mode_of(r, &space.workspace_id, &space.connection_id)?;
     let link = crate::open_link::space_link(r, space)?;
+    let (counterpart, self_chat) =
+        if crate::channel::SpaceKind::parse(&space.kind) == Some(crate::channel::SpaceKind::Dm) {
+            crate::spaces::dm_party(r, space)?
+        } else {
+            (None, false)
+        };
+    let name = crate::spaces::title_of(space, counterpart.as_ref(), self_chat);
+    let v2_meta = steve_store::channel_spaces::v2::get_meta(r, &space.id)?;
+    let avatar_url = crate::avatars::resolve_space_avatar_url(&space.id, v2_meta.as_ref());
     Ok(json!({
         "space": conv_space(&space.id),
         "space_id": space.id,
-        "name": crate::spaces::display_title(r, space)?,
+        "name": name,
         "kind": space.kind,
         "dm": space.kind == "dm",
+        "self_chat": self_chat,
+        "counterpart": counterpart,
+        "avatar_url": avatar_url,
         "system": space.system_id,
         "provider": provider,
         "has_external": space.has_external,

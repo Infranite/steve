@@ -16,6 +16,7 @@ pub mod notification_routes;
 pub mod preferences;
 pub mod registration;
 pub mod rows;
+pub mod v2;
 
 pub struct PlatformChat {
     pub ws: String,

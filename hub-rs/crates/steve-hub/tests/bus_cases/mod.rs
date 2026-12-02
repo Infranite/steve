@@ -37,6 +37,7 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
         "steve.thinking" => LiveEvent::from(WorkLiveEvent::SteveThinking {
             on: true,
             ws: ws.into(),
+            space: None,
             phase: None,
             started_at: None,
             at: None,
@@ -44,6 +45,7 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
         .into(),
         "steve.draft" => LiveEvent::from(WorkLiveEvent::SteveDraft {
             ws: ws.into(),
+            space: None,
             mid: "entity".into(),
             thought: "entity".into(),
             text: "entity".into(),
@@ -51,6 +53,7 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
         .into(),
         "steve.tool" => LiveEvent::from(WorkLiveEvent::SteveTool {
             ws: ws.into(),
+            space: None,
             mid: "entity".into(),
             run: "entity".into(),
             name: "entity".into(),
@@ -70,6 +73,7 @@ pub fn typed(ty: &str, ws: &str) -> BusEvent {
         .into(),
         "steve.progress" => LiveEvent::from(WorkLiveEvent::SteveProgress {
             ws: ws.into(),
+            space: None,
             mid: "entity".into(),
             run: "entity".into(),
             started_at: None,

@@ -6,6 +6,12 @@ edge steve-acp steve-runtime	1
 edge steve-calendar steve-runtime	1
 edge steve-calendar steve-store	1
 edge steve-calendar steve-types	1
+edge steve-channel-api steve-types	1
+edge steve-channel-conformance steve-channel-api	1
+edge steve-channel-conformance steve-channel-wire	1
+edge steve-channel-wire steve-channel-api	1
+edge steve-channel-wire steve-node-wire	1
+edge steve-channels steve-channel-api	1
 edge steve-channels steve-runtime	1
 edge steve-channels steve-types	1
 edge steve-channels steve-work-api	1
@@ -66,6 +72,7 @@ edge steve-node-cli steve-runtime	1
 edge steve-node-wire steve-node-api	1
 edge steve-research steve-confine	1
 edge steve-stats steve-runtime	1
+edge steve-store steve-channel-api	1
 edge steve-store-sqlite steve-types	1
 edge steve-transcript steve-node-api	1
 edge steve-vault steve-confine	1

@@ -5679,6 +5679,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "steve-channel-api"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "steve-types",
+ "tokio",
+ "ts-rs",
+]
+
+[[package]]
+name = "steve-channel-conformance"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "steve-channel-api",
+ "steve-channel-wire",
+ "tokio",
+]
+
+[[package]]
+name = "steve-channel-wire"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "futures-util",
+ "hex",
+ "metrics",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "steve-channel-api",
+ "steve-node-wire",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tracing",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "steve-channels"
 version = "0.1.0"
 dependencies = [
@@ -5701,6 +5750,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "steve-channel-api",
+ "steve-channel-conformance",
+ "steve-channel-wire",
  "steve-channels",
  "steve-core",
  "steve-flow",
@@ -5910,6 +5962,8 @@ dependencies = [
  "steve-acp",
  "steve-auth",
  "steve-calendar",
+ "steve-channel-api",
+ "steve-channel-wire",
  "steve-channels",
  "steve-confine",
  "steve-core",
@@ -6313,6 +6367,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "steve-channel-api",
  "steve-node-api",
  "steve-store",
  "steve-store-sqlite",

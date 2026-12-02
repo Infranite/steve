@@ -4,6 +4,12 @@ import { modReq, type ConversationMessage } from "@/api"
 
 /** where a conversation lives: provider, space, group or DM */
 export type ConvBadge = { space: string; space_id: string; name: string; kind: string; dm: boolean; system: string; provider: string; has_external: boolean; member_count: number; mode: "bot" | "self"
+  /** true when this DM is your chat with yourself (newer Hubs) */
+  self_chat?: boolean
+  /** the other party of a DM, including contact avatar metadata (newer Hubs) */
+  counterpart?: { account_id?: string; party_id: string | null; name: string; is_bot: boolean; avatar?: unknown } | null
+  /** same-origin Hub-proxied space avatar URL (`/api/spaces/:id/avatar`) (newer Hubs) */
+  avatar_url?: string | null
   /** opens the chat in its platform's own client; null when it has none (newer Hubs) */
   open_url?: string | null
   /** platform id owning `open_url` (newer Hubs) */
@@ -56,7 +62,7 @@ const e = encodeURIComponent
 export type ConvPage = { conversations: ConvRow[]; total?: number; has_more?: boolean; next_offset?: number | null }
 export type ConvState = "open" | "closed" | "all" | "replied"
 export type StopConversationOutcome = "cancelling_active" | "stopped_queued" | "cleared_reaction" | "idle"
-export type StopConversationRes = { ok: boolean; stopped: boolean; outcome: StopConversationOutcome }
+export type StopConversationRes = { ok: boolean; stopped: boolean; outcome: StopConversationOutcome; turns_cancelled?: number }
 export const conversationsApi = {
   page: (q: string, state: ConvState, offset = 0, connection = "") => modReq<ConvPage>("GET", `/conversations?q=${e(q)}&state=${state}&offset=${offset}&limit=50${connection ? `&connection=${e(connection)}` : ""}`),
   /** the channel switcher */

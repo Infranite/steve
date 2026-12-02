@@ -224,6 +224,10 @@ export default {
     audio: "音频",
     video: "视频",
     file: "附件",
+    edited: "已编辑",
+    forwarded: "合并转发（{{count}} 条消息）",
+    unsupported: "暂不支持完整展示的消息类型（{{type}}）",
+    stopLive: "停止",
     placeholders: {
       image: "图片",
       file: "文件",

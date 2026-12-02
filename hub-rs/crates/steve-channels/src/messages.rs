@@ -150,6 +150,19 @@ pub struct ChanMessage {
     pub open_provider: Option<String>,
     /// Active incoming reactions on this message (#277).
     pub reactions: Vec<crate::incoming_reactions::IncomingReaction>,
+    /// Structured `channel.v2` three-layer content AST, present when persisted by a v2 writer and
+    /// not yet purged by retention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_v2: Option<steve_channel_api::MessageContent>,
+    /// Message row kind (`"message"` or `"system_notice"`), populated for `channel.v2` rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Unix ms of the latest edit, when edited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<i64>,
+    /// Unix ms of recall/deletion, when deleted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
 }
 
 fn projected(r: &mut impl Read, row: projection::Message) -> ChannelResult<ChanMessage> {
@@ -189,16 +202,47 @@ fn projected(r: &mut impl Read, row: projection::Message) -> ChannelResult<ChanM
         open_url: None,
         open_provider: None,
         reactions: Vec::new(),
+        content_v2: None,
+        kind: None,
+        edited_at: None,
+        deleted_at: None,
     };
     with_basis(r, &mut m)?;
     Ok(m)
 }
 
+fn hydrate_v2(r: &mut impl Read, msgs: &mut [ChanMessage]) -> ChannelResult<()> {
+    if msgs.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = msgs.iter().map(|m| m.id.clone()).collect();
+    let mut map = steve_store::channel_message_repo::v2::load_v2_by_ids(r, &ids, -1)?;
+    for m in msgs {
+        let Some(v2) = map.remove(&m.id) else {
+            continue;
+        };
+        if m.purged.is_none() && m.text.is_some() && v2.has_stored_content {
+            m.content_v2 = Some(v2.content);
+        }
+        if v2.kind == steve_store::channel_message_repo::v2::MessageRowKind::SystemNotice
+            || v2.has_stored_content
+        {
+            m.kind = Some(v2.kind.as_str().to_owned());
+        }
+        m.edited_at = v2.edited_at;
+        m.deleted_at = v2.deleted_at;
+    }
+    Ok(())
+}
+
 pub fn get(store: &Store, id: &str) -> ChannelResult<Option<ChanMessage>> {
     store.read(|r| {
-        projection::get(r, id)?
-            .map(|row| projected(r, row))
-            .transpose()
+        let Some(row) = projection::get(r, id)? else {
+            return Ok(None);
+        };
+        let mut msg = projected(r, row)?;
+        hydrate_v2(r, std::slice::from_mut(&mut msg))?;
+        Ok(Some(msg))
     })
 }
 
@@ -293,10 +337,12 @@ fn project_page(
     limit: usize,
 ) -> ChannelResult<Vec<ChanMessage>> {
     store.read(|r| {
-        projection::page(r, space, before, limit as u64)?
+        let mut out = projection::page(r, space, before, limit as u64)?
             .into_iter()
             .map(|row| projected(r, row))
-            .collect()
+            .collect::<ChannelResult<Vec<_>>>()?;
+        hydrate_v2(r, &mut out)?;
+        Ok(out)
     })
 }
 

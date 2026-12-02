@@ -29,6 +29,7 @@ required-features = ["fake"]
 [dependencies]
 # Plugin calls and inbound backlog, measured at the session; the Hub installs the recorder.
 metrics = "=0.24.6"
+steve-channel-api = { path = "../steve-channel-api" }
 steve-runtime = { path = "../steve-runtime", features = ["cache"] }
 steve-types = { path = "../steve-types" }
 aes = "=0.9.3"
@@ -80,6 +81,8 @@ steve-i18n = { path = "../steve-i18n" }
 rust-i18n = "=4.2.4"
 
 [dev-dependencies]
+steve-channel-conformance = { path = "../steve-channel-conformance" }
+steve-channel-wire = { path = "../steve-channel-wire", features = ["ws-server"] }
 steve-flow = { path = "../steve-flow", features = ["testkit"] }
 steve-store-sqlite = { path = "../steve-store-sqlite" }
 steve-runtime = { path = "../steve-runtime", features = ["due-contract", "testkit"] }

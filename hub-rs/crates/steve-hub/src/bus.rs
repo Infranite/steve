@@ -903,6 +903,7 @@ mod tests {
             WorkLiveEvent::SteveThinking {
                 on: true,
                 ws: "a".into(),
+                space: None,
                 phase: None,
                 started_at: None,
                 at: None,
@@ -953,6 +954,7 @@ mod tests {
         bus.live(
             WorkLiveEvent::SteveDraft {
                 ws: "a".into(),
+                space: None,
                 mid: "m".into(),
                 thought: "".into(),
                 text: "draft".into(),

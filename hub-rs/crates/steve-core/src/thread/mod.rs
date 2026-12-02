@@ -1397,8 +1397,12 @@ impl Core {
     }
 
     pub(crate) fn phase(&self, ws: &str, phase: &str) {
+        self.phase_in(ws, None, phase);
+    }
+
+    pub(crate) fn phase_in(&self, ws: &str, space: Option<&str>, phase: &str) {
         let at = now();
-        let started_at = {
+        let started_at = if space.is_none() {
             let mut live = lock(&self.0.thread.live_main);
             if let Some(entry) = live.get_mut(ws) {
                 entry.snapshot.phase = Some(phase.to_string());
@@ -1419,11 +1423,14 @@ impl Core {
             } else {
                 None
             }
+        } else {
+            None
         };
         self.store().store().publish(steve_types::LiveEvent::from(
             steve_types::WorkLiveEvent::SteveThinking {
                 on: true,
                 ws: ws.to_owned().into(),
+                space: space.map(str::to_owned),
                 phase: Some(phase.into()),
                 started_at,
                 at: Some(steve_types::Millis(at)),

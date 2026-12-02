@@ -1,0 +1,1179 @@
+//! Unified `channel.v2` inbound consumer bridging all 16 [`InboundEvent`] variants into Hub
+//! storage, rules/automation, live-turn callbacks, and audience/avatar metadata.
+//!
+//! Security & loop-prevention invariants:
+//! - [`ActorOrigin::SelfViaPlugin`] echoes NEVER trigger rules, responders, or owner takeover
+//!   (even if an echo races ahead of the outbound receipt).
+//! - [`ActorOrigin::SelfManual`] marks owner presence, supersedes waiting drafts, and cancels
+//!   active Bot live turns in the same space.
+//! - [`ActorOrigin::System`] and [`ActorOrigin::Unknown`] are treated fail-safe (recorded without
+//!   triggering automation).
+//! - [`InboundEvent::SystemNotice`] persists strictly with `kind = system_notice` and NEVER enters
+//!   message rules or LLM replies.
+//! - [`InboundEvent::SpaceUpdated`] persists space avatars exclusively through
+//!   [`crate::avatars::sync_space_v2_metadata`] (proxy-only opaque `avatar_asset_id`, zero raw
+//!   external URL forwarding).
+//! - [`InboundEvent::InteractionTriggered`] enforces second-layer fail-closed validation via
+//!   [`crate::live_turn::LiveTurnBridge::handle_interaction_event`], propagates Stop to the
+//!   underlying `steve-core` guest thread, and fast-acks unknown actions with `ActionExpired`.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+use steve_channel_api::{
+    ActorOrigin, AuthState, CommandEvent, ContentBlock, ExternalBoundary, IdempotencyKey,
+    IdentityKeyKind, InboundEnvelope, InboundEvent, InlineNode, InteractionAck, InteractionEvent,
+    MemberRole, MembershipChangeKind, MembershipEvent, MentionTarget, MessageCreatedEvent,
+    MessageDeletedEvent, MessageEditedEvent, NoticeCode, PrincipalKind, PrincipalRef,
+    ReactionChangedEvent, ReactionOp, SpaceChangeKind, SpaceKind as V2SpaceKind, SpaceMetadata,
+    SpaceUpdatedEvent, StreamGapEvent, SystemNoticeEvent, TurnTerminalStatus,
+};
+use steve_modules::ApiError;
+use steve_store::channel_message_repo::{
+    incoming_reactions as rx_repo, ingress,
+    v2::{self as msg_v2, MessageRowKind, UpsertReactionV2, V2MessagePatch},
+};
+use steve_store::channel_spaces::{registration, v2 as space_v2};
+use steve_store::connections::v2 as conn_v2;
+
+use crate::channel::{
+    HandleRef, InboundMessage, MemberInfo, Mention, ReactionOrigin, ReactionTimeSource, Sender,
+    SpaceEvent, SpaceKind,
+};
+use crate::drivers::BoundDriver;
+use crate::ext::MessageIds;
+use crate::inbound::{ConnFacts, facts_system, identify_handle_as};
+use crate::live_turn::{CloseBotTurnParams, HandledInteraction};
+use crate::spaces::{self, Mode, NewSpace};
+use crate::{ChannelResult, Channels, incoming_reactions, messages};
+
+/// Maximum length accepted for `external_id` / `source_id` / `space_ext_id` in v2 ingress.
+const MAX_V2_ID_LEN: usize = 500;
+
+/// Structured outcome of dispatching one [`InboundEnvelope`] through [`handle_envelope`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum InboundV2Outcome {
+    StoredMessage {
+        space_id: String,
+        message_id: String,
+        duplicate: bool,
+    },
+    Edited {
+        space_id: String,
+        message_id: String,
+    },
+    Deleted {
+        space_id: String,
+        message_id: String,
+    },
+    SystemNotice {
+        space_id: String,
+        message_id: String,
+    },
+    ReactionRecorded {
+        space_id: Option<String>,
+        matched: bool,
+    },
+    SpaceSynced {
+        space_id: String,
+    },
+    MembershipUpdated {
+        space_id: String,
+    },
+    InteractionHandled(HandledInteraction),
+    CommandAcked,
+    StreamGapRequested(StreamGapEvent),
+    CapabilitiesUpdated,
+    AuthStateUpdated(AuthState),
+    Ignored(&'static str),
+}
+
+impl InboundV2Outcome {
+    const fn metric_label(&self) -> &'static str {
+        match self {
+            Self::StoredMessage {
+                duplicate: false, ..
+            } => "stored",
+            Self::StoredMessage {
+                duplicate: true, ..
+            } => "duplicate",
+            Self::Edited { .. } => "edited",
+            Self::Deleted { .. } => "deleted",
+            Self::SystemNotice { .. } => "system_notice",
+            Self::ReactionRecorded { .. } => "reaction",
+            Self::SpaceSynced { .. } => "space_synced",
+            Self::MembershipUpdated { .. } => "membership_updated",
+            Self::InteractionHandled(_) => "interaction",
+            Self::CommandAcked => "command_acked",
+            Self::StreamGapRequested(_) => "stream_gap",
+            Self::CapabilitiesUpdated => "capabilities_updated",
+            Self::AuthStateUpdated(_) => "auth_state_updated",
+            Self::Ignored(_) => "ignored",
+        }
+    }
+}
+
+const fn event_kind_label(ev: &InboundEvent) -> &'static str {
+    match ev {
+        InboundEvent::MessageCreated(_) => "message_created",
+        InboundEvent::MessageEdited(_) => "message_edited",
+        InboundEvent::MessageDeleted(_) => "message_deleted",
+        InboundEvent::ReactionChanged(_) => "reaction_changed",
+        InboundEvent::ReadUpdated(_) => "read_updated",
+        InboundEvent::PinChanged(_) => "pin_changed",
+        InboundEvent::SpaceUpdated(_) => "space_updated",
+        InboundEvent::MembershipChanged(_) => "membership_changed",
+        InboundEvent::ThreadUpdated(_) => "thread_updated",
+        InboundEvent::SystemNotice(_) => "system_notice",
+        InboundEvent::InteractionTriggered(_) => "interaction_triggered",
+        InboundEvent::CommandInvoked(_) => "command_invoked",
+        InboundEvent::Typing(_) => "typing",
+        InboundEvent::StreamGap(_) => "stream_gap",
+        InboundEvent::AuthStateChanged(_) => "auth_state_changed",
+        InboundEvent::CapabilitiesChanged(_) => "capabilities_changed",
+    }
+}
+
+/// Cancels and closes any active `channel.v2` Bot live turns for `hub_space_id` (optionally scoped
+/// to one `connection_id`). Returns the number of turns signalled.
+pub(crate) async fn cancel_and_close_space_turns(
+    ch: &Channels,
+    connection_id: Option<&str>,
+    hub_space_id: &str,
+    now_ms: i64,
+) -> usize {
+    let signalled = ch
+        .live_turns()
+        .cancel_turns_for_space(connection_id, hub_space_id);
+    let count = signalled.len();
+    for (conn_id, turn_id) in signalled {
+        if let Some(bound) = ch.drivers().get(&conn_id) {
+            let _ = ch
+                .live_turns()
+                .close_bot_turn(
+                    &bound,
+                    Some(ch.store()),
+                    &turn_id,
+                    CloseBotTurnParams {
+                        idempotency_key: IdempotencyKey::new(format!("stop-space:{turn_id}")),
+                        status: TurnTerminalStatus::Cancelled,
+                        final_markdown: None,
+                        error: None,
+                        usage: None,
+                        footer: None,
+                    },
+                    now_ms,
+                )
+                .await;
+        }
+    }
+    count
+}
+
+/// Dispatches one `channel.v2` [`InboundEnvelope`] into Hub storage, rules/automation, live-turn
+/// callbacks, or session control.
+pub async fn handle_envelope(
+    ch: &Channels,
+    ws: &str,
+    bound: &BoundDriver,
+    env: InboundEnvelope,
+) -> ChannelResult<InboundV2Outcome> {
+    let kind = event_kind_label(&env.payload);
+    let result = dispatch_envelope(ch, ws, bound, env).await;
+    let outcome = match &result {
+        Ok(out) => out.metric_label(),
+        Err(_) => "error",
+    };
+    metrics::counter!(
+        "steve_channel_v2_inbound_events_total",
+        "kind" => kind,
+        "outcome" => outcome,
+    )
+    .increment(1);
+    result
+}
+
+async fn dispatch_envelope(
+    ch: &Channels,
+    ws: &str,
+    bound: &BoundDriver,
+    env: InboundEnvelope,
+) -> ChannelResult<InboundV2Outcome> {
+    let conn = bound.connection_id();
+    let now = ch.now();
+    let event_id = env.event_id.as_str().to_owned();
+    let occurred_at = env.occurred_at.as_i64();
+
+    match env.payload {
+        InboundEvent::MessageCreated(ev) => {
+            handle_message_created(ch, ws, conn, bound, &event_id, ev, now).await
+        }
+        InboundEvent::MessageEdited(ev) => handle_message_edited(ch, ws, conn, ev),
+        InboundEvent::MessageDeleted(ev) => handle_message_deleted(ch, ws, conn, ev),
+        InboundEvent::ReactionChanged(ev) => {
+            handle_reaction_changed(ch, ws, conn, ev, occurred_at, now)
+        }
+        InboundEvent::ReadUpdated(_ev) => Ok(InboundV2Outcome::Ignored("read_updated")),
+        InboundEvent::PinChanged(_ev) => Ok(InboundV2Outcome::Ignored("pin_changed")),
+        InboundEvent::SpaceUpdated(ev) => handle_space_updated(ch, ws, conn, ev, now).await,
+        InboundEvent::MembershipChanged(ev) => {
+            handle_membership_changed(ch, ws, conn, ev, now).await
+        }
+        InboundEvent::ThreadUpdated(_ev) => Ok(InboundV2Outcome::Ignored("thread_updated")),
+        InboundEvent::SystemNotice(ev) => {
+            handle_system_notice(ch, ws, conn, &event_id, ev, occurred_at, now)
+        }
+        InboundEvent::InteractionTriggered(ev) => {
+            handle_interaction_triggered(ch, ws, conn, bound, ev, now).await
+        }
+        InboundEvent::CommandInvoked(ev) => handle_command_invoked(bound, ev).await,
+        InboundEvent::Typing(_ev) => Ok(InboundV2Outcome::Ignored("typing")),
+        InboundEvent::StreamGap(gap) => Ok(InboundV2Outcome::StreamGapRequested(gap)),
+        InboundEvent::AuthStateChanged(ev) => {
+            bound.update_auth_state(ev.auth_state);
+            Ok(InboundV2Outcome::AuthStateUpdated(ev.auth_state))
+        }
+        InboundEvent::CapabilitiesChanged(caps) => {
+            bound.update_capabilities(caps.clone());
+            ch.store()
+                .write(|w| conn_v2::update_capabilities(w, ws, conn, &caps, now))?;
+            Ok(InboundV2Outcome::CapabilitiesUpdated)
+        }
+    }
+}
+
+fn map_space_kind(kind: V2SpaceKind) -> SpaceKind {
+    match kind {
+        V2SpaceKind::SelfNote | V2SpaceKind::Direct => SpaceKind::Dm,
+        V2SpaceKind::Group | V2SpaceKind::Channel | V2SpaceKind::Forum => SpaceKind::Group,
+    }
+}
+
+fn map_member_role(role: MemberRole) -> &'static str {
+    match role {
+        MemberRole::Owner => "owner",
+        MemberRole::Admin => "admin",
+        MemberRole::Member => "member",
+        MemberRole::Guest => "guest",
+        MemberRole::Bot => "bot",
+    }
+}
+
+fn principal_to_handle(system: &str, principal: &PrincipalRef) -> HandleRef {
+    let mut handle = HandleRef::new(system, principal.id.as_str());
+    for key in &principal.cross_app_keys {
+        if matches!(
+            key.kind,
+            IdentityKeyKind::UnionId
+                | IdentityKeyKind::GlobalHandle
+                | IdentityKeyKind::TenantUserId
+        ) && key.value != principal.id.as_str()
+        {
+            handle = handle.with_extra(key.value.clone());
+        }
+    }
+    handle
+}
+
+fn principal_to_sender(system: &str, principal: &PrincipalRef) -> Sender {
+    let mut sender = Sender::new(principal_to_handle(system, principal))
+        .bot(principal.kind == PrincipalKind::Bot)
+        .external(principal.is_external || principal.kind == PrincipalKind::ExternalGuest);
+    if let Some(name) = principal.display_name.as_deref() {
+        sender = sender.display_name(name);
+    }
+    for key in &principal.cross_app_keys {
+        let alias = match key.kind {
+            IdentityKeyKind::Email => HandleRef::new("email", key.value.as_str()),
+            IdentityKeyKind::UnionId
+            | IdentityKeyKind::GlobalHandle
+            | IdentityKeyKind::TenantUserId => HandleRef::new(system, key.value.as_str()),
+        };
+        sender = sender.alias(alias);
+    }
+    sender
+}
+
+fn collect_attachments(blocks: &[ContentBlock], out: &mut Vec<Value>) {
+    for block in blocks {
+        match block {
+            ContentBlock::Attachment { attachment } => {
+                out.push(json!({
+                    "type": attachment.kind.code(),
+                    "key": attachment.asset_id.as_str(),
+                    "name": attachment.name,
+                    "mime": attachment.mime,
+                    "size_bytes": attachment.size_bytes,
+                }));
+            }
+            ContentBlock::List { items, .. } => {
+                for item in items {
+                    collect_attachments(item, out);
+                }
+            }
+            ContentBlock::BlockQuote { blocks } => collect_attachments(blocks, out),
+            ContentBlock::Card { card } => collect_attachments(&card.body, out),
+            ContentBlock::Paragraph { .. }
+            | ContentBlock::Heading { .. }
+            | ContentBlock::CodeBlock { .. }
+            | ContentBlock::Divider
+            | ContentBlock::ForwardedBundle { .. }
+            | ContentBlock::SharedObject { .. }
+            | ContentBlock::Footer { .. }
+            | ContentBlock::Unsupported { .. } => {}
+        }
+    }
+}
+
+fn collect_inline_mentions(system: &str, inlines: &[InlineNode], out: &mut Vec<Mention>) {
+    for node in inlines {
+        match node {
+            InlineNode::Mention { target } => match target {
+                MentionTarget::User { principal, is_self } => {
+                    out.push(Mention {
+                        handle: Some(principal_to_handle(system, principal)),
+                        name: principal.readable_label().to_owned(),
+                        is_connection: *is_self,
+                    });
+                }
+                MentionTarget::All => out.push(Mention {
+                    handle: None,
+                    name: "all".to_owned(),
+                    is_connection: false,
+                }),
+                MentionTarget::Here => out.push(Mention {
+                    handle: None,
+                    name: "here".to_owned(),
+                    is_connection: false,
+                }),
+                MentionTarget::Role { label, .. } => out.push(Mention {
+                    handle: None,
+                    name: label.clone(),
+                    is_connection: false,
+                }),
+                MentionTarget::Space { space_id, label } => out.push(Mention {
+                    handle: None,
+                    name: label
+                        .clone()
+                        .unwrap_or_else(|| space_id.as_str().to_owned()),
+                    is_connection: false,
+                }),
+            },
+            InlineNode::Styled { children, .. } => collect_inline_mentions(system, children, out),
+            InlineNode::Link { label, .. } => collect_inline_mentions(system, label, out),
+            InlineNode::Text { .. } | InlineNode::Emoji { .. } | InlineNode::LineBreak => {}
+        }
+    }
+}
+
+fn collect_block_mentions(system: &str, blocks: &[ContentBlock], out: &mut Vec<Mention>) {
+    for block in blocks {
+        match block {
+            ContentBlock::Paragraph { inlines }
+            | ContentBlock::Heading { inlines, .. }
+            | ContentBlock::Footer { inlines } => collect_inline_mentions(system, inlines, out),
+            ContentBlock::List { items, .. } => {
+                for item in items {
+                    collect_block_mentions(system, item, out);
+                }
+            }
+            ContentBlock::BlockQuote { blocks } => collect_block_mentions(system, blocks, out),
+            ContentBlock::Card { card } => {
+                collect_block_mentions(system, &card.body, out);
+                if let Some(footer) = &card.footer {
+                    collect_inline_mentions(system, footer, out);
+                }
+            }
+            ContentBlock::CodeBlock { .. }
+            | ContentBlock::Divider
+            | ContentBlock::Attachment { .. }
+            | ContentBlock::ForwardedBundle { .. }
+            | ContentBlock::SharedObject { .. }
+            | ContentBlock::Unsupported { .. } => {}
+        }
+    }
+}
+
+fn ensure_space_row(
+    w: &mut steve_store::W<'_>,
+    ws: &str,
+    conn: &str,
+    facts: &ConnFacts,
+    system_id: &str,
+    space_ext_id: &str,
+    meta: Option<&SpaceMetadata>,
+    now: i64,
+) -> ChannelResult<spaces::SpaceRow> {
+    let mode = match spaces::channel_settings(w, ws, conn)? {
+        Some(s) => s.mode,
+        None if facts.owner_user.is_some() => Mode::Own,
+        None => Mode::Bot,
+    };
+    spaces::ensure_channel_settings(w, ws, conn, mode, now)?;
+    let kind = meta.map_or(SpaceKind::Group, |m| map_space_kind(m.kind));
+    let name = meta.map_or("", |m| m.name.trim());
+    let member_count = meta
+        .and_then(|m| m.member_count)
+        .and_then(|c| i64::try_from(c).ok())
+        .unwrap_or(0);
+    let has_external = meta.is_some_and(|m| m.external_boundary == ExternalBoundary::HasExternal);
+    let (space, _) = spaces::locate_or_create(
+        w,
+        &NewSpace {
+            ws,
+            system_id,
+            connection_id: conn,
+            kind,
+            external_id: space_ext_id,
+            name,
+            member_count,
+            has_external,
+            muted: false,
+            now,
+            platform: facts.platform.as_deref(),
+        },
+    )?;
+    Ok(space)
+}
+
+async fn handle_space_updated(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    ev: SpaceUpdatedEvent,
+    now: i64,
+) -> ChannelResult<InboundV2Outcome> {
+    let ext = ev.space_id.as_str();
+    if ext.is_empty() || ext.len() > MAX_V2_ID_LEN {
+        return Err(ApiError::invalid("space_id"));
+    }
+
+    match ev.change {
+        SpaceChangeKind::Left | SpaceChangeKind::Archived => {
+            let archived = matches!(ev.change, SpaceChangeKind::Archived);
+            let change = ch
+                .on_space_event(
+                    ws,
+                    conn,
+                    SpaceEvent::Left {
+                        space_ext_id: ext.to_owned(),
+                        archived,
+                    },
+                )
+                .await?;
+            let Some(change) = change else {
+                return Ok(InboundV2Outcome::Ignored("unknown_space_left"));
+            };
+            if let Some(meta) = ev.metadata.as_ref() {
+                let space_id = change.space_id.clone();
+                ch.store().write(|w| {
+                    let prev_complete =
+                        space_v2::get_meta(w, &space_id)?.is_some_and(|m| m.members_complete);
+                    crate::avatars::sync_space_v2_metadata(
+                        w,
+                        ws,
+                        &space_id,
+                        meta,
+                        prev_complete,
+                        now,
+                    )
+                })?;
+            }
+            return Ok(InboundV2Outcome::SpaceSynced {
+                space_id: change.space_id,
+            });
+        }
+        SpaceChangeKind::Joined => {
+            let name = ev
+                .metadata
+                .as_ref()
+                .map(|m| m.name.clone())
+                .filter(|n| !n.trim().is_empty());
+            let has_external = ev
+                .metadata
+                .as_ref()
+                .map(|m| m.external_boundary == ExternalBoundary::HasExternal);
+            let change = ch
+                .on_space_event(
+                    ws,
+                    conn,
+                    SpaceEvent::Joined {
+                        space_ext_id: ext.to_owned(),
+                        name,
+                        has_external,
+                    },
+                )
+                .await?;
+            if let Some(change) = change {
+                if let Some(meta) = ev.metadata.as_ref() {
+                    let space_id = change.space_id.clone();
+                    ch.store().write(|w| {
+                        crate::avatars::sync_space_v2_metadata(w, ws, &space_id, meta, false, now)
+                    })?;
+                }
+                return Ok(InboundV2Outcome::SpaceSynced {
+                    space_id: change.space_id,
+                });
+            }
+        }
+        SpaceChangeKind::Unarchived
+        | SpaceChangeKind::Renamed
+        | SpaceChangeKind::AvatarChanged
+        | SpaceChangeKind::ExternalBoundaryChanged
+        | SpaceChangeKind::MetadataChanged => {}
+    }
+
+    let facts = ch.facts(ws, conn)?;
+    let space_id = ch.store().write(|w| -> ChannelResult<String> {
+        let system_id = facts_system(w, &facts.account_id)?;
+        let space = ensure_space_row(
+            w,
+            ws,
+            conn,
+            &facts,
+            &system_id,
+            ext,
+            ev.metadata.as_ref(),
+            now,
+        )?;
+        if matches!(ev.change, SpaceChangeKind::Unarchived) {
+            registration::set_state(w, &space.id, registration::State::Active, now)?;
+        }
+        if let Some(meta) = ev.metadata.as_ref() {
+            if !meta.name.trim().is_empty() {
+                registration::describe(
+                    w,
+                    &space.id,
+                    meta.name.trim(),
+                    meta.member_count
+                        .and_then(|c| i64::try_from(c).ok())
+                        .unwrap_or(space.member_count),
+                    meta.external_boundary == ExternalBoundary::HasExternal,
+                    now,
+                )?;
+            }
+            let prev_complete =
+                space_v2::get_meta(w, &space.id)?.is_some_and(|m| m.members_complete);
+            let members_complete = prev_complete
+                && !matches!(
+                    ev.change,
+                    SpaceChangeKind::Joined | SpaceChangeKind::ExternalBoundaryChanged
+                );
+            crate::avatars::sync_space_v2_metadata(w, ws, &space.id, meta, members_complete, now)?;
+        }
+        Ok(space.id)
+    })?;
+
+    Ok(InboundV2Outcome::SpaceSynced { space_id })
+}
+
+async fn handle_message_created(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    bound: &BoundDriver,
+    event_id: &str,
+    ev: MessageCreatedEvent,
+    now: i64,
+) -> ChannelResult<InboundV2Outcome> {
+    let space_ext = ev.locator.space_id.as_str();
+    if space_ext.is_empty() || space_ext.len() > MAX_V2_ID_LEN {
+        return Err(ApiError::invalid("space_id"));
+    }
+
+    let facts = ch.facts(ws, conn)?;
+    let system_id = ch.store().read(|r| facts_system(r, &facts.account_id))?;
+
+    // SelfViaPlugin echoes MUST NEVER trigger rules, responder, or owner takeover.
+    if ev.actor_origin.is_plugin_echo() {
+        let existing_id = ch.store().write(|w| -> ChannelResult<Option<String>> {
+            if let Some(space) = spaces::find_as(w, ws, conn, space_ext, facts.platform.as_deref())?
+                && let Some(id) = msg_v2::resolve_locator(w, conn, &space.id, &ev.locator)?
+            {
+                ingress::mark_seen(w, &id, conn)?;
+                return Ok(Some(id));
+            }
+            let ext_id = ev
+                .locator
+                .platform_id
+                .as_ref()
+                .map(|p| p.as_str())
+                .unwrap_or("");
+            if let Some((id, _)) = messages::our_echo(
+                w,
+                ws,
+                space_ext,
+                ext_id,
+                &ev.content.plain_fallback,
+                now.saturating_sub(crate::inbound::ECHO_WINDOW_MS),
+            )? {
+                ingress::mark_seen(w, &id, conn)?;
+                return Ok(Some(id));
+            }
+            Ok(None)
+        })?;
+        if existing_id.is_some() {
+            return Ok(InboundV2Outcome::Ignored("plugin_echo"));
+        }
+        return Ok(InboundV2Outcome::Ignored("plugin_echo_unmatched"));
+    }
+
+    let without_ids = ch
+        .decl(&facts.adapter)
+        .is_some_and(|d| d.message_ids == MessageIds::None);
+    let external_id = match (
+        ev.locator.platform_id.as_ref(),
+        ev.locator.source_id.as_ref(),
+    ) {
+        (Some(pid), _) => pid.as_str().to_owned(),
+        (None, Some(_)) if without_ids => String::new(),
+        (None, Some(sid)) => sid.as_str().to_owned(),
+        (None, None) => {
+            if without_ids {
+                String::new()
+            } else {
+                format!("v2:{event_id}")
+            }
+        }
+    };
+
+    let sender = principal_to_sender(&system_id, &ev.sender);
+    let mut msg = InboundMessage::text(
+        space_ext,
+        external_id,
+        sender.handle.clone(),
+        ev.content.plain_fallback.clone(),
+        ev.created_at.as_i64(),
+    );
+    msg.sender = sender;
+    msg.event_id = Some(event_id.to_owned());
+    msg.via = Some("v2".to_owned());
+    if let Some(sid) = ev.locator.source_id.as_ref() {
+        msg = msg.source_id(sid.as_str());
+    }
+    if let Some(edited) = ev.edited_at {
+        msg = msg.edited(edited.as_i64());
+    }
+    if let Some(tid) = ev.thread_id.as_ref() {
+        msg.thread_key = Some(tid.as_str().to_owned());
+    }
+    if let Some(root) = ev.root_locator.as_ref() {
+        msg.root_id = root
+            .platform_id
+            .as_ref()
+            .map(|p| p.as_str().to_owned())
+            .or_else(|| root.source_id.as_ref().map(|s| s.as_str().to_owned()));
+    }
+    if let Some(reply) = ev.reply_to.as_ref() {
+        msg.reply_to = reply
+            .platform_id
+            .as_ref()
+            .map(|p| p.as_str().to_owned())
+            .or_else(|| reply.source_id.as_ref().map(|s| s.as_str().to_owned()));
+    }
+
+    collect_attachments(&ev.content.blocks, &mut msg.attachments);
+    collect_block_mentions(&system_id, &ev.content.blocks, &mut msg.mentions);
+    if ev.mentions_self && !msg.mentions_connection() {
+        let self_principal = bound.hello().self_principal;
+        msg.mentions.push(Mention {
+            handle: Some(principal_to_handle(&system_id, &self_principal)),
+            name: self_principal.readable_label().to_owned(),
+            is_connection: true,
+        });
+    }
+
+    let is_self_manual = ev.actor_origin.is_self_manual();
+    msg.mine = is_self_manual;
+    // Fail-safe: backfill, System, and Unknown origins are stored without triggering automation.
+    if ev.is_backfill || matches!(ev.actor_origin, ActorOrigin::System | ActorOrigin::Unknown) {
+        msg = msg.backfill();
+    }
+
+    let inbound = ch.on_message(ws, conn, msg).await?;
+
+    if !inbound.blocked && !inbound.message_id.is_empty() && !inbound.duplicate {
+        let space_id = inbound.space_id.clone();
+        let msg_id = inbound.message_id.clone();
+        let content = ev.content;
+        let actor_origin = ev.actor_origin;
+        let reply_to = ev.reply_to;
+        let deleted = ev.deleted;
+        let locator = ev.locator;
+        ch.store().write(|w| -> ChannelResult<()> {
+            let reply_to_message_id = match reply_to.as_ref() {
+                Some(loc) => msg_v2::resolve_locator(w, conn, &space_id, loc)?,
+                None => None,
+            };
+            msg_v2::record_v2_fields(
+                w,
+                ws,
+                &space_id,
+                &msg_id,
+                &V2MessagePatch {
+                    content: &content,
+                    kind: MessageRowKind::Message,
+                    actor_origin,
+                    reply_to_message_id: reply_to_message_id.as_deref(),
+                },
+            )?;
+            if let Some(del) = deleted {
+                msg_v2::apply_delete(
+                    w,
+                    ws,
+                    conn,
+                    &space_id,
+                    &locator,
+                    del.deleted_at.as_i64(),
+                    del.reason,
+                )?;
+            }
+            Ok(())
+        })?;
+    }
+
+    // Owner takeover: manual owner message cancels active Bot live turns on this space.
+    if is_self_manual && !inbound.space_id.is_empty() {
+        cancel_and_close_space_turns(ch, Some(conn), &inbound.space_id, now).await;
+    }
+
+    Ok(InboundV2Outcome::StoredMessage {
+        space_id: inbound.space_id,
+        message_id: inbound.message_id,
+        duplicate: inbound.duplicate,
+    })
+}
+
+fn handle_message_edited(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    ev: MessageEditedEvent,
+) -> ChannelResult<InboundV2Outcome> {
+    let facts = ch.facts(ws, conn)?;
+    let edited = ch
+        .store()
+        .write(|w| -> ChannelResult<Option<msg_v2::V2EditOutcome>> {
+            let Some(space) = spaces::find_as(
+                w,
+                ws,
+                conn,
+                ev.target.space_id.as_str(),
+                facts.platform.as_deref(),
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(msg_v2::apply_edit(
+                w,
+                ws,
+                conn,
+                &space.id,
+                &ev.target,
+                &ev.new_content,
+                ev.edited_at.as_i64(),
+            )?)
+        })?;
+    Ok(match edited {
+        Some(out) => InboundV2Outcome::Edited {
+            space_id: out.space_id,
+            message_id: out.id,
+        },
+        None => InboundV2Outcome::Ignored("edit_target_not_found"),
+    })
+}
+
+fn handle_message_deleted(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    ev: MessageDeletedEvent,
+) -> ChannelResult<InboundV2Outcome> {
+    let facts = ch.facts(ws, conn)?;
+    let deleted = ch
+        .store()
+        .write(|w| -> ChannelResult<Option<msg_v2::V2DeleteOutcome>> {
+            let Some(space) = spaces::find_as(
+                w,
+                ws,
+                conn,
+                ev.target.space_id.as_str(),
+                facts.platform.as_deref(),
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(msg_v2::apply_delete(
+                w,
+                ws,
+                conn,
+                &space.id,
+                &ev.target,
+                ev.deleted_at.as_i64(),
+                ev.reason,
+            )?)
+        })?;
+    Ok(match deleted {
+        Some(out) => InboundV2Outcome::Deleted {
+            space_id: out.space_id,
+            message_id: out.id,
+        },
+        None => InboundV2Outcome::Ignored("delete_target_not_found"),
+    })
+}
+
+fn handle_system_notice(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    event_id: &str,
+    ev: SystemNoticeEvent,
+    occurred_at: i64,
+    now: i64,
+) -> ChannelResult<InboundV2Outcome> {
+    let space_ext = ev.space_id.as_str();
+    if space_ext.is_empty() || space_ext.len() > MAX_V2_ID_LEN {
+        return Err(ApiError::invalid("space_id"));
+    }
+    let facts = ch.facts(ws, conn)?;
+    let ext_id = format!("sys:{event_id}");
+    let created = if occurred_at > 0 { occurred_at } else { now };
+    let empty_arr = json!([]);
+
+    let outcome = ch.store().write(|w| -> ChannelResult<InboundV2Outcome> {
+        let system_id = facts_system(w, &facts.account_id)?;
+        let space = ensure_space_row(w, ws, conn, &facts, &system_id, space_ext, None, now)?;
+        let bit = steve_store::channel_spaces::identity_bit(w, &space.id, conn)?;
+        let inserted = ingress::insert(
+            w,
+            &ingress::NewInbound {
+                ws,
+                space_id: &space.id,
+                external_id: &ext_id,
+                thread_key: ev.thread_id.as_ref().map(|t| t.as_str()),
+                reply_to: None,
+                sender_account_id: None,
+                sender_party_id: None,
+                text: &ev.content.plain_fallback,
+                attachments: &empty_arr,
+                mentions: &empty_arr,
+                created,
+                content_key: None,
+                fallback_from: None,
+                history: None,
+                seen_by: bit,
+            },
+        )?;
+        let Some(message_id) = inserted else {
+            return Ok(InboundV2Outcome::Ignored("duplicate_system_notice"));
+        };
+        msg_v2::record_v2_fields(
+            w,
+            ws,
+            &space.id,
+            &message_id,
+            &V2MessagePatch {
+                content: &ev.content,
+                kind: MessageRowKind::SystemNotice,
+                actor_origin: ActorOrigin::System,
+                reply_to_message_id: None,
+            },
+        )?;
+        Ok(InboundV2Outcome::SystemNotice {
+            space_id: space.id,
+            message_id,
+        })
+    })?;
+    Ok(outcome)
+}
+
+fn handle_reaction_changed(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    ev: ReactionChangedEvent,
+    occurred_at: i64,
+    now: i64,
+) -> ChannelResult<InboundV2Outcome> {
+    if ev.actor_origin.is_plugin_echo() {
+        return Ok(InboundV2Outcome::Ignored("plugin_echo_reaction"));
+    }
+
+    let facts = ch.facts(ws, conn)?;
+    let actor_is_bot = ev.actor.kind == PrincipalKind::Bot;
+    let origin = if actor_is_bot {
+        ReactionOrigin::Automated
+    } else {
+        match ev.actor_origin {
+            ActorOrigin::SelfManual | ActorOrigin::Peer => ReactionOrigin::Manual,
+            ActorOrigin::System | ActorOrigin::SelfViaPlugin { .. } => ReactionOrigin::Automated,
+            ActorOrigin::Unknown => ReactionOrigin::Unknown,
+        }
+    };
+    let removed = matches!(ev.op, ReactionOp::Remove);
+    let at = if occurred_at > 0 { occurred_at } else { now };
+    let time_source = if occurred_at > 0 {
+        ReactionTimeSource::Provider
+    } else {
+        ReactionTimeSource::Observed
+    };
+    let space_ext = ev.target.space_id.as_str();
+    let msg_ext = ev
+        .target
+        .platform_id
+        .as_ref()
+        .map(|p| p.as_str())
+        .unwrap_or("");
+    let msg_src = ev
+        .target
+        .source_id
+        .as_ref()
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    if msg_ext.is_empty() && msg_src.is_empty() {
+        return Err(ApiError::invalid("reaction_target"));
+    }
+
+    let (space_id, matched) = ch
+        .store()
+        .write(|w| -> ChannelResult<(Option<String>, bool)> {
+            let system_id = facts_system(w, &facts.account_id)?;
+            let actor_handle = principal_to_handle(&system_id, &ev.actor);
+            let source_label = format!("channel:{}", facts.adapter);
+            let actor = identify_handle_as(
+                w,
+                ws,
+                conn,
+                &facts.created_by,
+                &actor_handle,
+                ev.actor.display_name.as_deref(),
+                &source_label,
+                actor_is_bot,
+            )
+            .ok_or_else(|| ApiError::invalid("reaction_actor"))?;
+
+            let space = spaces::find_as(w, ws, conn, space_ext, facts.platform.as_deref())?;
+            let target_id = match &space {
+                Some(sp) => msg_v2::resolve_locator(w, conn, &sp.id, &ev.target)?,
+                None => rx_repo::resolve_target(w, ws, conn, space_ext, msg_ext, msg_src)?,
+            };
+            msg_v2::upsert_v2_reaction(
+                w,
+                &UpsertReactionV2 {
+                    ws,
+                    conn,
+                    space_ext_id: space_ext,
+                    message_ext_id: msg_ext,
+                    message_source_id: msg_src,
+                    message_id: target_id.as_deref(),
+                    actor_account_id: &actor.account_id,
+                    emoji: &ev.emoji,
+                    origin: origin.code(),
+                    removed,
+                    at,
+                    time_source: time_source.code(),
+                    revision: None,
+                },
+            )?;
+            if let Some(id) = target_id {
+                let _ = incoming_reactions::supersede(w, ws, &id)?;
+                let sp_id = steve_store::channel_message_repo::space_of(w, ws, &id)?
+                    .or_else(|| space.map(|s| s.id));
+                if let Some(ref sp) = sp_id {
+                    steve_store::channel_message_repo::emit(w, ws, sp, &id);
+                }
+                Ok((sp_id, true))
+            } else {
+                Ok((space.map(|s| s.id), false))
+            }
+        })?;
+
+    Ok(InboundV2Outcome::ReactionRecorded { space_id, matched })
+}
+
+async fn handle_membership_changed(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    ev: MembershipEvent,
+    now: i64,
+) -> ChannelResult<InboundV2Outcome> {
+    let space_ext = ev.space_id.as_str();
+    if space_ext.is_empty() || space_ext.len() > MAX_V2_ID_LEN {
+        return Err(ApiError::invalid("space_id"));
+    }
+    let facts = ch.facts(ws, conn)?;
+    let system_id = ch.store().read(|r| facts_system(r, &facts.account_id))?;
+    let has_external = ev
+        .external_boundary
+        .map(|b| b == ExternalBoundary::HasExternal);
+
+    let space_id = match ev.change {
+        MembershipChangeKind::Added => {
+            let members = ev
+                .members
+                .iter()
+                .map(|m| {
+                    let sender = principal_to_sender(&system_id, &m.principal);
+                    MemberInfo {
+                        handle: sender.handle,
+                        aliases: sender.aliases,
+                        name: m
+                            .principal
+                            .display_name
+                            .clone()
+                            .unwrap_or_else(|| m.principal.id.as_str().to_owned()),
+                        role: map_member_role(m.role).to_owned(),
+                        external: sender.external,
+                    }
+                })
+                .collect();
+            ch.on_space_event(
+                ws,
+                conn,
+                SpaceEvent::MembersAdded {
+                    space_ext_id: space_ext.to_owned(),
+                    members,
+                    has_external,
+                },
+            )
+            .await?
+            .map(|c| c.space_id)
+        }
+        MembershipChangeKind::Removed => {
+            let handles = ev
+                .members
+                .iter()
+                .map(|m| principal_to_handle(&system_id, &m.principal))
+                .collect();
+            ch.on_space_event(
+                ws,
+                conn,
+                SpaceEvent::MembersRemoved {
+                    space_ext_id: space_ext.to_owned(),
+                    members: handles,
+                    has_external,
+                },
+            )
+            .await?
+            .map(|c| c.space_id)
+        }
+        MembershipChangeKind::RoleChanged => {
+            ch.store().read(|r| -> ChannelResult<Option<String>> {
+                Ok(
+                    spaces::find_as(r, ws, conn, space_ext, facts.platform.as_deref())?
+                        .map(|s| s.id),
+                )
+            })?
+        }
+    };
+
+    let Some(space_id) = space_id else {
+        return Ok(InboundV2Outcome::Ignored("membership_unknown_space"));
+    };
+
+    if ev.external_boundary.is_some() || ev.member_count.is_some() {
+        ch.store().write(|w| -> ChannelResult<()> {
+            let prev = space_v2::get_meta(w, &space_id)?;
+            let boundary = ev
+                .external_boundary
+                .or_else(|| prev.as_ref().map(|p| p.external_boundary))
+                .unwrap_or(ExternalBoundary::Unknown);
+            let members_complete =
+                prev.as_ref().is_some_and(|p| p.members_complete) && ev.external_boundary.is_none();
+            space_v2::update_meta(
+                w,
+                ws,
+                &space_id,
+                &space_v2::SpaceV2MetaUpdate {
+                    avatar_url: None,
+                    avatar_asset_id: prev.as_ref().and_then(|p| p.avatar_asset_id.as_deref()),
+                    native_url: prev.as_ref().and_then(|p| p.native_url.as_deref()),
+                    external_boundary: boundary,
+                    members_complete,
+                    member_count: ev.member_count.and_then(|v| u32::try_from(v).ok()),
+                    human_member_count: prev.as_ref().and_then(|p| p.human_member_count),
+                    bot_member_count: prev.as_ref().and_then(|p| p.bot_member_count),
+                },
+                now,
+            )?;
+            Ok(())
+        })?;
+    }
+
+    Ok(InboundV2Outcome::MembershipUpdated { space_id })
+}
+
+async fn handle_interaction_triggered(
+    ch: &Channels,
+    ws: &str,
+    conn: &str,
+    bound: &BoundDriver,
+    ev: InteractionEvent,
+    now: i64,
+) -> ChannelResult<InboundV2Outcome> {
+    let handled = ch
+        .live_turns()
+        .handle_interaction_event(bound, &ev, now)
+        .await
+        .map_err(|err| ApiError::Internal(format!("interaction handling failed: {err}")))?;
+
+    match &handled {
+        HandledInteraction::TurnStopped { turn_id, .. } => {
+            let hub_space = ch.live_turns().hub_space_id(turn_id).or_else(|| {
+                let facts = ch.facts(ws, conn).ok()?;
+                ch.store()
+                    .read(|r| {
+                        spaces::find_as(
+                            r,
+                            ws,
+                            conn,
+                            ev.space_id.as_str(),
+                            facts.platform.as_deref(),
+                        )
+                    })
+                    .ok()
+                    .flatten()
+                    .map(|s| s.id)
+            });
+            if let Some(space_id) = hub_space {
+                ch.stop_conversation_space(ws, &space_id);
+            }
+        }
+        HandledInteraction::NotLiveTurnAction => {
+            // Fail-closed: unknown card action never hangs the native IM button spinner.
+            let _ = bound
+                .driver()
+                .ack_interaction(
+                    &ev.interaction_id,
+                    InteractionAck::Toast {
+                        code: NoticeCode::ActionExpired,
+                        params: BTreeMap::new(),
+                    },
+                )
+                .await;
+        }
+        HandledInteraction::Rejected { .. }
+        | HandledInteraction::ApprovalDecided { .. }
+        | HandledInteraction::HumanInputResolved { .. } => {}
+    }
+
+    Ok(InboundV2Outcome::InteractionHandled(handled))
+}
+
+async fn handle_command_invoked(
+    bound: &BoundDriver,
+    ev: CommandEvent,
+) -> ChannelResult<InboundV2Outcome> {
+    let _ = bound
+        .driver()
+        .ack_interaction(
+            &ev.interaction_id,
+            InteractionAck::Toast {
+                code: NoticeCode::ActionAccepted,
+                params: BTreeMap::new(),
+            },
+        )
+        .await;
+    Ok(InboundV2Outcome::CommandAcked)
+}

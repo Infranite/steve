@@ -228,6 +228,10 @@ export default {
     audio: "Audio",
     video: "Video",
     file: "Attachment",
+    edited: "Edited",
+    forwarded: "Forwarded messages ({{count}})",
+    unsupported: "Unsupported message type ({{type}})",
+    stopLive: "Stop",
     placeholders: {
       image: "image",
       file: "file",

@@ -134,6 +134,7 @@ async fn actual_sse_filter_preserves_workspace_and_hub_audiences() {
         WorkLiveEvent::SteveThinking {
             on: true,
             ws: "workspace-a".into(),
+            space: None,
             phase: None,
             started_at: None,
             at: None,

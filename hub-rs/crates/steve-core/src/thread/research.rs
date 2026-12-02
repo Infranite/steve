@@ -195,6 +195,7 @@ struct Drafts<'a> {
     state: Arc<Mutex<DraftState>>,
     quiet: bool,
     task_id: Option<&'a str>,
+    space: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -214,6 +215,7 @@ impl<'a> Drafts<'a> {
         stop: &'a Stop,
         quiet: bool,
         task_id: Option<&'a str>,
+        space: Option<&'a str>,
     ) -> Self {
         Self {
             core,
@@ -222,8 +224,13 @@ impl<'a> Drafts<'a> {
             stop,
             quiet,
             task_id,
+            space,
             state: Default::default(),
         }
+    }
+
+    fn space_owned(&self) -> Option<String> {
+        self.space.map(str::to_owned)
     }
 
     fn send(&self, thought: &str, text: &str) {
@@ -263,6 +270,7 @@ impl<'a> Drafts<'a> {
                 .publish(steve_types::LiveEvent::from(
                     steve_types::WorkLiveEvent::SteveDraft {
                         ws: self.ws.to_owned().into(),
+                        space: self.space_owned(),
                         mid: self.mid.to_owned().into(),
                         thought: l.thought.clone(),
                         text: l.text.clone(),
@@ -271,9 +279,10 @@ impl<'a> Drafts<'a> {
             return;
         }
         l.pending = true;
-        let (core, ws, mid, stop, state) = (
+        let (core, ws, space, mid, stop, state) = (
             self.core.clone(),
             self.ws.to_string(),
+            self.space_owned(),
             self.mid.to_string(),
             self.stop.clone(),
             self.state.clone(),
@@ -289,6 +298,7 @@ impl<'a> Drafts<'a> {
             core.store().store().publish(steve_types::LiveEvent::from(
                 steve_types::WorkLiveEvent::SteveDraft {
                     ws: ws.into(),
+                    space,
                     mid: mid.into(),
                     thought: l.thought.clone(),
                     text: l.text.clone(),
@@ -428,6 +438,7 @@ impl ResearchSink for Sink<'_> {
         d.core.store().store().publish(steve_types::LiveEvent::from(
             steve_types::WorkLiveEvent::SteveTool {
                 ws: d.ws.to_owned().into(),
+                space: d.space_owned(),
                 mid: d.mid.to_owned().into(),
                 run: self.run.to_owned(),
                 name: t.name.clone(),
@@ -500,6 +511,7 @@ impl ResearchSink for Sink<'_> {
         d.core.store().store().publish(steve_types::LiveEvent::from(
             steve_types::WorkLiveEvent::SteveTool {
                 ws: d.ws.to_owned().into(),
+                space: d.space_owned(),
                 mid: d.mid.to_owned().into(),
                 run: self.run.to_owned(),
                 name: t.name.into(),
@@ -535,6 +547,7 @@ impl ResearchSink for Sink<'_> {
         d.core.store().store().publish(steve_types::LiveEvent::from(
             steve_types::WorkLiveEvent::SteveProgress {
                 ws: d.ws.to_owned().into(),
+                space: d.space_owned(),
                 mid: d.mid.to_owned().into(),
                 run: self.run.to_owned(),
                 started_at: Some(steve_types::Millis(self.turn_t0)),
@@ -647,6 +660,7 @@ impl ResearchSink for Sink<'_> {
         d.core.store().store().publish(steve_types::LiveEvent::from(
             steve_types::WorkLiveEvent::SteveProgress {
                 ws: d.ws.to_owned().into(),
+                space: d.space_owned(),
                 mid: d.mid.to_owned().into(),
                 run: self.run.to_owned(),
                 started_at: Some(steve_types::Millis(self.turn_t0)),
@@ -690,6 +704,7 @@ impl ResearchSink for Sink<'_> {
         d.core.store().store().publish(steve_types::LiveEvent::from(
             steve_types::WorkLiveEvent::SteveProgress {
                 ws: d.ws.to_owned().into(),
+                space: d.space_owned(),
                 mid: d.mid.to_owned().into(),
                 run: self.run.to_owned(),
                 started_at: Some(steve_types::Millis(self.turn_t0)),
@@ -763,6 +778,7 @@ impl ResearchSink for Sink<'_> {
         d.core.store().store().publish(steve_types::LiveEvent::from(
             steve_types::WorkLiveEvent::SteveProgress {
                 ws: d.ws.to_owned().into(),
+                space: d.space_owned(),
                 mid: d.mid.to_owned().into(),
                 run: self.run.to_owned(),
                 started_at: Some(steve_types::Millis(self.turn_t0)),
@@ -1026,7 +1042,7 @@ impl Core {
         let history = self.history_before(ws, mid)?;
         let earlier = self.earlier_files(ws, space, mid, files, None)?;
         let cf = self.chat_files(files, &earlier);
-        self.phase(ws, "answer");
+        self.phase_in(ws, (space != super::MAIN).then_some(space), "answer");
         let a0 = now();
         let cx = self.chat_context(ws, task.user_id.as_deref(), text);
         let extra = cx.as_ref().map(|(_, c)| c.text.as_str()).unwrap_or("");
@@ -1037,6 +1053,7 @@ impl Core {
             stop,
             false,
             (space == super::MAIN).then_some(task.id.as_str()),
+            (space != super::MAIN).then_some(space),
         );
         let on_draft = |thought: &str, t: &str| drafts.send(thought, t);
         let a = tokio::select! {
@@ -1352,9 +1369,7 @@ impl Core {
             return Ok(());
         }
         lock(&self.0.thread.running_phase).insert((ws.clone(), space.clone()), "research");
-        if space == super::MAIN {
-            self.phase(ws, "research");
-        }
+        self.phase_in(ws, (space != super::MAIN).then_some(space), "research");
 
         let own = own_reader(db, space, mid)?;
         let projects: Vec<Project> = if own {
@@ -1452,8 +1467,9 @@ impl Core {
                 ws,
                 mid,
                 stop,
-                space != super::MAIN,
+                false,
                 (space == super::MAIN).then_some(task.id.as_str()),
+                (space != super::MAIN).then_some(space),
             ),
             run: &run,
             steps: &steps,
@@ -1825,7 +1841,7 @@ mod draft_tests {
     async fn draft_bursts_publish_the_complete_tail_during_a_pause() {
         let k = Kit::new();
         let stop = super::super::Stop::default();
-        let drafts = Drafts::new(&k.core, WS, "question", &stop, false, None);
+        let drafts = Drafts::new(&k.core, WS, "question", &stop, false, None, None);
         for (head, tail) in [
             ("再交给", " Steve 开发排查。\n"),
             ("中文", "标点。！"),
@@ -1842,6 +1858,7 @@ mod draft_tests {
                 Some(&steve_types::BusEvent::Live(steve_types::LiveEvent::Work(
                     steve_types::WorkLiveEvent::SteveDraft {
                         ws: WS.to_owned().into(),
+                        space: None,
                         mid: "question".to_owned().into(),
                         thought: String::new(),
                         text: format!("{head}{tail}")
@@ -1863,7 +1880,7 @@ mod draft_tests {
         for stopped in [true, false] {
             let k = Kit::new();
             let stop = super::super::Stop::default();
-            let drafts = Drafts::new(&k.core, WS, "question", &stop, false, None);
+            let drafts = Drafts::new(&k.core, WS, "question", &stop, false, None, None);
             lock(&drafts.state).sent = now() + 100;
             drafts.send("", "尾字。");
             let state = drafts.state.clone();
@@ -1883,7 +1900,7 @@ mod draft_tests {
         }
         let k = Kit::new();
         let stop = super::super::Stop::default();
-        let drafts = Drafts::new(&k.core, WS, "im", &stop, true, None);
+        let drafts = Drafts::new(&k.core, WS, "im", &stop, true, None, Some("chan:spc_quiet"));
         drafts.send("", "private reply");
         assert!(!lock(&drafts.state).pending);
         assert!(!k.events.lock().unwrap().iter().any(|e| matches!(
@@ -1908,7 +1925,7 @@ mod draft_tests {
         let turn_t0 = 1_000_000i64;
         k.core.begin_live_main(WS, "run-1", Some("m-1"), turn_t0);
         let sink = Sink {
-            drafts: Drafts::new(&k.core, WS, "m-1", &stop, false, Some("run-1")),
+            drafts: Drafts::new(&k.core, WS, "m-1", &stop, false, Some("run-1"), None),
             run: "run-1",
             steps: &steps,
             turn_t0,
@@ -2044,13 +2061,21 @@ mod draft_tests {
             })) if *t == turn_t0 && text.contains("url_tok_123") && text.contains("TOKEN_LIMIT=4000")
         )));
 
-        // Guest space (`quiet = true`) must publish zero live events and touch no main snapshot,
-        // while still persisting verbatim bounded thoughts, plan, tools and subtasks into `steps`.
+        // Guest channel space (`space = Some("chan:spc_1")`, `task_id = None`) publishes
+        // space-scoped live events without touching the main live snapshot.
         let k_guest = Kit::new();
         k_guest.events.lock().unwrap().clear();
         let guest_steps = Mutex::new(Steps::default());
         let guest_sink = Sink {
-            drafts: Drafts::new(&k_guest.core, WS, "im-1", &stop, true, None),
+            drafts: Drafts::new(
+                &k_guest.core,
+                WS,
+                "im-1",
+                &stop,
+                false,
+                None,
+                Some("chan:spc_1"),
+            ),
             run: "run-guest",
             steps: &guest_steps,
             turn_t0,
@@ -2098,7 +2123,12 @@ mod draft_tests {
             started_at: None,
             duration_ms: Some(5),
         });
-        assert!(k_guest.events.lock().unwrap().is_empty());
+        let guest_events = k_guest.events.lock().unwrap();
+        assert!(!guest_events.is_empty());
+        assert!(guest_events.iter().all(|e| match e {
+            BusEvent::Live(LiveEvent::Work(w)) => w.space() == Some("chan:spc_1"),
+            _ => true,
+        }));
         assert!(k_guest.core.thread_live(WS).is_none());
         let guest_persisted = lock(&guest_steps).json(500);
         assert_eq!(

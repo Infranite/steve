@@ -3,3 +3,4 @@
 pub mod channel;
 pub mod ext_ws;
 pub mod feishu;
+pub mod v2;

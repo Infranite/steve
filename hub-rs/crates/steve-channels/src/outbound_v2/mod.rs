@@ -1,0 +1,24 @@
+//! `channel.v2` platform-agnostic outbound pipeline:
+//! - Deterministic Markdown → Layer 1 [`steve_channel_api::ContentBlock`] parser ([`markdown`]);
+//! - Capability-driven degradation chain (`Card → RichText → Plain`), orthogonal target planning
+//!   (`ThreadTarget × reply_to`), `@requester` placement (for both `Bot` and `DelegatedUser` /
+//!   `Mode::Own`), and structured `Footer` attribution ([`degrade`]);
+//! - Deterministic long-message chunking governed by [`steve_channel_api::ChannelLimits`] ([`chunk`]);
+//! - Unified `ChannelDriver` execution & `chan_messages` v2 persistence ([`sender`]).
+
+pub mod chunk;
+pub mod degrade;
+pub mod markdown;
+pub mod sender;
+
+pub use chunk::{ChunkInput, chunk_content, split_text_deterministic};
+pub use degrade::{
+    DEFAULT_AI_SIGNATURE, MentionPlacement, OutboundAttribution, OutboundBody, OutboundIntent,
+    OutboundPlan, RenderTier, card_to_blocks, plan_outbound, plan_target,
+    resolve_mention_placement,
+};
+pub use markdown::{parse_inlines, parse_markdown_blocks};
+pub use sender::{
+    EditDelivery, OutboundDelivery, PersistOutboundCx, SentChunk, edit_intent, react_semantic,
+    send_intent,
+};

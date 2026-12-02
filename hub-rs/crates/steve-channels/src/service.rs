@@ -133,6 +133,14 @@ struct Inner {
     intent_cache: crate::rules::IntentCache,
     /// Burst coalescing gate for rapid multi-message turns (#268).
     burst_gate: crate::burst::BurstGate,
+    /// Unified `channel.v2` connection-scoped driver registry.
+    drivers: crate::drivers::DriverRegistry,
+    /// Hub-side coordinator for active Bot live turns and fail-closed interactive prompts.
+    live_turns: Arc<crate::live_turn::LiveTurnBridge>,
+    /// Hub-side coordinator for DelegatedUser (`Mode::Own`) same-thread key-node appends.
+    thread_appends: Arc<crate::thread_append::ThreadAppendCoordinator>,
+    /// Wake handle for the durable proactive notification outbox worker.
+    proactive_wake: Arc<tokio::sync::Notify>,
     /// Where replies' knowledge is searched (the Hub sets the workspace's store; SQLite until then).
     knowledge: std::sync::OnceLock<Arc<dyn steve_knowledge::port::KnowledgeStore>>,
 }
@@ -312,6 +320,10 @@ impl ChannelsBuilder {
             names,
             intent_cache: crate::rules::IntentCache::new(),
             burst_gate: crate::burst::BurstGate::new(self.burst_settle),
+            drivers: crate::drivers::DriverRegistry::new(),
+            live_turns: Arc::new(crate::live_turn::LiveTurnBridge::new()),
+            thread_appends: Arc::new(crate::thread_append::ThreadAppendCoordinator::new()),
+            proactive_wake: Arc::new(tokio::sync::Notify::new()),
             knowledge: std::sync::OnceLock::new(),
         }))
     }
@@ -348,6 +360,26 @@ impl Channels {
 
     pub fn burst_gate(&self) -> &crate::burst::BurstGate {
         &self.0.burst_gate
+    }
+
+    /// Unified `channel.v2` driver registry keyed by `connection_id`.
+    pub fn drivers(&self) -> &crate::drivers::DriverRegistry {
+        &self.0.drivers
+    }
+
+    /// Hub-side coordinator for active Bot live turns and fail-closed interactive prompts.
+    pub fn live_turns(&self) -> &Arc<crate::live_turn::LiveTurnBridge> {
+        &self.0.live_turns
+    }
+
+    /// Hub-side coordinator for DelegatedUser (`Mode::Own`) same-thread key-node appends.
+    pub fn thread_appends(&self) -> &Arc<crate::thread_append::ThreadAppendCoordinator> {
+        &self.0.thread_appends
+    }
+
+    /// Wakes the durable proactive notification outbox worker immediately after admission.
+    pub fn proactive_wake(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.0.proactive_wake)
     }
 
     pub fn downgrade(&self) -> WeakChannels {

@@ -253,6 +253,17 @@ pub(super) const METRICS: &[MetricSpec] = &[
         Count,
         "Deterministic channel space audience evaluations. Labels: scope (private, workspace, space_only), reason (owner_only, workspace_complete, has_external, foreign_bot_present, bot_count_unknown, membership_unverified, member_count_unknown, members_incomplete, no_recorded_members, non_workspace_member).",
     ),
+    MetricSpec::histogram(
+        "steve_channel_avatar_fetch_seconds",
+        Seconds,
+        Buckets::Default,
+        "Duration of proxied channel space avatar downloads. Labels: outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_avatar_fetch_total",
+        Count,
+        "Proxied channel space avatar downloads at the Hub HTTP boundary. Labels: outcome (ok, not_found, disconnected, unsupported, too_large, timeout, busy, invalid_image, no_permission, rate_limited, provider).",
+    ),
     MetricSpec::counter(
         "steve_channel_burst_coalesced_total",
         Count,
@@ -312,6 +323,43 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Incoming channel reaction events processed. Labels: change (created, removed), origin (manual, automated, unknown), matched (yes, pending), superseded (yes, no).",
     ),
     MetricSpec::histogram(
+        "steve_channel_interaction_ack_seconds",
+        Seconds,
+        Buckets::Default,
+        "Latency from receiving a channel.v2 InteractionTriggered callback to sending InteractionAck.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_interaction_total",
+        Count,
+        "Inbound channel.v2 live-turn interactive callbacks processed fail-closed. Labels: action, result.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_live_turn_closed_total",
+        Count,
+        "Bot live turns closed over channel.v2. Labels: status, degraded.",
+    ),
+    MetricSpec::histogram(
+        "steve_channel_live_turn_duration_seconds",
+        Seconds,
+        Buckets::Default,
+        "Wall-clock lifetime of a Bot live turn from turns.open to turns.close.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_live_turn_events_coalesced_total",
+        Count,
+        "No-op or empty live turn runtime updates coalesced at the Hub boundary.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_live_turn_events_total",
+        Count,
+        "Incremental channel.v2 live turn events pushed to plugins. Labels: kind, result.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_live_turn_opened_total",
+        Count,
+        "Bot live turns opened over channel.v2. Labels: degraded (true, false).",
+    ),
+    MetricSpec::histogram(
         "steve_channel_media_prepare_seconds",
         Seconds,
         Buckets::Default,
@@ -328,6 +376,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "Newly discovered bot groups initialized in default silent-record mode instead of opening an inbox ask card.",
     ),
     MetricSpec::counter(
+        "steve_channel_proactive_notify_total",
+        Count,
+        "Durable proactive completion/attention outbox admissions, recoveries, and deliveries. Labels: stage, outcome.",
+    ),
+    MetricSpec::counter(
         "steve_channel_reply_splits_total",
         Count,
         "Burst reply deliveries split vs single. Labels: split (single, multi).",
@@ -336,6 +389,46 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "steve_channel_skip_recovery_total",
         Count,
         "Deterministic owner recovery actions invoked on skipped channel replies. Labels: action (draft_for_approval), result (ok, reused, forbidden, error).",
+    ),
+    MetricSpec::counter(
+        "steve_channel_thread_append_chunks_total",
+        Count,
+        "Total deterministic plain/code-fence chunks sent by delegated-user thread appends.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_thread_append_total",
+        Count,
+        "Delegated-user same-thread key-node appends (started/milestone/blocked/terminal). Labels: stage, outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_v2_gap_backfill_messages_total",
+        Count,
+        "Historical messages recovered during bounded channel.v2 StreamGap backfills.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_v2_inbound_events_total",
+        Count,
+        "channel.v2 inbound envelopes dispatched by the Hub runtime. Labels: kind, outcome.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_v2_outbound_chunks_total",
+        Count,
+        "Total deterministic chunks sent by the channel v2 outbound pipeline. Labels: mode.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_v2_outbound_total",
+        Count,
+        "Channel v2 outbound message and edit operations. Labels: mode, tier, result.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_v2_session_reconnects_total",
+        Count,
+        "channel.v2 driver session reconnects and cursor resets. Labels: reason.",
+    ),
+    MetricSpec::counter(
+        "steve_channel_v2_turn_router_events_total",
+        Count,
+        "Space-scoped WorkLiveEvents routed to active channel.v2 Bot live turns. Labels: kind, outcome.",
     ),
     MetricSpec::counter(
         "steve_connection_upstream_revoke_total",

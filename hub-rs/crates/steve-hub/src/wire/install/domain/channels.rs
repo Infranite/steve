@@ -93,15 +93,64 @@ install! { routes(reg, cx) [channels, mut module_routes, outbox] => [channels, m
     ));
 }}
 
-install! { notifications(reg, _cx) [channels, mut jobs, outbox] => [channels, jobs, outbox] {
+install! { notifications(reg, cx) [channels, mut jobs, outbox] => [channels, jobs, outbox] {
     {
         let (ch, out) = (channels.clone(), outbox.clone());
         jobs.push(Job::supervised("channels.notifications", move || {
             steve_channels::notifications::run(ch.clone(), out.clone())
         }));
     }
+    let Env { bus, .. } = cx.clone();
+    let initial = std::sync::Arc::new(std::sync::Mutex::new(Some(bus.tap(|event| {
+        matches!(
+            event.as_domain(),
+            Some(steve_types::DomainEvent::Work(steve_types::WorkEvent::Item { .. }))
+        )
+    }))));
+    let bus = bus.clone();
     let (ch, out) = (channels.clone(), outbox.clone());
-    jobs.push(Job::task("channels.trigger_report", move || steve_channels::trigger_report::run(ch, out)));
+    jobs.push(Job::task("channels.trigger_report", move || {
+        let events = initial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| {
+                bus.tap(|event| {
+                    matches!(
+                        event.as_domain(),
+                        Some(steve_types::DomainEvent::Work(steve_types::WorkEvent::Item { .. }))
+                    )
+                })
+            });
+        steve_channels::trigger_report::run_with_events(ch, out, events)
+    }));
+    {
+        let Env { bus, .. } = cx.clone();
+        let live_events = bus.tap(|event| {
+            matches!(
+                event.as_live(),
+                Some(steve_types::LiveEvent::Work(live)) if live.space().is_some()
+            )
+        });
+        let ch = channels.clone();
+        jobs.push(Job::task("channels.v2_turn_router", move || {
+            steve_channels::turn_router_v2::spawn_v2_turn_router(ch, live_events)
+        }));
+    }
+    {
+        let Env { bus, .. } = cx.clone();
+        let item_events = bus.tap(|event| {
+            matches!(
+                event.as_domain(),
+                Some(steve_types::DomainEvent::Work(steve_types::WorkEvent::Item { .. }))
+            )
+        });
+        let ch = channels.clone();
+        let wake = ch.proactive_wake();
+        jobs.push(Job::task("channels.proactive_outbox", move || {
+            steve_channels::proactive_outbox::spawn_proactive_outbox_worker(ch, item_events, wake)
+        }));
+    }
 }}
 
 install! { retention(reg, _cx) [mut jobs, modules] => [jobs, modules] {

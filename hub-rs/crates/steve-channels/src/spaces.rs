@@ -858,6 +858,8 @@ pub struct SpaceOut {
     pub open_url: Option<String>,
     /// Platform id owning [`Self::open_url`] (e.g. `feishu`).
     pub open_provider: Option<String>,
+    /// Same-origin Hub-proxied space avatar URL (`/api/spaces/{id}/avatar`), when available.
+    pub avatar_url: Option<String>,
 }
 
 /// [`SpaceOut::voice`].
@@ -1157,7 +1159,7 @@ pub(crate) fn display_title(r: &mut impl steve_store::Read, s: &SpaceRow) -> Cha
     Ok(title_of(s, counterpart.as_ref(), self_chat))
 }
 
-fn title_of(s: &SpaceRow, counterpart: Option<&Counterpart>, self_chat: bool) -> String {
+pub(crate) fn title_of(s: &SpaceRow, counterpart: Option<&Counterpart>, self_chat: bool) -> String {
     if self_chat {
         SELF_CHAT_TITLE.to_string()
     } else if let Some(p) = counterpart {
@@ -1253,6 +1255,8 @@ pub fn out(r: &mut impl steve_store::Read, s: &SpaceRow) -> ChannelResult<SpaceO
     let effective_ai_mark = voice.as_ref().is_some_and(|v| v.mode == Mode::Own)
         && set.ai_mark.unwrap_or(account_ai_mark);
     let open = crate::open_link::space_link(r, s)?;
+    let v2_meta = steve_store::channel_spaces::v2::get_meta(r, &s.id)?;
+    let avatar_url = crate::avatars::resolve_space_avatar_url(&s.id, v2_meta.as_ref());
     Ok(SpaceOut {
         id: s.id.clone(),
         connection_id: s.connection_id.clone(),
@@ -1290,6 +1294,7 @@ pub fn out(r: &mut impl steve_store::Read, s: &SpaceRow) -> ChannelResult<SpaceO
         conflicts,
         open_url: open.as_ref().map(|l| l.url.clone()),
         open_provider: open.map(|l| l.provider),
+        avatar_url,
     })
 }
 

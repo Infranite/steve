@@ -6,12 +6,14 @@
  * and what Steve did with a message only when it changes something for you. Read here; said there. */
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { cn } from "cn"
-import { ArrowLeftIcon, ChevronDownIcon, ExternalLinkIcon, MessagesSquareIcon, MoreHorizontalIcon, UserIcon, UsersIcon } from "lucide-react"
+import { ArrowLeftIcon, ChevronDownIcon, ExternalLinkIcon, MessagesSquareIcon, MoreHorizontalIcon, UserIcon } from "lucide-react"
+import { ConversationAvatar } from "@/channels/space-bits"
 import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvRecord, type ConvRow, type ConvState } from "@/api/conversations"
 import { partyActor } from "@/actor"
 import { ChannelMessageBody } from "@/channels/message-body"
 import { OpenInSourceApp, openable, openInApp, openInSourceAppLabel } from "@/channels/open-in-app"
-import { ChatRail, RailToggle, StepsBlock, type ProcessMemory } from "@/chat2"
+import { ChatRail, RailToggle, SpaceLiveSteps, StepsBlock, type ProcessMemory } from "@/chat2"
+import { useSpaceLive } from "@/data/live"
 import { Hero } from "@/chat-view"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { Badge } from "@/components/ui/badge"
@@ -316,12 +318,11 @@ function ConversationList({ connection, current, backHref, hidden, externalChang
 
 const ConversationRow = memo(function ConversationRow({ r, on, busy, onOpen, onClosed }: { r: ConvRow; on: boolean; busy: boolean; onOpen: () => void; onClosed: (closed: boolean) => void }) {
   const t = useT()
-  const I = r.dm ? UserIcon : UsersIcon
   return (
     <div className={cn("group/row flex min-w-0 items-center rounded-lg pr-1.5 transition-colors", on ? "bg-accent" : "hover:bg-accent/60")} data-conversation-row={r.space} aria-current={on ? "true" : undefined}>
       <button type="button" disabled={busy} onClick={onOpen} className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 py-2.5 pl-2.5 pr-1 text-left disabled:opacity-60"
         aria-label={r.closed ? t("thread:conv.restoreOpen", { name: r.name }) : t("thread:conv.openNamed", { name: r.name })}>
-        <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-muted text-tertiary" aria-hidden><I className="size-4" strokeWidth={1.75} /></span>
+        <ConversationAvatar b={r} size={36} />
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="flex min-w-0 items-baseline gap-2">
             <span className={cn("min-w-0 flex-1 truncate type-callout", r.unread ? "font-semibold text-foreground" : "font-medium text-foreground/90")}>{r.name}</span>
@@ -394,6 +395,12 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
     return { ids, decisions }
   }, [visibleRecords])
   const memory = useMemo<ProcessMemory>(() => new Map(), [space])
+  const hasSpaceLive = useSpaceLive(space, (s) => s.thinking || !!s.live || !!s.draft)
+  const [stoppingTurn, setStoppingTurn] = useState(false)
+  const stopTurn = useCallback(() => {
+    setStoppingTurn(true)
+    void conversationsApi.stop(space).catch(() => {}).finally(() => setStoppingTurn(false))
+  }, [space])
   const badge = data?.badge, provider = badge?.open_provider ?? badge?.provider
   const scroller = useRef<HTMLDivElement>(null), stuck = useRef(true), fromEnd = useRef(0), prepending = useRef(false)
   const lastTop = useRef(0), lastHeight = useRef(0)
@@ -422,7 +429,7 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
       lastHeight.current = el.scrollHeight
       prepending.current = false
     } else if (stuck.current) pinBottom(el)
-  }, [items, ownedDrafts, pinBottom])
+  }, [items, ownedDrafts, hasSpaceLive, pinBottom])
   useEffect(() => {
     stuck.current = true; prepending.current = false; lastTop.current = 0; lastHeight.current = 0
     const el = scroller.current, inner = el?.firstElementChild
@@ -517,6 +524,7 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
     <section className="flex min-w-0 flex-1 flex-col" aria-label={badge?.name} data-im-conversation={space}>
       <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border/60 px-3 sm:px-5" data-im-head>
         {back && <Button variant="ghost" size="icon-sm" className="-ml-1 text-muted-foreground" aria-label={t("thread:conv.backToList")} onClick={() => (cameFromList ? history.back() : go(back))} data-im-back><ArrowLeftIcon /></Button>}
+        {badge && <ConversationAvatar b={badge} size={28} head />}
         <div className="flex min-w-0 flex-1 items-baseline gap-2">
           <span className="min-w-0 truncate type-headline" title={badge?.name}>{badge?.name}</span>
           {badge && <span className="shrink-0 type-footnote text-tertiary">{kindLabel(badge)}</span>}
@@ -552,6 +560,7 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
             const stopping = x.k === "msg" && (stoppingIds.has(x.r.id) || cancellingIds.has(x.r.id))
             return <ImRow key={x.k === "msg" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} connectionId={badge?.connection ?? null} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} hideHandling={hideHandling} onExpand={hold} onReload={reload} onStop={stoppable ? stopTurn : undefined} stopping={stopping} />
           })}
+          {data && <SpaceLiveSteps space={space} memory={memory} onStop={stopTurn} stopping={stoppingTurn} />}
           {data && <div className="mt-6 empty:hidden"><ConversationDraft conv={space} decisionIds={decisionIds} provider={provider} /></div>}
         </div>
       </div>
