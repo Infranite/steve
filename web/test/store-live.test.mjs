@@ -89,6 +89,7 @@ function fakeSync(snapshot) {
 const compile = (file) => ts.transpileModule(readFileSync(new URL("../src/" + file, import.meta.url), "utf8"),
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2023 } }).outputText
 const code = compile("store.ts")
+const channelLiveCode = compile("channels/live-state.ts")
 const liveCode = compile("data/live.ts")
 const transcriptCode = compile("data/transcript.ts")
 const transcriptModelCode = compile("data/transcript-model.ts")
@@ -106,6 +107,7 @@ function harness(local = { getItem: () => "1" }) {
   const env = {
     require: (id) => {
       if (id === "@/thread/chat-progress") return chatProgress
+      if (id === "@/channels/live-state" || id === "./channels/live-state") return channelLive
       if (id === "./api" || id === "../api") return { api, setPageWorkspace: (ws) => { pageWs.push(ws) }, stream: (event, open, cursor) => { onEvent = event; onOpen = open; cursorFn = cursor; opens++; return () => { closes++ } }, Unauthenticated: class extends Error {} }
       if (id === "./data/live") return chat
       if (id === "./data/transcript") return transcript
@@ -134,7 +136,7 @@ function harness(local = { getItem: () => "1" }) {
     AbortController, AbortSignal,
   }
   const load = (code) => { const exports = {}; runInNewContext(code, { ...env, exports }); return exports }
-  const model = load(transcriptModelCode), transcript = load(transcriptCode), chat = load(liveCode), exports = load(code)
+  const model = load(transcriptModelCode), transcript = load(transcriptCode), channelLive = load(channelLiveCode), chat = load(liveCode), exports = load(code)
   const open = async (id) => { const release = transcript.observeTranscript(id); await flush(); return release }
   const tuples = (id) => transcript.getTranscript(id)?.turns.flatMap((turn) => turn.ev) ?? []
   return { patch: (kind, view) => views.applyPatch({ rev: ++snapshot.rev, ops: [{ type: kind, op: "upsert", id: view.id, view }] }), store: exports, chat, transcript, open, tuples, api, state, snapshot, cues, notices, pageWs, looks, event: (e) => onEvent(e), reconnect: (resumed) => onOpen(resumed), streamCursor: () => cursorFn?.(), opens: () => opens, closes: () => closes, cursorFn: () => cursorFn, tick: async (ms) => {

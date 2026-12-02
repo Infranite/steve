@@ -74,6 +74,8 @@ fn seed_store_with_space(
                     external: DEFAULT_GROUP_SPACE,
                     name: "Engineering",
                     member_count: 2,
+                    bot_count: Some(1),
+                    membership_verified_conn: None,
                     has_external: false,
                     disclosure: "internal",
                     muted: false,

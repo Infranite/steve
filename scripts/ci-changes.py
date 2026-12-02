@@ -68,6 +68,7 @@ POSTGRES_PREFIXES: tuple[str, ...] = (
     "hub-rs/crates/steve-store-sqlite/",
     "hub-rs/crates/steve-types/",
     "hub-rs/crates/steve-node-api/",
+    "hub-rs/crates/steve-channel-api/",
 )
 POSTGRES_EXACT: tuple[str, ...] = (
     "hub-rs/Cargo.toml",

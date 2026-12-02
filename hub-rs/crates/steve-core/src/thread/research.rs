@@ -2182,6 +2182,7 @@ mod draft_tests {
                 &stop,
                 false,
                 Some("t-empty-done"),
+                None,
             ),
             run: "t-empty-done",
             steps: &steps,

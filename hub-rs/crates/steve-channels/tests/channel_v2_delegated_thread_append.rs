@@ -63,6 +63,8 @@ fn seed_delegated_space(
                     external: DEFAULT_GROUP_SPACE,
                     name: "Release Ops",
                     member_count: 5,
+                    bot_count: Some(0),
+                    membership_verified_conn: None,
                     has_external: false,
                     disclosure: "internal",
                     muted: false,
