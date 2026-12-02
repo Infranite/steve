@@ -69,8 +69,12 @@ jobs:
         run: sh scripts/ci-script-checks.sh
   # Lightweight Linux web asset build: produces `ci-web-dist` in ~25s so `release-check` and `apple`
   # start immediately instead of waiting for Playwright Chromium and browser smoke tests in `web`.
-  # Full TypeScript checking (`tsc -b --noEmit`) runs in parallel in `web` and is required by `CI gate`.
+  # Skipped on release-notes-only changes (`skip=true`) and PRs that need neither web checks nor
+  # `ci-web-dist` (`web_dist=false`). Full TypeScript checking (`tsc -b --noEmit`) runs in parallel
+  # in `web` and is required by `CI gate`.
   web-build:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.web_dist != 'false') }}
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
@@ -81,6 +85,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build:web:vite
+      - name: Verify built web entrypoint exists
+        run: test -f web/dist/index.html
       - name: Upload built web assets for release-check and apple
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -90,7 +96,10 @@ jobs:
           retention-days: 1
   # Linux only: type checks (`tsc -b --noEmit`), Node unit tests, and fast browser smoke tests.
   # Production bundling runs in parallel in `web-build` without repeating `tsc`.
+  # Skipped on release-notes-only changes (`skip=true`) and PRs that touch no web-affecting paths (`web=false`).
   web:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.web != 'false') }}
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
@@ -173,34 +182,20 @@ jobs:
       pull-requests: read
     outputs:
       skip: ${{ steps.decide.outputs.skip }}
-      apple: ${{ steps.paths.outputs.apple }}
+      rust: ${{ steps.paths.outputs.rust }}
       web: ${{ steps.paths.outputs.web }}
+      web_dist: ${{ steps.paths.outputs.web_dist }}
+      postgres: ${{ steps.paths.outputs.postgres }}
+      release_check: ${{ steps.paths.outputs.release_check }}
+      apple: ${{ steps.paths.outputs.apple }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Whether the Apple apps or extended browser tests need running
+      - name: Classify changed paths for CI job gating
         id: paths
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          BEFORE: ${{ github.event.before }}
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if gh api "repos/${{ github.repository }}/pulls/$PR/files" --paginate --jq '.[].filename' > files.txt; then
-              if grep -qE '^(apple/|scripts/build-apple-client\.sh$|\.github/workflows/ci\.yml$)' files.txt; then echo "apple=true"; else echo "apple=false"; fi >> "$GITHUB_OUTPUT"
-              if grep -qE '^(web/|package(-lock)?\.json$|\.github/workflows/ci\.yml$)' files.txt; then echo "web=true"; else echo "web=false"; fi >> "$GITHUB_OUTPUT"
-            else
-              echo "apple=true" >> "$GITHUB_OUTPUT"
-              echo "web=true" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "apple=true" >> "$GITHUB_OUTPUT"
-            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && gh api "repos/${{ github.repository }}/compare/$BEFORE...${{ github.sha }}" --jq '.files[].filename' > files.txt; then
-              if grep -qE '^(web/|package(-lock)?\.json$|\.github/workflows/ci\.yml$)' files.txt; then echo "web=true"; else echo "web=false"; fi >> "$GITHUB_OUTPUT"
-            else
-              echo "web=true" >> "$GITHUB_OUTPUT"
-            fi
-          fi
-      - name: Skip the Rust jobs when only release notes changed and CI passed on the commit it stands on
+        run: python3 scripts/ci-changes.py
+      - name: Skip heavy jobs when only release notes changed and CI passed on the commit it stands on
         id: decide
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -255,8 +250,9 @@ jobs:
   rust-build-linux:
     name: rust-build (ubuntu-22.04)
     needs: changes
-    # Only `skip=true` from `changes` skips the Rust jobs: they run when `changes` was skipped (`merge_group`).
-    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
+    # Skip on release-notes-only changes (`skip=true`) or PRs that touch no Rust-affecting paths (`rust=false`).
+    # `main` pushes and `merge_group` always run it unless `skip=true`.
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false') }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     # Linux builds without debug info: that halved compiling the workspace's tests (464 s with line
@@ -744,7 +740,7 @@ jobs:
   # always run it unless skipped with Rust for release-notes-only changes.
   apple:
     needs: [changes, web-build]
-    if: ${{ !cancelled() && needs.web-build.result == 'success' && (needs.changes.result == 'skipped' || (needs.changes.result == 'success' && needs.changes.outputs.skip != 'true' && needs.changes.outputs.apple != 'false')) }}
+    if: ${{ !cancelled() && needs.web-build.result == 'success' && (needs.changes.result == 'skipped' || (needs.changes.result == 'success' && needs.changes.outputs.skip != 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.apple != 'false'))) }}
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -765,7 +761,7 @@ jobs:
   postgres-contract:
     name: PostgreSQL storage contract
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.postgres != 'false') }}
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     services:
@@ -813,7 +809,7 @@ jobs:
   release-check:
     name: release-check
     needs: [changes, web-build]
-    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && needs.web-build.result == 'success' }}
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' && needs.web-build.result == 'success' && (github.event_name != 'pull_request' || needs.changes.outputs.release_check != 'false') }}
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     env:
@@ -908,22 +904,38 @@ jobs:
           assert set(results) == expected, results
           changes = results.pop('changes')
           assert changes['result'] in ('success', 'skipped'), changes
+          if event_name in ('push', 'pull_request'):
+              assert changes['result'] == 'success', changes
           outputs = changes.get('outputs') or {}
           # Pull requests run Linux Rust jobs only; macOS Rust runs on main pushes and merge_group.
           if event_name == 'pull_request':
               for job in ('rust-build-macos', 'rust-test-macos', 'rust-macos'):
                   assert results.pop(job)['result'] in ('success', 'skipped'), results
-          # Rust, PostgreSQL, Apple, release-check and extended browser tests may skip release-notes-only changes after a successful base run.
+          # Release-notes-only changes after a passed base push run may skip all heavy jobs (including `web-build` and `web`).
           if changes['result'] == 'success' and outputs.get('skip') == 'true':
-              for job in ('rust-build-linux', 'rust-build-macos', 'rust-test-linux', 'rust-test-macos',
-                          'rust-linux', 'rust-macos', 'apple', 'postgres-contract', 'browser-extended', 'release-check'):
+              for job in ('web-build', 'web', 'browser-extended', 'rust-build-linux', 'rust-build-macos',
+                          'rust-test-linux', 'rust-test-macos', 'rust-linux', 'rust-macos',
+                          'apple', 'postgres-contract', 'release-check'):
                   if job in results:
                       assert results.pop(job)['result'] in ('success', 'skipped'), results
           else:
-              # Only pull requests that do not touch apple/, build-apple-client.sh, or ci.yml may skip `apple`, on the word of `changes`.
-              if event_name == 'pull_request' and changes['result'] == 'success' and outputs.get('apple') == 'false':
-                  assert results.pop('apple')['result'] in ('success', 'skipped'), results
-              # Extended browser tests (> 30 s) run only when web files change, on the word of `changes` only.
+              # On pull requests only, unaffected job groups may skip on the explicit word of `changes`.
+              # `main` pushes and `merge_group` always require full Rust, PostgreSQL, Apple, release-check, `web-build`, and `web`.
+              if event_name == 'pull_request' and changes['result'] == 'success':
+                  if outputs.get('rust') == 'false':
+                      for job in ('rust-build-linux', 'rust-test-linux', 'rust-linux'):
+                          assert results.pop(job)['result'] in ('success', 'skipped'), results
+                  if outputs.get('postgres') == 'false':
+                      assert results.pop('postgres-contract')['result'] in ('success', 'skipped'), results
+                  if outputs.get('release_check') == 'false':
+                      assert results.pop('release-check')['result'] in ('success', 'skipped'), results
+                  if outputs.get('apple') == 'false':
+                      assert results.pop('apple')['result'] in ('success', 'skipped'), results
+                  if outputs.get('web_dist') == 'false':
+                      assert results.pop('web-build')['result'] in ('success', 'skipped'), results
+                  if outputs.get('web') == 'false':
+                      assert results.pop('web')['result'] in ('success', 'skipped'), results
+              # Extended browser tests (> 30 s) run only when web-affecting files change, on the word of `changes` only.
               if changes['result'] == 'success' and outputs.get('web') == 'false':
                   assert results.pop('browser-extended')['result'] in ('success', 'skipped'), results
           assert all(job['result'] == 'success' for job in results.values()), results

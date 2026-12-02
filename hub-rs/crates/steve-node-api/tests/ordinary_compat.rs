@@ -194,7 +194,7 @@ fn every_baseline_fixture_deserializes_and_ignores_unknown_fields() {
     );
     assert_compat::<Error>("error.json", &["", "/retry"], &mut covered);
     // Build these JSON pointers from field segments so this test never embeds
-    // the retired HTTP aggregate route literal guarded by `web/test/guard-read-side.test.mjs`.
+    // the retired HTTP aggregate route literal guarded by `scripts/check-read-side-guard.py`.
     let receipt_state = json_pointer(&["state"]);
     let receipt_error = json_pointer(&["state", "error"]);
     let receipt_retry = json_pointer(&["state", "error", "retry"]);
