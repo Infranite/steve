@@ -59,7 +59,7 @@ import { homeTilde } from "@/lib/path"
 import { NativeIdLine } from "@/resume"
 import { ItemStatsRows } from "@/stats/drill"
 import { ACC, accKey, botName, closedSt, setDesignGate, accOf, active, addDep, archive, defaultHarness, deleteItem, depsOpen, doFork, handoff, hm, importSessions, it, itemThread, link, loadLocalSessions, markDone, newItem, patchItem, reassign, rmDep, runtimeName, saveGoal, setAcc, actOnItem, setTags, setKind, kindOf, kindTags, isKind, DOMAIN_CATS, st, star, startItemCycle, supp, tag, tagCatLabel, tagDesc, tagLabel, threadFollow, tm, toast, type Item, type Out, type Reply } from "@/store"
-import { BotName, closeSheet, Empty, go, Group, ItemNo, KindTag, Meta, openSheet, Page, Row, SectionLabel, Status, StatusDot, Strip, Tags, ThemeSwitch, Chevron, Panel, Section, Tile } from "@/ui"
+import { BotName, closeSheet, Empty, go, Group, ItemNo, KindTag, Meta, openSheet, Page, Pill, Row, SectionLabel, Status, StatusDot, Strip, Tags, ThemeSwitch, Chevron, Panel, Section, Tile } from "@/ui"
 import { disambiguateActors, formatActorName, resolveActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { Composer, type ComposerHandle } from "@/composer"
@@ -68,7 +68,7 @@ import { ChoiceCards, dueLabel, ProjectChip, Select } from "@/view-shared"
 import { cn } from "cn"
 import { t as tr, useT } from "@/i18n"
 import { dayHeading, hm as clock, num } from "@/i18n/format"
-import { ArchiveIcon, ArrowRightLeftIcon, BanIcon, BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, ChevronRightIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, GitPullRequestIcon, KeyRoundIcon, LinkIcon, ListIcon, LockIcon, MailIcon, MessageSquareIcon, MessagesSquareIcon, MoreHorizontalIcon, PanelRightIcon, PauseIcon, PlayIcon, PlugIcon, PlusIcon, RadioIcon, RotateCcwIcon, SettingsIcon, SquareTerminalIcon, StarIcon, TrashIcon, XIcon, ZapIcon, BlocksIcon, UploadIcon, NewspaperIcon, WorkflowIcon } from "lucide-react"
+import { ArchiveIcon, ArrowRightLeftIcon, BanIcon, BookOpenIcon, BotIcon, CalendarIcon, ChartNoAxesColumnIcon, CheckIcon, ChevronRightIcon, CircleCheckIcon, ContactRoundIcon, FolderIcon, GitPullRequestIcon, KeyRoundIcon, LinkIcon, ListIcon, LockIcon, MailIcon, MessageSquareIcon, MessagesSquareIcon, MoreHorizontalIcon, PanelRightIcon, PauseIcon, PencilIcon, PlayIcon, PlugIcon, PlusIcon, RadioIcon, RotateCcwIcon, SettingsIcon, SquareTerminalIcon, StarIcon, TrashIcon, XIcon, ZapIcon, BlocksIcon, UploadIcon, NewspaperIcon, WorkflowIcon } from "lucide-react"
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 export { ChoiceCards,ItemRowExport,Select } from "@/view-shared"
 const RelationGraph = lazyView(() => import("@/graph").then((m) => ({ default: m.RelationGraph })))
@@ -509,6 +509,8 @@ export function ItemView({ id }: { id: string }) {
   const [confirmDel, setConfirmDel] = useState(false)
   const [debugOpen, setDebugOpen] = useState(false)
   const [titleEdit, setTitleEdit] = useState(false)
+  const [titleDraft, setTitleDraft] = useState("")
+  const titleInputRef = useRef<HTMLInputElement>(null)
   const [hoverDone, setHoverDone] = useState(false)
   const [cycleGoal, setCycleGoal] = useState("")
   const [selectedSid, setSelectedSid] = useState<string | null>(null)
@@ -519,6 +521,7 @@ export function ItemView({ id }: { id: string }) {
 
   useEffect(() => {
     setDebugOpen(false)
+    setTitleEdit(false)
     setConfirmAction(null)
     setConfirmDel(false)
     setCycleGoal("")
@@ -624,6 +627,20 @@ export function ItemView({ id }: { id: string }) {
 
   if (!i) return <Page title={t("views:item.title")} back={["#/items", t("views:items.title")]}><Empty title={t("views:item.notFound")} sub={t("views:item.notFoundSub")} /></Page>
 
+  const startTitleEdit = () => {
+    setTitleDraft(i.t)
+    setTitleEdit(true)
+    requestAnimationFrame(() => {
+      titleInputRef.current?.focus()
+      titleInputRef.current?.select()
+    })
+  }
+  const commitTitleEdit = () => {
+    const v = titleDraft.trim()
+    if (v && (v !== i.t || i.titleFallback)) patchItem(i.id, { t: v })
+    setTitleEdit(false)
+  }
+
   const designReview = i.waits.find((w) => w.subject === "design_implementation")
   const dependents = [...new Set([...i.dependents, ...getItems().filter((x) => x.deps?.includes(i.id)).map((x) => x.id)])].flatMap((depId) => getItem(depId) ?? [])
   const a = active(i)
@@ -714,7 +731,7 @@ export function ItemView({ id }: { id: string }) {
         <DropdownMenuItem onClick={() => star(i.id)} data-star><StarIcon className={cn(i.star && "fill-current")} />{i.star ? t("views:item.unstar") : t("views:item.star")}</DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem onClick={() => { setG(i.goals[i.goals.length - 1]); setEditing(true) }}>{t("views:item.editGoal")}</DropdownMenuItem>
-        <DropdownMenuItem onClick={() => setTitleEdit(true)}>{t("views:item.rename")}</DropdownMenuItem>
+        <DropdownMenuItem onClick={startTitleEdit} data-item-rename>{t("views:item.rename")}</DropdownMenuItem>
         <DropdownMenuItem onClick={() => openSheet("graph", { k: id })}>{t("views:item.viewGraph")}</DropdownMenuItem>
         <DropdownMenuItem onClick={() => setDebugOpen(true)} data-item-debug>{t("views:debug.open")}</DropdownMenuItem>
         <DropdownMenuItem onClick={() => openSheet("handoff", { item: i.id })} disabled={closedSt(i.st) || !i.ss.length} data-item-handoff><ArrowRightLeftIcon />{t("views:item.handoff")}</DropdownMenuItem>
@@ -917,9 +934,19 @@ export function ItemView({ id }: { id: string }) {
       small
       max={760}
       center
-      title={titleEdit ? <Input autoFocus defaultValue={i.t} className="h-9 rounded-lg type-title" data-title-input
-          onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== i.t) patchItem(i.id, { t: v }); setTitleEdit(false) }} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); if (e.key === "Escape") setTitleEdit(false) }} />
-        : <span className="cursor-text" onDoubleClick={() => setTitleEdit(true)} data-title>{i.t}</span>}
+      title={titleEdit ? (
+        <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+          <Input ref={titleInputRef} value={titleDraft} onChange={(e) => setTitleDraft(e.target.value)} className="h-9 min-w-[14rem] max-w-full flex-1 rounded-lg type-title" data-title-input
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commitTitleEdit() } if (e.key === "Escape") setTitleEdit(false) }} />
+          <Button size="icon-sm" variant="ghost" aria-label={t("views:item.renameSave")} onClick={commitTitleEdit} data-title-save><CheckIcon className="size-4" /></Button>
+          <Button size="icon-sm" variant="ghost" aria-label={t("views:item.renameCancel")} onClick={() => setTitleEdit(false)} data-title-cancel><XIcon className="size-4" /></Button>
+        </span>
+      ) : (
+        <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
+          <span className="cursor-text" onDoubleClick={startTitleEdit} data-title>{i.t}</span>
+          <Button size="icon-sm" variant="ghost" className="shrink-0 text-muted-foreground hover:text-foreground" aria-label={t("views:item.rename")} title={t("views:item.rename")} onClick={startTitleEdit} data-edit-title><PencilIcon className="size-3.5" /></Button>
+        </span>
+      )}
       back={["#/items", t("views:items.title")]}
       actions={<>{!desktop && quick(true)}{actions}</>}
       toolbar={desktop ? quick(false) : undefined}
@@ -934,6 +961,7 @@ export function ItemView({ id }: { id: string }) {
             </a>
           )}
           {i.star && <StarIcon className="size-3 fill-current" aria-label={t("views:item.starred")} data-starred />}
+          {i.titleFallback && <button type="button" onClick={startTitleEdit} className="inline-flex cursor-pointer" data-title-fallback><Pill tone="attention">{t("views:item.fallbackTitle")}</Pill></button>}
           <ProjectChip id={i.project} />
           <span>{t("views:item.updated", { time: i.up })}</span>
         </Meta>

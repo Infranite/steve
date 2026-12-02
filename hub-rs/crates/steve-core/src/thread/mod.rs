@@ -12,17 +12,22 @@ pub mod handoff;
 mod offer;
 pub mod onboard;
 pub(crate) mod progress;
+pub mod project_infer;
 mod reroute;
 pub mod research;
+pub mod tags;
+pub mod title;
 
 pub use a2ui::{A2uiActed, A2uiAction};
 pub use offer::{Handled, OfferAction, OfferBatchItem, OfferOverride};
 pub use progress::redact_and_bound;
+pub use project_infer::ProjectCandidate;
 pub use reroute::RerouteTo;
 pub use research::{
     RESUME_WINDOW, ResearchOutcome, ResearchRequest, ResearchSink, Researcher, ResumeFrom, RunEnd,
     ToolRunningSeen, ToolSeen,
 };
+pub use title::{fallback_title, validate_generated_title};
 
 use crate::Core;
 use crate::error::{CoreError, Result};

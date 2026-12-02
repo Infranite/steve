@@ -275,17 +275,20 @@ async fn create_now(
             .await?;
         tag_ids = r.tag_ids.iter().cloned().chain(made).collect();
     }
-    let title = title
-        .filter(|t| !t.trim().is_empty())
-        .or_else(|| {
-            r.as_ref()
-                .map(|r| r.title.clone())
-                .filter(|t| !t.trim().is_empty())
-        })
-        .unwrap_or_else(|| js::slice(&goal, 24));
+    let (title, title_fallback) = match title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+    {
+        Some(t) => (t, false),
+        None => match r.as_ref().filter(|r| !r.title.trim().is_empty()) {
+            Some(route) => (route.title.clone(), route.title_fallback),
+            None => (steve_core::thread::fallback_title(&goal), true),
+        },
+    };
     let project = match project {
         Some(p) => Some(p),
-        None => Some(r.as_ref().and_then(|r| r.project.clone())),
+        None if r.as_ref().is_some_and(|r| r.explicit_no_project) => Some(None),
+        None => r.as_ref().and_then(|r| r.project.clone()).map(Some),
     };
     let item = st
         .domain
@@ -293,6 +296,7 @@ async fn create_now(
             ws: c.ws.clone(),
             goal,
             title,
+            title_fallback,
             bot,
             team,
             node,
@@ -535,10 +539,11 @@ pub async fn patch_one(
     let mut bad = Vec::new();
     let mut rest = Obj::new();
     if let Some(t) = req.title {
-        if t.is_empty() {
+        let trimmed = t.trim().to_string();
+        if trimmed.is_empty() {
             bad.push("title".into());
         } else {
-            rest.insert("title".into(), json!(t));
+            rest.insert("title".into(), json!(trimmed));
         }
     }
     if let Some(p) = req.priority {

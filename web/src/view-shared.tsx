@@ -10,7 +10,7 @@ import { Field, FieldContent, FieldDescription, FieldLabel, FieldTitle } from "@
 import { Progress } from "@/components/ui/progress"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { SelectContent, SelectItem, SelectTrigger, SelectValue, Select as UISelect } from "@/components/ui/select"
-import { go, ItemNo, Meta, RelNote, StatusDot } from "@/ui"
+import { go, ItemNo, Meta, Pill, RelNote, StatusDot } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { isWorkflowChildItem, parentSubscriptionId } from "@/items-hierarchy"
 import { cn } from "cn"
@@ -288,6 +288,7 @@ export const ItemRow = memo(function ItemRow({
       <ItemNo id={i.id} className="col-start-2 row-start-1 inline-flex h-[calc(22px*var(--type-scale))] min-w-[7.5ch] items-center" />
       <div className="col-start-3 row-start-1 flex min-h-[calc(22px*var(--type-scale))] min-w-0 items-center gap-2">
         <span className={cn("min-w-0 truncate type-body", closed ? "text-foreground/85" : "font-medium")} data-item-title>{i.t}</span>
+        {i.titleFallback && <Pill tone="attention" data-title-fallback>{t("views:item.fallbackBadge")}</Pill>}
         {i.star && <StarIcon className="size-3.5 shrink-0 fill-current text-tertiary" />}
         {i.pri === "high" && !closed && <span className="inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-md bg-attention/12 px-1.5 type-footnote font-medium text-attention" data-item-pri="high">{t("shell:item.high")}</span>}
         {badge}

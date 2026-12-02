@@ -91,6 +91,7 @@ fn bindings_match() {
         DispatchEvent,
         OfferState,
         OfferWarning,
+        OfferProjectCandidate,
         ThreadOffer,
         DispatchNodeSummary,
         BotProposal,

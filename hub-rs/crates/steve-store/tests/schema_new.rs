@@ -3104,3 +3104,75 @@ fn migration_153_supports_multi_tag_node_constraints_dispatch_slots_and_offers_a
         Some("m_keep_id".into())
     );
 }
+
+#[test]
+fn migration_155_persists_and_clears_title_fallback() {
+    use steve_store::Views as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steve_155.sqlite3");
+    let store = Store::open(&path, NoPublisher).unwrap();
+    store.ensure_workspace().unwrap();
+    store
+        .bots()
+        .seed(
+            "steve",
+            true,
+            &steve_store::NewBot {
+                name: "Steve".into(),
+                harness: "claude-code".into(),
+                ..Default::default()
+            },
+            "default",
+        )
+        .unwrap();
+    let compat = store.schema_compat().unwrap();
+    assert!(compat.schema >= 155);
+
+    let item = store
+        .items()
+        .create(
+            "default",
+            &steve_store::NewItem {
+                tags: task_tags(&store, "default"),
+                title: "0.18 的事项页和会话页降噪以后虽然简洁了".into(),
+                goal: "full prompt".into(),
+                bot_id: "steve".into(),
+                title_fallback: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("created item");
+    assert!(item.title_fallback);
+
+    let views = store
+        .read(|r| r.item_views().of("default", &[item.id.clone()]))
+        .unwrap();
+    let view = views.iter().find(|v| v.id.as_str() == item.id).unwrap();
+    assert!(view.title_fallback);
+
+    let changed = store
+        .items()
+        .patch(
+            &item.id,
+            &steve_store::ItemPatch {
+                title: Some("优化事项页和会话页信息密度".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("patched item");
+    assert_eq!(changed.title, "优化事项页和会话页信息密度");
+    assert!(!changed.title_fallback);
+
+    let updated = store.items().get(&item.id).unwrap().unwrap();
+    assert_eq!(updated.title, "优化事项页和会话页信息密度");
+    assert!(!updated.title_fallback);
+
+    let views2 = store
+        .read(|r| r.item_views().of("default", &[item.id.clone()]))
+        .unwrap();
+    let view2 = views2.iter().find(|v| v.id.as_str() == item.id).unwrap();
+    assert!(!view2.title_fallback);
+}

@@ -113,6 +113,9 @@ serve((head, rest) => {{
     const text = line ? JSON.parse(line.slice("User message: ".length)) : ""
     if (text.includes("已开 issues #417")) return JSON.stringify(item)
     if (text.includes("强制补充")) return JSON.stringify({{kind:"supplement",confidence:0.95,item:text.match(/ST-\d+/)?.[0]}})
+    if (text.includes("A2A 暂存测试")) return JSON.stringify({{kind:"item",confidence:0.95,signals:["change"],title:"A2A 暂存测试",goal:"A2A 暂存测试",project:null,explicit_no_project:true}})
+    if (text.includes("A2A 默认项目测试")) return JSON.stringify({{kind:"item",confidence:0.95,signals:["change"],title:"A2A 默认项目测试",goal:"A2A 默认项目测试",project:null,explicit_no_project:false}})
+    if (text.includes("A2A 路由异常默认项目测试")) return "not valid json"
     return JSON.stringify(all.includes('User message: "帮我把') ? item : answer)
   }}
   if (!all.includes("排队") && all.includes("慢慢说")) {{
@@ -2058,4 +2061,282 @@ async fn item_node_tags_require_array_reject_legacy_tag_and_enforce_workspace_au
         .read(|r| steve_store::nodes::item_tags(r, &item_id))
         .unwrap();
     assert!(cleared_tags.is_empty());
+}
+
+#[tokio::test]
+async fn project_needed_offer_requires_project_and_rename_clears_title_fallback() {
+    let e = start().await;
+    let alpha_dir = e._home.path().join("alpha");
+    let beta_dir = e._home.path().join("beta");
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&beta_dir).unwrap();
+
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+    let alpha = store
+        .projects()
+        .create(
+            "default",
+            &steve_store::NewProject {
+                name: "alpha".into(),
+                description: "Alpha service".into(),
+                device_id: "hub".into(),
+                path: alpha_dir.to_string_lossy().into_owned(),
+                kind: "dir".into(),
+                worktree: false,
+                default_bot: None,
+                release: None,
+            },
+        )
+        .unwrap();
+    let alpha_id = alpha.id;
+    let _beta = store
+        .projects()
+        .create(
+            "default",
+            &steve_store::NewProject {
+                name: "beta".into(),
+                description: "Beta service".into(),
+                device_id: "hub".into(),
+                path: beta_dir.to_string_lossy().into_owned(),
+                kind: "dir".into(),
+                worktree: false,
+                default_bot: None,
+                release: None,
+            },
+        )
+        .unwrap();
+
+    // 1. Ambiguous project work routed via thread must open a pre-creation project_needed OFFER card.
+    let before = e.thread().await.len();
+    let (s, res) = e
+        .call(
+            "POST",
+            "/api/thread",
+            Some(json!({"text": "帮我把 GitHub #999 的冲突修了"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{res}");
+    let thread = e.settle(before + 2).await;
+    let card = thread.last().unwrap();
+    assert!(
+        card["item_id"].is_null(),
+        "no unplaced item before project selection: {card}"
+    );
+    assert_eq!(card["meta"]["offers"][0]["state"], "open");
+    assert_eq!(card["meta"]["offers"][0]["project_needed"], true);
+    let offer_msg_id = card["id"].as_str().unwrap();
+
+    // Missing project returns 400; unknown project returns 409 placement refusal without creating an item.
+    let (s, err) = e
+        .call(
+            "POST",
+            &format!("/api/thread/{offer_msg_id}/offer"),
+            Some(json!({"take": true})),
+        )
+        .await;
+    assert_eq!(s, 400, "{err}");
+    let (s, err2) = e
+        .call(
+            "POST",
+            &format!("/api/thread/{offer_msg_id}/offer"),
+            Some(json!({"take": true, "project": "nonexistent_proj"})),
+        )
+        .await;
+    assert_eq!(s, 409, "{err2}");
+    assert_eq!(err2["placement"]["reason"], "project", "{err2}");
+
+    // Selecting alpha creates the item on alpha cleanly.
+    let (s, taken) = e
+        .call(
+            "POST",
+            &format!("/api/thread/{offer_msg_id}/offer"),
+            Some(json!({"take": true, "project": alpha_id})),
+        )
+        .await;
+    assert_eq!(s, 200, "{taken}");
+    let created_id = taken["item"]["id"].as_str().unwrap().to_string();
+    let (s, got) = e
+        .call("GET", &format!("/api/items/{created_id}"), None)
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(got["project_id"], alpha_id);
+
+    // 2. Fallback-titled item is surfaced with title_fallback=true and clears on PATCH rename.
+    let (s, fb) = e
+        .call(
+            "POST",
+            "/api/items",
+            Some(json!({"goal": "先确认列表行信息密度再调整弹窗对齐，然后补全验收"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{fb}");
+    let fb_id = fb["id"].as_str().unwrap().to_string();
+    assert_eq!(fb["title_fallback"], json!(true), "{fb}");
+
+    let (s, views) = e
+        .call("GET", &format!("/api/views?kind=item&ids={fb_id}"), None)
+        .await;
+    assert_eq!(s, 200, "{views}");
+    let view = views["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == fb_id)
+        .expect("fallback item in views");
+    assert_eq!(view["title_fallback"], json!(true), "{view}");
+
+    // Blank rename is rejected; valid rename clears title_fallback to false.
+    let (s, bad) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{fb_id}"),
+            Some(json!({"title": "   "})),
+        )
+        .await;
+    assert_eq!(s, 400, "{bad}");
+
+    let (s, renamed) = e
+        .call(
+            "PATCH",
+            &format!("/api/items/{fb_id}"),
+            Some(json!({"title": "调整列表信息密度与弹窗对齐"})),
+        )
+        .await;
+    assert_eq!(s, 200, "{renamed}");
+    let (s, got2) = e.call("GET", &format!("/api/items/{fb_id}"), None).await;
+    assert_eq!(s, 200);
+    assert_eq!(got2["title"], "调整列表信息密度与弹窗对齐");
+    assert_eq!(got2["title_fallback"], json!(false), "{got2}");
+
+    let (s, views2) = e
+        .call("GET", &format!("/api/views?kind=item&ids={fb_id}"), None)
+        .await;
+    assert_eq!(s, 200, "{views2}");
+    let view2 = views2["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == fb_id)
+        .unwrap();
+    assert!(
+        view2.get("title_fallback").is_none() || view2["title_fallback"] == json!(false),
+        "{view2}"
+    );
+}
+
+#[tokio::test]
+async fn a2a_message_send_respects_bot_default_project_and_explicit_no_project() {
+    let e = start().await;
+    let prj_dir = e._home.path().join("a2a_proj");
+    std::fs::create_dir_all(&prj_dir).unwrap();
+    let store = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+    let prj = store
+        .projects()
+        .create(
+            "default",
+            &steve_store::NewProject {
+                name: "a2a-proj".into(),
+                description: "A2A default project".into(),
+                device_id: "hub".into(),
+                path: prj_dir.to_string_lossy().into_owned(),
+                kind: "dir".into(),
+                worktree: false,
+                default_bot: None,
+                release: None,
+            },
+        )
+        .unwrap();
+    let (sb, worker) = e
+        .call(
+            "POST",
+            "/api/bots",
+            Some(json!({
+                "name": "A2A Worker",
+                "harness": "claude-code",
+                "perm_mode": "plan",
+                "default_project": prj.id.clone()
+            })),
+        )
+        .await;
+    assert_eq!(sb, 200, "{worker}");
+    let worker_id = worker["id"].as_str().expect("worker id");
+    let owner = store.access().owner().unwrap().expect("owner");
+    let (_, token) = store
+        .access()
+        .token_create(&owner.id, "A2A route client", None)
+        .unwrap();
+    let bearer = format!("Bearer {token}");
+
+    let (s1, r1) = e
+        .call_headers(
+            "POST",
+            "/a2a",
+            &[("authorization", bearer.as_str())],
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "role": "user",
+                        "parts": [{"kind": "text", "text": "A2A 默认项目测试"}]
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(s1, 200, "{r1}");
+    let id1 = r1["result"]["id"].as_str().expect("id1");
+    let item1 = store.items().get(id1).unwrap().unwrap();
+    assert_eq!(item1.bot_id.as_deref(), Some(worker_id));
+    assert_eq!(item1.project_id.as_deref(), Some(prj.id.as_str()));
+
+    let (s2, r2) = e
+        .call_headers(
+            "POST",
+            "/a2a",
+            &[("authorization", bearer.as_str())],
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "role": "user",
+                        "parts": [{"kind": "text", "text": "A2A 暂存测试"}]
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(s2, 200, "{r2}");
+    let id2 = r2["result"]["id"].as_str().expect("id2");
+    let item2 = store.items().get(id2).unwrap().unwrap();
+    assert_eq!(item2.bot_id.as_deref(), Some(worker_id));
+    assert_eq!(item2.project_id, None);
+
+    let (s3, r3) = e
+        .call_headers(
+            "POST",
+            "/a2a",
+            &[("authorization", bearer.as_str())],
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "message/send",
+                "params": {
+                    "message": {
+                        "role": "user",
+                        "parts": [{"kind": "text", "text": "A2A 路由异常默认项目测试"}]
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(s3, 200, "{r3}");
+    let id3 = r3["result"]["id"].as_str().expect("id3");
+    let item3 = store.items().get(id3).unwrap().unwrap();
+    assert!(item3.title_fallback);
+    assert_eq!(item3.bot_id.as_deref(), Some(worker_id));
+    assert_eq!(item3.project_id.as_deref(), Some(prj.id.as_str()));
 }

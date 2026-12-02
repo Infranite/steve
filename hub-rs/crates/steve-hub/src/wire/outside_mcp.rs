@@ -308,16 +308,22 @@ async fn create(x: &Extra, o: &Outside, args: &Value) -> Result<String, String> 
     } else {
         None
     };
-    let title = title
-        .or_else(|| {
-            routed
-                .as_ref()
-                .map(|r| r.title.clone())
-                .filter(|t| !t.trim().is_empty())
-        })
-        .unwrap_or_else(|| goal.chars().take(24).collect());
+    let (title, title_fallback) = match title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+    {
+        Some(t) => (t, false),
+        None => match routed.as_ref().filter(|r| !r.title.trim().is_empty()) {
+            Some(r) => (r.title.clone(), r.title_fallback),
+            None => (steve_core::thread::fallback_title(&goal), true),
+        },
+    };
     let project = if needs_route {
-        Some(routed.as_ref().and_then(|r| r.project.clone()))
+        if routed.as_ref().is_some_and(|r| r.explicit_no_project) {
+            Some(None)
+        } else {
+            routed.as_ref().and_then(|r| r.project.clone()).map(Some)
+        }
     } else {
         None
     };
@@ -331,6 +337,7 @@ async fn create(x: &Extra, o: &Outside, args: &Value) -> Result<String, String> 
             ws,
             goal,
             title,
+            title_fallback,
             bot,
             team,
             deps,

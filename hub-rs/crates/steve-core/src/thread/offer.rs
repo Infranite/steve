@@ -1,6 +1,7 @@
 //! Offers and conversation-originated items backed by durable `thread_dispatch_refs`
 //! (at most one `create_item` dispatch per origin message across races, retries, and restarts).
 
+use super::project_infer::ProjectCandidate;
 use super::{lock, meta_of};
 use crate::Core;
 use crate::error::{CoreError, Result};
@@ -240,13 +241,15 @@ pub(crate) struct ThreadItem<'a> {
     /// the user message it starts from
     pub origin: &'a str,
     pub title: String,
+    pub title_fallback: bool,
     pub goal: String,
     pub bot: Option<String>,
     pub node: Option<String>,
     pub node_tags: Vec<String>,
     pub placement_reason: Option<PlacementReason>,
     pub placement_why: Option<String>,
-    pub project: Option<String>,
+    /// `None` lets the chosen Bot's `default_project` apply; `Some(None)` forces scratch; `Some(Some(id))` pins a project.
+    pub project: Option<Option<String>>,
     pub tags: Vec<String>,
     pub deps: Vec<String>,
     pub files: Vec<FileRef>,
@@ -267,6 +270,7 @@ impl Default for ThreadItem<'_> {
             ws: "",
             origin: "",
             title: String::new(),
+            title_fallback: false,
             goal: String::new(),
             bot: None,
             node: None,
@@ -317,7 +321,7 @@ impl Core {
         &self,
         ws: &str,
         bot_id: Option<&str>,
-        project: Option<&str>,
+        project: Option<Option<&str>>,
         node: Option<&str>,
         node_tags: &[String],
         reason: Option<PlacementReason>,
@@ -341,7 +345,7 @@ impl Core {
                 .transpose()?;
             Ok::<_, steve_store::StoreError>((team, req))
         })?;
-        let project_opt = Some(project.map(str::to_owned));
+        let project_opt = project.map(|opt| opt.map(str::to_owned));
         let default_model = |rt_id: &str| self.models().agent_model(ws, rt_id);
 
         if let Some(chosen) = bot_id {
@@ -435,6 +439,18 @@ impl Core {
         raw_offers: &[Offer],
         default_project: Option<&str>,
         tag_ids: &[String],
+    ) -> Result<Value> {
+        self.offers_meta_with(ws, raw_offers, default_project, tag_ids, false, &[])
+    }
+
+    pub(crate) fn offers_meta_with(
+        &self,
+        ws: &str,
+        raw_offers: &[Offer],
+        default_project: Option<&str>,
+        tag_ids: &[String],
+        project_needed: bool,
+        project_candidates: &[ProjectCandidate],
     ) -> Result<Value> {
         let (tags, _tag_names) = self.resolve_offer_tags(ws, tag_ids)?;
         let capped: Vec<&Offer> = raw_offers.iter().take(MAX_OFFERS_PER_REPLY).collect();
@@ -573,10 +589,13 @@ impl Core {
                 .filter(|s| !s.is_empty())
                 .map(|s| js_head(s, MAX_OFFER_RATIONALE_CHARS).to_string());
             let mut warnings = std::mem::take(&mut warnings_by_idx[idx]);
-            let eff_project = match &o.project {
-                None => default_project.map(str::to_owned),
-                Some(None) => None,
-                Some(Some(p)) => Some(p.clone()),
+            let (eff_project, assess_project, explicit_no_project) = match &o.project {
+                None => match default_project {
+                    Some(p) => (Some(p.to_owned()), Some(Some(p.to_owned())), false),
+                    None => (None, None, false),
+                },
+                Some(None) => (None, Some(None), true),
+                Some(Some(p)) => (Some(p.clone()), Some(Some(p.clone())), false),
             };
             let node = o
                 .node
@@ -675,11 +694,19 @@ impl Core {
                     None,
                     Some(PlacementRejection::Tag),
                 )
+            } else if project_needed {
+                // Do not pre-evaluate placement against an unset/scratch project before the owner picks one.
+                (
+                    o.bot.clone(),
+                    o.bot.as_ref().and(o.why.clone()),
+                    o.bot.as_ref().map(|_| PlacementReason::SteveSelected),
+                    None,
+                )
             } else {
                 match self.assess_offer_placement(
                     ws,
                     o.bot.as_deref(),
-                    eff_project.as_deref(),
+                    assess_project.as_ref().map(|p| p.as_deref()),
                     node.as_deref(),
                     &node_tags,
                     o.bot.as_ref().map(|_| PlacementReason::SteveSelected),
@@ -711,6 +738,10 @@ impl Core {
                 reason,
                 rejected,
                 warnings,
+                title_fallback: o.title_fallback,
+                project_needed,
+                explicit_no_project,
+                project_candidates: project_candidates.to_vec(),
                 state: OfferState::Open,
                 item: None,
                 folded: None,
@@ -953,12 +984,13 @@ impl Core {
                     ws: n.ws.into(),
                     goal: n.goal,
                     title: n.title,
+                    title_fallback: n.title_fallback,
                     bot: n.bot,
                     node: n.node,
                     node_tags: n.node_tags,
                     placement_reason: n.placement_reason,
                     placement_why: n.placement_why,
-                    project: Some(n.project),
+                    project: n.project,
                     source: Some(if n.start {
                         ("对话".into(), "chat".into())
                     } else {
@@ -1330,7 +1362,6 @@ impl Core {
                 dispatch_ref_id: None,
             });
         }
-
         // 2. Collect targeted offers + per-offer overrides for TakeOne / TakeAll.
         let requested_pairs: Vec<(String, OfferOverride)> = match action {
             OfferAction::TakeOne {
@@ -1497,7 +1528,7 @@ impl Core {
             chosen_bot: Option<String>,
             chosen_node: Option<String>,
             chosen_node_tags: Vec<String>,
-            chosen_project: Option<String>,
+            chosen_project_req: Option<Option<String>>,
             chosen_reason: Option<PlacementReason>,
             chosen_why: Option<String>,
             tags: Vec<String>,
@@ -1534,15 +1565,23 @@ impl Core {
                 (None, _) => normalize_node_tags(&offer.node_tags)
                     .map_err(|e| wrap_offer_placement(offer, e))?,
             };
-            let eff_project = match &ov.project {
-                Some(opt) => opt
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                None => offer.project.clone(),
+            if offer.project_needed && ov.project.is_none() {
+                return Err(CoreError::Status(
+                    400,
+                    steve_i18n::t!("core.error.invalid", fields = "project"),
+                ));
+            }
+            let eff_project_req: Option<Option<String>> = match &ov.project {
+                Some(opt) => Some(
+                    opt.as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                ),
+                None if offer.explicit_no_project => Some(None),
+                None => offer.project.clone().map(Some),
             };
-            if let Some(ref pid) = eff_project
+            if let Some(Some(pid)) = &eff_project_req
                 && !pid.is_empty()
                 && self
                     .store()
@@ -1590,12 +1629,13 @@ impl Core {
                 }
             });
 
+            let eff_project_arg = eff_project_req.as_ref().map(|opt| opt.as_deref());
             let (chosen_bot, chosen_reason, chosen_why) = if let Some(explicit_bot) = bot_override {
                 let (_, _, reason, _) = self
                     .assess_offer_placement(
                         ws,
                         Some(explicit_bot),
-                        eff_project.as_deref(),
+                        eff_project_arg,
                         eff_node.as_deref(),
                         &eff_node_tags,
                         Some(PlacementReason::Explicit),
@@ -1631,7 +1671,7 @@ impl Core {
                     .assess_offer_placement(
                         ws,
                         Some(selected_bot),
-                        eff_project.as_deref(),
+                        eff_project_arg,
                         eff_node.as_deref(),
                         &eff_node_tags,
                         Some(req_reason),
@@ -1645,7 +1685,7 @@ impl Core {
                 self.assess_offer_placement(
                     ws,
                     None,
-                    eff_project.as_deref(),
+                    eff_project_arg,
                     eff_node.as_deref(),
                     &eff_node_tags,
                     None,
@@ -1662,7 +1702,7 @@ impl Core {
                 chosen_bot,
                 chosen_node: eff_node,
                 chosen_node_tags: eff_node_tags,
-                chosen_project: eff_project,
+                chosen_project_req: eff_project_req,
                 chosen_reason,
                 chosen_why,
                 tags,
@@ -1736,18 +1776,20 @@ impl Core {
                 format!("offer:{msg_id}:{}", plan.offer_id)
             };
             let title = offers[plan.offer_idx].title.clone();
+            let title_fallback = offers[plan.offer_idx].title_fallback;
             let goal = offers[plan.offer_idx].goal.clone();
             let created = match self.thread_item_once_slot(ThreadItem {
                 ws,
                 origin: &origin,
                 title,
+                title_fallback,
                 goal,
                 bot: plan.chosen_bot,
                 node: plan.chosen_node.clone(),
                 node_tags: plan.chosen_node_tags.clone(),
                 placement_reason: plan.chosen_reason,
                 placement_why: plan.chosen_why,
-                project: plan.chosen_project.clone(),
+                project: plan.chosen_project_req.clone(),
                 tags: plan.tags.clone(),
                 deps,
                 files: chat_files.clone(),
@@ -1796,7 +1838,8 @@ impl Core {
             let target = &mut offers[plan.offer_idx];
             target.state = OfferState::Taken;
             target.item = Some(item.id.clone());
-            target.project = plan.chosen_project;
+            target.project = item.project_id.clone();
+            target.project_needed = false;
             target.tags = plan.tags;
             target.bot = item.bot_id.clone();
             target.node = initial

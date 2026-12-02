@@ -210,6 +210,35 @@ function initialMessages() {
         ],
       },
     }),
+    messageView({ id: "u_6", ws: "default", author: "me", text: "建个事项：修复 PR 冲突", created: now - 500 }),
+    messageView({
+      id: "m_offer_4",
+      ws: "default",
+      author: "steve",
+      text: "建事项「修复 PR 冲突」前请先选一下所属项目（steve / docs）。",
+      created: now - 400,
+      meta: {
+        origin: "u_6",
+        offers: [{
+          id: "o1",
+          title: "修复 PR 冲突",
+          goal: "修复 PR 冲突",
+          project: null,
+          tags: [],
+          bot: null,
+          node: null,
+          node_tags: [],
+          deps: [],
+          title_fallback: true,
+          project_needed: true,
+          project_candidates: [
+            { id: "prj_steve", name: "steve" },
+            { id: "prj_docs", name: "docs" },
+          ],
+          state: "open",
+        }],
+      },
+    }),
   ]
 }
 
@@ -247,7 +276,11 @@ try {
           modules: { feishuRegistration: false },
           version: "fixture", web_version: "fixture", owner: true, workspace: ws, workspaces: [ws],
           bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })),
-          projects: [], tags: [], tagUses: {}, settings: { onboard: "1" }, devices: [],
+          projects: [
+            { id: "prj_steve", name: "steve", description: "Steve repo", device_id: "hub", path: "/code/steve", kind: "git", worktree: true, default_bot: null, release: null, archived: false, created: 0, updated: 0 },
+            { id: "prj_docs", name: "docs", description: "Docs", device_id: "hub", path: "/docs", kind: "dir", worktree: false, default_bot: null, release: null, archived: false, created: 0, updated: 0 },
+          ],
+          tags: [], tagUses: {}, settings: { onboard: "1" }, devices: [],
           runtimes,
         } })
       }
@@ -324,11 +357,12 @@ try {
               if (!req) return o
               const itemId = `ST-${100 + offerCalls.length * 10 + createdItems.length}`
               const botId = req.bot ?? o.bot ?? "dev"
-              const iv = itemView({ id: itemId, title: o.title, bot_id: botId, state: { kind: "active" }, created: now, updated: now })
+              const projId = "project" in req ? req.project : (o.project ?? null)
+              const iv = itemView({ id: itemId, title: o.title, bot_id: botId, project_id: projId, state: { kind: "active" }, created: now, updated: now })
               items.push(iv)
               createdItems.push(iv)
               frames.push({ type: "item", op: "upsert", id: itemId, view: iv })
-              return { ...o, state: "taken", item: itemId, bot: botId }
+              return { ...o, state: "taken", item: itemId, bot: botId, project: projId, project_needed: false }
             })
           } else {
             const targetId = body.offer_id ?? curOffers.find((o) => o.state === "open")?.id
@@ -336,11 +370,12 @@ try {
               if (o.id !== targetId) return o
               const itemId = `ST-${100 + offerCalls.length * 10 + createdItems.length}`
               const botId = body.bot ?? o.bot ?? "dev"
-              const iv = itemView({ id: itemId, title: o.title || `Offer ${msgId}`, bot_id: botId, state: { kind: "active" }, created: now, updated: now })
+              const projId = "project" in body ? body.project : (o.project ?? null)
+              const iv = itemView({ id: itemId, title: o.title || `Offer ${msgId}`, bot_id: botId, project_id: projId, state: { kind: "active" }, created: now, updated: now })
               items.push(iv)
               createdItems.push(iv)
               frames.push({ type: "item", op: "upsert", id: itemId, view: iv })
-              return { ...o, state: "taken", item: itemId, bot: botId }
+              return { ...o, state: "taken", item: itemId, bot: botId, project: projId, project_needed: false }
             })
           }
           updatedMsg = { ...m, meta: { ...m.meta, offers: nextOffers } }
@@ -599,7 +634,116 @@ try {
     assert.equal(offerCalls.length, 8)
     assert.deepEqual(offerCalls[7], { id: "m_offer_3", body: { take: true, offer_id: "o1", bot: "steve" } })
 
+    // 5. Pre-creation project_needed OFFER card surfaces fallback title badge and blocks take until project selected.
+    const offer4 = page.locator('[data-offer="m_offer_4"]')
+    await offer4.scrollIntoViewIfNeeded()
+    await offer4.waitFor()
+    await offer4.locator('[data-title-fallback]').waitFor()
+    assert.equal(await offer4.locator('[data-offer-take]').isDisabled(), true)
+    const proj4 = page.locator('[data-offer-project="m_offer_4"]')
+    await proj4.click()
+    const listbox4 = page.getByRole("listbox")
+    await listbox4.waitFor()
+    assert.match(await listbox4.innerText(), /暂不关联项目/)
+    await listbox4.getByRole("option", { name: "steve" }).click()
+    await listbox4.waitFor({ state: "detached" })
+    assert.equal(await offer4.locator('[data-offer-take]').isDisabled(), false)
+    const post4 = page.waitForResponse((r) => r.url().endsWith("/api/thread/m_offer_4/offer") && r.request().method() === "POST")
+    await offer4.locator('[data-offer-take]').click()
+    assert.equal((await post4).status(), 200)
+    await offer4.waitFor({ state: "detached" })
+    assert.equal(offerCalls.length, 9)
+    assert.deepEqual(offerCalls[8], { id: "m_offer_4", body: { take: true, offer_id: "o1", project: "prj_steve" } })
+
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `no horizontal overflow at ${width}px`)
+    await page.close()
+  }
+
+  // Fallback project picker excludes archived projects from st.projects when project_candidates is empty.
+  {
+    const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 1280, height: 860 }, reducedMotion: "reduce" })
+    page.setDefaultTimeout(10_000)
+    page.on("pageerror", (e) => errors.push(e.message))
+    page.on("console", (m) => { if (m.type() === "error" && m.text().includes("Base UI:")) errors.push(m.text()) })
+    const fallbackProjectsMessages = [
+      messageView({ id: "u_fb", ws: "default", author: "me", text: "兜底项目列表过滤归档", created: now - 5_000 }),
+      messageView({
+        id: "m_offer_5",
+        ws: "default",
+        author: "steve",
+        text: "请选择项目。",
+        created: now - 1_000,
+        meta: {
+          origin: "u_fb",
+          offers: [{
+            id: "o1",
+            title: "兜底项目选择",
+            goal: "兜底项目选择",
+            project: null,
+            tags: [],
+            bot: null,
+            node: null,
+            node_tags: [],
+            deps: [],
+            project_needed: true,
+            project_candidates: [],
+            state: "open",
+          }],
+        },
+      }),
+    ]
+    await page.route("**/*", async (route) => {
+      const u = new URL(route.request().url())
+      if (u.origin !== base) return route.abort()
+      if (u.pathname === "/auth/hello") return route.fulfill({ json: { name: "steve", version: "fixture", api: 2, login: { token: false, oidc: false } } })
+      if (!u.pathname.startsWith("/api/")) return route.continue()
+      const p = u.pathname
+      if (p === "/api/stream") return route.continue({ url: `http://127.0.0.1:${ssePort}${u.pathname}${u.search}` })
+      if (p === "/api/shell") return route.fulfill({
+        json: {
+          modules: { feishuRegistration: false },
+          version: "fixture", web_version: "fixture", owner: true, workspace: ws, workspaces: [ws],
+          bots, allBots: bots.map((b) => ({ id: b.id, name: b.name, workspaces: b.workspaces })),
+          projects: [
+            { id: "prj_steve", name: "steve", description: "Steve repo", device_id: "hub", path: "/code/steve", kind: "git", worktree: true, default_bot: null, release: null, archived: false, created: 0, updated: 0 },
+            { id: "prj_docs", name: "docs", description: "Docs", device_id: "hub", path: "/docs", kind: "dir", worktree: false, default_bot: null, release: null, archived: false, created: 0, updated: 0 },
+            { id: "prj_archived", name: "legacy-archived", description: "Archived", device_id: "hub", path: "/old", kind: "git", worktree: true, default_bot: null, release: null, archived: true, created: 0, updated: 0 },
+          ],
+          tags: [], tagUses: {}, settings: { onboard: "1" }, devices: [], runtimes,
+        },
+      })
+      if (p === "/api/runtimes") return route.fulfill({ json: runtimes })
+      if (p === "/api/tags") return route.fulfill({ json: { tags: [], uses: {} } })
+      if (p === "/api/devices") return route.fulfill({ json: { devices: [] } })
+      if (p === "/api/dispatch-nodes") return route.fulfill({ json: dispatchNodes })
+      if (p === "/api/snapshot") return route.fulfill({ json: snapshotViews({ item: [], session: [], decision: [], message: pageResponse(fallbackProjectsMessages, 1, null) }, { rev: 1, cursor: "fixture:1" }) })
+      if (p === "/api/summary") return route.fulfill({ json: { ws: "default", workspace_name: "默认", thinking: false, hold: null } })
+      if (p === "/api/views") return route.fulfill({ json: viewsResponse([], 1) })
+      if (p === "/api/views/page") return route.fulfill({ json: pageResponse([], 1, null) })
+      if (p === "/api/notifications") return route.fulfill({ json: [] })
+      if (p === "/api/me") return route.fulfill({ json: { user: { id: "u1", name: "Owner", email: null, role: "owner" }, version: "fixture", web_version: "fixture" } })
+      if (p === "/api/conversations/channels") return route.fulfill({ json: { channels: [] } })
+      if (p === "/api/conversations") return route.fulfill({ json: { conversations: [], has_more: false, next_offset: null, total: 0 } })
+      if (p === "/api/plugins/themes") return route.fulfill({ json: { themes: [] } })
+      return route.fulfill({ status: 200, json: {} })
+    })
+    await page.addInitScript(() => {
+      localStorage.setItem("steve-lang", "zh-CN")
+      localStorage.setItem("steve-chat-rail", "0")
+      localStorage.setItem("steve-onboarded", "1")
+    })
+    await page.goto(base + "/")
+    await page.locator('[data-offer="m_offer_5"]').waitFor()
+    await page.locator('[data-offer-project="m_offer_5"]').click()
+    const listbox5 = page.getByRole("listbox")
+    await listbox5.waitFor()
+    const listbox5Text = await listbox5.innerText()
+    assert.match(listbox5Text, /steve/)
+    assert.match(listbox5Text, /docs/)
+    assert.match(listbox5Text, /暂不关联项目/)
+    assert.doesNotMatch(listbox5Text, /legacy-archived/)
+    await listbox5.getByRole("option", { name: "docs" }).click()
+    await listbox5.waitFor({ state: "detached" })
     await page.close()
   }
 
@@ -657,7 +801,7 @@ try {
     await page.close()
   }
   assert.deepEqual(errors, [])
-  console.log(JSON.stringify({ passed: true, scenarios: ["offer preview reason", "disabled bots excluded", "default auto take", "switch target bot override", "unassigned preview fallback", "multi-offer batch & node/project override", "1280/390px"] }))
+  console.log(JSON.stringify({ passed: true, scenarios: ["offer preview reason", "disabled bots excluded", "default auto take", "switch target bot override", "unassigned preview fallback", "multi-offer batch & node/project override", "project_needed picker", "1280/390px"] }))
 } finally {
   for (const c of sseClients) c.destroy()
   sse.close()

@@ -331,25 +331,28 @@ async fn create_task(
         Ok(r) => r,
         Err(e) => return rpc_err(id, -32603, e.message),
     };
-    let title = r
-        .as_ref()
-        .map(|r| r.title.trim())
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| text.chars().take(24).collect());
+    let (title, title_fallback) = match r.as_ref().filter(|r| !r.title.trim().is_empty()) {
+        Some(route) => (route.title.trim().to_string(), route.title_fallback),
+        None => (steve_core::thread::fallback_title(&text), true),
+    };
     let made = st
         .domain
         .create_item(CreateItem {
             ws: who.ws.clone(),
             goal: text,
             title,
+            title_fallback,
             bot: None,
             team: None,
             node: None,
             node_tags: vec![],
             required_specialties: vec![],
             deps: vec![],
-            project: Some(r.as_ref().and_then(|r| r.project.clone())),
+            project: if r.as_ref().is_some_and(|r| r.explicit_no_project) {
+                Some(None)
+            } else {
+                r.as_ref().and_then(|r| r.project.clone()).map(Some)
+            },
             tag_ids: r.map(|r| r.tag_ids).unwrap_or_default(),
             source: [format!("A2A · {}", who.token), "a2a".into()],
             mode: "start".into(),

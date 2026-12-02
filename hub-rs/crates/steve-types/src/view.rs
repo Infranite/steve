@@ -119,6 +119,10 @@ pub struct ItemView {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub has_branch: bool,
+    /// True when the item's title came from deterministic fallback and should be reviewed/renamed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub title_fallback: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

@@ -266,6 +266,23 @@ impl<C: Read> ItemReads<'_, C> {
             |r| r.get(0),
         )
     }
+
+    /// Returns `true` when workspace `ws` already has a task item with sequence number `no`.
+    pub fn has_task_no(&mut self, ws: &str, no: i64) -> Result<bool> {
+        Ok(self
+            .0
+            .one(
+                Query::select()
+                    .column("no")
+                    .from("items")
+                    .and_where(Expr::col("workspace_id").eq(ws))
+                    .and_where(Expr::col("kind").eq("task"))
+                    .and_where(Expr::col("no").eq(no))
+                    .limit(1),
+                |r| r.get::<i64>(0),
+            )?
+            .is_some())
+    }
 }
 
 impl<C: Read> ItemReads<'_, C> {

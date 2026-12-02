@@ -2341,7 +2341,8 @@ async fn reroute_to_item_and_promote_succeed_when_router_fails() {
         .unwrap();
     assert!(!rerouted.already);
     let made = rerouted.item.unwrap();
-    assert_eq!(made.title, crate::util::js_head(q, 24));
+    assert_eq!(made.title, crate::thread::fallback_title(q));
+    assert!(made.title_fallback);
     assert_eq!(made.project_id, None);
     assert_eq!(k.db().goal(&made.id).unwrap(), q);
 
@@ -2366,7 +2367,8 @@ async fn reroute_to_item_and_promote_succeed_when_router_fails() {
         }
     });
     let promoted = k.core.promote(WS, &chat_reply, None).await.unwrap();
-    assert_eq!(promoted.title, crate::util::js_head(q2, 24));
+    assert_eq!(promoted.title, crate::thread::fallback_title(q2));
+    assert!(promoted.title_fallback);
     assert_eq!(promoted.project_id, None);
     assert_eq!(k.db().goal(&promoted.id).unwrap(), q2);
 }
@@ -4707,4 +4709,1638 @@ async fn chat_offer_take_after_concurrent_ui_dismiss_does_not_record_offer_taken
         reply.text,
         steve_i18n::t!("core.thread.offer_already_closed")
     );
+}
+
+fn seed_github_repo(k: &Kit, repo_id: &str, full_name: &str, project_id: &str) {
+    let (owner, name) = full_name.split_once('/').unwrap();
+    k.db()
+        .store()
+        .write(|w| {
+            if steve_store::Connections(w).get("conn_gh_test")?.is_none() {
+                let party = steve_store::Contacts::new(w)
+                    .insert(WS, &steve_store::NewParty::new("contact", "Owner", "owner"))?;
+                let acc = steve_store::Accounts(w).insert(
+                    WS,
+                    &steve_store::account_rows::NewAccount {
+                        system_id: "github".into(),
+                        family: "code".into(),
+                        party_id: party.id,
+                        kind: "user".into(),
+                        handle: "owner".into(),
+                        handle_display: "owner".into(),
+                        display_name: "Owner".into(),
+                        verified: true,
+                        confidence: 1.0,
+                        source: "manual".into(),
+                        source_label: "test".into(),
+                    },
+                )?;
+                steve_store::Connections(w).insert(&steve_store::ConnRow {
+                    id: "conn_gh_test".into(),
+                    workspace_id: WS.into(),
+                    account_id: acc.id,
+                    adapter: "github".into(),
+                    auth: "oauth".into(),
+                    granted_scopes: vec![],
+                    caps: vec!["repo.read".into()],
+                    credential_item: None,
+                    status: "ok".into(),
+                    health: steve_store::HealthState::default(),
+                    config: json!({}),
+                    last_sync: None,
+                    created_by: "owner".into(),
+                    revision: 1,
+                    created: 1,
+                    updated: 1,
+                })?;
+            }
+            steve_store::github::insert_repo(
+                w,
+                &steve_store::github::RepoRow {
+                    id: repo_id.into(),
+                    workspace_id: WS.into(),
+                    connection_id: "conn_gh_test".into(),
+                    gh_id: 700_000 + i64::from(repo_id.bytes().map(u32::from).sum::<u32>()),
+                    owner: owner.into(),
+                    name: name.into(),
+                    full_name: full_name.into(),
+                    default_branch: "main".into(),
+                    private: false,
+                    project_id: Some(project_id.into()),
+                    ingest: "poll".into(),
+                    hook_id: None,
+                    last_delivery: None,
+                    poll_state: json!({}),
+                    settings: json!({}),
+                    enabled: true,
+                    revision: 1,
+                    created: 1,
+                    updated: 1,
+                },
+            )?;
+            Ok::<_, crate::CoreError>(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn direct_item_st_254_st_255_st_263_generated_and_fallback_paths() {
+    let cases = [
+        (
+            "ST-254",
+            "请为 steve 项目建一个事项接手 GitHub #706（对话页：平台标签、IM 式会话页），在已推送的分支 design/im-chat 上继续做，开一个 PR（Closes #706）。\n\n背景：\n在 #706 里把平台标签、IM 式会话页做好。",
+            "请为 steve 项目建一个事项接手 GitHub #706",
+            "接手 #706 完成平台标签与 IM 式会话页",
+            "feat",
+        ),
+        (
+            "ST-255",
+            "请为 steve 项目建一个事项、一个 PR：Web 主色从蓝改成墨黑（主人 11-30 拍板）。\n背景：主色方案确认。",
+            "Web 主色从蓝改成墨黑（主人 11-30 拍板）",
+            "将 Web 主色调整为墨黑",
+            "feat",
+        ),
+        (
+            "ST-263",
+            "请为 steve 项目建一个事项、一个 PR（主人 11-30 早上的反馈）：0.18 的事项页和会话页降噪以后虽然简洁了，但有两个问题——1）列表行缺少关键信息；2）会话页底部间距不对。",
+            "0.18 的事项页和会话页降噪以后虽然简洁了，但有两个问题",
+            "优化 0.18 事项页列表信息与会话页间距",
+            "feat",
+        ),
+    ];
+
+    for use_fallback in [false, true] {
+        let k = Kit::new();
+        let steve_dir = tempfile::tempdir().unwrap();
+        let design_dir = tempfile::tempdir().unwrap();
+        let steve_proj = k
+            .db()
+            .project_create(
+                WS,
+                "steve",
+                "Steve repo",
+                &steve_dir.path().to_string_lossy(),
+                "git",
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        let _design_proj = k
+            .db()
+            .project_create(
+                WS,
+                "design",
+                "Design notes",
+                &design_dir.path().to_string_lossy(),
+                "dir",
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        seed_github_repo(&k, "ghr_steve", "Infranite/steve", &steve_proj.id);
+
+        let bug_id = super::flows::kind_id(&k, "bug");
+        let feat_id = super::flows::kind_id(&k, "feat");
+        let expected_start = k.db().messages(WS).unwrap().len();
+
+        for (idx, (label, prompt, expected_fb, generated_title, _kind)) in cases.iter().enumerate()
+        {
+            let gen_title = generated_title.to_string();
+            let feat_clone = feat_id.clone();
+            let bug_clone = bug_id.clone();
+            k.gw.set(move |p, _| {
+                if use_fallback {
+                    return Err(crate::error::msg("fast model unavailable"));
+                }
+                if p.starts_with("You name a single work item") {
+                    // Intentionally test tag guard: even if model tried `bug` with `is_defect_fix: false`,
+                    // `parse_named_item` strips `bug`; for `feat`, keeps it at >= 0.8 confidence.
+                    Ok(json!({
+                        "title": gen_title,
+                        "tag": if gen_title.contains("Web") { bug_clone.clone() } else { feat_clone.clone() },
+                        "tag_confidence": 0.9,
+                        "is_defect_fix": false,
+                        "project": null,
+                        "project_needed": false
+                    })
+                    .to_string())
+                } else {
+                    Err(crate::error::msg("unexpected prompt"))
+                }
+            });
+
+            k.core.say(WS, prompt, &[]).unwrap();
+            let ms = settle(&k, expected_start + (idx + 1) * 2).await;
+            let reply = ms.last().unwrap();
+            let iid = reply
+                .item_id
+                .as_deref()
+                .unwrap_or_else(|| panic!("{label} should create item directly, got: {reply:?}"));
+            let item = k.db().item(iid).unwrap().unwrap();
+            assert_eq!(
+                item.project_id.as_deref(),
+                Some(steve_proj.id.as_str()),
+                "{label} (fallback={use_fallback}) must attach to steve project"
+            );
+            assert!(
+                crate::thread::title::has_balanced_brackets(&item.title),
+                "{label} title unbalanced: {}",
+                item.title
+            );
+            assert!(!item.title.ends_with('但'), "{label}: {}", item.title);
+            assert!(!item.title.contains("分支 de"), "{label}: {}", item.title);
+
+            if use_fallback {
+                assert_eq!(item.title, *expected_fb, "{label} fallback mismatch");
+                assert!(item.title_fallback, "{label} must mark title_fallback=true");
+                assert!(
+                    k.db().tags_of_item(&item.id).unwrap().is_empty(),
+                    "{label} fallback must not guess tags"
+                );
+            } else {
+                assert_eq!(
+                    item.title, *generated_title,
+                    "{label} generated title mismatch"
+                );
+                assert!(
+                    !item.title_fallback,
+                    "{label} must mark title_fallback=false"
+                );
+                let tags = k.db().tags_of_item(&item.id).unwrap();
+                assert!(
+                    !tags.contains(&bug_id),
+                    "{label} UI/design/feature work must NEVER be tagged bug: {tags:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn github_issue_or_sole_repo_attaches_project_deterministically() {
+    let k = Kit::new();
+    let steve_dir = tempfile::tempdir().unwrap();
+    let notes_dir = tempfile::tempdir().unwrap();
+    let steve_proj = k
+        .db()
+        .project_create(
+            WS,
+            "steve",
+            "Steve repo",
+            &steve_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    let _notes_proj = k
+        .db()
+        .project_create(
+            WS,
+            "notes",
+            "Personal notes",
+            &notes_dir.path().to_string_lossy(),
+            "dir",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    seed_github_repo(&k, "ghr_steve", "Infranite/steve", &steve_proj.id);
+
+    // Register #651 in gh_issues (leaving #665 absent to also exercise sole enabled repo).
+    k.db()
+        .store()
+        .write(|w| {
+            steve_store::github::upsert_issue(
+                w,
+                &steve_store::github::IssueRow {
+                    id: "ghi_651".into(),
+                    workspace_id: WS.into(),
+                    repo_id: "ghr_steve".into(),
+                    number: 651,
+                    title: "Chat layout fix".into(),
+                    url: "https://github.com/Infranite/steve/issues/651".into(),
+                    state: "open".into(),
+                    labels: vec![],
+                    author_login: "owner".into(),
+                    author_account_id: None,
+                    item_id: None,
+                    created: 1,
+                    updated: 1,
+                },
+            )?;
+            Ok::<_, crate::CoreError>(())
+        })
+        .unwrap();
+
+    k.gw.set(|_, _| Err(crate::error::msg("fast title off")));
+    k.core
+        .say(WS, "建个事项：跟进 GitHub #651 的详情卡渲染", &[])
+        .unwrap();
+    let ms1 = settle(&k, 2).await;
+    let item1 = k
+        .db()
+        .item(ms1[1].item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item1.project_id.as_deref(), Some(steve_proj.id.as_str()));
+
+    k.core
+        .say(WS, "建个事项：修复 GitHub #665 提到的同步异常", &[])
+        .unwrap();
+    let ms2 = settle(&k, 4).await;
+    let item2 = k
+        .db()
+        .item(ms2[3].item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item2.project_id.as_deref(), Some(steve_proj.id.as_str()));
+}
+
+#[tokio::test]
+async fn ambiguous_multi_project_work_offers_before_creating_and_accepts_selection() {
+    let k = Kit::new();
+    let alpha_dir = tempfile::tempdir().unwrap();
+    let beta_dir = tempfile::tempdir().unwrap();
+    let alpha = k
+        .db()
+        .project_create(
+            WS,
+            "alpha",
+            "Alpha service",
+            &alpha_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    let beta = k
+        .db()
+        .project_create(
+            WS,
+            "beta",
+            "Beta web",
+            &beta_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    seed_github_repo(&k, "ghr_alpha", "org/alpha", &alpha.id);
+    seed_github_repo(&k, "ghr_beta", "org/beta", &beta.id);
+
+    k.gw.set(|p, _| {
+        if p.starts_with("You name a single work item") {
+            Ok(json!({
+                "title": "修复 GitHub #999 的 PR 冲突",
+                "tag": null,
+                "tag_confidence": 0.4,
+                "is_defect_fix": true,
+                "project": null,
+                "project_needed": true
+            })
+            .to_string())
+        } else {
+            Err(crate::error::msg("unexpected"))
+        }
+    });
+
+    // 1. Ambiguous project work opens a pre-creation OFFER card; NO item is created yet.
+    k.core
+        .say(WS, "建一个事项：修复 GitHub #999 的 PR 冲突", &[])
+        .unwrap();
+    let ms = settle(&k, 2).await;
+    assert_eq!(items(&k), 0, "must not create unplaced item before asking");
+    let card1 = &ms[1];
+    assert!(card1.item_id.is_none());
+    assert_eq!(card1.meta["offers"][0]["state"], "open");
+    assert_eq!(card1.meta["offers"][0]["project_needed"], true);
+
+    // Accepting without picking a project is refused cleanly (400).
+    let missing_err = k.core.offer(WS, &card1.id, true, None, None).unwrap_err();
+    assert!(matches!(missing_err, crate::CoreError::Status(400, _)));
+
+    // Accepting via OfferOverride attaches directly to alpha.
+    let taken = k
+        .core
+        .offer_action(
+            WS,
+            &card1.id,
+            crate::thread::OfferAction::TakeOne {
+                offer_id: None,
+                overrides: crate::thread::OfferOverride {
+                    project: Some(Some(alpha.id.clone())),
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap();
+    let made1 = taken.item.unwrap();
+    assert_eq!(made1.project_id.as_deref(), Some(alpha.id.as_str()));
+    assert_eq!(made1.title, "修复 GitHub #999 的 PR 冲突");
+
+    // 2. Ambiguous work can also be resolved by replying with the project name in chat.
+    let before2 = k.db().messages(WS).unwrap().len();
+    k.core
+        .say(WS, "建一个事项：检查 PR 构建失败原因", &[])
+        .unwrap();
+    let ms2 = settle(&k, before2 + 2).await;
+    assert_eq!(items(&k), 1);
+    let card2 = ms2.last().unwrap();
+    assert_eq!(card2.meta["offers"][0]["project_needed"], true, "{card2:?}");
+
+    let before3 = ms2.len();
+    k.core.say(WS, "beta", &[]).unwrap();
+    let ms3 = settle(&k, before3 + 2).await;
+    assert_eq!(items(&k), 2);
+    let reply_id = ms3.last().unwrap().id.clone();
+    let made2 = k
+        .db()
+        .items(WS)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.id != made1.id)
+        .unwrap();
+    assert_eq!(made2.project_id.as_deref(), Some(beta.id.as_str()));
+    assert!(!reply_id.is_empty());
+}
+
+#[tokio::test]
+async fn chat_item_without_project_inherits_bot_default_project_unless_explicitly_none() {
+    let k = Kit::new();
+    let proj_dir = tempfile::tempdir().unwrap();
+    let prj = k
+        .db()
+        .project_create(
+            WS,
+            "steve",
+            "Steve repo",
+            &proj_dir.path().to_string_lossy(),
+            "dir",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    k.db()
+        .store()
+        .bots()
+        .patch_in(
+            WS,
+            "dev",
+            &steve_store::BotPatch {
+                default_project: Some(Some(prj.id.clone())),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+
+    // 1. Direct @dev mention without mentioning a project must inherit `dev`'s `default_project`.
+    k.gw.set(|p, _| {
+        if p.starts_with("You name a single work item") {
+            Ok(json!({
+                "title": "梳理列表排序逻辑",
+                "tag": null,
+                "tag_confidence": 0.5,
+                "is_defect_fix": false,
+                "project": null,
+                "project_needed": false,
+                "explicit_no_project": false
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    k.core
+        .say(WS, "@Steve开发 整理一下列表排序逻辑", &[])
+        .unwrap();
+    let ms1 = settle(&k, 2).await;
+    let item1 = k
+        .db()
+        .item(ms1.last().unwrap().item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item1.bot_id.as_deref(), Some("dev"));
+    assert_eq!(
+        item1.project_id.as_deref(),
+        Some(prj.id.as_str()),
+        "@dev without explicit project must inherit dev's default_project"
+    );
+
+    // 2. Explicit item phrase without project inherits sole candidate Bot's `default_project`.
+    k.core
+        .say(WS, "帮我建个事项：重构配置保存校验", &[])
+        .unwrap();
+    let ms2 = settle(&k, 4).await;
+    let item2 = k
+        .db()
+        .item(ms2.last().unwrap().item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item2.project_id.as_deref(), Some(prj.id.as_str()));
+
+    // 3. Router `kind = "item"` without project inherits `dev`'s `default_project`.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({
+                "kind": "item",
+                "confidence": 0.92,
+                "signals": ["change"],
+                "title": "调整状态角标颜色",
+                "goal": "调整状态角标颜色",
+                "project": null,
+                "explicit_no_project": false,
+                "tags": []
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    k.core.say(WS, "把状态角标颜色调成中性灰", &[]).unwrap();
+    let ms3 = settle(&k, 6).await;
+    let item3 = k
+        .db()
+        .item(ms3.last().unwrap().item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item3.project_id.as_deref(), Some(prj.id.as_str()));
+
+    // 4. Offer without project inherits `dev`'s `default_project` when taken with default override.
+    let offer_msg_id = k
+        .db()
+        .message_add_in(
+            WS,
+            "steve",
+            "steve",
+            "需要做个小优化吗？",
+            None,
+            &json!({
+                "origin": ms3[0].id,
+                "offers": [{
+                    "id": "1",
+                    "title": "补充单元测试覆盖",
+                    "goal": "补充单元测试覆盖",
+                    "project": null,
+                    "tags": [],
+                    "state": "open"
+                }]
+            }),
+        )
+        .unwrap();
+    let taken_default = k.core.offer(WS, &offer_msg_id, true, None, None).unwrap();
+    let item4 = taken_default.item.unwrap();
+    assert_eq!(item4.project_id.as_deref(), Some(prj.id.as_str()));
+
+    // 5. Explicit `explicit_no_project: true` from model MUST override `default_project` to `None`.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({
+                "kind": "item",
+                "confidence": 0.92,
+                "signals": ["change"],
+                "title": "记一条暂存备忘",
+                "goal": "记一条暂存备忘",
+                "project": null,
+                "explicit_no_project": true,
+                "tags": []
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    let before5 = k.db().messages(WS).unwrap().len();
+    k.core
+        .say(WS, "建一个暂存任务，不关联任何项目", &[])
+        .unwrap();
+    let ms5 = settle(&k, before5 + 2).await;
+    let item5 = k
+        .db()
+        .item(ms5.last().unwrap().item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        item5.project_id, None,
+        "explicit_no_project=true must override bot_default_project to None"
+    );
+
+    // 6. Explicit OfferOverride { project: Some(None) } MUST override `default_project` to `None`.
+    let offer_msg_2 = k
+        .db()
+        .message_add_in(
+            WS,
+            "steve",
+            "steve",
+            "建在暂存吗？",
+            None,
+            &json!({
+                "offers": [{
+                    "id": "1",
+                    "title": "独立文档草稿",
+                    "goal": "独立文档草稿",
+                    "project": null,
+                    "tags": [],
+                    "state": "open"
+                }]
+            }),
+        )
+        .unwrap();
+    let taken_none = k
+        .core
+        .offer_action(
+            WS,
+            &offer_msg_2,
+            crate::thread::OfferAction::TakeOne {
+                offer_id: Some("1".into()),
+                overrides: crate::thread::OfferOverride {
+                    project: Some(None),
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(taken_none.item.unwrap().project_id, None);
+}
+
+#[tokio::test]
+async fn project_needed_offer_reminder_preserves_offer_ref_for_followup_reply() {
+    let k = Kit::new();
+    let alpha_dir = tempfile::tempdir().unwrap();
+    let beta_dir = tempfile::tempdir().unwrap();
+    let _alpha = k
+        .db()
+        .project_create(
+            WS,
+            "alpha",
+            "Alpha",
+            &alpha_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    let beta = k
+        .db()
+        .project_create(
+            WS,
+            "beta",
+            "Beta",
+            &beta_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+
+    k.gw.set(|p, _| {
+        if p.starts_with("You name a single work item") {
+            Ok(json!({
+                "title": "检查多项目配置",
+                "tag": null,
+                "tag_confidence": 0.4,
+                "is_defect_fix": false,
+                "project": null,
+                "project_needed": true
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+
+    k.core.say(WS, "建一个事项：检查多项目配置", &[]).unwrap();
+    let ms1 = settle(&k, 2).await;
+    let card_id = ms1[1].id.clone();
+
+    // User replies "好" without picking a project -> gets reminder carrying offer_ref.
+    k.core.say(WS, "好", &[]).unwrap();
+    let ms2 = settle(&k, 4).await;
+    let reminder = ms2.last().unwrap();
+    assert_eq!(reminder.meta["offer_ref"], json!(card_id));
+    assert_eq!(items(&k), 0);
+
+    // User then replies "beta" -> resolves via reminder's offer_ref and creates item on beta.
+    k.core.say(WS, "beta", &[]).unwrap();
+    let ms3 = settle(&k, 6).await;
+    let reply = ms3.last().unwrap();
+    let item = k
+        .db()
+        .item(reply.item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.project_id.as_deref(), Some(beta.id.as_str()));
+}
+
+#[tokio::test]
+async fn step4_project_needed_rejects_natural_language_hijack_and_preserves_offer_ref_on_placement_err()
+ {
+    let k = Kit::new();
+    let alpha_dir = tempfile::tempdir().unwrap();
+    let beta_dir = tempfile::tempdir().unwrap();
+    let alpha = k
+        .db()
+        .project_create(
+            WS,
+            "alpha",
+            "Alpha",
+            &alpha_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    let beta = k
+        .db()
+        .project_create(
+            WS,
+            "beta",
+            "Beta",
+            &beta_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // 1. Open a project_needed card with [alpha, beta].
+    k.gw.set(|p, _| {
+        if p.starts_with("You name a single work item") {
+            Ok(json!({
+                "title": "检查多项目构建",
+                "tag": null,
+                "tag_confidence": 0.4,
+                "is_defect_fix": false,
+                "project": null,
+                "project_needed": true
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    k.core.say(WS, "建一个事项：检查多项目构建", &[]).unwrap();
+    let ms1 = settle(&k, 2).await;
+    let card_id = ms1[1].id.clone();
+
+    // 2. Negations, unrelated commands, and questions mentioning `alpha` MUST reach the router and create 0 items.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            if p.contains("不要建在 alpha，算了") {
+                Ok(json!({
+                    "kind": "offer",
+                    "confidence": 0.95,
+                    "offer_action": {"action": "dismiss", "offer_ids": []},
+                    "reply": "好的，先不建这个事项。"
+                })
+                .to_string())
+            } else {
+                Ok(json!({"kind": "research", "confidence": 0.9}).to_string())
+            }
+        } else {
+            Ok(json!({"thought": "", "answer": "已经帮你查完 alpha 状态。"}).to_string())
+        }
+    });
+
+    for (expected_len, msg_text) in [
+        (4, "先不建了，帮我查一下 alpha 最近的日志"),
+        (6, "alpha 的 CI 怎么挂了？"),
+        (8, "不要建在 alpha，算了"),
+    ] {
+        k.core.say(WS, msg_text, &[]).unwrap();
+        let ms = settle(&k, expected_len).await;
+        assert_eq!(items(&k), 0, "must not hijack: {msg_text}");
+        assert!(ms.last().unwrap().item_id.is_none());
+    }
+
+    // 3. Re-open a project_needed card, archive alpha so Step 4 placement fails -> must reply cleanly with offer_ref.
+    k.gw.set(|p, _| {
+        if p.starts_with("You name a single work item") {
+            Ok(json!({
+                "title": "恢复项目选择链路",
+                "tag": null,
+                "tag_confidence": 0.4,
+                "is_defect_fix": false,
+                "project": null,
+                "project_needed": true
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    k.core.say(WS, "建一个事项：恢复项目选择链路", &[]).unwrap();
+    let ms_card2 = settle(&k, 10).await;
+    let card2_id = ms_card2.last().unwrap().id.clone();
+    assert_ne!(card2_id, card_id);
+
+    k.db()
+        .project_patch(
+            &alpha.id,
+            json!({"archived": true}).as_object().unwrap(),
+            "me",
+        )
+        .unwrap();
+
+    k.core.say(WS, "alpha", &[]).unwrap();
+    let ms_err = settle(&k, 12).await;
+    let err_reply = ms_err.last().unwrap();
+    assert_eq!(items(&k), 0);
+    assert!(
+        err_reply.meta.get("error").is_none(),
+        "placement failure must not emit meta.error: {err_reply:?}"
+    );
+    assert_eq!(err_reply.meta["offer_ref"], json!(card2_id));
+
+    // Following up with "beta" resolves via preserved offer_ref and creates the item on beta.
+    k.core.say(WS, "beta", &[]).unwrap();
+    let ms_ok = settle(&k, 14).await;
+    let ok_reply = ms_ok.last().unwrap();
+    let made = k
+        .db()
+        .item(ok_reply.item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(made.project_id.as_deref(), Some(beta.id.as_str()));
+}
+
+#[tokio::test]
+async fn step8_execute_offer_reply_passes_project_overrides_and_preserves_offer_ref_on_error() {
+    let k = Kit::new();
+    let alpha_dir = tempfile::tempdir().unwrap();
+    let beta_dir = tempfile::tempdir().unwrap();
+    let alpha = k
+        .db()
+        .project_create(
+            WS,
+            "alpha",
+            "Alpha",
+            &alpha_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    let beta = k
+        .db()
+        .project_create(
+            WS,
+            "beta",
+            "Beta",
+            &beta_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    k.db()
+        .store()
+        .bots()
+        .patch_in(
+            WS,
+            "dev",
+            &steve_store::BotPatch {
+                default_project: Some(Some(beta.id.clone())),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+
+    // 1. Open first project_needed card.
+    k.gw.set(|p, _| {
+        if p.starts_with("You name a single work item") {
+            Ok(json!({
+                "title": "梳理暂存提议",
+                "tag": null,
+                "tag_confidence": 0.4,
+                "is_defect_fix": false,
+                "project": null,
+                "project_needed": true
+            })
+            .to_string())
+        } else if p.starts_with("You are the router") {
+            let m = p
+                .lines()
+                .rfind(|l| l.starts_with("User message: "))
+                .and_then(|l| serde_json::from_str::<String>(&l["User message: ".len()..]).ok())
+                .unwrap_or_default();
+            if m == "先做吧" {
+                Ok(json!({
+                    "kind": "offer",
+                    "confidence": 0.95,
+                    "offer_action": {"action": "take", "offer_ids": []},
+                    "project": null,
+                    "explicit_no_project": false
+                })
+                .to_string())
+            } else if m == "放暂存吧" {
+                Ok(json!({
+                    "kind": "offer",
+                    "confidence": 0.95,
+                    "offer_action": {"action": "take", "offer_ids": []},
+                    "project": null,
+                    "explicit_no_project": true
+                })
+                .to_string())
+            } else {
+                Err(msg("unexpected router message"))
+            }
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+
+    k.core.say(WS, "建一个事项：梳理暂存提议", &[]).unwrap();
+    let ms1 = settle(&k, 2).await;
+    let card1_id = ms1.last().unwrap().id.clone();
+
+    // Router takes offer without specifying project -> 400 error reply preserves `offer_ref`.
+    k.core.say(WS, "先做吧", &[]).unwrap();
+    let ms2 = settle(&k, 4).await;
+    let err_reply = ms2.last().unwrap();
+    assert_eq!(items(&k), 0);
+    assert!(err_reply.meta.get("error").is_none(), "{err_reply:?}");
+    assert_eq!(err_reply.meta["offer_ref"], json!(card1_id));
+
+    // User then says "放暂存吧" -> Step 8 passes `explicit_no_project: true` -> overrides `dev.default_project` to None.
+    k.core.say(WS, "放暂存吧", &[]).unwrap();
+    let ms3 = settle(&k, 6).await;
+    let item1 = k
+        .db()
+        .item(ms3.last().unwrap().item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item1.project_id, None);
+
+    // 2. Open second project_needed card and complete via natural-language project selection in Step 8.
+    let alpha_id = alpha.id.clone();
+    k.gw.set(move |p, _| {
+        if p.starts_with("You name a single work item") {
+            Ok(json!({
+                "title": "梳理 alpha 提议",
+                "tag": null,
+                "tag_confidence": 0.4,
+                "is_defect_fix": false,
+                "project": null,
+                "project_needed": true
+            })
+            .to_string())
+        } else if p.starts_with("You are the router")
+            && p.lines()
+                .rfind(|l| l.starts_with("User message: "))
+                .and_then(|l| serde_json::from_str::<String>(&l["User message: ".len()..]).ok())
+                .as_deref()
+                == Some("放到 alpha 那边")
+        {
+            Ok(json!({
+                "kind": "offer",
+                "confidence": 0.95,
+                "offer_action": {"action": "take", "offer_ids": []},
+                "project": alpha_id.clone(),
+                "explicit_no_project": false
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+
+    k.core.say(WS, "建一个事项：梳理待定提议", &[]).unwrap();
+    let ms4 = settle(&k, 8).await;
+    assert!(ms4.last().unwrap().item_id.is_none(), "{ms4:?}");
+    k.core.say(WS, "放到 alpha 那边", &[]).unwrap();
+    let ms5 = settle(&k, 10).await;
+    let item2 = k
+        .db()
+        .item(ms5.last().unwrap().item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item2.project_id.as_deref(), Some(alpha.id.as_str()));
+}
+
+#[tokio::test]
+async fn reroute_promote_direct_ambiguous_and_bot_project_needed_card_consistency() {
+    let k = Kit::new();
+    let alpha_dir = tempfile::tempdir().unwrap();
+    let beta_dir = tempfile::tempdir().unwrap();
+    let alpha = k
+        .db()
+        .project_create(
+            WS,
+            "alpha",
+            "Alpha",
+            &alpha_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    let beta = k
+        .db()
+        .project_create(
+            WS,
+            "beta",
+            "Beta",
+            &beta_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    k.db()
+        .store()
+        .bots()
+        .patch_in(
+            WS,
+            "dev",
+            &steve_store::BotPatch {
+                default_project: Some(Some(alpha.id.clone())),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+
+    // 1. reroute(RerouteTo::Item) and promote() honor `explicit_no_project: true` over bot.default_project.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({"kind": "answer", "confidence": 0.9}).to_string())
+        } else {
+            Ok(json!({"thought": "", "answer": "先聊一下方案。"}).to_string())
+        }
+    });
+    let origin1 = k.core.say(WS, "先聊聊临时梳理，不用挂项目", &[]).unwrap();
+    let ms1 = settle(&k, 2).await;
+
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({
+                "kind": "item",
+                "confidence": 0.95,
+                "signals": ["change"],
+                "title": "临时梳理记录",
+                "goal": "临时梳理记录",
+                "project": null,
+                "explicit_no_project": true
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    let rerouted = k
+        .core
+        .reroute(WS, &origin1, RerouteTo::Item, None)
+        .await
+        .unwrap();
+    assert_eq!(rerouted.item.unwrap().project_id, None);
+
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({"kind": "answer", "confidence": 0.9}).to_string())
+        } else {
+            Ok(json!({"thought": "", "answer": "这是一条聊天草稿。"}).to_string())
+        }
+    });
+    k.core.say(WS, "再聊一条不用挂项目的草稿", &[]).unwrap();
+    let ms2 = settle(&k, ms1.len() + 3).await;
+    let chat_reply_id = ms2.last().unwrap().id.clone();
+
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({
+                "kind": "item",
+                "confidence": 0.95,
+                "signals": ["change"],
+                "title": "聊天草稿转事项",
+                "goal": "聊天草稿转事项",
+                "project": null,
+                "explicit_no_project": true
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    let promoted = k.core.promote(WS, &chat_reply_id, None).await.unwrap();
+    assert_eq!(promoted.project_id, None);
+
+    // 2. Direct create with deterministic Ambiguous (`GitHub #999`) respects model's project & explicit_no_project.
+    let beta_id = beta.id.clone();
+    k.gw.set(move |p, _| {
+        if p.starts_with("You name a single work item") {
+            Ok(json!({
+                "title": "直建指定项目 beta",
+                "tag": null,
+                "tag_confidence": 0.4,
+                "is_defect_fix": false,
+                "project": beta_id.clone(),
+                "project_needed": false,
+                "explicit_no_project": false
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    let before3 = k.db().messages(WS).unwrap().len();
+    k.core
+        .say(WS, "建一个事项：修复 GitHub #999 的冲突", &[])
+        .unwrap();
+    let ms3 = settle(&k, before3 + 2).await;
+    let item_beta = k
+        .db()
+        .item(ms3.last().unwrap().item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item_beta.project_id.as_deref(), Some(beta.id.as_str()));
+
+    k.gw.set(|p, _| {
+        if p.starts_with("You name a single work item") {
+            Ok(json!({
+                "title": "直建显式暂存",
+                "tag": null,
+                "tag_confidence": 0.4,
+                "is_defect_fix": false,
+                "project": null,
+                "project_needed": false,
+                "explicit_no_project": true
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    k.core
+        .say(WS, "建一个事项：清理 GitHub #998 暂存事项", &[])
+        .unwrap();
+    let ms4 = settle(&k, ms3.len() + 2).await;
+    let item_scratch = k
+        .db()
+        .item(ms4.last().unwrap().item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item_scratch.project_id, None);
+
+    // 3. Direct `@Bot` + `project_needed: true` must open an offer card WITHOUT falsely setting `rejected`.
+    k.gw.set(|p, _| {
+        if p.starts_with("You name a single work item") {
+            Ok(json!({
+                "title": "带 Bot 待定项目提议",
+                "tag": null,
+                "tag_confidence": 0.4,
+                "is_defect_fix": false,
+                "project": null,
+                "project_needed": true,
+                "explicit_no_project": false
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    k.core
+        .say(WS, "@Steve开发 修复 GitHub #997 的 PR 冲突", &[])
+        .unwrap();
+    let ms5 = settle(&k, ms4.len() + 2).await;
+    let card = ms5.last().unwrap();
+    assert!(card.item_id.is_none());
+    assert_eq!(card.meta["offers"][0]["project_needed"], json!(true));
+    assert_eq!(card.meta["offers"][0]["bot"], json!("dev"));
+    assert!(
+        card.meta["offers"][0].get("rejected").is_none()
+            || card.meta["offers"][0]["rejected"].is_null(),
+        "project_needed card with explicit @Bot must not pre-reject placement: {card:?}"
+    );
+}
+
+#[tokio::test]
+async fn at_bot_prefix_does_not_leak_into_project_inference_with_steve_and_acme_projects() {
+    let k = Kit::new();
+    let steve_dir = tempfile::tempdir().unwrap();
+    let acme_dir = tempfile::tempdir().unwrap();
+    let _steve = k
+        .db()
+        .project_create(
+            WS,
+            "steve",
+            "Steve repo",
+            &steve_dir.path().to_string_lossy(),
+            "dir",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    let acme = k
+        .db()
+        .project_create(
+            WS,
+            "acme",
+            "Acme app",
+            &acme_dir.path().to_string_lossy(),
+            "dir",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    k.db()
+        .store()
+        .bots()
+        .patch_in(
+            WS,
+            "dev",
+            &steve_store::BotPatch {
+                default_project: Some(Some(acme.id.clone())),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+
+    k.gw.set(|p, _| {
+        if p.starts_with("You name a single work item") {
+            Ok(json!({
+                "title": "给 acme 加登录页",
+                "tag": null,
+                "tag_confidence": 0.4,
+                "is_defect_fix": false,
+                "project": null,
+                "project_needed": false,
+                "explicit_no_project": false
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    k.core.say(WS, "@Steve开发 给 acme 加登录页", &[]).unwrap();
+    let ms1 = settle(&k, 2).await;
+    let item1 = k
+        .db()
+        .item(ms1.last().unwrap().item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item1.bot_id.as_deref(), Some("dev"));
+    assert_eq!(
+        item1.project_id.as_deref(),
+        Some(acme.id.as_str()),
+        "@Steve开发 + acme must match acme instead of Ambiguous(steve, acme)"
+    );
+
+    k.core
+        .say(WS, "@Steve开发 整理一下列表排序逻辑", &[])
+        .unwrap();
+    let ms2 = settle(&k, 4).await;
+    let item2 = k
+        .db()
+        .item(ms2.last().unwrap().item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item2.bot_id.as_deref(), Some("dev"));
+    assert_eq!(
+        item2.project_id.as_deref(),
+        Some(acme.id.as_str()),
+        "@Steve开发 without project must inherit dev.default_project (acme), not hijack to steve"
+    );
+
+    let name_prompts: Vec<String> =
+        k.gw.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("You name a single work item"))
+            .cloned()
+            .collect();
+    assert_eq!(name_prompts.len(), 2);
+    for p in &name_prompts {
+        assert!(
+            !p.contains("@Steve开发"),
+            "name_item prompt must not contain @Bot prefix: {p}"
+        );
+    }
+    assert!(
+        name_prompts[0].contains("User message: \"给 acme 加登录页\""),
+        "{}",
+        name_prompts[0]
+    );
+    assert!(
+        name_prompts[1].contains("User message: \"整理一下列表排序逻辑\""),
+        "{}",
+        name_prompts[1]
+    );
+}
+
+#[tokio::test]
+async fn explicit_no_project_overrides_matched_project_in_direct_and_step8_routes() {
+    let k = Kit::new();
+    let alpha_dir = tempfile::tempdir().unwrap();
+    let alpha = k
+        .db()
+        .project_create(
+            WS,
+            "alpha",
+            "Alpha",
+            &alpha_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    k.db()
+        .store()
+        .bots()
+        .patch_in(
+            WS,
+            "dev",
+            &steve_store::BotPatch {
+                default_project: Some(Some(alpha.id.clone())),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+
+    // 1. Direct item path (`prepare_and_execute_direct_item`) with text mentioning `alpha`.
+    k.gw.set(|p, _| {
+        if p.starts_with("You name a single work item") {
+            Ok(json!({
+                "title": "记录 alpha 调研",
+                "tag": null,
+                "tag_confidence": 0.4,
+                "is_defect_fix": false,
+                "project": null,
+                "project_needed": false,
+                "explicit_no_project": true
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    k.core
+        .say(WS, "帮我建个事项：记录 alpha 调研，不要关联任何项目", &[])
+        .unwrap();
+    let ms1 = settle(&k, 2).await;
+    let reply1 = ms1.last().unwrap();
+    let item1 = k
+        .db()
+        .item(reply1.item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item1.project_id, None);
+    assert_eq!(reply1.meta["steps"]["route"]["project"], Value::Null);
+    assert_eq!(route_log(&k, &ms1[0].id).project_id, None);
+
+    // 2. Step 8 router path (`resolve_step8_project_or_offer`) with text mentioning `alpha`.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({
+                "kind": "item",
+                "confidence": 0.94,
+                "signals": ["change"],
+                "title": "记录 alpha 架构演进想法",
+                "goal": "记录 alpha 架构演进想法",
+                "project": null,
+                "explicit_no_project": true,
+                "tags": []
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    k.core
+        .say(WS, "整理一下 alpha 架构演进想法，暂时不绑项目", &[])
+        .unwrap();
+    let ms2 = settle(&k, 4).await;
+    let reply2 = ms2.last().unwrap();
+    let item2 = k
+        .db()
+        .item(reply2.item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item2.project_id, None);
+    assert_eq!(reply2.meta["steps"]["route"]["project"], Value::Null);
+    assert_eq!(route_log(&k, &ms2[2].id).project_id, None);
+}
+
+#[tokio::test]
+async fn thread_offer_preserves_explicit_null_project_across_persistence_and_accept() {
+    let k = Kit::new();
+    let alpha_dir = tempfile::tempdir().unwrap();
+    let alpha = k
+        .db()
+        .project_create(
+            WS,
+            "alpha",
+            "Alpha",
+            &alpha_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    k.db()
+        .store()
+        .bots()
+        .patch_in(
+            WS,
+            "dev",
+            &steve_store::BotPatch {
+                default_project: Some(Some(alpha.id.clone())),
+                ..Default::default()
+            },
+            "me",
+        )
+        .unwrap();
+
+    // Offer explicitly setting `"project": null` must persist `explicit_no_project: true` and stay `None` on accept.
+    let (_, split_null) = crate::gateway::split_offers(
+        r#"OFFER: {"title":"独立暂存调研","goal":"独立暂存调研","project":null}"#,
+    );
+    let meta_null = k
+        .core
+        .offers_meta(WS, &split_null, Some(alpha.id.as_str()), &[])
+        .unwrap();
+    let parsed_null: Vec<steve_types::ThreadOffer> =
+        serde_json::from_value(meta_null.clone()).unwrap();
+    assert!(parsed_null[0].explicit_no_project);
+    assert_eq!(parsed_null[0].project, None);
+    let offer_msg_null = k
+        .db()
+        .message_add_in(
+            WS,
+            "steve",
+            "steve",
+            "按暂存提议？",
+            None,
+            &json!({ "offers": meta_null }),
+        )
+        .unwrap();
+    let taken_null = k.core.offer(WS, &offer_msg_null, true, None, None).unwrap();
+    assert_eq!(taken_null.item.unwrap().project_id, None);
+
+    // Control: omitted `"project"` keeps `explicit_no_project: false` and inherits `default_project`.
+    let (_, split_default) =
+        crate::gateway::split_offers(r#"OFFER: {"title":"默认项目调研","goal":"默认项目调研"}"#);
+    let meta_default = k
+        .core
+        .offers_meta(WS, &split_default, Some(alpha.id.as_str()), &[])
+        .unwrap();
+    let parsed_default: Vec<steve_types::ThreadOffer> =
+        serde_json::from_value(meta_default.clone()).unwrap();
+    assert!(!parsed_default[0].explicit_no_project);
+    assert_eq!(
+        parsed_default[0].project.as_deref(),
+        Some(alpha.id.as_str())
+    );
+    let offer_msg_default = k
+        .db()
+        .message_add_in(
+            WS,
+            "steve",
+            "steve",
+            "按默认项目提议？",
+            None,
+            &json!({ "offers": meta_default }),
+        )
+        .unwrap();
+    let taken_default = k
+        .core
+        .offer(WS, &offer_msg_default, true, None, None)
+        .unwrap();
+    assert_eq!(
+        taken_default.item.unwrap().project_id.as_deref(),
+        Some(alpha.id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn step8_project_resolution_syncs_reply_steps_route_meta() {
+    let k = Kit::new();
+    let alpha_dir = tempfile::tempdir().unwrap();
+    let beta_dir = tempfile::tempdir().unwrap();
+    let alpha = k
+        .db()
+        .project_create(
+            WS,
+            "alpha",
+            "Alpha",
+            &alpha_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    let _beta = k
+        .db()
+        .project_create(
+            WS,
+            "beta",
+            "Beta",
+            &beta_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // 1. `ProjectMatch::Matched` fills missing `r.project` -> `reply.meta["steps"]["route"]["project"]` must update.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({
+                "kind": "item",
+                "confidence": 0.94,
+                "signals": ["change"],
+                "title": "整理 alpha 构建缓存清理逻辑",
+                "goal": "整理 alpha 构建缓存清理逻辑",
+                "project": null,
+                "tags": []
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    let origin1 = k
+        .core
+        .say(WS, "把 alpha 的构建缓存清理逻辑整理一下", &[])
+        .unwrap();
+    let ms1 = settle(&k, 2).await;
+    let reply1 = ms1.last().unwrap();
+    let item1 = k
+        .db()
+        .item(reply1.item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item1.project_id.as_deref(), Some(alpha.id.as_str()));
+    assert_eq!(reply1.meta["steps"]["route"]["project"], json!(alpha.id));
+    assert_eq!(
+        route_log(&k, &origin1).project_id.as_deref(),
+        Some(alpha.id.as_str())
+    );
+
+    // 2. `explicit_no_project: true` clears a router-supplied `project` -> `reply.meta["steps"]["route"]["project"]` must be null.
+    let alpha_id = alpha.id.clone();
+    k.gw.set(move |p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({
+                "kind": "item",
+                "confidence": 0.94,
+                "signals": ["change"],
+                "title": "整理 alpha 复盘笔记",
+                "goal": "整理 alpha 复盘笔记",
+                "project": alpha_id,
+                "explicit_no_project": true,
+                "tags": []
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    let origin2 = k
+        .core
+        .say(WS, "整理一下 alpha 复盘笔记，别绑定项目", &[])
+        .unwrap();
+    let ms2 = settle(&k, 4).await;
+    let reply2 = ms2.last().unwrap();
+    let item2 = k
+        .db()
+        .item(reply2.item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item2.project_id, None);
+    assert_eq!(reply2.meta["steps"]["route"]["project"], Value::Null);
+    assert_eq!(route_log(&k, &origin2).project_id, None);
+
+    // 3. `ProjectMatch::Ambiguous` downgrades to project-selection offer -> `reply.meta["steps"]["route"]` updates kind/guard.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({
+                "kind": "item",
+                "confidence": 0.94,
+                "signals": ["change"],
+                "title": "同步 alpha 和 beta 构建脚本",
+                "goal": "同步 alpha 和 beta 构建脚本",
+                "project": null,
+                "tags": []
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    let origin3 = k
+        .core
+        .say(WS, "把 alpha 和 beta 的构建脚本同步一下", &[])
+        .unwrap();
+    let ms3 = settle(&k, 6).await;
+    let reply3 = ms3.last().unwrap();
+    assert!(reply3.item_id.is_none());
+    assert_eq!(reply3.meta["offers"][0]["project_needed"], true);
+    assert_eq!(reply3.meta["steps"]["route"]["kind"], "answer");
+    assert_eq!(reply3.meta["steps"]["route"]["guard"], "project");
+    assert_eq!(reply3.meta["steps"]["route"]["project"], Value::Null);
+    let log3 = route_log(&k, &origin3);
+    assert_eq!(log3.route_kind, "answer");
+    assert_eq!(log3.route_guard.as_deref(), Some("project"));
+
+    // Close the active offer card before Step 4 so the next message routes through Step 8.
+    k.core.offer(WS, &reply3.id, false, None, None).unwrap();
+
+    // 4. `project_needed: true` without deterministic match -> `reply.meta["steps"]["route"]` updates kind/guard.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({
+                "kind": "item",
+                "confidence": 0.94,
+                "signals": ["change"],
+                "title": "重构接口超时重连逻辑",
+                "goal": "重构接口超时重连逻辑",
+                "project": null,
+                "project_needed": true,
+                "tags": []
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    let origin4 = k.core.say(WS, "把接口超时重连逻辑重构一下", &[]).unwrap();
+    let ms4 = settle(&k, 8).await;
+    let reply4 = ms4.last().unwrap();
+    assert!(reply4.item_id.is_none());
+    assert_eq!(reply4.meta["offers"][0]["project_needed"], true);
+    assert_eq!(reply4.meta["steps"]["route"]["kind"], "answer");
+    assert_eq!(reply4.meta["steps"]["route"]["guard"], "project");
+    assert_eq!(reply4.meta["steps"]["route"]["project"], Value::Null);
+    let log4 = route_log(&k, &origin4);
+    assert_eq!(log4.route_kind, "answer");
+    assert_eq!(log4.route_guard.as_deref(), Some("project"));
 }

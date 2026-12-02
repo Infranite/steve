@@ -41,6 +41,8 @@ pub struct CreateItem {
     pub mode: String,
     pub actor: String,
     pub opening: Option<String>,
+    /// True when `title` fell back deterministically rather than coming from clean title generation.
+    pub title_fallback: bool,
 }
 
 /// A tag the router proposes creating.
@@ -56,7 +58,9 @@ pub struct NewTag {
 pub struct Route {
     pub kind: String,
     pub title: String,
+    pub title_fallback: bool,
     pub project: Option<String>,
+    pub explicit_no_project: bool,
     pub tag_ids: Vec<String>,
     pub new_tags: Vec<NewTag>,
     pub reply: String,
@@ -1291,6 +1295,7 @@ impl CoreDomain {
             ws: p.ws,
             goal: p.goal,
             title: p.title,
+            title_fallback: p.title_fallback,
             bot: p.bot,
             team: p.team,
             node: p.node,
@@ -1386,7 +1391,9 @@ impl CoreDomain {
         Ok(Some(Route {
             kind: r.kind,
             title: r.title,
+            title_fallback: r.title_fallback,
             project: r.project,
+            explicit_no_project: r.explicit_no_project,
             tag_ids: r.tag_ids,
             new_tags: r
                 .new_tags
