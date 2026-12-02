@@ -1018,7 +1018,7 @@ pub(super) fn describe() {
     describe_counter!(
         "steve_connection_upstream_revoke_total",
         Count,
-        "Upstream credential revocation outcomes on connection disconnect. Labels: status (revoked, unsupported, failed)."
+        "Upstream credential revocation outcomes on connection disconnect. Labels: status (skipped, revoked, unsupported, failed)."
     );
     describe_gauge!(
         "steve_plugin_processes",

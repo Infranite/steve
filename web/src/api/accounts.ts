@@ -24,7 +24,7 @@ export type RFieldDef = { key: string; label: string; secret: boolean; required:
 export type RAdapter = { id: string; system: string; name: string; auth: "oauth" | "credential" | "managed" | "none"; caps: string[]; device: boolean; fields?: RFieldDef[] }
 export type RMatchRule = { id: string; family: string; kind: string; config: { same_org_only: boolean; exclude: string[]; min_len: number }; enabled: boolean; updated: number }
 export type RUpstreamCredentialInfo = { supports_revoke: boolean; manual_hint?: string }
-export type RUpstreamRevokeStatus = "revoked" | "unsupported" | "failed"
+export type RUpstreamRevokeStatus = "skipped" | "revoked" | "unsupported" | "failed"
 export type RUpstreamRevoke = { status: RUpstreamRevokeStatus; manual_hint?: string; error?: string }
 export type RUsage = { flows: { id: string; name: string }[]; spaces: number; sources: { id: string; name: string }[]; upstream_credential?: RUpstreamCredentialInfo }
 export type RDisconnectOut = { ok: true; usage: RUsage; upstream_revoke?: RUpstreamRevoke }
@@ -53,7 +53,8 @@ export const accountsApi = {
   putCredential: (id: string, fields: Record<string, string>) => mput<RConnection>(`/connections/${e(id)}/credential`, { fields }),
   test: (id: string) => mpost<RConnection>(`/connections/${e(id)}/test`),
   usage: (id: string) => mget<RUsage>(`/connections/${e(id)}/usage`),
-  disconnect: (id: string) => mdel<RDisconnectOut>("/connections/" + e(id)),
+  disconnect: (id: string, opts?: { revokeUpstream?: boolean }) =>
+    mdel<RDisconnectOut>("/connections/" + e(id) + (opts?.revokeUpstream ? "?revoke_upstream=true" : "")),
 }
 
 /** a table (object or array) whose entries are read through getters, so a label is translated each time it is read

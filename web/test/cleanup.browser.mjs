@@ -8,7 +8,7 @@ const shots = process.env.STEVE_TEST_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
 const results = []
 try {
-  for (const width of [390, 1280]) for (const mode of ["single", "changed", "multi", "upstream"]) {
+  for (const width of [390, 1280]) for (const mode of ["single", "changed", "multi", "upstream", "upstream-optin"]) {
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: 900 } })
     const errors = [], unexpected = [], mutations = []
     page.on("pageerror", e => errors.push(e.message))
@@ -16,6 +16,7 @@ try {
       const ids = body.level === "all" ? (body.connection_id === "beta" ? ["beta-decision"] : ["alpha-open", "alpha-resolved"]) : []
       return { name: "测试接入", level: body.level, spaces: 1, messages: 31, messages_purged: 2, contacts: 4, accounts: 4, decisions: ids.length, decision_ids: ids, kept: [], kept_count: 0 }
     }
+    const isUpstreamMode = mode === "upstream" || mode === "upstream-optin"
     await page.route("**/*", route => {
       const request = route.request(), u = new URL(request.url())
       const reply = (data, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(data) })
@@ -23,7 +24,7 @@ try {
       if (!u.pathname.startsWith("/api/")) return route.continue()
       if (u.pathname === "/api/channels/cleanup/preview") return reply(plan(request.postDataJSON()))
       if (/^\/api\/connections\/(alpha|beta)\/usage$/.test(u.pathname)) {
-        return reply(mode === "upstream"
+        return reply(isUpstreamMode
           ? { flows: [], sources: [], spaces: 1, upstream_credential: { supports_revoke: false, manual_hint: "example-gateway cred revoke <id>" } }
           : { flows: [], sources: [], spaces: 1 })
       }
@@ -33,15 +34,35 @@ try {
         return reply({ ...plan(body), backup: "fixture-backup.sqlite3" })
       }
       if (/^\/api\/connections\/(alpha|beta)$/.test(u.pathname) && request.method() === "DELETE") {
-        mutations.push({ type: "disconnect", id: u.pathname.split("/").at(-1) })
-        return reply(mode === "upstream"
+        const revokeUpstream = u.searchParams.get("revoke_upstream") === "true"
+        mutations.push({ type: "disconnect", id: u.pathname.split("/").at(-1), revokeUpstream })
+        if (!isUpstreamMode) return reply({})
+        return reply(revokeUpstream
           ? { ok: true, usage: { flows: [], sources: [], spaces: 1 }, upstream_revoke: { status: "unsupported", manual_hint: "example-gateway cred revoke <id>" } }
-          : {})
+          : { ok: true, usage: { flows: [], sources: [], spaces: 1 }, upstream_revoke: { status: "skipped", manual_hint: "example-gateway cred revoke <id>" } })
       }
       unexpected.push(request.method() + " " + u.pathname); return route.abort("blockedbyclient")
     })
-    await page.goto(base + "/test/fixtures/cleanup.html?mode=" + mode)
+    await page.goto(base + "/test/fixtures/cleanup.html?mode=" + (isUpstreamMode ? "upstream" : mode))
     if (mode === "upstream") {
+      // Default: checkbox is unchecked, upstream warning is hidden, DELETE omits revoke_upstream, dialog closes directly.
+      const cb = page.locator("[data-disconnect-revoke-upstream]")
+      await cb.waitFor()
+      const checked = await cb.evaluate((el) => el.checked === true || el.getAttribute("aria-checked") === "true")
+      assert.equal(checked, false, "revoke upstream option must be unchecked by default")
+      assert.equal(await page.locator("[data-upstream-supports-revoke]").count(), 0)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "no horizontal overflow")
+      await page.locator("[data-disconnect-confirm]").click()
+      await page.locator('[data-fixture-state="done"]').waitFor()
+      assert.equal(await page.locator("[data-disconnect-upstream-result]").count(), 0)
+      assert.deepEqual(mutations, [{ type: "disconnect", id: "alpha", revokeUpstream: false }])
+      assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
+      results.push({ width, mode, passed: true }); await page.close()
+      continue
+    }
+    if (mode === "upstream-optin") {
+      // Explicit opt-in: checking the box reveals manual command, sends revoke_upstream=true, and opens follow-up view.
+      await page.locator("[data-disconnect-revoke-upstream]").click()
       await page.locator('[data-disconnect-upstream] [data-upstream-supports-revoke="false"]').waitFor()
       assert.match(await page.locator("[data-upstream-copy-text]").innerText(), /example-gateway cred revoke <id>/)
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "no horizontal overflow")
@@ -51,7 +72,7 @@ try {
       await page.locator("[data-toast-id]").getByText("本地已断开；上游凭据未自动撤销，请手动处理", { exact: true }).waitFor()
       await page.locator("[data-disconnect-finish]").click()
       await page.locator('[data-fixture-state="done"]').waitFor()
-      assert.deepEqual(mutations, [{ type: "disconnect", id: "alpha" }])
+      assert.deepEqual(mutations, [{ type: "disconnect", id: "alpha", revokeUpstream: true }])
       assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
       results.push({ width, mode, passed: true }); await page.close()
       continue

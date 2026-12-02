@@ -70,6 +70,8 @@ export default {
     disconnectedManualRevoke: "本地已断开；上游凭据未自动撤销，请手动处理",
     disconnectedRevokeFailed: "本地已断开，但未能撤销上游凭据，请手动处理",
     upstreamTitle: "上游凭据",
+    revokeUpstream: "同时吊销上游凭据",
+    revokeUpstreamSub: "默认不勾选，只删除本地保险箱里的密钥，保留上游凭据",
     upstreamWillRevoke: "Steve 会尝试通知上游撤销本次凭据；若上游不可达，仍会先断开本地并删除保险箱里的凭据。",
     upstreamManual: "断开只会删除 Steve 保险箱里的本地凭据，不会自动撤销上游令牌或应用授权。请稍后到上游服务手动吊销。",
     upstreamManualWithHint: "断开只会删除 Steve 保险箱里的本地凭据，不会自动撤销上游凭据。断开后可按下方指令手动撤销：",

@@ -81,6 +81,8 @@ export default {
     disconnectedManualRevoke: "Disconnected locally; upstream credentials were not revoked automatically",
     disconnectedRevokeFailed: "Disconnected locally, but upstream credentials could not be revoked",
     upstreamTitle: "Upstream credentials",
+    revokeUpstream: "Also revoke upstream credentials",
+    revokeUpstreamSub: "Unchecked by default: deletes local vault secrets only and keeps upstream credentials active",
     upstreamWillRevoke: "Steve will try to revoke the upstream credential; if upstream is unreachable, local access and vault secrets are still removed.",
     upstreamManual: "Disconnecting only deletes local credentials from Steve's vault and does not revoke upstream tokens or app authorizations. Revoke them manually in the upstream service.",
     upstreamManualWithHint: "Disconnecting only deletes local credentials from Steve's vault and does not revoke upstream credentials. Run or follow the instruction below to revoke them manually:",

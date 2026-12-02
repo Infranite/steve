@@ -91,7 +91,7 @@ export function summarizePostDisconnect(
 
   for (const r of results) {
     const rev = r.upstreamRevoke
-    if (!rev) continue
+    if (!rev || rev.status === "skipped") continue
     const manualHint = cleanHint(rev.manual_hint)
     const error = cleanHint(rev.error)
     if (rev.status === "revoked") {

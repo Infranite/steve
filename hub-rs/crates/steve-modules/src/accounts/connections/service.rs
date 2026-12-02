@@ -1901,9 +1901,21 @@ impl Connections {
         Ok(self.out(&r))
     }
 
-    /// `DELETE /connections/:id`: revoke at the provider when possible, destroy the
-    /// credential (its data key), delete the row; the account stays, only recorded.
+    /// `DELETE /connections/:id`: destroy the local vault credential (its data key) and delete
+    /// the connection row; the account stays, only recorded. Upstream credentials are kept intact
+    /// by default; callers pass `revoke_upstream = true` via [`Self::disconnect_with`] to opt in.
     pub async fn disconnect(&self, who: &Caller, id: &str) -> VaultResult<DisconnectOut> {
+        self.disconnect_with(who, id, false).await
+    }
+
+    /// Disconnects `id`, revoking at the upstream provider only when `revoke_upstream` is `true`.
+    /// Never called by network reconnect, plugin/Hub restart, or upgrade/rollback paths.
+    pub async fn disconnect_with(
+        &self,
+        who: &Caller,
+        id: &str,
+        revoke_upstream: bool,
+    ) -> VaultResult<DisconnectOut> {
         let usage = self.usage(who, id)?;
         let viewer = self.viewer(who)?;
         let r = self
@@ -1913,7 +1925,9 @@ impl Connections {
             .read::<_, steve_store::StoreError>(|c| Ok(self.own(c, &viewer, id)))??;
         let upstream_revoke = if let Some(p) = self.provider(&r.adapter) {
             let info = p.upstream_credential_info(&r.config);
-            if r.credential_item.is_some() {
+            if !revoke_upstream {
+                super::UpstreamRevoke::skipped(info.manual_hint)
+            } else if r.credential_item.is_some() {
                 match p.revoke(&self.cx_of(&r)).await {
                     Ok(outcome) => outcome,
                     Err(e) => {
@@ -1924,6 +1938,8 @@ impl Connections {
             } else {
                 super::UpstreamRevoke::unsupported(info.manual_hint)
             }
+        } else if !revoke_upstream {
+            super::UpstreamRevoke::skipped(None)
         } else {
             super::UpstreamRevoke::unsupported(None)
         };

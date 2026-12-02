@@ -446,10 +446,12 @@ pub struct Minted {
 /// Maximum UTF-8 byte length kept for an upstream revocation error summary.
 const MAX_REVOKE_ERROR_BYTES: usize = 256;
 
-/// Outcome of attempting to revoke the upstream credential when disconnecting.
+/// Outcome of handling the upstream credential when disconnecting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpstreamRevokeStatus {
+    /// Upstream revocation was not requested (default); only local vault secrets were destroyed.
+    Skipped,
     /// Upstream provider or plugin confirmed credential revocation.
     Revoked,
     /// Provider or plugin does not support automatic upstream revocation.
@@ -461,6 +463,7 @@ pub enum UpstreamRevokeStatus {
 impl UpstreamRevokeStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Skipped => "skipped",
             Self::Revoked => "revoked",
             Self::Unsupported => "unsupported",
             Self::Failed => "failed",
@@ -481,6 +484,14 @@ pub struct UpstreamRevoke {
 }
 
 impl UpstreamRevoke {
+    pub fn skipped(manual_hint: Option<String>) -> Self {
+        Self {
+            status: UpstreamRevokeStatus::Skipped,
+            manual_hint,
+            error: None,
+        }
+    }
+
     pub fn revoked() -> Self {
         Self {
             status: UpstreamRevokeStatus::Revoked,
@@ -506,10 +517,10 @@ impl UpstreamRevoke {
     }
 }
 
-/// Pre-disconnect description of how upstream credentials will be handled (`GET /connections/:id/usage`).
+/// Pre-disconnect description of how upstream credentials can be handled (`GET /connections/:id/usage`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UpstreamCredentialInfo {
-    /// Whether this provider attempts automatic upstream revocation on disconnect.
+    /// Whether this provider supports automatic upstream revocation when opted in on disconnect.
     pub supports_revoke: bool,
     /// Copyable manual revocation command or hint when unsupported or automatic revoke fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]

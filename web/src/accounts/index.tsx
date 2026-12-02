@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { PlugIcon, CloudIcon, CodeIcon, CalendarIcon, CreditCardIcon, GitPullRequestIcon, LockIcon, MailIcon, MessageSquareIcon, PhoneIcon, PlusIcon, RefreshCwIcon, KeyRoundIcon, WebhookIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Spinner } from "@/components/ui/spinner"
@@ -210,7 +211,8 @@ function Connection({ c, adapter, label, mine, onChange }: { c: RConnection; ada
   }
   /* from the 待处理 card: “重新授权” lands here with /reauth and goes on directly */
   useEffect(() => { if (reauthFor === c.account_id) { reauthFor = null; void reauth() } }, [])
-  const askDisconnect = async () => { setAsking(true); try { setUsage(await accountsApi.usage(c.id)) } catch (e) { report(e) } finally { setAsking(false) } }
+  const askDisconnect = async () => { setAsking(true); try { setRevokeUpstream(false); setUsage(await accountsApi.usage(c.id)) } catch (e) { report(e) } finally { setAsking(false) } }
+  const [revokeUpstream, setRevokeUpstream] = useState(false)
   const used = usage ? [...usage.flows.map((f) => t("accounts:conn.usedFlow", { name: f.name })), ...usage.sources.map((x) => t("accounts:conn.usedSource", { name: x.name })), ...(usage.spaces ? [t("accounts:conn.usedSpaces", { count: usage.spaces })] : [])] : []
   const toggleCap = (cap: string, on: boolean) => void act(() => accountsApi.patchConnection(c.id, { caps: on ? [...c.caps, cap] : c.caps.filter((x) => x !== cap) })).then((r) => r && onChange())
   const pause = (on: boolean) => void act(() => accountsApi.patchConnection(c.id, { paused: !on }), on ? t("accounts:conn.resumed") : t("accounts:conn.paused")).then((r) => r && onChange())
@@ -218,10 +220,17 @@ function Connection({ c, adapter, label, mine, onChange }: { c: RConnection; ada
   return (
     <div className="flex flex-col gap-4">
       {cred && adapter && <CredentialDialog adapter={adapter} connection={c.id} only={cred} onClose={() => setCred(null)} onDone={onChange} />}
-      <AlertDialog open={!!usage} onOpenChange={(o) => !o && setUsage(null)}><AlertDialogContent>
+      <AlertDialog open={!!usage} onOpenChange={(o) => { if (!o) { setUsage(null); setRevokeUpstream(false) } }}><AlertDialogContent>
         <AlertDialogHeader><AlertDialogTitle>{t("accounts:conn.disconnectTitle", { label })}</AlertDialogTitle><AlertDialogDescription>{used.length ? t("accounts:conn.disconnectDesc") : t("accounts:conn.disconnectDescUnused")}</AlertDialogDescription></AlertDialogHeader>
         {used.length > 0 && <div className="type-callout" data-usage><div className="mb-1.5 text-muted-foreground">{t("accounts:conn.willStop")}</div><ul className="list-disc pl-5">{used.map((u) => <li key={u}>{u}</li>)}</ul></div>}
-        <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={async () => { if (await act(() => accountsApi.disconnect(c.id), t("accounts:conn.disconnected"))) onChange() }} data-disconnect-confirm>{t("accounts:conn.disconnect")}</AlertDialogAction></AlertDialogFooter>
+        <label className="flex cursor-pointer items-start gap-2.5 rounded-lg bg-muted/60 px-3 py-2.5 type-callout hover:bg-accent">
+          <Checkbox checked={revokeUpstream} disabled={busy} onCheckedChange={(v) => setRevokeUpstream(Boolean(v))} className="mt-0.5" data-disconnect-revoke-upstream />
+          <span className="min-w-0 flex-1">
+            <span className="block type-body text-foreground">{t("integrations:cleanup.revokeUpstream")}</span>
+            <span className="block type-footnote text-muted-foreground">{t("integrations:cleanup.revokeUpstreamSub")}</span>
+          </span>
+        </label>
+        <AlertDialogFooter><AlertDialogCancel>{t("common:action.cancel")}</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={async () => { if (await act(() => accountsApi.disconnect(c.id, { revokeUpstream }), t("accounts:conn.disconnected"))) onChange() }} data-disconnect-confirm>{t("accounts:conn.disconnect")}</AlertDialogAction></AlertDialogFooter>
       </AlertDialogContent></AlertDialog>
       {!c.installed && <Notice data-conn-not-installed>{t("api:notInstalledNote")}</Notice>}
       <IntegrationSettings name={adapter?.name ?? c.adapter} logo={adapterIcon(c.adapter)} meta={meta}

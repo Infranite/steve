@@ -5,6 +5,7 @@
 import { useEffect, useState } from "react"
 import { CheckIcon, CopyIcon, TriangleAlertIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
@@ -136,6 +137,7 @@ function CopyableInstruction({ text, isCommand }: { text: string; isCommand: boo
 export function DisconnectDialog({ title, name, leaving, keptNote, onClose, onDone }: { title: string; name: string; leaving: Leaving[]; keptNote?: string; onClose: () => void; onDone: () => void }) {
   const t = useT()
   const [usage, setUsage] = useState<RUsage[] | null>(null), [choice, setChoice] = useState<Choice>("keep"), [typed, setTyped] = useState(""), [busy, setBusy] = useState(false)
+  const [revokeUpstream, setRevokeUpstream] = useState(false)
   const [followUp, setFollowUp] = useState<PostDisconnectSummary | null>(null)
   useEffect(() => { Promise.all(leaving.map((l) => accountsApi.usage(l.id))).then(setUsage, () => setUsage([])) }, [])
   const targets = leaving.map((l) => ({ connection_id: l.id }))
@@ -150,7 +152,7 @@ export function DisconnectDialog({ title, name, leaving, keptNote, onClose, onDo
       if (choice !== "keep") for (const [i, tg] of targets.entries()) await cleanupApi.run(tg, choice, plan?.previews?.[i]?.decision_ids)
       const outcomes: DisconnectOutcomeInput[] = []
       for (const l of [...leaving].reverse()) {
-        const res = await accountsApi.disconnect(l.id)
+        const res = await accountsApi.disconnect(l.id, { revokeUpstream })
         outcomes.push({ id: l.id, label: l.label, upstreamRevoke: res?.upstream_revoke })
       }
       const summary = summarizePostDisconnect(outcomes, choice !== "keep")
@@ -214,10 +216,23 @@ export function DisconnectDialog({ title, name, leaving, keptNote, onClose, onDo
             {keptNote && <li>{keptNote}</li>}
           </ul>
         </div>
-        {upstreamPre && (
+        {usage && (
           <div className="flex flex-col gap-2 type-callout" data-disconnect-upstream>
             <SectionLabel className="mb-0">{t("integrations:cleanup.upstreamTitle")}</SectionLabel>
-            {upstreamPre.map((item) => (
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-xl bg-muted/60 px-3.5 py-2.5 hover:bg-accent">
+              <Checkbox
+                checked={revokeUpstream}
+                disabled={busy}
+                onCheckedChange={(v) => setRevokeUpstream(Boolean(v))}
+                className="mt-0.5"
+                data-disconnect-revoke-upstream
+              />
+              <span className="min-w-0 flex-1">
+                <span className="block type-body text-foreground">{t("integrations:cleanup.revokeUpstream")}</span>
+                <span className="block type-footnote text-muted-foreground">{t("integrations:cleanup.revokeUpstreamSub")}</span>
+              </span>
+            </label>
+            {revokeUpstream && upstreamPre && upstreamPre.map((item) => (
               <div
                 key={item.id}
                 className={

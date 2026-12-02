@@ -51,12 +51,27 @@ test("summarizePreDisconnect distinguishes auto-revoke vs manual revocation with
   }
 })
 
-test("summarizePostDisconnect handles revoked, unsupported, failed, mixed and omitted outcomes", async () => {
+test("summarizePostDisconnect handles skipped, revoked, unsupported, failed, mixed and omitted outcomes", async () => {
   // Omitted upstream_revoke (e.g. legacy mock): closes immediately with standard toast
   const omitted = m.summarizePostDisconnect([{ id: "c1", label: "A" }], false)
   assert.equal(omitted.needsFollowUp, false)
   assert.equal(omitted.toast, "已断开")
   assert.deepEqual(omitted.items, [])
+
+  // Skipped (default disconnect without upstream revoke opt-in): closes immediately with standard toast
+  const skipped = m.summarizePostDisconnect(
+    [{ id: "c1", label: "Plugin", upstreamRevoke: { status: "skipped", manual_hint: "example-gateway cred revoke <id>" } }],
+    false,
+  )
+  assert.equal(skipped.needsFollowUp, false)
+  assert.equal(skipped.toast, "已断开")
+  assert.deepEqual(skipped.items, [])
+  const skippedCleaned = m.summarizePostDisconnect(
+    [{ id: "c1", label: "Plugin", upstreamRevoke: { status: "skipped" } }],
+    true,
+  )
+  assert.equal(skippedCleaned.needsFollowUp, false)
+  assert.equal(skippedCleaned.toast, "已断开，并清理了记录")
 
   // Revoked: closes immediately with explicit revoked confirmation
   const revoked = m.summarizePostDisconnect(

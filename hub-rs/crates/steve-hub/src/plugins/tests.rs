@@ -994,6 +994,87 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
         "hub loopback token plaintext leaked under instances/"
     );
 
+    // Plugin restart, upgrade (0.1.0 -> 0.2.0), rollback (0.2.0 -> 0.1.0), and Hub restart
+    // must keep Vault secrets intact and never trigger disconnect or upstream revocation.
+    let wait_captured = |cfg: &Path, tok: &Path| {
+        let cfg = cfg.to_path_buf();
+        let tok = tok.to_path_buf();
+        async move {
+            for _ in 0..100 {
+                if std::fs::read_to_string(&cfg).is_ok_and(|s| s.contains(gateway_secret))
+                    && std::fs::read_to_string(&tok).is_ok_and(|s| s == hub_token)
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        }
+    };
+    let write_version = |ver: &str| {
+        let mut idx = index.clone();
+        idx["plugins"][0]["version"] = json!(ver);
+        std::fs::write(lib.join(index::INDEX_FILE), idx.to_string()).unwrap();
+    };
+
+    // 1. Plugin restart preserves Vault secrets and re-delivers them in memory.
+    let _ = std::fs::remove_file(&cap_cfg);
+    let _ = std::fs::remove_file(&cap_tok);
+    p.0.runner.restart(p.spec(&inst)).await;
+    assert!(
+        wait_captured(&cap_cfg, &cap_tok).await,
+        "plugin restart must re-read intact Vault secrets"
+    );
+
+    // 2. Upgrade (0.1.0 -> 0.2.0) preserves Vault secrets and never triggers disconnect/revoke.
+    let _ = std::fs::remove_file(&cap_cfg);
+    let _ = std::fs::remove_file(&cap_tok);
+    write_version("0.2.0");
+    p.refresh(&caller, "lib").await.unwrap();
+    p.install(&caller, "lib", "secret-check").await.unwrap();
+    assert!(
+        wait_captured(&cap_cfg, &cap_tok).await,
+        "plugin upgrade must preserve Vault secrets"
+    );
+
+    // 3. Rollback (0.2.0 -> 0.1.0) preserves Vault secrets and never triggers disconnect/revoke.
+    let _ = std::fs::remove_file(&cap_cfg);
+    let _ = std::fs::remove_file(&cap_tok);
+    write_version("0.1.0");
+    p.refresh(&caller, "lib").await.unwrap();
+    p.install(&caller, "lib", "secret-check").await.unwrap();
+    assert!(
+        wait_captured(&cap_cfg, &cap_tok).await,
+        "plugin rollback must preserve Vault secrets"
+    );
+
+    // 4. Hub restart (stop_all + new Plugins manager) preserves Vault secrets.
+    p.stop_all().await;
+    let p_restarted = Plugins::new(
+        &steve_home,
+        Some("off".into()),
+        store.clone(),
+        vault.clone(),
+    )
+    .unwrap();
+    assert!(
+        vault
+            .with_credential(&caller.ws, &secret_item, "test", "verify", |_| ())
+            .is_ok(),
+        "Vault secret item must remain intact across restart, upgrade, rollback and Hub restart"
+    );
+    assert!(
+        p_restarted.prepare_secrets(&inst).is_ok(),
+        "prepare_secrets must succeed after Hub restart"
+    );
+    let pre_disconnect_audits = audit_entries(&store, &caller.ws);
+    assert!(
+        !pre_disconnect_audits
+            .iter()
+            .any(|e| e.action == "connection.delete"),
+        "restart, upgrade, rollback, and Hub restart must never emit connection.delete / revoke"
+    );
+
     // Atomic disconnect hook destroys the Vault secret item in the disconnect transaction
     let hook = p.usage_hook();
     store
