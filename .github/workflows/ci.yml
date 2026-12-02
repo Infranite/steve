@@ -440,6 +440,9 @@ jobs:
           STEVE_BACKUP_ENGINE: ${{ github.workspace }}/hub-rs/target/debug/restic
           STEVE_TEST_REQUIRE_SANDBOX: '0'
         run: |
+          # `cargo nextest archive` packs binaries under `target/debug/` without the empty
+          # `target/tmp/` directory Cargo creates for compile-time `env!("CARGO_TARGET_TMPDIR")`.
+          mkdir -p hub-rs/target/tmp
           cargo nextest run \
             --archive-file rust-test-archive.tar.zst \
             --extract-to hub-rs --extract-overwrite \
@@ -556,6 +559,9 @@ jobs:
           STEVE_BACKUP_ENGINE: ${{ github.workspace }}/hub-rs/target/debug/restic
           STEVE_TEST_REQUIRE_SANDBOX: '1'
         run: |
+          # `cargo nextest archive` packs binaries under `target/debug/` without the empty
+          # `target/tmp/` directory Cargo creates for compile-time `env!("CARGO_TARGET_TMPDIR")`.
+          mkdir -p hub-rs/target/tmp
           cargo nextest run \
             --archive-file rust-test-archive.tar.zst \
             --extract-to hub-rs --extract-overwrite \

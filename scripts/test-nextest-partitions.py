@@ -265,6 +265,7 @@ class WorkflowArchiveTests(unittest.TestCase):
             self.assertIn("--archive-file rust-test-archive.tar.zst", body)
             self.assertIn("--extract-to hub-rs --extract-overwrite", body)
             self.assertIn("--workspace-remap hub-rs", body)
+            self.assertIn("mkdir -p hub-rs/target/tmp", body)
             self.assertIn('--partition "$PARTITION"', body)
             self.assertIn("GITHUB_TOKEN", body)
             self.assertIn("STEVE_CI_TOOL_CACHE", body)
