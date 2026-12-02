@@ -172,8 +172,9 @@ class CiWorkflowTests(unittest.TestCase):
 
         release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         release_web = extract_job_block(release_text, "web", RELEASE_WORKFLOW)
-        self.assertIn("npm run check && npm run test:web && npm run build:web:vite", release_web)
-        self.assertNotIn("&& npm run build:web\n", release_web)
+        self.assertIn("npm run build:web:vite", release_web)
+        for forbidden in ("npm run check", "npm run test:web", "playwright", "npm run build:web\n"):
+            self.assertNotIn(forbidden, release_web)
 
     def test_gate_allows_skipped_apple_only_on_non_apple_pr_or_release_notes_skip(self):
         # Web-only PR: apple and macOS Rust skipped, web & browser-extended pass -> gate passes.
@@ -366,31 +367,66 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("release_matrix:", plan)
 
         watchdog = extract_job_block(release_text, "macos-watchdog", RELEASE_WORKFLOW)
+        self.assertRegex(watchdog, r"(?m)^\s+needs:\s*\[plan,\s*web\]", watchdog)
         self.assertIn("needs.plan.outputs.macos_self_hosted == 'true'", watchdog)
+        self.assertIn("needs.web.result == 'success'", watchdog)
         self.assertIn("runs-on: ubuntu-22.04", watchdog)
         self.assertIn("actions: write", watchdog)
         self.assertIn('--stage "build (aarch64-apple-darwin)"', watchdog)
-        self.assertIn('--stage "package (aarch64-apple-darwin)"', watchdog)
+        self.assertNotIn('--stage "package (aarch64-apple-darwin)"', watchdog)
         self._assert_watchdog_timeout_exceeds_max_runtime(watchdog, watchdog_mod.WATCHDOG_MAX_RUNTIME_SECONDS, "release.yml")
+
+        # Release web job only bundles `web/dist`; CI already ran type checks and tests on this exact SHA.
+        web = extract_job_block(release_text, "web", RELEASE_WORKFLOW)
+        self.assertIn("npm run build:web:vite", web)
+        self.assertIn("name: release-web", web)
+        self.assertIn("path: web/dist", web)
+        for forbidden in ("npm run check", "npm run test:web", "playwright"):
+            self.assertNotIn(forbidden, web)
+
+        # Packaging and verification run in-place inside `build` so macOS only acquires one runner per release.
+        self.assertNotRegex(release_text, r"(?m)^  package:")
+        self.assertNotIn("binaries-", release_text)
+        self.assertNotIn("release-binaries.tar", release_text)
 
         build = extract_job_block(release_text, "build", RELEASE_WORKFLOW)
         self.assertIn("name: build (${{ matrix.target }})", build)
+        self.assertRegex(build, r"(?m)^\s+needs:\s*\[plan,\s*web\]", build)
         self.assertIn("fromJSON(needs.plan.outputs.release_matrix)", build)
+        self.assertIn(
+            "runs-on: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) "
+            "&& matrix.runner || (matrix.target == 'aarch64-apple-darwin' && 'macos-15' || 'ubuntu-22.04') }}",
+            build,
+        )
         self.assertIn('touch "$RUNNER_WORKSPACE/cargo-target-release"', build)
         self.assertIn("CARGO_TARGET_DIR=$RUNNER_WORKSPACE/cargo-target-release", build)
+        self.assertIn("cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile release", build)
         self.assertIn("${CARGO_TARGET_DIR:-hub-rs/target}/release", build)
+        self.assertRegex(
+            build,
+            r"(?m)^      - name: Boundary, migration lock and release script checks\n"
+            r"        if: runner\.os == 'Linux'\n"
+            r"        run: sh scripts/ci-script-checks\.sh \"\$GITHUB_REF_NAME\"$",
+        )
+        self.assertIn(
+            'python3 ops/test-release-identity.py "${CARGO_TARGET_DIR:-hub-rs/target}/release/steve-hub"',
+            build,
+        )
+        self.assertIn('python3 scripts/package-release.py restic --target "$TARGET" --out release-restic', build)
+        self.assertIn("name: release-web", build)
+        self.assertIn("python3 scripts/package-release.py package", build)
+        self.assertIn("--restic-dir release-restic", build)
+        self.assertIn("python3 scripts/package-release.py verify", build)
+        self.assertIn("name: bundle-${{ matrix.target }}", build)
         self.assertIn(f"name: {rerun_mod.PRUNE_STEP_NAME}", build)
         self.assertIn("scripts/prune-self-hosted-cache.py", build)
 
-        package = extract_job_block(release_text, "package", RELEASE_WORKFLOW)
-        self.assertIn("name: package (${{ matrix.target }})", package)
-        self.assertIn("fromJSON(needs.plan.outputs.release_matrix)", package)
-        self.assertIn(f"name: {rerun_mod.PRUNE_STEP_NAME}", package)
-        self.assertIn("scripts/prune-self-hosted-cache.py", package)
-
         # Release attestation uses `--deny-self-hosted-runners`, so `publish` must stay on hosted Ubuntu.
         publish = extract_job_block(release_text, "publish", RELEASE_WORKFLOW)
+        self.assertRegex(publish, r"(?m)^\s+needs:\s*build$", publish)
         self.assertIn("runs-on: ubuntu-24.04", publish)
+        self.assertIn("pattern: bundle-*", publish)
+        self.assertIn("actions/attest-build-provenance@", publish)
         self.assertIn("--deny-self-hosted-runners", publish)
 
     def test_ci_and_release_rerun_workflows_are_split_and_cover_failures_and_cancellations(self):

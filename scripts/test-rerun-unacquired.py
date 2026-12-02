@@ -273,7 +273,7 @@ class Decide(unittest.TestCase):
                     ("Complete job", "success"),
                 ],
             ),
-            job(31, "package (aarch64-apple-darwin)", "skipped", steps=0),
+            job(31, "publish", "skipped", steps=0),
             job(32, "macOS runner watchdog", "success"),
         ]
         dec = rerun.decide(jobs, annotations, attempt=1)
