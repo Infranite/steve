@@ -1,28 +1,37 @@
 name: CI rerun
-# GitHub's hosted macOS arm64 runners are sometimes all taken; GitHub then cancels a waiting job with no
-# step run ("The job was not acquired by Runner of type hosted even after multiple attempts"), and the CI
-# gate fails without having tested anything. When a CI push run on main fails, scripts/rerun-unacquired.py
-# reruns its failed jobs, but only if every failure is such an unacquired job (or the gate and `rust`
-# jobs that merely report on it), at most three times per run, and only while no newer push run exists (a
-# rerun re-enters the ci-main group and would cancel that run's pending place). A job that ran and failed is
-# a result, never rerun. cut-release.py takes a run's latest attempt.
+# Automatic runner-availability recovery for trusted CI (`main`) and Release (`v*`) push runs:
+# 1. Hosted macOS runner unacquired (0 steps run, "not acquired by Runner"): reruns failed jobs only.
+# 2. Self-hosted macOS queue watchdog cancel (`STEVE_MACOS_WATCHDOG_CANCEL` annotation): requests a
+#    full run rerun so the next attempt (`attempt > 1`) automatically falls back to GitHub-hosted
+#    `macos-15`.
+# 3. Mid-run runner loss ("lost communication with the server" / shutdown signal with no earlier
+#    failed step): requests a full run rerun so the next attempt falls back to `macos-15`.
+# Real build/test failures and manual cancellations are never rerun. At most three reruns per run,
+# and only while no newer push run exists on the same workflow and branch/tag.
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Release]
     types: [completed]
-    branches: [main]
 permissions:
   actions: write
   checks: read
   contents: read
 jobs:
   rerun:
-    if: ${{ github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'failure' }}
+    if: >-
+      ${{
+        github.event.workflow_run.event == 'push'
+        && (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled')
+        && (
+          (github.event.workflow_run.name == 'CI' && github.event.workflow_run.head_branch == 'main')
+          || github.event.workflow_run.name == 'Release'
+        )
+      }}
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rerun failed jobs that never got a runner
+      - name: Rerun jobs failed or cancelled by runner availability
         env:
           GITHUB_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
