@@ -37,9 +37,35 @@ if sys.argv[1:2] == ["pr"]:
     if verb == "create":
         n = str(100 + len(prs))
         prs[n] = {"base": opt("--base"), "head": opt("--head"), "sha": og("rev-parse", "refs/heads/" + opt("--head")),
-                  "title": opt("--title"), "body": opt("--body"), "state": "OPEN", "merged": None}
+                  "title": opt("--title"), "body": opt("--body"), "state": "OPEN", "merged": None,
+                  "isCrossRepository": False, "reopens": 0}
         save()
         print("https://github.example/acme/app/pull/" + n)
+    elif verb == "list":
+        head_f = opt("--head") if "--head" in rest else None
+        base_f = opt("--base") if "--base" in rest else None
+        state_f = opt("--state").upper() if "--state" in rest else "OPEN"
+        out = []
+        for num, p in prs.items():
+            if state_f != "ALL" and p["state"] != state_f:
+                continue
+            if head_f and p["head"] != head_f:
+                continue
+            if base_f and p["base"] != base_f:
+                continue
+            out.append({
+                "number": int(num),
+                "url": "https://github.example/acme/app/pull/" + num,
+                "title": p["title"],
+                "state": p["state"],
+                "headRefName": p["head"],
+                "headRefOid": p["sha"],
+                "baseRefName": p["base"],
+                "isCrossRepository": p.get("isCrossRepository", False),
+            })
+        for extra in ci.get("extra_open_prs") or []:
+            out.append(extra)
+        print(json.dumps(out))
     elif verb == "merge":
         pr = prs[rest[0]]
         assert "--merge" in rest and opt("--match-head-commit") == pr["sha"], args
@@ -63,7 +89,15 @@ if sys.argv[1:2] == ["pr"]:
         pr = prs[rest[0]]
         print(json.dumps({"state": pr["state"], "mergeCommit": {"oid": pr["merged"]} if pr["merged"] else None}))
     elif verb == "close":
+        if ci.get("close_fail"):
+            sys.exit(ci["close_fail"])
         prs[rest[0]]["state"] = "CLOSED"
+        save()
+    elif verb == "reopen":
+        if ci.get("reopen_fail"):
+            sys.exit(ci["reopen_fail"])
+        prs[rest[0]]["state"] = "OPEN"
+        prs[rest[0]]["reopens"] = prs[rest[0]].get("reopens", 0) + 1
         save()
     else:
         sys.exit("fake gh: unexpected " + args)
@@ -125,6 +159,20 @@ if tested and any(p["sha"] == tested.group(1) for p in prs.values()):
         tree = og("write-tree", env={"GIT_INDEX_FILE": index})
         og("update-ref", "refs/heads/main", og("commit-tree", tree, "-p", main, "-m", mv_msg), main)
     rel = ci.get("release_pr", {})
+    matched_pr = next(p for p in prs.values() if p["sha"] == tested.group(1))
+    poll_file = prs_file + ".pr_polls"
+    poll_count = int(open(poll_file).read()) if os.path.exists(poll_file) else 0
+    poll_count += 1
+    open(poll_file, "w").write(str(poll_count))
+    if rel.get("none"):
+        print(json.dumps({"total_count": 0, "workflow_runs": []}))
+        sys.exit(0)
+    if rel.get("appear_after_reopen") and matched_pr.get("reopens", 0) == 0:
+        print(json.dumps({"total_count": 0, "workflow_runs": []}))
+        sys.exit(0)
+    if rel.get("appear_after_polls") and poll_count <= rel["appear_after_polls"]:
+        print(json.dumps({"total_count": 0, "workflow_runs": []}))
+        sys.exit(0)
     runs = [{"id": 88, "run_number": 9, "head_sha": tested.group(1), "event": "pull_request",
              "head_branch": "release", "status": rel.get("status", "completed"),
              "conclusion": rel.get("conclusion", "success"), "html_url": "https://github.example/runs/88"}]
@@ -172,7 +220,7 @@ def fake_gh(tmp):
 
 def set_ci(**state):
     Path(ENV["FAKE_GH_CI"]).write_text(json.dumps(state))
-    for once in (".moved", ".modified"):
+    for once in (".moved", ".modified", ".pr_polls"):
         Path(ENV["FAKE_GH_PRS"] + once).unlink(missing_ok=True)
 
 
@@ -1768,10 +1816,272 @@ def protocol_bump_lint_checks():
         ok("git-backed lint catches unbumped baseline edits, PROTOCOL jumps, missing reasons, and accepts compliant +1 bumps")
 
 
+def ci_appear_and_reuse_checks():
+    """Verify configurable CI_APPEAR wait, close+reopen retrigger, pending PR retention, reuse, and fail-closed guards."""
+    with tempfile.TemporaryDirectory(prefix="steve-cut-resume-") as tmp:
+        fake_gh(tmp)
+        origin, a = setup(tmp)
+
+        # CLI validation for --ci-appear.
+        r = cut(a, "cut", "--skip-ci", "--ci-appear", "60")
+        assert r.returncode == 1 and "--ci-appear cannot be combined with --skip-ci" in r.stderr, r
+        r = cut(a, "cut", "--ci-appear", "-1")
+        assert r.returncode == 1 and "--ci-appear must be non-negative" in r.stderr, r
+
+        m = load_module("cut_release_resume")
+        assert m.CI_APPEAR == 300 and m.CI_APPEAR_RETRIES == 1
+
+        saved_env = dict(os.environ)
+        os.environ.update({k: v for k, v in ENV.items() if k.startswith(("GIT_", "FAKE_GH_")) or k == "PATH"})
+        real_monotonic, real_sleep = m.time.monotonic, m.time.sleep
+
+        class FakeClock:
+            def __init__(self):
+                self.now = 1000.0
+                self.sleeps = []
+
+            def monotonic(self):
+                return self.now
+
+            def sleep(self, seconds):
+                assert seconds > 0, f"polling loop must never busy-spin with sleep({seconds})"
+                self.sleeps.append(seconds)
+                self.now += seconds
+
+        def set_prs_json(data):
+            Path(ENV["FAKE_GH_PRS"]).write_text(json.dumps(data))
+
+        try:
+            # 1. Delayed PR CI run appearing at 240s (> old 180s, < new 300s default) succeeds with 0 reopens.
+            commit(a, {"src/d1.txt": "1\n"}, "fix(hub): wait patiently for delayed CI")
+            git(a, "push", "-q", "origin", "main")
+            set_ci(conclusion="success", release_pr={"appear_after_polls": 8, "conclusion": "success"})
+            clock = FakeClock()
+            m.time.monotonic, m.time.sleep = clock.monotonic, clock.sleep
+            before = len(prs())
+            assert m.cut(a, "main", None, None, False) == "0.2.25"
+            assert len(prs()) == before + 1
+            pr_rec = list(prs().values())[-1]
+            assert pr_rec["state"] == "MERGED" and pr_rec["reopens"] == 0, pr_rec
+            assert sum(clock.sleeps) == 240, clock.sleeps
+            assert git(origin, "branch", "--list", "release/*") == ""
+            ok("delayed release PR CI (>180s, <300s default) succeeds without closing or reopening PR")
+
+            # 2. Custom --ci-appear=60 triggers close+reopen once on the SAME PR and recovers dropped webhook.
+            git(a, "fetch", "-q", "origin")
+            git(a, "checkout", "-q", "-B", "main", "origin/main")
+            commit(a, {"src/d2.txt": "2\n"}, "fix(hub): recover dropped webhook via reopen")
+            git(a, "push", "-q", "origin", "main")
+            set_ci(conclusion="success", release_pr={"appear_after_reopen": True, "conclusion": "success"})
+            clock = FakeClock()
+            m.time.monotonic, m.time.sleep = clock.monotonic, clock.sleep
+            before = len(prs())
+            assert m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60) == "0.2.26"
+            assert len(prs()) == before + 1
+            pr_rec = list(prs().values())[-1]
+            assert pr_rec["state"] == "MERGED" and pr_rec["reopens"] == 1, pr_rec
+            # Waited 60s before reopen + 1 poll sleep after reopen before seeing the run.
+            assert sum(clock.sleeps) == 90, clock.sleeps
+            ok("missing release PR CI retries via close+reopen on the same PR after custom ci_appear")
+
+            # 3. Missing CI run even after retry leaves PR & branch OPEN; next cut resumes the exact same PR
+            #    even if an untested commit lands on main in the meantime.
+            git(a, "fetch", "-q", "origin")
+            git(a, "checkout", "-q", "-B", "main", "origin/main")
+            commit(a, {"src/d3.txt": "3\n"}, "fix(hub): keep open PR on Actions outage")
+            tested_base = git(a, "rev-parse", "HEAD")
+            git(a, "push", "-q", "origin", "main")
+            set_ci(conclusion="success", release_pr={"none": True})
+            clock = FakeClock()
+            m.time.monotonic, m.time.sleep = clock.monotonic, clock.sleep
+            before = len(prs())
+            try:
+                m.cut(a, "main", None, None, False, ci_wait=900, ci_appear=300)
+                raise AssertionError("cut released with no CI run")
+            except m.PendingReleasePr as e:
+                assert "left open on release/v0.2.27" in str(e) and "after 1 re-trigger retry" in str(e), e
+            assert sum(clock.sleeps) == 600, clock.sleeps
+            assert len(prs()) == before + 1
+            pr_num, pr_rec = list(prs().items())[-1]
+            assert pr_rec["state"] == "OPEN" and pr_rec["reopens"] == 1, pr_rec
+            remote_sha = git(origin, "rev-parse", "refs/heads/release/v0.2.27")
+            assert remote_sha == pr_rec["sha"] and git(origin, "tag", "-l", "v0.2.27") == ""
+
+            # An untested commit arrives on main while the release PR is waiting; tested base is still `tested_base`.
+            commit(a, {"src/untested.txt": "u\n"}, "feat(ui): queued feature waits for next release")
+            untested_head = git(a, "rev-parse", "HEAD")
+            git(a, "push", "-q", "origin", "main")
+
+            # GitHub Actions recovers: run real CLI `cut --ci-appear 120` -> reuses PR #pr_num without opening a new PR!
+            m.time.monotonic, m.time.sleep = real_monotonic, real_sleep
+            set_ci(
+                commits={
+                    tested_base: {"conclusion": "success"},
+                    untested_head: {"status": "queued"},
+                },
+                release_pr={"conclusion": "success"},
+            )
+            r = cut(a, "cut", "--ci-appear", "120")
+            assert r.returncode == 0 and "released v0.2.27" in r.stdout, r
+            assert f"reusing open release pull request #{pr_num}" in r.stderr, r.stderr
+            assert len(prs()) == before + 1, "reuse must not open a second PR"
+            assert prs()[pr_num]["state"] == "MERGED"
+            assert git(origin, "rev-parse", "v0.2.27^{commit}") == remote_sha
+            assert git(origin, "rev-parse", "v0.2.27^{commit}^") == tested_base
+            assert git(origin, "branch", "--list", "release/*") == ""
+            ok("missing CI after retry leaves release PR open and next cut resumes the exact same PR")
+
+            # 4. --ci-wait expiry on running CI also leaves PR open; if reused PR later FAILS CI, it IS closed & cleaned.
+            set_ci(conclusion="success", release_pr={"status": "in_progress", "conclusion": None})
+            before = len(prs())
+            r = cut(a, "cut", "--ci-wait", "0")
+            assert r.returncode == 1 and "left open on release/v0.3.0" in r.stderr, r
+            assert len(prs()) == before + 1
+            pr_num, pr_rec = list(prs().items())[-1]
+            assert pr_rec["state"] == "OPEN" and git(origin, "branch", "--list", "release/v0.3.0") != ""
+
+            set_ci(conclusion="success", release_pr={"conclusion": "failure"})
+            r = cut(a, "cut", "--ci-wait", "0")
+            assert r.returncode == 1 and f"reusing open release pull request #{pr_num}" in r.stderr, r
+            assert f"failure on release pull request #{pr_num}" in r.stderr, r
+            assert prs()[pr_num]["state"] == "CLOSED"
+            assert git(origin, "branch", "--list", "release/*") == ""
+            ok("in-progress CI timeout keeps PR open; resumed PR that later fails CI closes and deletes branch")
+
+            # 5. Strict SHA-consistency, same-repo, and version-uniqueness reuse guards fail closed.
+            set_ci(conclusion="success", release_pr={"status": "in_progress", "conclusion": None})
+            r = cut(a, "cut", "--ci-wait", "0")
+            assert r.returncode == 1 and "left open on release/v0.3.0" in r.stderr, r
+            guard_num, orig_pr = list(prs().items())[-1]
+            orig_sha = git(origin, "rev-parse", "refs/heads/release/v0.3.0")
+            orig_all_prs = prs()
+
+            # (a) Head SHA mismatch between GitHub PR and origin/release/v0.3.0.
+            tampered = json.loads(json.dumps(orig_all_prs))
+            tampered[guard_num]["sha"] = "0" * 40
+            set_prs_json(tampered)
+            set_ci(conclusion="success", release_pr={"conclusion": "success"})
+            r = cut(a, "cut")
+            assert r.returncode == 1 and "does not match origin" in r.stderr, r
+
+            # (b) Cross-repository (fork) PR spoofing refused.
+            tampered = json.loads(json.dumps(orig_all_prs))
+            tampered[guard_num]["isCrossRepository"] = True
+            set_prs_json(tampered)
+            r = cut(a, "cut")
+            assert r.returncode == 1 and "no matching open same-repository release pull request" in r.stderr, r
+
+            # (c) Duplicate open release PRs refused.
+            set_prs_json(orig_all_prs)
+            set_ci(
+                conclusion="success",
+                release_pr={"conclusion": "success"},
+                extra_open_prs=[{
+                    "number": 999,
+                    "url": "https://github.example/acme/app/pull/999",
+                    "title": "chore(release): v0.3.0",
+                    "state": "OPEN",
+                    "headRefName": "release/v0.3.0",
+                    "headRefOid": orig_sha,
+                    "baseRefName": "main",
+                    "isCrossRepository": False,
+                }],
+            )
+            r = cut(a, "cut")
+            assert r.returncode == 1 and "multiple open release pull requests" in r.stderr, r
+
+            # (d) PR title mismatch refused.
+            tampered = json.loads(json.dumps(orig_all_prs))
+            tampered[guard_num]["title"] = "chore(release): v9.9.9"
+            set_prs_json(tampered)
+            set_ci(conclusion="success", release_pr={"conclusion": "success"})
+            r = cut(a, "cut")
+            assert r.returncode == 1 and "title is" in r.stderr, r
+
+            # (e) Notes text mismatch (commit on same base & title, but altered release notes) refused.
+            git(a, "fetch", "-q", "origin")
+            git(a, "checkout", "-q", "-b", "tamper-notes", "origin/main")
+            commit(a, {"docs/releases/0.3.0.md": "# Steve v0.3.0\n\ntampered\n"}, "chore(release): v0.3.0")
+            tampered_sha = git(a, "rev-parse", "HEAD")
+            git(a, "push", "-q", "--force", "origin", f"{tampered_sha}:refs/heads/release/v0.3.0")
+            tampered = json.loads(json.dumps(orig_all_prs))
+            tampered[guard_num]["sha"] = tampered_sha
+            set_prs_json(tampered)
+            r = cut(a, "cut")
+            assert r.returncode == 1 and "differs from the current generated notes" in r.stderr, r
+
+            # (f) Extra file on release branch refused.
+            git(a, "checkout", "-q", "-b", "tamper-extra", "origin/main")
+            orig_notes = git(origin, "show", f"{orig_sha}:docs/releases/0.3.0.md")
+            commit(a, {"docs/releases/0.3.0.md": orig_notes, "README.md": "extra\n"}, "chore(release): v0.3.0")
+            extra_sha = git(a, "rev-parse", "HEAD")
+            git(a, "push", "-q", "--force", "origin", f"{extra_sha}:refs/heads/release/v0.3.0")
+            tampered = json.loads(json.dumps(orig_all_prs))
+            tampered[guard_num]["sha"] = extra_sha
+            set_prs_json(tampered)
+            r = cut(a, "cut")
+            assert r.returncode == 1 and "does not add only" in r.stderr, r
+
+            # Restore genuine orig_sha and orig PR, then test (g) moved tested base refused.
+            git(a, "push", "-q", "--force", "origin", f"{orig_sha}:refs/heads/release/v0.3.0")
+            set_prs_json(orig_all_prs)
+            git(a, "checkout", "-q", "-B", "main", "origin/main")
+            commit(a, {"src/moved.txt": "m\n"}, "fix(core): another tested fix on main")
+            git(a, "push", "-q", "origin", "main")
+            r = cut(a, "cut")
+            assert r.returncode == 1 and "not current tested base" in r.stderr, r
+
+            # (h) Version uniqueness: already-tagged version refused even when open PR exists.
+            git(a, "tag", "-a", "v0.3.0", "-m", "Steve v0.3.0", "origin/main")
+            git(a, "push", "-q", "origin", "refs/tags/v0.3.0")
+            r = cut(a, "cut", "--version", "0.3.0", "--reason", "duplicate version test")
+            assert r.returncode == 1 and "v0.3.0 is already on origin" in r.stderr, r
+
+            # Clean up release/v0.3.0 for check 6.
+            git(a, "push", "-q", "origin", "--delete", "release/v0.3.0")
+            ok("reuse fails closed on head SHA, fork PR, duplicate PR, title, notes, extra-file, base, and tag mismatches")
+
+            # 6. Retrigger failure safety: close_fail keeps PR open; reopen_fail cleans up branch.
+            git(a, "fetch", "-q", "origin")
+            git(a, "checkout", "-q", "-B", "main", "origin/main")
+            commit(a, {"src/r1.txt": "r1\n"}, "fix(hub): check retrigger failure modes")
+            git(a, "push", "-q", "origin", "main")
+            clock = FakeClock()
+            m.time.monotonic, m.time.sleep = clock.monotonic, clock.sleep
+            set_ci(conclusion="success", release_pr={"none": True}, close_fail="HTTP 502")
+            before = len(prs())
+            try:
+                m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60)
+                raise AssertionError("cut succeeded when close failed")
+            except m.PendingReleasePr as e:
+                assert "failed before closing" in str(e) and "left open on release/v0.3.1" in str(e), e
+            r_num, r_rec = list(prs().items())[-1]
+            assert len(prs()) == before + 1 and r_rec["state"] == "OPEN"
+            assert git(origin, "branch", "--list", "release/v0.3.1") != ""
+
+            # Now reuse that open PR, let close succeed but fail reopen -> branch must be cleaned up.
+            clock = FakeClock()
+            m.time.monotonic, m.time.sleep = clock.monotonic, clock.sleep
+            set_ci(conclusion="success", release_pr={"none": True}, reopen_fail="HTTP 500")
+            try:
+                m.cut(a, "main", None, None, False, ci_wait=600, ci_appear=60)
+                raise AssertionError("cut succeeded when reopen failed")
+            except m.Refused as e:
+                assert not isinstance(e, m.PendingReleasePr) and "reopening failed" in str(e), e
+            assert prs()[r_num]["state"] == "CLOSED"
+            assert git(origin, "branch", "--list", "release/v0.3.1") == ""
+            ok("retrigger failure keeps PR open if close fails and cleans up branch if reopen fails")
+        finally:
+            m.time.monotonic, m.time.sleep = real_monotonic, real_sleep
+            os.environ.clear()
+            os.environ.update(saved_env)
+
+
 if __name__ == "__main__":
     unit_checks()
     integration_checks()
     latest_tested_checks()
     upgrade_dedupe_and_integration_checks()
     protocol_bump_lint_checks()
+    ci_appear_and_reuse_checks()
     print("All cut-release checks passed")
