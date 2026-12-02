@@ -171,7 +171,7 @@ impl steve_flow::Core for FlowCore {
         item_id: &str,
         text: &str,
         mode: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), steve_flow::SupplementError> {
         let mode = match mode {
             "steer" => steve_core::SupplementMode::Steer,
             "new" => steve_core::SupplementMode::New,
@@ -183,21 +183,54 @@ impl steve_flow::Core for FlowCore {
             item_id.to_string(),
             text.to_string(),
         );
-        blocking(move || {
+        tokio::task::spawn_blocking(move || {
+            let is_ending_or_closed = |i: &steve_store::Item| {
+                i.phase == steve_types::ItemPhase::Closed
+                    || (i.phase == steve_types::ItemPhase::Closing
+                        && i.closing
+                            .as_ref()
+                            .is_none_or(|c| c.kind != steve_types::CloseKind::Complete))
+            };
             match c
                 .store()
                 .store()
                 .items()
                 .get(&id)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| steve_flow::SupplementError::Other(e.to_string()))?
             {
-                Some(i) if i.workspace_id == ws => {}
-                _ => return Err(crate::api::Noun::Item.missing()),
+                Some(i) if i.workspace_id == ws => {
+                    if is_ending_or_closed(&i) {
+                        return Err(steve_flow::SupplementError::ItemClosed(
+                            steve_core::cycle::closed_msg(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(steve_flow::SupplementError::Other(
+                        crate::api::Noun::Item.missing(),
+                    ));
+                }
             }
-            c.supplement(&id, &text, mode, &[], "steve")
-                .map_err(|e| e.to_string())
+            c.supplement(&id, &text, mode, &[], "steve").map_err(|e| {
+                // Re-check the committed phase on 409 conflict to catch concurrent close or
+                // non-completing closing states without matching localized error text.
+                if matches!(e, steve_core::CoreError::Status(409, _))
+                    && c.store()
+                        .store()
+                        .items()
+                        .get(&id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|i| is_ending_or_closed(&i))
+                {
+                    steve_flow::SupplementError::ItemClosed(e.to_string())
+                } else {
+                    steve_flow::SupplementError::Other(e.to_string())
+                }
+            })
         })
         .await
+        .map_err(|e| steve_flow::SupplementError::Other(e.to_string()))?
     }
 }
 
@@ -314,4 +347,116 @@ pub fn build(env: Env<'_>) -> Result<Built, BackendError> {
     let mut registry = crate::wire::install::domain::ModuleRegistry::new();
     registry.install(&env)?;
     Ok(registry.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steve_flow::Core as _;
+
+    #[tokio::test]
+    async fn flow_core_supplement_returns_typed_item_closed_for_ended_item() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_string_lossy().into_owned();
+        let cfg = crate::config::Config::from_vars(|k| match k {
+            "STEVE_HOME" => Some(home.clone()),
+            _ => None,
+        })
+        .expect("config");
+        let bus = crate::bus::Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).expect("store");
+        let domain = crate::wire::core::CoreDomain::for_test(&cfg, store.clone(), &bus, None);
+        domain.seed().await.expect("seed");
+        let item = store
+            .items()
+            .create(
+                "default",
+                &steve_store::NewItem {
+                    title: "Ended PR item".into(),
+                    goal: "Already finished".into(),
+                    bot_id: "steve".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("create item")
+            .expect("item row");
+        let now = steve_store::now();
+        store
+            .write::<_, steve_store::StoreError>(|tx| {
+                steve_store::lifecycle_write_in(
+                    tx,
+                    &item.id,
+                    &steve_store::LifecycleWrite {
+                        phase: steve_types::ItemPhase::Closed,
+                        cycle: item.cycle,
+                        delivery_revision: item.delivery_revision,
+                        outcome: Some("completed".into()),
+                        closed_at: Some(now),
+                        closed_reason: Some("accepted".into()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .expect("close item");
+
+        let flow_core = FlowCore {
+            core: domain.core.clone(),
+            preflight: None,
+        };
+        let err = flow_core
+            .supplement("default", &item.id, "PR #99 checks failed", "auto")
+            .await
+            .expect_err("closed item supplement must be refused");
+        assert!(
+            matches!(err, steve_flow::SupplementError::ItemClosed(_)),
+            "expected SupplementError::ItemClosed, got {err:?}"
+        );
+
+        // Ending (`ItemPhase::Closing` with Cancel) must also map to SupplementError::ItemClosed.
+        let closing_item = store
+            .items()
+            .create(
+                "default",
+                &steve_store::NewItem {
+                    title: "Cancelling PR item".into(),
+                    goal: "Stopping".into(),
+                    bot_id: "steve".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("create closing item")
+            .expect("closing item row");
+        store
+            .write::<_, steve_store::StoreError>(|tx| {
+                steve_store::lifecycle_write_in(
+                    tx,
+                    &closing_item.id,
+                    &steve_store::LifecycleWrite {
+                        phase: steve_types::ItemPhase::Closing,
+                        cycle: closing_item.cycle,
+                        delivery_revision: closing_item.delivery_revision,
+                        closing: Some(steve_types::CloseRequest {
+                            kind: steve_types::CloseKind::Cancel,
+                            reason: "cancelled".into(),
+                            by: "owner".into(),
+                            at: now,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+            })
+            .expect("set closing");
+        let closing_err = flow_core
+            .supplement("default", &closing_item.id, "PR #100 checks failed", "auto")
+            .await
+            .expect_err("closing/cancelling item supplement must be refused");
+        assert!(
+            matches!(closing_err, steve_flow::SupplementError::ItemClosed(_)),
+            "expected SupplementError::ItemClosed for Closing/Cancel, got {closing_err:?}"
+        );
+    }
 }

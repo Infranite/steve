@@ -32,6 +32,19 @@ pub struct ItemRequest {
     pub run_id: String,
 }
 
+/// Typed failure returned by [`Core::supplement`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SupplementError {
+    /// The target item is already in [`steve_types::ItemPhase::Closed`]. Callers must apply their
+    /// domain policy for closed items (ignore, propose, or open a new cycle explicitly) rather
+    /// than reporting an automation crash.
+    #[error("{0}")]
+    ItemClosed(String),
+    /// Any other failure (missing item, store error, unwired runtime, etc.).
+    #[error("{0}")]
+    Other(String),
+}
+
 /// steve-core, as far as schedules need it. Errors are messages for the run's `error` column.
 #[async_trait]
 pub trait Core: Send + Sync {
@@ -68,9 +81,9 @@ pub trait Core: Send + Sync {
         item_id: &str,
         text: &str,
         mode: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), SupplementError> {
         let _ = (ws, item_id, text, mode);
-        Err("补充事项还没有接上".into())
+        Err(SupplementError::Other("补充事项还没有接上".into()))
     }
 }
 

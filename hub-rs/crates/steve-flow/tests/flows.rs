@@ -882,6 +882,115 @@ async fn item_link_by_ref_supplements_and_falls_back() {
 }
 
 #[tokio::test]
+async fn item_link_on_closed_item_ignores_or_falls_back_without_failing() {
+    let Env { e, .. } = env();
+    let ignore_flow = create_flow(
+        &e,
+        "链接已结束事项-忽略",
+        json!({
+            "nodes": [
+                {"id": "t", "kind": "trigger", "config": {"source": "github", "types": ["github.pr_comment"]}},
+                {"id": "l", "kind": "action", "config": {"action": "item.link", "by": "ref", "fallback": "none"}}
+            ],
+            "edges": [{"from": "t", "to": "l"}]
+        }),
+    )
+    .await;
+    enable(&e, &ignore_flow).await;
+
+    let create_flow_id = create_flow(
+        &e,
+        "链接已结束事项-新建",
+        json!({
+            "nodes": [
+                {"id": "t", "kind": "trigger", "config": {"source": "github", "types": ["github.check_failed"]}},
+                {"id": "l", "kind": "action", "config": {"action": "item.link", "by": "ref", "fallback": "create", "mode": "propose"}}
+            ],
+            "edges": [{"from": "t", "to": "l"}]
+        }),
+    )
+    .await;
+    enable(&e, &create_flow_id).await;
+
+    // Seed ST-1 through the flow fixture and close it.
+    let seed = steve_store::testkit::flow::create_item(
+        e.env.store(),
+        steve_store::testkit::flow::FixtureItem {
+            ws: WS,
+            title: "Original work",
+            bot: "steve",
+            project: None,
+            source: &json!(["GitHub", "sig"]),
+            requester: None,
+            tag_ids: &[],
+            propose: false,
+            accept_auto: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(seed, "ST-1");
+    steve_store::testkit::flow::set_item_phase(
+        e.env.store(),
+        &seed,
+        steve_types::ItemPhase::Closed,
+    )
+    .unwrap();
+
+    // fallback=none on closed item -> ignored cleanly (never failed).
+    let ev_ignore = e
+        .flow
+        .ingest(
+            WS,
+            None,
+            RawEvent::new(
+                "github",
+                "github.pr_comment",
+                "closed-none-1",
+                steve_store::now(),
+                "ST-1 有新评论",
+            ),
+        )
+        .await
+        .unwrap()
+        .id()
+        .unwrap()
+        .to_string();
+    eventually_sync(
+        "Linking to a closed item with fallback=none settles as ignored.",
+        || event_outcome(&e, &ev_ignore).0 == "ignored",
+    )
+    .await;
+
+    // fallback=create on closed item -> creates follow-up proposal item instead of failing.
+    let ev_create = e
+        .flow
+        .ingest(
+            WS,
+            None,
+            RawEvent::new(
+                "github",
+                "github.check_failed",
+                "closed-create-1",
+                steve_store::now(),
+                "ST-1 的 PR 检查失败",
+            ),
+        )
+        .await
+        .unwrap()
+        .id()
+        .unwrap()
+        .to_string();
+    eventually_sync(
+        "Linking to a closed item with fallback=create settles as a new item.",
+        || event_outcome(&e, &ev_create).0 == "item",
+    )
+    .await;
+    assert_ne!(req_item(&e, &ev_create), "ST-1");
+    assert_eq!(e.core.created().len(), 1);
+    assert!(e.core.created()[0].propose);
+}
+
+#[tokio::test]
 async fn notify_to_item_wait_delay_and_sub_flows() {
     let Env { e, .. } = env();
     // a child that ignores, called by a parent that waits 30m and then notifies

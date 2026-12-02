@@ -170,7 +170,28 @@ impl Core for FakeCore {
         Ok("现在：0 件等你，1 件在进行，今天完成 2 件。".into())
     }
 
-    async fn supplement(&self, _: &str, item_id: &str, text: &str, _: &str) -> Result<(), String> {
+    async fn supplement(
+        &self,
+        ws: &str,
+        item_id: &str,
+        text: &str,
+        _: &str,
+    ) -> Result<(), crate::SupplementError> {
+        let closed = self
+            .with_store(|s| {
+                Ok(s.items()
+                    .get(item_id)
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|i| {
+                        i.workspace_id == ws && i.phase == steve_types::ItemPhase::Closed
+                    }))
+            })
+            .unwrap_or(false);
+        if closed {
+            return Err(crate::SupplementError::ItemClosed(
+                "item is closed; start a new cycle first".into(),
+            ));
+        }
         lock(&self.calls).push(CoreCall::Supplement {
             item: item_id.into(),
             text: text.into(),

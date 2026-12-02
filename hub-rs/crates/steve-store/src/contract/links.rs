@@ -35,6 +35,8 @@ pub fn subject_for_object(
             .and_where(Expr::col("predicate").eq(predicate))
             .and_where(Expr::col("object_type").eq(object_kind))
             .and_where(Expr::col("object_id").eq(object))
+            .order_by("created", Order::Asc)
+            .order_by("subject_id", Order::Asc)
             .limit(1),
         |r| r.get(0),
     )

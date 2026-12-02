@@ -254,7 +254,7 @@ async fn linked(gh: &GitHub, cx: &McpCx) -> Result<LinkedOutcome, String> {
         .read(move |c| {
             let active_conn_ids = active_github_conn_ids(c, &ws)?;
             let mut prs = Vec::new();
-            for p in steve_store::github::prs(c, &ws, None, false, Some(&item_id))? {
+            for p in crate::link::prs_for_item(c, &ws, &item_id)? {
                 if let Some(r) = steve_store::github::repo_get(c, &p.repo_id)?
                     && active_conn_ids.contains(&r.connection_id)
                 {
