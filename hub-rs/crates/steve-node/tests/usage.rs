@@ -43,13 +43,20 @@ fn choice() -> HarnessChoice {
 /// the 60 s deadline of [`limits`]). The budget is above all of that, so only the message the meter
 /// sends after the control file reaches it, however late the sampler's first poll comes.
 const OUTPUT_BUDGET: u64 = 256 << 10;
-/// The longest a test waits for something it observes (a live report, an attempt's end). It only
-/// bounds a failure: a loaded runner, not the code under test, decides how long these take.
 /// How far ahead of its start a deadline stop is set: time for the meter to start and report live
 /// usage before it (the test then persists its tail under a poll hold, not against this clock).
 const DEADLINE_AFTER_MS: i64 = 5_000;
-/// The bound on a stop and its settlement, from the moment its condition is armed.
-const STOP_WAIT: Duration = Duration::from_secs(8);
+/// Idle budget for the `idle` stop case: comfortably above the meter's 50 ms keep-alive cadence
+/// while still far below the 60 s job deadline.
+const IDLE_AFTER_MS: u64 = 1_250;
+/// Idle budget for non-idle stop cases: long enough not to preempt output/tools/turns/policy/deadline,
+/// and strictly above [`STOP_WAIT`] so a missed stop condition cannot silently pass under the clock.
+const NON_IDLE_BUDGET_MS: u64 = 15_000;
+/// Bound on stop + settlement once the stop condition is armed: covers `stop_adapter` (up to 2.5 s
+/// TERM+KILL wait), `Sampler::finish` (`SETTLE_WAIT` = 3 s), `confirm_gone` (up to 3 s), and loaded
+/// CI runner scheduling headroom, while staying strictly below the `NON_IDLE_BUDGET_MS` + 3 s
+/// fallback and the 60 s job deadline.
+const STOP_WAIT: Duration = Duration::from_secs(12);
 
 fn limits() -> Limits {
     Limits {
@@ -882,7 +889,11 @@ impl Fixture {
                 budget: ResearchBudget {
                     max_turns: Some(if action == "turns" { 1 } else { 32 }),
                     max_tools: Some(if action == "tools" { 1 } else { 32 }),
-                    idle_ms: if action == "idle" { 1250 } else { 15000 },
+                    idle_ms: if action == "idle" {
+                        IDLE_AFTER_MS
+                    } else {
+                        NON_IDLE_BUDGET_MS
+                    },
                 },
                 steve_tools: false,
                 earlier: vec![],
@@ -984,9 +995,10 @@ async fn think_and_research_cancel_persisted_unpolled_tails_concurrently_and_iso
         ));
         f.final_once_before_end(attempt, expected(70, 80, 30, 7));
     }
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(7),
-        "bounded process stop plus settlement"
+        elapsed < STOP_WAIT,
+        "bounded process stop plus settlement took {elapsed:?} (limit {STOP_WAIT:?})"
     );
     f.process_gone(&think).await;
     f.process_gone(&research).await;
@@ -1014,28 +1026,101 @@ async fn research_stop_budgets_and_policy_settle_persisted_tail_without_new_tool
         let source = f.stop_job(&attempt, true, action).await;
         let _hold = f.persist_unpolled_tail(&attempt, &source).await;
         // For `idle` the meter's heartbeats end only now, after the tail is persisted, so the
-        // idle budget expires after it too.
+        // idle budget expires after it too. Wait until the meter acknowledges the control file
+        // (ending its keep-alive heartbeats) before starting the stop-bound clock, so test-helper
+        // scheduling lag on a busy runner does not eat into the idle budget window.
         arm(&source, action);
+        if action == "idle" {
+            let armed_file = source.with_extension("armed");
+            let attempt_id = OperationId::new(&attempt).unwrap();
+            eventually(
+                format!(
+                    "idle meter acknowledged control file: {}",
+                    armed_file.display()
+                ),
+                || async {
+                    armed_file.exists()
+                        || f.node
+                            .operation(attempt_id.clone())
+                            .await
+                            .is_ok_and(|r| r.state.is_finished())
+                },
+            )
+            .await;
+        }
         let started = Instant::now();
         let state = f.finished(&attempt).await;
-        assert!(
-            !matches!(
-                state,
-                Observed::Finished {
-                    outcome: Outcome::Succeeded,
-                    ..
-                }
-            ),
-            "{action}: {state:?}"
-        );
-        f.final_once_before_end(&attempt, expected(70, 80, 30, 7));
-        // A deadline stop is armed at its deadline, at most DEADLINE_AFTER_MS ahead.
-        let armed = if action == "deadline" {
-            Duration::from_millis(DEADLINE_AFTER_MS as u64)
-        } else {
-            Duration::ZERO
+        let completion = match &state {
+            Observed::Finished {
+                outcome,
+                result: Some(OperationResult::Execution(c)),
+                ..
+            } if *outcome != Outcome::Succeeded => c,
+            other => panic!("{action}: expected non-succeeded execution completion, got {other:?}"),
         };
-        assert!(started.elapsed() < STOP_WAIT + armed, "{action}");
+        let end = completion.job.as_ref().map(|j| &j.end);
+        match action {
+            "idle" => assert_eq!(
+                end,
+                Some(&JobEnd::Budget {
+                    hit: BudgetHit::Idle
+                }),
+                "{action}: {state:?}"
+            ),
+            "output" => assert_eq!(completion.stop_reason, "max_output", "{action}: {state:?}"),
+            "tools" => assert!(
+                matches!(
+                    end,
+                    Some(
+                        JobEnd::Budget {
+                            hit: BudgetHit::Tools
+                        } | JobEnd::Violated {
+                            rule: ViolationRule::Tool,
+                            ..
+                        }
+                    )
+                ),
+                "{action}: {state:?}"
+            ),
+            "turns" => assert_eq!(
+                end,
+                Some(&JobEnd::Budget {
+                    hit: BudgetHit::Turns
+                }),
+                "{action}: {state:?}"
+            ),
+            "policy" => assert!(
+                matches!(
+                    end,
+                    Some(JobEnd::Violated {
+                        rule: ViolationRule::Tool,
+                        ..
+                    })
+                ),
+                "{action}: {state:?}"
+            ),
+            "deadline" => assert_eq!(
+                end,
+                Some(&JobEnd::Budget {
+                    hit: BudgetHit::Time
+                }),
+                "{action}: {state:?}"
+            ),
+            _ => unreachable!(),
+        }
+        f.final_once_before_end(&attempt, expected(70, 80, 30, 7));
+        // Deferred stop conditions fire only after their configured budget elapses.
+        let armed = match action {
+            "deadline" => Duration::from_millis(DEADLINE_AFTER_MS as u64),
+            "idle" => Duration::from_millis(IDLE_AFTER_MS),
+            _ => Duration::ZERO,
+        };
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < STOP_WAIT + armed,
+            "{action}: stop+settlement took {elapsed:?} (limit {:?}, state={state:?})",
+            STOP_WAIT + armed
+        );
         f.process_gone(&source).await;
         // Permission denial cannot execute the request or authorize a later call.
         assert!(!f.sink.events().iter().any(|e| matches!(&e.subject, Subject::Execution(x) if x.attempt().as_str() == attempt)
@@ -1109,7 +1194,11 @@ async fn cancellation_kills_only_owned_term_resistant_groups_before_final_and_ne
         let started = Instant::now();
         f.stop_cancel(attempt).await;
         f.finished(attempt).await;
-        assert!(started.elapsed() < Duration::from_secs(7));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < STOP_WAIT,
+            "{attempt}: stubborn stop+settlement took {elapsed:?} (limit {STOP_WAIT:?})"
+        );
         f.final_once_before_end(attempt, expected(70, 80, 30, 7));
         f.process_gone(&source).await;
         // macOS/Linux init may reap the reparented child shortly after the leader; wait only
