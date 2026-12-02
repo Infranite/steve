@@ -407,14 +407,26 @@ pub(crate) fn parse_timeline_referencing_prs(
         .collect()
 }
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len()
+        .checked_sub(suffix.len())
+        .and_then(|start| s.as_bytes().get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
+}
+
 fn timeline_source_matches_repo(issue: &Value, repo_full_name: &str) -> bool {
     if let Some(full) = issue["repository"]["full_name"].as_str() {
         return full.eq_ignore_ascii_case(repo_full_name);
     }
     if let Some(url) = issue["repository_url"].as_str() {
         let suffix = format!("/{repo_full_name}");
-        return url.len() >= suffix.len()
-            && url[url.len() - suffix.len()..].eq_ignore_ascii_case(&suffix);
+        return ends_with_ignore_ascii_case(url, &suffix);
     }
     if let Some(url) = issue["pull_request"]["html_url"]
         .as_str()
@@ -433,9 +445,11 @@ fn timeline_source_matches_repo(issue: &Value, repo_full_name: &str) -> bool {
 /// 1. Structured PR metadata marks it as a release PR (`head.ref` under `release/` or `releases/`,
 ///    or conventional release title prefix such as `chore(release):` / `release:`).
 /// 2. The compare diff is non-empty, not truncated (`< 300` files), and EVERY modified file
-///    belongs strictly to release documentation / changelog / version-marker paths.
+///    (including rename sources via `previous_filename`) belongs strictly to release documentation
+///    / changelog / version-marker paths.
 ///
-/// Any PR that also modifies source code, build configs, workflows, or manifests is NOT skipped.
+/// Any PR that also modifies or renames source code, build configs, workflows, or manifests is
+/// NOT skipped.
 pub(crate) fn is_release_only_pr(live: &Value, compare: &Value) -> bool {
     has_release_pr_marker(live) && all_files_are_release_metadata(compare)
 }
@@ -444,14 +458,14 @@ fn has_release_pr_marker(live: &Value) -> bool {
     let head_ref = live["head"]["ref"].as_str().unwrap_or("").trim();
     if RELEASE_BRANCH_PREFIXES
         .iter()
-        .any(|p| head_ref.len() >= p.len() && head_ref[..p.len()].eq_ignore_ascii_case(p))
+        .any(|p| starts_with_ignore_ascii_case(head_ref, p))
     {
         return true;
     }
     let title = live["title"].as_str().unwrap_or("").trim();
     RELEASE_TITLE_PREFIXES
         .iter()
-        .any(|p| title.len() >= p.len() && title[..p.len()].eq_ignore_ascii_case(p))
+        .any(|p| starts_with_ignore_ascii_case(title, p))
 }
 
 fn all_files_are_release_metadata(compare: &Value) -> bool {
@@ -461,9 +475,14 @@ fn all_files_are_release_metadata(compare: &Value) -> bool {
     if files.is_empty() || files.len() >= GITHUB_COMPARE_MAX_FILES {
         return false;
     }
-    files
-        .iter()
-        .all(|f| f["filename"].as_str().is_some_and(is_release_metadata_path))
+    files.iter().all(|f| {
+        let filename_ok = f["filename"].as_str().is_some_and(is_release_metadata_path);
+        let prev_ok = f["previous_filename"].is_null()
+            || f["previous_filename"]
+                .as_str()
+                .is_some_and(is_release_metadata_path);
+        filename_ok && prev_ok
+    })
 }
 
 fn is_release_metadata_path(raw: &str) -> bool {
@@ -656,6 +675,46 @@ Also fixes #12a (not valid) and Fixed #42!
         });
         assert!(!is_release_only_pr(&regular_pr, &release_diff));
 
+        // Renaming a source file into a release-notes path must NOT bypass code review.
+        let rename_code_diff = json!({
+            "files": [
+                {
+                    "filename": "docs/releases/auth.md",
+                    "previous_filename": "src/auth.rs"
+                }
+            ]
+        });
+        assert!(!is_release_only_pr(&release_pr, &rename_code_diff));
+
+        // Renaming one release-metadata file to another remains eligible.
+        let rename_meta_diff = json!({
+            "files": [
+                {
+                    "filename": "docs/releases/CHANGELOG.md",
+                    "previous_filename": "CHANGELOG.md"
+                }
+            ]
+        });
+        assert!(is_release_only_pr(&release_pr, &rename_meta_diff));
+
+        // Malformed non-string previous_filename must not pass.
+        let bad_prev_diff = json!({
+            "files": [
+                {
+                    "filename": "docs/releases/0.22.0.md",
+                    "previous_filename": 123
+                }
+            ]
+        });
+        assert!(!is_release_only_pr(&release_pr, &bad_prev_diff));
+
+        // Non-ASCII (Chinese) PR titles and branch names must not panic on byte-boundary checks.
+        let chinese_pr = json!({
+            "title": "修复登录超时问题",
+            "head": {"ref": "修复/登录超时问题"}
+        });
+        assert!(!is_release_only_pr(&chinese_pr, &release_diff));
+
         // Empty or truncated compare is never skipped.
         assert!(!is_release_only_pr(&release_pr, &json!({"files": []})));
         let truncated: Vec<Value> = (0..GITHUB_COMPARE_MAX_FILES)
@@ -665,6 +724,44 @@ Also fixes #12a (not valid) and Fixed #42!
             &release_pr,
             &json!({"files": truncated})
         ));
+    }
+
+    #[test]
+    fn timeline_source_matches_repo_handles_non_ascii_repository_url() {
+        let body = json!([
+            {
+                "event": "cross-referenced",
+                "source": {
+                    "type": "issue",
+                    "issue": {
+                        "number": 31,
+                        "state": "open",
+                        "repository_url": "https://example.test/中文路径/登录超时",
+                        "pull_request": {"url": "https://api.github.com/repos/other/repo/pulls/31"}
+                    }
+                }
+            },
+            {
+                "event": "cross-referenced",
+                "source": {
+                    "type": "issue",
+                    "issue": {
+                        "number": 32,
+                        "state": "open",
+                        "repository_url": "https://api.github.com/repos/Acme/Widget",
+                        "pull_request": {"url": "https://api.github.com/repos/acme/widget/pulls/32"}
+                    }
+                }
+            }
+        ]);
+        let got = parse_timeline_referencing_prs(&body, "acme/widget");
+        assert_eq!(
+            got,
+            vec![TimelinePrRef {
+                number: 32,
+                state: LinkedPrState::Open,
+            }]
+        );
     }
 
     #[test]

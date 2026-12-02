@@ -994,3 +994,290 @@ async fn exact_ignored_labels_report_merged_closed_draft_head_changed_and_issue_
 
     assert_eq!(h.env.gateway.calls.lock().unwrap().len(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_review_base_sha_change_with_same_head_supersedes_draft_and_rejects_stale_approval() {
+    let h = setup(Duration::ZERO).await;
+    patch_settings(&h, json!({"pr_review": true})).await;
+
+    let base1 = "1".repeat(40);
+    let base2 = "4".repeat(40);
+    let head = "2".repeat(40);
+    h.fake.set_branch(REPO, "main", &base1);
+    let pr_no = h
+        .fake
+        .open_pr(REPO, "feat/retarget", &head, "Retarget base", "Body", "dev")
+        .unwrap();
+    h.fake.set_compare(
+        REPO,
+        &base1,
+        &head,
+        json!({"files":[{"filename":"src/lib.rs","patch":"+fn base1() {}"}]}),
+    );
+    h.env.gateway.reply("base1 报告");
+    let d1 = send_webhook(
+        &h,
+        "pull_request",
+        &webhook_payload(
+            "pull_request",
+            "opened",
+            github_object(&h, "pulls", pr_no).await,
+        ),
+    )
+    .await;
+    let t1 = wait_trace(&h, &d1, "done").await;
+    let item1 = t1["runs"][0]["item_id"]
+        .as_str()
+        .expect("item1")
+        .to_string();
+
+    // Open a draft pinned to (head, base1).
+    let (s, draft1) = call(
+        &h.api,
+        Some(&caller(WS, ME)),
+        "POST",
+        &format!("/github/analysis/{item1}/comment-draft"),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(s, 200, "{draft1}");
+    let draft1_id = draft1["id"].as_str().unwrap().to_string();
+
+    // Keep identical head SHA, but advance/retarget base SHA to base2.
+    h.fake.with(|w| {
+        let p = w.pulls.iter_mut().find(|p| p.number == pr_no).unwrap();
+        p.base_sha = base2.clone();
+        p.updated += 1;
+    });
+    h.fake.set_compare(
+        REPO,
+        &base2,
+        &head,
+        json!({"files":[{"filename":"src/lib.rs","patch":"+fn base2() {}"}]}),
+    );
+    h.env.gateway.reply("base2 报告");
+    let d2 = send_webhook(
+        &h,
+        "pull_request",
+        &webhook_payload(
+            "pull_request",
+            "synchronize",
+            github_object(&h, "pulls", pr_no).await,
+        ),
+    )
+    .await;
+    let t2 = wait_trace(&h, &d2, "done").await;
+    assert_eq!(t2["runs"][0]["item_id"].as_str(), Some(item1.as_str()));
+    assert_eq!(t2["runs"][0]["publication"]["state"], "available");
+
+    // Old delivery is stale and old draft must be superseded and reject approval (409).
+    let t1_after = wait_trace(&h, &d1, "done").await;
+    assert_eq!(t1_after["runs"][0]["publication"]["state"], "stale");
+    assert_eq!(answer(&h, &draft1_id, "yes").await.unwrap_err().0, 409);
+
+    // Requesting comment-draft now creates a fresh decision pinned to (head, base2).
+    let (s, draft2) = call(
+        &h.api,
+        Some(&caller(WS, ME)),
+        "POST",
+        &format!("/github/analysis/{item1}/comment-draft"),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(s, 200, "{draft2}");
+    let draft2_id = draft2["id"].as_str().unwrap();
+    assert_ne!(draft2_id, draft1_id);
+    answer(&h, draft2_id, "yes").await.unwrap();
+    let comments = h.fake.comments(REPO, pr_no);
+    assert_eq!(comments.len(), 1);
+    assert!(comments[0].contains("base2 报告"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_review_chinese_title_and_release_rename_do_not_panic_or_bypass() {
+    let h = setup(Duration::ZERO).await;
+    patch_settings(&h, json!({"pr_review": true})).await;
+
+    let base = "1".repeat(40);
+    let sha_zh = "2".repeat(40);
+    let sha_ren = "3".repeat(40);
+    h.fake.set_branch(REPO, "main", &base);
+    h.env.gateway.script("你是 Steve", "中文与重命名评审报告。");
+
+    let p_zh = h
+        .fake
+        .open_pr(
+            REPO,
+            "修复/登录超时问题",
+            &sha_zh,
+            "修复登录超时问题",
+            "中文标题不应导致字节边界 panic",
+            "dev",
+        )
+        .unwrap();
+    h.fake.set_compare(
+        REPO,
+        &base,
+        &sha_zh,
+        json!({"files":[{"filename":"docs/releases/0.99.2.md","patch":"+# notes"}]}),
+    );
+    let d_zh = send_webhook(
+        &h,
+        "pull_request",
+        &webhook_payload(
+            "pull_request",
+            "opened",
+            github_object(&h, "pulls", p_zh).await,
+        ),
+    )
+    .await;
+    let t_zh = wait_trace(&h, &d_zh, "done").await;
+    assert_eq!(t_zh["runs"][0]["outcome"], "item", "{t_zh}");
+
+    let p_ren = h
+        .fake
+        .open_pr(
+            REPO,
+            "release/v0.99.2",
+            &sha_ren,
+            "chore(release): v0.99.2",
+            "Rename code into docs/releases",
+            "release-bot",
+        )
+        .unwrap();
+    h.fake.set_compare(
+        REPO,
+        &base,
+        &sha_ren,
+        json!({"files":[{
+            "filename":"docs/releases/auth.md",
+            "previous_filename":"src/auth.rs",
+            "status":"renamed",
+            "patch":"-fn check() {}"
+        }]}),
+    );
+    let d_ren = send_webhook(
+        &h,
+        "pull_request",
+        &webhook_payload(
+            "pull_request",
+            "opened",
+            github_object(&h, "pulls", p_ren).await,
+        ),
+    )
+    .await;
+    let t_ren = wait_trace(&h, &d_ren, "done").await;
+    assert_eq!(t_ren["runs"][0]["outcome"], "item", "{t_ren}");
+    assert_eq!(h.env.gateway.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_triage_paginates_long_timeline_beyond_first_100_events() {
+    let h = setup(Duration::ZERO).await;
+    patch_settings(&h, json!({"issue_triage": true})).await;
+    let base = "1".repeat(40);
+    h.fake.set_branch(REPO, "main", &base);
+    h.env.gateway.script("你是 Steve", "不应调用模型。");
+
+    let issue_no = h
+        .fake
+        .add_issue(REPO, "Long discussion issue", "Many events", &[])
+        .unwrap();
+    let pr_no = h
+        .fake
+        .open_pr(
+            REPO,
+            "feat/paged-ref",
+            &"9".repeat(40),
+            "Fix long discussion",
+            "No closing keyword in body",
+            "dev",
+        )
+        .unwrap();
+
+    // Fill page 1 (>100 events) with non-cross-reference events before adding the PR ref on page 2.
+    h.fake.with(|w| {
+        let entries = w
+            .issue_timelines
+            .entry((REPO.to_string(), issue_no))
+            .or_default();
+        for idx in 0..105 {
+            entries.push(json!({
+                "event": "labeled",
+                "label": {"name": format!("tag-{idx}")}
+            }));
+        }
+    });
+    assert!(h.fake.add_cross_reference_pr(REPO, issue_no, pr_no));
+
+    let delivery = send_webhook(
+        &h,
+        "issues",
+        &webhook_payload(
+            "issue",
+            "opened",
+            github_object(&h, "issues", issue_no).await,
+        ),
+    )
+    .await;
+    let tr = wait_trace(&h, &delivery, "done").await;
+    let run = &tr["runs"][0];
+    assert_eq!(run["outcome"], "ignored", "{run}");
+    let step = action_step_output(&h, run["id"].as_str().unwrap());
+    assert_eq!(step["reason"], "issue_has_open_pr");
+    assert_eq!(step["pr_number"], pr_no);
+    assert_eq!(h.env.gateway.calls.lock().unwrap().len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn save_analysis_report_skip_preserves_structured_reason() {
+    let h = setup(Duration::ZERO).await;
+    patch_settings(&h, json!({"pr_review": true})).await;
+    let base = "1".repeat(40);
+    let head = "7".repeat(40);
+    h.fake.set_branch(REPO, "main", &base);
+
+    let pr_no = h
+        .fake
+        .open_pr(REPO, "feat/race-disable", &head, "Race disable", "b", "dev")
+        .unwrap();
+    h.fake.set_compare(
+        REPO,
+        &base,
+        &head,
+        json!({"files":[{"filename":"src/a.rs","patch":"+fn x() {}"}]}),
+    );
+    h.env.gateway.script("你是 Steve", "报告内容。");
+
+    // Disable pr_review while the model call is running so save_analysis_report skips with reason.
+    let store = h.env.store().clone();
+    let repo_id = h.repo.clone();
+    h.env.gateway.on_run(move |_, _| {
+        store
+            .write(|tx| -> steve_modules::ApiResult<()> {
+                let mut r = steve_store::github::repo_get(tx, &repo_id)?.unwrap();
+                r.settings["pr_review"] = json!(false);
+                steve_store::github::update_repo(tx, &r)?;
+                Ok(())
+            })
+            .expect("disable pr_review");
+    });
+
+    let delivery = send_webhook(
+        &h,
+        "pull_request",
+        &webhook_payload(
+            "pull_request",
+            "opened",
+            github_object(&h, "pulls", pr_no).await,
+        ),
+    )
+    .await;
+    let tr = wait_trace(&h, &delivery, "done").await;
+    let run = &tr["runs"][0];
+    assert_eq!(run["outcome"], "ignored", "{run}");
+    assert!(run["item_id"].is_null());
+    let step = action_step_output(&h, run["id"].as_str().unwrap());
+    assert_eq!(step["reason"], "repo_automation_disabled");
+    assert_eq!(h.env.store().items().all(WS).unwrap().len(), 0);
+}

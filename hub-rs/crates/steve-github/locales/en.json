@@ -95,5 +95,14 @@
   "github.automation.skip_release_pr": "Release notes PR; skipping review",
   "github.automation.skip_pr_linked_to_item": "PR is linked to item %{item}; skipped by repository review scope",
   "github.automation.skip_pr_not_external": "Non-external PR; skipped by repository review scope",
+  "github.automation.skip_during_repo_disabled": "Repository or automation settings changed during analysis; discarded stale report",
+  "github.automation.approval_target_changed": "Target is closed, commit changed, or repository is disabled; nothing was posted",
+  "github.automation.stage_check_linked_pr": "Check linked PRs",
+  "github.automation.stage_fetch_target": "Fetch GitHub target",
+  "github.automation.stage_read_pr_policy": "Read PR review policy",
+  "github.automation.stage_recheck_pr": "Recheck PR revision",
+  "github.automation.stage_recheck_issue": "Recheck Issue status",
+  "github.automation.stage_recheck_linked_pr": "Recheck linked PRs",
+  "github.automation.stage_link_issue_item": "Link Issue to existing item",
   "github.automation.report_updated": "Bot updated the internal analysis report for commit %{sha}; nothing was posted to GitHub."
 }

@@ -95,5 +95,14 @@
   "github.automation.skip_release_pr": "发版说明 PR，跳过评审",
   "github.automation.skip_pr_linked_to_item": "PR 已关联事项 %{item}，按仓库策略跳过评审",
   "github.automation.skip_pr_not_external": "非外部 PR，按仓库策略跳过评审",
+  "github.automation.skip_during_repo_disabled": "分析期间仓库或自动化开关已变更，未保存旧结论",
+  "github.automation.approval_target_changed": "目标已关闭、提交已更新或仓库已停用；没有发送",
+  "github.automation.stage_check_linked_pr": "核对关联 PR",
+  "github.automation.stage_fetch_target": "读取 GitHub 对象",
+  "github.automation.stage_read_pr_policy": "读取 PR 策略",
+  "github.automation.stage_recheck_pr": "复核 PR 版本",
+  "github.automation.stage_recheck_issue": "复核 Issue 状态",
+  "github.automation.stage_recheck_linked_pr": "复核关联 PR",
+  "github.automation.stage_link_issue_item": "关联 Issue 到已有事项",
   "github.automation.report_updated": "Bot 已针对新提交 %{sha} 更新内部分析报告；没有写回 GitHub。"
 }
