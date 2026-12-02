@@ -1,9 +1,7 @@
-//! Count inventories shared by source guards. Changes require an explicit shrink of the baseline.
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::Write,
-    path::Path,
-};
+//! One-way count inventories shared by source guards: growth and new keys always fail;
+//! reductions pass without touching the baseline and can be tightened on `main` with
+//! `STEVE_GUARD_BLESS=1`.
+use std::{collections::BTreeMap, io::Write, path::Path};
 pub type Counts = BTreeMap<Vec<String>, usize>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,32 +42,26 @@ pub fn growth(now: &Counts, listed: &Counts) -> Vec<String> {
         .collect()
 }
 
-pub fn differences(now: &Counts, listed: &Counts, help: &str) -> Vec<String> {
-    differences_with(now, listed, help, |key| key.join(" "))
-}
-
-pub fn differences_with(
+pub fn growth_with(
     now: &Counts,
     listed: &Counts,
     help: &str,
     label: impl Fn(&[String]) -> String,
 ) -> Vec<String> {
-    let keys: BTreeSet<_> = now.keys().chain(listed.keys()).collect();
-    keys.into_iter()
-        .filter_map(|key| {
-            let actual = now.get(key).copied().unwrap_or(0);
+    now.iter()
+        .filter_map(|(key, &actual)| {
             let old = listed.get(key).copied().unwrap_or(0);
-            (actual != old).then(|| {
-                format!(
-                    "{}: found {actual}, listed {old}; {}",
-                    label(key),
-                    if actual < old {
-                        "shorten the list"
-                    } else {
-                        help
-                    }
-                )
-            })
+            (actual > old).then(|| format!("{}: found {actual}, listed {old}; {help}", label(key)))
+        })
+        .collect()
+}
+
+pub fn reductions(now: &Counts, listed: &Counts) -> Vec<String> {
+    listed
+        .iter()
+        .filter_map(|(key, &old)| {
+            let actual = now.get(key).copied().unwrap_or(0);
+            (actual < old).then(|| format!("{}: found {actual}, listed {old}", key.join(" ")))
         })
         .collect()
 }
@@ -152,12 +144,20 @@ pub fn check_at(now: Counts, file: &Path, columns: usize, header: &str, help: &s
             .write_all(text.as_bytes())
             .unwrap();
     } else {
-        let problems = differences(&now, &listed, help);
+        let problems = growth_with(&now, &listed, help, |key| key.join(" "));
         assert!(
             problems.is_empty(),
             "source guard {}:\n{}",
             file.display(),
             problems.join("\n")
         );
+        let shrunk = reductions(&now, &listed);
+        if !shrunk.is_empty() {
+            eprintln!(
+                "source guard {}: {} entry/entries below baseline (run STEVE_GUARD_BLESS=1 on main to tighten)",
+                file.display(),
+                shrunk.len()
+            );
+        }
     }
 }

@@ -14,7 +14,7 @@
 //! excluding comments, string contents, and test/fake/testkit items via `node_boundary/scan.rs`).
 //! Existing reviewed call sites whose program path is established outside the local function (or
 //! compiled only on non-macOS) are listed in `tests/spawn_path_guard.txt`; any new unproved site
-//! fails CI, and removed sites must be shortened with:
+//! fails CI, while removed sites pass without editing the baseline and can be tightened on `main`:
 //! `STEVE_GUARD_BLESS=1 cargo test -p steve-hub --test spawn_path_guard -- spawn_commands_with_modified_path_resolve_program`
 
 #[path = "support/ratchet.rs"]
@@ -588,10 +588,11 @@ fn spawn_commands_with_modified_path_resolve_program() {
     let mode = ratchet::mode();
     if mode == ratchet::Mode::Check && path.exists() {
         let listed = ratchet::read(&path, 1);
-        let problems = ratchet::differences(
+        let problems = ratchet::growth_with(
             &now,
             &listed,
             "resolve program with steve_runtime::process::resolve_program / require_absolute_program or pass an absolute path literal",
+            |key| key.join(" "),
         );
         if !problems.is_empty() {
             let detail: Vec<String> = hits
@@ -608,6 +609,14 @@ fn spawn_commands_with_modified_path_resolve_program() {
                 path.display(),
                 problems.join("\n"),
                 detail.join("\n")
+            );
+        }
+        let shrunk = ratchet::reductions(&now, &listed);
+        if !shrunk.is_empty() {
+            eprintln!(
+                "source guard {}: {} entry/entries below baseline (run STEVE_GUARD_BLESS=1 on main to tighten)",
+                path.display(),
+                shrunk.len()
             );
         }
     } else {

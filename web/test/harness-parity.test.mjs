@@ -3,10 +3,11 @@ import { test } from "node:test"
 import { readFileSync, readdirSync, statSync } from "node:fs"
 import { join, relative } from "node:path"
 import { checkCounts } from "./support/guard-ratchet.mjs"
-/* Harness parity guard (S0), in ratchet mode: the web chooses by what an adapter declares in
+/* Harness parity guard (S0), in one-way ratchet mode: the web chooses by what an adapter declares in
  * `steve-harness-spec` (`src/gen/harness-meta.json`), never by a harness's name, brand regex,
- * MCP transport prefix, or hardcoded CLI template. Comments are left out.
- * STEVE_GUARD_BLESS=1 node --test web/test/harness-parity.test.mjs rewrites the list. */
+ * MCP transport prefix, or hardcoded CLI template. Comments are left out. New or growing entries
+ * fail; removals pass without touching the baseline and can be tightened on main with
+ * STEVE_GUARD_BLESS=1 node --test web/test/harness-parity.test.mjs. */
 const root = new URL("..", import.meta.url).pathname
 const LIST = join(root, "test/harness-parity.txt")
 const NAMES = [
@@ -73,6 +74,6 @@ test("harnesses are not told apart by name, brand regex, or MCP prefix in the we
   checkCounts(now, {
     file: LIST, columns: 2,
     header: "# Places in web/src that still tell harnesses apart by name (harness-parity.test.mjs). Only shrinks.\n# Rewrite after removals: STEVE_GUARD_BLESS=1 node --test web/test/harness-parity.test.mjs\n",
-    help: "choose by a declared adapter property; removals require STEVE_GUARD_BLESS=1",
+    help: "choose by a declared adapter property",
   })
 })

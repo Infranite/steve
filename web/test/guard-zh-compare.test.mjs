@@ -1,13 +1,13 @@
-/* Existing Chinese comparisons are a shrinking baseline. Display text, prompts and logs are
- * content; branch on domain code values instead. STEVE_GUARD_BLESS=1 node --test
- * web/test/guard-zh-compare.test.mjs rewrites the baseline. */
+/* Existing Chinese comparisons are a one-way ratchet baseline: growth fails, while reductions pass
+ * without editing the baseline. Display text, prompts and logs are content; branch on domain code
+ * values instead. STEVE_GUARD_BLESS=1 node --test web/test/guard-zh-compare.test.mjs tightens it on main. */
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { readFileSync, readdirSync } from "node:fs"
 import { join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
 import ts from "typescript"
-import { checkCounts, differences } from "./support/guard-ratchet.mjs"
+import { checkCounts, growth, reductions } from "./support/guard-ratchet.mjs"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
 const list = join(root, "test/guard-zh-compare.txt")
@@ -110,7 +110,7 @@ test("Chinese comparisons only shrink", () => {
   checkCounts(now, {
     file: list, columns: 2,
     header: "# Existing Chinese comparisons; replace display text with domain code values. Only shrinks.\n# file under web<TAB>JSON-escaped literal<TAB>count.\n# Rewrite after removals: STEVE_GUARD_BLESS=1 node --test web/test/guard-zh-compare.test.mjs\n",
-    help: "replace display text with domain code values; removals require STEVE_GUARD_BLESS=1",
+    help: "replace display text with domain code values",
   })
 })
 
@@ -132,9 +132,11 @@ test("AST covers branches, templates and array membership while leaving display 
     "替换", "输出", "分隔", "同义", "关键词", "索引调用", "模板", "末尾", "测试", "𠀀", "构造参数",
   ].map((s) => [JSON.stringify(s), 1]).sort())
   assert.equal(han("かな한글"), false)
-  assert.ok(differences(new Map([["new", 1]]), new Map()).length)
-  assert.ok(differences(new Map(), new Map([["gone", 1]])).length)
-  assert.ok(differences(new Map([["count", 2]]), new Map([["count", 1]])).length)
+  assert.ok(growth(new Map([["new", 1]]), new Map()).length)
+  assert.equal(growth(new Map(), new Map([["gone", 1]])).length, 0)
+  assert.ok(reductions(new Map(), new Map([["gone", 1]])).length)
+  assert.ok(growth(new Map([["count", 2]]), new Map([["count", 1]])).length)
+  assert.equal(growth(new Map([["count", 1]]), new Map([["count", 2]])).length, 0)
 })
 
 

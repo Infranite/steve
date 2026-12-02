@@ -1,6 +1,6 @@
-//! Chinese text must not become a code value. This ratchet lists existing comparisons, not
-//! display text, prompts or logs. Replace each entry with a code value in the owning domain.
-//! STEVE_GUARD_BLESS=1 cargo test -p steve-hub --test zh_compare rewrites the sorted baseline.
+//! Chinese text must not become a code value. This one-way ratchet lists existing comparisons, not
+//! display text, prompts or logs. New or growing entries fail; reductions pass without editing the
+//! baseline and can be tightened on `main` with `STEVE_GUARD_BLESS=1 cargo test -p steve-hub --test zh_compare`.
 #[path = "support/ratchet.rs"]
 mod ratchet;
 
@@ -713,4 +713,81 @@ fn expanded_logic_contexts_cover_nested_operands_iterators_and_regexes() {
             .map(|(s, n)| (s.to_owned(), n))
             .collect()
     );
+}
+
+#[test]
+fn ratchet_allows_shrink_and_blocks_growth() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("inventory.txt");
+    let header = "# fixture\n";
+    let counts = |n: usize| ratchet::Counts::from([(vec!["a.rs".into(), "\"x\"".into()], n)]);
+
+    // Missing inventory requires explicit INIT; INIT cannot overwrite or combine with BLESS.
+    for mode in [ratchet::Mode::Check, ratchet::Mode::Bless] {
+        assert!(
+            std::panic::catch_unwind(|| {
+                ratchet::check_at(counts(2), &file, 2, header, "fix", mode);
+            })
+            .is_err()
+        );
+        assert!(!file.exists());
+    }
+    assert!(
+        std::panic::catch_unwind(|| ratchet::Mode::from_switches(Some("1"), Some("1"))).is_err()
+    );
+    assert_eq!(
+        ratchet::Mode::from_switches(Some("0"), Some("0")),
+        ratchet::Mode::Check
+    );
+    assert_eq!(
+        ratchet::Mode::from_switches(Some("1"), None),
+        ratchet::Mode::Bless
+    );
+    assert_eq!(
+        ratchet::Mode::from_switches(None, Some("1")),
+        ratchet::Mode::Init
+    );
+
+    ratchet::check_at(counts(2), &file, 2, header, "fix", ratchet::Mode::Init);
+    let initial = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        std::panic::catch_unwind(|| {
+            ratchet::check_at(counts(3), &file, 2, header, "fix", ratchet::Mode::Init);
+        })
+        .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), initial);
+
+    // Unchanged, reduced, and empty inventories all pass Check without modifying the baseline.
+    for now in [counts(2), counts(1), ratchet::Counts::new()] {
+        ratchet::check_at(now, &file, 2, header, "fix", ratchet::Mode::Check);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), initial);
+    }
+
+    // Growth and new keys fail in both Check and Bless without modifying the baseline.
+    let new_key = ratchet::Counts::from([(vec!["b.rs".into(), "\"y\"".into()], 1)]);
+    for now in [counts(3), new_key] {
+        for mode in [ratchet::Mode::Check, ratchet::Mode::Bless] {
+            assert!(
+                std::panic::catch_unwind(|| {
+                    ratchet::check_at(now.clone(), &file, 2, header, "fix", mode);
+                })
+                .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), initial);
+        }
+    }
+
+    // Bless tightens the baseline down on main.
+    ratchet::check_at(counts(1), &file, 2, header, "fix", ratchet::Mode::Bless);
+    assert_eq!(ratchet::read(&file, 2), counts(1));
+    ratchet::check_at(
+        ratchet::Counts::new(),
+        &file,
+        2,
+        header,
+        "fix",
+        ratchet::Mode::Bless,
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), header);
 }

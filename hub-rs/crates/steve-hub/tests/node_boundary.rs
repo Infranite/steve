@@ -642,7 +642,7 @@ fn locations(found: &BTreeMap<(Rule, String), Vec<Site>>) -> BTreeMap<Vec<String
 // The fixtures use the same count comparison as the on-disk inventory.
 fn check(found: &BTreeMap<(Rule, String), Vec<Site>>, allowed: &ratchet::Counts) -> Vec<String> {
     let locs = locations(found);
-    ratchet::differences_with(&inventory(found), allowed, "go through the Node", |key| {
+    ratchet::growth_with(&inventory(found), allowed, "go through the Node", |key| {
         locs.get(key).cloned().unwrap_or_else(|| key.join(" "))
     })
 }
@@ -695,7 +695,7 @@ fn nothing_outside_the_node_starts_a_harness_or_walks_a_project_unlisted() {
     let (host_now, debt_now) = partition(inventory(&found), &host_allowed, &debt_allowed);
     let locs = locations(&found);
 
-    let host_problems = ratchet::differences_with(
+    let host_problems = ratchet::growth_with(
         &host_now,
         &host_allowed,
         "review host/library boundary; edit node_boundary_host.txt and RATIONALE explicitly",
@@ -703,12 +703,19 @@ fn nothing_outside_the_node_starts_a_harness_or_walks_a_project_unlisted() {
     );
     assert!(
         host_problems.is_empty(),
-        "Host/library boundary changed; edit {HOST_LIST} explicitly:\n{}",
+        "Host/library boundary grew; edit {HOST_LIST} explicitly:\n{}",
         host_problems.join("\n")
     );
+    let shrunk_host = ratchet::reductions(&host_now, &host_allowed);
+    if !shrunk_host.is_empty() {
+        eprintln!(
+            "Node boundary host: {} entry/entries below baseline in {HOST_LIST} (can tighten on main)",
+            shrunk_host.len()
+        );
+    }
 
     let debt_problems =
-        ratchet::differences_with(&debt_now, &debt_allowed, "go through the Node", |key| {
+        ratchet::growth_with(&debt_now, &debt_allowed, "go through the Node", |key| {
             locs.get(key).cloned().unwrap_or_else(|| key.join(" "))
         });
     if !debt_problems.is_empty() {
@@ -886,19 +893,20 @@ fn not_test() { let _ = std::fs::read_dir("/"); }
         (vec!["Dir".into(), "steve-x/src/lib.rs".into()], 2),
     ]);
     assert!(check(&found, &listed).is_empty());
-    // One site more than listed fails, as does an entry with no site left.
+    // One site more than listed fails, while reduced or removed entries pass (one-way ratchet).
+    let mut relaxed = listed.clone();
+    relaxed.insert(vec!["Spawn".into(), "steve-x/src/lib.rs".into()], 3);
+    relaxed.insert(vec!["Spawn".into(), "steve-y/src/gone.rs".into()], 1);
+    assert!(check(&found, &relaxed).is_empty());
+
     let mut short = listed;
     short.insert(vec!["Dir".into(), "steve-x/src/lib.rs".into()], 1);
     short.insert(vec!["Spawn".into(), "steve-y/src/gone.rs".into()], 1);
     let p = check(&found, &short);
-    assert_eq!(p.len(), 2, "{p:?}");
+    assert_eq!(p.len(), 1, "{p:?}");
     assert!(
         p.iter()
             .any(|l| l.starts_with("Dir steve-x/src/lib.rs:8,21: found 2, listed 1"))
-    );
-    assert!(
-        p.iter()
-            .any(|l| l.starts_with("Spawn steve-y/src/gone.rs: found 0, listed 1"))
     );
 }
 

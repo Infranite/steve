@@ -15,13 +15,14 @@ const fixture = (t) => {
 }
 const counts = (n) => new Map([["fixture.ts", n]])
 
-test("unchanged passes, and shrink or deletion requires BLESS", (t) => {
+test("unchanged, shrink, and deletion pass without rewriting, and BLESS tightens", (t) => {
   const options = fixture(t)
-  writeFileSync(options.file, "# fixture\nfixture.ts\t2\n")
+  const initial = "# fixture\nfixture.ts\t2\n"
+  writeFileSync(options.file, initial)
   checkCounts(counts(2), options)
   for (const now of [counts(1), new Map()]) {
-    assert.throws(() => checkCounts(now, options), /shorten the list/)
-    assert.equal(readCounts(options.file, 1).get("fixture.ts"), 2)
+    checkCounts(now, options)
+    assert.equal(readFileSync(options.file, "utf8"), initial)
   }
   checkCounts(counts(1), { ...options, bless: true })
   assert.deepEqual(readCounts(options.file, 1), counts(1))
@@ -78,7 +79,8 @@ test("switches require the exact value 1", (t) => {
   process.env.STEVE_GUARD_INIT = "1"
   checkCounts(counts(2), fromEnv)
   delete process.env.STEVE_GUARD_INIT
-  assert.throws(() => checkCounts(counts(1), fromEnv), /shorten the list/)
+  checkCounts(counts(1), fromEnv)
+  assert.deepEqual(readCounts(options.file, 1), counts(2))
   process.env.STEVE_GUARD_BLESS = "1"
   checkCounts(counts(1), fromEnv)
   assert.deepEqual(readCounts(options.file, 1), counts(1))

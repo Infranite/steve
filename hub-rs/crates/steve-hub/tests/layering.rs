@@ -1,6 +1,6 @@
 //! The crate graph has two inventories: reviewed target edges and debt edges with a removal owner.
-//! Only debt ratchets; target edits must be explicit in review. Both use the shared count comparison.
-//! STEVE_GUARD_BLESS=1 rewrites debt after removals and refuses growth.
+//! Both use one-way ratchets: new or growing edges always fail, while removals pass without editing
+//! baselines and can be tightened on `main` (`STEVE_GUARD_BLESS=1` tightens debt; target edits are explicit).
 
 #[path = "support/ratchet.rs"]
 mod ratchet;
@@ -143,12 +143,24 @@ fn the_crate_graph_only_loses_edges() {
         target_now.len(),
         debt_now.len(),
     );
-    let problems = ratchet::differences(&target_now, &target, "review the target architecture");
+    let problems = ratchet::growth_with(
+        &target_now,
+        &target,
+        "review the target architecture",
+        |key| key.join(" "),
+    );
     assert!(
         problems.is_empty(),
-        "target architecture changed; edit layering.txt explicitly:\n{}",
+        "target architecture grew; edit layering.txt explicitly:\n{}",
         problems.join("\n")
     );
+    let shrunk_target = ratchet::reductions(&target_now, &target);
+    if !shrunk_target.is_empty() {
+        eprintln!(
+            "layering: {} target edge(s) can be removed from layering.txt on main",
+            shrunk_target.len()
+        );
+    }
     ratchet::check(
         debt_now,
         &root.join(DEBT),
@@ -159,7 +171,7 @@ fn the_crate_graph_only_loses_edges() {
 }
 
 #[test]
-fn target_and_debt_are_disjoint_and_only_debt_can_be_blessed_down() {
+fn target_and_debt_are_disjoint_and_ratchet_allows_shrink_only() {
     let target = ratchet::Counts::from([(vec!["edge app contract".into()], 1)]);
     let debt_key = vec!["w4".into(), "g0".into(), "edge app other".into()];
     let debt = ratchet::Counts::from([(debt_key.clone(), 1)]);
@@ -170,12 +182,38 @@ fn target_and_debt_are_disjoint_and_only_debt_can_be_blessed_down() {
         partition(BTreeSet::from(["edge app contract".into()]), &target, &debt);
     assert_eq!(actual_target, target);
     assert!(shrunk_debt.is_empty());
+    // Reduction passes Check without modifying the baseline, and Bless tightens the file.
+    ratchet::check_at(
+        shrunk_debt.clone(),
+        &file,
+        3,
+        "",
+        "fix",
+        ratchet::Mode::Check,
+    );
+    assert_eq!(ratchet::read(&file, 3), debt);
     ratchet::check_at(shrunk_debt, &file, 3, "", "fix", ratchet::Mode::Bless);
     assert!(ratchet::read(&file, 3).is_empty());
     let (gone_target, new_debt) =
         partition(BTreeSet::from(["edge app new".into()]), &target, &debt);
-    assert!(!ratchet::differences(&gone_target, &target, "review target").is_empty());
+    assert!(
+        ratchet::growth_with(&gone_target, &target, "review target", |k| k.join(" ")).is_empty()
+    );
+    assert!(!ratchet::reductions(&gone_target, &target).is_empty());
     assert!(!ratchet::growth(&new_debt, &debt).is_empty());
+    for mode in [ratchet::Mode::Check, ratchet::Mode::Bless] {
+        assert!(
+            std::panic::catch_unwind(|| ratchet::check_at(
+                new_debt.clone(),
+                &file,
+                3,
+                "",
+                "fix",
+                mode,
+            ))
+            .is_err()
+        );
+    }
     assert!(
         std::panic::catch_unwind(|| partition(
             BTreeSet::new(),
