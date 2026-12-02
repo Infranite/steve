@@ -105,7 +105,15 @@ RELEASE_NOTE_SIGNATURE_RE = re.compile(
 )
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
-PARAGRAPH_BREAK_RE = re.compile(r"(\n[ \t]*\n)")
+# Non-whitespace, non-word placeholder replacing stripped inline code, HTML comments, and fenced
+# blocks so adjacent tokens (`closes `helper` #42`) cannot collapse across whitespace into a link.
+INLINE_CODE_PLACEHOLDER = ";"
+ATX_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}(?:[ \t]|$)")
+THEMATIC_BREAK_RE = re.compile(
+    r"^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|={3,}[ \t]*)$"
+)
+LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)")
+BLOCKQUOTE_PREFIX_RE = re.compile(r"^[ \t]{0,3}>[ \t]?")
 
 ATTEMPTS = 3
 NET_TIMEOUT = 60
@@ -1659,77 +1667,163 @@ def validate_pr_upgrade_trailers(parsed_title, body, commits):
         )
 
 
-def _strip_inline_code(text):
-    """Remove CommonMark inline code spans (`` `...` ``, ```` ``...`` ````) within each paragraph."""
-    if "`" not in text:
-        return text
-    cleaned = []
-    for chunk in PARAGRAPH_BREAK_RE.split(text):
-        if "`" not in chunk:
-            cleaned.append(chunk)
+def _strip_quote_prefix(line):
+    depth = 0
+    rest = line
+    while True:
+        m = BLOCKQUOTE_PREFIX_RE.match(rest)
+        if not m:
+            return depth, rest
+        depth += 1
+        rest = rest[m.end():]
+
+
+def _is_escaped(text, idx):
+    """Return True when an odd run of backslashes immediately precedes `idx`."""
+    bs = 0
+    p = idx - 1
+    while p >= 0 and text[p] == "\\":
+        bs += 1
+        p -= 1
+    return bs % 2 == 1
+
+
+def _split_non_fenced_blocks(text, *, fence_placeholder):
+    """Strip fenced code blocks and mark CommonMark inline block boundaries.
+
+    Returns `(joined, block_ends)` where `joined` is the remaining lines joined by `\\n` and
+    `block_ends` lists exclusive end offsets in `joined` that inline code spans may not cross
+    (fenced code blocks, blank lines, ATX headings, thematic breaks, list items, and blockquote
+    depth transitions).
+    """
+    lines = []
+    block_line_ends = []
+    fence = None
+    in_block = False
+    in_fenced_gap = False
+    prev_quote_depth = 0
+
+    def end_block():
+        nonlocal in_block
+        if in_block:
+            block_line_ends.append(len(lines))
+            in_block = False
+
+    for line in (text or "").splitlines():
+        fence, toggled = _fence_toggle(line, fence)
+        if toggled or fence is not None:
+            end_block()
+            if not in_fenced_gap:
+                lines.append(fence_placeholder)
+                block_line_ends.append(len(lines))
+                in_fenced_gap = True
             continue
-        out = []
-        unclosed_lengths = set()
-        i = 0
-        n = len(chunk)
-        while i < n:
-            if chunk[i] != "`":
-                out.append(chunk[i])
-                i += 1
+        in_fenced_gap = False
+        quote_depth, inner = _strip_quote_prefix(line)
+        if not inner.strip() or ATX_HEADING_RE.match(inner) or THEMATIC_BREAK_RE.match(inner):
+            end_block()
+            lines.append(line)
+            block_line_ends.append(len(lines))
+            prev_quote_depth = quote_depth
+            continue
+        if LIST_ITEM_RE.match(inner) or (in_block and quote_depth != prev_quote_depth):
+            end_block()
+        lines.append(line)
+        in_block = True
+        prev_quote_depth = quote_depth
+
+    end_block()
+    if not lines:
+        return "", []
+    joined = "\n".join(lines)
+    line_ends = []
+    pos = 0
+    for idx, line in enumerate(lines):
+        pos += len(line)
+        line_ends.append(pos)
+        if idx + 1 < len(lines):
+            pos += 1
+    block_ends = [line_ends[end_line - 1] for end_line in block_line_ends]
+    return joined, block_ends
+
+
+def _strip_fences_and_comments(text, *, strip_inline_code=True):
+    """Strip fenced code blocks, HTML comments, and (by default) inline code spans.
+
+    Scans inline code spans and HTML comments together left-to-right so literal `<!--` inside
+    inline code never opens an HTML comment and backticks inside an HTML comment never open
+    an inline code span. Inline code spans are bounded to their Markdown block and replaced
+    with a non-whitespace placeholder (`INLINE_CODE_PLACEHOLDER`) when stripped so adjacent
+    tokens (`closes `helper` #42`) cannot collapse into a false issue link.
+    """
+    placeholder = INLINE_CODE_PLACEHOLDER if strip_inline_code else ""
+    joined, block_ends = _split_non_fenced_blocks(text, fence_placeholder=placeholder)
+    if not joined:
+        return ""
+    if "`" not in joined and "<!--" not in joined:
+        return joined
+    out = []
+    n = len(joined)
+    i = 0
+    block_idx = 0
+    unclosed_lengths = set()
+    unclosed_comment = False
+    while i < n:
+        while block_idx < len(block_ends) and i >= block_ends[block_idx]:
+            block_idx += 1
+            unclosed_lengths.clear()
+        cur_block_end = block_ends[block_idx] if block_idx < len(block_ends) else n
+        if (
+            not unclosed_comment
+            and joined.startswith("<!--", i)
+            and not _is_escaped(joined, i)
+        ):
+            end = joined.find("-->", i + 4)
+            if end != -1:
+                if placeholder:
+                    out.append(placeholder)
+                i = end + 3
                 continue
-            # An odd run of preceding backslashes escapes only the immediately following backtick.
-            bs = 0
-            p = i - 1
-            while p >= 0 and chunk[p] == "\\":
-                bs += 1
-                p -= 1
-            if bs % 2 == 1:
+            unclosed_comment = True
+            out.append("<!--")
+            i += 4
+            continue
+        if joined[i] == "`":
+            if _is_escaped(joined, i):
                 out.append("`")
                 i += 1
                 continue
             j = i
-            while j < n and chunk[j] == "`":
+            while j < cur_block_end and joined[j] == "`":
                 j += 1
             tick_len = j - i
             if tick_len in unclosed_lengths:
-                out.append(chunk[i:j])
+                out.append(joined[i:j])
                 i = j
                 continue
             k = j
             closed = False
-            while k < n:
-                if chunk[k] != "`":
+            while k < cur_block_end:
+                if joined[k] != "`":
                     k += 1
                     continue
                 m = k
-                while m < n and chunk[m] == "`":
+                while m < cur_block_end and joined[m] == "`":
                     m += 1
                 if m - k == tick_len:
-                    out.append(" ")
+                    out.append(placeholder if strip_inline_code else joined[i:m])
                     i = m
                     closed = True
                     break
                 k = m
             if not closed:
                 unclosed_lengths.add(tick_len)
-                out.append(chunk[i:j])
+                out.append(joined[i:j])
                 i = j
-        cleaned.append("".join(out))
-    return "".join(cleaned)
-
-
-def _strip_fences_and_comments(text, *, strip_inline_code=True):
-    out = []
-    fence = None
-    for line in (text or "").splitlines():
-        fence, toggled = _fence_toggle(line, fence)
-        if toggled or fence is not None:
             continue
-        out.append(line)
-    stripped = HTML_COMMENT_RE.sub("", "\n".join(out))
-    if strip_inline_code:
-        stripped = _strip_inline_code(stripped)
-    return stripped
+        out.append(joined[i])
+        i += 1
+    return "".join(out)
 
 
 def validate_pr_issue_link(parsed_title, body):

@@ -386,12 +386,19 @@ Ran cargo nextest.
         "## Release note\n\nNo issue link here.\n",
         "```\nCloses #99\n```\n",
         "<!-- Fixes #99 -->\n",
+        "<!--\n## Template\n\n- Closes #99\n-->\n",
         "Document that PRs require `Closes #1` in the description.\n",
         "Use `` `Fixes #2` `` or ``Resolves #3`` in documentation.\n",
         "Inline ```Closes #4``` span.\n",
         "Wrapped `Closes\n#5` inside one paragraph.\n",
         "Path `C:\\` followed by `Closes #6` only.\n",
         "Escaped slash \\\\`Closes #7` only.\n",
+        "This PR closes `some_helper` #42\n",
+        "Fixes `a` `b` #42\n",
+        "This PR closes <!-- note --> #42\n",
+        "This PR closes\n```\nsome_helper\n```\n#42\n",
+        "## Document `Closes #1`\n",
+        "- Document `Closes\n  #1` in a list item.\n",
         "Related to #99\n",
         "Closes #0\n",
     ):
@@ -400,11 +407,23 @@ Ran cargo nextest.
             raise AssertionError(f"PR without issue link passed lint: {missing_issue_body!r}")
         except m.Refused as e:
             assert "Closes #N" in str(e), e
-    # Real issue links alongside inline-quoted examples or unmatched stray backticks still pass.
+    # Real issue links alongside inline-quoted examples, block boundaries, or literal `<!--` still pass.
     for valid_issue_body in (
         "Closes #42\n\nDo not match `Closes #1` or ``Fixes #2``.\n",
         "Typo with unmatched `backtick\n\nCloses #42\n\nAnd another `backtick\n",
         "Typo `unclosed before Closes #42\n",
+        "Intro `unclosed\n```\ncode\n```\nCloses #42\nOutro `unclosed\n",
+        "Intro `unclosed\n## Summary\nCloses #42\n## Notes `unclosed\n",
+        "## Fix `unclosed\nCloses #42\nOutro `unclosed\n",
+        "- Item `unclosed\n- Closes #42\n- Item `unclosed\n",
+        "Intro `unclosed\n---\nCloses #42\nOutro `unclosed\n",
+        "> Quote `unclosed\nCloses #42\n> Quote `unclosed\n",
+        "Ignore `<!--` tags.\nCloses #42\n<!-- real comment -->\n",
+        "``<!-- `` --> Closes #42``\n",
+        "``<!-- `` --> Closes #42\n",
+        "<!-- comment with `unclosed -->\nCloses #42\nOutro `unclosed\n",
+        "See `code`Closes #42\n",
+        "Closes #42`code`\n",
         r"Escaped \`Closes #42\` is literal text",
     ):
         m.lint_pr("fix(hub): patch bug", valid_issue_body)
@@ -684,7 +703,7 @@ Ran cargo nextest.
     for cat in m.PROTOCOL_BUMP_CATEGORIES:
         m.lint_pr(
             "feat(node-api)!: breaking wire update",
-            f"Closes #612\n\nProtocol-Bump: {cat} -- Remove `deprecated_field` from `OpenSession` (`#[serde(default)]` cannot cover removal)\nUpgrade: update Hub and Nodes together.\n",
+            f"Closes #612\n\nIgnore `<!--` tags.\nProtocol-Bump: {cat} -- Remove `deprecated_field` from `OpenSession` (`#[serde(default)]` cannot cover removal)\nUpgrade: update Hub and Nodes together.\n<!-- real comment -->\n",
             files=[{"filename": lib_file, "status": "modified", "patch": bump_patch}],
         )
 
