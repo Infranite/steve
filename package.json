@@ -9,6 +9,7 @@
     "dev:web": "npm -w web run dev",
     "build": "npm -w web run build",
     "build:web": "npm -w web run build",
+    "build:web:vite": "npm -w web run build:vite",
     "check": "npm -w web run check",
     "test": "npm run test:web",
     "test:web": "node --test web/test/*.test.mjs",

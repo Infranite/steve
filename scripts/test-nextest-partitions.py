@@ -193,6 +193,7 @@ class WorkflowArchiveTests(unittest.TestCase):
     ALL_GATE_JOBS = (
         "changes",
         "scripts",
+        "web-build",
         "web",
         "browser-extended",
         "rust-plan",
