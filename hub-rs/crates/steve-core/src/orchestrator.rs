@@ -1226,6 +1226,14 @@ pub(crate) fn goal_line(source: &(String, String), goal: &str) -> String {
     format!("Goal (from the user): {goal}")
 }
 
+/// Whether an item's `source.1` kind uses inline untrusted fences (`UNTRUSTED_OPEN`..`UNTRUSTED_CLOSE`)
+/// to separate trusted user/flow instructions from embedded external data (matching [`goal_line`]).
+/// Ordinary user items (`chat`, `manual`, `schedule`) keep literal text verbatim; whole-goal
+/// external sources (`mail`, etc.) are quoted in full by [`goal_line`].
+pub fn supports_inline_untrusted_fences(source_kind: &str) -> bool {
+    matches!(source_kind, CHANNEL_SOURCE | SIGNAL_SOURCE)
+}
+
 /// Separation of a stored item goal into trusted user/flow text and untrusted external blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalTrustParts {
@@ -1302,25 +1310,6 @@ pub fn compose_fenced_goal(user_text: &str, untrusted_blocks: &[String]) -> Stri
         (true, false) => quoted.join("\n\n"),
         (false, false) => format!("{clean_user}\n\n{}", quoted.join("\n\n")),
     }
-}
-
-/// Re-fences every prior untrusted block in document order inside stripped goal text without
-/// touching already-quoted spans. Returns `None` if any block is missing or modified so callers
-/// can fail closed.
-fn refence_blocks_in_order(stripped: &str, blocks: &[&str]) -> Option<String> {
-    if blocks.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(stripped.len() + blocks.len() * 64);
-    let mut cursor = stripped;
-    for &block in blocks {
-        let idx = cursor.find(block)?;
-        out.push_str(&cursor[..idx]);
-        out.push_str(&quote_untrusted(block));
-        cursor = &cursor[idx + block.len()..];
-    }
-    out.push_str(cursor);
-    Some(out)
 }
 
 pub(crate) struct SessionStart<'a> {
@@ -6445,8 +6434,16 @@ impl Tx<'_> {
                 .last()
                 .map(|g| g.text)
                 .unwrap_or_default();
-            let prev_parts = split_goal_trust(&prev_goal);
-            let stored = if prev_parts.untrusted.is_empty() {
+            let inline_fenced = supports_inline_untrusted_fences(&item.source.1);
+            let prev_parts = if inline_fenced {
+                split_goal_trust(&prev_goal)
+            } else {
+                GoalTrustParts {
+                    user: prev_goal.clone(),
+                    untrusted: Vec::new(),
+                }
+            };
+            let stored = if !inline_fenced || prev_parts.untrusted.is_empty() {
                 text.to_string()
             } else if preserve_untrusted {
                 // New UI contract: `text` holds only user-authored instructions; re-attach all
@@ -6456,8 +6453,8 @@ impl Tx<'_> {
                 // Defense-in-depth for legacy/direct callers:
                 // 1) If the caller kept every prior untrusted block verbatim inside fences, keep
                 //    edits outside fences while re-quoting the authoritative untrusted blocks.
-                // 2) If the caller submitted stripped text containing every prior untrusted block
-                //    verbatim in order, re-fence all of them without double-wrapping.
+                // 2) If the caller submitted stripped display text verbatim equal to the prior
+                //    goal, preserve the authoritative fenced goal untouched.
                 // 3) Otherwise fail closed by quoting the entire revised text so external data can
                 //    never silently escalate into trusted user instructions.
                 let incoming = split_goal_trust(text);
@@ -6475,10 +6472,17 @@ impl Tx<'_> {
                     .collect();
                 if !incoming_non_empty.is_empty() && incoming_non_empty == prev_non_empty {
                     compose_fenced_goal(&incoming.user, &prev_parts.untrusted)
+                } else if strip_untrusted_fences(text).trim()
+                    == strip_untrusted_fences(&prev_goal).trim()
+                {
+                    prev_goal
                 } else {
-                    let stripped = steve_modules::outbound::strip_untrusted_fences(text);
-                    refence_blocks_in_order(&stripped, &prev_non_empty)
-                        .unwrap_or_else(|| quote_untrusted(text))
+                    tracing::warn!(
+                        item = %id,
+                        source = %item.source.1,
+                        "revise_goal_with_trust fell back to fail-closed untrusted quoting for unstructured edit"
+                    );
+                    quote_untrusted(text)
                 }
             };
             let v = db.add_goal(id, &stored)?;
@@ -6491,15 +6495,17 @@ impl Tx<'_> {
         };
         /* the running session hears the new goal, however much it changed: it knows what it has done and
          * judges what to redo (2026-11-09: no session replaced behind the agent's back) */
-        let notice =
-            if stored.contains(UNTRUSTED_OPEN) || EXTERNAL_SOURCES.contains(&source.1.as_str()) {
-                format!(
-                    "目标更新了（v{v}）：\n{}\n按新目标调整计划，并用 steve_update 更新。",
-                    goal_line(&source, &stored)
-                )
-            } else {
-                format!("目标更新了（v{v}）：{stored}\n按新目标调整计划，并用 steve_update 更新。")
-            };
+        let notice = if (supports_inline_untrusted_fences(&source.1)
+            && stored.contains(UNTRUSTED_OPEN))
+            || EXTERNAL_SOURCES.contains(&source.1.as_str())
+        {
+            format!(
+                "目标更新了（v{v}）：\n{}\n按新目标调整计划，并用 steve_update 更新。",
+                goal_line(&source, &stored)
+            )
+        } else {
+            format!("目标更新了（v{v}）：{stored}\n按新目标调整计划，并用 steve_update 更新。")
+        };
         self.prompt(&s.id, &notice, "me");
         Ok(())
     }

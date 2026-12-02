@@ -339,6 +339,9 @@ async fn page(
     .await?;
     for v in &mut views {
         routes.apply_to(v);
+        if let View::Decision(d) = v {
+            super::slim::strip_decision_view_fences(d);
+        }
     }
     if kind == ViewKind::Session {
         enrich_views(&st, &c.ws, &mut views).await?;

@@ -324,11 +324,17 @@ pub async fn get_one(
     });
     st.read(move |r| {
         let i = own(r.item_get(&id)?, &c.ws, Noun::Item)?;
+        let source_kind = i
+            .get("source")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.get(1))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let mut out = summary(r, i)?;
         let mut text = r
             .item_text(&c.ws, &id)?
             .ok_or_else(|| ApiError::not_found(Noun::Item.missing()))?;
-        super::slim::sanitize_item_text_for_display(&mut text);
+        super::slim::sanitize_item_text_for_display(&mut text, source_kind.as_deref());
         out.extend(text);
         if let Some(dispatch) = dispatch {
             out.insert("dispatch".into(), dispatch);

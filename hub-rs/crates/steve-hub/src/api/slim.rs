@@ -144,10 +144,15 @@ pub fn strip_decision_obj_fences(o: &mut Obj) {
 }
 
 /// Strips model-only untrusted-content fences from human-facing `goalsList` entries in item
-/// detail responses while explicitly preserving trust provenance (`has_untrusted`, `editable_text`,
-/// `untrusted_context`) so goal editing never escalates untrusted external content into trusted
-/// user instructions. Leaves stored prompt-fenced goals in SQLite untouched for agents.
-pub fn sanitize_item_text_for_display(text: &mut Obj) {
+/// detail responses for inline-fenced sources (`source.1 ∈ {"sig", "chan"}`), while explicitly
+/// preserving trust provenance (`has_untrusted`, `editable_text`, `untrusted_context`) so goal
+/// editing never escalates untrusted external content into trusted user instructions. Leaves
+/// stored prompt-fenced goals in SQLite untouched for agents, and leaves non-inline sources
+/// (`chat`, `manual`, `mail`, etc.) verbatim.
+pub fn sanitize_item_text_for_display(text: &mut Obj, source_kind: Option<&str>) {
+    if !source_kind.is_some_and(steve_core::supports_inline_untrusted_fences) {
+        return;
+    }
     if let Some(Value::Array(goals)) = text.get_mut("goalsList") {
         for g in goals {
             let Some(obj) = g.as_object_mut() else {
@@ -488,7 +493,7 @@ mod tests {
                 {"version": 2, "text": "纯用户目标", "created": 2}
             ]),
         );
-        sanitize_item_text_for_display(&mut item_text);
+        sanitize_item_text_for_display(&mut item_text, Some("sig"));
         assert_eq!(
             item_text["goalsList"][0]["text"],
             json!("处理：{\"repo\":\"acme/widget\"}")
@@ -501,5 +506,19 @@ mod tests {
         );
         assert_eq!(item_text["goalsList"][1]["text"], json!("纯用户目标"));
         assert!(item_text["goalsList"][1].get("has_untrusted").is_none());
+
+        // Non-inline sources (`chat`, `manual`, `mail`) must keep text verbatim and never split out
+        // `editable_text` even when the body contains literal fence markers.
+        for non_inline in [Some("chat"), Some("manual"), Some("mail"), None] {
+            let mut raw_item = Obj::new();
+            raw_item.insert(
+                "goalsList".into(),
+                json!([{"version": 1, "text": fenced, "created": 1}]),
+            );
+            sanitize_item_text_for_display(&mut raw_item, non_inline);
+            assert_eq!(raw_item["goalsList"][0]["text"], json!(fenced));
+            assert!(raw_item["goalsList"][0].get("has_untrusted").is_none());
+            assert!(raw_item["goalsList"][0].get("editable_text").is_none());
+        }
     }
 }
