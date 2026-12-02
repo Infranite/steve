@@ -302,7 +302,10 @@ function WorkspacePage({ a, b, c, d, workspace, session }: { a: string; b?: stri
     (a === "c" && b) || a === "im"
       ? <ImPage space={a === "c" && b ? decodeURIComponent(b) : undefined} connection={a === "im" ? (b ? decodeURIComponent(b) : "") : undefined} />
       : <ChatView />
-  const insetRoute = (a === "c" && b) || a === "im" ? "im" : `${a}/${b?.split("?")[0] ?? ""}/${c?.split("?")[0] ?? ""}`
+  const insetRoute =
+    (a === "c" && b) || a === "im" ? "im"
+    : a.split("?")[0] === "calendar" ? "calendar"
+    : `${a}/${b?.split("?")[0] ?? ""}/${c?.split("?")[0] ?? ""}`
   return (
     <TooltipProvider delay={400}>
       <SidebarProvider className="h-[100dvh] min-h-0! bg-background text-foreground [--sidebar-width:15rem]">

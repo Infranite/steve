@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
-  agendaDays, awaitsReply, BANNER_DURATION_MS, CALENDAR_PALETTE, dayIn, daysBetween, daysOf, eventDays, groupCalendars, hmIn, hoursOf, isBannerEvent, isDay, isMeeting, isoWeekday, layoutDay, layoutSpan, marksOn,
-  minutesOn, mondayOf, sameClock, monthGrid, nextMeeting, plusDays, rangeOf, safeUrl, step, summarize, todoDay, colorOf,
+  agendaDays, awaitsReply, BANNER_DURATION_MS, CALENDAR_PALETTE, dayIn, daysBetween, daysOf, eventDays, firstOfMonth, groupCalendars, hmIn, hoursOf, isBannerEvent, isDay, isMeeting, isoWeekday, isoWeekNumber, lastOfMonth, layoutDay, layoutMonth, layoutMonthWeek, layoutSpan, marksOn,
+  minutesOn, mondayOf, MONTH_CELL_MAX_ROWS, sameClock, monthGrid, monthWeeks, nextMeeting, plusDays, plusMonths, rangeOf, safeUrl, step, summarize, todoDay, colorOf,
 } from "../src/calendar/model.ts"
 
 /* every event and todo below is synthetic; the reader's zone is Asia/Shanghai (UTC+8, no daylight saving) unless a
@@ -224,4 +224,66 @@ test("layoutSpan packs multi-day, cross-week, and >=24h banner events without cr
   assert.deepEqual([byId.long_52h.startCol, byId.long_52h.span, byId.long_52h.row, byId.long_52h.cutStart, byId.long_52h.cutEnd], [3, 3, 2, false, false])
   // Per-column counts match exact coverage
   assert.deepEqual(lay.perCol, [2, 2, 2, 3, 3, 3, 2])
+})
+
+test("month view weeks, stepping, ISO week numbers, and layoutMonthWeek packing + overflow", () => {
+  // December 2026: Tue Dec 1 .. Thu Dec 31 -> 5 Monday–Sunday weeks (Nov 30 .. Jan 3)
+  assert.equal(firstOfMonth("2026-12-15"), "2026-12-01")
+  assert.equal(lastOfMonth("2026-12-15"), "2026-12-31")
+  assert.equal(lastOfMonth("2024-02-10"), "2024-02-29")
+  assert.equal(plusMonths("2026-01-31", 1), "2026-02-28")
+  assert.equal(plusMonths("2026-12-02", 1), "2027-01-02")
+  assert.equal(plusMonths("2026-01-15", -1), "2025-12-15")
+  const decWeeks = monthWeeks("2026-12-02")
+  assert.equal(decWeeks.length, 5)
+  assert.deepEqual([decWeeks[0][0], decWeeks[4][6]], ["2026-11-30", "2027-01-03"])
+  assert.deepEqual(rangeOf("month", "2026-12-02"), { from: "2026-11-30", to: "2027-01-03" })
+  assert.equal(step("month", "2026-12-15", 1), "2027-01-01")
+  assert.equal(step("month", "2026-12-15", -1), "2026-11-01")
+  assert.equal(isoWeekNumber("2026-11-30"), 49)
+  assert.equal(isoWeekNumber("2026-12-07"), 50)
+  // November 2026 starts on Sunday -> spans 6 weeks (Oct 26 .. Dec 6)
+  assert.equal(monthWeeks("2026-11-18").length, 6)
+
+  // layoutMonthWeek: spanning bars occupy top rows per column; timed rows start immediately below them without overlap
+  const week = daysOf("week", "2026-11-18") // Mon Nov 16 .. Sun Nov 22
+  const span1 = allDay("2026-11-16", "2026-11-18", { id: "sp1" }) // cols 0..2, row 0
+  const span2 = allDay("2026-11-17", "2026-11-19", { id: "sp2" }) // cols 1..3, row 1 (col 3 row 0 is free, but startRow must be 2!)
+  const thu1 = ev(at(19, 10), at(19, 11), { id: "thu1" })
+  const thu2 = ev(at(19, 14), at(19, 15), { id: "thu2" })
+  const thu3 = ev(at(19, 16), at(19, 17), { id: "thu3" })
+  const friEvents = [9, 10, 11, 14, 16].map((h, i) => ev(at(20, h), at(20, h + 1), { id: `fri${i}` }))
+  const friGoal = todo({ kind: "goal", target_date: "2026-11-20", id: "g_fri" })
+
+  const wk = layoutMonthWeek([span1, span2, thu1, thu2, thu3, ...friEvents], [friGoal], week, TZ, NOW)
+  assert.equal(wk.bars.length, 2)
+  assert.equal(wk.hasMore, true)
+  // Mon (col 0): covered by sp1 (row 0) -> startRow 1
+  assert.equal(wk.cells[0].startRow, 1)
+  // Thu (col 3): covered by sp2 (row 1) -> startRow MUST be 2 (never collides with sp2!), fits 2 timed events + 1 hidden
+  assert.equal(wk.cells[3].startRow, 2)
+  assert.deepEqual(wk.cells[3].shown.map((x) => (x.kind === "event" ? x.e.id : x.mark.todo.id)), ["thu1", "thu2"])
+  assert.equal(wk.cells[3].hidden, 1)
+  // Fri (col 4): no spanning bar -> startRow 0, shows MONTH_CELL_MAX_ROWS (4) items, hides 1 timed + 1 goal = 2
+  assert.equal(wk.cells[4].startRow, 0)
+  assert.equal(wk.cells[4].shown.length, MONTH_CELL_MAX_ROWS)
+  assert.equal(wk.cells[4].hidden, 2)
+  assert.equal(wk.cells[4].allEvents.length, 5)
+  assert.equal(wk.cells[4].allMarks.length, 1)
+
+  // layoutMonth single-pass bucketing matches per-week layoutMonthWeek across multi-week spans, overnight timed, cancelled & marks
+  const crossWeek = allDay("2026-11-20", "2026-11-25", { id: "cross_wk" })
+  const overnight = ev(at(18, 22, 30), at(19, 1, 15), { id: "overnight" })
+  const cancelled = ev(at(19, 12), at(19, 13), { id: "cancelled", status: "cancelled" })
+  const outOfMonth = allDay("2026-09-01", "2026-09-03", { id: "outside" })
+  const allMonthEvents = [span1, span2, crossWeek, overnight, cancelled, outOfMonth, thu1, thu2, thu3, ...friEvents]
+  const allMonthTodos = [friGoal, todo({ due_date: "2026-11-16", id: "td_mon" }), todo({ due_date: "2026-11-19", id: "td_done", state: "done" })]
+  const fullMonth = layoutMonth(allMonthEvents, allMonthTodos, "2026-11-18", TZ, NOW)
+  const weekByWeek = monthWeeks("2026-11-18").map((w) => layoutMonthWeek(allMonthEvents, allMonthTodos, w, TZ, NOW))
+  assert.deepEqual(fullMonth, weekByWeek)
+  // Overnight timed event appears on both Wed Nov 18 and Thu Nov 19 without duplicating cancelled or out-of-month events
+  const wk4 = fullMonth[3]
+  assert.ok(wk4.cells[2].allEvents.some((e) => e.id === "overnight"))
+  assert.ok(wk4.cells[3].allEvents.some((e) => e.id === "overnight"))
+  assert.ok(!wk4.cells[3].allEvents.some((e) => e.id === "cancelled"))
 })

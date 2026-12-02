@@ -2,7 +2,7 @@
  * the place and the meeting link, who organizes it, everyone in it with their reply, its notes, and how fresh the copy
  * is. A calendar that keeps busy times only says so instead of a title. Read only: changing an event, adding people
  * and answering an invitation come with the write-back step, and a change other people are told about asks first. */
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { CalendarIcon, ClockIcon, LockIcon, MapPinIcon, UserRoundIcon, VideoIcon } from "lucide-react"
 import { cn } from "cn"
 import { HubError } from "@/api"
@@ -18,9 +18,16 @@ import { useTitle, type Colors } from "./parts"
 /** the event `id`, loaded and kept fresh on calendar events */
 function useEvent(id: string) {
   const [s, setS] = useState<{ e: EventDetail | null; err: string | null; missing: boolean }>({ e: null, err: null, missing: false })
-  const load = () => calendarApi.event(id).then((e) => setS({ e, err: null, missing: false }), (x) => setS((p) => ({ e: p.e, err: (x as Error).message, missing: x instanceof HubError && x.status === 404 })))
-  useEffect(() => { setS({ e: null, err: null, missing: false }); void load() }, [id]) // eslint-disable-line react-hooks/exhaustive-deps
-  useHubEvents(["calendar"], () => void load(), 400)
+  const seq = useRef(0)
+  const load = () => {
+    const n = ++seq.current
+    void calendarApi.event(id).then(
+      (e) => { if (n === seq.current) setS({ e, err: null, missing: false }) },
+      (x) => { if (n === seq.current) setS((p) => ({ e: p.e, err: (x as Error).message, missing: x instanceof HubError && x.status === 404 })) },
+    )
+  }
+  useEffect(() => { setS({ e: null, err: null, missing: false }); load() }, [id]) // eslint-disable-line react-hooks/exhaustive-deps
+  useHubEvents(["calendar"], load, 400)
   return s
 }
 

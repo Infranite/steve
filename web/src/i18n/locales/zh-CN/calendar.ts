@@ -4,7 +4,7 @@ export default {
   title: "日历",
   sub: "你的日程，从你接入的日历同步过来",
   failed: "日历没加载出来",
-  view: { label: "日历视图", day: "日", week: "周", three: "3 日", agenda: "议程" },
+  view: { label: "日历视图", day: "日", week: "周", three: "3 日", month: "月", agenda: "议程" },
   nav: { today: "今天", prev: "往前", next: "往后" },
   fresh: { asOf: "数据截至 {{ago}}", notYet: "还在第一次同步", failed_other: "{{count}} 本日历同步失败", zone: "按 {{tz}} 显示" },
   time: {
@@ -25,6 +25,8 @@ export default {
     declined: "已拒绝",
     more_other: "还有 {{count}} 项",
     less: "收起",
+    weekNum: "第 {{n}} 周",
+    openDay: "查看当天",
     now: "现在",
     goal: "目标日期：{{text}}",
     due: "截止：{{text}}",

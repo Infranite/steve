@@ -22,14 +22,16 @@ import { Empty, go, Loading, Page, Segmented } from "@/ui"
 import { knownTz, loadSources, useAgenda, useSources } from "./data"
 import { ME_TIMEZONE_HREF } from "@/timezone"
 import { EventBody } from "./event"
-import { daysLabel } from "./format"
+import { daysLabel, monthLabel } from "./format"
 import { browserTz, colorOf, dayIn, sameClock, daysOf, isDay, nextMeeting, onDay, step, summarize, todoDay, type CalEvent, type View } from "./model"
-import { AgendaList, Legend, MiniMonth, SourcesRail, TimeGrid, WeekStrip, type Colors, type Nav } from "./parts"
+import { AgendaList, Legend, MiniMonth, MonthGrid, SourcesRail, TimeGrid, WeekStrip, type Colors, type Nav } from "./parts"
 import { DayCard, DueList, NextCard } from "./side"
 import { Unconnected } from "./unconnected"
 
-const VIEWS: View[] = ["day", "week", "three", "agenda"]
-const DESK: View[] = ["day", "week", "agenda"], PHONE: View[] = ["agenda", "day", "three"]
+const VIEWS: View[] = ["day", "week", "three", "month", "agenda"]
+const DESK: View[] = ["day", "week", "month", "agenda"], PHONE: View[] = ["agenda", "day", "three"]
+const EMPTY_EVENTS: CalEvent[] = []
+const EMPTY_TODOS: Todo[] = []
 /** the page asks the sources for changes at most this often while it is open (the Hub's own floor is a minute) */
 const SYNC_ON_OPEN_MS = 5 * 60_000
 let lastSyncAsk = 0
@@ -54,7 +56,7 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
   const d = isDay(q.get("d")) ? q.get("d")! : today
   const asked = q.get("view") as View | null
   let view: View = asked && VIEWS.includes(asked) ? asked : mobile ? "agenda" : "day"
-  if (mobile && view === "week") view = "three"
+  if (mobile && (view === "week" || view === "month")) view = "three"
   if (!mobile && view === "three") view = "week"
   const sources = src.sources, connected = !!sources && sources.length > 0
   const ag = useAgenda(view, d, connected)
@@ -76,8 +78,12 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
     )
   }
   const colors: Colors = useMemo(() => { const m = new Map<string, string>(); let n = 0; for (const s of sources ?? []) for (const c of s.calendars) m.set(c.id, colorOf(c.color, n++)); return m }, [sources])
-  const events: CalEvent[] = (ag.agenda?.events ?? []).filter((e) => !hidden.has(e.calendar.id))
-  const todos: Todo[] = todosState.todos ?? []
+  const rawEvents = ag.agenda?.events ?? EMPTY_EVENTS
+  const events: CalEvent[] = useMemo(
+    () => (hidden.size ? rawEvents.filter((e) => !hidden.has(e.calendar.id)) : rawEvents),
+    [rawEvents, hidden],
+  )
+  const todos: Todo[] = todosState.todos ?? EMPTY_TODOS
 
   const href = (v: View, day: string, ev?: string) => `#/calendar${ev ? "/e/" + encodeURIComponent(ev) : ""}?view=${v}${day !== today ? "&d=" + day : ""}`
   const nav: Nav = { day: (x) => href(view, x), event: (id) => href(view, d, id), selected: event }
@@ -88,10 +94,10 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
   const opts = (mobile ? PHONE : DESK).map((v) => [v, t(`calendar:view.${v}`)] as const)
   const toolbar = connected && (
     <div className="flex flex-wrap items-center gap-2" data-cal-toolbar>
-      <Button size="sm" variant="outline" onClick={() => go(href(view, today))} disabled={d === today} data-cal-today>{t("calendar:nav.today")}</Button>
+      <Button size="sm" variant="outline" onClick={() => go(href(view, today))} disabled={view === "month" ? d.slice(0, 7) === today.slice(0, 7) : d === today} data-cal-today>{t("calendar:nav.today")}</Button>
       <Button size="icon-sm" variant="ghost" aria-label={t("calendar:nav.prev")} onClick={() => go(href(view, step(view, d, -1)))} data-cal-step="prev"><ChevronLeftIcon /></Button>
       <Button size="icon-sm" variant="ghost" aria-label={t("calendar:nav.next")} onClick={() => go(href(view, step(view, d, 1)))} data-cal-step="next"><ChevronRightIcon /></Button>
-      <span className="min-w-0 type-callout font-medium tabular-nums" data-cal-label>{daysLabel(days[0], days[days.length - 1])}</span>
+      <span className="min-w-0 type-callout font-medium tabular-nums" data-cal-label>{view === "month" ? monthLabel(d) : daysLabel(days[0], days[days.length - 1])}</span>
       <Segmented value={view} onChange={(v) => go(href(v, d))} label={t("calendar:view.label")} options={opts} size="sm" />
     </div>
   )
@@ -111,8 +117,8 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
 
   /* an event on a phone (or a narrow window): its own page */
   if (event && !wide) return (
-    <Page title={t("calendar:detail.title")} back={back} small>
-      <EventBody id={event} tz={zone} now={now} colors={colors} />
+    <Page key={`detail:${event}`} title={t("calendar:detail.title")} back={back} small>
+      <EventBody key={event} id={event} tz={zone} now={now} colors={colors} />
     </Page>
   )
 
@@ -140,7 +146,7 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
     const panel = event && (
       <aside className="min-w-0 self-start rounded-xl border bg-card p-4 lg:sticky lg:top-2" data-cal-panel>
         <div className="-mt-1 mb-2 flex justify-end"><Button size="icon-sm" variant="ghost" className="text-muted-foreground" aria-label={t("calendar:detail.close")} onClick={() => go(href(view, d))} data-cal-panel-close><XIcon /></Button></div>
-        <EventBody id={event} tz={zone} now={now} colors={colors} />
+        <EventBody key={event} id={event} tz={zone} now={now} colors={colors} />
       </aside>
     )
     const grid = (ds: string[]) => <div className="flex min-w-0 flex-col gap-3"><TimeGrid days={ds} events={events} todos={todos} tz={zone} now={now} nav={view === "day" ? nav : gridNav} colors={colors} /><Legend /></div>
@@ -153,10 +159,10 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
           : view === "day" ? <>{grid(days)}<DueList day={d} today={today} todos={dueOn} now={now} /></> : grid(days)}
       </div>
     )
-    else if (view === "week") body = (
-      <div className={event ? "grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]" : "grid gap-6 lg:grid-cols-[224px_minmax(0,1fr)]"} data-cal-view="week">
-        {!event && <aside className="flex min-w-0 flex-col gap-6" data-cal-rail><MiniMonth key={d} day={d} today={today} shown={days} nav={nav} /><SourcesRail sources={sources} colors={colors} hidden={hidden} onToggle={toggle} onColor={changeColor} now={now} /></aside>}
-        {grid(days)}
+    else if (view === "week" || view === "month") body = (
+      <div className={event ? "grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]" : "grid gap-6 lg:grid-cols-[224px_minmax(0,1fr)]"} data-cal-view={view}>
+        {!event && <aside className="flex min-w-0 flex-col gap-6" data-cal-rail><MiniMonth key={d} day={d} today={today} shown={view === "week" ? days : [d]} nav={nav} /><SourcesRail sources={sources} colors={colors} hidden={hidden} onToggle={toggle} onColor={changeColor} now={now} /></aside>}
+        {view === "week" ? grid(days) : <MonthGrid day={d} events={events} todos={todos} tz={zone} now={now} nav={gridNav} colors={colors} />}
         {panel}
       </div>
     )
@@ -168,7 +174,7 @@ export function CalendarView({ query, event }: { query?: string; event?: string 
     )
   }
   return (
-    <Page title={t("calendar:title")} sub={sub} max={1280} toolbar={toolbar || undefined}>
+    <Page key="calendar" title={t("calendar:title")} sub={sub} max={1280} toolbar={toolbar || undefined}>
       <div data-calendar={connected ? "connected" : undefined}>{body}</div>
     </Page>
   )

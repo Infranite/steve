@@ -78,7 +78,7 @@ const todos = () => { n = 0; return [
 
 const errors = []
 /* mode: "full" (the fixture above), "none" (no source yet), "fail" (calendar API returns 404) */
-async function open({ theme = "light", width = 1440, hash = "/#/calendar", lang = "zh-CN", mode = "full", zone = TZ } = {}) {
+async function open({ theme = "light", width = 1440, hash = "/#/calendar", lang = "zh-CN", mode = "full", zone = TZ, delayDetailFor = null } = {}) {
   const m = { calls: [], sources: sources(), events: events(), todos: todos() }
   const page = await browser.newPage({ viewport: { width, height: 1000 }, colorScheme: theme, reducedMotion: "reduce", locale: lang, timezoneId: zone })
   page.setDefaultTimeout(12000)
@@ -122,7 +122,12 @@ async function open({ theme = "light", width = 1440, hash = "/#/calendar", lang 
         return json({ range: { from: from + " 00:00", to: to + " 24:00", tz: TZ, from_ms: 0, to_ms: 0 }, events: mode === "none" ? [] : inRange, calendars: [] })
       }
       const one = /^\/api\/calendar\/events\/([^/]+)$/.exec(path)
-      if (one) { const e = m.events.find((x) => x.id === decodeURIComponent(one[1])); return e ? json(detail(e)) : json({ error: "没有这个日程" }, 404) }
+      if (one) {
+        const id = decodeURIComponent(one[1])
+        if (delayDetailFor && id === delayDetailFor) await new Promise((r) => setTimeout(r, 150))
+        const e = m.events.find((x) => x.id === id)
+        return e ? json(detail(e)) : json({ error: "没有这个日程" }, 404)
+      }
       if (path === "/api/calendar/find-time") return json({ range: {}, duration_min: body.duration_min, slots: [[11, 30], [13, 0], [17, 0]].map(([h, mm]) => ({ start: "", end: "", start_ms: at(18, h, mm), end_ms: at(18, h, mm + 30), why: [] })) })
     }
     return json({ error: "fixture route absent" }, 404)
@@ -239,6 +244,23 @@ try {
       await page.locator('[data-cal-summary="2026-11-19"]').waitFor()
       assert.equal(await page.locator("[data-cal-next]").count(), 0, "another day has no next meeting")
 
+      /* the month: five/six weeks, spanning multi-day bar, compact timed rows, overflow popover & day drilldown */
+      await page.locator('[data-seg="month"]').click()
+      await page.locator('[data-cal-view="month"] [data-cal-month-grid="2026-11"]').waitFor()
+      assert.equal(await page.locator("[data-cal-label]").innerText(), "2026年11月")
+      assert.equal(await page.locator('[data-cal-month-grid="2026-11"] [data-cal-allday="ev_freeze"]').count(), 1, "month view draws multi-day bar as one span")
+      assert.equal(await page.locator('[data-cal-month-grid="2026-11"] [data-cal-allday="ev_freeze"]').getAttribute("data-cal-span"), "3")
+      assert.equal(await page.locator('[data-cal-month-more="2026-11-18"]').count(), 1, "busy Wednesday overflows into +N more")
+      await page.locator('[data-cal-month-more="2026-11-18"]').click()
+      await page.locator('[data-cal-month-popover="2026-11-18"]').waitFor()
+      await page.keyboard.press("Escape")
+      await shot(page, `calendar-month-1440-${theme}`)
+      /* clicking "Open day" inside the overflow popover drills down to day view */
+      await page.locator('[data-cal-month-more="2026-11-18"]').click()
+      await page.locator('[data-cal-month-popover-day="2026-11-18"]').click()
+      await page.waitForURL(/#\/calendar\?view=day$/)
+      await page.locator('[data-cal-view="day"] [data-cal-event="ev_yf"]').waitFor()
+
       /* the agenda */
       await page.goto(base + "/#/calendar?view=agenda")
       await page.locator("[data-cal-agenda]").waitFor()
@@ -268,9 +290,21 @@ try {
       assert.deepEqual(await ids(page, "[data-cal-toolbar] [data-seg]", "data-seg"), ["agenda", "day", "three"])
       await page.locator('[data-cal-next="ev_yf"]').waitFor()
       await shot(page, `calendar-agenda-390-${theme}`)
+      /* opening an event from a scrolled agenda resets the detail page's scroll position and sticky bar state */
+      await page.evaluate(() => {
+        const scroller = document.querySelector("[data-page-bar] + div")
+        scroller.scrollTop = 320
+        scroller.dispatchEvent(new Event("scroll"))
+      })
       await page.locator('[data-cal-agenda-event="ev_hub"]').click()
       await page.locator('[data-cal-detail="ev_hub"]').waitFor()
       assert.equal(await page.locator("[data-cal-panel]").count(), 0)
+      const detailScroll = await page.evaluate(() => ({
+        top: document.querySelector("[data-page-bar] + div").scrollTop,
+        quiet: document.querySelector("[data-page-bar] [data-quiet]") !== null,
+      }))
+      assert.equal(detailScroll.top, 0, "phone event detail starts at top instead of inheriting agenda scrollTop")
+      assert.equal(detailScroll.quiet, true, "phone event detail resets sticky header scrolled state")
       await shot(page, `calendar-event-390-${theme}`)
       await page.locator("[data-back]").first().click()
       await page.locator("[data-cal-agenda]").waitFor()
@@ -280,8 +314,10 @@ try {
       await page.locator('[data-seg="day"]').click()
       await page.locator('[data-cal-grid="1"]').waitFor()
       await shot(page, `calendar-day-390-${theme}`)
-      /* a week link becomes 3 日 on a phone */
+      /* week and month links become 3 日 on a phone */
       await page.goto(base + "/#/calendar?view=week")
+      await page.locator('[data-cal-grid="3"]').waitFor()
+      await page.goto(base + "/#/calendar?view=month")
       await page.locator('[data-cal-grid="3"]').waitFor()
       await page.close()
     }
@@ -301,6 +337,20 @@ try {
     assert.equal(await page.locator("[data-cal-zone]").count(), 0)
     assert.equal(await page.locator("[data-nav-next]").innerText(), "10:30")
     assert.equal(await page.locator("[data-cal-label]").innerText(), "11月18日 周三")
+    await page.close()
+  }
+
+  /* rapid desktop event switching: a slow earlier detail response never overwrites the newly selected event */
+  {
+    const { page } = await open({ delayDetailFor: "ev_yf" })
+    await page.locator('[data-cal-view="day"] [data-cal-event="ev_yf"]').waitFor()
+    await page.locator('[data-cal-event="ev_yf"]').click()
+    await page.waitForURL(/#\/calendar\/e\/ev_yf\?view=day$/)
+    await page.locator('[data-cal-event="ev_hub"]').click()
+    await page.locator('[data-cal-panel] [data-cal-detail="ev_hub"]').waitFor()
+    await new Promise((r) => setTimeout(r, 250))
+    assert.equal(await page.locator('[data-cal-panel] [data-cal-detail="ev_hub"]').count(), 1, "newer event detail stays visible after stale response arrives")
+    assert.equal(await page.locator('[data-cal-panel] [data-cal-detail="ev_yf"]').count(), 0)
     await page.close()
   }
 
