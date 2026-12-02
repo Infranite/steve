@@ -150,7 +150,7 @@ async fn uninstall(
 #[derive(Deserialize)]
 struct Connect {
     #[serde(default)]
-    config: BTreeMap<String, String>,
+    config: BTreeMap<String, zeroize::Zeroizing<String>>,
 }
 
 async fn connect(

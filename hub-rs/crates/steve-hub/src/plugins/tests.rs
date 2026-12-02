@@ -278,7 +278,12 @@ fn settings_are_the_ones_the_plugin_asks_for() {
         field("gateway_token", true, true),
         field("note", false, false),
     ];
-    let values = |kv: &[(&str, &str)]| -> BTreeMap<String, String> {
+    let values = |kv: &[(&str, &str)]| -> BTreeMap<String, Zeroizing<String>> {
+        kv.iter()
+            .map(|(k, v)| (k.to_string(), Zeroizing::new(v.to_string())))
+            .collect()
+    };
+    let plain = |kv: &[(&str, &str)]| -> BTreeMap<String, String> {
         kv.iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
@@ -292,7 +297,7 @@ fn settings_are_the_ones_the_plugin_asks_for() {
         ]),
     )
     .unwrap();
-    assert_eq!(ok.plain, values(&[("address", "wss://x")]));
+    assert_eq!(ok.plain, plain(&[("address", "wss://x")]));
     assert_eq!(ok.secrets.len(), 1);
     assert_eq!(ok.secrets["gateway_token"].as_str(), "gw-secret");
     for bad in [
@@ -1117,13 +1122,34 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
         created: 0,
     };
     write_json(&p.instance_dir(&orphan.id).join("instance.json"), &orphan).unwrap();
-    p.drop_instance(&orphan.id).await;
+    // If Vault destruction fails, drop_instance MUST return Err and retain instance.json so
+    // reconcile can retry Vault cleanup instead of permanently leaking an orphan Vault item.
+    let err = p
+        .drop_instance_with(&orphan.id, |_, _, _| async {
+            anyhow::bail!("simulated vault write error")
+        })
+        .await
+        .expect_err("vault destroy failure must propagate");
+    assert!(format!("{err:#}").contains("simulated vault write error"));
+    assert!(
+        p.instance_dir(&orphan.id).join("instance.json").exists(),
+        "instance.json must stay on disk for cleanup retry after vault failure"
+    );
+    assert!(
+        vault
+            .with_credential(&caller.ws, &orphan_item, "test", "verify", |_| ())
+            .is_ok(),
+        "vault item is still present prior to retry"
+    );
+
+    // Retry succeeds: destroys Vault secret AND removes instance directory.
+    p.drop_instance(&orphan.id).await.unwrap();
     assert!(!p.instance_dir(&orphan.id).exists());
     assert!(
         vault
             .with_credential(&caller.ws, &orphan_item, "test", "verify", |_| ())
             .is_err(),
-        "drop_instance must destroy vault secret item"
+        "drop_instance retry must destroy vault secret item"
     );
 
     p.stop_all().await;

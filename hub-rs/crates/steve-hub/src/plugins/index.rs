@@ -28,6 +28,18 @@ const MAX_PLUGINS: usize = 200;
 const MAX_FIELDS: usize = 20;
 const MAX_REVOKE_HINT_BYTES: usize = 256;
 
+fn is_forbidden_hint_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 /// Where a library is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Address {
@@ -381,10 +393,10 @@ pub fn parse(bytes: &[u8]) -> Result<Index> {
             let trimmed = hint.trim();
             if trimmed.is_empty()
                 || trimmed.len() > MAX_REVOKE_HINT_BYTES
-                || trimmed.chars().any(char::is_control)
+                || trimmed.chars().any(is_forbidden_hint_char)
             {
                 bail!(at(
-                    "its revoke_hint must be non-empty single-line text up to 256 bytes"
+                    "its revoke_hint must be non-empty single-line text up to 256 bytes without control or bidi characters"
                 ))
             }
         }
@@ -618,6 +630,9 @@ mod tests {
             "",
             "   ",
             "line1\nline2",
+            "safe \u{202E}evil",
+            "safe \u{2066}evil",
+            "\x1b[31mcmd",
             &"x".repeat(MAX_REVOKE_HINT_BYTES + 1),
         ] {
             let mut v = sample();

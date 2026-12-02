@@ -527,16 +527,45 @@ pub struct UpstreamCredentialInfo {
     pub manual_hint: Option<String>,
 }
 
+fn is_bidi_or_format_spoof(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 fn bound_revoke_error(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() <= MAX_REVOKE_ERROR_BYTES {
-        return trimmed.to_owned();
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_REVOKE_ERROR_BYTES));
+    let mut prev_space = true;
+    for c in raw.chars() {
+        if is_bidi_or_format_spoof(c) {
+            continue;
+        }
+        let ch = if matches!(c, '\n' | '\r' | '\t') {
+            ' '
+        } else if c.is_control() {
+            continue;
+        } else {
+            c
+        };
+        if ch == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if cleaned.len() + ch.len_utf8() > MAX_REVOKE_ERROR_BYTES {
+            break;
+        }
+        cleaned.push(ch);
     }
-    let mut end = MAX_REVOKE_ERROR_BYTES;
-    while end > 0 && !trimmed.is_char_boundary(end) {
-        end -= 1;
-    }
-    trimmed[..end].to_owned()
+    cleaned.trim_end().to_owned()
 }
 
 /// One kind of connection (an adapter). Registered once at startup with
@@ -749,5 +778,22 @@ pub trait ConnectionProvider: Send + Sync + 'static {
                 self.upstream_credential_info(cx.config()).manual_hint,
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod revoke_error_tests {
+    use super::*;
+
+    #[test]
+    fn bound_revoke_error_strips_controls_and_bidi_chars_and_bounds_utf8_bytes() {
+        let dirty = "  upstream\x1b[31m\0 failed\r\n\t\u{202E}spoof\u{2066}end  ";
+        assert_eq!(bound_revoke_error(dirty), "upstream[31m failed spoofend");
+
+        let long_cjk = "错".repeat(200);
+        let bounded = bound_revoke_error(&long_cjk);
+        assert!(bounded.len() <= MAX_REVOKE_ERROR_BYTES);
+        assert!(bounded.chars().all(|c| c == '错'));
+        assert!(!bounded.is_empty());
     }
 }

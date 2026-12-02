@@ -1170,9 +1170,13 @@ async fn plugin_identity_roundtrip(bot: bool) {
         json!("echo-gateway cred revoke <id>"),
         "{usage}"
     );
-    // disconnecting is all it takes to stop the plugin and remove what it kept
+    // disconnecting with opt-in upstream revoke stops the plugin, reports manual hint, and cleans up
     let (s, v) = e
-        .call("DELETE", &format!("/api/connections/{connection}"), None)
+        .call(
+            "DELETE",
+            &format!("/api/connections/{connection}?revoke_upstream=true"),
+            None,
+        )
         .await;
     assert!(s < 300, "{s} {v}");
     assert_eq!(v["upstream_revoke"]["status"], json!("unsupported"), "{v}");

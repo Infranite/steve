@@ -642,25 +642,40 @@ async fn send_call(
     text: String,
     timeout: Duration,
 ) -> Result<Value, CallError> {
+    struct PendingGuard<'a> {
+        pending: &'a Pending,
+        id: u64,
+    }
+    impl Drop for PendingGuard<'_> {
+        fn drop(&mut self) {
+            lock(self.pending).remove(&self.id);
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
     let (tx, rx) = oneshot::channel();
     lock(pending).insert(id, tx);
+    let _guard = PendingGuard { pending, id };
     let gone = || CallError::Closed(lock(why).clone().unwrap_or_default());
-    if out.send(Message::Text(text.into())).await.is_err() {
-        lock(pending).remove(&id);
-        return Err(gone());
-    }
+    // Bound outbound channel enqueueing by the same overall call deadline so a stalled
+    // peer with a full send buffer cannot block callers (such as disconnect revoke) forever.
+    let sent = tokio::select! {
+        biased;
+        r = out.send(Message::Text(text.into())) => r.map_err(|_| gone()),
+        _ = tokio::time::sleep_until(deadline) => Err(CallError::Timeout),
+        _ = closed.cancelled() => Err(gone()),
+    };
+    sent?;
     // an answer that came before the close is the answer
-    let r = tokio::select! {
+    tokio::select! {
         biased;
         r = rx => match r {
             Ok(r) => r.map_err(CallError::Rpc),
             Err(_) => Err(gone()),
         },
-        _ = tokio::time::sleep(timeout) => Err(CallError::Timeout),
+        _ = tokio::time::sleep_until(deadline) => Err(CallError::Timeout),
         _ = closed.cancelled() => Err(gone()),
-    };
-    lock(pending).remove(&id);
-    r
+    }
 }
 
 fn close_with(
@@ -821,5 +836,44 @@ async fn ping_loop(s: std::sync::Weak<Session>, every: Duration, closed: Cancell
         let Some(s) = s.upgrade() else { return };
         // the answer is a frame like any other: silence is judged by the reader
         let _ = s.ping().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn send_call_times_out_when_outbound_channel_is_saturated_and_cleans_pending() {
+        let (tx, _rx) = mpsc::channel(1);
+        // Saturate the outbound queue with nobody reading `_rx`.
+        tx.try_send(Message::Text("blocker".into())).unwrap();
+        let pending: Pending = Mutex::new(HashMap::new());
+        let closed = CancellationToken::new();
+        let why: Mutex<Option<String>> = Mutex::new(None);
+
+        let started = std::time::Instant::now();
+        let err = send_call(
+            &tx,
+            &pending,
+            &closed,
+            &why,
+            42,
+            r#"{"id":42,"method":"disconnect"}"#.into(),
+            Duration::from_millis(60),
+        )
+        .await
+        .expect_err("saturated send buffer must time out instead of blocking forever");
+
+        assert!(matches!(err, CallError::Timeout), "got {err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            lock(&pending).is_empty(),
+            "timed-out call must remove its pending entry"
+        );
     }
 }

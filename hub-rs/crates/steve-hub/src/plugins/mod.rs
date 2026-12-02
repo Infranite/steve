@@ -228,6 +228,18 @@ impl From<std::io::Error> for Refused {
     }
 }
 
+/// Initial buffer capacity for in-memory serialized plugin config JSON so typical configs do not
+/// reallocate intermediate unzeroized heap fragments.
+const INITIAL_SECRET_JSON_CAPACITY: usize = 4096;
+
+#[derive(Clone, PartialEq, Eq)]
+struct SecretRef {
+    instance_id: String,
+    ws: String,
+    me: String,
+    item_id: String,
+}
+
 struct Inner {
     dir: PathBuf,
     client: reqwest::Client,
@@ -239,6 +251,10 @@ struct Inner {
     runner: Runner,
     store: steve_store::Store,
     vault: steve_modules::vault::Vault,
+    /// In-memory index from `connection_id` to plugin instance Vault secret references so
+    /// [`Plugins::usage_hook`]'s `on_disconnect` destroys Vault secrets inside the SQLite write
+    /// transaction without scanning `instances/` on disk.
+    conn_secrets: std::sync::RwLock<BTreeMap<String, Vec<SecretRef>>>,
 }
 
 #[derive(Clone)]
@@ -300,7 +316,7 @@ impl Plugins {
             Some(a) => Some(a.to_string()),
             None => Some(OFFICIAL_LIBRARY.to_string()),
         };
-        Ok(Plugins(Arc::new(Inner {
+        let plugins = Plugins(Arc::new(Inner {
             dir: home.join("plugins"),
             client: install::client()?,
             target: env!("STEVE_BUILD_TARGET").to_string(),
@@ -309,7 +325,59 @@ impl Plugins {
             runner: Runner::default(),
             store,
             vault,
-        })))
+            conn_secrets: std::sync::RwLock::new(BTreeMap::new()),
+        }));
+        for inst in plugins.instances() {
+            plugins.record_instance_secret(&inst);
+        }
+        Ok(plugins)
+    }
+
+    fn record_instance_secret(&self, inst: &Instance) {
+        let (Some(conn_id), Some(item_id)) =
+            (inst.connection.as_deref(), inst.secret_item.as_deref())
+        else {
+            return;
+        };
+        let entry = SecretRef {
+            instance_id: inst.id.clone(),
+            ws: inst.ws.clone(),
+            me: inst.me.clone(),
+            item_id: item_id.to_owned(),
+        };
+        let mut map = self
+            .0
+            .conn_secrets
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let list = map.entry(conn_id.to_owned()).or_default();
+        if let Some(existing) = list.iter_mut().find(|r| r.instance_id == entry.instance_id) {
+            *existing = entry;
+        } else {
+            list.push(entry);
+        }
+    }
+
+    fn forget_instance_secret(&self, instance_id: &str) {
+        let mut map = self
+            .0
+            .conn_secrets
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, list| {
+            list.retain(|r| r.instance_id != instance_id);
+            !list.is_empty()
+        });
+    }
+
+    fn conn_secrets_for(&self, ws: &str, connection_id: &str) -> Vec<SecretRef> {
+        self.0
+            .conn_secrets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(connection_id)
+            .map(|list| list.iter().filter(|r| r.ws == ws).cloned().collect())
+            .unwrap_or_default()
     }
 
     async fn audit(&self, ws: &str, actor: &str, event: audit::PluginAuditEvent) {
@@ -671,7 +739,9 @@ impl Plugins {
                                 merged.insert(label, val);
                             }
                         }
-                        let config_json = Zeroizing::new(serde_json::to_vec(&merged)?);
+                        let mut config_json =
+                            Zeroizing::new(Vec::with_capacity(INITIAL_SECRET_JSON_CAPACITY));
+                        serde_json::to_writer(&mut *config_json, &merged)?;
                         let token = Zeroizing::new(token.as_bytes().to_vec());
                         Ok(run::PreparedSecrets { config_json, token })
                     },
@@ -689,6 +759,7 @@ impl Plugins {
     }
 
     fn spec(&self, i: &Instance) -> Spec {
+        self.record_instance_secret(i);
         let this = self.clone();
         let (store, plugin) = (i.store.clone(), i.plugin.clone());
         let secret_plugins = self.clone();
@@ -737,40 +808,54 @@ impl Plugins {
         }
     }
 
-    async fn destroy_secret_item(&self, ws: &str, actor: &str, item_id: &str) {
+    async fn destroy_secret_item(&self, ws: &str, actor: &str, item_id: &str) -> Result<()> {
         let store = self.0.store.clone();
         let vault = self.0.vault.clone();
         let ws = ws.to_owned();
         let actor = actor.to_owned();
         let item = item_id.to_owned();
-        let res = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             store.write(|tx| vault.destroy_item(tx, &ws, &actor, &item))
         })
-        .await;
-        match res {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                tracing::warn!(item = %item_id, "plugin vault secret not destroyed: {e}");
-            }
-            Err(e) => {
-                tracing::warn!(item = %item_id, "plugin vault secret cleanup task failed: {e}");
-            }
-        }
+        .await
+        .map_err(|e| anyhow!("plugin vault secret cleanup task failed: {e}"))?
+        .map_err(|e| anyhow!("plugin vault secret not destroyed: {e}"))?;
+        Ok(())
     }
 
-    async fn drop_instance(&self, id: &str) {
+    async fn drop_instance(&self, id: &str) -> Result<()> {
+        self.drop_instance_with(id, |ws, actor, item| async move {
+            self.destroy_secret_item(&ws, &actor, &item).await
+        })
+        .await
+    }
+
+    async fn drop_instance_with<F, Fut>(&self, id: &str, destroy: F) -> Result<()>
+    where
+        F: FnOnce(String, String, String) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let inst = self.instance(id);
         self.0.runner.stop(id).await;
         if let Some(inst) = inst
-            && let Some(item_id) = inst.secret_item.as_deref()
+            && let Some(item_id) = inst.secret_item
+            && let Err(e) = destroy(inst.ws, inst.me, item_id.clone()).await
         {
-            self.destroy_secret_item(&inst.ws, &inst.me, item_id).await;
+            tracing::warn!(
+                instance = id,
+                item = %item_id,
+                "plugin vault secret not destroyed; keeping instance.json for retry: {e:#}"
+            );
+            return Err(e);
         }
+        self.forget_instance_secret(id);
         if let Err(e) = std::fs::remove_dir_all(self.instance_dir(id))
             && e.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(instance = id, "plugin instance not removed: {e}");
+            return Err(e.into());
         }
+        Ok(())
     }
 
     async fn replace_connection_instances(
@@ -779,9 +864,25 @@ impl Plugins {
         keep_instance_id: &str,
         connection_id: &str,
     ) {
-        for other in self.instances() {
+        for mut other in self.instances() {
             if other.id != keep_instance_id && other.connection.as_deref() == Some(connection_id) {
-                self.drop_instance(&other.id).await;
+                if self.drop_instance(&other.id).await.is_err() {
+                    // Vault cleanup failed: detach from the active connection and backdate
+                    // `created` so `reconcile` never restarts this stale instance and retries
+                    // Vault destruction on the very next pass.
+                    self.forget_instance_secret(&other.id);
+                    other.connection = None;
+                    other.created = 0;
+                    if let Err(e) =
+                        write_json(&self.instance_dir(&other.id).join("instance.json"), &other)
+                    {
+                        tracing::warn!(
+                            instance = %other.id,
+                            "replaced plugin instance could not be marked orphan for retry: {e}"
+                        );
+                    }
+                    continue;
+                }
                 self.audit(
                     &who.ws,
                     &who.me,
@@ -799,7 +900,8 @@ impl Plugins {
     }
 
     /// Connection disconnect hook: destroys the instance's system-vault secrets inside the same
-    /// database transaction that removes the connection row.
+    /// database transaction that removes the connection row, using the in-memory connection index
+    /// so no filesystem scan occurs while holding SQLite's write lock.
     pub fn usage_hook(&self) -> Arc<dyn steve_modules::accounts::connections::ConnectionUsage> {
         struct PluginUsage(Plugins);
 
@@ -820,13 +922,11 @@ impl Plugins {
                 ws: &str,
                 connection_id: &str,
             ) -> steve_modules::vault::VaultResult<()> {
-                for inst in self.0.instances() {
-                    if inst.ws == ws
-                        && inst.connection.as_deref() == Some(connection_id)
-                        && let Some(item_id) = inst.secret_item.as_deref()
-                    {
-                        self.0.0.vault.destroy_item(tx, ws, &inst.me, item_id)?;
-                    }
+                for secret in self.0.conn_secrets_for(ws, connection_id) {
+                    self.0
+                        .0
+                        .vault
+                        .destroy_item(tx, ws, &secret.me, &secret.item_id)?;
                 }
                 Ok(())
             }
@@ -839,13 +939,13 @@ impl Plugins {
     /// (persisted in `instance.json`) and secret values (stored encrypted in the system Vault).
     fn check_values(
         fields: &[Field],
-        mut values: BTreeMap<String, String>,
+        mut values: BTreeMap<String, Zeroizing<String>>,
     ) -> Result<CheckedValues, Refused> {
         let mut plain = BTreeMap::new();
         let mut secrets = BTreeMap::new();
         let mut wrong = Vec::new();
         for f in fields {
-            let raw = Zeroizing::new(values.remove(&f.key).unwrap_or_default());
+            let raw = values.remove(&f.key).unwrap_or_default();
             let v = raw.trim();
             if v.len() > MAX_VALUE_BYTES || (v.is_empty() && f.required) {
                 wrong.push(f.key.clone());
@@ -879,7 +979,7 @@ impl Plugins {
         who: &Caller,
         store: &str,
         plugin: &str,
-        values: BTreeMap<String, String>,
+        values: BTreeMap<String, Zeroizing<String>>,
     ) -> Result<Value, Refused> {
         let done = self
             .installed(store, plugin)
@@ -925,15 +1025,27 @@ impl Plugins {
         };
         let dir = self.instance_dir(&inst.id);
         if let Err(e) = write_json(&dir.join("instance.json"), &inst) {
-            self.destroy_secret_item(&inst.ws, &inst.me, &secret_item)
-                .await;
-            self.drop_instance(&inst.id).await;
+            if let Err(de) = self
+                .destroy_secret_item(&inst.ws, &inst.me, &secret_item)
+                .await
+            {
+                tracing::error!(
+                    instance = %inst.id,
+                    item = %secret_item,
+                    "plugin vault secret orphaned after instance.json write failure: {de:#}"
+                );
+            } else {
+                let _ = self.drop_instance(&inst.id).await;
+            }
             return Err(e.into());
         }
         self.0.runner.ensure(self.spec(&inst));
         if let Err(why) = self.0.runner.ready(&inst.id, inst.port, READY_WITHIN).await {
             let tail = run::log_tail(&dir, 5);
-            self.drop_instance(&inst.id).await;
+            if self.drop_instance(&inst.id).await.is_err() {
+                inst.created = 0;
+                let _ = write_json(&dir.join("instance.json"), &inst);
+            }
             let detail = if tail.is_empty() {
                 why
             } else {
@@ -983,17 +1095,26 @@ impl Plugins {
         {
             Ok(c) => c,
             Err(e) => {
-                self.drop_instance(&inst.id).await;
+                if self.drop_instance(&inst.id).await.is_err() {
+                    inst.created = 0;
+                    let _ = write_json(&dir.join("instance.json"), &inst);
+                }
                 return Err(Refused::Connection(Box::new(e)));
             }
         };
+        // Record the connection binding immediately (both in memory for `on_disconnect` and on
+        // disk) before replacing any prior instance for the same account.
+        inst.connection = Some(conn.id.clone());
+        self.record_instance_secret(&inst);
+        if let Err(e) = write_json(&dir.join("instance.json"), &inst) {
+            tracing::error!(instance = %inst.id, "plugin instance not recorded: {e}");
+            let _ = conns.disconnect(who, &conn.id).await;
+            let _ = self.drop_instance(&inst.id).await;
+            return Err(e.into());
+        }
         // the same account connected again is the same connection: the instance before it goes
         self.replace_connection_instances(who, &inst.id, &conn.id)
             .await;
-        inst.connection = Some(conn.id.clone());
-        if let Err(e) = write_json(&dir.join("instance.json"), &inst) {
-            tracing::error!(instance = %inst.id, "plugin instance not recorded: {e}");
-        }
         self.audit(
             &who.ws,
             &who.me,
@@ -1036,8 +1157,11 @@ impl Plugins {
                 } else {
                     audit::StopReason::Orphan
                 };
+                if self.drop_instance(&i.id).await.is_err() {
+                    // Preserve `instance.json` and retry Vault destruction on the next reconcile.
+                    continue;
+                }
                 tracing::info!(instance = %i.id, plugin = %i.plugin, "plugin instance removed");
-                self.drop_instance(&i.id).await;
                 self.audit(
                     &i.ws,
                     audit::HUB_ACTOR,
@@ -1058,6 +1182,7 @@ impl Plugins {
                     crate::metrics::remove_plugin(&i.plugin);
                 }
             } else if i.connection.is_some() {
+                self.record_instance_secret(&i);
                 self.0.runner.ensure(self.spec(&i));
             }
         }

@@ -132,3 +132,63 @@ test("summarizePostDisconnect handles skipped, revoked, unsupported, failed, mix
     await i18n.default.changeLanguage("zh-CN")
   }
 })
+
+test("executeDisconnectBatch preserves completed outcomes and skips already-disconnected ids on retry", async () => {
+  const leaving = [
+    { id: "alpha", label: "Bot" },
+    { id: "beta", label: "Self" },
+  ]
+  const progress = m.createDisconnectProgress()
+  const cleanupCalls = []
+  const disconnectCalls = []
+  let failAlphaOnce = true
+
+  await assert.rejects(
+    m.executeDisconnectBatch(leaving, progress, {
+      runCleanup: async (id) => {
+        cleanupCalls.push(id)
+      },
+      disconnect: async (id) => {
+        disconnectCalls.push(id)
+        if (id === "beta") {
+          return { upstream_revoke: { status: "unsupported", manual_hint: "beta-cmd" } }
+        }
+        if (id === "alpha" && failAlphaOnce) {
+          failAlphaOnce = false
+          throw new Error("temporary 503")
+        }
+        return { upstream_revoke: { status: "failed", error: "upstream timeout", manual_hint: "alpha-cmd" } }
+      },
+    }),
+    /temporary 503/,
+  )
+
+  assert.deepEqual(cleanupCalls, ["alpha", "beta"])
+  assert.deepEqual(disconnectCalls, ["beta", "alpha"])
+  // Partial outcomes already preserve beta's manual revocation instruction even if user cancels.
+  const partial = m.completedOutcomes(leaving, progress)
+  assert.equal(partial.length, 1)
+  assert.equal(partial[0].id, "beta")
+  assert.equal(partial[0].upstreamRevoke?.manual_hint, "beta-cmd")
+
+  // Retrying must NOT re-run cleanup or re-DELETE beta (which would 404), and must return both outcomes.
+  const outcomes = await m.executeDisconnectBatch(leaving, progress, {
+    runCleanup: async (id) => {
+      cleanupCalls.push(id)
+    },
+    disconnect: async (id) => {
+      disconnectCalls.push(id)
+      return { upstream_revoke: { status: "failed", error: "upstream timeout", manual_hint: "alpha-cmd" } }
+    },
+  })
+
+  assert.deepEqual(cleanupCalls, ["alpha", "beta"], "completed cleanups must not re-run on retry")
+  assert.deepEqual(disconnectCalls, ["beta", "alpha", "alpha"], "already-disconnected beta must not be deleted twice")
+  assert.deepEqual(
+    outcomes.map((o) => [o.id, o.upstreamRevoke?.status, o.upstreamRevoke?.manual_hint]),
+    [
+      ["beta", "unsupported", "beta-cmd"],
+      ["alpha", "failed", "alpha-cmd"],
+    ],
+  )
+})

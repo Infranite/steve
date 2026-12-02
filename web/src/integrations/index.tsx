@@ -58,7 +58,7 @@ import { channelsApi } from "@/api/channels"
 import { cleanupApi, type Leftover } from "@/api/cleanup"
 import { FeishuGuide } from "@/integrations/feishu"
 import { InstallationCard } from "@/integrations/installation"
-import { CleanupDialog } from "@/integrations/disconnect"
+import { CleanupDialog, DisconnectDialog, type DisconnectRequest } from "@/integrations/disconnect"
 
 const ICON: Record<string, typeof PlugIcon> = {
   ext_ws: WebhookIcon,
@@ -81,33 +81,73 @@ const join = (xs: string[]) => xs.join(tr("integrations:list.sep"))
 
 const INTEGRATIONS_EVENTS = ["connection", "account", "calendar", "channel", "space", "gh", "mail", "party"] as const
 
+type LiftedDisconnect = { req: DisconnectRequest; afterDone?: () => void }
+
 /** #/integrations, #/integrations/connections/:id(?focus=...), and #/integrations/:provider */
 export function IntegrationsRoute({ id, sub }: { id?: string; sub?: string }) {
   const t = useT()
   const L = useHubQuery(["integrations", "all"], () => integrationsApi.all(), { events: INTEGRATIONS_EVENTS })
+  const [leave, setLeave] = useState<LiftedDisconnect | null>(null)
   const back: [string, string] | undefined = id ? ["#/integrations", t("integrations:page.title")] : undefined
+  const disconnectModal = leave ? (
+    <DisconnectDialog
+      {...leave.req}
+      onClose={() => setLeave(null)}
+      onDone={() => {
+        const after = leave.afterDone
+        setLeave(null)
+        void L.reload()
+        after?.()
+      }}
+    />
+  ) : null
   if (L.loading) {
     return (
-      <Page title={t("integrations:page.title")} back={back}>
-        <div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div>
-      </Page>
+      <>
+        <Page title={t("integrations:page.title")} back={back}>
+          <div className="flex justify-center py-16"><Spinner className="size-5 text-muted-foreground" /></div>
+        </Page>
+        {disconnectModal}
+      </>
     )
   }
   if (L.error || !L.data) {
-    return <Page title={t("integrations:page.title")} back={back}><Empty title={L.error?.message ?? ""} /></Page>
+    return (
+      <>
+        <Page title={t("integrations:page.title")} back={back}><Empty title={L.error?.message ?? ""} /></Page>
+        {disconnectModal}
+      </>
+    )
   }
-  if (!id) return <ConnectionsOverview x={L.data} />
+  if (!id) return <><ConnectionsOverview x={L.data} />{disconnectModal}</>
   if (id === "connections" && sub) {
     const [rawId, query = ""] = sub.split("?")
     const connId = decodeURIComponent(rawId)
     const focus = new URLSearchParams(query).get("focus") ?? undefined
-    return <ConnectionDetailView key={connId} connId={connId} focus={focus} x={L.data} reload={() => void L.reload()} />
+    return (
+      <>
+        <ConnectionDetailView
+          key={connId}
+          connId={connId}
+          focus={focus}
+          x={L.data}
+          reload={() => void L.reload()}
+          onDisconnect={(req) => setLeave({ req, afterDone: () => go("#/integrations") })}
+        />
+        {disconnectModal}
+      </>
+    )
   }
   const providerId = id.split("?")[0]
   const p = L.data.providers.find((x) => x.id === providerId)
-  return p
-    ? <ProviderView key={p.id} p={p} x={L.data} reload={() => void L.reload()} />
-    : <Page title={t("integrations:page.title")} back={back}><Empty title={t("integrations:page.notFound")} sub={t("integrations:page.notFoundSub")} /></Page>
+  return (
+    <>
+      {p
+        ? <ProviderView key={p.id} p={p} x={L.data} onDisconnect={(req) => setLeave({ req })} />
+        : <Page title={t("integrations:page.title")} back={back}><Empty title={t("integrations:page.notFound")} sub={t("integrations:page.notFoundSub")} /></Page>}
+      {disconnectModal}
+    </>
+  )
 }
 
 /* ═════════ overview (by capability domain / by account) ═════════ */
@@ -446,7 +486,7 @@ function ConnectPickerDialog({ section, onClose }: { section: DomainSection; onC
 }
 
 /* ═════════ provider setup & management page (#/integrations/:provider) ═════════ */
-function ProviderView({ p, x, reload }: { p: IProvider; x: Integrations; reload: () => void }) {
+function ProviderView({ p, x, onDisconnect }: { p: IProvider; x: Integrations; onDisconnect: (req: DisconnectRequest) => void }) {
   const t = useT()
   const [dlg, setDlg] = useState<IAdapter | null>(null)
   const insts = installationsOf(x, p.id)
@@ -486,7 +526,7 @@ function ProviderView({ p, x, reload }: { p: IProvider; x: Integrations; reload:
           <section>
             <SectionLabel>{t("integrations:page.connectedSection", { n: insts.length })}</SectionLabel>
             <div className="flex flex-col gap-6">
-              {insts.map((i) => <InstallationCard key={i.id} inst={i} p={p} chans={chans} onChange={reload} />)}
+              {insts.map((i) => <InstallationCard key={i.id} inst={i} p={p} chans={chans} onDisconnect={onDisconnect} />)}
             </div>
           </section>
         )}

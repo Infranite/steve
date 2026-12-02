@@ -197,6 +197,7 @@ mod spawn {
                 stdout: StdioSpec::Fd(stdout_file.as_raw_fd()),
                 stderr: StdioSpec::Null,
                 extra_inherit_fds: &[lock_file.as_raw_fd()],
+                mapped_fds: &[],
             })?;
             let stdin = File::from(spawned.stdin.context("restic password pipe missing")?);
             Ok((

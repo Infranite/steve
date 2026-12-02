@@ -2224,6 +2224,47 @@ mod tests {
     }
 
     #[test]
+    fn plugin_secret_and_upstream_revoke_metrics_are_described_and_recorded() {
+        let recorder = recorder();
+        let handle = recorder.handle();
+        let inject_outcomes = ["ok", "error"];
+        let revoke_statuses = ["skipped", "revoked", "unsupported", "failed"];
+        metrics::with_local_recorder(&recorder, || {
+            catalog::describe();
+            for outcome in inject_outcomes {
+                metrics::counter!(
+                    "steve_plugin_secret_inject_total",
+                    "plugin" => "echo",
+                    "outcome" => outcome
+                )
+                .increment(1);
+            }
+            for status in revoke_statuses {
+                metrics::counter!(
+                    "steve_connection_upstream_revoke_total",
+                    "status" => status
+                )
+                .increment(1);
+            }
+        });
+        let text = handle.render();
+        for line in [
+            "# HELP steve_plugin_secret_inject_total ",
+            "# TYPE steve_plugin_secret_inject_total counter",
+            "steve_plugin_secret_inject_total{plugin=\"echo\",outcome=\"ok\"} 1",
+            "steve_plugin_secret_inject_total{plugin=\"echo\",outcome=\"error\"} 1",
+            "# HELP steve_connection_upstream_revoke_total ",
+            "# TYPE steve_connection_upstream_revoke_total counter",
+            "steve_connection_upstream_revoke_total{status=\"skipped\"} 1",
+            "steve_connection_upstream_revoke_total{status=\"revoked\"} 1",
+            "steve_connection_upstream_revoke_total{status=\"unsupported\"} 1",
+            "steve_connection_upstream_revoke_total{status=\"failed\"} 1",
+        ] {
+            assert!(text.contains(line), "missing `{line}` in:\n{text}");
+        }
+    }
+
+    #[test]
     fn placement_and_offer_metrics_are_described_and_recorded() {
         let recorder = recorder();
         let handle = recorder.handle();
