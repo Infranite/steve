@@ -4953,3 +4953,399 @@ async fn skip_gate_regressions_owner_only_context_write_block_dm_count_and_previ
     assert_eq!(only_row["last_text"], "安全可见的用户消息");
     assert_eq!(only_row["last_author"], "me");
 }
+
+/// PR #841 rework regressions (Blockers 2 & 3 + Should-fix 2):
+/// - Mode::Own ordinary drafts (`!command`, even with a thread port) and threadless Mode::Bot
+///   replies persist `meta.steps` (`answer`, `channel_compose`, and canonical `disclosure_check`
+///   with `delivery = "draft" | "sent"`).
+/// - All 5 `basis::checking_stopped` paths (`edit_reply_draft`, `approve_message_text`,
+///   `set_status` discard, `supersede_older_drafts`, `presence::supersede`) and `rewrite_draft`
+///   (`Kept` and `Empty`) sync `messages.meta.steps.tools[disclosure_check]` in place so it never
+///   stays stuck at `verdict="checking", status="ok"`.
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_draft_and_disclosure_lifecycle_steps_stay_in_sync() {
+    use steve_channels::disclosure::REWRITE_HEAD;
+    use steve_store::channel_message_repo::records;
+
+    let find_conv_msg = |h: &H, space_id: &str, out_id: &str| {
+        let conv = conversations::conv_space(space_id);
+        let mid = h
+            .env
+            .store()
+            .read(|r| records::message_id_for_outbound(r, WS, &conv, out_id))
+            .unwrap()
+            .expect("linked conversation steve message");
+        h.env
+            .store()
+            .messages()
+            .get(&mid)
+            .unwrap()
+            .expect("message")
+    };
+    let disc_of = |m: &steve_store::Message| -> Value {
+        m.meta["steps"]["tools"]
+            .as_array()
+            .expect("steps.tools array")
+            .iter()
+            .find(|t| t["name"] == "disclosure_check")
+            .cloned()
+            .expect("disclosure_check tool step")
+    };
+
+    // --- Scenario A (Blocker 2a + SF2): Mode::Own ordinary draft with thread port present ---
+    let h = setup(true).await;
+    h.fake.space(
+        "D_OWN_EDIT",
+        "李雷私聊",
+        SpaceKind::Dm,
+        false,
+        &[("ulilei", "李雷")],
+    );
+    let in_edit = push(
+        &h,
+        &h.me.clone(),
+        msg(
+            "D_OWN_EDIT",
+            "m_edit",
+            "ulilei",
+            "周四能发版吗",
+            false,
+            false,
+        ),
+    )
+    .await;
+    let r_edit = in_edit.response.expect("response");
+    let out_edit = r_edit.out_message_id.expect("draft out id");
+    let dec_edit = r_edit.decision_id.expect("draft decision id");
+    let msg_edit = find_conv_msg(&h, &in_edit.space_id, &out_edit);
+    assert_eq!(msg_edit.meta["steps"]["answer"]["thought"], "按手册");
+    assert!(
+        msg_edit.meta["steps"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "channel_compose"
+                && t["status"] == "ok"
+                && t["result"]["outcome"] == "reply"),
+        "Mode::Own draft must persist channel_compose step: {}",
+        msg_edit.meta
+    );
+    let d_init = disc_of(&msg_edit);
+    assert_eq!(d_init["status"], "ok", "{d_init}");
+    assert_eq!(d_init["result"]["verdict"], "checking", "{d_init}");
+    assert_eq!(
+        d_init["result"]["delivery"], "draft",
+        "SF2: canonical delivery must be `draft`, not `drafted`: {d_init}"
+    );
+
+    // Blocker 3.1: `respond::edit_reply_draft` stops checking -> syncs `disclosure_check`.
+    steve_channels::respond::edit_reply_draft(
+        h.env.store(),
+        WS,
+        ME,
+        &dec_edit,
+        "先看部署日志，再按回滚手册处理。",
+        "我先看下日志再回复你。",
+    )
+    .unwrap();
+    let d_after_edit = disc_of(&find_conv_msg(&h, &in_edit.space_id, &out_edit));
+    assert_eq!(d_after_edit["status"], "failed", "{d_after_edit}");
+    assert_eq!(
+        d_after_edit["result"]["verdict"], "unchecked",
+        "{d_after_edit}"
+    );
+    assert_eq!(
+        d_after_edit["result"]["delivery"], "draft",
+        "{d_after_edit}"
+    );
+
+    // Blocker 3.2: `outbound::approve_message_text` + `set_status` (approve with edited text)
+    h.fake.space(
+        "D_OWN_APP",
+        "韩梅梅私聊",
+        SpaceKind::Dm,
+        false,
+        &[("uhan", "韩梅梅")],
+    );
+    let in_app = push(
+        &h,
+        &h.me.clone(),
+        msg("D_OWN_APP", "m_app", "uhan", "看下告警", false, false),
+    )
+    .await;
+    let r_app = in_app.response.expect("response");
+    let out_app = r_app.out_message_id.expect("draft out id");
+    let dec_app = r_app.decision_id.expect("draft decision id");
+    assert_eq!(
+        disc_of(&find_conv_msg(&h, &in_app.space_id, &out_app))["result"]["verdict"],
+        "checking"
+    );
+    steve_modules::decisions::dispatch(
+        &h.env.modules,
+        &caller(WS, ME),
+        &dec_app,
+        "yes",
+        "已处理好了。",
+    )
+    .unwrap()
+    .unwrap();
+    let d_after_app = disc_of(&find_conv_msg(&h, &in_app.space_id, &out_app));
+    assert_eq!(d_after_app["status"], "failed", "{d_after_app}");
+    assert_eq!(
+        d_after_app["result"]["verdict"], "unchecked",
+        "{d_after_app}"
+    );
+    assert_eq!(
+        d_after_app["result"]["delivery"], "pending",
+        "{d_after_app}"
+    );
+
+    // Blocker 3.3: `outbound::set_status` (discard via "no")
+    h.fake.space(
+        "D_OWN_DISC",
+        "王五私聊",
+        SpaceKind::Dm,
+        false,
+        &[("uwang", "王五")],
+    );
+    let in_disc = push(
+        &h,
+        &h.me.clone(),
+        msg("D_OWN_DISC", "m_disc", "uwang", "帮我确认下", false, false),
+    )
+    .await;
+    let r_disc = in_disc.response.expect("response");
+    let out_disc = r_disc.out_message_id.expect("draft out id");
+    let dec_disc = r_disc.decision_id.expect("draft decision id");
+    assert_eq!(
+        disc_of(&find_conv_msg(&h, &in_disc.space_id, &out_disc))["result"]["verdict"],
+        "checking"
+    );
+    decide(&h, &dec_disc, "no");
+    let d_after_disc = disc_of(&find_conv_msg(&h, &in_disc.space_id, &out_disc));
+    assert_eq!(d_after_disc["status"], "failed", "{d_after_disc}");
+    assert_eq!(
+        d_after_disc["result"]["verdict"], "unchecked",
+        "{d_after_disc}"
+    );
+    assert_eq!(
+        d_after_disc["result"]["delivery"], "discarded",
+        "{d_after_disc}"
+    );
+
+    // Blocker 3.4: `respond::retire_previous_drafts` (newer draft automatically retires older checking draft)
+    h.fake.space(
+        "D_OWN_SUP",
+        "赵六私聊",
+        SpaceKind::Dm,
+        false,
+        &[("uzhao", "赵六")],
+    );
+    let in_sup1 = push(
+        &h,
+        &h.me.clone(),
+        msg("D_OWN_SUP", "m_sup1", "uzhao", "第一个问题", false, false),
+    )
+    .await;
+    let out_sup1 = in_sup1.response.expect("r1").out_message_id.expect("out1");
+    assert_eq!(
+        disc_of(&find_conv_msg(&h, &in_sup1.space_id, &out_sup1))["result"]["verdict"],
+        "checking"
+    );
+    // Advance past burst settle window so the second message opens a fresh draft that retires the first.
+    h.env.clock.advance(60_000);
+    let _in_sup2 = push(
+        &h,
+        &h.me.clone(),
+        msg("D_OWN_SUP", "m_sup2", "uzhao", "换个问题问你", false, false),
+    )
+    .await;
+    let d_after_sup1 = disc_of(&find_conv_msg(&h, &in_sup1.space_id, &out_sup1));
+    assert_eq!(d_after_sup1["status"], "failed", "{d_after_sup1}");
+    assert_eq!(
+        d_after_sup1["result"]["verdict"], "unchecked",
+        "{d_after_sup1}"
+    );
+    assert_eq!(
+        d_after_sup1["result"]["delivery"], "discarded",
+        "{d_after_sup1}"
+    );
+
+    // Blocker 3.5: `presence::supersede` (owner replied directly -> supersedes open checking draft)
+    h.fake.space(
+        "D_OWN_PRES",
+        "周七私聊",
+        SpaceKind::Dm,
+        false,
+        &[("uzhou", "周七")],
+    );
+    let in_pres = push(
+        &h,
+        &h.me.clone(),
+        msg("D_OWN_PRES", "m_pres", "uzhou", "在吗", false, false),
+    )
+    .await;
+    let out_pres = in_pres.response.expect("rp").out_message_id.expect("outp");
+    assert_eq!(
+        disc_of(&find_conv_msg(&h, &in_pres.space_id, &out_pres))["result"]["verdict"],
+        "checking"
+    );
+    h.env
+        .store()
+        .write(|tx| {
+            steve_channels::presence::supersede(
+                tx,
+                WS,
+                &in_pres.space_id,
+                steve_channels::presence::Answering::All,
+                steve_channels::presence::BY_YOU,
+                "m_owner_reply",
+            )
+        })
+        .unwrap();
+    let d_after_pres = disc_of(&find_conv_msg(&h, &in_pres.space_id, &out_pres));
+    assert_eq!(d_after_pres["status"], "failed", "{d_after_pres}");
+    assert_eq!(
+        d_after_pres["result"]["verdict"], "unchecked",
+        "{d_after_pres}"
+    );
+    assert_eq!(
+        d_after_pres["result"]["delivery"], "discarded",
+        "{d_after_pres}"
+    );
+
+    // --- Scenario B (Blocker 2b): No thread port (`setup(false)`) Mode::Bot reply ---
+    let h_nothread = setup(false).await;
+    let in_bot = push(
+        &h_nothread,
+        &h_nothread.bot.clone(),
+        msg("C_OPS", "m_nt1", "ulilei", "怎么回滚", true, false),
+    )
+    .await;
+    let out_bot = in_bot
+        .response
+        .expect("bot resp")
+        .out_message_id
+        .expect("bot out");
+    let msg_bot = find_conv_msg(&h_nothread, &in_bot.space_id, &out_bot);
+    assert_eq!(msg_bot.meta["steps"]["answer"]["thought"], "按手册");
+    assert!(
+        msg_bot.meta["steps"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "channel_compose" && t["status"] == "ok"),
+        "Threadless Mode::Bot reply must persist channel_compose: {}",
+        msg_bot.meta
+    );
+    let d_bot = disc_of(&msg_bot);
+    assert_eq!(d_bot["status"], "ok", "{d_bot}");
+    assert_eq!(d_bot["result"]["verdict"], "pass", "{d_bot}");
+    assert_eq!(d_bot["result"]["delivery"], "sent", "{d_bot}");
+
+    // --- Scenario D (Blocker 3.6): `outbound::rewrite_draft` (`Kept` and `Empty`) ---
+    let h_rw = setup(true).await;
+    h_rw.env.gateway.unscript(CHECK_HEAD);
+    h_rw.env.gateway.script(
+        CHECK_HEAD,
+        r#"{"verdict":"leak","spans":[{"text":"回滚手册","reason":"内部文档"}]}"#,
+    );
+    h_rw.fake.space(
+        "D_RW_KEPT",
+        "改写通过私聊",
+        SpaceKind::Dm,
+        false,
+        &[("ulilei", "李雷")],
+    );
+    let in_rw1 = push(
+        &h_rw,
+        &h_rw.me.clone(),
+        msg(
+            "D_RW_KEPT",
+            "m_rw1",
+            "ulilei",
+            "发版流程是什么",
+            false,
+            false,
+        ),
+    )
+    .await;
+    let r_rw1 = in_rw1.response.expect("rw1 resp");
+    let out_rw1 = r_rw1.out_message_id.expect("rw1 out");
+    let dec_rw1 = r_rw1.decision_id.expect("rw1 dec");
+    // Let async check_later settle to `drafted` (leak flagged).
+    h_rw.outbox.send_due(&h_rw.ch).await;
+    steve_runtime::testkit::eventually_sync("check_later flags leak", || {
+        disc_of(&find_conv_msg(&h_rw, &in_rw1.space_id, &out_rw1))["result"]["verdict"] == "drafted"
+    })
+    .await;
+    let d_flagged = disc_of(&find_conv_msg(&h_rw, &in_rw1.space_id, &out_rw1));
+    assert_eq!(d_flagged["status"], "failed", "{d_flagged}");
+    assert_eq!(d_flagged["result"]["spans"], 1, "{d_flagged}");
+    assert_eq!(d_flagged["result"]["rewrites"], 0, "{d_flagged}");
+
+    // Now script rewrite -> Kept (clean) and check -> Pass, then trigger "rewrite".
+    h_rw.env.gateway.unscript(CHECK_HEAD);
+    h_rw.env.gateway.script(CHECK_HEAD, PASS);
+    h_rw.env
+        .gateway
+        .script(REWRITE_HEAD, r#"{"text":"先看部署日志。"}"#);
+    decide(&h_rw, &dec_rw1, "rewrite");
+    h_rw.outbox.send_due(&h_rw.ch).await;
+    steve_runtime::testkit::eventually_sync(
+        "rewrite_draft updates disclosure_check to rewritten",
+        || {
+            disc_of(&find_conv_msg(&h_rw, &in_rw1.space_id, &out_rw1))["result"]["verdict"]
+                == "rewritten"
+        },
+    )
+    .await;
+    let d_rewritten = disc_of(&find_conv_msg(&h_rw, &in_rw1.space_id, &out_rw1));
+    assert_eq!(d_rewritten["status"], "ok", "{d_rewritten}");
+    assert_eq!(d_rewritten["result"]["rewrites"], 1, "{d_rewritten}");
+    assert_eq!(d_rewritten["result"]["spans"], 0, "{d_rewritten}");
+    assert_eq!(d_rewritten["result"]["delivery"], "draft", "{d_rewritten}");
+
+    // Subcase D2: `rewrite_draft` -> `Empty` (`nothing_left` discards draft) updates delivery to `discarded`.
+    h_rw.env.gateway.unscript(CHECK_HEAD);
+    h_rw.env.gateway.script(
+        CHECK_HEAD,
+        r#"{"verdict":"leak","spans":[{"text":"回滚手册","reason":"内部文档"}]}"#,
+    );
+    h_rw.env.gateway.unscript(REWRITE_HEAD);
+    h_rw.env.gateway.script(REWRITE_HEAD, r#"{"text":""}"#);
+    h_rw.fake.space(
+        "D_RW_EMPTY",
+        "改写清空私聊",
+        SpaceKind::Dm,
+        false,
+        &[("uhan", "韩梅梅")],
+    );
+    let in_rw2 = push(
+        &h_rw,
+        &h_rw.me.clone(),
+        msg("D_RW_EMPTY", "m_rw2", "uhan", "发版文档发我", false, false),
+    )
+    .await;
+    let r_rw2 = in_rw2.response.expect("rw2 resp");
+    let out_rw2 = r_rw2.out_message_id.expect("rw2 out");
+    let dec_rw2 = r_rw2.decision_id.expect("rw2 dec");
+    h_rw.outbox.send_due(&h_rw.ch).await;
+    steve_runtime::testkit::eventually_sync("check_later flags leak for rw2", || {
+        disc_of(&find_conv_msg(&h_rw, &in_rw2.space_id, &out_rw2))["result"]["verdict"] == "drafted"
+    })
+    .await;
+    decide(&h_rw, &dec_rw2, "rewrite");
+    h_rw.outbox.send_due(&h_rw.ch).await;
+    steve_runtime::testkit::eventually_sync(
+        "rewrite_draft Empty updates delivery to discarded",
+        || {
+            disc_of(&find_conv_msg(&h_rw, &in_rw2.space_id, &out_rw2))["result"]["delivery"]
+                == "discarded"
+        },
+    )
+    .await;
+    let d_empty = disc_of(&find_conv_msg(&h_rw, &in_rw2.space_id, &out_rw2));
+    assert_eq!(d_empty["status"], "failed", "{d_empty}");
+    assert_eq!(d_empty["result"]["delivery"], "discarded", "{d_empty}");
+}

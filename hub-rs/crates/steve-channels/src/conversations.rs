@@ -78,13 +78,69 @@ pub(crate) fn conv_operation(_m: &steve_store::Message, origin: &str, purpose: &
     format!("conv:{origin}:{purpose}")
 }
 
+/// Maximum characters retained for a direct reply's `answer.thought` (pure length bound, no
+/// heuristic redaction).
+const MAX_STEP_THOUGHT_CHARS: usize = 2000;
+
+fn bound_step_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed.chars().take(max_chars).collect();
+    format!("{head}…")
+}
+
+/// Builds the typed `channel_compose` step persisted into `messages.meta.steps.tools`.
+pub(crate) fn build_channel_compose_step(
+    outcome: &str,
+    model: Option<String>,
+    hits: usize,
+    anchors: usize,
+    ms: i64,
+) -> steve_store::channel_message_repo::records::PersistedStepTool {
+    use steve_store::channel_message_repo::records::{
+        ChannelComposeStepResult, PersistedStepResult, PersistedStepTool, StepToolStatus,
+    };
+    let mut parts = vec![format!("outcome={outcome}")];
+    if hits > 0 {
+        parts.push(format!("hits={hits}"));
+    }
+    if anchors > 0 {
+        parts.push(format!("anchors={anchors}"));
+    }
+    if let Some(ref m) = model
+        && !m.trim().is_empty()
+    {
+        parts.push(format!("model={}", m.trim()));
+    }
+    let brief = parts.join(" ");
+    PersistedStepTool {
+        name: "channel_compose".into(),
+        kind: "think".into(),
+        description: brief.clone(),
+        brief,
+        status: StepToolStatus::Ok,
+        error: None,
+        ms: ms.max(0),
+        result: Some(PersistedStepResult::ChannelCompose(
+            ChannelComposeStepResult {
+                outcome: outcome.into(),
+                model,
+                hits,
+                anchors,
+            },
+        )),
+    }
+}
 /// Builds the secret-free, bounded `disclosure_check` step persisted into
-/// `messages.meta.steps.tools`. Shared by synchronous delivery ([`Channels::mark_out_inner`]) and
-/// asynchronous draft settlement (`outbound::check_later`) so both paths emit one canonical shape.
+/// `messages.meta.steps.tools`. Shared by synchronous delivery ([`Channels::mark_out_inner`],
+/// [`Channels::conv_note`]) and asynchronous/lifecycle updates ([`sync_disclosure_step`]) so
+/// every path emits one canonical shape.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_disclosure_step(
     verdict: &str,
-    delivery: &str,
+    delivery: steve_store::channel_message_repo::records::DisclosureDelivery,
     check_model: Option<String>,
     spans: usize,
     rewrites: usize,
@@ -125,7 +181,7 @@ pub(crate) fn build_disclosure_step(
         ms: ms.max(0),
         result: Some(PersistedStepResult::Disclosure(DisclosureStepResult {
             verdict: verdict.into(),
-            delivery: delivery.into(),
+            delivery,
             check_model,
             spans,
             rewrites,
@@ -134,59 +190,139 @@ pub(crate) fn build_disclosure_step(
     }
 }
 
+fn disclosure_step_from_basis(
+    delivery: steve_store::channel_message_repo::records::DisclosureDelivery,
+    b: crate::basis::BasisOut,
+    ms: i64,
+) -> steve_store::channel_message_repo::records::PersistedStepTool {
+    // `basis::DRAFTED` means the check flagged a disclosure leak and held the reply as a
+    // draft; `basis::UNCHECKED` means the check did not finish. Both surface as `failed`.
+    let ok = matches!(
+        b.verdict.as_str(),
+        crate::basis::PASS | crate::basis::REWRITTEN | crate::basis::CHECKING
+    );
+    build_disclosure_step(
+        &b.verdict,
+        delivery,
+        b.check_model,
+        b.spans.as_array().map_or(0, Vec::len),
+        b.rewrites.as_array().map_or(0, Vec::len),
+        b.entries.as_array().map_or(0, Vec::len),
+        ok,
+        ms,
+    )
+}
+
 fn disclosure_step_for_delivery(
     d: &Delivered,
+    delivery_override: Option<steve_store::channel_message_repo::records::DisclosureDelivery>,
     basis: Option<crate::basis::BasisOut>,
     ms: i64,
 ) -> steve_store::channel_message_repo::records::PersistedStepTool {
-    let delivery = match d {
-        Delivered::Sent { .. } => "sent",
-        Delivered::Drafted { .. } => "drafted",
-        Delivered::Failed { .. } => "failed",
-        Delivered::Blocked { .. } => "blocked",
-        Delivered::Queued { .. } => "queued",
-        Delivered::Skipped => "skipped",
-    };
-    let (verdict, check_model, spans, rewrites, entries, ok) = match basis {
-        Some(b) => {
-            // `basis::DRAFTED` means the check flagged a disclosure leak and held the reply as a
-            // draft; `basis::UNCHECKED` means the check did not finish. Both surface as `failed`.
-            let ok = matches!(
-                b.verdict.as_str(),
-                crate::basis::PASS | crate::basis::REWRITTEN | crate::basis::CHECKING
-            );
-            (
-                b.verdict,
-                b.check_model,
-                b.spans.as_array().map_or(0, Vec::len),
-                b.rewrites.as_array().map_or(0, Vec::len),
-                b.entries.as_array().map_or(0, Vec::len),
-                ok,
-            )
-        }
+    use steve_store::channel_message_repo::records::DisclosureDelivery;
+    let delivery = delivery_override.unwrap_or_else(|| match d {
+        Delivered::Sent { .. } => DisclosureDelivery::Sent,
+        Delivered::Drafted { .. } => DisclosureDelivery::Draft,
+        Delivered::Failed { .. } => DisclosureDelivery::Failed,
+        Delivered::Blocked { .. } => DisclosureDelivery::Blocked,
+        Delivered::Queued { .. } => DisclosureDelivery::Pending,
+        Delivered::Skipped => DisclosureDelivery::Skipped,
+    });
+    match basis {
+        Some(b) => disclosure_step_from_basis(delivery, b, ms),
         None => {
             let verdict = if matches!(d, Delivered::Skipped) {
                 "skipped"
             } else {
-                delivery
+                delivery.as_str()
             };
             let ok = matches!(
                 d,
                 Delivered::Sent { .. } | Delivered::Queued { .. } | Delivered::Drafted { .. }
             );
-            (verdict.to_string(), None, 0, 0, 0, ok)
+            build_disclosure_step(verdict, delivery, None, 0, 0, 0, ok, ms)
         }
+    }
+}
+
+/// Re-syncs the persisted `disclosure_check` tool step on the guest conversation message linked
+/// to outbound `chan_messages.id` from the current `reply_basis` and `chan_messages.status` rows.
+/// When `lookup_outbound_id` differs from `outbound_id` (recovery draft replacement), looks up
+/// the conversation message by `outbound_id` first and falls back to `lookup_outbound_id`.
+pub(crate) fn sync_disclosure_step(
+    w: &mut steve_store::W<'_>,
+    outbound_id: &str,
+    lookup_outbound_id: Option<&str>,
+    ms: i64,
+) -> ChannelResult<steve_store::channel_message_repo::records::StepUpsert> {
+    use steve_store::channel_message_repo::outbound as outbound_repo;
+    use steve_store::channel_message_repo::records::{self, DisclosureDelivery, StepUpsert};
+
+    let Some(cur) = outbound_repo::send_row(w, outbound_id)? else {
+        return Ok(StepUpsert::Missing);
     };
-    build_disclosure_step(
-        &verdict,
-        delivery,
-        check_model,
-        spans,
-        rewrites,
-        entries,
-        ok,
-        ms,
+    let Some(basis) = crate::basis::of_message(w, &cur.ws, outbound_id)? else {
+        return Ok(StepUpsert::Missing);
+    };
+    let conv_space = conv_space(&cur.space_id);
+    let mut conv_msg_id = records::message_id_for_outbound(w, &cur.ws, &conv_space, outbound_id)?;
+    if conv_msg_id.is_none()
+        && let Some(alt) = lookup_outbound_id
+        && alt != outbound_id
+    {
+        conv_msg_id = records::message_id_for_outbound(w, &cur.ws, &conv_space, alt)?;
+    }
+    let Some(conv_msg_id) = conv_msg_id else {
+        return Ok(StepUpsert::Missing);
+    };
+    let delivery = DisclosureDelivery::from_status(&cur.status);
+    let step = disclosure_step_from_basis(delivery, basis, ms);
+    Ok(records::upsert_step_tool(
+        w,
+        &cur.ws,
+        &conv_msg_id,
+        &step,
+        true,
+    )?)
+}
+
+fn direct_reply_steps_json(
+    s: &crate::respond::DirectReplySteps,
+    basis: Option<crate::basis::BasisOut>,
+    persisted_status: &str,
+) -> ChannelResult<Value> {
+    use steve_store::channel_message_repo::records::DisclosureDelivery;
+    let model_label = s
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("channel");
+    let thought = bound_step_chars(&s.why, MAX_STEP_THOUGHT_CHARS);
+    let compose_ms = s.compose_ms.max(0);
+    let deliver_ms = s.deliver_ms.max(0);
+    let compose_step = build_channel_compose_step(
+        s.outcome.code(),
+        s.model.clone(),
+        s.hits,
+        s.anchors,
+        compose_ms,
     )
+    .to_json()?;
+    let delivery_override = Some(DisclosureDelivery::from_status(persisted_status));
+    let disclosure_step =
+        disclosure_step_for_delivery(&s.delivery, delivery_override, basis, deliver_ms)
+            .to_json()?;
+    Ok(json!({
+        "answer": {
+            "thought": thought,
+            "model": model_label,
+            "ms": compose_ms,
+            "failed": false,
+        },
+        "tools": [compose_step, disclosure_step],
+        "ms": compose_ms + deliver_ms,
+    }))
 }
 /// Claim the ineligible outcome with its handoff so concurrent replays cannot reopen it.
 fn claim_not_sent(
@@ -1286,7 +1422,8 @@ impl Channels {
                     Some(cm_id) => crate::basis::of_message(w, &m.workspace_id, cm_id)?,
                     None => None,
                 };
-                let step = disclosure_step_for_delivery(d, basis, ms);
+                let delivery_override = Some(records::DisclosureDelivery::from_status(status));
+                let step = disclosure_step_for_delivery(d, delivery_override, basis, ms);
                 // `set_channel_content` below emits the single WorkEvent::Message for `m.space`.
                 records::upsert_step_tool(w, &m.workspace_id, &m.id, &step, false)?
             } else {
@@ -1343,8 +1480,9 @@ impl Channels {
         item: Option<&str>,
         out: Option<&str>,
         skip: Option<&SkipDetail>,
+        steps: Option<&crate::respond::DirectReplySteps>,
     ) {
-        if let Err(e) = self.conv_note_inner(plan, said, item, out, skip) {
+        if let Err(e) = self.conv_note_inner(plan, said, item, out, skip, steps) {
             tracing::warn!(message = plan.message_id, "conversation note: {e}");
         }
     }
@@ -1446,6 +1584,7 @@ impl Channels {
         item: Option<&str>,
         out: Option<&str>,
         skip: Option<&SkipDetail>,
+        steps: Option<&crate::respond::DirectReplySteps>,
     ) -> ChannelResult<()> {
         let conv = conv_space(&plan.space_id);
         let meta = json!({ "chan": chan_meta(self, plan, plan.trigger.is_some())? });
@@ -1454,12 +1593,12 @@ impl Channels {
         if said.trim().is_empty() && skip.is_none() {
             return Ok(());
         }
-        let chan_out = if let Some(detail) = skip
+        let (chan_out, status, basis) = if let Some(detail) = skip
             && out.is_none()
         {
-            detail.to_chan_out_json()
+            (detail.to_chan_out_json(), "skipped".to_string(), None)
         } else {
-            let (status, decision, reason) = self.store().read(|r| -> ChannelResult<_> {
+            let (status, decision, reason, basis) = self.store().read(|r| -> ChannelResult<_> {
                 let state = out
                     .map(|id| out_state(r, &plan.ws, id))
                     .transpose()?
@@ -1469,18 +1608,40 @@ impl Channels {
                     .map(|id| crate::conv_record::out_error(r, &plan.ws, id))
                     .transpose()?
                     .flatten();
-                Ok((status, decision, reason))
+                let basis = out
+                    .map(|id| crate::basis::of_message(r, &plan.ws, id))
+                    .transpose()?
+                    .flatten();
+                Ok((status, decision, reason, basis))
             })?;
-            json!({"message": out, "status": status, "decision": decision, "reason": reason})
+            (
+                json!({"message": out, "status": status, "decision": decision, "reason": reason}),
+                status,
+                basis,
+            )
         };
-        let reply = msgs.add(
-            &plan.ws,
-            "steve",
-            said,
-            item,
-            &json!({"origin": origin, "chan_out": chan_out}),
-            &conv,
-        )?;
+        let mut reply_meta = json!({
+            "origin": origin,
+            "chan_out": chan_out,
+        });
+        if let Some(s) = steps {
+            reply_meta["steps"] = direct_reply_steps_json(s, basis, &status)?;
+        }
+        let reply = msgs.add(&plan.ws, "steve", said, item, &reply_meta, &conv)?;
+        if steps.is_some() {
+            metrics::counter!(
+                "steve_thread_persisted_steps_total",
+                "space_kind" => "guest",
+                "kind" => "tool",
+            )
+            .increment(1);
+            metrics::counter!(
+                "steve_thread_persisted_steps_total",
+                "space_kind" => "guest",
+                "kind" => "disclosure",
+            )
+            .increment(1);
+        }
         if let Some(i) = item {
             let now_ts = self.now();
             self.store().write(|w| {

@@ -170,11 +170,63 @@ pub enum StepToolStatus {
     Failed,
 }
 
+/// Canonical delivery outcome recorded inside [`DisclosureStepResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisclosureDelivery {
+    Sent,
+    Draft,
+    Pending,
+    Failed,
+    Blocked,
+    Discarded,
+    Unknown,
+    Skipped,
+}
+
+impl DisclosureDelivery {
+    /// Maps a persisted `chan_messages.status` or `chan_out.status` value to its canonical variant.
+    pub fn from_status(status: &str) -> Self {
+        match status {
+            "sent" => Self::Sent,
+            "draft" | "drafted" => Self::Draft,
+            "pending" | "queued" => Self::Pending,
+            "failed" => Self::Failed,
+            "blocked" => Self::Blocked,
+            "discarded" => Self::Discarded,
+            "unknown" => Self::Unknown,
+            _ => Self::Skipped,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::Draft => "draft",
+            Self::Pending => "pending",
+            Self::Failed => "failed",
+            Self::Blocked => "blocked",
+            Self::Discarded => "discarded",
+            Self::Unknown => "unknown",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+/// Structured channel-compose summary persisted inside `messages.meta.steps.tools`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ChannelComposeStepResult {
+    pub outcome: String,
+    pub model: Option<String>,
+    pub hits: usize,
+    pub anchors: usize,
+}
+
 /// Secret-free disclosure-check summary persisted inside `messages.meta.steps.tools`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DisclosureStepResult {
     pub verdict: String,
-    pub delivery: String,
+    pub delivery: DisclosureDelivery,
     pub check_model: Option<String>,
     pub spans: usize,
     pub rewrites: usize,
@@ -185,6 +237,7 @@ pub struct DisclosureStepResult {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(untagged)]
 pub enum PersistedStepResult {
+    ChannelCompose(ChannelComposeStepResult),
     Disclosure(DisclosureStepResult),
 }
 
@@ -202,7 +255,7 @@ pub struct PersistedStepTool {
 }
 
 impl PersistedStepTool {
-    fn to_json(&self) -> Result<Value> {
+    pub fn to_json(&self) -> Result<Value> {
         let mut entry = serde_json::json!({
             "name": self.name,
             "args": { "brief": self.brief },
@@ -255,16 +308,19 @@ pub fn upsert_step_tool(
             .from("messages")
             .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("id").eq(id)),
-        |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+        |row| Ok((row.get::<String>(0)?, row.get::<Option<String>>(1)?)),
     )?
     else {
         return Ok(StepUpsert::Missing);
     };
-    let mut meta: Value =
-        serde_json::from_str(&raw_meta).unwrap_or_else(|_| Value::Object(Default::default()));
-    let Some(meta_obj) = meta.as_object_mut() else {
-        return Ok(StepUpsert::Missing);
-    };
+    let mut meta: Value = raw_meta
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| Value::Object(Default::default()));
+    if !meta.is_object() {
+        meta = Value::Object(Default::default());
+    }
+    let meta_obj = meta.as_object_mut().expect("object above");
     let steps = meta_obj
         .entry("steps")
         .or_insert_with(|| serde_json::json!({ "tools": [] }));
@@ -507,7 +563,7 @@ mod tests {
             ms,
             result: Some(PersistedStepResult::Disclosure(DisclosureStepResult {
                 verdict: verdict.into(),
-                delivery: "draft".into(),
+                delivery: DisclosureDelivery::Draft,
                 check_model: Some("checker-1".into()),
                 spans: usize::from(verdict == "drafted"),
                 rewrites: 0,
@@ -623,5 +679,48 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn upsert_step_tool_handles_sql_null_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.db"), crate::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let space = "chan:spc_null";
+        let msg_id = store
+            .messages()
+            .add(WS, "steve", "reply", None, &json!({}), space)
+            .unwrap();
+        store
+            .write(|w| -> Result<()> {
+                w.exec(
+                    Query::update()
+                        .table("messages")
+                        .value("meta", Option::<String>::None)
+                        .and_where(Expr::col("workspace_id").eq(WS))
+                        .and_where(Expr::col("id").eq(&msg_id)),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let outcome = store
+            .write(|w| {
+                upsert_step_tool(
+                    w,
+                    WS,
+                    &msg_id,
+                    &disclosure("unchecked", StepToolStatus::Failed, 7),
+                    false,
+                )
+            })
+            .unwrap();
+        assert_eq!(outcome, StepUpsert::Inserted);
+        let stored = store.messages().get(&msg_id).unwrap().unwrap();
+        let tools = stored.meta["steps"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "disclosure_check");
+        assert_eq!(tools[0]["status"], "failed");
+        assert_eq!(tools[0]["result"]["verdict"], "unchecked");
+        assert_eq!(tools[0]["result"]["delivery"], "draft");
     }
 }

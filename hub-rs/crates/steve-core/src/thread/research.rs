@@ -553,64 +553,76 @@ impl ResearchSink for Sink<'_> {
         }
         let d = &self.drafts;
         let at = now();
-        let (started_at, should_emit) = {
-            let mut tracker = lock(&self.thoughts);
-            let started_at = *tracker.started_at.entry(id.to_string()).or_insert(at);
-            let emit = if d.quiet {
-                false
-            } else {
-                let emit = done
-                    || tracker
-                        .last_sent
-                        .get(id)
-                        .is_none_or(|prev| at - *prev >= super::progress::THOUGHT_THROTTLE_MS);
-                if emit {
-                    tracker.last_sent.insert(id.to_string(), at);
-                }
-                emit
-            };
-            (started_at, emit)
-        };
-        let entry = steve_types::ThreadLiveThought {
-            id: id.to_string(),
-            text: clean.clone(),
-            started_at: steve_types::Millis(started_at),
-            at: Some(steve_types::Millis(at)),
-            done,
-        };
         // Persist thoughts unconditionally (including guest/channel spaces); `quiet` only suppresses
         // main-thread live snapshot mutations and live SSE broadcasts.
-        {
+        // Update `steps.thoughts` first so an empty completion marker (`done=true, text=""`) reuses
+        // the buffered text for both live snapshot and SSE, and ignores unknown ids without
+        // broadcasting a blank thought.
+        let effective = {
             let mut st = lock(self.steps);
             if let Some(slot) = st.thoughts.iter_mut().find(|t| t.id == id) {
-                if entry.text.is_empty() && done {
+                if clean.is_empty() && done {
                     slot.done = true;
-                    slot.at = entry.at;
+                    slot.at = Some(steve_types::Millis(at));
                 } else {
-                    *slot = entry.clone();
+                    slot.text = clean.clone();
+                    slot.at = Some(steve_types::Millis(at));
+                    slot.done = done;
                 }
-            } else if !entry.text.is_empty() {
-                st.thoughts.push(entry.clone());
+                Some((slot.started_at, slot.text.clone()))
+            } else if !clean.is_empty() {
+                let started_at = steve_types::Millis(at);
+                st.thoughts.push(steve_types::ThreadLiveThought {
+                    id: id.to_string(),
+                    text: clean.clone(),
+                    started_at,
+                    at: Some(steve_types::Millis(at)),
+                    done,
+                });
                 if st.thoughts.len() > super::progress::MAX_THOUGHTS_IN_SNAPSHOT {
                     let excess = st.thoughts.len() - super::progress::MAX_THOUGHTS_IN_SNAPSHOT;
                     st.thoughts.drain(..excess);
                 }
+                Some((started_at, clean))
+            } else {
+                None
             }
-        }
+        };
+        let Some((started_at, effective_text)) = effective else {
+            return;
+        };
         if d.quiet {
             return;
         }
+        let should_emit = {
+            let mut tracker = lock(&self.thoughts);
+            tracker
+                .started_at
+                .entry(id.to_string())
+                .or_insert(started_at.0);
+            let emit = done
+                || tracker
+                    .last_sent
+                    .get(id)
+                    .is_none_or(|prev| at - *prev >= super::progress::THOUGHT_THROTTLE_MS);
+            if emit {
+                tracker.last_sent.insert(id.to_string(), at);
+            }
+            emit
+        };
+        let entry = steve_types::ThreadLiveThought {
+            id: id.to_string(),
+            text: effective_text.clone(),
+            started_at,
+            at: Some(steve_types::Millis(at)),
+            done,
+        };
         if let Some(tid) = d.task_id {
             d.core.update_live_main(d.ws, tid, |s| {
                 s.last_activity_at = steve_types::Millis(at);
                 if let Some(slot) = s.thoughts.iter_mut().find(|t| t.id == id) {
-                    if entry.text.is_empty() && done {
-                        slot.done = true;
-                        slot.at = entry.at;
-                    } else {
-                        *slot = entry;
-                    }
-                } else if !entry.text.is_empty() {
+                    *slot = entry;
+                } else {
                     s.thoughts.push(entry);
                     if s.thoughts.len() > super::progress::MAX_THOUGHTS_IN_SNAPSHOT {
                         let excess = s.thoughts.len() - super::progress::MAX_THOUGHTS_IN_SNAPSHOT;
@@ -643,7 +655,7 @@ impl ResearchSink for Sink<'_> {
                 at: Some(steve_types::Millis(at)),
                 body: steve_types::ThreadProgressKind::Thought {
                     id: id.to_string(),
-                    text: clean,
+                    text: effective_text,
                     done,
                 },
             },
@@ -2118,5 +2130,75 @@ mod draft_tests {
         assert!(!guest_persisted.to_string().contains("guest_secret_123"));
         assert!(!guest_persisted.to_string().contains("guest.jwt.token"));
         assert!(!guest_persisted.to_string().contains("ghp_abcdef0123456789"));
+    }
+
+    #[test]
+    fn thought_empty_done_marker_preserves_sse_text_and_ignores_unknown_id() {
+        use steve_store::BusEvent;
+        use steve_types::{LiveEvent, ThreadProgressKind, WorkLiveEvent};
+
+        let k = Kit::new();
+        let stop = super::super::Stop::default();
+        let steps = Mutex::new(Steps::default());
+        let turn_t0 = now();
+        k.core
+            .begin_live_main(WS, "t-empty-done", Some("m-empty-done"), turn_t0);
+        let sink = Sink {
+            drafts: Drafts::new(
+                &k.core,
+                WS,
+                "m-empty-done",
+                &stop,
+                false,
+                Some("t-empty-done"),
+            ),
+            run: "t-empty-done",
+            steps: &steps,
+            turn_t0,
+            t0: turn_t0,
+            first_text: Mutex::new(None),
+            thoughts: Mutex::default(),
+        };
+
+        // 1. Stream a thought, clear events, then emit an empty completion marker (`done = true`).
+        sink.thought("th-keep", "先核对最新日志再确认范围", false);
+        k.events.lock().unwrap().clear();
+        sink.thought("th-keep", "", true);
+
+        let events = k.events.lock().unwrap().clone();
+        assert_eq!(
+            events.len(),
+            1,
+            "must emit one completion event: {events:?}"
+        );
+        assert!(
+            matches!(
+                &events[0],
+                BusEvent::Live(LiveEvent::Work(WorkLiveEvent::SteveProgress {
+                    body: ThreadProgressKind::Thought { id, text, done: true },
+                    ..
+                })) if id == "th-keep" && text == "先核对最新日志再确认范围"
+            ),
+            "SSE completion event must carry preserved text, never empty string: {events:?}"
+        );
+        let snap = k.core.thread_live(WS).expect("live snapshot");
+        assert_eq!(snap.thoughts.len(), 1);
+        assert_eq!(snap.thoughts[0].text, "先核对最新日志再确认范围");
+        assert!(snap.thoughts[0].done);
+        let persisted = lock(&steps).json(100);
+        assert_eq!(persisted["thoughts"][0]["text"], "先核对最新日志再确认范围");
+        assert_eq!(persisted["thoughts"][0]["done"], true);
+
+        // 2. Empty completion marker for an unknown id must NOT broadcast a blank ghost thought
+        //    or pollute live_main / persisted steps.
+        k.events.lock().unwrap().clear();
+        sink.thought("th-unknown", "", true);
+        assert!(
+            k.events.lock().unwrap().is_empty(),
+            "unknown empty done marker must not publish SSE events"
+        );
+        let snap2 = k.core.thread_live(WS).expect("live snapshot");
+        assert_eq!(snap2.thoughts.len(), 1);
+        assert_eq!(lock(&steps).thoughts.len(), 1);
     }
 }

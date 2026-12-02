@@ -137,9 +137,11 @@ export function researchProgressEvent(previous: LiveRun | null, e: ResearchProgr
     const list = [...(l.thoughts ?? [])]
     const idx = list.findIndex((th) => th.id === body.id)
     const prev = idx >= 0 ? list[idx] : undefined
+    const text = body.text || (body.done ? (prev?.text ?? "") : "")
+    if (!text) return l
     const next: LiveThought = {
       id: body.id,
-      text: body.text,
+      text,
       startedAt: prev?.startedAt ?? e.at ?? Date.now(),
       at: e.at ?? prev?.at,
       done: !!body.done,

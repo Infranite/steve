@@ -22,7 +22,7 @@ use steve_flow::ports::ItemRequest;
 use crate::compose::{self, ComposeOpts, Composer};
 use crate::conversations::sender_is_owner;
 use crate::deliver::{Auth, Delivered, DraftOnly, OutRequest, OutTarget, Outbound, Purpose};
-use crate::respond::{Acted, Plan, Responder};
+use crate::respond::{Acted, DirectReplySteps, Plan, Responder};
 use crate::rules::{Act, ItemMode};
 use crate::spaces::{self, Mode};
 use crate::{ChannelResult, Channels, bindings, messages, personas, write_blocks};
@@ -151,11 +151,8 @@ impl Replies {
                 .await;
             return Ok(Some(Acted {
                 label: format!("没有起草回复：{why}"),
-                decision_id: None,
-                out_message_id: None,
-                item_id: None,
-                composer_skip: None,
                 skip_detail: Some(detail),
+                ..Acted::default()
             }));
         }
         // on your own account one sender's run of messages is one turn: answered together. The
@@ -181,6 +178,7 @@ impl Replies {
         metrics::histogram!("steve_channel_burst_messages")
             .record(whole.burst_message_ids.len().max(1) as f64);
         let plan = &whole;
+        let compose_t0 = std::time::Instant::now();
         let r = match self
             .composer
             .generate(ch, plan, &ComposeOpts::default())
@@ -199,6 +197,7 @@ impl Replies {
                 return Ok(None);
             }
         };
+        let compose_ms = compose_t0.elapsed().as_millis() as i64;
         let earlier: Vec<String> = turn
             .iter()
             .map(|(id, _)| id.clone())
@@ -238,7 +237,7 @@ impl Replies {
         if let Some(a) = not_a_reply(ch, plan, &r)? {
             return Ok(Some(a));
         }
-        self.deliver_composed_reply(ch, plan, r).await
+        self.deliver_composed_reply(ch, plan, r, compose_ms).await
     }
 
     async fn deliver_composed_reply(
@@ -246,6 +245,7 @@ impl Replies {
         ch: &Channels,
         plan: &Plan,
         r: compose::Reply,
+        compose_ms: i64,
     ) -> ChannelResult<Option<Acted>> {
         let auth_of = || {
             if plan.act == Act::Reply && plan.mode == Mode::Bot {
@@ -272,6 +272,7 @@ impl Replies {
                 crate::skip::SkipReason::ComposerSkip,
                 "",
             ));
+            let mut last_steps: Option<DirectReplySteps> = None;
             for part in parts {
                 let mut target = OutTarget::reply(plan);
                 target.burst_id = Some(burst_id.clone());
@@ -284,6 +285,14 @@ impl Replies {
                     g.why = part.topic;
                 }
                 let approve = plan.act == Act::Draft || plan.mode == Mode::Own || g.needs_approval;
+                let step_meta = (
+                    (!g.model.trim().is_empty()).then(|| g.model.clone()),
+                    g.why.clone(),
+                    g.outcome.clone(),
+                    g.hits.len(),
+                    g.anchors.len(),
+                );
+                let deliver_t0 = std::time::Instant::now();
                 last = self
                     .outbound
                     .deliver(
@@ -299,14 +308,35 @@ impl Replies {
                         },
                     )
                     .await?;
+                let deliver_ms = deliver_t0.elapsed().as_millis() as i64;
+                last_steps = Some(DirectReplySteps {
+                    model: step_meta.0,
+                    why: step_meta.1,
+                    outcome: step_meta.2,
+                    hits: step_meta.3,
+                    anchors: step_meta.4,
+                    compose_ms,
+                    deliver_ms,
+                    delivery: last.clone(),
+                });
             }
-            return Ok(Some(acted(&last, None, None)));
+            let mut out = acted(&last, None, None);
+            out.steps = last_steps;
+            return Ok(Some(out));
         }
 
         metrics::counter!("steve_channel_reply_splits_total", "split" => "single").increment(1);
         // needs_approval already carries needs_commitment (decide::settle)
         let approve =
             plan.act == Act::Draft || plan.mode == Mode::Own || r.generation.needs_approval;
+        let step_meta = (
+            (!r.generation.model.trim().is_empty()).then(|| r.generation.model.clone()),
+            r.generation.why.clone(),
+            r.generation.outcome.clone(),
+            r.generation.hits.len(),
+            r.generation.anchors.len(),
+        );
+        let deliver_t0 = std::time::Instant::now();
         let d = self
             .outbound
             .deliver(
@@ -322,7 +352,19 @@ impl Replies {
                 },
             )
             .await?;
-        Ok(Some(acted(&d, None, None)))
+        let deliver_ms = deliver_t0.elapsed().as_millis() as i64;
+        let mut out = acted(&d, None, None);
+        out.steps = Some(DirectReplySteps {
+            model: step_meta.0,
+            why: step_meta.1,
+            outcome: step_meta.2,
+            hits: step_meta.3,
+            anchors: step_meta.4,
+            compose_ms,
+            deliver_ms,
+            delivery: d,
+        });
+        Ok(Some(out))
     }
 
     async fn create_item(
@@ -420,6 +462,7 @@ impl Replies {
             revise: None,
             research: None,
         };
+        let compose_t0 = std::time::Instant::now();
         let r = match self.composer.generate(ch, plan, &opts).await {
             Ok(r) => r,
             Err(e) => {
@@ -427,11 +470,20 @@ impl Replies {
                 return Ok(None);
             }
         };
+        let compose_ms = compose_t0.elapsed().as_millis() as i64;
         if let Some(a) = not_a_reply(ch, plan, &r)? {
             return Ok(Some(a));
         }
+        let step_meta = (
+            (!r.generation.model.trim().is_empty()).then(|| r.generation.model.clone()),
+            r.generation.why.clone(),
+            r.generation.outcome.clone(),
+            r.generation.hits.len(),
+            r.generation.anchors.len(),
+        );
         // where its settings say: the message's thread, a quoting reply, or a plain message
         let target = crate::command_skill::target(ch, plan)?;
+        let deliver_t0 = std::time::Instant::now();
         let d = self
             .outbound
             .deliver(
@@ -450,12 +502,24 @@ impl Replies {
                 },
             )
             .await?;
+        let deliver_ms = deliver_t0.elapsed().as_millis() as i64;
         let label = match &d {
             Delivered::Sent { .. } => Some("触发语：已代你发出".to_string()),
             Delivered::Drafted { .. } => Some("触发语：起草，等你批准".to_string()),
             _ => None,
         };
-        Ok(Some(acted(&d, None, label)))
+        let mut out = acted(&d, None, label);
+        out.steps = Some(DirectReplySteps {
+            model: step_meta.0,
+            why: step_meta.1,
+            outcome: step_meta.2,
+            hits: step_meta.3,
+            anchors: step_meta.4,
+            compose_ms,
+            deliver_ms,
+            delivery: d,
+        });
+        Ok(Some(out))
     }
 }
 
@@ -473,6 +537,7 @@ impl Replies {
             revise: None,
             research: None,
         };
+        let compose_t0 = std::time::Instant::now();
         let r = match self.composer.generate(ch, plan, &opts).await {
             Ok(r) => r,
             Err(e) => {
@@ -480,9 +545,18 @@ impl Replies {
                 return Ok(None);
             }
         };
+        let compose_ms = compose_t0.elapsed().as_millis() as i64;
         if let Some(a) = not_a_reply(ch, plan, &r)? {
             return Ok(Some(a));
         }
+        let step_meta = (
+            (!r.generation.model.trim().is_empty()).then(|| r.generation.model.clone()),
+            r.generation.why.clone(),
+            r.generation.outcome.clone(),
+            r.generation.hits.len(),
+            r.generation.anchors.len(),
+        );
+        let deliver_t0 = std::time::Instant::now();
         let d = self
             .outbound
             .deliver(
@@ -501,7 +575,19 @@ impl Replies {
                 },
             )
             .await?;
-        Ok(Some(acted(&d, None, None)))
+        let deliver_ms = deliver_t0.elapsed().as_millis() as i64;
+        let mut out = acted(&d, None, None);
+        out.steps = Some(DirectReplySteps {
+            model: step_meta.0,
+            why: step_meta.1,
+            outcome: step_meta.2,
+            hits: step_meta.3,
+            anchors: step_meta.4,
+            compose_ms,
+            deliver_ms,
+            delivery: d,
+        });
+        Ok(Some(out))
     }
 }
 
@@ -566,6 +652,7 @@ fn acted(d: &Delivered, item: Option<String>, label: Option<String>) -> Acted {
         item_id: item,
         composer_skip: None,
         skip_detail: d.skip_detail().cloned(),
+        steps: None,
     }
 }
 
