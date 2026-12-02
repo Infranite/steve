@@ -105,7 +105,7 @@ pub(super) fn describe() {
     describe_counter!(
         "steve_project_node_binding_total",
         Count,
-        "Project <-> Node binding API mutations. Labels: op (bind, unbind), outcome (ok, error)."
+        "Project <-> Node binding API mutations. Labels: op (bind, unbind, prune), outcome (ok, error)."
     );
     describe_histogram!(
         "steve_dispatch_job_duration_seconds",

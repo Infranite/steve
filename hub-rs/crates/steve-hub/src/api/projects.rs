@@ -17,7 +17,8 @@ use steve_node_api as na;
 use steve_store::{Members, StoreError};
 use steve_types::{
     ProjectNodeAccessStatus, ProjectNodeBindingMode, ProjectNodeBindingStatus,
-    ProjectNodeBindingsResponse, ProjectNodeCandidate, UpsertProjectNodeBindingRequest,
+    ProjectNodeBindingsResponse, ProjectNodeCandidate, PruneProjectNodeBindingsResponse,
+    UpsertProjectNodeBindingRequest,
 };
 
 /// Maximum accepted length (bytes) for a bound project directory path.
@@ -524,12 +525,16 @@ pub async fn list_nodes(
     let dispatch_nodes = st.domain.dispatch_nodes(&c.ws).await?;
     let visible_ids: std::collections::HashSet<&str> =
         dispatch_nodes.nodes.iter().map(|n| n.id.as_str()).collect();
-    let visible_bindings: Vec<_> = all_bindings
-        .iter()
-        .filter(|b| visible_ids.contains(b.node_id.as_str()))
-        .cloned()
-        .collect();
-    let unavailable_bindings = all_bindings.len().saturating_sub(visible_bindings.len());
+    let mut visible_bindings = Vec::new();
+    let mut stale_bindings = Vec::new();
+    for b in all_bindings {
+        if visible_ids.contains(b.node_id.as_str()) {
+            visible_bindings.push(b);
+        } else {
+            stale_bindings.push(b);
+        }
+    }
+    let unavailable_bindings = stale_bindings.len();
     let by_node: HashMap<&str, &steve_types::ProjectNodeBinding> = visible_bindings
         .iter()
         .map(|b| (b.node_id.as_str(), b))
@@ -555,7 +560,85 @@ pub async fn list_nodes(
         editable,
         bindings: visible_bindings,
         unavailable_bindings,
+        stale_bindings: if editable { stale_bindings } else { Vec::new() },
         candidates,
+    })
+    .into_response())
+}
+
+/// Refresh the Hub's local workspace roots on the blocking pool without blocking async workers.
+async fn refresh_local_roots(st: &AppState, project_id: &str) {
+    let Some(ws) = st.workspaces.clone() else {
+        return;
+    };
+    match super::blocking(move || Ok(ws.refresh_roots())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(project_id, "failed to refresh local workspace roots: {e}");
+        }
+        Err(e) => {
+            tracing::warn!(
+                project_id,
+                "local workspace root refresh task failed: {e:?}"
+            );
+        }
+    }
+}
+
+/// `POST /api/projects/{id}/nodes/prune`: remove stale/unavailable remote Node bindings (owner-only).
+pub async fn prune_nodes(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let result = prune_nodes_inner(&st, c, id).await;
+    record_binding_metric("prune", result.is_ok());
+    result
+}
+
+async fn prune_nodes_inner(st: &AppState, c: Ctx, id: String) -> ApiResult {
+    let dispatch_nodes = st.domain.dispatch_nodes(&c.ws).await?;
+    let mut visible_ids: std::collections::HashSet<String> =
+        dispatch_nodes.nodes.into_iter().map(|n| n.id).collect();
+    visible_ids.insert("local".to_owned());
+
+    let store = st.backend.0.clone();
+    let project_id = id.clone();
+    let removed = super::blocking(move || -> Result<Vec<String>, ApiError> {
+        let out: Result<Vec<String>, BindingWriteError> = store.write(|tx| {
+            if Members::new(tx).role(&c.ws, &c.me)?.as_deref() != Some("owner") {
+                return Err(
+                    ApiError::Json(403, steve_i18n::t!("hub.project.binding_owner_only")).into(),
+                );
+            }
+            let Some(proj) = steve_store::projects::project(tx, &c.ws, &id)? else {
+                return Err(ApiError::not_found(Noun::Project.missing()).into());
+            };
+            if proj.archived {
+                return Err(
+                    ApiError::Json(409, steve_i18n::t!("hub.project.binding_archived")).into(),
+                );
+            }
+            let removed =
+                steve_store::projects::prune_unavailable_bindings(tx, &c.ws, &id, &visible_ids)?;
+            if !removed.is_empty() {
+                tx.audit(
+                    &c.ws,
+                    &c.me,
+                    "project.node.prune",
+                    &id,
+                    &json!({ "removed_nodes": removed }),
+                )?;
+            }
+            Ok(removed)
+        });
+        out.map_err(Into::into)
+    })
+    .await?;
+
+    Ok(Json(PruneProjectNodeBindingsResponse {
+        project_id: project_id.into(),
+        removed: removed.into_iter().map(Into::into).collect(),
     })
     .into_response())
 }
@@ -731,6 +814,12 @@ async fn upsert_node_inner(
                     ApiError::Json(409, steve_i18n::t!("hub.project.binding_archived")).into(),
                 );
             }
+            if is_local
+                && steve_store::projects::local_path_owner(tx, &c.ws, &canonical_local, Some(&id))?
+                    .is_some()
+            {
+                return Err(already_project().into());
+            }
             let saved = steve_store::projects::upsert_binding(
                 tx,
                 &steve_store::projects::UpsertProjectNodeBinding {
@@ -767,8 +856,8 @@ async fn upsert_node_inner(
     })
     .await?;
 
-    if is_local && let Some(ws) = &st.workspaces {
-        let _ = ws.refresh_roots();
+    if is_local {
+        refresh_local_roots(st, binding.project_id.as_str()).await;
     }
     Ok(Json(binding).into_response())
 }
@@ -793,6 +882,7 @@ async fn delete_node_inner(st: &AppState, c: Ctx, id: String, node_id: String) -
         require_fs_owner(&c)?;
     }
     let store = st.backend.0.clone();
+    let project_id_for_log = id.clone();
     super::blocking(move || -> Result<(), ApiError> {
         let out: Result<(), BindingWriteError> = store.write(|tx| {
             if Members::new(tx).role(&c.ws, &c.me)?.as_deref() != Some("owner") {
@@ -825,8 +915,8 @@ async fn delete_node_inner(st: &AppState, c: Ctx, id: String, node_id: String) -
         out.map_err(Into::into)
     })
     .await?;
-    if is_local && let Some(ws) = &st.workspaces {
-        let _ = ws.refresh_roots();
+    if is_local {
+        refresh_local_roots(st, &project_id_for_log).await;
     }
     ok(json!({ "ok": true }))
 }
@@ -883,6 +973,7 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
         .route("/projects/describe", post(projects::describe))
         .route("/projects/{id}", patch(projects::patch_one))
         .route("/projects/{id}/nodes", get(projects::list_nodes))
+        .route("/projects/{id}/nodes/prune", post(projects::prune_nodes))
         .route(
             "/projects/{id}/nodes/{node_id}",
             put(projects::upsert_node).delete(projects::delete_node),

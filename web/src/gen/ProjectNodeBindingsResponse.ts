@@ -11,4 +11,9 @@ export type ProjectNodeBindingsResponse = { project_id: ProjectId, editable: boo
 /**
  * Bindings whose Node is no longer visible/authorized in this workspace (still removable by id).
  */
-unavailable_bindings: number, candidates: Array<ProjectNodeCandidate>, };
+unavailable_bindings: number, 
+/**
+ * Stale/unavailable remote bindings visible only to workspace owners (`editable == true`) so
+ * they can inspect or prune them; non-owners receive an empty list to prevent Node enumeration.
+ */
+stale_bindings: Array<ProjectNodeBinding>, candidates: Array<ProjectNodeCandidate>, };

@@ -29,6 +29,7 @@
   "core.placement.unauthorized": "节点未获授权为当前工作空间执行。",
   "core.placement.project": "节点不能访问该事项的项目或工作目录。",
   "core.placement.project_node_unbound": "项目与该 Bot 没有共同的可用绑定节点，请先在项目中绑定并确认目标节点。",
+  "core.placement.node_mismatch": "所选节点与事项已指定的执行节点冲突。",
   "core.placement.affinity": "事项已有会话或文件在另一节点，不能自动迁移。",
   "core.placement.tag": "节点未配置事项要求的标签。",
   "core.placement.offline": "合格的执行节点已离线或正在重连。",

@@ -16,6 +16,7 @@
   "hub.dispatch.permission": "The Node does not offer the required permission mode.",
   "hub.dispatch.project": "The Node cannot use this item’s project or workspace directory.",
   "hub.dispatch.project_node_unbound": "The project and this Bot share no active bound execution Node. Bind the project to an eligible Node first.",
+  "hub.dispatch.node_mismatch": "The selected Node conflicts with the Node already pinned for this item.",
   "hub.dispatch.affinity": "The item already has sessions or files on a different Node; it cannot move automatically.",
   "hub.dispatch.tag": "The Node does not carry this item’s required tag.",
   "hub.dispatch.model": "The Node does not report the configured model.",

@@ -140,11 +140,12 @@ impl Projects<'_> {
                 "INSERT INTO projects (id, workspace_id, name, description, device_id, path, kind, worktree, default_bot, release, remote_url, default_branch, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![id, ws, p.name, p.description, p.device_id, p.path, p.kind, p.worktree as i64, p.default_bot, release, remote_url, default_branch, t, t],
             )?;
-            if let Some(node_id) = crate::types::project_checkout_node(&p.device_id) {
-                let bind_path = (!p.path.is_empty()).then_some(p.path.as_str());
+            if !p.path.is_empty()
+                && let Some(node_id) = crate::types::project_checkout_node(&p.device_id)
+            {
                 tx.run(
                     "INSERT INTO project_node_bindings (project_id, workspace_id, node_id, status, mode, path, access_status, created, updated) VALUES (?, ?, ?, 'active', 'directory', ?, 'unknown', ?, ?)",
-                    params![id, ws, node_id, bind_path, t, t],
+                    params![id, ws, node_id, p.path.as_str(), t, t],
                 )?;
             }
             let created = must(one(&tx, PROJECT, [&id], Project::from_row)?)?;
@@ -205,11 +206,17 @@ impl Projects<'_> {
                         p.device_id.as_deref().unwrap_or(&cur.device_id),
                     )
                 {
-                    let bind_path = (!new_path.is_empty()).then_some(new_path);
-                    tx.run(
-                        "UPDATE project_node_bindings SET path = ?, updated = ? WHERE project_id = ? AND node_id = ? AND mode = 'directory'",
-                        params![bind_path, ts, id, node_id],
-                    )?;
+                    if new_path.is_empty() {
+                        tx.run(
+                            "DELETE FROM project_node_bindings WHERE project_id = ? AND node_id = ? AND mode = 'directory'",
+                            params![id, node_id],
+                        )?;
+                    } else {
+                        tx.run(
+                            "UPDATE project_node_bindings SET path = ?, updated = ? WHERE project_id = ? AND node_id = ? AND mode = 'directory'",
+                            params![new_path, ts, id, node_id],
+                        )?;
+                    }
                 }
             }
             revision(&tx, &cur.workspace_id, "project", id, 0, p, author)?;

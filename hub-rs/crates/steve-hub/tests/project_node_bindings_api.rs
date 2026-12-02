@@ -339,6 +339,43 @@ async fn project_node_bindings_crud_and_local_root_sync() {
         .await;
     assert_eq!(s, 400, "root path traversal must fail: {err}");
 
+    // Duplicate local path check: re-binding the same project to its own path is idempotent,
+    // while binding a second project in the same workspace to that path is rejected with 400.
+    let (s, rebound) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{pid}/nodes/local"),
+            Some(json!({ "mode": "directory", "path": proj_beta_path })),
+        )
+        .await;
+    assert_eq!(s, 200, "idempotent local re-bind must succeed: {rebound}");
+    let proj_gamma = hub.home.path().join("repo-gamma");
+    std::fs::create_dir_all(&proj_gamma).unwrap();
+    let proj_gamma_path = std::fs::canonicalize(&proj_gamma)
+        .unwrap()
+        .display()
+        .to_string();
+    let (s, created_gamma) = hub
+        .call(
+            "POST",
+            "/api/projects",
+            Some(json!({ "name": "Gamma", "path": proj_gamma_path })),
+        )
+        .await;
+    assert_eq!(s, 200, "{created_gamma}");
+    let pid_gamma = created_gamma["id"].as_str().expect("gamma id").to_owned();
+    let (s, dup_err) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{pid_gamma}/nodes/local"),
+            Some(json!({ "mode": "directory", "path": proj_beta_path })),
+        )
+        .await;
+    assert_eq!(
+        s, 400,
+        "binding another project's local path must fail with 400: {dup_err}"
+    );
+
     // 4) DELETE /api/projects/{id}/nodes/local unbinds local, removes it from local Node roots,
     //    and clears legacy projects.device_id/path atomically.
     let (s, deleted) = hub
@@ -396,6 +433,9 @@ async fn project_node_bindings_crud_and_local_root_sync() {
     assert_eq!(s, 200, "{listed}");
     assert!(listed["bindings"].as_array().unwrap().is_empty());
     assert_eq!(listed["unavailable_bindings"], 1);
+    let stale = listed["stale_bindings"].as_array().unwrap();
+    assert_eq!(stale.len(), 1, "owner should see stale binding details");
+    assert_eq!(stale[0]["node_id"], "nod_mbp");
 
     let (s, err) = hub
         .call(
@@ -406,7 +446,7 @@ async fn project_node_bindings_crud_and_local_root_sync() {
         .await;
     assert_eq!(s, 409, "paused remote node must return 409: {err}");
 
-    // 6) Archived projects reject both bind (PUT) and unbind (DELETE) with 409.
+    // 6) Archived projects reject bind (PUT), unbind (DELETE), and prune (POST) with 409.
     let (s, archived) = hub
         .call(
             "PATCH",
@@ -431,6 +471,59 @@ async fn project_node_bindings_crud_and_local_root_sync() {
         )
         .await;
     assert_eq!(s, 409, "archived project must reject unbind: {err}");
+    let (s, err) = hub
+        .call("POST", &format!("/api/projects/{pid}/nodes/prune"), None)
+        .await;
+    assert_eq!(s, 409, "archived project must reject prune: {err}");
+
+    // 7) Unarchiving and pruning removes stale remote bindings while preserving local bindings,
+    //    writes a `project.node.prune` audit event, and is idempotent on repeat calls.
+    let (s, unarchived) = hub
+        .call(
+            "PATCH",
+            &format!("/api/projects/{pid}"),
+            Some(json!({ "archived": false })),
+        )
+        .await;
+    assert_eq!(s, 200, "{unarchived}");
+    let (s, bound_local) = hub
+        .call(
+            "PUT",
+            &format!("/api/projects/{pid}/nodes/local"),
+            Some(json!({ "mode": "directory", "path": proj_path })),
+        )
+        .await;
+    assert_eq!(s, 200, "{bound_local}");
+    let (s, pruned) = hub
+        .call("POST", &format!("/api/projects/{pid}/nodes/prune"), None)
+        .await;
+    assert_eq!(s, 200, "prune failed: {pruned}");
+    assert_eq!(pruned["project_id"], pid);
+    assert_eq!(pruned["removed"], json!(["nod_mbp"]));
+    let (s, after_prune) = hub
+        .call("GET", &format!("/api/projects/{pid}/nodes"), None)
+        .await;
+    assert_eq!(s, 200, "{after_prune}");
+    assert_eq!(after_prune["unavailable_bindings"], 0);
+    assert!(after_prune["stale_bindings"].as_array().unwrap().is_empty());
+    assert_eq!(after_prune["bindings"].as_array().unwrap().len(), 1);
+    assert_eq!(after_prune["bindings"][0]["node_id"], "local");
+    let (s, pruned_again) = hub
+        .call("POST", &format!("/api/projects/{pid}/nodes/prune"), None)
+        .await;
+    assert_eq!(s, 200, "{pruned_again}");
+    assert!(pruned_again["removed"].as_array().unwrap().is_empty());
+    let (s, audit_page) = hub.call("GET", "/api/audit?limit=50", None).await;
+    assert_eq!(s, 200, "{audit_page}");
+    let has_prune_audit = audit_page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["action"] == "project.node.prune" && a["target"] == pid);
+    assert!(
+        has_prune_audit,
+        "expected project.node.prune audit entry: {audit_page}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -456,6 +549,30 @@ async fn project_endpoints_enforce_owner_and_anti_enumeration_boundaries() {
 
     hub.seed_node("nod_owner_active", "OwnerActive", &hub.owner_id, false);
     hub.seed_node("nod_owner_paused", "OwnerPaused", &hub.owner_id, true);
+    hub.store
+        .write::<_, StoreError>(|tx| {
+            steve_store::projects::upsert_binding(
+                tx,
+                &steve_store::projects::UpsertProjectNodeBinding {
+                    project_id: &default_pid,
+                    workspace_id: steve_store::WS,
+                    node_id: "nod_owner_paused",
+                    status: steve_types::ProjectNodeBindingStatus::Active,
+                    mode: steve_types::ProjectNodeBindingMode::Directory,
+                    path: Some("/srv/private/sec"),
+                    access_status: steve_types::ProjectNodeAccessStatus::Unknown,
+                    access_reason: None,
+                    access_detail: None,
+                    verified_at: None,
+                    next_check_at: None,
+                    proposed_by: None,
+                    proposed_reason: None,
+                    decision_id: None,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
 
     // Seed Bob: non-instance-owner member in `default`, and workspace owner of a separate workspace.
     let bob_token = "tok_bob_project_bindings";
@@ -503,6 +620,17 @@ async fn project_endpoints_enforce_owner_and_anti_enumeration_boundaries() {
         .await;
     assert_eq!(s, 403, "non-owner DELETE binding must be 403: {err}");
 
+    let (s, err) = hub
+        .call_as(
+            &bob_cookie,
+            Some(steve_store::WS),
+            "POST",
+            &format!("/api/projects/{default_pid}/nodes/prune"),
+            None,
+        )
+        .await;
+    assert_eq!(s, 403, "non-owner POST prune must be 403: {err}");
+
     let (s, listed) = hub
         .call_as(
             &bob_cookie,
@@ -514,6 +642,11 @@ async fn project_endpoints_enforce_owner_and_anti_enumeration_boundaries() {
         .await;
     assert_eq!(s, 200, "{listed}");
     assert_eq!(listed["editable"], false);
+    assert_eq!(listed["unavailable_bindings"], 1);
+    assert!(
+        listed["stale_bindings"].as_array().unwrap().is_empty(),
+        "non-owner must not receive stale remote binding details: {listed}"
+    );
 
     // 2) Give Bob his own workspace where Bob is workspace owner (still NOT instance owner)
     //    and a project inside it.

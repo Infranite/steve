@@ -96,9 +96,10 @@ pub fn bindings(c: &mut impl Read, ws: &str, project_id: &str) -> Result<Vec<Pro
     )
 }
 
-/// One `(project_id, node_id)` binding regardless of status.
+/// One `(project_id, node_id)` binding in `ws` regardless of status.
 pub fn binding(
     c: &mut impl Read,
+    ws: &str,
     project_id: &str,
     node_id: &str,
 ) -> Result<Option<ProjectNodeBinding>> {
@@ -106,15 +107,17 @@ pub fn binding(
         Query::select()
             .columns(BINDING_COLUMNS)
             .from("project_node_bindings")
+            .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("project_id").eq(project_id))
             .and_where(Expr::col("node_id").eq(node_id)),
         binding_from_row,
     )
 }
 
-/// One `(project_id, node_id)` binding only when its status is `active`.
+/// One `(project_id, node_id)` binding in `ws` only when its status is `active`.
 pub fn active_binding(
     c: &mut impl Read,
+    ws: &str,
     project_id: &str,
     node_id: &str,
 ) -> Result<Option<ProjectNodeBinding>> {
@@ -122,6 +125,7 @@ pub fn active_binding(
         Query::select()
             .columns(BINDING_COLUMNS)
             .from("project_node_bindings")
+            .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("project_id").eq(project_id))
             .and_where(Expr::col("node_id").eq(node_id))
             .and_where(Expr::col("status").eq(ProjectNodeBindingStatus::Active.as_str())),
@@ -129,13 +133,14 @@ pub fn active_binding(
     )
 }
 
-/// Execution Node IDs with an `active` binding to `project_id` (the authoritative project-side
-/// set for `Bot Nodes ∩ Project Nodes` dispatch).
-pub fn active_binding_nodes(c: &mut impl Read, project_id: &str) -> Result<Vec<String>> {
+/// Execution Node IDs with an `active` binding to `project_id` in `ws` (the authoritative
+/// project-side set for `Bot Nodes ∩ Project Nodes` dispatch).
+pub fn active_binding_nodes(c: &mut impl Read, ws: &str, project_id: &str) -> Result<Vec<String>> {
     c.all(
         Query::select()
             .column("node_id")
             .from("project_node_bindings")
+            .and_where(Expr::col("workspace_id").eq(ws))
             .and_where(Expr::col("project_id").eq(project_id))
             .and_where(Expr::col("status").eq(ProjectNodeBindingStatus::Active.as_str()))
             .order_by_expr(Expr::col("node_id").eq("local"), Order::Desc)
@@ -158,7 +163,7 @@ pub fn visible_active_binding_nodes(
             .map(|n| n.id)
             .collect();
     allowed.insert("local".to_owned());
-    Ok(active_binding_nodes(c, project_id)?
+    Ok(active_binding_nodes(c, ws, project_id)?
         .into_iter()
         .filter(|n| allowed.contains(n))
         .collect())
@@ -297,8 +302,85 @@ pub fn upsert_binding(
         ws: input.workspace_id.into(),
         id: input.project_id.into(),
     });
-    binding(w, input.project_id, input.node_id)?
+    binding(w, input.workspace_id, input.project_id, input.node_id)?
         .ok_or_else(|| StoreError::Storage("project_node_binding missing after upsert".into()))
+}
+
+/// Returns the project ID of any project in `ws` (other than `exclude_project_id`) that already
+/// owns the local host directory `canonical_path` (either via `projects.path` on `"hub"`/`"local"`
+/// or via a `"local"` directory binding). Matches `POST /api/projects`'s workspace-wide duplicate
+/// path check.
+pub fn local_path_owner(
+    c: &mut impl Read,
+    ws: &str,
+    canonical_path: &str,
+    exclude_project_id: Option<&str>,
+) -> Result<Option<String>> {
+    let target = canonical_path.trim_end_matches('/');
+    let mut proj_query = Query::select();
+    proj_query
+        .columns(["id", "path"])
+        .from("projects")
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .and_where(Expr::col("device_id").is_in(["hub", "local"]))
+        .and_where(Expr::col("path").ne(""));
+    if let Some(exclude) = exclude_project_id {
+        proj_query.and_where(Expr::col("id").ne(exclude));
+    }
+    let rows: Vec<(String, String)> = c.all(&proj_query, |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if let Some((pid, _)) = rows
+        .into_iter()
+        .find(|(_, p)| p.trim_end_matches('/') == target)
+    {
+        return Ok(Some(pid));
+    }
+    let mut bind_query = Query::select();
+    bind_query
+        .columns(["project_id", "path"])
+        .from("project_node_bindings")
+        .and_where(Expr::col("workspace_id").eq(ws))
+        .and_where(Expr::col("node_id").eq("local"))
+        .and_where(Expr::col("mode").eq(ProjectNodeBindingMode::Directory.as_str()))
+        .and_where(Expr::col("path").is_not_null());
+    if let Some(exclude) = exclude_project_id {
+        bind_query.and_where(Expr::col("project_id").ne(exclude));
+    }
+    let bound_rows: Vec<(String, String)> = c.all(&bind_query, |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(bound_rows
+        .into_iter()
+        .find(|(_, p)| p.trim_end_matches('/') == target)
+        .map(|(pid, _)| pid))
+}
+
+/// Atomically remove all bindings on `(ws, project_id)` whose `node_id` is not in `visible_nodes`
+/// (never pruning `"local"`). Returns the removed `node_id`s in sorted order.
+pub fn prune_unavailable_bindings(
+    w: &mut W<'_>,
+    ws: &str,
+    project_id: &str,
+    visible_nodes: &std::collections::HashSet<String>,
+) -> Result<Vec<String>> {
+    let stale: Vec<String> = bindings(w, ws, project_id)?
+        .into_iter()
+        .map(|b| b.node_id.as_str().to_owned())
+        .filter(|nid| nid != "local" && !visible_nodes.contains(nid))
+        .collect();
+    if stale.is_empty() {
+        return Ok(Vec::new());
+    }
+    w.exec(
+        Query::delete()
+            .from_table("project_node_bindings")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("project_id").eq(project_id))
+            .and_where(Expr::col("node_id").is_in(stale.iter().map(String::as_str))),
+    )?;
+    sync_project_checkout_columns_tx(w, ws, project_id, now())?;
+    w.emit(ConfigEvent::Project {
+        ws: ws.into(),
+        id: project_id.into(),
+    });
+    Ok(stale)
 }
 
 /// Remove one `(project_id, node_id)` binding in `ws`. Returns `true` when a row was removed.

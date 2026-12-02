@@ -6,7 +6,8 @@ import { type ModuleScope, type RItemDetail } from "@/api"
 import { botDispatchApi, type BotTeam, type CandidateNode as Candidate, type DispatchNodeList, type ItemDispatch, type NodeList, type TeamList, type TeamMember } from "@/api/bot-dispatch"
 import { modelsApi } from "@/api/models"
 import { useHubQuery } from "@/data/use-hub-query"
-import type { BotProposal, DispatchEvent, DispatchNodeSummary, PlacementBlocked, PlacementExplanation, PlacementRejection } from "@/gen"
+import type { BotProposal, DispatchNodeSummary, PlacementBlocked, PlacementExplanation, PlacementRejection } from "@/gen"
+import { formatDispatchTimelineEvent, type DispatchTimelineNode, type DispatchTimelineT } from "@/dispatch-timeline"
 import { decisionView } from "@/data/sync"
 import { hubBase } from "@/hub"
 import { useT } from "@/i18n"
@@ -27,66 +28,24 @@ const msg = (e: unknown) => e instanceof Error ? e.message : String(e)
 const activeScope = (): ModuleScope => ({ workspace: st.workspace?.id ?? "", hub: hubBase() })
 const reasonLabel = (t: ReturnType<typeof useT>, reason: string) => t(`manage:dispatch.reason.${reason}`, { defaultValue: t("manage:dispatch.reason.bind_failed") })
 
-export function formatDispatchTimeline(raw: string, t: ReturnType<typeof useT>): string {
-  try {
-    const ev = JSON.parse(raw) as DispatchEvent
-    switch (ev.code) {
-      case "queued":
-        return t("manage:dispatch.timeline.queued")
-      case "selected": {
-        const bot = botName(ev.bot)
-        if (ev.node) {
-          const node = ev.node === "local" ? t("manage:dispatch.local") : ev.node
-          return ev.why
-            ? t("manage:dispatch.timeline.selectedOnNodeWhy", { bot, node, why: ev.why })
-            : t("manage:dispatch.timeline.selectedOnNode", { bot, node })
-        }
-        return ev.why
-          ? t("manage:dispatch.timeline.selectedWhy", { bot, why: ev.why })
-          : t("manage:dispatch.timeline.selected", { bot })
-      }
-      case "no_candidates":
-        return ev.why
-          ? t("manage:dispatch.timeline.noCandidatesWhy", { why: ev.why })
-          : t("manage:dispatch.timeline.noCandidates")
-      case "coordinator_deferred":
-        return t("manage:dispatch.timeline.coordinatorDeferred", { bot: botName(ev.bot) })
-      case "invalid_choice": {
-        const bot = botName(ev.bot)
-        const reason = reasonLabel(t, ev.reason)
-        if (ev.node) {
-          const node = ev.node === "local" ? t("manage:dispatch.local") : ev.node
-          return t("manage:dispatch.timeline.invalidChoiceNode", { bot, node, reason })
-        }
-        return t("manage:dispatch.timeline.invalidChoice", { bot, reason })
-      }
-      case "failed": {
-        const error = t(`manage:dispatch.errors.${ev.error}`, { defaultValue: ev.error })
-        return ev.detail
-          ? t("manage:dispatch.timeline.failedDetail", { error, detail: ev.detail })
-          : t("manage:dispatch.timeline.failed", { error })
-      }
-      case "retry_assigned":
-        return t("manage:dispatch.timeline.retryAssigned", { bot: botName(ev.bot) })
-      case "retry_queued":
-        return t("manage:dispatch.timeline.retryQueued")
-    }
-  } catch {
-    // Fall back to raw text for non-JSON legacy timeline rows.
-  }
-  return raw
+export function formatDispatchTimeline(
+  raw: string,
+  t: ReturnType<typeof useT>,
+  nodes?: readonly DispatchTimelineNode[],
+): string {
+  return formatDispatchTimelineEvent(raw, t as DispatchTimelineT, botName, nodes)
 }
 
 const DISPATCH_NODES_POLL_MS = 15000
 const AUTO_NODE = "__auto__"
 const NODE_MENU_MIN_WIDTH = 220
 
-export function useDispatchNodes() {
+export function useDispatchNodes(enabled = true) {
   const scope = activeScope()
   return useHubQuery<DispatchNodeList>(
     ["dispatch-nodes", scope.workspace, scope.hub],
     (signal) => botDispatchApi.dispatchNodes(scope, signal),
-    { pollMs: DISPATCH_NODES_POLL_MS },
+    { pollMs: DISPATCH_NODES_POLL_MS, enabled },
   )
 }
 

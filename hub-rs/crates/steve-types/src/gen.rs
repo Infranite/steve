@@ -103,6 +103,7 @@ fn bindings_match() {
         ProjectNodeBinding,
         ProjectNodeCandidate,
         ProjectNodeBindingsResponse,
+        PruneProjectNodeBindingsResponse,
         UpsertProjectNodeBindingRequest,
         Param,
         Params,

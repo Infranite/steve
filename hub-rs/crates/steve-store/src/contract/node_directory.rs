@@ -388,12 +388,14 @@ pub fn resolve_workspace_node(r: &mut impl Read, ws: &str, raw: &str) -> Result<
         return Ok(Some(exact.id.clone()));
     }
     let local_name = name(r, "local")?;
+    let local_label = local_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("Hub");
     let mut matched: Option<String> = None;
     let mut match_count = 0usize;
-    if local_name
-        .as_deref()
-        .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
-    {
+    if local_label.eq_ignore_ascii_case(trimmed) {
         matched = Some("local".to_owned());
         match_count += 1;
     }

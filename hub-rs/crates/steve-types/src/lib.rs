@@ -73,7 +73,7 @@ pub use placement::*;
 pub use projects::{
     ProjectNodeAccessReason, ProjectNodeAccessStatus, ProjectNodeBinding, ProjectNodeBindingMode,
     ProjectNodeBindingStatus, ProjectNodeBindingsResponse, ProjectNodeCandidate,
-    UpsertProjectNodeBindingRequest,
+    PruneProjectNodeBindingsResponse, UpsertProjectNodeBindingRequest,
 };
 pub use raw::RawJson;
 pub use stream::StreamControl;
