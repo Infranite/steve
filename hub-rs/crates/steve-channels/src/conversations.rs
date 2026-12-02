@@ -226,12 +226,12 @@ fn disclosure_step_for_delivery(
         Delivered::Failed { .. } => DisclosureDelivery::Failed,
         Delivered::Blocked { .. } => DisclosureDelivery::Blocked,
         Delivered::Queued { .. } => DisclosureDelivery::Pending,
-        Delivered::Skipped => DisclosureDelivery::Skipped,
+        Delivered::Skipped(_) => DisclosureDelivery::Skipped,
     });
     match basis {
         Some(b) => disclosure_step_from_basis(delivery, b, ms),
         None => {
-            let verdict = if matches!(d, Delivered::Skipped) {
+            let verdict = if matches!(d, Delivered::Skipped(_)) {
                 "skipped"
             } else {
                 delivery.as_str()

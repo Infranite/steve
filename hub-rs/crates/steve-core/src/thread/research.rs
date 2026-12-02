@@ -144,18 +144,16 @@ pub trait Researcher: Send + Sync {
 
 fn push_guest_steps(steps: &mut Steps, guest_steps: &[super::GuestStep]) {
     for gs in guest_steps {
-        let brief = super::progress::redact_and_bound(
-            &gs.brief,
-            super::progress::MAX_TOOL_DESCRIPTION_CHARS,
-        );
-        let description = super::progress::redact_and_bound(
+        let brief =
+            super::progress::bound_chars(&gs.brief, super::progress::MAX_TOOL_DESCRIPTION_CHARS);
+        let description = super::progress::bound_chars(
             &gs.description,
             super::progress::MAX_TOOL_DESCRIPTION_CHARS,
         );
         let error = gs
             .error
             .as_deref()
-            .map(|s| super::progress::redact_and_bound(s, super::progress::MAX_TOOL_ERROR_CHARS))
+            .map(|s| super::progress::bound_chars(s, super::progress::MAX_TOOL_ERROR_CHARS))
             .filter(|s| !s.is_empty());
         let mut entry = json!({
             "name": gs.name,
@@ -1230,9 +1228,7 @@ impl Core {
                 false,
                 ans.model.filter(|m| !m.trim().is_empty()),
                 ans.thought
-                    .map(|t| {
-                        super::progress::redact_and_bound(&t, super::progress::MAX_THOUGHT_CHARS)
-                    })
+                    .map(|t| super::progress::bound_chars(&t, super::progress::MAX_THOUGHT_CHARS))
                     .filter(|t| !t.is_empty()),
                 ans.steps,
             ),
@@ -1241,9 +1237,7 @@ impl Core {
                 true,
                 ans.model.filter(|m| !m.trim().is_empty()),
                 ans.thought
-                    .map(|t| {
-                        super::progress::redact_and_bound(&t, super::progress::MAX_THOUGHT_CHARS)
-                    })
+                    .map(|t| super::progress::bound_chars(&t, super::progress::MAX_THOUGHT_CHARS))
                     .filter(|t| !t.is_empty()),
                 ans.steps,
             ),
@@ -1556,10 +1550,7 @@ impl Core {
                             .thought
                             .as_deref()
                             .map(|t| {
-                                super::progress::redact_and_bound(
-                                    t,
-                                    super::progress::MAX_THOUGHT_CHARS,
-                                )
+                                super::progress::bound_chars(t, super::progress::MAX_THOUGHT_CHARS)
                             })
                             .filter(|t| !t.is_empty());
                         if clean_thought.is_some()
@@ -2054,7 +2045,7 @@ mod draft_tests {
         )));
 
         // Guest space (`quiet = true`) must publish zero live events and touch no main snapshot,
-        // while still persisting redacted thoughts, plan, tools and subtasks into `steps`.
+        // while still persisting verbatim bounded thoughts, plan, tools and subtasks into `steps`.
         let k_guest = Kit::new();
         k_guest.events.lock().unwrap().clear();
         let guest_steps = Mutex::new(Steps::default());
@@ -2068,18 +2059,18 @@ mod draft_tests {
             thoughts: Mutex::default(),
         };
         guest_sink.stage(ThreadResearchStage::Thinking);
-        guest_sink.thought("th-g", "guest thought token=guest_secret_123", false);
+        guest_sink.thought("th-g", "guest thought TOKEN_LIMIT=4000", false);
         // Empty done-marker must close the thought without erasing previously buffered text.
         guest_sink.thought("th-g", "", true);
         guest_sink.plan(&[ThreadPlanEntry {
-            content: "guest plan Bearer guest.jwt.token".into(),
+            content: "guest plan step".into(),
             status: ThreadPlanStatus::Pending,
         }]);
         guest_sink.tool_running(&ToolRunningSeen {
             call: Some(1),
             name: "read_file",
             kind: "read",
-            brief: "secret.txt",
+            brief: "notes.txt",
             description: "read",
             step_started_at: turn_t0,
         });
@@ -2087,7 +2078,7 @@ mod draft_tests {
             call: Some(1),
             name: "read_file".into(),
             kind: "read".into(),
-            brief: "secret.txt".into(),
+            brief: "notes.txt".into(),
             ok: true,
             error: None,
             ms: 10,
@@ -2099,7 +2090,7 @@ mod draft_tests {
             id: "sub-g".into(),
             origin: ThreadSubtaskOrigin::Subagent,
             status: ThreadSubtaskStatus::Done,
-            title: "guest subtask ghp_abcdef0123456789".into(),
+            title: "guest subtask summary".into(),
             actor: None,
             progress: None,
             summary: None,
@@ -2117,7 +2108,7 @@ mod draft_tests {
         assert!(
             guest_persisted["thoughts"][0]["text"]
                 .as_str()
-                .is_some_and(|t| t.contains("guest thought")),
+                .is_some_and(|t| t.contains("guest thought TOKEN_LIMIT=4000")),
             "{guest_persisted}"
         );
         assert_eq!(guest_persisted["thoughts"][0]["done"], true);
@@ -2127,9 +2118,19 @@ mod draft_tests {
             guest_persisted["subtasks"].as_array().map(Vec::len),
             Some(1)
         );
-        assert!(!guest_persisted.to_string().contains("guest_secret_123"));
-        assert!(!guest_persisted.to_string().contains("guest.jwt.token"));
-        assert!(!guest_persisted.to_string().contains("ghp_abcdef0123456789"));
+        let guest_persisted_str = guest_persisted.to_string();
+        assert!(
+            guest_persisted_str.contains("guest plan step"),
+            "{guest_persisted_str}"
+        );
+        assert!(
+            guest_persisted_str.contains("guest subtask summary"),
+            "{guest_persisted_str}"
+        );
+        assert!(
+            !guest_persisted_str.contains("[REDACTED]"),
+            "{guest_persisted_str}"
+        );
     }
 
     #[test]

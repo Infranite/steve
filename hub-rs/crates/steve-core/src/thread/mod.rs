@@ -183,7 +183,7 @@ pub struct GuestAnswer {
     pub text: String,
     /// Actual model that generated the reply, if known.
     pub model: Option<String>,
-    /// Brief reasoning behind the composed reply (redacted and bounded before persistence).
+    /// Brief reasoning behind the composed reply (bounded in length before persistence).
     pub thought: Option<String>,
     /// Structured channel-side steps executed while composing the reply.
     pub steps: Vec<GuestStep>,

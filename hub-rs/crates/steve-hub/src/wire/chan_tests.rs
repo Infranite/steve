@@ -583,11 +583,7 @@ impl steve_core::thread::Researcher for StepsEmittingResearcher {
             ThreadSubtaskOrigin, ThreadSubtaskStatus,
         };
         sink.stage(ThreadResearchStage::Thinking);
-        sink.thought(
-            "th-chan-1",
-            "先读取最近两天群聊记录，忽略 token=ghp_0123456789abcdef",
-            true,
-        );
+        sink.thought("th-chan-1", "先读取最近两天群聊记录并归纳主题", true);
         sink.plan(&[ThreadPlanEntry {
             content: "读取最近两天消息并归纳主题".into(),
             status: ThreadPlanStatus::Completed,
@@ -697,10 +693,10 @@ async fn channel_research_and_inline_answers_persist_steps_and_disclosure_withou
         "{steps}"
     );
     assert!(
-        !steps["thoughts"]
-            .to_string()
-            .contains("ghp_0123456789abcdef"),
-        "credentials must be redacted before persisting: {steps}"
+        steps["thoughts"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("先读取最近两天群聊记录并归纳主题")),
+        "bounded thought text must persist verbatim: {steps}"
     );
     assert_eq!(steps["plan"].as_array().map(Vec::len), Some(1), "{steps}");
     assert_eq!(

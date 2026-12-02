@@ -4060,7 +4060,7 @@ async fn disclosure_skip_transparency_context_preview_and_draft_recovery() {
         .last()
         .cloned()
         .expect("trigger turn");
-    let answer_text = h.ch.conv_answer(WS, &turn_id).await.unwrap();
+    let answer_text = h.ch.conv_reply(WS, &turn_id, None).await.unwrap().text;
     assert_eq!(answer_text, draft_secret);
     let steve_msg_id = steve_says(&h, &space_id, &turn_id, &answer_text, None, json!({}));
 
@@ -4519,7 +4519,7 @@ async fn skip_gate_regressions_owner_only_context_write_block_dm_count_and_previ
         .cloned()
         .expect("dm turn")
         .0;
-    let dm_answer = h.ch.conv_answer(WS, &dm_turn).await.unwrap();
+    let dm_answer = h.ch.conv_reply(WS, &dm_turn, None).await.unwrap().text;
     let dm_steve_msg = steve_says(&h, &dm_space, &dm_turn, &dm_answer, None, json!({}));
     let dm_delivered =
         h.ch.conv_deliver(WS, &dm_steve_msg)
