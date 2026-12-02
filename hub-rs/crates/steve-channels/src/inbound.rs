@@ -540,7 +540,9 @@ impl Channels {
                 }
             });
         let mut info: Option<SpaceInfo> = None;
+        let mut info_supports_members = false;
         let mut members: Vec<MemberInfo> = Vec::new();
+        let mut members_fetched = false;
         // Re-verify non-DM groups whose counts are unknown (`0`), single-member (`1`, Private
         // candidate that could silently admit a newcomer), missing `bot_count` or live tracking,
         // past the explicit verification TTL (covers 2+ member Workspace groups against silent
@@ -561,13 +563,19 @@ impl Channels {
         if let (Some(a), Some(cx)) = (&adapter, &cx) {
             if existing.is_none() || refresh {
                 match a.space_info(cx, &msg.space_ext_id).await {
-                    Ok(i) => info = Some(i),
+                    Ok(i) => {
+                        info = Some(i);
+                        info_supports_members = a.features().members;
+                    }
                     Err(e) => tracing::warn!(conn, "channel inbound: space_info failed: {e}"),
                 }
             }
             if need_members && a.features().members {
                 match a.members(cx, &msg.space_ext_id).await {
-                    Ok(m) => members = m,
+                    Ok(m) => {
+                        members = m;
+                        members_fetched = true;
+                    }
                     Err(e) => tracing::warn!(conn, "channel inbound: members failed: {e}"),
                 }
             }
@@ -631,9 +639,13 @@ impl Channels {
                         info = Some(i);
                         info_conn = alt_conn.to_string();
                         tracks_membership = true;
-                        if members.is_empty() && alt_adapter.features().members {
+                        info_supports_members = alt_adapter.features().members;
+                        if !members_fetched && alt_adapter.features().members {
                             match alt_adapter.members(&alt_cx, &msg.space_ext_id).await {
-                                Ok(m) => members = m,
+                                Ok(m) => {
+                                    members = m;
+                                    members_fetched = true;
+                                }
                                 Err(e) => tracing::warn!(
                                     conn = alt_conn,
                                     "channel inbound: dual-conn members failed: {e}"
@@ -650,6 +662,10 @@ impl Channels {
             }
         }
         let fresh_info = info.is_some();
+        // When the adapter providing `space_info` also supports member enumeration, require
+        // `members()` to succeed on the same snapshot before marking/renewing live verification;
+        // otherwise fail closed so stale pre-disconnect `space_members` rows cannot grant Workspace.
+        let members_verified = !info_supports_members || members_fetched;
         let mut info = info.unwrap_or_else(|| info_from(msg));
         info.has_external |= msg.sender.external;
         let sender_name = msg.sender.display_name.clone().or_else(|| {
@@ -673,6 +689,7 @@ impl Channels {
             members,
             sender_name,
             fresh_info,
+            members_verified,
             refresh_attempted: refresh,
             tracks_membership,
             info_conn,
@@ -875,6 +892,7 @@ impl Channels {
             members: &described.members,
             sender_name: described.sender_name.as_deref(),
             fresh_info: described.fresh_info,
+            members_verified: described.members_verified,
             refresh_attempted: described.refresh_attempted,
             tracks_membership: described.tracks_membership,
             info_conn: &described.info_conn,
@@ -954,6 +972,7 @@ struct DescribedInbound {
     members: Vec<MemberInfo>,
     sender_name: Option<String>,
     fresh_info: bool,
+    members_verified: bool,
     refresh_attempted: bool,
     tracks_membership: bool,
     info_conn: String,
@@ -968,6 +987,7 @@ struct InboundWrite<'a> {
     members: &'a [MemberInfo],
     sender_name: Option<&'a str>,
     fresh_info: bool,
+    members_verified: bool,
     refresh_attempted: bool,
     tracks_membership: bool,
     info_conn: &'a str,
@@ -1013,6 +1033,7 @@ impl InboundWrite<'_> {
             info,
             members,
             fresh_info,
+            members_verified,
             refresh_attempted,
             tracks_membership,
             info_conn,
@@ -1022,9 +1043,12 @@ impl InboundWrite<'_> {
             ..
         } = *self;
         let actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
-        let verified_conn =
-            (fresh_info && tracks_membership && info.member_count > 0 && info.bot_count.is_some())
-                .then_some(info_conn);
+        let verified_conn = (fresh_info
+            && tracks_membership
+            && members_verified
+            && info.member_count > 0
+            && info.bot_count.is_some())
+        .then_some(info_conn);
         // 1. the space
         let (mut space, created) = spaces::locate_or_create(
             w,

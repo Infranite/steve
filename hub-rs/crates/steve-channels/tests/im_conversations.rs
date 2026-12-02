@@ -6624,6 +6624,41 @@ async fn owner_only_privacy_boundary_rework_regressions() {
     assert_eq!(ev_ws_ok.scope, AudienceScope::Workspace);
     assert_eq!(ev_ws_ok.reason, AudienceReason::WorkspaceComplete);
 
+    // SF1 (`fb-807b.md`): when TTL expires and `space_info()` succeeds while `members()` fails,
+    // inbound refresh must fail closed (clear `membership_verified_conn/_at`) instead of renewing
+    // Workspace trust on stale `space_members` rows.
+    h.env.clock.advance(MEMBERSHIP_VERIFY_TTL_MS);
+    *h.fake.fail_members.lock().unwrap() = true;
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_WS_TTL", "wt_3b", "upx", "成员列表拉取失败", true, false),
+    )
+    .await;
+    *h.fake.fail_members.lock().unwrap() = false;
+    let after_members_fail = load_space(&ws_ttl_id);
+    assert!(
+        after_members_fail.membership_verified_conn.is_none()
+            && after_members_fail.membership_verified_at.is_none(),
+        "members() failure during refresh must clear verification fail-closed: {after_members_fail:?}"
+    );
+    let ev_members_fail = eval_space(&ws_ttl_id, &h.bot, ME);
+    assert_eq!(ev_members_fail.scope, AudienceScope::SpaceOnly);
+    assert_eq!(ev_members_fail.reason, AudienceReason::MembershipUnverified);
+    // Once `members()` succeeds again, the next inbound refresh restores Workspace verification.
+    push(
+        &h,
+        &h.bot.clone(),
+        msg("G_WS_TTL", "wt_3c", "upx", "成员列表恢复", true, false),
+    )
+    .await;
+    let ev_members_recovered = eval_space(&ws_ttl_id, &h.bot, ME);
+    assert_eq!(ev_members_recovered.scope, AudienceScope::Workspace);
+    assert_eq!(
+        ev_members_recovered.reason,
+        AudienceReason::WorkspaceComplete
+    );
+
     // --- B3b + SF1: sync_spaces (reconnect), pause (`Connections::patch`), and `disconnect` ---
     h.ch.sync_spaces(WS, &h.bot, &[]).await.unwrap();
     let after_sync = load_space(&ws_ttl_id);

@@ -58,6 +58,8 @@ pub struct FakeChannel {
     pub member_calls: Mutex<u32>,
     /// `space_info` fails while set (fail-closed refresh tests).
     pub fail_space_info: Mutex<bool>,
+    /// `members` fails while set (fail-closed refresh tests when `space_info` succeeds).
+    pub fail_members: Mutex<bool>,
     /// Disable `ChannelFeatures::membership_events` when set (untracked channel tests).
     pub disable_membership_events: Mutex<bool>,
     /// Reactions on messages now: `(ext message id, kind, reaction id)`.
@@ -298,6 +300,9 @@ impl ChannelAdapter for FakeChannel {
 
     async fn members(&self, _: &ConnCx, ext_id: &str) -> Result<Vec<MemberInfo>, AdapterError> {
         *lock(&self.member_calls) += 1;
+        if *lock(&self.fail_members) {
+            return Err(ProviderError::Rejected("members failed".into()).into());
+        }
         Ok(self.info(ext_id)?.1)
     }
 

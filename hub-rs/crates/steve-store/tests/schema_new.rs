@@ -301,7 +301,7 @@ fn rerunning_the_module_migrations_changes_nothing() {
         .unwrap();
     c.execute_batch(dropped).unwrap();
     // Replaying the early module SQL also recreates the tables retired by 121 and 127, and 012
-    // rebuilds `spaces` to v12's column list (dropping columns added by 156). Replay those post-v34
+    // rebuilds `spaces` to v12's column list (dropping columns added by 160). Replay those post-v34
     // adjustments here; production never reapplies earlier migrations to an up-to-date store.
     c.execute_batch(
         "DROP TABLE IF EXISTS yolo_actions;
