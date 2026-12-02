@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
@@ -11,7 +12,7 @@ use serde_json::{Value, json};
 use steve_channels::{Channels, Outbox};
 use steve_modules::{ApiError, ApiResult, Caller, Modules};
 
-pub fn routes(ch: Channels, outbox: Arc<Outbox>) -> Router<Modules> {
+pub fn routes(ch: Channels, outbox: Arc<Outbox>, core: steve_core::Core) -> Router<Modules> {
     Router::new()
         .route(
             "/me/notification-policy",
@@ -41,6 +42,8 @@ pub fn routes(ch: Channels, outbox: Arc<Outbox>) -> Router<Modules> {
         )
         .route("/conversations/{space}/record", get(conversation_record))
         .route("/conversations/{space}/read", post(conversation_read))
+        .route("/conversations/{space}/stop", post(conversation_stop))
+        .layer(Extension(core))
         .layer(Extension(outbox))
         .layer(Extension(ch))
 }
@@ -342,6 +345,168 @@ async fn conversation_read(
             Ok(Json(json!({"ok": true})))
         })
         .await
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConversationStop {
+    #[serde(default)]
+    turn: Option<String>,
+    #[serde(default)]
+    message_id: Option<String>,
+}
+
+/// `POST /conversations/:space/stop`: cancels an active or queued reply in a channel conversation
+/// (`chan:<space>`) and clears any orphaned processing reaction when no thread task remains.
+async fn conversation_stop(
+    Extension(ch): Extension<Channels>,
+    Extension(core): Extension<steve_core::Core>,
+    who: Caller,
+    Path(space): Path<String>,
+    bytes: Bytes,
+) -> ApiResult<Json<Value>> {
+    let body: ConversationStop = if bytes.is_empty() {
+        ConversationStop::default()
+    } else {
+        serde_json::from_slice(&bytes).map_err(|_| ApiError::invalid("body"))?
+    };
+    let turn = body
+        .turn
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let message_id = body
+        .message_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (c2, core2, ws, ws_clear, space2, space_retry, turn2, mid2) = (
+        ch.clone(),
+        core.clone(),
+        who.ws.clone(),
+        who.ws.clone(),
+        space.clone(),
+        space.clone(),
+        turn.clone(),
+        message_id.clone(),
+    );
+    let (auth, outcome) = ch
+        .modules()
+        .blocking(
+            move |_| -> ApiResult<(
+                steve_channels::conversations::AuthorizedStop,
+                steve_core::thread::StopSpaceOutcome,
+            )> {
+                let viewer = c2.modules().viewer(&who)?;
+                let auth = c2.store().read(|r| {
+                    steve_channels::conversations::authorize_stop(
+                        r,
+                        &ws,
+                        &viewer,
+                        &space2,
+                        turn2.as_deref(),
+                        mid2.as_deref(),
+                    )
+                })?;
+                let outcome = if auth.reaction_only {
+                    steve_core::thread::StopSpaceOutcome::Idle
+                } else {
+                    core2
+                        .stop_space(&ws, &space2, auth.target_turn.as_deref())
+                        .map_err(|e| ApiError::Internal(e.to_string()))?
+                };
+                Ok((auth, outcome))
+            },
+        )
+        .await?;
+
+    let (stopped, outcome_label) = match outcome {
+        steve_core::thread::StopSpaceOutcome::CancellingActive => (true, "cancelling_active"),
+        steve_core::thread::StopSpaceOutcome::StoppedQueued => (true, "stopped_queued"),
+        steve_core::thread::StopSpaceOutcome::Idle => {
+            // Close the `react_ack -> converse/responder` handoff window: signal cancellation to
+            // any matching in-flight handoff, wait on its enqueue barrier so any committed
+            // `thread.say` is visible, and re-run `stop_space` before falling back to reaction cleanup.
+            let cancelled = ch.cancel_in_flight_handoffs(
+                &ws_clear,
+                &auth.space_id,
+                auth.resolved_message_id.as_deref(),
+            );
+            if !cancelled.is_empty() {
+                for h in &cancelled {
+                    h.wait_handoff_barrier().await;
+                }
+                let (c3, core3, ws3, mid3, turn3) = (
+                    ch.clone(),
+                    core.clone(),
+                    ws_clear.clone(),
+                    auth.resolved_message_id.clone(),
+                    auth.target_turn.clone(),
+                );
+                let retry_outcome = ch
+                    .modules()
+                    .blocking(
+                        move |_| -> ApiResult<steve_core::thread::StopSpaceOutcome> {
+                            let target = if let Some(t) = turn3 {
+                                Some(t)
+                            } else if let Some(ref mid) = mid3 {
+                                match c3.store().read(|r| {
+                                steve_store::channel_message_repo::records::first_turn_for_message(
+                                    r, &ws3, mid,
+                                )
+                            })? {
+                                Some((tid, tspace)) if tspace == space_retry => Some(tid),
+                                _ => None,
+                            }
+                            } else {
+                                None
+                            };
+                            if mid3.is_some() && target.is_none() {
+                                return Ok(steve_core::thread::StopSpaceOutcome::Idle);
+                            }
+                            core3
+                                .stop_space(&ws3, &space_retry, target.as_deref())
+                                .map_err(|e| ApiError::Internal(e.to_string()))
+                        },
+                    )
+                    .await?;
+                match retry_outcome {
+                    steve_core::thread::StopSpaceOutcome::CancellingActive => {
+                        (true, "cancelling_active")
+                    }
+                    steve_core::thread::StopSpaceOutcome::StoppedQueued => (true, "stopped_queued"),
+                    steve_core::thread::StopSpaceOutcome::Idle => {
+                        for h in &cancelled {
+                            ch.react_finish(
+                                &h.message_id,
+                                steve_channels::reactions::Finish::Clear,
+                            )
+                            .await;
+                        }
+                        (true, "cancelling_active")
+                    }
+                }
+            } else if let Some(mid) = auth.resolved_message_id.as_deref()
+                && ch
+                    .clear_stale_ack_reaction(&ws_clear, &auth.space_id, mid)
+                    .await?
+            {
+                (true, "cleared_reaction")
+            } else {
+                (false, "idle")
+            }
+        }
+    };
+    metrics::counter!(
+        "steve_thread_stop_requests_total",
+        "space_kind" => "guest",
+        "outcome" => outcome_label,
+    )
+    .increment(1);
+    Ok(Json(json!({
+        "ok": true,
+        "stopped": stopped,
+        "outcome": outcome_label,
+    })))
 }
 
 /// Same pipeline used by the existing source-reply tool; keys belong to the authenticated user.

@@ -1208,6 +1208,67 @@ pub fn request_stop_space(
     Ok((changed > 0).then_some(task_id))
 }
 
+/// Finds the active (`claimed`) or waiting (`queued`) task for a specific origin message in
+/// `(ws, space)`.
+pub fn active_or_queued_task_for_origin(
+    r: &mut impl Read,
+    ws: &str,
+    space: &str,
+    origin_message_id: &str,
+) -> Result<Option<String>> {
+    r.one(
+        Query::select()
+            .column("id")
+            .from("thread_reply_tasks")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("space").eq(space))
+            .and_where(Expr::col("origin_message_id").eq(origin_message_id))
+            .and_where(Expr::col("status").is_in(["claimed", "queued"]))
+            .order_by("created", Order::Desc)
+            .order_by("id", Order::Desc)
+            .limit(1),
+        |r| r.get(0),
+    )
+}
+
+/// Whether `(ws, space)` currently has any `claimed` task (including one already winding down
+/// cancellation), so a space-wide stop never falls through and cancels an unrelated queued turn.
+pub fn has_claimed_task_in_space(r: &mut impl Read, ws: &str, space: &str) -> Result<bool> {
+    Ok(r.one(
+        Query::select()
+            .column("id")
+            .from("thread_reply_tasks")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("space").eq(space))
+            .and_where(Expr::col("status").eq("claimed"))
+            .limit(1),
+        |_| Ok(()),
+    )?
+    .is_some())
+}
+
+/// Finds the head waiting (`queued`) task in `(ws, space)`, matching `claim_head` ordering
+/// (`input_seq ASC, created ASC, id ASC`).
+pub fn first_queued_task_in_space(
+    r: &mut impl Read,
+    ws: &str,
+    space: &str,
+) -> Result<Option<String>> {
+    r.one(
+        Query::select()
+            .column("id")
+            .from("thread_reply_tasks")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("space").eq(space))
+            .and_where(Expr::col("status").eq("queued"))
+            .order_by("input_seq", Order::Asc)
+            .order_by("created", Order::Asc)
+            .order_by("id", Order::Asc)
+            .limit(1),
+        |r| r.get(0),
+    )
+}
+
 pub fn request_stop_task(
     w: &mut W<'_>,
     ws: &str,
@@ -2776,4 +2837,105 @@ pub fn edit_message(
     }
     w.exec(&update)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod stop_order_tests {
+    use super::*;
+    use crate::{NoPublisher, Store, WS};
+
+    #[test]
+    fn first_queued_task_in_space_orders_by_input_seq_matching_claim_head_and_detects_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("steve.db"), NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let space = "chan:spc_order";
+        let m1 = store
+            .messages()
+            .add(WS, "me", "first", None, &serde_json::json!({}), space)
+            .unwrap();
+        let m2 = store
+            .messages()
+            .add(WS, "me", "second", None, &serde_json::json!({}), space)
+            .unwrap();
+        let same_ts = 1_700_000_000_000i64;
+        // Intentionally give the later `input_seq = 2` a lexicographically smaller task id
+        // (`t_aaa`) and identical `created` timestamp to verify `input_seq ASC` wins over `id ASC`.
+        store
+            .write(|w| -> Result<()> {
+                for (id, origin, seq) in
+                    [("t_aaa", m2.as_str(), 2i64), ("t_zzz", m1.as_str(), 1i64)]
+                {
+                    w.exec(
+                        Query::insert()
+                            .into_table("thread_reply_tasks")
+                            .columns([
+                                "id",
+                                "workspace_id",
+                                "space",
+                                "origin_message_id",
+                                "reply_revision",
+                                "origin_version",
+                                "input_seq",
+                                "status",
+                                "generation",
+                                "created",
+                                "updated",
+                            ])
+                            .values_panic([
+                                id.into(),
+                                WS.into(),
+                                space.into(),
+                                origin.into(),
+                                0i64.into(),
+                                1i64.into(),
+                                seq.into(),
+                                "queued".into(),
+                                1i64.into(),
+                                same_ts.into(),
+                                same_ts.into(),
+                            ]),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            store
+                .read(|r| first_queued_task_in_space(r, WS, space))
+                .unwrap()
+                .as_deref(),
+            Some("t_zzz"),
+            "first_queued_task_in_space must follow claim_head's input_seq ASC ordering"
+        );
+        assert!(
+            !store
+                .read(|r| has_claimed_task_in_space(r, WS, space))
+                .unwrap()
+        );
+
+        // Claim the head task (`t_zzz`) and mark it cancelling: `has_claimed_task_in_space` must
+        // stay true while `request_stop_space` returns None.
+        let claimed = store
+            .write(|w| claim_head(w, WS, space, "lease-1", same_ts + 1))
+            .unwrap()
+            .expect("claimed head");
+        assert_eq!(claimed.id, "t_zzz");
+        let stopped = store
+            .write(|w| request_stop_space(w, WS, space, "user", same_ts + 2))
+            .unwrap();
+        assert_eq!(stopped.as_deref(), Some("t_zzz"));
+        assert!(
+            store
+                .read(|r| has_claimed_task_in_space(r, WS, space))
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .write(|w| request_stop_space(w, WS, space, "user", same_ts + 3))
+                .unwrap(),
+            None
+        );
+    }
 }

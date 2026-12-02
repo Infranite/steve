@@ -86,7 +86,11 @@ install! { routes(reg, cx) [channels, mut module_routes, outbox] => [channels, m
         crate::backup::ChannelBackup::new(cx.steve_home.to_owned(), cx.store.path().to_owned())
     );
     module_routes = module_routes.merge(steve_channels::channels_api::routes(channels.clone()).layer(axum::Extension(backup)));
-    module_routes = module_routes.merge(crate::wire::chan::routes(channels.clone(), outbox.clone()));
+    module_routes = module_routes.merge(crate::wire::chan::routes(
+        channels.clone(),
+        outbox.clone(),
+        cx.core.clone(),
+    ));
 }}
 
 install! { notifications(reg, _cx) [channels, mut jobs, outbox] => [channels, jobs, outbox] {

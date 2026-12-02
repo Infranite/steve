@@ -519,23 +519,31 @@ impl Channels {
         if plan.act == Act::Handoff {
             return self.respond_handoff(plan, r).await;
         }
+        // Register an in-flight handoff before placing `ack` so a concurrent stop arriving during
+        // `react_ack -> converse/responder` aborts the handoff (or synchronizes with `thread.say`)
+        // instead of clearing the reaction while the reply still proceeds.
+        let handoff = self.begin_handoff(&plan.ws, &plan.space_id, &plan.message_id);
         // Steve responds: “收到” first, before anything is generated (best-effort, bounded)
         self.react_ack(&plan.message_id).await;
         let command = plan.trigger.is_some();
         // why a trigger word got no answer, in the words of what failed
         let mut failed: Vec<String> = vec![];
         if self
-            .route_conversation(plan, command, &mut r, &mut failed)
+            .route_conversation(plan, command, &handoff, &mut r, &mut failed)
             .await
             .is_break()
         {
             return Ok(r);
         }
         if self
-            .apply_responder(plan, &mut r, &mut failed)
+            .apply_responder(plan, &handoff, &mut r, &mut failed)
             .await?
             .is_break()
         {
+            return Ok(r);
+        }
+        if handoff.is_cancelled() {
+            self.finish_cancelled_handoff(plan, &mut r).await;
             return Ok(r);
         }
         if plan.trigger.is_some() {
@@ -547,10 +555,23 @@ impl Channels {
     async fn apply_responder(
         &self,
         plan: &Plan,
+        handoff: &crate::service::HandoffGuard,
         r: &mut Response,
         failed: &mut Vec<String>,
     ) -> ChannelResult<ControlFlow<()>> {
-        match self.responder().act(self, plan).await {
+        let act_res = tokio::select! {
+            biased;
+            _ = handoff.cancelled() => {
+                self.finish_cancelled_handoff(plan, r).await;
+                return Ok(ControlFlow::Break(()));
+            }
+            res = self.responder().act(self, plan) => res,
+        };
+        if handoff.is_cancelled() {
+            self.finish_cancelled_handoff(plan, r).await;
+            return Ok(ControlFlow::Break(()));
+        }
+        match act_res {
             Ok(Some(a)) => {
                 if !a.label.is_empty() {
                     r.label = a.label;

@@ -25,7 +25,7 @@ import { DESKTOP_LG_BREAKPOINT_PX } from "@/item-workbench/constants"
 import { useDesktopLayout } from "@/item-workbench/state"
 import { MineButton, useMe } from "@/mine"
 import { discardOut, st, tm, useHubEvents, useShellSelector, type Msg } from "@/store"
-import { handlingWorthSaying, imTimeline, answersOf, outStatusText, type ImItem } from "@/thread/channel-record"
+import { answersOf, canStopHandling, handlingWorthSaying, imTimeline, outStatusText, type ImItem } from "@/thread/channel-record"
 import { ConversationDraft, HandlingLine, ImReadOnly, OlderRecords, outStatusLabel, READ_EV, useChannels, useConversation } from "@/thread/conversations"
 import { dayLabel } from "@/thread/history-panel"
 import { Empty, go, SearchField } from "@/ui"
@@ -459,6 +459,50 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
   const earlier = () => { prepending.current = true; older() }
   /* closing folds the chat out of your list (the chat and its record stay); its account's list is where you land */
   const [closing, setClosing] = useState(false), [closeError, setCloseError] = useState("")
+  const [stoppingIds, setStoppingIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [cancellingIds, setCancellingIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [stopError, setStopError] = useState("")
+  const alive = useRef(true)
+  useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
+  useEffect(() => {
+    setCancellingIds((prev) => {
+      if (!prev.size) return prev
+      const active = new Set(visibleRecords.filter((r) => canStopHandling(r.handling)).map((r) => r.id))
+      let changed = false
+      const next = new Set<string>()
+      for (const id of prev) {
+        if (active.has(id)) next.add(id)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [visibleRecords])
+  const stopTurn = useCallback(async (r: ConvRecord) => {
+    setStopError("")
+    setStoppingIds((prev) => new Set(prev).add(r.id))
+    try {
+      const res = await conversationsApi.stop(space, {
+        ...(r.turn ? { turn: r.turn } : {}),
+        message_id: r.id,
+      })
+      if (!alive.current) return
+      if (res.outcome === "cancelling_active") {
+        setCancellingIds((prev) => new Set(prev).add(r.id))
+      }
+      reload()
+    } catch (e) {
+      if (alive.current) setStopError(e instanceof Error ? e.message : tr("thread:record.stopFailed"))
+    } finally {
+      if (alive.current) {
+        setStoppingIds((prev) => {
+          if (!prev.has(r.id)) return prev
+          const next = new Set(prev)
+          next.delete(r.id)
+          return next
+        })
+      }
+    }
+  }, [space, reload])
   const close = async () => {
     const hash = location.hash
     setClosing(true); setCloseError("")
@@ -487,6 +531,7 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
         </DropdownMenu>}
       </div>
       {closeError && <p role="alert" className="px-4 pt-2 type-footnote text-destructive sm:px-6">{closeError}</p>}
+      {stopError && <p role="alert" className="px-4 pt-2 type-footnote text-destructive sm:px-6" data-stop-error>{stopError}</p>}
       <div ref={scroller} onScroll={onScroll} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain" data-chat-scroll>
         <div className="mx-auto flex w-full max-w-[820px] flex-col px-4 pb-8 pt-4 sm:px-6" data-im-timeline
           onClickCapture={(e) => {
@@ -503,7 +548,9 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
               (h.state === "drafted" && ((!!h.decision && (ownedDrafts.decisions.has(h.decision) || shownOut.decisions.has(h.decision))) || (!!h.out_message_id && shownOut.ids.has(h.out_message_id)))) ||
               ((h.state === "failed" || h.state === "blocked" || h.state === "unknown") && ((!!h.decision && shownOut.decisions.has(h.decision)) || (!!h.out_message_id && shownOut.ids.has(h.out_message_id))))
             )
-            return <ImRow key={x.k === "msg" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} connectionId={badge?.connection ?? null} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} hideHandling={hideHandling} onExpand={hold} onReload={reload} />
+            const stoppable = x.k === "msg" && canStopHandling(h)
+            const stopping = x.k === "msg" && (stoppingIds.has(x.r.id) || cancellingIds.has(x.r.id))
+            return <ImRow key={x.k === "msg" ? x.r.id : `${x.k}:${n}`} item={x} provider={provider} spaceId={badge?.space_id ?? space.replace(/^chan:/, "")} connectionId={badge?.connection ?? null} answer={x.k === "msg" ? answers.get(x.r.id) : undefined} memory={memory} last={n === items.length - 1} hideHandling={hideHandling} onExpand={hold} onReload={reload} onStop={stoppable ? stopTurn : undefined} stopping={stopping} />
           })}
           {data && <div className="mt-6 empty:hidden"><ConversationDraft conv={space} decisionIds={decisionIds} provider={provider} /></div>}
         </div>
@@ -513,8 +560,8 @@ function ImConversation({ space, conversation, back, cameFromList, closeTo, onCl
   )
 }
 
-const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answer, memory, last, hideHandling, onExpand, onReload }: {
-  item: ImItem; provider?: string | null; spaceId?: string; connectionId?: string | null; answer?: Msg; memory: ProcessMemory; last: boolean; hideHandling?: boolean; onExpand?: () => void; onReload?: () => void
+const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answer, memory, last, hideHandling, onExpand, onReload, onStop, stopping }: {
+  item: ImItem; provider?: string | null; spaceId?: string; connectionId?: string | null; answer?: Msg; memory: ProcessMemory; last: boolean; hideHandling?: boolean; onExpand?: () => void; onReload?: () => void; onStop?: (r: ConvRecord) => void; stopping?: boolean
 }) {
   const t = useT()
   if (item.k === "day") return <div className="my-5 flex items-center gap-4 type-label text-tertiary" data-chat-day><span className="h-px flex-1 bg-border/70" /><span>{dayLabel(item.at)}</span><span className="h-px flex-1 bg-border/70" /></div>
@@ -546,7 +593,7 @@ const ImRow = memo(function ImRow({ item, provider, spaceId, connectionId, answe
       {(asYou || (!hideHandling && handlingWorthSaying(r.handling?.state, mine, r.handling?.skip)) || r.out || answer) && (
         <div className={cn("flex w-full min-w-0 flex-col gap-1", mine ? "max-w-[640px] items-end self-end" : "max-w-[682px] items-start self-start pl-[42px]")}>
           {asYou && <span className="px-1 type-footnote text-tertiary" data-im-as-you>{t("thread:conv.asYou", { name: st.bots.steve?.n ?? "Steve" })}</span>}
-          {!hideHandling && handlingWorthSaying(r.handling?.state, mine, r.handling?.skip) && <HandlingLine h={r.handling} side={mine ? "end" : "start"} spaceId={spaceId} connectionId={connectionId} onReload={onReload} />}
+          {!hideHandling && handlingWorthSaying(r.handling?.state, mine, r.handling?.skip) && <HandlingLine h={r.handling} side={mine ? "end" : "start"} spaceId={spaceId} connectionId={connectionId} onReload={onReload} onStop={onStop ? () => onStop(r) : undefined} stopping={stopping} />}
           {r.out && <ImOutStatus out={r.out} side={mine ? "end" : "start"} />}
           {answer && <div className="w-full min-w-0 max-w-[640px] pt-0.5" data-im-process><StepsBlock m={answer} memory={memory} /></div>}
         </div>

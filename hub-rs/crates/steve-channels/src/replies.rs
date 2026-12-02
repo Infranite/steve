@@ -291,6 +291,9 @@ impl Replies {
             ));
             let mut last_steps: Option<DirectReplySteps> = None;
             for part in parts {
+                if ch.is_handoff_cancelled(&plan.message_id) {
+                    return Ok(Some(stopped_acted()));
+                }
                 let mut target = OutTarget::reply(plan);
                 target.burst_id = Some(burst_id.clone());
                 let mut g = r.generation.clone();
@@ -342,6 +345,9 @@ impl Replies {
             return Ok(Some(out));
         }
 
+        if ch.is_handoff_cancelled(&plan.message_id) {
+            return Ok(Some(stopped_acted()));
+        }
         metrics::counter!("steve_channel_reply_splits_total", "split" => "single").increment(1);
         // needs_approval already carries needs_commitment (decide::settle)
         let approve =
@@ -491,6 +497,9 @@ impl Replies {
         if let Some(a) = not_a_reply(ch, plan, &r)? {
             return Ok(Some(a));
         }
+        if ch.is_handoff_cancelled(&plan.message_id) {
+            return Ok(Some(stopped_acted()));
+        }
         let step_meta = (
             (!r.generation.model.trim().is_empty()).then(|| r.generation.model.clone()),
             r.generation.why.clone(),
@@ -566,6 +575,9 @@ impl Replies {
         if let Some(a) = not_a_reply(ch, plan, &r)? {
             return Ok(Some(a));
         }
+        if ch.is_handoff_cancelled(&plan.message_id) {
+            return Ok(Some(stopped_acted()));
+        }
         let step_meta = (
             (!r.generation.model.trim().is_empty()).then(|| r.generation.model.clone()),
             r.generation.why.clone(),
@@ -605,6 +617,14 @@ impl Replies {
             delivery: d,
         });
         Ok(Some(out))
+    }
+}
+
+fn stopped_acted() -> Acted {
+    Acted {
+        label: steve_i18n::t!("channels.reply.stopped_label"),
+        composer_skip: Some(steve_i18n::t!("channels.reply.stopped_reason")),
+        ..Acted::default()
     }
 }
 

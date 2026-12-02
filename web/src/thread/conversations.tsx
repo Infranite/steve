@@ -6,7 +6,7 @@ import { Markdown } from "@/components/markdown"
  * reply drafts waiting for you, what Steve did with a message, the read-only note, the earlier-messages control. */
 import { useCallback, useEffect, useRef, useState } from "react"
 import { cn } from "cn"
-import { ChevronDownIcon, LoaderIcon, ExternalLinkIcon } from "lucide-react"
+import { ChevronDownIcon, LoaderIcon, ExternalLinkIcon, SquareIcon } from "lucide-react"
 import { conversationsApi, type ChannelEntry, type ConvBadge, type ConvMessage, type ConvRecord, type Handling, type RecordPage, type SkipDetail } from "@/api/conversations"
 import { handlingDetail, handlingTone, hasSkipBasis, hasSkipDetails, shownUpTo, skipConnectionHref } from "@/thread/channel-record"
 import { st, msgOf, discardOut, decide, editReplyDraft, optionLabel, toast, useHubEvents, type Msg } from "@/store"
@@ -16,6 +16,7 @@ import { OutContext } from "@/channels/out-context"
 import { matchesSpace } from "@/live-utils"
 import { go } from "@/ui"
 import { Button } from "@/components/ui/button"
+import { Spinner } from "@/components/ui/spinner"
 import { t as tr, useT } from "@/i18n"
 import { HubError } from "@/api"
 import { hubBase } from "@/hub"
@@ -192,8 +193,10 @@ const HANDLING: Record<Exclude<Handling["state"], "none">, `thread:record.${stri
 }
 
 /** what Steve did with a received message (#243): its state as a badge, the reason after it, expandable interception
- *  details when a safety/policy gate held back a reply, and links to its item, open card, or main conversation. */
-export function HandlingLine({ h, side = "end", spaceId, connectionId, onReload }: { h?: Handling; side?: "start" | "end"; spaceId?: string; connectionId?: string | null; onReload?: () => void }) {
+ *  details when a safety/policy gate held back a reply, stop control for active work, and links to its item, open card, or main conversation. */
+export function HandlingLine({ h, side = "end", spaceId, connectionId, onReload, onStop, stopping = false }: {
+  h?: Handling; side?: "start" | "end"; spaceId?: string; connectionId?: string | null; onReload?: () => void; onStop?: () => void; stopping?: boolean
+}) {
   const t = useT()
   const [open, setOpen] = useState(false)
   if (!h || h.state === "none") return null
@@ -202,6 +205,12 @@ export function HandlingLine({ h, side = "end", spaceId, connectionId, onReload 
   const row = (
     <div className={cn("flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 type-footnote", side === "end" ? "justify-end self-end text-right" : "self-start")} data-handling={h.state}>
       <Badge tone={tone} dot live={h.state === "working"}>{t(HANDLING[h.state] as "thread:record.answered")}</Badge>
+      {h.state === "working" && onStop && (
+        <Button size="xs" variant="outline" className="shrink-0 whitespace-nowrap" disabled={stopping} onClick={onStop} data-handling-stop>
+          {stopping ? <Spinner className="size-3" /> : <SquareIcon className="size-3" />}
+          {t(stopping ? "thread:record.stopping" : "thread:record.stop")}
+        </Button>
+      )}
       {h.state === "failed" && h.out_status === "sent" && <span className="text-muted-foreground">{t("thread:record.failureNoticeSent")}</span>}
       {detail && <span className={cn("min-w-0 break-words", h.state === "failed" ? "text-destructive" : "text-muted-foreground")} data-handling-detail>{detail}</span>}
       {skip && (

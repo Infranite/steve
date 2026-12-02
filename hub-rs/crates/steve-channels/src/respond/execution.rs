@@ -10,7 +10,14 @@ impl Channels {
         r.act = Act::Record;
         r.label = NO_SEND_AS_YOU.into();
         if let Some(i) = &plan.trigger {
+            let handoff = self.begin_handoff(&plan.ws, &plan.space_id, &plan.message_id);
             self.react_ack(&plan.message_id).await;
+            let _gate = handoff.gate().lock().await;
+            if handoff.is_cancelled() {
+                drop(_gate);
+                self.finish_cancelled_handoff(plan, &mut r).await;
+                return Ok(r);
+            }
             match self.converse_web(plan, i).await {
                 Ok(_) => r.label = NO_SEND_AS_YOU_COMMAND.into(),
                 Err(e) => {
@@ -84,14 +91,34 @@ impl Channels {
         return Ok(r);
     }
 
+    pub(super) async fn finish_cancelled_handoff(&self, plan: &Plan, r: &mut Response) {
+        let label = steve_i18n::t!("channels.reply.stopped_label");
+        let reason = steve_i18n::t!("channels.reply.stopped_reason");
+        self.react_finish(&plan.message_id, crate::reactions::Finish::Clear)
+            .await;
+        let _ = self.store().write(|tx| {
+            note_message_event(tx, &plan.message_id, "recorded", &label, &reason, None)
+        });
+        r.act = Act::Record;
+        r.label = label;
+        r.composer_skip = Some(reason);
+    }
+
     pub(super) async fn route_conversation(
         &self,
         plan: &Plan,
         command: bool,
+        handoff: &crate::service::HandoffGuard,
         r: &mut Response,
         failed: &mut Vec<String>,
     ) -> ControlFlow<()> {
         if matches!(plan.act, Act::Reply | Act::Draft) {
+            let _gate = handoff.gate().lock().await;
+            if handoff.is_cancelled() {
+                drop(_gate);
+                self.finish_cancelled_handoff(plan, r).await;
+                return ControlFlow::Break(());
+            }
             match self.converse(plan, command).await {
                 Ok(Some(_)) => {
                     r.label = if command {

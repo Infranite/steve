@@ -57,6 +57,35 @@ pub const MAIN: &str = thread::MAIN_SPACE;
 /// How often a chat answer being written goes out (`steve.draft`), in ms.
 const DRAFT_EVERY: i64 = 50;
 
+/// Text persisted when a user explicitly stops an in-progress or queued thread reply.
+pub const STOPPED_REPLY_TEXT: &str = "好，停下了。要我换个方式就直接说。";
+
+/// Outcome of requesting cancellation of in-progress work in a conversation space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopSpaceOutcome {
+    /// An active `claimed` task was marked for cancellation and signalled in memory.
+    CancellingActive,
+    /// A waiting `queued` task was settled directly as `stopped` without executing.
+    StoppedQueued,
+    /// No active or queued task existed (or it was already stopping/stopped).
+    Idle,
+}
+
+impl StopSpaceOutcome {
+    pub const fn stopped(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CancellingActive => "cancelling_active",
+            Self::StoppedQueued => "stopped_queued",
+            Self::Idle => "idle",
+        }
+    }
+}
+
 /// What `thread_ready` woke on startup.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct ThreadReady {
@@ -1474,31 +1503,89 @@ impl Core {
     /// Atomically request cancellation of the active main-conversation task (idempotent).
     /// Waiting queued tasks remain queued and run next.
     pub fn stop(&self, ws: &str) -> Result<bool> {
-        let Some(task_id) = self
-            .store()
-            .store()
-            .write(|w| thread::request_stop_space(w, ws, MAIN, "user", now()))?
-        else {
-            return Ok(false);
-        };
-        if let Some(s) = lock(&self.0.thread.stops).get(&task_id) {
-            s.stop();
+        let outcome = self.stop_space(ws, MAIN, None)?;
+        metrics::counter!(
+            "steve_thread_stop_requests_total",
+            "space_kind" => "main",
+            "outcome" => outcome.as_str(),
+        )
+        .increment(1);
+        Ok(outcome.stopped())
+    }
+
+    /// Atomically request cancellation of an in-progress or queued reply task in `(ws, space)`
+    /// (idempotent). When `origin` is provided, targets only that specific origin turn's active
+    /// or queued task; otherwise stops the active `claimed` task in `space` (and, for non-`MAIN`
+    /// guest spaces, falls back to settling the head `queued` task when none is claimed).
+    pub fn stop_space(
+        &self,
+        ws: &str,
+        space: &str,
+        origin: Option<&str>,
+    ) -> Result<StopSpaceOutcome> {
+        let outcome = self.store().store().write(|w| {
+            if let Some(origin_id) = origin {
+                let Some(task_id) =
+                    thread::active_or_queued_task_for_origin(w, ws, space, origin_id)?
+                else {
+                    return Ok(StopTaskOutcome::AlreadyStopped);
+                };
+                return thread::request_stop_task(
+                    w,
+                    ws,
+                    &task_id,
+                    "user",
+                    STOPPED_REPLY_TEXT,
+                    now(),
+                );
+            }
+            if let Some(task_id) = thread::request_stop_space(w, ws, space, "user", now())? {
+                return Ok(StopTaskOutcome::CancelClaimed {
+                    task_id,
+                    space: space.to_string(),
+                });
+            }
+            if thread::has_claimed_task_in_space(w, ws, space)? {
+                return Ok(StopTaskOutcome::AlreadyStopped);
+            }
+            if space != MAIN
+                && let Some(task_id) = thread::first_queued_task_in_space(w, ws, space)?
+            {
+                return thread::request_stop_task(
+                    w,
+                    ws,
+                    &task_id,
+                    "user",
+                    STOPPED_REPLY_TEXT,
+                    now(),
+                );
+            }
+            Ok(StopTaskOutcome::AlreadyStopped)
+        })?;
+        match outcome {
+            StopTaskOutcome::CancelClaimed { task_id, .. } => {
+                if let Some(s) = lock(&self.0.thread.stops).get(&task_id) {
+                    s.stop();
+                }
+                Ok(StopSpaceOutcome::CancellingActive)
+            }
+            StopTaskOutcome::StoppedQueued {
+                reply_message_id,
+                space,
+                ..
+            } => {
+                self.said(ws, &space, &reply_message_id);
+                Ok(StopSpaceOutcome::StoppedQueued)
+            }
+            StopTaskOutcome::AlreadyStopped => Ok(StopSpaceOutcome::Idle),
         }
-        Ok(true)
     }
 
     /// Stop a specific task by id: cancels an active claimed task or settles a queued task directly
     /// with 0 execution (idempotent).
     pub fn stop_run(&self, ws: &str, task_id: &str) -> Result<bool> {
         let outcome = self.store().store().write(|w| {
-            thread::request_stop_task(
-                w,
-                ws,
-                task_id,
-                "user",
-                "好，停下了。要我换个方式就直接说。",
-                now(),
-            )
+            thread::request_stop_task(w, ws, task_id, "user", STOPPED_REPLY_TEXT, now())
         })?;
         match outcome {
             StopTaskOutcome::CancelClaimed { task_id, .. } => {

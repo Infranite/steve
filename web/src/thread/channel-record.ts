@@ -1,7 +1,7 @@
 /* A channel conversation's record (#243, #706) as the IM page reads it: every message of the chat once, by time, on its
  * side, in runs under one name, and what Steve did with a message only where it changes something for you. Pure, so it
  * is tested without a page. */
-import type { ConvRecord, HandlingState, SkipDetail, SkipReasonCode } from "../api/conversations.ts"
+import type { ConvRecord, Handling, HandlingState, SkipDetail, SkipReasonCode } from "../api/conversations.ts"
 import { t as tr } from "../i18n/index.ts"
 
 /** what the read marker needs of a conversation message */
@@ -209,3 +209,9 @@ export function imTimeline(records: readonly ConvRecord[], me: string | null | u
 const NOTABLE: ReadonlySet<HandlingState> = new Set(["drafted", "blocked", "unknown", "local", "waiting", "item", "working", "failed"])
 export const handlingWorthSaying = (state: HandlingState | undefined, mine = false, skip?: SkipDetail | null) =>
   !!state && (NOTABLE.has(state) || (state === "skipped" && (mine || isInterceptionSkip(skip))))
+
+/** whether an in-progress handling in this channel conversation can be stopped here:
+ *  outbound sends already handed to the outbox (`pending`) and turns running in the main conversation cannot */
+export function canStopHandling(h?: Pick<Handling, "state" | "out_status" | "main_turn"> | null): boolean {
+  return h?.state === "working" && h.out_status !== "pending" && !h.main_turn
+}
