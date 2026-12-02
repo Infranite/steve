@@ -452,7 +452,7 @@ impl GhConn {
         path: &str,
         key: Option<&str>,
     ) -> Result<Vec<Value>, GhError> {
-        let (out, complete) = self.pages(path, key).await?;
+        let (out, complete) = self.pages(path, key, 100).await?;
         if complete {
             Ok(out)
         } else {
@@ -461,11 +461,26 @@ impl GhConn {
     }
 
     pub async fn get_all(&self, path: &str, key: Option<&str>) -> Result<Vec<Value>, GhError> {
-        Ok(self.pages(path, key).await?.0)
+        Ok(self.pages(path, key, 100).await?.0)
     }
 
-    /// Every page of a list; `true` when the last page was reached.
-    async fn pages(&self, path: &str, key: Option<&str>) -> Result<(Vec<Value>, bool), GhError> {
+    /// Up to `max_pages` pages of a list (`per_page=100` added when missing).
+    pub async fn get_pages(
+        &self,
+        path: &str,
+        key: Option<&str>,
+        max_pages: usize,
+    ) -> Result<Vec<Value>, GhError> {
+        Ok(self.pages(path, key, max_pages).await?.0)
+    }
+
+    /// Up to `max_pages` pages of a list; `true` when the last page was reached.
+    async fn pages(
+        &self,
+        path: &str,
+        key: Option<&str>,
+        max_pages: usize,
+    ) -> Result<(Vec<Value>, bool), GhError> {
         let mut url = if path.contains("per_page=") {
             path.to_string()
         } else if path.contains('?') {
@@ -475,7 +490,7 @@ impl GhConn {
         };
         let mut out = Vec::new();
         // GitHub caps most lists far below this; it only stops a misbehaving server.
-        for _ in 0..100 {
+        for _ in 0..max_pages {
             let r = self.send(Method::GET, &url, None, None).await?;
             let mut body = r.body;
             let list = match key {

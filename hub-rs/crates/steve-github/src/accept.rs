@@ -110,6 +110,35 @@ fn title_body(d: &Decision) -> (String, String) {
     (title, body)
 }
 
+/// Verifies that the currently resolved repository still matches the approval card snapshot:
+/// refuses missing snapshots, repository rebinding, and private→public visibility escalation.
+fn verify_issue_approval_snapshot(d: &Decision, r: &RepoRow) -> Result<(bool, Vec<String>), Fail> {
+    let Some(steve_types::DecisionPrompt::OpenGithubIssue {
+        repo: approved_repo,
+        public_repo: approved_public_repo,
+        labels,
+        ..
+    }) = &d.question_template
+    else {
+        return Err(Fail::definite(
+            "Issue 审批记录缺少目标仓库快照，请重新发起审批",
+        ));
+    };
+    if !r.full_name.eq_ignore_ascii_case(approved_repo) {
+        return Err(Fail::definite(format!(
+            "项目关联仓库已从 {approved_repo} 变更为 {}，原审批不再适用，请重新发起审批",
+            r.full_name
+        )));
+    }
+    if !r.private && !*approved_public_repo {
+        return Err(Fail::definite(format!(
+            "仓库 {} 在等待审批期间已变为公开仓库，原私有仓库审批不再适用，请重新确认后再发起",
+            r.full_name
+        )));
+    }
+    Ok((*approved_public_repo, labels.clone()))
+}
+
 impl GitHub {
     fn timeline(&self, item: &str, text: &str) {
         let now = self.now();
@@ -279,6 +308,7 @@ impl GitHub {
                 return Err(Fail::unknown("无法读取项目的 GitHub 仓库绑定，稍后重试"));
             }
         };
+        let (approved_public_repo, labels) = verify_issue_approval_snapshot(d, &r)?;
         // Public-repo boundary defense-in-depth: never create an issue on a public repository
         // unless the approver is a workspace owner.
         if !r.private {
@@ -303,14 +333,23 @@ impl GitHub {
         if title.trim().is_empty() {
             return Err(Fail::definite("Issue 标题不能为空"));
         }
-        let labels: Vec<String> = match &d.question_template {
-            Some(steve_types::DecisionPrompt::OpenGithubIssue { labels, .. }) => labels.clone(),
-            _ => Vec::new(),
-        };
         let conn = self.effect_conn(&ws, &r.connection_id)?;
         let resp = if reconcile {
             self.find_opened_issue(&conn, &r, &title, &body).await?
         } else {
+            // Re-check live visibility on GitHub before publishing under a private-repo approval
+            // so a visibility flip on GitHub cannot bypass the public-repo disclosure boundary.
+            if !approved_public_repo {
+                let live = conn
+                    .get_if_changed(&format!("/repos/{}", r.full_name), None)
+                    .await?;
+                if live.body["private"].as_bool() != Some(true) {
+                    return Err(Fail::definite(format!(
+                        "仓库 {} 在等待审批期间已变为公开仓库，原私有仓库审批不再适用，请重新确认后再发起",
+                        r.full_name
+                    )));
+                }
+            }
             self.mark_issue_write(d)?;
             let mut payload = json!({ "title": title, "body": body });
             if !labels.is_empty() {
@@ -367,8 +406,9 @@ impl GitHub {
         Ok((r.id, issue))
     }
 
-    /// Reconciles an uncertain `POST /repos/{o}/{r}/issues` write by finding an unclaimed issue
-    /// with the exact approved title and body. Never creates a duplicate if evidence is ambiguous.
+    /// Reconciles an uncertain `POST /repos/{o}/{r}/issues` write by searching recent issues
+    /// (newest first, capped at 5 pages / 500 items without comparing clocks) for an unclaimed
+    /// issue with the exact approved title and body. Never creates a duplicate if ambiguous.
     async fn find_opened_issue(
         &self,
         conn: &crate::api::GhConn,
@@ -376,10 +416,15 @@ impl GitHub {
         title: &str,
         body: &str,
     ) -> Result<Value, Fail> {
+        const RECONCILE_ISSUE_MAX_PAGES: usize = 5;
         let all = conn
-            .get_all_complete(
-                &format!("/repos/{}/issues?state=all&per_page=100", r.full_name),
+            .get_pages(
+                &format!(
+                    "/repos/{}/issues?state=all&sort=created&direction=desc&per_page=100",
+                    r.full_name
+                ),
                 None,
+                RECONCILE_ISSUE_MAX_PAGES,
             )
             .await?;
         let mut found = Vec::new();
@@ -1014,5 +1059,85 @@ mod tests {
             json!({"choice": "yes", "text": "  新标题 \n新正文"}),
         );
         assert_eq!(title_body(&d), ("新标题".into(), "新正文".into()));
+    }
+
+    fn repo_row(full_name: &str, private: bool) -> RepoRow {
+        let (owner, name) = full_name.split_once('/').unwrap_or(("acme", full_name));
+        RepoRow {
+            id: "ghr_1".into(),
+            workspace_id: "default".into(),
+            connection_id: "conn_1".into(),
+            gh_id: 1,
+            owner: owner.into(),
+            name: name.into(),
+            full_name: full_name.into(),
+            default_branch: "main".into(),
+            private,
+            project_id: Some("prj_1".into()),
+            ingest: "poll".into(),
+            hook_id: None,
+            last_delivery: None,
+            poll_state: json!({}),
+            settings: json!({}),
+            enabled: true,
+            revision: 1,
+            created: 0,
+            updated: 0,
+        }
+    }
+
+    #[test]
+    fn issue_approval_snapshot_rejects_missing_repo_rebind_and_public_escalation() {
+        let mut d = decision("Title\n\nBody", json!({"choice": "yes"}));
+        d.subject_type = ISSUE_OPEN.into();
+        let private_repo = repo_row("acme/demo", true);
+        let public_repo = repo_row("acme/demo", false);
+
+        // Missing snapshot refuses definitely.
+        let err = verify_issue_approval_snapshot(&d, &private_repo).unwrap_err();
+        assert_eq!(err.why, crate::effects::Why::Refused);
+
+        // Private approval matches private repo (case-insensitive) and returns labels.
+        d.question_template = Some(steve_types::DecisionPrompt::OpenGithubIssue {
+            repo: "Acme/Demo".into(),
+            title: "Title".into(),
+            public_repo: false,
+            labels: vec!["bug".into()],
+            pat_login: None,
+            disclosure_warning: None,
+        });
+        assert_eq!(
+            verify_issue_approval_snapshot(&d, &private_repo).unwrap(),
+            (false, vec!["bug".into()])
+        );
+
+        // Rebound repository refuses definitely.
+        let other_repo = repo_row("acme/other", true);
+        let err = verify_issue_approval_snapshot(&d, &other_repo).unwrap_err();
+        assert_eq!(err.why, crate::effects::Why::Refused);
+        assert!(err.message.contains("acme/other"), "{}", err.message);
+
+        // Private→public escalation refuses definitely.
+        let err = verify_issue_approval_snapshot(&d, &public_repo).unwrap_err();
+        assert_eq!(err.why, crate::effects::Why::Refused);
+        assert!(err.message.contains("公开仓库"), "{}", err.message);
+
+        // Public approval permits public repo and also permits narrowing public→private.
+        d.question_template = Some(steve_types::DecisionPrompt::OpenGithubIssue {
+            repo: "acme/demo".into(),
+            title: "Title".into(),
+            public_repo: true,
+            labels: vec!["enhancement".into()],
+            pat_login: None,
+            disclosure_warning: None,
+        });
+        assert_eq!(
+            verify_issue_approval_snapshot(&d, &public_repo).unwrap(),
+            (true, vec!["enhancement".into()])
+        );
+        assert_eq!(
+            verify_issue_approval_snapshot(&d, &private_repo).unwrap(),
+            (true, vec!["enhancement".into()])
+        );
     }
 }

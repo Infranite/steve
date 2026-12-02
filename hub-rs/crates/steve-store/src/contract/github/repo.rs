@@ -1137,29 +1137,34 @@ pub fn interrupted_effects(c: &mut W<'_>, now: i64, next_at: i64) -> Result<usiz
     )? as usize)
 }
 
+fn issue_claimed_query(
+    dialect: crate::contract::Dialect,
+    repo_id: &str,
+    issue_number: i64,
+) -> sea_query::SelectStatement {
+    let mut q = Query::select();
+    q.expr(Expr::cust("1"))
+        .from("gh_effects")
+        .and_where(Expr::col("kind").eq("open_issue"))
+        .and_where(Expr::col("state").eq("done"))
+        .and_where(
+            dialect
+                .json_field(Expr::col("result"), "repo_id")
+                .eq(repo_id),
+        )
+        .and_where(
+            dialect
+                .json_integer(Expr::col("result"), "issue")
+                .eq(issue_number),
+        )
+        .limit(1);
+    q
+}
+
 /// Whether an issue number in `repo_id` is already the result of another `open_issue` effect.
 pub fn issue_claimed(c: &mut impl Read, repo_id: &str, issue_number: i64) -> Result<bool> {
-    let dialect = c.db().dialect();
-    c.one(
-        Query::select()
-            .expr(Expr::cust("1"))
-            .from("gh_effects")
-            .and_where(Expr::col("kind").eq("open_issue"))
-            .and_where(Expr::col("state").eq("done"))
-            .and_where(
-                dialect
-                    .json_field(Expr::col("result"), "repo_id")
-                    .eq(repo_id),
-            )
-            .and_where(
-                dialect
-                    .json_field(Expr::col("result"), "issue")
-                    .eq(issue_number),
-            )
-            .limit(1),
-        |_| Ok(()),
-    )
-    .map(|row| row.is_some())
+    let q = issue_claimed_query(c.db().dialect(), repo_id, issue_number);
+    c.one(&q, |_| Ok(())).map(|row| row.is_some())
 }
 
 /// Whether a comment id is already the result of another effect (reconciling a comment).
@@ -1173,7 +1178,7 @@ pub fn comment_claimed(c: &mut impl Read, comment_id: i64) -> Result<bool> {
             .and_where(Expr::col("state").eq("done"))
             .and_where(
                 dialect
-                    .json_field(Expr::col("result"), "comment")
+                    .json_integer(Expr::col("result"), "comment")
                     .eq(comment_id),
             )
             .limit(1),
@@ -1262,4 +1267,63 @@ pub fn set_automation(c: &mut W<'_>, ws: &str, repo: &str, id: &str, data: &Valu
             .and_where(Expr::col("delivery_id").eq(id)),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::Dialect;
+    use serde_json::json;
+
+    #[test]
+    fn issue_claimed_casts_json_integer_for_postgres_and_matches_done_effects_in_sqlite() {
+        let (pg_sql, _) = Dialect::Postgres
+            .render(&issue_claimed_query(Dialect::Postgres, "ghr_1", 42))
+            .expect("render postgres sql");
+        assert!(
+            pg_sql.contains("CAST(") && pg_sql.contains("AS BIGINT)"),
+            "PostgreSQL query must cast extracted JSON issue number to BIGINT: {pg_sql}"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            crate::Store::open(dir.path().join("steve.sqlite3"), crate::NoPublisher).unwrap();
+        store
+            .write::<_, crate::StoreError>(|tx| {
+                insert_effect(tx, "default", "dec_done", "open_issue", 100)?;
+                let done_row = effect_of(tx, "dec_done")?.expect("done effect");
+                settle_effect(
+                    tx,
+                    &done_row.id,
+                    "done",
+                    None,
+                    None,
+                    &json!({"tried": true, "repo_id": "ghr_1", "issue": 42}),
+                    101,
+                )?;
+                insert_effect(tx, "default", "dec_unknown", "open_issue", 102)?;
+                let unknown_row = effect_of(tx, "dec_unknown")?.expect("unknown effect");
+                settle_effect(
+                    tx,
+                    &unknown_row.id,
+                    "unknown",
+                    None,
+                    Some("lost"),
+                    &json!({"tried": true, "repo_id": "ghr_1", "issue": 99}),
+                    103,
+                )?;
+                Ok(())
+            })
+            .expect("seed effects");
+
+        store
+            .read::<_, crate::StoreError>(|r| {
+                assert!(issue_claimed(r, "ghr_1", 42)?);
+                assert!(!issue_claimed(r, "ghr_1", 99)?);
+                assert!(!issue_claimed(r, "ghr_2", 42)?);
+                assert!(!issue_claimed(r, "ghr_1", 43)?);
+                Ok(())
+            })
+            .expect("read issue_claimed");
+    }
 }

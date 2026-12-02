@@ -23,6 +23,7 @@ import { FLOW_SUBJECTS, hasOptionIds, isModuleCard, isPeopleDecision, WITH_WORDS
 import { ItemActionConfirmDialog, type ItemConfirmAction } from "@/item-confirm"
 import { CiFailureProposalDetail } from "@/thread/ci-failure-proposal"
 import { botName, channelAnswer, decide, dismiss, FAIL_CHOICE, optionLabel, decideCards, GITHUB_PR_MERGE, actOnItem, SNOOZE_KEYS, snooze, snoozeLabel, st, WT, type Item, type Wait } from "@/store"
+import { GITHUB_ISSUE_OPEN, isPublicIssueRisk, issueDraftApprovalText, splitIssueDraft, type IssueDraftEditor } from "@/thread/github-issue-draft"
 import { permissionCommand, Pill } from "@/ui"
 import { AlarmClockIcon, BanIcon, BellOffIcon, EllipsisIcon, SendIcon } from "lucide-react"
 import { useEffect, useRef, useState, type ReactNode } from "react"
@@ -171,6 +172,62 @@ function ChannelReply({ i, w }: { i: Item; w: Wait }) {
   </div>
 }
 
+/** GitHub issue approval: read-only preview by default, with in-card title & body editing before approving. */
+function GithubIssueApproval({ i, w }: { i: Item; w: Wait }) {
+  const t = useT(), busy = busyOf(w)
+  const draft = w.draft ?? ""
+  const [editor, setEditor] = useState<IssueDraftEditor | null>(null)
+  const [reason, setReason] = useState("")
+  const sending = useRef(false)
+  const canYes = w.options.includes("yes")
+  const canNo = w.options.includes("no")
+  const approval = issueDraftApprovalText(draft, editor)
+  const enterEdit = () => {
+    const { title, body } = splitIssueDraft(draft)
+    setEditor({ base: draft, title, body })
+  }
+  const submit = async (choice: string, text?: string) => {
+    if (sending.current || busyOf(w) || !w.options.includes(choice)) return
+    if (choice === "yes" && !approval.canApprove) return
+    sending.current = true
+    try { await decide(i.id, choice, text, w.decision) }
+    finally { sending.current = false }
+  }
+  return <div className="flex min-w-0 flex-col gap-3" data-github-issue-approval>
+    {editor && canYes
+      ? <div className="flex min-w-0 flex-col gap-2">
+        <label className="flex min-w-0 flex-col gap-1">
+          <span className="type-footnote font-medium">{t("core:card.issueTitle")}</span>
+          <Input value={editor.title} onChange={(e) => setEditor({ ...editor, title: e.target.value })} disabled={busy} placeholder={t("core:card.issueTitle")} autoFocus data-issue-title />
+        </label>
+        <TextArea label={t("core:card.issueBody")} value={editor.body} onChange={(e) => setEditor({ ...editor, body: e.target.value })} disabled={busy} minRows={4} maxRows={14} data-issue-body />
+      </div>
+      : draft
+        ? <div className="max-h-72 overflow-auto break-words text-muted-foreground [&_:is(h1,h2,h3,h4,h5,h6)]:mt-0! [&_:is(h1,h2,h3,h4,h5,h6)]:mb-1! [&_:is(h1,h2,h3,h4,h5,h6)]:[font:inherit]! [&_:is(h1,h2,h3,h4,h5,h6)]:font-medium! [&_:is(h1,h2,h3,h4,h5,h6)]:text-foreground" data-issue-draft><Markdown text={draft} /></div>
+        : null}
+    {approval.conflict && canYes && <div className="flex flex-col gap-2 rounded-md border border-border p-3" data-issue-conflict>
+      <div role="alert" className="type-footnote text-destructive">{t("core:card.draftChanged")}</div>
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" variant="outline" disabled={busy} onClick={enterEdit} data-issue-use-latest>{t("core:card.useLatestDraft")}</Button>
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => setEditor((cur) => cur ? { ...cur, base: draft } : null)} data-issue-keep-edits>{t("core:card.keepEdits")}</Button>
+      </div>
+    </div>}
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
+      {canNo && <>
+        <Input className="min-w-40 flex-1" value={reason} disabled={busy} placeholder={t("core:card.rejectPlaceholder")}
+          onChange={(e) => setReason(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void submit("no", reason.trim() || undefined) } }}
+          data-reject-reason />
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => void submit("no", reason.trim() || undefined)} data-reject>{t("core:card.reject")}</Button>
+      </>}
+      {canYes && (editor
+        ? <Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditor(null)} data-issue-cancel>{t("common:action.cancel")}</Button>
+        : <Button size="sm" variant="outline" disabled={busy} onClick={enterEdit} data-issue-edit>{t("core:card.editDraft")}</Button>)}
+      {canYes && <Button size="sm" disabled={busy || !approval.canApprove} onClick={() => void submit("yes", approval.text)} data-approve>{t(editor ? "core:card.approveEdited" : "core:card.approve")}</Button>}
+    </div>
+  </div>
+}
+
 type Mapped = { d: Decision; answer: (a: DecisionAnswer) => void }
 
 function QuestionMarkdown({ text }: { text: string }) {
@@ -218,6 +275,16 @@ export function mapDecision(i: Item, w: Wait, where: "inline" | "composer", show
   if (w.type === "approve") {
     if (w.subject === "chan_message") return {
       d: { ...base, detail: <Detail w={w} reply extra={<ChannelReply key={w.decision} i={i} w={w} />} />, options: [], own: false },
+      answer: () => {},
+    }
+    if (w.subject === GITHUB_ISSUE_OPEN) return {
+      d: {
+        ...base,
+        badge: isPublicIssueRisk(w.prompt) ? <Pill tone="attention" data-issue-public-risk>{tr("core:affect.risk.highFull")}</Pill> : base.badge,
+        detail: <Detail w={w} reply extra={<GithubIssueApproval key={w.decision} i={i} w={w} />} />,
+        options: [],
+        own: false,
+      },
       answer: () => {},
     }
     const rows = [opt("yes", tr(w.subject === "release" ? "core:card.approveRelease" : w.subject === GITHUB_PR_MERGE ? "core:card.approveMerge" : "core:card.approve"), { "data-approve": "" }),
@@ -361,8 +428,8 @@ export function PlainApproval({ i, w, showItem }: { i: Item; w: Wait; showItem: 
   const t = useT()
   const [reason, setReason] = useState("")
   const busy = busyOf(w)
-  const publicIssueRisk = w.prompt?.code === "open_github_issue" && (w.prompt.public_repo || w.prompt.disclosure_warning === "leak")
-  const risk: ApprovalRisk = w.subject === "release" || w.subject === GITHUB_PR_MERGE || publicIssueRisk ? "high" : "medium"
+  const isIssueOpen = w.subject === GITHUB_ISSUE_OPEN
+  const risk: ApprovalRisk = w.subject === "release" || w.subject === GITHUB_PR_MERGE || isPublicIssueRisk(w.prompt) ? "high" : "medium"
   const approveText = t(w.subject === "release" ? "core:card.approveRelease" : w.subject === GITHUB_PR_MERGE ? "core:card.approveMerge" : "core:card.approve")
   const submit = (choice: string, text?: string) => { if (!busy) void decide(i.id, choice, text, w.decision) }
   return <ApprovalCard
@@ -371,18 +438,20 @@ export function PlainApproval({ i, w, showItem }: { i: Item; w: Wait; showItem: 
     title={w.q}
     description={showItem ? <TaskLink i={i} w={w} /> : botName(w.by === "steve" ? "steve" : w.by)}
     label={<span className="flex w-full min-w-0 items-center justify-between gap-2"><span className="truncate">{kindLabel(w)}</span><CardTools i={i} w={w} /></span>}
-    preview={<div className="flex min-w-0 flex-col gap-2 empty:hidden [&>:empty]:hidden"><Detail w={w} /></div>}
+    preview={<div className="flex min-w-0 flex-col gap-2 empty:hidden [&>:empty]:hidden"><Detail w={w} reply={isIssueOpen} /></div>}
     status="pending"
-    footer={<div className="flex w-full min-w-0 flex-col gap-2">
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <Input className="min-w-40 flex-1" value={reason} disabled={busy} placeholder={t("core:card.rejectPlaceholder")}
-          onChange={(e) => setReason(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit("no", reason.trim() || undefined) } }}
-          data-reject-reason />
-        <Button size="sm" variant="outline" disabled={busy} onClick={() => submit("no", reason.trim() || undefined)} data-reject>{t("core:card.reject")}</Button>
-        <Button size="sm" disabled={busy} onClick={() => submit("yes")} data-approve>{approveText}</Button>
-      </div>
-    </div>}
+    footer={isIssueOpen
+      ? <div className="w-full min-w-0"><GithubIssueApproval key={w.decision} i={i} w={w} /></div>
+      : <div className="flex w-full min-w-0 flex-col gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <Input className="min-w-40 flex-1" value={reason} disabled={busy} placeholder={t("core:card.rejectPlaceholder")}
+            onChange={(e) => setReason(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit("no", reason.trim() || undefined) } }}
+            data-reject-reason />
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => submit("no", reason.trim() || undefined)} data-reject>{t("core:card.reject")}</Button>
+          <Button size="sm" disabled={busy} onClick={() => submit("yes")} data-approve>{approveText}</Button>
+        </div>
+      </div>}
     attrs={{ "data-decision": w.type, "data-decision-wrap": i.id || w.decision, "data-decision-id": w.decision, "aria-busy": busy ? "true" : undefined }}
   />
 }

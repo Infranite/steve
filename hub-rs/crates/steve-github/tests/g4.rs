@@ -2582,3 +2582,349 @@ async fn open_issue_public_repo_boundary_flags_public_visibility_and_outbound_di
     assert_eq!(created.len(), 1);
     assert_eq!(created[0].body, "Sanitized public description.");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_issue_rejects_repo_rebind_and_private_to_public_drift() {
+    let h = setup().await;
+    let id = item(&h, 1, Some(PROJECT), Some(BRANCH));
+    let c = cx(Some(&id), BOT);
+
+    let orig_repo = h
+        .env
+        .store()
+        .read(|r| steve_store::github::repo_of_project(r, WS, PROJECT))
+        .expect("read")
+        .expect("orig repo");
+
+    // 1. Repository rebound between card creation and execution -> Fail::definite, zero POSTs.
+    tool(
+        &h,
+        &c,
+        mcp::OPEN_ISSUE,
+        json!({"title": "Before rebind", "body": "Details"}),
+    )
+    .await
+    .expect("open_issue");
+    let (dec_rebind, _, _) = open_decision(&h, accept::ISSUE_OPEN).expect("asked");
+
+    let other_gh_id = h.fake.add_repo("steve-test/other", true, "main");
+    let other_repo_id = "ghr_other_rebind";
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            let mut orig = steve_store::github::repo_of_project(tx, WS, PROJECT)?.expect("repo");
+            orig.project_id = None;
+            steve_store::github::update_repo(tx, &orig)?;
+            steve_store::github::insert_repo(
+                tx,
+                &steve_store::github::RepoRow {
+                    id: other_repo_id.into(),
+                    workspace_id: WS.into(),
+                    connection_id: h.conn.clone(),
+                    gh_id: other_gh_id as i64,
+                    owner: "steve-test".into(),
+                    name: "other".into(),
+                    full_name: "steve-test/other".into(),
+                    default_branch: "main".into(),
+                    private: true,
+                    project_id: Some(PROJECT.into()),
+                    ingest: "poll".into(),
+                    hook_id: None,
+                    last_delivery: None,
+                    poll_state: json!({}),
+                    settings: json!({}),
+                    enabled: true,
+                    revision: 1,
+                    created: 100,
+                    updated: 100,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("rebind project to other repo");
+
+    answer(&h, &dec_rebind, "yes", "").await;
+    assert_eq!(
+        q(&h, Inspect::GhEffectsState, &[&dec_rebind]),
+        json!("failed")
+    );
+    assert!(
+        h.fake
+            .calls_to("POST", &format!("/repos/{REPO}/issues"))
+            .is_empty()
+    );
+    assert!(
+        h.fake
+            .calls_to("POST", "/repos/steve-test/other/issues")
+            .is_empty()
+    );
+
+    // Rebind back to the original private repository for visibility escalation checks.
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            let mut other = steve_store::github::repo_get(tx, other_repo_id)?.expect("other");
+            other.project_id = None;
+            steve_store::github::update_repo(tx, &other)?;
+            let mut orig = steve_store::github::repo_get(tx, &orig_repo.id)?.expect("orig");
+            orig.project_id = Some(PROJECT.into());
+            steve_store::github::update_repo(tx, &orig)?;
+            Ok(())
+        })
+        .expect("rebind back to orig repo");
+
+    // 2. Local DB private -> public flip while pending -> Fail::definite, zero POSTs.
+    tool(
+        &h,
+        &c,
+        mcp::OPEN_ISSUE,
+        json!({"title": "Local public flip", "body": "Details"}),
+    )
+    .await
+    .expect("open_issue");
+    let (dec_local_pub, _, _) = open_decision(&h, accept::ISSUE_OPEN).expect("asked");
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            let mut r = steve_store::github::repo_of_project(tx, WS, PROJECT)?.expect("repo");
+            r.private = false;
+            steve_store::github::update_repo(tx, &r)?;
+            Ok(())
+        })
+        .expect("flip local public");
+    answer(&h, &dec_local_pub, "yes", "").await;
+    assert_eq!(
+        q(&h, Inspect::GhEffectsState, &[&dec_local_pub]),
+        json!("failed")
+    );
+    assert!(
+        h.fake
+            .calls_to("POST", &format!("/repos/{REPO}/issues"))
+            .is_empty()
+    );
+
+    // 3. Remote GitHub private -> public flip before local DB polls -> live check refuses, zero POSTs.
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            let mut r = steve_store::github::repo_of_project(tx, WS, PROJECT)?.expect("repo");
+            r.private = true;
+            steve_store::github::update_repo(tx, &r)?;
+            Ok(())
+        })
+        .expect("restore local private");
+    tool(
+        &h,
+        &c,
+        mcp::OPEN_ISSUE,
+        json!({"title": "Remote public flip", "body": "Details"}),
+    )
+    .await
+    .expect("open_issue");
+    let (dec_remote_pub, _, _) = open_decision(&h, accept::ISSUE_OPEN).expect("asked");
+    h.fake.set_private(REPO, false);
+    answer(&h, &dec_remote_pub, "yes", "").await;
+    assert_eq!(
+        q(&h, Inspect::GhEffectsState, &[&dec_remote_pub]),
+        json!("failed")
+    );
+    assert!(
+        h.fake
+            .calls_to("POST", &format!("/repos/{REPO}/issues"))
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_issue_lost_answer_reconciles_once_without_duplicate_and_respects_claimed_issues() {
+    let h = setup().await;
+    let id1 = item(&h, 1, Some(PROJECT), Some(BRANCH));
+    let id2 = item(&h, 2, Some(PROJECT), Some("fix/second"));
+
+    // Create and claim an initial issue #1 with the same title/body.
+    tool(
+        &h,
+        &cx(Some(&id1), BOT),
+        mcp::OPEN_ISSUE,
+        json!({"title": "Flaky retry", "body": "Exact details"}),
+    )
+    .await
+    .expect("open_issue 1");
+    let (dec1, _, _) = open_decision(&h, accept::ISSUE_OPEN).expect("asked 1");
+    answer(&h, &dec1, "yes", "").await;
+    assert_eq!(q(&h, Inspect::GhEffectsState, &[&dec1]), json!("done"));
+    let first_num = h.fake.issues_of(REPO)[0].number as i64;
+
+    // Close issue #1 locally so item 2 can legitimately open a fresh issue with the same text.
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            let mut issue = steve_store::github::issues_of_item(tx, WS, &id1)?
+                .into_iter()
+                .next()
+                .expect("issue 1");
+            issue.state = "closed".into();
+            steve_store::github::upsert_issue(tx, &issue)?;
+            Ok(())
+        })
+        .expect("close issue 1 locally");
+
+    // Item 2 requests the same title/body; GitHub creates #2 but drops the response.
+    tool(
+        &h,
+        &cx(Some(&id2), BOT),
+        mcp::OPEN_ISSUE,
+        json!({"title": "Flaky retry", "body": "Exact details"}),
+    )
+    .await
+    .expect("open_issue 2");
+    let (dec2, _, _) = open_decision(&h, accept::ISSUE_OPEN).expect("asked 2");
+    h.fake
+        .fail_next_on("/issues", steve_github::fake::Fault::LostAnswer);
+    answer(&h, &dec2, "yes", "").await;
+    assert_eq!(h.fake.issues_of(REPO).len(), 2, "second issue went out");
+    assert_eq!(q(&h, Inspect::GhEffectsState, &[&dec2]), json!("unknown"));
+
+    // Next settle reconciles: skips already-claimed #1 via issue_claimed, adopts #2, no 3rd POST.
+    h.env.clock.advance(steve_store::outbox::backoff(1) + 1);
+    h.gh.settle().await;
+    assert_eq!(q(&h, Inspect::GhEffectsState, &[&dec2]), json!("done"));
+    assert_eq!(h.fake.issues_of(REPO).len(), 2, "must not create duplicate");
+
+    let linked2 = h
+        .env
+        .store()
+        .read(|r| steve_store::github::issues_of_item(r, WS, &id2))
+        .expect("read linked2");
+    assert_eq!(linked2.len(), 1);
+    assert_ne!(
+        linked2[0].number, first_num,
+        "must not steal claimed issue #1"
+    );
+    assert_eq!(linked2[0].number, h.fake.issues_of(REPO)[1].number as i64);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_issue_502_not_found_and_ambiguous_matches_stay_stuck_without_recreating() {
+    let h = setup().await;
+    let id1 = item(&h, 1, Some(PROJECT), Some(BRANCH));
+
+    // Case A: 502 before creation -> reconcile finds 0 matches -> stays stuck, never re-POSTs.
+    tool(
+        &h,
+        &cx(Some(&id1), BOT),
+        mcp::OPEN_ISSUE,
+        json!({"title": "Lost 502 issue", "body": "Never landed"}),
+    )
+    .await
+    .expect("open_issue 1");
+    let (dec_zero, _, _) = open_decision(&h, accept::ISSUE_OPEN).expect("asked 1");
+    h.fake.fail_next_on(
+        "/issues",
+        steve_github::fake::Fault::Status {
+            status: 502,
+            message: "Bad Gateway".into(),
+        },
+    );
+    answer(&h, &dec_zero, "yes", "").await;
+    assert!(h.fake.issues_of(REPO).is_empty());
+    h.env.clock.advance(steve_store::outbox::backoff(1) + 1);
+    h.gh.settle().await;
+    assert!(
+        h.fake.issues_of(REPO).is_empty(),
+        "0-match reconcile must not recreate issue"
+    );
+    assert_eq!(
+        q(&h, Inspect::GhEffectsStateNextAt, &[&dec_zero]),
+        json!("unknown|1")
+    );
+
+    // Case B: 2 identical unclaimed issues on GitHub -> reconcile is ambiguous -> stays stuck.
+    h.fake
+        .add_issue(REPO, "Ambiguous title", "Identical body", &[])
+        .expect("seed 1");
+    h.fake
+        .add_issue(REPO, "Ambiguous title", "Identical body", &[])
+        .expect("seed 2");
+    let id2 = item(&h, 2, Some(PROJECT), Some("fix/ambiguous"));
+    tool(
+        &h,
+        &cx(Some(&id2), BOT),
+        mcp::OPEN_ISSUE,
+        json!({"title": "Ambiguous title", "body": "Identical body"}),
+    )
+    .await
+    .expect("open_issue 2");
+    let (dec_multi, _, _) = open_decision(&h, accept::ISSUE_OPEN).expect("asked 2");
+    h.fake.fail_next_on(
+        "/issues",
+        steve_github::fake::Fault::Status {
+            status: 502,
+            message: "Bad Gateway".into(),
+        },
+    );
+    answer(&h, &dec_multi, "yes", "").await;
+    h.env.clock.advance(steve_store::outbox::backoff(1) + 1);
+    h.gh.settle().await;
+    assert_eq!(
+        h.fake.issues_of(REPO).len(),
+        2,
+        "ambiguous reconcile must not create a 3rd issue"
+    );
+    assert_eq!(
+        q(&h, Inspect::GhEffectsStateNextAt, &[&dec_multi]),
+        json!("unknown|1")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_issue_mark_write_refuses_when_item_cycle_closes_before_execution() {
+    let h = setup().await;
+    let id = item(&h, 1, Some(PROJECT), Some(BRANCH));
+    tool(
+        &h,
+        &cx(Some(&id), BOT),
+        mcp::OPEN_ISSUE,
+        json!({"title": "Close before exec", "body": "Details"}),
+    )
+    .await
+    .expect("open_issue");
+    let (dec_id, _, _) = open_decision(&h, accept::ISSUE_OPEN).expect("asked");
+
+    // Approve while item is open (queues pending effect without executing yet).
+    let (m, who, dec_clone) = (h.env.modules.clone(), caller(WS, ME), dec_id.clone());
+    tokio::task::spawn_blocking(move || {
+        decisions::dispatch(&m, &who, &dec_clone, "yes", "").expect("module decision")
+    })
+    .await
+    .expect("join")
+    .expect("approved");
+
+    // Close the item cycle before the queued effect runs.
+    let it = h.env.store().items().get(&id).unwrap().unwrap();
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            steve_store::lifecycle_write_in(
+                tx,
+                &it.id,
+                &steve_store::LifecycleWrite {
+                    phase: steve_types::ItemPhase::Closed,
+                    cycle: it.cycle,
+                    delivery_revision: it.delivery_revision,
+                    outcome: Some("completed".into()),
+                    ..Default::default()
+                },
+            )?;
+            Ok(())
+        })
+        .expect("close item");
+
+    h.gh.settle().await;
+    assert_eq!(q(&h, Inspect::GhEffectsState, &[&dec_id]), json!("failed"));
+    assert!(
+        h.fake
+            .calls_to("POST", &format!("/repos/{REPO}/issues"))
+            .is_empty()
+    );
+}
