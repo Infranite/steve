@@ -15,8 +15,6 @@ import { useRuntimeSetupHref } from "@/runtime-access"
 import { srcIcon, Json, Failed, Clamp, ms, RUN_STATUS } from "@/auto/common"
 import {
   DEFAULT_OPEN_GROUPS,
-  OUTCOME_GROUP_KEYS,
-  groupCountOf,
   isSignalGroupKey,
   repairActionKey,
   repairHrefFor,
@@ -25,6 +23,7 @@ import {
   signalInlineReason,
   signalRowKey,
   signalStatsOf,
+  visibleOutcomeGroups,
   type SignalGroupKey,
 } from "@/auto/outcome-model"
 import { partyActor } from "@/actor"
@@ -62,18 +61,30 @@ export function SignalsView() {
   const stats = useMemo(() => (L.data ? signalStatsOf(L.data) : null), [L.data])
   const groups = useMemo(() => {
     const xs = L.data?.items ?? []
-    const gs: [string, string, Signal[], number][] = mode === "outcome"
-      ? OUTCOME_GROUP_KEYS.map((k) => {
-          const items = xs.filter((s) => signalGroupOf(s) === k)
-          return [k, t(`misc:signals.group.${k}`), items, groupCountOf(k, items.length, stats)]
-        })
-      : [...new Set(xs.map((s) => s.source))]
-          .sort((a, b) => Object.keys(SOURCE_LABEL).indexOf(a) - Object.keys(SOURCE_LABEL).indexOf(b))
-          .map((s) => {
-            const items = xs.filter((x) => x.source === s)
-            return [s, sourceLabel(s), items, items.length]
-          })
-    return gs.filter((g) => g[2].length)
+    if (mode === "outcome") {
+      return visibleOutcomeGroups(xs, stats).map((g) => ({
+        key: g.key as string,
+        label: t(`misc:signals.group.${g.key}`),
+        items: g.items,
+        totalCount: g.totalCount,
+        outcomeFilter: g.outcomeFilter,
+        needsFetch: g.needsFetch,
+      }))
+    }
+    return [...new Set(xs.map((s) => s.source))]
+      .sort((a, b) => Object.keys(SOURCE_LABEL).indexOf(a) - Object.keys(SOURCE_LABEL).indexOf(b))
+      .map((s) => {
+        const items = xs.filter((x) => x.source === s)
+        return {
+          key: s,
+          label: sourceLabel(s),
+          items,
+          totalCount: items.length,
+          outcomeFilter: null as string | null,
+          needsFetch: false,
+        }
+      })
+      .filter((g) => g.totalCount > 0)
   }, [L.data, mode, stats, t])
   /* open the linked signal once it is loaded */
   const done = useRef<string | null>(null)
@@ -99,7 +110,8 @@ export function SignalsView() {
 
   if (L.error && !L.data) return <Failed title={t("misc:signals.title")} msg={errText(L.error)} retry={() => void L.reload()} />
   /* nothing has ever been connected and nothing came in: no filters to show, only the way to start */
-  const bare = !connected && L.data && !L.data.items.length && !query
+  const hasAny = (stats?.total ?? 0) > 0 || (L.data?.items.length ?? 0) > 0
+  const bare = !connected && L.data && !hasAny && !query
   return (
     <Page title={t("misc:signals.title")} sub={t("misc:signals.sub")} max={760}
       toolbar={bare ? undefined : <Segmented value={mode} onChange={(v) => { mode = v; r() }} options={[["outcome", t("misc:signals.byOutcome")], ["source", t("misc:signals.bySource")]] as const} />}>
@@ -110,27 +122,93 @@ export function SignalsView() {
       </div>}
       {bare ? <ConnectPrompt icon={<RadioIcon />} title={t("misc:signals.empty.connectTitle")} sub={t("misc:signals.empty.connectSub")} data-sig-connect
           action={<><Button size="sm" onClick={() => go("#/accounts")}>{t("misc:signals.empty.connect")}</Button><Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => go("#/auto/rules")}>{t("misc:signals.empty.toAuto")}</Button></>} />
-        : L.data && !L.data.items.length && <Empty title={query ? t("misc:signals.empty.noMatch") : range === "today" ? t("misc:signals.empty.today") : t("misc:signals.empty.week")}
+        : L.data && !hasAny && <Empty title={query ? t("misc:signals.empty.noMatch") : range === "today" ? t("misc:signals.empty.today") : t("misc:signals.empty.week")}
           sub={query ? undefined : range === "today" ? t("misc:signals.empty.todaySub") : undefined}
           action={!query && range === "today" ? <Button variant="outline" onClick={() => { range = "7d"; r() }} data-sig-week>{t("misc:signals.empty.seeWeek")}</Button> : undefined} />}
       <div key={mode} className="flex flex-col gap-6 anim-in">
-        {groups.map(([gk, gl, xs, totalCount]) => {
-          const open = mode === "source" || openGroups.has(gk)
-          const byG = groupRows(xs)
-          return (
-            <Collapsible key={gk} open={open} onOpenChange={(o) => { o ? openGroups.add(gk) : openGroups.delete(gk); r() }}>
-              <CollapsibleTrigger className="group/sg mb-2 flex w-full items-center gap-1.5 text-left" data-sig-group={gk}>
-                <ChevronRightIcon className="size-3.5 text-muted-foreground transition-transform duration-180 ease-(--ease-out) group-aria-expanded/sg:rotate-90" aria-hidden />
-                <span className="type-label text-muted-foreground group-hover/sg:text-foreground">{gl}</span><span className="type-footnote tabular-nums text-muted-foreground">{totalCount}</span>
-              </CollapsibleTrigger>
-              <CollapsibleContent>
-                <Group>{byG.map((g) => <SignalRow key={signalRowKey(g[0])} g={g} groupLabel={mode === "outcome" ? gl : undefined} open={row === signalRowKey(g[0])} onOpen={(o) => setRow(o ? signalRowKey(g[0]) : null)} reload={() => void L.reload()} />)}</Group>
-              </CollapsibleContent>
-            </Collapsible>
-          )
-        })}
+        {groups.map((g) => (
+          <SignalGroupSection
+            key={g.key}
+            gk={g.key}
+            gl={g.label}
+            items={g.items}
+            totalCount={g.totalCount}
+            outcomeFilter={g.outcomeFilter}
+            needsFetch={g.needsFetch}
+            mode={mode}
+            range={range}
+            query={query}
+            open={mode === "source" || openGroups.has(g.key)}
+            onOpenChange={(o) => { o ? openGroups.add(g.key) : openGroups.delete(g.key); r() }}
+            row={row}
+            setRow={setRow}
+            reload={() => void L.reload()}
+          />
+        ))}
       </div>
     </Page>
+  )
+}
+
+function SignalGroupSection({
+  gk, gl, items, totalCount, outcomeFilter, needsFetch, mode: viewMode, range: viewRange, query: viewQuery, open, onOpenChange, row, setRow, reload,
+}: {
+  gk: string
+  gl: string
+  items: Signal[]
+  totalCount: number
+  outcomeFilter: string | null
+  needsFetch: boolean
+  mode: Mode
+  range: Range
+  query: string
+  open: boolean
+  onOpenChange: (o: boolean) => void
+  row: string | null
+  setRow: (k: string | null) => void
+  reload: () => void
+}) {
+  const t = useT()
+  const fetchFiltered = open && needsFetch && !!outcomeFilter
+  const extra = useHubQuery(
+    ["flow", "signals", viewRange, viewQuery, "outcome", outcomeFilter],
+    () => flowApi.signals({ range: viewRange, q: viewQuery, outcome: outcomeFilter! }),
+    { enabled: fetchFiltered, events: ["signal", "run"], debounceMs: 300 },
+  )
+  const visibleItems = fetchFiltered && extra.data ? extra.data.items : items
+  const byG = groupRows(visibleItems)
+  const reloadBoth = () => {
+    reload()
+    if (fetchFiltered) void extra.reload()
+  }
+  return (
+    <Collapsible open={open} onOpenChange={onOpenChange}>
+      <CollapsibleTrigger className="group/sg mb-2 flex w-full items-center gap-1.5 text-left" data-sig-group={gk}>
+        <ChevronRightIcon className="size-3.5 text-muted-foreground transition-transform duration-180 ease-(--ease-out) group-aria-expanded/sg:rotate-90" aria-hidden />
+        <span className="type-label text-muted-foreground group-hover/sg:text-foreground">{gl}</span>
+        <span className="type-footnote tabular-nums text-muted-foreground">{totalCount}</span>
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        {fetchFiltered && !extra.data && extra.loading ? (
+          <div className="px-2 py-2 type-footnote text-muted-foreground">{t("misc:signals.loading")}</div>
+        ) : fetchFiltered && extra.error && !extra.data ? (
+          <div className="px-2 py-2 type-footnote text-destructive">{errText(extra.error)}</div>
+        ) : (
+          <Group>
+            {byG.map((g) => (
+              <SignalRow
+                key={signalRowKey(g[0])}
+                g={g}
+                groupLabel={viewMode === "outcome" ? gl : undefined}
+                open={row === signalRowKey(g[0])}
+                onOpen={(o) => setRow(o ? signalRowKey(g[0]) : null)}
+                reload={reloadBoth}
+              />
+            ))}
+          </Group>
+        )}
+      </CollapsibleContent>
+    </Collapsible>
   )
 }
 

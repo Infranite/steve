@@ -50,87 +50,43 @@ export type SignalLike = {
 }
 
 export type SignalListLike = {
-  stats?: Partial<SignalStats> & { total: number; need: number; item: number; quiet: number }
-  by_flow?: FlowSignalCounts[]
-  blocked_groups?: BlockedSignalGroup[]
-  items?: SignalLike[]
+  stats: SignalStats
+  by_flow: FlowSignalCounts[]
+  blocked_groups: BlockedSignalGroup[]
+  items: SignalLike[]
+}
+
+export const EMPTY_SIGNAL_STATS: SignalStats = {
+  total: 0,
+  need: 0,
+  failed: 0,
+  blocked: 0,
+  item: 0,
+  linked: 0,
+  quiet: 0,
 }
 
 export function isSignalGroupKey(v: string | null | undefined): v is SignalGroupKey {
   return !!v && (OUTCOME_GROUP_KEYS as readonly string[]).includes(v)
 }
 
-/** Complete window counts: trusts server-side full aggregation and falls back to `items` only for legacy mocks. */
-export function signalStatsOf(list: SignalListLike | null | undefined): SignalStats {
-  const s = list?.stats
-  const items = list?.items ?? []
-  const count = (o: SignalOutcome) => items.filter((x) => x.outcome === o).length
-  return {
-    total: s?.total ?? items.length,
-    need: s?.need ?? count("need"),
-    failed: typeof s?.failed === "number" ? s.failed : count("failed"),
-    blocked: typeof s?.blocked === "number" ? s.blocked : count("blocked"),
-    item: s?.item ?? count("item"),
-    linked: typeof s?.linked === "number" ? s.linked : count("linked"),
-    quiet: s?.quiet ?? items.filter((x) => x.outcome === "ignored" || x.outcome === "digest" || x.outcome === "recorded").length,
-  }
+/** Complete window counts from server-side full aggregation. */
+export function signalStatsOf(list: Pick<SignalListLike, "stats"> | null | undefined): SignalStats {
+  return list?.stats ?? EMPTY_SIGNAL_STATS
 }
 
 /** Per-flow `failed` and `blocked` counts across the full window (never truncated by `MAX_LIST`). */
-export function flowCountsMap(list: SignalListLike | null | undefined): Map<string, { failed: number; blocked: number }> {
+export function flowCountsMap(list: Pick<SignalListLike, "by_flow"> | null | undefined): Map<string, { failed: number; blocked: number }> {
   const out = new Map<string, { failed: number; blocked: number }>()
-  if (Array.isArray(list?.by_flow)) {
-    for (const row of list.by_flow) {
-      out.set(row.flow_id, { failed: row.failed, blocked: row.blocked })
-    }
-    return out
-  }
-  for (const s of list?.items ?? []) {
-    const id = s.flow?.id
-    if (!id) continue
-    if (s.outcome !== "failed" && s.outcome !== "blocked") continue
-    const cur = out.get(id) ?? { failed: 0, blocked: 0 }
-    if (s.outcome === "failed") cur.failed += 1
-    else cur.blocked += 1
-    out.set(id, cur)
+  for (const row of list?.by_flow ?? []) {
+    out.set(row.flow_id, { failed: row.failed, blocked: row.blocked })
   }
   return out
 }
 
-function blockerKey(b: SignalBlocker | null | undefined, label: string): string {
-  if (!b) return "label:" + label
-  return [b.kind, b.code, b.repair, b.adapter ?? "", b.harness ?? "", b.node ?? ""].join("|")
-}
-
-/** Deduplicated environment blockers across the full window, sorted by count desc then latest desc. */
-export function blockedGroupsOf(list: SignalListLike | null | undefined): BlockedSignalGroup[] {
-  if (Array.isArray(list?.blocked_groups)) return list.blocked_groups
-  const map = new Map<string, BlockedSignalGroup>()
-  for (const s of list?.items ?? []) {
-    if (s.outcome !== "blocked") continue
-    const k = blockerKey(s.blocker, s.outcome_label)
-    const prev = map.get(k)
-    if (!prev) {
-      map.set(k, {
-        count: 1,
-        label: s.outcome_label,
-        reason: s.reason || undefined,
-        blocker: s.blocker ?? null,
-        latest: s.received,
-      })
-      continue
-    }
-    prev.count += 1
-    if (s.received > prev.latest) {
-      prev.latest = s.received
-      if (s.outcome_label) prev.label = s.outcome_label
-      if (s.reason) prev.reason = s.reason
-    } else {
-      if (!prev.label && s.outcome_label) prev.label = s.outcome_label
-      if (!prev.reason && s.reason) prev.reason = s.reason
-    }
-  }
-  return [...map.values()].sort((a, b) => b.count - a.count || b.latest - a.latest || a.label.localeCompare(b.label))
+/** Deduplicated environment blockers across the full window from server-side aggregation. */
+export function blockedGroupsOf(list: Pick<SignalListLike, "blocked_groups"> | null | undefined): BlockedSignalGroup[] {
+  return list?.blocked_groups ?? []
 }
 
 export function repairActionKey(blocker: SignalBlocker | null | undefined): SignalRepairTarget {
@@ -181,12 +137,33 @@ export function signalInlineReason(s: Pick<SignalLike, "outcome" | "outcome_labe
   return label
 }
 
-/** Grouping key for batching identical signals into one row while keeping distinct skip/block reasons separate. */
+/** Grouping key for batching identical signals into one row while keeping distinct skip/block reasons and targets separate. */
 export function signalRowKey(s: Pick<SignalLike, "id" | "group_key" | "outcome" | "skip_reason" | "blocker">): string {
   const base = (s.group_key ? "g:" + s.group_key : "e:" + s.id) + "|" + s.outcome
   if (s.outcome === "ignored" && s.skip_reason) return base + "|" + s.skip_reason
-  if (s.outcome === "blocked" && s.blocker) return base + "|" + s.blocker.kind + ":" + s.blocker.code
+  if (s.outcome === "blocked" && s.blocker) {
+    return [
+      base,
+      s.blocker.kind,
+      s.blocker.code,
+      s.blocker.repair,
+      s.blocker.adapter ?? "",
+      s.blocker.harness ?? "",
+      s.blocker.node ?? "",
+    ].join("|")
+  }
   return base
+}
+
+/** Server `outcome` query filter for fetching truncated rows of a top-level outcome group. */
+export function groupOutcomeFilter(key: SignalGroupKey): string | null {
+  switch (key) {
+    case "need": return "need"
+    case "failed": return "failed"
+    case "blocked": return "blocked"
+    case "item": return "item,linked"
+    default: return null
+  }
 }
 
 /** Full-window group header count when the server provides exact stats, avoiding 500-item truncation drift. */
@@ -199,4 +176,35 @@ export function groupCountOf(key: SignalGroupKey, visibleCount: number, stats: S
     case "item": return Math.max(visibleCount, stats.item + stats.linked)
     default: return visibleCount
   }
+}
+
+export type OutcomeGroupSlice<T extends SignalLike = SignalLike> = {
+  key: SignalGroupKey
+  items: T[]
+  totalCount: number
+  outcomeFilter: string | null
+  needsFetch: boolean
+}
+
+/** Retains every outcome group that has either visible rows or a non-zero server-side total count,
+ * flagging groups whose rows were truncated past the 500-item page cap for on-demand filtered fetch. */
+export function visibleOutcomeGroups<T extends SignalLike>(
+  items: T[],
+  stats: SignalStats | null,
+): OutcomeGroupSlice<T>[] {
+  const out: OutcomeGroupSlice<T>[] = []
+  for (const key of OUTCOME_GROUP_KEYS) {
+    const groupItems = items.filter((s) => signalGroupOf(s) === key)
+    const totalCount = groupCountOf(key, groupItems.length, stats)
+    if (totalCount <= 0) continue
+    const outcomeFilter = groupOutcomeFilter(key)
+    out.push({
+      key,
+      items: groupItems,
+      totalCount,
+      outcomeFilter,
+      needsFetch: !!outcomeFilter && groupItems.length < totalCount,
+    })
+  }
+  return out
 }

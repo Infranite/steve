@@ -34,9 +34,9 @@ export type Signal = {
   raw_available: boolean; occurred: number; received: number
 }
 export type SignalList = {
-  stats: Partial<SignalStats> & { total: number; need: number; item: number; quiet: number }
-  by_flow?: FlowSignalCounts[]
-  blocked_groups?: BlockedSignalGroup[]
+  stats: SignalStats
+  by_flow: FlowSignalCounts[]
+  blocked_groups: BlockedSignalGroup[]
   items: Signal[]
 }
 export type Step = { seq: number; node_id: string; status: "ok" | "skipped" | "waiting" | "failed"; branch: string | null; input: any; output: any; ms: number; error: string | null }

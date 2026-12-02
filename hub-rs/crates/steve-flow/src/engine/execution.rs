@@ -95,6 +95,29 @@ async fn choose_step(
     let gate_ok = approved(run, cursor);
     let step = match resume {
         Some(r) if r["gate"] == GATE_NO => Step::Refused,
+        Some(r) if r.get("blocked").is_some_and(|b| b.is_object()) => {
+            let b = &r["blocked"];
+            let blocker = serde_json::from_value(b["blocker"].clone()).unwrap_or_else(|_| {
+                steve_types::SignalBlocker {
+                    kind: steve_types::SignalBlockKind::Environment,
+                    code: "child_flow_blocked".into(),
+                    repair: steve_types::SignalRepairTarget::Devices,
+                    adapter: None,
+                    harness: None,
+                    node: None,
+                }
+            });
+            let label = b["label"].as_str().unwrap_or("").to_string();
+            let reason = b["reason"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from);
+            Step::Blocked(Box::new(BlockedOutcome {
+                blocker,
+                label,
+                reason,
+            }))
+        }
         Some(r) if r.get("error").is_some_and(|e| !e.is_null()) => step_of(
             graph,
             node,

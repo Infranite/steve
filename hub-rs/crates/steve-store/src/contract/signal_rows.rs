@@ -1,4 +1,4 @@
-use sea_query::{Expr, ExprTrait, Order, Query};
+use sea_query::{Expr, ExprTrait, JoinType, Order, Query};
 
 use crate::{Read, Result, W};
 
@@ -384,11 +384,15 @@ pub struct SignalFilter<'a> {
     pub matching_sources: &'a [&'a str],
 }
 
+/// Upper bound on distinct `(blocker, label, reason)` groups returned by SQL aggregation in `GET /signals`.
+pub const MAX_BLOCKED_GROUPS: u64 = 200;
+
 pub struct BlockedSignalRow {
+    pub blocker_json: Option<String>,
     pub label: String,
     pub reason: String,
-    pub received: i64,
-    pub run: Option<String>,
+    pub count: i64,
+    pub latest: i64,
 }
 
 pub struct SignalListRows {
@@ -551,18 +555,50 @@ impl<C: Read> SignalRows<'_, C> {
             .iter()
             .any(|(outcome, count)| outcome == "blocked" && *count > 0);
         let blocked_rows = if has_blocked {
+            let blocked_events = q
+                .clone()
+                .columns(["id", "outcome_label", "reason", "received", "run_id"])
+                .and_where(Expr::col("outcome").eq("blocked"))
+                .take();
+            let run_ctx = Expr::col(("r", "context"));
+            let valid = run_ctx
+                .clone()
+                .is_not_null()
+                .and(dialect.json_valid(run_ctx.clone()));
+            let blocker_expr: sea_query::SimpleExpr =
+                Expr::case(valid, dialect.json_field(run_ctx, "blocker")).into();
+            let count_expr = Func::count(Expr::col(("e", "id")));
+            let latest_expr = Func::max(Expr::col(("e", "received")));
             self.0.all(
-                q.clone()
-                    .columns(["outcome_label", "reason", "received", "run_id"])
-                    .and_where(Expr::col("outcome").eq("blocked"))
-                    .order_by("received", Order::Desc)
-                    .order_by_expr(dialect.insertion_order(None), Order::Desc),
+                Query::select()
+                    .expr(blocker_expr.clone())
+                    .columns([("e", "outcome_label"), ("e", "reason")])
+                    .expr(count_expr.clone())
+                    .expr(latest_expr.clone())
+                    .from_subquery(blocked_events, "e")
+                    .join_as(
+                        JoinType::LeftJoin,
+                        "flow_runs",
+                        "r",
+                        Expr::col(("r", "id"))
+                            .equals(("e", "run_id"))
+                            .and(Expr::col(("r", "workspace_id")).eq(viewer.ws.as_str())),
+                    )
+                    .add_group_by([
+                        blocker_expr,
+                        Expr::col(("e", "outcome_label")).into(),
+                        Expr::col(("e", "reason")).into(),
+                    ])
+                    .order_by_expr(count_expr.into(), Order::Desc)
+                    .order_by_expr(latest_expr.into(), Order::Desc)
+                    .limit(MAX_BLOCKED_GROUPS),
                 |row| {
                     Ok(BlockedSignalRow {
-                        label: row.get(0)?,
-                        reason: row.get(1)?,
-                        received: row.get(2)?,
-                        run: row.get(3)?,
+                        blocker_json: row.get(0)?,
+                        label: row.get(1)?,
+                        reason: row.get(2)?,
+                        count: row.get(3)?,
+                        latest: row.get(4)?,
                     })
                 },
             )?
@@ -570,7 +606,20 @@ impl<C: Read> SignalRows<'_, C> {
             Vec::new()
         };
         if let Some(outcome) = filter.outcome {
-            q.and_where(Expr::col("outcome").eq(outcome));
+            let outcomes: Vec<&str> = outcome
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            match outcomes.as_slice() {
+                [] => {}
+                [single] => {
+                    q.and_where(Expr::col("outcome").eq(*single));
+                }
+                many => {
+                    q.and_where(Expr::col("outcome").is_in(many.iter().copied()));
+                }
+            }
         }
         let rows = self.0.all(
             with_projection(&mut q)

@@ -1033,12 +1033,18 @@ async fn stats_and_flow_counts_aggregate_beyond_max_list_without_truncation() {
     assert_eq!(groups[1]["blocker"]["repair"], "connections");
     assert_eq!(groups[1]["blocker"]["adapter"], "github_app");
 
-    // Outcome filter narrows `items` while keeping full-window `stats`.
+    // Outcome filter narrows `items` while keeping full-window `stats` (single and comma-separated).
     let (st, filtered) = get(&e, ME, "/signals?outcome=blocked").await;
     assert_eq!(st, 200, "{filtered}");
     assert_eq!(filtered["items"].as_array().unwrap().len(), 3);
     assert_eq!(filtered["stats"]["blocked"], 3);
     assert_eq!(filtered["stats"]["failed"], 3);
+
+    let (st, item_group) = get(&e, ME, "/signals?outcome=item,linked").await;
+    assert_eq!(st, 200, "{item_group}");
+    assert_eq!(item_group["items"].as_array().unwrap().len(), 1);
+    assert_eq!(item_group["items"][0]["outcome"], "linked");
+    assert_eq!(item_group["stats"]["linked"], 1);
 }
 
 #[tokio::test]
@@ -1088,8 +1094,8 @@ async fn blocked_and_skip_reason_outcomes_settle_and_project_cleanly() {
             id: &ev_blocked,
             status: "done",
             outcome: Some("blocked"),
-            label: "本机 Node 正在升级",
-            ctx: &json!({"blocker": blocker, "reason": "本机 Node 正在升级，Bot 暂时无法执行"}),
+            label: "本机 Node 正在更新",
+            ctx: &json!({"blocker": blocker, "reason": "本机 Node 正在更新，当前回合结束后将自动恢复"}),
         },
     )
     .unwrap();
@@ -1112,7 +1118,8 @@ async fn blocked_and_skip_reason_outcomes_settle_and_project_cleanly() {
         .unwrap();
     assert_eq!(blk_run["blocker"]["code"], "local_node_updating");
 
-    // 2. Ignored signals project typed `skip_reason` from both explicit context and machine-code `input.reason`.
+    // 2. Ignored signals project typed `skip_reason` strictly from explicit typed declarations
+    // (never guessing from domain-specific string tables).
     let ev_stale = ingest_one("s1", "PR #11 已合并").await;
     fixtures::seed_signal_run(
         e.env.store(),
@@ -1122,7 +1129,7 @@ async fn blocked_and_skip_reason_outcomes_settle_and_project_cleanly() {
             status: "done",
             outcome: Some("ignored"),
             label: "PR 已合并",
-            ctx: &json!({"input": {"ignored": true, "reason": "pr_merged"}, "reason": "PR #11 已合并，跳过旧版本评审"}),
+            ctx: &json!({"skip_reason": SignalSkipReason::TargetStale, "reason": "PR #11 已合并，跳过旧版本评审"}),
         },
     )
     .unwrap();
@@ -1140,7 +1147,7 @@ async fn blocked_and_skip_reason_outcomes_settle_and_project_cleanly() {
             status: "done",
             outcome: Some("ignored"),
             label: "已有在途 PR #12 关联，跳过初筛",
-            ctx: &json!({"input": {"ignored": true, "reason": "issue_has_open_pr"}}),
+            ctx: &json!({"input": {"skip_reason": SignalSkipReason::RuleSkipped}}),
         },
     )
     .unwrap();
@@ -1149,15 +1156,154 @@ async fn blocked_and_skip_reason_outcomes_settle_and_project_cleanly() {
         .write(|tx| signals::settle(tx, &ev_rule))
         .unwrap();
 
+    let ev_untyped = ingest_one("s3", "未分类跳过").await;
+    fixtures::seed_signal_run(
+        e.env.store(),
+        &fixtures::SignalRunFixture {
+            rid: "r_untyped",
+            id: &ev_untyped,
+            status: "done",
+            outcome: Some("ignored"),
+            label: "已跳过",
+            ctx: &json!({"input": {"reason": "pr_merged"}}),
+        },
+    )
+    .unwrap();
+    e.env
+        .store()
+        .write(|tx| signals::settle(tx, &ev_untyped))
+        .unwrap();
+
     let (st, list) = get(&e, ME, "/signals").await;
     assert_eq!(st, 200, "{list}");
     let items = list["items"].as_array().unwrap();
     let stale_row = items.iter().find(|x| x["id"] == ev_stale).unwrap();
     let rule_row = items.iter().find(|x| x["id"] == ev_rule).unwrap();
+    let untyped_row = items.iter().find(|x| x["id"] == ev_untyped).unwrap();
     assert_eq!(stale_row["skip_reason"], "target_stale");
     assert_eq!(rule_row["skip_reason"], "rule_skipped");
+    assert!(untyped_row.get("skip_reason").is_none());
     assert_eq!(
         list["stats"],
-        json!({"total": 3, "need": 0, "failed": 0, "blocked": 1, "item": 0, "linked": 0, "quiet": 2})
+        json!({"total": 4, "need": 0, "failed": 0, "blocked": 1, "item": 0, "linked": 0, "quiet": 3})
+    );
+}
+
+#[tokio::test]
+async fn retention_sweep_preserves_typed_blocker_and_skip_reason_while_purging_raw_payload() {
+    use steve_types::{SignalBlocker, SignalSkipReason};
+
+    let (e, _) = polling();
+    let con = e.connection(WS, FakeEventAdapter::ID, None, ME);
+    let ev_blocked = e
+        .flow
+        .ingest(
+            WS,
+            Some(&con),
+            FakeEventAdapter::event("mail.new", "ret_blk", "INBOX", "GitHub 授权失效"),
+        )
+        .await
+        .unwrap()
+        .id()
+        .unwrap()
+        .to_string();
+    let ev_ignored = e
+        .flow
+        .ingest(
+            WS,
+            Some(&con),
+            FakeEventAdapter::event("mail.new", "ret_ign", "INBOX", "PR 已关闭"),
+        )
+        .await
+        .unwrap()
+        .id()
+        .unwrap()
+        .to_string();
+
+    let conn_blocker =
+        SignalBlocker::connection_unavailable("token_expired", Some("github_app".into()));
+    fixtures::seed_signal_run(
+        e.env.store(),
+        &fixtures::SignalRunFixture {
+            rid: "r_ret_blk",
+            id: &ev_blocked,
+            status: "done",
+            outcome: Some("blocked"),
+            label: "GitHub 授权失效",
+            ctx: &json!({
+                "event": {"payload": {"secret": "should-be-purged"}},
+                "blocker": conn_blocker,
+                "reason": "token expired"
+            }),
+        },
+    )
+    .unwrap();
+    fixtures::seed_signal_run(
+        e.env.store(),
+        &fixtures::SignalRunFixture {
+            rid: "r_ret_ign",
+            id: &ev_ignored,
+            status: "done",
+            outcome: Some("ignored"),
+            label: "PR 已关闭",
+            ctx: &json!({
+                "event": {"payload": {"secret": "should-be-purged"}},
+                "skip_reason": SignalSkipReason::TargetStale
+            }),
+        },
+    )
+    .unwrap();
+    e.env
+        .store()
+        .write(|tx| {
+            signals::settle(tx, &ev_blocked)?;
+            signals::settle(tx, &ev_ignored)
+        })
+        .unwrap();
+
+    // Advance past keepRaw (7 days) and sweep.
+    e.env.clock.advance(8 * DAY);
+    let swept = retention::sweep(&e.flow, e.flow.now()).unwrap();
+    assert_eq!((swept.payloads, swept.runs), (2, 2));
+
+    // Raw payloads and event context were purged.
+    let (st, _) = get(&e, ME, &format!("/signals/{ev_blocked}/raw")).await;
+    assert_eq!(st, 410);
+    let blk_ctx = e.run_row("r_ret_blk").context;
+    assert_eq!(blk_ctx["purged"], json!(true));
+    assert!(blk_ctx.get("event").is_none());
+    let ign_ctx = e.run_row("r_ret_ign").context;
+    assert_eq!(ign_ctx["purged"], json!(true));
+    assert!(ign_ctx.get("event").is_none());
+
+    // Yet structured blocker (repair target + adapter) and skip_reason survive intact!
+    let (st, detail_blk) = get(&e, ME, &format!("/signals/{ev_blocked}")).await;
+    assert_eq!(st, 200, "{detail_blk}");
+    assert_eq!(detail_blk["raw_available"], false);
+    assert_eq!(detail_blk["blocker"]["repair"], "connections");
+    assert_eq!(detail_blk["blocker"]["adapter"], "github_app");
+    assert_eq!(detail_blk["runs"][0]["blocker"]["adapter"], "github_app");
+
+    let (st, detail_ign) = get(&e, ME, &format!("/signals/{ev_ignored}")).await;
+    assert_eq!(st, 200, "{detail_ign}");
+    assert_eq!(detail_ign["raw_available"], false);
+    assert_eq!(detail_ign["skip_reason"], "target_stale");
+    assert_eq!(detail_ign["runs"][0]["skip_reason"], "target_stale");
+
+    let listed = e
+        .env
+        .store()
+        .read(|r| {
+            let viewer = steve_store::base::Viewer::bare(WS, ME);
+            signals::list(r, &viewer, &signals::Filter::default())
+        })
+        .unwrap();
+    assert_eq!(
+        listed["blocked_groups"][0]["blocker"]["repair"],
+        "connections"
+    );
+    assert_eq!(
+        listed["blocked_groups"][0]["blocker"]["adapter"],
+        "github_app"
     );
 }

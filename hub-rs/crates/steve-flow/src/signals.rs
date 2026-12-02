@@ -31,28 +31,6 @@ pub const OUTCOME_ORDER: [&str; 7] = [
     "need", "item", "linked", "blocked", "digest", "ignored", "recorded",
 ];
 
-/// Machine-readable step `reason` codes indicating the external target became stale.
-const TARGET_STALE_CODES: [&str; 8] = [
-    "pr_merged",
-    "pr_closed",
-    "pr_draft",
-    "pr_head_changed",
-    "pr_base_changed",
-    "issue_closed",
-    "target_mismatch",
-    "target_stale",
-];
-
-/// Machine-readable step `reason` codes indicating a deterministic rule skipped the signal.
-const RULE_SKIPPED_CODES: [&str; 6] = [
-    "issue_has_open_pr",
-    "issue_has_merged_pr",
-    "release_pr",
-    "pr_linked_to_item",
-    "pr_not_external",
-    "rule_skipped",
-];
-
 /// Chinese name of a source code, for `q` and item sources (“邮件”).
 pub fn source_label(source: &str) -> &str {
     match source {
@@ -213,6 +191,8 @@ pub struct Filter {
 }
 
 /// Extracts the structured skip classification for an `ignored` run from its persisted context.
+/// Domain actions declare `skip_reason` directly via [`crate::nodes::Effects::set_ignored`]; the
+/// core flow engine never guesses from domain-specific string tables.
 pub fn classify_skip_reason(context: Option<&Value>) -> Option<SignalSkipReason> {
     let ctx = context?;
     if let Some(sr) = ctx.get("skip_reason").and_then(Value::as_str)
@@ -220,36 +200,34 @@ pub fn classify_skip_reason(context: Option<&Value>) -> Option<SignalSkipReason>
     {
         return Some(parsed);
     }
-    let input = ctx.get("input");
-    if let Some(sr) = input
+    ctx.get("input")
         .and_then(|v| v.get("skip_reason"))
         .and_then(Value::as_str)
-        && let Some(parsed) = SignalSkipReason::parse(sr)
-    {
-        return Some(parsed);
-    }
-    if let Some(code) = input.and_then(|v| v.get("reason")).and_then(Value::as_str) {
-        if TARGET_STALE_CODES.contains(&code) {
-            return Some(SignalSkipReason::TargetStale);
-        }
-        if RULE_SKIPPED_CODES.contains(&code) {
-            return Some(SignalSkipReason::RuleSkipped);
-        }
-    }
-    if input
-        .and_then(|v| v.get("ignored"))
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        return Some(SignalSkipReason::RuleSkipped);
-    }
-    None
+        .and_then(SignalSkipReason::parse)
+}
+
+fn classify_skip_reason_meta(
+    meta: Option<&steve_store::RunOutcomeMeta>,
+) -> Option<SignalSkipReason> {
+    let meta = meta?;
+    meta.skip_reason
+        .as_deref()
+        .and_then(SignalSkipReason::parse)
+        .or_else(|| {
+            meta.input_skip_reason
+                .as_deref()
+                .and_then(SignalSkipReason::parse)
+        })
 }
 
 /// Extracts the structured environment blocker for a `blocked` run from its persisted context.
 pub fn extract_blocker(context: Option<&Value>) -> Option<SignalBlocker> {
     let value = context?.get("blocker")?;
     serde_json::from_value(value.clone()).ok()
+}
+
+fn parse_blocker_json(raw: Option<&str>) -> Option<SignalBlocker> {
+    serde_json::from_str(raw?).ok()
 }
 
 fn aggregate_flow_counts(raw: Vec<(String, String, i64)>) -> Vec<FlowSignalCounts> {
@@ -272,22 +250,13 @@ fn aggregate_flow_counts(raw: Vec<(String, String, i64)>) -> Vec<FlowSignalCount
         .collect()
 }
 
-fn aggregate_blocked_groups(
-    c: &mut impl Read,
-    ws: &str,
-    rows: &[BlockedSignalRow],
-) -> steve_store::Result<Vec<BlockedSignalGroup>> {
+fn aggregate_blocked_groups(rows: &[BlockedSignalRow]) -> Vec<BlockedSignalGroup> {
     if rows.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    let contexts = RunRows(c).contexts_by_ids(ws, rows.iter().filter_map(|r| r.run.as_deref()))?;
     let mut groups: HashMap<(Option<SignalBlocker>, String), BlockedSignalGroup> = HashMap::new();
     for row in rows {
-        let blocker = row
-            .run
-            .as_deref()
-            .and_then(|id| contexts.get(id))
-            .and_then(|ctx| extract_blocker(Some(ctx)));
+        let blocker = parse_blocker_json(row.blocker_json.as_deref());
         let fallback_label = if blocker.is_some() {
             String::new()
         } else {
@@ -297,9 +266,9 @@ fn aggregate_blocked_groups(
         groups
             .entry(key)
             .and_modify(|g| {
-                g.count += 1;
-                if row.received > g.latest {
-                    g.latest = row.received;
+                g.count += row.count;
+                if row.latest > g.latest {
+                    g.latest = row.latest;
                     if !row.label.is_empty() {
                         g.label = row.label.clone();
                     }
@@ -316,11 +285,11 @@ fn aggregate_blocked_groups(
                 }
             })
             .or_insert_with(|| BlockedSignalGroup {
-                count: 1,
+                count: row.count,
                 label: row.label.clone(),
                 reason: row.reason.clone(),
                 blocker,
-                latest: row.received,
+                latest: row.latest,
             });
     }
     let mut out: Vec<BlockedSignalGroup> = groups.into_values().collect();
@@ -330,7 +299,7 @@ fn aggregate_blocked_groups(
             .then_with(|| b.latest.cmp(&a.latest))
             .then_with(|| a.label.cmp(&b.label))
     });
-    Ok(out)
+    out
 }
 
 fn projections(
@@ -342,7 +311,7 @@ fn projections(
         Connections(c).display_names(ws, rows.iter().filter_map(|r| r.connection.as_deref()))?;
     let names = Contacts::new(c).party_names(rows.iter().filter_map(|r| r.party.as_deref()))?;
     let labels = FlowRows(c).labels(ws, rows.iter().filter_map(|r| r.flow.as_deref()))?;
-    let contexts = RunRows(c).contexts_by_ids(
+    let metas = RunRows(c).outcome_meta_by_ids(
         ws,
         rows.iter()
             .filter(|r| matches!(r.outcome.as_str(), "ignored" | "blocked"))
@@ -359,12 +328,12 @@ fn projections(
             let (name, kind) = labels.get(&id).map_or(("", "flow"), |(name, kind, _)| (name.as_str(), kind.as_str()));
             json!({"id": id, "name": name, "kind": kind})
         });
-        let run_ctx = row.run.as_deref().and_then(|id| contexts.get(id));
+        let meta = row.run.as_deref().and_then(|id| metas.get(id));
         let skip_reason = (row.outcome == SignalOutcome::Ignored.as_str())
-            .then(|| classify_skip_reason(run_ctx))
+            .then(|| classify_skip_reason_meta(meta))
             .flatten();
         let blocker = (row.outcome == SignalOutcome::Blocked.as_str())
-            .then(|| extract_blocker(run_ctx))
+            .then(|| meta.and_then(|m| parse_blocker_json(m.blocker_json.as_deref())))
             .flatten();
         let mut obj = json!({
             "id": row.id, "source": row.source, "type": row.kind, "summary": row.summary,
@@ -428,7 +397,7 @@ pub fn list(c: &mut impl Read, viewer: &Viewer, f: &Filter) -> steve_store::Resu
         quiet: sum(&["ignored", "digest", "recorded"]),
     };
     let by_flow = aggregate_flow_counts(listed.by_flow);
-    let blocked_groups = aggregate_blocked_groups(c, &viewer.ws, &listed.blocked_rows)?;
+    let blocked_groups = aggregate_blocked_groups(&listed.blocked_rows);
     Ok(json!({
         "stats": stats,
         "by_flow": by_flow,
