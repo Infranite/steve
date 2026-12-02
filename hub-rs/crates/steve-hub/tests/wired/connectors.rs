@@ -458,7 +458,15 @@ async fn a_connector_declaring_calendar_v1_is_a_calendar_source() {
         .collect();
     assert_eq!(
         domains,
-        ["im", "calendar", "docs", "directory", "mail", "repo", "tasks"]
+        [
+            "im",
+            "calendar",
+            "docs",
+            "directory",
+            "mail",
+            "repo",
+            "tasks"
+        ]
     );
     let ext_conn = x["providers"]
         .as_array()

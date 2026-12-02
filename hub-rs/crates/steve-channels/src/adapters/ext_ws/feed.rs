@@ -191,10 +191,7 @@ impl ExtWsHook {
         let cfg = run.cx.config();
         if cfg.get(provider::PLATFORM).unwrap_or(&Value::Null) == &platform
             && cfg.get("connector").unwrap_or(&Value::Null) == &connector
-            && cfg
-                .get(provider::CHANNEL_MESSAGING)
-                .unwrap_or(&Value::Null)
-                == &messaging
+            && cfg.get(provider::CHANNEL_MESSAGING).unwrap_or(&Value::Null) == &messaging
         {
             return;
         }

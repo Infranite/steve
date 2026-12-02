@@ -625,10 +625,8 @@ fn reconcile_ext_ws_capabilities(
             note: None,
         });
     }
-    let explicitly_messaging = config
-        .get("channel_messaging")
-        .and_then(Value::as_bool)
-        == Some(true);
+    let explicitly_messaging =
+        config.get("channel_messaging").and_then(Value::as_bool) == Some(true);
     let has_connector = config.get("connector").is_some_and(|v| !v.is_null());
     if !explicitly_messaging && facts.spaces == 0 && !has_connector {
         capabilities.retain(|c| c.area != "channel" && c.area != "send_as_you");
@@ -716,61 +714,66 @@ impl Connections {
             .iter()
             .map(|(r, a)| (r.id.clone(), a.party_id.clone()))
             .collect();
-        let map = self.modules().store.read::<_, steve_store::StoreError>(|c| {
-            let mut out = HashMap::with_capacity(items.len());
-            for (conn_id, party_id) in &items {
-                let owner = if party_id.is_empty() {
-                    None
-                } else {
-                    let name = steve_store::parties::Parties::new(c)
-                        .name(party_id)?
-                        .unwrap_or_default();
-                    let user_id = steve_store::parties::user_id(c, party_id)?;
-                    (!name.is_empty()).then(|| OwnerRef {
-                        party_id: party_id.clone(),
-                        name,
-                        is_me: user_id.as_deref() == Some(me.as_str()),
-                    })
-                };
-                let spaces = steve_store::channel_spaces::active_for_connection(c, &ws, conn_id)?
-                    .max(0) as u64;
-                let cals = steve_store::calendar::CalendarRepo::new(c).of_connection(conn_id)?;
-                let mut cal_total = 0u64;
-                let mut cal_enabled = 0u64;
-                let mut cal_errors = 0u64;
-                for cal in cals.iter().filter(|x| !x.gone && x.owner_user == me) {
-                    cal_total += 1;
-                    if cal.enabled {
-                        cal_enabled += 1;
-                        if cal.sync_state == "error" {
-                            cal_errors += 1;
+        let map = self
+            .modules()
+            .store
+            .read::<_, steve_store::StoreError>(|c| {
+                let mut out = HashMap::with_capacity(items.len());
+                for (conn_id, party_id) in &items {
+                    let owner = if party_id.is_empty() {
+                        None
+                    } else {
+                        let name = steve_store::parties::Parties::new(c)
+                            .name(party_id)?
+                            .unwrap_or_default();
+                        let user_id = steve_store::parties::user_id(c, party_id)?;
+                        (!name.is_empty()).then(|| OwnerRef {
+                            party_id: party_id.clone(),
+                            name,
+                            is_me: user_id.as_deref() == Some(me.as_str()),
+                        })
+                    };
+                    let spaces =
+                        steve_store::channel_spaces::active_for_connection(c, &ws, conn_id)?.max(0)
+                            as u64;
+                    let cals =
+                        steve_store::calendar::CalendarRepo::new(c).of_connection(conn_id)?;
+                    let mut cal_total = 0u64;
+                    let mut cal_enabled = 0u64;
+                    let mut cal_errors = 0u64;
+                    for cal in cals.iter().filter(|x| !x.gone && x.owner_user == me) {
+                        cal_total += 1;
+                        if cal.enabled {
+                            cal_enabled += 1;
+                            if cal.sync_state == "error" {
+                                cal_errors += 1;
+                            }
                         }
                     }
+                    let repos = steve_store::github::repos_of_connection(c, conn_id)?;
+                    let repo_total = repos.len() as u64;
+                    let repo_enabled = repos.iter().filter(|r| r.enabled).count() as u64;
+                    let mail_folders = steve_store::mail::folders(c, conn_id)?.len() as u64;
+                    let mail_unread = steve_store::mail::unread_of(c, conn_id)?.max(0) as u64;
+                    let teams = steve_store::Teams(c).chart(&ws, conn_id)?.len() as u64;
+                    out.insert(
+                        conn_id.clone(),
+                        ConnFacts {
+                            owner,
+                            spaces,
+                            cal_total,
+                            cal_enabled,
+                            cal_errors,
+                            repo_total,
+                            repo_enabled,
+                            mail_folders,
+                            mail_unread,
+                            teams,
+                        },
+                    );
                 }
-                let repos = steve_store::github::repos_of_connection(c, conn_id)?;
-                let repo_total = repos.len() as u64;
-                let repo_enabled = repos.iter().filter(|r| r.enabled).count() as u64;
-                let mail_folders = steve_store::mail::folders(c, conn_id)?.len() as u64;
-                let mail_unread = steve_store::mail::unread_of(c, conn_id)?.max(0) as u64;
-                let teams = steve_store::Teams(c).chart(&ws, conn_id)?.len() as u64;
-                out.insert(
-                    conn_id.clone(),
-                    ConnFacts {
-                        owner,
-                        spaces,
-                        cal_total,
-                        cal_enabled,
-                        cal_errors,
-                        repo_total,
-                        repo_enabled,
-                        mail_folders,
-                        mail_unread,
-                        teams,
-                    },
-                );
-            }
-            Ok(out)
-        })?;
+                Ok(out)
+            })?;
         Ok(map)
     }
 
@@ -820,13 +823,7 @@ impl Connections {
                 // its adapter is not installed: listed under the provider of its system when
                 // there is one, so it can be seen and disconnected
                 let k = slot(&mut providers, &a.system_id, &a.system_id);
-                let info = uninstalled(
-                    r,
-                    a,
-                    &providers[k].id,
-                    &providers[k].name,
-                    facts,
-                );
+                let info = uninstalled(r, a, &providers[k].id, &providers[k].name, facts);
                 grouped.push((
                     r.id.clone(),
                     providers[k].id.clone(),
@@ -1174,7 +1171,12 @@ mod platform_tests {
             cal_errors: 1,
             ..Default::default()
         };
-        reconcile_ext_ws_capabilities("ext_ws", &json!({"plugin_id": "openlark-connector"}), &facts, &mut caps);
+        reconcile_ext_ws_capabilities(
+            "ext_ws",
+            &json!({"plugin_id": "openlark-connector"}),
+            &facts,
+            &mut caps,
+        );
         let areas: Vec<&str> = caps.iter().map(|c| c.area.as_str()).collect();
         assert_eq!(areas, ["calendar"]);
 
