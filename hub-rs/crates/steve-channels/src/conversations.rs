@@ -85,16 +85,12 @@ fn claim_not_sent(
     detail: &SkipDetail,
 ) -> ChannelResult<bool> {
     use steve_store::channel_message_repo::records::{self, Content};
-    let claimed = records::set_channel_content(
+    Ok(records::set_channel_content(
         w,
         &m.workspace_id,
         &m.id,
         Content::FirstOutcome(&detail.to_chan_out_json()),
-    )?;
-    if claimed {
-        crate::skip::record_skip_metric(detail.code);
-    }
-    Ok(claimed)
+    )?)
 }
 
 /// The short note an IM space gets when Steve could not answer (the details are in the conversation).
@@ -704,12 +700,16 @@ impl Channels {
                 "缺少本回合完整的分类或披露依据，请根据原消息重新起草",
                 Some(plan.message_id.clone()),
             );
-            self.store().write(|tx| -> ChannelResult<()> {
-                if claim_not_sent(tx, &m, &detail)? {
+            let claimed = self.store().write(|tx| -> ChannelResult<bool> {
+                let claimed = claim_not_sent(tx, &m, &detail)?;
+                if claimed {
                     crate::respond::open_handoff(tx, &plan)?;
                 }
-                Ok(())
+                Ok(claimed)
             })?;
+            if claimed {
+                crate::skip::record_skip_metric(detail.code);
+            }
             self.react_finish(&plan.message_id, Finish::Clear).await;
             return Ok(None);
         }
@@ -732,10 +732,10 @@ impl Channels {
                 if why.trim().is_empty() { &q } else { &why },
                 Some(plan.message_id.clone()),
             );
-            self.store().write(|tx| -> ChannelResult<()> {
+            let claimed = self.store().write(|tx| -> ChannelResult<bool> {
                 use crate::respond::{TRAIL_COMPOSER, note_message_event, trail};
                 if !claim_not_sent(tx, &m, &detail)? {
-                    return Ok(());
+                    return Ok(false);
                 }
                 if asks {
                     let d = crate::decide::open_card(
@@ -743,22 +743,24 @@ impl Channels {
                         &plan,
                         &crate::decide::Card::of(&generation, &q, plan.mode, false),
                     )?;
-                    {
-                        note_message_event(
-                            tx,
-                            &plan.message_id,
-                            "need",
-                            crate::replies::ASKED,
-                            "",
-                            Some(&d),
-                        )
-                    }
+                    note_message_event(
+                        tx,
+                        &plan.message_id,
+                        "need",
+                        crate::replies::ASKED,
+                        "",
+                        Some(&d),
+                    )?;
                 } else {
                     let said = q.trim().strip_prefix(NO_REPLY).unwrap_or(q.trim());
                     let reason = trail(TRAIL_COMPOSER, &crate::replies::skip_reason(said, &why));
-                    note_message_event(tx, &plan.message_id, "recorded", q.trim(), &reason, None)
+                    note_message_event(tx, &plan.message_id, "recorded", q.trim(), &reason, None)?;
                 }
+                Ok(true)
             })?;
+            if claimed {
+                crate::skip::record_skip_metric(detail.code);
+            }
             return Ok(None);
         }
         if m.meta.get("stopped").is_some_and(|v| v == true) {

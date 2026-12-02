@@ -4350,6 +4350,123 @@ async fn disclosure_skip_transparency_context_preview_and_draft_recovery() {
         discarded_row["handling"]["skip"].is_null(),
         "discarded draft must not regress to DisclosureNothingLeft: {discarded_row}"
     );
+
+    // 8. Idempotent draft_from_skip after discard and after personal-account disconnect must still
+    // enforce Mode::Own / proxy ownership fail-closed (never falling back to space.connection_id).
+    let after_discard_colleague = h
+        .outbox
+        .draft_from_skip(&h.ch, &caller(WS, "u_colleague"), &inbound.message_id)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        after_discard_colleague.status(),
+        axum::http::StatusCode::FORBIDDEN,
+        "non-owner must stay forbidden after Mode::Own draft is discarded"
+    );
+    let after_discard_owner = h
+        .outbox
+        .draft_from_skip(&h.ch, &caller(WS, ME), &inbound.message_id)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &after_discard_owner,
+            Delivered::Skipped(d) if d.code == steve_channels::skip::SkipReason::Discarded
+        ),
+        "owner idempotent replay after discard returns Discarded, got {after_discard_owner:?}"
+    );
+
+    // Disconnect the personal account (`sent_via` becomes NULL, `Connections::brief` is None)
+    let me_party = h
+        .env
+        .store()
+        .read(|r| {
+            let conn =
+                steve_store::connections::owner(r, WS, &h.me)?.expect("personal connection owner");
+            Ok::<_, steve_store::StoreError>(
+                steve_store::Accounts(r)
+                    .get(&conn.account)?
+                    .expect("personal account")
+                    .party_id,
+            )
+        })
+        .unwrap();
+    h.ch.connections()
+        .disconnect(&caller(WS, ME), &h.me)
+        .await
+        .expect("disconnect personal account");
+    // Even if the shared space's fallback bot connection is owned by `u_colleague`, an `is_proxy`
+    // draft must never fall back to `space.connection_id` for ownership.
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::testkit::channels::notifications::TargetFixture {
+                ws: WS,
+                other_ws: WS,
+                user: ME,
+                other_user: "u_colleague",
+                space: &space_id,
+                party: &me_party,
+                connection: &h.bot,
+            }
+            .restrict(
+                w,
+                steve_store::testkit::channels::notifications::TargetRestriction::DifferentOwner,
+            )
+        })
+        .unwrap();
+    let after_disconnect_colleague = h
+        .outbox
+        .draft_from_skip(&h.ch, &caller(WS, "u_colleague"), &inbound.message_id)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        after_disconnect_colleague.status(),
+        axum::http::StatusCode::FORBIDDEN,
+        "non-owner must stay forbidden after personal account disconnects on a shared space"
+    );
+    let after_disconnect_owner = h
+        .outbox
+        .draft_from_skip(&h.ch, &caller(WS, ME), &inbound.message_id)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &after_disconnect_owner,
+            Delivered::Skipped(d) if d.code == steve_channels::skip::SkipReason::Discarded
+        ),
+        "owner remains authorized via Accounts -> parties::user_id after disconnect"
+    );
+
+    // Detach the party's user_id while disconnected: unresolvable proxy owner must fail closed (403)
+    h.env
+        .store()
+        .write(|w| {
+            steve_store::testkit::channels::notifications::TargetFixture {
+                ws: WS,
+                other_ws: WS,
+                user: ME,
+                other_user: "u_colleague",
+                space: &space_id,
+                party: &me_party,
+                connection: &h.bot,
+            }
+            .restrict(
+                w,
+                steve_store::testkit::channels::notifications::TargetRestriction::DetachedUser,
+            )
+        })
+        .unwrap();
+    let detached_err = h
+        .outbox
+        .draft_from_skip(&h.ch, &caller(WS, ME), &inbound.message_id)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        detached_err.status(),
+        axum::http::StatusCode::FORBIDDEN,
+        "unresolvable proxy draft ownership must fail closed instead of falling back to space.connection_id"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4555,28 +4672,21 @@ async fn skip_gate_regressions_owner_only_context_write_block_dm_count_and_previ
             )
         })
         .unwrap();
-    let wb_in = push(
-        &h_plain,
-        &h_plain.bot.clone(),
-        msg("C_OPS", "wb-1", "ulilei", "帮我看下告警", false, false),
-    )
-    .await;
-    let mut wb_plan =
-        steve_channels::flow_actions::plan_of(h_plain.env.store(), WS, &wb_in.message_id).unwrap();
-    wb_plan.act = steve_channels::rules::Act::Reply;
-    // Simulate step 7 ack reaction before Replies::reply runs on an automatic Act::Reply
-    h_plain.ch.react_ack(&wb_plan.message_id).await;
-    let replies = steve_channels::Replies::new().outbound(h_plain.outbox.clone());
-    let acted = steve_channels::respond::Responder::act(&replies, &h_plain.ch, &wb_plan)
+    let mut wb_in = h_plain
+        .ch
+        .on_inbound(
+            WS,
+            &h_plain.bot,
+            msg("C_OPS", "wb-1", "ulilei", "帮我看下告警", false, false),
+        )
         .await
-        .unwrap()
-        .expect("write_blocked acted");
-    let wb_skip = acted
-        .skip_detail
-        .as_ref()
-        .expect("preserved write_blocked SkipDetail");
-    assert_eq!(wb_skip.code, steve_channels::skip::SkipReason::WriteBlocked);
-    assert!(wb_skip.summary.contains("目标群禁言"));
+        .unwrap();
+    wb_in.facts.as_mut().unwrap().mentioned = true;
+    let wb_resp = h_plain.ch.respond(WS, &h_plain.bot, &wb_in).await.unwrap();
+    assert!(
+        wb_resp.label.contains("目标群禁言"),
+        "expected write_blocked label from Channels::respond, got: {wb_resp:?}"
+    );
     assert!(
         h_plain.fake.reactions_on("wb-1").is_empty(),
         "write_blocked must clear ack reaction instead of staying Working"
@@ -4597,9 +4707,147 @@ async fn skip_gate_regressions_owner_only_context_write_block_dm_count_and_previ
         .expect("write_blocked record");
     assert_eq!(wb_row["handling"]["state"], "skipped");
     assert_eq!(wb_row["handling"]["skip"]["code"], "write_blocked");
+    assert!(
+        wb_row["handling"]["skip"]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("目标群禁言")),
+        "Channels::respond -> conv_note must persist full write_blocked SkipDetail summary: {wb_row}"
+    );
     assert_eq!(
         wb_row["handling"]["skip"]["actions"],
         json!(["inspect_space", "view_connection"])
+    );
+
+    // 3b. write_blocks on automatic Purpose::HandoffAck must NOT overwrite ext_events to
+    // ignored/write_blocked; handoff keeps outcome='need' + decision_id and closes to 'decided'.
+    set_rules(
+        &h_plain,
+        &h_plain.bot.clone(),
+        json!([{"when": {"kind": "all"}, "act": "handoff"}]),
+    );
+    let mut wb_handoff = h_plain
+        .ch
+        .on_inbound(
+            WS,
+            &h_plain.bot,
+            msg("C_OPS", "wb-handoff", "ulilei", "转交看下", false, false),
+        )
+        .await
+        .unwrap();
+    wb_handoff.facts.as_mut().unwrap().mentioned = true;
+    let wb_handoff_resp = h_plain
+        .ch
+        .respond(WS, &h_plain.bot, &wb_handoff)
+        .await
+        .unwrap();
+    let handoff_dec_id = wb_handoff_resp
+        .decision_id
+        .clone()
+        .expect("handoff decision opened under write_blocks");
+    let handoff_ev = h_plain
+        .env
+        .store()
+        .read(|r| {
+            let ev_id = steve_store::channel_message_repo::ingress::linked_event(
+                r,
+                &wb_handoff.message_id,
+            )?
+            .expect("handoff linked event");
+            steve_store::SignalRows(r).triage(WS, &ev_id)
+        })
+        .unwrap()
+        .expect("handoff event triage");
+    assert_eq!(handoff_ev.outcome, "need");
+    assert_eq!(
+        handoff_ev.decision.as_deref(),
+        Some(handoff_dec_id.as_str())
+    );
+    let _ = steve_modules::decisions::dispatch(
+        &h_plain.env.modules,
+        &caller(WS, ME),
+        &handoff_dec_id,
+        "done",
+        "",
+    )
+    .unwrap();
+    let after_handoff_close = steve_channels::conv_record::record(
+        h_plain.env.store(),
+        WS,
+        &Viewer::bare(WS, ME),
+        &conversations::conv_space(&ops_space),
+        &steve_channels::conv_record::RecordQuery::default(),
+    )
+    .unwrap();
+    let handoff_row = after_handoff_close["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == wb_handoff.message_id)
+        .expect("closed handoff record");
+    assert_eq!(handoff_row["handling"]["state"], "decided");
+    assert!(
+        handoff_row["handling"]["skip"].is_null(),
+        "closed handoff under write_blocks must not degrade to write_blocked skip: {handoff_row}"
+    );
+
+    // 3c. write_blocks on automatic Purpose::Item must NOT overwrite ext_events to
+    // ignored/write_blocked; created item keeps outcome='item' + work_item_id.
+    set_rules(
+        &h_plain,
+        &h_plain.bot.clone(),
+        json!([{"when": {"kind": "all"}, "act": "create_item", "mode": "start"}]),
+    );
+    let mut wb_item = h_plain
+        .ch
+        .on_inbound(
+            WS,
+            &h_plain.bot,
+            msg("C_OPS", "wb-item", "ulilei", "建个事项跟进", false, false),
+        )
+        .await
+        .unwrap();
+    wb_item.facts.as_mut().unwrap().mentioned = true;
+    let wb_item_resp = h_plain
+        .ch
+        .respond(WS, &h_plain.bot, &wb_item)
+        .await
+        .unwrap();
+    let created_item_id = wb_item_resp
+        .item_id
+        .clone()
+        .expect("item created under write_blocks");
+    let item_ev = h_plain
+        .env
+        .store()
+        .read(|r| {
+            let ev_id =
+                steve_store::channel_message_repo::ingress::linked_event(r, &wb_item.message_id)?
+                    .expect("item linked event");
+            steve_store::SignalRows(r).triage(WS, &ev_id)
+        })
+        .unwrap()
+        .expect("item event triage");
+    assert_eq!(item_ev.outcome, "item");
+    assert_eq!(item_ev.item.as_deref(), Some(created_item_id.as_str()));
+    let after_item = steve_channels::conv_record::record(
+        h_plain.env.store(),
+        WS,
+        &Viewer::bare(WS, ME),
+        &conversations::conv_space(&ops_space),
+        &steve_channels::conv_record::RecordQuery::default(),
+    )
+    .unwrap();
+    let item_row = after_item["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == wb_item.message_id)
+        .expect("item record");
+    assert_eq!(item_row["handling"]["state"], "item");
+    assert_eq!(item_row["handling"]["item"], created_item_id);
+    assert!(
+        item_row["handling"]["skip"].is_null(),
+        "created item under write_blocks must not report write_blocked skip: {item_row}"
     );
 
     // 4. draft_from_skip refuses to resurrect an old skip once a later outbound answer was sent

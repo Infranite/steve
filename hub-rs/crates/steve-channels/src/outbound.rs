@@ -2616,11 +2616,6 @@ impl Outbox {
         {
             tracing::info!(space = %t.space_id, purpose = ?req.purpose, "not drafted: {why}");
             let detail = SkipDetail::write_blocked(&why, t.source_message_id.clone());
-            if let Some(src) = &t.source_message_id {
-                ch.store().write(|w| {
-                    respond::note_message_event(w, src, "ignored", "", detail.code.code(), None)
-                })?;
-            }
             crate::skip::record_skip_metric(detail.code);
             return Ok(Preflight::Skipped(detail));
         }
@@ -2942,12 +2937,6 @@ impl Outbox {
                 });
             }
             Preflight::Skipped(detail) => {
-                if detail.code == SkipReason::WriteBlocked
-                    && completes(req.purpose)
-                    && let Some(src) = &req.target.source_message_id
-                {
-                    ch.react_finish(src, crate::reactions::Finish::Clear).await;
-                }
                 return Ok(DeliveredEnveloped {
                     delivered: Delivered::skipped(detail),
                     check: None,
@@ -4036,34 +4025,13 @@ impl Outbox {
             .read(|r| crate::deliver::operation_delivered(r, &who.ws, &op))?
         {
             // Enforce Mode::Own ownership even on idempotent repeat calls (including shared
-            // spaces whose default connection is a bot while the draft itself is on a personal
-            // account).
-            let forbidden = ch.store().read(|r| -> ChannelResult<bool> {
-                let row = existing
-                    .message_id()
-                    .map(|id| message_repo::send_row(r, id))
-                    .transpose()?
-                    .flatten();
-                let conn = row
-                    .as_ref()
-                    .and_then(|o| o.sender_account_id.as_deref())
-                    .map(|acc| steve_store::Connections(r).brief(acc))
-                    .transpose()?
-                    .flatten()
-                    .map(|c| c.id)
-                    .or_else(|| {
-                        existing
-                            .message_id()
-                            .and_then(|id| message_repo::sent_connection(r, id).ok().flatten())
-                            .filter(|c| !c.is_empty())
-                    })
-                    .unwrap_or_else(|| space.connection_id.clone());
-                let is_proxy = row.as_ref().is_some_and(|o| o.on_behalf == "proxy");
-                let own = is_proxy
-                    || bindings::connection_account(r, &who.ws, &conn)
-                        .is_ok_and(|(_, m)| m == Mode::Own);
-                Ok(own && compose::owner_user(r, &who.ws, &conn)? != who.me)
-            })?;
+            // spaces whose default connection is a bot, discarded drafts where
+            // `existing.message_id()` is `None`, and disconnected personal accounts where
+            // `sent_via` is `NULL`).
+            let op_msg_id = crate::deliver::operation_message_id(&who.ws, &op);
+            let forbidden = ch
+                .store()
+                .read(|r| existing_skip_draft_forbidden(r, &who.ws, &who.me, &op_msg_id))?;
             if forbidden {
                 return Err(
                     ApiError::Forbidden(steve_i18n::t!("channels.error.yours_to_answer")).into(),
@@ -4247,6 +4215,95 @@ impl Outbox {
             Ok(())
         })
     }
+}
+
+/// Resolves the workspace user owning `account_id` via `Accounts -> parties::user_id` (falling
+/// back only to that account's own live connection owner, never to a shared space's default
+/// connection).
+fn account_owner_user(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    account_id: &str,
+) -> ChannelResult<Option<String>> {
+    let Some(acc) = steve_store::Accounts(r).get(account_id)? else {
+        return Ok(None);
+    };
+    if acc.workspace_id != ws {
+        return Ok(None);
+    }
+    if let Some(uid) = steve_store::parties::user_id(r, &acc.party_id)? {
+        return Ok(Some(uid));
+    }
+    if let Some(conn) = steve_store::Connections(r).brief(account_id)?
+        && let Some(owner) = steve_store::connections::owner(r, ws, &conn.id)?
+    {
+        return Ok(Some(owner.user));
+    }
+    Ok(None)
+}
+
+/// Returns `true` if caller `me` is forbidden from reusing an existing `skip_draft` operation's
+/// outbound row `op_msg_id` (`Mode::Own` / `on_behalf == "proxy"` drafts belong strictly to that
+/// personal account's owner, even after discard or account disconnect — never falling back to
+/// `space.connection_id`).
+fn existing_skip_draft_forbidden(
+    r: &mut impl steve_store::Read,
+    ws: &str,
+    me: &str,
+    op_msg_id: &str,
+) -> ChannelResult<bool> {
+    let Some(row) = message_repo::send_row(r, op_msg_id)? else {
+        return Ok(true);
+    };
+    if row.ws != ws {
+        return Ok(true);
+    }
+    if row.on_behalf == "proxy" {
+        let owner = match row.sender_account_id.as_deref() {
+            Some(acc) => account_owner_user(r, ws, acc)?,
+            None => None,
+        };
+        return Ok(owner.as_deref() != Some(me));
+    }
+    let conn = row
+        .sender_account_id
+        .as_deref()
+        .map(|acc| steve_store::Connections(r).brief(acc))
+        .transpose()?
+        .flatten()
+        .map(|c| c.id)
+        .or_else(|| {
+            message_repo::sent_connection(r, op_msg_id)
+                .ok()
+                .flatten()
+                .filter(|c| !c.is_empty())
+        });
+    if let Some(conn) = conn {
+        match bindings::connection_account(r, ws, &conn) {
+            Ok((_, Mode::Bot)) => return Ok(false),
+            Ok((_, Mode::Own)) => {
+                let owner = compose::owner_user(r, ws, &conn).ok();
+                return Ok(owner.as_deref() != Some(me));
+            }
+            Err(_) => {}
+        }
+    }
+    // Disconnected or unresolvable connection: inspect the row's own sender account and fail
+    // closed unless it is explicitly a bot account or owned by `me`.
+    let Some(acc_id) = row.sender_account_id.as_deref() else {
+        return Ok(true);
+    };
+    let Some(acc) = steve_store::Accounts(r).get(acc_id)? else {
+        return Ok(true);
+    };
+    if acc.workspace_id != ws {
+        return Ok(true);
+    }
+    if matches!(acc.kind.as_str(), "bot" | "app_bot") {
+        return Ok(false);
+    }
+    let owner = steve_store::parties::user_id(r, &acc.party_id)?;
+    Ok(owner.as_deref() != Some(me))
 }
 
 /// Who recalls a message: you, or the connection's account through its channel adapter.
