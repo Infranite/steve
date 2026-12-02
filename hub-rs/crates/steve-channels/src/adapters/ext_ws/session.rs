@@ -649,18 +649,36 @@ async fn send_call(
         lock(pending).remove(&id);
         return Err(gone());
     }
-    // an answer that came before the close is the answer
-    let r = tokio::select! {
+    let r = wait_response_with(rx, tokio::time::sleep(timeout), closed, why).await;
+    lock(pending).remove(&id);
+    r
+}
+
+async fn wait_response_with<T: std::future::Future<Output = ()>>(
+    mut rx: oneshot::Receiver<Result<Value, RpcError>>,
+    timeout: T,
+    closed: &CancellationToken,
+    why: &Mutex<Option<String>>,
+) -> Result<Value, CallError> {
+    let gone = || CallError::Closed(lock(why).clone().unwrap_or_default());
+    // An answer delivered before close or timeout wins, even if `read_loop` sends on `tx` and
+    // cancels `closed` between polling `rx` and polling later arms in the same `select!` poll.
+    tokio::select! {
         biased;
-        r = rx => match r {
+        r = &mut rx => match r {
             Ok(r) => r.map_err(CallError::Rpc),
             Err(_) => Err(gone()),
         },
-        _ = tokio::time::sleep(timeout) => Err(CallError::Timeout),
-        _ = closed.cancelled() => Err(gone()),
-    };
-    lock(pending).remove(&id);
-    r
+        _ = timeout => match rx.try_recv() {
+            Ok(r) => r.map_err(CallError::Rpc),
+            Err(oneshot::error::TryRecvError::Closed) => Err(gone()),
+            Err(oneshot::error::TryRecvError::Empty) => Err(CallError::Timeout),
+        },
+        _ = closed.cancelled() => match rx.try_recv() {
+            Ok(r) => r.map_err(CallError::Rpc),
+            Err(_) => Err(gone()),
+        },
+    }
 }
 
 fn close_with(
@@ -821,5 +839,110 @@ async fn ping_loop(s: std::sync::Weak<Session>, every: Duration, closed: Cancell
         let Some(s) = s.upgrade() else { return };
         // the answer is a frame like any other: silence is judged by the reader
         let _ = s.ping().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use super::*;
+
+    /// Runs a closure inside `select!` after `rx` has polled `Pending` and before `closed` is polled.
+    struct MidPoll<F>(Option<F>);
+
+    impl<F: FnOnce() -> Poll<()> + Unpin> Future for MidPoll<F> {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            match self.0.take() {
+                Some(f) => f(),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn response_delivered_before_close_wins_mid_poll() {
+        let (tx, rx) = oneshot::channel();
+        let closed = CancellationToken::new();
+        let why = Mutex::new(None);
+        let timeout = MidPoll(Some(|| {
+            let _ = tx.send(Err(RpcError::new(
+                Reason::UnsupportedVersion,
+                "no common version",
+            )));
+            *lock(&why) = Some("closed by the channel service 1000 unsupported version".into());
+            closed.cancel();
+            Poll::Pending
+        }));
+        let res = wait_response_with(rx, timeout, &closed, &why).await;
+        assert!(
+            matches!(res, Err(CallError::Rpc(ref e)) if e.reason == Reason::UnsupportedVersion),
+            "{res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn response_delivered_before_timeout_wins_mid_poll() {
+        let (tx, rx) = oneshot::channel();
+        let closed = CancellationToken::new();
+        let why = Mutex::new(None);
+        let timeout = MidPoll(Some(|| {
+            let _ = tx.send(Ok(json!({"ok": true})));
+            Poll::Ready(())
+        }));
+        let res = wait_response_with(rx, timeout, &closed, &why).await;
+        assert_eq!(res, Ok(json!({"ok": true})));
+    }
+
+    #[tokio::test]
+    async fn close_without_response_returns_closed_reason() {
+        let (_tx, rx) = oneshot::channel();
+        let closed = CancellationToken::new();
+        let why = Mutex::new(None);
+        let timeout = MidPoll(Some(|| {
+            *lock(&why) = Some("closed by the channel service 1000 gone".into());
+            closed.cancel();
+            Poll::Pending
+        }));
+        let res = wait_response_with(rx, timeout, &closed, &why).await;
+        assert_eq!(
+            res,
+            Err(CallError::Closed(
+                "closed by the channel service 1000 gone".into()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_without_response_or_close_returns_timeout() {
+        let (_tx, rx) = oneshot::channel();
+        let closed = CancellationToken::new();
+        let why = Mutex::new(None);
+        let timeout = MidPoll(Some(|| Poll::Ready(())));
+        let res = wait_response_with(rx, timeout, &closed, &why).await;
+        assert_eq!(res, Err(CallError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn dropped_sender_before_timeout_returns_closed_reason() {
+        let (tx, rx) = oneshot::channel();
+        let closed = CancellationToken::new();
+        let why = Mutex::new(None);
+        let timeout = MidPoll(Some(|| {
+            *lock(&why) = Some("closed by the channel service 1006 eof".into());
+            drop(tx);
+            Poll::Ready(())
+        }));
+        let res = wait_response_with(rx, timeout, &closed, &why).await;
+        assert_eq!(
+            res,
+            Err(CallError::Closed(
+                "closed by the channel service 1006 eof".into()
+            ))
+        );
     }
 }
