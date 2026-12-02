@@ -5,13 +5,14 @@ import { renderUnifiedDiffLines } from "@/components/unified-diff"
 import { Markdown } from "@/components/markdown"
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { ImageViewer } from "@/components/image-viewer"
 import { Spinner } from "@/components/ui/spinner"
 import { tm, toast, type Out } from "@/store"
 import { Segmented, Empty } from "@/ui"
 import { copyText } from "@/lib/clipboard"
 import { cn } from "cn"
 import { OfficeView } from "@/office"
-import { ChevronLeftIcon, ChevronRightIcon, CopyIcon, DownloadIcon, ExternalLinkIcon, FileIcon, FileTextIcon, FolderIcon, GalleryVerticalIcon, GitBranchIcon, ZoomInIcon, ZoomOutIcon } from "lucide-react"
+import { ChevronLeftIcon, ChevronRightIcon, CopyIcon, DownloadIcon, ExternalLinkIcon, FileIcon, FileTextIcon, FolderIcon, GalleryVerticalIcon, GitBranchIcon, Maximize2Icon, ZoomInIcon, ZoomOutIcon } from "lucide-react"
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import { useT } from "@/i18n"
 
@@ -160,12 +161,13 @@ function Gallery({ pics, at, go, notesOf, drawing, onDraw, focus, mode, setMode 
   drawing: boolean; onDraw: (p: Pic, b: { x: number; y: number; w: number; h: number }) => void; focus?: string; mode: "逐张" | "连续"; setMode: (m: "逐张" | "连续") => void }) {
   const t = useT()
   const [zoom, setZoom] = useState(false)
+  const [viewerIndex, setViewerIndex] = useState<number | null>(null)
   const start = useRef<{ x: number; y: number } | null>(null), strip = useRef<HTMLDivElement>(null)
   const cur = pics[at], many = pics.length > 1
   useEffect(() => { setZoom(false) }, [at])
   useEffect(() => { strip.current?.querySelector<HTMLElement>(`[data-pic-thumb="${at}"]`)?.scrollIntoView({ block: "nearest", inline: "center" }) }, [at])
   useEffect(() => {
-    if (!many || mode !== "逐张") return
+    if (!many || mode !== "逐张" || viewerIndex !== null) return
     const k = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLElement && e.target.closest("input, textarea, [contenteditable], [role=tablist]")) return
       if (e.key === "ArrowLeft" && at > 0) { e.preventDefault(); go(at - 1) }
@@ -174,15 +176,37 @@ function Gallery({ pics, at, go, notesOf, drawing, onDraw, focus, mode, setMode 
     /* the dialog keeps its keys to itself: listen before it does */
     document.addEventListener("keydown", k, true)
     return () => document.removeEventListener("keydown", k, true)
-  }, [many, mode, at, pics.length, go])
+  }, [many, mode, viewerIndex, at, pics.length, go])
   if (!cur) return null
+  const viewerItems = pics.map((p) => ({
+    key: p.key,
+    name: p.name,
+    src: p.src,
+    downloadUrl: p.src + (p.src.includes("?") ? "&download=1" : "?download=1"),
+  }))
   const bar = (
     <div className="flex items-center gap-2" data-gallery-bar>
       {many && <Segmented size="sm" value={mode} onChange={setMode} options={[["逐张", t("pages:outputs.oneByOne")], ["连续", t("pages:outputs.all")]] as const} />}
       {many && mode === "逐张" && <span className="type-footnote tabular-nums text-muted-foreground" data-gallery-count>{at + 1} / {pics.length}</span>}
       <span className="min-w-0 flex-1 truncate type-footnote text-muted-foreground">{mode === "逐张" ? cur.name : t("pages:outputs.allHint", { count: pics.length })}</span>
       {mode === "逐张" && <Button size="sm" variant="ghost" aria-pressed={zoom} onClick={() => setZoom(!zoom)} data-gallery-zoom>{zoom ? <ZoomOutIcon /> : <ZoomInIcon />}{zoom ? t("pages:outputs.zoomReset") : t("pages:outputs.zoomIn")}</Button>}
+      <Button size="sm" variant="ghost" onClick={() => setViewerIndex(at)} data-gallery-lightbox><Maximize2Icon />{t("common:imageViewer.openFull")}</Button>
     </div>
+  )
+  const lightbox = (
+    <ImageViewer
+      open={viewerIndex !== null}
+      onOpenChange={(open) => {
+        if (!open) {
+          const landed = viewerIndex
+          setViewerIndex(null)
+          if (landed !== null && landed !== at && landed >= 0 && landed < pics.length) go(landed)
+        }
+      }}
+      items={viewerItems}
+      index={viewerIndex ?? at}
+      onIndexChange={setViewerIndex}
+    />
   )
   if (mode === "连续") return (
     <div className="flex flex-col gap-3" data-gallery="连续">
@@ -193,6 +217,7 @@ function Gallery({ pics, at, go, notesOf, drawing, onDraw, focus, mode, setMode 
           <figcaption className="type-footnote text-muted-foreground"><span className="tabular-nums">{n + 1} / {pics.length}</span> · {p.name}</figcaption>
         </figure>)}
       </div>
+      {lightbox}
     </div>
   )
   const free = !drawing && !zoom
@@ -220,6 +245,7 @@ function Gallery({ pics, at, go, notesOf, drawing, onDraw, focus, mode, setMode 
           className={cn("h-12 w-16 shrink-0 overflow-hidden rounded-md border-2 transition-opacity", n === at ? "border-blue" : "border-transparent opacity-60 hover:opacity-100")}>
           <img src={p.src} alt="" loading="lazy" className="size-full object-cover object-top" /></button>)}
       </div>}
+      {lightbox}
     </div>
   )
 }

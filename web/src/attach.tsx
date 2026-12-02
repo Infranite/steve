@@ -4,8 +4,8 @@ import { useEffect, useState, useSyncExternalStore } from "react"
 import { DownloadIcon, FileArchiveIcon, FileIcon, FileTextIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
 import { api, fileUrl, type RFile } from "@/api"
-import { Attachment, AttachmentAction, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle } from "@/components/ui/attachment"
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
+import { Attachment, AttachmentAction, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle, AttachmentTrigger } from "@/components/ui/attachment"
+import { ImageViewer, type ImageViewerItem } from "@/components/image-viewer"
 import { Spinner } from "@/components/ui/spinner"
 import { t, useT } from "@/i18n"
 
@@ -62,18 +62,49 @@ export function useUploads(initial: RFile[] = [], draftKey?: string, onReady?: (
   return { list, add, put, remove, clear, uploading, ready }
 }
 
-/** thumbnails in the composer, each removable before sending */
+/** thumbnails in the composer, each removable before sending (image thumbnails click to inspect) */
 export function PendingList({ list, onRemove }: { list: Pending[]; onRemove: (key: string) => void }) {
   const t = useT()
+  const [viewerIndex, setViewerIndex] = useState<number | null>(null)
+  const previewItems: { key: string; item: ImageViewerItem }[] = []
+  for (const p of list) {
+    const src = p.preview ?? (p.file && isImage(p.file.mime) ? fileUrl(p.file.id) : undefined)
+    if (!src) continue
+    previewItems.push({
+      key: p.key,
+      item: {
+        key: p.key,
+        name: p.name,
+        src,
+        meta: size(p.size),
+        downloadUrl: p.file ? fileUrl(p.file.id, true) : undefined,
+      },
+    })
+  }
+  const indexByKey = new Map(previewItems.map((entry, idx) => [entry.key, idx]))
   return (
     <div className="flex flex-wrap gap-2" data-attachments>
-      {list.map((p) => (
-        <Attachment key={p.key} size="xs" state={p.error ? "error" : p.file ? "done" : "uploading"} className="max-w-[220px] pr-1" data-pending-file={p.file?.id ?? ""} data-state-label={p.error ? "error" : p.file ? "done" : "uploading"}>
-          <AttachmentMedia variant={p.preview ? "image" : "icon"}>{p.preview ? <img src={p.preview} alt={p.name} /> : !p.file && !p.error ? <Spinner /> : <KindIcon mime={p.mime} />}</AttachmentMedia>
-          <AttachmentContent><AttachmentTitle>{p.name}</AttachmentTitle><AttachmentDescription>{p.error ?? (p.file ? size(p.size) : t("shell:attach.uploading"))}</AttachmentDescription></AttachmentContent>
-          <AttachmentActions><AttachmentAction aria-label={t("shell:attach.remove", { name: p.name })} onClick={() => onRemove(p.key)} data-remove-file><XIcon /></AttachmentAction></AttachmentActions>
-        </Attachment>
-      ))}
+      {list.map((p) => {
+        const imgIdx = indexByKey.get(p.key)
+        return (
+          <Attachment key={p.key} size="xs" state={p.error ? "error" : p.file ? "done" : "uploading"} className="max-w-[220px] pr-1" data-pending-file={p.file?.id ?? ""} data-state-label={p.error ? "error" : p.file ? "done" : "uploading"}>
+            {imgIdx !== undefined && <AttachmentTrigger className="cursor-zoom-in" aria-label={t("shell:attach.zoom", { name: p.name })} onClick={() => setViewerIndex(imgIdx)} />}
+            <AttachmentMedia variant={p.preview ? "image" : "icon"}>{p.preview ? <img src={p.preview} alt={p.name} /> : !p.file && !p.error ? <Spinner /> : <KindIcon mime={p.mime} />}</AttachmentMedia>
+            <AttachmentContent><AttachmentTitle>{p.name}</AttachmentTitle><AttachmentDescription>{p.error ?? (p.file ? size(p.size) : t("shell:attach.uploading"))}</AttachmentDescription></AttachmentContent>
+            <AttachmentActions><AttachmentAction aria-label={t("shell:attach.remove", { name: p.name })} onClick={() => onRemove(p.key)} data-remove-file><XIcon /></AttachmentAction></AttachmentActions>
+          </Attachment>
+        )
+      })}
+      {previewItems.length > 0 && (
+        <ImageViewer
+          open={viewerIndex !== null}
+          onOpenChange={(o) => { if (!o) setViewerIndex(null) }}
+          items={previewItems.map((entry) => entry.item)}
+          index={viewerIndex ?? 0}
+          onIndexChange={setViewerIndex}
+          fileZoom
+        />
+      )}
     </div>
   )
 }
@@ -85,16 +116,16 @@ function KindIcon({ mime, className }: { mime: string; className?: string }) {
 }
 /** attached files of one message: image previews (click to zoom) and download chips */
 export function Files({ files, align = "start", className }: { files?: RFile[] | null; align?: "start" | "end"; className?: string }) {
-  const [zoom, setZoom] = useState<RFile | null>(null), t = useT()
+  const [viewerIndex, setViewerIndex] = useState<number | null>(null), t = useT()
   const xs = (files ?? []).filter((f) => f && typeof f === "object" && f.id)
   if (!xs.length) return null
   const imgs = xs.filter((f) => isImage(f.mime)), rest = xs.filter((f) => !isImage(f.mime))
   return (
     <div className={cn("flex flex-col gap-1.5", align === "end" ? "items-end" : "items-start", className)} data-files>
       {imgs.length > 0 && <div className={cn("flex flex-wrap gap-1.5", align === "end" && "justify-end")}>
-        {imgs.map((f) => (
-          <button key={f.id} type="button" onClick={() => setZoom(f)} aria-label={t("shell:attach.zoom", { name: f.name })} data-file-image={f.id}
-            className="overflow-hidden rounded-xl border bg-muted outline-none focus-visible:ring-2 focus-visible:ring-ring/40">
+        {imgs.map((f, idx) => (
+          <button key={f.id} type="button" onClick={() => setViewerIndex(idx)} aria-label={t("shell:attach.zoom", { name: f.name })} data-file-image={f.id}
+            className="cursor-zoom-in overflow-hidden rounded-xl border bg-muted outline-none focus-visible:ring-2 focus-visible:ring-ring/40">
             <img src={fileUrl(f.id)} alt={f.name} loading="lazy" className="block max-h-48 max-w-[min(320px,70vw)] object-contain" />
           </button>
         ))}
@@ -106,14 +137,22 @@ export function Files({ files, align = "start", className }: { files?: RFile[] |
           </a>
         ))}
       </div>}
-      <Dialog open={!!zoom} onOpenChange={(o) => { if (!o) setZoom(null) }}>
-        <DialogContent className="max-h-[92vh] w-auto max-w-[92vw] gap-2 p-2 sm:max-w-[92vw]" data-file-zoom>
-          <DialogTitle className="sr-only">{zoom?.name}</DialogTitle>
-          {zoom && <img src={fileUrl(zoom.id)} alt={zoom.name} className="max-h-[80vh] max-w-[88vw] rounded-lg object-contain" />}
-          {zoom && <div className="flex items-center justify-between gap-3 px-1 type-footnote text-muted-foreground"><span className="min-w-0 truncate">{zoom.name} · {size(zoom.size)}</span>
-            <a href={fileUrl(zoom.id, true)} download={zoom.name} className="group inline-flex items-center gap-1 text-blue"><DownloadIcon className="size-3.5" /><span className="steve-link">{t("shell:attach.download")}</span></a></div>}
-        </DialogContent>
-      </Dialog>
+      {imgs.length > 0 && (
+        <ImageViewer
+          open={viewerIndex !== null}
+          onOpenChange={(o) => { if (!o) setViewerIndex(null) }}
+          items={imgs.map((f) => ({
+            key: f.id,
+            name: f.name,
+            src: fileUrl(f.id),
+            meta: size(f.size),
+            downloadUrl: fileUrl(f.id, true),
+          }))}
+          index={viewerIndex ?? 0}
+          onIndexChange={setViewerIndex}
+          fileZoom
+        />
+      )}
     </div>
   )
 }
