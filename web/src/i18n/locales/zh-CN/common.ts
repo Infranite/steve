@@ -115,6 +115,7 @@ export default {
     prev: "上一张",
     next: "下一张",
     download: "下载",
+    downloadFailed: "图片下载失败",
     loadFailed: "图片加载失败",
     thumb: "查看第 {{n}} 张：{{name}}",
     openFull: "大图查看",

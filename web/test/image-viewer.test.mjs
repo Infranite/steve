@@ -10,15 +10,20 @@ import {
   formatZoomPercent,
   IMAGE_DOUBLE_CLICK_ZOOM,
   IMAGE_FIT_PADDING_PX,
+  IMAGE_SCALE_ABS_EPSILON,
+  IMAGE_SCALE_REL_EPSILON,
   IMAGE_WHEEL_DELTA_CAP,
   IMAGE_ZOOM_MAX,
   IMAGE_ZOOM_MIN,
   IMAGE_ZOOM_STEP,
   isAtActualSize,
   isAtFit,
+  isAtMaxScale,
+  isAtMinScale,
   minScaleFor,
   panByDelta,
   recomputeOnResize,
+  scaleEpsilon,
   stepIndex,
   swipeDirection,
   toggleDoubleClickZoom,
@@ -158,4 +163,33 @@ test("zoom percentage formatting and gallery index stepping handle boundaries cl
   assert.equal(swipeDirection(80, -10), -1)
   assert.equal(swipeDirection(30, 0), 0)
   assert.equal(swipeDirection(80, 70), 0)
+})
+
+test("relative scale tolerance handles ultra-tall screenshots without locking zoom-out or double-click fit", () => {
+  const mobileStage = { w: 390, h: 600 }
+  const ultraTall = { w: 1170, h: 50_000 }
+  const fit = fitTransform(ultraTall, mobileStage)
+  assert.ok(Math.abs(fit.scale - (600 - IMAGE_FIT_PADDING_PX * 2) / 50_000) < 1e-9)
+  assert.equal(scaleEpsilon(fit.scale), Math.max(IMAGE_SCALE_ABS_EPSILON, fit.scale * IMAGE_SCALE_REL_EPSILON))
+  assert.equal(isAtMinScale(fit, ultraTall, mobileStage), true)
+  assert.equal(isAtFit(fit, ultraTall, mobileStage), true)
+
+  // A single zoom-in step must leave the minimum bound so Zoom Out becomes enabled immediately.
+  const oneStepIn = zoomByStep(fit, "in", ultraTall, mobileStage)
+  assert.equal(isAtMinScale(oneStepIn, ultraTall, mobileStage), false)
+  assert.equal(isAtFit(oneStepIn, ultraTall, mobileStage), false)
+
+  // Zooming to 2x fit is clearly away from fit, so double-clicking returns to fit instead of jumping to 1:1.
+  const twoXFit = zoomToScale(fit, fit.scale * 2, ultraTall, mobileStage)
+  assert.equal(isAtFit(twoXFit, ultraTall, mobileStage), false)
+  const backToFit = toggleDoubleClickZoom(twoXFit, ultraTall, mobileStage)
+  assert.equal(backToFit.mode, "fit")
+  assert.ok(Math.abs(backToFit.scale - fit.scale) < 1e-9)
+
+  // Stepping back out lands on minScale again; upper bound respects relative tolerance too.
+  const backToMin = zoomByStep(oneStepIn, "out", ultraTall, mobileStage)
+  assert.equal(isAtMinScale(backToMin, ultraTall, mobileStage), true)
+  const atMax = zoomToScale(fit, IMAGE_ZOOM_MAX, ultraTall, mobileStage)
+  assert.equal(isAtMaxScale(atMax), true)
+  assert.equal(isAtMaxScale(zoomToScale(fit, IMAGE_ZOOM_MAX / IMAGE_ZOOM_STEP, ultraTall, mobileStage)), false)
 })

@@ -161,13 +161,13 @@ function Gallery({ pics, at, go, notesOf, drawing, onDraw, focus, mode, setMode 
   drawing: boolean; onDraw: (p: Pic, b: { x: number; y: number; w: number; h: number }) => void; focus?: string; mode: "逐张" | "连续"; setMode: (m: "逐张" | "连续") => void }) {
   const t = useT()
   const [zoom, setZoom] = useState(false)
-  const [viewerOpen, setViewerOpen] = useState(false)
+  const [viewerIndex, setViewerIndex] = useState<number | null>(null)
   const start = useRef<{ x: number; y: number } | null>(null), strip = useRef<HTMLDivElement>(null)
   const cur = pics[at], many = pics.length > 1
   useEffect(() => { setZoom(false) }, [at])
   useEffect(() => { strip.current?.querySelector<HTMLElement>(`[data-pic-thumb="${at}"]`)?.scrollIntoView({ block: "nearest", inline: "center" }) }, [at])
   useEffect(() => {
-    if (!many || mode !== "逐张" || viewerOpen) return
+    if (!many || mode !== "逐张" || viewerIndex !== null) return
     const k = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLElement && e.target.closest("input, textarea, [contenteditable], [role=tablist]")) return
       if (e.key === "ArrowLeft" && at > 0) { e.preventDefault(); go(at - 1) }
@@ -176,7 +176,7 @@ function Gallery({ pics, at, go, notesOf, drawing, onDraw, focus, mode, setMode 
     /* the dialog keeps its keys to itself: listen before it does */
     document.addEventListener("keydown", k, true)
     return () => document.removeEventListener("keydown", k, true)
-  }, [many, mode, viewerOpen, at, pics.length, go])
+  }, [many, mode, viewerIndex, at, pics.length, go])
   if (!cur) return null
   const viewerItems = pics.map((p) => ({
     key: p.key,
@@ -190,16 +190,22 @@ function Gallery({ pics, at, go, notesOf, drawing, onDraw, focus, mode, setMode 
       {many && mode === "逐张" && <span className="type-footnote tabular-nums text-muted-foreground" data-gallery-count>{at + 1} / {pics.length}</span>}
       <span className="min-w-0 flex-1 truncate type-footnote text-muted-foreground">{mode === "逐张" ? cur.name : t("pages:outputs.allHint", { count: pics.length })}</span>
       {mode === "逐张" && <Button size="sm" variant="ghost" aria-pressed={zoom} onClick={() => setZoom(!zoom)} data-gallery-zoom>{zoom ? <ZoomOutIcon /> : <ZoomInIcon />}{zoom ? t("pages:outputs.zoomReset") : t("pages:outputs.zoomIn")}</Button>}
-      <Button size="sm" variant="ghost" onClick={() => setViewerOpen(true)} data-gallery-lightbox><Maximize2Icon />{t("common:imageViewer.openFull")}</Button>
+      <Button size="sm" variant="ghost" onClick={() => setViewerIndex(at)} data-gallery-lightbox><Maximize2Icon />{t("common:imageViewer.openFull")}</Button>
     </div>
   )
   const lightbox = (
     <ImageViewer
-      open={viewerOpen}
-      onOpenChange={setViewerOpen}
+      open={viewerIndex !== null}
+      onOpenChange={(open) => {
+        if (!open) {
+          const landed = viewerIndex
+          setViewerIndex(null)
+          if (landed !== null && landed !== at && landed >= 0 && landed < pics.length) go(landed)
+        }
+      }}
       items={viewerItems}
-      index={at}
-      onIndexChange={go}
+      index={viewerIndex ?? at}
+      onIndexChange={setViewerIndex}
     />
   )
   if (mode === "连续") return (

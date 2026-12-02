@@ -61,6 +61,7 @@ export const SMOKE = [
   "github-apps",
   "harness-tab",
   "harness-updates",
+  "image-viewer",
   "item-card",
   "item-feed",
   "item-rename",

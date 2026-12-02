@@ -203,8 +203,23 @@ export async function readOffice(buf: ArrayBuffer, name: string, px: Pics): Prom
 
 /* ── rendering ── */
 function Runs({ runs, onOpenImage }: { runs: Run[]; onOpenImage?: (src: string) => void }) {
+  const tr = useT()
+  const viewLabel = tr("common:imageViewer.view", { name: tr("common:imageViewer.unnamed") })
   return <>{runs.map((r, n) => "br" in r ? <br key={n} />
-    : "img" in r ? <img key={n} src={r.img} alt="" onClick={onOpenImage ? () => onOpenImage(r.img) : undefined} className={cn("my-2 inline-block max-h-[50vh] max-w-full rounded", onOpenImage && "cursor-zoom-in")} />
+    : "img" in r ? (onOpenImage ? (
+        <button
+          key={n}
+          type="button"
+          onClick={() => onOpenImage(r.img)}
+          aria-label={viewLabel}
+          title={viewLabel}
+          className="my-2 inline-block max-w-full cursor-zoom-in rounded border-0 bg-transparent p-0 align-middle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <img src={r.img} alt="" className="block max-h-[50vh] max-w-full rounded" />
+        </button>
+      ) : (
+        <img key={n} src={r.img} alt="" className="my-2 inline-block max-h-[50vh] max-w-full rounded" />
+      ))
     : (() => { const t = <span key={n} className={cn(r.b && "font-semibold", r.i && "italic", r.u && "underline", r.s && "line-through", "whitespace-pre-wrap")}>{r.t}</span>
       return r.href ? <a key={n} href={r.href} target="_blank" rel="noopener noreferrer" className="text-blue underline">{t}</a> : t })())}</>
 }
@@ -244,7 +259,20 @@ function Slides({ slides, onOpenImage }: { slides: Slide[]; onOpenImage?: (src: 
         <section key={s.n} className="rounded-xl border px-5 py-4" data-ann-at={t("shell:office.annSlide", { n: s.n })} data-office-slide={s.n}>
           <div className="mb-2 type-footnote tabular-nums text-muted-foreground">{s.n} / {slides.length}</div>
           {s.title && <h3 className="mb-2 text-[19px] font-semibold leading-snug">{s.title}</h3>}
-          {s.parts.map((p, n) => p.kind === "img" ? <img key={n} src={p.src} alt="" onClick={onOpenImage ? () => onOpenImage(p.src) : undefined} className={cn("my-2 max-h-[45vh] max-w-full rounded", onOpenImage && "cursor-zoom-in")} />
+          {s.parts.map((p, n) => p.kind === "img" ? (onOpenImage ? (
+              <button
+                key={n}
+                type="button"
+                onClick={() => onOpenImage(p.src)}
+                aria-label={t("common:imageViewer.view", { name: t("common:imageViewer.unnamed") })}
+                title={t("common:imageViewer.view", { name: t("common:imageViewer.unnamed") })}
+                className="my-2 block max-w-full cursor-zoom-in rounded border-0 bg-transparent p-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <img src={p.src} alt="" className="block max-h-[45vh] max-w-full rounded" />
+              </button>
+            ) : (
+              <img key={n} src={p.src} alt="" className="my-2 max-h-[45vh] max-w-full rounded" />
+            ))
             : p.kind === "table" ? <div key={n} className="my-2 overflow-x-auto"><table className="w-full border-collapse type-footnote"><tbody>{p.rows.map((r, k) => <tr key={k}>{r.map((c, j) => <td key={j} className="border px-2 py-1 align-top">{c}</td>)}</tr>)}</tbody></table></div>
             : <div key={n} className="my-1.5">{p.paras.map((x, k) => <p key={k} className={cn("break-words", x.level > 0 || p.paras.length > 1 ? "relative pl-5 before:absolute before:left-1.5 before:content-['•'] before:text-muted-foreground" : "")} style={x.level ? { marginLeft: x.level * 20 } : undefined}><Runs runs={x.runs} onOpenImage={onOpenImage} /></p>)}</div>)}
           {!s.title && !s.parts.length && <div className="type-footnote text-tertiary">{t("shell:office.emptySlide")}</div>}

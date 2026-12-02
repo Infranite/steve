@@ -16,6 +16,7 @@ import {
 } from "lucide-react"
 import { DialogStyles } from "@/components/ui/dialog"
 import { Spinner } from "@/components/ui/spinner"
+import { toast } from "@/components/ui/toaster"
 import {
   actualSizeTransform,
   canPanImage,
@@ -23,11 +24,10 @@ import {
   fitTransform,
   formatZoomPercent,
   IMAGE_DRAG_THRESHOLD_PX,
-  IMAGE_SCALE_EPSILON,
-  IMAGE_ZOOM_MAX,
   isAtActualSize,
   isAtFit,
-  minScaleFor,
+  isAtMaxScale,
+  isAtMinScale,
   panByDelta,
   recomputeOnResize,
   stepIndex,
@@ -53,8 +53,8 @@ export type ImageViewerItem = {
   meta?: string
   /** Direct download URL for `<a download>`. */
   downloadUrl?: string
-  /** Custom download handler (for resources fetched with auth headers). */
-  onDownload?: () => void | Promise<void>
+  /** Custom download handler (for resources fetched with auth headers); receives an AbortSignal cancelled on slide change or close. */
+  onDownload?: (signal: AbortSignal) => void | Promise<void>
   /** Sets `crossOrigin="use-credentials"` for authenticated Hub media URLs. */
   authenticated?: boolean
 }
@@ -138,6 +138,7 @@ function ImageViewerBody({
   const [attempt, setAttempt] = useState(0)
   const [dragging, setDragging] = useState(false)
   const [downloading, setDownloading] = useState(false)
+  const [downloadError, setDownloadError] = useState("")
 
   /* Drag/swipe gesture tracking (kept in refs so pointermove stays allocation-light). */
   const gestureRef = useRef<{
@@ -147,8 +148,12 @@ function ImageViewerBody({
     lastX: number
     lastY: number
     panning: boolean
+    captured: boolean
+    startedOnStage: boolean
   } | null>(null)
   const didDragRef = useRef(false)
+  const lastPointerDownOnStageRef = useRef(false)
+  const downloadAbortRef = useRef<AbortController | null>(null)
   const loadRef = useRef(item.load)
   loadRef.current = item.load
   const hasLoader = !!item.load
@@ -175,12 +180,26 @@ function ImageViewerBody({
     return () => ro.disconnect()
   }, [])
 
-  /* Reset viewport transform whenever the active image slide changes or user retries. */
+  /* Reset viewport transform, gestures, and in-flight downloads whenever the active slide changes or user retries. */
   useEffect(() => {
     setNatural(null)
     setError("")
+    setDownloadError("")
+    setDragging(false)
+    gestureRef.current = null
+    didDragRef.current = false
+    lastPointerDownOnStageRef.current = false
     setTransform(fitTransform(null, stateRef.current.stage))
   }, [item.key, attempt])
+
+  /* Abort any in-flight custom download when switching slides or closing the viewer. */
+  useEffect(() => {
+    setDownloading(false)
+    return () => {
+      downloadAbortRef.current?.abort()
+      downloadAbortRef.current = null
+    }
+  }, [item.key])
 
   /* Resolve either the direct `src` or the lazy `load` blob URL for the current slide. */
   useEffect(() => {
@@ -225,13 +244,13 @@ function ImageViewerBody({
     }
   }, [item.key, item.src, hasLoader, attempt, t])
 
-  /* Recompute fit scale / clamp pan whenever natural dimensions or stage size change. */
-  useEffect(() => {
+  /* Recompute fit scale / clamp pan synchronously before paint whenever natural dimensions or stage size change. */
+  useLayoutEffect(() => {
     setTransform((prev) => recomputeOnResize(prev, natural, stage))
   }, [natural, stage])
 
   /* Catch already-cached images that decoded before React attached onLoad. */
-  useEffect(() => {
+  useLayoutEffect(() => {
     const img = imgRef.current
     if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
       setNatural({ w: img.naturalWidth, h: img.naturalHeight })
@@ -319,16 +338,19 @@ function ImageViewerBody({
   const pannable = canPanImage(natural, transform.scale, stage)
   const atFit = isAtFit(transform, natural, stage)
   const atActual = isAtActualSize(transform)
-  const minScale = minScaleFor(natural, stage)
-  const atMin = transform.scale <= minScale + IMAGE_SCALE_EPSILON * 0.25
-  const atMax = transform.scale >= IMAGE_ZOOM_MAX - IMAGE_SCALE_EPSILON
+  const atMin = isAtMinScale(transform, natural, stage)
+  const atMax = isAtMaxScale(transform)
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
     if ((e.target as Element | null)?.closest("button, a")) return
     didDragRef.current = false
+    const startedOnStage = e.target === stageRef.current
+    lastPointerDownOnStageRef.current = startedOnStage
     const shouldTrack = pannable || (many && e.pointerType !== "mouse")
     if (!shouldTrack) return
+    /* Defer pointer capture until travel crosses IMAGE_DRAG_THRESHOLD_PX so plain clicks and
+     * double-clicks on a zoomed image stay targeted on <img> instead of retargeting to stageRef. */
     gestureRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
@@ -336,10 +358,8 @@ function ImageViewerBody({
       lastX: e.clientX,
       lastY: e.clientY,
       panning: pannable,
-    }
-    if (pannable) {
-      setDragging(true)
-      e.currentTarget.setPointerCapture(e.pointerId)
+      captured: false,
+      startedOnStage,
     }
   }
 
@@ -348,8 +368,18 @@ function ImageViewerBody({
     if (!g || g.pointerId !== e.pointerId) return
     const totalDx = e.clientX - g.startX
     const totalDy = e.clientY - g.startY
-    if (!didDragRef.current && Math.hypot(totalDx, totalDy) >= IMAGE_DRAG_THRESHOLD_PX) {
+    if (!didDragRef.current) {
+      if (Math.hypot(totalDx, totalDy) < IMAGE_DRAG_THRESHOLD_PX) return
       didDragRef.current = true
+      if (g.panning) {
+        g.captured = true
+        setDragging(true)
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId)
+        } catch {
+          /* Ignore detached or synthetic pointers that do not support capture. */
+        }
+      }
     }
     if (g.panning) {
       const dx = e.clientX - g.lastX
@@ -364,11 +394,13 @@ function ImageViewerBody({
     const g = gestureRef.current
     if (!g || g.pointerId !== e.pointerId) return
     gestureRef.current = null
-    setDragging(false)
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId)
+    if (g.captured) {
+      setDragging(false)
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId)
+      }
     }
-    if (!g.panning && many) {
+    if (!g.panning && many && e.type === "pointerup") {
       const dir = swipeDirection(e.clientX - g.startX, e.clientY - g.startY)
       if (dir !== 0) {
         didDragRef.current = true
@@ -378,11 +410,12 @@ function ImageViewerBody({
   }
 
   const onStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (didDragRef.current) {
-      didDragRef.current = false
-      return
-    }
-    if (e.target === stageRef.current) onClose()
+    const dragged = didDragRef.current
+    const startedOnStage = lastPointerDownOnStageRef.current
+    didDragRef.current = false
+    lastPointerDownOnStageRef.current = false
+    if (dragged) return
+    if (e.target === stageRef.current && startedOnStage) onClose()
   }
 
   const onImageDoubleClick = (e: React.MouseEvent<HTMLImageElement>) => {
@@ -401,11 +434,23 @@ function ImageViewerBody({
 
   const runDownload = async () => {
     if (!item.onDownload || downloading) return
+    downloadAbortRef.current?.abort()
+    const controller = new AbortController()
+    downloadAbortRef.current = controller
     setDownloading(true)
+    setDownloadError("")
     try {
-      await item.onDownload()
+      await item.onDownload(controller.signal)
+    } catch (e: unknown) {
+      if (controller.signal.aborted) return
+      const msg = e instanceof Error && e.message ? e.message : t("common:imageViewer.downloadFailed")
+      setDownloadError(msg)
+      toast.error(msg)
     } finally {
-      setDownloading(false)
+      if (downloadAbortRef.current === controller) {
+        downloadAbortRef.current = null
+        setDownloading(false)
+      }
     }
   }
 
@@ -647,40 +692,60 @@ function ImageViewerBody({
             </button>
           </>
         )}
+        {downloadError && (
+          <div
+            role="alert"
+            data-image-viewer-download-error
+            onClick={(e) => e.stopPropagation()}
+            className="absolute bottom-4 left-1/2 z-20 flex max-w-[calc(100%-2rem)] -translate-x-1/2 items-center gap-2 rounded-lg border border-red-400/35 bg-black/80 px-3.5 py-2 text-[13px] text-white backdrop-blur-md"
+          >
+            <span className="min-w-0 break-words">{downloadError}</span>
+            <button
+              type="button"
+              onClick={() => setDownloadError("")}
+              aria-label={t("common:action.close")}
+              className="inline-flex size-6 shrink-0 items-center justify-center rounded text-white/75 hover:bg-white/15 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+            >
+              <XIcon className="size-3.5" />
+            </button>
+          </div>
+        )}
       </div>
 
       {many && (
         <div
           ref={stripRef}
           data-image-viewer-strip
-          className="z-10 flex shrink-0 items-center justify-center gap-2 overflow-x-auto border-t border-white/10 bg-black/55 px-4 py-2 backdrop-blur-md"
+          className="z-10 shrink-0 overflow-x-auto border-t border-white/10 bg-black/55 px-4 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur-md"
         >
-          {items.map((it, n) => (
-            <button
-              key={it.key}
-              type="button"
-              onClick={() => onIndexChange(n)}
-              aria-current={n === index}
-              aria-label={t("common:imageViewer.thumb", { n: n + 1, name: it.name || t("common:imageViewer.unnamed") })}
-              data-image-viewer-thumb={n}
-              className={cn(
-                "flex h-11 w-14 shrink-0 items-center justify-center overflow-hidden rounded-md border-2 bg-white/10 transition-opacity",
-                n === index ? "border-white opacity-100" : "border-transparent opacity-55 hover:opacity-90",
-              )}
-            >
-              {it.src ? (
-                <img
-                  src={it.src}
-                  alt=""
-                  loading="lazy"
-                  crossOrigin={it.authenticated ? "use-credentials" : undefined}
-                  className="size-full object-cover"
-                />
-              ) : (
-                <span className="text-[11px] tabular-nums text-white/80">{n + 1}</span>
-              )}
-            </button>
-          ))}
+          <div className="mx-auto flex w-max items-center gap-2">
+            {items.map((it, n) => (
+              <button
+                key={it.key}
+                type="button"
+                onClick={() => onIndexChange(n)}
+                aria-current={n === index}
+                aria-label={t("common:imageViewer.thumb", { n: n + 1, name: it.name || t("common:imageViewer.unnamed") })}
+                data-image-viewer-thumb={n}
+                className={cn(
+                  "flex h-11 w-14 shrink-0 items-center justify-center overflow-hidden rounded-md border-2 bg-white/10 transition-opacity",
+                  n === index ? "border-white opacity-100" : "border-transparent opacity-55 hover:opacity-90",
+                )}
+              >
+                {it.src ? (
+                  <img
+                    src={it.src}
+                    alt=""
+                    loading="lazy"
+                    crossOrigin={it.authenticated ? "use-credentials" : undefined}
+                    className="size-full object-cover"
+                  />
+                ) : (
+                  <span className="text-[11px] tabular-nums text-white/80">{n + 1}</span>
+                )}
+              </button>
+            ))}
+          </div>
         </div>
       )}
     </>

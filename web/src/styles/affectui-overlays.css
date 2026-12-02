@@ -56,7 +56,8 @@
   .ui-dlgc[data-ending-style] > .ui-dlgc__panel:not([data-command-palette]):not([data-image-viewer]) { animation: ui-dlgc-sheet-out 200ms cubic-bezier(0.4, 0, 1, 1) both; }
 }
 /* Full-viewport image viewer (components/image-viewer.tsx): breaks out of dialog-clean's 480px card width cap
- * so images open fitted to the viewport and can zoom/pan freely across desktop and mobile. */
+ * and <=520px bottom-sheet margins so images open fitted to the viewport and can zoom/pan freely on desktop and mobile. */
+@keyframes steve-image-viewer-in { from { opacity: 0; } }
 .ui-dlgc[data-image-viewer-viewport] {
   --ui-dlgc-scrim: rgb(10 10 12 / 0.88);
   padding: 0;
@@ -67,11 +68,16 @@
   height: 100%;
   max-width: none;
   max-height: none;
+  margin: 0;
   border-radius: 0;
   background: transparent;
   box-shadow: none;
   overflow: hidden;
   padding: 0;
+  animation: steve-image-viewer-in 140ms var(--ui-dlgc-ease) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ui-dlgc > .ui-dlgc__panel[data-image-viewer] { animation: none; }
 }
 /* the command palette (command-palette.tsx) sits near the top, not in the middle */
 .ui-dlgc:has(> [data-command-palette]) { align-items: flex-start; }

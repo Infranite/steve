@@ -1,5 +1,5 @@
 import { itemIds } from "@/data/sync"
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react"
+import { createContext, lazy, Suspense, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react"
 import { Streamdown, defaultComponents, defaultRehypePlugins, defaultRemarkPlugins, parseMarkdownIntoBlocks, useIsCodeFenceIncomplete, type StreamdownProps, type Components, type DefaultComponents, type DiagramPlugin } from "streamdown"
 import { code } from "@/components/markdown-highlight"
 import { cjk } from "@streamdown/cjk"
@@ -127,40 +127,67 @@ function A2uiCode(props: CodeProps) {
   return <Suspense fallback={<A2uiPending loading />}><A2uiBlock src={text(props.children)} streaming={false} code={code} /></Suspense>
 }
 
+const InLink = createContext(false)
 type ImageProps = ComponentProps<DefaultComponents["img"]>
 function MarkdownImage({ source, reason, ...props }: ImageProps & { source: MarkdownImageSource | null; reason?: ReturnType<typeof replyFileReason> }) {
-  const t = useT(), root = useRef<HTMLSpanElement>(null), [failed, setFailed] = useState(false), [attempt, setAttempt] = useState(0)
+  const t = useT(), inLink = useContext(InLink), root = useRef<HTMLSpanElement>(null), [failed, setFailed] = useState(false), [attempt, setAttempt] = useState(0)
   const [viewer, setViewer] = useState<{ items: ImageViewerItem[]; index: number } | null>(null)
+  const incomplete = source?.src === "streamdown:incomplete-image"
   // Cached failures may have completed before React attached the event handlers.
   useEffect(() => {
     const img = root.current?.querySelector("img")
     if (img?.complete && !img.naturalWidth) setFailed(true)
   }, [attempt])
-  const openViewer = (e: React.MouseEvent<HTMLSpanElement>) => {
-    if (!source || failed) return
-    if ((e.target as Element | null)?.closest("button, a")) return
+  const openViewer = () => {
+    if (!source || incomplete || failed) return
     const own = root.current?.querySelector<HTMLImageElement>("img")
-    if (!own || !own.complete || !own.naturalWidth) return
+    if (!own) return
     const container = root.current?.closest(".md")
+    /* Collect every non-failed image in the same markdown container, including not-yet-loaded or lazy images. */
     const imgs = container
-      ? [...container.querySelectorAll<HTMLImageElement>("[data-md-image] img")].filter((img) => img.complete && img.naturalWidth > 0)
+      ? [...container.querySelectorAll<HTMLImageElement>("[data-md-image]:not([data-md-image-failed]) img")]
+          .filter((img) => Boolean(img.currentSrc || img.getAttribute("src")))
       : [own]
-    const items: ImageViewerItem[] = imgs.map((img, i) => ({
-      key: `${i}:${img.currentSrc || img.src}`,
+    const list = imgs.includes(own) ? imgs : [own, ...imgs]
+    const items: ImageViewerItem[] = list.map((img, i) => ({
+      key: `${i}:${img.currentSrc || img.getAttribute("src") || img.src}`,
       name: img.alt || t("common:imageViewer.unnamed"),
-      src: img.currentSrc || img.src,
+      src: img.currentSrc || img.getAttribute("src") || img.src,
       authenticated: img.crossOrigin === "use-credentials",
     }))
-    const idx = Math.max(0, imgs.indexOf(own))
-    setViewer({ items, index: idx })
+    setViewer({ items, index: Math.max(0, list.indexOf(own)) })
   }
-  return <span ref={root} className="inline-block max-w-full align-middle [&_[data-streamdown=image-wrapper]]:max-w-full" data-md-image>
-    {source && <span hidden={failed} onClick={openViewer}>
-      <defaultComponents.img {...props} key={attempt} src={source.src} className={cn("h-auto cursor-zoom-in", props.className)}
-        // CORS with credentials also permits the Hub's CORP-protected images in a separately served client.
-        crossOrigin={source.authenticated ? "use-credentials" : props.crossOrigin}
-        onLoad={(e) => { setFailed(false); props.onLoad?.(e) }} onError={(e) => { setFailed(true); props.onError?.(e) }} />
-    </span>}
+  const { node: _node, src: _src, className, crossOrigin, onLoad, onError, alt, ...imgRest } = props
+  const label = alt || t("common:imageViewer.unnamed")
+  const imgEl = source && !incomplete ? (
+    <img
+      {...imgRest}
+      key={attempt}
+      src={source.src}
+      alt={alt ?? ""}
+      hidden={inLink ? failed : undefined}
+      // CORS with credentials also permits the Hub's CORP-protected images in a separately served client.
+      crossOrigin={source.authenticated ? "use-credentials" : crossOrigin}
+      data-streamdown="image"
+      className={cn(inLink ? "my-4 inline-block h-auto max-w-full rounded-lg" : "block h-auto max-w-full rounded-lg", className)}
+      onLoad={(e) => { setFailed(false); onLoad?.(e) }}
+      onError={(e) => { setFailed(true); onError?.(e) }}
+    />
+  ) : null
+  return <span ref={root} className="inline-block max-w-full align-middle [&_[data-streamdown=image-wrapper]]:max-w-full" data-md-image data-md-image-failed={failed ? "" : undefined}>
+    {source && incomplete && <defaultComponents.img {...props} key={attempt} src={source.src} />}
+    {imgEl && (inLink ? imgEl : (
+      <button
+        type="button"
+        hidden={failed}
+        onClick={openViewer}
+        aria-label={t("common:imageViewer.view", { name: label })}
+        title={t("common:imageViewer.view", { name: label })}
+        className="my-4 inline-block max-w-full cursor-zoom-in rounded-lg border-0 bg-transparent p-0 align-middle focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {imgEl}
+      </button>
+    ))}
     {viewer && (
       <ImageViewer
         open
@@ -191,10 +218,11 @@ function Link({ href, children, node: _n, target: _t, rel: _r, ...rest }: Compon
   /* a file the reply names but Steve did not keep: the name stays as text, why it cannot open is on hover — not a
    * sentence after every such name in the answer */
   if (reason) return <span data-md-file-unavailable={reason} title={t(`misc:markdown.fileUnavailable.${reason}`)} className="break-words underline decoration-dotted decoration-tertiary underline-offset-2">{children}</span>
-  if (href?.startsWith("#/")) return <a {...rest} href={href} onClick={(e) => e.stopPropagation()} className="font-medium tabular-nums steve-link" data-ref={/^#\/items\/(.+)/.exec(href)?.[1]}>{children}</a>
+  const body = <InLink.Provider value={true}>{children}</InLink.Provider>
+  if (href?.startsWith("#/")) return <a {...rest} href={href} onClick={(e) => e.stopPropagation()} className="font-medium tabular-nums steve-link" data-ref={/^#\/items\/(.+)/.exec(href)?.[1]}>{body}</a>
   const delivery = replyDeliveryUrl(href, currentHub())
-  if (delivery) return <a {...rest} href={delivery} onClick={(e) => e.stopPropagation()} className="font-medium steve-link" data-reply-delivery>{children}</a>
-  return <defaultComponents.a {...rest} href={href}>{children}</defaultComponents.a>
+  if (delivery) return <a {...rest} href={delivery} onClick={(e) => e.stopPropagation()} className="font-medium steve-link" data-reply-delivery>{body}</a>
+  return <defaultComponents.a {...rest} href={href}>{body}</defaultComponents.a>
 }
 
 function remarkUnresolvedReplyFiles() {

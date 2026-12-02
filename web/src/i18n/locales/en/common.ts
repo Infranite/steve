@@ -117,6 +117,7 @@ export default {
     prev: "Previous image",
     next: "Next image",
     download: "Download",
+    downloadFailed: "Couldn't download image",
     loadFailed: "Couldn't load image",
     thumb: "View image {{n}}: {{name}}",
     openFull: "Full view",

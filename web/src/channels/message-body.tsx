@@ -150,7 +150,7 @@ export function ChannelMessageBody({ message: m, provider }: {
         name: entry.name,
         src: previewMap[entry.attIndex],
         load: (signal) => readChannelImageUrl(entry.url, signal),
-        onDownload: () => downloadChannelResource(entry.url, entry.name, new AbortController().signal),
+        onDownload: (signal) => downloadChannelResource(entry.url, entry.name, signal),
       })),
     [imageEntries, previewMap],
   )

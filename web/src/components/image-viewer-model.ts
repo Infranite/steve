@@ -24,8 +24,15 @@ export const IMAGE_DRAG_THRESHOLD_PX = 4
 export const IMAGE_SWIPE_THRESHOLD_PX = 50
 /** Horizontal-to-vertical ratio required for a swipe gesture to switch images. */
 export const IMAGE_SWIPE_AXIS_RATIO = 1.5
-/** Tolerance used when matching current scale against fit or 1:1. */
-export const IMAGE_SCALE_EPSILON = 0.015
+/** Relative tolerance (1%) when comparing zoom scales across both normal and ultra-tall/wide images. */
+export const IMAGE_SCALE_REL_EPSILON = 0.01
+/** Absolute tolerance floor for scale comparisons near very small fit ratios. */
+export const IMAGE_SCALE_ABS_EPSILON = 1e-4
+
+/** Scale tolerance proportional to `target` so tiny fit ratios never collapse distinct zoom steps. */
+export function scaleEpsilon(target: number): number {
+  return Math.max(IMAGE_SCALE_ABS_EPSILON, Math.abs(target) * IMAGE_SCALE_REL_EPSILON)
+}
 
 export type Size = { w: number; h: number }
 export type Point = { x: number; y: number }
@@ -156,8 +163,8 @@ export function toggleDoubleClickZoom(
   anchor: Point = { x: 0, y: 0 },
 ): ViewerTransform {
   const fit = validSize(natural) && validSize(stage) ? computeFitScale(natural, stage) : 1
-  if (transform.mode === "fit" || Math.abs(transform.scale - fit) <= IMAGE_SCALE_EPSILON) {
-    const target = fit < 1 - IMAGE_SCALE_EPSILON ? 1 : IMAGE_DOUBLE_CLICK_ZOOM
+  if (transform.mode === "fit" || Math.abs(transform.scale - fit) <= scaleEpsilon(fit)) {
+    const target = fit < 1 - scaleEpsilon(1) ? 1 : IMAGE_DOUBLE_CLICK_ZOOM
     return zoomToScale(transform, target, natural, stage, anchor)
   }
   return fitTransform(natural, stage)
@@ -166,15 +173,25 @@ export function toggleDoubleClickZoom(
 export function isAtFit(transform: ViewerTransform, natural: Size | null, stage: Size | null): boolean {
   if (transform.mode === "fit") return true
   if (!validSize(natural) || !validSize(stage)) return false
+  const fit = computeFitScale(natural, stage)
   return (
-    Math.abs(transform.scale - computeFitScale(natural, stage)) <= IMAGE_SCALE_EPSILON &&
+    Math.abs(transform.scale - fit) <= scaleEpsilon(fit) &&
     Math.abs(transform.pan.x) <= 1 &&
     Math.abs(transform.pan.y) <= 1
   )
 }
 
 export function isAtActualSize(transform: ViewerTransform): boolean {
-  return Math.abs(transform.scale - 1) <= IMAGE_SCALE_EPSILON
+  return Math.abs(transform.scale - 1) <= scaleEpsilon(1)
+}
+
+export function isAtMinScale(transform: ViewerTransform, natural: Size | null, stage: Size | null): boolean {
+  const minS = minScaleFor(natural, stage)
+  return transform.scale <= minS + scaleEpsilon(minS)
+}
+
+export function isAtMaxScale(transform: ViewerTransform): boolean {
+  return transform.scale >= IMAGE_ZOOM_MAX - scaleEpsilon(IMAGE_ZOOM_MAX)
 }
 
 export function formatZoomPercent(scale: number): string {

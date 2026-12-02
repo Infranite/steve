@@ -97,17 +97,24 @@ function Content({ d, shared, onChange }: { d: Delivery; shared: boolean; onChan
   if (form === "html") return <HtmlPreview d={d} url={url} shared={shared} onChange={onChange} />
   if (form === "image") {
     const label = d.title || d.name
+    const viewLabel = t("common:imageViewer.view", { name: label })
     return <>
-      <img
-        src={url}
-        alt={label}
-        title={t("common:imageViewer.view", { name: label })}
+      <button
+        type="button"
         onClick={() => setViewerOpen(true)}
-        onError={() => setError(t("pages:delivery.contentError"))}
-        className="mx-auto block max-h-[75dvh] max-w-full cursor-zoom-in rounded-lg object-contain"
-        referrerPolicy="no-referrer"
-        data-delivery-image
-      />
+        aria-label={viewLabel}
+        title={viewLabel}
+        className="mx-auto block max-w-full cursor-zoom-in rounded-lg border-0 bg-transparent p-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <img
+          src={url}
+          alt={label}
+          onError={() => setError(t("pages:delivery.contentError"))}
+          className="block max-h-[75dvh] max-w-full rounded-lg object-contain"
+          referrerPolicy="no-referrer"
+          data-delivery-image
+        />
+      </button>
       <ImageViewer
         open={viewerOpen}
         onOpenChange={setViewerOpen}

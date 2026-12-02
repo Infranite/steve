@@ -141,7 +141,7 @@ export function MessageResource({
       <ImageViewer
         open={open}
         onOpenChange={setOpen}
-        items={preview ? [{ key: url ?? name, name, src: preview, onDownload: url ? save : undefined }] : []}
+        items={preview ? [{ key: url ?? name, name, src: preview, onDownload: url ? (signal) => downloadChannelResource(url, name, signal) : undefined }] : []}
         index={0}
         onIndexChange={() => {}}
       />
