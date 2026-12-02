@@ -5,6 +5,8 @@
 set -eu
 python3 scripts/check-public-boundary.py
 python3 scripts/test-public-boundary.py
+python3 scripts/format-locales.py --check
+python3 scripts/test-format-locales.py
 python3 scripts/test-github-asset.py
 python3 scripts/test-package-release.py
 python3 packaging/homebrew/test-sync.py

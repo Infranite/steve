@@ -18,9 +18,10 @@
 //!    ```
 //! 2. Once, at the top of the crate's `lib.rs` (not in a module): `steve_i18n::init!();`. It loads the crate's
 //!    `locales/zh-CN.json` and `locales/en.json` at compile time and rebuilds the crate when either changes.
-//! 3. Put each string in both files, flat keys, one object per file, sorted as you like:
+//! 3. Put each string in both files, flat keys, one object per file, sorted alphabetically by key
+//!    (run `python3 scripts/format-locales.py`; CI enforces this with `--check`):
 //!    ```json
-//!    { "hub.tag.duplicate": "已有同名标签", "hub.error.invalid": "参数不对：%{fields}" }
+//!    { "hub.error.invalid": "参数不对：%{fields}", "hub.tag.duplicate": "已有同名标签" }
 //!    ```
 //! 4. Call `steve_i18n::t!("hub.tag.duplicate")` or `steve_i18n::t!("hub.error.invalid", fields = list)`.
 //!    It returns a `String` in the request's language.

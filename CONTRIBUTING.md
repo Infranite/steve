@@ -18,6 +18,8 @@ The full test suite runs in CI, not on your machine: locally, run the checks of 
 ```sh
 python3 scripts/test-public-boundary.py
 python3 scripts/check-public-boundary.py
+python3 scripts/test-format-locales.py
+python3 scripts/format-locales.py --check
 python3 ops/test-cut-release.py
 python3 ops/test-rehearse-upgrade.py
 python3 ops/test-check-migration-lock.py
