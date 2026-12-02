@@ -870,13 +870,9 @@ fn status_default_branch<'a>(repo: &'a RepoRow, payload: &Value) -> Option<&'a s
         .then_some(repo.default_branch.as_str())
 }
 
-fn fail_ids_of(outcome: &crate::ci_triage::SignalCheckOutcome<'_>) -> BTreeSet<String> {
-    match outcome {
-        crate::ci_triage::SignalCheckOutcome::Failed { failing } => {
-            failing.iter().map(|c| c.ext_id.clone()).collect()
-        }
-        _ => BTreeSet::new(),
-    }
+fn fail_key_of(failing: &[&CheckRow]) -> String {
+    let ids: BTreeSet<&str> = failing.iter().map(|c| c.ext_id.as_str()).collect();
+    ids.into_iter().collect::<Vec<_>>().join(",")
 }
 
 fn failure_head_targets(
@@ -884,11 +880,11 @@ fn failure_head_targets(
     sha: &str,
     branch: Option<&str>,
     open_prs: &[PrRow],
-    existing_checks: &[CheckRow],
     simulated_checks: &[CheckRow],
 ) -> Vec<HeadTarget> {
     use crate::ci_triage::{
-        SignalCheckOutcome, effective_required_checks, evaluate_checks_for_signal,
+        SignalCheckOutcome, ci_failure_external_id_for_branch, ci_failure_external_id_for_pr,
+        effective_required_checks, evaluate_checks_for_signal, has_emitted_ci_failure,
     };
 
     let settings = Settings::of(&repo.settings);
@@ -900,15 +896,17 @@ fn failure_head_targets(
                 &settings.required_checks,
                 &pr.base_ref,
             );
-            let before_eval = evaluate_checks_for_signal(existing_checks, Some(&pr_req));
-            let after_eval = evaluate_checks_for_signal(simulated_checks, Some(&pr_req));
-            if matches!(after_eval, SignalCheckOutcome::Failed { .. })
-                && fail_ids_of(&after_eval) != fail_ids_of(&before_eval)
+            if let SignalCheckOutcome::Failed { failing } =
+                evaluate_checks_for_signal(simulated_checks, Some(&pr_req))
             {
-                targets.push(HeadTarget::Pr {
-                    number: pr.number,
-                    sha: sha.to_string(),
-                });
+                let external_id =
+                    ci_failure_external_id_for_pr(&pr.id, sha, &fail_key_of(&failing));
+                if !has_emitted_ci_failure(&repo.poll_state, &external_id) {
+                    targets.push(HeadTarget::Pr {
+                        number: pr.number,
+                        sha: sha.to_string(),
+                    });
+                }
             }
         }
     } else if branch == Some(repo.default_branch.as_str()) {
@@ -917,15 +915,21 @@ fn failure_head_targets(
             &settings.required_checks,
             &repo.default_branch,
         );
-        let before_eval = evaluate_checks_for_signal(existing_checks, Some(&br_req));
-        let after_eval = evaluate_checks_for_signal(simulated_checks, Some(&br_req));
-        if matches!(after_eval, SignalCheckOutcome::Failed { .. })
-            && fail_ids_of(&after_eval) != fail_ids_of(&before_eval)
+        if let SignalCheckOutcome::Failed { failing } =
+            evaluate_checks_for_signal(simulated_checks, Some(&br_req))
         {
-            targets.push(HeadTarget::Branch {
-                branch: repo.default_branch.clone(),
-                sha: sha.to_string(),
-            });
+            let external_id = ci_failure_external_id_for_branch(
+                &repo.id,
+                &repo.default_branch,
+                sha,
+                &fail_key_of(&failing),
+            );
+            if !has_emitted_ci_failure(&repo.poll_state, &external_id) {
+                targets.push(HeadTarget::Branch {
+                    branch: repo.default_branch.clone(),
+                    sha: sha.to_string(),
+                });
+            }
         }
     }
     targets
@@ -1095,7 +1099,10 @@ impl GitHub {
                         run_attempt: ev_attempt,
                     },
                 );
-                Some(format!("/repos/{}/actions/runs/{run}/jobs", repo.full_name))
+                Some(format!(
+                    "/repos/{}/actions/runs/{run}/jobs?filter=latest",
+                    repo.full_name
+                ))
             }
             _ => None,
         };
@@ -1263,8 +1270,7 @@ impl GitHub {
                     cancelled_run_ids.push(row.ext_id.clone());
                 }
             }
-            let targets =
-                failure_head_targets(repo, &sha, branch, &open_prs, &existing_checks, &simulated);
+            let targets = failure_head_targets(repo, &sha, branch, &open_prs, &simulated);
             if !targets.is_empty() {
                 self.verify_heads(repo, &targets, &mut f.heads)
                     .await
@@ -1320,7 +1326,10 @@ impl GitHub {
                 }
             }
             if !f.run_jobs.contains_key(&rid) {
-                let jobs_path = format!("/repos/{}/actions/runs/{rid}/jobs", repo.full_name);
+                let jobs_path = format!(
+                    "/repos/{}/actions/runs/{rid}/jobs?filter=latest",
+                    repo.full_name
+                );
                 if let Ok(job_list) = conn.get_all(&jobs_path, Some("jobs")).await {
                     let mut rows = Vec::with_capacity(job_list.len());
                     for v in &job_list {
@@ -2149,10 +2158,13 @@ impl GitHub {
     ) -> Result<(), ApplyTxError> {
         use crate::ci_triage::{
             CheckEvidence, CiFailureOwner, SignalCheckOutcome, build_ci_failure_prompt,
-            cached_default_branch_head, classify_ci_failure, effective_required_checks,
-            evaluate_checks_for_signal_with_context, filter_gate_checks, is_sha_superseded,
-            open_or_merge_ci_rerun_decision, record_default_branch_infra_streak, resolve_pr_owner,
-            store_required_checks, update_default_branch_head,
+            cached_default_branch_head, ci_failure_external_id_for_branch,
+            ci_failure_external_id_for_pr, classify_ci_failure, effective_required_checks,
+            evaluate_checks_for_signal, evaluate_checks_for_signal_with_context,
+            filter_gate_checks, has_emitted_ci_failure, is_sha_superseded,
+            open_or_merge_ci_rerun_decision, record_default_branch_infra_streak,
+            record_emitted_ci_failure, resolve_pr_owner, store_required_checks,
+            update_default_branch_head,
         };
         use steve_types::{CiFailureTarget, CiSuggestedAction};
 
@@ -2251,8 +2263,10 @@ impl GitHub {
             let pr_state = heads.pr_state(pr.number, sha);
             let pr_req =
                 effective_required_checks(&poll_state, &settings.required_checks, &pr.base_ref);
-            let before_eval =
-                evaluate_checks_for_signal_with_context(&before, Some(&pr_req), Some(&triage_ctx));
+            let before_passed = matches!(
+                evaluate_checks_for_signal(&before, Some(&pr_req)),
+                SignalCheckOutcome::Passed
+            );
             let after_eval =
                 evaluate_checks_for_signal_with_context(&after, Some(&pr_req), Some(&triage_ctx));
             if pr_state == Some(HeadState::Superseded) {
@@ -2262,10 +2276,12 @@ impl GitHub {
                     sha,
                     "github check signal suppressed: PR head superseded"
                 );
-                if matches!(&after_eval, SignalCheckOutcome::Failed { .. })
-                    && fail_ids_of(&after_eval) != fail_ids_of(&before_eval)
-                {
-                    fx.check_metrics.push(("pr", "superseded"));
+                if let SignalCheckOutcome::Failed { failing } = &after_eval {
+                    let external_id =
+                        ci_failure_external_id_for_pr(&pr.id, sha, &fail_key_of(failing));
+                    if !has_emitted_ci_failure(&poll_state, &external_id) {
+                        fx.check_metrics.push(("pr", "superseded"));
+                    }
                 }
                 continue;
             }
@@ -2289,9 +2305,7 @@ impl GitHub {
             fx.gh.insert(pr.id.clone());
 
             match after_eval {
-                SignalCheckOutcome::Passed
-                    if !matches!(before_eval, SignalCheckOutcome::Passed) =>
-                {
+                SignalCheckOutcome::Passed if !before_passed => {
                     fx.check_metrics.push(("pr", "passed"));
                     fx.signals.push(self.pr_signal(
                         repo,
@@ -2305,10 +2319,9 @@ impl GitHub {
                     ));
                 }
                 SignalCheckOutcome::Failed { failing } => {
-                    let after_ids = fail_ids_of(&SignalCheckOutcome::Failed {
-                        failing: failing.clone(),
-                    });
-                    if after_ids == fail_ids_of(&before_eval) {
+                    let fail_key = fail_key_of(&failing);
+                    let external_id = ci_failure_external_id_for_pr(&pr.id, sha, &fail_key);
+                    if has_emitted_ci_failure(&poll_state, &external_id) {
                         continue;
                     }
                     if pr_state != Some(HeadState::Live) {
@@ -2320,7 +2333,6 @@ impl GitHub {
                             }],
                         });
                     }
-                    let fail_key = after_ids.into_iter().collect::<Vec<_>>().join(",");
                     let failed = failed_entries(&failing);
                     let names: Vec<&str> = failing.iter().map(|c| c.name.as_str()).collect();
                     let evidence = build_evidence(&failing, fetched);
@@ -2352,7 +2364,7 @@ impl GitHub {
                         repo,
                         &pr,
                         "github.check_failed",
-                        format!("checks:{}:{sha}:failure:{fail_key}", pr.id),
+                        external_id.clone(),
                         format!(
                             "{} · PR #{} 检查失败：{}",
                             repo.full_name,
@@ -2424,6 +2436,7 @@ impl GitHub {
                             }
                         }
                     }
+                    poll_state_dirty |= record_emitted_ci_failure(&mut poll_state, &external_id);
                     fx.triage_metrics.push((
                         "pr",
                         ci_category_label(classification.category),
@@ -2442,10 +2455,9 @@ impl GitHub {
         if prs.is_empty() && branch == Some(repo.default_branch.as_str()) {
             let b = &repo.default_branch;
             let branch_req = effective_required_checks(&poll_state, &settings.required_checks, b);
-            let before_eval = evaluate_checks_for_signal_with_context(
-                &before,
-                Some(&branch_req),
-                Some(&triage_ctx),
+            let before_passed = matches!(
+                evaluate_checks_for_signal(&before, Some(&branch_req)),
+                SignalCheckOutcome::Passed
             );
             let after_eval = evaluate_checks_for_signal_with_context(
                 &after,
@@ -2457,9 +2469,7 @@ impl GitHub {
                 .as_deref()
                 .or_else(|| cached_default_branch_head(&poll_state));
             match after_eval {
-                SignalCheckOutcome::Passed
-                    if !matches!(before_eval, SignalCheckOutcome::Passed) =>
-                {
+                SignalCheckOutcome::Passed if !before_passed => {
                     let (dirty, _) = record_default_branch_infra_streak(
                         &mut poll_state,
                         b,
@@ -2488,10 +2498,10 @@ impl GitHub {
                     fx.gh.insert(repo.id.clone());
                 }
                 SignalCheckOutcome::Failed { failing } => {
-                    let after_ids = fail_ids_of(&SignalCheckOutcome::Failed {
-                        failing: failing.clone(),
-                    });
-                    if after_ids != fail_ids_of(&before_eval) {
+                    let fail_key = fail_key_of(&failing);
+                    let external_id =
+                        ci_failure_external_id_for_branch(&repo.id, b, sha, &fail_key);
+                    if !has_emitted_ci_failure(&poll_state, &external_id) {
                         match heads.branch_state(b, sha) {
                             Some(HeadState::Superseded) => {
                                 tracing::info!(
@@ -2516,8 +2526,6 @@ impl GitHub {
                                 if is_sha_superseded(sha, live_head) {
                                     fx.check_metrics.push(("branch", "superseded"));
                                 } else {
-                                    let fail_key =
-                                        after_ids.into_iter().collect::<Vec<_>>().join(",");
                                     let failed = failed_entries(&failing);
                                     let names: Vec<&str> =
                                         failing.iter().map(|c| c.name.as_str()).collect();
@@ -2601,6 +2609,8 @@ impl GitHub {
                                         );
                                         poll_state_dirty |= dirty;
                                     }
+                                    poll_state_dirty |=
+                                        record_emitted_ci_failure(&mut poll_state, &external_id);
                                     fx.triage_metrics.push((
                                         "branch",
                                         ci_category_label(classification.category),
@@ -2609,10 +2619,7 @@ impl GitHub {
                                     fx.check_metrics.push(("branch", "failed"));
                                     fx.signals.push(SignalEvent {
                                         type_key: "github.check_failed".into(),
-                                        external_id: format!(
-                                            "checks:{}:{b}:{sha}:failure:{fail_key}",
-                                            repo.id
-                                        ),
+                                        external_id,
                                         occurred: now,
                                         thread_key: Some(format!("branch:{}:{b}", repo.id)),
                                         group_key: Some(format!("repo:{}", repo.id)),

@@ -925,7 +925,9 @@ async fn b46_manually_cancelled_workflow_run_with_failing_ci_gate_opens_no_card(
     let run2 = h.fake.run_of(web2).expect("run2");
     let gate2 = h.fake.set_check(REPO, sha2, "CI gate", Some("failure"));
     h.fake.set_check_steps(gate2, &["Require every job"]);
-    // Leave run_conclusions unset to prove defense-in-depth via `/actions/runs/{id}/jobs` siblings.
+    // Per real GitHub Actions semantics, a manually cancelled workflow run reports
+    // `conclusion = "cancelled"` on `GET /actions/runs/{id}`.
+    h.fake.set_run_conclusion(run2, "cancelled");
     let cr_payload = json!({
         "action": "completed",
         "check_run": {
@@ -1087,5 +1089,336 @@ async fn b46_superseded_run_attempt_never_opens_card_while_newer_attempt_runs_or
         created.len(),
         1,
         "genuine latest-attempt failure must still open a proposal card"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_in_progress_check_run_then_completed_workflow_run_still_emits_real_failure() {
+    let h = setup().await;
+    h.fake
+        .set_branch_required_checks(REPO, "main", &["CI gate"]);
+
+    // Repro 1A (default branch): `rust-test` and `CI gate` genuinely fail; `check_suite.completed`
+    // arrives while `GET /actions/runs/{rid}` still reports `status = "in_progress"` (API lag).
+    // Failing check rows are persisted into `gh_checks` and emission is deferred (`Pending`, 0
+    // cards). When `workflow_run.completed` arrives with `status = "completed", conclusion =
+    // "failure"`, `before == after` in `gh_checks` MUST NOT swallow the real failure!
+    let sha1 = defaults::BASE_SHA;
+    let test1 = h.fake.set_check(REPO, sha1, "rust-test", Some("failure"));
+    h.fake.set_check_steps(test1, &["Checkout", "Run tests"]);
+    let gate1 = h.fake.set_check(REPO, sha1, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate1, &["Require every job"]);
+    let run1 = h.fake.run_of(gate1).expect("run1");
+    h.fake.set_run_state(run1, "in_progress", None, 1);
+
+    emit_suite_completed(&h, sha1, "main").await;
+    assert!(
+        h.flow_core.created().is_empty(),
+        "while live workflow run is still in_progress, failure emission must wait"
+    );
+
+    h.fake.set_run_state(run1, "completed", Some("failure"), 1);
+    let wf_completed = json!({
+        "action": "completed",
+        "workflow_run": {
+            "id": run1,
+            "run_attempt": 1,
+            "head_branch": "main",
+            "head_sha": sha1,
+            "status": "completed",
+            "conclusion": "failure",
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res = h
+        .fake
+        .emit("workflow_run", &wf_completed)
+        .await
+        .expect("emit workflow_run.completed");
+    assert_eq!(res.status, 202);
+    settle_all(&h).await;
+
+    assert_eq!(
+        h.flow_core.created().len(),
+        1,
+        "settling from in_progress to completed failure with unchanged gh_checks must open 1 card"
+    );
+
+    // Duplicate redelivery of the same settled failure must stay deduplicated (still 1 card).
+    let res_dup = h
+        .fake
+        .emit("workflow_run", &wf_completed)
+        .await
+        .expect("emit duplicate workflow_run.completed");
+    assert_eq!(res_dup.status, 202);
+    settle_all(&h).await;
+    assert_eq!(
+        h.flow_core.created().len(),
+        1,
+        "duplicate delivery of already-emitted failure must not open a second card"
+    );
+
+    // Same timing on an open third-party PR: `check_suite.completed` arrives while live run is
+    // `in_progress`, followed by `workflow_run.completed` (`completed / failure`).
+    let pr_sha = "cccccccccccccccccccccccccccccccccccccccc";
+    let pr_num = h
+        .fake
+        .open_pr(
+            REPO,
+            "contrib/real-failure",
+            pr_sha,
+            "Third-party PR",
+            "",
+            "outside-contrib",
+        )
+        .expect("open PR");
+    h.gh.poll_repo(&h.repo).await.expect("poll PR");
+    settle_all(&h).await;
+
+    let pr_test = h.fake.set_check(REPO, pr_sha, "rust-test", Some("failure"));
+    h.fake.set_check_steps(pr_test, &["Checkout", "Run tests"]);
+    let pr_gate = h.fake.set_check(REPO, pr_sha, "CI gate", Some("failure"));
+    h.fake.set_check_steps(pr_gate, &["Require every job"]);
+    let pr_run = h.fake.run_of(pr_gate).expect("pr_run");
+    h.fake.set_run_state(pr_run, "in_progress", None, 1);
+
+    emit_suite_completed(&h, pr_sha, "contrib/real-failure").await;
+    assert_eq!(
+        h.flow_core.created().len(),
+        1,
+        "PR failure must wait while live workflow run is in_progress"
+    );
+
+    h.fake
+        .set_run_state(pr_run, "completed", Some("failure"), 1);
+    let pr_wf = json!({
+        "action": "completed",
+        "workflow_run": {
+            "id": pr_run,
+            "run_attempt": 1,
+            "head_branch": "contrib/real-failure",
+            "head_sha": pr_sha,
+            "status": "completed",
+            "conclusion": "failure",
+            "pull_requests": [{"number": pr_num, "base": {"ref": "main"}}]
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res = h
+        .fake
+        .emit("workflow_run", &pr_wf)
+        .await
+        .expect("emit PR workflow_run.completed");
+    assert_eq!(res.status, 202);
+    settle_all(&h).await;
+
+    assert_eq!(
+        h.flow_core.created().len(),
+        2,
+        "PR failure transitioning from in_progress to completed must open 1 proposal card"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_delayed_attempt1_webhook_does_not_swallow_attempt2_real_failure() {
+    let h = setup().await;
+    h.fake
+        .set_branch_required_checks(REPO, "main", &["CI gate"]);
+
+    // Repro 1B (out-of-order attempts): Attempt 2 already failed on GitHub (`completed`,
+    // `failure`, `run_attempt = 2`). A delayed Attempt 1 `workflow_run.completed` (`run_attempt =
+    // 1`) arrives first, fetches `/actions/runs/{rid}/jobs?filter=latest` (storing Attempt 2's
+    // failing rows in `gh_checks`), and suppresses emission (`live_attempt > ev_attempt`).
+    // When Attempt 2's own `workflow_run.completed` (`run_attempt = 2`) arrives next, Steve MUST
+    // still emit `github.check_failed` and open 1 proposal card!
+    let sha = defaults::BASE_SHA;
+    let test = h.fake.set_check(REPO, sha, "rust-test", Some("failure"));
+    h.fake.set_check_steps(test, &["Checkout", "Run tests"]);
+    let gate = h.fake.set_check(REPO, sha, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate, &["Require every job"]);
+    let run = h.fake.run_of(gate).expect("run");
+    h.fake.set_run_state(run, "completed", Some("failure"), 2);
+
+    let delayed_a1 = json!({
+        "action": "completed",
+        "workflow_run": {
+            "id": run,
+            "run_attempt": 1,
+            "head_branch": "main",
+            "head_sha": sha,
+            "status": "completed",
+            "conclusion": "failure",
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res1 = h
+        .fake
+        .emit("workflow_run", &delayed_a1)
+        .await
+        .expect("emit delayed attempt 1");
+    assert_eq!(res1.status, 202);
+    settle_all(&h).await;
+    assert!(
+        h.flow_core.created().is_empty(),
+        "delayed Attempt 1 webhook must be suppressed while live run is at Attempt 2"
+    );
+
+    let fresh_a2 = json!({
+        "action": "completed",
+        "workflow_run": {
+            "id": run,
+            "run_attempt": 2,
+            "head_branch": "main",
+            "head_sha": sha,
+            "status": "completed",
+            "conclusion": "failure",
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res2 = h
+        .fake
+        .emit("workflow_run", &fresh_a2)
+        .await
+        .expect("emit fresh attempt 2");
+    assert_eq!(res2.status, 202);
+    settle_all(&h).await;
+    assert_eq!(
+        h.flow_core.created().len(),
+        1,
+        "Attempt 2 real failure must NOT be poisoned by earlier delayed Attempt 1 webhook"
+    );
+
+    // Redelivery of Attempt 2 stays idempotent (still 1 card).
+    let res3 = h
+        .fake
+        .emit("workflow_run", &fresh_a2)
+        .await
+        .expect("emit duplicate attempt 2");
+    assert_eq!(res3.status, 202);
+    settle_all(&h).await;
+    assert_eq!(h.flow_core.created().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposal() {
+    let h = setup().await;
+    h.fake
+        .set_branch_required_checks(REPO, "main", &["CI gate"]);
+
+    // Repro 2: In GitHub Actions, a job that ran steps and exceeded `timeout-minutes` ends with
+    // `conclusion = "cancelled"`, non-empty `steps`, and a `"has exceeded the maximum execution
+    // time"` annotation, while `if: always()` `CI gate` fails and `workflow_run.conclusion` is
+    // `"failure"` (NOT `"cancelled"`). This is a genuine hang/timeout failure and MUST NOT be
+    // swallowed as a cancelled or unacquired run!
+    let sha1 = defaults::BASE_SHA;
+    let web1 = h.fake.set_check(REPO, sha1, "web", Some("success"));
+    h.fake.set_check_steps(web1, &["Checkout", "npm test"]);
+    let hung1 = h.fake.set_check(
+        REPO,
+        sha1,
+        "rust-test (ubuntu-22.04, 1/4)",
+        Some("cancelled"),
+    );
+    h.fake
+        .set_check_steps(hung1, &["Checkout", "Run cargo test"]);
+    h.fake.set_check_annotations(
+        hung1,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job running on runner GitHub Actions 12 has exceeded the maximum execution time of 45 minutes."
+        })],
+    );
+    let gate1 = h.fake.set_check(REPO, sha1, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate1, &["Require every job"]);
+    let run1 = h.fake.run_of(gate1).expect("run1");
+    h.fake.set_run_state(run1, "completed", Some("failure"), 1);
+
+    let wf1 = json!({
+        "action": "completed",
+        "workflow_run": {
+            "id": run1,
+            "run_attempt": 1,
+            "head_branch": "main",
+            "head_sha": sha1,
+            "status": "completed",
+            "conclusion": "failure",
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res = h
+        .fake
+        .emit("workflow_run", &wf1)
+        .await
+        .expect("emit timeout-minutes workflow_run");
+    assert_eq!(res.status, 202);
+    settle_all(&h).await;
+
+    let total_cards =
+        h.flow_core.created().len() + h.env.store().decisions().open(WS).unwrap().len();
+    assert_eq!(
+        total_cards, 1,
+        "step-running timeout-minutes cancelled job with workflow_run.conclusion=failure must open a card"
+    );
+
+    // Mixed run: one unacquired macOS job (`steps = []`, `"not acquired by Runner"`) + one
+    // step-running timed-out/cancelled Linux job (`steps` non-empty) + failing `CI gate` ->
+    // `scripts/rerun-unacquired.py` refuses to treat this as unacquired-only, so Steve MUST open
+    // a proposal card here too!
+    let sha2 = "dddddddddddddddddddddddddddddddddddddddd";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha2.into());
+        }
+    });
+    let mac2 = h
+        .fake
+        .set_check(REPO, sha2, "rust-build (macos-15)", Some("cancelled"));
+    h.fake.set_check_annotations(
+        mac2,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+        })],
+    );
+    let hung2 = h.fake.set_check(
+        REPO,
+        sha2,
+        "rust-test (ubuntu-22.04, 1/4)",
+        Some("cancelled"),
+    );
+    h.fake
+        .set_check_steps(hung2, &["Checkout", "Run cargo test"]);
+    h.fake.set_check_annotations(
+        hung2,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job running on runner GitHub Actions 19 has exceeded the maximum execution time of 45 minutes."
+        })],
+    );
+    let gate2 = h.fake.set_check(REPO, sha2, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate2, &["Require every job"]);
+    let run2 = h.fake.run_of(gate2).expect("run2");
+    h.fake.set_run_state(run2, "completed", Some("failure"), 1);
+
+    emit_suite_completed(&h, sha2, "main").await;
+    assert_eq!(
+        h.flow_core.created().len(),
+        2,
+        "mixed unacquired macOS + step-running timeout-cancelled Linux run must still open a proposal"
     );
 }
