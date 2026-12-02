@@ -56,5 +56,10 @@
   "github.push.no_node": "没有可用的设备节点执行 Git 操作：%{detail}",
   "github.push.no_git_nodes": "请确认本地或目标设备节点已连接",
   "github.push.no_node_head": "事项工作区未绑定到在线节点，无法读取分支提交",
-  "github.push.no_node_push": "事项工作区未绑定到在线节点，无法推送分支"
+  "github.push.no_node_push": "事项工作区未绑定到在线节点，无法推送分支",
+  "github.sync.fetch_checks_failed": "没取到检查列表：%{error}",
+  "github.sync.fetch_jobs_failed": "没取到工作流的 job：%{error}",
+  "github.sync.fetch_pr_failed": "没取到 PR 状态：%{error}",
+  "github.sync.fetch_branch_head_failed": "没取到分支头提交：%{error}",
+  "github.sync.head_verify_retry_exhausted": "并发更新超过 %{limit} 次，未能核实最新头提交"
 }

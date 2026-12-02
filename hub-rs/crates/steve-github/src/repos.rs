@@ -186,10 +186,10 @@ pub fn check_state(c: &CheckRow) -> &'static str {
     if c.status != "completed" {
         return "pending";
     }
-    match c.conclusion.as_deref() {
-        Some("success") => "ok",
-        Some("skipped" | "neutral") => "skipped",
-        Some(_) => "fail",
+    match crate::sync::CheckConclusion::parse(c.conclusion.as_deref()) {
+        Some(crate::sync::CheckConclusion::Success) => "ok",
+        Some(conclusion) if conclusion.is_failure() => "fail",
+        Some(_) => "skipped",
         None => "pending",
     }
 }
@@ -1366,5 +1366,44 @@ mod tests {
         assert_eq!(parse_remote("https://gitlab.com/a/b.git"), None);
         assert_eq!(parse_remote("https://github.com/a"), None);
         assert_eq!(parse_remote("https://github.com/a/b/c"), None);
+    }
+
+    #[test]
+    fn check_state_classifies_structured_conclusions() {
+        let mk = |status: &str, conclusion: Option<&str>| CheckRow {
+            repo_id: "ghr_1".into(),
+            workspace_id: "default".into(),
+            head_sha: "abc".into(),
+            kind: "check_run".into(),
+            ext_id: "1".into(),
+            name: "build".into(),
+            status: status.into(),
+            conclusion: conclusion.map(String::from),
+            url: String::new(),
+            run_id: None,
+            job_id: None,
+            summary: String::new(),
+            started: None,
+            completed: None,
+            updated: 0,
+        };
+        assert_eq!(check_state(&mk("queued", None)), "pending");
+        assert_eq!(check_state(&mk("in_progress", Some("failure"))), "pending");
+        assert_eq!(check_state(&mk("completed", None)), "pending");
+        assert_eq!(check_state(&mk("completed", Some("success"))), "ok");
+        assert_eq!(check_state(&mk("completed", Some("skipped"))), "skipped");
+        assert_eq!(check_state(&mk("completed", Some("neutral"))), "skipped");
+        assert_eq!(check_state(&mk("completed", Some("cancelled"))), "skipped");
+        assert_eq!(check_state(&mk("completed", Some("stale"))), "skipped");
+        assert_eq!(check_state(&mk("completed", Some("failure"))), "fail");
+        assert_eq!(check_state(&mk("completed", Some("timed_out"))), "fail");
+        assert_eq!(
+            check_state(&mk("completed", Some("action_required"))),
+            "fail"
+        );
+        assert_eq!(
+            check_state(&mk("completed", Some("startup_failure"))),
+            "fail"
+        );
     }
 }

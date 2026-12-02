@@ -533,7 +533,9 @@ async fn get_branch(
     ok(200, branch_json(&w, &full, &b, &sha))
 }
 
-/// `GET /repos/{o}/{r}/git/ref/heads/{branch}`: one branch and its commit.
+/// `GET /repos/{o}/{r}/git/ref/heads/{branch}`: one branch and its commit. When `{branch}` does
+/// not exist but branches sharing it as a prefix do, GitHub returns a 200 JSON array of matching
+/// refs rather than 404.
 async fn get_ref(
     State(s): State<AppState>,
     h: HeaderMap,
@@ -542,13 +544,24 @@ async fn get_ref(
     let w = s.lock();
     let p = principal(&s, &w, &h)?;
     let full = repo(&w, &p, &o, &r)?.full_name();
-    let Some(sha) = w.branches(&full).get(&b).cloned() else {
+    let branches = w.branches(&full);
+    if let Some(sha) = branches.get(&b).cloned() {
+        return ok(
+            200,
+            json!({"ref": format!("refs/heads/{b}"), "object": {"type": "commit", "sha": sha}}),
+        );
+    }
+    let prefix_matches: Vec<Value> = branches
+        .into_iter()
+        .filter(|(name, _)| name.starts_with(&b))
+        .map(|(name, sha)| {
+            json!({"ref": format!("refs/heads/{name}"), "object": {"type": "commit", "sha": sha}})
+        })
+        .collect();
+    if prefix_matches.is_empty() {
         return Err(ApiError::not_found());
-    };
-    ok(
-        200,
-        json!({"ref": format!("refs/heads/{b}"), "object": {"type": "commit", "sha": sha}}),
-    )
+    }
+    ok(200, Value::Array(prefix_matches))
 }
 
 async fn delete_ref(

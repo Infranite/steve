@@ -2356,4 +2356,32 @@ mod tests {
             assert!(text.contains(line), "missing `{line}` in:\n{text}");
         }
     }
+
+    #[test]
+    fn github_check_signal_metric_is_described_and_recorded() {
+        let recorder = recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            catalog::describe();
+            for outcome in ["failed", "passed", "superseded", "non_failing"] {
+                metrics::counter!(
+                    "steve_github_check_signal_total",
+                    "scope" => "branch",
+                    "outcome" => outcome
+                )
+                .increment(1);
+            }
+        });
+        let text = handle.render();
+        for line in [
+            "# HELP steve_github_check_signal_total ",
+            "# TYPE steve_github_check_signal_total counter",
+            "steve_github_check_signal_total{scope=\"branch\",outcome=\"failed\"} 1",
+            "steve_github_check_signal_total{scope=\"branch\",outcome=\"passed\"} 1",
+            "steve_github_check_signal_total{scope=\"branch\",outcome=\"superseded\"} 1",
+            "steve_github_check_signal_total{scope=\"branch\",outcome=\"non_failing\"} 1",
+        ] {
+            assert!(text.contains(line), "missing `{line}` in:\n{text}");
+        }
+    }
 }
