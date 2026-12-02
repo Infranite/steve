@@ -10,7 +10,7 @@
 //!
 //! The channel-specific parts stay where they were:
 //! - the inline answer is composed by the channel composer (persona, safety rules, knowledge by
-//!   disclosure level: [`Channels::conv_answer`]), research gets the same frame
+//!   disclosure level: [`Channels::conv_reply`]), research gets the same frame
 //!   ([`Channels::conv_research_context`]);
 //! - in a space with outside members research and items are off: Steve answers in place, and what
 //!   would have been an item is offered to you in the conversation instead;
@@ -18,7 +18,7 @@
 //!   (C4's composer decides reply, skip or ask); only your own `/bot` does, and of what the
 //!   conversation says about it only the composer's answer to that turn goes back to the space —
 //!   kept on the turn (`meta.chan_gen`, [`Composed`]), said exactly as written. A completed research
-//!   result re-enters that composer through [`Channels::conv_research_answer`]; raw or incomplete
+//!   result re-enters that composer through [`Channels::conv_reply`]; raw or incomplete
 //!   research never grants sending authority. The router's questions and suggestions, receipts
 //!   and the thread's own state (queue full, stop, error: [`system_text`]) stay in the conversation;
 //! - configuration changes, `#ST-n`, “送到事项” and `/汇报` never come from a chat (steve-core treats
@@ -78,6 +78,116 @@ pub(crate) fn conv_operation(_m: &steve_store::Message, origin: &str, purpose: &
     format!("conv:{origin}:{purpose}")
 }
 
+/// Builds the secret-free, bounded `disclosure_check` step persisted into
+/// `messages.meta.steps.tools`. Shared by synchronous delivery ([`Channels::mark_out_inner`]) and
+/// asynchronous draft settlement (`outbound::check_later`) so both paths emit one canonical shape.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_disclosure_step(
+    verdict: &str,
+    delivery: &str,
+    check_model: Option<String>,
+    spans: usize,
+    rewrites: usize,
+    entries: usize,
+    ok: bool,
+    ms: i64,
+) -> steve_store::channel_message_repo::records::PersistedStepTool {
+    use steve_store::channel_message_repo::records::{
+        DisclosureStepResult, PersistedStepResult, PersistedStepTool, StepToolStatus,
+    };
+    let mut parts = vec![format!("verdict={verdict}")];
+    if spans > 0 {
+        parts.push(format!("spans={spans}"));
+    }
+    if rewrites > 0 {
+        parts.push(format!("rewrites={rewrites}"));
+    }
+    if entries > 0 {
+        parts.push(format!("entries={entries}"));
+    }
+    if let Some(ref model) = check_model
+        && !model.trim().is_empty()
+    {
+        parts.push(format!("model={}", model.trim()));
+    }
+    let brief = parts.join(" ");
+    PersistedStepTool {
+        name: "disclosure_check".into(),
+        kind: "think".into(),
+        description: brief.clone(),
+        brief,
+        status: if ok {
+            StepToolStatus::Ok
+        } else {
+            StepToolStatus::Failed
+        },
+        error: None,
+        ms: ms.max(0),
+        result: Some(PersistedStepResult::Disclosure(DisclosureStepResult {
+            verdict: verdict.into(),
+            delivery: delivery.into(),
+            check_model,
+            spans,
+            rewrites,
+            entries,
+        })),
+    }
+}
+
+fn disclosure_step_for_delivery(
+    d: &Delivered,
+    basis: Option<crate::basis::BasisOut>,
+    ms: i64,
+) -> steve_store::channel_message_repo::records::PersistedStepTool {
+    let delivery = match d {
+        Delivered::Sent { .. } => "sent",
+        Delivered::Drafted { .. } => "drafted",
+        Delivered::Failed { .. } => "failed",
+        Delivered::Blocked { .. } => "blocked",
+        Delivered::Queued { .. } => "queued",
+        Delivered::Skipped => "skipped",
+    };
+    let (verdict, check_model, spans, rewrites, entries, ok) = match basis {
+        Some(b) => {
+            // `basis::DRAFTED` means the check flagged a disclosure leak and held the reply as a
+            // draft; `basis::UNCHECKED` means the check did not finish. Both surface as `failed`.
+            let ok = matches!(
+                b.verdict.as_str(),
+                crate::basis::PASS | crate::basis::REWRITTEN | crate::basis::CHECKING
+            );
+            (
+                b.verdict,
+                b.check_model,
+                b.spans.as_array().map_or(0, Vec::len),
+                b.rewrites.as_array().map_or(0, Vec::len),
+                b.entries.as_array().map_or(0, Vec::len),
+                ok,
+            )
+        }
+        None => {
+            let verdict = if matches!(d, Delivered::Skipped) {
+                "skipped"
+            } else {
+                delivery
+            };
+            let ok = matches!(
+                d,
+                Delivered::Sent { .. } | Delivered::Queued { .. } | Delivered::Drafted { .. }
+            );
+            (verdict.to_string(), None, 0, 0, 0, ok)
+        }
+    };
+    build_disclosure_step(
+        &verdict,
+        delivery,
+        check_model,
+        spans,
+        rewrites,
+        entries,
+        ok,
+        ms,
+    )
+}
 /// Claim the ineligible outcome with its handoff so concurrent replays cannot reopen it.
 fn claim_not_sent(
     w: &mut steve_store::W<'_>,
@@ -202,8 +312,20 @@ pub trait Thread: Send + Sync {
 /// `meta` key of a conversation turn that keeps the composer's answer to it ([`Composed`]).
 pub const CHAN_GEN: &str = "chan_gen";
 
+/// Structured output of [`Channels::conv_reply`] for step persistence in `steve-core`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConvReply {
+    pub text: String,
+    pub model: Option<String>,
+    pub why: String,
+    pub outcome: Outcome,
+    pub hits: usize,
+    pub anchors: usize,
+    pub ms: i64,
+}
+
 /// What the composer answered a conversation turn with, kept on the turn (`meta.chan_gen`, written by
-/// [`Channels::conv_answer`]) until what Steve says back is delivered: its [`Generation`] (outcome,
+/// [`Channels::conv_reply`]) until what Steve says back is delivered: its [`Generation`] (outcome,
 /// needs_approval, reason, model, the knowledge it used) and the exact text it handed to the
 /// conversation. A Steve message of that turn is the composer's only when it says exactly that
 /// text; anything else in the conversation (the router's questions and suggestions, research,
@@ -430,36 +552,15 @@ impl Channels {
         Ok(Some((chan, plan, Composed::of(&m))))
     }
 
-    /// The inline answer of a conversation turn (steve-core calls it instead of its own chat
-    /// answer): the channel composer, so the persona, the safety rules and the knowledge by
-    /// disclosure level hold. Your `/bot` command is the instruction.
-    pub async fn conv_answer(
-        &self,
-        ws: &str,
-        origin: &str,
-    ) -> Result<String, steve_modules::gateway::GatewayError> {
-        self.conv_compose(ws, origin, None).await
-    }
-
-    /// A completed research result is evidence for the ordinary channel composer, not itself an
-    /// owner-voice reply. Keep the classified answer exactly as for an inline answer.
-    pub async fn conv_research_answer(
-        &self,
-        ws: &str,
-        origin: &str,
-        result: &str,
-    ) -> Result<String, String> {
-        self.conv_compose(ws, origin, Some(result.to_string()))
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    async fn conv_compose(
+    /// Composes a conversation turn's reply through the channel composer (for both inline answers
+    /// and completed research results), keeping `meta.chan_gen` on the turn and returning the
+    /// structured model, reasoning, retrieval counts, and elapsed time for `messages.meta.steps`.
+    pub async fn conv_reply(
         &self,
         ws: &str,
         origin: &str,
         research: Option<String>,
-    ) -> Result<String, steve_modules::gateway::GatewayError> {
+    ) -> Result<ConvReply, steve_modules::gateway::GatewayError> {
         let (_, plan, _) = self
             .turn_source(ws, origin)
             .map_err(|e| e.to_string())?
@@ -480,6 +581,7 @@ impl Channels {
             revise: None,
             research,
         };
+        let t0 = std::time::Instant::now();
         let r = replies
             .generate(self, &plan, &opts)
             .await
@@ -487,22 +589,32 @@ impl Channels {
                 steve_modules::ApiError::Gateway(error) => error,
                 e => e.to_string().into(),
             })?;
+        let ms = t0.elapsed().as_millis() as i64;
         let text = match r.generation.outcome {
             Outcome::Reply => r.text.clone(),
             Outcome::AskOwner => r.text.clone(),
             Outcome::Skip => format!("{NO_REPLY}{}", r.text.trim()),
             Outcome::NeedContext => r.text.clone(),
         };
+        let reply = ConvReply {
+            text: text.clone(),
+            model: (!r.generation.model.trim().is_empty()).then(|| r.generation.model.clone()),
+            why: r.generation.why.clone(),
+            outcome: r.generation.outcome.clone(),
+            hits: r.generation.hits.len(),
+            anchors: r.generation.anchors.len(),
+            ms,
+        };
         self.keep_composed(
             ws,
             origin,
             &Composed {
                 generation: r.generation,
-                text: text.clone(),
+                text,
             },
         )
         .map_err(|e| e.to_string())?;
-        Ok(text)
+        Ok(reply)
     }
 
     /// Keeps the composer's answer on its turn (`meta.chan_gen`), in one statement so a concurrent
@@ -913,6 +1025,7 @@ impl Channels {
             OutboundClaim::Proceed(op) => op,
             OutboundClaim::Already(d) => return Ok(d),
         };
+        let check_t0 = std::time::Instant::now();
         let d = out
             .deliver(
                 self,
@@ -927,7 +1040,8 @@ impl Channels {
                 },
             )
             .await?;
-        self.mark_out_for(&m, origin, OP_SAID, &d)?;
+        let check_ms = check_t0.elapsed().as_millis() as i64;
+        self.mark_out_inner(&m, Some((origin, OP_SAID)), &d, Some(check_ms))?;
         if command && as_you {
             self.after_trigger_send(ws, &plan.connection_id, &d);
         }
@@ -1115,7 +1229,7 @@ impl Channels {
     }
 
     pub(crate) fn mark_out(&self, m: &steve_store::Message, d: &Delivered) -> ChannelResult<()> {
-        self.mark_out_inner(m, None, d)
+        self.mark_out_inner(m, None, d, None)
     }
 
     fn mark_out_for(
@@ -1125,7 +1239,7 @@ impl Channels {
         purpose: &str,
         d: &Delivered,
     ) -> ChannelResult<()> {
-        self.mark_out_inner(m, Some((origin, purpose)), d)
+        self.mark_out_inner(m, Some((origin, purpose)), d, None)
     }
 
     fn mark_out_inner(
@@ -1133,6 +1247,7 @@ impl Channels {
         m: &steve_store::Message,
         origin_ref: Option<(&str, &str)>,
         d: &Delivered,
+        disclosure_ms: Option<i64>,
     ) -> ChannelResult<()> {
         let said = match d {
             Delivered::Sent { .. } => "sent",
@@ -1142,9 +1257,9 @@ impl Channels {
             Delivered::Queued { .. } => "pending",
             Delivered::Skipped(_) => "skipped",
         };
-        use steve_store::channel_message_repo::records::{self, Content};
+        use steve_store::channel_message_repo::records::{self, Content, StepUpsert};
         let now_ts = self.now();
-        self.store().write(|w| -> ChannelResult<()> {
+        let disclosure_upsert = self.store().write(|w| -> ChannelResult<StepUpsert> {
             let now = match d.message_id() {
                 Some(id) => out_state(w, &m.workspace_id, id)?.map(|(status, _)| status),
                 None => None,
@@ -1165,6 +1280,17 @@ impl Channels {
                     "decision": d.decision_id(),
                     "reason": reason,
                 })
+            };
+            let upsert = if let Some(ms) = disclosure_ms {
+                let basis = match d.message_id() {
+                    Some(cm_id) => crate::basis::of_message(w, &m.workspace_id, cm_id)?,
+                    None => None,
+                };
+                let step = disclosure_step_for_delivery(d, basis, ms);
+                // `set_channel_content` below emits the single WorkEvent::Message for `m.space`.
+                records::upsert_step_tool(w, &m.workspace_id, &m.id, &step, false)?
+            } else {
+                StepUpsert::Missing
             };
             records::set_channel_content(w, &m.workspace_id, &m.id, Content::Outcome(&outcome))?;
             if let Some((origin, purpose)) = origin_ref {
@@ -1187,8 +1313,17 @@ impl Channels {
                     now_ts,
                 )?;
             }
-            Ok(())
-        })
+            Ok(upsert)
+        })?;
+        if disclosure_upsert == StepUpsert::Inserted {
+            metrics::counter!(
+                "steve_thread_persisted_steps_total",
+                "space_kind" => "guest",
+                "kind" => "disclosure",
+            )
+            .increment(1);
+        }
+        Ok(())
     }
 
     fn link_item(&self, ws: &str, plan: &Plan, item: &str) -> ChannelResult<()> {

@@ -132,6 +132,44 @@ impl steve_channels::conversations::Thread for CoreThread {
 /// The channel module as the owner of steve-core's guest conversations.
 pub struct ChanConvHost(pub steve_channels::WeakChannels);
 
+fn guest_answer_of(
+    reply: steve_channels::conversations::ConvReply,
+) -> steve_core::thread::GuestAnswer {
+    let outcome = reply.outcome.code();
+    let mut parts = vec![format!("outcome={outcome}")];
+    if reply.hits > 0 {
+        parts.push(format!("hits={}", reply.hits));
+    }
+    if reply.anchors > 0 {
+        parts.push(format!("anchors={}", reply.anchors));
+    }
+    if let Some(ref model) = reply.model {
+        parts.push(format!("model={model}"));
+    }
+    let brief = parts.join(" ");
+    let step = steve_core::thread::GuestStep {
+        name: "channel_compose".into(),
+        kind: steve_core::thread::GuestStepKind::Think,
+        brief: brief.clone(),
+        description: brief,
+        ok: true,
+        error: None,
+        ms: reply.ms,
+        result: Some(steve_core::thread::GuestStepResult::ChannelCompose {
+            outcome: outcome.into(),
+            model: reply.model.clone(),
+            hits: reply.hits,
+            anchors: reply.anchors,
+        }),
+    };
+    steve_core::thread::GuestAnswer {
+        text: reply.text,
+        model: reply.model,
+        thought: (!reply.why.trim().is_empty()).then_some(reply.why),
+        steps: vec![step],
+    }
+}
+
 #[async_trait::async_trait]
 impl steve_core::thread::ConvHost for ChanConvHost {
     async fn answer(
@@ -139,12 +177,12 @@ impl steve_core::thread::ConvHost for ChanConvHost {
         ws: &str,
         _space: &str,
         origin: &str,
-    ) -> Result<String, steve_modules::gateway::GatewayError> {
+    ) -> Result<steve_core::thread::GuestAnswer, steve_modules::gateway::GatewayError> {
         let ch = self
             .0
             .upgrade()
             .ok_or_else(|| steve_i18n::t!("hub.chan.stopped"))?;
-        ch.conv_answer(ws, origin).await
+        ch.conv_reply(ws, origin, None).await.map(guest_answer_of)
     }
 
     fn research_context(&self, ws: &str, space: &str, origin: &str) -> String {
@@ -160,12 +198,15 @@ impl steve_core::thread::ConvHost for ChanConvHost {
         _space: &str,
         origin: &str,
         text: &str,
-    ) -> Result<String, String> {
+    ) -> Result<steve_core::thread::GuestAnswer, String> {
         let ch = self
             .0
             .upgrade()
             .ok_or_else(|| steve_i18n::t!("hub.chan.stopped"))?;
-        ch.conv_research_answer(ws, origin, text).await
+        ch.conv_reply(ws, origin, Some(text.to_string()))
+            .await
+            .map(guest_answer_of)
+            .map_err(|e| e.to_string())
     }
 
     fn said(&self, ws: &str, space: &str, id: &str) {

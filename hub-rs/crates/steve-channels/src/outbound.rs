@@ -1020,79 +1020,141 @@ async fn check_later(ch: &Channels, message_id: &str) -> ChannelResult<()> {
     if l.b.verdict != basis::CHECKING || l.row.status != "draft" {
         return Ok(());
     }
+    let check_t0 = std::time::Instant::now();
     let res = check_again(ch, &l, &l.row.text).await;
+    let check_ms = check_t0.elapsed().as_millis() as i64;
     let leak = res.verdict == Verdict::Leak;
-    ch.store().write(|w| -> ChannelResult<()> {
-        let Some(cur) = channel_message_repo::outbound::send_row(w, &l.row.id)? else {
-            return Ok(());
-        };
-        // edited meanwhile: what was checked is not what waits
-        if cur.text != l.row.text {
-            basis::checking_stopped(w, &cur.id, R_DEALT_FIRST)?;
-            return Ok(());
-        }
-        let settled = basis::settle(
-            w,
-            &l.b.id,
-            &NewBasis {
-                ws: l.row.ws.clone(),
-                message_id: l.row.id.clone(),
-                entries: res.entries.clone(),
-                rewrites: vec![],
-                verdict: verdict_code(&res, false).into(),
-                answer_model: l.b.answer_model.clone(),
-                check_model: res.check_model.clone(),
-                spans: if res.verdict == Verdict::Pass {
-                    Vec::new()
-                } else {
-                    res.spans.clone()
+    let disclosure_upsert = ch.store().write(
+        |w| -> ChannelResult<steve_store::channel_message_repo::records::StepUpsert> {
+            use steve_store::channel_message_repo::records::{self, StepUpsert};
+            let Some(cur) = channel_message_repo::outbound::send_row(w, &l.row.id)? else {
+                return Ok(StepUpsert::Missing);
+            };
+            let conv_space = crate::conversations::conv_space(&cur.space_id);
+            // edited meanwhile: what was checked is not what waits
+            if cur.text != l.row.text {
+                basis::checking_stopped(w, &cur.id, R_DEALT_FIRST)?;
+                if let Some(conv_msg_id) =
+                    records::message_id_for_outbound(w, &cur.ws, &conv_space, &cur.id)?
+                {
+                    let step = crate::conversations::build_disclosure_step(
+                        basis::UNCHECKED,
+                        &cur.status,
+                        None,
+                        0,
+                        0,
+                        0,
+                        false,
+                        check_ms,
+                    );
+                    return Ok(records::upsert_step_tool(
+                        w,
+                        &cur.ws,
+                        &conv_msg_id,
+                        &step,
+                        true,
+                    )?);
+                }
+                return Ok(StepUpsert::Missing);
+            }
+            let settled_verdict = verdict_code(&res, false);
+            let spans_len = if res.verdict == Verdict::Pass {
+                0
+            } else {
+                res.spans.len()
+            };
+            let settled = basis::settle(
+                w,
+                &l.b.id,
+                &NewBasis {
+                    ws: l.row.ws.clone(),
+                    message_id: l.row.id.clone(),
+                    entries: res.entries.clone(),
+                    rewrites: vec![],
+                    verdict: settled_verdict.into(),
+                    answer_model: l.b.answer_model.clone(),
+                    check_model: res.check_model.clone(),
+                    spans: if res.verdict == Verdict::Pass {
+                        Vec::new()
+                    } else {
+                        res.spans.clone()
+                    },
                 },
-            },
-        )?;
-        if !settled || cur.status != "draft" {
-            return Ok(());
-        }
-        let Some(d) = cur.decision_id.as_deref() else {
-            return Ok(());
-        };
-        if !steve_store::DecisionRows(w)
-            .get(d)?
-            .is_some_and(|card| card.status == steve_types::DecisionStatus::Open)
-        {
-            return Ok(());
-        }
-        let note = check_note(&res);
-        let options = if leak && l.composed && !disclosure::not_run(&res) {
-            Some(approval_options(w, &cur, true)?)
-        } else {
-            None
-        };
-        steve_store::DecisionRows(w).replace_card_note(
-            d,
-            CHECKING_NOTE,
-            &note,
-            None,
-            options.as_deref(),
-        )?;
-        steve_store::audit_repo::record(
-            w,
-            &cur.ws,
-            "steve",
-            "chan_message.checked",
-            &cur.id,
-            &json!({"decision": d, "verdict": verdict_code(&res, false),
+            )?;
+            if !settled {
+                return Ok(StepUpsert::Missing);
+            }
+            let upsert = if let Some(conv_msg_id) =
+                records::message_id_for_outbound(w, &cur.ws, &conv_space, &cur.id)?
+            {
+                let step = crate::conversations::build_disclosure_step(
+                    settled_verdict,
+                    &cur.status,
+                    res.check_model.clone(),
+                    spans_len,
+                    0,
+                    res.entries.len(),
+                    res.verdict == Verdict::Pass,
+                    check_ms,
+                );
+                records::upsert_step_tool(w, &cur.ws, &conv_msg_id, &step, true)?
+            } else {
+                StepUpsert::Missing
+            };
+            if cur.status != "draft" {
+                return Ok(upsert);
+            }
+            let Some(d) = cur.decision_id.as_deref() else {
+                return Ok(upsert);
+            };
+            if !steve_store::DecisionRows(w)
+                .get(d)?
+                .is_some_and(|card| card.status == steve_types::DecisionStatus::Open)
+            {
+                return Ok(upsert);
+            }
+            let note = check_note(&res);
+            let options = if leak && l.composed && !disclosure::not_run(&res) {
+                Some(approval_options(w, &cur, true)?)
+            } else {
+                None
+            };
+            steve_store::DecisionRows(w).replace_card_note(
+                d,
+                CHECKING_NOTE,
+                &note,
+                None,
+                options.as_deref(),
+            )?;
+            steve_store::audit_repo::record(
+                w,
+                &cur.ws,
+                "steve",
+                "chan_message.checked",
+                &cur.id,
+                &json!({"decision": d, "verdict": settled_verdict,
                     "check_model": res.check_model}),
-        )?;
-        w.emit(steve_types::DomainEvent::from(
-            steve_types::WorkEvent::Decision {
-                ws: cur.ws.clone().into(),
-                id: d.into(),
-                item_id: Some(None),
-            },
-        ));
-        channel_message_repo::emit(w, &cur.ws, &cur.space_id, &cur.id);
-        Ok(())
-    })
+            )?;
+            w.emit(steve_types::DomainEvent::from(
+                steve_types::WorkEvent::Decision {
+                    ws: cur.ws.clone().into(),
+                    id: d.into(),
+                    item_id: Some(None),
+                },
+            ));
+            channel_message_repo::emit(w, &cur.ws, &cur.space_id, &cur.id);
+            Ok(upsert)
+        },
+    )?;
+    if disclosure_upsert == steve_store::channel_message_repo::records::StepUpsert::Inserted {
+        metrics::counter!(
+            "steve_thread_persisted_steps_total",
+            "space_kind" => "guest",
+            "kind" => "disclosure",
+        )
+        .increment(1);
+    }
+    Ok(())
 }
 
 /// “改写后再看”: the flagged draft `message_id` is rewritten once by the model that wrote it — by

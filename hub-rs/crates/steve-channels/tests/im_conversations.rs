@@ -499,7 +499,7 @@ async fn a_reply_to_a_space_whose_connection_was_removed_is_recorded_as_not_sent
     )
     .await;
     let (turn, _) = h.thread.as_ref().unwrap().turns.lock().unwrap()[0].clone();
-    let text = h.ch.conv_answer(WS, &turn).await.expect("answer");
+    let text = h.ch.conv_reply(WS, &turn, None).await.expect("answer").text;
     remove_bot(&h).await;
     let ops = conversations::conv_space(&a.space_id);
     let reply = h
@@ -830,7 +830,11 @@ async fn each_space_has_one_conversation_that_continues() {
 
     // steve-core answers the first turn with the channel's composer and stores the reply there
     let (turn_id, _) = turns[0].clone();
-    let text = h.ch.conv_answer(WS, &turn_id).await.expect("answer");
+    let text =
+        h.ch.conv_reply(WS, &turn_id, None)
+            .await
+            .expect("answer")
+            .text;
     assert_eq!(text, "先看部署日志，再按回滚手册处理。");
     let reply = h
         .env
@@ -1568,7 +1572,7 @@ async fn a_drafted_answer_is_closed_in_its_own_conversation() {
             .await;
             let ops = conversations::conv_space(&a.space_id);
             let (turn, _) = t.turns.lock().unwrap().last().cloned().expect("a turn");
-            let text = h.ch.conv_answer(WS, &turn).await.unwrap();
+            let text = h.ch.conv_reply(WS, &turn, None).await.unwrap().text;
             let reply = h
                 .env
                 .store()
@@ -2605,7 +2609,7 @@ async fn conversation_trail(composed: &str, id: &str, text: &str) -> (H, String,
         "respond()'s hand-off writes nothing on the event: it is as ingest left it"
     );
     let (turn, _) = t.turns.lock().unwrap().last().cloned().expect("a turn");
-    let said = h.ch.conv_answer(WS, &turn).await.expect("answer");
+    let said = h.ch.conv_reply(WS, &turn, None).await.expect("answer").text;
     let reply = h
         .env
         .store()
@@ -2857,7 +2861,7 @@ async fn the_routers_queue_and_question_never_become_your_draft() {
         .last()
         .cloned()
         .expect("a second turn");
-    let said = h.ch.conv_answer(WS, &turn).await.expect("answer");
+    let said = h.ch.conv_reply(WS, &turn, None).await.expect("answer").text;
     assert_eq!(
         inspect::conversations::turn_outcome(h.env.store(), &turn).unwrap(),
         json!("reply")
@@ -2999,7 +3003,7 @@ fn block_of(text: &str) -> String {
 /// The composer's prompt for turn `turn`: its identity block comes right after the safety rules.
 async fn composed_prompt(h: &H, turn: &str) -> String {
     h.env.gateway.prompts.lock().unwrap().clear();
-    h.ch.conv_answer(WS, turn).await.expect("answer");
+    h.ch.conv_reply(WS, turn, None).await.expect("answer");
     let p = h
         .env
         .gateway
@@ -3759,7 +3763,7 @@ async fn channel_answer_for(h: &H, answer: Value, input: &str) -> (String, Strin
         .last()
         .unwrap()
         .clone();
-    let text = h.ch.conv_answer(WS, &turn).await.unwrap();
+    let text = h.ch.conv_reply(WS, &turn, None).await.unwrap().text;
     let reply = h
         .env
         .store()
