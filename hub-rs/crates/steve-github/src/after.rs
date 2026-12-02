@@ -174,7 +174,8 @@ impl GitHub {
     }
 
     /// Posts a workspace notice once per `(connection, external_id)` so outbox retries never
-    /// duplicate owner CI summaries or maintainer infrastructure alerts.
+    /// duplicate owner CI summaries or maintainer infrastructure alerts. Claims the workspace-scoped
+    /// dedupe link before posting so a crash after posting cannot send a duplicate on retry.
     async fn post_notice_once(
         &self,
         ws: &str,
@@ -186,30 +187,39 @@ impl GitHub {
         };
         let key = format!("{connection}:{}", n.external_id);
         let store = flow.store().clone();
-        let (ws2, key2) = (ws.to_string(), key.clone());
-        let done = store
-            .read(|r| steve_store::link_repo::item_event_exists(r, &ws2, &ws2, "gh_notice", &key2))
+        let (ws2, key2) = (ws.to_string(), key);
+        let claimed = store
+            .write(move |tx| {
+                if steve_store::link_repo::subject_for_object(
+                    tx,
+                    &ws2,
+                    "workspace",
+                    "from",
+                    "gh_notice",
+                    &key2,
+                )?
+                .is_some()
+                {
+                    return Ok::<_, steve_store::StoreError>(false);
+                }
+                steve_store::base::links::Links(tx).add(
+                    &ws2,
+                    &steve_store::base::links::NewLink::new(
+                        steve_store::base::ObjRef::new("workspace", &ws2),
+                        "from",
+                        steve_store::base::ObjRef::new("gh_notice", &key2),
+                        "github",
+                    ),
+                )?;
+                Ok(true)
+            })
             .map_err(|e| e.to_string())?;
-        if done {
+        if !claimed {
             return Ok(());
         }
         flow.core
             .post_steve_message(ws, &n.text, serde_json::json!({}))
             .await?;
-        let ws2 = ws.to_string();
-        store
-            .write(move |tx| {
-                steve_store::base::links::Links(tx).add(
-                    &ws2,
-                    &steve_store::base::links::NewLink::new(
-                        steve_store::base::ObjRef::new("item", &ws2),
-                        "from",
-                        steve_store::base::ObjRef::new("gh_notice", &key),
-                        "github",
-                    ),
-                )
-            })
-            .map_err(|e| e.to_string())?;
         Ok(())
     }
 

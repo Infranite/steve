@@ -1,15 +1,16 @@
 //! Deterministic CI failure triage (B-46):
 //! 1. Deduplicate per `(repo, PR/branch, head_sha)` and merge subsequent updates into the same card.
-//! 2. Treat only `failure` and `timed_out` as actionable failures (`cancelled`, `skipped`, and
-//!    superseded commits never trigger failure proposals).
+//! 2. Reuse [`crate::sync::CheckConclusion::is_failure`] as the single source of truth for
+//!    actionable failures (`failure`, `timed_out`, `action_required`, `startup_failure`);
+//!    `cancelled`, `skipped`, `stale`, `neutral`, and superseded commits never trigger proposals.
 //! 3. Classify infrastructure failures from structured GitHub fields and platform annotations using
 //!    a typed rule table, proposing `rerun_failed_jobs` (and alerting maintainers on consecutive
 //!    default-branch infrastructure failures); when unsure, classify as `Unknown` and treat as real.
 //! 4. Detect existing PR owners (linked item, active delivery ref, workspace owner / external lane,
 //!    explicit assignees, draft WIP) so owned PRs forward summaries instead of opening new items.
 //! 5. Scope check evaluation to repository-declared required/gate checks (rulesets, branch
-//!    protection, or repo `settings.required_checks`) plus same-workflow-run dependencies, ignoring
-//!    non-gate checks such as advisory reviewers.
+//!    protection, or repo `settings.required_checks`) plus failing/pending same-workflow-run
+//!    dependencies, ignoring non-gate checks and optional failures when required checks passed.
 
 use std::collections::BTreeSet;
 
@@ -22,13 +23,8 @@ use steve_types::{
     DecisionStatus,
 };
 
-use crate::sync::latest_checks;
+use crate::sync::{CheckConclusion, latest_checks, row_is_failure};
 
-/// Check conclusions that represent actionable CI failures.
-pub const ACTIONABLE_FAILURE_CONCLUSIONS: [&str; 2] = ["failure", "timed_out"];
-/// Completed check conclusions that are neither passing nor actionable failure proposals.
-pub const NON_PASSING_CONCLUSIONS: [&str; 4] =
-    ["cancelled", "action_required", "stale", "startup_failure"];
 /// Cache TTL for repository-declared required status checks stored in `gh_repos.poll_state`.
 pub const REQUIRED_CHECKS_TTL_MS: i64 = 10 * 60_000;
 /// Maximum number of owner-configured `settings.required_checks` entries.
@@ -401,19 +397,20 @@ pub fn classify_ci_failure(evidence: &[CheckEvidence<'_>]) -> CiClassification {
     }
 }
 
-/// True when `conclusion` is an actionable CI failure (`failure` or `timed_out`).
+/// True when `conclusion` is an actionable CI failure (single source of truth in
+/// [`CheckConclusion::is_failure`]: `failure`, `timed_out`, `action_required`, `startup_failure`).
 pub fn is_actionable_failure_conclusion(conclusion: Option<&str>) -> bool {
-    conclusion.is_some_and(|c| ACTIONABLE_FAILURE_CONCLUSIONS.contains(&c))
+    CheckConclusion::parse(conclusion).is_some_and(CheckConclusion::is_failure)
 }
 
 /// True when `conclusion` is non-passing yet not an actionable failure (`cancelled`, `stale`, etc.).
 pub fn is_non_passing_conclusion(conclusion: Option<&str>) -> bool {
-    conclusion.is_some_and(|c| NON_PASSING_CONCLUSIONS.contains(&c))
+    CheckConclusion::parse(conclusion).is_some_and(|c| !c.is_passing() && !c.is_failure())
 }
 
-/// True when `c` is a completed actionable failure (`failure` or `timed_out`).
+/// True when `c` is a completed actionable failure.
 pub fn is_actionable_failure(c: &CheckRow) -> bool {
-    c.status == "completed" && is_actionable_failure_conclusion(c.conclusion.as_deref())
+    row_is_failure(c)
 }
 
 /// True when `sha` is deterministically older than the known live branch/PR head SHA.
@@ -428,9 +425,12 @@ pub fn is_sha_superseded(sha: &str, live_head: Option<&str>) -> bool {
         .is_some_and(|live| !live.eq_ignore_ascii_case(sha))
 }
 
-/// Filters latest check rows to repository-declared required/gate checks and any jobs running in
-/// the same GitHub Actions workflow run as a required check.
+/// Filters latest check rows to repository-declared required/gate checks, expanding to sibling
+/// jobs in the same workflow run only while at least one required check in that run has not
+/// explicitly succeeded (`status == "completed" && conclusion == "success"`).
 ///
+/// When all required checks in a workflow run succeeded, optional failing sibling jobs in that
+/// same run are excluded instead of triggering false failure proposals.
 /// When `required_contexts` is `None` or empty (unprotected repository with no declared gate
 /// checks), returns all `latest` rows unchanged.
 pub fn filter_gate_checks<'a>(
@@ -450,9 +450,10 @@ pub fn filter_gate_checks<'a>(
     }
     let matches_required =
         |c: &CheckRow| required_lower.contains(&c.name.trim().to_ascii_lowercase());
-    let required_run_ids: BTreeSet<i64> = latest
+    let unsucceeded_required_run_ids: BTreeSet<i64> = latest
         .iter()
         .filter(|c| matches_required(c))
+        .filter(|c| !(c.status == "completed" && c.conclusion.as_deref() == Some("success")))
         .filter_map(|c| c.run_id)
         .collect();
     latest
@@ -461,7 +462,7 @@ pub fn filter_gate_checks<'a>(
         .filter(|c| {
             matches_required(c)
                 || c.run_id
-                    .is_some_and(|run_id| required_run_ids.contains(&run_id))
+                    .is_some_and(|run_id| unsucceeded_required_run_ids.contains(&run_id))
         })
         .collect()
 }
@@ -938,6 +939,64 @@ pub fn open_or_merge_ci_rerun_decision(
     let Some(dedupe_key) = prompt.ci_failure_dedupe_key() else {
         return Ok(None);
     };
+    // Cross-category dedupe: if a code-fix `item` proposal already exists for this exact
+    // `(repo, target, head_sha)`, merge into the open item proposal (preserving higher severity)
+    // or suppress after an already-settled item proposal instead of opening a conflicting rerun card.
+    let item_proposals = steve_store::decision_repo::recent_templated_proposals(
+        tx,
+        &repo.workspace_id,
+        "item",
+        CI_DEDUPE_SCAN_LIMIT,
+    )?;
+    let matching_items: Vec<_> = item_proposals
+        .into_iter()
+        .filter(|d| {
+            d.question_template
+                .as_ref()
+                .and_then(DecisionPrompt::ci_failure_dedupe_key)
+                .as_deref()
+                == Some(dedupe_key.as_str())
+        })
+        .collect();
+    if let Some(open_item) = matching_items
+        .iter()
+        .find(|d| d.status == DecisionStatus::Open)
+    {
+        let merged_prompt = open_item
+            .question_template
+            .as_ref()
+            .and_then(|prev| prev.merge_ci_failure(prompt))
+            .unwrap_or_else(|| prompt.clone());
+        let merged_draft = merge_ci_draft_json(&open_item.draft, draft_payload, &merged_prompt);
+        DecisionRows(tx).update_template_and_draft(
+            &open_item.id,
+            &merged_prompt,
+            &merged_draft,
+            &open_item.options,
+        )?;
+        metrics::counter!(
+            "steve_github_ci_dedupe_total",
+            "subject" => "item",
+            "outcome" => "merged"
+        )
+        .increment(1);
+        return Ok(Some(open_item.id.clone()));
+    }
+    if matching_items.iter().any(|d| {
+        matches!(
+            d.status,
+            DecisionStatus::Resolved | DecisionStatus::Dismissed
+        )
+    }) {
+        metrics::counter!(
+            "steve_github_ci_dedupe_total",
+            "subject" => CI_RERUN_SUBJECT,
+            "outcome" => "suppressed"
+        )
+        .increment(1);
+        return Ok(None);
+    }
+
     let existing_rows = steve_store::decision_repo::recent_templated_proposals(
         tx,
         &repo.workspace_id,
@@ -969,6 +1028,12 @@ pub fn open_or_merge_ci_rerun_decision(
             &merged_draft,
             &open.options,
         )?;
+        metrics::counter!(
+            "steve_github_ci_dedupe_total",
+            "subject" => CI_RERUN_SUBJECT,
+            "outcome" => "merged"
+        )
+        .increment(1);
         return Ok(Some(open.id.clone()));
     }
 
@@ -979,6 +1044,12 @@ pub fn open_or_merge_ci_rerun_decision(
             || (d.status == DecisionStatus::Resolved && d.result["choice"].as_str() == Some("no"))
     });
     if suppressed {
+        metrics::counter!(
+            "steve_github_ci_dedupe_total",
+            "subject" => CI_RERUN_SUBJECT,
+            "outcome" => "suppressed"
+        )
+        .increment(1);
         return Ok(None);
     }
 
@@ -1011,6 +1082,12 @@ pub fn open_or_merge_ci_rerun_decision(
         }),
         wait: None,
     })?;
+    metrics::counter!(
+        "steve_github_ci_dedupe_total",
+        "subject" => CI_RERUN_SUBJECT,
+        "outcome" => "created"
+    )
+    .increment(1);
     Ok(Some(d.id))
 }
 
@@ -1048,15 +1125,34 @@ mod tests {
     }
 
     #[test]
-    fn rule2_only_failure_and_timed_out_are_actionable() {
+    fn rule2_reuses_check_conclusion_is_failure_as_single_source_of_truth() {
         let ok = check("build", "1", "completed", Some("success"), Some(10));
         let cancelled = check("lint", "2", "completed", Some("cancelled"), Some(10));
         let skipped = check("docs", "3", "completed", Some("skipped"), Some(10));
+        let stale = check("old", "3b", "completed", Some("stale"), Some(10));
         let failed = check("test", "4", "completed", Some("failure"), Some(10));
         let timed_out = check("e2e", "5", "completed", Some("timed_out"), Some(10));
+        let action_req = check(
+            "deploy",
+            "6",
+            "completed",
+            Some("action_required"),
+            Some(10),
+        );
+        let startup_fail = check(
+            "workflow",
+            "7",
+            "completed",
+            Some("startup_failure"),
+            Some(10),
+        );
 
         assert_eq!(
             evaluate_checks_for_signal(&[ok.clone(), cancelled.clone()], None),
+            SignalCheckOutcome::CancelledOrNeutral
+        );
+        assert_eq!(
+            evaluate_checks_for_signal(&[ok.clone(), stale], None),
             SignalCheckOutcome::CancelledOrNeutral
         );
         assert_eq!(
@@ -1070,9 +1166,21 @@ mod tests {
             }
         );
         assert_eq!(
-            evaluate_checks_for_signal(&[ok, timed_out.clone()], None),
+            evaluate_checks_for_signal(&[ok.clone(), timed_out.clone()], None),
             SignalCheckOutcome::Failed {
                 failing: vec![&timed_out]
+            }
+        );
+        assert_eq!(
+            evaluate_checks_for_signal(&[ok.clone(), action_req.clone()], None),
+            SignalCheckOutcome::Failed {
+                failing: vec![&action_req]
+            }
+        );
+        assert_eq!(
+            evaluate_checks_for_signal(&[ok, startup_fail.clone()], None),
+            SignalCheckOutcome::Failed {
+                failing: vec![&startup_fail]
             }
         );
         assert!(is_sha_superseded("aaa111", Some("bbb222")));
@@ -1081,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn rule5_gate_filter_includes_required_and_same_workflow_deps_but_ignores_non_gate() {
+    fn rule5_gate_filter_excludes_optional_same_run_failures_when_required_checks_succeed() {
         let mut req = BTreeSet::new();
         req.insert("CI Gate".to_owned());
 
@@ -1093,19 +1201,32 @@ mod tests {
             Some("failure"),
             Some(999),
         );
+        let optional_same_run = check(
+            "advisory-fuzz",
+            "30",
+            "completed",
+            Some("failure"),
+            Some(500),
+        );
         let dep_job = check("rust-test", "3", "completed", Some("failure"), Some(500));
         let gate_ok = check("CI Gate", "4", "completed", Some("success"), Some(500));
         let gate_fail = check("CI Gate", "5", "completed", Some("failure"), Some(500));
+        let gate_skipped = check("CI Gate", "6", "completed", Some("skipped"), Some(500));
 
         // Only non-gate check failed before gate reported -> None (no false failure)
         assert_eq!(
             evaluate_checks_for_signal(&[copilot.clone(), optional_wf.clone()], Some(&req)),
             SignalCheckOutcome::None
         );
-        // Gate passed while Copilot + optional workflow failed -> Passed (ignored!)
+        // Gate passed while Copilot, optional workflow, AND same-run optional job failed -> Passed!
         assert_eq!(
             evaluate_checks_for_signal(
-                &[copilot.clone(), optional_wf.clone(), gate_ok],
+                &[
+                    copilot.clone(),
+                    optional_wf.clone(),
+                    optional_same_run,
+                    gate_ok
+                ],
                 Some(&req)
             ),
             SignalCheckOutcome::Passed
@@ -1113,11 +1234,26 @@ mod tests {
         // Same-workflow dependency failed + gate failed -> includes both gate & dep, excludes Copilot/optional
         assert_eq!(
             evaluate_checks_for_signal(
-                &[copilot, optional_wf, dep_job.clone(), gate_fail.clone()],
+                &[
+                    copilot.clone(),
+                    optional_wf.clone(),
+                    dep_job.clone(),
+                    gate_fail.clone()
+                ],
                 Some(&req)
             ),
             SignalCheckOutcome::Failed {
                 failing: vec![&gate_fail, &dep_job]
+            }
+        );
+        // Same-workflow dependency failed causing CI Gate to be skipped -> still surfaces failing dep!
+        assert_eq!(
+            evaluate_checks_for_signal(
+                &[copilot, optional_wf, dep_job.clone(), gate_skipped],
+                Some(&req)
+            ),
+            SignalCheckOutcome::Failed {
+                failing: vec![&dep_job]
             }
         );
     }

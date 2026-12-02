@@ -228,7 +228,7 @@ impl GitHub {
                     OPEN_ISSUE => self.open_issue(&d, e, reconcile).await,
                     MERGE => self.merge_pr(&d, reconcile).await,
                     COMMENT => self.comment_answered(&d, reconcile).await,
-                    RERUN => self.rerun_failed_jobs(&d, reconcile).await,
+                    RERUN => self.rerun_failed_jobs(&d, e, reconcile).await,
                     k => Ran::Failed(format!("不认识的 GitHub 动作 {k}")),
                 }
             }

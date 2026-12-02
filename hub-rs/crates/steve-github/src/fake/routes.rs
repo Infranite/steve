@@ -346,6 +346,7 @@ pub fn router(state: AppState) -> Router {
             get(check_suites),
         )
         .route("/repos/{o}/{r}/commits/{sha}/status", get(combined_status))
+        .route("/repos/{o}/{r}/actions/runs/{id}", get(get_run))
         .route("/repos/{o}/{r}/actions/runs/{id}/jobs", get(run_jobs))
         .route(
             "/repos/{o}/{r}/actions/runs/{id}/rerun-failed-jobs",
@@ -1137,6 +1138,32 @@ async fn combined_status(
                "commit_url": w.api(&format!("/repos/{full}/commits/{sha}")),
                "url": w.api(&format!("/repos/{full}/commits/{sha}/status"))}),
     )
+}
+
+async fn get_run(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path((o, r, id)): Path<(String, String, u64)>,
+) -> R {
+    let w = s.lock();
+    let p = principal(&s, &w, &h)?;
+    let full = repo(&w, &p, &o, &r)?.full_name();
+    let runs: Vec<_> = w
+        .check_runs
+        .iter()
+        .filter(|c| c.repo == full && c.run_id == Some(id))
+        .collect();
+    if runs.is_empty() {
+        return Err(ApiError::not_found());
+    }
+    let status = if runs.iter().any(|c| c.status == "in_progress") {
+        "in_progress"
+    } else if runs.iter().any(|c| c.status == "queued") {
+        "queued"
+    } else {
+        "completed"
+    };
+    ok(200, json!({"id": id, "status": status}))
 }
 
 async fn run_jobs(

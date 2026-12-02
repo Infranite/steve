@@ -1,7 +1,8 @@
 //! End-to-end integration tests for B-46 deterministic CI failure triage (Rules ①–⑤):
 //! - Rule ①: deduplicate per `(repo, PR/branch, head_sha)` and merge updates into the same card.
-//! - Rule ②: only `failure` / `timed_out` trigger failure proposals (`cancelled`, `skipped`, and
-//!   superseded commits are suppressed).
+//! - Rule ②: reuse `CheckConclusion::is_failure()` (`failure`, `timed_out`, `action_required`,
+//!   `startup_failure`) as the single source of truth; `cancelled`, `skipped`, and superseded
+//!   commits are suppressed.
 //! - Rule ③: deterministic infrastructure classification proposes `gh_ci_rerun` (executes GitHub
 //!   `rerun-failed-jobs` on approval without creating a repair item) and alerts maintainers on
 //!   consecutive default-branch infrastructure failures.
@@ -458,4 +459,296 @@ async fn b46_rule5_non_gate_checks_ignored_and_gate_deps_included() {
         !names.contains(&"Copilot"),
         "non-gate check must stay excluded: {names:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_unowned_pr_code_failure_reaches_item_proposal_through_template_graph() {
+    let h = setup().await;
+    let sha = "6666666666666666666666666666666666666666";
+    // Third-party non-draft PR with no linked item, no assignees, and not opened by workspace owner.
+    let pr_no = h
+        .fake
+        .open_pr(
+            REPO,
+            "contrib/fix-docs",
+            sha,
+            "docs: external contributor PR",
+            "",
+            "contrib-alice",
+        )
+        .expect("open third-party pr");
+    h.gh.poll_repo(&h.repo).await.expect("poll pr");
+    settle_all(&h).await;
+
+    let job = h.fake.set_check(REPO, sha, "rust-test", Some("failure"));
+    h.fake.set_check_annotations(
+        job,
+        vec![json!({
+            "path": "src/main.rs",
+            "annotation_level": "failure",
+            "title": "compile error",
+            "message": "mismatched types"
+        })],
+    );
+    h.gh.poll_repo(&h.repo).await.expect("poll checks");
+    settle_all(&h).await;
+
+    let created = h.flow_core.created();
+    assert_eq!(
+        created.len(),
+        1,
+        "unowned third-party PR code failure must route through template_graph to item.create"
+    );
+    let Some(DecisionPrompt::CiFailureProposal {
+        target,
+        category,
+        failed,
+        ..
+    }) = &created[0].proposal_prompt
+    else {
+        panic!("expected CiFailureProposal: {:?}", created[0]);
+    };
+    assert!(
+        matches!(
+            target,
+            steve_types::CiFailureTarget::PullRequest { number, .. } if *number == pr_no as i64
+        ),
+        "expected PullRequest #{pr_no}, got {target:?}"
+    );
+    assert_eq!(*category, CiFailureCategory::CodeFailure);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].name, "rust-test");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_late_infra_shard_merges_into_open_item_proposal_without_conflicting_rerun_card() {
+    let h = setup().await;
+    let sha = defaults::BASE_SHA;
+
+    // Seed an existing open code-fix `item` proposal for (REPO, main, sha).
+    let item = h
+        .env
+        .store()
+        .items()
+        .create(
+            WS,
+            &steve_store::NewItem {
+                title: "Fix main CI".into(),
+                goal: "Fix rust-test".into(),
+                bot_id: String::new(),
+                project_id: None,
+                kind: None,
+                phase: None,
+                source: None,
+                parent: None,
+                tags: vec![],
+                requested_by: None,
+                title_fallback: false,
+            },
+        )
+        .unwrap()
+        .expect("item");
+    let item_prompt = DecisionPrompt::CiFailureProposal {
+        repo: REPO.into(),
+        target: steve_types::CiFailureTarget::Branch {
+            name: "main".into(),
+        },
+        head_sha: Some(sha.into()),
+        url: Some(format!("https://github.com/{REPO}/commit/{sha}")),
+        failed: vec![steve_types::CiFailedCheck {
+            name: "rust-test".into(),
+            conclusion: Some("failure".into()),
+            url: None,
+        }],
+        category: CiFailureCategory::CodeFailure,
+        suggested_action: CiSuggestedAction::FixCode,
+        configured_goal: None,
+    };
+    let item_card = h
+        .env
+        .store()
+        .decisions()
+        .create(&steve_store::NewDecision {
+            workspace_id: WS.into(),
+            kind: "propose".into(),
+            subject_type: "item".into(),
+            subject_id: item.id.clone(),
+            item_id: Some(item.id.clone()),
+            session_id: None,
+            question: String::new(),
+            question_template: Some(item_prompt),
+            draft: Some(
+                json!({
+                    "repo": REPO,
+                    "failed": [{"name": "rust-test", "conclusion": "failure"}]
+                })
+                .to_string(),
+            ),
+            options: Some(vec!["yes".into(), "no".into()]),
+            requested_by: "steve".into(),
+            source: Some(steve_store::DecisionSource::Revision {
+                revision: "create:1".into(),
+            }),
+            ..Default::default()
+        })
+        .unwrap()
+        .expect("item proposal card");
+
+    // Now a late infrastructure failure shard arrives for the exact same (REPO, main, sha).
+    let job = h.fake.set_check(REPO, sha, "macos-runner", Some("failure"));
+    h.fake.set_check_annotations(
+        job,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+        })],
+    );
+    emit_suite_completed(&h, sha, "main").await;
+
+    let open = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(
+        open.len(),
+        1,
+        "late infra shard must merge into open item proposal instead of opening a gh_ci_rerun card"
+    );
+    assert_eq!(open[0].id, item_card.id);
+    assert_eq!(open[0].subject_type, "item");
+    assert_eq!(open[0].revision, 2);
+    let Some(DecisionPrompt::CiFailureProposal {
+        failed,
+        category,
+        suggested_action,
+        ..
+    }) = &open[0].question_template
+    else {
+        panic!("expected CiFailureProposal");
+    };
+    let names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
+    assert!(names.contains(&"rust-test"), "{names:?}");
+    assert!(names.contains(&"macos-runner"), "{names:?}");
+    assert_eq!(*category, CiFailureCategory::CodeFailure);
+    assert_eq!(*suggested_action, CiSuggestedAction::FixCode);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_multi_run_rerun_recovers_from_lost_answer_and_partial_failure_without_double_post() {
+    let h = setup().await;
+    let sha = defaults::BASE_SHA;
+
+    // Two distinct Actions workflow runs failing with infra errors on the same commit.
+    let job1 = h.fake.set_check(REPO, sha, "macos-1", Some("failure"));
+    let run1 = h.fake.run_of(job1).expect("run1");
+    let (job2, run2) = h.fake.with(|w| {
+        let suite = w.id();
+        let run_id = w.id();
+        let job_id = w.id();
+        let now = w.check_runs.last().map(|c| c.started).unwrap_or(1);
+        w.check_runs.push(steve_github::fake::CheckRun {
+            id: job_id,
+            repo: REPO.into(),
+            head_sha: sha.into(),
+            name: "macos-2".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            suite_id: suite,
+            run_id: Some(run_id),
+            started: now,
+            completed: Some(now),
+        });
+        (job_id, run_id)
+    });
+    assert_ne!(run1, run2);
+    for job in [job1, job2] {
+        h.fake.set_check_annotations(
+            job,
+            vec![json!({
+                "path": ".github",
+                "annotation_level": "failure",
+                "title": "",
+                "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+            })],
+        );
+    }
+    emit_suite_completed(&h, sha, "main").await;
+
+    let open = h.env.store().decisions().open(WS).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].subject_type, ci_triage::CI_RERUN_SUBJECT);
+    // Lock Blocker 1 end-to-end: gh_ci_rerun must surface in DecisionTier::Decide (not Folded).
+    let views = {
+        use steve_store::Views;
+        h.env
+            .store()
+            .read(|r| r.decision_views().open())
+            .expect("decision views")
+    };
+    let rerun_view = views
+        .iter()
+        .find(|v| v.id.as_str() == open[0].id)
+        .expect("rerun view");
+    assert_eq!(
+        rerun_view.tier,
+        steve_types::DecisionTier::Decide,
+        "gh_ci_rerun proposal must surface in Decide tier"
+    );
+
+    let dec_id = open[0].id.clone();
+    // Attempt 1: run1 gets LostAnswer (queued on GitHub, caller sees 502).
+    // Attempt 2: run1 reconciles via GET /actions/runs/{run1} (status=queued), run2 gets 502.
+    h.fake.fail_next_on(
+        &format!("/actions/runs/{run1}/rerun-failed-jobs"),
+        steve_github::fake::Fault::LostAnswer,
+    );
+    h.fake.fail_next_on(
+        &format!("/actions/runs/{run2}/rerun-failed-jobs"),
+        steve_github::fake::Fault::Status {
+            status: 502,
+            message: "Bad Gateway".into(),
+        },
+    );
+
+    let (m, who, did) = (h.env.modules.clone(), caller(WS, ME), dec_id.clone());
+    tokio::task::spawn_blocking(move || {
+        decisions::dispatch(&m, &who, &did, "yes", "").expect("approve rerun")
+    })
+    .await
+    .expect("join")
+    .expect("approved");
+    settle_all(&h).await;
+
+    assert_eq!(q(&h, Inspect::GhEffectsState, &[&dec_id]), json!("unknown"));
+    assert_eq!(
+        h.fake.reruns(run1),
+        1,
+        "run1 actually ran before LostAnswer"
+    );
+    assert_eq!(h.fake.reruns(run2), 0, "run2 not attempted yet");
+
+    // Attempt 2: reconcile run1 (must NOT re-POST run1), attempt run2 -> hits 502 -> Unknown.
+    h.env.clock.advance(steve_store::outbox::backoff(1) + 1);
+    settle_all(&h).await;
+    assert_eq!(q(&h, Inspect::GhEffectsState, &[&dec_id]), json!("unknown"));
+    assert_eq!(
+        h.fake.reruns(run1),
+        1,
+        "reconcile must detect queued run1 and not re-POST it"
+    );
+    assert_eq!(h.fake.reruns(run2), 0, "run2 hit 502 before running");
+
+    // Poison run1 with 403 to prove Attempt 3 skips run1 via persisted `rerun_done` and completes run2.
+    h.fake.fail_next_on(
+        &format!("/actions/runs/{run1}/rerun-failed-jobs"),
+        steve_github::fake::Fault::Status {
+            status: 403,
+            message: "run already in progress".into(),
+        },
+    );
+    h.env.clock.advance(steve_store::outbox::backoff(2) + 1);
+    settle_all(&h).await;
+
+    assert_eq!(q(&h, Inspect::GhEffectsState, &[&dec_id]), json!("done"));
+    assert_eq!(h.fake.reruns(run1), 1, "run1 must never be double-POSTed");
+    assert_eq!(h.fake.reruns(run2), 1, "run2 must complete on retry");
 }
