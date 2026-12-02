@@ -328,7 +328,7 @@ pub fn router(state: AppState) -> Router {
         .route("/repos/{o}/{r}/pulls/{n}/merge", put(merge_pull))
         .route("/repos/{o}/{r}/git/refs/heads/{*b}", delete(delete_ref))
         .route("/repos/{o}/{r}/git/ref/heads/{*b}", get(get_ref))
-        .route("/repos/{o}/{r}/issues", get(list_issues))
+        .route("/repos/{o}/{r}/issues", get(list_issues).post(create_issue))
         .route("/repos/{o}/{r}/issues/{n}", get(get_issue))
         .route("/repos/{o}/{r}/issues/{n}/timeline", get(issue_timeline))
         .route(
@@ -848,6 +848,57 @@ async fn list_issues(
         rows.into_iter().map(|r| r.2).collect(),
         None,
     )
+}
+
+async fn create_issue(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path((o, r)): Path<(String, String)>,
+    axum::Json(body): axum::Json<Value>,
+) -> R {
+    let mut w = s.lock();
+    let p = principal(&s, &w, &h)?;
+    let full = repo(&w, &p, &o, &r)?.full_name();
+    let title = body["title"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| {
+            ApiError::validation(
+                json!([{"resource": "Issue", "field": "title", "code": "missing_field"}]),
+            )
+        })?
+        .to_string();
+    let labels: Vec<String> = body["labels"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let user = login_of(&w, &p);
+    let id = w.id();
+    let t = now();
+    let Some(repo) = w.repos.get_mut(&full) else {
+        return Err(ApiError::not_found());
+    };
+    let number = repo.next_number;
+    repo.next_number += 1;
+    let issue = Issue {
+        repo: full,
+        number,
+        id,
+        title,
+        body: body["body"].as_str().unwrap_or_default().to_string(),
+        state: "open".into(),
+        labels,
+        user,
+        created: t,
+        updated: t,
+    };
+    let v = w.issue_json(&issue);
+    w.issues.push(issue);
+    ok(201, v)
 }
 
 async fn get_issue(

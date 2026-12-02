@@ -71,6 +71,25 @@ export function decisionText(said: Said): string {
         action,
       })
     }
+    case "open_github_issue": {
+      const base = t(
+        prompt.public_repo ? "views:decision.openGitHubIssuePublic" : "views:decision.openGitHubIssuePrivate",
+        { repo: prompt.repo, title: prompt.title },
+      )
+      const parts = [base]
+      if (prompt.labels && prompt.labels.length > 0) {
+        parts.push(t("views:decision.openGitHubIssueLabels", { labels: prompt.labels.join(", ") }))
+      }
+      if (prompt.pat_login) {
+        parts.push(t("views:decision.openGitHubIssuePat", { login: prompt.pat_login }))
+      }
+      if (prompt.disclosure_warning === "leak") {
+        parts.push(t("views:decision.openGitHubIssueDisclosureLeak"))
+      } else if (prompt.disclosure_warning === "unchecked") {
+        parts.push(t("views:decision.openGitHubIssueDisclosureUnchecked"))
+      }
+      return parts.join("")
+    }
     case "no_executor": return t("views:decision.noExecutor", { count: prompt.items.length })
     case "wait_timeout": return t("views:decision.waitTimeout", {
       kind: t(`views:decision.waitKind.${prompt.wait_kind}`),

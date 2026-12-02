@@ -72,7 +72,8 @@ fn is_decide_kind(d: &DecisionView) -> bool {
         "tool_call" | "secret_use" | "connection" => true,
         // Outbound approvals & channel handoff asks
         ABOUT_CHAT_MESSAGE => d.kind == "ask",
-        "mail_draft" | "gh_pr_open" | "gh_pr_merge" | "gh_comment" | "release" => true,
+        "mail_draft" | "gh_pr_open" | "gh_issue_open" | "gh_pr_merge" | "gh_comment"
+        | "release" => true,
         // Delivery acceptance, design gate, blocking item questions & effectful actions
         "design_implementation" | "question" | "action" => true,
         "item" => matches!(d.kind.as_str(), "accept" | "propose" | "ask" | "approve"),
@@ -488,6 +489,7 @@ mod tests {
             ("approve", "connection"),
             ("approve", "mail_draft"),
             ("approve", "gh_pr_open"),
+            ("approve", "gh_issue_open"),
             ("approve", "gh_pr_merge"),
             ("approve", "gh_comment"),
             ("approve", "release"),

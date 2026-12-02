@@ -112,8 +112,26 @@ mod tests {
         }
         walk(&zh);
         let tools = session_tools();
-        assert_eq!(tools.len(), 48);
+        assert_eq!(tools.len(), 49);
         assert_eq!(tools.iter().filter(|t| t["core"] == true).count(), 9);
+        let open_issue = tools
+            .iter()
+            .find(|t| t["name"] == steve_github::mcp::OPEN_ISSUE)
+            .expect("steve_github_open_issue is listed in session_tools");
+        assert_eq!(open_issue["core"], json!(false));
+        assert_eq!(open_issue["as_you"], json!(true));
+        assert_eq!(open_issue["annotations"]["steve"]["kind"], json!("write"));
+        let resources = open_issue["resources"]
+            .as_array()
+            .expect("steve_github_open_issue resources");
+        assert!(
+            resources.iter().any(|r| r == "github") && resources.iter().any(|r| r == "issue"),
+            "unexpected resources for steve_github_open_issue: {resources:?}"
+        );
+        let desc = open_issue["description"]
+            .as_str()
+            .expect("english first sentence");
+        assert!(!desc.is_empty() && !desc.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)));
     }
 
     #[test]

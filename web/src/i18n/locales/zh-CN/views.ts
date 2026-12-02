@@ -40,6 +40,12 @@ export default {
       viewOnSource: "查看来源",
       rawDetails: "查看原始详情 (JSON)",
     },
+    openGitHubIssuePrivate: "在仓库 {{repo}} 开一个 Issue：{{title}}",
+    openGitHubIssuePublic: "在公开仓库 {{repo}} 开一个 Issue：{{title}}（公开可见，请确认不含内部信息）",
+    openGitHubIssueLabels: "（标签：{{labels}}）",
+    openGitHubIssuePat: "（以你的 GitHub 账号 {{login}} 发出）",
+    openGitHubIssueDisclosureLeak: "（披露检查提示可能泄露内部信息）",
+    openGitHubIssueDisclosureUnchecked: "（披露检查未完成，请人工核对）",
     noExecutor_other: "有 {{count}} 件事项暂无合格的执行 Bot，怎么处理？",
     waitTimeout: "{{kind}}已超过等待上限（{{subject}}），请选择后续处理方式。",
     waitKind: {

@@ -234,6 +234,7 @@ fn bindings_match() {
         CiFailedCheck,
         CiFailureCategory,
         CiSuggestedAction,
+        OutboundDisclosureWarning,
         StallBlocker,
         StallBlockerKind,
         WfBudgetScope,

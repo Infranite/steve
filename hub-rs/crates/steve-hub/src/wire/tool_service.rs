@@ -666,7 +666,11 @@ fn session_github_tools(
     {
         return Ok(&[]);
     }
-    Ok(&["steve_github_read", steve_github::mcp::OPEN_PR])
+    Ok(&[
+        "steve_github_read",
+        steve_github::mcp::OPEN_PR,
+        steve_github::mcp::OPEN_ISSUE,
+    ])
 }
 
 #[cfg(test)]

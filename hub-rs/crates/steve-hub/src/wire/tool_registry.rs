@@ -158,14 +158,17 @@ fn steve_meta(name: &str) -> (&'static [&'static str], bool) {
         n if n.starts_with("knowledge") => &["knowledge", "document"],
         n if n.starts_with("contacts") => &["contact", "person"],
         n if n.starts_with("secret") => &["secret", "credential"],
-        n if n.starts_with("github") => &["github", "repository", "pull_request"],
+        n if n.starts_with("github") => &["github", "repository", "pull_request", "issue"],
         n if n.starts_with("mail") => &["mail", "email"],
         n if n.starts_with("calendar") => &["calendar", "event", "meeting", "schedule"],
         n if n.starts_with("a2a_") => &["agent"],
         _ => &[],
     };
-    // writes that go out in your own name: a draft you send, a comment or PR by your GitHub account
-    let as_you = matches!(n, "mail_draft" | "github_comment" | "github_open_pr");
+    // writes that go out in your own name: a draft you send, a comment, PR or issue by your GitHub account
+    let as_you = matches!(
+        n,
+        "mail_draft" | "github_comment" | "github_open_pr" | "github_open_issue"
+    );
     (res, as_you)
 }
 

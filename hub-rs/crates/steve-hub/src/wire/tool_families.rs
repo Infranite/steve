@@ -21,7 +21,7 @@ const FAMILIES: &[Family] = &[
     },
     Family {
         name: "steve_github_read",
-        description: "Inspect the pull requests and CI checks linked to this item. Use status first, then ci_log with a check name or job ID to read a failed job's log. This tool does not post comments or open pull requests.",
+        description: "Inspect the pull requests, open issues, and CI checks linked to this item. Use status first, then ci_log with a check name or job ID to read a failed job's log. This tool does not post comments, open pull requests, or open issues.",
         operations: &[
             ("status", "steve_github_status"),
             ("ci_log", "steve_github_ci_log"),

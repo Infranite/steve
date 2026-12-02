@@ -1,5 +1,5 @@
 //! MCP tools for agents: `steve_github_status`, `steve_github_ci_log`,
-//! `steve_github_comment`, `steve_github_open_pr`.
+//! `steve_github_comment`, `steve_github_open_pr`, `steve_github_open_issue`.
 //!
 //! The tools are always listed; each call first checks that the session's item belongs to a
 //! project linked to a repository, or has a linked PR — otherwise [`NOT_LINKED`]. Status and logs
@@ -17,13 +17,15 @@ use std::sync::LazyLock;
 use serde_json::{Value, json};
 use steve_modules::ApiError;
 use steve_modules::contacts::mcp::McpCx;
+use steve_modules::outbound::{self, Audience, CheckCx, Verdict};
 use steve_modules::vault::mcp::ToolOut;
 use steve_modules::vault::r#use::END;
 use steve_store::base::DecisionKind;
 use steve_store::{Item, NewDecision};
+use steve_types::{DecisionPrompt, OutboundDisclosureWarning};
 
 use crate::GitHub;
-use crate::accept::{self, OPTIONS, PR_OPEN};
+use crate::accept::{self, ISSUE_OPEN, OPTIONS, PR_OPEN};
 use crate::adapters::{github_app, github_pat};
 use crate::comment::{self, BODY_MAX, Target};
 use crate::repos::check_state;
@@ -37,6 +39,7 @@ pub const STATUS: &str = "steve_github_status";
 pub const CI_LOG: &str = "steve_github_ci_log";
 pub const COMMENT: &str = "steve_github_comment";
 pub const OPEN_PR: &str = "steve_github_open_pr";
+pub const OPEN_ISSUE: &str = "steve_github_open_issue";
 
 /// The answer when the session's item has nothing to do with GitHub, verbatim.
 pub const NOT_LINKED: &str = "This item is not linked to a GitHub repository.";
@@ -48,6 +51,9 @@ pub const LOG_TAIL: usize = 200;
 /// Bytes of a log downloaded (the end is kept).
 const LOG_DOWNLOAD: usize = 8 << 20;
 const TITLE_MAX: usize = 256;
+const MAX_ISSUE_LABELS: usize = 20;
+const MAX_LABEL_LEN: usize = 64;
+const STATUS_OPEN_ISSUES_LIMIT: usize = 10;
 const INTERNAL: &str = "Steve could not do this right now. Try again later.";
 
 static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
@@ -101,6 +107,22 @@ static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
                 &["title", "body"],
             )
         }),
+        json!({
+            "name": OPEN_ISSUE,
+            "description": "Ask the user to open a GitHub issue in this item's linked repository (for example when the repository requires `Closes #N` before opening a pull request). Inspect linked or open issues via `steve_github_read` first and reuse an existing issue when possible; the user approves the draft before Steve creates it.",
+            "inputSchema": schema(
+                json!({
+                    "title": {"type": "string", "description": "One-line issue title"},
+                    "body": {"type": "string", "description": "Issue body (Markdown)"},
+                    "labels": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional repository labels to attach"
+                    }
+                }),
+                &["title", "body"],
+            )
+        }),
     ]
 });
 
@@ -111,7 +133,7 @@ pub fn tools() -> &'static [Value] {
 
 /// Is `name` one of this module's tools?
 pub fn handles(name: &str) -> bool {
-    matches!(name, STATUS | CI_LOG | COMMENT | OPEN_PR)
+    matches!(name, STATUS | CI_LOG | COMMENT | OPEN_PR | OPEN_ISSUE)
 }
 
 /// Tools that only read (safe to auto-allow in the harness, like steve-acp's `OWN_TOOLS`). The
@@ -140,6 +162,7 @@ fn validate(tool: &str, args: &Value, fields: &[(&str, bool, &str)]) -> Result<(
             (Some(Value::String(_)), "string") => true,
             (Some(Value::Number(_)), "number") => true,
             (Some(Value::Bool(_)), "boolean") => true,
+            (Some(Value::Array(arr)), "string_array") => arr.iter().all(Value::is_string),
             _ => false,
         };
         if !ok {
@@ -293,6 +316,11 @@ pub async fn call(gh: &GitHub, cx: &McpCx, name: &str, args: &Value) -> Result<T
             ("body", true, "string"),
             ("draft", false, "boolean"),
         ],
+        OPEN_ISSUE => &[
+            ("title", true, "string"),
+            ("body", true, "string"),
+            ("labels", false, "string_array"),
+        ],
         _ => return Err(format!("MCP error -32602: Tool {name} not found")),
     };
     validate(name, args, fields)?;
@@ -312,6 +340,19 @@ pub async fn call(gh: &GitHub, cx: &McpCx, name: &str, args: &Value) -> Result<T
             let number = args.get("number").and_then(Value::as_f64);
             let issue = s(args, "target") == "issue";
             comment_tool(gh, cx, &l, s(args, "body"), issue, number).await
+        }
+        OPEN_ISSUE => {
+            let labels: Vec<String> = args
+                .get("labels")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            open_issue(gh, cx, &l, s(args, "title"), s(args, "body"), labels).await
         }
         _ => {
             let draft = args.get("draft").and_then(Value::as_bool).unwrap_or(true);
@@ -339,6 +380,55 @@ fn sha7(sha: &str) -> &str {
 
 /// `steve_github_status`.
 fn status(gh: &GitHub, l: &Linked) -> Result<String, String> {
+    let ws = &l.item.workspace_id;
+    let (linked_issues, open_repo_issues) = gh
+        .store()
+        .read(|c| {
+            let active_conn_ids = active_github_conn_ids(c, ws)?;
+            let mut linked_issues = Vec::new();
+            for i in steve_store::github::issues_of_item(c, ws, &l.item.id)? {
+                if let Some(r) = steve_store::github::repo_get(c, &i.repo_id)?
+                    && active_conn_ids.contains(&r.connection_id)
+                {
+                    linked_issues.push((r, i));
+                }
+            }
+            let open_repo_issues = match &l.project_repo {
+                Some(r) => steve_store::github::issues(c, ws, Some(&r.id), Some("open"))?
+                    .into_iter()
+                    .filter(|i| !linked_issues.iter().any(|(_, li)| li.id == i.id))
+                    .take(STATUS_OPEN_ISSUES_LIMIT)
+                    .collect(),
+                None => Vec::new(),
+            };
+            Ok::<_, ApiError>((linked_issues, open_repo_issues))
+        })
+        .map_err(internal)?;
+
+    let mut issue_sections = Vec::new();
+    if !linked_issues.is_empty() {
+        let mut lines = vec!["Linked issues:".to_string()];
+        for (r, i) in &linked_issues {
+            lines.push(format!(
+                "- {}#{} {} · {} · {}",
+                r.full_name, i.number, i.title, i.state, i.url
+            ));
+        }
+        issue_sections.push(lines.join("\n"));
+    }
+    if let Some(r) = &l.project_repo
+        && !open_repo_issues.is_empty()
+    {
+        let mut lines = vec![format!(
+            "Open issues in {} (reuse `Closes #N` when applicable):",
+            r.full_name
+        )];
+        for i in &open_repo_issues {
+            lines.push(format!("- #{} {} · {}", i.number, i.title, i.url));
+        }
+        issue_sections.push(lines.join("\n"));
+    }
+
     if l.prs.is_empty() {
         let r = l
             .project_repo
@@ -350,6 +440,10 @@ fn status(gh: &GitHub, l: &Linked) -> Result<String, String> {
         );
         if let Some(b) = l.item.branch.as_deref().filter(|b| !b.is_empty()) {
             s.push_str(&format!(" This item's branch: {b}."));
+        }
+        if !issue_sections.is_empty() {
+            s.push_str("\n\n");
+            s.push_str(&issue_sections.join("\n\n"));
         }
         return Ok(s);
     }
@@ -389,6 +483,7 @@ fn status(gh: &GitHub, l: &Linked) -> Result<String, String> {
         }
         blocks.push(lines.join("\n"));
     }
+    blocks.extend(issue_sections);
     Ok(blocks.join("\n\n"))
 }
 
@@ -698,6 +793,213 @@ fn open_pr(
     })
 }
 
+/// Validates optional GitHub issue labels (deduplicated, bounded, single-line, no control chars).
+fn sanitize_labels(raw: Vec<String>) -> Result<Vec<String>, String> {
+    if raw.len() > MAX_ISSUE_LABELS {
+        return Err(format!(
+            "At most {MAX_ISSUE_LABELS} labels may be attached."
+        ));
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for label in raw {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return Err("Labels must not be empty.".into());
+        }
+        if trimmed.chars().count() > MAX_LABEL_LEN
+            || trimmed
+                .chars()
+                .any(|c| c.is_control() || c == '\n' || c == '\r')
+        {
+            return Err(format!(
+                "Invalid label \"{trimmed}\": must be a single line of at most {MAX_LABEL_LEN} characters."
+            ));
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+/// `steve_github_open_issue`: opens a `gh_issue_open` owner approval card after checking existing
+/// linked/open issues (reuse before creating duplicates) and running the public-repo / outbound
+/// disclosure boundary check.
+async fn open_issue(
+    gh: &GitHub,
+    cx: &McpCx,
+    l: &Linked,
+    title: &str,
+    body: &str,
+    labels: Vec<String>,
+) -> Result<ToolOut, String> {
+    let r = l
+        .project_repo
+        .as_ref()
+        .ok_or_else(|| unlinked_message(l.unlinked_reason.as_ref()))?;
+    let title: String = title.trim().chars().take(TITLE_MAX).collect();
+    if title.trim().is_empty() || title.contains('\n') || title.contains('\r') {
+        return Err("Give a one-line title.".into());
+    }
+    let body = body.trim();
+    if body.is_empty() {
+        return Err("Give a non-empty issue body.".into());
+    }
+    if body.chars().count() > BODY_MAX {
+        return Err(format!(
+            "Issue body is too long (at most {BODY_MAX} characters)."
+        ));
+    }
+    let labels = sanitize_labels(labels)?;
+    let ws = cx.ws.clone();
+    let title_norm = title.trim().to_ascii_lowercase();
+
+    // Reuse existing linked or matching open issues before creating a duplicate.
+    let existing = gh
+        .store()
+        .read(|c| {
+            if let Some(linked_open) = steve_store::github::issues_of_item(c, &ws, &l.item.id)?
+                .into_iter()
+                .find(|i| i.repo_id == r.id && i.state == "open")
+            {
+                return Ok::<_, ApiError>(Some((true, linked_open)));
+            }
+            if let Some(same_title) =
+                steve_store::github::issues(c, &ws, Some(&r.id), Some("open"))?
+                    .into_iter()
+                    .find(|i| i.title.trim().to_ascii_lowercase() == title_norm)
+            {
+                return Ok(Some((false, same_title)));
+            }
+            Ok(None)
+        })
+        .map_err(internal)?;
+    if let Some((already_linked, issue)) = existing {
+        return Err(if already_linked {
+            format!(
+                "This item already has an open linked issue in {}: #{} ({}) — {}. Reuse `Closes #{}` in your PR instead of opening a duplicate issue.",
+                r.full_name, issue.number, issue.title, issue.url, issue.number
+            )
+        } else {
+            format!(
+                "An open issue with this title already exists in {}: #{} ({}) — {}. Reuse `Closes #{}` in your PR or choose a distinct title.",
+                r.full_name, issue.number, issue.title, issue.url, issue.number
+            )
+        });
+    }
+
+    let draft_text = format!("{title}\n\n{body}");
+    // Public-repo & external-audience outbound disclosure check (never auto-masks the draft).
+    let modules = gh.connections().modules().clone();
+    let check = outbound::check(
+        &modules,
+        &CheckCx {
+            ws: ws.clone(),
+            actor: cx.bot_id.clone(),
+            draft_model: None,
+            audience_said: None,
+            skip_model: false,
+            internal_skip: false,
+            ..Default::default()
+        },
+        &Audience {
+            external: true,
+            description: if r.private {
+                format!("GitHub 私有仓库 {} 的协作者，外部", r.full_name)
+            } else {
+                format!("GitHub 公开仓库 {} 的公开读者，任何人可见", r.full_name)
+            },
+            ..Default::default()
+        },
+        &draft_text,
+        &[],
+    )
+    .await;
+    let disclosure_warning = match check.verdict {
+        Verdict::Leak => Some(OutboundDisclosureWarning::Leak),
+        Verdict::Unchecked if !check.spans.is_empty() => Some(OutboundDisclosureWarning::Unchecked),
+        _ => None,
+    };
+
+    let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+        format!("{draft_text}\nlabels:{}", labels.join(",")).as_bytes(),
+    ));
+    let opened = gh
+        .store()
+        .write(|tx| {
+            if steve_store::item_repo::open_cycle(tx, &ws, &l.item.id)?.is_none() {
+                return Ok(Err("The item cycle is already closed.".to_string()));
+            }
+            if let Some(linked_open) = steve_store::github::issues_of_item(tx, &ws, &l.item.id)?
+                .into_iter()
+                .find(|i| i.repo_id == r.id && i.state == "open")
+            {
+                return Ok(Err(format!(
+                    "This item already has an open linked issue in {}: #{} ({}) — {}. Reuse `Closes #{}` in your PR instead of opening a duplicate issue.",
+                    r.full_name, linked_open.number, linked_open.title, linked_open.url, linked_open.number
+                )));
+            }
+            if steve_store::decision_repo::open_for(tx, &ws, ISSUE_OPEN, &l.item.id)?.is_some() {
+                return Ok(Err(
+                    "The user has not answered the earlier request to open an issue yet."
+                        .to_string(),
+                ));
+            }
+            let settled = steve_store::decision_repo::settled_count(
+                tx,
+                &ws,
+                ISSUE_OPEN,
+                &l.item.id,
+                DecisionKind::Approve.code(),
+            )?;
+            let (adapter, account, _) =
+                steve_store::connections::connection_label(tx, &r.connection_id)?
+                    .unwrap_or_default();
+            let pat_login = (adapter == crate::adapters::github_pat::ID)
+                .then_some(account)
+                .filter(|login| !login.is_empty());
+            let d = NewDecision {
+                workspace_id: ws.clone(),
+                kind: DecisionKind::Approve.code().into(),
+                subject_type: ISSUE_OPEN.into(),
+                subject_id: l.item.id.clone(),
+                item_id: Some(l.item.id.clone()),
+                session_id: cx.session_id.clone(),
+                question: String::new(),
+                draft: Some(draft_text.clone()),
+                options: Some(OPTIONS.map(String::from).to_vec()),
+                requested_by: if cx.bot_id.is_empty() {
+                    "bot".into()
+                } else {
+                    cx.bot_id.clone()
+                },
+                question_template: Some(DecisionPrompt::OpenGithubIssue {
+                    repo: r.full_name.clone(),
+                    title: title.clone(),
+                    public_repo: !r.private,
+                    labels: labels.clone(),
+                    pat_login,
+                    disclosure_warning,
+                }),
+                source: Some(steve_store::DecisionSource::Revision {
+                    revision: format!("issue_open:{}:{digest}:{settled}", l.item.cycle),
+                }),
+                wait: None,
+            };
+            steve_store::DecisionRows(tx).open(&d)?;
+            Ok::<_, ApiError>(Ok(()))
+        })
+        .map_err(internal)?;
+    opened?;
+    Ok(ToolOut {
+        text: format!("Approval requested. {END}"),
+        awaiting_approval: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,10 +1028,11 @@ mod tests {
     }
 
     #[test]
-    fn the_four_tools_are_listed() {
+    fn all_five_tools_are_listed() {
         let names: Vec<&str> = tools().iter().filter_map(|t| t["name"].as_str()).collect();
-        assert_eq!(names, [STATUS, CI_LOG, COMMENT, OPEN_PR]);
+        assert_eq!(names, [STATUS, CI_LOG, COMMENT, OPEN_PR, OPEN_ISSUE]);
         assert!(names.iter().all(|n| handles(n)));
         assert!(!handles("steve_update"));
+        assert!(!READ_ONLY.contains(&OPEN_ISSUE));
     }
 }

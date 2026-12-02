@@ -49,6 +49,7 @@ const ICONS: Record<string, LucideIcon> = {
   steve_github_read: GitBranchIcon,
   steve_github_comment: MessagesSquareIcon,
   steve_github_open_pr: GitPullRequestIcon,
+  steve_github_open_issue: BugIcon,
   steve_mail_read: MailIcon,
   steve_mail_draft: PenLineIcon,
   steve_mail_send: SendIcon,
