@@ -599,9 +599,11 @@ pub struct NewSpace<'a> {
 /// Finds or creates the space and ensures its `space_settings` row exists (`configured=0`,
 /// `muted=n.muted`). Rejoining an abandoned historical space (whose settings were deleted and
 /// `spaces.connection_id` cleared when its prior connection disconnected) backfills
-/// `spaces.connection_id` when NULL, restores default settings, and reactivates `left` spaces so
-/// inbound messages, outbound routing, and space views continue without losing history. Returns
-/// the current row and whether a new space row was created now.
+/// `spaces.connection_id` when NULL, restores default settings, and reactivates `left` spaces only
+/// when the connection newly sees the space, re-attaches `spaces.connection_id`, or restores
+/// missing `space_settings` (`saw || attached || restored`) — so delayed or backfilled messages
+/// after `SpaceEvent::Left` keep the space `left` while disconnect/reinstall recovery continues
+/// without losing history. Returns the current row and whether a new space row was created now.
 pub fn locate_or_create(
     w: &mut steve_store::W<'_>,
     n: &NewSpace,
@@ -627,7 +629,8 @@ pub fn locate_or_create(
             muted,
             n.now,
         )?;
-        let reactivated = s.status == "left"
+        let reactivated = (saw || attached || restored)
+            && s.status == "left"
             && registration::set_state(w, &s.id, registration::State::Active, n.now)?;
         if restored && muted {
             metrics::counter!("steve_channel_new_group_silent_total").increment(1);
