@@ -794,6 +794,9 @@ async fn apply(
         )
     })();
     if let Err(e) = &copied {
+        if let Ok(_instance) = super::instance_lock(cfg) {
+            let _ = steve_store::maintenance::clear_persisted(&cfg.db_path());
+        }
         *child = spawn(cfg, &previous, None)?;
         let old: Manifest = read(&previous.join("release.json"))?;
         wait_health(cfg, client, child, &old.version, None).await?;
@@ -849,6 +852,7 @@ async fn rollback(
             saved_snapshot(op)?,
             crate::backup::ROLLBACK_RESTORE_BUDGET,
         )?;
+        let _ = steve_store::maintenance::clear_persisted(&cfg.db_path());
     }
     let previous = PathBuf::from(
         op.previous
@@ -900,6 +904,7 @@ pub async fn run(cfg: Config) -> Result<()> {
                     saved_snapshot(&op)?,
                     crate::backup::ROLLBACK_RESTORE_BUDGET,
                 )?;
+                let _ = steve_store::maintenance::clear_persisted(&cfg.db_path());
                 switch(&cfg.home, &previous)?;
                 u.phase(
                     &mut op,
@@ -907,13 +912,17 @@ pub async fn run(cfg: Config) -> Result<()> {
                     Some("supervisor restarted before health commit".into()),
                 )?;
             }
-            "draining" | "stopping" | "backing_up" => u.phase(
-                &mut op,
-                "failed",
-                Some(
-                    "supervisor restarted before version switch; retained original database".into(),
-                ),
-            )?,
+            "draining" | "stopping" | "backing_up" => {
+                let _ = steve_store::maintenance::clear_persisted(&cfg.db_path());
+                u.phase(
+                    &mut op,
+                    "failed",
+                    Some(
+                        "supervisor restarted before version switch; retained original database"
+                            .into(),
+                    ),
+                )?;
+            }
             "staging" => u.phase(
                 &mut op,
                 "failed",

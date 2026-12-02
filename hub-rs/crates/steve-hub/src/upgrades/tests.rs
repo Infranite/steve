@@ -1359,3 +1359,117 @@ async fn check_retry_policy_retries_5xx_and_timeout_and_stops_on_manifest_error(
     assert_eq!(invalid.kind, CheckErrorKind::InvalidManifest);
     assert_eq!(manifest_hits.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn old_hub_boot_clears_leftover_maintenance_after_failed_upgrade_and_preserves_active_or_manual_drain()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::Config::from_vars(|k: &str| match k {
+        "HOME" | "STEVE_HOME" => Some(dir.path().to_string_lossy().into_owned()),
+        "STEVE_VERSION" => Some("0.22.0".into()),
+        "STEVE_WEB_DIR" => Some(dir.path().join("web").to_string_lossy().into_owned()),
+        "STEVE_ADAPTER_CLAUDE" | "STEVE_ADAPTER_CODEX" => Some("unused".into()),
+        _ => None,
+    })
+    .unwrap();
+    let db = cfg.db_path();
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let store = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
+    let u = test_updates(dir.path());
+
+    // 1) Pure manual drain (no upgrade records): boot must preserve durable maintenance.
+    store.maintenance_set(true).unwrap();
+    assert!(!clear_abandoned_maintenance(&cfg, &store));
+    assert!(store.maintenance());
+
+    // 2) Failed upgrade operation with NO active lock held: boot clears stale maintenance.
+    let failed_id = uuid::Uuid::new_v4().to_string();
+    let failed_op = Operation {
+        id: failed_id.clone(),
+        idempotency_key: "k-failed-890".into(),
+        version: "0.23.0".into(),
+        phase: "failed".into(),
+        created_at: 1_000,
+        updated_at: 2_000,
+        requested_by: "owner".into(),
+        approved_by: Some("owner".into()),
+        approved_at: Some(1_000),
+        error: Some("backup failed: backup_repository_locked".into()),
+        error_code: None,
+        previous: None,
+        previous_version: Some("0.22.0".into()),
+        target: None,
+        source: OperationSource::InApp,
+        runner: Some(runner::Spec {
+            kind: "release_bundle".into(),
+            source: "https://github.com/Infranite/steve.git".into(),
+            commit: None,
+            log: None,
+            launched_at: Some(1_000),
+        }),
+        backup_snapshot: None,
+        progress: None,
+        drain: None,
+    };
+    u.save(&failed_op).unwrap();
+    assert!(clear_abandoned_maintenance(&cfg, &store));
+    assert!(!store.maintenance());
+    store
+        .write(|_| Ok::<(), steve_store::StoreError>(()))
+        .expect("writes must succeed once stale maintenance is cleared");
+
+    // 3) Active upgrade holding runner.lock: boot must NOT clear maintenance.
+    store.maintenance_set(true).unwrap();
+    let runner_lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(u.dir().join("runner.lock"))
+        .unwrap();
+    runner_lock.lock().unwrap();
+    assert!(!clear_abandoned_maintenance(&cfg, &store));
+    assert!(store.maintenance());
+    drop(runner_lock);
+
+    // 4) Active upgrade holding supervisor.lock: boot must NOT clear maintenance.
+    let sup_lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(u.dir().join("supervisor.lock"))
+        .unwrap();
+    sup_lock.lock().unwrap();
+    assert!(!clear_abandoned_maintenance(&cfg, &store));
+    assert!(store.maintenance());
+    drop(sup_lock);
+
+    // 5) Once the latest upgrade succeeded, a later manual drain must be preserved.
+    let ok_op = Operation {
+        id: uuid::Uuid::new_v4().to_string(),
+        idempotency_key: "k-ok-890".into(),
+        phase: "succeeded".into(),
+        created_at: 3_000,
+        updated_at: 4_000,
+        error: None,
+        ..failed_op.clone()
+    };
+    u.save(&ok_op).unwrap();
+    assert!(!clear_abandoned_maintenance(&cfg, &store));
+    assert!(store.maintenance());
+
+    // 6) Interrupted mid-backup upgrade with free locks clears stale maintenance.
+    let crashed_op = Operation {
+        id: uuid::Uuid::new_v4().to_string(),
+        idempotency_key: "k-crashed-890".into(),
+        phase: "backing_up".into(),
+        created_at: 5_000,
+        updated_at: 6_000,
+        error: None,
+        ..failed_op
+    };
+    u.save(&crashed_op).unwrap();
+    assert!(clear_abandoned_maintenance(&cfg, &store));
+    assert!(!store.maintenance());
+}

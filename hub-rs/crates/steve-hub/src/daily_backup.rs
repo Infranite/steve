@@ -23,6 +23,13 @@ const RETRY: Duration = Duration::from_secs(3600);
 const LOOP_RETRY_BASE: Duration = Duration::from_secs(60);
 
 fn attempt(home: &Path, db: &Path, store: &steve_store::Store) -> Result<()> {
+    // Hold a maintenance activity permit across the daily backup so an upgrade drain waits for
+    // an in-flight daily backup instead of stopping the Hub mid-snapshot, and no new daily backup
+    // starts while maintenance is active.
+    let Some(_permit) = store.try_activity("backup.daily") else {
+        tracing::info!("daily backup deferred while maintenance is active");
+        return Ok(());
+    };
     if !backup::daily_settings(store)?.enabled {
         return Ok(());
     }
@@ -118,4 +125,42 @@ pub fn task(
 /// The background loop (a Hub job): looks every ten minutes whether the day's snapshot is due.
 pub async fn run(home: PathBuf, db: PathBuf, store: steve_store::Store, on: bool) {
     task(home, db, store, on).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daily_backup_defers_during_maintenance_and_holds_drain_permit_while_running() {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("steve.sqlite3");
+        let store = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
+
+        // While a daily backup holds its activity permit, upgrade drain cannot seal maintenance.
+        let permit = store
+            .try_activity("backup.daily")
+            .expect("daily backup acquires activity permit before maintenance");
+        store.maintenance_set(true).unwrap();
+        assert!(
+            !store.maintenance_seal(),
+            "upgrade drain must wait while backup.daily holds an activity permit"
+        );
+        assert_eq!(store.activities().get("backup.daily"), Some(&1));
+
+        // While maintenance is active, a new daily backup attempt defers cleanly without touching
+        // the backup repository.
+        attempt(home.path(), &db, &store).unwrap();
+        assert!(
+            !home.path().join("backups").exists(),
+            "deferred daily backup must not initialize or touch the backup repository"
+        );
+
+        // Dropping the in-flight permit unblocks upgrade drain sealing.
+        drop(permit);
+        assert!(
+            store.maintenance_seal(),
+            "upgrade drain must seal once backup.daily finishes"
+        );
+    }
 }

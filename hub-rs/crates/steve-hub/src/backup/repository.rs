@@ -99,12 +99,17 @@ fn messages(bytes: &[u8]) -> impl Iterator<Item = Result<Message>> {
 }
 
 impl Repository {
-    pub fn open(home: &Path, deadline: Instant, create: bool) -> Result<Option<Self>> {
+    pub fn open(
+        home: &Path,
+        deadline: Instant,
+        create: bool,
+        lock_wait: std::time::Duration,
+    ) -> Result<Option<Self>> {
         let started = Instant::now();
         if !create && !super::root(home).try_exists()? {
             return Ok(None);
         }
-        let engine = Engine::lock(home, deadline)?;
+        let engine = Engine::lock(home, deadline, lock_wait)?;
         let path = engine.repository();
         let exists = match fs::symlink_metadata(&path) {
             Ok(_) => {
@@ -185,8 +190,30 @@ impl Repository {
             serde_json::from_slice(&repo.command(EngineCommand::Cat, &["config".as_ref()])?)?;
         ensure!(config.version == 2, "backup repository must use format v2");
         // The repository's own liveness check removes stale locks left by an interrupted
-        // restic process. It preserves locks belonging to active clients.
-        repo.command(EngineCommand::Unlock, &[])?;
+        // restic process. It preserves locks belonging to active clients; when a lock-wait
+        // budget is configured, wait boundedly for an active restic client to clear.
+        let wait_deadline = (started + lock_wait).min(deadline);
+        loop {
+            match repo.command(EngineCommand::Unlock, &[]) {
+                Ok(_) => break,
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<super::engine::Failure>(),
+                        Some(super::engine::Failure::Locked)
+                    ) =>
+                {
+                    let Some(remaining) = wait_deadline.checked_duration_since(Instant::now())
+                    else {
+                        return Err(error);
+                    };
+                    if remaining.is_zero() {
+                        return Err(error);
+                    }
+                    std::thread::sleep(super::engine::LOCK_POLL_INTERVAL.min(remaining));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         Ok(Some(repo))
     }
 

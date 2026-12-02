@@ -2,9 +2,60 @@
 //! Permits span external work, never SQLite transactions. Closing the gate stops new work;
 //! sealing it with zero permits also stops authenticated continuations at the ready boundary.
 use crate::{Result, Store};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+/// Busy timeout (ms) when clearing a persisted maintenance flag directly in SQLite during
+/// offline upgrade abandonment recovery.
+const CLEAR_PERSISTED_BUSY_TIMEOUT_MS: i64 = 5_000;
+
+/// Clear a persisted `upgrade.maintenance` flag directly in an offline installation's SQLite
+/// database when an upgrade is abandoned before committing and the Hub cannot be reached over HTTP.
+///
+/// Returns `Ok(true)` if the persisted flag was `"true"` and was reset to `"false"`, or `Ok(false)`
+/// if the database does not exist, has no `settings` table, or was already off. Never creates a
+/// database, runs migrations, or alters `schema_version` / `schema_compat`.
+pub fn clear_persisted(db_path: &Path) -> Result<bool> {
+    let c = match Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(conn) => conn,
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if err.code == rusqlite::ErrorCode::CannotOpen =>
+        {
+            return Ok(false);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    c.pragma_update(None, "busy_timeout", CLEAR_PERSISTED_BUSY_TIMEOUT_MS)?;
+    let has_settings: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_settings {
+        return Ok(false);
+    }
+    let was_active = c
+        .query_row(
+            "SELECT value FROM settings WHERE workspace_id='__system__' AND key='upgrade.maintenance'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some_and(|s| s == "true");
+    if !was_active {
+        return Ok(false);
+    }
+    c.execute(
+        "INSERT INTO settings(workspace_id,key,value,updated) VALUES('__system__','upgrade.maintenance','false',?) ON CONFLICT(workspace_id,key) DO UPDATE SET value=excluded.value,updated=excluded.updated",
+        rusqlite::params![crate::now()],
+    )?;
+    Ok(true)
+}
 
 #[derive(Default)]
 struct State {
@@ -171,5 +222,37 @@ impl Store {
             gate: self.inner.maintenance.clone(),
             kind: kind.into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NoPublisher;
+
+    #[test]
+    fn clear_persisted_resets_leftover_maintenance_without_touching_missing_or_clean_dbs() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sqlite3");
+        assert!(!clear_persisted(&missing).unwrap());
+        assert!(!missing.exists());
+
+        // Minimal schema-only fixture (no `settings` table) must no-op cleanly.
+        let minimal = dir.path().join("minimal.sqlite3");
+        crate::db::testkit::set_schema(&minimal, 53, Some(53)).unwrap();
+        assert!(!clear_persisted(&minimal).unwrap());
+
+        // Real migrated store with `upgrade.maintenance = true` is reset to false cleanly.
+        let db = dir.path().join("steve.sqlite3");
+        let store = Store::open(&db, NoPublisher).unwrap();
+        assert!(!clear_persisted(&db).unwrap());
+        store.maintenance_set(true).unwrap();
+        assert!(store.maintenance());
+        drop(store);
+
+        assert!(clear_persisted(&db).unwrap());
+        assert!(!clear_persisted(&db).unwrap());
+        let reopened = Store::open(&db, NoPublisher).unwrap();
+        assert!(!reopened.maintenance());
     }
 }

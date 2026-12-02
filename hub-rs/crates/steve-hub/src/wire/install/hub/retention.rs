@@ -185,6 +185,11 @@ fn source(
                     return Ok(false);
                 }
                 tokio::task::spawn_blocking(move || {
+                    // Hold a maintenance activity permit so retention does not start during an
+                    // upgrade drain and an in-flight prune finishes before the Hub stops.
+                    let Some(_permit) = store.try_activity("backup.retention") else {
+                        return Ok(false);
+                    };
                     // Repository maintenance reports failures through backup telemetry.
                     crate::backup::retain(&store, &home, now.max(0) as u64)
                         .map(|()| false)

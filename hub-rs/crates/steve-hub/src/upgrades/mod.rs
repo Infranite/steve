@@ -1331,6 +1331,94 @@ impl Updates {
     }
 }
 
+/// Clears persisted `upgrade.maintenance` on Hub startup when no upgrade controller is running and
+/// the durable upgrade journal shows an abandoned or failed pre-switch upgrade.
+///
+/// Manual `POST /internal/upgrade/drain` (no upgrade failure evidence) and in-progress upgrades
+/// (any active lock held or `STEVE_UPGRADE_ID` set) are preserved untouched.
+pub(crate) fn clear_abandoned_maintenance(cfg: &Config, store: &steve_store::Store) -> bool {
+    if cfg.diagnostic() || !store.maintenance() || std::env::var_os("STEVE_UPGRADE_ID").is_some() {
+        return false;
+    }
+    let updates_dir = cfg.home.join("updates");
+    if runner::busy(&updates_dir.join("runner.lock"))
+        || runner::held(&cfg.home.join("releases/.release.lock"))
+        || runner::busy(&updates_dir.join("supervisor.lock"))
+    {
+        return false;
+    }
+
+    let macos_abandoned = read::<Value>(&cfg.home.join("releases/.macos-rollback.json"))
+        .ok()
+        .and_then(|v| v["stage"].as_str().map(str::to_owned))
+        .is_some_and(|stage| {
+            matches!(
+                stage.as_str(),
+                "draining" | "stopped" | "backed_up" | "probed" | "rolled_back"
+            )
+        });
+
+    let mut latest: Option<(u64, u64, String, String)> = None;
+    let mut record_candidate = |op: &Operation| {
+        if op.phase == "awaiting_approval" {
+            return;
+        }
+        let key = (
+            op.updated_at,
+            op.created_at,
+            op.id.clone(),
+            op.phase.clone(),
+        );
+        if latest
+            .as_ref()
+            .is_none_or(|cur| (key.0, key.1, &key.2) > (cur.0, cur.1, &cur.2))
+        {
+            latest = Some(key);
+        }
+    };
+
+    for path in dir_entries(&updates_dir.join("operations")) {
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(op) = read::<Operation>(&path) {
+            record_candidate(&op);
+        }
+    }
+    for path in dir_entries(&cfg.home.join("logs/release")) {
+        if let Some(parsed) = parse_local_receipt(&path) {
+            record_candidate(&parsed.op);
+        }
+    }
+
+    let latest_abandoned = latest.as_ref().is_some_and(|(_, _, _, phase)| {
+        matches!(
+            phase.as_str(),
+            "failed" | "rolled_back" | "draining" | "stopping" | "backing_up" | "rolling_back"
+        )
+    });
+
+    if !macos_abandoned && !latest_abandoned {
+        return false;
+    }
+
+    match store.maintenance_set(false) {
+        Ok(()) => {
+            tracing::warn!(
+                latest_phase = latest.as_ref().map(|(_, _, _, phase)| phase.as_str()),
+                macos_abandoned,
+                "cleared stale upgrade.maintenance on startup after abandoned upgrade"
+            );
+            metrics::counter!("steve_upgrade_stale_maintenance_cleared_total").increment(1);
+            true
+        }
+        Err(error) => {
+            tracing::error!("clear stale upgrade.maintenance on startup: {error}");
+            false
+        }
+    }
+}
+
 /// Held for the Hub process lifetime, including migration before any listener exists.
 pub fn instance_lock(cfg: &Config) -> Result<File> {
     use std::os::unix::fs::DirBuilderExt;

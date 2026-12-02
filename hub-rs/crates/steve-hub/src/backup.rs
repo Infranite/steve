@@ -29,8 +29,15 @@ const DATABASE_ENTRY: &str = "/data/steve.sqlite3";
 const CHECKSUM_ENTRY: &str = "/data/steve.sqlite3.sha256";
 /// Wall-clock budget for pre-upgrade backups (`Purpose::PreUpgrade`), taken *before* switching
 /// binaries or mutating the database; if it expires, the upgrade aborts safely with the old
-/// version untouched (matches `steve_install::release::PRE_UPGRADE_BACKUP_TIMEOUT`).
+/// version untouched.
 pub(crate) const UPGRADE_BUDGET: Duration = Duration::from_secs(120);
+/// Bounded wait for an in-flight backup (for example daily backup or retention) to release the
+/// repository lock before a pre-upgrade backup or rollback restore fails with
+/// `backup_repository_locked`. Exceeds observed daily backup durations (~2 min) while remaining
+/// strictly bounded so a wedged external holder never hangs an upgrade.
+/// `UPGRADE_BUDGET + PRE_UPGRADE_LOCK_WAIT_TIMEOUT` (300s) matches
+/// `steve_install::release::PRE_UPGRADE_BACKUP_TIMEOUT`.
+pub(crate) const PRE_UPGRADE_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
 /// Wall-clock budget for full backups, retention, and database restores (3600s, matching
 /// `steve_install::release::DATABASE_RESTORE_TIMEOUT`).
 pub(crate) const BACKUP_BUDGET: Duration = Duration::from_secs(3600);
@@ -76,85 +83,150 @@ pub fn root(home: &Path) -> PathBuf {
 }
 
 pub fn create(home: &Path, db: &Path, purpose: Purpose) -> Result<BackupReceipt> {
+    let lock_wait = if purpose == Purpose::PreUpgrade {
+        PRE_UPGRADE_LOCK_WAIT_TIMEOUT
+    } else {
+        Duration::ZERO
+    };
+    create_with_lock_wait(home, db, purpose, lock_wait)
+}
+
+pub(crate) fn create_with_lock_wait(
+    home: &Path,
+    db: &Path,
+    purpose: Purpose,
+    lock_wait: Duration,
+) -> Result<BackupReceipt> {
     let _telemetry = telemetry::scope(home);
     let start = Instant::now();
     let budget = if purpose == Purpose::PreUpgrade {
-        UPGRADE_BUDGET
+        UPGRADE_BUDGET.saturating_add(lock_wait)
     } else {
         BACKUP_BUDGET
     };
+    let overall_deadline = start + budget;
+    let lock_wait_deadline = (start + lock_wait).min(overall_deadline);
     let result = (|| {
-        let repo =
-            Repository::open(home, start + budget, true)?.context("backup repository missing")?;
-        // Finish any interrupted publication before taking this request's fresh snapshot.
-        repo.recover_publication()?;
-        let stage = repo.work().join("snapshot");
-        DirBuilder::new().mode(0o700).create(&stage)?;
-        let stage = Scratch(stage);
-        let data = stage.0.join("data");
-        let snapshot_started = Instant::now();
-        let copied = (|| -> Result<_> {
-            let copied = storage::backup_file(
-                db,
-                &data,
-                &CopyOptions {
-                    deadline: Some(repo.remaining()?),
-                    ..CopyOptions::default()
-                },
-                &|_| {},
-                &CancelFlag::default(),
-            )?;
-            let staged_db = stage.0.join(&DATABASE_ENTRY[1..]);
-            if copied.path != staged_db {
-                fs::rename(&copied.path, &staged_db)?;
+        let mut waited_for_lock = false;
+        let lock_started = Instant::now();
+        loop {
+            let remaining_lock_wait = lock_wait_deadline.saturating_duration_since(Instant::now());
+            let attempt = (|| -> Result<BackupReceipt> {
+                let open_started = Instant::now();
+                let repo = Repository::open(home, overall_deadline, true, remaining_lock_wait)?
+                    .context("backup repository missing")?;
+                if waited_for_lock || open_started.elapsed() >= engine::LOCK_POLL_INTERVAL {
+                    telemetry::emit(
+                        home,
+                        Event::Phase {
+                            phase: Phase::LockWait,
+                            purpose: Some(purpose),
+                            elapsed: lock_started.elapsed(),
+                        },
+                    );
+                }
+                // Finish any interrupted publication before taking this request's fresh snapshot.
+                repo.recover_publication()?;
+                let stage = repo.work().join("snapshot");
+                DirBuilder::new().mode(0o700).create(&stage)?;
+                let stage = Scratch(stage);
+                let data = stage.0.join("data");
+                let snapshot_started = Instant::now();
+                let copied = (|| -> Result<_> {
+                    let copied = storage::backup_file(
+                        db,
+                        &data,
+                        &CopyOptions {
+                            deadline: Some(repo.remaining()?),
+                            ..CopyOptions::default()
+                        },
+                        &|_| {},
+                        &CancelFlag::default(),
+                    )?;
+                    let staged_db = stage.0.join(&DATABASE_ENTRY[1..]);
+                    if copied.path != staged_db {
+                        fs::rename(&copied.path, &staged_db)?;
+                    }
+                    fs::write(stage.0.join(&CHECKSUM_ENTRY[1..]), copied.sha256.as_bytes())?;
+                    Ok(copied)
+                })();
+                telemetry::emit(
+                    home,
+                    Event::Phase {
+                        phase: Phase::SqliteSnapshot,
+                        purpose: Some(purpose),
+                        elapsed: snapshot_started.elapsed(),
+                    },
+                );
+                let copied = copied?;
+                let mut required = vec![DATABASE_ENTRY.into(), CHECKSUM_ENTRY.into()];
+                let stage_started = Instant::now();
+                let staged = files::stage(home, &stage.0.join("files"), scope(purpose));
+                telemetry::emit(
+                    home,
+                    Event::Phase {
+                        phase: Phase::FileStage,
+                        purpose: Some(purpose),
+                        elapsed: stage_started.elapsed(),
+                    },
+                );
+                let staged = staged?;
+                telemetry::emit(
+                    home,
+                    Event::Staged {
+                        purpose,
+                        files: staged.files,
+                        bytes: staged.bytes,
+                        skipped_caches: staged.skipped_caches,
+                    },
+                );
+                required.extend(staged.required);
+                let database = VerifiedDatabase {
+                    sha256: copied.sha256,
+                    bytes: copied.bytes,
+                };
+                let (snapshot, written_bytes) =
+                    repo.backup(&stage.0, purpose, &required, &database)?;
+                observe_capacity(&repo.path());
+                Ok(BackupReceipt {
+                    snapshot_id: snapshot.id.clone(),
+                    purpose,
+                    created_ms: snapshot.created_ms(),
+                    database,
+                    written_bytes,
+                })
+            })();
+            match attempt {
+                Ok(receipt) => return Ok(receipt),
+                Err(error) if matches!(error.downcast_ref::<Failure>(), Some(Failure::Locked)) => {
+                    let Some(remaining) = lock_wait_deadline.checked_duration_since(Instant::now())
+                    else {
+                        if waited_for_lock || !lock_wait.is_zero() {
+                            telemetry::emit(
+                                home,
+                                Event::Phase {
+                                    phase: Phase::LockWait,
+                                    purpose: Some(purpose),
+                                    elapsed: lock_started.elapsed(),
+                                },
+                            );
+                        }
+                        return Err(error);
+                    };
+                    if remaining.is_zero() {
+                        return Err(error);
+                    }
+                    waited_for_lock = true;
+                    tracing::info!(
+                        purpose = purpose.code(),
+                        remaining_ms = remaining.as_millis() as u64,
+                        "backup repository locked; retrying within bounded wait"
+                    );
+                    std::thread::sleep(engine::LOCK_POLL_INTERVAL.min(remaining));
+                }
+                Err(error) => return Err(error),
             }
-            fs::write(stage.0.join(&CHECKSUM_ENTRY[1..]), copied.sha256.as_bytes())?;
-            Ok(copied)
-        })();
-        telemetry::emit(
-            home,
-            Event::Phase {
-                phase: Phase::SqliteSnapshot,
-                purpose: Some(purpose),
-                elapsed: snapshot_started.elapsed(),
-            },
-        );
-        let copied = copied?;
-        let mut required = vec![DATABASE_ENTRY.into(), CHECKSUM_ENTRY.into()];
-        let stage_started = Instant::now();
-        let staged = files::stage(home, &stage.0.join("files"), scope(purpose));
-        telemetry::emit(
-            home,
-            Event::Phase {
-                phase: Phase::FileStage,
-                purpose: Some(purpose),
-                elapsed: stage_started.elapsed(),
-            },
-        );
-        let staged = staged?;
-        telemetry::emit(
-            home,
-            Event::Staged {
-                purpose,
-                files: staged.files,
-                bytes: staged.bytes,
-                skipped_caches: staged.skipped_caches,
-            },
-        );
-        required.extend(staged.required);
-        let database = VerifiedDatabase {
-            sha256: copied.sha256,
-            bytes: copied.bytes,
-        };
-        let (snapshot, written_bytes) = repo.backup(&stage.0, purpose, &required, &database)?;
-        observe_capacity(&repo.path());
-        Ok(BackupReceipt {
-            snapshot_id: snapshot.id.clone(),
-            purpose,
-            created_ms: snapshot.created_ms(),
-            database,
-            written_bytes,
-        })
+        }
     })();
     let written = result.as_ref().ok().map(|receipt| receipt.written_bytes);
     record(
@@ -221,7 +293,7 @@ fn restore_verified(
 
 /// Restore every backed-up file into a newly allocated private directory within `parent`.
 pub fn restore_to(home: &Path, id: &SnapshotId, parent: &Path) -> Result<PathBuf> {
-    restore_operation(home, id, BACKUP_BUDGET, |repo, purpose| {
+    restore_operation(home, id, BACKUP_BUDGET, Duration::ZERO, |repo, purpose| {
         let parent = parent.canonicalize()?;
         let path = repo.path();
         ensure!(
@@ -248,7 +320,8 @@ pub(crate) fn restore_database_within(
     id: &SnapshotId,
     budget: Duration,
 ) -> Result<()> {
-    restore_operation(home, id, budget, |repo, purpose| {
+    let lock_wait = PRE_UPGRADE_LOCK_WAIT_TIMEOUT.min(budget);
+    restore_operation(home, id, budget, lock_wait, |repo, purpose| {
         let parent = db.parent().context("missing database parent")?;
         let stage = private_tempdir(parent, ".steve-restore-")?;
         let (verified, bytes) = restore_verified(home, repo, id, purpose, stage.path(), true)?;
@@ -278,14 +351,15 @@ fn restore_operation<T>(
     home: &Path,
     id: &SnapshotId,
     budget: Duration,
+    lock_wait: Duration,
     restore: impl FnOnce(&Repository, Purpose) -> Result<(T, u64)>,
 ) -> Result<T> {
     let _telemetry = telemetry::scope(home);
     let start = Instant::now();
     let mut purpose = None;
     let result = (|| {
-        let repo =
-            Repository::open(home, start + budget, false)?.context("backup_repository_missing")?;
+        let repo = Repository::open(home, start + budget, false, lock_wait)?
+            .context("backup_repository_missing")?;
         let found = valid_snapshot(&repo, id)?;
         purpose = Some(found);
         restore(&repo, found)
@@ -321,7 +395,8 @@ pub fn retain(store: &steve_store::Store, home: &Path, now: u64) -> Result<()> {
     let _telemetry = telemetry::scope(home);
     let start = Instant::now();
     let result = (|| {
-        let Some(repo) = Repository::open(home, start + BACKUP_BUDGET, false)? else {
+        let Some(repo) = Repository::open(home, start + BACKUP_BUDGET, false, Duration::ZERO)?
+        else {
             return Ok(());
         };
         repo.recover_publication()?;
@@ -519,7 +594,8 @@ pub struct SnapshotInfo {
 
 pub fn list(home: &Path) -> Result<Vec<SnapshotInfo>> {
     let _telemetry = telemetry::scope(home);
-    let Some(repo) = Repository::open(home, Instant::now() + STATUS_BUDGET, false)? else {
+    let Some(repo) = Repository::open(home, Instant::now() + STATUS_BUDGET, false, Duration::ZERO)?
+    else {
         return Ok(Vec::new());
     };
     let mut list = repo
@@ -544,7 +620,9 @@ pub fn inventory(home: &Path) -> Inventory {
         error: None,
     };
     let result = (|| {
-        let Some(repo) = Repository::open(home, Instant::now() + STATUS_BUDGET, false)? else {
+        let Some(repo) =
+            Repository::open(home, Instant::now() + STATUS_BUDGET, false, Duration::ZERO)?
+        else {
             return Ok(());
         };
         let snapshots = repo.snapshots()?;
@@ -636,5 +714,87 @@ mod tests {
         for id in ids {
             assert!(restore_to(path, &id, stage.path()).is_ok());
         }
+    }
+
+    #[test]
+    fn pre_upgrade_backup_waits_for_held_repository_lock_and_succeeds() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let path = home.path();
+        let db = path.join("fixture.db");
+        let _store = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
+
+        // Hold the repository flock (as an in-flight daily backup does) and release it shortly
+        // after the pre-upgrade backup starts waiting.
+        let backups_dir = path.join("backups");
+        fs::create_dir_all(&backups_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&backups_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(backups_dir.join(".restic.lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            drop(lock_file);
+        });
+
+        let started = Instant::now();
+        let receipt =
+            create_with_lock_wait(path, &db, Purpose::PreUpgrade, Duration::from_secs(5)).unwrap();
+        holder.join().unwrap();
+
+        assert_eq!(receipt.purpose, Purpose::PreUpgrade);
+        assert!(receipt.database.bytes > 0);
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "pre-upgrade backup must wait while the lock is held"
+        );
+    }
+
+    #[test]
+    fn pre_upgrade_backup_respects_bounded_lock_wait_timeout() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let path = home.path();
+        let db = path.join("fixture.db");
+        let _store = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
+
+        let backups_dir = path.join("backups");
+        fs::create_dir_all(&backups_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&backups_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(backups_dir.join(".restic.lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let started = Instant::now();
+        let err = create_with_lock_wait(path, &db, Purpose::PreUpgrade, Duration::from_millis(350))
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        drop(lock_file);
+
+        assert!(
+            matches!(err.downcast_ref::<Failure>(), Some(Failure::Locked)),
+            "expected Failure::Locked, got: {err:#}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(3),
+            "lock wait must be bounded: elapsed={elapsed:?}"
+        );
     }
 }

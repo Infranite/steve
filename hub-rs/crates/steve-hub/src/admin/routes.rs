@@ -177,7 +177,19 @@ async fn make_backup(
     let purpose = input
         .and_then(|Json(input)| input.reason)
         .unwrap_or(crate::backup::Purpose::Manual);
+    let permit = if purpose == crate::backup::Purpose::PreUpgrade {
+        None
+    } else {
+        match store.try_activity("backup.admin") {
+            Some(permit) => Some(permit),
+            None => {
+                let output = CliOutput::result(Err(anyhow::anyhow!("store is in maintenance")));
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(output)).into_response();
+            }
+        }
+    };
     let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let receipt = crate::backup::create(&home, store.path(), purpose)?;
         Ok::<_, anyhow::Error>(serde_json::to_string_pretty(&receipt)?)
     })

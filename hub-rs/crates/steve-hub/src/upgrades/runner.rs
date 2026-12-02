@@ -38,7 +38,7 @@ fn runner_lock(u: &Updates) -> PathBuf {
 }
 
 /// Whether another process holds the flock on `p` (the runner's lock).
-fn busy(p: &Path) -> bool {
+pub(super) fn busy(p: &Path) -> bool {
     match OpenOptions::new().read(true).write(true).open(p) {
         Ok(f) => f.try_lock().is_err(),
         Err(_) => false,
@@ -47,7 +47,7 @@ fn busy(p: &Path) -> bool {
 
 /// Whether a live process holds the fcntl lock on `p`: ops/release.sh and ops/local-release.py both take
 /// it on `releases/.release.lock` (`zsystem flock`, `fcntl.lockf`).
-fn held(p: &Path) -> bool {
+pub(super) fn held(p: &Path) -> bool {
     use std::os::fd::AsRawFd;
     let Ok(file) = OpenOptions::new().read(true).write(true).open(p) else {
         return false;
