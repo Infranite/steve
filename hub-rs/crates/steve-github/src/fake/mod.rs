@@ -615,6 +615,29 @@ impl FakeGitHub {
         });
     }
 
+    /// Sets explicit live `(status, conclusion, run_attempt)` returned by
+    /// `GET /repos/{o}/{r}/actions/runs/{id}` (simulating multi-attempt reruns).
+    pub fn set_run_state(
+        &self,
+        run_id: u64,
+        status: &str,
+        conclusion: Option<&str>,
+        run_attempt: u64,
+    ) {
+        self.with(|w| {
+            w.run_statuses.insert(run_id, status.to_owned());
+            match conclusion {
+                Some(c) => {
+                    w.run_conclusions.insert(run_id, c.to_owned());
+                }
+                None => {
+                    w.run_conclusions.remove(&run_id);
+                }
+            }
+            w.run_attempts.insert(run_id, run_attempt);
+        });
+    }
+
     /// Declares required status checks on `(repo, branch)` via the branch rulesets endpoint.
     pub fn set_branch_required_checks(&self, repo: &str, branch: &str, contexts: &[&str]) {
         self.with(|w| {

@@ -1156,17 +1156,32 @@ async fn get_run(
     if runs.is_empty() {
         return Err(ApiError::not_found());
     }
-    let status = if runs.iter().any(|c| c.status == "in_progress") {
+    let derived_status = if runs.iter().any(|c| c.status == "in_progress") {
         "in_progress"
     } else if runs.iter().any(|c| c.status == "queued") {
         "queued"
     } else {
         "completed"
     };
+    let status = w
+        .run_statuses
+        .get(&id)
+        .map(String::as_str)
+        .unwrap_or(derived_status);
     let conclusion = w.run_conclusions.get(&id).cloned();
+    let run_attempt = w
+        .run_attempts
+        .get(&id)
+        .copied()
+        .unwrap_or_else(|| 1 + u64::from(w.reruns.get(&id).copied().unwrap_or(0)));
     ok(
         200,
-        json!({"id": id, "status": status, "conclusion": conclusion}),
+        json!({
+            "id": id,
+            "status": status,
+            "conclusion": conclusion,
+            "run_attempt": run_attempt,
+        }),
     )
 }
 

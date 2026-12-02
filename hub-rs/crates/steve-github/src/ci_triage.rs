@@ -445,7 +445,17 @@ pub fn platform_of_job<'a>(name: &'a str, job: &str) -> Option<&'a str> {
     (!runner.is_empty()).then_some(runner)
 }
 
+/// Live state of an Actions workflow run's latest attempt from `GET /repos/{o}/{r}/actions/runs/{id}`
+/// (matching `ops/cut-release.py`, which always evaluates a run's latest attempt).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveRunState {
+    pub status: Option<String>,
+    pub conclusion: Option<String>,
+    pub run_attempt: Option<u64>,
+}
+
 /// Supplementary per-sync run metadata used to suppress non-failure runs:
+/// - superseded earlier attempts when a newer attempt of the same run is queued, running, or passed,
 /// - manually or concurrency-cancelled workflow runs whose `if: always()` gate check failed, and
 /// - unacquired hosted-runner runs matching `scripts/rerun-unacquired.py` (no step ran +
 ///   `"not acquired by Runner"` annotation, with every other failed/cancelled job being a gate
@@ -456,10 +466,14 @@ pub struct RunTriageContext<'a> {
     pub output_text: Option<&'a BTreeMap<String, (Option<String>, Option<String>)>>,
     /// `true` = Actions job ran at least one step (`steps` non-empty); `false` = `steps: []`.
     pub job_has_steps: Option<&'a BTreeMap<String, bool>>,
-    /// Workflow run conclusion (`"cancelled"`, `"failure"`, etc.) keyed by Actions `run_id`.
-    pub run_conclusions: Option<&'a BTreeMap<i64, String>>,
-    /// Complete Actions job rows fetched for failing workflow runs so out-of-order `check_run`
-    /// webhooks still observe cancelled or unacquired sibling jobs in the same run.
+    /// Live latest-attempt workflow run state (`status`, `conclusion`, `run_attempt`) keyed by
+    /// Actions `run_id`.
+    pub live_runs: Option<&'a BTreeMap<i64, LiveRunState>>,
+    /// `workflow_run.run_attempt` from the incoming webhook payload (if any), used to detect
+    /// delayed webhooks from an earlier attempt superseded by a newer `live_runs[rid].run_attempt`.
+    pub webhook_run_attempts: Option<&'a BTreeMap<i64, u64>>,
+    /// Complete latest-attempt Actions job rows fetched from `/actions/runs/{run_id}/jobs` for
+    /// failing workflow runs.
     pub run_jobs: Option<&'a BTreeMap<i64, Vec<CheckRow>>>,
 }
 
@@ -510,21 +524,116 @@ fn is_unacquired_job(c: &CheckRow, ctx: Option<&RunTriageContext<'_>>) -> bool {
         })
 }
 
-fn is_run_suppressed_non_failure(
+enum RunVerdict {
+    /// A newer attempt of this workflow run is currently queued or running on GitHub.
+    Pending,
+    /// This run's latest attempt is not an actionable failure (superseded by a newer attempt,
+    /// manually cancelled, or unacquired runner matching `scripts/rerun-unacquired.py`).
+    Suppressed,
+    /// This run's latest attempt genuinely failed; `stale_ext_ids` lists failing check-run IDs
+    /// belonging to an earlier attempt that are absent from the latest attempt's jobs.
+    Active { stale_ext_ids: BTreeSet<String> },
+}
+
+fn inspect_failing_run(
     rid: i64,
+    latest: &[&CheckRow],
+    ctx: Option<&RunTriageContext<'_>>,
+) -> RunVerdict {
+    let live = ctx.and_then(|cx| cx.live_runs).and_then(|m| m.get(&rid));
+    let fetched_jobs = ctx.and_then(|cx| cx.run_jobs).and_then(|m| m.get(&rid));
+
+    // 1. Live latest-attempt workflow run check (matching `ops/cut-release.py`):
+    //    - If the latest attempt is still queued/in_progress, do NOT emit a failure from an earlier
+    //      attempt (e.g. Attempt 1's `CI gate` failure while Attempt 2 is running).
+    //    - If the incoming webhook was for an earlier `run_attempt` than live `run_attempt`, ignore.
+    //    - If the latest attempt completed as non-failure (`success`, `cancelled`, `skipped`, etc.),
+    //      suppress the run.
+    if let Some(run) = live {
+        if let Some(status) = run.status.as_deref()
+            && !status.eq_ignore_ascii_case("completed")
+        {
+            return RunVerdict::Pending;
+        }
+        if let (Some(live_attempt), Some(ev_attempt)) = (
+            run.run_attempt,
+            ctx.and_then(|cx| cx.webhook_run_attempts)
+                .and_then(|m| m.get(&rid))
+                .copied(),
+        ) && live_attempt > ev_attempt
+        {
+            return RunVerdict::Suppressed;
+        }
+        if run
+            .status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("completed"))
+            && let Some(concl) = run.conclusion.as_deref()
+            && CheckConclusion::parse(Some(concl)).is_some_and(|c| !c.is_failure())
+        {
+            return RunVerdict::Suppressed;
+        }
+    }
+
+    // 2. Live latest-attempt jobs (`GET /actions/runs/{rid}/jobs`, GitHub defaults to `filter=latest`):
+    //    - Any job not yet completed means the latest attempt is still running -> Pending.
+    //    - Zero actionable failures in the latest attempt's jobs -> earlier failure was superseded.
+    //    - Any stored failing check row whose `ext_id` is absent from the latest attempt's jobs is
+    //      from an earlier attempt (e.g. Attempt 1's `CI gate`) and must not emit a failure.
+    let mut stale_ext_ids: BTreeSet<String> = BTreeSet::new();
+    let run_checks: Vec<&CheckRow> = if let Some(jobs) = fetched_jobs
+        && !jobs.is_empty()
+    {
+        if jobs.iter().any(|j| j.status != "completed") {
+            return RunVerdict::Pending;
+        }
+        if !jobs.iter().any(is_actionable_failure) {
+            return RunVerdict::Suppressed;
+        }
+        let latest_job_ids: BTreeSet<&str> = jobs.iter().map(|j| j.ext_id.as_str()).collect();
+        for row in latest
+            .iter()
+            .copied()
+            .filter(|c| c.run_id == Some(rid) && is_actionable_failure(c))
+        {
+            if !latest_job_ids.contains(row.ext_id.as_str()) {
+                stale_ext_ids.insert(row.ext_id.clone());
+            }
+        }
+        // Prefer stored rows for matching latest-attempt `ext_id`s so `output.title` summaries
+        // from check-runs are preserved, while excluding stale earlier-attempt rows.
+        let mut by_ext: BTreeMap<&str, &CheckRow> = BTreeMap::new();
+        for job in jobs {
+            by_ext.insert(job.ext_id.as_str(), job);
+        }
+        for row in latest
+            .iter()
+            .copied()
+            .filter(|c| c.run_id == Some(rid) && latest_job_ids.contains(c.ext_id.as_str()))
+        {
+            by_ext.insert(row.ext_id.as_str(), row);
+        }
+        by_ext.into_values().collect()
+    } else {
+        latest
+            .iter()
+            .copied()
+            .filter(|c| c.run_id == Some(rid))
+            .collect()
+    };
+
+    if is_run_suppressed_non_failure(&run_checks, ctx) {
+        return RunVerdict::Suppressed;
+    }
+
+    RunVerdict::Active { stale_ext_ids }
+}
+
+fn is_run_suppressed_non_failure(
     run_checks: &[&CheckRow],
     ctx: Option<&RunTriageContext<'_>>,
 ) -> bool {
-    // 1. Whole workflow run was explicitly cancelled (manual cancel or concurrency group).
-    if ctx
-        .and_then(|cx| cx.run_conclusions)
-        .and_then(|m| m.get(&rid))
-        .is_some_and(|c| c.eq_ignore_ascii_case("cancelled"))
-    {
-        return true;
-    }
-
-    // 2. Exact `scripts/rerun-unacquired.py::decide` semantics:
+    // 1. Exact `scripts/rerun-unacquired.py::decide` semantics:
     //    every failed/cancelled job in the run is either an unacquired job (no step ran +
     //    `"not acquired by Runner"` platform annotation), the `CI gate` aggregator, or a
     //    platform `rust (RUNNER)` job whose `rust-build`/`rust-test` went unacquired.
@@ -561,7 +670,7 @@ fn is_run_suppressed_non_failure(
         }
     }
 
-    // 3. Defense-in-depth for cancelled runs (manual cancel or unacquired cancellation even
+    // 2. Defense-in-depth for cancelled runs (manual cancel or unacquired cancellation even
     //    when annotations/run conclusion could not be fetched): at least one sibling job in
     //    this workflow run was `cancelled`, ZERO non-aggregator jobs failed, and every
     //    actionable failure is only a gate aggregator (`CI gate`) or a cancelled platform's
@@ -719,33 +828,38 @@ pub fn evaluate_checks_for_signal_with_context<'a>(
         .collect();
     if !failing.is_empty() {
         let failing_run_ids: BTreeSet<i64> = failing.iter().filter_map(|c| c.run_id).collect();
+        let mut pending_runs: BTreeSet<i64> = BTreeSet::new();
         let mut suppressed_runs: BTreeSet<i64> = BTreeSet::new();
+        let mut stale_attempt_ext_ids: BTreeSet<String> = BTreeSet::new();
         for rid in failing_run_ids {
-            // Merge stored latest checks for `rid` with any freshly fetched `/actions/runs/{rid}/jobs`
-            // snapshot so out-of-order `check_run` webhooks still observe cancelled/unacquired siblings.
-            let mut by_key: BTreeMap<(&str, &str), &CheckRow> = BTreeMap::new();
-            if let Some(fetched_jobs) = ctx.and_then(|cx| cx.run_jobs).and_then(|m| m.get(&rid)) {
-                for job in fetched_jobs {
-                    by_key.insert((job.kind.as_str(), job.name.as_str()), job);
+            match inspect_failing_run(rid, &latest, ctx) {
+                RunVerdict::Pending => {
+                    pending_runs.insert(rid);
                 }
-            }
-            for row in latest.iter().copied().filter(|c| c.run_id == Some(rid)) {
-                by_key.insert((row.kind.as_str(), row.name.as_str()), row);
-            }
-            let run_checks: Vec<&CheckRow> = by_key.into_values().collect();
-            if is_run_suppressed_non_failure(rid, &run_checks, ctx) {
-                suppressed_runs.insert(rid);
+                RunVerdict::Suppressed => {
+                    suppressed_runs.insert(rid);
+                }
+                RunVerdict::Active { stale_ext_ids } => {
+                    stale_attempt_ext_ids.extend(stale_ext_ids);
+                }
             }
         }
         let kept: Vec<&CheckRow> = failing
             .into_iter()
             .filter(|c| match c.run_id {
-                Some(rid) => !suppressed_runs.contains(&rid),
+                Some(rid) => {
+                    !pending_runs.contains(&rid)
+                        && !suppressed_runs.contains(&rid)
+                        && !stale_attempt_ext_ids.contains(&c.ext_id)
+                }
                 None => !is_unacquired_job(c, ctx),
             })
             .collect();
         if !kept.is_empty() {
             return SignalCheckOutcome::Failed { failing: kept };
+        }
+        if !pending_runs.is_empty() {
+            return SignalCheckOutcome::Pending;
         }
         return SignalCheckOutcome::CancelledOrNeutral;
     }
@@ -2051,11 +2165,18 @@ mod tests {
             SignalCheckOutcome::Failed { .. }
         ));
 
-        // 5) Whole workflow run manually cancelled (`run_conclusion = cancelled`) with failing `CI gate` -> non-failure!
-        let mut run_concl = BTreeMap::new();
-        run_concl.insert(500, "cancelled".to_owned());
+        // 5) Whole workflow run manually cancelled (`live_runs[500].conclusion = cancelled`) with failing `CI gate` -> non-failure!
+        let mut live_runs = BTreeMap::new();
+        live_runs.insert(
+            500,
+            LiveRunState {
+                status: Some("completed".into()),
+                conclusion: Some("cancelled".into()),
+                run_attempt: Some(1),
+            },
+        );
         let ctx_cancelled_run = RunTriageContext {
-            run_conclusions: Some(&run_concl),
+            live_runs: Some(&live_runs),
             ..Default::default()
         };
         let web_cancelled = check("web", "1", "completed", Some("cancelled"), Some(500));
@@ -2067,6 +2188,94 @@ mod tests {
             ),
             SignalCheckOutcome::CancelledOrNeutral
         );
+
+        // 5b) ST-550: Attempt 1 `CI gate` failed, while live Attempt 2 is still running -> Pending (no failure)!
+        let mut live_running_a2 = BTreeMap::new();
+        live_running_a2.insert(
+            500,
+            LiveRunState {
+                status: Some("in_progress".into()),
+                conclusion: None,
+                run_attempt: Some(2),
+            },
+        );
+        let ctx_running_a2 = RunTriageContext {
+            live_runs: Some(&live_running_a2),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_checks_for_signal_with_context(
+                &[linux_ok.clone(), gate_fail.clone()],
+                Some(&req),
+                Some(&ctx_running_a2),
+            ),
+            SignalCheckOutcome::Pending
+        );
+
+        // 5c) ST-550: Delayed Attempt 1 failure after live Attempt 2 already passed -> suppressed!
+        let mut live_passed_a2 = BTreeMap::new();
+        live_passed_a2.insert(
+            500,
+            LiveRunState {
+                status: Some("completed".into()),
+                conclusion: Some("success".into()),
+                run_attempt: Some(2),
+            },
+        );
+        let ctx_passed_a2 = RunTriageContext {
+            live_runs: Some(&live_passed_a2),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_checks_for_signal_with_context(
+                &[linux_ok.clone(), gate_fail.clone()],
+                Some(&req),
+                Some(&ctx_passed_a2),
+            ),
+            SignalCheckOutcome::CancelledOrNeutral
+        );
+
+        // 5d) Delayed Attempt 1 webhook (`run_attempt = 1`) superseded by live Attempt 2 (`run_attempt = 2`) -> suppressed,
+        //     whereas Attempt 2's own webhook (`run_attempt = 2`) with real failure still surfaces!
+        let mut live_failed_a2 = BTreeMap::new();
+        live_failed_a2.insert(
+            500,
+            LiveRunState {
+                status: Some("completed".into()),
+                conclusion: Some("failure".into()),
+                run_attempt: Some(2),
+            },
+        );
+        let mut wh_a1 = BTreeMap::new();
+        wh_a1.insert(500, 1);
+        let ctx_stale_wh = RunTriageContext {
+            live_runs: Some(&live_failed_a2),
+            webhook_run_attempts: Some(&wh_a1),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_checks_for_signal_with_context(
+                &[linux_ok.clone(), gate_fail.clone()],
+                Some(&req),
+                Some(&ctx_stale_wh),
+            ),
+            SignalCheckOutcome::CancelledOrNeutral
+        );
+        let mut wh_a2 = BTreeMap::new();
+        wh_a2.insert(500, 2);
+        let ctx_fresh_wh = RunTriageContext {
+            live_runs: Some(&live_failed_a2),
+            webhook_run_attempts: Some(&wh_a2),
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_checks_for_signal_with_context(
+                &[linux_ok.clone(), gate_fail.clone()],
+                Some(&req),
+                Some(&ctx_fresh_wh),
+            ),
+            SignalCheckOutcome::Failed { .. }
+        ));
 
         // 6) Defense-in-depth: even without `run_conclusions` or annotations, gate-only failure with
         //    cancelled siblings and zero real non-gate failures is suppressed as non-failure.

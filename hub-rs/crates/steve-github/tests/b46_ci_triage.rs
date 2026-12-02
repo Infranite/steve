@@ -977,3 +977,115 @@ async fn b46_manually_cancelled_workflow_run_with_failing_ci_gate_opens_no_card(
         "genuine CI gate failure with all siblings passing must still propose a fix"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_superseded_run_attempt_never_opens_card_while_newer_attempt_runs_or_passes() {
+    let h = setup().await;
+    h.fake
+        .set_branch_required_checks(REPO, "main", &["CI gate"]);
+
+    // 1) ST-550 exact repro: Attempt 1 fails (`rust-test` + `CI gate`), and before Attempt 1's
+    //    failure is processed, Attempt 2 is already `in_progress` on GitHub (`run_attempt = 2`).
+    //    Steve must check the run's live latest attempt and open ZERO cards!
+    let sha1 = defaults::BASE_SHA;
+    let test1 = h.fake.set_check(REPO, sha1, "rust-test", Some("failure"));
+    h.fake.set_check_steps(test1, &["Checkout", "Run tests"]);
+    let gate1 = h.fake.set_check(REPO, sha1, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate1, &["Require every job"]);
+    let run1 = h.fake.run_of(gate1).expect("run1");
+    h.fake.set_run_state(run1, "in_progress", None, 2);
+
+    emit_suite_completed(&h, sha1, "main").await;
+    assert!(
+        h.flow_core.created().is_empty(),
+        "Attempt 1 failure must NOT open a card while Attempt 2 is still running"
+    );
+    assert!(h.env.store().decisions().open(WS).unwrap().is_empty());
+
+    // 2) Delayed Attempt 1 `workflow_run.completed` (`run_attempt = 1`, `conclusion = failure`)
+    //    arrives AFTER Attempt 2 has already completed with `conclusion = "success"` (`run_attempt = 2`).
+    h.fake.set_run_state(run1, "completed", Some("success"), 2);
+    let stale_wf = json!({
+        "action": "completed",
+        "workflow_run": {
+            "id": run1,
+            "run_attempt": 1,
+            "head_branch": "main",
+            "head_sha": sha1,
+            "status": "completed",
+            "conclusion": "failure",
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res = h
+        .fake
+        .emit("workflow_run", &stale_wf)
+        .await
+        .expect("emit stale workflow_run");
+    assert_eq!(res.status, 202);
+    settle_all(&h).await;
+    assert!(
+        h.flow_core.created().is_empty(),
+        "delayed Attempt 1 failure must NOT open a card after Attempt 2 passed"
+    );
+    assert!(h.env.store().decisions().open(WS).unwrap().is_empty());
+
+    // 3) 2-second gap during Attempt 2: Attempt 2's re-run job finished `success` while Attempt 1's
+    //    stale `CI gate` failure row is still the newest `CI gate` in `gh_checks`, and the live
+    //    run is still `in_progress` (Attempt 2) waiting to run `CI gate` -> ZERO cards!
+    let sha2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha2.into());
+        }
+    });
+    let mac2 = h
+        .fake
+        .set_check(REPO, sha2, "rust-build (macos-15)", Some("success"));
+    h.fake.set_check_steps(mac2, &["Build"]);
+    let gate2 = h.fake.set_check(REPO, sha2, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate2, &["Require every job"]);
+    let run2 = h.fake.run_of(gate2).expect("run2");
+    h.fake.set_run_state(run2, "in_progress", None, 2);
+    emit_suite_completed(&h, sha2, "main").await;
+    assert!(
+        h.flow_core.created().is_empty(),
+        "stale Attempt 1 CI gate must NOT open a card during Attempt 2"
+    );
+
+    // 4) Negative guard: when the latest attempt (Attempt 2) ITSELF settles as `completed` +
+    //    `failure` with a real failing job, Steve MUST open 1 clean proposal card!
+    let test2_fail = h.fake.set_check(REPO, sha2, "rust-test", Some("failure"));
+    h.fake.set_check_steps(test2_fail, &["Run tests"]);
+    h.fake.set_run_state(run2, "completed", Some("failure"), 2);
+    let wf_a2_fail = json!({
+        "action": "completed",
+        "workflow_run": {
+            "id": run2,
+            "run_attempt": 2,
+            "head_branch": "main",
+            "head_sha": sha2,
+            "status": "completed",
+            "conclusion": "failure",
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res = h
+        .fake
+        .emit("workflow_run", &wf_a2_fail)
+        .await
+        .expect("emit attempt 2 failure");
+    assert_eq!(res.status, 202);
+    settle_all(&h).await;
+
+    let created = h.flow_core.created();
+    assert_eq!(
+        created.len(),
+        1,
+        "genuine latest-attempt failure must still open a proposal card"
+    );
+}

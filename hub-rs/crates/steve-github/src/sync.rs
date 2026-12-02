@@ -478,10 +478,13 @@ struct Fetched {
     /// Whether an Actions job ran at least one step (`true` = steps non-empty, `false` = `steps: []`),
     /// keyed by check-run/job `ext_id` (matches `scripts/rerun-unacquired.py`).
     job_has_steps: BTreeMap<String, bool>,
-    /// Workflow run conclusion (`"cancelled"`, `"failure"`, etc.) keyed by Actions `run_id`.
-    run_conclusions: BTreeMap<i64, String>,
-    /// Complete Actions job rows fetched for failing workflow runs so out-of-order webhooks
-    /// observe cancelled/unacquired siblings in the same run.
+    /// Live latest-attempt workflow run state (`status`, `conclusion`, `run_attempt`) keyed by
+    /// Actions `run_id` (from `GET /repos/{o}/{r}/actions/runs/{id}`).
+    live_runs: BTreeMap<i64, crate::ci_triage::LiveRunState>,
+    /// `workflow_run.run_attempt` from the incoming webhook payload (if any).
+    webhook_run_attempts: BTreeMap<i64, u64>,
+    /// Complete latest-attempt Actions job rows fetched for failing workflow runs so out-of-order
+    /// webhooks observe cancelled/unacquired siblings and newer attempts.
     run_jobs: BTreeMap<i64, Vec<CheckRow>>,
 }
 
@@ -1073,13 +1076,25 @@ impl GitHub {
                 let Some(run) = payload["workflow_run"]["id"].as_i64() else {
                     return Ok(f);
                 };
-                if let Some(concl) = payload["workflow_run"]["conclusion"]
+                let ev_attempt = payload["workflow_run"]["run_attempt"].as_u64();
+                if let Some(attempt) = ev_attempt {
+                    f.webhook_run_attempts.insert(run, attempt);
+                }
+                let concl = payload["workflow_run"]["conclusion"]
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                {
-                    f.run_conclusions.insert(run, concl.to_owned());
-                }
+                    .map(str::to_owned);
+                // Seed fallback state from the webhook payload; step 0 below always refreshes from
+                // live `GET /actions/runs/{run}` so an in-progress or passed newer attempt wins.
+                f.live_runs.insert(
+                    run,
+                    crate::ci_triage::LiveRunState {
+                        status: Some("completed".to_owned()),
+                        conclusion: concl,
+                        run_attempt: ev_attempt,
+                    },
+                );
                 Some(format!("/repos/{}/actions/runs/{run}/jobs", repo.full_name))
             }
             _ => None,
@@ -1271,23 +1286,37 @@ impl GitHub {
             return Ok(f);
         };
 
-        // 0. For failing Actions workflow runs, fetch live run conclusion (to detect manually
-        //    cancelled runs whose `if: always()` gate failed) and job step lists (to match
-        //    `scripts/rerun-unacquired.py`'s `not j.get("steps")` guard and observe siblings).
+        // 0. For failing Actions workflow runs, always fetch live run state (`status`, `conclusion`,
+        //    `run_attempt` — matching `ops/cut-release.py` taking the run's latest attempt) and
+        //    latest-attempt job list (for `scripts/rerun-unacquired.py`'s `not j.get("steps")`
+        //    guard, cancelled siblings, and stale Attempt 1 `CI gate` detection).
         for rid in failing_actions_runs
             .iter()
             .copied()
             .take(crate::ci_triage::MAX_RUNS_INSPECT_PER_SYNC)
         {
-            if !f.run_conclusions.contains_key(&rid) {
-                let run_path = format!("/repos/{}/actions/runs/{rid}", repo.full_name);
-                if let Ok(run_body) = conn.get(&run_path).await
-                    && let Some(concl) = run_body["conclusion"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                {
-                    f.run_conclusions.insert(rid, concl.to_owned());
+            let run_path = format!("/repos/{}/actions/runs/{rid}", repo.full_name);
+            if let Ok(run_body) = conn.get(&run_path).await {
+                let status = run_body["status"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let conclusion = run_body["conclusion"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let run_attempt = run_body["run_attempt"].as_u64();
+                if status.is_some() || conclusion.is_some() || run_attempt.is_some() {
+                    f.live_runs.insert(
+                        rid,
+                        crate::ci_triage::LiveRunState {
+                            status,
+                            conclusion,
+                            run_attempt,
+                        },
+                    );
                 }
             }
             if !f.run_jobs.contains_key(&rid) {
@@ -2210,7 +2239,8 @@ impl GitHub {
             annotations: Some(&fetched.annotations),
             output_text: Some(&fetched.output_text),
             job_has_steps: Some(&fetched.job_has_steps),
-            run_conclusions: Some(&fetched.run_conclusions),
+            live_runs: Some(&fetched.live_runs),
+            webhook_run_attempts: Some(&fetched.webhook_run_attempts),
             run_jobs: Some(&fetched.run_jobs),
         };
         let prs: Vec<PrRow> = steve_store::github::prs_with_head(tx, &repo.id, sha)?
