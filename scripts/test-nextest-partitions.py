@@ -254,7 +254,9 @@ class WorkflowArchiveTests(unittest.TestCase):
             self.assertIsNotNone(timeout, f"timeout-minutes missing in {build_job}")
             self.assertGreaterEqual(int(timeout.group(1)), min_timeout)
             self.assertIn("cargo nextest archive", body)
+            self.assertIn("--zstd-level 1", body)
             self.assertIn("--archive-file rust-test-archive.tar.zst", body)
+            self.assertIn("python3 scripts/slim-nextest-archive.py repack rust-test-archive.tar.zst", body)
             self.assertIn("full.json", body)
             self.assertIn("--workspace --doc", body)
             self.assertIn(f"name: rust-archive-{runner}", body)
@@ -272,13 +274,24 @@ class WorkflowArchiveTests(unittest.TestCase):
             self.assertGreaterEqual(int(timeout.group(1)), min_timeout)
             self.assertIn(build_job, body)
             self.assertNotIn("--no-run", body)
-            self.assertIn(f"name: rust-archive-{runner}", body)
-            # Extract the archive once (in `nextest list`), delete the multi-GB tarball immediately,
-            # and reuse extracted binaries/metadata in `nextest run` without re-extracting.
-            self.assertEqual(body.count("--archive-file rust-test-archive.tar.zst"), 1)
-            self.assertEqual(body.count("--extract-to hub-rs --extract-overwrite"), 1)
-            self.assertIn("rm -f rust-test-archive.tar.zst", body)
-            self.assertIn("--binaries-metadata hub-rs/target/nextest/binaries-metadata.json", body)
+            self.assertIn("actions: read", body)
+            # Download uses bounded step timeout + independent per-attempt timeout/low-speed retry.
+            self.assertRegex(
+                body,
+                rf"(?s)- name: Download compiled Rust test archive\n\s+timeout-minutes:\s*15\b.*"
+                rf"python3 scripts/download-ci-artifact\.py\s+--name rust-archive-{re.escape(runner)}\s+"
+                rf"--expect-file rust-test-archive\.tar\.zst",
+            )
+            # Extract once via long-distance zstd (`slim-nextest-archive.py extract --remove-archive`),
+            # delete the archive immediately, and reuse extracted metadata in both `list` and `run`.
+            self.assertEqual(
+                body.count(
+                    "python3 scripts/slim-nextest-archive.py extract rust-test-archive.tar.zst --to hub-rs --remove-archive"
+                ),
+                1,
+            )
+            self.assertNotIn("--archive-file rust-test-archive.tar.zst", body)
+            self.assertEqual(body.count("--binaries-metadata hub-rs/target/nextest/binaries-metadata.json"), 2 if test_job == "rust-test-macos" else 3)
             self.assertIn("--cargo-metadata hub-rs/target/nextest/cargo-metadata.json", body)
             self.assertIn("--target-dir-remap hub-rs/target", body)
             self.assertIn("--workspace-remap hub-rs", body)

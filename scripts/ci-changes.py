@@ -50,6 +50,7 @@ RUST_PREFIXES: tuple[str, ...] = (
     "web/src/gen/",
 )
 RUST_EXACT: tuple[str, ...] = (
+    "scripts/download-ci-artifact.py",
     "scripts/install-ci-zsh.sh",
     "scripts/install-nextest.py",
     "scripts/github_asset.py",
@@ -57,6 +58,7 @@ RUST_EXACT: tuple[str, ...] = (
     "scripts/nextest-summary.py",
     "scripts/package-release.py",
     "scripts/select-macos-runner.py",
+    "scripts/slim-nextest-archive.py",
 )
 
 # PostgreSQL storage contract (`cargo test -p steve-store --lib -- --ignored postgres_contract`).

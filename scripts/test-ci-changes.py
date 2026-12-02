@@ -202,18 +202,24 @@ class ClassifyPathsTests(unittest.TestCase):
                 apple=False,
             ),
         )
-        runner_script_flags = ci_changes.classify_paths(["scripts/select-macos-runner.py"], event_name="pull_request")
-        self.assertEqual(
-            runner_script_flags,
-            ci_changes.ChangeFlags(
-                rust=True,
-                web=False,
-                web_dist=False,
-                postgres=False,
-                release_check=False,
-                apple=False,
-            ),
-        )
+        for path in (
+            "scripts/select-macos-runner.py",
+            "scripts/slim-nextest-archive.py",
+            "scripts/download-ci-artifact.py",
+        ):
+            with self.subTest(path=path):
+                rust_script_flags = ci_changes.classify_paths([path], event_name="pull_request")
+                self.assertEqual(
+                    rust_script_flags,
+                    ci_changes.ChangeFlags(
+                        rust=True,
+                        web=False,
+                        web_dist=False,
+                        postgres=False,
+                        release_check=False,
+                        apple=False,
+                    ),
+                )
 
     def test_workflow_gating_files_trigger_all_groups(self):
         for path in ci_changes.WORKFLOW_GATE_EXACT:
