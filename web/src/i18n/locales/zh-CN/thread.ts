@@ -263,6 +263,8 @@ export default {
     openNamed: "打开：{{name}}",
     rowMetaClosed: "{{provider}} · {{kind}} · 已关闭",
     noPreview: "暂无消息摘要",
+    lastAuthorMe: "我",
+    senderPrefix: "{{sender}}：",
     restore: "恢复",
     noMatch: "没有匹配的会话",
     noClosed: "没有已关闭的会话",
