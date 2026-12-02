@@ -1661,7 +1661,7 @@ async fn a_failed_check_on_a_closed_item_with_open_pr_proposes_once_and_dedupes_
     assert_eq!(follows_linked.as_deref(), Some(proposal_id.as_str()));
 
     // Second check failure on the SAME head commit -> deduped and linked to the existing proposal.
-    let pr_id = q(&h, Inspect::GhPrsId, &[])
+    let pr_id = q(&h, Inspect::GhPrsId, &[&(n as i64)])
         .as_str()
         .expect("pr id")
         .to_string();
@@ -1738,7 +1738,7 @@ async fn a_failed_check_on_a_closed_item_whose_pr_merged_or_closed_is_ignored() 
     h.gh.settle().await;
     close_item(&h, &id);
 
-    let pr_id = q(&h, Inspect::GhPrsId, &[])
+    let pr_id = q(&h, Inspect::GhPrsId, &[&(n as i64)])
         .as_str()
         .expect("pr id")
         .to_string();
