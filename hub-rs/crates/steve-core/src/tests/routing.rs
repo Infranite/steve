@@ -5963,6 +5963,32 @@ async fn at_bot_prefix_does_not_leak_into_project_inference_with_steve_and_acme_
         Some(acme.id.as_str()),
         "@Steve开发 without project must inherit dev.default_project (acme), not hijack to steve"
     );
+
+    let name_prompts: Vec<String> =
+        k.gw.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("You name a single work item"))
+            .cloned()
+            .collect();
+    assert_eq!(name_prompts.len(), 2);
+    for p in &name_prompts {
+        assert!(
+            !p.contains("@Steve开发"),
+            "name_item prompt must not contain @Bot prefix: {p}"
+        );
+    }
+    assert!(
+        name_prompts[0].contains("User message: \"给 acme 加登录页\""),
+        "{}",
+        name_prompts[0]
+    );
+    assert!(
+        name_prompts[1].contains("User message: \"整理一下列表排序逻辑\""),
+        "{}",
+        name_prompts[1]
+    );
 }
 
 #[tokio::test]
@@ -6150,4 +6176,171 @@ async fn thread_offer_preserves_explicit_null_project_across_persistence_and_acc
         taken_default.item.unwrap().project_id.as_deref(),
         Some(alpha.id.as_str())
     );
+}
+
+#[tokio::test]
+async fn step8_project_resolution_syncs_reply_steps_route_meta() {
+    let k = Kit::new();
+    let alpha_dir = tempfile::tempdir().unwrap();
+    let beta_dir = tempfile::tempdir().unwrap();
+    let alpha = k
+        .db()
+        .project_create(
+            WS,
+            "alpha",
+            "Alpha",
+            &alpha_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+    let _beta = k
+        .db()
+        .project_create(
+            WS,
+            "beta",
+            "Beta",
+            &beta_dir.path().to_string_lossy(),
+            "git",
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // 1. `ProjectMatch::Matched` fills missing `r.project` -> `reply.meta["steps"]["route"]["project"]` must update.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({
+                "kind": "item",
+                "confidence": 0.94,
+                "signals": ["change"],
+                "title": "整理 alpha 构建缓存清理逻辑",
+                "goal": "整理 alpha 构建缓存清理逻辑",
+                "project": null,
+                "tags": []
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    let origin1 = k
+        .core
+        .say(WS, "把 alpha 的构建缓存清理逻辑整理一下", &[])
+        .unwrap();
+    let ms1 = settle(&k, 2).await;
+    let reply1 = ms1.last().unwrap();
+    let item1 = k
+        .db()
+        .item(reply1.item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item1.project_id.as_deref(), Some(alpha.id.as_str()));
+    assert_eq!(reply1.meta["steps"]["route"]["project"], json!(alpha.id));
+    assert_eq!(
+        route_log(&k, &origin1).project_id.as_deref(),
+        Some(alpha.id.as_str())
+    );
+
+    // 2. `explicit_no_project: true` clears a router-supplied `project` -> `reply.meta["steps"]["route"]["project"]` must be null.
+    let alpha_id = alpha.id.clone();
+    k.gw.set(move |p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({
+                "kind": "item",
+                "confidence": 0.94,
+                "signals": ["change"],
+                "title": "整理 alpha 复盘笔记",
+                "goal": "整理 alpha 复盘笔记",
+                "project": alpha_id,
+                "explicit_no_project": true,
+                "tags": []
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    let origin2 = k
+        .core
+        .say(WS, "整理一下 alpha 复盘笔记，别绑定项目", &[])
+        .unwrap();
+    let ms2 = settle(&k, 4).await;
+    let reply2 = ms2.last().unwrap();
+    let item2 = k
+        .db()
+        .item(reply2.item_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(item2.project_id, None);
+    assert_eq!(reply2.meta["steps"]["route"]["project"], Value::Null);
+    assert_eq!(route_log(&k, &origin2).project_id, None);
+
+    // 3. `ProjectMatch::Ambiguous` downgrades to project-selection offer -> `reply.meta["steps"]["route"]` updates kind/guard.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({
+                "kind": "item",
+                "confidence": 0.94,
+                "signals": ["change"],
+                "title": "同步 alpha 和 beta 构建脚本",
+                "goal": "同步 alpha 和 beta 构建脚本",
+                "project": null,
+                "tags": []
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    let origin3 = k
+        .core
+        .say(WS, "把 alpha 和 beta 的构建脚本同步一下", &[])
+        .unwrap();
+    let ms3 = settle(&k, 6).await;
+    let reply3 = ms3.last().unwrap();
+    assert!(reply3.item_id.is_none());
+    assert_eq!(reply3.meta["offers"][0]["project_needed"], true);
+    assert_eq!(reply3.meta["steps"]["route"]["kind"], "answer");
+    assert_eq!(reply3.meta["steps"]["route"]["guard"], "project");
+    assert_eq!(reply3.meta["steps"]["route"]["project"], Value::Null);
+    let log3 = route_log(&k, &origin3);
+    assert_eq!(log3.route_kind, "answer");
+    assert_eq!(log3.route_guard.as_deref(), Some("project"));
+
+    // Close the active offer card before Step 4 so the next message routes through Step 8.
+    k.core.offer(WS, &reply3.id, false, None, None).unwrap();
+
+    // 4. `project_needed: true` without deterministic match -> `reply.meta["steps"]["route"]` updates kind/guard.
+    k.gw.set(|p, _| {
+        if p.starts_with("You are the router") {
+            Ok(json!({
+                "kind": "item",
+                "confidence": 0.94,
+                "signals": ["change"],
+                "title": "重构接口超时重连逻辑",
+                "goal": "重构接口超时重连逻辑",
+                "project": null,
+                "project_needed": true,
+                "tags": []
+            })
+            .to_string())
+        } else {
+            Err(msg("unexpected prompt"))
+        }
+    });
+    let origin4 = k.core.say(WS, "把接口超时重连逻辑重构一下", &[]).unwrap();
+    let ms4 = settle(&k, 8).await;
+    let reply4 = ms4.last().unwrap();
+    assert!(reply4.item_id.is_none());
+    assert_eq!(reply4.meta["offers"][0]["project_needed"], true);
+    assert_eq!(reply4.meta["steps"]["route"]["kind"], "answer");
+    assert_eq!(reply4.meta["steps"]["route"]["guard"], "project");
+    assert_eq!(reply4.meta["steps"]["route"]["project"], Value::Null);
+    let log4 = route_log(&k, &origin4);
+    assert_eq!(log4.route_kind, "answer");
+    assert_eq!(log4.route_guard.as_deref(), Some("project"));
 }

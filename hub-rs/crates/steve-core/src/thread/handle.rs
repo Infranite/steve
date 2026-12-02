@@ -1308,7 +1308,7 @@ impl Core {
             }
             _ => {
                 if let Some(candidates) =
-                    self.resolve_step8_project_or_offer(ws, text, &mut r, &mut info)?
+                    self.resolve_step8_project_or_offer(ws, text, &mut r, &mut info, steps)?
                 {
                     let goal = format_item_goal(&r.goal, text);
                     let offer = Offer {
@@ -2188,7 +2188,7 @@ impl Core {
         let gw_fut = crate::stats::tagged(
             "title",
             ws,
-            crate::gateway::name_item(self.gw(), &ctx, text),
+            crate::gateway::name_item(self.gw(), &ctx, &goal),
         );
         let named = tokio::select! {
             biased;
@@ -2365,23 +2365,25 @@ impl Core {
         text: &str,
         r: &mut Route,
         info: &mut RouteInfo,
+        steps: &Mutex<Steps>,
     ) -> Result<Option<Vec<ProjectCandidate>>> {
         if r.explicit_no_project {
             r.project = None;
             info.project = None;
-            if let Some(step) = info.step_json.as_mut().and_then(Value::as_object_mut) {
+            patch_route_step(info, steps, |step| {
                 step.insert("project".into(), Value::Null);
-            }
+            });
             return Ok(None);
         }
         let inferred = self.infer_project(ws, text)?;
         match inferred {
             ProjectMatch::Matched { project_id, .. } => {
+                let step_project = json!(project_id);
                 r.project = Some(project_id.clone());
                 info.project = Some(project_id);
-                if let Some(step) = info.step_json.as_mut().and_then(Value::as_object_mut) {
-                    step.insert("project".into(), json!(info.project));
-                }
+                patch_route_step(info, steps, |step| {
+                    step.insert("project".into(), step_project.clone());
+                });
                 Ok(None)
             }
             ProjectMatch::Ambiguous { candidates, .. }
@@ -2389,6 +2391,10 @@ impl Core {
             {
                 info.kind = "answer".into();
                 info.guard = Some("project".into());
+                patch_route_step(info, steps, |step| {
+                    step.insert("kind".into(), json!("answer"));
+                    step.insert("guard".into(), json!("project"));
+                });
                 Ok(Some(candidates))
             }
             _ if r.project.is_none() && !r.explicit_no_project && r.project_needed => {
@@ -2407,6 +2413,10 @@ impl Core {
                 } else {
                     info.kind = "answer".into();
                     info.guard = Some("project".into());
+                    patch_route_step(info, steps, |step| {
+                        step.insert("kind".into(), json!("answer"));
+                        step.insert("guard".into(), json!("project"));
+                    });
                     Ok(Some(candidates))
                 }
             }
@@ -2489,6 +2499,21 @@ impl Core {
             self.after_inline_commit(ws, task, id, &meta)?;
         }
         Ok(())
+    }
+}
+
+/// Applies the same field updates to `info.step_json` and `lock(steps).route` so persisted reply
+/// metadata stays aligned with Step 8 route overrides.
+fn patch_route_step(
+    info: &mut RouteInfo,
+    steps: &Mutex<Steps>,
+    mut patch: impl FnMut(&mut Map<String, Value>),
+) {
+    if let Some(step) = info.step_json.as_mut().and_then(Value::as_object_mut) {
+        patch(step);
+    }
+    if let Some(step) = lock(steps).route.as_mut().and_then(Value::as_object_mut) {
+        patch(step);
     }
 }
 
