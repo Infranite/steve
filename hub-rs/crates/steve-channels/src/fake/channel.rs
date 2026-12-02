@@ -56,6 +56,10 @@ pub struct FakeChannel {
     /// Calls of `space_info` and `members`.
     pub info_calls: Mutex<u32>,
     pub member_calls: Mutex<u32>,
+    /// `space_info` fails while set (fail-closed refresh tests).
+    pub fail_space_info: Mutex<bool>,
+    /// Disable `ChannelFeatures::membership_events` when set (untracked channel tests).
+    pub disable_membership_events: Mutex<bool>,
     /// Reactions on messages now: `(ext message id, kind, reaction id)`.
     pub reactions: Mutex<Vec<(String, ReactionKind, String)>>,
     /// Every reaction call in order: `+ack om_1`, `-r1 om_1`.
@@ -115,11 +119,27 @@ impl FakeChannel {
                     name: name.into(),
                     kind,
                     member_count: ms.len() as i64,
+                    bot_count: Some(0),
                     has_external,
                 },
                 ms,
             ),
         );
+    }
+
+    /// Overrides the `SpaceInfo` counts returned by `space_info` for an already declared space.
+    pub fn set_space_counts(
+        &self,
+        ext_id: &str,
+        member_count: i64,
+        bot_count: Option<i64>,
+        has_external: bool,
+    ) {
+        if let Some((info, _)) = lock(&self.spaces).get_mut(ext_id) {
+            info.member_count = member_count;
+            info.bot_count = bot_count;
+            info.has_external = has_external;
+        }
     }
 
     /// A text message from `from` in space `space`.
@@ -258,6 +278,7 @@ impl ChannelAdapter for FakeChannel {
             recall: true,
             members: true,
             reactions: true,
+            membership_events: !*lock(&self.disable_membership_events),
             ..ChannelFeatures::default()
         }
     }
@@ -269,6 +290,9 @@ impl ChannelAdapter for FakeChannel {
 
     async fn space_info(&self, _: &ConnCx, ext_id: &str) -> Result<SpaceInfo, AdapterError> {
         *lock(&self.info_calls) += 1;
+        if *lock(&self.fail_space_info) {
+            return Err(ProviderError::Rejected("space_info failed".into()).into());
+        }
         Ok(self.info(ext_id)?.0)
     }
 

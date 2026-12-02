@@ -71,6 +71,7 @@ impl ChannelAdapter for FeishuApp {
             recall: true,
             members: true,
             reactions: true,
+            membership_events: true,
         }
     }
 

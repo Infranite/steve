@@ -544,3 +544,66 @@ pub fn set_space_member_count_and_external(
         Ok(())
     })
 }
+
+pub fn set_space_bot_count(store: &Store, space: &str, bot_count: Option<i64>) -> Result<()> {
+    project_write(store, |c| {
+        c.execute(
+            "UPDATE spaces SET bot_count = ?2 WHERE id = ?1",
+            params![space, bot_count],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn set_space_membership_verified_conn(
+    store: &Store,
+    space: &str,
+    conn: Option<&str>,
+) -> Result<()> {
+    project_write(store, |c| {
+        c.execute(
+            "UPDATE spaces SET membership_verified_conn = ?2 WHERE id = ?1",
+            params![space, conn],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn set_party_contact_kind(store: &Store, party: &str, contact_kind: &str) -> Result<()> {
+    project_write(store, |c| {
+        c.execute(
+            "UPDATE parties SET contact_kind = ?2 WHERE id = ?1",
+            params![party, contact_kind],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn seed_secondary_account_for_party_in_space(
+    store: &Store,
+    ws: &str,
+    space: &str,
+    party: &str,
+    handle: &str,
+) -> Result<String> {
+    store.write(|w| {
+        let acc = crate::Accounts(w).insert(
+            ws,
+            &crate::account_rows::NewAccount {
+                system_id: "slack".into(),
+                family: "slack_user".into(),
+                party_id: party.into(),
+                kind: "personal".into(),
+                handle: handle.into(),
+                handle_display: handle.into(),
+                display_name: handle.into(),
+                verified: true,
+                confidence: 1.0,
+                source: "connect".into(),
+                source_label: String::new(),
+            },
+        )?;
+        crate::channel_spaces::members::add(w, ws, space, &acc.id, "member", 2)?;
+        Ok(acc.id)
+    })
+}

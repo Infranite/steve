@@ -61,9 +61,13 @@ pub fn kind_of(chat_mode: &str) -> SpaceKind {
 }
 
 fn count(v: &Value, k: &str) -> i64 {
+    opt_count(v, k).unwrap_or(0)
+}
+
+fn opt_count(v: &Value, k: &str) -> Option<i64> {
     v.get(k)
-        .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
-        .unwrap_or(0)
+        .and_then(|x| x.as_i64().or_else(|| x.as_str()?.trim().parse().ok()))
+        .filter(|n| *n >= 0)
 }
 
 /// `GET im/v1/chats/{id}`, the whole answer.
@@ -86,6 +90,7 @@ pub async fn space_info(cx: &ConnCx, ext_id: &str) -> Result<SpaceInfo, FeishuEr
         name: s(d, "name").trim().to_string(),
         kind: kind_of(s(d, "chat_mode")),
         member_count: count(d, "user_count"),
+        bot_count: opt_count(d, "bot_count"),
         has_external: d.get("external").and_then(Value::as_bool).unwrap_or(false),
     })
 }
@@ -200,6 +205,7 @@ pub async fn sync_bot_chats(channels: &Channels, ws: &str, conn: &str) -> Channe
                     name: c.name,
                     kind: c.kind,
                     member_count: 0,
+                    bot_count: None,
                     has_external: c.external,
                 },
             )
@@ -360,5 +366,22 @@ mod tests {
         assert!(chat_id("oc_1").is_ok());
         assert!(chat_id("oc_1/members").is_err());
         assert!(chat_id("").is_err());
+        assert_eq!(
+            opt_count(&serde_json::json!({"bot_count": "0"}), "bot_count"),
+            Some(0)
+        );
+        assert_eq!(
+            opt_count(&serde_json::json!({"bot_count": "2"}), "bot_count"),
+            Some(2)
+        );
+        assert_eq!(
+            opt_count(&serde_json::json!({"bot_count": 1}), "bot_count"),
+            Some(1)
+        );
+        assert_eq!(
+            opt_count(&serde_json::json!({"bot_count": "-1"}), "bot_count"),
+            None
+        );
+        assert_eq!(opt_count(&serde_json::json!({}), "bot_count"), None);
     }
 }

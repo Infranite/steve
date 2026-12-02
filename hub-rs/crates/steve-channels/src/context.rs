@@ -786,9 +786,15 @@ fn msg_of(row: dialogue::Record, mine: &Mine, mode: Mode) -> Msg {
     } = row;
     let yours = party.as_ref().is_some_and(|p| mine.parties.contains(p))
         || account.as_ref().is_some_and(|a| mine.accounts.contains(a));
+    let is_bot_account = matches!(kind.as_str(), "bot" | "app_bot") || contact_kind == "bot";
+    let other_human = !yours && !is_bot_account && (account.is_some() || party.is_some());
     let side = if dir == "out" {
         if on_behalf == "proxy" || (mode == Mode::Own && persona.is_none() && on_behalf == "none") {
-            Side::OwnerViaSteve
+            if other_human {
+                Side::Other
+            } else {
+                Side::OwnerViaSteve
+            }
         } else {
             Side::Persona
         }
@@ -812,8 +818,7 @@ fn msg_of(row: dialogue::Record, mine: &Mine, mode: Mode) -> Msg {
         at,
         name,
         side,
-        bot: side == Side::Other
-            && (matches!(kind.as_str(), "bot" | "app_bot") || contact_kind == "bot"),
+        bot: side == Side::Other && is_bot_account,
         text: typed(&text, &attachments),
         thread_key: thread,
         external_id: external,
@@ -1277,6 +1282,18 @@ mod tests {
         assert_eq!(
             label(&persona_bot.name, persona_bot.side, Mode::Bot, "主人"),
             "小助（你发出的）"
+        );
+
+        let mut other_member_proxy = base("out", "proxy", None);
+        other_member_proxy.account = Some("acc_colleague".into());
+        other_member_proxy.party = Some("pty_colleague".into());
+        other_member_proxy.display_name = "李雷".into();
+        other_member_proxy.party_name = "李雷".into();
+        let other = msg_of(other_member_proxy, &mine, Mode::Own);
+        assert_eq!(
+            other.side,
+            Side::Other,
+            "another workspace member's proxy reply must not be attributed to the owner"
         );
     }
 

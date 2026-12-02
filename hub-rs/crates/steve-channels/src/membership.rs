@@ -67,14 +67,22 @@ fn reload(w: &mut W<'_>, id: &str) -> ChannelResult<SpaceRow> {
         .ok_or_else(|| steve_modules::ApiError::not_found("空间"))
 }
 
-/// Name, count and external flag from a fresh `space_info` (empty names are not written).
-fn apply_info(w: &mut W<'_>, id: &str, info: &SpaceInfo, now: i64) -> ChannelResult<()> {
+/// Name, counts, external flag and live tracking connection from a fresh `space_info` (empty names are not written).
+fn apply_info(
+    w: &mut W<'_>,
+    id: &str,
+    info: &SpaceInfo,
+    verified_conn: Option<&str>,
+    now: i64,
+) -> ChannelResult<()> {
     registration::describe(
         w,
         id,
         info.name.trim(),
         info.member_count,
+        info.bot_count,
         info.has_external,
+        verified_conn,
         now,
     )?;
     Ok(())
@@ -158,7 +166,8 @@ async fn described_members(
 }
 
 impl Channels {
-    /// What the adapter of `conn` says about a space and its members (best effort).
+    /// What the adapter of `conn` says about a space and its members (best effort), plus whether
+    /// the adapter pushes live membership events.
     async fn describe(
         &self,
         adapter: &str,
@@ -166,15 +175,16 @@ impl Channels {
         conn: &str,
         ext_id: &str,
         with_members: bool,
-    ) -> (Option<SpaceInfo>, Option<Vec<MemberInfo>>) {
+    ) -> (Option<SpaceInfo>, Option<Vec<MemberInfo>>, bool) {
         let Some(a) = self.adapter(adapter) else {
-            return (None, None);
+            return (None, None, false);
         };
+        let tracks_membership = a.features().membership_events;
         let cx = match self.connections().cx(ws, conn) {
             Ok(cx) => cx,
             Err(e) => {
                 tracing::warn!(conn, "channel space event: no connection context: {e}");
-                return (None, None);
+                return (None, None, tracks_membership);
             }
         };
         let info = match a.space_info(&cx, ext_id).await {
@@ -189,7 +199,7 @@ impl Channels {
         } else {
             None
         };
-        (info, members)
+        (info, members, tracks_membership)
     }
 
     /// Applies one space event received through connection `conn` of `ws`. `Ok(None)` when the
@@ -263,16 +273,31 @@ impl Channels {
             ..
         } = *cx;
 
-        let (info, members) = self.describe(&facts.adapter, ws, conn, ext, true).await;
+        let (info, members, tracks_membership) =
+            self.describe(&facts.adapter, ws, conn, ext, true).await;
+        let fresh_info = info.is_some();
         let info = info.unwrap_or_else(|| SpaceInfo {
             name: name.clone().unwrap_or_default(),
             kind: SpaceKind::Group,
             member_count: 0,
+            bot_count: None,
             has_external: has_external.unwrap_or(false),
         });
         let members = members.unwrap_or_default();
         store
-            .write(|w| self.joined(w, ws, conn, facts, ext, &info, &members, now))
+            .write(|w| {
+                self.joined(
+                    w,
+                    ws,
+                    conn,
+                    facts,
+                    ext,
+                    &info,
+                    &members,
+                    fresh_info && tracks_membership,
+                    now,
+                )
+            })
             .map(Some)
     }
 
@@ -296,6 +321,9 @@ impl Channels {
                 } else {
                     registration::State::Left
                 };
+                if s.kind != "dm" {
+                    registration::reset_membership(w, &s.id, now)?;
+                }
                 if registration::set_state(w, &s.id, status, now)? {
                     w.emit(steve_types::ChannelsEvent::Space {
                         id: s.id.clone().into(),
@@ -333,7 +361,8 @@ impl Channels {
             now,
         } = *cx;
 
-        let (info, _) = self.describe(&facts.adapter, ws, conn, ext, false).await;
+        let (info, _, tracks_membership) =
+            self.describe(&facts.adapter, ws, conn, ext, false).await;
         store
             .write(|w| {
                 let s = existing
@@ -347,19 +376,27 @@ impl Channels {
                         let mut i = i.clone();
                         i.has_external |=
                             members.iter().any(|m| m.external) || has_external == Some(true);
-                        apply_info(w, &s.id, &i, now)?
+                        let verified_conn =
+                            (tracks_membership && i.member_count > 0 && i.bot_count.is_some())
+                                .then_some(conn);
+                        apply_info(w, &s.id, &i, verified_conn, now)?
                     }
                     None => {
-                        // no fresh count: the provider's flag, else any external newcomer
+                        // no fresh count: only increment human count when already known (> 0)
                         let ext_now = has_external.unwrap_or(s.has_external)
                             || members.iter().any(|m| m.external);
+                        let human_added = members.iter().filter(|m| m.role != "bot").count();
+                        let delta = n.min(human_added) as i64;
                         registration::count_members(
                             w,
                             &s.id,
-                            registration::MembershipChange::Add(n as i64),
+                            registration::MembershipChange::Add(delta),
                             ext_now,
                             now,
                         )?;
+                        if members.iter().any(|m| m.role == "bot") {
+                            registration::clear_bot_count(w, &s.id, now)?;
+                        }
                     }
                 }
                 registration::emit(w, ws, &s.id);
@@ -386,7 +423,8 @@ impl Channels {
             now,
         } = *cx;
 
-        let (info, _) = self.describe(&facts.adapter, ws, conn, ext, false).await;
+        let (info, _, tracks_membership) =
+            self.describe(&facts.adapter, ws, conn, ext, false).await;
         store
             .write(|w| {
                 let s = existing
@@ -401,7 +439,12 @@ impl Channels {
                     }
                 }
                 match &info {
-                    Some(i) => apply_info(w, &s.id, i, now)?,
+                    Some(i) => {
+                        let verified_conn =
+                            (tracks_membership && i.member_count > 0 && i.bot_count.is_some())
+                                .then_some(conn);
+                        apply_info(w, &s.id, i, verified_conn, now)?
+                    }
                     None => {
                         registration::count_members(
                             w,
@@ -436,13 +479,16 @@ impl Channels {
             now,
         } = *cx;
 
-        let (info, _) = self.describe(&facts.adapter, ws, conn, ext, false).await;
+        let (info, _, tracks_membership) =
+            self.describe(&facts.adapter, ws, conn, ext, false).await;
+        let fresh_info = info.is_some();
         let mut info = info.unwrap_or_else(|| {
             let s = existing;
             SpaceInfo {
                 name: String::new(),
                 kind: SpaceKind::Group,
                 member_count: 0,
+                bot_count: None,
                 has_external: has_external.unwrap_or_else(|| s.is_some_and(|s| s.has_external)),
             }
         });
@@ -450,12 +496,15 @@ impl Channels {
         if let Some(n) = name.filter(|n| !n.trim().is_empty()) {
             info.name = n;
         }
+        let verified_conn =
+            (fresh_info && tracks_membership && info.member_count > 0 && info.bot_count.is_some())
+                .then_some(conn);
         store
             .write(|w| {
                 let s = existing
                     .as_ref()
                     .ok_or_else(|| steve_modules::ApiError::not_found("空间"))?;
-                apply_info(w, &s.id, &info, now)?;
+                apply_info(w, &s.id, &info, verified_conn, now)?;
                 registration::emit(w, ws, &s.id);
                 Ok(SpaceChange::of(&reload(w, &s.id)?))
             })
@@ -472,16 +521,16 @@ impl Channels {
         ext: &str,
         info: &SpaceInfo,
         members: &[MemberInfo],
+        tracks_live_info: bool,
         now: i64,
     ) -> ChannelResult<SpaceChange> {
         let mode = mode_of(w, ws, conn, facts, now)?;
         let system = facts_system(w, &facts.account_id)?;
-        let member_count = if info.member_count == 0 {
-            members.len() as i64
-        } else {
-            info.member_count
-        };
+        // Never backfill an unknown `member_count == 0` from `members.len()` (fail-closed).
+        let member_count = info.member_count;
         let has_external = info.has_external || members.iter().any(|m| m.external);
+        let verified_conn =
+            (tracks_live_info && member_count > 0 && info.bot_count.is_some()).then_some(conn);
         let (space, created) = spaces::locate_or_create(
             w,
             &NewSpace {
@@ -492,6 +541,8 @@ impl Channels {
                 external_id: ext,
                 name: &info.name,
                 member_count,
+                bot_count: info.bot_count,
+                membership_verified_conn: verified_conn,
                 has_external,
                 muted: spaces::default_new_space_muted(mode, info.kind),
                 now,
@@ -508,8 +559,10 @@ impl Channels {
                     name: info.name.clone(),
                     kind: info.kind,
                     member_count,
+                    bot_count: info.bot_count,
                     has_external,
                 },
+                verified_conn,
                 now,
             )?;
         }
@@ -558,6 +611,8 @@ impl Channels {
                         external_id: ext,
                         name: &info.name,
                         member_count: info.member_count,
+                        bot_count: info.bot_count,
+                        membership_verified_conn: None,
                         has_external: info.has_external,
                         muted: spaces::default_new_space_muted(mode, info.kind),
                         now,

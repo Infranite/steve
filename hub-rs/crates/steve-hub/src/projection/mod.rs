@@ -882,6 +882,8 @@ mod tests {
                         external: "chat_tier_1",
                         name: "Tier Group",
                         member_count: 2,
+                        bot_count: None,
+                        membership_verified_conn: None,
                         has_external: false,
                         disclosure: "public",
                         muted: false,

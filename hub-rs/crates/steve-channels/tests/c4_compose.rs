@@ -285,6 +285,8 @@ async fn setup() -> H {
                         external_id: ext,
                         name,
                         member_count: 0,
+                        bot_count: None,
+                        membership_verified_conn: None,
                         has_external: external,
                         muted: false,
                         now,

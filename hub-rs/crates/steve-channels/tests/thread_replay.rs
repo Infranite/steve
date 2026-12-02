@@ -193,6 +193,8 @@ async fn setup_with(composed: &str) -> H {
                     external_id: "C_OPS",
                     name: "运维群",
                     member_count: 0,
+                    bot_count: None,
+                    membership_verified_conn: None,
                     has_external: false,
                     muted: false,
                     now,

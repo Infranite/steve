@@ -382,6 +382,8 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
                         external: "chat_accept_1",
                         name: "Acceptance Group",
                         member_count: 2,
+                        bot_count: None,
+                        membership_verified_conn: None,
                         has_external: false,
                         disclosure: "public",
                         muted: false,

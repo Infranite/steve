@@ -443,14 +443,14 @@ fn audience_line(a: &Audience) -> String {
     } else {
         a.description.trim().to_string()
     };
-    format!(
-        "{d}（{}）",
-        if a.external {
-            "有外部的人"
-        } else {
-            "都是内部的人"
-        }
-    )
+    let tag = if a.external {
+        "有外部的人"
+    } else if a.scopes.iter().any(|s| s == "private" || s == "workspace") {
+        "都是内部的人"
+    } else {
+        "受众范围未完全确认，按保守标准检查"
+    };
+    format!("{d}（{tag}）")
 }
 
 /// The check model's prompt (without the audience's own message).
@@ -1113,15 +1113,19 @@ pub enum AudienceReason {
     WorkspaceComplete,
     /// Space reports external members (`has_external = true`).
     HasExternal,
-    /// A non-workspace bot account is recorded in `space_members`.
+    /// A non-workspace bot is present (recorded in `space_members` or provider `bot_count` exceeds our active own bots).
     ForeignBotPresent,
+    /// Provider did not report `bot_count` where verification against silent third-party bots is required.
+    BotCountUnknown,
+    /// Non-DM space lacks an active live membership-tracking connection (`membership_verified_conn`).
+    MembershipUnverified,
     /// Provider did not supply a member count where one is required to verify completeness.
     MemberCountUnknown,
     /// Recorded human members are fewer than the expected/provider-reported human count.
     MembersIncomplete,
     /// No human members are recorded in `space_members`.
     NoRecordedMembers,
-    /// At least one recorded human member is not linked to a workspace user.
+    /// At least one recorded human member is not an active member in `workspace_members`.
     NonWorkspaceMember,
 }
 
@@ -1132,6 +1136,8 @@ impl AudienceReason {
             Self::WorkspaceComplete => "workspace_complete",
             Self::HasExternal => "has_external",
             Self::ForeignBotPresent => "foreign_bot_present",
+            Self::BotCountUnknown => "bot_count_unknown",
+            Self::MembershipUnverified => "membership_unverified",
             Self::MemberCountUnknown => "member_count_unknown",
             Self::MembersIncomplete => "members_incomplete",
             Self::NoRecordedMembers => "no_recorded_members",
@@ -1152,51 +1158,70 @@ pub struct AudienceEvaluation {
 }
 
 /// Evaluates the audience of `space` from recorded channel-layer membership facts (never subtracting
-/// a human sending account). Fails closed whenever membership is incomplete or unverified, recording
-/// a bounded metric and structured log with the reason.
+/// a human sending account). Fails closed whenever membership, bot presence, or live tracking is
+/// incomplete or unverified, recording a bounded metric and structured log with the reason.
 pub fn evaluate_space_audience(
     r: &mut impl steve_store::Read,
     space: &crate::spaces::SpaceRow,
     sender_account: &str,
     owner: &str,
 ) -> steve_store::Result<AudienceEvaluation> {
-    use steve_store::channel_spaces::members;
+    use steve_store::channel_spaces::{members, registration};
     let people = members::people(r, &space.id)?;
     let mut a = Audience {
         external: space.has_external,
         scopes: vec![format!("space:{}", space.id)],
         ..Audience::default()
     };
+    let mut distinct_humans: BTreeSet<String> = BTreeSet::new();
     let mut names = Vec::new();
     for member in &people {
         a.accounts.push(member.account.clone());
-        if let Some(p) = &member.party
-            && !a.parties.contains(p)
-        {
-            a.parties.push(p.clone());
+        let key = match &member.party {
+            Some(p) if !p.is_empty() => {
+                if !a.parties.contains(p) {
+                    a.parties.push(p.clone());
+                }
+                format!("p:{p}")
+            }
+            _ => format!("a:{}", member.account),
+        };
+        if distinct_humans.insert(key) {
+            names.push(member.name.as_str());
         }
-        names.push(member.name.as_str());
     }
 
-    let recorded_people = people.len() as i64;
+    let recorded_people = distinct_humans.len() as i64;
     let sender_is_bot = steve_store::Accounts(r)
         .get(sender_account)?
         .is_some_and(|acc| matches!(acc.kind.as_str(), "app_bot" | "bot"));
-    let foreign_bot = members::has_foreign_bot(r, &space.workspace_id, &space.id, sender_account)?;
+    let recorded_foreign_bot =
+        members::has_foreign_bot(r, &space.workspace_id, &space.id, sender_account)?;
+    let own_bots = members::own_active_bot_count(r, &space.workspace_id, &space.id)?;
+    let reported_foreign_bot = space.bot_count.is_some_and(|bots| bots > own_bots);
+    let foreign_bot = recorded_foreign_bot || reported_foreign_bot;
 
     // Completeness check (fail-closed):
-    // - Bot DM: 1 human counterpart (our bot is excluded from `people`); even if provider omitted
-    //   `member_count`, 1 recorded human completes the 1:1 DM.
+    // - Bot DM: 1 human counterpart when provider omits count or reports 1; if `member_count >= 2`
+    //   all expected humans must be recorded (never hardcoding 1).
     // - Human/Own DM: `member_count == 1` verifies a self-DM; `member_count >= 2` requires all
     //   expected humans recorded; `member_count <= 0` is complete only if both humans (>= 2) are
     //   recorded, never assuming a single recorded human is a self-DM without provider confirmation.
-    // - Group / channel: requires provider-reported `member_count > 0` and `recorded >= member_count`.
+    // - Group / channel: requires provider-reported `member_count > 0` and deduplicated
+    //   `recorded_people >= member_count`.
     let (expected_people, complete, incomplete_reason) = if space.kind == "dm" {
         if sender_is_bot {
-            if recorded_people == 0 {
-                (1, false, Some(AudienceReason::NoRecordedMembers))
+            let expected = if space.member_count >= 2 {
+                space.member_count
             } else {
-                (1, true, None)
+                1
+            };
+            if recorded_people == 0 {
+                (expected, false, Some(AudienceReason::NoRecordedMembers))
+            } else if recorded_people < expected {
+                (expected, false, Some(AudienceReason::MembersIncomplete))
+            } else {
+                (expected, true, None)
             }
         } else if space.member_count == 1 {
             if recorded_people == 0 {
@@ -1243,6 +1268,18 @@ pub fn evaluate_space_audience(
         (space.member_count, true, None)
     };
 
+    // Bot-count verification is mandatory for every non-DM space (silent third-party bots are
+    // invisible to human member lists) and for Mode::Own 1-human DMs (could be a DM with a third-
+    // party bot). A 1:1 Bot DM has only two P2P participants (our own bot + 1 human).
+    let bot_count_required = space.kind != "dm" || (!sender_is_bot && expected_people == 1);
+    let membership_live = if space.kind == "dm" {
+        true
+    } else if let Some(conn) = space.membership_verified_conn.as_deref() {
+        registration::live_tracking_identity(r, &space.workspace_id, &space.id, conn)?
+    } else {
+        false
+    };
+
     let (scope, reason) = if space.has_external {
         (AudienceScope::SpaceOnly, AudienceReason::HasExternal)
     } else if foreign_bot {
@@ -1252,19 +1289,25 @@ pub fn evaluate_space_audience(
             AudienceScope::SpaceOnly,
             incomplete_reason.unwrap_or(AudienceReason::MembersIncomplete),
         )
+    } else if bot_count_required && space.bot_count.is_none() {
+        (AudienceScope::SpaceOnly, AudienceReason::BotCountUnknown)
+    } else if !membership_live {
+        (
+            AudienceScope::SpaceOnly,
+            AudienceReason::MembershipUnverified,
+        )
     } else if !people.iter().all(|member| member.user.is_some()) {
         (AudienceScope::SpaceOnly, AudienceReason::NonWorkspaceMember)
     } else {
         a.scopes.push("workspace".into());
-        // Private: strictly verified single human reader who is the workspace owner — either a DM
-        // (bot DM with owner, or verified 1-person self-DM) or a verified 1-person owner-only group.
+        // Private: strictly verified single human reader who is an active workspace owner — either
+        // a DM (1:1 bot DM with owner, or verified 1-person self-DM with zero foreign bots) or a
+        // live-tracked 1-person owner-only group with verified bot_count <= own_bots.
         if expected_people == 1
-            && people.len() == 1
-            && people[0].user.as_deref() == Some(owner)
-            && steve_store::Members::new(r)
-                .role(&space.workspace_id, owner)?
-                .as_deref()
-                == Some("owner")
+            && recorded_people == 1
+            && people.iter().all(|member| {
+                member.user.as_deref() == Some(owner) && member.role.as_deref() == Some("owner")
+            })
         {
             a.scopes.push("private".into());
             (AudienceScope::Private, AudienceReason::OwnerOnly)
@@ -1279,7 +1322,7 @@ pub fn evaluate_space_audience(
         "reason" => reason.code(),
     )
     .increment(1);
-    if !complete {
+    if scope == AudienceScope::SpaceOnly && !space.has_external {
         tracing::info!(
             space_id = %space.id,
             space_kind = %space.kind,
@@ -1288,9 +1331,12 @@ pub fn evaluate_space_audience(
             recorded_people,
             expected_people,
             member_count = space.member_count,
+            bot_count = ?space.bot_count,
+            own_bots,
+            membership_live,
             has_external = space.has_external,
             foreign_bot,
-            "channel audience failed closed due to incomplete membership"
+            "channel audience failed closed"
         );
     } else {
         tracing::debug!(
@@ -1300,6 +1346,9 @@ pub fn evaluate_space_audience(
             reason = reason.code(),
             recorded_people,
             expected_people,
+            bot_count = ?space.bot_count,
+            own_bots,
+            membership_live,
             has_external = space.has_external,
             foreign_bot,
             "channel audience evaluated"
@@ -1317,6 +1366,8 @@ pub fn evaluate_space_audience(
         (AudienceScope::Workspace, _) => "，都是本公司的人",
         (_, AudienceReason::HasExternal) => "，有外部成员",
         (_, AudienceReason::ForeignBotPresent) => "，含其他机器人成员",
+        (_, AudienceReason::BotCountUnknown) => "，机器人成员数未知，按未核实受众处理",
+        (_, AudienceReason::MembershipUnverified) => "，未开启实时成员变更追踪，按未核实受众处理",
         (_, AudienceReason::MemberCountUnknown) => "，成员人数未知，按未核实受众处理",
         (_, AudienceReason::MembersIncomplete | AudienceReason::NoRecordedMembers) => {
             "，成员名单不完整，按未核实受众处理"
@@ -1326,7 +1377,7 @@ pub fn evaluate_space_audience(
     };
     a.description = format!(
         "「{space_name}」的 {} 位成员{}{status_note}",
-        people.len().max(space.member_count.max(0) as usize),
+        recorded_people.max(space.member_count.max(0)),
         if shown.is_empty() {
             String::new()
         } else {
@@ -1694,5 +1745,36 @@ mod tests {
             *env.gateway.excluded_models.lock().unwrap(),
             vec![Some("haiku".to_string())]
         );
+    }
+
+    #[test]
+    fn audience_line_never_calls_unverified_space_only_internal() {
+        let unverified = Audience {
+            external: false,
+            scopes: vec!["space:spc_1".into()],
+            description: "「群」的 1 位成员：主人，机器人成员数未知，按未核实受众处理".into(),
+            ..Audience::default()
+        };
+        let line = audience_line(&unverified);
+        assert!(
+            !line.contains("都是内部的人") && line.contains("受众范围未完全确认，按保守标准检查"),
+            "{line}"
+        );
+
+        let workspace = Audience {
+            external: false,
+            scopes: vec!["space:spc_1".into(), "workspace".into()],
+            description: "「群」的 2 位成员：主人、李雷，都是本公司的人".into(),
+            ..Audience::default()
+        };
+        assert!(audience_line(&workspace).contains("都是内部的人"));
+
+        let external = Audience {
+            external: true,
+            scopes: vec!["space:spc_1".into()],
+            description: "「客户群」的 2 位成员，有外部成员".into(),
+            ..Audience::default()
+        };
+        assert!(audience_line(&external).contains("有外部的人"));
     }
 }

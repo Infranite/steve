@@ -18,6 +18,10 @@ pub struct Space {
     pub external_id: String,
     pub name: String,
     pub member_count: i64,
+    /// Provider-reported bot count (`None` = unknown / unverified by provider).
+    pub bot_count: Option<i64>,
+    /// Connection whose adapter tracks live membership events and last verified counts.
+    pub membership_verified_conn: Option<String>,
     pub has_external: bool,
     pub status: String,
     pub last_message: Option<i64>,
@@ -30,7 +34,11 @@ pub struct Space {
 impl Space {
     pub fn people(&self) -> i64 {
         if self.kind == "dm" {
-            1
+            if self.member_count > 0 {
+                self.member_count
+            } else {
+                1
+            }
         } else {
             self.member_count
         }
@@ -151,6 +159,8 @@ fn select() -> SelectStatement {
             ("s", "created"),
             ("s", "updated"),
             ("s", "connection_id"),
+            ("s", "bot_count"),
+            ("s", "membership_verified_conn"),
         ])
         .expr(voice_expr())
         .take()
@@ -171,7 +181,9 @@ fn read(row: &Row<'_>) -> Result<Space> {
         created: row.get(10)?,
         updated: row.get(11)?,
         via: row.get::<Option<String>>(12)?.unwrap_or_default(),
-        connection_id: row.get::<Option<String>>(13)?.unwrap_or_default(),
+        bot_count: row.get(13)?,
+        membership_verified_conn: row.get(14)?,
+        connection_id: row.get::<Option<String>>(15)?.unwrap_or_default(),
     })
 }
 

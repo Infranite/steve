@@ -362,6 +362,7 @@ fn info_from(msg: &InboundMessage) -> SpaceInfo {
         name,
         kind,
         member_count: 0,
+        bot_count: None,
         has_external: msg.sender.external,
     }
 }
@@ -434,7 +435,7 @@ impl Channels {
             });
         }
 
-        let (info, members, sender_name) = self
+        let described = self
             .describe_inbound(ws, conn, &facts, &msg, existing.as_ref(), known)
             .await;
 
@@ -452,27 +453,18 @@ impl Channels {
             precision,
         )
         .or(msg.backfill.then_some(History::Backfill));
-        let written = store.write(|w| {
-            self.write(
-                w,
-                ws,
-                conn,
-                &facts,
-                &msg,
-                &info,
-                &members,
-                sender_name.as_deref(),
-                now,
-                history,
-            )
-        })?;
+        let written =
+            store.write(|w| self.write(w, ws, conn, &facts, &msg, &described, now, history))?;
         let mut inbound = written.inbound;
         if inbound.duplicate {
             // another identity's copy of a message stored first from a bot's (or your own account's
             // copy, again): only your own account's copy says whether it is meant for you
             // (crate::starred; once per message and user)
             if inbound.next != Next::Record(LABEL_ECHO) && history.is_none() {
-                let copy = crate::starred::OwnCopy::of(&msg, msg.space_kind.unwrap_or(info.kind));
+                let copy = crate::starred::OwnCopy::of(
+                    &msg,
+                    msg.space_kind.unwrap_or(described.info.kind),
+                );
                 self.starred_elsewhere(ws, conn, &inbound, copy);
             }
             return Ok(inbound);
@@ -529,10 +521,13 @@ impl Channels {
         msg: &InboundMessage,
         existing: Option<&spaces::SpaceRow>,
         known: bool,
-    ) -> (SpaceInfo, Vec<MemberInfo>, Option<String>) {
+    ) -> DescribedInbound {
         // What the adapter can tell about a new space and its members (best effort: a failure
         // falls back to what the payload says).
         let adapter = self.adapter(&facts.adapter);
+        let tracks_membership = adapter
+            .as_ref()
+            .is_some_and(|a| a.features().membership_events);
         let cx = adapter
             .as_ref()
             .and_then(|_| match self.connections().cx(ws, conn) {
@@ -544,11 +539,17 @@ impl Channels {
             });
         let mut info: Option<SpaceInfo> = None;
         let mut members: Vec<MemberInfo> = Vec::new();
-        // a group known without its member count (found by a chat list sync, which has none) is looked
-        // at once more: who is in it decides what may be said there
-        let refresh = existing
-            .as_ref()
-            .is_some_and(|s| s.kind != "dm" && s.member_count == 0);
+        // Re-verify non-DM groups whose counts are unknown (`0`), single-member (`1`, Private
+        // candidate that could silently admit a newcomer), missing `bot_count` or live tracking,
+        // or rejoining after leaving/disconnecting.
+        let refresh = existing.as_ref().is_some_and(|s| {
+            s.kind != "dm"
+                && (s.member_count <= 1
+                    || s.bot_count.is_none()
+                    || s.membership_verified_conn.is_none()
+                    || s.status == "left"
+                    || s.via.is_empty())
+        });
         let need_members =
             existing.is_none() || refresh || (msg.sender.display_name.is_none() && !known);
         if let (Some(a), Some(cx)) = (&adapter, &cx) {
@@ -565,7 +566,8 @@ impl Channels {
                 }
             }
         }
-        let mut info = info.unwrap_or_else(|| info_from(&msg));
+        let fresh_info = info.is_some();
+        let mut info = info.unwrap_or_else(|| info_from(msg));
         info.has_external |= msg.sender.external;
         let sender_name = msg.sender.display_name.clone().or_else(|| {
             members
@@ -580,11 +582,17 @@ impl Channels {
         if info.kind == SpaceKind::Dm && info.name.trim().is_empty() {
             info.name = sender_name.clone().unwrap_or_else(|| "私聊".into());
         }
-        if info.member_count == 0 && !members.is_empty() {
-            info.member_count = members.len() as i64;
-        }
+        // Never backfill an unknown `member_count == 0` from `members.len()`: partial/truncated or
+        // visibility-filtered member lists must stay unknown so audience evaluation fails closed.
 
-        (info, members, sender_name)
+        DescribedInbound {
+            info,
+            members,
+            sender_name,
+            fresh_info,
+            refresh_attempted: refresh,
+            tracks_membership,
+        }
     }
 
     fn supersede_on_owner_message(
@@ -759,9 +767,7 @@ impl Channels {
         conn: &str,
         facts: &ConnFacts,
         msg: &InboundMessage,
-        info: &SpaceInfo,
-        members: &[MemberInfo],
-        sender_name: Option<&str>,
+        described: &DescribedInbound,
         now: i64,
         history: Option<History>,
     ) -> ChannelResult<Written> {
@@ -781,9 +787,12 @@ impl Channels {
             conn,
             facts,
             msg,
-            info,
-            members,
-            sender_name,
+            info: &described.info,
+            members: &described.members,
+            sender_name: described.sender_name.as_deref(),
+            fresh_info: described.fresh_info,
+            refresh_attempted: described.refresh_attempted,
+            tracks_membership: described.tracks_membership,
             now,
             history,
             mode,
@@ -855,6 +864,15 @@ impl Channels {
     }
 }
 
+struct DescribedInbound {
+    info: SpaceInfo,
+    members: Vec<MemberInfo>,
+    sender_name: Option<String>,
+    fresh_info: bool,
+    refresh_attempted: bool,
+    tracks_membership: bool,
+}
+
 struct InboundWrite<'a> {
     ws: &'a str,
     conn: &'a str,
@@ -863,6 +881,9 @@ struct InboundWrite<'a> {
     info: &'a SpaceInfo,
     members: &'a [MemberInfo],
     sender_name: Option<&'a str>,
+    fresh_info: bool,
+    refresh_attempted: bool,
+    tracks_membership: bool,
     now: i64,
     history: Option<History>,
     mode: Mode,
@@ -904,14 +925,20 @@ impl InboundWrite<'_> {
             msg,
             info,
             members,
+            fresh_info,
+            refresh_attempted,
+            tracks_membership,
             now,
             history,
             mode,
             ..
         } = *self;
         let actor = facts.owner_user.as_deref().unwrap_or(&facts.created_by);
+        let verified_conn =
+            (fresh_info && tracks_membership && info.member_count > 0 && info.bot_count.is_some())
+                .then_some(conn);
         // 1. the space
-        let (space, created) = spaces::locate_or_create(
+        let (mut space, created) = spaces::locate_or_create(
             w,
             &NewSpace {
                 ws,
@@ -921,6 +948,8 @@ impl InboundWrite<'_> {
                 external_id: &msg.space_ext_id,
                 name: &info.name,
                 member_count: info.member_count,
+                bot_count: info.bot_count,
+                membership_verified_conn: verified_conn,
                 has_external: info.has_external,
                 muted: spaces::default_new_space_muted(mode, info.kind),
                 now,
@@ -933,18 +962,45 @@ impl InboundWrite<'_> {
             space.name.clone()
         };
         let decision_id = None;
-        // a group seen before without its member count: now that it is known, record it and its members
-        let filled = !created && space.member_count == 0 && info.member_count > 0;
-        if filled {
-            steve_store::channel_spaces::registration::fill_member_count(
-                w,
-                &space.id,
-                info.member_count,
-                info.has_external,
-                now,
-            )?;
+        let mut refreshed = false;
+        if !created {
+            if fresh_info {
+                steve_store::channel_spaces::registration::describe(
+                    w,
+                    &space.id,
+                    info.name.trim(),
+                    info.member_count,
+                    info.bot_count,
+                    info.has_external,
+                    verified_conn,
+                    now,
+                )?;
+                if space.kind != "dm"
+                    && verified_conn.is_none()
+                    && space.membership_verified_conn.as_deref() == Some(conn)
+                {
+                    steve_store::channel_spaces::registration::clear_membership_verified(
+                        w, &space.id, now,
+                    )?;
+                }
+                refreshed = true;
+            } else if refresh_attempted
+                && space.kind != "dm"
+                && space.membership_verified_conn.as_deref() == Some(conn)
+            {
+                // Refreshing a single-member/unverified group failed on its tracking connection:
+                // fail closed by clearing live verification until a fresh snapshot succeeds.
+                steve_store::channel_spaces::registration::clear_membership_verified(
+                    w, &space.id, now,
+                )?;
+                refreshed = true;
+            }
+            if refreshed {
+                space = steve_store::channel_spaces::rows::get(w, &space.id)?
+                    .ok_or_else(|| ApiError::not_found("空间"))?;
+            }
         }
-        if created || filled {
+        if created || (fresh_info && !members.is_empty()) {
             steve_store::channel_spaces::members::add(
                 w,
                 ws,

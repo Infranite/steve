@@ -2446,6 +2446,43 @@ mod tests {
     }
 
     #[test]
+    fn channel_audience_evaluation_metric_is_described_and_recorded() {
+        let recorder = recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            catalog::describe();
+            metrics::counter!(
+                "steve_channel_audience_evaluation_total",
+                "scope" => "private",
+                "reason" => "owner_only"
+            )
+            .increment(1);
+            metrics::counter!(
+                "steve_channel_audience_evaluation_total",
+                "scope" => "space_only",
+                "reason" => "bot_count_unknown"
+            )
+            .increment(2);
+            metrics::counter!(
+                "steve_channel_audience_evaluation_total",
+                "scope" => "space_only",
+                "reason" => "membership_unverified"
+            )
+            .increment(1);
+        });
+        let text = handle.render();
+        for line in [
+            "# HELP steve_channel_audience_evaluation_total ",
+            "# TYPE steve_channel_audience_evaluation_total counter",
+            "steve_channel_audience_evaluation_total{scope=\"private\",reason=\"owner_only\"} 1",
+            "steve_channel_audience_evaluation_total{scope=\"space_only\",reason=\"bot_count_unknown\"} 2",
+            "steve_channel_audience_evaluation_total{scope=\"space_only\",reason=\"membership_unverified\"} 1",
+        ] {
+            assert!(text.contains(line), "missing `{line}` in:\n{text}");
+        }
+    }
+
+    #[test]
     fn persisted_step_metrics_are_described_and_recorded() {
         let recorder = recorder();
         let handle = recorder.handle();

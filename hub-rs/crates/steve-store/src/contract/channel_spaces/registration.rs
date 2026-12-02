@@ -78,6 +78,8 @@ pub struct Space<'a> {
     pub external: &'a str,
     pub name: &'a str,
     pub member_count: i64,
+    pub bot_count: Option<i64>,
+    pub membership_verified_conn: Option<&'a str>,
     pub has_external: bool,
     pub disclosure: &'a str,
     pub muted: bool,
@@ -99,6 +101,8 @@ pub fn create(w: &mut W<'_>, n: &Space<'_>) -> Result<bool> {
                 "external_id",
                 "name",
                 "member_count",
+                "bot_count",
+                "membership_verified_conn",
                 "has_external",
                 "created",
                 "updated",
@@ -112,6 +116,8 @@ pub fn create(w: &mut W<'_>, n: &Space<'_>) -> Result<bool> {
                 n.external.into(),
                 n.name.into(),
                 n.member_count.into(),
+                n.bot_count.into(),
+                n.membership_verified_conn.into(),
                 i64::from(n.has_external).into(),
                 n.now.into(),
                 n.now.into(),
@@ -297,7 +303,9 @@ pub fn describe(
     space: &str,
     name: &str,
     members: i64,
+    bot_count: Option<i64>,
     has_external: bool,
+    membership_verified_conn: Option<&str>,
     now: i64,
 ) -> Result<()> {
     let mut update = Query::update();
@@ -312,7 +320,53 @@ pub fn describe(
     if members > 0 {
         update.value("member_count", members);
     }
+    if let Some(bots) = bot_count {
+        update.value("bot_count", bots);
+    }
+    if let Some(conn) = membership_verified_conn {
+        update.value("membership_verified_conn", conn);
+    }
     w.exec(&update)?;
+    Ok(())
+}
+
+/// Resets stored membership counts and live verification state to unknown (fail-closed) when
+/// leaving or rejoining a previously abandoned non-DM space.
+pub fn reset_membership(w: &mut W<'_>, space: &str, now: i64) -> Result<()> {
+    w.exec(
+        Query::update()
+            .table("spaces")
+            .value("member_count", 0i64)
+            .value("bot_count", Option::<i64>::None)
+            .value("membership_verified_conn", Option::<String>::None)
+            .value("updated", now)
+            .and_where(Expr::col("id").eq(space)),
+    )?;
+    Ok(())
+}
+
+/// Clears `membership_verified_conn` (fail-closed) when a live membership refresh fails.
+pub fn clear_membership_verified(w: &mut W<'_>, space: &str, now: i64) -> Result<()> {
+    w.exec(
+        Query::update()
+            .table("spaces")
+            .value("membership_verified_conn", Option::<String>::None)
+            .value("updated", now)
+            .and_where(Expr::col("id").eq(space)),
+    )?;
+    Ok(())
+}
+
+/// Clears `bot_count` to unknown (`NULL`) when an unverified bot membership change occurs without
+/// a fresh provider `space_info` snapshot.
+pub fn clear_bot_count(w: &mut W<'_>, space: &str, now: i64) -> Result<()> {
+    w.exec(
+        Query::update()
+            .table("spaces")
+            .value("bot_count", Option::<i64>::None)
+            .value("updated", now)
+            .and_where(Expr::col("id").eq(space)),
+    )?;
     Ok(())
 }
 
@@ -328,13 +382,24 @@ pub fn count_members(
     has_external: bool,
     now: i64,
 ) -> Result<()> {
+    // Only apply incremental updates when `member_count > 0` (already known). Never turn an
+    // unknown `0` into `1` on a partial `MembersAdded` event.
     let members = Expr::col("member_count");
-    let next = match delta {
-        MembershipChange::Add(count) => members.add(count),
-        MembershipChange::Remove(count) => w
-            .db()
-            .dialect()
-            .greatest(members.sub(count), Expr::cust("0")),
+    let next: Expr = match delta {
+        MembershipChange::Add(count) => {
+            Expr::case(Expr::col("member_count").gt(0i64), members.add(count))
+                .finally(0i64)
+                .into()
+        }
+        MembershipChange::Remove(count) => {
+            let decreased = w
+                .db()
+                .dialect()
+                .greatest(members.sub(count), Expr::cust("0"));
+            Expr::case(Expr::col("member_count").gt(0i64), decreased)
+                .finally(0i64)
+                .into()
+        }
     };
     w.exec(
         Query::update()
@@ -436,4 +501,32 @@ pub fn routed_identity(r: &mut impl Read, ws: &str, space: &str, conn: &str) -> 
     Ok(connections::Connections::new(r)
         .source(ws, conn)?
         .is_some_and(|row| matches!(row.status.as_str(), "ok" | "error" | "paused" | "reauth")))
+}
+
+/// Whether `conn` still actively sees `space` (`left_at IS NULL`) and is in healthy `"ok"` status
+/// so its live membership-event stream can be trusted for group audience verification.
+pub fn live_tracking_identity(
+    r: &mut impl Read,
+    ws: &str,
+    space: &str,
+    conn: &str,
+) -> Result<bool> {
+    let has_identity = r
+        .one(
+            Query::select()
+                .column("space_id")
+                .from("space_identities")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("space_id").eq(space))
+                .and_where(Expr::col("connection_id").eq(conn))
+                .and_where(Expr::col("left_at").is_null()),
+            |_| Ok(()),
+        )?
+        .is_some();
+    if !has_identity {
+        return Ok(false);
+    }
+    Ok(connections::Connections::new(r)
+        .source(ws, conn)?
+        .is_some_and(|row| row.status == "ok"))
 }

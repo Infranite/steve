@@ -1,6 +1,6 @@
 //! Membership of a channel space.
 
-use sea_query::{Expr, ExprTrait, Func, JoinType, OnConflict, Order, Query, SelectStatement};
+use sea_query::{Cond, Expr, ExprTrait, Func, JoinType, OnConflict, Order, Query, SelectStatement};
 
 use crate::{Read, Result, W};
 
@@ -190,15 +190,40 @@ pub fn direct_chats(r: &mut impl Read, ws: &str, party: &str) -> Result<Vec<Stri
 pub struct AudienceMember {
     pub account: String,
     pub party: Option<String>,
+    /// Active `workspace_members.user_id` for the space's workspace (`None` if party is inactive,
+    /// belongs to another workspace, or is not a member of `workspace_members`).
     pub user: Option<String>,
+    /// Active `workspace_members.role` when `user` is `Some`.
+    pub role: Option<String>,
     pub name: String,
 }
 
+fn is_bot_cond() -> Cond {
+    Cond::any()
+        .add(Expr::col(("a", "kind")).is_in(["app_bot", "bot"]))
+        .add(Expr::col(("p", "contact_kind")).eq("bot"))
+        .add(Expr::col(("p", "type")).eq("bot"))
+}
+
 /// All non-bot members recorded in `space` (including the sending account if it is a human account).
+/// Excludes bot accounts by `accounts.kind`, `parties.contact_kind = 'bot'`, and `parties.type = 'bot'`.
+/// Populates `user`/`role` only when the linked party is `active` in the space's workspace AND
+/// currently listed in `workspace_members`.
 pub fn people(r: &mut impl Read, space: &str) -> Result<Vec<AudienceMember>> {
+    let active_party = Expr::col(("p", "status"))
+        .eq("active")
+        .and(Expr::col(("p", "workspace_id")).equals(("m", "workspace_id")));
+    let verified_user: Expr = Expr::case(active_party.clone(), Expr::col(("wm", "user_id")))
+        .finally(Option::<String>::None)
+        .into();
+    let verified_role: Expr = Expr::case(active_party, Expr::col(("wm", "role")))
+        .finally(Option::<String>::None)
+        .into();
     let mut query = Query::select();
     query
-        .columns([("m", "account_id"), ("a", "party_id"), ("p", "user_id")])
+        .columns([("m", "account_id"), ("a", "party_id")])
+        .expr(verified_user)
+        .expr(verified_role)
         .expr(Func::coalesce([
             Expr::cust_with_expr("NULLIF(?, '')", Expr::col(("a", "display_name"))),
             Expr::col(("p", "name")),
@@ -217,20 +242,39 @@ pub fn people(r: &mut impl Read, space: &str) -> Result<Vec<AudienceMember>> {
             "p",
             Expr::col(("p", "id")).equals(("a", "party_id")),
         )
+        .join_as(
+            JoinType::LeftJoin,
+            "workspace_members",
+            "wm",
+            Expr::col(("wm", "workspace_id"))
+                .equals(("m", "workspace_id"))
+                .and(Expr::col(("wm", "user_id")).equals(("p", "user_id"))),
+        )
         .and_where(Expr::col(("m", "space_id")).eq(space))
         .and_where(Expr::col(("a", "kind")).is_not_in(["app_bot", "bot"]))
+        .cond_where(
+            Cond::any()
+                .add(Expr::col(("p", "contact_kind")).is_null())
+                .add(Expr::col(("p", "contact_kind")).ne("bot")),
+        )
+        .cond_where(
+            Cond::any()
+                .add(Expr::col(("p", "type")).is_null())
+                .add(Expr::col(("p", "type")).ne("bot")),
+        )
         .order_by(("m", "joined"), Order::Asc);
     r.all(&query, |row| {
         Ok(AudienceMember {
             account: row.get(0)?,
             party: row.get(1)?,
             user: row.get(2)?,
-            name: row.get(3)?,
+            role: row.get(3)?,
+            name: row.get(4)?,
         })
     })
 }
 
-/// Whether `space` records any bot account that is neither `sender_account` nor one of this
+/// Whether `space` records any bot account/party that is neither `sender_account` nor one of this
 /// workspace's own non-revoked connections (e.g. an external or third-party bot that reads the chat).
 pub fn has_foreign_bot(
     r: &mut impl Read,
@@ -247,14 +291,55 @@ pub fn has_foreign_bot(
         .take();
     Ok(r.one(
         member_accounts(space)
+            .join_as(
+                JoinType::LeftJoin,
+                "parties",
+                "p",
+                Expr::col(("p", "id")).equals(("a", "party_id")),
+            )
             .column(("a", "id"))
-            .and_where(Expr::col(("a", "kind")).is_in(["app_bot", "bot"]))
+            .cond_where(is_bot_cond())
             .and_where(Expr::col(("m", "account_id")).ne(sender_account))
             .and_where(Expr::exists(own_conn).not())
             .limit(1),
         |_| Ok(()),
     )?
     .is_some())
+}
+
+/// Number of this workspace's own non-revoked bot connections currently active in `space`.
+pub fn own_active_bot_count(r: &mut impl Read, ws: &str, space: &str) -> Result<i64> {
+    Ok(r.one(
+        Query::select()
+            .expr(Expr::cust("COUNT(DISTINCT c.account_id)"))
+            .from_as("space_identities", "i")
+            .join_as(
+                JoinType::InnerJoin,
+                "connections",
+                "c",
+                Expr::col(("c", "id"))
+                    .equals(("i", "connection_id"))
+                    .and(Expr::col(("c", "workspace_id")).eq(ws))
+                    .and(Expr::col(("c", "status")).ne("revoked")),
+            )
+            .join_as(
+                JoinType::InnerJoin,
+                "accounts",
+                "a",
+                Expr::col(("a", "id")).equals(("c", "account_id")),
+            )
+            .join_as(
+                JoinType::LeftJoin,
+                "parties",
+                "p",
+                Expr::col(("p", "id")).equals(("a", "party_id")),
+            )
+            .and_where(Expr::col(("i", "space_id")).eq(space))
+            .and_where(Expr::col(("i", "left_at")).is_null())
+            .cond_where(is_bot_cond()),
+        |row| row.get(0),
+    )?
+    .unwrap_or(0))
 }
 
 pub fn recorded_party(r: &mut impl Read, space: &str, party: &str) -> Result<bool> {

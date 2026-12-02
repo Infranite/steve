@@ -799,33 +799,50 @@ impl Channels {
                 return Ok(String::new());
             };
             let where_ = if space.kind == "dm" { "私聊" } else { "群聊" };
+            let chan = turn.as_ref().map(|m| &m.meta["chan"]);
+            let is_command = chan.is_some_and(|m| m["command"] == true);
+            let sender_party = chan.and_then(|m| m["party"].as_str());
             let who = match bindings::effective(r, &space)? {
                 Some(e) => format!("以对外身份「{}」说话", e.persona.name),
+                None if is_command && sender_is_owner(r, ws, sender_party)? => {
+                    "以 Steve 助手口吻直接回答".to_string()
+                }
                 None => "以你本人的名义起草".to_string(),
             };
             // members are read again now; the turn says who asked
-            let own = owner_only(r, ws, &space, &space.connection_id)?;
-            let chan = turn.as_ref().map(|m| &m.meta["chan"]);
+            let (account, _) = bindings::connection_account(r, ws, &space.connection_id)?;
+            let owner_uid = crate::compose::owner_user(r, ws, &space.connection_id)?;
+            let eval =
+                crate::disclosure::evaluate_space_audience(r, &space, &account, &owner_uid)?;
+            let own = eval.scope == crate::disclosure::AudienceScope::Private;
             let card = crate::conversation_card::build(
                 r,
                 ws,
                 &space,
-                chan.and_then(|m| m["party"].as_str()),
+                sender_party,
                 chan.and_then(|m| m["sender"].as_str()).unwrap_or_default(),
                 &who,
                 own,
+                eval.expected_people,
             )?
             .render();
             // a trigger word: what research may do with it
-            let note = if chan.is_some_and(|m| m["command"] == true) {
+            let note = if is_command {
                 format!("\n\n{}", crate::command_skill::RESEARCH_NOTE)
             } else {
                 String::new()
             };
             if own {
+                let where_own = if space.kind == "dm" {
+                    format!(
+                        "你和 {} 的私聊",
+                        personas::owner_internal_name(r, ws, &space.connection_id)?
+                    )
+                } else {
+                    "仅你本人所在的群聊".to_string()
+                };
                 return Ok(format!(
-                    "{card}\n\n这次的问题来自你和 {} 的私聊（{}），只有你本人能看到，回答会发回那里。需要时直接查事项、会话、知识和代码，照实回答。{note}",
-                    personas::owner_internal_name(r, ws, &space.connection_id)?,
+                    "{card}\n\n这次的问题来自{where_own}（{}），只有你本人能看到，回答会发回那里。需要时直接查事项、会话、知识和代码，照实回答。{note}",
                     crate::spaces::display_title(r, &space)?,
                 ));
             }
