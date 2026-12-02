@@ -2085,6 +2085,8 @@ async fn project_needed_offer_requires_project_and_rename_clears_title_fallback(
                 worktree: false,
                 default_bot: None,
                 release: None,
+                remote_url: None,
+                default_branch: None,
             },
         )
         .unwrap();
@@ -2102,6 +2104,8 @@ async fn project_needed_offer_requires_project_and_rename_clears_title_fallback(
                 worktree: false,
                 default_bot: None,
                 release: None,
+                remote_url: None,
+                default_branch: None,
             },
         )
         .unwrap();
@@ -2243,6 +2247,8 @@ async fn a2a_message_send_respects_bot_default_project_and_explicit_no_project()
                 worktree: false,
                 default_bot: None,
                 release: None,
+                remote_url: None,
+                default_branch: None,
             },
         )
         .unwrap();

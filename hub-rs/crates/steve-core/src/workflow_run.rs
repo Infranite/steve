@@ -3985,6 +3985,9 @@ fn classify_dispatch_error(call: &WfCall, err: CoreError) -> Result<DispatchCall
                 steve_types::PlacementRejection::Bot => ("dispatch_bot_disabled", true),
                 steve_types::PlacementRejection::Tag => ("dispatch_invalid_node_tag", false),
                 steve_types::PlacementRejection::Project => ("dispatch_invalid_project", true),
+                steve_types::PlacementRejection::ProjectNodeUnbound => {
+                    ("dispatch_project_node_unbound", true)
+                }
                 steve_types::PlacementRejection::Excluded => ("dispatch_bot_excluded", true),
                 steve_types::PlacementRejection::OutsideTeam => ("dispatch_bot_outside_team", true),
                 steve_types::PlacementRejection::Offline => ("dispatch_bot_offline", true),

@@ -142,6 +142,7 @@ pub fn seed_nodes_and_sessions(store: &Store) -> Result<()> {
 pub fn seed_projects_and_items(store: &Store, key1: &str) -> Result<()> {
     store.write(|tx| {
         tx.conn.execute("INSERT INTO projects(id,workspace_id,name,path,kind,worktree,created,updated) VALUES('p1','default','later',?,'dir',0,1,1)", rusqlite::params![key1])?;
+        tx.conn.execute("INSERT INTO project_node_bindings(project_id,workspace_id,node_id,status,mode,path,access_status,created,updated) VALUES('p1','default','local','active','directory',?,'unknown',1,1)", rusqlite::params![key1])?;
         tx.conn.execute_batch("INSERT INTO items(id, workspace_id, no, title, phase, project_id, created, updated) VALUES ('i1','default',1,'t','active','p1',1,1),('i2','default',2,'t','active',NULL,1,1);
                 INSERT INTO sessions(id,workspace_id,item_id,harness,cwd,status,created,updated) VALUES ('s1','default','i1','claude-code','','active',1,1),('s2','default','i2','claude-code','','active',1,1);")?;
         Ok(())
@@ -151,6 +152,7 @@ pub fn seed_projects_and_items(store: &Store, key1: &str) -> Result<()> {
 pub fn seed_projects_and_set_items_project_id_p1(store: &Store, key1: &str) -> Result<()> {
     store.write(|tx| {
         tx.conn.execute("INSERT INTO projects(id,workspace_id,name,path,kind,worktree,created,updated) VALUES('p1','default','project',?,'git',1,1,1)", rusqlite::params![key1])?;
+        tx.conn.execute("INSERT INTO project_node_bindings(project_id,workspace_id,node_id,status,mode,path,access_status,created,updated) VALUES('p1','default','local','active','directory',?,'unknown',1,1)", rusqlite::params![key1])?;
         tx.conn.execute("UPDATE items SET project_id='p1' WHERE id='i1'", rusqlite::params![])?;
         Ok(())
     })
@@ -164,6 +166,7 @@ pub fn seed_existing_item_project(
 ) -> Result<()> {
     store.write(|tx| {
         tx.conn.execute("INSERT INTO projects(id,workspace_id,name,path,kind,worktree,created,updated) VALUES('p1','default','project',?,'git',1,1,1)", rusqlite::params![key1])?;
+        tx.conn.execute("INSERT INTO project_node_bindings(project_id,workspace_id,node_id,status,mode,path,access_status,created,updated) VALUES('p1','default','local','active','directory',?,'unknown',1,1)", rusqlite::params![key1])?;
         tx.conn.execute("UPDATE items SET project_id='p1', branch='steve/i1', cwd=?1 WHERE id='i1'", rusqlite::params![row2_key1])?;
         tx.conn.execute("UPDATE sessions SET cwd=? WHERE id='s1'", rusqlite::params![row3_key1])?;
         Ok(())

@@ -41,6 +41,13 @@ pub fn seed_project(store: &Store, id: &str, device: &str, path: &str) -> Result
                     VALUES(?1,'default',?1,?2,'dir',?3,1,1)",
             [id, path, device],
         )?;
+        if let Some(node_id) = crate::project_checkout_node(device) {
+            tx.conn.execute(
+                "INSERT INTO project_node_bindings(project_id,workspace_id,node_id,status,mode,path,access_status,created,updated)
+                        VALUES(?1,'default',?2,'active','directory',?3,'unknown',1,1)",
+                [id, node_id, path],
+            )?;
+        }
         Ok(())
     })
 }
@@ -49,6 +56,10 @@ pub fn set_project_path(store: &Store, id: &str, path: &str) -> Result<()> {
     store.write(|tx| {
         tx.conn
             .execute("UPDATE projects SET path=? WHERE id=?", [path, id])?;
+        tx.conn.execute(
+            "UPDATE project_node_bindings SET path=? WHERE project_id=? AND mode='directory'",
+            [path, id],
+        )?;
         Ok(())
     })
 }

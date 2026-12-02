@@ -139,6 +139,8 @@ pub struct NodeInfo {
     pub name: String,
     pub online: bool,
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_projects: Vec<NamedRef>,
     pub harnesses: Vec<NodeHarnessInfo>,
     pub load: NodeLoadInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -164,7 +166,7 @@ fn dispatch_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": NODES_LIST,
-            "description": "List execution Nodes visible in this workspace with online status, tags, ready harnesses (version, supported permission modes, default model, and available models), current load, capacity limits (when online), and disk free/total space. Use this with steve_bots_list to verify which Bots can run right now.",
+            "description": "List execution Nodes visible in this workspace with online status, tags, actively bound projects, ready harnesses (version, supported permission modes, default model, and available models), current load, capacity limits (when online), and disk free/total space. Use this with steve_bots_list to verify Bot Nodes ∩ Project Nodes before dispatching work.",
             "inputSchema": schema(json!({}), &[]),
         }),
     ]
@@ -494,7 +496,7 @@ pub fn nodes_list(
     facts: Option<&DispatchFacts>,
     ws: &str,
 ) -> Result<NodesListResponse, String> {
-    let (visible, tags_by_node) = store
+    let (visible, tags_by_node, projects_by_node) = store
         .read(|r| {
             let local_name =
                 steve_store::node_directory::name(r, "local")?.unwrap_or_else(|| "Hub".to_string());
@@ -503,7 +505,22 @@ pub fn nodes_list(
                 list.push((n.id, n.name));
             }
             let tags = steve_store::nodes::all_tags(r)?;
-            Ok::<_, steve_store::StoreError>((list, tags))
+            let raw_projects = steve_store::projects::active_projects_by_node(r, ws)?;
+            let mut projects = std::collections::BTreeMap::new();
+            for (node_id, items) in raw_projects {
+                let mut eligible = Vec::new();
+                for (pid, pname) in items {
+                    if crate::wire::bot_dispatch::can_execute_project_binding(
+                        r, ws, &pid, false, ws, &node_id,
+                    )? {
+                        eligible.push((pid, pname));
+                    }
+                }
+                if !eligible.is_empty() {
+                    projects.insert(node_id, eligible);
+                }
+            }
+            Ok::<_, steve_store::StoreError>((list, tags, projects))
         })
         .map_err(|e| e.to_string())?;
     let since = crate::nodes::now() - NODE_VITALS_MAX_AGE_MS;
@@ -597,6 +614,15 @@ pub fn nodes_list(
             };
             NodeInfo {
                 tags: tags_by_node.get(&id).cloned().unwrap_or_default(),
+                bound_projects: projects_by_node
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .map(|(pid, pname)| NamedRef {
+                        id: pid.clone(),
+                        name: pname.clone(),
+                    })
+                    .collect(),
                 id,
                 name,
                 online,
@@ -1148,6 +1174,7 @@ mod tests {
                     worktree: true,
                     default_bot: None,
                     release: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1302,7 +1329,7 @@ mod tests {
         assert_eq!(
             dev.default_project,
             Some(NamedRef {
-                id: proj.id,
+                id: proj.id.clone(),
                 name: "Core Repo".into()
             })
         );
@@ -1461,6 +1488,13 @@ mod tests {
         let local = &resp.nodes[0];
         assert!(local.online);
         assert_eq!(local.tags, vec!["gpu"]);
+        assert_eq!(
+            local.bound_projects,
+            vec![NamedRef {
+                id: proj.id,
+                name: "Core Repo".into()
+            }]
+        );
         assert_eq!(local.harnesses.len(), 1);
         assert_eq!(local.harnesses[0].name, "codex");
         assert_eq!(local.harnesses[0].version.as_deref(), Some("1.2.3"));

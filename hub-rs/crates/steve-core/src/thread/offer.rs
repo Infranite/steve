@@ -597,12 +597,15 @@ impl Core {
                 Some(None) => (None, Some(None), true),
                 Some(Some(p)) => (Some(p.clone()), Some(Some(p.clone())), false),
             };
-            let node = o
-                .node
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            let node = match o.node.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => Some(
+                    self.store()
+                        .store()
+                        .read(|r| steve_store::node_directory::resolve_workspace_node(r, ws, raw))?
+                        .unwrap_or_else(|| raw.to_owned()),
+                ),
+                None => None,
+            };
             let mut deps = Vec::new();
             for raw_dep in &o.deps {
                 let dep = raw_dep.trim();

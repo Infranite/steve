@@ -97,6 +97,8 @@ fn route_ctx(c: &Ctx) -> RouteCtx {
                 archived: false,
                 created: 0,
                 updated: 0,
+                remote_url: None,
+                default_branch: None,
             })
             .collect(),
         tags: c

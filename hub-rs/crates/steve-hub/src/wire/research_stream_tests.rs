@@ -385,6 +385,8 @@ fn sample_project(root: &Path, device: &str) -> steve_core::repo::Project {
         archived: false,
         created: 1,
         updated: 1,
+        remote_url: None,
+        default_branch: None,
     }
 }
 

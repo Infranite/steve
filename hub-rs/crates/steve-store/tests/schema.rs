@@ -644,3 +644,87 @@ fn migration_144_backfills_node_id_and_preserves_stat_daily() {
     })
     .unwrap();
 }
+
+#[test]
+fn migration_156_backfills_project_node_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v155.sqlite3");
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE schema_version (v INTEGER NOT NULL);
+             CREATE TABLE schema_compat (min_reader INTEGER NOT NULL);
+             INSERT INTO schema_version VALUES (155);
+             INSERT INTO schema_compat VALUES (155);",
+        )
+        .unwrap();
+        for (i, m) in db::MIGRATIONS[..155].iter().enumerate() {
+            if i == 119 || i == 135 || i == 137 {
+                for table in ["bots", "sessions"] {
+                    let present: bool = c
+                        .query_row(
+                            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'reasoning_effort')"),
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    if !present {
+                        c.execute_batch(&format!(
+                            "ALTER TABLE {table} ADD COLUMN reasoning_effort TEXT"
+                        ))
+                        .unwrap();
+                    }
+                }
+            }
+            if i == 121 {
+                let phase: bool = c
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name = 'phase')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if !phase {
+                    c.execute_batch(db::ITEM_LIFECYCLE).unwrap();
+                }
+            }
+            c.execute_batch(m).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO workspaces(id,name,created) VALUES('default','Personal',1);
+             INSERT INTO projects(id,workspace_id,name,description,device_id,path,kind,worktree,default_bot,release,archived,created,updated)
+               VALUES('prj_hub','default','Hub Repo','','hub','/repo/hub','git',1,NULL,NULL,0,10,20);
+             INSERT INTO projects(id,workspace_id,name,description,device_id,path,kind,worktree,default_bot,release,archived,created,updated)
+               VALUES('prj_mbp','default','MBP Repo','','nod_mbp','/srv/work/repo','git',1,NULL,NULL,0,30,40);",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path, NoPublisher).unwrap();
+    assert_eq!(schema_of(&path), schema_of(fresh().store.path()));
+    let (hub_bindings, mbp_bindings) = s
+        .read::<_, steve_store::StoreError>(|r| {
+            Ok((
+                steve_store::projects::bindings(r, "default", "prj_hub")?,
+                steve_store::projects::bindings(r, "default", "prj_mbp")?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(hub_bindings.len(), 1);
+    assert_eq!(hub_bindings[0].node_id.as_str(), "local");
+    assert_eq!(
+        hub_bindings[0].status,
+        steve_types::ProjectNodeBindingStatus::Active
+    );
+    assert_eq!(
+        hub_bindings[0].mode,
+        steve_types::ProjectNodeBindingMode::Directory
+    );
+    assert_eq!(hub_bindings[0].path.as_deref(), Some("/repo/hub"));
+    assert_eq!(
+        hub_bindings[0].access_status,
+        steve_types::ProjectNodeAccessStatus::Unknown
+    );
+    assert_eq!(mbp_bindings.len(), 1);
+    assert_eq!(mbp_bindings[0].node_id.as_str(), "nod_mbp");
+    assert_eq!(mbp_bindings[0].path.as_deref(), Some("/srv/work/repo"));
+}

@@ -10,7 +10,11 @@ pub(crate) fn root_id(path: &Path) -> Option<RootId> {
     if !path.is_absolute() {
         return None;
     }
-    RootId::new(derived_id("host-root", path.to_str()?)).ok()
+    let trimmed = path.to_str()?.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    RootId::new(derived_id("host-root", trimmed)).ok()
 }
 fn at(path: &str) -> Option<RootPath> {
     Some(RootPath {
@@ -175,15 +179,23 @@ pub fn plan(
             .get(pid)
             .map_err(|_| Unreadable)?
             .ok_or(NoItem)?;
-        if p.workspace_id != s.workspace_id || p.device_id != "hub" {
+        if p.workspace_id != s.workspace_id {
             return Err(NotHere);
         }
         if p.archived {
             return Err(Archived);
         }
+        let binding = store
+            .read(|r| steve_store::projects::active_binding(r, pid, "local"))
+            .map_err(|_| Unreadable)?
+            .ok_or(NotHere)?;
+        if binding.mode != steve_types::ProjectNodeBindingMode::Directory {
+            return Err(NotHere);
+        }
+        let local_path = binding.path.as_deref().ok_or(OutsideRoots)?;
         if p.kind == "git" && p.worktree {
             PrepareKind::Worktree {
-                repository: at(&p.path).ok_or(OutsideRoots)?,
+                repository: at(local_path).ok_or(OutsideRoots)?,
                 branch: format!("steve/{}", item.id.to_lowercase()),
                 base: None,
                 at: match worktrees {
@@ -196,7 +208,7 @@ pub fn plan(
             }
         } else {
             PrepareKind::Existing {
-                dir: at(&p.path).ok_or(OutsideRoots)?,
+                dir: at(local_path).ok_or(OutsideRoots)?,
             }
         }
     } else {
@@ -248,17 +260,20 @@ fn item_worktree(
     if cwd != worktrees.join(&item.id) {
         return None;
     }
-    let p = store.projects().get(item.project_id.as_deref()?).ok()??;
-    if p.workspace_id != workspace
-        || p.device_id != "hub"
-        || p.archived
-        || p.kind != "git"
-        || !p.worktree
-    {
+    let pid = item.project_id.as_deref()?;
+    let p = store.projects().get(pid).ok()??;
+    if p.workspace_id != workspace || p.archived || p.kind != "git" || !p.worktree {
         return None;
     }
+    let binding = store
+        .read(|r| steve_store::projects::active_binding(r, pid, "local"))
+        .ok()??;
+    if binding.mode != steve_types::ProjectNodeBindingMode::Directory {
+        return None;
+    }
+    let local_path = binding.path.as_deref()?;
     Some(PrepareKind::Worktree {
-        repository: at(&p.path)?,
+        repository: at(local_path)?,
         branch: branch.to_string(),
         base: None,
         at: Some(RootPath {
@@ -286,12 +301,17 @@ fn workspace_resource(
 }
 
 /// The strict router already checked ownership, tag, project and item affinity, and checks
-/// them once more in the bind transaction. Remote projects are never mapped to scratch.
+/// them once more in the bind transaction. Project items are never mapped to Scratch.
 pub(super) fn scoped_remote_plan(
     store: &Store,
     session: &str,
     perm: Option<&str>,
 ) -> Option<Binding> {
+    let s = store.sessions().get(session).ok()??;
+    let item = store.items().get(s.item_id.as_deref()?).ok()??;
+    if item.project_id.is_some() {
+        return None;
+    }
     let mut plan = binding_for(store, session, perm, &|_| true)?;
     plan.prepare = PrepareKind::Scratch;
     Some(plan)
@@ -359,11 +379,19 @@ pub(crate) fn node_takes(
 /// directories of its items and their sessions).
 pub(crate) fn roots(store: &Store, extra: &[PathBuf]) -> Result<Vec<HostRoot>, StoreError> {
     let (rw, ro) = store.read(|r| steve_store::node_sessions::placements::roots(r))?;
-    let mut rw: Vec<PathBuf> = rw.into_iter().map(PathBuf::from).collect();
-    rw.extend(extra.iter().cloned());
+    let clean = |raw: String| -> Option<PathBuf> {
+        let trimmed = raw.trim_end_matches('/');
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    };
+    let mut rw: Vec<PathBuf> = rw.into_iter().filter_map(clean).collect();
+    rw.extend(
+        extra
+            .iter()
+            .filter_map(|p| clean(p.to_string_lossy().into_owned())),
+    );
     rw.sort();
     rw.dedup();
-    let mut ro: Vec<PathBuf> = ro.into_iter().map(PathBuf::from).collect();
+    let mut ro: Vec<PathBuf> = ro.into_iter().filter_map(clean).collect();
     ro.sort();
     ro.dedup();
     ro.retain(|p| rw.binary_search(p).is_err());
@@ -392,6 +420,20 @@ pub(crate) fn roots(store: &Store, extra: &[PathBuf]) -> Result<Vec<HostRoot>, S
 mod tests {
     use super::super::node_tools::tests::fixture;
     use super::*;
+    #[test]
+    fn root_id_ignores_trailing_slashes_and_rejects_filesystem_root() {
+        assert_eq!(
+            root_id(Path::new("/repo/core/")),
+            root_id(Path::new("/repo/core"))
+        );
+        assert_eq!(
+            root_id(Path::new("/repo/core///")),
+            root_id(Path::new("/repo/core"))
+        );
+        assert_eq!(root_id(Path::new("/")), None);
+        assert_eq!(root_id(Path::new("///")), None);
+    }
+
     #[test]
     fn changed_workspace_specs_get_stable_distinct_resources() {
         let old = PrepareKind::Scratch;

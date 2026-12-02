@@ -51,6 +51,12 @@ pub fn resolve(roots: &[Root], at: &RootPath, write: bool) -> ApiResult<PathBuf>
         .path
         .canonicalize()
         .map_err(|e| Error::new(Code::Invalid, format!("root unavailable: {e}")))?;
+    if base == Path::new("/") {
+        return Err(Error::new(
+            Code::Forbidden,
+            "filesystem root cannot be used as a workspace root",
+        ));
+    }
     let p = base.join(rel);
     let real = p.canonicalize().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

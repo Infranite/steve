@@ -33,21 +33,33 @@ export function formatDispatchTimeline(raw: string, t: ReturnType<typeof useT>):
     switch (ev.code) {
       case "queued":
         return t("manage:dispatch.timeline.queued")
-      case "selected":
+      case "selected": {
+        const bot = botName(ev.bot)
+        if (ev.node) {
+          const node = ev.node === "local" ? t("manage:dispatch.local") : ev.node
+          return ev.why
+            ? t("manage:dispatch.timeline.selectedOnNodeWhy", { bot, node, why: ev.why })
+            : t("manage:dispatch.timeline.selectedOnNode", { bot, node })
+        }
         return ev.why
-          ? t("manage:dispatch.timeline.selectedWhy", { bot: botName(ev.bot), why: ev.why })
-          : t("manage:dispatch.timeline.selected", { bot: botName(ev.bot) })
+          ? t("manage:dispatch.timeline.selectedWhy", { bot, why: ev.why })
+          : t("manage:dispatch.timeline.selected", { bot })
+      }
       case "no_candidates":
         return ev.why
           ? t("manage:dispatch.timeline.noCandidatesWhy", { why: ev.why })
           : t("manage:dispatch.timeline.noCandidates")
       case "coordinator_deferred":
         return t("manage:dispatch.timeline.coordinatorDeferred", { bot: botName(ev.bot) })
-      case "invalid_choice":
-        return t("manage:dispatch.timeline.invalidChoice", {
-          bot: botName(ev.bot),
-          reason: reasonLabel(t, ev.reason),
-        })
+      case "invalid_choice": {
+        const bot = botName(ev.bot)
+        const reason = reasonLabel(t, ev.reason)
+        if (ev.node) {
+          const node = ev.node === "local" ? t("manage:dispatch.local") : ev.node
+          return t("manage:dispatch.timeline.invalidChoiceNode", { bot, node, reason })
+        }
+        return t("manage:dispatch.timeline.invalidChoice", { bot, reason })
+      }
       case "failed": {
         const error = t(`manage:dispatch.errors.${ev.error}`, { defaultValue: ev.error })
         return ev.detail
@@ -473,7 +485,10 @@ export function BlockedPlacement({ blocked }: { blocked: PlacementBlocked }) {
   const reasons = [...new Set(blocked.rejected.map(b => b.reason))].filter(reason => reason !== blocked.reason)
   const botSetup: PlacementRejection[] = ["bot", "excluded", "no_bindings", "no_candidates", "outside_team", "unauthorized"]
   const deviceSetup: PlacementRejection[] = ["offline", "harness", "model", "permission", "signin", "session_probe", "pending", "effort", "tag"]
-  const fix = botSetup.includes(blocked.reason) ? "bots" : deviceSetup.includes(blocked.reason) ? "devices" : undefined
+  const projectSetup: PlacementRejection[] = ["project", "project_node_unbound"]
+  const pickFix = (r: PlacementRejection): "bots" | "devices" | "projects" | undefined =>
+    botSetup.includes(r) ? "bots" : deviceSetup.includes(r) ? "devices" : projectSetup.includes(r) ? "projects" : undefined
+  const fix = pickFix(blocked.reason) ?? reasons.map(pickFix).find(Boolean)
   return <div role="alert" className="rounded-lg bg-muted p-3 type-footnote" data-placement-blocked={blocked.reason}>
     <p>{reasonLabel(t, blocked.reason)}</p>
     {reasons.map(reason => <p key={reason} className="text-muted-foreground">{reasonLabel(t, reason)}</p>)}

@@ -184,6 +184,8 @@ pub struct Project {
     pub archived: bool,
     pub created: i64,
     pub updated: i64,
+    pub remote_url: Option<String>,
+    pub default_branch: Option<String>,
 }
 
 impl Project {
@@ -202,7 +204,23 @@ impl Project {
             archived: bool_col(r, "archived")?,
             created: r.get("created")?,
             updated: r.get("updated")?,
+            remote_url: r.get("remote_url")?,
+            default_branch: r.get("default_branch")?,
         })
+    }
+
+    /// Execution Node ID corresponding to `projects.device_id` (`"hub"` -> `"local"`, `""` -> `None`).
+    pub fn checkout_node(&self) -> Option<&str> {
+        project_checkout_node(&self.device_id)
+    }
+}
+
+/// Normalize a persisted `projects.device_id` into an execution Node ID (`"hub"` -> `"local"`).
+pub fn project_checkout_node(device_id: &str) -> Option<&str> {
+    match device_id {
+        "" => None,
+        "hub" => Some("local"),
+        other => Some(other),
     }
 }
 

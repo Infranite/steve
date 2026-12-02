@@ -195,6 +195,13 @@ fn assess_bot(
     if project.is_some() && found.is_none() {
         return Ok(Err(vec![Rejection::Project]));
     }
+    let project_nodes = match &found {
+        Some(proj) => Some(
+            db.store()
+                .read(|r| steve_store::projects::active_binding_nodes(r, &proj.id))?,
+        ),
+        None => None,
+    };
     let scope = db
         .store()
         .read(|r| bot_dispatch::scope_for(r, req.workspace, req.team, &bot.id))?;
@@ -226,6 +233,12 @@ fn assess_bot(
         .enumerate()
         .filter(|(_, n)| req.node.is_none_or(|id| id == n))
     {
+        if let Some(ref bound_nodes) = project_nodes
+            && !bound_nodes.iter().any(|n| n == &node)
+        {
+            skipped.push(Rejection::ProjectNodeUnbound);
+            continue;
+        }
         if req
             .required_nodes
             .is_some_and(|nodes| !nodes.contains(&node))
@@ -1724,6 +1737,224 @@ mod tests {
                 reason: Rejection::Excluded,
                 ref rejected,
             }) if rejected.iter().any(|b| b.bot.as_ref().map(|id| id.as_str()) == Some("steve") && b.reason == Rejection::Excluded)
+        ));
+    }
+
+    #[test]
+    fn project_node_intersection_enforces_active_bindings_and_load_balances() {
+        let k = Kit::new();
+        let db = k.core.store();
+        steve_store::testkit::hub::mutations::seed_users(db.store()).unwrap();
+        let proj = db
+            .store()
+            .projects()
+            .create(
+                WS,
+                &steve_store::NewProject {
+                    name: "Core".into(),
+                    path: "/repo/core".into(),
+                    kind: "git".into(),
+                    device_id: "hub".into(),
+                    worktree: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        db.store()
+            .write::<_, steve_store::StoreError>(|tx| {
+                for id in ["mini", "mbp", "proposed-node"] {
+                    let code = format!("code-{id}");
+                    steve_store::nodes::create_pairing_as(tx, &code, "u", 1, 9999, true)?;
+                    steve_store::nodes::claim_pairing(
+                        tx,
+                        &code,
+                        &steve_store::nodes::NewNode {
+                            node_id: id,
+                            name: id,
+                            pubkey: &[0u8; 32],
+                            fingerprint: id,
+                        },
+                        2,
+                    )?;
+                }
+                // Project active bindings: `local` (seeded by create) + `mbp`.
+                // `mini` is invalid and `proposed-node` is proposed -> both ineligible.
+                steve_store::projects::upsert_binding(
+                    tx,
+                    &steve_store::projects::UpsertProjectNodeBinding {
+                        project_id: &proj.id,
+                        workspace_id: WS,
+                        node_id: "mbp",
+                        status: steve_types::ProjectNodeBindingStatus::Active,
+                        mode: steve_types::ProjectNodeBindingMode::Directory,
+                        path: Some("/srv/work/core"),
+                        access_status: steve_types::ProjectNodeAccessStatus::Unknown,
+                        access_reason: None,
+                        access_detail: None,
+                        verified_at: None,
+                        next_check_at: None,
+                        proposed_by: None,
+                        proposed_reason: None,
+                        decision_id: None,
+                    },
+                )?;
+                steve_store::projects::upsert_binding(
+                    tx,
+                    &steve_store::projects::UpsertProjectNodeBinding {
+                        project_id: &proj.id,
+                        workspace_id: WS,
+                        node_id: "mini",
+                        status: steve_types::ProjectNodeBindingStatus::Invalid,
+                        mode: steve_types::ProjectNodeBindingMode::Directory,
+                        path: Some("/srv/work/broken"),
+                        access_status: steve_types::ProjectNodeAccessStatus::Denied,
+                        access_reason: Some(steve_types::ProjectNodeAccessReason::AuthFailed),
+                        access_detail: None,
+                        verified_at: None,
+                        next_check_at: None,
+                        proposed_by: None,
+                        proposed_reason: None,
+                        decision_id: None,
+                    },
+                )?;
+                steve_store::projects::upsert_binding(
+                    tx,
+                    &steve_store::projects::UpsertProjectNodeBinding {
+                        project_id: &proj.id,
+                        workspace_id: WS,
+                        node_id: "proposed-node",
+                        status: steve_types::ProjectNodeBindingStatus::Proposed,
+                        mode: steve_types::ProjectNodeBindingMode::RemoteGit,
+                        path: None,
+                        access_status: steve_types::ProjectNodeAccessStatus::Unknown,
+                        access_reason: None,
+                        access_detail: None,
+                        verified_at: None,
+                        next_check_at: None,
+                        proposed_by: Some("steve"),
+                        proposed_reason: Some("idle"),
+                        decision_id: None,
+                    },
+                )?;
+                steve_store::bot_admin::set_bindings(
+                    tx,
+                    WS,
+                    "dev",
+                    &["mini".into(), "proposed-node".into()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let proj_opt = Some(Some(proj.id.clone()));
+        let base = DispatchRequest {
+            workspace: WS,
+            bot: Some("dev"),
+            harness: None,
+            model: None,
+            effort: None,
+            team: None,
+            project: &proj_opt,
+            required_specialties: &[],
+            node: None,
+            required_nodes: None,
+            excluded_bots: &[],
+            allow_main: false,
+        };
+
+        // 1. Empty intersection (only invalid/proposed project bindings) fails with ProjectNodeUnbound.
+        let err = check_bot(
+            db,
+            k.rt.as_ref(),
+            &base,
+            |_| None,
+            PlacementReason::SteveSelected,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::Placement(PlacementBlocked {
+                reason: Rejection::ProjectNodeUnbound,
+                ..
+            })
+        ));
+
+        // 2. Bot bound to [local, mbp, mini] intersects to {local, mbp} and load-balances to idle mbp.
+        db.store()
+            .write::<_, steve_store::StoreError>(|tx| {
+                steve_store::bot_admin::set_bindings(
+                    tx,
+                    WS,
+                    "dev",
+                    &["local".into(), "mbp".into(), "mini".into()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        {
+            let mut st = k.rt.st();
+            st.node_loads.insert(
+                "local".into(),
+                crate::runtime::NodeLoadSnapshot {
+                    running_turns: 4,
+                    waiting_turns: 0,
+                    bound_sessions: 4,
+                    max_sessions: 8,
+                    load_per_cpu: Some(0.5),
+                },
+            );
+            st.node_loads.insert(
+                "mbp".into(),
+                crate::runtime::NodeLoadSnapshot {
+                    running_turns: 0,
+                    waiting_turns: 0,
+                    bound_sessions: 0,
+                    max_sessions: 8,
+                    load_per_cpu: Some(0.1),
+                },
+            );
+        }
+        let (placed, _, count) = check_bot_with_count(
+            db,
+            k.rt.as_ref(),
+            &base,
+            |_| None,
+            PlacementReason::SteveSelected,
+            None,
+        )
+        .unwrap();
+        assert_eq!(placed.node.as_str(), "mbp");
+        assert_eq!(count, 2);
+        assert!(
+            placed
+                .explanation
+                .rejected
+                .iter()
+                .any(|b| b.reason == Rejection::ProjectNodeUnbound),
+            "unbound node mini should be recorded as skipped: {:?}",
+            placed.explanation.rejected
+        );
+
+        // 3. Pinning an unbound node (`mini`) fails with ProjectNodeUnbound rather than falling back.
+        let pinned_err = check_bot(
+            db,
+            k.rt.as_ref(),
+            &DispatchRequest {
+                node: Some("mini"),
+                ..base
+            },
+            |_| None,
+            PlacementReason::SteveSelected,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            pinned_err,
+            CoreError::Placement(PlacementBlocked {
+                reason: Rejection::ProjectNodeUnbound,
+                ..
+            })
         ));
     }
 }

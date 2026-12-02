@@ -133,6 +133,7 @@ impl Db {
                 worktree,
                 default_bot: default_bot.map(String::from),
                 release: release.cloned(),
+                ..Default::default()
             },
         )?)
     }

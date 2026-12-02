@@ -1686,6 +1686,18 @@ impl Tx<'_> {
                         })?;
                 }
                 let team = steve_store::bot_dispatch::selected(w, ws, n.team.as_deref())?;
+                let resolved_node = match n
+                    .node
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => Some(
+                        steve_store::node_directory::resolve_workspace_node(w, ws, raw)?
+                            .unwrap_or_else(|| raw.to_owned()),
+                    ),
+                    None => None,
+                };
                 let node_tags = normalize_node_tags(&n.node_tags)?;
                 let required_nodes = (!node_tags.is_empty())
                     .then(|| steve_store::nodes::with_all_tags(w, &node_tags))
@@ -1713,7 +1725,7 @@ impl Tx<'_> {
                     team: team.as_ref(),
                     project: &n.project,
                     required_specialties: &n.required_specialties,
-                    node: n.node.as_deref(),
+                    node: resolved_node.as_deref(),
                     required_nodes: required_nodes.as_deref(),
                     excluded_bots: if explicit_bot.is_some() {
                         &[]
@@ -1827,7 +1839,7 @@ impl Tx<'_> {
                     steve_store::bot_dispatch::record(w, ws, &item.id, None, Ok(placement))?;
                 }
                 let dispatch_constraints = steve_store::bot_dispatch::DispatchConstraints {
-                    required_node: n.node.clone(),
+                    required_node: resolved_node.clone(),
                     required_specialties: n.required_specialties.clone(),
                     project_explicit: n.project.is_some(),
                 };

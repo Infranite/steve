@@ -646,6 +646,23 @@ impl steve_core::AgentRuntime for RoutedRuntime {
     ) -> steve_core::Result<Option<steve_types::PlacementRejection>> {
         self.assess_node(workspace, project, node, choice, mode)
     }
+    fn can_execute_project_on_node(
+        &self,
+        workspace: &str,
+        project: &steve_store::Project,
+        node: &str,
+    ) -> steve_core::Result<bool> {
+        Ok(self.store.read(|r| {
+            super::bot_dispatch::can_execute_project_binding(
+                r,
+                workspace,
+                &project.id,
+                project.archived,
+                &project.workspace_id,
+                node,
+            )
+        })?)
+    }
     fn node_load(&self, node: &str) -> steve_core::Result<steve_core::runtime::NodeLoadSnapshot> {
         self.node_load_snapshot(node)
     }

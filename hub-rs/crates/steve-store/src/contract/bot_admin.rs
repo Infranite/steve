@@ -129,16 +129,18 @@ pub fn set_default(w: &mut W<'_>, ws: &str, team: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-pub fn project_attached(r: &mut impl Read, item: &str, ws: &str) -> Result<bool> {
+/// Project ID attached to `item` in `ws`, if any.
+pub fn item_project_id(r: &mut impl Read, item: &str, ws: &str) -> Result<Option<String>> {
     r.one(
         Query::select()
-            .expr(Expr::col("project_id").is_not_null())
+            .column("project_id")
             .from("items")
             .and_where(Expr::col("id").eq(item))
             .and_where(Expr::col("workspace_id").eq(ws)),
-        |row| row.get(0),
+        |row| row.get::<Option<String>>(0),
     )?
     .ok_or(crate::StoreError::NotFound("Item"))
+    .map(|opt| opt.filter(|p| !p.is_empty()))
 }
 
 pub fn wrong_node(
