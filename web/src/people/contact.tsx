@@ -29,6 +29,7 @@ import { AvatarEdit } from "@/people/avatar-edit"
 import { groupPersonIdentities } from "@/people/identities"
 import { IdentityDetailSheet, IdentityStatusBadge, identityPrimaryTitle, PlatformIdentityRow } from "@/people/identity-sheet"
 import { Select } from "@/view-shared"
+import { UserTimezoneControl } from "@/timezone"
 
 const TOUCH_I: Record<string, any> = { mail: MailIcon, message: MessageSquareIcon, meeting: CalendarIcon, item: ListTodoIcon, event: ZapIcon }
 /** the details a page always offers, filled or not: “我” how Steve should address and reach you, others how to reach them */
@@ -248,13 +249,26 @@ function MeFacts({ c, accounts, onJob, onInspectIdentity, reload }: { c: Contact
     return { persona: personas.map(p => ({ v: p.id, l: p.name })), space: spaces.filter(s => s.status === "active").map(s => ({ v: s.id, l: s.title || s.name })) }
   }, { events: PEOPLE_EVENTS })
   const options = targets.data?.[scope as "persona" | "space"] ?? []
+  // Preferences (starting with Timezone) sits directly below Address on the first screen so
+  // the single timezone setting is immediately visible whenever "我" opens.
   const groups = [
+    { id: "preferences", keys: ["lang", "communication"] },
     { id: "identity", keys: ["role"] },
     { id: "work", keys: ["project", "repository", "tools"] },
     { id: "contact", keys: ["email", "phone", "website"] },
-    { id: "preferences", keys: ["lang", "tz", "communication"] },
   ]
-  const allKeys = groups.flatMap(g => g.keys).concat(["call", "call_external", "call_ext_scope"])
+  const allKeys = groups.flatMap(g => g.keys).concat(["tz", "call", "call_external", "call_ext_scope"])
+  useEffect(() => {
+    const focusTz = () => {
+      if (!location.hash.includes("focus=timezone")) return
+      const el = document.querySelector<HTMLElement>("[data-me-timezone]")
+      el?.scrollIntoView({ behavior: "smooth", block: "center" })
+      el?.querySelector<HTMLElement>("[data-me-timezone-select]")?.focus()
+    }
+    focusTz()
+    window.addEventListener("hashchange", focusTz)
+    return () => window.removeEventListener("hashchange", focusTz)
+  }, [])
   const attrs = c.attrs.filter(a => a.status !== "stale")
   const matchesAccount = (a: Attr, account: AccountBrief) => a.key === "email" && a.status === "confirmed" && account.system.id === "mail" && a.value.trim().toLowerCase() === account.handle.trim().toLowerCase()
   const field = (key: string) => {
@@ -291,6 +305,11 @@ function MeFacts({ c, accounts, onJob, onInspectIdentity, reload }: { c: Contact
       </details>
     </Panel></Section>
     {groups.map(g => <Section key={g.id} label={t(`people:me.groups.${g.id as "identity"}`)} data-fact-group={g.id}><Panel>
+      {g.id === "preferences" && (
+        <Fact key="tz" label={t("people:me.fields.tz")} data-fact="tz">
+          <UserTimezoneControl />
+        </Fact>
+      )}
       {g.id === "identity" && <>
         <Fact label={t("people:contact.field.org")} extra={jobs.length ? source(jobs.some(j => j.source !== "manual") ? t("people:me.accountProfile") : t("people:source.manual")) : undefined}><Value label={t("people:contact.field.org")} value={joinList(jobs.map(j => j.org_name))} onOpen={onJob} /></Fact>
         <Fact label={t("people:contact.field.title")} extra={jobs.length ? source(jobs.some(j => j.source !== "manual") ? t("people:me.accountProfile") : t("people:source.manual")) : undefined}><Value label={t("people:contact.field.title")} value={joinList(jobs.map(j => j.title ?? "").filter(Boolean))} onOpen={onJob} /></Fact>

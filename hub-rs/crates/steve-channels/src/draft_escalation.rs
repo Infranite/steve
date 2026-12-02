@@ -303,7 +303,7 @@ mod tests {
     }
 
     impl EscalationHarness {
-        fn new(start: i64, ws_tz: &str, owner_tz: Option<&str>) -> Self {
+        fn new(start: i64, owner_tz: &str) -> Self {
             let core = Arc::new(FakeCore::default());
             let flow_setup = FlowSetup::new(core);
             let link = OutLink::new();
@@ -315,14 +315,8 @@ mod tests {
             });
             env.clock.set(start);
             link.bind_clock(env.clock.clone());
-            env.store()
-                .settings()
-                .set(WS, json!({"tz": ws_tz}).as_object().unwrap(), ME)
+            steve_store::testkit::modules::set_user_timezone(env.store(), ME, Some(owner_tz))
                 .unwrap();
-            if let Some(tz) = owner_tz {
-                steve_store::testkit::modules::notification_timezone(env.store(), WS, ME, tz)
-                    .unwrap();
-            }
             let keys = tempfile::tempdir().unwrap();
             let vault = Vault::new(
                 env.store().clone(),
@@ -403,7 +397,7 @@ mod tests {
         let tz = chrono_tz::Asia::Shanghai;
         // Fixed Thursday timestamp independent of wall clock or host timezone.
         let start = local_ms(tz, 2026, 1, 15, 16, 0); // Thu 16:00 Asia/Shanghai
-        let h = EscalationHarness::new(start, "Asia/Shanghai", None);
+        let h = EscalationHarness::new(start, "Asia/Shanghai");
 
         let mut dm = FakeChannel::message("D_LI", "m_dm", "ulilei", "在吗？");
         dm.created = start;
@@ -485,8 +479,8 @@ mod tests {
         let new_york = chrono_tz::America::New_York;
         // Thu 2026-01-15 11:00 Asia/Shanghai == Wed 2026-01-14 22:00 America/New_York (03:00 UTC).
         let start = local_ms(shanghai, 2026, 1, 15, 11, 0);
-        // Workspace tz is Asia/Shanghai, while owner's personal notification tz is America/New_York.
-        let h = EscalationHarness::new(start, "Asia/Shanghai", Some("America/New_York"));
+        // Owner's timezone is America/New_York (distinct from Asia/Shanghai and host clock).
+        let h = EscalationHarness::new(start, "America/New_York");
 
         let mut dm = FakeChannel::message("D_LI", "m_tz", "ulilei", "在吗？");
         dm.created = start;

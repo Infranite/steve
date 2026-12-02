@@ -182,9 +182,20 @@ async fn finishing_through_the_api_runs_an_item_flow_once_through_the_outbox() {
         1
     );
     // An explicit personal log policy exercises real completion -> wired dispatcher -> inbox.
-    let (s,v)=e.call("PUT","/api/me/notification-policy",Some(json!({
-        "enabled":true,"mode":"log","party_id":null,"space_id":null,"timezone":"UTC","quiet_start":null,"quiet_end":null
-    }))).await;
+    let (s, v) = e
+        .call(
+            "PUT",
+            "/api/me/notification-policy",
+            Some(json!({
+                "enabled": true,
+                "mode": "log",
+                "party_id": null,
+                "space_id": null,
+                "quiet_start": null,
+                "quiet_end": null
+            })),
+        )
+        .await;
     assert_eq!(s, 200, "{v}");
     let (s, v) = e
         .call(
@@ -630,9 +641,20 @@ async fn real_completion_notification_reaches_e1_and_existing_c6_fake_adapter() 
         .await
         .unwrap();
     let party = outbox_checks::parties_id_dev_local_for_selected_row(&e.db).unwrap();
-    let (s,v)=e.call("PUT","/api/me/notification-policy",Some(json!({
-        "enabled":true,"mode":"now","party_id":party,"space_id":inbound.space_id,"timezone":"UTC","quiet_start":null,"quiet_end":null
-    }))).await;
+    let (s, v) = e
+        .call(
+            "PUT",
+            "/api/me/notification-policy",
+            Some(json!({
+                "enabled": true,
+                "mode": "now",
+                "party_id": party,
+                "space_id": inbound.space_id,
+                "quiet_start": null,
+                "quiet_end": null
+            })),
+        )
+        .await;
     assert_eq!(s, 200, "{v}");
     let (_, state) = e.call("GET", "/api/shell", None).await;
     let bot = state["bots"][0]["id"].as_str().unwrap();

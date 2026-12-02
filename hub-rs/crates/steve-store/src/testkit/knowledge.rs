@@ -129,8 +129,8 @@ pub fn clear_messages(s: &Store) -> Result<()> {
 }
 
 pub fn seed_chat_catchup(s: &Store, messages: &[(&str, i64)]) -> Result<()> {
+    super::modules::set_owner_timezone(s, "default", Some("UTC"))?;
     s.write(|tx| {
-        tx.conn.execute("INSERT OR REPLACE INTO settings (workspace_id, key, value, updated) VALUES ('default','tz','\"UTC\"',0)",[])?;
         for (id, at) in messages {
             tx.conn.execute("INSERT INTO messages (id, workspace_id, space, author, text, created) VALUES (?, 'default', 'steve', 'me', '以后周五不部署', ?)",params![id,at])?;
         }

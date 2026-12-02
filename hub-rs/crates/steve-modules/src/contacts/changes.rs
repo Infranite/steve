@@ -622,7 +622,7 @@ impl DraftTarget for ContactTarget {
         ));
         let subject = if p.is_me() {
             format!(
-                "the user's own contact card (\"{}\"). Prefer structured attr.set facts: role, project, repository, tools, lang, tz, communication. call is only how Steve addresses the user; call_external is only how Steve introduces the user to other people. Never copy one into the other. Keep original notes; do not put structured facts into note. Infer no facts not stated by the user.",
+                "the user's own contact card (\"{}\"). Prefer structured attr.set facts: role, project, repository, tools, lang, communication. call is only how Steve addresses the user; call_external is only how Steve introduces the user to other people. Never copy one into the other. Keep original notes; do not put structured facts into note. Infer no facts not stated by the user.",
                 p.name
             )
         } else if works.is_empty() {

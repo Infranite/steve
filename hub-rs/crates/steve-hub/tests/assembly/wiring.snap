@@ -332,7 +332,6 @@ api PUT /me/notification-policy
 api PUT /permission-policy
 api PUT /permission-policy/delegated
 api PUT /stats/prices
-api PUT /stats/tz
 api PUT /stewards/x/x
 api PUT /teams/x/members
 api PUT /vault/items/x/fields/x

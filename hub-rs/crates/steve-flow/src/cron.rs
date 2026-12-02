@@ -3,7 +3,6 @@ use std::collections::BTreeSet;
 use steve_runtime::schedule::{CronError, CronExpr};
 use steve_runtime::tz::Zone;
 
-pub const DEFAULT_TZ: &str = steve_modules::zone::DEFAULT_TZ;
 pub const TZ_CHOICES: [&str; 8] = [
     "system",
     "Asia/Taipei",

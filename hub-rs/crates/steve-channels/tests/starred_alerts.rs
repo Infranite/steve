@@ -204,12 +204,12 @@ async fn policy(h: &H, mode: Mode) -> Policy {
         .as_str()
         .unwrap()
         .to_string();
+    steve_store::testkit::modules::set_user_timezone(h.env.store(), ME, Some("UTC")).unwrap();
     let p = Policy {
         enabled: true,
         mode,
         party_id: Some(me_party),
         space_id: Some(self_dm),
-        timezone: "UTC".into(),
         quiet_start: None,
         quiet_end: None,
         starred_in_quiet: false,

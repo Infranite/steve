@@ -4254,12 +4254,12 @@ async fn notification_setup(h: &H) -> steve_channels::notifications::Policy {
         .to_owned();
     // A verified personal identity link, not owner guessing in the implementation.
     seed::people::assign_lilei_contact(h.env.store(), &party, WS).unwrap();
+    steve_store::testkit::modules::set_user_timezone(h.env.store(), ME, Some("UTC")).unwrap();
     steve_channels::notifications::Policy {
         enabled: true,
         mode: steve_channels::notifications::Mode::Now,
         party_id: Some(party),
         space_id: Some(plan.space_id),
-        timezone: "UTC".into(),
         quiet_start: None,
         quiet_end: None,
         starred_in_quiet: false,
@@ -4478,8 +4478,8 @@ async fn notifications_reject_fake_self_service_and_keep_seen_personal() {
 #[test]
 fn notifications_quiet_hours_cross_midnight_and_dst_timezone() {
     use steve_channels::notifications::Policy;
+    let tz = chrono_tz::America::New_York;
     let p = Policy {
-        timezone: "America/New_York".into(),
         quiet_start: Some(22 * 60),
         quiet_end: Some(7 * 60),
         ..Default::default()
@@ -4490,11 +4490,11 @@ fn notifications_quiet_hours_cross_midnight_and_dst_timezone() {
             .timestamp_millis()
     };
     // DST fall-back repeats 01:30: both real instants remain quiet, no guessed UTC offset.
-    assert!(p.quiet(at("2026-11-01T05:30:00Z")).unwrap());
-    assert!(p.quiet(at("2026-11-01T06:30:00Z")).unwrap());
-    assert!(!p.quiet(at("2026-11-01T12:00:00Z")).unwrap());
-    assert!(p.quiet(at("2026-11-02T03:00:00Z")).unwrap());
-    assert!(!p.quiet(at("2026-11-01T17:00:00Z")).unwrap());
+    assert!(p.quiet(tz, at("2026-11-01T05:30:00Z")).unwrap());
+    assert!(p.quiet(tz, at("2026-11-01T06:30:00Z")).unwrap());
+    assert!(!p.quiet(tz, at("2026-11-01T12:00:00Z")).unwrap());
+    assert!(p.quiet(tz, at("2026-11-02T03:00:00Z")).unwrap());
+    assert!(!p.quiet(tz, at("2026-11-01T17:00:00Z")).unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::{Extension, Router};
 use serde_json::{Value, json};
 use steve_stats::metrics::{self, By, Query as StatsQuery};
@@ -139,7 +139,6 @@ pub fn routes(api: StatsApi) -> Router {
         .route("/stats/sessions/{id}", get(session))
         .route("/stats/prices", get(prices_get).put(prices_put))
         .route("/stats/prices/sync", post(prices_sync))
-        .route("/stats/tz", put(tz_put))
         .route("/stats/rebuild", post(rebuild))
         .with_state(api)
 }
@@ -318,13 +317,12 @@ fn hour_of(p: &Params, q: &StatsQuery) -> Result<Option<u32>, ApiError> {
     }
 }
 
-/// The zone days are cut in, by name: `stats.tz`, else the Hub's own, else `local`.
+/// The zone days are cut in, by name (workspace owner's `users.timezone` > Hub machine zone).
 fn zone_name(c: &mut R<'_>, ws: &str) -> Result<String, ApiError> {
     let tz = steve_stats::refresh::timezone(c, ws).map_err(serr)?;
     Ok(tz
         .map(|z| z.name().to_string())
-        .or_else(hub_tz)
-        .unwrap_or_else(|| "local".into()))
+        .unwrap_or_else(|| steve_runtime::tz::Zone::system().name().to_string()))
 }
 
 /// The cache key: the cached bodies hold translated labels, so the language is part of it.
@@ -648,17 +646,9 @@ async fn session(
     .await
 }
 
-/// The Hub's own zone name (from `TZ` or `/etc/localtime`), `null` if it can't tell.
-fn hub_tz() -> Option<String> {
-    if let Ok(z) = std::env::var("TZ")
-        && steve_stats::tz(Some(&z)).is_some()
-    {
-        return Some(z);
-    }
-    let link = std::fs::read_link("/etc/localtime").ok()?;
-    let s = link.to_string_lossy();
-    let name = s.split("zoneinfo/").nth(1)?;
-    steve_stats::tz(Some(name)).map(|_| name.to_string())
+/// The Hub host machine's detected IANA time zone name.
+fn hub_tz() -> String {
+    steve_runtime::tz::Zone::system().name().to_string()
 }
 
 /// Where a model's price comes from today, as the settings page lists it.
@@ -704,6 +694,10 @@ async fn prices_get(State(api): State<StatsApi>, Extension(c): Extension<Ctx>) -
         }
         models.sort_by_key(|m| std::cmp::Reverse(m["tokens"].as_i64().unwrap_or(0)));
         let sync = Catalog(db).state(catalog::SOURCE).map_err(serr)?;
+        let tz_owner = steve_store::TimezoneSettings(db)
+            .owner_user_id(&c.ws)
+            .map_err(serr)?;
+        let tz_follows_me = tz_owner.as_deref() == Some(c.me.as_str());
         ok(json!({
             "prices": prices,
             "custom": custom.is_some(),
@@ -716,8 +710,9 @@ async fn prices_get(State(api): State<StatsApi>, Extension(c): Extension<Ctx>) -
                 "enabled": enabled,
                 "synced": sync.synced, "tried": sync.tried, "error": sync.error, "models": sync.models,
             },
-            "tz": StatsSettings(db).timezone(&c.ws).map_err(serr)?,
+            "tz": zone_name(db, &c.ws)?,
             "hub_tz": hub_tz(),
+            "tz_follows_me": tz_follows_me,
         }))
     })
     .await
@@ -832,25 +827,7 @@ async fn prices_sync(State(api): State<StatsApi>) -> ApiResult {
     }
 }
 
-/// `PUT /stats/tz {tz}`: the zone days are cut in (an IANA name, `null` = the Hub's); the cube is
-/// rebuilt in the new zone in the background.
-async fn tz_put(State(api): State<StatsApi>, Extension(c): Extension<Ctx>, b: Bytes) -> ApiResult {
-    let v = body(&b)?;
-    let tz = match v.get("tz") {
-        Some(Value::Null) => None,
-        Some(Value::String(s)) if steve_stats::tz(Some(s)).is_some() => Some(s.trim().to_string()),
-        _ => return Err(invalid("tz")),
-    };
-    let s = api.0.store.clone();
-    let ws = c.ws.clone();
-    let value = tz.as_ref().map(|t| json!(t));
-    blocking(move || save_setting(&s, &c.ws, &c.me, Setting::Timezone, value.as_ref())).await?;
-    api.forget();
-    spawn_rebuild(api.0.store.clone(), ws);
-    ok(json!({ "ok": true, "tz": tz }))
-}
-
-fn spawn_rebuild(store: Store, ws: String) {
+pub(crate) fn spawn_rebuild(store: Store, ws: String) {
     tokio::task::spawn_blocking(move || match steve_stats::rebuild(&store, &ws) {
         Ok(n) => tracing::info!("stats rebuild {ws}: {n} daily rows"),
         Err(e) => tracing::error!("stats rebuild {ws}: {e}"),
@@ -944,6 +921,74 @@ mod tests {
             Err("参数不对：prices[0].output".into())
         );
         assert_eq!(p(json!({})), Err("参数不对：prices".into()));
+    }
+
+    #[tokio::test]
+    async fn prices_get_reports_tz_follows_me_for_primary_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path().join("steve.sqlite3"), steve_store::NoPublisher).unwrap();
+        store.ensure_workspace().unwrap();
+        let owner = store
+            .users()
+            .create("sub-o", "Owner", None, "owner")
+            .unwrap();
+        let member = store
+            .users()
+            .create("sub-m", "Member", None, "member")
+            .unwrap();
+        let ws = store
+            .workspaces()
+            .create(
+                &steve_store::NewWorkspace {
+                    name: "Shared".into(),
+                    description: None,
+                    item_prefix: None,
+                },
+                &owner,
+            )
+            .unwrap();
+        store
+            .write::<_, steve_store::StoreError>(|w| {
+                steve_store::Members::new(w).add(&ws.id, &member, "member", 2)?;
+                steve_store::TimezoneSettings(w).set_user(&owner, Some("Asia/Shanghai"))?;
+                steve_store::TimezoneSettings(w).set_user(&member, Some("America/New_York"))?;
+                Ok(())
+            })
+            .unwrap();
+        let bus = Bus::new(Arc::new(steve_runtime::cache::Caches::new(
+            Default::default(),
+        )));
+        let api = StatsApi::new(store, bus, None);
+        let call = |me: &str| {
+            let api = api.clone();
+            let ws_id = ws.id.clone();
+            let me = me.to_string();
+            async move {
+                let resp = prices_get(
+                    State(api),
+                    Extension(Ctx {
+                        user: Default::default(),
+                        me,
+                        ws: ws_id,
+                        client: None,
+                    }),
+                )
+                .await
+                .unwrap();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+        let as_owner = call(&owner).await;
+        assert_eq!(as_owner["tz"], "Asia/Shanghai");
+        assert_eq!(as_owner["tz_follows_me"], true);
+
+        let as_member = call(&member).await;
+        assert_eq!(as_member["tz"], "Asia/Shanghai");
+        assert_eq!(as_member["tz_follows_me"], false);
     }
 }
 

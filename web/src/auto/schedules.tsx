@@ -13,7 +13,8 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Empty, StatusDot, go, Panel, Tile, Pill, Notice } from "@/ui"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { cn } from "@/lib/utils"
-import { st, botName, toast } from "@/store"
+import { st, botName, toast, useUserTimezone } from "@/store"
+import { TimezoneFollowInline } from "@/timezone"
 import { flowApi, errText, type Parsed, type Schedule, type ScheduleBody, type ScheduleMode, type ScheduleRun } from "@/api/flow"
 import type { HubQuery } from "@/data/use-hub-query"
 import { HubError } from "@/api"
@@ -78,7 +79,7 @@ function ScheduleDetail({ s, busy, onRun, onEdit, onDelete }: { s: Schedule; bus
   const brief = s.mode === "brief"
   const rows: [string, ReactNode][] = [
     [t("auto:schedule.rowWhat"), <span className="whitespace-pre-wrap [overflow-wrap:anywhere]">{brief ? t("auto:schedule.briefWhat") : s.what}</span>],
-    [t("auto:schedule.rowTime"), <>{s.describe} <span className="type-footnote text-muted-foreground">{s.tz} · <span className="font-mono">{s.cron}</span></span></>],
+    [t("auto:schedule.rowTime"), brief ? <>{s.describe} <TimezoneFollowInline tzOverride={s.tz} className="type-footnote text-muted-foreground" /></> : <>{s.describe} <span className="type-footnote text-muted-foreground">{s.tz} · <span className="font-mono">{s.cron}</span></span></>],
     [t("auto:schedule.rowRun"), brief ? <span>{modeLabel(s.mode)}</span> : <span className="inline-flex items-center gap-1.5"><ActorAvatar actorId={s.bot} size={16} />{botName(s.bot)} · {modeLabel(s.mode)}</span>],
     [t("auto:schedule.rowRules"), <span className="text-muted-foreground">{brief ? t("auto:schedule.briefRules") : t("auto:schedule.rules", { missed: t(`auto:schedule.missed.${s.missed}`), overlap: t(`auto:schedule.overlap.${s.overlap}`), budget: usd(s.budget_usd) })}</span>],
   ]
@@ -157,9 +158,11 @@ export function NewScheduleDialog({ edit, bot, onClose, onSaved }: { edit?: Sche
   const [missed, setMissed] = useState<Schedule["missed"]>(edit?.missed ?? "catch_up_once"), [overlap, setOverlap] = useState<Schedule["overlap"]>(edit?.overlap ?? "skip")
   const [budget, setBudget] = useState(String(edit?.budget_usd ?? defaultBudget(edit?.mode ?? "item_auto"))), [budTouched, setBudTouched] = useState(false), [adv, setAdv] = useState(false)
   const pickMode = (m: ScheduleMode) => { setMode(m); if (!edit && !budTouched) setBudget(String(defaultBudget(m))) }
-  const [cron, setCron] = useState(""), [tz, setTz] = useState(edit?.tz ?? st.settings.tz ?? "")
+  const userTz = useUserTimezone()
+  const [cron, setCron] = useState(""), [tz, setTz] = useState(edit?.tz ?? "")
   const [parsed, setParsed] = useState<Parsed | null>(null), [perr, setPerr] = useState(""), [busy, setBusy] = useState(false)
   const t = useT()
+  const tzChoices = edit?.tz && !TZS.includes(edit.tz) ? [edit.tz, ...TZS] : TZS
   /* live parse, 300 ms after you stop typing */
   useEffect(() => {
     if (cron.trim() || !w.trim()) { setParsed(null); setPerr(""); return }
@@ -171,7 +174,9 @@ export function NewScheduleDialog({ edit, bot, onClose, onSaved }: { edit?: Sche
   const brief = edit?.mode === "brief"
   const ok = name.trim() && name.trim().length <= 40 && (cron.trim() || (w.trim() && !perr)) && (brief || (what.trim() && b && budOk))
   const submit = async () => {
-    const body: ScheduleBody = brief ? { name: name.trim() } : { name: name.trim(), what: what.trim(), bot: b, mode, missed, overlap, budget_usd: bud, ...(tz ? { tz } : {}) }
+    const body: ScheduleBody = brief
+      ? { name: name.trim() }
+      : { name: name.trim(), what: what.trim(), bot: b, mode, missed, overlap, budget_usd: bud, ...(tz ? { tz } : edit ? { tz: "" } : {}) }
     if (cron.trim()) body.cron = cron.trim()
     if (!edit || w.trim() !== edit.when || cron.trim()) { if (w.trim()) body.when = w.trim() }
     setBusy(true)
@@ -193,11 +198,11 @@ export function NewScheduleDialog({ edit, bot, onClose, onSaved }: { edit?: Sche
         <button type="button" className="-mt-2 self-start type-footnote text-muted-foreground hover:text-foreground" aria-expanded={adv} onClick={() => setAdv(!adv)}>{adv ? t("auto:schedule.advHide") : t("auto:schedule.advShow")}</button>
         {adv && <div className="grid grid-cols-2 gap-3 anim-in">
           <Field><FieldLabel htmlFor="sch-cron">{t("auto:schedule.cron")}</FieldLabel><Input id="sch-cron" className="type-code" value={cron} onChange={(e) => setCron(e.target.value)} placeholder={parsed?.cron ?? edit?.cron ?? "30 9 * * 1-5"} /></Field>
-          {!brief && <><Field><FieldLabel>{t("auto:schedule.tz")}</FieldLabel><Pick label={t("auto:schedule.tz")} value={tz || "_"} options={[{ v: "_", l: t("auto:schedule.tzDefault") }, ...TZS.map((v) => ({ v, l: v }))]} onChange={(v) => setTz(v === "_" ? "" : v)} className="w-full" /></Field>
+          {!brief && <><Field><FieldLabel>{t("auto:schedule.tz")}</FieldLabel><Pick label={t("auto:schedule.tz")} value={tz || "_"} options={[{ v: "_", l: userTz?.effective ? t("auto:schedule.tzFollow", { tz: userTz.effective }) : t("auto:schedule.tzDefault") }, ...tzChoices.map((v) => ({ v, l: v }))]} onChange={(v) => setTz(v === "_" ? "" : v)} className="w-full" /></Field>
           <Field><FieldLabel>{t("auto:schedule.missedLabel")}</FieldLabel><Pick label={t("auto:schedule.missedLabel")} value={missed} options={[{ v: "catch_up_once", l: t("auto:schedule.missedCatchUp") }, { v: "skip", l: t("auto:schedule.missed.skip") }]} onChange={setMissed} className="w-full" /></Field>
           <Field><FieldLabel>{t("auto:schedule.overlapLabel")}</FieldLabel><Pick label={t("auto:schedule.overlapLabel")} value={overlap} options={[{ v: "skip", l: t("auto:schedule.overlap.skip") }, { v: "run", l: t("auto:schedule.overlap.run") }]} onChange={setOverlap} className="w-full" /></Field></>}
         </div>}
-        {brief ? <FieldDescription data-brief-note>{t("auto:schedule.briefEdit")}</FieldDescription> : <>
+        {brief ? <FieldDescription data-brief-note>{t("auto:schedule.briefEdit")} <TimezoneFollowInline tzOverride={edit?.tz} /></FieldDescription> : <>
         <Field><FieldLabel htmlFor="sch-what">{t("auto:schedule.what")}</FieldLabel><Textarea id="sch-what" maxLength={2000} className="min-h-16" value={what} onChange={(e) => setWhat(e.target.value)} placeholder={t("auto:schedule.whatPlaceholder")} data-schedule-what /></Field>
         <Field orientation="horizontal" className="justify-between"><FieldLabel>{t("auto:schedule.handTo")}</FieldLabel><Pick label={t("auto:schedule.handToAria")} value={b} options={botOptions()} onChange={setB} testId="sch-bot" /></Field>
         <Field orientation="horizontal" className="justify-between"><FieldLabel>{t("auto:schedule.modeLabel")}</FieldLabel><Pick label={t("auto:schedule.modeLabel")} value={mode} options={MODES.map((v) => ({ v, l: modeLabel(v) }))} onChange={pickMode} testId="sch-mode" /></Field>

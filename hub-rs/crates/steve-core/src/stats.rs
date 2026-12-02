@@ -72,7 +72,7 @@ impl CallAccount {
             tag.workspace_id.clone()
         };
         let ts = steve_store::now();
-        let tz: Option<String> = store.settings().get(&workspace, "stats.tz", None)?;
+        let tz = store.read(|r| steve_stats::refresh::timezone(r, &workspace))?;
         let id = uuid::Uuid::new_v4().to_string();
         store
             .stats()
@@ -85,7 +85,7 @@ impl CallAccount {
                 purpose: tag.purpose.into(),
                 node_id: Some("local".into()),
                 started: ts,
-                day: steve_stats::day(ts, steve_stats::tz(tz.as_deref())),
+                day: steve_stats::day(ts, tz),
             })?;
         let mut captured = tag.clone();
         captured.workspace_id = workspace.clone();

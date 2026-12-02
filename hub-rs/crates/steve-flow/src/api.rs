@@ -89,7 +89,7 @@ impl ScheduleBody {
             .that("when", need(self.when.is_some() || self.cron.is_some()))
             .opt_len("when", self.when.as_deref(), 1, 60)
             .opt_len("cron", self.cron.as_deref(), 1, 100)
-            .opt_len("tz", self.tz.as_deref(), 1, 64)
+            .opt_len("tz", self.tz.as_deref(), 0, 64)
             .that("what", need(self.what.is_some()))
             .opt_len("what", self.what.as_deref(), 1, 2000)
             .that("bot", need(self.bot.is_some()))
@@ -198,8 +198,8 @@ async fn create(
     Body(b): Body<ScheduleBody>,
 ) -> ApiResult<Json<Value>> {
     b.check(true)?;
-    let tz_name = match &b.tz {
-        Some(t) => t.trim().to_string(),
+    let tz_name = match b.tz.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => t.to_string(),
         None => cx
             .store()
             .read(|c| schedules::person_tz(c, &who.ws, Some(&who.me)))?,
@@ -259,7 +259,9 @@ pub async fn patched_spec(cx: &FlowCx, old: &Spec, b: &ScheduleBody) -> ApiResul
         spec.requester = v.clone();
     }
     if let Some(t) = &b.tz {
-        spec.tz = zone(t)?.name().into();
+        if !t.trim().is_empty() {
+            spec.tz = zone(t)?.name().into();
+        }
     }
     let tz = zone(&spec.tz)?;
     if b.when.is_some() || b.cron.is_some() {
@@ -319,6 +321,11 @@ async fn patch(
             return Err(ApiError::rule(steve_i18n::t!("flow.schedule.brief_fields")));
         }
         // its time is read on its requester's clock, whatever it was made with
+        old.spec.tz = cx
+            .store()
+            .read(|c| schedules::person_tz(c, &who.ws, Some(&who.me)))?;
+    } else if b.tz.as_deref().is_some_and(|t| t.trim().is_empty()) {
+        // Explicit clear (`tz: ""`) resets the schedule to follow the caller's resolved clock.
         old.spec.tz = cx
             .store()
             .read(|c| schedules::person_tz(c, &who.ws, Some(&who.me)))?;
@@ -448,7 +455,7 @@ struct ParseBody {
 
 async fn parse(Extension(cx): Cx, who: Caller, Body(b): Body<ParseBody>) -> ApiResult<Json<Value>> {
     Check::new().len("when", &b.when, 1, 60).done()?;
-    let tz = match &b.tz {
+    let tz = match b.tz.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => zone(t)?,
         None => zone(
             &cx.store()

@@ -1,9 +1,10 @@
 //! Whose clock a local date or time is read on: one rule for every module.
 //!
-//! A person's time zone is the one in their notification policy (`notification_policies.timezone`);
-//! someone without a policy gets the workspace's `tz` setting, else the system zone. Todos and their
-//! reminders, new schedules, the digest's day and `/汇报` all read it here, so a person never sees one
-//! module on one clock and the next on another ([`Zone::from`] says which one it was, for the UI).
+//! A person's time zone comes from the single user-timezone source (`users.timezone`), resolved
+//! through [`steve_runtime::tz::resolve_user_zone`]: explicit IANA preference > Hub machine time
+//! zone (never defaulting to UTC). Workspace-scoped jobs with no specific user resolve through
+//! the workspace owner's time zone. Calendar, quiet hours, morning briefs, todos, stats day cuts,
+//! automations, and `/汇报` all read this one rule so every module shares one clock.
 //!
 //! Local times become instants by one rule ([`Zone::instant`]): a time in a daylight-saving gap moves to the
 //! same minute after the gap (RFC 5545), a repeated time is its first pass. Quiet hours ([`Quiet`]) are
@@ -13,17 +14,14 @@ use chrono::{Duration, NaiveDateTime, TimeZone, Timelike};
 use chrono_tz::Tz;
 use serde::Serialize;
 
-/// The workspace default (`SETTINGS.tz.def`).
-pub const DEFAULT_TZ: &str = "system";
-
 /// Where a [`Zone`] came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ZoneFrom {
-    /// The person's notification policy.
-    Person,
-    /// The workspace's `tz` setting (or its default): the person has set none.
-    Workspace,
+    /// Explicitly chosen by the user (`users.timezone`).
+    User,
+    /// Inherited from the Hub host machine.
+    Hub,
 }
 
 /// A time zone and where it came from.
@@ -38,36 +36,29 @@ impl Zone {
     pub fn new(tz: Tz) -> Self {
         Self {
             tz,
-            from: ZoneFrom::Person,
+            from: ZoneFrom::User,
         }
     }
 
-    /// Resolves the user's date rules inside a storage snapshot.
+    /// Resolves the user's clock inside a storage snapshot (`users.timezone` > Hub machine zone).
+    /// When `user` is `None` (workspace-level background work), resolves for the workspace owner.
     pub fn for_user(
         r: &mut impl steve_store::Read,
         ws: &str,
         user: Option<&str>,
     ) -> steve_store::Result<Self> {
-        let mut settings = steve_store::TimezoneSettings(r);
-        if let Some(user) = user
-            && let Some(tz) = settings
-                .person(ws, user)?
-                .and_then(|value| value.parse().ok())
-        {
-            return Ok(Self {
-                tz,
-                from: ZoneFrom::Person,
-            });
-        }
-        Ok(Self {
-            tz: workspace_tz(r, ws)?,
-            from: ZoneFrom::Workspace,
-        })
+        let explicit = steve_store::TimezoneSettings(r).for_user_or_owner(ws, user)?;
+        let resolved = steve_runtime::tz::resolve_user_zone(explicit.as_deref());
+        let tz = resolved.name().parse().expect("runtime IANA zone");
+        let from = match resolved.source {
+            steve_runtime::tz::ZoneSource::User => ZoneFrom::User,
+            steve_runtime::tz::ZoneSource::Hub => ZoneFrom::Hub,
+        };
+        Ok(Self { tz, from })
     }
 
     pub fn for_owner(r: &mut impl steve_store::Read, ws: &str) -> steve_store::Result<Self> {
-        let owner = steve_store::Members::new(r).owner(ws)?;
-        Self::for_user(r, ws, owner.as_deref())
+        Self::for_user(r, ws, None)
     }
 
     pub fn name(&self) -> &'static str {
@@ -122,19 +113,7 @@ impl Zone {
     }
 }
 
-/// The workspace's `tz` setting (a JSON string), else the system zone.
-pub fn workspace_tz(r: &mut impl steve_store::Read, ws: &str) -> steve_store::Result<Tz> {
-    let value = steve_store::TimezoneSettings(r).workspace(ws)?;
-    Ok(resolve_workspace(value.as_deref(), default_tz))
-}
-
-fn resolve_workspace(value: Option<&str>, fallback: impl FnOnce() -> Tz) -> Tz {
-    value
-        .and_then(|zone| zone.trim().parse().ok())
-        .unwrap_or_else(fallback)
-}
-
-/// [`DEFAULT_TZ`], parsed.
+/// The Hub host machine's detected IANA time zone.
 pub fn default_tz() -> Tz {
     steve_runtime::tz::Zone::system()
         .name()
@@ -193,12 +172,12 @@ impl Quiet {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn missing_empty_and_system_settings_use_injected_system() {
+    fn missing_empty_and_system_settings_use_injected_hub_zone() {
+        let london = steve_runtime::tz::Zone::parse("Europe/London").unwrap();
         for value in [None, Some(""), Some("system")] {
-            assert_eq!(
-                resolve_workspace(value, || chrono_tz::Europe::London).name(),
-                "Europe/London"
-            );
+            let resolved = steve_runtime::tz::resolve_user_zone_with(value, || london);
+            assert_eq!(resolved.name(), "Europe/London");
+            assert_eq!(resolved.source, steve_runtime::tz::ZoneSource::Hub);
         }
     }
 
@@ -267,36 +246,36 @@ mod tests {
     }
 
     #[test]
-    fn a_person_without_a_policy_reads_the_workspace_clock() {
+    fn explicit_user_timezone_overrides_hub_clock_and_unset_follows_hub() {
         let e = crate::testkit::TestEnv::new(|_| {});
         use crate::testkit::{ME, OTHER, WS};
         let store = e.store();
         let zone = |user| store.read(|r| Zone::for_user(r, WS, Some(user))).unwrap();
-        steve_store::testkit::modules::notification_timezone(store, WS, OTHER, "Europe/London")
+        steve_store::testkit::modules::set_user_timezone(store, OTHER, Some("Europe/London"))
             .unwrap();
         assert_eq!(
             (zone(OTHER).name(), zone(OTHER).from),
-            ("Europe/London", ZoneFrom::Person)
+            ("Europe/London", ZoneFrom::User)
         );
+        // New user with no explicit timezone follows Hub machine clock, never hardcoded UTC.
         assert_eq!(
             (zone(ME).name(), zone(ME).from),
-            (default_tz().name(), ZoneFrom::Workspace)
+            (default_tz().name(), ZoneFrom::Hub)
         );
-        store
-            .settings()
-            .set(
-                WS,
-                &serde_json::json!({"tz":"America/New_York"})
-                    .as_object()
-                    .unwrap(),
-                ME,
-            )
+        // Setting owner's timezone applies to both for_user(ME) and for_owner(WS).
+        steve_store::testkit::modules::set_user_timezone(store, ME, Some("America/New_York"))
             .unwrap();
-        assert_eq!(zone(ME).name(), "America/New_York");
+        assert_eq!(
+            (zone(ME).name(), zone(ME).from),
+            ("America/New_York", ZoneFrom::User)
+        );
         assert_eq!(
             store.read(|r| Zone::for_owner(r, WS)).unwrap().name(),
             "America/New_York"
         );
+        // Explicit UTC is honored as user-selected.
+        steve_store::testkit::modules::set_user_timezone(store, ME, Some("UTC")).unwrap();
+        assert_eq!((zone(ME).name(), zone(ME).from), ("UTC", ZoneFrom::User));
         let z = zone(OTHER);
         assert_eq!(z.day(utc(2026, 11, 18, 23, 30)), "2026-11-18");
         assert_eq!(

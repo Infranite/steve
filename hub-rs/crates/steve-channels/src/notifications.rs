@@ -42,7 +42,6 @@ pub struct Policy {
     pub party_id: Option<String>,
     /// Explicit conversation overrides E1's manual/learned/default bot DM routing.
     pub space_id: Option<String>,
-    pub timezone: String,
     /// Minutes since local midnight, [start,end); start > end crosses midnight.
     pub quiet_start: Option<u16>,
     pub quiet_end: Option<u16>,
@@ -179,7 +178,6 @@ impl Default for Policy {
             mode: Mode::Log,
             party_id: None,
             space_id: None,
-            timezone: "UTC".into(),
             quiet_start: None,
             quiet_end: None,
             starred_in_quiet: false,
@@ -187,14 +185,11 @@ impl Default for Policy {
     }
 }
 impl Policy {
-    /// The quiet hours hold a notification of `topic` at `now`.
-    pub fn holds(&self, topic: Topic, now: i64) -> ChannelResult<bool> {
-        Ok(self.quiet(now)? && !topic.quiet_allowed(self))
+    /// The quiet hours hold a notification of `topic` at `now` on the user's resolved clock `tz`.
+    pub fn holds(&self, topic: Topic, tz: chrono_tz::Tz, now: i64) -> ChannelResult<bool> {
+        Ok(self.quiet(tz, now)? && !topic.quiet_allowed(self))
     }
     fn validate(&self) -> ChannelResult<()> {
-        self.timezone
-            .parse::<chrono_tz::Tz>()
-            .map_err(|_| ApiError::invalid("IANA timezone"))?;
         match (self.quiet_start, self.quiet_end) {
             (None, None) => {}
             (Some(s), Some(e)) if s < 1440 && e < 1440 && s != e => {}
@@ -206,11 +201,7 @@ impl Policy {
         }
         Ok(())
     }
-    pub fn quiet(&self, now: i64) -> ChannelResult<bool> {
-        let tz = self
-            .timezone
-            .parse::<chrono_tz::Tz>()
-            .map_err(|_| ApiError::invalid("IANA timezone"))?;
+    pub fn quiet(&self, tz: chrono_tz::Tz, now: i64) -> ChannelResult<bool> {
         chrono::DateTime::from_timestamp_millis(now)
             .ok_or_else(|| ApiError::invalid("timestamp"))?;
         Ok(
@@ -234,7 +225,6 @@ fn load(r: &mut impl Read, who: &Caller) -> ChannelResult<Option<Policy>> {
         mode: serde_json::from_value(serde_json::Value::String(row.mode))?,
         party_id: row.party,
         space_id: row.space,
-        timezone: row.timezone,
         quiet_start: minute(row.quiet_start)?,
         quiet_end: minute(row.quiet_end)?,
         starred_in_quiet: row.starred_in_quiet,
@@ -383,7 +373,6 @@ pub fn put_policy(ch: &Channels, who: &Caller, p: &Policy) -> ChannelResult<()> 
             mode: p.mode.code().into(),
             party: p.party_id.clone(),
             space: p.space_id.clone(),
-            timezone: p.timezone.clone(),
             quiet_start: p.quiet_start.map(i64::from),
             quiet_end: p.quiet_end.map(i64::from),
             starred_in_quiet: p.starred_in_quiet,
@@ -649,10 +638,11 @@ pub(crate) fn verify_intent(
     };
     let topic = Topic::parse(&topic).ok_or(ApiError::Unauthenticated)?;
     let p = load(r, who)?.ok_or(ApiError::Unauthenticated)?;
+    let tz = steve_modules::zone::Zone::for_user(r, &who.ws, Some(&who.me))?.tz;
     if !p.enabled
         || !topic.sends(&p)
         || !matches!(state.as_str(), "waiting" | "submitted")
-        || p.holds(topic, now)?
+        || p.holds(topic, tz, now)?
         || *i != intent(&p, &i.key, &body, topic)
         || (topic.checks_answered() && unwanted(r, &who.ws, message.as_deref(), now)?.is_some())
     {
@@ -706,7 +696,8 @@ pub(crate) fn deferred(r: &mut impl Read, message: &str, now: i64) -> ChannelRes
     let Some(p) = load(r, &who)? else {
         return Ok(false);
     };
-    Ok(p.enabled && (!topic.sends(&p) || p.holds(topic, now)?))
+    let tz = steve_modules::zone::Zone::for_user(r, &who.ws, Some(&who.me))?.tz;
+    Ok(p.enabled && (!topic.sends(&p) || p.holds(topic, tz, now)?))
 }
 
 pub use repo::Notice as Notification;
@@ -768,18 +759,24 @@ async fn pump_at(ch: &Channels, outbox: &Outbox, now: i64) -> ChannelResult<usiz
             }
         }
         let who = Caller { ws, me };
-        let p = ch.store().read(|r| -> ChannelResult<Option<Policy>> {
-            if require_person(r, &who).is_err() {
-                return Ok(None);
-            }
-            load(r, &who)
-        })?;
-        let Some(p) = p.filter(|p| p.enabled) else {
+        let loaded = ch
+            .store()
+            .read(|r| -> ChannelResult<Option<(Policy, chrono_tz::Tz)>> {
+                if require_person(r, &who).is_err() {
+                    return Ok(None);
+                }
+                let Some(p) = load(r, &who)? else {
+                    return Ok(None);
+                };
+                let tz = steve_modules::zone::Zone::for_user(r, &who.ws, Some(&who.me))?.tz;
+                Ok(Some((p, tz)))
+            })?;
+        let Some((p, tz)) = loaded.filter(|(p, _)| p.enabled) else {
             ch.store()
                 .write(|w| repo::update_waiting(w, &key, repo::WaitingChange::Cancel))?;
             continue;
         };
-        if !topic.sends(&p) || p.holds(topic, now)? {
+        if !topic.sends(&p) || p.holds(topic, tz, now)? {
             continue;
         }
         let i = intent(&p, &key, &body, topic);

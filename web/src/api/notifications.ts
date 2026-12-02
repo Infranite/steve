@@ -6,7 +6,7 @@ import type { Contact } from "@/api/people"
 
 export type NotificationPolicy = {
   enabled: boolean; mode: "now" | "digest" | "log"; party_id: string | null; space_id: string | null
-  timezone: string; quiet_start: number | null; quiet_end: number | null
+  quiet_start: number | null; quiet_end: number | null
   /* a starred contact's message is sent within the quiet hours too */
   starred_in_quiet: boolean
 }
@@ -41,7 +41,3 @@ export const timeMinute = (time: string | null) => {
 }
 export const validQuiet = (start: number | null, end: number | null) =>
   (start === null && end === null) || (start !== null && end !== null && Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start < 1440 && end >= 0 && end < 1440 && start !== end)
-export const validTimezone = (zone: string) => {
-  if (!zone.trim() || /^[+-]/.test(zone)) return false
-  try { new Intl.DateTimeFormat("en", { timeZone: zone }).format(); return true } catch { return false }
-}

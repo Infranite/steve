@@ -5,12 +5,12 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { calendarApi, type CalSource } from "@/api/calendar"
 import { t } from "@/i18n"
-import { st, useHubEvents } from "@/store"
+import { st, useHubEvents, useUserTimezone } from "@/store"
 import { browserTz, dayIn, hmIn, isMeeting, rangeOf, type Agenda, type FreeTime, type View } from "./model"
 
-/** the reader's zone as the Hub last answered it (every agenda carries it); the browser's until then */
+/** the reader's effective zone (from shell /me/timezone, else the last agenda answer, else the browser's) */
 let lastTz: string | null = null
-export const knownTz = () => lastTz ?? browserTz()
+export const knownTz = () => st.timezone?.effective ?? lastTz ?? browserTz()
 const seen = (a: Agenda) => { lastTz = a.range.tz || lastTz; return a }
 
 const failure = (e: unknown) => (e as Error).message || t("core:error.generic")
@@ -50,7 +50,8 @@ export type AgendaState = { agenda: Agenda | null; error: string | null; loading
 export function useAgenda(view: View, day: string | null, on = true): AgendaState & { reload: () => void } {
   const [s, setS] = useState<AgendaState>({ agenda: null, error: null, loading: true })
   const ws = st.workspace?.id ?? null
-  const key = day ? `${ws}|${view}|${day}` : null
+  const userTz = useUserTimezone()?.effective ?? ""
+  const key = day ? `${ws}|${view}|${day}|${userTz}` : null
   const seq = useRef(0)
   const load = () => {
     if (!day || !on) return
@@ -60,7 +61,7 @@ export function useAgenda(view: View, day: string | null, on = true): AgendaStat
       (e) => { if (n === seq.current) setS((x) => ({ agenda: x.agenda, error: failure(e), loading: false })) })
   }
   useEffect(() => { setS((x) => ({ ...x, agenda: x.agenda && key ? x.agenda : null })); load() }, [key, on]) // eslint-disable-line react-hooks/exhaustive-deps
-  useHubEvents(["calendar"], load, 400)
+  useHubEvents(["calendar", "settings"], load, 400)
   return { ...s, reload: load }
 }
 
@@ -80,17 +81,34 @@ export function useFreeTime(day: string | null, minutes: number, watch: unknown)
 type Today = { ws: string | null; agenda: Agenda | null; ver: number }
 const today: Today = { ws: null, agenda: null, ver: 0 }
 const todaySubs = new Set<() => void>()
-let todayFlight = false, todayDay: string | null = null
-function loadToday(day: string) {
-  if (todayFlight) return
+let todayFlight = false, todayDay: string | null = null, todayTz: string | null = null
+let todayPending: { day: string; tz: string } | null = null
+function loadToday(day: string, tz: string) {
+  if (todayFlight) {
+    todayPending = { day, tz }
+    return
+  }
   const ws = st.workspace?.id ?? null
   if (today.ws !== ws) { today.ws = ws; today.agenda = null }
-  todayFlight = true; todayDay = day
-  calendarApi.events().then(seen).then((a) => { if (ws === (st.workspace?.id ?? null)) today.agenda = a }, () => { today.agenda = null })
+  todayFlight = true; todayDay = day; todayTz = tz; todayPending = null
+  calendarApi.events().then(seen).then((a) => {
+    const curWs = st.workspace?.id ?? null
+    const curTz = st.timezone?.effective ?? ""
+    if (ws === curWs && tz === curTz && !todayPending) today.agenda = a
+  }, () => { today.agenda = null })
     .finally(() => {
       todayFlight = false; today.ver++; todaySubs.forEach((f) => f())
-      /* the workspace changed while this was on its way: read the new one's */
-      if ((st.workspace?.id ?? null) !== ws) loadToday(day)
+      /* the workspace or user timezone changed while this was on its way: read the fresh one */
+      const next = todayPending
+      todayPending = null
+      const curWs = st.workspace?.id ?? null
+      const curTz = st.timezone?.effective ?? ""
+      if (next) {
+        loadToday(next.day, next.tz)
+      } else if (curWs !== ws || curTz !== tz) {
+        const nextDay = curTz ? dayIn(Date.now(), curTz) : day
+        loadToday(nextDay, curTz)
+      }
     })
 }
 /** today's agenda (the Hub's today, in the reader's zone), loaded once per workspace and day and on `calendar` events;
@@ -98,8 +116,9 @@ function loadToday(day: string) {
 export function useTodayAgenda(day: string) {
   useSyncExternalStore((f) => { todaySubs.add(f); return () => { todaySubs.delete(f) } }, () => today.ver)
   const ws = st.workspace?.id ?? null
-  useEffect(() => { if (today.ws !== ws || todayDay !== day) loadToday(day) }, [ws, day])
-  useHubEvents(["calendar"], () => loadToday(day), 1000)
+  const userTz = useUserTimezone()?.effective ?? ""
+  useEffect(() => { if (today.ws !== ws || todayDay !== day || todayTz !== userTz) loadToday(day, userTz) }, [ws, day, userTz])
+  useHubEvents(["calendar", "settings"], () => loadToday(day, userTz), 1000)
   return today.ws === ws ? today.agenda : null
 }
 

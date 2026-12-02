@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react"
 import { useT } from "@/i18n"
-import { notificationsApi, minuteTime, timeMinute, validQuiet, validTimezone, type NotificationPolicy, type NotificationTarget, type NotificationsClient } from "@/api/notifications"
+import { notificationsApi, minuteTime, timeMinute, validQuiet, type NotificationPolicy, type NotificationTarget, type NotificationsClient } from "@/api/notifications"
 import { errText } from "@/api/flow"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/affect/switch-clean"
 import { Select } from "@/components/affect/select-clean"
-import { TextField } from "@/components/affect/text-field-clean"
 import { TimePicker } from "@/components/affect/time-picker-clean"
+import { TimezoneFollowInline } from "@/timezone"
 import { Loading, Notice, Panel, Row, Section } from "@/ui"
 
 /* Separate resources: an unavailable channel list must not hide the policy or prevent disabling consent.
@@ -59,16 +59,16 @@ function PolicyForm({ client, initial, party, name, targets, targetsKnown }: { c
   const [saving, setSaving] = useState(false), [error, setError] = useState<unknown>(), [success, setSuccess] = useState(false)
   const quiet = draft.quiet_start !== null || draft.quiet_end !== null
   const patch = (p: Partial<NotificationPolicy>) => { setDraft((v) => ({ ...v, ...p })); setSuccess(false); setError(undefined) }
-  const zoneValid = validTimezone(draft.timezone), quietValid = validQuiet(draft.quiet_start, draft.quiet_end)
+  const quietValid = validQuiet(draft.quiet_start, draft.quiet_end)
   // Only this caller-scoped endpoint proves membership and current E1 bot reachability. /spaces
   // counterpart is a first-member/history fallback, not an exhaustive membership/route proof.
   const target = targets.find((candidate) => targetKey(candidate) === targetKey(draft))
   // Digest sends only a starred contact's message, and only to a conversation chosen here (none: inbox only).
   const routed = draft.mode === "now" || (draft.mode === "digest" && draft.space_id !== null)
-  const canSave = zoneValid && quietValid && (!draft.enabled || (party && (!routed || target)))
+  const canSave = quietValid && (!draft.enabled || (party && (!routed || target)))
   const save = async () => {
     if (saving || !canSave) return
-    const next: NotificationPolicy = { ...draft, timezone: draft.timezone.trim(), party_id: routed ? draft.party_id : party ?? (draft.enabled ? null : saved.party_id), space_id: routed ? draft.space_id : null }
+    const next: NotificationPolicy = { ...draft, party_id: routed ? draft.party_id : party ?? (draft.enabled ? null : saved.party_id), space_id: routed ? draft.space_id : null }
     setSaving(true); setError(undefined); setSuccess(false)
     try { await client.save(next); setSaved(next); setDraft(next); setSuccess(true) }
     catch (e) { setError(e) }
@@ -98,7 +98,11 @@ function PolicyForm({ client, initial, party, name, targets, targetsKnown }: { c
       {targetsKnown && !targets.length && <p className="mt-2 text-sm text-muted-foreground" data-notify-no-targets>{t("manage:notify.noTargets")}</p>}
       {routed && !target && <p role="alert" className="mt-2 text-sm text-destructive">{t(draft.space_id ? "manage:notify.savedTargetUnavailable" : "manage:notify.chooseTarget")}</p>}
       <div className="mt-4 flex flex-col gap-4 rounded-xl border border-border p-4">
-        <TextField label={t("manage:notify.timezone")} hint={t("manage:notify.timezoneSub")} value={draft.timezone} data-notify-timezone onChange={(e) => patch({ timezone: e.currentTarget.value })} error={!zoneValid ? t("manage:notify.zoneInvalid") : undefined} />
+        <div className="flex flex-col gap-1" data-notify-timezone-follow>
+          <div className="type-callout font-medium">{t("manage:notify.timezone")}</div>
+          <TimezoneFollowInline className="type-callout text-muted-foreground" />
+          <p className="type-footnote text-muted-foreground">{t("manage:notify.timezoneSub")}</p>
+        </div>
         <Switch label={t("manage:notify.quietOn")} description={t("manage:notify.quietSub")} data-notify-quiet checked={quiet} onChange={(e) => patch(e.currentTarget.checked ? { quiet_start: 22 * 60, quiet_end: 7 * 60 } : { quiet_start: null, quiet_end: null })} />
         {quiet && <div className="grid min-w-0 gap-4 sm:grid-cols-2" data-notify-quiet-times>
           <TimePicker label={t("manage:notify.quietStart")} value={minuteTime(draft.quiet_start)} onChange={(v) => patch({ quiet_start: timeMinute(v) })} hourCycle={24} locale={t("manage:notify.locale")} labels={timeLabels} />

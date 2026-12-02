@@ -1867,7 +1867,7 @@ fn rule_facts(
         weekday: 0,
         minute: 0,
     };
-    let tz = steve_modules::zone::workspace_tz(r, ws).map(|zone| zone.name().to_string())?;
+    let tz = steve_modules::zone::Zone::for_owner(r, ws).map(|zone| zone.name().to_string())?;
     f.set_time(msg.created, &tz);
     Ok(f)
 }

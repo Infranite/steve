@@ -1590,4 +1590,9 @@ pub(super) fn describe() {
         Count,
         "GitHub PR item.link flow outcomes. Labels: outcome (linked, not_found, ignored_pr_merged, ignored_pr_closed, ignored_pr_missing, ignored_head_superseded, ignored_item_closed, proposed_item_closed, deduped_closed_proposal, deduped_closed_proposal_handled, failed)."
     );
+    describe_counter!(
+        "steve_user_timezone_updates_total",
+        Count,
+        "User time zone updates via PUT /api/me/timezone. Label: source (user, hub)."
+    );
 }

@@ -34,6 +34,7 @@ import type {
   SubagentCapability,
   UpgradeCapability,
   UsageAttribution,
+  UserTimezone,
 } from "./gen"
 export type {
   CreateNodePolicyRequest,
@@ -228,7 +229,7 @@ export type StateUpdate = { version: string; owner: boolean }
 export type Shell = {
   modules: OptionalModules
   version: string; web_version: string; /** the user is the instance's owner */ owner?: boolean; update?: StateUpdate | null
-  me?: MemberIdentity | null; members?: MemberIdentity[]
+  me?: MemberIdentity | null; members?: MemberIdentity[]; timezone?: UserTimezone
   workspace: RWorkspace; workspaces: RWorkspace[]; bots: RBot[]; allBots: { id: string; name: string; owner?: string | null; workspaces: string[] }[]
   projects: RProject[]; tags: RTag[]; settings: Record<string, string>
   harnessNames?: Record<string, string>
@@ -518,6 +519,8 @@ export const api = {
   browse: (path: string, node = "hub") => get<RBrowse>(`/fs/browse?path=${encodeURIComponent(path)}&node=${encodeURIComponent(node)}`),
   newTag: (p: { name: string; cat: string; description: string }) => post<RTag>("/tags", p), patchTag: (id: string, p: Partial<RTag>) => patch("/tags/" + id, p), deleteTag: (id: string) => del("/tags/" + id), mergeTag: (id: string, into: string) => post(`/tags/${id}/merge`, { into }),
   settings: (p: Record<string, string>) => patch("/settings", p),
+  meTimezone: () => get<UserTimezone>("/me/timezone"),
+  setMeTimezone: (timezone: string | null) => put<UserTimezone>("/me/timezone", { timezone }),
   /** `field` + `base` (bot targets): draft only the bot's working rules or own system prompt, from the text the editor shows */
   draft: (target: { kind: string; id?: string; field?: "rules" | "prompt"; base?: string }, text: string) => post<Proposal>("/config/draft", { target, text }), apply: (id: string) => post<{ ok: boolean; kept?: string[] }>(`/config/${encodeURIComponent(id)}/apply`), undoConfig: (id: string) => post<{ ok: boolean; kept?: string[] }>(`/config/${encodeURIComponent(id)}/undo`), dropConfig: (id: string) => post<{ ok: boolean; kept?: string[] }>(`/config/${encodeURIComponent(id)}/drop`),
   devices: () => get<{ devices: RDevice[] }>("/devices"),

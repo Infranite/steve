@@ -389,3 +389,77 @@ fn tree_stops_at_its_depth() {
     assert!(tree.truncated);
     assert_eq!(tree.nodes.last().unwrap().depth, views::TREE_DEPTH);
 }
+
+#[test]
+fn refresher_consumes_pending_rebuild_marker_and_recuts_days_atomically() {
+    let (_d, s) = store();
+    refresh::refresh_all(&s).unwrap();
+
+    // Record a usage row at 2026-11-01 20:00 UTC:
+    // - under UTC (initial owner tz): day is "2026-11-01"
+    // - under Asia/Shanghai (UTC+8): day is "2026-11-02"
+    let at_utc_20 = m(20 * 60);
+    s.stats()
+        .usage_add(&steve_store::NewUsage {
+            workspace_id: WS.into(),
+            ts: at_utc_20,
+            day: "2026-11-01".into(),
+            source: "gateway".into(),
+            purpose: "chat".into(),
+            harness: "claude-code".into(),
+            usage: steve_store::ModelUsage {
+                model: "claude-sonnet-4-6".into(),
+                tokens: steve_store::Tokens {
+                    input: Some(123),
+                    output: Some(45),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ok: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Simulate migration 159 switching the workspace owner to Asia/Shanghai and flagging
+    // stat_rebuild_pending without having rebuilt stat_daily yet.
+    steve_store::testkit::modules::set_owner_timezone(&s, WS, Some("Asia/Shanghai")).unwrap();
+    s.write::<_, steve_store::StoreError>(|w| {
+        steve_store::statistics::StatRebuilds(w).flag(WS, "migration_159_timezone", 1)?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        s.read::<_, steve_store::StoreError>(
+            |r| steve_store::statistics::StatRebuilds(r).is_pending(WS)
+        )
+        .unwrap()
+    );
+
+    // First startup tick drains stat_rebuild_pending, recuts day boundaries to 2026-11-02,
+    // and clears the durable marker atomically.
+    let mut refresher = steve_stats::Refresher::new();
+    refresher.tick(&s, 200).unwrap();
+
+    assert!(
+        !s.read::<_, steve_store::StoreError>(
+            |r| steve_store::statistics::StatRebuilds(r).is_pending(WS)
+        )
+        .unwrap(),
+        "pending rebuild marker must be cleared after rebuild"
+    );
+    let q_nov2 = Query {
+        workspace_id: WS.into(),
+        from: "2026-11-02".into(),
+        to: "2026-11-02".into(),
+        ..Query::default()
+    };
+    let sum = s
+        .read::<_, steve_store::StoreError>(|r| Ok(summary(r, &q_nov2)?))
+        .unwrap()
+        .expect("summary for 2026-11-02");
+    assert_eq!(
+        sum.usage.input, 123,
+        "20:00 UTC usage must move to 2026-11-02 after pending rebuild"
+    );
+}

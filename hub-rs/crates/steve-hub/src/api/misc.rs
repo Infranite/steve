@@ -180,6 +180,7 @@ pub async fn me(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> Api
     st.read(move |r| {
         let ws = super::workspaces_out(r.workspaces_of_user(&c.me)?);
         let person = r.member_identity(&c.ws, &c.me)?;
+        let timezone = r.user_timezone(&c.me)?;
         let mut user = c.user;
         if let Some(ref p) = person {
             user.insert("login".into(), json!(p.login));
@@ -195,9 +196,54 @@ pub async fn me(State(st): State<AppState>, Extension(c): Extension<Ctx>) -> Api
                 user.insert("subtitle".into(), json!(sub));
             }
         }
-        ok(json!({ "user": user, "person": person, "version": version, "web_version": web_version, "workspaces": objs(ws), "workspace": c.ws, "client": c.client }))
+        ok(json!({ "user": user, "person": person, "timezone": timezone, "version": version, "web_version": web_version, "workspaces": objs(ws), "workspace": c.ws, "client": c.client }))
     })
     .await
+}
+
+pub async fn me_timezone_get(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+) -> ApiResult {
+    let tz = st.read(move |r| Ok(r.user_timezone(&c.me)?)).await?;
+    ok(serde_json::to_value(tz).map_err(|e| ApiError::internal(e.to_string()))?)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetUserTimezoneBody {
+    timezone: Option<String>,
+}
+
+/// `PUT /api/me/timezone {"timezone": "Asia/Shanghai" | null}`: single canonical place to update
+/// the signed-in user's time zone (`null` follows the Hub host machine time zone).
+pub async fn me_timezone_put(
+    State(st): State<AppState>,
+    Extension(c): Extension<Ctx>,
+    b: Bytes,
+) -> ApiResult {
+    let req: SetUserTimezoneBody =
+        serde_json::from_slice(&b).map_err(|_| ApiError::Invalid(vec!["timezone".into()]))?;
+    let canonical = match req.timezone {
+        None => None,
+        Some(raw) => Some(
+            steve_runtime::tz::canonical_iana(&raw)
+                .map_err(|_| ApiError::Invalid(vec!["timezone".into()]))?
+                .to_string(),
+        ),
+    };
+    let mode_label = if canonical.is_some() { "user" } else { "hub" };
+    let (tz, owned, raw_store) = st
+        .write(move |r| {
+            let (tz, owned) = r.set_user_timezone(&c.ws, &c.me, canonical.as_deref())?;
+            Ok((tz, owned, r.raw_store()))
+        })
+        .await?;
+    metrics::counter!("steve_user_timezone_updates_total", "source" => mode_label).increment(1);
+    for ws_id in owned {
+        super::stats::spawn_rebuild(raw_store.clone(), ws_id);
+    }
+    ok(serde_json::to_value(tz).map_err(|e| ApiError::internal(e.to_string()))?)
 }
 
 /// Content-derived validators keep polling cheap for unchanged resources.
@@ -241,6 +287,7 @@ struct Shell {
     update: Option<UpdateNotice>,
     owner: bool,
     me: Option<steve_types::MemberIdentity>,
+    timezone: steve_types::UserTimezone,
     members: Vec<steve_types::MemberIdentity>,
     workspace: Option<Obj>,
     workspaces: Vec<Obj>,
@@ -303,6 +350,7 @@ pub async fn shell(
             .find(|m| m.user_id.as_str() == c.me)
             .cloned()
             .or(r.member_identity(ws, &c.me)?);
+        let timezone = r.user_timezone(&c.me)?;
         conditional_json(
             &headers,
             &Shell {
@@ -311,6 +359,7 @@ pub async fn shell(
                 update,
                 owner,
                 me,
+                timezone,
                 members,
                 workspace,
                 workspaces: super::workspaces_out(my_workspaces),
@@ -2020,6 +2069,10 @@ pub(crate) fn routes() -> axum::Router<super::AppState> {
     use super::*;
     Router::new()
         .route("/me", get(misc::me))
+        .route(
+            "/me/timezone",
+            get(misc::me_timezone_get).put(misc::me_timezone_put),
+        )
         .route("/shell", get(misc::shell))
         .route("/summary", get(misc::summary))
         .route("/notifications", get(misc::notifications))

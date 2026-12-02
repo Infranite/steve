@@ -2,7 +2,6 @@
 //! `summary`, `breakdown`, `series`, `node_costs`, and `session_summaries` (including
 //! multi-node sessions, gateway calls, research runs, and legacy unattributed records).
 
-use serde_json::json;
 use steve_stats::metrics::{self, By, Query};
 use steve_stats::views::{self, Bucket, Metric};
 use steve_store::gateway_ledger::{CallBegin, CallFinish};
@@ -20,13 +19,7 @@ fn setup() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(dir.path().join("steve.sqlite3"), NoPublisher).unwrap();
     s.ensure_workspace().unwrap();
-    s.settings()
-        .set(
-            WS,
-            &serde_json::Map::from_iter([("stats.tz".into(), json!("UTC"))]),
-            "test",
-        )
-        .unwrap();
+    steve_store::testkit::modules::set_owner_timezone(&s, WS, Some("UTC")).unwrap();
     s.bots()
         .seed(
             "dev",

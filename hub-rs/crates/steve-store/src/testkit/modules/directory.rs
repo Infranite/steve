@@ -146,10 +146,15 @@ pub fn revision_count(store: &Store, id: &str) -> Result<i64> {
 
 pub fn daily_clocks(store: &Store) -> Result<()> {
     store.write_locked(|c| {
-        c.execute_batch("INSERT INTO settings (workspace_id,key,value,updated) VALUES
-        ('default','tz','\"America/New_York\"',1), ('w2','tz','\"Europe/London\"',1);
-        INSERT INTO notification_policies (workspace_id,user_id,timezone,enabled,mode,consented_at,consent_since_seq,updated)
-        VALUES ('default','usr_dev','Asia/Tokyo',1,'now',1,0,1)")?;
+        c.execute_batch(
+            "UPDATE users SET timezone = 'America/New_York' WHERE id = 'usr_dev';
+             INSERT OR IGNORE INTO users (id, workspace_id, subject, name, role, created, timezone)
+               VALUES ('usr_w2', 'w2', 'sub_w2', 'W2 Owner', 'owner', 0, 'Europe/London');
+             UPDATE users SET timezone = 'Europe/London' WHERE id = 'usr_w2';
+             DELETE FROM workspace_members WHERE workspace_id = 'w2' AND role = 'owner';
+             INSERT OR REPLACE INTO workspace_members (workspace_id, user_id, role, created)
+               VALUES ('w2', 'usr_w2', 'owner', 0);",
+        )?;
         Ok(())
     })
 }
@@ -173,8 +178,8 @@ pub fn team_status(store: &Store, external: &str) -> Result<String> {
 pub fn set_workspace_clocks(store: &Store, zone: &str) -> Result<()> {
     store.write_locked(|c| {
         c.execute(
-            "INSERT OR REPLACE INTO settings(workspace_id,key,value,updated) SELECT id,'tz',?1,1000 FROM workspaces",
-            [serde_json::to_string(zone)?],
+            "UPDATE users SET timezone = ?1 WHERE id IN (SELECT user_id FROM workspace_members WHERE role = 'owner')",
+            [zone],
         )?;
         Ok(())
     })

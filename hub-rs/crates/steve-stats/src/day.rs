@@ -1,11 +1,11 @@
-//! Statistics cut days in the workspace's time zone (setting `stats.tz`, default the Hub's own zone), and a
-//! one-day range into its local hours (ST-43: “今天” is charted per hour).
+//! Statistics cut days in the workspace owner's resolved time zone (`users.timezone`, default the
+//! Hub's own zone), and a one-day range into its local hours (ST-43: “今天” is charted per hour).
 
 use chrono::Timelike;
 use chrono_tz::Tz;
 use steve_runtime::tz::Zone;
 
-/// The zone named by `stats.tz`; `None` (use the Hub's local zone) when unset or not an IANA name.
+/// Parses an IANA zone name; `None` (use the Hub's local zone) when unset or not an IANA name.
 pub fn tz(setting: Option<&str>) -> Option<Tz> {
     setting.and_then(|s| s.trim().parse().ok())
 }

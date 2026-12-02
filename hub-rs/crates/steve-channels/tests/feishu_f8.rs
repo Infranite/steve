@@ -594,8 +594,9 @@ fn set_setting(h: &H, key: &str, value: &str) {
 async fn quiet_hours_slow_the_pace() {
     let h = setup().await;
     let p = poller(&h);
-    // 02:00 and 12:00 in Asia/Taipei (UTC+8), the workspace's zone; default quiet hours 23:00 – 08:00
-    set_setting(&h, "tz", "Asia/Taipei");
+    // 02:00 and 12:00 in Asia/Taipei (UTC+8), the owner's zone; default quiet hours 23:00 – 08:00
+    steve_store::testkit::modules::set_owner_timezone(h.env.store(), WS, Some("Asia/Taipei"))
+        .expect("tz");
     let night = 1_761_933_600_000; // 2025-11-01 02:00 +08:00
     let noon = night + 10 * 3_600_000;
     let r = Default::default();
@@ -611,7 +612,7 @@ async fn quiet_hours_slow_the_pace() {
     assert_eq!(p.next_delay(&r, night), DEFAULT_INTERVAL);
     // the zone setting moves them: 02:00 Taipei is 18:00 UTC the day before
     set_setting(&h, "quiet", "23:00 – 08:00");
-    set_setting(&h, "tz", "UTC");
+    steve_store::testkit::modules::set_owner_timezone(h.env.store(), WS, Some("UTC")).expect("tz");
     assert_eq!(p.next_delay(&r, night), DEFAULT_INTERVAL);
     assert_eq!(
         p.next_delay(&r, night + 6 * 3_600_000),

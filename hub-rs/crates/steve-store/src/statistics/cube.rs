@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use sea_query::{Expr, ExprTrait, Func, JoinType, Order, Query, SelectStatement};
+use sea_query::{Expr, ExprTrait, Func, JoinType, OnConflict, Order, Query, SelectStatement};
 
 use crate::contract::{Json, Q, Row, WorkspaceSettings};
 use crate::{Read, Result, Tokens, W};
@@ -10,6 +10,7 @@ pub struct UsageFacts<'a, C>(pub &'a mut C);
 pub struct TurnFacts<'a, C>(pub &'a mut C);
 pub struct GatewayCalls<'a, C>(pub &'a mut C);
 pub struct StatsSettings<'a, C>(pub &'a mut C);
+pub struct StatRebuilds<'a, C>(pub &'a mut C);
 
 /// A day, source, purpose, harness, model, Bot, project, and Node.
 pub type DailyKey = (
@@ -482,12 +483,6 @@ impl<C: Read> TurnFacts<'_, C> {
 }
 
 impl<C: Read> StatsSettings<'_, C> {
-    pub fn timezone(&mut self, ws: &str) -> Result<Option<String>> {
-        Ok(WorkspaceSettings(self.0)
-            .get(ws, "stats.tz")?
-            .and_then(|value| serde_json::from_str(&value).ok()))
-    }
-
     pub fn prices(&mut self, ws: &str) -> Result<Option<serde_json::Value>> {
         Ok(WorkspaceSettings(self.0)
             .get(ws, "stats.prices")?
@@ -498,7 +493,6 @@ impl<C: Read> StatsSettings<'_, C> {
 #[derive(Clone, Copy)]
 pub enum Setting {
     Prices,
-    Timezone,
 }
 
 impl StatsSettings<'_, W<'_>> {
@@ -512,7 +506,6 @@ impl StatsSettings<'_, W<'_>> {
     ) -> Result<()> {
         let (key, kind) = match setting {
             Setting::Prices => ("stats.prices", "stats_prices"),
-            Setting::Timezone => ("stats.tz", "stats_tz"),
         };
         let w = &mut *self.0;
         match value {
@@ -560,6 +553,60 @@ impl StatsSettings<'_, W<'_>> {
             },
         ));
         w.emit(crate::stats_changed(ws, None));
+        Ok(())
+    }
+}
+
+impl<C: Read> StatRebuilds<'_, C> {
+    /// Workspaces with a durable pending full stats rebuild (e.g. after migration 159 changed a
+    /// workspace's effective statistics timezone), oldest flagged first.
+    pub fn pending(&mut self) -> Result<Vec<String>> {
+        self.0.all(
+            Query::select()
+                .column("workspace_id")
+                .from("stat_rebuild_pending")
+                .order_by("flagged_at", Order::Asc)
+                .order_by("workspace_id", Order::Asc),
+            |row| row.get(0),
+        )
+    }
+
+    pub fn is_pending(&mut self, ws: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .one(
+                Query::select()
+                    .expr(Expr::val(1_i64))
+                    .from("stat_rebuild_pending")
+                    .and_where(Expr::col("workspace_id").eq(ws)),
+                |row| row.get::<i64>(0),
+            )?
+            .is_some())
+    }
+}
+
+impl StatRebuilds<'_, W<'_>> {
+    pub fn flag(&mut self, ws: &str, reason: &str, at: i64) -> Result<()> {
+        self.0.exec(
+            Query::insert()
+                .into_table("stat_rebuild_pending")
+                .columns(["workspace_id", "reason", "flagged_at"])
+                .values_panic([ws.into(), reason.into(), at.into()])
+                .on_conflict(
+                    OnConflict::column("workspace_id")
+                        .update_columns(["reason", "flagged_at"])
+                        .to_owned(),
+                ),
+        )?;
+        Ok(())
+    }
+
+    pub fn clear(&mut self, ws: &str) -> Result<()> {
+        self.0.exec(
+            Query::delete()
+                .from_table("stat_rebuild_pending")
+                .and_where(Expr::col("workspace_id").eq(ws)),
+        )?;
         Ok(())
     }
 }

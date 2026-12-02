@@ -246,8 +246,8 @@ impl DeliveryDeadline<'_> {
     pub fn enable_policy(&self, w: &mut crate::W<'_>) -> Result<()> {
         w.fixture_connection().execute(
             "INSERT OR REPLACE INTO notification_policies
-                (workspace_id,user_id,enabled,mode,timezone,consented_at,consent_since_seq,updated)
-             VALUES (?, ?, 1, 'now', 'UTC', 0, 0, 0)",
+                (workspace_id,user_id,enabled,mode,consented_at,consent_since_seq,updated)
+             VALUES (?, ?, 1, 'now', 0, 0, 0)",
             [self.ws, self.user],
         )?;
         Ok(())

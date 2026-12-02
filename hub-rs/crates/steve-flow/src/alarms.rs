@@ -635,9 +635,7 @@ impl AlarmClock {
         let changed = cx.store().commit_wake(&["time_alarm_dirty", "time_alarms"]);
         // Policy/timezone edits must also invalidate already stored quiet-hour holds,
         // even when their timestamps equal the alarm's. Never do this on our own writes.
-        let policy = cx
-            .store()
-            .commit_wake(&["notification_policies", "settings"]);
+        let policy = cx.store().commit_wake(&["notification_policies", "users"]);
         let observe = async move {
             loop {
                 tokio::select! {

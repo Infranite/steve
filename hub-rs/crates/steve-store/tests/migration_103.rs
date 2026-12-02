@@ -224,10 +224,8 @@ fn notifications_and_the_feed_keep_everything_and_briefs_are_marked_for_planning
     assert_eq!(count(&c, "SELECT count(*) FROM time_alarm_dirty"), 1);
     for change in [
         "UPDATE flows SET enabled=0 WHERE id='flw_b'",
-        "INSERT INTO notification_policies(workspace_id,user_id,enabled,mode,timezone,consented_at,consent_since_seq,updated) VALUES('default','u1',0,'log','UTC',1,0,1)",
-        "UPDATE notification_policies SET timezone='Asia/Tokyo' WHERE user_id='u1'",
-        "INSERT INTO settings(workspace_id,key,value,updated) VALUES('default','tz','\"UTC\"',1)",
-        "UPDATE settings SET value='\"Asia/Tokyo\"' WHERE key='tz'",
+        "UPDATE users SET timezone='Asia/Tokyo' WHERE id='u1'",
+        "UPDATE users SET timezone=NULL WHERE id='u1'",
         "DELETE FROM workspace_members WHERE user_id='u1'",
     ] {
         c.execute_batch("DELETE FROM time_alarm_dirty;").unwrap();
@@ -238,8 +236,8 @@ fn notifications_and_the_feed_keep_everything_and_briefs_are_marked_for_planning
     for change in [
         "UPDATE flows SET name='renamed' WHERE id='flw_b'",
         "UPDATE flows SET enabled=0 WHERE id IN ('flw_i','flw_g')",
-        "INSERT INTO notification_policies(workspace_id,user_id,enabled,mode,timezone,consented_at,consent_since_seq,updated) VALUES('default','u2',0,'log','UTC',1,0,1)",
-        "UPDATE settings SET updated=2 WHERE key='tz'",
+        "UPDATE users SET timezone='Asia/Tokyo' WHERE id='u2'",
+        "UPDATE users SET name='renamed' WHERE id='u1'",
     ] {
         c.execute_batch("DELETE FROM time_alarm_dirty;").unwrap();
         c.execute_batch(change).unwrap();

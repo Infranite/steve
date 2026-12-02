@@ -330,6 +330,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/157.sql"),
     // 158: track user-chosen calendar colors (`color_set`) and upgrade subscribed calendars to full detail.
     include_str!("../migrations/158.sql"),
+    // 159: single user time zone source (`users.timezone`), legacy UTC repair, drop duplicate tz fields.
+    include_str!("../migrations/159.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).
@@ -431,6 +433,10 @@ pub mod testkit {
             let v = i + 1;
             if v == 17 {
                 add_reasoning_effort(&tx)?;
+            } else if v == 159 {
+                let plan = plan_timezone_migration_159(&tx)?;
+                tx.execute_batch(sql)?;
+                apply_timezone_migration_159(&tx, &plan)?;
             } else {
                 tx.execute_batch(sql)?;
             }
@@ -804,6 +810,293 @@ fn ensure_item_lifecycle(c: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn canonical_iana_159(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim().trim_matches('"').trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("utc") {
+        return Some("UTC");
+    }
+    trimmed.parse::<chrono_tz::Tz>().ok().map(|tz| tz.name())
+}
+
+fn is_utc_iana_159(canonical: &str) -> bool {
+    matches!(canonical, "UTC" | "Etc/UTC")
+}
+
+#[derive(Default)]
+struct TimezoneMigration159Plan {
+    user_timezones: std::collections::BTreeMap<String, &'static str>,
+    stats_rebuild_workspaces: Vec<String>,
+}
+
+/// Computes the deterministic v159 user timezone backfill and affected stats-rebuild workspaces
+/// BEFORE `159.sql` drops `notification_policies.timezone`, `settings.{tz,stats.tz}`, and own
+/// contact `tz` attributes.
+///
+/// Rules:
+/// - Every candidate value is validated against the real IANA database (`chrono-tz`) so invalid
+///   strings (e.g. `Mars/Base`, free-text notes) never pollute `users.timezone` or block fallbacks.
+/// - Explicit choices across `notification_policies` (non-UTC, or `'UTC'` confirmed by a prior
+///   non-UTC audit entry on `notification.policy.updated`), own active contact `tz` attrs, and
+///   owner workspace `settings.{tz,stats.tz}` compete chronologically by `(updated DESC,
+///   source_priority DESC, tie_key ASC)`, so an explicit switch back to `'UTC'` beats older
+///   non-UTC records instead of being shadowed by them.
+/// - Quiet-hours `'UTC'` without any explicit candidate conservatively preserves `'UTC'`; bare
+///   auto-default `'UTC'` without quiet hours or explicit evidence is repaired to `NULL` (Hub).
+/// - Any workspace whose effective statistics timezone (`old settings['stats.tz']` vs new primary
+///   owner `users.timezone`) changed is queued into `stat_rebuild_pending`.
+fn plan_timezone_migration_159(c: &Connection) -> Result<TimezoneMigration159Plan> {
+    use std::cmp::Reverse;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+    let has_policy_tz: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('notification_policies') WHERE name = 'timezone')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_policy_tz {
+        return Ok(TimezoneMigration159Plan::default());
+    }
+
+    // 1) Collect audit evidence of explicit non-UTC -> UTC transitions on notification policies.
+    let mut audit_non_utc: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut audit_latest_utc: HashMap<(String, String), i64> = HashMap::new();
+    {
+        let mut st = c.prepare(
+            "SELECT workspace_id, target, ts, detail
+             FROM audit
+             WHERE action = 'notification.policy.updated'",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (ws, target, ts, detail) = row?;
+            let Some(raw_detail) = detail else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw_detail) else {
+                continue;
+            };
+            let Some(tz_raw) = v.get("timezone").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(canonical) = canonical_iana_159(tz_raw) else {
+                continue;
+            };
+            let key = (ws, target);
+            if is_utc_iana_159(canonical) {
+                audit_latest_utc
+                    .entry(key)
+                    .and_modify(|prev| *prev = (*prev).max(ts))
+                    .or_insert(ts);
+            } else {
+                audit_non_utc.insert(key);
+            }
+        }
+    }
+
+    // Explicit candidates per user: (updated_ts, source_priority, tie_key, canonical_tz)
+    // Source priority (tie-breaker when timestamps are equal):
+    //   3 = notification_policies, 2 = own contact tz, 1 = settings.tz, 0 = settings['stats.tz']
+    let mut candidates: HashMap<String, Vec<(i64, u8, String, &'static str)>> = HashMap::new();
+    let mut ambiguous_quiet_utc: BTreeSet<String> = BTreeSet::new();
+
+    // 2) notification_policies
+    {
+        let mut st = c.prepare(
+            "SELECT workspace_id, user_id, timezone, quiet_start, quiet_end, updated
+             FROM notification_policies",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (ws, uid, tz_raw, quiet_start, quiet_end, updated) = row?;
+            let Some(canonical) = canonical_iana_159(&tz_raw) else {
+                continue;
+            };
+            if !is_utc_iana_159(canonical) {
+                candidates
+                    .entry(uid)
+                    .or_default()
+                    .push((updated, 3, ws, canonical));
+            } else {
+                let key = (ws.clone(), uid.clone());
+                if audit_non_utc.contains(&key) {
+                    let ts = updated.max(audit_latest_utc.get(&key).copied().unwrap_or(0));
+                    candidates.entry(uid).or_default().push((ts, 3, ws, "UTC"));
+                } else if quiet_start.is_some() && quiet_end.is_some() {
+                    ambiguous_quiet_utc.insert(uid);
+                }
+            }
+        }
+    }
+
+    // 3) Own active contact card ("Me") `tz` attributes, filtered with real IANA validation.
+    {
+        let mut st = c.prepare(
+            "SELECT p.user_id, a.value, a.updated, a.id
+             FROM attr_values a
+             JOIN parties p ON p.id = a.party_id AND p.workspace_id = a.workspace_id
+             WHERE p.user_id IS NOT NULL
+               AND p.status = 'active'
+               AND a.key = 'tz'
+               AND a.status <> 'stale'",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (uid, val, updated, attr_id) = row?;
+            if let Some(canonical) = canonical_iana_159(&val) {
+                candidates
+                    .entry(uid)
+                    .or_default()
+                    .push((updated, 2, attr_id, canonical));
+            }
+        }
+    }
+
+    // 4) Legacy workspace settings (`tz` and `stats.tz`), validated against real IANA database.
+    let mut old_ws_stats_tz: HashMap<String, &'static str> = HashMap::new();
+    {
+        let mut st =
+            c.prepare("SELECT workspace_id, value FROM settings WHERE key = 'stats.tz'")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (ws, raw_val) = row?;
+            if let Ok(text) = serde_json::from_str::<String>(&raw_val)
+                && let Some(canonical) = canonical_iana_159(&text)
+            {
+                old_ws_stats_tz.insert(ws, canonical);
+            }
+        }
+    }
+    {
+        let mut st = c.prepare(
+            "SELECT wm.user_id, s.workspace_id, s.key, s.value, s.updated, wm.created
+             FROM workspace_members wm
+             JOIN settings s ON s.workspace_id = wm.workspace_id
+             WHERE wm.role = 'owner'
+               AND s.key IN ('tz', 'stats.tz')",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (uid, ws, key, raw_val, updated, wm_created) = row?;
+            let Ok(text) = serde_json::from_str::<String>(&raw_val) else {
+                continue;
+            };
+            let Some(canonical) = canonical_iana_159(&text) else {
+                continue;
+            };
+            let prio = if key == "tz" { 1 } else { 0 };
+            let tie = format!("{wm_created:020}:{ws}");
+            candidates
+                .entry(uid)
+                .or_default()
+                .push((updated, prio, tie, canonical));
+        }
+    }
+
+    // 5) Resolve final `users.timezone` per user.
+    let mut user_timezones: BTreeMap<String, &'static str> = BTreeMap::new();
+    for (uid, mut list) in candidates {
+        list.sort_by(|a, b| {
+            (Reverse(a.0), Reverse(a.1), &a.2).cmp(&(Reverse(b.0), Reverse(b.1), &b.2))
+        });
+        if let Some((_, _, _, tz)) = list.first() {
+            user_timezones.insert(uid, *tz);
+        }
+    }
+    for uid in ambiguous_quiet_utc {
+        user_timezones.entry(uid).or_insert("UTC");
+    }
+
+    // 6) Flag every workspace whose effective statistics timezone changed so startup rebuilds
+    //    `stat_daily` / `usage_records.day` / `gateway_calls.day` atomically.
+    let mut stats_rebuild_workspaces = Vec::new();
+    {
+        let mut st = c.prepare(
+            "SELECT w.id, (
+                 SELECT wm.user_id
+                 FROM workspace_members wm
+                 WHERE wm.workspace_id = w.id AND wm.role = 'owner'
+                 ORDER BY wm.created ASC
+                 LIMIT 1
+             )
+             FROM workspaces w
+             ORDER BY w.id ASC",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (ws_id, owner_id) = row?;
+            let old_effective = old_ws_stats_tz.get(&ws_id).copied();
+            let new_effective = owner_id
+                .as_deref()
+                .and_then(|uid| user_timezones.get(uid).copied());
+            if old_effective != new_effective {
+                stats_rebuild_workspaces.push(ws_id);
+            }
+        }
+    }
+
+    Ok(TimezoneMigration159Plan {
+        user_timezones,
+        stats_rebuild_workspaces,
+    })
+}
+
+fn apply_timezone_migration_159(c: &Connection, plan: &TimezoneMigration159Plan) -> Result<()> {
+    for (uid, tz) in &plan.user_timezones {
+        c.execute(
+            "UPDATE users SET timezone = ?1 WHERE id = ?2",
+            rusqlite::params![tz, uid],
+        )?;
+    }
+    if !plan.stats_rebuild_workspaces.is_empty() {
+        let ts = crate::now();
+        for ws_id in &plan.stats_rebuild_workspaces {
+            c.execute(
+                "INSERT OR REPLACE INTO stat_rebuild_pending (workspace_id, reason, flagged_at)
+                 VALUES (?1, 'migration_159_timezone', ?2)",
+                rusqlite::params![ws_id, ts],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// The migrations after `cur` and the version row, in one transaction. IMMEDIATE: another process
 /// (the upgrade supervisor) may open the same file, and the write lock is taken up front, where the
 /// busy timeout applies, instead of at the first write.
@@ -825,6 +1118,12 @@ fn run_pending(c: &Connection, cur: i64, progress: Option<&MigrationTracker<'_>>
             // 136 and 138 rebuild `bots` referencing `reasoning_effort`; ensure the column exists
             // even if the database started at v120..v137 without having run the i == 119 hook.
             add_reasoning_effort(&tx)?;
+        }
+        if i == 158 {
+            let plan = plan_timezone_migration_159(&tx)?;
+            tx.execute_batch(m)?;
+            apply_timezone_migration_159(&tx, &plan)?;
+            continue;
         }
         tx.execute_batch(m)?;
     }

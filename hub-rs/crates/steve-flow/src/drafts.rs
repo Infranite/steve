@@ -492,8 +492,12 @@ impl DraftTarget for ScheduleTarget {
     ) -> ApiResult<Plan> {
         let tz = p.context["tz"]
             .as_str()
-            .unwrap_or(crate::cron::DEFAULT_TZ)
-            .to_string();
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                crate::schedules::person_tz(c, &viewer.ws, Some(&viewer.user))
+                    .unwrap_or_else(|_| steve_runtime::tz::Zone::system().name().to_string())
+            });
         let now = steve_store::now();
         let mut plan = Plan::default();
         match &p.target_id {

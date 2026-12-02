@@ -643,14 +643,57 @@ async fn stats_routes() {
     assert_eq!(v["custom"], json!(false));
     let (audits, versions) = fixtures::price_history(&e.db).unwrap();
     assert_eq!((audits, versions), (2, vec![1, 2]));
+    // Legacy PUT /api/stats/tz is removed; stats day cuts follow the workspace owner's timezone.
     let (s, _) = e
-        .call("PUT", "/api/stats/tz", Some(json!({"tz": "Mars/Base"})))
+        .call("PUT", "/api/stats/tz", Some(json!({"tz": "Asia/Shanghai"})))
+        .await;
+    assert_eq!(s, 404);
+    let (s, _) = e
+        .call(
+            "PUT",
+            "/api/me/timezone",
+            Some(json!({"timezone": "Mars/Base"})),
+        )
         .await;
     assert_eq!(s, 400);
     let (s, v) = e
-        .call("PUT", "/api/stats/tz", Some(json!({"tz": "Asia/Shanghai"})))
+        .call(
+            "PUT",
+            "/api/me/timezone",
+            Some(json!({"timezone": "Asia/Shanghai"})),
+        )
         .await;
     assert_eq!(s, 200, "{v}");
+    assert_eq!(v["effective"], "Asia/Shanghai");
+    assert_eq!(v["source"], "user");
+    let (_, prices_after) = e.call("GET", "/api/stats/prices", None).await;
+    assert_eq!(prices_after["tz"], "Asia/Shanghai");
+    assert_eq!(prices_after["tz_follows_me"], true);
+
+    // Non-owner member sees the workspace owner's tz, with `tz_follows_me: false`.
+    let member_token = "tok_stats_non_owner";
+    let store_ro = steve_store::Store::open(&e.db, steve_store::NoPublisher).unwrap();
+    steve_store::testkit::hub::api::seed_member_session(
+        &store_ro,
+        "sub_stats_member",
+        "Member",
+        &[steve_store::WS],
+        member_token,
+    )
+    .unwrap();
+    drop(store_ro);
+    let member_resp = e
+        .http
+        .get(format!("{}/api/stats/prices", e.base))
+        .header("cookie", format!("steve_session={member_token}"))
+        .send()
+        .await
+        .expect("member prices");
+    assert_eq!(member_resp.status().as_u16(), 200);
+    let member_prices: Value = member_resp.json().await.expect("member prices json");
+    assert_eq!(member_prices["tz"], "Asia/Shanghai");
+    assert_eq!(member_prices["tz_follows_me"], false);
+
     let (s, _) = e.call("POST", "/api/stats/rebuild", None).await;
     assert_eq!(s, 202);
 

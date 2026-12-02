@@ -567,7 +567,6 @@ fn setting_label_shown(key: &str) -> Option<String> {
         "lang" => steve_i18n::t!("core.draft.setting.lang"),
         "home" => steve_i18n::t!("core.draft.setting.home"),
         "awayH" => steve_i18n::t!("core.draft.setting.awayH"),
-        "tz" => steve_i18n::t!("core.draft.setting.tz"),
         "noExecutor" => steve_i18n::t!("core.draft.setting.noExecutor"),
         "accDefault" => steve_i18n::t!("core.draft.setting.accDefault"),
         "depsAfter" => steve_i18n::t!("core.draft.setting.depsAfter"),
@@ -1043,11 +1042,10 @@ pub struct Drafted {
 
 /// Settings a request in the conversation changes at once, with an undo on its card: local, and put
 /// back in one click. Retention (data is deleted) and the default acceptance still show a preview.
-const AUTO_SETTINGS: [&str; 9] = [
+const AUTO_SETTINGS: [&str; 8] = [
     "lang",
     "home",
     "awayH",
-    "tz",
     "depsAfter",
     "archDays",
     "quiet",
@@ -1242,16 +1240,18 @@ const NEW_BOT_OPTION: &str = "bot:new:<名字> — 新建一个 Bot，名字写�
 /// The draft targets steve-core owns itself; the rest belong to the modules.
 const CORE_KINDS: [&str; 5] = ["bot", "project", "settings", "models", "tags"];
 
-/// The option lines of the core targets after the bots and projects.
-const CORE_OPTIONS: [&str; 7] = [
-    "settings:general — 语言、启动页、离开期间汇报、时区",
-    "settings:items — 默认验收方式（自动验收）、事项编号前缀、前置完成后、完成后自动归档",
-    "settings:notify — 免打扰时段",
-    "settings:look — 动态效果",
-    "settings:data — 会话记录、事件原文、邮件正文的保留期限",
-    "models — Steve 自己做判断用的模型和推理强度，新会话的默认模型",
-    "tags — 事项标签：新建、改名、改分类、改描述、删除",
-];
+/// The option lines of the core targets after the bots and projects (prompt display text).
+fn core_options() -> [&'static str; 7] {
+    [
+        "settings:general — 语言、启动页、离开期间汇报",
+        "settings:items — 默认验收方式（自动验收）、事项编号前缀、前置完成后、完成后自动归档",
+        "settings:notify — 免打扰时段",
+        "settings:look — 动态效果",
+        "settings:data — 会话记录、事件原文、邮件正文的保留期限",
+        "models — Steve 自己做判断用的模型和推理强度，新会话的默认模型",
+        "tags — 事项标签：新建、改名、改分类、改描述、删除",
+    ]
+}
 
 impl Core {
     /// Draft a change of `target` from a request in plain words (`kind: global` lets the model pick the target).
@@ -1893,7 +1893,7 @@ impl Core {
                 if p.archived { "（已归档）" } else { "" }
             )
         }));
-        opts.extend(CORE_OPTIONS.map(String::from));
+        opts.extend(core_options().map(String::from));
         let modules = self.modules().zip(who);
         let mut module_kinds: Vec<String> = vec![];
         if let Some((m, me)) = modules {
@@ -2776,9 +2776,8 @@ mod tests {
         assert_eq!(d["archDays"], "30");
         assert_eq!(d["quotaAutoHandoff"], "on");
         assert_eq!(d["quotaWaitMinutes"], "10");
-        assert_eq!(d.len(), 15);
-        assert_eq!(d["tz"], "system");
-        assert!(ws_settings::allowed("tz", "UTC") && !ws_settings::allowed("tz", "Mars/Base"));
+        assert_eq!(d.len(), 14);
+        assert!(!ws_settings::allowed("tz", "UTC") && !ws_settings::allowed("tz", "Mars/Base"));
         assert!(
             ws_settings::allowed("quotaAutoHandoff", "on")
                 && ws_settings::allowed("quotaAutoHandoff", "off")

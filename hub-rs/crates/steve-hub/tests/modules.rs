@@ -297,37 +297,95 @@ async fn module_events_stay_in_their_workspace() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn tz_setting() {
+async fn user_timezone_is_the_single_setting_and_defaults_to_hub_zone() {
     let hub = start().await;
     let c = Client::login(&hub).await;
+    let hub_tz = steve_runtime::tz::Zone::system().name();
+
+    // Workspace settings no longer carry a separate `tz` key.
     let (_, schema) = c.call("GET", "/api/settings/schema", None, None).await;
-    let tz = schema["general"]
-        .as_array()
-        .and_then(|g| g.iter().find(|s| s["key"] == "tz"))
-        .cloned()
-        .expect("tz in general");
-    assert_eq!(tz["def"], "system");
+    assert!(
+        schema["general"]
+            .as_array()
+            .and_then(|g| g.iter().find(|s| s["key"] == "tz"))
+            .is_none(),
+        "workspace settings must not expose tz: {schema}"
+    );
     assert_eq!(
         c.call("PATCH", "/api/settings", Some(json!({ "tz": "UTC" })), None)
             .await
             .0,
-        200
+        400
     );
-    assert_eq!(
-        c.call(
-            "PATCH",
-            "/api/settings",
-            Some(json!({ "tz": "Mars/Base" })),
-            None
-        )
-        .await,
-        (
-            400,
-            json!({"error": "设置项不对：tz", "code":"invalid", "retry":{"kind":"never"}, "reason":null, "params":{}})
-        )
-    );
+
+    // 1) New user (unset): resolves to Hub machine timezone, never hardcoded UTC.
+    let (code, tz) = c.call("GET", "/api/me/timezone", None, None).await;
+    assert_eq!(code, 200, "{tz}");
+    assert_eq!(tz["explicit"], json!(null));
+    assert_eq!(tz["effective"], json!(hub_tz));
+    assert_eq!(tz["hub"], json!(hub_tz));
+    assert_eq!(tz["source"], json!("hub"));
     let (_, st) = c.call("GET", "/api/shell", None, None).await;
-    assert_eq!(st["settings"]["tz"], "UTC");
+    assert_eq!(st["timezone"], tz);
+
+    // Invalid names, "system", and bare offsets are rejected.
+    for bad in ["Mars/Base", "system", "+08:00", ""] {
+        let (code, body) = c
+            .call(
+                "PUT",
+                "/api/me/timezone",
+                Some(json!({ "timezone": bad })),
+                None,
+            )
+            .await;
+        assert_eq!(code, 400, "bad timezone {bad:?} must be rejected: {body}");
+    }
+
+    // 2) Explicit "UTC" selection is preserved as an intentional user choice.
+    let (code, utc) = c
+        .call(
+            "PUT",
+            "/api/me/timezone",
+            Some(json!({ "timezone": "UTC" })),
+            None,
+        )
+        .await;
+    assert_eq!(code, 200, "{utc}");
+    assert_eq!(utc["explicit"], json!("UTC"));
+    assert_eq!(utc["effective"], json!("UTC"));
+    assert_eq!(utc["source"], json!("user"));
+    let (_, me) = c.call("GET", "/api/me", None, None).await;
+    assert_eq!(me["timezone"], utc);
+
+    // 3) Explicit non-UTC zone overrides Hub across shell and notification/calendar consumers.
+    let (code, tokyo) = c
+        .call(
+            "PUT",
+            "/api/me/timezone",
+            Some(json!({ "timezone": "Asia/Tokyo" })),
+            None,
+        )
+        .await;
+    assert_eq!(code, 200, "{tokyo}");
+    assert_eq!(tokyo["explicit"], json!("Asia/Tokyo"));
+    assert_eq!(tokyo["effective"], json!("Asia/Tokyo"));
+    assert_eq!(tokyo["source"], json!("user"));
+    let (_, st) = c.call("GET", "/api/shell", None, None).await;
+    assert_eq!(st["timezone"]["effective"], json!("Asia/Tokyo"));
+
+    // 4) Clearing back to null follows Hub machine timezone again.
+    let (code, reset) = c
+        .call(
+            "PUT",
+            "/api/me/timezone",
+            Some(json!({ "timezone": null })),
+            None,
+        )
+        .await;
+    assert_eq!(code, 200, "{reset}");
+    assert_eq!(reset["explicit"], json!(null));
+    assert_eq!(reset["effective"], json!(hub_tz));
+    assert_eq!(reset["source"], json!("hub"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

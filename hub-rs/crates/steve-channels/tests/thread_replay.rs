@@ -1292,10 +1292,7 @@ async fn w34_thread_replay_channels() {
             )
             .unwrap();
         h.env.clock.set(thu_16);
-        h.env
-            .store()
-            .settings()
-            .set(WS, json!({"tz": "Asia/Shanghai"}).as_object().unwrap(), ME)
+        steve_store::testkit::modules::set_user_timezone(h.env.store(), ME, Some("Asia/Shanghai"))
             .unwrap();
         let mut dm_esc = msg("D_LI", "esc_1", "ulilei", "紧急问下进展", false);
         dm_esc.created = thu_16;

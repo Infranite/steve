@@ -441,30 +441,6 @@ async fn deterministic_single_setting_change_skips_target_picker_and_draft_model
         proposal["changes"],
         json!([{"label": "免打扰", "from": "23:00 – 08:00", "to": "关闭"}])
     );
-
-    let p = k
-        .core
-        .draft(WS, target("global", None), "tz=UTC")
-        .await
-        .unwrap();
-    assert_eq!(p.target, json!({"kind": "settings", "id": "general"}));
-    assert_eq!(
-        p.patch.as_ref().and_then(|m| m.get("tz")),
-        Some(&json!("UTC"))
-    );
-    k.core.apply(&p.id, "me", WS).unwrap();
-    assert_eq!(k.db().setting(WS, "tz", "system").unwrap(), "UTC");
-
-    let p2 = k
-        .core
-        .draft(WS, target("global", None), "时区 Asia/Tokyo")
-        .await
-        .unwrap();
-    assert_eq!(p2.target, json!({"kind": "settings", "id": "general"}));
-    assert_eq!(
-        p2.patch.as_ref().and_then(|m| m.get("tz")),
-        Some(&json!("Asia/Tokyo"))
-    );
 }
 
 #[tokio::test]

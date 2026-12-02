@@ -244,6 +244,65 @@ impl StoreBackend {
     ) -> BResult<Option<steve_types::MemberIdentity>> {
         self.0.users().member_identity(ws, user).map_err(err)
     }
+    pub fn raw_store(&self) -> steve_store::Store {
+        self.0.clone()
+    }
+    pub fn user_timezone(&self, user: &str) -> BResult<steve_types::UserTimezone> {
+        let explicit = self
+            .0
+            .read(|r| steve_store::TimezoneSettings(r).user(user))
+            .map_err(err)?;
+        Ok(resolve_user_timezone(explicit.as_deref()))
+    }
+    pub fn set_user_timezone(
+        &self,
+        ws: &str,
+        user: &str,
+        tz: Option<&str>,
+    ) -> BResult<(steve_types::UserTimezone, Vec<String>)> {
+        let owned = self
+            .0
+            .write(|w| {
+                steve_store::TimezoneSettings(w).set_user(user, tz)?;
+                w.audit(
+                    ws,
+                    user,
+                    "user.timezone.updated",
+                    user,
+                    &serde_json::json!({ "timezone": tz }),
+                )?;
+                let owned = steve_store::TimezoneSettings(w).owned_workspaces(user)?;
+                let member_ws = steve_store::TimezoneSettings(w).member_workspaces(user)?;
+                let mut touched = std::collections::BTreeSet::new();
+                touched.insert(ws.to_string());
+                for id in &member_ws {
+                    touched.insert(id.clone());
+                }
+                for id in &owned {
+                    touched.insert(id.clone());
+                }
+                for wid in &touched {
+                    w.emit(steve_types::DomainEvent::from(
+                        steve_types::ConfigEvent::Settings {
+                            ws: wid.clone().into(),
+                            id: wid.clone().into(),
+                        },
+                    ));
+                    w.emit(steve_types::DomainEvent::from(
+                        steve_types::AutomationEvent::Calendar {
+                            id: "*".into(),
+                            ws: wid.clone().into(),
+                        },
+                    ));
+                }
+                for wid in &owned {
+                    w.emit(steve_store::stats_changed(wid, None));
+                }
+                Ok(owned)
+            })
+            .map_err(err)?;
+        Ok((resolve_user_timezone(tz), owned))
+    }
     pub fn audit(
         &self,
         actor: &str,
@@ -966,5 +1025,115 @@ impl StoreBackend {
             version: version.into(),
         };
         self.0.devices().upsert(&d).map_err(err)
+    }
+}
+
+fn resolve_user_timezone(explicit: Option<&str>) -> steve_types::UserTimezone {
+    let hub = steve_runtime::tz::Zone::system();
+    let resolved = steve_runtime::tz::resolve_user_zone_with(explicit, || hub);
+    let source = match resolved.source {
+        steve_runtime::tz::ZoneSource::User => steve_types::TimezoneSource::User,
+        steve_runtime::tz::ZoneSource::Hub => steve_types::TimezoneSource::Hub,
+    };
+    steve_types::UserTimezone {
+        explicit: (source == steve_types::TimezoneSource::User)
+            .then(|| resolved.name().to_string()),
+        effective: resolved.name().to_string(),
+        hub: hub.name().to_string(),
+        source,
+    }
+}
+
+#[cfg(test)]
+mod timezone_event_tests {
+    use super::*;
+
+    #[test]
+    fn set_user_timezone_notifies_both_owned_and_member_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<steve_store::BusEvent>(64);
+        let store = s::Store::open(dir.path().join("steve.sqlite3"), tx).unwrap();
+        store.ensure_workspace().unwrap();
+        let owner_a = store
+            .users()
+            .create("sub-a", "Alice", None, "owner")
+            .unwrap();
+        let owner_b = store
+            .users()
+            .create("sub-b", "Bob", None, "member")
+            .unwrap();
+        let ws_owned = store
+            .workspaces()
+            .create(
+                &s::NewWorkspace {
+                    name: "Alice Owned".into(),
+                    description: None,
+                    item_prefix: None,
+                },
+                &owner_a,
+            )
+            .unwrap();
+        let ws_member = store
+            .workspaces()
+            .create(
+                &s::NewWorkspace {
+                    name: "Bob Owned".into(),
+                    description: None,
+                    item_prefix: None,
+                },
+                &owner_b,
+            )
+            .unwrap();
+        store
+            .write::<_, steve_store::StoreError>(|w| {
+                steve_store::Members::new(w).add(&ws_member.id, &owner_a, "member", 1)
+            })
+            .unwrap();
+        // Drain setup events before testing set_user_timezone.
+        while rx.try_recv().is_ok() {}
+
+        let backend = StoreBackend(store);
+        let (tz, owned) = backend
+            .set_user_timezone(&ws_owned.id, &owner_a, Some("Asia/Tokyo"))
+            .unwrap();
+        assert_eq!(tz.effective, "Asia/Tokyo");
+        assert!(owned.contains(&ws_owned.id));
+        assert!(!owned.contains(&ws_member.id));
+
+        let mut settings_ws = std::collections::BTreeSet::new();
+        let mut calendar_ws = std::collections::BTreeSet::new();
+        let mut stats_ws = std::collections::BTreeSet::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                steve_store::BusEvent::Domain(steve_types::DomainEvent::Config(
+                    steve_types::ConfigEvent::Settings { ws, .. },
+                )) => {
+                    settings_ws.insert(ws.as_str().to_owned());
+                }
+                steve_store::BusEvent::Domain(steve_types::DomainEvent::Automation(
+                    steve_types::AutomationEvent::Calendar { ws, .. },
+                )) => {
+                    calendar_ws.insert(ws.as_str().to_owned());
+                }
+                steve_store::BusEvent::Domain(steve_types::DomainEvent::Stats(
+                    steve_types::StatsEvent::Stats { ws, .. },
+                )) => {
+                    stats_ws.insert(ws.as_str().to_owned());
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            settings_ws.contains(&ws_owned.id) && settings_ws.contains(&ws_member.id),
+            "Settings event must reach both owned and non-owner member workspaces: {settings_ws:?}"
+        );
+        assert!(
+            calendar_ws.contains(&ws_owned.id) && calendar_ws.contains(&ws_member.id),
+            "Calendar event must reach both owned and non-owner member workspaces: {calendar_ws:?}"
+        );
+        assert!(
+            stats_ws.contains(&ws_owned.id) && !stats_ws.contains(&ws_member.id),
+            "Stats invalidation must fire only for owned workspaces: {stats_ws:?}"
+        );
     }
 }

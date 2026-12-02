@@ -23,13 +23,7 @@ fn fixture() -> (tempfile::TempDir, Store, String, Vec<String>, Vec<String>) {
             WS,
         )
         .unwrap();
-    s.settings()
-        .set(
-            WS,
-            &serde_json::Map::from_iter([("stats.tz".into(), serde_json::json!("UTC"))]),
-            "test",
-        )
-        .unwrap();
+    steve_store::testkit::modules::set_owner_timezone(&s, WS, Some("UTC")).unwrap();
     let item = s
         .items()
         .create(
