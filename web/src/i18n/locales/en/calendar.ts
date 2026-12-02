@@ -28,6 +28,7 @@ export default {
     declined: "Declined",
     more_one: "{{count}} more",
     more_other: "{{count}} more",
+    less: "Show less",
     now: "Now",
     goal: "Goal date: {{text}}",
     due: "Due: {{text}}",

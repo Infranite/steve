@@ -19,7 +19,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::{NaiveDate, NaiveTime};
+use chrono::{NaiveDate, NaiveTime, Timelike};
 use regex::Regex;
 use serde::Serialize;
 use steve_modules::accounts::connections::{ConnCx, Health};
@@ -193,8 +193,12 @@ fn tz_of(c: &mut impl Read, ws: &str, user: &str, name: Option<&str>) -> steve_s
 }
 
 fn day(d: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()
+    NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok()
 }
+
+/// Local hour/minute representing a provider's end-of-day boundary (`23:59[:ss]`) for whole-day events.
+const END_OF_DAY_HOUR: u32 = 23;
+const END_OF_DAY_MINUTE: u32 = 59;
 
 struct EventTimes {
     all_day: bool,
@@ -204,42 +208,98 @@ struct EventTimes {
     end_date: Option<String>,
 }
 
-/// Resolve timed/all-day boundaries in the calendar's zone, retaining the provider's defaults.
+fn all_day_times(start: NaiveDate, end: NaiveDate, zone: &Zone) -> Result<EventTimes, String> {
+    let at = |d: NaiveDate| {
+        zone.instant(d.and_time(NaiveTime::MIN))
+            .map_err(|e| e.to_string())
+    };
+    Ok(EventTimes {
+        all_day: true,
+        start_ms: at(start)?,
+        end_ms: at(end)?,
+        start_date: Some(start.format("%Y-%m-%d").to_string()),
+        end_date: Some(end.format("%Y-%m-%d").to_string()),
+    })
+}
+
+/// Detects whole-day spans sent as timestamps in `zone`:
+/// - Midnight to later midnight (`00:00:00` -> `00:00:00`, DST-safe for 23h/25h days).
+/// - Midnight to end-of-day (`00:00:00` -> `23:59[:ss]`), normalized to exclusive next-day midnight.
+fn whole_day_span(start_ms: i64, end_ms: i64, zone: &Zone) -> Option<(NaiveDate, NaiveDate)> {
+    if end_ms <= start_ms {
+        return None;
+    }
+    let ls = zone.local(start_ms).ok()?;
+    if ls.time() != NaiveTime::MIN {
+        return None;
+    }
+    let le = zone.local(end_ms).ok()?;
+    if le.time() == NaiveTime::MIN && le.date() > ls.date() {
+        return Some((ls.date(), le.date()));
+    }
+    if le.hour() == END_OF_DAY_HOUR && le.minute() == END_OF_DAY_MINUTE && le.date() >= ls.date() {
+        return Some((ls.date(), le.date().succ_opt()?));
+    }
+    None
+}
+
+fn is_utc_zone(zone: &Zone) -> bool {
+    matches!(zone.name(), "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT")
+}
+
+/// Resolve timed/all-day boundaries in the event or calendar zone, normalizing whole-day
+/// `00:00–24:00` and `00:00–23:59[:ss]` timed spans into canonical `all_day` date intervals.
 fn event_times(e: &RemoteEvent, zone: &Zone) -> Result<EventTimes, String> {
-    let (all_day, start_ms, end_ms, start_date, end_date) = match (&e.start, &e.end) {
+    let ev_zone = e.start.tz.as_deref().and_then(|z| Zone::parse(z).ok());
+    match (&e.start, &e.end) {
         (When { ms: Some(s), .. }, end) => {
-            let end = end.ms.unwrap_or(*s).max(*s);
-            (false, *s, end, None, None)
+            if end.ms.is_none()
+                && let Some(start_day) = e.start.date.as_deref().and_then(day)
+            {
+                let end_day = end
+                    .date
+                    .as_deref()
+                    .and_then(day)
+                    .filter(|d| *d > start_day)
+                    .unwrap_or(start_day + chrono::Duration::days(1));
+                let z = ev_zone.as_ref().unwrap_or(zone);
+                return all_day_times(start_day, end_day, z);
+            }
+            let end_ms = end.ms.unwrap_or(*s).max(*s);
+            let matched = match ev_zone.as_ref() {
+                Some(ez) => whole_day_span(*s, end_ms, ez)
+                    .map(|span| (span, ez))
+                    .or_else(|| {
+                        (is_utc_zone(ez) && !is_utc_zone(zone))
+                            .then(|| whole_day_span(*s, end_ms, zone).map(|span| (span, zone)))
+                            .flatten()
+                    }),
+                None => whole_day_span(*s, end_ms, zone).map(|span| (span, zone)),
+            };
+            if let Some(((start_day, end_day), mz)) = matched {
+                return all_day_times(start_day, end_day, mz);
+            }
+            Ok(EventTimes {
+                all_day: false,
+                start_ms: *s,
+                end_ms,
+                start_date: None,
+                end_date: None,
+            })
         }
         (When { date: Some(s), .. }, end) => {
-            let s = day(s).ok_or("bad start date")?;
-            let end = end
+            let start_day = day(s).ok_or("bad start date")?;
+            let end_day = end
                 .date
                 .as_deref()
                 .and_then(day)
-                .filter(|d| *d > s)
-                .unwrap_or(s + chrono::Duration::days(1));
-            let at = |d: NaiveDate| {
-                zone.instant(d.and_time(NaiveTime::MIN))
-                    .map_err(|e| e.to_string())
-            };
-            (
-                true,
-                at(s)?,
-                at(end)?,
-                Some(s.format("%Y-%m-%d").to_string()),
-                Some(end.format("%Y-%m-%d").to_string()),
-            )
+                .filter(|d| *d > start_day)
+                .unwrap_or(start_day + chrono::Duration::days(1));
+            let z = ev_zone.as_ref().unwrap_or(zone);
+            all_day_times(start_day, end_day, z)
         }
-        _ => return Err("event without a start".into()),
-    };
-    Ok(EventTimes {
-        all_day,
-        start_ms,
-        end_ms,
-        start_date,
-        end_date,
-    })
+        _ => Err("event without a start".into()),
+    }
 }
 
 /// Who the people in an event are.
@@ -1167,6 +1227,178 @@ mod tests {
                 }
                 Err(expected) => assert_eq!(actual.err().as_deref(), Some(expected), "{name}"),
             }
+        }
+    }
+
+    #[test]
+    fn whole_day_timed_spans_normalize_to_all_day_and_keep_regular_timed_events() {
+        let shanghai = Zone::parse("Asia/Shanghai").unwrap();
+        let ny = Zone::parse("America/New_York").unwrap();
+        let ms = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let run = |zone: &Zone, start: When, end: When| {
+            let ev = RemoteEvent {
+                id: "ev".into(),
+                start,
+                end,
+                ..Default::default()
+            };
+            event_times(&ev, zone).unwrap()
+        };
+
+        // Single-day 00:00 -> 24:00 in Asia/Shanghai
+        let r = run(
+            &shanghai,
+            When::at(ms("2026-12-04T00:00:00+08:00")),
+            When::at(ms("2026-12-05T00:00:00+08:00")),
+        );
+        assert!(r.all_day);
+        assert_eq!(r.start_date.as_deref(), Some("2026-12-04"));
+        assert_eq!(r.end_date.as_deref(), Some("2026-12-05"));
+        assert_eq!(r.start_ms, ms("2026-12-04T00:00:00+08:00"));
+        assert_eq!(r.end_ms, ms("2026-12-05T00:00:00+08:00"));
+
+        // Multi-day 00:00 -> 24:00
+        let r = run(
+            &shanghai,
+            When::at(ms("2026-11-30T00:00:00+08:00")),
+            When::at(ms("2026-12-02T00:00:00+08:00")),
+        );
+        assert!(r.all_day);
+        assert_eq!(r.start_date.as_deref(), Some("2026-11-30"));
+        assert_eq!(r.end_date.as_deref(), Some("2026-12-02"));
+
+        // Single-day and multi-day 00:00 -> 23:59[:59]
+        for (end_iso, want_end_date, want_end_iso) in [
+            (
+                "2026-12-04T23:59:00+08:00",
+                "2026-12-05",
+                "2026-12-05T00:00:00+08:00",
+            ),
+            (
+                "2026-12-04T23:59:59+08:00",
+                "2026-12-05",
+                "2026-12-05T00:00:00+08:00",
+            ),
+            (
+                "2026-12-06T23:59:59+08:00",
+                "2026-12-07",
+                "2026-12-07T00:00:00+08:00",
+            ),
+        ] {
+            let r = run(
+                &shanghai,
+                When::at(ms("2026-12-04T00:00:00+08:00")),
+                When::at(ms(end_iso)),
+            );
+            assert!(r.all_day, "{end_iso}");
+            assert_eq!(r.start_date.as_deref(), Some("2026-12-04"), "{end_iso}");
+            assert_eq!(r.end_date.as_deref(), Some(want_end_date), "{end_iso}");
+            assert_eq!(r.end_ms, ms(want_end_iso), "{end_iso}");
+        }
+
+        // Provider stamps UTC as transport tz on local midnight timestamps
+        let r = run(
+            &shanghai,
+            When {
+                ms: Some(ms("2026-12-03T16:00:00Z")),
+                date: None,
+                tz: Some("UTC".into()),
+            },
+            When {
+                ms: Some(ms("2026-12-04T16:00:00Z")),
+                date: None,
+                tz: Some("UTC".into()),
+            },
+        );
+        assert!(r.all_day);
+        assert_eq!(r.start_date.as_deref(), Some("2026-12-04"));
+        assert_eq!(r.end_date.as_deref(), Some("2026-12-05"));
+
+        // DST 23-hour spring-forward and 25-hour fall-back days in America/New_York
+        let spring = run(
+            &ny,
+            When::at(ms("2026-03-08T00:00:00-05:00")),
+            When::at(ms("2026-03-09T00:00:00-04:00")),
+        );
+        assert!(spring.all_day);
+        assert_eq!(spring.start_date.as_deref(), Some("2026-03-08"));
+        assert_eq!(spring.end_date.as_deref(), Some("2026-03-09"));
+        assert_eq!(spring.end_ms - spring.start_ms, 23 * 3_600_000);
+
+        let fall = run(
+            &ny,
+            When::at(ms("2026-11-01T00:00:00-04:00")),
+            When::at(ms("2026-11-02T00:00:00-05:00")),
+        );
+        assert!(fall.all_day);
+        assert_eq!(fall.start_date.as_deref(), Some("2026-11-01"));
+        assert_eq!(fall.end_date.as_deref(), Some("2026-11-02"));
+        assert_eq!(fall.end_ms - fall.start_ms, 25 * 3_600_000);
+
+        // Both date and ms on start when end carries only date -> date-only all-day
+        let dual = run(
+            &shanghai,
+            When {
+                ms: Some(ms("2026-12-04T00:00:00+08:00")),
+                date: Some("2026-12-04".into()),
+                tz: None,
+            },
+            When::day("2026-12-06"),
+        );
+        assert!(dual.all_day);
+        assert_eq!(dual.start_date.as_deref(), Some("2026-12-04"));
+        assert_eq!(dual.end_date.as_deref(), Some("2026-12-06"));
+
+        // Non-whole-day timed spans MUST stay timed (all_day = false)
+        for (label, s, e) in [
+            (
+                "zero duration at midnight",
+                "2026-12-04T00:00:00+08:00",
+                "2026-12-04T00:00:00+08:00",
+            ),
+            (
+                "midnight maintenance 1h",
+                "2026-12-04T00:00:00+08:00",
+                "2026-12-04T01:00:00+08:00",
+            ),
+            (
+                "ends at 23:00",
+                "2026-12-04T00:00:00+08:00",
+                "2026-12-04T23:00:00+08:00",
+            ),
+            (
+                "starts at 00:01",
+                "2026-12-04T00:01:00+08:00",
+                "2026-12-04T23:59:00+08:00",
+            ),
+            (
+                "normal workday",
+                "2026-12-04T09:00:00+08:00",
+                "2026-12-04T18:00:00+08:00",
+            ),
+            (
+                "overnight shift 4h",
+                "2026-12-04T22:00:00+08:00",
+                "2026-12-05T02:00:00+08:00",
+            ),
+            (
+                "36h timed window",
+                "2026-12-04T00:00:00+08:00",
+                "2026-12-05T12:00:00+08:00",
+            ),
+            (
+                "08:00-08:00 local (UTC midnight)",
+                "2026-12-04T08:00:00+08:00",
+                "2026-12-05T08:00:00+08:00",
+            ),
+        ] {
+            let r = run(&shanghai, When::at(ms(s)), When::at(ms(e)));
+            assert!(!r.all_day, "{label} should remain timed");
+            assert!(r.start_date.is_none() && r.end_date.is_none(), "{label}");
         }
     }
 

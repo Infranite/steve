@@ -124,6 +124,77 @@ export const DAY_FROM_HOUR = 8
 export const DAY_TO_HOUR = 20
 /** the shortest block drawn, in minutes, so a 5-minute event still has room for its title */
 export const MIN_BLOCK_MIN = 22
+/** timed events spanning at least one full day render in the top banner instead of crowding the time grid */
+export const BANNER_DURATION_MS = 24 * 3_600_000
+/** whether an event renders in the spanning top banner (all-day or >= 24h multi-day timed event) */
+export const isBannerEvent = (e: Pick<CalEvent, "all_day" | "start_ms" | "end_ms">) =>
+  e.all_day || e.end_ms - e.start_ms >= BANNER_DURATION_MS
+
+export type SpanBar = {
+  e: CalEvent
+  /** 0-based start column inside `days` */
+  startCol: number
+  /** number of day columns spanned inside `days` (>= 1) */
+  span: number
+  /** 0-based vertical track row */
+  row: number
+  /** event starts before `days[0]` */
+  cutStart: boolean
+  /** event continues past `days[days.length - 1]` */
+  cutEnd: boolean
+}
+export type SpanLayout = {
+  bars: SpanBar[]
+  /** total tracks allocated across `days` */
+  rows: number
+  /** number of banner events touching each day column */
+  perCol: number[]
+}
+
+/** Packs all-day and >= 24h multi-day events across `days` into non-overlapping horizontal tracks.
+ *  Shared by the day/3-day/week top banner and month view week rows. */
+export function layoutSpan(events: CalEvent[], days: string[], tz: string): SpanLayout {
+  const n = days.length
+  const perCol = Array<number>(n).fill(0)
+  if (!n) return { bars: [], rows: 0, perCol }
+  const first = days[0], last = days[n - 1]
+  const index = new Map(days.map((d, i) => [d, i]))
+  const items: Omit<SpanBar, "row">[] = []
+  for (const e of events) {
+    if (e.status === "cancelled" || !isBannerEvent(e)) continue
+    const [rawStart, rawEnd] = eventDays(e, tz)
+    const evStart = rawStart, evEnd = rawEnd < rawStart ? rawStart : rawEnd
+    if (evEnd < first || evStart > last) continue
+    const cutStart = evStart < first
+    const cutEnd = evEnd > last
+    const startCol = cutStart ? 0 : (index.get(evStart) ?? 0)
+    const endCol = cutEnd ? n - 1 : (index.get(evEnd) ?? n - 1)
+    if (endCol < startCol) continue
+    items.push({ e, startCol, span: endCol - startCol + 1, cutStart, cutEnd })
+  }
+  items.sort((a, b) =>
+    a.startCol - b.startCol ||
+    b.span - a.span ||
+    Number(b.e.all_day) - Number(a.e.all_day) ||
+    a.e.start_ms - b.e.start_ms ||
+    a.e.id.localeCompare(b.e.id),
+  )
+  const trackEnds: number[] = []
+  const bars: SpanBar[] = []
+  for (const item of items) {
+    let row = trackEnds.findIndex((end) => end <= item.startCol)
+    const end = item.startCol + item.span
+    if (row < 0) {
+      row = trackEnds.length
+      trackEnds.push(end)
+    } else {
+      trackEnds[row] = end
+    }
+    for (let c = item.startCol; c < end; c++) perCol[c]++
+    bars.push({ ...item, row })
+  }
+  return { bars, rows: trackEnds.length, perCol }
+}
 
 export type Placed = { e: CalEvent; top: number; bottom: number; col: number; cols: number; cutStart: boolean; cutEnd: boolean }
 /** where a timed event sits on `day`, in minutes after local midnight (end exclusive), clipped to the day */
@@ -137,7 +208,7 @@ export function minutesOn(e: CalEvent, day: string, tz: string): [number, number
 /** the timed events of `day` side by side: events that overlap share the width in columns, each takes the first free
  *  column, and a group of overlapping events keeps one column count */
 export function layoutDay(events: CalEvent[], day: string, tz: string): Placed[] {
-  const xs = events.filter((e) => !e.all_day && e.status !== "cancelled" && onDay(e, day, tz)).map((e) => {
+  const xs = events.filter((e) => !isBannerEvent(e) && e.status !== "cancelled" && onDay(e, day, tz)).map((e) => {
     const [top, bottom, cutStart, cutEnd] = minutesOn(e, day, tz)
     return { e, top, bottom: Math.max(bottom, top + MIN_BLOCK_MIN), col: 0, cols: 1, cutStart, cutEnd }
   }).sort((x, y) => x.top - y.top || y.bottom - x.bottom || x.e.id.localeCompare(y.e.id))
@@ -203,7 +274,7 @@ export function nextMeeting(events: CalEvent[], now: number): CalEvent | null {
 /* ───────── the agenda ───────── */
 /** the agenda's days with what is on each, empty days left out: all-day events first, then by start */
 export function agendaDays(events: CalEvent[], days: string[], tz: string): [string, CalEvent[]][] {
-  return days.map((d) => [d, events.filter((e) => e.status !== "cancelled" && onDay(e, d, tz)).sort((a, b) => Number(b.all_day) - Number(a.all_day) || a.start_ms - b.start_ms)] as [string, CalEvent[]])
+  return days.map((d) => [d, events.filter((e) => e.status !== "cancelled" && onDay(e, d, tz)).sort((a, b) => Number(isBannerEvent(b)) - Number(isBannerEvent(a)) || a.start_ms - b.start_ms)] as [string, CalEvent[]])
     .filter(([, xs]) => xs.length > 0)
 }
 

@@ -15,8 +15,8 @@ import type { Todo } from "@/todos/model"
 import { CalendarColorPicker } from "./color-picker"
 import { daysLabel, dayLong, monthLabel, weekdayLabel, weekdayNarrow } from "./format"
 import {
-  awaitsReply, dayIn, declined, groupCalendars, hmIn, hoursOf, layoutDay, marksOn, monthGrid, onDay, plusDays, zoned,
-  type CalEvent, type DayMark, type Placed,
+  awaitsReply, dayIn, declined, eventDays, groupCalendars, hmIn, hoursOf, isBannerEvent, layoutDay, layoutSpan, marksOn, monthGrid, onDay, plusDays, zoned,
+  type CalEvent, type DayMark, type Placed, type SpanBar,
 } from "./model"
 
 /** where the page is and how to get elsewhere: the links of a day, a view, an event */
@@ -70,30 +70,98 @@ function Block({ p, from, color, nav, tz, narrow }: { p: Placed; from: number; c
   )
 }
 
-/** one of the all-day row's chips: an all-day event, a todo's deadline, a goal's target day */
-function AllDayChip({ x, colors, nav }: { x: { e: CalEvent } | DayMark; colors: Colors; nav: Nav }) {
-  const t = useT(), title = useTitle()
-  if ("e" in x) {
-    const c = colorFor(colors, x.e)
-    return <a href={nav.event(x.e.id)} style={{ ...tint(c, 20), borderLeftColor: c }} className={cn("block truncate rounded-[5px] border-l-[3px] px-1.5 py-0.5 type-label text-foreground hover:brightness-95", awaitsReply(x.e) && "border border-dashed bg-transparent")} data-cal-allday={x.e.id}>{title(x.e)}</a>
+/** one spanning bar in the top all-day strip (all-day or >= 24h multi-day event) */
+function SpanChip({ bar, colors, nav, tz }: { bar: SpanBar; colors: Colors; nav: Nav; tz: string }) {
+  const title = useTitle(), when = useWhen()
+  const e = bar.e
+  const c = colorFor(colors, e)
+  const invite = awaitsReply(e), no = declined(e), subscribed = e.calendar.scope === "subscribed"
+  const [d0, d1] = eventDays(e, tz)
+  const rangeText = e.all_day
+    ? when(e, tz)
+    : d0 !== d1
+      ? `${daysLabel(d0, d1)} · ${hmIn(e.start_ms, tz)}–${hmIn(e.end_ms, tz)}`
+      : when(e, tz)
+  const style: CSSProperties = {
+    gridColumn: `${bar.startCol + 1} / span ${bar.span}`,
+    gridRow: bar.row + 1,
+    ...(invite ? { borderColor: c } : { ...tint(c, subscribed ? 15 : 20), borderLeftColor: c }),
   }
+  return (
+    <a
+      href={nav.event(e.id)}
+      style={style}
+      title={`${title(e)} · ${rangeText} · ${e.calendar.name}`}
+      className={cn(
+        "flex h-6 min-w-0 items-center gap-1 overflow-hidden px-1.5 type-label text-foreground outline-none transition-shadow duration-120 hover:brightness-95 focus-visible:ring-2 focus-visible:ring-ring",
+        bar.cutStart ? "ml-0 rounded-l-none" : "ml-1 rounded-l-[5px]",
+        bar.cutEnd ? "mr-0 rounded-r-none" : "mr-1 rounded-r-[5px]",
+        invite
+          ? cn("border border-dashed bg-card/60", bar.cutStart && "border-l-0", bar.cutEnd && "border-r-0")
+          : bar.cutStart
+            ? "border-l-0"
+            : subscribed
+              ? "border-l-2"
+              : "border-l-[3px]",
+        no && "opacity-55",
+        nav.selected === e.id && "ring-2 ring-primary",
+      )}
+      data-cal-allday={e.id}
+      data-cal-span={bar.span}
+      data-cal-span-row={bar.row}
+      data-cal-cut-start={bar.cutStart || undefined}
+      data-cal-cut-end={bar.cutEnd || undefined}
+      data-cal-scope={e.calendar.scope ?? "mine"}
+      data-cal-invite={invite || undefined}
+      data-cal-declined={no || undefined}
+    >
+      {!e.all_day && !bar.cutStart && (
+        <span className="shrink-0 tabular-nums text-muted-foreground">{hmIn(e.start_ms, tz)}</span>
+      )}
+      <span className={cn("truncate font-medium", no && "line-through")}>{title(e)}</span>
+    </a>
+  )
+}
+
+/** a single-day todo deadline or goal target mark inside the all-day strip or agenda */
+function MarkChip({ x }: { x: DayMark }) {
+  const t = useT()
   if (x.kind === "goal") return <a href={"#/todos/" + x.todo.id} className="flex min-w-0 items-center gap-1 rounded-[5px] bg-primary/10 px-1.5 py-0.5 type-label text-primary hover:bg-primary/15" title={t("calendar:grid.goal", { text: x.todo.text })} data-cal-mark="goal">
     <FlagIcon className="size-3 shrink-0" aria-hidden /><span className="truncate">{x.todo.text}</span></a>
   return <a href={"#/todos/" + x.todo.id} className={cn("flex min-w-0 items-center gap-1 rounded-[5px] bg-muted px-1.5 py-0.5 type-label hover:bg-accent", x.overdue ? "text-destructive" : "text-foreground/85")} title={t(x.overdue ? "calendar:grid.overdue" : "calendar:grid.due", { text: x.todo.text })} data-cal-mark="todo">
     <SquareIcon className="size-3 shrink-0" aria-hidden /><span className="truncate">{x.todo.text}</span></a>
 }
 
-/** The timeline of `days` side by side: their heads, an all-day row with all-day events, todo deadlines and goals' target
- *  days, then the hours (08:00–20:00, widened to every event) with each day's events in columns where they overlap. */
+/** The timeline of `days` side by side: their heads, a spanning all-day banner for all-day / multi-day events plus
+ *  todo deadlines and goals' target days, then the hours (08:00–20:00, widened to every timed event). */
 export function TimeGrid({ days, events, todos, tz, now, nav, colors }: { days: string[]; events: CalEvent[]; todos: Todo[]; tz: string; now: number; nav: Nav; colors: Colors }) {
   const t = useT()
   const placed = days.map((d) => layoutDay(events, d, tz)), [h0, h1] = hoursOf(placed)
   const today = dayIn(now, tz), z = zoned(now, tz), nowMin = z.hour * 60 + z.minute
-  const allDay = days.map((d) => [...events.filter((e) => e.all_day && e.status !== "cancelled" && onDay(e, d, tz)).map((e) => ({ e })), ...marksOn(todos, d, tz, now)])
-  const most = Math.max(0, ...allDay.map((x) => x.length))
+  const span = layoutSpan(events, days, tz)
+  const marks = days.map((d) => marksOn(todos, d, tz, now))
+  const hasAllDay = span.bars.length > 0 || marks.some((xs) => xs.length > 0)
   const narrow = days.length >= 5
   const cols: CSSProperties = { gridTemplateColumns: `3rem repeat(${days.length}, minmax(0, 1fr))` }
+  const dayCols: CSSProperties = { gridTemplateColumns: `repeat(${days.length}, minmax(0, 1fr))` }
   const [more, setMore] = useState(false)
+
+  const visibleBars = more ? span.bars : span.bars.filter((b) => b.row < ALL_DAY_SHOWN)
+  const colHiddenBars = days.map((_, i) =>
+    span.bars.filter((b) => b.row >= ALL_DAY_SHOWN && b.startCol <= i && i < b.startCol + b.span).length,
+  )
+  const colVisibleBarCount = days.map((_, i) =>
+    span.bars.filter((b) => b.row < ALL_DAY_SHOWN && b.startCol <= i && i < b.startCol + b.span).length,
+  )
+  const colMarks = marks.map((xs, i) => {
+    if (more) return { shown: xs, hidden: 0 }
+    const budget = Math.max(0, ALL_DAY_SHOWN - colVisibleBarCount[i])
+    return { shown: xs.slice(0, budget), hidden: Math.max(0, xs.length - budget) }
+  })
+  const colHiddenTotal = days.map((_, i) => (more ? 0 : colHiddenBars[i] + colMarks[i].hidden))
+  const canCollapse = span.rows > ALL_DAY_SHOWN || marks.some((xs, i) => xs.length > Math.max(0, ALL_DAY_SHOWN - colVisibleBarCount[i]))
+  const hasMarksOrMore = colMarks.some((m) => m.shown.length > 0) || colHiddenTotal.some((n) => n > 0)
+
   return (
     <div className="min-w-0 overflow-hidden rounded-xl border bg-card" data-cal-grid={days.length}>
       <div className="grid border-b" style={cols}>
@@ -105,15 +173,56 @@ export function TimeGrid({ days, events, todos, tz, now, nav, colors }: { days: 
           </a>
         ))}
       </div>
-      {most > 0 && (
-        <div className="grid border-b" style={cols} data-cal-allday-row>
-          <span className="px-1.5 pt-1.5 text-right type-label text-tertiary">{t("calendar:grid.allDay")}</span>
-          {allDay.map((xs, i) => (
-            <div key={days[i]} className="flex min-w-0 flex-col gap-0.5 border-l p-1" data-cal-allday-cell={days[i]}>
-              {(more ? xs : xs.slice(0, ALL_DAY_SHOWN)).map((x) => <AllDayChip key={"e" in x ? x.e.id : x.kind + x.todo.id} x={x} colors={colors} nav={nav} />)}
-              {!more && xs.length > ALL_DAY_SHOWN && <button type="button" className="px-1.5 text-left type-label text-muted-foreground hover:text-foreground" onClick={() => setMore(true)} data-cal-allday-more>{t("calendar:grid.more", { count: xs.length - ALL_DAY_SHOWN })}</button>}
+      {hasAllDay && (
+        <div className="grid border-b" style={{ gridTemplateColumns: "3rem minmax(0, 1fr)" }} data-cal-allday-row>
+          <div className="flex flex-col items-end justify-between px-1.5 py-1.5">
+            <span className="text-right type-label text-tertiary">{t("calendar:grid.allDay")}</span>
+            {more && canCollapse && (
+              <button
+                type="button"
+                className="mt-1 type-label text-muted-foreground hover:text-foreground"
+                onClick={() => setMore(false)}
+                data-cal-allday-less
+              >
+                {t("calendar:grid.less")}
+              </button>
+            )}
+          </div>
+          <div className="relative min-w-0">
+            <div className="pointer-events-none absolute inset-0 grid" style={dayCols} aria-hidden>
+              {days.map((d) => (
+                <span key={d} className={cn("border-l", d === today && "bg-primary/[0.03]")} />
+              ))}
             </div>
-          ))}
+            {visibleBars.length > 0 && (
+              <div className="relative z-[1] grid gap-y-1 py-1" style={dayCols} data-cal-allday-spans>
+                {visibleBars.map((bar) => (
+                  <SpanChip key={bar.e.id} bar={bar} colors={colors} nav={nav} tz={tz} />
+                ))}
+              </div>
+            )}
+            {hasMarksOrMore && (
+              <div className={cn("relative z-[1] grid", visibleBars.length > 0 ? "pb-1" : "py-1")} style={dayCols}>
+                {days.map((d, i) => (
+                  <div key={d} className="flex min-w-0 flex-col gap-0.5 px-1" data-cal-allday-cell={d}>
+                    {colMarks[i].shown.map((m) => (
+                      <MarkChip key={m.kind + m.todo.id} x={m} />
+                    ))}
+                    {colHiddenTotal[i] > 0 && (
+                      <button
+                        type="button"
+                        className="px-1 text-left type-label text-muted-foreground hover:text-foreground"
+                        onClick={() => setMore(true)}
+                        data-cal-allday-more
+                      >
+                        {t("calendar:grid.more", { count: colHiddenTotal[i] })}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
       <div className="grid" style={cols}>
@@ -155,7 +264,7 @@ export function Legend() {
 export function AgendaList({ days, events, todos, tz, now, nav, colors }: { days: string[]; events: CalEvent[]; todos: Todo[]; tz: string; now: number; nav: Nav; colors: Colors }) {
   const t = useT(), title = useTitle(), when = useWhen()
   const today = dayIn(now, tz)
-  const rows = days.map((d) => ({ d, xs: events.filter((e) => e.status !== "cancelled" && onDay(e, d, tz)).sort((a, b) => Number(b.all_day) - Number(a.all_day) || a.start_ms - b.start_ms), marks: marksOn(todos, d, tz, now) }))
+  const rows = days.map((d) => ({ d, xs: events.filter((e) => e.status !== "cancelled" && onDay(e, d, tz)).sort((a, b) => Number(isBannerEvent(b)) - Number(isBannerEvent(a)) || a.start_ms - b.start_ms), marks: marksOn(todos, d, tz, now) }))
     .filter((r) => r.xs.length || r.marks.length)
   if (!rows.length) return <div className="rounded-xl border border-dashed px-4 py-10 text-center type-callout text-muted-foreground" data-cal-agenda-empty>{t("calendar:agenda.none", { count: days.length })}</div>
   return (
@@ -165,7 +274,7 @@ export function AgendaList({ days, events, todos, tz, now, nav, colors }: { days
           <a href={nav.day(d)} className={cn("mb-1.5 flex items-center gap-2 px-1 type-label hover:text-foreground", d === today ? "font-semibold text-foreground" : "text-tertiary")}>
             {dayLong(d)}{d === today ? <span className="rounded-full bg-primary px-1.5 py-0.5 text-[11px] leading-none font-semibold text-primary-foreground" data-cal-agenda-today>{t("calendar:agenda.today")}</span> : d === plusDays(today, 1) ? <span>{t("calendar:agenda.tomorrow")}</span> : null}
           </a>
-          {marks.length > 0 && <div className="mb-1.5 flex flex-wrap gap-1.5 px-1">{marks.map((m) => <span key={m.kind + m.todo.id} className="max-w-full"><AllDayChip x={m} colors={colors} nav={nav} /></span>)}</div>}
+          {marks.length > 0 && <div className="mb-1.5 flex flex-wrap gap-1.5 px-1">{marks.map((m) => <span key={m.kind + m.todo.id} className="max-w-full"><MarkChip x={m} /></span>)}</div>}
           <div className="flex flex-col">
             {xs.map((e) => {
               const c = colorFor(colors, e), invite = awaitsReply(e), clash = !!e.conflicts_with?.length, past = !e.all_day && e.end_ms <= now

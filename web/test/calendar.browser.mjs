@@ -55,7 +55,8 @@ function events() {
   xs.push(ev(18, 16, 0, 17, 0, "专注 · 写 Q4 复盘初稿"))
   xs.push(ev(18, 19, 0, 20, 0, "家长会", { cal: "cal_home" }))
   xs.push(ev(19, 10, 0, 11, 0, "设计评审 · 待办页"), ev(19, 13, 30, 14, 0, "供应商介绍", { my_rsvp: "declined" }), ev(19, 15, 0, 16, 0, "季度预算", { cal: "cal_team" }))
-  xs.push(ev(20, 11, 0, 12, 0, "周会 · 平台组"), { ...ev(20, 0, 0, 0, 0, "发布日", { cal: "cal_holidays" }), all_day: true, start: "2026-11-20", end: "2026-11-20" })
+  xs.push(ev(20, 11, 0, 12, 0, "周会 · 平台组"), { ...ev(20, 0, 0, 0, 0, "发布日", { id: "ev_rel", cal: "cal_holidays" }), all_day: true, start: "2026-11-20", end: "2026-11-20" })
+  xs.push({ ...ev(16, 0, 0, 0, 0, "核心链路封禁窗", { id: "ev_freeze", cal: "cal_holidays" }), all_day: true, start: "2026-11-16", end: "2026-11-18" })
   xs.push(ev(21, 10, 0, 12, 0, "羽毛球", { cal: "cal_home" }))
   return xs
 }
@@ -202,6 +203,8 @@ try {
       assert.equal(weekToday.otherBg, "rgba(0, 0, 0, 0)", `${theme}: other days have no solid background pill`)
       assert.equal(await page.locator("[data-cal-label]").innerText(), "11月16日 – 11月22日")
       assert.deepEqual(await ids(page, "[data-cal-day-head]", "data-cal-day-head"), ["2026-11-16", "2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-21", "2026-11-22"])
+      assert.equal(await page.locator('[data-cal-allday="ev_freeze"]').count(), 1, "multi-day all-day event renders as a single spanning bar")
+      assert.equal(await page.locator('[data-cal-allday="ev_freeze"]').getAttribute("data-cal-span"), "3", "multi-day bar spans Mon–Wed (3 columns)")
       assert.equal(await page.locator('[data-cal-allday-cell="2026-11-20"] [data-cal-mark="goal"]').count(), 1)
       assert.equal(await page.locator('[data-cal-allday-cell="2026-11-16"] [data-cal-mark="todo"]').getAttribute("class").then((c) => c.includes("text-destructive")), true, "overdue in red")
       assert.equal(await page.locator('[data-cal-source-state="error"]').innerText(), "同步失败")

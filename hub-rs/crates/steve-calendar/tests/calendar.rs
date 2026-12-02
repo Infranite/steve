@@ -1293,3 +1293,88 @@ async fn same_meeting_across_managed_and_subscribed_calendars_dedups_with_mine_a
     // Busy merges 10:00-11:00 and 10:30-11:00 into 1 personal block; 15:00 subscribed Town Hall excluded
     assert_eq!(fb["busy"].as_array().unwrap().len(), 1, "{fb}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whole_day_timed_events_normalize_to_all_day_without_blocking_busy_or_conflicts() {
+    let h = setup().await;
+    h.env.clock.set(at("2026-11-18T08:00:00+08:00"));
+    h.script.calendars.lock().unwrap().push(RemoteCalendar {
+        id: "primary".into(),
+        name: "Primary".into(),
+        kind: Some("primary".into()),
+        role: Some("owner".into()),
+        tz: Some("Asia/Shanghai".into()),
+        owner: Some(Person {
+            me: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let ms = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .timestamp_millis()
+    };
+    *h.script.changes.lock().unwrap() = vec![Changes {
+        events: vec![
+            // Personal 00:00 -> next-day 00:00 event (e.g. leave / OOO sent as timestamps)
+            RemoteEvent {
+                id: "ooo-1".into(),
+                title: Some("Annual Leave".into()),
+                start: When::at(ms("2026-11-19T00:00:00+08:00")),
+                end: When::at(ms("2026-11-20T00:00:00+08:00")),
+                ..Default::default()
+            },
+            // Multi-day 00:00 -> 23:59:59 freeze window
+            RemoteEvent {
+                id: "freeze-1".into(),
+                title: Some("Release Freeze".into()),
+                start: When::at(ms("2026-11-18T00:00:00+08:00")),
+                end: When::at(ms("2026-11-20T23:59:59+08:00")),
+                ..Default::default()
+            },
+            // Normal timed meeting on 2026-11-19
+            ev("m-1", "m-1", "2026-11-19T14:00:00+08:00", 60, "Design Sync"),
+        ],
+        cursor: Some("c1".into()),
+        ..Default::default()
+    }];
+
+    let conn = h.connect("cal_script", &[]).await;
+    let r = h.cal.sync_connection(WS, &conn, false).await.unwrap();
+    assert!(r.errors.is_empty(), "{r:?}");
+
+    let (s, ag) = h
+        .call(
+            "GET",
+            "/calendar/events?from=2026-11-18&to=2026-11-21",
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{ag}");
+    let ooo = find(&ag, "Annual Leave");
+    let freeze = find(&ag, "Release Freeze");
+    let sync = find(&ag, "Design Sync");
+    assert_eq!(ooo["all_day"], true, "{ooo}");
+    assert_eq!(ooo["start"], "2026-11-19", "{ooo}");
+    assert_eq!(ooo["end"], "2026-11-19", "{ooo}");
+    assert_eq!(freeze["all_day"], true, "{freeze}");
+    assert_eq!(freeze["start"], "2026-11-18", "{freeze}");
+    assert_eq!(freeze["end"], "2026-11-20", "{freeze}");
+    assert_eq!(sync["all_day"], false, "{sync}");
+    assert!(
+        sync.get("conflicts_with").is_none(),
+        "normalized all-day events must not mark timed meetings as conflicting: {sync}"
+    );
+
+    // Free/busy only sees the 14:00–15:00 timed meeting, not the normalized all-day events
+    let (s, fb) = h
+        .call(
+            "GET",
+            "/calendar/freebusy?party=me&from=2026-11-19&to=2026-11-19",
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{fb}");
+    assert_eq!(fb["busy"].as_array().unwrap().len(), 1, "{fb}");
+}
