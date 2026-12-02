@@ -86,6 +86,53 @@ pub fn item_props(
     )
 }
 
+/// Latest `props` for `(ws, item, predicate)`, breaking same-millisecond ties by insertion order.
+pub fn item_props_latest(
+    c: &mut impl Read,
+    ws: &str,
+    item: &str,
+    predicate: &str,
+) -> Result<Option<serde_json::Value>> {
+    let tie = c.db().dialect().insertion_order(Some("links"));
+    c.one(
+        Query::select()
+            .columns(["props"])
+            .from("links")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("subject_type").eq("item"))
+            .and_where(Expr::col("subject_id").eq(item))
+            .and_where(Expr::col("predicate").eq(predicate))
+            .order_by("created", Order::Desc)
+            .order_by_expr(tie, Order::Desc)
+            .limit(1),
+        |r| Ok(r.get::<crate::contract::Json<serde_json::Value>>(0)?.0),
+    )
+}
+
+/// Exact `props` for `(ws, item, predicate, object_kind, object_id)`.
+pub fn item_props_for_object(
+    c: &mut impl Read,
+    ws: &str,
+    item: &str,
+    predicate: &str,
+    object_kind: &str,
+    object_id: &str,
+) -> Result<Option<serde_json::Value>> {
+    c.one(
+        Query::select()
+            .columns(["props"])
+            .from("links")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("subject_type").eq("item"))
+            .and_where(Expr::col("subject_id").eq(item))
+            .and_where(Expr::col("predicate").eq(predicate))
+            .and_where(Expr::col("object_type").eq(object_kind))
+            .and_where(Expr::col("object_id").eq(object_id))
+            .limit(1),
+        |r| Ok(r.get::<crate::contract::Json<serde_json::Value>>(0)?.0),
+    )
+}
+
 pub fn item_subjects(
     c: &mut impl Read,
     ws: &str,

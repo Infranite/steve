@@ -1,6 +1,7 @@
 //! Narrow, tool-free GitHub analysis. The adapter owns admission and immutable target identity;
 //! the flow engine owns run/step state and the item owns the report. No model output executes.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -12,13 +13,20 @@ use steve_flow::{Action, DropReason, FlowCx, IngestCommit, Ingested, RawEvent, i
 use steve_modules::gateway::{self, Tier};
 use steve_modules::outbound::quote_untrusted;
 use steve_modules::{ApiError, ApiResult};
-use steve_store::NewItem;
 use steve_store::base::{ObjRef, links};
+use steve_store::decision_repo::DecisionChange;
+use steve_store::github::{IssueRow, RepoRow};
+use steve_store::{DecisionRows, NewItem, uid};
 
 use crate::GitHub;
+pub use crate::automation_rules::ISSUE_TRIAGE_SETTLE_DELAY;
+use crate::automation_rules::{
+    CheckPhase, GITHUB_COMPARE_MAX_FILES, LinkedPrState, TargetMismatch,
+    extract_closing_issue_numbers, is_release_only_pr, parse_timeline_referencing_prs,
+    pr_review_scope_skip, remaining_settle_delay,
+};
 use crate::repos::Settings;
 use crate::sync::ts;
-use steve_store::github::RepoRow;
 
 pub const PR_TYPE: &str = "github.pr_review";
 pub const ISSUE_TYPE: &str = "github.issue_triage";
@@ -26,9 +34,12 @@ pub const PR_FLOW: &str = "template:github-pr-review";
 pub const ISSUE_FLOW: &str = "template:github-issue-triage";
 const ACTION: &str = "github.analyze";
 const RESULT: &str = "github_analysis";
+const PR_CARRIER: &str = "github_pr_review_carrier";
+const PR_CARRIER_OBJ_KIND: &str = "gh_pr_review";
 pub(crate) const APPROVAL_ACTOR: &str = "github_analysis";
 const INPUT_LIMIT: usize = 24_000;
 const OUTPUT_LIMIT: usize = 8_000;
+const SHORT_SHA_LEN: usize = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +85,10 @@ impl Subject {
         }
     }
 
+    fn pr_carrier_key(&self) -> String {
+        format!("{}:{}", self.repo_id, self.number)
+    }
+
     fn path(&self, repo: &RepoRow) -> String {
         let kind = if self.kind == Kind::PrReview {
             "pulls"
@@ -95,17 +110,39 @@ impl Subject {
         )
     }
 
-    fn live_matches(&self, v: &Value) -> bool {
-        v["number"].as_i64() == Some(self.number)
-            && v["state"] == "open"
-            && match self.kind {
-                Kind::PrReview => {
-                    v["draft"].as_bool() == Some(false)
-                        && valid_sha(&v["head"]["sha"]) == self.head.as_deref()
-                        && valid_sha(&v["base"]["sha"]) == self.base.as_deref()
+    fn check_live(&self, v: &Value) -> Result<(), TargetMismatch> {
+        if v["number"].as_i64() != Some(self.number) {
+            return Err(TargetMismatch::WrongTarget);
+        }
+        match self.kind {
+            Kind::PrReview => {
+                if v["merged"].as_bool() == Some(true) || v["merged_at"].is_string() {
+                    return Err(TargetMismatch::PrMerged);
                 }
-                Kind::IssueTriage => v["pull_request"].is_null(),
+                if v["state"].as_str() != Some("open") {
+                    return Err(TargetMismatch::PrClosed);
+                }
+                if v["draft"].as_bool() != Some(false) {
+                    return Err(TargetMismatch::PrDraft);
+                }
+                if valid_sha(&v["head"]["sha"]) != self.head.as_deref() {
+                    return Err(TargetMismatch::PrHeadChanged);
+                }
+                if valid_sha(&v["base"]["sha"]) != self.base.as_deref() {
+                    return Err(TargetMismatch::PrBaseChanged);
+                }
+                Ok(())
             }
+            Kind::IssueTriage => {
+                if !v["pull_request"].is_null() {
+                    return Err(TargetMismatch::WrongTarget);
+                }
+                if v["state"].as_str() != Some("open") {
+                    return Err(TargetMismatch::IssueClosed);
+                }
+                Ok(())
+            }
+        }
     }
 
     fn provenance(&self) -> String {
@@ -324,11 +361,36 @@ fn skipped(
     NodeOutcome::next(json!({"skipped": why, "skip_reason": skip_reason}))
 }
 
+fn skipped_with_reason(
+    cx: &mut RunCx<'_>,
+    skip_reason: steve_types::SignalSkipReason,
+    reason: &str,
+    why: &str,
+    extra: Option<(&str, Value)>,
+) -> NodeOutcome {
+    cx.effects.set_ignored(skip_reason, why, None);
+    let mut out = json!({"skipped": why, "reason": reason, "skip_reason": skip_reason});
+    if let Some((k, v)) = extra {
+        out[k] = v;
+    }
+    NodeOutcome::next(out)
+}
+
 fn linked_result(cx: &mut RunCx<'_>, item: String) -> NodeOutcome {
     cx.effects.outcome = Some("item".into());
     cx.effects.label = Some(format!("分析结果：{item}"));
     cx.effects.item_id = Some(item.clone());
     NodeOutcome::next(json!({"item_id": item}))
+}
+
+/// Result of checking whether an Issue already has an active/merged PR or linked Steve item.
+enum IssuePreemption {
+    AlreadyLinkedItem(String),
+    LinkedPr {
+        pr_number: i64,
+        state: LinkedPrState,
+        item_id: Option<String>,
+    },
 }
 
 /// Each completed analysis task is a report. Its fixed category is independent of
@@ -409,19 +471,114 @@ impl Action for Analyze {
             Err(e) => return fail("读取 GitHub 连接", e.to_string()),
         };
         let path = subject.path(&repo);
-        let live = match conn.get(&path).await {
+        let mut live = match conn.get(&path).await {
             Ok(v) => v,
             Err(e) => return fail("读取 GitHub 对象", e.to_string()),
         };
-        if !subject.live_matches(&live) {
-            return skipped(
+        if let Err(mismatch) = subject.check_live(&live) {
+            return skipped_with_reason(
                 cx,
                 steve_types::SignalSkipReason::TargetStale,
-                "对象已关闭、转为草稿或提交已变更",
+                mismatch.reason_code(),
+                &mismatch.message(CheckPhase::BeforeModel),
+                None,
             );
         }
-        let evidence = match analysis_evidence(&subject, &repo, &conn, store, &ws).await {
-            Ok(evidence) => evidence,
+
+        // Deterministic pre-model gating per analysis kind.
+        match subject.kind {
+            Kind::IssueTriage => {
+                // Fast pre-sleep check: if a paired PR already exists, link/skip immediately.
+                match find_issue_preemption(store, &ws, &repo, &conn, subject.number).await {
+                    Ok(Some(hit)) => {
+                        return apply_issue_preemption(
+                            &gh, cx, &ws, &event, &repo, &subject, &live, hit,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return fail(
+                            &steve_i18n::t!("github.automation.stage_check_linked_pr"),
+                            e.to_string(),
+                        );
+                    }
+                }
+                let settle = gh.issue_triage_settle_delay();
+                let remaining = remaining_settle_delay(settle, ts(&live["created_at"]), gh.now());
+                if !remaining.is_zero() {
+                    tokio::time::sleep(remaining).await;
+                    live = match conn.get(&path).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return fail(
+                                &steve_i18n::t!("github.automation.stage_fetch_target"),
+                                e.to_string(),
+                            );
+                        }
+                    };
+                    if let Err(mismatch) = subject.check_live(&live) {
+                        return skipped_with_reason(
+                            cx,
+                            steve_types::SignalSkipReason::TargetStale,
+                            mismatch.reason_code(),
+                            &mismatch.message(CheckPhase::BeforeModel),
+                            None,
+                        );
+                    }
+                    // Check #1 (after settle, before model call).
+                    match find_issue_preemption(store, &ws, &repo, &conn, subject.number).await {
+                        Ok(Some(hit)) => {
+                            return apply_issue_preemption(
+                                &gh, cx, &ws, &event, &repo, &subject, &live, hit,
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            return fail(
+                                &steve_i18n::t!("github.automation.stage_check_linked_pr"),
+                                e.to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+            Kind::PrReview => {
+                let scope = Settings::of(&repo.settings).pr_review_scope;
+                let local_pr = match store.read(|c| {
+                    steve_store::github::pr_by_number(c, &repo.id, subject.number)
+                        .map_err(ApiError::from)
+                }) {
+                    Ok(pr) => pr,
+                    Err(e) => {
+                        return fail(
+                            &steve_i18n::t!("github.automation.stage_read_pr_policy"),
+                            e.to_string(),
+                        );
+                    }
+                };
+                if let Some(skip) = pr_review_scope_skip(&scope, local_pr.as_ref()) {
+                    return skipped_with_reason(
+                        cx,
+                        steve_types::SignalSkipReason::RuleSkipped,
+                        skip.reason_code(),
+                        &skip.message(),
+                        None,
+                    );
+                }
+            }
+        }
+
+        let evidence = match analysis_evidence(&subject, &repo, &conn, store, &ws, &live).await {
+            Ok(EvidenceOutcome::Ready(evidence)) => evidence,
+            Ok(EvidenceOutcome::Skipped { reason, message }) => {
+                return skipped_with_reason(
+                    cx,
+                    steve_types::SignalSkipReason::RuleSkipped,
+                    reason,
+                    &message,
+                    None,
+                );
+            }
             Err(failure) => return failure,
         };
         let title = cut(live["title"].as_str().unwrap_or(""), 120);
@@ -434,20 +591,45 @@ impl Action for Analyze {
         cx.effects.cost = answer.cost_usd.unwrap_or_default();
         cx.effects.handled_by = Some(bot.id.clone());
 
-        // An update during a model call must never leave a result that looks current.
-        if subject.kind == Kind::PrReview {
-            match conn.get(&path).await {
-                Ok(v) if !subject.live_matches(&v) => {
-                    return skipped(
-                        cx,
-                        steve_types::SignalSkipReason::TargetStale,
-                        "分析期间 PR 已更新或关闭，未保存旧结论",
+        // An update during a model call must never leave a stale result or duplicate triage.
+        let post_live = match conn.get(&path).await {
+            Ok(v) => v,
+            Err(e) => {
+                let stage = if subject.kind == Kind::PrReview {
+                    steve_i18n::t!("github.automation.stage_recheck_pr")
+                } else {
+                    steve_i18n::t!("github.automation.stage_recheck_issue")
+                };
+                return fail(&stage, e.to_string());
+            }
+        };
+        if let Err(mismatch) = subject.check_live(&post_live) {
+            return skipped_with_reason(
+                cx,
+                steve_types::SignalSkipReason::TargetStale,
+                mismatch.reason_code(),
+                &mismatch.message(CheckPhase::BeforeSave),
+                None,
+            );
+        }
+        if subject.kind == Kind::IssueTriage {
+            // Check #2 (before saving report): catch PRs opened while the model was running.
+            match find_issue_preemption(store, &ws, &repo, &conn, subject.number).await {
+                Ok(Some(hit)) => {
+                    return apply_issue_preemption(
+                        &gh, cx, &ws, &event, &repo, &subject, &post_live, hit,
                     );
                 }
-                Ok(_) => {}
-                Err(e) => return fail("复核 PR 版本", e.to_string()),
+                Ok(None) => {}
+                Err(e) => {
+                    return fail(
+                        &steve_i18n::t!("github.automation.stage_recheck_linked_pr"),
+                        e.to_string(),
+                    );
+                }
             }
         }
+
         let report = cut(answer.text.trim(), OUTPUT_LIMIT);
         let saved = save_analysis_report(
             &gh,
@@ -464,12 +646,12 @@ impl Action for Analyze {
             },
         );
         match saved {
-            Ok(Some(id)) => linked_result(cx, id),
-            Ok(None) => skipped(
-                cx,
-                steve_types::SignalSkipReason::TargetStale,
-                "提交或仓库设置已变更，没有生成事项",
-            ),
+            Ok(SaveReportOutcome::Saved(id)) => linked_result(cx, id),
+            Ok(SaveReportOutcome::Skipped {
+                skip_reason,
+                reason,
+                message,
+            }) => skipped_with_reason(cx, skip_reason, reason, &message, None),
             Err(e) => fail("保存分析事项", e.to_string()),
         }
     }
@@ -477,6 +659,299 @@ impl Action for Analyze {
 
 fn analysis_failed(stage: &str, message: String) -> NodeOutcome {
     NodeOutcome::Fail(format!("{stage}：{message}"))
+}
+
+/// Checks local `gh_issues` / `gh_prs` (closing keywords) and live GitHub Issue Timeline API
+/// (`cross-referenced` PR events) to find an open or merged PR referencing `issue_number`.
+async fn find_issue_preemption(
+    store: &steve_store::Store,
+    ws: &str,
+    repo: &RepoRow,
+    conn: &crate::GhConn,
+    issue_number: i64,
+) -> ApiResult<Option<IssuePreemption>> {
+    let mut candidates: BTreeMap<i64, (LinkedPrState, Option<String>)> = BTreeMap::new();
+    let already_linked = store.read(|c| -> ApiResult<Option<String>> {
+        if let Some(issue) = steve_store::github::issue_by_number(c, &repo.id, issue_number)?
+            && let Some(item_id) = issue.item_id
+            && steve_store::item_repo::item_brief(c, ws, &item_id)?.is_some()
+        {
+            return Ok(Some(item_id));
+        }
+        for pr in steve_store::github::prs(c, ws, Some(&repo.id), false, None)? {
+            let state = match pr.state.as_str() {
+                "open" => LinkedPrState::Open,
+                "merged" => LinkedPrState::Merged,
+                _ => continue,
+            };
+            let matches_closing = extract_closing_issue_numbers(&pr.title, &repo.full_name)
+                .contains(&issue_number)
+                || extract_closing_issue_numbers(&pr.body_excerpt, &repo.full_name)
+                    .contains(&issue_number);
+            if !matches_closing {
+                continue;
+            }
+            let item_id = match pr.item_id {
+                Some(id) if steve_store::item_repo::item_brief(c, ws, &id)?.is_some() => Some(id),
+                _ => None,
+            };
+            candidates.insert(pr.number, (state, item_id));
+        }
+        Ok(None)
+    })?;
+    if let Some(item_id) = already_linked {
+        return Ok(Some(IssuePreemption::AlreadyLinkedItem(item_id)));
+    }
+
+    // Best-effort paginated live GitHub Issue Timeline query for structured cross-referenced PRs.
+    let timeline_path = format!("/repos/{}/issues/{issue_number}/timeline", repo.full_name);
+    match conn.get_all(&timeline_path, None).await {
+        Ok(events) => {
+            let body = Value::Array(events);
+            let refs = parse_timeline_referencing_prs(&body, &repo.full_name);
+            if !refs.is_empty() {
+                store.read(|c| -> ApiResult<()> {
+                    for r in refs {
+                        let local_item =
+                            match steve_store::github::pr_by_number(c, &repo.id, r.number)? {
+                                Some(pr) => match pr.item_id {
+                                    Some(id)
+                                        if steve_store::item_repo::item_brief(c, ws, &id)?
+                                            .is_some() =>
+                                    {
+                                        Some(id)
+                                    }
+                                    _ => None,
+                                },
+                                None => None,
+                            };
+                        candidates
+                            .entry(r.number)
+                            .and_modify(|(existing_state, existing_item)| {
+                                if r.state == LinkedPrState::Open {
+                                    *existing_state = LinkedPrState::Open;
+                                }
+                                if existing_item.is_none() {
+                                    *existing_item = local_item.clone();
+                                }
+                            })
+                            .or_insert((r.state, local_item));
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                repo = %repo.full_name,
+                issue = issue_number,
+                error = %e,
+                "issue timeline lookup failed; using local PR links only"
+            );
+        }
+    }
+
+    // Deterministic priority: PR with linked Steve item first, then Open over Merged, then newest PR number.
+    let best = candidates
+        .into_iter()
+        .max_by_key(|(num, (state, item_id))| {
+            (item_id.is_some(), *state == LinkedPrState::Open, *num)
+        });
+    Ok(
+        best.map(|(pr_number, (state, item_id))| IssuePreemption::LinkedPr {
+            pr_number,
+            state,
+            item_id,
+        }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_issue_preemption(
+    gh: &GitHub,
+    cx: &mut RunCx<'_>,
+    ws: &str,
+    event: &str,
+    repo: &RepoRow,
+    subject: &Subject,
+    live: &Value,
+    hit: IssuePreemption,
+) -> NodeOutcome {
+    match hit {
+        IssuePreemption::AlreadyLinkedItem(item_id) => {
+            let run_id = cx.run.id.clone();
+            if let Err(e) = gh.store().write(|tx| -> ApiResult<()> {
+                let target = ObjRef::new("item", &item_id);
+                for (ty, id) in [("event", event), ("flow_run", run_id.as_str())] {
+                    links::Links(tx).add(
+                        ws,
+                        &links::NewLink::new(target.clone(), "from", ObjRef::new(ty, id), "sig"),
+                    )?;
+                }
+                Ok(())
+            }) {
+                return analysis_failed(
+                    &steve_i18n::t!("github.automation.stage_link_issue_item"),
+                    e.to_string(),
+                );
+            }
+            let label = steve_i18n::t!("github.automation.issue_already_linked", item = &item_id);
+            cx.effects.outcome = Some("linked".into());
+            cx.effects.item_id = Some(item_id.clone());
+            cx.effects.label = Some(label.clone());
+            NodeOutcome::next(json!({
+                "item_id": item_id,
+                "reason": "issue_already_linked",
+                "label": label,
+            }))
+        }
+        IssuePreemption::LinkedPr {
+            pr_number,
+            state,
+            item_id: Some(item_id),
+        } => {
+            let now = gh.now();
+            let run_id = cx.run.id.clone();
+            let linked = gh.store().write(|tx| -> ApiResult<bool> {
+                if steve_store::item_repo::item_brief(tx, ws, &item_id)?.is_none() {
+                    return Ok(false);
+                }
+                let issue_id =
+                    match steve_store::github::issue_by_number(tx, &repo.id, subject.number)? {
+                        Some(row) => {
+                            if row.item_id.is_none() {
+                                steve_store::github::set_issue_item(
+                                    tx,
+                                    &row.id,
+                                    Some(&item_id),
+                                    now,
+                                )?;
+                            }
+                            row.id
+                        }
+                        None => {
+                            let id = uid("ghi");
+                            let labels = live["labels"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|l| l["name"].as_str().map(String::from))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let row = IssueRow {
+                                id: id.clone(),
+                                workspace_id: ws.to_string(),
+                                repo_id: repo.id.clone(),
+                                number: subject.number,
+                                title: cut(live["title"].as_str().unwrap_or(""), 500),
+                                url: live["html_url"]
+                                    .as_str()
+                                    .map(String::from)
+                                    .unwrap_or_else(|| subject.url(repo)),
+                                state: live["state"].as_str().unwrap_or("open").into(),
+                                labels,
+                                author_login: live["user"]["login"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .into(),
+                                author_account_id: None,
+                                item_id: Some(item_id.clone()),
+                                created: ts(&live["created_at"]).unwrap_or(now),
+                                updated: ts(&live["updated_at"]).unwrap_or(now),
+                            };
+                            steve_store::github::upsert_issue(tx, &row)?;
+                            id
+                        }
+                    };
+                let target = ObjRef::new("item", &item_id);
+                links::Links(tx).add(
+                    ws,
+                    &links::NewLink::new(
+                        target.clone(),
+                        "from",
+                        ObjRef::new(crate::issues::ISSUE, &issue_id),
+                        crate::issues::LINK_SOURCE,
+                    ),
+                )?;
+                for (ty, id) in [("event", event), ("flow_run", run_id.as_str())] {
+                    links::Links(tx).add(
+                        ws,
+                        &links::NewLink::new(target.clone(), "from", ObjRef::new(ty, id), "sig"),
+                    )?;
+                }
+                crate::events::emit(tx, ws, &issue_id);
+                Ok(true)
+            });
+            match linked {
+                Ok(true) => {
+                    let label = match state {
+                        LinkedPrState::Open => steve_i18n::t!(
+                            "github.automation.issue_linked_open_pr",
+                            pr = pr_number,
+                            item = &item_id
+                        ),
+                        LinkedPrState::Merged => steve_i18n::t!(
+                            "github.automation.issue_linked_merged_pr",
+                            pr = pr_number,
+                            item = &item_id
+                        ),
+                    };
+                    cx.effects.outcome = Some("linked".into());
+                    cx.effects.item_id = Some(item_id.clone());
+                    cx.effects.label = Some(label.clone());
+                    NodeOutcome::next(json!({
+                        "item_id": item_id,
+                        "pr_number": pr_number,
+                        "reason": state.reason_code(),
+                        "label": label,
+                    }))
+                }
+                Ok(false) => {
+                    let label = match state {
+                        LinkedPrState::Open => {
+                            steve_i18n::t!("github.automation.skip_issue_open_pr", pr = pr_number)
+                        }
+                        LinkedPrState::Merged => {
+                            steve_i18n::t!("github.automation.skip_issue_merged_pr", pr = pr_number)
+                        }
+                    };
+                    skipped_with_reason(
+                        cx,
+                        steve_types::SignalSkipReason::RuleSkipped,
+                        state.reason_code(),
+                        &label,
+                        Some(("pr_number", json!(pr_number))),
+                    )
+                }
+                Err(e) => analysis_failed(
+                    &steve_i18n::t!("github.automation.stage_link_issue_item"),
+                    e.to_string(),
+                ),
+            }
+        }
+        IssuePreemption::LinkedPr {
+            pr_number,
+            state,
+            item_id: None,
+        } => {
+            let label = match state {
+                LinkedPrState::Open => {
+                    steve_i18n::t!("github.automation.skip_issue_open_pr", pr = pr_number)
+                }
+                LinkedPrState::Merged => {
+                    steve_i18n::t!("github.automation.skip_issue_merged_pr", pr = pr_number)
+                }
+            };
+            skipped_with_reason(
+                cx,
+                steve_types::SignalSkipReason::RuleSkipped,
+                state.reason_code(),
+                &label,
+                Some(("pr_number", json!(pr_number))),
+            )
+        }
+    }
 }
 
 /// The adapter receipt, current repo and any previously linked result are read together.
@@ -490,7 +965,7 @@ fn read_analysis_admission(
     store.read(|c| {
         let repo = steve_store::github::repo_get(c, &subject.repo_id)?
             .filter(|r| r.workspace_id == ws && event_data["connection_id"] == r.connection_id);
-        let item = existing_item(c, &ws, &event)?;
+        let item = existing_item(c, ws, event)?;
         // Only the adapter's event, not a hand-built/random event with the same type.
         let admitted = steve_store::github::admits_event(c, ws, &subject.repo_id, event)?;
         Ok::<_, ApiError>((repo, item, admitted))
@@ -505,7 +980,7 @@ fn pick_analysis_bot(
 ) -> Result<steve_flow::nodes::bot::BotInfo, NodeOutcome> {
     let fail = |stage, message| Err(analysis_failed(stage, message));
     match store.read(|c| {
-        let bot = pick_bot(c, &ws, None, event_data)?;
+        let bot = pick_bot(c, ws, None, event_data)?;
         if let Some(bot) = bot {
             let enabled = steve_store::bots::bot_enabled(c, &bot.id)?.unwrap_or(false);
             Ok::<_, ApiError>(enabled.then_some(bot))
@@ -514,9 +989,17 @@ fn pick_analysis_bot(
         }
     }) {
         Ok(Some(bot)) => Ok(bot),
-        Ok(None) => return fail("选择 Bot", "工作空间没有可用 Bot".into()),
-        Err(e) => return fail("选择 Bot", e.to_string()),
+        Ok(None) => fail("选择 Bot", "工作空间没有可用 Bot".into()),
+        Err(e) => fail("选择 Bot", e.to_string()),
     }
+}
+
+enum EvidenceOutcome {
+    Ready(String),
+    Skipped {
+        reason: &'static str,
+        message: String,
+    },
 }
 
 /// Load only the evidence belonging to this admitted PR revision or Issue.
@@ -526,7 +1009,8 @@ async fn analysis_evidence(
     conn: &crate::GhConn,
     store: &steve_store::Store,
     ws: &str,
-) -> Result<String, NodeOutcome> {
+    live: &Value,
+) -> Result<EvidenceOutcome, NodeOutcome> {
     let fail = |stage, message| Err(analysis_failed(stage, message));
     Ok(match subject.kind {
         Kind::PrReview => {
@@ -538,7 +1022,15 @@ async fn analysis_evidence(
                 repo.full_name
             );
             match conn.get(&path).await {
-                Ok(v) if v["files"].is_array() => review_evidence(&v),
+                Ok(v) if v["files"].is_array() => {
+                    if is_release_only_pr(live, &v) {
+                        return Ok(EvidenceOutcome::Skipped {
+                            reason: "release_pr",
+                            message: steve_i18n::t!("github.automation.skip_release_pr"),
+                        });
+                    }
+                    EvidenceOutcome::Ready(review_evidence(&v))
+                }
                 Ok(_) => return fail("读取 PR 差异", "GitHub 没有返回文件列表".into()),
                 Err(e) => return fail("读取 PR 差异", e.to_string()),
             }
@@ -546,15 +1038,16 @@ async fn analysis_evidence(
         Kind::IssueTriage => {
             // Recent local records only; explicitly not a claim of exhaustive duplicate search.
             match store.read(|c| {
-                steve_store::github::issues(c, &ws, Some(&repo.id), None).map_err(ApiError::from)
+                steve_store::github::issues(c, ws, Some(&repo.id), None).map_err(ApiError::from)
             }) {
-                Ok(rows) => rows
-                    .into_iter()
-                    .filter(|i| i.number != subject.number)
-                    .take(40)
-                    .map(|i| format!("#{} [{}] {}", i.number, i.state, cut(&i.title, 200)))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
+                Ok(rows) => EvidenceOutcome::Ready(
+                    rows.into_iter()
+                        .filter(|i| i.number != subject.number)
+                        .take(40)
+                        .map(|i| format!("#{} [{}] {}", i.number, i.state, cut(&i.title, 200)))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
                 Err(e) => return fail("读取近期 Issue", e.to_string()),
             }
         }
@@ -604,17 +1097,17 @@ async fn run_analysis_model(
     let fail = |stage, message| Err(analysis_failed(stage, message));
     let model = gateway::tagged(
         "flow",
-        &ws,
+        ws,
         cx.flow
             .modules
             .gateway
-            .run(tier, &prompt, Duration::from_secs(90)),
+            .run(tier, prompt, Duration::from_secs(90)),
     )
     .await;
     match model {
         Ok(out) if !out.text.trim().is_empty() => Ok(out),
-        Ok(_) => return fail("Bot 分析", "模型没有返回报告".into()),
-        Err(e) => return fail("Bot 分析", e.to_string()),
+        Ok(_) => fail("Bot 分析", "模型没有返回报告".into()),
+        Err(e) => fail("Bot 分析", e.to_string()),
     }
 }
 
@@ -631,13 +1124,71 @@ struct ReportInput<'a> {
     run_id: &'a str,
 }
 
-/// Recheck dedupe and repo settings inside the same transaction as the completed report.
-fn save_analysis_report(gh: &GitHub, input: &ReportInput<'_>) -> ApiResult<Option<String>> {
+fn format_report_goal(input: &ReportInput<'_>, current: &RepoRow) -> String {
+    format!(
+        "{} #{} · {}{}\n\nBot：{} · {}\n\n{}",
+        input.subject.label(),
+        input.subject.number,
+        input.subject.url(current),
+        input.subject.provenance(),
+        input.bot.name,
+        input.answer.model,
+        quote_untrusted(&format!("\n{}\n", literal_report(input.report)))
+    )
+}
+
+fn format_report_title(input: &ReportInput<'_>) -> String {
+    cut(
+        &format!(
+            "{} #{}：{}",
+            input.subject.label(),
+            input.subject.number,
+            input.title
+        ),
+        80,
+    )
+}
+
+fn find_pr_carrier(
+    c: &mut impl steve_store::Read,
+    ws: &str,
+    subject: &Subject,
+) -> ApiResult<Option<String>> {
+    let carrier_key = subject.pr_carrier_key();
+    for item_id in steve_store::link_repo::item_subjects(
+        c,
+        ws,
+        PR_CARRIER,
+        PR_CARRIER_OBJ_KIND,
+        &carrier_key,
+        true,
+    )? {
+        if steve_store::item_repo::item_brief(c, ws, &item_id)?.is_some() {
+            return Ok(Some(item_id));
+        }
+    }
+    Ok(None)
+}
+
+enum SaveReportOutcome {
+    Saved(String),
+    Skipped {
+        skip_reason: steve_types::SignalSkipReason,
+        reason: &'static str,
+        message: String,
+    },
+}
+
+/// Recheck dedupe, target freshness, and repo settings inside the same transaction as the report.
+/// For PR reviews, reuses the single carrier item per `(repo_id, pr_number)` instead of creating
+/// a new item on every `synchronize` push.
+fn save_analysis_report(gh: &GitHub, input: &ReportInput<'_>) -> ApiResult<SaveReportOutcome> {
     let store = gh.store();
     let (ws, event, subject, repo) = (input.ws, input.event, input.subject, input.repo);
+    let now = gh.now();
     store.write(|tx| {
-        if let Some(item) = existing_item(tx, &ws, &event)? {
-            return Ok(Some(item));
+        if let Some(item) = existing_item(tx, ws, event)? {
+            return Ok(SaveReportOutcome::Saved(item));
         }
         let Some(current) = steve_store::github::repo_get(tx, &repo.id)?.filter(|r| {
             r.workspace_id == ws
@@ -645,12 +1196,128 @@ fn save_analysis_report(gh: &GitHub, input: &ReportInput<'_>) -> ApiResult<Optio
                 && r.enabled
                 && subject.kind.enabled(r)
         }) else {
-            return Ok(None);
+            return Ok(SaveReportOutcome::Skipped {
+                skip_reason: steve_types::SignalSkipReason::RuleSkipped,
+                reason: "repo_automation_disabled",
+                message: steve_i18n::t!("github.automation.skip_during_repo_disabled"),
+            });
         };
-        let item = create_completed_report(gh, tx, input, current)?;
-        link_report_provenance(tx, input, &item)?;
-        Ok(Some(item.id))
+        match subject.kind {
+            Kind::PrReview => {
+                let pr = steve_store::github::pr_by_number(tx, &current.id, subject.number)?;
+                let scope = Settings::of(&current.settings).pr_review_scope;
+                if let Some(skip) = pr_review_scope_skip(&scope, pr.as_ref()) {
+                    return Ok(SaveReportOutcome::Skipped {
+                        skip_reason: steve_types::SignalSkipReason::RuleSkipped,
+                        reason: skip.reason_code(),
+                        message: skip.message(),
+                    });
+                }
+                if let Some(p) = &pr {
+                    let mismatch = if p.state == "merged" {
+                        Some(TargetMismatch::PrMerged)
+                    } else if p.state != "open" {
+                        Some(TargetMismatch::PrClosed)
+                    } else if p.draft {
+                        Some(TargetMismatch::PrDraft)
+                    } else if Some(p.head_sha.as_str()) != subject.head.as_deref() {
+                        Some(TargetMismatch::PrHeadChanged)
+                    } else {
+                        None
+                    };
+                    if let Some(m) = mismatch {
+                        return Ok(SaveReportOutcome::Skipped {
+                            skip_reason: steve_types::SignalSkipReason::TargetStale,
+                            reason: m.reason_code(),
+                            message: m.message(CheckPhase::BeforeSave),
+                        });
+                    }
+                }
+                if let Some(carrier_id) = find_pr_carrier(tx, ws, subject)? {
+                    let title = format_report_title(input);
+                    let goal = format_report_goal(input, &current);
+                    if steve_store::item_repo::update_analysis_report_in(
+                        tx,
+                        ws,
+                        &carrier_id,
+                        &title,
+                        &goal,
+                        now,
+                    )? {
+                        supersede_stale_comment_decisions(tx, ws, &carrier_id, subject)?;
+                        link_report_provenance(tx, input, &carrier_id, true)?;
+                        return Ok(SaveReportOutcome::Saved(carrier_id));
+                    }
+                }
+                let item = create_completed_report(gh, tx, input, &current)?;
+                links::Links(tx).add(
+                    ws,
+                    &links::NewLink::new(
+                        ObjRef::new("item", &item.id),
+                        PR_CARRIER,
+                        ObjRef::new(PR_CARRIER_OBJ_KIND, &subject.pr_carrier_key()),
+                        "github",
+                    ),
+                )?;
+                link_report_provenance(tx, input, &item.id, false)?;
+                Ok(SaveReportOutcome::Saved(item.id))
+            }
+            Kind::IssueTriage => {
+                if let Some(issue) =
+                    steve_store::github::issue_by_number(tx, &current.id, subject.number)?
+                {
+                    if issue.state != "open" {
+                        return Ok(SaveReportOutcome::Skipped {
+                            skip_reason: steve_types::SignalSkipReason::TargetStale,
+                            reason: TargetMismatch::IssueClosed.reason_code(),
+                            message: TargetMismatch::IssueClosed.message(CheckPhase::BeforeSave),
+                        });
+                    }
+                    if let Some(item_id) = issue.item_id {
+                        return Ok(SaveReportOutcome::Skipped {
+                            skip_reason: steve_types::SignalSkipReason::RuleSkipped,
+                            reason: "issue_already_linked",
+                            message: steve_i18n::t!(
+                                "github.automation.issue_already_linked",
+                                item = &item_id
+                            ),
+                        });
+                    }
+                }
+                let item = create_completed_report(gh, tx, input, &current)?;
+                link_report_provenance(tx, input, &item.id, false)?;
+                Ok(SaveReportOutcome::Saved(item.id))
+            }
+        }
     })
+}
+
+fn supersede_stale_comment_decisions(
+    tx: &mut steve_store::W<'_>,
+    ws: &str,
+    item_id: &str,
+    subject: &Subject,
+) -> ApiResult<()> {
+    let decisions = steve_store::decision_repo::all_for_item_actor(
+        tx,
+        ws,
+        item_id,
+        crate::comment::COMMENT,
+        APPROVAL_ACTOR,
+    )?;
+    let reason = json!({
+        "reason": "pr_updated",
+        "head": subject.head,
+        "base": subject.base,
+    });
+    for d in decisions {
+        if d.status == steve_types::DecisionStatus::Open
+            && !decision_matches_subject(&d, item_id, subject)
+        {
+            DecisionRows(tx).apply(&d, DecisionChange::Supersede, &reason, None)?;
+        }
+    }
+    Ok(())
 }
 
 /// Create the report as a completed item without running the ordinary task's acceptance hooks.
@@ -658,42 +1325,22 @@ fn create_completed_report(
     gh: &GitHub,
     tx: &mut steve_store::W<'_>,
     input: &ReportInput<'_>,
-    current: RepoRow,
+    current: &RepoRow,
 ) -> ApiResult<steve_store::Item> {
     let store = gh.store();
-    let (ws, subject, bot, title, answer, report) = (
-        input.ws,
-        input.subject,
-        input.bot,
-        input.title,
-        input.answer,
-        input.report,
-    );
-    let goal = format!(
-        "{} #{} · {}{}\n\nBot：{} · {}\n\n{}",
-        subject.label(),
-        subject.number,
-        subject.url(&current),
-        subject.provenance(),
-        bot.name,
-        answer.model,
-        quote_untrusted(&format!("\n{}\n", literal_report(&report)))
-    );
+    let goal = format_report_goal(input, current);
     let item = store
         .items()
         .create(
-            &ws,
+            input.ws,
             &NewItem {
-                title: cut(
-                    &format!("{} #{}：{title}", subject.label(), subject.number),
-                    80,
-                ),
+                title: format_report_title(input),
                 goal,
-                bot_id: bot.id.clone(),
-                project_id: current.project_id,
+                bot_id: input.bot.id.clone(),
+                project_id: current.project_id.clone(),
                 phase: None,
                 source: Some(("GitHub".into(), "sig".into())),
-                tags: vec![report_category(store, &ws)?],
+                tags: vec![report_category(store, input.ws)?],
                 ..Default::default()
             },
         )?
@@ -733,33 +1380,37 @@ fn create_completed_report(
 fn link_report_provenance(
     tx: &mut steve_store::W<'_>,
     input: &ReportInput<'_>,
-    item: &steve_store::Item,
+    item_id: &str,
+    updated_carrier: bool,
 ) -> ApiResult<()> {
     let (ws, event, subject, report) = (input.ws, input.event, input.subject, input.report);
-    let result = ObjRef::new("item", &item.id);
+    let result = ObjRef::new("item", item_id);
     let mut data = links::NewLink::new(
         result.clone(),
         RESULT,
-        ObjRef::new("event", &event),
+        ObjRef::new("event", event),
         "github",
     );
     // Target and draft are tied to the result, not to the expiring delivery/run.
     data.props = json!({"subject": subject, "report": report});
-    links::Links(tx).add(&ws, &data)?;
+    links::Links(tx).add(ws, &data)?;
     for (ty, id) in [("event", event), ("flow_run", input.run_id)] {
         links::Links(tx).add(
-            &ws,
+            ws,
             &links::NewLink::new(result.clone(), "from", ObjRef::new(ty, id), "sig"),
         )?;
     }
-    steve_store::timeline_add_in(
-        tx,
-        &item.id,
-        "steve",
-        "sys",
-        "Bot 已生成内部分析报告；没有写回 GitHub。",
-        None,
-    )?;
+    let note = if updated_carrier {
+        let sha = subject
+            .head
+            .as_deref()
+            .map(|h| cut(h, SHORT_SHA_LEN))
+            .unwrap_or_default();
+        steve_i18n::t!("github.automation.report_updated", sha = sha)
+    } else {
+        "Bot 已生成内部分析报告；没有写回 GitHub。".into()
+    };
+    steve_store::timeline_add_in(tx, item_id, "steve", "sys", &note, None)?;
     Ok(())
 }
 
@@ -798,7 +1449,7 @@ fn review_evidence(v: &Value) -> String {
         }
         out.push_str(&entry);
     }
-    if omitted || files.len() >= 300 {
+    if omitted || files.len() >= GITHUB_COMPARE_MAX_FILES {
         out.push_str("\n[差异达到输入或 GitHub 比较上限，未覆盖所有文件/改动]");
     }
     if files.is_empty() {
@@ -818,14 +1469,15 @@ pub(crate) fn delivery_trace(
     let Some(mut trace) = steve_store::github::automation(c, &d.delivery_id, Some(ws))? else {
         return Ok(None);
     };
-    let runs = match trace["event_id"].as_str() {
+    let event_id = trace["event_id"].as_str().map(String::from);
+    let runs = match event_id.as_deref() {
         Some(event) => steve_flow::runs::connector_runs(c, ws, event)?,
         None => vec![],
     };
     let mut views = Vec::new();
     for run in runs {
         let publish = match run.item_id.as_deref() {
-            Some(id) => publication(c, ws, id)?,
+            Some(id) => publication(c, ws, id, event_id.as_deref())?,
             None => None,
         };
         let mut view = serde_json::to_value(run)?;
@@ -839,18 +1491,34 @@ pub(crate) fn delivery_trace(
     Ok(Some(trace))
 }
 
-fn publication(c: &mut impl steve_store::Read, ws: &str, item: &str) -> ApiResult<Option<Value>> {
-    let Some((subject, _)) = item_result(c, ws, item)? else {
+fn publication(
+    c: &mut impl steve_store::Read,
+    ws: &str,
+    item: &str,
+    event_id: Option<&str>,
+) -> ApiResult<Option<Value>> {
+    let latest = item_result(c, ws, item)?;
+    let result = match event_id {
+        Some(ev) => item_result_for_event(c, ws, item, ev)?,
+        None => latest.clone(),
+    };
+    let Some((subject, _)) = result else {
         return Ok(None);
     };
-    if let Some(d) = result_decision(c, ws, item)? {
+    let is_latest = latest.as_ref().is_some_and(|(l, _)| *l == subject);
+    if let Some(d) = result_decision_for_subject(c, ws, item, &subject)? {
         let effect = steve_store::github::effect_of(c, &d.id)?;
         let state = if d.result["choice"] == "no" {
             "declined"
         } else if let Some(e) = &effect {
             e.state.as_str()
+        } else if matches!(
+            d.status,
+            steve_types::DecisionStatus::Superseded | steve_types::DecisionStatus::Expired
+        ) {
+            "stale"
         } else if d.status == steve_types::DecisionStatus::Open {
-            if local_target(c, ws, &subject)?.is_some() {
+            if is_latest && local_target(c, ws, &subject)?.is_some() {
                 "approval"
             } else {
                 "stale"
@@ -864,9 +1532,14 @@ fn publication(c: &mut impl steve_store::Read, ws: &str, item: &str) -> ApiResul
             "url": effect.as_ref().and_then(|e| e.result["url"].as_str()),
         })));
     }
-    Ok(Some(
-        json!({"state": if local_target(c, ws, &subject)?.is_some() { "available" } else { "stale" }}),
-    ))
+    Ok(Some(json!({
+        "state": if is_latest && local_target(c, ws, &subject)?.is_some() { "available" } else { "stale" }
+    })))
+}
+
+fn decode_result_props(props: Value) -> ApiResult<(Subject, String)> {
+    let subject = serde_json::from_value(props["subject"].clone())?;
+    Ok((subject, props["report"].as_str().unwrap_or("").to_owned()))
 }
 
 fn item_result(
@@ -874,26 +1547,77 @@ fn item_result(
     ws: &str,
     item: &str,
 ) -> ApiResult<Option<(Subject, String)>> {
-    steve_store::link_repo::item_props(c, ws, item, RESULT)?
-        .map(|props| {
-            let subject = serde_json::from_value(props["subject"].clone())?;
-            Ok((subject, props["report"].as_str().unwrap_or("").to_owned()))
-        })
+    steve_store::link_repo::item_props_latest(c, ws, item, RESULT)?
+        .map(decode_result_props)
         .transpose()
 }
 
-fn result_decision(
+fn item_result_for_event(
     c: &mut impl steve_store::Read,
     ws: &str,
     item: &str,
+    event_id: &str,
+) -> ApiResult<Option<(Subject, String)>> {
+    steve_store::link_repo::item_props_for_object(c, ws, item, RESULT, "event", event_id)?
+        .map(decode_result_props)
+        .transpose()
+}
+
+fn is_sha40(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn decision_subject_prefix(item: &str, subject: &Subject) -> String {
+    match subject.kind {
+        Kind::PrReview => format!(
+            "automation:{item}:{}:{}:",
+            subject.head.as_deref().unwrap_or(""),
+            subject.base.as_deref().unwrap_or("")
+        ),
+        Kind::IssueTriage => format!("automation:{item}:issue:"),
+    }
+}
+
+fn decision_pinned_pr_revs<'a>(
+    d: &'a steve_store::Decision,
+    item: &str,
+) -> Option<(&'a str, &'a str)> {
+    let Some(steve_store::DecisionSource::Revision { revision }) = &d.source_revision else {
+        return None;
+    };
+    let rest = revision
+        .strip_prefix("automation:")?
+        .strip_prefix(item)?
+        .strip_prefix(':')?;
+    let (head, rest) = rest.split_once(':')?;
+    let (base, _) = rest.split_once(':')?;
+    (is_sha40(head) && is_sha40(base)).then_some((head, base))
+}
+
+fn decision_matches_subject(d: &steve_store::Decision, item: &str, subject: &Subject) -> bool {
+    let prefix = decision_subject_prefix(item, subject);
+    matches!(
+        &d.source_revision,
+        Some(steve_store::DecisionSource::Revision { revision }) if revision.starts_with(&prefix)
+    )
+}
+
+fn result_decision_for_subject(
+    c: &mut impl steve_store::Read,
+    ws: &str,
+    item: &str,
+    subject: &Subject,
 ) -> ApiResult<Option<steve_store::Decision>> {
-    Ok(steve_store::decision_repo::for_item_actor(
+    let decisions = steve_store::decision_repo::all_for_item_actor(
         c,
         ws,
         item,
         crate::comment::COMMENT,
         APPROVAL_ACTOR,
-    )?)
+    )?;
+    Ok(decisions
+        .into_iter()
+        .find(|d| decision_matches_subject(d, item, subject)))
 }
 
 fn local_target(
@@ -937,11 +1661,11 @@ pub(crate) async fn comment_draft(
         if steve_store::item_repo::item_brief(tx, ws, &item)?.is_none() {
             return Err(ApiError::not_found("事项"));
         }
-        if let Some(d) = result_decision(tx, ws, &item)? {
-            return Ok(d);
-        }
         let (subject, report) =
             item_result(tx, ws, &item)?.ok_or_else(|| ApiError::not_found("GitHub 分析结果"))?;
+        if let Some(d) = result_decision_for_subject(tx, ws, &item, &subject)? {
+            return Ok(d);
+        }
         let target = local_target(tx, ws, &subject)?.ok_or_else(|| {
             ApiError::conflict("目标已关闭、提交已更新或仓库已停用；无法准备旧结论")
         })?;
@@ -968,6 +1692,7 @@ pub(crate) async fn comment_draft(
         // bot commands just because the user approved sharing a report.
         let body = format!("{prefix}{}", literal_report(&report));
         let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body.as_bytes()));
+        let revision = format!("{}{digest}", decision_subject_prefix(&item, &subject));
         let decision = steve_store::DecisionRows(tx).open(&steve_store::NewDecision {
             workspace_id: ws.clone(),
             kind: "approve".into(),
@@ -980,9 +1705,7 @@ pub(crate) async fn comment_draft(
             options: Some(vec!["yes".into(), "no".into()]),
             requested_by: APPROVAL_ACTOR.into(),
             question_template: None,
-            source: Some(steve_store::DecisionSource::Revision {
-                revision: format!("automation:{item}:{digest}"),
-            }),
+            source: Some(steve_store::DecisionSource::Revision { revision }),
             wait: None,
         })?;
         crate::events::emit(tx, ws, &decision.subject_id);
@@ -999,11 +1722,27 @@ pub(crate) fn check_approval(
     let item = d.item_id.as_deref().unwrap_or("");
     let (subject, _) =
         item_result(c, ws, item)?.ok_or_else(|| ApiError::not_found("GitHub 分析结果"))?;
+    let pinned_ok = match subject.kind {
+        Kind::PrReview => matches!(
+            (
+                decision_pinned_pr_revs(d, item),
+                subject.head.as_deref(),
+                subject.base.as_deref(),
+            ),
+            (Some((ph, pb)), Some(sh), Some(sb)) if ph == sh && pb == sb
+        ),
+        Kind::IssueTriage => decision_matches_subject(d, item, &subject),
+    };
+    if !pinned_ok {
+        return Err(ApiError::conflict(steve_i18n::t!(
+            "github.automation.approval_target_changed"
+        )));
+    }
     let current = local_target(c, ws, &subject)?;
     if current.is_none_or(|t| t.subject != d.subject_id) {
-        return Err(ApiError::conflict(
-            "目标已关闭、提交已更新或仓库已停用；没有发送",
-        ));
+        return Err(ApiError::conflict(steve_i18n::t!(
+            "github.automation.approval_target_changed"
+        )));
     }
     Ok(())
 }
@@ -1018,18 +1757,175 @@ pub(crate) async fn check_before_send(
         .store()
         .read(|c| {
             check_approval(c, d)?;
-            item_result(c, &d.workspace_id, d.item_id.as_deref().unwrap_or(""))
+            let item = d.item_id.as_deref().unwrap_or("");
+            let Some((mut subject, _)) = item_result(c, &d.workspace_id, item)? else {
+                return Ok(None);
+            };
+            if subject.kind == Kind::PrReview {
+                let Some((head, base)) = decision_pinned_pr_revs(d, item) else {
+                    return Err(ApiError::conflict(steve_i18n::t!(
+                        "github.automation.approval_target_changed"
+                    )));
+                };
+                subject.head = Some(head.to_owned());
+                subject.base = Some(base.to_owned());
+            }
+            Ok(Some(subject))
         })
         .map_err(|e| crate::effects::Fail::definite(e.to_string()))?
-        .map(|p| p.0)
         .ok_or_else(|| crate::effects::Fail::definite("分析结果已移除"))?;
     match conn.get(&subject.path(&target.repo)).await {
-        Ok(v) if subject.live_matches(&v) => Ok(()),
-        Ok(_) => Err(crate::effects::Fail::definite(
-            "GitHub 目标已关闭、转为草稿或提交已变更",
-        )),
+        Ok(v) => match subject.check_live(&v) {
+            Ok(()) => Ok(()),
+            Err(mismatch) => Err(crate::effects::Fail::definite(
+                mismatch.message(CheckPhase::BeforeModel),
+            )),
+        },
         Err(e) => Err(crate::effects::Fail::definite(format!(
             "写回前核对 GitHub 失败：{e}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pr_subject(base: &str, head: &str) -> Subject {
+        Subject {
+            kind: Kind::PrReview,
+            repo_id: "ghr_1".into(),
+            number: 7,
+            head: Some(head.into()),
+            base: Some(base.into()),
+        }
+    }
+
+    #[test]
+    fn check_live_distinguishes_merged_closed_draft_head_and_base_changes() {
+        let base = "1".repeat(40);
+        let head = "2".repeat(40);
+        let other = "3".repeat(40);
+        let s = pr_subject(&base, &head);
+
+        let open = json!({
+            "number": 7, "state": "open", "draft": false, "merged": false,
+            "head": {"sha": head}, "base": {"sha": base}
+        });
+        assert_eq!(s.check_live(&open), Ok(()));
+
+        let merged = json!({
+            "number": 7, "state": "closed", "draft": false, "merged": true,
+            "merged_at": "2026-12-02T00:00:00Z",
+            "head": {"sha": head}, "base": {"sha": base}
+        });
+        assert_eq!(s.check_live(&merged), Err(TargetMismatch::PrMerged));
+        assert_eq!(TargetMismatch::PrMerged.reason_code(), "pr_merged");
+
+        let closed = json!({
+            "number": 7, "state": "closed", "draft": false, "merged": false,
+            "head": {"sha": head}, "base": {"sha": base}
+        });
+        assert_eq!(s.check_live(&closed), Err(TargetMismatch::PrClosed));
+
+        let draft = json!({
+            "number": 7, "state": "open", "draft": true, "merged": false,
+            "head": {"sha": head}, "base": {"sha": base}
+        });
+        assert_eq!(s.check_live(&draft), Err(TargetMismatch::PrDraft));
+
+        let head_changed = json!({
+            "number": 7, "state": "open", "draft": false, "merged": false,
+            "head": {"sha": other}, "base": {"sha": base}
+        });
+        assert_eq!(
+            s.check_live(&head_changed),
+            Err(TargetMismatch::PrHeadChanged)
+        );
+
+        let base_changed = json!({
+            "number": 7, "state": "open", "draft": false, "merged": false,
+            "head": {"sha": head}, "base": {"sha": other}
+        });
+        assert_eq!(
+            s.check_live(&base_changed),
+            Err(TargetMismatch::PrBaseChanged)
+        );
+
+        let issue = Subject {
+            kind: Kind::IssueTriage,
+            repo_id: "ghr_1".into(),
+            number: 9,
+            head: None,
+            base: None,
+        };
+        assert_eq!(
+            issue.check_live(&json!({"number": 9, "state": "closed"})),
+            Err(TargetMismatch::IssueClosed)
+        );
+    }
+
+    fn fake_decision(revision: Option<&str>) -> steve_store::Decision {
+        steve_store::Decision {
+            id: "dec_1".into(),
+            workspace_id: "ws_1".into(),
+            kind: "approve".into(),
+            subject_type: crate::comment::COMMENT.into(),
+            subject_id: "ghp_1".into(),
+            item_id: Some("ST-7".into()),
+            session_id: None,
+            question: "ok?".into(),
+            draft: String::new(),
+            options: vec!["yes".into(), "no".into()],
+            status: steve_types::DecisionStatus::Open,
+            requested_by: APPROVAL_ACTOR.into(),
+            source_revision: revision
+                .map(|r| steve_store::DecisionSource::Revision { revision: r.into() }),
+            result: Value::Null,
+            created: 0,
+            resolved: None,
+            undo: None,
+            revision: 1,
+            resolved_by: None,
+            question_template: None,
+            wait: steve_types::WaitContract::bounded(
+                steve_types::WaitOwner::Owner,
+                0,
+                60_000,
+                steve_types::WaitTimeoutAction::EscalateToOwner,
+            )
+            .expect("valid wait contract"),
+        }
+    }
+
+    #[test]
+    fn decision_pinning_requires_both_head_and_base_and_rejects_legacy_format() {
+        let base1 = "1".repeat(40);
+        let base2 = "2".repeat(40);
+        let head = "a".repeat(40);
+        let digest = "f".repeat(64);
+        let s1 = pr_subject(&base1, &head);
+        let s2 = pr_subject(&base2, &head);
+
+        let rev = format!("{}{digest}", decision_subject_prefix("ST-7", &s1));
+        let d = fake_decision(Some(&rev));
+
+        assert_eq!(
+            decision_pinned_pr_revs(&d, "ST-7"),
+            Some((head.as_str(), base1.as_str()))
+        );
+        assert!(decision_matches_subject(&d, "ST-7", &s1));
+        assert!(
+            !decision_matches_subject(&d, "ST-7", &s2),
+            "same head with changed base SHA must not match"
+        );
+
+        let legacy = fake_decision(Some(&format!("automation:ST-7:{digest}")));
+        assert_eq!(decision_pinned_pr_revs(&legacy, "ST-7"), None);
+        assert!(!decision_matches_subject(&legacy, "ST-7", &s1));
+
+        let head_only = fake_decision(Some(&format!("automation:ST-7:{head}:{digest}")));
+        assert_eq!(decision_pinned_pr_revs(&head_only, "ST-7"), None);
+        assert!(!decision_matches_subject(&head_only, "ST-7", &s1));
     }
 }

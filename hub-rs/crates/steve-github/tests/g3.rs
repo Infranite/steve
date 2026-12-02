@@ -183,6 +183,7 @@ async fn setup() -> H {
     gh.set_flow(flow.clone());
     gh.set_event_sink(Arc::new(flow::FlowSink(Arc::new(flow.clone()))));
     gh.set_git_nodes(support_git_nodes::TestGitNodes::new(env.store().clone()));
+    gh.set_issue_triage_settle_delay(Duration::ZERO);
     let api = manifest::routes(gh.clone())
         .merge(repos::routes(gh.clone()))
         .merge(connections::routes(conns.clone()))
@@ -1475,7 +1476,10 @@ async fn pr_analysis_pins_revisions_and_reports_the_failing_step() {
     let next = trace(&h, &d, Some("done")).await;
     assert_eq!(next["head"], h2);
     let item2 = next["runs"][0]["item_id"].as_str().expect("second report");
-    assert_ne!(item1, item2);
+    assert_eq!(
+        item1, item2,
+        "PR review updates the same carrier item across synchronize pushes"
+    );
     assert_analysis_category(&h, item2);
     let previous = trace(&h, &old_delivery, Some("done")).await;
     assert_eq!(previous["runs"][0]["publication"]["state"], "stale");

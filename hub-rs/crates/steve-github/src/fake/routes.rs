@@ -330,6 +330,7 @@ pub fn router(state: AppState) -> Router {
         .route("/repos/{o}/{r}/git/ref/heads/{*b}", get(get_ref))
         .route("/repos/{o}/{r}/issues", get(list_issues))
         .route("/repos/{o}/{r}/issues/{n}", get(get_issue))
+        .route("/repos/{o}/{r}/issues/{n}/timeline", get(issue_timeline))
         .route(
             "/repos/{o}/{r}/issues/{n}/comments",
             get(list_comments).post(create_comment),
@@ -861,6 +862,32 @@ async fn get_issue(
         return ok(200, w.issue_json(i));
     }
     ok(200, w.pull_as_issue_json(find_pull(&w, &full, n)?))
+}
+
+async fn issue_timeline(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path((o, r, n)): Path<(String, String, u64)>,
+    Query(q): Q,
+) -> R {
+    let w = s.lock();
+    let p = principal(&s, &w, &h)?;
+    let full = repo(&w, &p, &o, &r)?.full_name();
+    if !issue_exists(&w, &full, n) {
+        return Err(ApiError::not_found());
+    }
+    let items = w
+        .issue_timelines
+        .get(&(full.clone(), n))
+        .cloned()
+        .unwrap_or_default();
+    paginate(
+        &w,
+        &format!("/repos/{full}/issues/{n}/timeline"),
+        &q,
+        items,
+        None,
+    )
 }
 
 fn issue_exists(w: &World, full: &str, n: u64) -> bool {

@@ -15,6 +15,52 @@ pub fn item_brief(c: &mut impl Read, ws: &str, id: &str) -> Result<Option<(Strin
     )
 }
 
+/// Updates an existing analysis carrier item's title and appends a new goal version inside `tx`.
+/// Returns `false` if the item no longer exists in `ws`.
+pub fn update_analysis_report_in(
+    tx: &mut W<'_>,
+    ws: &str,
+    id: &str,
+    title: &str,
+    goal: &str,
+    now: i64,
+) -> Result<bool> {
+    if item_brief(tx, ws, id)?.is_none() {
+        return Ok(false);
+    }
+    tx.exec(
+        Query::update()
+            .table("items")
+            .value("title", title)
+            .value("updated", now)
+            .and_where(Expr::col("id").eq(id))
+            .and_where(Expr::col("workspace_id").eq(ws)),
+    )?;
+    let last: Option<i64> = tx
+        .one(
+            Query::select()
+                .expr(Func::max(Expr::col("version")))
+                .from("item_goals")
+                .and_where(Expr::col("item_id").eq(id)),
+            |r| r.get::<Option<i64>>(0),
+        )?
+        .flatten();
+    let next_version = last.unwrap_or(0) + 1;
+    tx.exec(
+        Query::insert()
+            .into_table("item_goals")
+            .columns(["item_id", "version", "text", "created"])
+            .values_panic([id.into(), next_version.into(), goal.into(), now.into()]),
+    )?;
+    tx.emit(steve_types::DomainEvent::from(
+        steve_types::WorkEvent::Item {
+            ws: ws.to_string().into(),
+            id: id.to_string().into(),
+        },
+    ));
+    Ok(true)
+}
+
 /// The item whose branch is `branch` in `project` (newest first).
 pub fn item_for_branch(
     c: &mut impl Read,
