@@ -720,10 +720,50 @@ fn project_node_bindings_and_workspace_node_resolution() {
         )
         .unwrap();
     let after_patch = s
-        .read::<_, steve_store::StoreError>(|r| steve_store::projects::binding(r, &p.id, "local"))
+        .read::<_, steve_store::StoreError>(|r| {
+            steve_store::projects::binding(r, WS, &p.id, "local")
+        })
         .unwrap()
         .unwrap();
     assert_eq!(after_patch.path.as_deref(), Some("/repo/core-v2"));
+    // Workspace-scoped reads never leak bindings across workspaces.
+    assert!(
+        s.read::<_, steve_store::StoreError>(|r| {
+            steve_store::projects::binding(r, "other-ws", &p.id, "local")
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        s.read::<_, steve_store::StoreError>(|r| {
+            steve_store::projects::active_binding(r, "other-ws", &p.id, "local")
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        s.read::<_, steve_store::StoreError>(|r| {
+            steve_store::projects::active_binding_nodes(r, "other-ws", &p.id)
+        })
+        .unwrap()
+        .is_empty()
+    );
+    // local_path_owner detects duplicate paths (ignoring trailing slashes) and respects exclude_project_id.
+    assert_eq!(
+        s.read::<_, steve_store::StoreError>(|r| {
+            steve_store::projects::local_path_owner(r, WS, "/repo/core-v2/", None)
+        })
+        .unwrap()
+        .as_deref(),
+        Some(p.id.as_str())
+    );
+    assert_eq!(
+        s.read::<_, steve_store::StoreError>(|r| {
+            steve_store::projects::local_path_owner(r, WS, "/repo/core-v2", Some(&p.id))
+        })
+        .unwrap(),
+        None
+    );
 
     // Only `active` bindings count in `active_binding_nodes` and `active_projects_by_node`.
     s.write::<_, steve_store::StoreError>(|w| {
@@ -790,7 +830,7 @@ fn project_node_bindings_and_workspace_node_resolution() {
     let (active_nodes, by_node) = s
         .read::<_, steve_store::StoreError>(|r| {
             Ok((
-                steve_store::projects::active_binding_nodes(r, &p.id)?,
+                steve_store::projects::active_binding_nodes(r, WS, &p.id)?,
                 steve_store::projects::active_projects_by_node(r, WS)?,
             ))
         })
@@ -801,6 +841,22 @@ fn project_node_bindings_and_workspace_node_resolution() {
     assert_eq!(by_node.get("mbp").unwrap()[0].1, "Core");
     assert!(!by_node.contains_key("broken"));
     assert!(!by_node.contains_key("pending"));
+
+    // Prune removes unavailable remote bindings while preserving local and visible nodes.
+    let visible: std::collections::HashSet<String> = ["mbp".to_owned()].into_iter().collect();
+    let pruned = s
+        .write::<_, steve_store::StoreError>(|w| {
+            steve_store::projects::prune_unavailable_bindings(w, WS, &p.id, &visible)
+        })
+        .unwrap();
+    assert_eq!(pruned, vec!["broken", "pending"]);
+    assert!(
+        s.write::<_, steve_store::StoreError>(|w| {
+            steve_store::projects::prune_unavailable_bindings(w, WS, &p.id, &visible)
+        })
+        .unwrap()
+        .is_empty()
+    );
 
     assert!(
         s.write::<_, steve_store::StoreError>(|w| steve_store::projects::remove_binding(
@@ -816,14 +872,14 @@ fn project_node_bindings_and_workspace_node_resolution() {
     );
     assert_eq!(
         s.read::<_, steve_store::StoreError>(|r| steve_store::projects::active_binding_nodes(
-            r, &p.id
+            r, WS, &p.id
         ))
         .unwrap(),
         vec!["local"]
     );
 
-    // Workspace Node name resolution handles exact IDs, unique case-insensitive display names,
-    // and rejects ambiguous or nonexistent names.
+    // Workspace Node name resolution handles exact IDs, "Hub" fallback when nodes has no "local"
+    // row, unique case-insensitive display names, and rejects ambiguous or nonexistent names.
     steve_store::testkit::hub::mutations::seed_users(s).unwrap();
     s.write::<_, steve_store::StoreError>(|w| {
         for (id, name) in [
@@ -854,6 +910,14 @@ fn project_node_bindings_and_workspace_node_resolution() {
             Some("local")
         );
         assert_eq!(
+            steve_store::node_directory::resolve_workspace_node(r, WS, "Hub")?.as_deref(),
+            Some("local")
+        );
+        assert_eq!(
+            steve_store::node_directory::resolve_workspace_node(r, WS, "hub")?.as_deref(),
+            Some("local")
+        );
+        assert_eq!(
             steve_store::node_directory::resolve_workspace_node(r, WS, "nod_mbp")?.as_deref(),
             Some("nod_mbp")
         );
@@ -872,6 +936,30 @@ fn project_node_bindings_and_workspace_node_resolution() {
         Ok(())
     })
     .unwrap();
+    // If a remote node is also named "Hub", matching "Hub" becomes ambiguous and returns None.
+    s.write::<_, steve_store::StoreError>(|w| {
+        steve_store::nodes::create_pairing_as(w, "pair-hub-dup", "u", 1, 9999, true)?;
+        steve_store::nodes::claim_pairing(
+            w,
+            "pair-hub-dup",
+            &steve_store::nodes::NewNode {
+                node_id: "nod_hub_dup",
+                name: "Hub",
+                pubkey: &[0u8; 32],
+                fingerprint: "nod_hub_dup",
+            },
+            2,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        s.read::<_, steve_store::StoreError>(|r| {
+            steve_store::node_directory::resolve_workspace_node(r, WS, "Hub")
+        })
+        .unwrap(),
+        None
+    );
 }
 
 #[test]

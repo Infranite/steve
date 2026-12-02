@@ -52,6 +52,7 @@ fn placement_rejection_text(reason: steve_types::PlacementRejection) -> String {
         R::Unauthorized => steve_i18n::t!("core.placement.unauthorized"),
         R::Project => steve_i18n::t!("core.placement.project"),
         R::ProjectNodeUnbound => steve_i18n::t!("core.placement.project_node_unbound"),
+        R::NodeMismatch => steve_i18n::t!("core.placement.node_mismatch"),
         R::Affinity => steve_i18n::t!("core.placement.affinity"),
         R::Tag => steve_i18n::t!("core.placement.tag"),
         R::Offline => steve_i18n::t!("core.placement.offline"),

@@ -728,3 +728,114 @@ fn migration_156_backfills_project_node_bindings() {
     assert_eq!(mbp_bindings[0].node_id.as_str(), "nod_mbp");
     assert_eq!(mbp_bindings[0].path.as_deref(), Some("/srv/work/repo"));
 }
+
+#[test]
+fn migration_157_enforces_project_node_binding_mode_path_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v156.sqlite3");
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE schema_version (v INTEGER NOT NULL);
+             CREATE TABLE schema_compat (min_reader INTEGER NOT NULL);
+             INSERT INTO schema_version VALUES (156);
+             INSERT INTO schema_compat VALUES (156);",
+        )
+        .unwrap();
+        for (i, m) in db::MIGRATIONS[..156].iter().enumerate() {
+            if i == 119 || i == 135 || i == 137 {
+                for table in ["bots", "sessions"] {
+                    let present: bool = c
+                        .query_row(
+                            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'reasoning_effort')"),
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    if !present {
+                        c.execute_batch(&format!(
+                            "ALTER TABLE {table} ADD COLUMN reasoning_effort TEXT"
+                        ))
+                        .unwrap();
+                    }
+                }
+            }
+            if i == 121 {
+                let phase: bool = c
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name = 'phase')",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if !phase {
+                    c.execute_batch(db::ITEM_LIFECYCLE).unwrap();
+                }
+            }
+            c.execute_batch(m).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO workspaces(id,name,created) VALUES('default','Personal',1);
+             INSERT INTO projects(id,workspace_id,name,description,device_id,path,kind,worktree,default_bot,release,archived,created,updated,remote_url)
+               VALUES('prj_1','default','Core','','hub','/repo/core','git',1,NULL,NULL,0,10,20,'https://example.com/core.git');
+             -- Valid directory binding (kept as-is)
+             INSERT INTO project_node_bindings(project_id,workspace_id,node_id,status,mode,path,access_status,created,updated)
+               VALUES('prj_1','default','local','active','directory','/repo/core','unknown',10,20);
+             -- Malformed directory binding with empty path (dropped during rebuild)
+             INSERT INTO project_node_bindings(project_id,workspace_id,node_id,status,mode,path,access_status,created,updated)
+               VALUES('prj_1','default','nod_bad_dir','active','directory','','unknown',10,20);
+             -- Malformed remote_git binding with stray path (normalized to NULL)
+             INSERT INTO project_node_bindings(project_id,workspace_id,node_id,status,mode,path,access_status,created,updated)
+               VALUES('prj_1','default','nod_git','active','remote_git','/stray','unknown',10,20);",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path, NoPublisher).unwrap();
+    assert_eq!(schema_of(&path), schema_of(fresh().store.path()));
+    let bindings = s
+        .read::<_, steve_store::StoreError>(|r| {
+            steve_store::projects::bindings(r, "default", "prj_1")
+        })
+        .unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert_eq!(bindings[0].node_id.as_str(), "local");
+    assert_eq!(bindings[0].path.as_deref(), Some("/repo/core"));
+    assert_eq!(bindings[1].node_id.as_str(), "nod_git");
+    assert_eq!(
+        bindings[1].mode,
+        steve_types::ProjectNodeBindingMode::RemoteGit
+    );
+    assert_eq!(bindings[1].path, None);
+
+    // CHECK constraint rejects subsequent invalid rows and foreign keys remain intact.
+    s.fixture_write(|c| {
+        let fk_violations: i64 = c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+        assert_eq!(fk_violations, 0);
+        assert!(
+            c.execute(
+                "INSERT INTO project_node_bindings(project_id,workspace_id,node_id,status,mode,path,access_status,created,updated)
+                 VALUES('prj_1','default','nod_x','active','directory',NULL,'unknown',1,1)",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            c.execute(
+                "INSERT INTO project_node_bindings(project_id,workspace_id,node_id,status,mode,path,access_status,created,updated)
+                 VALUES('prj_1','default','nod_x','active','directory','','unknown',1,1)",
+                [],
+            )
+            .is_err()
+        );
+        assert!(
+            c.execute(
+                "INSERT INTO project_node_bindings(project_id,workspace_id,node_id,status,mode,path,access_status,created,updated)
+                 VALUES('prj_1','default','nod_x','active','remote_git','/not-allowed','unknown',1,1)",
+                [],
+            )
+            .is_err()
+        );
+        Ok(())
+    })
+    .unwrap();
+}

@@ -221,7 +221,19 @@ pub struct ProjectNodeBindingsResponse {
     pub bindings: Vec<ProjectNodeBinding>,
     /// Bindings whose Node is no longer visible/authorized in this workspace (still removable by id).
     pub unavailable_bindings: usize,
+    /// Stale/unavailable remote bindings visible only to workspace owners (`editable == true`) so
+    /// they can inspect or prune them; non-owners receive an empty list to prevent Node enumeration.
+    #[serde(default)]
+    pub stale_bindings: Vec<ProjectNodeBinding>,
     pub candidates: Vec<ProjectNodeCandidate>,
+}
+
+/// Response payload for `POST /api/projects/{id}/nodes/prune`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct PruneProjectNodeBindingsResponse {
+    pub project_id: ProjectId,
+    pub removed: Vec<NodeId>,
 }
 
 /// Request body for `PUT /api/projects/{id}/nodes/{node_id}`.

@@ -184,6 +184,7 @@ export type { ProjectNodeCandidate } from "./ProjectNodeCandidate";
 export type { ProposalTeam } from "./ProposalTeam";
 export type { ProtectedAccess } from "./ProtectedAccess";
 export type { ProtectedLocation } from "./ProtectedLocation";
+export type { PruneProjectNodeBindingsResponse } from "./PruneProjectNodeBindingsResponse";
 export type { RawJson } from "./RawJson";
 export type { Reason } from "./Reason";
 export type { ReasoningEffort } from "./ReasoningEffort";

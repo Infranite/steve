@@ -32,6 +32,7 @@ placement_reasons! {
     Unauthorized => "unauthorized",
     Project => "project",
     ProjectNodeUnbound => "project_node_unbound",
+    NodeMismatch => "node_mismatch",
     Affinity => "affinity",
     Tag => "tag",
     Offline => "offline",

@@ -317,9 +317,9 @@ function estimateWorklogRow(row: WorklogRow): number {
 }
 
 /* a folded run of process lines: how many and the latest one; opens in place */
-function ProcessRun({ count, last, renderChildren }: { count: number; last: any[]; renderChildren: () => ReactNode }) {
+function ProcessRun({ count, last, nodes, renderChildren }: { count: number; last: any[]; nodes?: readonly { id: string; name: string }[]; renderChildren: () => ReactNode }) {
   const t = useT(), [open, setOpen] = useState(false)
-  const preview = last[0] === "dispatch" ? formatDispatchTimeline(String(last[1] ?? ""), t) : String(last[1] ?? "")
+  const preview = last[0] === "dispatch" ? formatDispatchTimeline(String(last[1] ?? ""), t, nodes) : String(last[1] ?? "")
   return <Collapsible open={open} onOpenChange={setOpen} data-process-run={count}>
     <CollapsibleTrigger className="flex w-full min-w-0 items-center gap-2 py-1 text-left type-footnote text-muted-foreground hover:text-foreground">
       <span className="flex size-5 shrink-0 items-center justify-center"><ChevronRightIcon className={cn("size-3.5 transition-transform duration-180 ease-(--ease-out)", open && "rotate-90")} /></span>
@@ -533,6 +533,8 @@ export function ItemView({ id }: { id: string }) {
   }, [id])
 
   const i = useItemDetail(id)
+  const hasDispatchTimeline = !!i?.tl.some((e) => e[0] === "dispatch")
+  const { data: dispatchNodes } = useDispatchNodes(hasDispatchTimeline)
   useNotices(i?.rel?.tone === "fail")
   const work = useItemState(id)
   useSessionQueue(i?.qs)
@@ -852,7 +854,7 @@ export function ItemView({ id }: { id: string }) {
         <span className="shrink-0 type-footnote tabular-nums text-tertiary">{when(e)}</span>
       </div>
     )
-    const sysText = e[0] === "dispatch" ? formatDispatchTimeline(String(e[1] ?? ""), t) : String(e[1] ?? "")
+    const sysText = e[0] === "dispatch" ? formatDispatchTimeline(String(e[1] ?? ""), t, dispatchNodes?.nodes) : String(e[1] ?? "")
     return (
       <div key={n} className="flex items-center gap-2 py-1 type-footnote text-muted-foreground" data-timeline-sys>
         {mark}
@@ -864,7 +866,7 @@ export function ItemView({ id }: { id: string }) {
   }
   const renderWorklogRow = (row: WorklogRow) => {
     if (row.kind === "day") return <h3 className={cn("mb-1 type-label text-tertiary", !row.first && "mt-5")} data-day>{row.day}</h3>
-    if (row.kind === "run") return <ProcessRun count={row.items.length} last={row.items[row.items.length - 1].e} renderChildren={() => row.items.map(entry)} />
+    if (row.kind === "run") return <ProcessRun count={row.items.length} last={row.items[row.items.length - 1].e} nodes={dispatchNodes?.nodes} renderChildren={() => row.items.map(entry)} />
     return entry(row.item)
   }
 

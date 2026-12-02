@@ -326,6 +326,8 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/155.sql"),
     // 156: Project <-> Node bindings and portable Git metadata (backfills existing projects to their original Node).
     include_str!("../migrations/156.sql"),
+    // 157: enforce mode/path invariant on project_node_bindings via CHECK constraint.
+    include_str!("../migrations/157.sql"),
 ];
 
 /// 027's item columns and their one-time backfill (applied by `run_pending` when `items.phase` is missing).

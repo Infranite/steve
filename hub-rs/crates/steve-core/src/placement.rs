@@ -195,13 +195,13 @@ fn assess_bot(
     if project.is_some() && found.is_none() {
         return Ok(Err(vec![Rejection::Project]));
     }
-    let project_nodes = match &found {
-        Some(proj) => Some(
-            db.store()
-                .read(|r| steve_store::projects::active_binding_nodes(r, &proj.id))?,
-        ),
-        None => None,
-    };
+    let project_nodes =
+        match &found {
+            Some(proj) => Some(db.store().read(|r| {
+                steve_store::projects::active_binding_nodes(r, req.workspace, &proj.id)
+            })?),
+            None => None,
+        };
     let scope = db
         .store()
         .read(|r| bot_dispatch::scope_for(r, req.workspace, req.team, &bot.id))?;

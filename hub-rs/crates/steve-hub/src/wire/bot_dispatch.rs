@@ -28,6 +28,7 @@ pub(crate) fn text(reason: Reason) -> String {
         Reason::Unauthorized => steve_i18n::t!("hub.dispatch.unauthorized"),
         Reason::Project => steve_i18n::t!("hub.dispatch.project"),
         Reason::ProjectNodeUnbound => steve_i18n::t!("hub.dispatch.project_node_unbound"),
+        Reason::NodeMismatch => steve_i18n::t!("hub.dispatch.node_mismatch"),
         Reason::Affinity => steve_i18n::t!("hub.dispatch.affinity"),
         Reason::Tag => steve_i18n::t!("hub.dispatch.tag"),
         Reason::Offline => steve_i18n::t!("hub.dispatch.offline"),
@@ -119,7 +120,7 @@ fn project_binding_blocker(
     if archived || project_ws != ws {
         return Ok(Some(Reason::Project));
     }
-    let Some(binding) = steve_store::projects::active_binding(c, project_id, node)? else {
+    let Some(binding) = steve_store::projects::active_binding(c, ws, project_id, node)? else {
         return Ok(Some(Reason::ProjectNodeUnbound));
     };
     if node == "local" {
@@ -668,11 +669,7 @@ impl RoutedRuntime {
                 rejected.push(Reason::BindFailed);
                 continue;
             }
-            let failed_over = explanation.is_none()
-                && routes
-                    .initial
-                    .as_ref()
-                    .is_some_and(|p| p.node.as_str() != node.as_str());
+            let failed_over = routes.is_failover(node, explanation);
             let receipt = routes.placement(node, *priority, &choice, &rejected, explanation);
             match rt.bind_after_scoped(&plan, after, &receipt, system_context) {
                 Ok(()) => {
@@ -760,6 +757,15 @@ struct Routes {
 }
 
 impl Routes {
+    /// True only when binding the same Bot as the initial placement landed on a different Node
+    /// (unpinned failover), never when a subsequent session runs for a different Bot.
+    fn is_failover(&self, node: &str, override_explanation: Option<&PlacementExplanation>) -> bool {
+        override_explanation.is_none()
+            && self.initial.as_ref().is_some_and(|p| {
+                p.explanation.bot.as_str() == self.bot.id && p.node.as_str() != node
+            })
+    }
+
     fn placement(
         &self,
         node: &str,
@@ -787,12 +793,7 @@ impl Routes {
         // If binding landed on a different Node than initial placement selected (e.g. unpinned
         // failover when the initial Node went offline before bind), drop any `why` written for the
         // initial Node so the recorded receipt never contradicts actual execution.
-        if override_explanation.is_none()
-            && self
-                .initial
-                .as_ref()
-                .is_some_and(|p| p.node.as_str() != node)
-        {
+        if self.is_failover(node, override_explanation) {
             explanation.why = None;
             if explanation.fallback.is_none() {
                 explanation.fallback = rejected.first().copied();
@@ -904,5 +905,81 @@ mod tests {
         // what is only unverified does not keep a session from a Node; a mismatch does
         assert_eq!(blocks(Some(Reason::Pending)), None);
         assert_eq!(blocks(Some(Reason::Model)), Some(Reason::Model));
+    }
+
+    #[test]
+    fn failover_detection_matches_initial_bot_only() {
+        let make_bot = |id: &str| Bot {
+            id: id.into(),
+            workspace_id: "default".into(),
+            name: id.into(),
+            role: String::new(),
+            main: false,
+            harness: "claude-code".into(),
+            model: None,
+            rules: String::new(),
+            accept_mode: String::new(),
+            perm_mode: "ask".into(),
+            enabled: true,
+            revision: 1,
+            updated: 0,
+            persona: String::new(),
+            proactive: 0,
+            avatar: Default::default(),
+            prompt: None,
+            device: None,
+            owner: None,
+            reasoning_effort: Default::default(),
+            specialties: vec![],
+        };
+        let initial = BotPlacement {
+            rule_version: 1,
+            bot_revision: 1,
+            at: Millis(1),
+            node: "nod_mbp".into(),
+            required_node: None,
+            node_priority: 0,
+            harness: "claude-code".into(),
+            model: None,
+            reasoning_effort: Default::default(),
+            explanation: PlacementExplanation {
+                bot: "dev".into(),
+                reason: PlacementReason::SteveSelected,
+                why: Some("mbp was idle".into()),
+                rejected: vec![],
+                fallback: None,
+                deferred_by: None,
+            },
+        };
+        let same_bot = Routes {
+            bot: make_bot("dev"),
+            initial: Some(initial.clone()),
+            project: None,
+            nodes: vec![],
+        };
+        let other_bot = Routes {
+            bot: make_bot("review"),
+            initial: Some(initial),
+            project: None,
+            nodes: vec![],
+        };
+        let choice = HarnessChoice {
+            harness: "claude-code".into(),
+            model: None,
+            effort: None,
+        };
+
+        assert!(same_bot.is_failover("local", None));
+        assert!(!same_bot.is_failover("nod_mbp", None));
+        assert!(
+            !other_bot.is_failover("local", None),
+            "different bot binding on another node is not a failover of the initial bot"
+        );
+        let failover_receipt = same_bot.placement("local", 1, &choice, &[Reason::Offline], None);
+        assert_eq!(failover_receipt.explanation.why, None);
+        assert_eq!(failover_receipt.explanation.fallback, Some(Reason::Offline));
+
+        let other_receipt = other_bot.placement("local", 0, &choice, &[Reason::Offline], None);
+        assert_eq!(other_receipt.explanation.fallback, None);
     }
 }

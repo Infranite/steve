@@ -676,10 +676,10 @@ impl Tx<'_> {
                         && picked != h
                     {
                         choice_err = Some(PlacementBlocked {
-                            reason: PlacementRejection::Unauthorized,
+                            reason: PlacementRejection::NodeMismatch,
                             rejected: vec![PlacementBlocker {
                                 bot: Some(chosen.clone().into()),
-                                reason: PlacementRejection::Unauthorized,
+                                reason: PlacementRejection::NodeMismatch,
                             }],
                         });
                     }
@@ -2004,5 +2004,86 @@ mod tests {
         let after = k.db().item(&item.id).unwrap().unwrap();
         assert_eq!(after.bot_id.as_deref(), Some("review"));
         assert_eq!(k.db().sessions_of_item(&item.id).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_model_overriding_pinned_node_reports_node_mismatch() {
+        let k = Kit::new();
+        seed_extra_bot(&k, "review", "Review", true);
+        steve_store::testkit::hub::mutations::seed_users(k.db().store()).unwrap();
+        k.db()
+            .store()
+            .write::<_, steve_store::StoreError>(|tx| {
+                steve_store::nodes::create_pairing_as(tx, "code-mbp", "u", 1, 9999, true)?;
+                steve_store::nodes::claim_pairing(
+                    tx,
+                    "code-mbp",
+                    &steve_store::nodes::NewNode {
+                        node_id: "mbp",
+                        name: "HOME-MBP",
+                        pubkey: &[0u8; 32],
+                        fingerprint: "mbp",
+                    },
+                    2,
+                )?;
+                steve_store::bot_admin::set_bindings(
+                    tx,
+                    WS,
+                    "review",
+                    &["local".into(), "mbp".into()],
+                )?;
+                steve_store::bot_admin::set_bindings(
+                    tx,
+                    WS,
+                    "dev",
+                    &["local".into(), "mbp".into()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let item = k
+            .core
+            .create_item(CreateItem {
+                ws: WS.into(),
+                title: "Pinned local node".into(),
+                goal: "Must not let model switch to mbp".into(),
+                project: Some(None),
+                node: Some("local".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let job = k
+            .db()
+            .store()
+            .write(|w| bot_dispatch::claim_next_dispatch(w, "dsp_node_mismatch"))
+            .unwrap()
+            .expect("claimed job");
+        k.gw.set(|_, _| {
+            Ok(r#"{"bot":"review","node":"HOME-MBP","why":"try overriding pinned node"}"#.into())
+        });
+        k.core.run_dispatch_job(job).await;
+
+        assert_eq!(k.db().item(&item.id).unwrap().unwrap().bot_id, None);
+        let wait = k
+            .db()
+            .store()
+            .read::<_, steve_store::StoreError>(|r| bot_dispatch::item_wait(r, &item.id))
+            .unwrap()
+            .expect("wait state recorded");
+        assert_eq!(wait.blocked.reason, PlacementRejection::InvalidChoice);
+        assert_eq!(
+            wait.blocked.rejected[0].reason,
+            PlacementRejection::NodeMismatch
+        );
+        let tl = k.db().timeline(&item.id).unwrap();
+        assert!(
+            tl.iter().any(|m| {
+                m.text.contains("\"code\":\"invalid_choice\"")
+                    && m.text.contains("\"node\":\"mbp\"")
+                    && m.text.contains("\"reason\":\"node_mismatch\"")
+            }),
+            "timeline should record node_mismatch reason: {tl:?}"
+        );
     }
 }

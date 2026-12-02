@@ -186,7 +186,7 @@ pub fn plan(
             return Err(Archived);
         }
         let binding = store
-            .read(|r| steve_store::projects::active_binding(r, pid, "local"))
+            .read(|r| steve_store::projects::active_binding(r, &s.workspace_id, pid, "local"))
             .map_err(|_| Unreadable)?
             .ok_or(NotHere)?;
         if binding.mode != steve_types::ProjectNodeBindingMode::Directory {
@@ -266,7 +266,7 @@ fn item_worktree(
         return None;
     }
     let binding = store
-        .read(|r| steve_store::projects::active_binding(r, pid, "local"))
+        .read(|r| steve_store::projects::active_binding(r, workspace, pid, "local"))
         .ok()??;
     if binding.mode != steve_types::ProjectNodeBindingMode::Directory {
         return None;

@@ -124,3 +124,23 @@ test("every other key of a detail is a line; an empty list says nothing; an entr
   assert.deepEqual(m.detailLines(entry("onboard.start", null)), [])
   assert.deepEqual(m.changed(entry("bot.create", { name: "写文档" })), [])
 })
+
+test("project node binding audit actions render localized titles in zh-CN and en", async () => {
+  const i18n = await import("../src/i18n/index.ts")
+  const w = { names: { prj_1: "Core" }, purposes: {}, workspaceId: "default" }
+  const cases = [
+    ["project.node.bind", "绑定项目节点「Core」", "Project Node bound: Core"],
+    ["project.node.unbind", "解绑项目节点「Core」", "Project Node unbound: Core"],
+    ["project.node.prune", "清理不可用项目节点「Core」", "Unavailable project Nodes pruned: Core"],
+  ]
+  for (const [action, zhTitle, enTitle] of cases) {
+    const e = { id: 2, ts: 0, actor: "usr_1", action, target: "prj_1", detail: { node_id: "local" } }
+    assert.equal(m.auditTitle(e, w), zhTitle)
+    await i18n.default.changeLanguage("en")
+    try {
+      assert.equal(m.auditTitle(e, w), enTitle)
+    } finally {
+      await i18n.default.changeLanguage("zh-CN")
+    }
+  }
+})

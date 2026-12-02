@@ -16,6 +16,7 @@
   "hub.dispatch.permission": "节点不支持要求的权限模式。",
   "hub.dispatch.project": "节点不能访问该事项的项目或工作目录。",
   "hub.dispatch.project_node_unbound": "项目与该 Bot 没有共同的可用绑定节点，请先在项目中绑定并确认目标节点。",
+  "hub.dispatch.node_mismatch": "所选节点与事项已指定的执行节点冲突。",
   "hub.dispatch.affinity": "事项已有会话或文件在另一节点，不能自动迁移。",
   "hub.dispatch.tag": "节点未配置事项要求的标签。",
   "hub.dispatch.model": "节点未报告配置的模型。",
