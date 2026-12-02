@@ -3,8 +3,8 @@
 
 Runs as a post-step (`if: always()`) on self-hosted macOS CI and Release jobs:
 1. Deletes per-run ephemeral artifacts inside the checkout (`GITHUB_WORKSPACE`),
-   such as `rust-test-archive.tar.zst`, `release-binaries.tar`, and extracted
-   `hub-rs/target` directories.
+   such as `rust-test-archive.tar.zst`, `release-restic`, `release-assets`,
+   `web/dist`, and extracted `hub-rs/target` directories.
 2. Measures total disk usage under the runner workspace (`RUNNER_WORKSPACE`)
    without following symlinks.
 3. If usage exceeds `SELF_HOSTED_WORKSPACE_MAX_GB` (150 GiB), prunes persistent
@@ -29,10 +29,10 @@ BYTES_PER_GIB = 1024 ** 3
 
 DEFAULT_EPHEMERAL_PATHS: tuple[str, ...] = (
     "rust-test-archive.tar.zst",
-    "release-binaries.tar",
     "hub-rs/target",
-    "release-binaries",
+    "release-restic",
     "release-assets",
+    "web/dist",
     "ci-build-artifacts",
     "ci-artifacts",
 )

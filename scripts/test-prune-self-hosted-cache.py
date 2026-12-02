@@ -30,7 +30,8 @@ class PruneSelfHostedCacheTests(unittest.TestCase):
             workspace = Path(tmp) / "ws"
             checkout = workspace / "repo"
             write_bytes(checkout / "rust-test-archive.tar.zst", 500)
-            write_bytes(checkout / "release-binaries.tar", 400)
+            write_bytes(checkout / "release-restic" / "restic", 400)
+            write_bytes(checkout / "web" / "dist" / "index.html", 200)
             write_bytes(checkout / "hub-rs" / "target" / "debug" / "bin", 600)
             write_bytes(checkout / "src" / "keep.rs", 100)
             write_bytes(workspace / "cargo-target-ci" / "deps" / "lib.rlib", 1000)
@@ -42,11 +43,12 @@ class PruneSelfHostedCacheTests(unittest.TestCase):
             )
             self.assertEqual(
                 set(report.removed_ephemeral),
-                {"rust-test-archive.tar.zst", "release-binaries.tar", "hub-rs/target"},
+                {"rust-test-archive.tar.zst", "release-restic", "web/dist", "hub-rs/target"},
             )
             self.assertEqual(report.pruned_caches, ())
             self.assertFalse((checkout / "rust-test-archive.tar.zst").exists())
-            self.assertFalse((checkout / "release-binaries.tar").exists())
+            self.assertFalse((checkout / "release-restic").exists())
+            self.assertFalse((checkout / "web" / "dist").exists())
             self.assertFalse((checkout / "hub-rs" / "target").exists())
             self.assertTrue((checkout / "src" / "keep.rs").exists())
             self.assertTrue((workspace / "cargo-target-ci" / "deps" / "lib.rlib").exists())
