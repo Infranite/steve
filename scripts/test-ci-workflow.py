@@ -61,17 +61,6 @@ def extract_job_block(text, job_name, workflow_path=CI_WORKFLOW):
     return match.group("body")
 
 
-def extract_apple_path_regex(text):
-    changes = extract_job_block(text, "changes")
-    match = re.search(
-        r"if grep -qE '([^']+)' files\.txt; then echo \"apple=true\"; else echo \"apple=false\"; fi",
-        changes,
-    )
-    if not match:
-        raise AssertionError("PR apple path filter regex not found in changes job")
-    return match.group(1)
-
-
 def extract_gate_python(text):
     gate = extract_job_block(text, "test")
     match = re.search(r"python3 - <<'PY'\n(?P<code>.*?)\n\s+PY\b", gate, re.DOTALL)
@@ -95,7 +84,7 @@ class CiWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.text = CI_WORKFLOW.read_text(encoding="utf-8")
-        cls.apple_pattern = re.compile(extract_apple_path_regex(cls.text))
+        cls.ci_changes = load_script_module("test_ci_workflow_changes", "ci-changes.py")
         cls.gate_code = compile(extract_gate_python(cls.text), str(CI_WORKFLOW), "exec")
 
     def run_gate(self, event_name, results):
@@ -104,6 +93,11 @@ class CiWorkflowTests(unittest.TestCase):
             exec(self.gate_code, {})
 
     def test_pr_apple_path_filter_matches_only_apple_script_and_workflow(self):
+        changes = extract_job_block(self.text, "changes")
+        self.assertIn("python3 scripts/ci-changes.py", changes)
+        for out_key in ("skip", "rust", "web", "web_dist", "postgres", "release_check", "apple"):
+            self.assertIn(f"{out_key}:", changes)
+
         should_match = (
             "apple/SteveClient.xcodeproj/project.pbxproj",
             "apple/Packages/SteveClientKit/Sources/App.swift",
@@ -123,10 +117,10 @@ class CiWorkflowTests(unittest.TestCase):
         )
         for path in should_match:
             with self.subTest(match=path):
-                self.assertIsNotNone(self.apple_pattern.search(path))
+                self.assertTrue(self.ci_changes.classify_paths([path], event_name="pull_request").apple)
         for path in should_skip:
             with self.subTest(skip=path):
-                self.assertIsNone(self.apple_pattern.search(path))
+                self.assertFalse(self.ci_changes.classify_paths([path], event_name="pull_request").apple)
 
     def test_apple_job_reuses_web_dist_without_node_rebuild(self):
         apple = extract_job_block(self.text, "apple")
@@ -153,6 +147,7 @@ class CiWorkflowTests(unittest.TestCase):
         web_build = extract_job_block(self.text, "web-build")
         self.assertIn("runs-on: ubuntu-22.04", web_build)
         self.assertIn("npm run build:web:vite", web_build)
+        self.assertIn("test -f web/dist/index.html", web_build)
         self.assertIn("name: ci-web-dist", web_build)
         self.assertIn("path: web/dist", web_build)
         for forbidden in ("npm run check", "npm run test:web", "playwright", "npm run build:web\n"):
@@ -175,61 +170,252 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("npm run check && npm run test:web && npm run build:web:vite", release_web)
         self.assertNotIn("&& npm run build:web\n", release_web)
 
-    def test_gate_allows_skipped_apple_only_on_non_apple_pr_or_release_notes_skip(self):
-        # Web-only PR: apple and macOS Rust skipped, web & browser-extended pass -> gate passes.
+    def test_job_path_gating_expressions_match_skip_matrix(self):
+        expected_conditions = {
+            "web-build": (
+                "needs: changes",
+                "needs.changes.outputs.skip != 'true'",
+                "(github.event_name != 'pull_request' || needs.changes.outputs.web_dist != 'false')",
+            ),
+            "web": (
+                "needs: changes",
+                "needs.changes.outputs.skip != 'true'",
+                "(github.event_name != 'pull_request' || needs.changes.outputs.web != 'false')",
+            ),
+            "browser-extended": (
+                "needs: changes",
+                "needs.changes.outputs.skip != 'true'",
+                "needs.changes.outputs.web != 'false'",
+            ),
+            "rust-build-linux": (
+                "needs: changes",
+                "needs.changes.outputs.skip != 'true'",
+                "(github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false')",
+            ),
+            "postgres-contract": (
+                "needs: changes",
+                "needs.changes.outputs.skip != 'true'",
+                "(github.event_name != 'pull_request' || needs.changes.outputs.postgres != 'false')",
+            ),
+            "release-check": (
+                "needs: [changes, web-build]",
+                "needs.changes.outputs.skip != 'true'",
+                "needs.web-build.result == 'success'",
+                "(github.event_name != 'pull_request' || needs.changes.outputs.release_check != 'false')",
+            ),
+            "apple": (
+                "needs: [changes, web-build]",
+                "needs.web-build.result == 'success'",
+                "needs.changes.outputs.skip != 'true'",
+                "(github.event_name != 'pull_request' || needs.changes.outputs.apple != 'false')",
+            ),
+        }
+        for job_name, fragments in expected_conditions.items():
+            body = extract_job_block(self.text, job_name)
+            for fragment in fragments:
+                with self.subTest(job=job_name, fragment=fragment):
+                    self.assertIn(fragment, body)
+        scripts = extract_job_block(self.text, "scripts")
+        self.assertNotRegex(scripts, r"(?m)^    if:")
+        script_checks = (CI_WORKFLOW.parents[2] / "scripts/ci-script-checks.sh").read_text(encoding="utf-8")
+        self.assertIn("python3 scripts/check-read-side-guard.py", script_checks)
+        self.assertIn("python3 scripts/test-check-read-side-guard.py", script_checks)
+        self.assertIn("python3 scripts/test-ci-changes.py", script_checks)
+
+    def test_gate_allows_skipped_jobs_according_to_path_gating_and_release_notes_skip(self):
+        # Pure Web UI PR: skips Rust, postgres, release-check, and apple; web-build, web & browser-extended pass -> gate passes.
         self.run_gate(
             "pull_request",
             make_results(
-                {**PR_SKIPPED_MACOS_RUST, "apple": "skipped"},
-                changes_outputs={"skip": "false", "apple": "false", "web": "true"},
+                {
+                    **PR_SKIPPED_MACOS_RUST,
+                    "rust-build-linux": "skipped",
+                    "rust-test-linux": "skipped",
+                    "rust-linux": "skipped",
+                    "postgres-contract": "skipped",
+                    "release-check": "skipped",
+                    "apple": "skipped",
+                },
+                changes_outputs={
+                    "skip": "false",
+                    "rust": "false",
+                    "web": "true",
+                    "web_dist": "true",
+                    "postgres": "false",
+                    "release_check": "false",
+                    "apple": "false",
+                },
             ),
         )
-        # Rust-only PR: apple, macOS Rust, and browser-extended skipped -> gate passes.
+        # Docs/scripts-only PR: skips Rust, web-build, web, browser-extended, postgres, release-check, and apple -> gate passes.
         self.run_gate(
             "pull_request",
             make_results(
-                {**PR_SKIPPED_MACOS_RUST, "apple": "skipped", "browser-extended": "skipped"},
-                changes_outputs={"skip": "false", "apple": "false", "web": "false"},
+                {
+                    **PR_SKIPPED_MACOS_RUST,
+                    "web-build": "skipped",
+                    "web": "skipped",
+                    "browser-extended": "skipped",
+                    "rust-build-linux": "skipped",
+                    "rust-test-linux": "skipped",
+                    "rust-linux": "skipped",
+                    "postgres-contract": "skipped",
+                    "release-check": "skipped",
+                    "apple": "skipped",
+                },
+                changes_outputs={
+                    "skip": "false",
+                    "rust": "false",
+                    "web": "false",
+                    "web_dist": "false",
+                    "postgres": "false",
+                    "release_check": "false",
+                    "apple": "false",
+                },
             ),
         )
-        # Apple PR: apple runs and succeeds, macOS Rust skipped -> gate passes.
+        # Non-store Rust PR: skips postgres, apple, web, and browser-extended; web-build builds ci-web-dist for release-check -> gate passes.
         self.run_gate(
             "pull_request",
             make_results(
-                {**PR_SKIPPED_MACOS_RUST, "browser-extended": "skipped"},
-                changes_outputs={"skip": "false", "apple": "true", "web": "false"},
+                {
+                    **PR_SKIPPED_MACOS_RUST,
+                    "web": "skipped",
+                    "browser-extended": "skipped",
+                    "postgres-contract": "skipped",
+                    "apple": "skipped",
+                },
+                changes_outputs={
+                    "skip": "false",
+                    "rust": "true",
+                    "web": "false",
+                    "web_dist": "true",
+                    "postgres": "false",
+                    "release_check": "true",
+                    "apple": "false",
+                },
             ),
         )
-        # Release-notes-only push: skipped jobs allowed -> gate passes.
+        # Store Rust PR: runs Linux Rust, postgres-contract, web-build, and release-check; skips web, browser-extended, and apple -> gate passes.
+        self.run_gate(
+            "pull_request",
+            make_results(
+                {
+                    **PR_SKIPPED_MACOS_RUST,
+                    "web": "skipped",
+                    "browser-extended": "skipped",
+                    "apple": "skipped",
+                },
+                changes_outputs={
+                    "skip": "false",
+                    "rust": "true",
+                    "web": "false",
+                    "web_dist": "true",
+                    "postgres": "true",
+                    "release_check": "true",
+                    "apple": "false",
+                },
+            ),
+        )
+        # Apple-only PR: web-build and apple pass; Rust, postgres, release-check, web, and browser-extended skipped -> gate passes.
+        self.run_gate(
+            "pull_request",
+            make_results(
+                {
+                    **PR_SKIPPED_MACOS_RUST,
+                    "web": "skipped",
+                    "browser-extended": "skipped",
+                    "rust-build-linux": "skipped",
+                    "rust-test-linux": "skipped",
+                    "rust-linux": "skipped",
+                    "postgres-contract": "skipped",
+                    "release-check": "skipped",
+                },
+                changes_outputs={
+                    "skip": "false",
+                    "rust": "false",
+                    "web": "false",
+                    "web_dist": "true",
+                    "postgres": "false",
+                    "release_check": "false",
+                    "apple": "true",
+                },
+            ),
+        )
+        # Packaging-only PR: web-build and release-check pass; Rust, postgres, web, browser-extended, and apple skipped -> gate passes.
+        self.run_gate(
+            "pull_request",
+            make_results(
+                {
+                    **PR_SKIPPED_MACOS_RUST,
+                    "web": "skipped",
+                    "browser-extended": "skipped",
+                    "rust-build-linux": "skipped",
+                    "rust-test-linux": "skipped",
+                    "rust-linux": "skipped",
+                    "postgres-contract": "skipped",
+                    "apple": "skipped",
+                },
+                changes_outputs={
+                    "skip": "false",
+                    "rust": "false",
+                    "web": "false",
+                    "web_dist": "true",
+                    "postgres": "false",
+                    "release_check": "true",
+                    "apple": "false",
+                },
+            ),
+        )
+        # Release-notes-only PR & push: heavy jobs including `web-build` and `web` skipped -> gate passes.
+        for event_name in ("pull_request", "push"):
+            self.run_gate(
+                event_name,
+                make_results(
+                    {
+                        "web-build": "skipped",
+                        "web": "skipped",
+                        "browser-extended": "skipped",
+                        "rust-build-linux": "skipped",
+                        "rust-build-macos": "skipped",
+                        "rust-test-linux": "skipped",
+                        "rust-test-macos": "skipped",
+                        "rust-linux": "skipped",
+                        "rust-macos": "skipped",
+                        "apple": "skipped",
+                        "postgres-contract": "skipped",
+                        "release-check": "skipped",
+                    },
+                    changes_outputs={"skip": "true", "apple": "true", "web": "false", "web_dist": "true"},
+                ),
+            )
+        # Normal main push without web changes: only browser-extended may skip; all other jobs must succeed.
         self.run_gate(
             "push",
             make_results(
-                {
-                    "rust-build-linux": "skipped",
-                    "rust-build-macos": "skipped",
-                    "rust-test-linux": "skipped",
-                    "rust-test-macos": "skipped",
-                    "rust-linux": "skipped",
-                    "rust-macos": "skipped",
-                    "apple": "skipped",
-                    "postgres-contract": "skipped",
-                    "browser-extended": "skipped",
-                    "release-check": "skipped",
+                {"browser-extended": "skipped"},
+                changes_outputs={
+                    "skip": "false",
+                    "rust": "true",
+                    "web": "false",
+                    "web_dist": "true",
+                    "postgres": "true",
+                    "release_check": "true",
+                    "apple": "true",
                 },
-                changes_outputs={"skip": "true", "apple": "true", "web": "false"},
             ),
         )
         # merge_group: changes skipped, every other job succeeds -> gate passes.
         self.run_gate("merge_group", make_results(changes_result="skipped"))
 
-    def test_gate_fails_closed_on_missing_required_apple_or_web_failure(self):
+    def test_gate_fails_closed_on_missing_required_jobs_or_invalid_skips(self):
         failing_cases = [
             (
                 "apple_pr_skipped",
                 "pull_request",
                 make_results(
                     {**PR_SKIPPED_MACOS_RUST, "apple": "skipped"},
-                    changes_outputs={"skip": "false", "apple": "true", "web": "false"},
+                    changes_outputs={"skip": "false", "rust": "true", "web": "false", "web_dist": "true", "postgres": "true", "release_check": "true", "apple": "true"},
                 ),
             ),
             (
@@ -237,15 +423,63 @@ class CiWorkflowTests(unittest.TestCase):
                 "pull_request",
                 make_results(
                     {**PR_SKIPPED_MACOS_RUST, "apple": "cancelled"},
-                    changes_outputs={"skip": "false", "apple": "true", "web": "false"},
+                    changes_outputs={"skip": "false", "rust": "true", "web": "false", "web_dist": "true", "postgres": "true", "release_check": "true", "apple": "true"},
+                ),
+            ),
+            (
+                "rust_pr_skipped_rust_when_rust_true",
+                "pull_request",
+                make_results(
+                    {**PR_SKIPPED_MACOS_RUST, "rust-build-linux": "skipped", "rust-test-linux": "skipped", "rust-linux": "skipped", "apple": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "true", "web": "false", "web_dist": "true", "postgres": "true", "release_check": "true", "apple": "false"},
+                ),
+            ),
+            (
+                "store_pr_skipped_postgres_when_postgres_true",
+                "pull_request",
+                make_results(
+                    {**PR_SKIPPED_MACOS_RUST, "postgres-contract": "skipped", "apple": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "true", "web": "false", "web_dist": "true", "postgres": "true", "release_check": "true", "apple": "false"},
+                ),
+            ),
+            (
+                "rust_pr_skipped_release_check_when_release_check_true",
+                "pull_request",
+                make_results(
+                    {**PR_SKIPPED_MACOS_RUST, "release-check": "skipped", "apple": "skipped", "web": "skipped", "browser-extended": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "true", "web": "false", "web_dist": "true", "postgres": "false", "release_check": "true", "apple": "false"},
+                ),
+            ),
+            (
+                "rust_pr_skipped_web_build_when_web_dist_true",
+                "pull_request",
+                make_results(
+                    {**PR_SKIPPED_MACOS_RUST, "web-build": "skipped", "web": "skipped", "browser-extended": "skipped", "release-check": "skipped", "apple": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "true", "web": "false", "web_dist": "true", "postgres": "false", "release_check": "true", "apple": "false"},
+                ),
+            ),
+            (
+                "web_pr_skipped_web_when_web_true",
+                "pull_request",
+                make_results(
+                    {**PR_SKIPPED_MACOS_RUST, "web": "skipped", "rust-build-linux": "skipped", "rust-test-linux": "skipped", "rust-linux": "skipped", "postgres-contract": "skipped", "release-check": "skipped", "apple": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "false", "web": "true", "web_dist": "true", "postgres": "false", "release_check": "false", "apple": "false"},
+                ),
+            ),
+            (
+                "web_pr_skipped_browser_extended_when_web_true",
+                "pull_request",
+                make_results(
+                    {**PR_SKIPPED_MACOS_RUST, "browser-extended": "skipped", "rust-build-linux": "skipped", "rust-test-linux": "skipped", "rust-linux": "skipped", "postgres-contract": "skipped", "release-check": "skipped", "apple": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "false", "web": "true", "web_dist": "true", "postgres": "false", "release_check": "false", "apple": "false"},
                 ),
             ),
             (
                 "non_apple_pr_web_failed",
                 "pull_request",
                 make_results(
-                    {**PR_SKIPPED_MACOS_RUST, "web": "failure", "apple": "skipped"},
-                    changes_outputs={"skip": "false", "apple": "false", "web": "true"},
+                    {**PR_SKIPPED_MACOS_RUST, "web": "failure", "apple": "skipped", "release-check": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "false", "web": "true", "web_dist": "true", "postgres": "false", "release_check": "false", "apple": "false"},
                 ),
             ),
             (
@@ -253,7 +487,7 @@ class CiWorkflowTests(unittest.TestCase):
                 "pull_request",
                 make_results(
                     {**PR_SKIPPED_MACOS_RUST, "web-build": "failure", "apple": "skipped", "release-check": "skipped"},
-                    changes_outputs={"skip": "false", "apple": "false", "web": "true"},
+                    changes_outputs={"skip": "false", "rust": "false", "web": "true", "web_dist": "true", "postgres": "false", "release_check": "false", "apple": "false"},
                 ),
             ),
             (
@@ -261,7 +495,47 @@ class CiWorkflowTests(unittest.TestCase):
                 "pull_request",
                 make_results(
                     {**PR_SKIPPED_MACOS_RUST, "apple": "failure"},
-                    changes_outputs={"skip": "false", "apple": "false", "web": "false"},
+                    changes_outputs={"skip": "false", "rust": "true", "web": "false", "web_dist": "true", "postgres": "true", "release_check": "true", "apple": "false"},
+                ),
+            ),
+            (
+                "main_push_cannot_skip_rust_when_skip_false",
+                "push",
+                make_results(
+                    {"rust-build-linux": "skipped", "rust-test-linux": "skipped", "rust-linux": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "false", "web": "false", "web_dist": "false", "postgres": "false", "release_check": "false", "apple": "false"},
+                ),
+            ),
+            (
+                "main_push_cannot_skip_web_when_skip_false",
+                "push",
+                make_results(
+                    {"web": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "true", "web": "false", "web_dist": "false", "postgres": "true", "release_check": "true", "apple": "true"},
+                ),
+            ),
+            (
+                "main_push_cannot_skip_web_build_when_skip_false",
+                "push",
+                make_results(
+                    {"web-build": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "true", "web": "false", "web_dist": "false", "postgres": "true", "release_check": "true", "apple": "true"},
+                ),
+            ),
+            (
+                "main_push_cannot_skip_postgres_when_skip_false",
+                "push",
+                make_results(
+                    {"postgres-contract": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "true", "web": "false", "web_dist": "true", "postgres": "false", "release_check": "true", "apple": "true"},
+                ),
+            ),
+            (
+                "main_push_cannot_skip_release_check_when_skip_false",
+                "push",
+                make_results(
+                    {"release-check": "skipped"},
+                    changes_outputs={"skip": "false", "rust": "true", "web": "false", "web_dist": "true", "postgres": "true", "release_check": "false", "apple": "true"},
                 ),
             ),
             (
@@ -286,9 +560,24 @@ class CiWorkflowTests(unittest.TestCase):
                 make_results({"apple": "skipped"}, changes_result="skipped"),
             ),
             (
+                "merge_group_web_build_skipped",
+                "merge_group",
+                make_results({"web-build": "skipped"}, changes_result="skipped"),
+            ),
+            (
+                "merge_group_web_skipped",
+                "merge_group",
+                make_results({"web": "skipped"}, changes_result="skipped"),
+            ),
+            (
                 "changes_failed",
                 "pull_request",
                 make_results({**PR_SKIPPED_MACOS_RUST, "apple": "skipped"}, changes_result="failure"),
+            ),
+            (
+                "changes_skipped_on_pr",
+                "pull_request",
+                make_results({**PR_SKIPPED_MACOS_RUST}, changes_result="skipped"),
             ),
         ]
         for name, event_name, results in failing_cases:
