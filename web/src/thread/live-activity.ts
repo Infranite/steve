@@ -22,7 +22,7 @@ export type StepView = {
   mono: boolean
   /** Single-line / path-folded hover text. */
   full?: string
-  /** Verbatim command preserving full paths and multiline/heredoc structure with in-place env redaction. */
+  /** Verbatim command preserving full paths and multiline/heredoc structure. */
   raw?: string
 }
 export type DoingStep = { text: string; concrete: boolean; isCommand: boolean; full?: string }
@@ -37,14 +37,14 @@ export function stepView(e: any[]): StepView {
   if (e[1] === "search") return { I: SearchIcon, verb: t("core:transcript.search"), subj: oneLine(e[11] ?? e[3]), mono: true, full: e[11] != null ? String(e[11]) : undefined }
   if (e[1] === "run") {
     const cmd = String(e[11] ?? [e[2], e[3]].filter(Boolean).join(" "))
-    const { summary, sanitizedFull, redactedCommand } = summarizeShellCommand(cmd)
+    const { summary, foldedFull } = summarizeShellCommand(cmd)
     return {
       I: TerminalIcon,
       verb: e[10] ? oneLine(e[10]) : t("core:transcript.run"),
       subj: summary || oneLine(cmd),
       mono: true,
-      full: sanitizedFull || cmd,
-      raw: redactedCommand || cmd,
+      full: foldedFull || cmd,
+      raw: cmd.trim() || cmd,
     }
   }
   return {

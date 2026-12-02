@@ -21,7 +21,7 @@ let seq = 0
 const ev = (n: number, kind: string, data: Record<string, unknown>): REvent => ({ seq: ++seq, ts: s(n), kind, data })
 const tool = (n: number, v: Record<string, unknown>, phase = "succeeded"): REvent => ev(n, "tool", { tool: { id: "t" + seq, origin: "harness", phase, ...v } })
 const long = "cargo test --workspace --all-features --no-fail-fast -- --test-threads=1 --nocapture cycle::replans_after_an_archived_result_without_losing_the_queue"
-const permCmd = "git push origin steve/st-263 --token [REDACTED]"
+const permCmd = "git push origin steve/st-263 --token tok_demo_263"
 const events: Record<string, REvent[]> = {
   s1: [ev(250, "user", { text: "跑一遍全部测试", via: "me" }), tool(260, { name: "Bash", category: "exec", title: long, target: long, action: { type: "exec", command: long } }, "running")],
   s2: [

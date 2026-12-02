@@ -43,9 +43,6 @@ pub(super) fn hot_all(store: &Store, routes: &RuntimeRoutes) -> steve_store::Res
         out.extend(r.message_views().hot()?.into_iter().map(View::Message));
         for v in &mut out {
             routes.apply_to(v);
-            if let View::Decision(d) = v {
-                crate::api::slim::redact_decision_view(d);
-            }
         }
         Ok(out)
     })
@@ -96,9 +93,6 @@ pub(super) fn of(
     };
     for v in &mut views {
         routes.apply_to(v);
-        if let View::Decision(d) = v {
-            crate::api::slim::redact_decision_view(d);
-        }
     }
     Ok(views)
 }

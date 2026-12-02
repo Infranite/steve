@@ -1193,11 +1193,6 @@ pub(super) fn describe() {
         "Main-thread progress updates suppressed by emission throttling. Labels: kind (thought)."
     );
     describe_counter!(
-        "steve_thread_progress_redactions_total",
-        Count,
-        "Thread progress, session event, and approval display fields where credential patterns were redacted before live publication or persistence."
-    );
-    describe_counter!(
         "steve_thread_live_hydrations_total",
         Count,
         "GET /api/summary responses that hydrated an active main-thread live snapshot."

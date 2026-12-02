@@ -162,27 +162,28 @@ test("isFailedStopReason and faultedTextOf classify failure accurately", () => {
   assert.equal(faultedTextOf([["sys", "normal"]]), "")
 })
 
-test("stepView, doingStep, and faultedTextOf preserve Hub-redacted text across display and tooltip", () => {
-  const redactedCmd = 'curl -H "Authorization: Bearer [REDACTED]"\n  "https://api.example.com/v1?api_key=[REDACTED]&env=prod"'
+test("stepView, doingStep, and faultedTextOf preserve URLs, tokens, headers, and env vars verbatim", () => {
+  const verbatimCmd = 'TOKEN_LIMIT=4000 curl -H "Authorization: Bearer tok_abc"\n  "https://api.example.com/v1/doc/99?id=99&token=url_tok_99&api_key=key_99&env=prod"'
   const runEv = toolTuple({
-    id: "c-sec",
+    id: "c-verb",
     origin: "harness",
     name: "Bash",
     category: "exec",
     phase: "running",
-    action: { type: "exec", command: redactedCmd },
+    action: { type: "exec", command: verbatimCmd },
   })
   const sv = stepView(runEv)
-  assert.equal(sv.subj, 'curl -H "Authorization: Bearer [REDACTED]" "https://api.example.com/v1?api_key=[REDACTED]&env=prod"')
-  assert.equal(sv.full, redactedCmd)
-  assert.equal(doing([runEv]), '运行 curl -H "Authorization: Bearer [REDACTED]" "https://api.example.com/v1?api_key=[REDACTED]&env=prod"')
+  assert.equal(sv.subj, 'curl -H "Authorization: Bearer tok_abc" "https://api.example.com/v1/doc/99?id=99&token=url_tok_99&api_key=key_99&env=prod"')
+  assert.equal(sv.full, verbatimCmd)
+  assert.equal(sv.raw, verbatimCmd)
+  assert.equal(doing([runEv]), '运行 curl -H "Authorization: Bearer tok_abc" "https://api.example.com/v1/doc/99?id=99&token=url_tok_99&api_key=key_99&env=prod"')
 
-  const faultOut = faultedTextOf([["sys", "auth failed with\n  token=[REDACTED]", "faulted"]])
-  assert.equal(faultOut, "auth failed with token=[REDACTED]")
+  const faultOut = faultedTextOf([["sys", "auth failed with\n  token=tok_fault_123", "faulted"]])
+  assert.equal(faultOut, "auth failed with token=tok_fault_123")
 })
 
-test("stepView and doingStep summarize shell commands, fold paths, and preserve sanitized full command", () => {
-  const brainCmd = 'BRAIN="/Users/user/.steve/data/node/state/default-1/usr_1/bot_1/brain" API_TOKEN="secret-123" python3 /Users/user/.steve/worktrees/ST-325/scripts/check.py'
+test("stepView and doingStep summarize shell commands, fold paths, and preserve verbatim env values", () => {
+  const brainCmd = 'BRAIN="/Users/user/.steve/data/node/state/default-1/usr_1/bot_1/brain" TOKEN_LIMIT=4000 API_TOKEN="tok-123" python3 /Users/user/.steve/worktrees/ST-325/scripts/check.py'
   const brainEv = toolTuple({
     id: "c-brain",
     origin: "harness",
@@ -197,7 +198,7 @@ test("stepView and doingStep summarize shell commands, fold paths, and preserve 
   assert.equal(brainStep.concrete, true)
   assert.equal(
     brainStep.full,
-    '运行 BRAIN="~/.steve/data/…/brain" API_TOKEN=[REDACTED] python3 ~/.steve/worktrees/ST-325/scripts/check.py',
+    '运行 BRAIN="~/.steve/data/…/brain" TOKEN_LIMIT=4000 API_TOKEN="tok-123" python3 ~/.steve/worktrees/ST-325/scripts/check.py',
   )
 
   const ulimitCmd = "ulimit -n 8192 && cargo +1.99.1 test --locked --manifest-path hub-rs/Cargo.toml -p steve-core -- --test-threads=8 && cargo +1.99.1 test --locked -p steve-hub"
@@ -217,8 +218,8 @@ test("stepView and doingStep summarize shell commands, fold paths, and preserve 
   assert.equal(ulimitStep.full, `运行 ${ulimitCmd}`)
 })
 
-test("stepView preserves verbatim multiline/heredoc raw command and full paths while redacting secrets consistently", () => {
-  const cmd = "cat <<'EOF' > /Users/user/.steve/data/node/state/runs/r42/output.log\nhello world\nEOF\npython3 script.py API_TOKEN=supersecret123"
+test("stepView preserves verbatim multiline/heredoc raw command and full paths without masking", () => {
+  const cmd = "cat <<'EOF' > /Users/user/.steve/data/node/state/runs/r42/output.log\nhello world\nEOF\npython3 script.py TOKEN_LIMIT=4000 API_TOKEN=tok123"
   const ev = toolTuple({
     id: "c-heredoc",
     origin: "harness",
@@ -229,6 +230,6 @@ test("stepView preserves verbatim multiline/heredoc raw command and full paths w
   })
   const sv = stepView(ev)
   assert.equal(sv.subj, "cat <<'EOF' > ~/.steve/data/…/output.log")
-  assert.equal(sv.full, "cat <<'EOF' > ~/.steve/data/…/output.log\nhello world\nEOF\npython3 script.py API_TOKEN=[REDACTED]")
-  assert.equal(sv.raw, "cat <<'EOF' > /Users/user/.steve/data/node/state/runs/r42/output.log\nhello world\nEOF\npython3 script.py API_TOKEN=[REDACTED]")
+  assert.equal(sv.full, "cat <<'EOF' > ~/.steve/data/…/output.log\nhello world\nEOF\npython3 script.py TOKEN_LIMIT=4000 API_TOKEN=tok123")
+  assert.equal(sv.raw, "cat <<'EOF' > /Users/user/.steve/data/node/state/runs/r42/output.log\nhello world\nEOF\npython3 script.py TOKEN_LIMIT=4000 API_TOKEN=tok123")
 })

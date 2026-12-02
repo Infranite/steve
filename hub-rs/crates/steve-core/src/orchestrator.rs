@@ -5648,8 +5648,8 @@ impl Tx<'_> {
             }
             ("approve", _) => {
                 const DECISION_NOTE_QUESTION_MAX_CHARS: usize = 4_000;
-                let safe_question =
-                    crate::thread::redact_and_bound(&d.question, DECISION_NOTE_QUESTION_MAX_CHARS);
+                let bounded_question =
+                    crate::thread::bound_chars(&d.question, DECISION_NOTE_QUESTION_MAX_CHARS);
                 let yes = choice == "yes";
                 let note = format!(
                     "{}{}",
@@ -5659,27 +5659,27 @@ impl Tx<'_> {
                         (false, true) => "你批准了：",
                         (false, false) => "你拒绝了：",
                     },
-                    safe_question
+                    bounded_question
                 );
                 let m = match (is_delegated, yes) {
                     (true, true) => {
                         format!(
                             "替我审批批准了：{}{}",
-                            safe_question,
+                            bounded_question,
                             with(text, "。补充：")
                         )
                     }
                     (true, false) => format!(
                         "替我审批拒绝了：{}{}。不要执行这个操作。",
-                        safe_question,
+                        bounded_question,
                         with(text, "。原因：")
                     ),
                     (false, true) => {
-                        format!("用户批准了：{}{}", safe_question, with(text, "。补充："))
+                        format!("用户批准了：{}{}", bounded_question, with(text, "。补充："))
                     }
                     (false, false) => format!(
                         "用户拒绝了：{}{}。不要执行这个操作。",
-                        safe_question,
+                        bounded_question,
                         with(text, "。原因：")
                     ),
                 };
@@ -6025,7 +6025,7 @@ impl Tx<'_> {
             let mut revision = None;
             if let Some(i) = i {
                 const DISMISS_TIMELINE_QUESTION_MAX_CHARS: usize = 80;
-                let safe_question = crate::thread::redact_and_bound(
+                let bounded_question = crate::thread::bound_chars(
                     &d.question,
                     DISMISS_TIMELINE_QUESTION_MAX_CHARS,
                 );
@@ -6033,7 +6033,7 @@ impl Tx<'_> {
                     &i.id,
                     actor,
                     "me",
-                    &format!("撤回了待处理：{safe_question}"),
+                    &format!("撤回了待处理：{bounded_question}"),
                     None,
                 )?;
                 let busy = self

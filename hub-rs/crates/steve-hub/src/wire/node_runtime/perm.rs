@@ -19,9 +19,9 @@ const EXPIRED: &str = "审批已过期";
 const SUPERSEDED: &str = "这一轮已经结束，授权不再需要";
 /// Cards the sweep closes per round.
 const SWEEP: i64 = 50;
-/// Max characters retained for a redacted permission card title or transcript entry.
+/// Max characters retained for a permission card title or transcript entry.
 const PERMISSION_TITLE_MAX_CHARS: usize = 4_000;
-/// Max characters retained for a redacted permission action preview (`decisions.draft`).
+/// Max characters retained for a permission action preview (`decisions.draft`).
 const PERMISSION_DRAFT_MAX_CHARS: usize = 2_000;
 
 impl NodeRuntime {
@@ -141,11 +141,10 @@ impl NodeRuntime {
             steve_types::WaitTimeoutAction::Close,
         )
         .ok();
-        let safe_title =
-            steve_core::thread::redact_and_bound(&request.title, PERMISSION_TITLE_MAX_CHARS);
+        let bounded_title =
+            steve_core::thread::bound_chars(&request.title, PERMISSION_TITLE_MAX_CHARS);
         let raw_draft = serde_json::to_string_pretty(&request.action).unwrap_or_default();
-        let safe_draft =
-            steve_core::thread::redact_and_bound(&raw_draft, PERMISSION_DRAFT_MAX_CHARS);
+        let bounded_draft = steve_core::thread::bound_chars(&raw_draft, PERMISSION_DRAFT_MAX_CHARS);
         let (d, opened) = steve_store::DecisionRows(tx).open_in(&steve_store::NewDecision {
             workspace_id: scope.workspace,
             kind: "approve".into(),
@@ -153,8 +152,8 @@ impl NodeRuntime {
             subject_id: request.id.to_string(),
             item_id: scope.item,
             session_id: Some(session.clone()),
-            question: format!("允许执行：{safe_title}"),
-            draft: Some(safe_draft),
+            question: format!("允许执行：{bounded_title}"),
+            draft: Some(bounded_draft),
             options: Some(options),
             requested_by: scope.bot.unwrap_or_else(|| "agent".into()),
             question_template: None,
@@ -171,7 +170,7 @@ impl NodeRuntime {
             tx,
             &session,
             "permission",
-            json!({ "decision": d.id, "title": safe_title }),
+            json!({ "decision": d.id, "title": bounded_title }),
             opened_at,
         )?;
         let at = self.clock.now();

@@ -1,8 +1,8 @@
 /**
  * Deterministic POSIX shell lexical tokenizer and structured command summarizer.
  * Used to distill noisy command prefixes (`BRAIN=...`, `ulimit`, `cd`, `export`, `env`, `sh -c`)
- * into concise single-line activity summaries while folding `$HOME` / `.steve` paths and
- * redacting sensitive environment variable values. Uses no regular expressions.
+ * into concise single-line activity summaries while folding `$HOME` / `.steve` paths.
+ * Uses no regular expressions and never masks or redacts command content.
  */
 
 /** Maximum recursive unwrap depth for nested `sh -c` / `bash -lc` / `zsh -lc` invocations. */
@@ -16,9 +16,6 @@ export const MAX_STEVE_DATA_UNFOLDED_SEGMENTS = 1
 
 /** Relative path segments inside `.steve/worktrees/<id>/` kept visible before folding. */
 export const MAX_STEVE_WORKTREE_REL_SEGMENTS = 2
-
-/** Deterministic placeholder for redacted secret environment variable values. */
-export const REDACTED_MARKER = "[REDACTED]"
 
 /** Path segment placeholder used when collapsing long `.steve` internal paths. */
 export const PATH_COLLAPSE_SEGMENT = "…"
@@ -46,76 +43,6 @@ const ENV_FLAGS_NO_ARG = new Set(["-i", "-0", "--ignore-environment", "--null"])
 const SHELL_WRAPPER_COMMANDS = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh"])
 const SHELL_OPTION_FLAGS_WITH_ARG = new Set(["-o", "+o"])
 
-/** High-confidence secret identifier segments redacted in both env assignments and command args. */
-const HIGH_CONFIDENCE_SECRET_SEGMENTS = new Set([
-  "TOKEN",
-  "SECRET",
-  "APIKEY",
-  "PASSWORD",
-  "PASSWD",
-  "PASSPHRASE",
-  "CREDENTIAL",
-  "CREDENTIALS",
-  "AUTHORIZATION",
-  "BEARER",
-  "JWT",
-  "OAUTH",
-  "COOKIE",
-])
-
-/** Qualifiers that make a multi-segment `*_KEY` / `KEY_*` name a credential. */
-const KEY_SENSITIVE_QUALIFIERS = new Set([
-  "API",
-  "ACCESS",
-  "SECRET",
-  "PRIVATE",
-  "SIGNING",
-  "AUTH",
-  "CLIENT",
-  "MASTER",
-  "ENCRYPTION",
-  "SESSION",
-  "WEBHOOK",
-  "SSH",
-  "TLS",
-  "SSL",
-  "LICENSE",
-])
-
-/** Qualifiers that make a multi-segment `*_PASS` / `PASS_*` name a credential. */
-const PASS_SENSITIVE_QUALIFIERS = new Set([
-  "DB",
-  "SMTP",
-  "REDIS",
-  "MYSQL",
-  "PG",
-  "POSTGRES",
-  "SQL",
-  "AUTH",
-  "LOGIN",
-  "USER",
-  "ADMIN",
-  "PROXY",
-  "BASIC",
-  "FTP",
-  "SSH",
-  "KEY",
-  "CERT",
-  "STORE",
-  "TRUST",
-  "VAULT",
-  "CLIENT",
-  "APP",
-  "MAIL",
-  "API",
-])
-
-const WEBHOOK_SENSITIVE_PARTNERS = new Set(["URL", "SIGNING", "SECRET", "TOKEN", "KEY"])
-const SIGNING_SENSITIVE_PARTNERS = new Set(["CERT", "KEY", "SECRET", "TOKEN"])
-const PRIVATE_SENSITIVE_PARTNERS = new Set(["CERT", "KEY", "TOKEN"])
-const AUTH_SENSITIVE_PARTNERS = new Set(["HEADER", "COOKIE", "TOKEN", "KEY", "SECRET", "PASS"])
-const ENV_ONLY_SENSITIVE_SEGMENTS = new Set(["AUTH", "WEBHOOK", "SIGNING"])
-
 export type ShellQuoteStyle = "none" | "single" | "double" | "mixed"
 export type ShellOperator = "&&" | "||" | ";" | "|" | "\n"
 
@@ -133,10 +60,10 @@ export type ShellOpToken = {
 export type ShellToken = ShellWordToken | ShellOpToken
 
 export type ShellCommandSummary = {
+  /** Concise primary command with bootstrap prefixes stripped and long paths folded. */
   summary: string
-  sanitizedFull: string
-  /** Verbatim command preserving full paths, newlines, comments, quotes and heredocs, with only in-place sensitive env redaction. */
-  redactedCommand: string
+  /** Full command preserving multiline/heredoc structure with long `$HOME`/`.steve` paths folded in-place. */
+  foldedFull: string
 }
 
 type SpanWordToken = ShellWordToken & {
@@ -200,10 +127,6 @@ function isEnvIdentifier(name: string): boolean {
 
 function isInlineWhitespace(ch: string): boolean {
   return ch === " " || ch === "\t" || ch === "\r"
-}
-
-function hasAnyPart(parts: readonly string[], set: ReadonlySet<string>): boolean {
-  return parts.some((part) => set.has(part))
 }
 
 function tokenizePosixShellWithSpans(input: string): SpanToken[] {
@@ -499,34 +422,6 @@ function parseEnvAssignment(word: string): { name: string; value: string; eqInde
   return { name, value: word.slice(eq + 1), eqIndex: eq }
 }
 
-function isSensitiveEnvName(name: string, isEnvPosition: boolean): boolean {
-  const upper = name.toUpperCase()
-  const parts = upper.split("_").filter(Boolean)
-  if (hasAnyPart(parts, HIGH_CONFIDENCE_SECRET_SEGMENTS)) return true
-
-  if (parts.includes("KEY") && parts.length >= 2 && hasAnyPart(parts, KEY_SENSITIVE_QUALIFIERS)) {
-    return true
-  }
-  if (parts.includes("PASS") && parts.length >= 2 && hasAnyPart(parts, PASS_SENSITIVE_QUALIFIERS)) {
-    return true
-  }
-  if (parts.includes("PAT") && parts.length >= 2) return true
-  if (parts.includes("WEBHOOK") && hasAnyPart(parts, WEBHOOK_SENSITIVE_PARTNERS)) return true
-  if (parts.includes("SIGNING") && hasAnyPart(parts, SIGNING_SENSITIVE_PARTNERS)) return true
-  if (parts.includes("PRIVATE") && hasAnyPart(parts, PRIVATE_SENSITIVE_PARTNERS)) return true
-  if (parts.includes("AUTH") && hasAnyPart(parts, AUTH_SENSITIVE_PARTNERS)) return true
-
-  if (isEnvPosition) {
-    if (hasAnyPart(parts, ENV_ONLY_SENSITIVE_SEGMENTS)) return true
-    if (name === "PAT") return true
-  }
-  return false
-}
-
-function shouldRedactAssignment(name: string, value: string, isEnvPosition: boolean): boolean {
-  return value.length > 0 && value !== REDACTED_MARKER && isSensitiveEnvName(name, isEnvPosition)
-}
-
 function commandBasename(word: string): string {
   const slash = word.lastIndexOf("/")
   return slash >= 0 ? word.slice(slash + 1) : word
@@ -791,15 +686,6 @@ function applySpanEdits(source: string, edits: readonly SpanEdit[]): string {
   return out
 }
 
-function makeRedactionEdit(source: string, tok: SpanWordToken, eqIndex: number): SpanEdit {
-  const wrapsWholeWord =
-    (tok.quote === "double" && source[tok.start] === '"' && tok.end - tok.start >= 2 && source[tok.end - 1] === '"') ||
-    (tok.quote === "single" && source[tok.start] === "'" && tok.end - tok.start >= 2 && source[tok.end - 1] === "'")
-  const start = tok.charEnds[eqIndex]
-  const end = wrapsWholeWord ? tok.end - 1 : tok.end
-  return { start, end, replacement: REDACTED_MARKER }
-}
-
 function makeFoldedValueEdit(source: string, tok: SpanWordToken, foldedValue: string): SpanEdit {
   const eq = tok.value.indexOf("=")
   if (eq > 0) {
@@ -890,18 +776,12 @@ function summarizePrimaryWords(
   source: string,
   words: SpanWordToken[],
   depth: number,
-  isEnvBuiltin: boolean,
   cmdStart: number,
 ): string {
   const stripped = words.slice(cmdStart)
   if (!stripped.length) {
     const formatted: string[] = []
     for (const tok of words) {
-      const assign = parseEnvAssignment(tok.value)
-      if (assign && shouldRedactAssignment(assign.name, assign.value, true)) {
-        formatted.push(`${assign.name}=${REDACTED_MARKER}`)
-        continue
-      }
       const folded = foldPathValue(tok.value)
       formatted.push(folded !== tok.value ? formatWord(folded, tok.quote) : source.slice(tok.start, tok.end))
     }
@@ -921,11 +801,6 @@ function summarizePrimaryWords(
       formatted.push(formatWord(commandBasename(tok.value), tok.quote))
       continue
     }
-    const assign = parseEnvAssignment(tok.value)
-    if (assign && shouldRedactAssignment(assign.name, assign.value, isEnvBuiltin)) {
-      formatted.push(`${assign.name}=${REDACTED_MARKER}`)
-      continue
-    }
     const folded = foldPathValue(tok.value)
     formatted.push(folded !== tok.value ? formatWord(folded, tok.quote) : source.slice(tok.start, tok.end))
   }
@@ -935,22 +810,20 @@ function summarizePrimaryWords(
 function analyzeShellCommand(
   source: string,
   depth: number,
-): { summary: string; redactionEdits: SpanEdit[]; sanitizedEdits: SpanEdit[] } {
-  if (!source.trim()) return { summary: "", redactionEdits: [], sanitizedEdits: [] }
+): { summary: string; foldedEdits: SpanEdit[] } {
+  if (!source.trim()) return { summary: "", foldedEdits: [] }
 
   const tokens = tokenizePosixShellWithSpans(source)
-  if (!tokens.length) return { summary: source.trim(), redactionEdits: [], sanitizedEdits: [] }
+  if (!tokens.length) return { summary: source.trim(), foldedEdits: [] }
 
   const segments = splitSegments(tokens).filter((s) => s.words.length > 0)
-  if (!segments.length) return { summary: source.trim(), redactionEdits: [], sanitizedEdits: [] }
+  if (!segments.length) return { summary: source.trim(), foldedEdits: [] }
 
-  const redactionEdits: SpanEdit[] = []
-  const sanitizedEdits: SpanEdit[] = []
+  const foldedEdits: SpanEdit[] = []
 
   const segmentInfos = segments.map((seg) => {
     const words = seg.words
     const stripped = unwrapEnvAndLeadingAssigns(words)
-    const isEnvBuiltin = stripped.length > 0 && ENV_ASSIGNMENT_BUILTINS.has(commandBasename(stripped[0].value))
     const cmdStart = words.length - stripped.length
     const relCArgIdx = depth < MAX_SHELL_UNWRAP_DEPTH ? extractShellWrapperArgIndex(stripped) : null
     const cArgIdx = relCArgIdx !== null ? cmdStart + relCArgIdx : null
@@ -959,27 +832,17 @@ function analyzeShellCommand(
       const tok = words[i]
       if (cArgIdx !== null && i === cArgIdx) {
         const inner = analyzeShellCommand(tok.value, depth + 1)
-        mapNestedEditsToOuter(tok, tok.value, inner.redactionEdits, redactionEdits)
-        mapNestedEditsToOuter(tok, tok.value, inner.sanitizedEdits, sanitizedEdits)
-        continue
-      }
-
-      const isEnvPosition = isEnvBuiltin || i < cmdStart
-      const assign = parseEnvAssignment(tok.value)
-      if (assign && shouldRedactAssignment(assign.name, assign.value, isEnvPosition)) {
-        const edit = makeRedactionEdit(source, tok, assign.eqIndex)
-        redactionEdits.push(edit)
-        sanitizedEdits.push(edit)
+        mapNestedEditsToOuter(tok, tok.value, inner.foldedEdits, foldedEdits)
         continue
       }
 
       const folded = foldPathValue(tok.value)
       if (folded !== tok.value) {
-        sanitizedEdits.push(makeFoldedValueEdit(source, tok, folded))
+        foldedEdits.push(makeFoldedValueEdit(source, tok, folded))
       }
     }
 
-    return { words, opAfter: seg.opAfter, isEnvBuiltin, cmdStart }
+    return { words, opAfter: seg.opAfter, cmdStart }
   })
 
   let primaryIndex = segmentInfos.findIndex((seg) => !isBootstrapSegment(seg.words))
@@ -989,7 +852,7 @@ function analyzeShellCommand(
 
   const first = segmentInfos[primaryIndex]
   const summaryParts: string[] = [
-    summarizePrimaryWords(source, first.words, depth, first.isEnvBuiltin, first.cmdStart),
+    summarizePrimaryWords(source, first.words, depth, first.cmdStart),
   ]
   let cursor = primaryIndex
   while (
@@ -999,29 +862,26 @@ function analyzeShellCommand(
   ) {
     cursor++
     const next = segmentInfos[cursor]
-    summaryParts.push(summarizePrimaryWords(source, next.words, depth, next.isEnvBuiltin, next.cmdStart))
+    summaryParts.push(summarizePrimaryWords(source, next.words, depth, next.cmdStart))
   }
 
   return {
     summary: summaryParts.filter(Boolean).join(" | "),
-    redactionEdits,
-    sanitizedEdits,
+    foldedEdits,
   }
 }
 
 /**
  * Distill a raw shell command into:
- * - `summary`: concise primary command with bootstrap prefixes stripped and paths folded
- * - `sanitizedFull`: full command with sensitive vars redacted and long paths folded in-place
- * - `redactedCommand`: verbatim command with only sensitive vars redacted in-place
+ * - `summary`: concise primary command with bootstrap prefixes stripped and long paths folded
+ * - `foldedFull`: full command with only long `$HOME`/`.steve` paths folded in-place
  */
 export function summarizeShellCommand(raw: string): ShellCommandSummary {
   const trimmed = raw.trim()
-  if (!trimmed) return { summary: "", sanitizedFull: "", redactedCommand: "" }
+  if (!trimmed) return { summary: "", foldedFull: "" }
   const res = analyzeShellCommand(trimmed, 0)
   return {
     summary: res.summary,
-    sanitizedFull: applySpanEdits(trimmed, res.sanitizedEdits),
-    redactedCommand: applySpanEdits(trimmed, res.redactionEdits),
+    foldedFull: applySpanEdits(trimmed, res.foldedEdits),
   }
 }
