@@ -1326,6 +1326,7 @@ pub async fn run(asm: Assembly) -> anyhow::Result<()> {
         .with_workspaces(Some(w.workspaces));
     *supervised_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(st.clone());
     st.runtimes.set_harnesses(w.harnesses);
+    crate::upgrades::clear_abandoned_maintenance(&cfg, st.domain.core.store().store());
     crate::app::boot(&st).await?;
 
     for job in w.jobs {

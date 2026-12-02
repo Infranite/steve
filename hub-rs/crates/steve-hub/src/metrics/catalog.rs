@@ -1599,6 +1599,11 @@ pub(super) const METRICS: &[MetricSpec] = &[
         "GitHub release update checks finished. Label: result (available, up_to_date, ahead, unknown_current, no_release, unsupported_platform, unavailable, error).",
     ),
     MetricSpec::counter(
+        "steve_upgrade_stale_maintenance_cleared_total",
+        Count,
+        "Leftover upgrade.maintenance flags automatically cleared at Hub startup when no upgrade controller holds a lock.",
+    ),
+    MetricSpec::counter(
         "steve_user_timezone_updates_total",
         Count,
         "User time zone updates via PUT /api/me/timezone. Label: source (user, hub).",

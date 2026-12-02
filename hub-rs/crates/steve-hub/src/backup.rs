@@ -29,8 +29,15 @@ const DATABASE_ENTRY: &str = "/data/steve.sqlite3";
 const CHECKSUM_ENTRY: &str = "/data/steve.sqlite3.sha256";
 /// Wall-clock budget for pre-upgrade backups (`Purpose::PreUpgrade`), taken *before* switching
 /// binaries or mutating the database; if it expires, the upgrade aborts safely with the old
-/// version untouched (matches `steve_install::release::PRE_UPGRADE_BACKUP_TIMEOUT`).
+/// version untouched.
 pub(crate) const UPGRADE_BUDGET: Duration = Duration::from_secs(120);
+/// Bounded wait for an in-flight backup (for example daily backup or retention) to release the
+/// repository lock before a pre-upgrade backup or rollback restore fails with
+/// `backup_repository_locked`. Exceeds observed daily backup durations (~2 min) while remaining
+/// strictly bounded so a wedged external holder never hangs an upgrade.
+/// `UPGRADE_BUDGET + PRE_UPGRADE_LOCK_WAIT_TIMEOUT` (300s) matches
+/// `steve_install::release::PRE_UPGRADE_BACKUP_TIMEOUT`.
+pub(crate) const PRE_UPGRADE_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
 /// Wall-clock budget for full backups, retention, and database restores (3600s, matching
 /// `steve_install::release::DATABASE_RESTORE_TIMEOUT`).
 pub(crate) const BACKUP_BUDGET: Duration = Duration::from_secs(3600);
@@ -76,18 +83,116 @@ pub fn root(home: &Path) -> PathBuf {
 }
 
 pub fn create(home: &Path, db: &Path, purpose: Purpose) -> Result<BackupReceipt> {
+    let lock_wait = if purpose == Purpose::PreUpgrade {
+        PRE_UPGRADE_LOCK_WAIT_TIMEOUT
+    } else {
+        Duration::ZERO
+    };
+    create_with_lock_wait(home, db, purpose, lock_wait)
+}
+
+/// Retry `op` while restic reports `Failure::Locked` (exit 11) until `lock_wait_deadline`,
+/// updating `waited` and emitting a `Phase::LockWait` observation once if waiting occurred.
+fn retry_on_locked<T>(
+    home: &Path,
+    purpose: Option<Purpose>,
+    lock_wait_deadline: Instant,
+    op_name: &'static str,
+    mut op: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let wait_started = Instant::now();
+    let mut waited = false;
+    loop {
+        match op() {
+            Ok(value) => {
+                if waited {
+                    telemetry::emit(
+                        home,
+                        Event::Phase {
+                            phase: Phase::LockWait,
+                            purpose,
+                            elapsed: wait_started.elapsed(),
+                        },
+                    );
+                }
+                return Ok(value);
+            }
+            Err(error) if matches!(error.downcast_ref::<Failure>(), Some(Failure::Locked)) => {
+                let remaining = lock_wait_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    if waited {
+                        telemetry::emit(
+                            home,
+                            Event::Phase {
+                                phase: Phase::LockWait,
+                                purpose,
+                                elapsed: wait_started.elapsed(),
+                            },
+                        );
+                    }
+                    return Err(error);
+                }
+                waited = true;
+                tracing::info!(
+                    op = op_name,
+                    purpose = purpose.map(Purpose::code),
+                    remaining_ms = remaining.as_millis() as u64,
+                    "backup repository locked; retrying within bounded wait"
+                );
+                std::thread::sleep(engine::LOCK_POLL_INTERVAL.min(remaining));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub(crate) fn create_with_lock_wait(
+    home: &Path,
+    db: &Path,
+    purpose: Purpose,
+    lock_wait: Duration,
+) -> Result<BackupReceipt> {
     let _telemetry = telemetry::scope(home);
     let start = Instant::now();
     let budget = if purpose == Purpose::PreUpgrade {
-        UPGRADE_BUDGET
+        UPGRADE_BUDGET.saturating_add(lock_wait)
     } else {
         BACKUP_BUDGET
     };
+    let overall_deadline = start + budget;
+    let lock_wait_deadline = (start + lock_wait).min(overall_deadline);
     let result = (|| {
-        let repo =
-            Repository::open(home, start + budget, true)?.context("backup repository missing")?;
+        let open_started = Instant::now();
+        let opened = Repository::open(home, overall_deadline, true, lock_wait);
+        let open_elapsed = open_started.elapsed();
+        if open_elapsed >= engine::LOCK_POLL_INTERVAL
+            || (!lock_wait.is_zero()
+                && matches!(
+                    opened
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<Failure>()),
+                    Some(Failure::Locked)
+                ))
+        {
+            telemetry::emit(
+                home,
+                Event::Phase {
+                    phase: Phase::LockWait,
+                    purpose: Some(purpose),
+                    elapsed: open_elapsed,
+                },
+            );
+        }
+        let repo = opened?.context("backup repository missing")?;
         // Finish any interrupted publication before taking this request's fresh snapshot.
-        repo.recover_publication()?;
+        retry_on_locked(
+            home,
+            Some(purpose),
+            lock_wait_deadline,
+            "recover_publication",
+            || repo.recover_publication(),
+        )?;
         let stage = repo.work().join("snapshot");
         DirBuilder::new().mode(0o700).create(&stage)?;
         let stage = Scratch(stage);
@@ -146,7 +251,15 @@ pub fn create(home: &Path, db: &Path, purpose: Purpose) -> Result<BackupReceipt>
             sha256: copied.sha256,
             bytes: copied.bytes,
         };
-        let (snapshot, written_bytes) = repo.backup(&stage.0, purpose, &required, &database)?;
+        // Retry only the repository backup command on external restic lock contention (exit 11) so
+        // the staged SQLite snapshot and files are reused rather than copied repeatedly.
+        let (snapshot, written_bytes) = retry_on_locked(
+            home,
+            Some(purpose),
+            lock_wait_deadline,
+            "repo_backup",
+            || repo.backup(&stage.0, purpose, &required, &database),
+        )?;
         observe_capacity(&repo.path());
         Ok(BackupReceipt {
             snapshot_id: snapshot.id.clone(),
@@ -221,7 +334,7 @@ fn restore_verified(
 
 /// Restore every backed-up file into a newly allocated private directory within `parent`.
 pub fn restore_to(home: &Path, id: &SnapshotId, parent: &Path) -> Result<PathBuf> {
-    restore_operation(home, id, BACKUP_BUDGET, |repo, purpose| {
+    restore_operation(home, id, BACKUP_BUDGET, Duration::ZERO, |repo, purpose| {
         let parent = parent.canonicalize()?;
         let path = repo.path();
         ensure!(
@@ -248,7 +361,8 @@ pub(crate) fn restore_database_within(
     id: &SnapshotId,
     budget: Duration,
 ) -> Result<()> {
-    restore_operation(home, id, budget, |repo, purpose| {
+    let lock_wait = PRE_UPGRADE_LOCK_WAIT_TIMEOUT.min(budget);
+    restore_operation(home, id, budget, lock_wait, |repo, purpose| {
         let parent = db.parent().context("missing database parent")?;
         let stage = private_tempdir(parent, ".steve-restore-")?;
         let (verified, bytes) = restore_verified(home, repo, id, purpose, stage.path(), true)?;
@@ -278,17 +392,49 @@ fn restore_operation<T>(
     home: &Path,
     id: &SnapshotId,
     budget: Duration,
-    restore: impl FnOnce(&Repository, Purpose) -> Result<(T, u64)>,
+    lock_wait: Duration,
+    restore: impl Fn(&Repository, Purpose) -> Result<(T, u64)>,
 ) -> Result<T> {
     let _telemetry = telemetry::scope(home);
     let start = Instant::now();
+    let overall_deadline = start + budget;
+    let lock_wait_deadline = (start + lock_wait).min(overall_deadline);
     let mut purpose = None;
     let result = (|| {
-        let repo =
-            Repository::open(home, start + budget, false)?.context("backup_repository_missing")?;
-        let found = valid_snapshot(&repo, id)?;
+        let open_started = Instant::now();
+        let opened = Repository::open(home, overall_deadline, false, lock_wait);
+        let open_elapsed = open_started.elapsed();
+        if open_elapsed >= engine::LOCK_POLL_INTERVAL
+            || (!lock_wait.is_zero()
+                && matches!(
+                    opened
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<Failure>()),
+                    Some(Failure::Locked)
+                ))
+        {
+            telemetry::emit(
+                home,
+                Event::Phase {
+                    phase: Phase::LockWait,
+                    purpose: None,
+                    elapsed: open_elapsed,
+                },
+            );
+        }
+        let repo = opened?.context("backup_repository_missing")?;
+        let found = retry_on_locked(home, None, lock_wait_deadline, "valid_snapshot", || {
+            valid_snapshot(&repo, id)
+        })?;
         purpose = Some(found);
-        restore(&repo, found)
+        retry_on_locked(
+            home,
+            Some(found),
+            lock_wait_deadline,
+            "repo_restore",
+            || restore(&repo, found),
+        )
     })();
     let written = result.as_ref().ok().map(|(_, bytes)| *bytes);
     record(home, Operation::Restore, purpose, start, &result, written);
@@ -321,7 +467,8 @@ pub fn retain(store: &steve_store::Store, home: &Path, now: u64) -> Result<()> {
     let _telemetry = telemetry::scope(home);
     let start = Instant::now();
     let result = (|| {
-        let Some(repo) = Repository::open(home, start + BACKUP_BUDGET, false)? else {
+        let Some(repo) = Repository::open(home, start + BACKUP_BUDGET, false, Duration::ZERO)?
+        else {
             return Ok(());
         };
         repo.recover_publication()?;
@@ -519,7 +666,8 @@ pub struct SnapshotInfo {
 
 pub fn list(home: &Path) -> Result<Vec<SnapshotInfo>> {
     let _telemetry = telemetry::scope(home);
-    let Some(repo) = Repository::open(home, Instant::now() + STATUS_BUDGET, false)? else {
+    let Some(repo) = Repository::open(home, Instant::now() + STATUS_BUDGET, false, Duration::ZERO)?
+    else {
         return Ok(Vec::new());
     };
     let mut list = repo
@@ -544,7 +692,9 @@ pub fn inventory(home: &Path) -> Inventory {
         error: None,
     };
     let result = (|| {
-        let Some(repo) = Repository::open(home, Instant::now() + STATUS_BUDGET, false)? else {
+        let Some(repo) =
+            Repository::open(home, Instant::now() + STATUS_BUDGET, false, Duration::ZERO)?
+        else {
             return Ok(());
         };
         let snapshots = repo.snapshots()?;
@@ -636,5 +786,87 @@ mod tests {
         for id in ids {
             assert!(restore_to(path, &id, stage.path()).is_ok());
         }
+    }
+
+    #[test]
+    fn pre_upgrade_backup_waits_for_held_repository_lock_and_succeeds() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let path = home.path();
+        let db = path.join("fixture.db");
+        let _store = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
+
+        // Hold the repository flock (as an in-flight daily backup does) and release it shortly
+        // after the pre-upgrade backup starts waiting.
+        let backups_dir = path.join("backups");
+        fs::create_dir_all(&backups_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&backups_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(backups_dir.join(".restic.lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            drop(lock_file);
+        });
+
+        let started = Instant::now();
+        let receipt =
+            create_with_lock_wait(path, &db, Purpose::PreUpgrade, Duration::from_secs(5)).unwrap();
+        holder.join().unwrap();
+
+        assert_eq!(receipt.purpose, Purpose::PreUpgrade);
+        assert!(receipt.database.bytes > 0);
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "pre-upgrade backup must wait while the lock is held"
+        );
+    }
+
+    #[test]
+    fn pre_upgrade_backup_respects_bounded_lock_wait_timeout() {
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let path = home.path();
+        let db = path.join("fixture.db");
+        let _store = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
+
+        let backups_dir = path.join("backups");
+        fs::create_dir_all(&backups_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&backups_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(backups_dir.join(".restic.lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let started = Instant::now();
+        let err = create_with_lock_wait(path, &db, Purpose::PreUpgrade, Duration::from_millis(350))
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        drop(lock_file);
+
+        assert!(
+            matches!(err.downcast_ref::<Failure>(), Some(Failure::Locked)),
+            "expected Failure::Locked, got: {err:#}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(3),
+            "lock wait must be bounded: elapsed={elapsed:?}"
+        );
     }
 }

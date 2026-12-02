@@ -33,6 +33,7 @@ impl Operation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Phase {
+    LockWait,
     SqliteSnapshot,
     FileStage,
     RepoBackup,
@@ -47,6 +48,7 @@ pub(crate) enum Phase {
 impl Phase {
     pub(crate) fn code(self) -> &'static str {
         match self {
+            Self::LockWait => "lock_wait",
             Self::SqliteSnapshot => "sqlite_snapshot",
             Self::FileStage => "file_stage",
             Self::RepoBackup => "repo_backup",

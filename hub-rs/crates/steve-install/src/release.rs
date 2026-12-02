@@ -1,8 +1,6 @@
 //! Signed-install deployment with a durable journal and an explicit business commit boundary.
 //! No Python, compiler, source checkout, or live Hub API is needed to inspect its receipts.
-use crate::signing::{
-    self, Tools, atomic_json, hash, json_file, owned_file, private_dir, successful,
-};
+use crate::signing::{self, Tools, atomic_json, hash, json_file, owned_file, private_dir};
 use anyhow::{Context, Result, ensure};
 use reqwest::Method;
 use reqwest::blocking::Client;
@@ -24,12 +22,34 @@ use steve_types::backup::{BackupPurpose, BackupReceipt, SnapshotId};
 
 /// Upper bound for local `launchctl bootout/bootstrap` service-manager calls.
 const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded attempts for `launchctl bootstrap` (initial attempt + retries) when launchd is still
+/// finishing an asynchronous `bootout` teardown or reports an already-loaded service (exit 5 / 37).
+const LAUNCHCTL_BOOTSTRAP_MAX_ATTEMPTS: u32 = 5;
+/// Initial exponential backoff between `launchctl bootstrap` retries (doubles up to
+/// `LAUNCHCTL_BOOTSTRAP_RETRY_MAX` across `LAUNCHCTL_BOOTSTRAP_MAX_ATTEMPTS` attempts).
+const LAUNCHCTL_BOOTSTRAP_RETRY_BASE: Duration = Duration::from_millis(500);
+/// Upper cap on a single backoff sleep between `launchctl bootstrap` retries.
+const LAUNCHCTL_BOOTSTRAP_RETRY_MAX: Duration = Duration::from_secs(4);
+/// macOS launchd `EIO` (`Bootstrap failed: 5: Input/output error`), returned when bootstrapping a
+/// LaunchAgent that is already loaded or whose prior `bootout` teardown has not settled yet.
+const LAUNCHCTL_ERR_IO: i32 = 5;
+/// macOS launchd `EALREADY` (`Operation already in progress`) during concurrent domain transitions.
+const LAUNCHCTL_ERR_ALREADY_IN_PROGRESS: i32 = 37;
 /// Upper bound for candidate `steve-hub --check-config` validation (unified at 120s across
 /// `release.rs`, `supervisor.rs`, `setup.rs`, and `reconfigure.rs`).
 const CHECK_CONFIG_TIMEOUT: Duration = Duration::from_secs(120);
-/// Pre-upgrade SQLite+state restic backup budget before switching versions; if exceeded, the
-/// existing Hub stays untouched.
-const PRE_UPGRADE_BACKUP_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bounded wait for an active backup (such as daily backup or retention) to release the restic
+/// repository lock before failing a pre-upgrade backup (matches
+/// `steve_hub::backup::PRE_UPGRADE_LOCK_WAIT_TIMEOUT`).
+const PRE_UPGRADE_BACKUP_LOCK_WAIT: Duration = Duration::from_secs(180);
+/// Polling cadence when retrying candidate `--admin backup` after `backup_repository_locked`.
+const PRE_UPGRADE_BACKUP_LOCK_POLL: Duration = Duration::from_millis(500);
+/// Pre-upgrade SQLite+state restic backup work budget once the repository lock is acquired
+/// (matches `steve_hub::backup::UPGRADE_BUDGET` = 120s).
+const PRE_UPGRADE_BACKUP_WORK_BUDGET: Duration = Duration::from_secs(120);
+/// Upper bound for one pre-upgrade backup invocation (`PRE_UPGRADE_BACKUP_WORK_BUDGET +
+/// PRE_UPGRADE_BACKUP_LOCK_WAIT` = 300s); if exceeded, the existing Hub stays untouched.
+const PRE_UPGRADE_BACKUP_TIMEOUT: Duration = Duration::from_secs(300);
 /// Upper bound for `steve-hub --admin backup-list` verifying that a recorded pre-upgrade snapshot
 /// still exists in the local restic repository before resuming or rolling back.
 const BACKUP_LIST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -67,20 +87,24 @@ pub struct DeployOutcome {
 /// second descriptor to the same inode in this process, as POSIX releases all fcntl locks on close.
 pub(crate) struct ReleaseLock(#[allow(dead_code)] File);
 
-/// POSIX record lock, interoperable with the historical Python lockf and zsh zsystem flock.
-/// Keep this descriptor open for the complete operation; do not substitute BSD flock.
-pub(crate) fn lock_release(home: &Path) -> Result<ReleaseLock> {
-    let directory = home.join("releases");
-    private_dir(&directory)?;
-    let path = directory.join(".release.lock");
-    let file = OpenOptions::new()
+fn open_private_lock(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
+        .open(path)?)
+}
+
+/// POSIX record lock, interoperable with the historical Python lockf and zsh zsystem flock.
+/// Keep this descriptor open for the complete operation; do not substitute BSD flock.
+pub(crate) fn lock_release(home: &Path) -> Result<ReleaseLock> {
+    let directory = home.join("releases");
+    private_dir(&directory)?;
+    let path = directory.join(".release.lock");
+    let file = open_private_lock(&path)?;
     let mut lock: libc::flock = unsafe { std::mem::zeroed() };
     lock.l_type = libc::F_WRLCK as libc::c_short;
     lock.l_whence = libc::SEEK_SET as libc::c_short;
@@ -91,6 +115,31 @@ pub(crate) fn lock_release(home: &Path) -> Result<ReleaseLock> {
         std::io::Error::last_os_error()
     );
     Ok(ReleaseLock(file))
+}
+
+/// Non-blocking check/acquisition of `updates/instance.lock` (matching `steve_hub::upgrades::instance_lock`).
+/// Returns `Ok(Some(file))` when no Hub process holds the installation lock, or `Ok(None)` when
+/// a live Hub still owns it so callers never mutate SQLite behind a running Hub's in-memory gate.
+fn try_instance_lock(home: &Path) -> Result<Option<File>> {
+    let directory = home.join("updates");
+    private_dir(&directory)?;
+    let file = open_private_lock(&directory.join("instance.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// Clear persisted `upgrade.maintenance` directly in SQLite ONLY after proving no Hub process
+/// holds `updates/instance.lock`. Returns `Ok(Some(cleared))` when the lock was acquired, or
+/// `Ok(None)` when a live Hub holds the lock and must be lifted over HTTP instead.
+fn clear_persisted_maintenance_offline(home: &Path) -> Result<Option<bool>> {
+    let Some(_instance_lock) = try_instance_lock(home)? else {
+        return Ok(None);
+    };
+    let cleared = steve_store::maintenance::clear_persisted(&home.join("data/steve.sqlite3"))?;
+    Ok(Some(cleared))
 }
 
 static SIGNAL_INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -352,11 +401,67 @@ struct Runtime {
     launchctl: PathBuf,
     service_home: PathBuf,
     health_timeout: Duration,
+    bootstrap_max_attempts: u32,
+    bootstrap_retry_base: Duration,
+    backup_lock_wait: Duration,
+    backup_lock_poll: Duration,
     interrupt: Arc<AtomicBool>,
     watch_global_signal: bool,
     #[cfg(test)]
     simulated_service: bool,
 }
+
+#[derive(Debug)]
+enum LaunchctlError {
+    AlreadyLoadedOrBusy { code: Option<i32>, detail: String },
+    Failed { code: Option<i32>, detail: String },
+}
+
+impl LaunchctlError {
+    fn classify(status: std::process::ExitStatus, stderr: &str) -> Self {
+        let code = status.code();
+        let trimmed = stderr.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let detail = if trimmed.is_empty() {
+            format!("{status}")
+        } else {
+            format!("{status}: {trimmed}")
+        };
+        if matches!(
+            code,
+            Some(LAUNCHCTL_ERR_IO | LAUNCHCTL_ERR_ALREADY_IN_PROGRESS)
+        ) || lower.contains("already loaded")
+            || lower.contains("already bootstrapped")
+            || lower.contains("input/output error")
+            || lower.contains("operation already in progress")
+        {
+            Self::AlreadyLoadedOrBusy { code, detail }
+        } else {
+            Self::Failed { code, detail }
+        }
+    }
+
+    fn is_already_loaded_or_busy(&self) -> bool {
+        matches!(self, Self::AlreadyLoadedOrBusy { .. })
+    }
+}
+
+impl std::fmt::Display for LaunchctlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyLoadedOrBusy { code, detail } => write!(
+                f,
+                "launchctl bootstrap reported already-loaded or busy (code {code:?}): {detail}"
+            ),
+            Self::Failed { code, detail } => write!(
+                f,
+                "native maintenance command failed (code {code:?}): {detail}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LaunchctlError {}
 impl Runtime {
     fn new(home: &Path) -> Result<Self> {
         let tools = Tools::default();
@@ -392,6 +497,10 @@ impl Runtime {
             launchctl: "/bin/launchctl".into(),
             service_home,
             health_timeout: DEFAULT_HEALTH_TIMEOUT,
+            bootstrap_max_attempts: LAUNCHCTL_BOOTSTRAP_MAX_ATTEMPTS,
+            bootstrap_retry_base: LAUNCHCTL_BOOTSTRAP_RETRY_BASE,
+            backup_lock_wait: PRE_UPGRADE_BACKUP_LOCK_WAIT,
+            backup_lock_poll: PRE_UPGRADE_BACKUP_LOCK_POLL,
             interrupt: Arc::new(AtomicBool::new(false)),
             watch_global_signal: true,
             #[cfg(test)]
@@ -505,33 +614,111 @@ impl Runtime {
         }
         Ok(())
     }
-    fn run_launchctl(
+    fn run_launchctl_output(
         &self,
         args: &[&str],
         plist: Option<&Path>,
-        allow_unloaded: bool,
-    ) -> Result<()> {
+    ) -> Result<std::process::Output> {
         let mut command = Command::new(&self.launchctl);
         command.args(args);
         if let Some(p) = plist {
             command.arg(p);
         }
         command.stdin(Stdio::null());
-        if allow_unloaded {
-            let out = signing::output(&mut command, "launchctl", LAUNCHCTL_TIMEOUT)?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
+        signing::output(&mut command, "launchctl", LAUNCHCTL_TIMEOUT)
+    }
+    fn run_launchctl(
+        &self,
+        args: &[&str],
+        plist: Option<&Path>,
+        allow_unloaded: bool,
+    ) -> Result<()> {
+        let out = self.run_launchctl_output(args, plist)?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if allow_unloaded {
                 let unloaded = stderr.contains("Could not find service")
                     || stderr.contains("No such process")
                     || stderr.contains("Input/output error")
-                    || out.status.code() == Some(3);
+                    || out.status.code() == Some(3)
+                    || out.status.code() == Some(LAUNCHCTL_ERR_IO);
                 ensure!(unloaded, "launchctl {:?} failed: {}", args, stderr.trim());
+            } else {
+                return Err(LaunchctlError::classify(out.status, &stderr).into());
             }
-            Ok(())
-        } else {
-            successful(&mut command, "launchctl", LAUNCHCTL_TIMEOUT)?;
-            Ok(())
         }
+        Ok(())
+    }
+    fn bootstrap_with_recovery(
+        &self,
+        label: &str,
+        plist: &Path,
+        retry_all_errors: bool,
+        expected_identity: Option<&dyn Fn(&Value) -> bool>,
+    ) -> Result<()> {
+        let domain = format!("gui/{}", unsafe { libc::getuid() });
+        let target = format!("{domain}/{label}");
+        let max_attempts = self.bootstrap_max_attempts.max(1);
+        let mut delay = self.bootstrap_retry_base;
+        let mut last_error: Option<anyhow::Error> = None;
+        let mut last_was_already_loaded = false;
+        let matches_expected_health =
+            || expected_identity.is_some_and(|matches| self.health().as_ref().is_some_and(matches));
+
+        for attempt in 1..=max_attempts {
+            match self.run_launchctl_output(&["bootstrap", &domain], Some(plist)) {
+                Ok(out) if out.status.success() => return Ok(()),
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let err = LaunchctlError::classify(out.status, &stderr);
+                    let already_loaded = err.is_already_loaded_or_busy();
+                    last_was_already_loaded = already_loaded;
+                    last_error = Some(anyhow::Error::new(err).context(format!(
+                        "launchctl bootstrap attempt {attempt}/{max_attempts}"
+                    )));
+                    if (!already_loaded && !retry_all_errors) || attempt == max_attempts {
+                        break;
+                    }
+                    if retry_all_errors && matches_expected_health() {
+                        return Ok(());
+                    }
+                    if already_loaded {
+                        // launchd often returns exit 5 (EIO) while still tearing down a prior
+                        // bootout or when the LaunchAgent is still loaded. Clear any lingering
+                        // registration and wait for the port to close before retrying bootstrap.
+                        let _ = self.run_launchctl(&["bootout", &target], None, true);
+                        let _ = self.wait_port_stopped();
+                    }
+                    std::thread::sleep(delay);
+                    delay = delay.saturating_mul(2).min(LAUNCHCTL_BOOTSTRAP_RETRY_MAX);
+                }
+                Err(error) => {
+                    last_was_already_loaded = false;
+                    last_error = Some(error.context(format!(
+                        "launchctl bootstrap attempt {attempt}/{max_attempts}"
+                    )));
+                    if !retry_all_errors || attempt == max_attempts {
+                        break;
+                    }
+                    std::thread::sleep(delay);
+                    delay = delay.saturating_mul(2).min(LAUNCHCTL_BOOTSTRAP_RETRY_MAX);
+                }
+            }
+        }
+        if retry_all_errors && matches_expected_health() {
+            return Ok(());
+        }
+        // Final recovery fallback only when restoring the previous Hub (never on forward commit
+        // start, where launchd could hold an older cached plist definition in memory): kickstart
+        // restarts an already-loaded service without requiring bootstrap.
+        if retry_all_errors
+            && last_was_already_loaded
+            && let Ok(out) = self.run_launchctl_output(&["kickstart", "-k", &target], None)
+            && out.status.success()
+        {
+            return Ok(());
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("launchctl bootstrap failed")))
     }
     fn service_at(&self, action: &str, label: &str, plist: &Path) -> Result<()> {
         let domain = format!("gui/{}", unsafe { libc::getuid() });
@@ -540,8 +727,19 @@ impl Runtime {
             self.run_launchctl(&["bootout", &target], None, false)?;
             self.wait_port_stopped()
         } else {
-            self.run_launchctl(&["bootstrap", &domain], Some(plist), false)
+            self.bootstrap_with_recovery(label, plist, false, None)
         }
+    }
+    /// Restart the previous Hub service during rollback/recovery: retries `launchctl bootstrap`
+    /// with bounded backoff, handles already-loaded/EIO states via `bootout` + port-stop wait and
+    /// `kickstart -k`, and skips restart only when `/healthz` already matches `expected_identity`.
+    fn start_recovery_service(
+        &self,
+        label: &str,
+        plist: &Path,
+        expected_identity: impl Fn(&Value) -> bool,
+    ) -> Result<()> {
+        self.bootstrap_with_recovery(label, plist, true, Some(&expected_identity))
     }
     /// Unconditionally unload `label` from launchd (used by rollback even when `/healthz` is dead
     /// or the Hub is crash-looping), tolerating an already-unloaded service while still ensuring
@@ -816,16 +1014,37 @@ fn backup_with_env(
     candidate: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<SnapshotId> {
-    let mut command = runtime.hub_command_with_env(candidate, env, None);
-    command
-        .args(["--admin", "backup", "--reason", "pre-upgrade", "--offline"])
-        .stdin(Stdio::null());
-    let output = signing::output(&mut command, "backup", PRE_UPGRADE_BACKUP_TIMEOUT)?;
-    ensure!(
-        output.status.success(),
-        "candidate backup failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let lock_deadline = Instant::now() + runtime.backup_lock_wait;
+    let output = loop {
+        runtime.check_interrupted()?;
+        let attempt_start = Instant::now();
+        let remaining_wait = lock_deadline.saturating_duration_since(attempt_start);
+        let attempt_timeout = PRE_UPGRADE_BACKUP_WORK_BUDGET
+            .saturating_add(remaining_wait)
+            .min(PRE_UPGRADE_BACKUP_TIMEOUT);
+        let mut command = runtime.hub_command_with_env(candidate, env, None);
+        command
+            .args(["--admin", "backup", "--reason", "pre-upgrade", "--offline"])
+            .stdin(Stdio::null());
+        let output = signing::output(&mut command, "backup", attempt_timeout)?;
+        if output.status.success() {
+            break output;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let attempt_elapsed = attempt_start.elapsed();
+        let remaining = lock_deadline.saturating_duration_since(Instant::now());
+        // Retry only when the candidate failed promptly (for example an older binary without
+        // internal lock waiting) and lock-wait budget remains, preventing a candidate that already
+        // spent its internal wait budget from triggering a second full wait cycle.
+        if stderr.contains("backup_repository_locked")
+            && !remaining.is_zero()
+            && attempt_elapsed < runtime.backup_lock_wait / 2
+        {
+            std::thread::sleep(runtime.backup_lock_poll.min(remaining));
+            continue;
+        }
+        anyhow::bail!("candidate backup failed: {stderr}");
+    };
     let receipt: BackupReceipt = serde_json::from_slice(&output.stdout)
         .context("candidate returned no verified backup receipt")?;
     ensure!(
@@ -862,6 +1081,13 @@ struct Changed {
     service_definition: Option<crate::service::ServiceDefinitionBackup>,
     started: bool,
 }
+struct RestoreOutcome {
+    recovered: bool,
+    database_recovery_required: bool,
+    steps: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn restore(
     runtime: &Runtime,
     changed: &Changed,
@@ -871,7 +1097,7 @@ fn restore(
     saved: Option<&SnapshotId>,
     candidate: &Path,
     ident: &Value,
-) -> (bool, Vec<String>) {
+) -> RestoreOutcome {
     let label = ident["label"].as_str().unwrap_or("");
     let plist = runtime
         .service_home
@@ -901,7 +1127,7 @@ fn restore_at(
     candidate: &Path,
     label: &str,
     plist: &Path,
-) -> (bool, Vec<String>) {
+) -> RestoreOutcome {
     let mut steps = Vec::new();
     let mut ok = true;
     let mut step = |name: &str, result: Result<()>| match result {
@@ -940,10 +1166,33 @@ fn restore_at(
     }
     if !ok && changed.probed {
         steps.push("service not started: database recovery needs operator inspection".into());
-        return (false, steps);
+        return RestoreOutcome {
+            recovered: false,
+            database_recovery_required: true,
+            steps,
+        };
     }
-    if changed.stopped && runtime.health().is_none() {
-        match runtime.service_at("start", label, plist) {
+    let matches_old = |h: &Value| {
+        h["version"] == old_manifest["version"]
+            && (h["build_commit"].is_null() || h["build_commit"] == old_manifest["commit"])
+    };
+    let old_already_healthy = runtime.health().as_ref().is_some_and(&matches_old);
+    let mut cleared_persisted_maintenance = false;
+    if (changed.drain || changed.stopped) && !old_already_healthy {
+        match clear_persisted_maintenance_offline(&runtime.home) {
+            Ok(Some(true)) => {
+                cleared_persisted_maintenance = true;
+                steps.push("persisted maintenance cleared".into());
+            }
+            Ok(Some(false)) => {}
+            Ok(None) => {}
+            Err(error) => {
+                steps.push(format!("persisted maintenance clear warning: {error:#}"));
+            }
+        }
+    }
+    if changed.stopped && !old_already_healthy {
+        match runtime.start_recovery_service(label, plist, &matches_old) {
             Ok(()) => steps.push("old service started".into()),
             Err(error) => {
                 ok = false;
@@ -952,22 +1201,33 @@ fn restore_at(
         }
     }
     if changed.stopped || changed.drain {
-        if runtime
-            .wait_health(|h| {
-                h["version"] == old_manifest["version"]
-                    && (h["build_commit"].is_null() || h["build_commit"] == old_manifest["commit"])
-            })
-            .is_err()
-        {
+        let old_health = runtime.wait_health(&matches_old);
+        let Ok(health) = old_health else {
             steps.push("old Hub did not answer as its original identity".into());
             if changed.drain && !changed.stopped {
                 let _ = runtime.lift();
             }
-            return (false, steps);
-        }
-        // Always lift maintenance whenever drain was initiated, even when the Hub was never stopped
-        // (e.g. drain timed out, control GET failed, or the operator sent SIGINT during drain).
-        if changed.drain {
+            if (changed.drain || changed.stopped) && !cleared_persisted_maintenance {
+                match clear_persisted_maintenance_offline(&runtime.home) {
+                    Ok(Some(true)) => steps.push("persisted maintenance cleared".into()),
+                    Ok(Some(false)) => {}
+                    Ok(None) => steps.push(
+                        "persisted maintenance left for running Hub (instance.lock held)".into(),
+                    ),
+                    Err(error) => {
+                        steps.push(format!("persisted maintenance clear warning: {error:#}"));
+                    }
+                }
+            }
+            return RestoreOutcome {
+                recovered: false,
+                database_recovery_required: false,
+                steps,
+            };
+        };
+        // Always lift maintenance over HTTP whenever drain was initiated (or the Hub still reports
+        // `drain == true`), ensuring both in-memory admission state and persisted settings are off.
+        if changed.drain || health["drain"] == true {
             match runtime.lift() {
                 Ok(()) => steps.push("drain lifted".into()),
                 Err(error) => {
@@ -977,7 +1237,11 @@ fn restore_at(
             }
         }
     }
-    (ok, steps)
+    RestoreOutcome {
+        recovered: ok,
+        database_recovery_required: false,
+        steps,
+    }
 }
 
 const ROUTER_UNREADY_UPGRADE_WARNING: &str = "post-upgrade health check reported that the configured router harness is not ready on the local Node; inspect Devices or Settings -> Models";
@@ -1179,7 +1443,7 @@ fn deploy_with(
             3
         }
         Err(error) => {
-            let (recovered, steps) = restore(
+            let outcome = restore(
                 runtime,
                 &changed,
                 &old_hub,
@@ -1189,14 +1453,35 @@ fn deploy_with(
                 candidate,
                 &ident,
             );
-            let message = format!("{phase} failed: {error:#}; recovery: {}", steps.join("; "));
+            let recovered = outcome.recovered;
+            let error_code = if outcome.database_recovery_required {
+                Some("database_recovery_required")
+            } else if changed.probed && !recovered {
+                Some("rollback_failed")
+            } else {
+                None
+            };
+            let message = format!(
+                "{phase} failed: {error:#}; recovery: {}",
+                outcome.steps.join("; ")
+            );
             receipt["ok"] = false.into();
             receipt["phase"] = phase.into();
             receipt["error"] = message.clone().into();
+            if let Some(code) = error_code {
+                receipt["error_code"] = code.into();
+            }
             receipt["recovered"] = recovered.into();
-            receipt["recovery"] = json!(steps);
+            receipt["recovery"] = json!(outcome.steps);
             receipt["finished"] = self::stamp().into();
             receipt["finished_at"] = now().into();
+            let mut extra = serde_json::Map::new();
+            if let Some(code) = error_code {
+                extra.insert("error_code".into(), code.into());
+            }
+            if !recovered && !changed.probed {
+                extra.insert("failed_phase".into(), phase.into());
+            }
             journal.update(
                 if recovered && changed.stopped {
                     "rolled_back"
@@ -1205,7 +1490,7 @@ fn deploy_with(
                 },
                 Some(&message),
                 None,
-                json!({}),
+                Value::Object(extra),
             )?;
             if recovered { 1 } else { 2 }
         }
@@ -1350,6 +1635,8 @@ struct MacosUpgradeJournal {
     db_mtime_after_upgrade_ms: Option<u64>,
     #[serde(default)]
     db_size_after_upgrade: Option<u64>,
+    #[serde(default)]
+    updated_at_ms: Option<u64>,
     started: String,
     updated: String,
 }
@@ -1367,6 +1654,7 @@ fn load_macos_journal(home: &Path) -> Result<MacosUpgradeJournal> {
 
 fn save_macos_journal(home: &Path, journal: &mut MacosUpgradeJournal) -> Result<()> {
     journal.updated = stamp();
+    journal.updated_at_ms = Some(now());
     atomic_json(&macos_journal_path(home), &serde_json::to_value(&*journal)?)
 }
 
@@ -1841,6 +2129,7 @@ where
         finished_at_ms: None,
         db_mtime_after_upgrade_ms: None,
         db_size_after_upgrade: None,
+        updated_at_ms: None,
         started: preserve_previous
             .map(|j| j.started.clone())
             .unwrap_or_else(|| stamp.clone()),
@@ -1945,6 +2234,12 @@ where
         runtime.check_interrupted()?;
         phase = "probe";
         changed.probed = db.is_file();
+        if changed.probed {
+            // Persist `Probed` before launching the candidate probe so a power loss or SIGKILL
+            // mid-migration leaves the durable journal in a touched-database state.
+            journal.stage = MacosUpgradeStage::Probed;
+            save_macos_journal(home, &mut journal)?;
+        }
         runtime.probe_with_env_tracked(&staged, version, &effective_env, &mut |pid| {
             journal.probe_pid = pid;
             journal.probe_exe = pid.and_then(|p| {
@@ -2063,7 +2358,7 @@ where
             3
         }
         Err(error) => {
-            let (recovered, steps) = restore_at(
+            let outcome = restore_at(
                 runtime,
                 &changed,
                 &old_hub,
@@ -2074,18 +2369,32 @@ where
                 &label,
                 &plist_path,
             );
+            let recovered = outcome.recovered;
+            let error_code = if outcome.database_recovery_required {
+                Some("database_recovery_required")
+            } else if changed.probed && !recovered {
+                Some("rollback_failed")
+            } else {
+                None
+            };
             journal.probe_pid = None;
             if recovered {
                 journal.stage = MacosUpgradeStage::RolledBack;
             }
             let _ = save_macos_journal(home, &mut journal);
-            let message = format!("{phase} failed: {error:#}; recovery: {}", steps.join("; "));
+            let message = format!(
+                "{phase} failed: {error:#}; recovery: {}",
+                outcome.steps.join("; ")
+            );
             receipt["ok"] = false.into();
             receipt["phase"] = phase.into();
             receipt["error"] = message.into();
+            if let Some(code) = error_code {
+                receipt["error_code"] = code.into();
+            }
             receipt["rolled_back"] = recovered.into();
             receipt["recovered"] = recovered.into();
-            receipt["recovery"] = json!(steps);
+            receipt["recovery"] = json!(outcome.steps);
             receipt["finished"] = self::stamp().into();
             receipt["finished_at"] = now().into();
             if recovered { 1 } else { 2 }
@@ -2405,11 +2714,17 @@ fn rollback_macos_with(
             restored_db = true;
         }
 
-        runtime.service_at("start", &label, &plist_path)?;
-        let health = runtime.wait_health(|h| {
+        if let Err(error) = clear_persisted_maintenance_offline(home) {
+            eprintln!(
+                "warning: clear persisted upgrade.maintenance before rollback start: {error:#}"
+            );
+        }
+        let matches_previous = |h: &Value| {
             h["version"] == previous_manifest["version"]
                 && (h["build_commit"].is_null() || h["build_commit"] == previous_manifest["commit"])
-        })?;
+        };
+        runtime.start_recovery_service(&label, &plist_path, &matches_previous)?;
+        let health = runtime.wait_health(&matches_previous)?;
         let health = if drained || health["drain"] == true {
             runtime.lift()?;
             runtime.wait_health(|h| {
@@ -2889,6 +3204,10 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
             launchctl: manager,
             service_home: home.to_owned(),
             health_timeout: Duration::from_secs(3),
+            bootstrap_max_attempts: LAUNCHCTL_BOOTSTRAP_MAX_ATTEMPTS,
+            bootstrap_retry_base: Duration::from_millis(20),
+            backup_lock_wait: Duration::from_secs(2),
+            backup_lock_poll: Duration::from_millis(25),
             interrupt: Arc::new(AtomicBool::new(false)),
             watch_global_signal: false,
             simulated_service: true,
@@ -3298,6 +3617,10 @@ exec {quoted} --exact release::tests::fixture_process --nocapture
             launchctl: manager,
             service_home: home.to_owned(),
             health_timeout: Duration::from_secs(2),
+            bootstrap_max_attempts: LAUNCHCTL_BOOTSTRAP_MAX_ATTEMPTS,
+            bootstrap_retry_base: Duration::from_millis(20),
+            backup_lock_wait: Duration::from_secs(2),
+            backup_lock_poll: Duration::from_millis(25),
             interrupt: Arc::new(AtomicBool::new(false)),
             watch_global_signal: false,
             simulated_service: true,
@@ -3901,6 +4224,7 @@ exit 0
             finished_at_ms: None,
             db_mtime_after_upgrade_ms: None,
             db_size_after_upgrade: None,
+            updated_at_ms: None,
             started: stamp(),
             updated: stamp(),
         };
@@ -4099,6 +4423,7 @@ exit 0
             finished_at_ms: None,
             db_mtime_after_upgrade_ms: None,
             db_size_after_upgrade: None,
+            updated_at_ms: None,
             started: stamp(),
             updated: stamp(),
         };
@@ -4279,6 +4604,7 @@ exit 0
             finished_at_ms: None,
             db_mtime_after_upgrade_ms: None,
             db_size_after_upgrade: None,
+            updated_at_ms: None,
             started: stamp(),
             updated: stamp(),
         };
@@ -4561,6 +4887,426 @@ exit 0
         assert!(
             msg.contains("2.1.326 < 2.1.328") && msg.contains("claude-code:version_too_old"),
             "{msg}"
+        );
+    }
+
+    #[test]
+    fn pre_upgrade_backup_retries_when_repository_lock_is_temporarily_held() {
+        let (dir, candidate, runtime, _service, journal) = runtime_fixture(false, false);
+        let home = dir.path();
+        let hub_bin = candidate.join("bin/steve-hub");
+        let orig_bin = candidate.join("bin/steve-hub.real");
+        fs::rename(&hub_bin, &orig_bin).unwrap();
+        let quoted_home = shlex::try_quote(home.to_str().unwrap()).unwrap();
+        let quoted_orig = shlex::try_quote(orig_bin.to_str().unwrap()).unwrap();
+        // Simulate an in-flight daily backup holding the repository lock for the first two
+        // attempts, then releasing before the third attempt.
+        executable(
+            &hub_bin,
+            &format!(
+                r#"#!/bin/sh
+if [ "${{1:-}}" = "--admin" ] && [ "${{2:-}}" = "backup" ]; then
+    count_file={quoted_home}/backup-attempts
+    n=0
+    if [ -f "$count_file" ]; then
+        n=$(cat "$count_file")
+    fi
+    n=$((n + 1))
+    printf '%s' "$n" > "$count_file"
+    if [ "$n" -le 2 ]; then
+        printf '%s\n' 'backup_repository_locked: another backup is in progress' >&2
+        exit 1
+    fi
+fi
+exec {quoted_orig} "$@"
+"#
+            ),
+        );
+
+        let outcome = deploy_with(&runtime, &candidate, &journal, Duration::from_secs(2)).unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", outcome.receipt);
+        assert_eq!(
+            fs::read_to_string(home.join("backup-attempts")).unwrap(),
+            "3",
+            "pre-upgrade backup must retry while backup_repository_locked is returned"
+        );
+        assert_eq!(fs::canonicalize(home.join("current")).unwrap(), candidate);
+    }
+
+    #[test]
+    fn recovery_retries_launchctl_bootstrap_after_exit_5_and_restores_old_hub_out_of_maintenance() {
+        let (dir, candidate, mut runtime, _service, journal) = runtime_fixture(false, false);
+        let home = dir.path();
+
+        // Seed a real SQLite Store with upgrade.maintenance = true and align candidate schema so
+        // preflight passes and reaches the failing backup step.
+        let db = home.join("data/steve.sqlite3");
+        let _ = fs::remove_file(&db);
+        {
+            let store = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
+            store.maintenance_set(true).unwrap();
+            assert!(store.maintenance());
+        }
+        let cur_schema = inspect_schema(&db).unwrap().schema;
+        let mut cand_manifest = json_file(&candidate.join("release.json")).unwrap();
+        cand_manifest["schema"]["target"] = json!(cur_schema);
+        atomic_json(&candidate.join("release.json"), &cand_manifest).unwrap();
+        let hub_bin = candidate.join("bin/steve-hub");
+        let patched_hub = fs::read_to_string(&hub_bin)
+            .unwrap()
+            .replace("\"schema\":54", &format!("\"schema\":{cur_schema}"));
+        executable(&hub_bin, &patched_hub);
+
+        // Fail backup so pre-switch recovery must restart the old Hub.
+        runtime
+            .env
+            .insert("STEVE_NATIVE_TEST_BACKUP_FAIL".into(), "1".into());
+        let quoted_home = shlex::try_quote(home.to_str().unwrap()).unwrap();
+        // Simulate launchd returning exit status 5 (EIO / already-loaded teardown race) on the
+        // first two bootstrap attempts and succeeding on the third.
+        executable(
+            &runtime.launchctl,
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> {quoted_home}/launchctl-calls
+case "$1" in
+    bootout)
+        printf stop > {quoted_home}/service-state
+        exit 0;;
+    bootstrap)
+        count_file={quoted_home}/bootstrap-attempts
+        n=0
+        if [ -f "$count_file" ]; then
+            n=$(cat "$count_file")
+        fi
+        n=$((n + 1))
+        printf '%s' "$n" > "$count_file"
+        if [ "$n" -le 2 ]; then
+            printf '%s\n' 'Bootstrap failed: 5: Input/output error' >&2
+            exit 5
+        fi
+        printf start > {quoted_home}/service-state
+        exit 0;;
+    *)
+        exit 4;;
+esac
+"#
+            ),
+        );
+
+        let outcome = deploy_with(&runtime, &candidate, &journal, Duration::from_secs(2)).unwrap();
+        assert_eq!(outcome.exit_code, 1, "{}", outcome.receipt);
+        assert_eq!(outcome.receipt["recovered"], true, "{}", outcome.receipt);
+        assert_eq!(
+            fs::read_to_string(home.join("bootstrap-attempts")).unwrap(),
+            "3"
+        );
+        let calls = fs::read_to_string(home.join("launchctl-calls")).unwrap();
+        assert!(
+            calls.lines().filter(|l| l.starts_with("bootout ")).count() >= 3,
+            "recovery must bootout lingering launchd state between exit-5 bootstrap retries:\n{calls}"
+        );
+        let health = runtime.health().expect("old Hub must be serving again");
+        assert_eq!(health["version"], "1.2.2");
+        assert_eq!(
+            health["drain"], false,
+            "old Hub must exit maintenance: {health}"
+        );
+        let reopened = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
+        assert!(
+            !reopened.maintenance(),
+            "persisted upgrade.maintenance must be false after recovery"
+        );
+    }
+
+    #[test]
+    fn recovery_falls_back_to_kickstart_when_bootstrap_stays_already_loaded() {
+        let (dir, candidate, mut runtime, _service, journal) = runtime_fixture(false, false);
+        let home = dir.path();
+        runtime
+            .env
+            .insert("STEVE_NATIVE_TEST_BACKUP_FAIL".into(), "1".into());
+        runtime.bootstrap_max_attempts = 2;
+        let quoted_home = shlex::try_quote(home.to_str().unwrap()).unwrap();
+        // Every bootstrap fails with exit 5 (already loaded), while kickstart -k brings the old
+        // service back up.
+        executable(
+            &runtime.launchctl,
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> {quoted_home}/launchctl-calls
+case "$1" in
+    bootout)
+        printf stop > {quoted_home}/service-state
+        exit 0;;
+    bootstrap)
+        printf '%s\n' 'Bootstrap failed: 5: Input/output error' >&2
+        exit 5;;
+    kickstart)
+        printf start > {quoted_home}/service-state
+        exit 0;;
+    *)
+        exit 4;;
+esac
+"#
+            ),
+        );
+
+        let outcome = deploy_with(&runtime, &candidate, &journal, Duration::from_secs(2)).unwrap();
+        assert_eq!(outcome.exit_code, 1, "{}", outcome.receipt);
+        assert_eq!(outcome.receipt["recovered"], true, "{}", outcome.receipt);
+        let calls = fs::read_to_string(home.join("launchctl-calls")).unwrap();
+        assert!(
+            calls.contains("kickstart -k "),
+            "recovery must fall back to launchctl kickstart -k when bootstrap stays exit 5:\n{calls}"
+        );
+        let health = runtime
+            .health()
+            .expect("old Hub must answer after kickstart");
+        assert_eq!(health["version"], "1.2.2");
+        assert_eq!(health["drain"], false);
+    }
+
+    #[test]
+    fn abandoned_upgrade_clears_persisted_maintenance_even_when_old_service_start_fails() {
+        let (dir, candidate, mut runtime, _service, journal) = runtime_fixture(false, false);
+        let home = dir.path();
+
+        let db = home.join("data/steve.sqlite3");
+        let _ = fs::remove_file(&db);
+        {
+            let store = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
+            store.maintenance_set(true).unwrap();
+            assert!(store.maintenance());
+        }
+        let cur_schema = inspect_schema(&db).unwrap().schema;
+        let mut cand_manifest = json_file(&candidate.join("release.json")).unwrap();
+        cand_manifest["schema"]["target"] = json!(cur_schema);
+        atomic_json(&candidate.join("release.json"), &cand_manifest).unwrap();
+        let hub_bin = candidate.join("bin/steve-hub");
+        let patched_hub = fs::read_to_string(&hub_bin)
+            .unwrap()
+            .replace("\"schema\":54", &format!("\"schema\":{cur_schema}"));
+        executable(&hub_bin, &patched_hub);
+
+        runtime
+            .env
+            .insert("STEVE_NATIVE_TEST_BACKUP_FAIL".into(), "1".into());
+        runtime.bootstrap_max_attempts = 2;
+        runtime.health_timeout = Duration::from_millis(300);
+        let quoted_home = shlex::try_quote(home.to_str().unwrap()).unwrap();
+        // Both bootstrap and kickstart fail so the old service cannot be started automatically.
+        executable(
+            &runtime.launchctl,
+            &format!(
+                r#"#!/bin/sh
+case "$1" in
+    bootout)
+        printf stop > {quoted_home}/service-state
+        exit 0;;
+    bootstrap|kickstart)
+        printf '%s\n' 'Bootstrap failed: 5: Input/output error' >&2
+        exit 5;;
+    *)
+        exit 4;;
+esac
+"#
+            ),
+        );
+
+        let outcome = deploy_with(&runtime, &candidate, &journal, Duration::from_secs(2)).unwrap();
+        assert_eq!(outcome.exit_code, 2, "{}", outcome.receipt);
+        assert_eq!(outcome.receipt["recovered"], false, "{}", outcome.receipt);
+        let reopened = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
+        assert!(
+            !reopened.maintenance(),
+            "abandoned upgrade must clear persisted upgrade.maintenance even when service start fails"
+        );
+        reopened
+            .write(|_| Ok::<(), steve_store::StoreError>(()))
+            .expect("writes must succeed once the operator manually starts the old Hub");
+    }
+
+    #[test]
+    fn forward_bootstrap_exit_5_then_non_retryable_error_never_calls_kickstart() {
+        let (dir, _candidate, mut runtime, _service, _journal) = runtime_fixture(false, false);
+        let home = dir.path();
+        runtime.bootstrap_max_attempts = 4;
+        let quoted_home = shlex::try_quote(home.to_str().unwrap()).unwrap();
+        // Attempt 1 returns exit 5 (EIO), attempt 2 returns exit 7 (non-retryable plist/load error).
+        executable(
+            &runtime.launchctl,
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> {quoted_home}/launchctl-calls
+case "$1" in
+    bootout)
+        printf stop > {quoted_home}/service-state
+        exit 0;;
+    bootstrap)
+        count_file={quoted_home}/bootstrap-attempts
+        n=0
+        if [ -f "$count_file" ]; then
+            n=$(cat "$count_file")
+        fi
+        n=$((n + 1))
+        printf '%s' "$n" > "$count_file"
+        if [ "$n" -eq 1 ]; then
+            printf '%s\n' 'Bootstrap failed: 5: Input/output error' >&2
+            exit 5
+        fi
+        printf '%s\n' 'Bootstrap failed: 7: Invalid plist' >&2
+        exit 7;;
+    kickstart)
+        printf 'kickstart-called\n' >> {quoted_home}/launchctl-calls
+        exit 0;;
+    *)
+        exit 4;;
+esac
+"#
+            ),
+        );
+
+        let plist = home.join("Library/LaunchAgents/fixture.steve.plist");
+        let err = runtime
+            .service_at("start", "fixture.steve", &plist)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("exit status: 7"), "{err:#}");
+        let calls = fs::read_to_string(home.join("launchctl-calls")).unwrap();
+        assert!(
+            !calls.contains("kickstart"),
+            "forward start must never invoke kickstart -k after non-retryable error:\n{calls}"
+        );
+    }
+
+    #[test]
+    fn recovery_skips_bootout_and_bootstrap_when_old_hub_already_answers_healthy() {
+        let (dir, candidate, runtime, _service, _journal) = runtime_fixture(false, false);
+        let home = dir.path();
+        let quoted_home = shlex::try_quote(home.to_str().unwrap()).unwrap();
+        executable(
+            &runtime.launchctl,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {quoted_home}/launchctl-calls\nexit 0\n"),
+        );
+
+        let old_hub = fs::canonicalize(home.join("releases/1.2.2-local-bbbbbbb")).unwrap();
+        let old_web = old_hub.join("web/dist");
+        let old_manifest = json_file(&old_hub.join("release.json")).unwrap();
+        let plist = home.join("Library/LaunchAgents/fixture.steve.plist");
+        let changed = Changed {
+            drain: true,
+            stopped: true,
+            ..Default::default()
+        };
+        // Service state is still "start" with version 1.2.2 answering /healthz.
+        let outcome = restore_at(
+            &runtime,
+            &changed,
+            &old_hub,
+            &old_web,
+            &old_manifest,
+            None,
+            &candidate,
+            "fixture.steve",
+            &plist,
+        );
+        assert!(outcome.recovered, "{:?}", outcome.steps);
+        assert!(
+            !home.join("launchctl-calls").exists(),
+            "recovery must not call bootout/bootstrap when old Hub already answers healthy"
+        );
+    }
+
+    #[test]
+    fn probe_failure_with_restore_failure_sets_database_recovery_required_and_keeps_maintenance() {
+        let (dir, candidate, mut runtime, _service, journal) = runtime_fixture(true, false);
+        let home = dir.path();
+
+        let db = home.join("data/steve.sqlite3");
+        let _ = fs::remove_file(&db);
+        {
+            let store = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
+            store.maintenance_set(true).unwrap();
+        }
+        let cur_schema = inspect_schema(&db).unwrap().schema;
+        let mut cand_manifest = json_file(&candidate.join("release.json")).unwrap();
+        cand_manifest["schema"]["target"] = json!(cur_schema);
+        atomic_json(&candidate.join("release.json"), &cand_manifest).unwrap();
+        let hub_bin = candidate.join("bin/steve-hub");
+        let patched_hub = fs::read_to_string(&hub_bin)
+            .unwrap()
+            .replace("\"schema\":54", &format!("\"schema\":{cur_schema}"))
+            .replace(
+                "STEVE_NATIVE_TEST_RESTORE=1",
+                "exit 9 # force restore failure; STEVE_NATIVE_TEST_RESTORE=1",
+            );
+        executable(&hub_bin, &patched_hub);
+
+        // Keep schema at cur_schema during fixture_process probe so Store::open still works later
+        // (probe fails before or after touching DB, and restore fails).
+        runtime
+            .env
+            .insert("STEVE_NATIVE_TEST_PROBE_FAIL".into(), "1".into());
+        let outcome = deploy_with(&runtime, &candidate, &journal, Duration::from_secs(2)).unwrap();
+        assert_eq!(outcome.exit_code, 2, "{}", outcome.receipt);
+        assert_eq!(
+            outcome.receipt["error_code"], "database_recovery_required",
+            "{}",
+            outcome.receipt
+        );
+        let saved_journal = json_file(journal.path.as_ref().unwrap()).unwrap();
+        assert_eq!(saved_journal["phase"], "failed");
+        assert_eq!(saved_journal["error_code"], "database_recovery_required");
+        // Persisted upgrade.maintenance must remain true for operator inspection.
+        assert!(
+            steve_store::maintenance::clear_persisted(&db).unwrap(),
+            "persisted upgrade.maintenance must still be true when DB restore failed"
+        );
+    }
+
+    #[test]
+    fn restore_at_skips_offline_maintenance_clear_when_instance_lock_is_held() {
+        let (dir, candidate, mut runtime, _service, _journal) = runtime_fixture(false, false);
+        let home = dir.path();
+        let db = home.join("data/steve.sqlite3");
+        let _ = fs::remove_file(&db);
+        {
+            let store = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
+            store.maintenance_set(true).unwrap();
+        }
+        // Hold updates/instance.lock as a live Hub process would, while /healthz is unreachable.
+        fs::write(home.join("service-state"), "stop").unwrap();
+        let instance_lock = try_instance_lock(home)
+            .unwrap()
+            .expect("test acquires instance.lock");
+        runtime.health_timeout = Duration::from_millis(200);
+        let old_hub = fs::canonicalize(home.join("releases/1.2.2-local-bbbbbbb")).unwrap();
+        let old_web = old_hub.join("web/dist");
+        let old_manifest = json_file(&old_hub.join("release.json")).unwrap();
+        let plist = home.join("Library/LaunchAgents/fixture.steve.plist");
+        let changed = Changed {
+            drain: true,
+            stopped: false,
+            ..Default::default()
+        };
+
+        let outcome = restore_at(
+            &runtime,
+            &changed,
+            &old_hub,
+            &old_web,
+            &old_manifest,
+            None,
+            &candidate,
+            "fixture.steve",
+            &plist,
+        );
+        assert!(!outcome.recovered);
+        drop(instance_lock);
+        let reopened = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
+        assert!(
+            reopened.maintenance(),
+            "restore_at must not mutate SQLite maintenance while instance.lock is held"
         );
     }
 }

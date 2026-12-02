@@ -99,12 +99,17 @@ fn messages(bytes: &[u8]) -> impl Iterator<Item = Result<Message>> {
 }
 
 impl Repository {
-    pub fn open(home: &Path, deadline: Instant, create: bool) -> Result<Option<Self>> {
+    pub fn open(
+        home: &Path,
+        deadline: Instant,
+        create: bool,
+        lock_wait: std::time::Duration,
+    ) -> Result<Option<Self>> {
         let started = Instant::now();
         if !create && !super::root(home).try_exists()? {
             return Ok(None);
         }
-        let engine = Engine::lock(home, deadline)?;
+        let engine = Engine::lock(home, deadline, lock_wait)?;
         let path = engine.repository();
         let exists = match fs::symlink_metadata(&path) {
             Ok(_) => {
@@ -185,7 +190,9 @@ impl Repository {
             serde_json::from_slice(&repo.command(EngineCommand::Cat, &["config".as_ref()])?)?;
         ensure!(config.version == 2, "backup repository must use format v2");
         // The repository's own liveness check removes stale locks left by an interrupted
-        // restic process. It preserves locks belonging to active clients.
+        // restic process while preserving locks belonging to active clients (note: restic
+        // `unlock` exits 0 even when an active external lock exists; bounded waiting for
+        // active locks happens on `.restic.lock` above and on repository write/restore commands).
         repo.command(EngineCommand::Unlock, &[])?;
         Ok(Some(repo))
     }

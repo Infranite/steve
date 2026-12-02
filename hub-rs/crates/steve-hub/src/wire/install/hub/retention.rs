@@ -185,6 +185,11 @@ fn source(
                     return Ok(false);
                 }
                 tokio::task::spawn_blocking(move || {
+                    // Hold a maintenance activity permit so retention does not start during an
+                    // upgrade drain and an in-flight prune finishes before the Hub stops.
+                    let Some(_permit) = store.try_activity("backup.retention") else {
+                        return Ok(false);
+                    };
                     // Repository maintenance reports failures through backup telemetry.
                     crate::backup::retain(&store, &home, now.max(0) as u64)
                         .map(|()| false)
@@ -417,5 +422,32 @@ mod tests {
         );
         task.abort();
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn backup_retention_defers_during_maintenance_and_holds_drain_permit() {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("steve.sqlite3");
+        let store = steve_store::Store::open(&db, steve_store::NoPublisher).unwrap();
+
+        // While retention holds its activity permit, upgrade drain cannot seal maintenance.
+        let permit = store
+            .try_activity("backup.retention")
+            .expect("retention acquires permit before maintenance");
+        store.maintenance_set(true).unwrap();
+        assert!(
+            !store.maintenance_seal(),
+            "upgrade drain must wait while backup.retention holds a permit"
+        );
+        drop(permit);
+        assert!(store.maintenance_seal());
+
+        // Running the retention due source while maintenance is active must defer without
+        // touching the backup repository (even when a broken non-directory blocks `backups`).
+        std::fs::write(home.path().join("backups"), b"not-a-dir").unwrap();
+        let src = source(store.clone(), home.path().to_path_buf(), false, 0);
+        src.run_due(100)
+            .await
+            .expect("retention sweep defers cleanly during maintenance");
     }
 }

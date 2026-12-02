@@ -25,6 +25,9 @@ use steve_modules::vault::{keystore, secret::Kek};
 /// Polling interval while waiting for non-blocking password writes or restic exit (20ms balances
 /// prompt deadline detection with negligible CPU during multi-minute restic transfers).
 const ENGINE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Polling interval while waiting for an active backup holder to release `.restic.lock` or
+/// restic's repository lock (250ms keeps wait overhead negligible without spinning).
+pub(super) const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum time spent reaping the direct restic child after `SIGKILL` is sent to its process
 /// group (unified with `steve_runtime::process::PROCESS_KILL_REAP_TIMEOUT` = 5s).
 const ENGINE_KILL_REAP_TIMEOUT: Duration = steve_runtime::process::PROCESS_KILL_REAP_TIMEOUT;
@@ -361,12 +364,17 @@ pub(super) struct Engine {
 }
 
 impl Engine {
-    pub(super) fn lock(home: &Path, deadline: Instant) -> Result<Self> {
+    pub(super) fn lock(home: &Path, deadline: Instant, lock_wait: Duration) -> Result<Self> {
         let binary = resolve_binary()?;
-        Self::lock_with_binary(home, binary, deadline)
+        Self::lock_with_binary(home, binary, deadline, lock_wait)
     }
 
-    fn lock_with_binary(home: &Path, binary: PathBuf, deadline: Instant) -> Result<Self> {
+    fn lock_with_binary(
+        home: &Path,
+        binary: PathBuf,
+        deadline: Instant,
+        lock_wait: Duration,
+    ) -> Result<Self> {
         let home_canonical = home.canonicalize()?;
         let base = home_canonical.join("backups");
         fs::DirBuilder::new()
@@ -385,10 +393,38 @@ impl Engine {
             lock.metadata()?.is_file(),
             "backup lock is not a regular file"
         );
-        lock.try_lock().map_err(|err| match err {
-            std::fs::TryLockError::WouldBlock => anyhow::Error::new(Failure::Locked),
-            std::fs::TryLockError::Error(e) => e.into(),
-        })?;
+        let wait_started = Instant::now();
+        let wait_deadline = (wait_started + lock_wait).min(deadline);
+        let mut waited = false;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let Some(remaining) = wait_deadline.checked_duration_since(Instant::now())
+                    else {
+                        return Err(anyhow::Error::new(Failure::Locked));
+                    };
+                    if remaining.is_zero() {
+                        return Err(anyhow::Error::new(Failure::Locked));
+                    }
+                    if !waited {
+                        waited = true;
+                        tracing::info!(
+                            wait_budget_ms = lock_wait.as_millis() as u64,
+                            "backup repository lock held; waiting for current backup to finish"
+                        );
+                    }
+                    std::thread::sleep(LOCK_POLL_INTERVAL.min(remaining));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        if waited {
+            tracing::info!(
+                waited_ms = wait_started.elapsed().as_millis() as u64,
+                "acquired backup repository lock after waiting"
+            );
+        }
         for name in [".restic-cache", ".restic-work"] {
             let dir = base.join(name);
             fs::DirBuilder::new()
@@ -630,6 +666,7 @@ mod tests {
             dir.path(),
             fake_restic,
             Instant::now() + Duration::from_millis(250),
+            Duration::ZERO,
         )
         .unwrap();
         let started = Instant::now();
