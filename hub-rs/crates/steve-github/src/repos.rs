@@ -55,12 +55,15 @@ pub struct Settings {
     /// `supplement|signal`.
     pub ci_fail: String,
     pub pr_review: bool,
+    /// `all|unlinked|external`.
+    pub pr_review_scope: String,
     pub issue_triage: bool,
 }
 
-const ENUMS: [(&str, &[&str]); 2] = [
+const ENUMS: [(&str, &[&str]); 3] = [
     ("merge_method", &["squash", "merge", "rebase"]),
     ("ci_fail", &["supplement", "signal"]),
+    ("pr_review_scope", &["all", "unlinked", "external"]),
 ];
 const BOOLS: [&str; 3] = ["delete_branch", "pr_review", "issue_triage"];
 
@@ -83,6 +86,7 @@ impl Settings {
             delete_branch: v["delete_branch"].as_bool().unwrap_or(true),
             ci_fail: e("ci_fail", "supplement"),
             pr_review: v["pr_review"].as_bool().unwrap_or(false),
+            pr_review_scope: e("pr_review_scope", "all"),
             issue_triage: v["issue_triage"].as_bool().unwrap_or(false),
         }
     }
@@ -91,7 +95,8 @@ impl Settings {
         json!({
             "merge_method": self.merge_method, "delete_branch": self.delete_branch,
             "ci_fail": self.ci_fail,
-            "pr_review": self.pr_review, "issue_triage": self.issue_triage,
+            "pr_review": self.pr_review, "pr_review_scope": self.pr_review_scope,
+            "issue_triage": self.issue_triage,
         })
     }
 

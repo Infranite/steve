@@ -494,6 +494,57 @@ impl FakeGitHub {
         self.with(|w| routes::new_issue(w, repo, title, body, labels, defaults::USER))
     }
 
+    /// Appends a raw timeline event to `GET /repos/{repo}/issues/{issue_number}/timeline`.
+    pub fn add_issue_timeline_event(&self, repo: &str, issue_number: u64, event: Value) {
+        self.with(|w| {
+            w.issue_timelines
+                .entry((repo.into(), issue_number))
+                .or_default()
+                .push(event);
+        });
+    }
+
+    /// Appends a structured GitHub `cross-referenced` timeline event pointing at PR `pr_number`.
+    pub fn add_cross_reference_pr(&self, repo: &str, issue_number: u64, pr_number: u64) -> bool {
+        self.with(|w| {
+            let Some(pr) = w
+                .pulls
+                .iter()
+                .find(|p| p.repo == repo && p.number == pr_number)
+                .cloned()
+            else {
+                return false;
+            };
+            let pr_url = w.api(&format!("/repos/{repo}/pulls/{pr_number}"));
+            let html_url = format!("https://github.com/{repo}/pull/{pr_number}");
+            let event = serde_json::json!({
+                "event": "cross-referenced",
+                "source": {
+                    "type": "issue",
+                    "issue": {
+                        "number": pr.number,
+                        "state": pr.state,
+                        "title": pr.title,
+                        "html_url": html_url,
+                        "pull_request": {
+                            "url": pr_url,
+                            "html_url": html_url,
+                            "merged_at": pr.merged_at.map(time::iso),
+                        },
+                        "repository": {
+                            "full_name": repo,
+                        },
+                    }
+                }
+            });
+            w.issue_timelines
+                .entry((repo.into(), issue_number))
+                .or_default()
+                .push(event);
+            true
+        })
+    }
+
     // ---- checks -----------------------------------------------------------
 
     /// Sets a GitHub Actions check on `sha`: creates or updates the check run

@@ -708,6 +708,29 @@ pub fn for_item_actor(
     )
 }
 
+/// Every decision for `(ws, item, subject_type=kind, requested_by=actor)`, newest first.
+pub fn all_for_item_actor(
+    c: &mut impl Read,
+    ws: &str,
+    item: &str,
+    kind: &str,
+    actor: &str,
+) -> Result<Vec<Decision>> {
+    let tie = c.db().dialect().insertion_order(Some("decisions"));
+    c.all(
+        Query::select()
+            .columns(COLUMNS)
+            .from("decisions")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("item_id").eq(item))
+            .and_where(Expr::col("subject_type").eq(kind))
+            .and_where(Expr::col("requested_by").eq(actor))
+            .order_by("created", Order::Desc)
+            .order_by_expr(tie, Order::Desc),
+        decode,
+    )
+}
+
 /// The latest resolved decision about a draft whose answer was `send` (the approval `execute` needs).
 pub fn send_approval(c: &mut impl Read, ws: &str, draft: &str) -> Result<Option<crate::Decision>> {
     let dialect = c.db().dialect();

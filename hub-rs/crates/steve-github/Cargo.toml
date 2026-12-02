@@ -87,3 +87,7 @@ required-features = ["fake"]
 [[test]]
 name = "g5"
 required-features = ["fake"]
+
+[[test]]
+name = "unit3_automation"
+required-features = ["fake"]
