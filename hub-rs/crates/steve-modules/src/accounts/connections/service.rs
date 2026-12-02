@@ -1901,15 +1901,18 @@ impl Connections {
         Ok(self.out(&r))
     }
 
-    /// `DELETE /connections/:id`: destroy the local vault credential (its data key) and delete
-    /// the connection row; the account stays, only recorded. Upstream credentials are kept intact
-    /// by default; callers pass `revoke_upstream = true` via [`Self::disconnect_with`] to opt in.
+    /// `DELETE /connections/:id`: attempt upstream credential revocation by default, destroy the
+    /// local vault credential (its data key), and delete the connection row; the account stays,
+    /// only recorded. Callers pass `revoke_upstream = false` via [`Self::disconnect_with`] to skip
+    /// upstream revocation and delete local vault secrets only.
     pub async fn disconnect(&self, who: &Caller, id: &str) -> VaultResult<DisconnectOut> {
-        self.disconnect_with(who, id, false).await
+        self.disconnect_with(who, id, true).await
     }
 
-    /// Disconnects `id`, revoking at the upstream provider only when `revoke_upstream` is `true`.
-    /// Never called by network reconnect, plugin/Hub restart, or upgrade/rollback paths.
+    /// Disconnects `id`, revoking at the upstream provider unless `revoke_upstream` is `false`.
+    /// Failed or unsupported upstream revocation is recorded in audit and metrics without blocking
+    /// local disconnect. Never called by network reconnect, plugin/Hub restart, or upgrade/rollback
+    /// paths.
     pub async fn disconnect_with(
         &self,
         who: &Caller,
@@ -1949,6 +1952,10 @@ impl Connections {
         )
         .increment(1);
         let revoke_status = upstream_revoke.status.as_str();
+        let revoke_error = upstream_revoke
+            .error
+            .as_deref()
+            .map(|e| e.chars().take(256).collect::<String>());
         let (w, rr) = (who.clone(), r.clone());
         self.blocking(move |c| {
             c.0.m.store.write(|tx| {
@@ -1961,16 +1968,20 @@ impl Connections {
                 Accounts(tx).clear_connection_handles(&rr.id)?;
                 ConnectionRows(tx).delete(&rr.id)?;
                 c.settle_decision(tx, &rr.workspace_id, &rr.id, json!({"disconnected": true}))?;
+                let mut audit_detail = serde_json::Map::from_iter([
+                    ("adapter".into(), json!(rr.adapter)),
+                    ("account".into(), json!(rr.account_id)),
+                    ("upstream_revoke".into(), json!(revoke_status)),
+                ]);
+                if let Some(err) = revoke_error {
+                    audit_detail.insert("upstream_revoke_error".into(), json!(err));
+                }
                 tx.audit(
                     &rr.workspace_id,
                     &w.me,
                     "connection.delete",
                     &rr.id,
-                    &json!({
-                        "adapter": rr.adapter,
-                        "account": rr.account_id,
-                        "upstream_revoke": revoke_status,
-                    }),
+                    &Value::Object(audit_detail),
                 )?;
                 tx.emit(steve_types::DomainEvent::from(
                     steve_types::ChannelsEvent::Connection {

@@ -22,8 +22,8 @@ import { hasExternalWritePolicy, ServiceWritePolicy } from "@/accounts/write-pol
 import { useT } from "@/i18n"
 import { num } from "@/i18n/format"
 import { accountRowDisplay, matchesRawHandle } from "@/people/identities"
-import { UpstreamFollowUpDialog, UpstreamPreDisconnectSection } from "@/integrations/disconnect"
-import { summarizePostDisconnect, summarizePreDisconnect, type PostDisconnectSummary } from "@/integrations/disconnect-upstream"
+import { UpstreamPreDisconnectSection } from "@/integrations/disconnect"
+import { summarizeDisconnectToast } from "@/integrations/disconnect-upstream"
 
 const SYS_I: Record<string, any> = { comm: MailIcon, code: CodeIcon, cloud: CloudIcon, finance: CreditCardIcon, calendar: CalendarIcon }
 const iconOf = (a: { system: { id: string; kind: string } }) => a.system.id === "phone" ? PhoneIcon : /feishu|slack/.test(a.system.id) ? MessageSquareIcon : SYS_I[a.system.kind] ?? KeyRoundIcon
@@ -203,32 +203,27 @@ function AccountDisconnectDialog({
 }) {
   const t = useT()
   const [busy, setBusy] = useState(false)
-  const [revokeUpstream, setRevokeUpstream] = useState(false)
-  const [followUp, setFollowUp] = useState<PostDisconnectSummary | null>(null)
+  const [revokeUpstream, setRevokeUpstream] = useState(true)
   const used = [
     ...usage.flows.map((f) => t("accounts:conn.usedFlow", { name: f.name })),
     ...usage.sources.map((x) => t("accounts:conn.usedSource", { name: x.name })),
     ...(usage.spaces ? [t("accounts:conn.usedSpaces", { count: usage.spaces })] : []),
   ]
-  const upstreamPre = summarizePreDisconnect([{ id: connectionId, label }], [usage])
   const confirm = async () => {
     setBusy(true)
     try {
       const res = await accountsApi.disconnect(connectionId, { revokeUpstream })
-      const summary = summarizePostDisconnect(
+      toast(summarizeDisconnectToast(
         [{ id: connectionId, label, upstreamRevoke: res?.upstream_revoke }],
         false,
-      )
-      toast(summary.toast)
-      if (summary.needsFollowUp) setFollowUp(summary)
-      else onDone()
+      ))
+      onDone()
     } catch (e) {
       report(e)
     } finally {
       setBusy(false)
     }
   }
-  if (followUp) return <UpstreamFollowUpDialog summary={followUp} onDone={onDone} />
   return (
     <AlertDialog open onOpenChange={(o) => { if (!o && !busy) onClose() }}>
       <AlertDialogContent data-disconnect-dialog>
@@ -246,7 +241,6 @@ function AccountDisconnectDialog({
           revokeUpstream={revokeUpstream}
           onRevokeChange={setRevokeUpstream}
           disabled={busy}
-          items={upstreamPre}
         />
         <AlertDialogFooter>
           <AlertDialogCancel disabled={busy}>{t("common:action.cancel")}</AlertDialogCancel>

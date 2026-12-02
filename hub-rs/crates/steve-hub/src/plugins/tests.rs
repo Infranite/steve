@@ -428,7 +428,7 @@ async fn reconcile_audits_disconnected_and_orphan_plugin_instances() {
         me: "u1".into(),
         port: 1,
         config: BTreeMap::new(),
-        secret_item: None,
+        secret_item: "vi_test".into(),
         connection: Some("conn_gone".into()),
         created: now(),
     };
@@ -440,7 +440,7 @@ async fn reconcile_audits_disconnected_and_orphan_plugin_instances() {
         me: "u1".into(),
         port: 2,
         config: BTreeMap::new(),
-        secret_item: None,
+        secret_item: "vi_test".into(),
         connection: None,
         created: 0,
     };
@@ -679,7 +679,7 @@ async fn reinstall_same_version_and_replaced_instance_record_typed_audit_entries
         me: caller.me.clone(),
         port: 1,
         config: BTreeMap::new(),
-        secret_item: None,
+        secret_item: "vi_test".into(),
         connection: Some("conn_same".into()),
         created: now(),
     };
@@ -691,7 +691,7 @@ async fn reinstall_same_version_and_replaced_instance_record_typed_audit_entries
         me: caller.me.clone(),
         port: 2,
         config: BTreeMap::new(),
-        secret_item: None,
+        secret_item: "vi_test".into(),
         connection: None,
         created: now(),
     };
@@ -800,7 +800,7 @@ async fn spec_on_crash_alert_persists_instance_crash_audit_entry_in_sqlite() {
         me: caller.me.clone(),
         port: 1,
         config: BTreeMap::new(),
-        secret_item: Some(secret_item),
+        secret_item,
         connection: Some("conn_crash_1".into()),
         created: now(),
     };
@@ -961,7 +961,7 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
         me: caller.me.clone(),
         port: 1,
         config: BTreeMap::from([("address".into(), "wss://gw.example".into())]),
-        secret_item: Some(secret_item.clone()),
+        secret_item: secret_item.clone(),
         connection: Some("conn_vault_1".into()),
         created: now(),
     };
@@ -1117,7 +1117,7 @@ async fn plugin_secrets_stay_in_vault_only_and_destroy_on_disconnect() {
         me: caller.me.clone(),
         port: 2,
         config: BTreeMap::new(),
-        secret_item: Some(orphan_item.clone()),
+        secret_item: orphan_item.clone(),
         connection: None,
         created: 0,
     };

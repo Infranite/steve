@@ -54,7 +54,7 @@ export const accountsApi = {
   test: (id: string) => mpost<RConnection>(`/connections/${e(id)}/test`),
   usage: (id: string) => mget<RUsage>(`/connections/${e(id)}/usage`),
   disconnect: (id: string, opts?: { revokeUpstream?: boolean }) =>
-    mdel<RDisconnectOut>("/connections/" + e(id) + (opts?.revokeUpstream ? "?revoke_upstream=true" : "")),
+    mdel<RDisconnectOut>("/connections/" + e(id) + (opts?.revokeUpstream === false ? "?revoke_upstream=false" : "")),
 }
 
 /** a table (object or array) whose entries are read through getters, so a label is translated each time it is read

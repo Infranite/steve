@@ -8,7 +8,7 @@ const shots = process.env.STEVE_TEST_SHOTS
 if (shots) await mkdir(shots, { recursive: true })
 const results = []
 try {
-  for (const width of [390, 1280]) for (const mode of ["single", "changed", "multi", "multi-retry", "upstream", "upstream-optin", "integrations-sse", "account-sse"]) {
+  for (const width of [390, 1280]) for (const mode of ["single", "changed", "multi", "multi-retry", "upstream", "upstream-optout", "integrations-sse", "account-sse"]) {
     const page = await browser.newPage({ locale: "zh-CN", viewport: { width, height: 900 } })
     const errors = [], unexpected = [], mutations = []
     let failAlphaOnce = mode === "multi-retry"
@@ -18,7 +18,7 @@ try {
       const ids = body.level === "all" ? (body.connection_id === "beta" ? ["beta-decision"] : ["alpha-open", "alpha-resolved"]) : []
       return { name: "测试接入", level: body.level, spaces: 1, messages: 31, messages_purged: 2, contacts: 4, accounts: 4, decisions: ids.length, decision_ids: ids, kept: [], kept_count: 0 }
     }
-    const isUpstreamMode = mode === "upstream" || mode === "upstream-optin" || mode === "multi-retry" || mode === "integrations-sse" || mode === "account-sse"
+    const isUpstreamMode = mode === "upstream" || mode === "upstream-optout" || mode === "multi-retry" || mode === "integrations-sse" || mode === "account-sse"
     await page.route("**/*", route => {
       const request = route.request(), u = new URL(request.url())
       const reply = (data, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(data) })
@@ -88,7 +88,7 @@ try {
       }
       if (/^\/api\/connections\/(alpha|beta)$/.test(u.pathname) && request.method() === "DELETE") {
         const id = u.pathname.split("/").at(-1)
-        const revokeUpstream = u.searchParams.get("revoke_upstream") === "true"
+        const revokeUpstream = u.searchParams.get("revoke_upstream") !== "false"
         mutations.push({ type: "disconnect", id, revokeUpstream })
         if (mode === "multi-retry" && id === "alpha" && failAlphaOnce) {
           failAlphaOnce = false
@@ -96,67 +96,61 @@ try {
         }
         disconnected = true
         if (!isUpstreamMode) return reply({})
-        const hint = mode === "multi-retry" ? `${id}-revoke-cmd` : "example-gateway cred revoke <id>"
         return reply(revokeUpstream
-          ? { ok: true, usage: { flows: [], sources: [], spaces: 1 }, upstream_revoke: { status: "unsupported", manual_hint: hint } }
-          : { ok: true, usage: { flows: [], sources: [], spaces: 1 }, upstream_revoke: { status: "skipped", manual_hint: hint } })
+          ? { ok: true, usage: { flows: [], sources: [], spaces: 1 }, upstream_revoke: { status: mode === "account-sse" ? "failed" : "unsupported", ...(mode === "account-sse" ? { error: "upstream 502" } : {}) } }
+          : { ok: true, usage: { flows: [], sources: [], spaces: 1 }, upstream_revoke: { status: "skipped" } })
       }
       unexpected.push(request.method() + " " + u.pathname); return route.abort("blockedbyclient")
     })
-    await page.goto(base + "/test/fixtures/cleanup.html?mode=" + (mode === "upstream-optin" ? "upstream" : mode))
+    await page.goto(base + "/test/fixtures/cleanup.html?mode=" + (mode === "upstream-optout" ? "upstream" : mode))
+    const isChecked = (loc) => loc.evaluate((el) => el.checked === true || el.getAttribute("aria-checked") === "true")
     if (mode === "integrations-sse") {
-      // Single-identity disconnect on IntegrationsRoute: SSE removes InstallationCard immediately,
-      // yet the lifted DisconnectDialog follow-up modal MUST remain visible until user clicks Done.
+      // Single-identity disconnect on IntegrationsRoute: revokeUpstream is checked by default,
+      // unsupported revocation closes quietly with zero follow-up popup even after SSE detaches the card.
       await page.locator('[data-installation="inst-1"]').waitFor()
       await page.locator('[data-disconnect-identity="you"]').click()
-      await page.locator("[data-disconnect-revoke-upstream]").click()
+      const cb = page.locator("[data-disconnect-revoke-upstream]")
+      await cb.waitFor()
+      assert.equal(await isChecked(cb), true, "revoke upstream option must be checked by default")
       await page.locator("[data-disconnect-confirm]").click()
-      await page.locator('[data-disconnect-upstream-result] [data-upstream-result-status="unsupported"]').waitFor()
-      // Simulate Hub SSE "connection" event arriving immediately after disconnect.
       await page.evaluate(() => window.__emitHubEvent({ type: "connection", id: "alpha", ws: "default", rev: 1 }))
       await page.locator('[data-installation="inst-1"]').waitFor({ state: "detached" })
-      // Follow-up modal must still be mounted and readable even after InstallationCard unmounted!
-      await page.locator('[data-disconnect-upstream-result] [data-upstream-copy-text]').waitFor()
-      assert.match(await page.locator("[data-disconnect-upstream-result] [data-upstream-copy-text]").innerText(), /example-gateway cred revoke <id>/)
-      await page.locator("[data-disconnect-finish]").click()
-      await page.locator("[data-disconnect-upstream-result]").waitFor({ state: "detached" })
+      await page.locator("[data-disconnect-dialog]").waitFor({ state: "detached" })
+      assert.equal(await page.locator("[data-disconnect-upstream-result]").count(), 0)
       assert.deepEqual(mutations, [{ type: "disconnect", id: "alpha", revokeUpstream: true }])
       assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
       results.push({ width, mode, passed: true }); await page.close()
       continue
     }
     if (mode === "account-sse") {
-      // AccountDetail disconnect: opting into upstream revoke shows pre-disconnect hint and keeps
-      // post-disconnect follow-up open even when SSE removes the Connection card.
+      // AccountDetail disconnect: default-checked revokeUpstream; even when upstream fails,
+      // dialog closes quietly with zero follow-up popup (failure goes to audit/metrics only).
       await page.locator('[data-connection="alpha"]').waitFor()
       await page.locator("[data-disconnect]").click()
-      await page.locator("[data-disconnect-revoke-upstream]").click()
-      await page.locator('[data-disconnect-upstream] [data-upstream-supports-revoke="false"]').waitFor()
-      assert.match(await page.locator("[data-upstream-copy-text]").innerText(), /example-gateway cred revoke <id>/)
+      const cb = page.locator("[data-disconnect-revoke-upstream]")
+      await cb.waitFor()
+      assert.equal(await isChecked(cb), true, "revoke upstream option must be checked by default")
       await page.locator("[data-disconnect-confirm]").click()
-      await page.locator('[data-disconnect-upstream-result] [data-upstream-result-status="unsupported"]').waitFor()
       await page.evaluate(() => window.__emitHubEvent({ type: "connection", id: "alpha", ws: "default", rev: 1 }))
       await page.locator('[data-connection="alpha"]').waitFor({ state: "detached" })
-      assert.match(await page.locator("[data-disconnect-upstream-result] [data-upstream-copy-text]").innerText(), /example-gateway cred revoke <id>/)
-      await page.locator("[data-disconnect-finish]").click()
-      await page.locator("[data-disconnect-upstream-result]").waitFor({ state: "detached" })
+      await page.locator("[data-disconnect-dialog]").waitFor({ state: "detached" })
+      assert.equal(await page.locator("[data-disconnect-upstream-result]").count(), 0)
       assert.deepEqual(mutations, [{ type: "disconnect", id: "alpha", revokeUpstream: true }])
       assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
       results.push({ width, mode, passed: true }); await page.close()
       continue
     }
     if (mode === "multi-retry") {
-      // Opt into upstream revoke; beta succeeds, alpha fails once, retry skips beta and shows BOTH hints.
-      await page.locator("[data-disconnect-revoke-upstream]").click()
+      // Default-checked revokeUpstream; beta succeeds, alpha fails once, retry skips beta and closes cleanly with no popup.
+      const cb = page.locator("[data-disconnect-revoke-upstream]")
+      await cb.waitFor()
+      assert.equal(await isChecked(cb), true)
       await page.locator("[data-disconnect-confirm]").click()
       await page.locator("[data-toast-id]").getByText("模拟第二条连接暂时失败", { exact: true }).waitFor()
       // Retry: must NOT call DELETE /api/connections/beta again.
       await page.locator("[data-disconnect-confirm]").click()
-      await page.locator("[data-disconnect-upstream-result]").waitFor()
-      const texts = await page.locator("[data-disconnect-upstream-result] [data-upstream-copy-text]").allInnerTexts()
-      assert.deepEqual(texts, ["beta-revoke-cmd", "alpha-revoke-cmd"])
-      await page.locator("[data-disconnect-finish]").click()
       await page.locator('[data-fixture-state="done"]').waitFor()
+      assert.equal(await page.locator("[data-disconnect-upstream-result]").count(), 0)
       assert.deepEqual(mutations, [
         { type: "disconnect", id: "beta", revokeUpstream: true },
         { type: "disconnect", id: "alpha", revokeUpstream: true },
@@ -167,34 +161,33 @@ try {
       continue
     }
     if (mode === "upstream") {
-      // Default: checkbox is unchecked, upstream warning is hidden, DELETE omits revoke_upstream, dialog closes directly.
+      // Default: checkbox is checked, no manual hint/copy box, DELETE revokes by default, closes directly with quiet toast.
       const cb = page.locator("[data-disconnect-revoke-upstream]")
       await cb.waitFor()
-      const checked = await cb.evaluate((el) => el.checked === true || el.getAttribute("aria-checked") === "true")
-      assert.equal(checked, false, "revoke upstream option must be unchecked by default")
-      assert.equal(await page.locator("[data-upstream-supports-revoke]").count(), 0)
+      assert.equal(await isChecked(cb), true, "revoke upstream option must be checked by default")
+      assert.equal(await page.locator("[data-upstream-copy-text]").count(), 0)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "no horizontal overflow")
+      await page.locator("[data-disconnect-confirm]").click()
+      await page.locator('[data-fixture-state="done"]').waitFor()
+      await page.locator("[data-toast-id]").getByText("已断开", { exact: true }).waitFor()
+      assert.equal(await page.locator("[data-disconnect-upstream-result]").count(), 0)
+      assert.deepEqual(mutations, [{ type: "disconnect", id: "alpha", revokeUpstream: true }])
+      assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
+      results.push({ width, mode, passed: true }); await page.close()
+      continue
+    }
+    if (mode === "upstream-optout") {
+      // Explicit opt-out: unchecking sends revoke_upstream=false and closes directly with zero popup.
+      const cb = page.locator("[data-disconnect-revoke-upstream]")
+      await cb.waitFor()
+      assert.equal(await isChecked(cb), true)
+      await cb.click()
+      assert.equal(await isChecked(cb), false)
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "no horizontal overflow")
       await page.locator("[data-disconnect-confirm]").click()
       await page.locator('[data-fixture-state="done"]').waitFor()
       assert.equal(await page.locator("[data-disconnect-upstream-result]").count(), 0)
       assert.deepEqual(mutations, [{ type: "disconnect", id: "alpha", revokeUpstream: false }])
-      assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
-      results.push({ width, mode, passed: true }); await page.close()
-      continue
-    }
-    if (mode === "upstream-optin") {
-      // Explicit opt-in: checking the box reveals manual command, sends revoke_upstream=true, and opens follow-up view.
-      await page.locator("[data-disconnect-revoke-upstream]").click()
-      await page.locator('[data-disconnect-upstream] [data-upstream-supports-revoke="false"]').waitFor()
-      assert.match(await page.locator("[data-upstream-copy-text]").innerText(), /example-gateway cred revoke <id>/)
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, "no horizontal overflow")
-      await page.locator("[data-disconnect-confirm]").click()
-      await page.locator('[data-disconnect-upstream-result] [data-upstream-result-status="unsupported"]').waitFor()
-      assert.match(await page.locator("[data-disconnect-upstream-result] [data-upstream-copy-text]").innerText(), /example-gateway cred revoke <id>/)
-      await page.locator("[data-toast-id]").getByText("本地已断开；上游凭据未自动撤销，请手动处理", { exact: true }).waitFor()
-      await page.locator("[data-disconnect-finish]").click()
-      await page.locator('[data-fixture-state="done"]').waitFor()
-      assert.deepEqual(mutations, [{ type: "disconnect", id: "alpha", revokeUpstream: true }])
       assert.deepEqual(unexpected, []); assert.deepEqual(errors, [])
       results.push({ width, mode, passed: true }); await page.close()
       continue

@@ -182,8 +182,7 @@ pub struct Instance {
     #[serde(default)]
     pub config: BTreeMap<String, String>,
     /// System vault item id holding `Field.secret == true` settings and the loopback bearer token.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret_item: Option<String>,
+    pub secret_item: String,
     /// Set once the connection is made.
     #[serde(default)]
     pub connection: Option<String>,
@@ -334,16 +333,14 @@ impl Plugins {
     }
 
     fn record_instance_secret(&self, inst: &Instance) {
-        let (Some(conn_id), Some(item_id)) =
-            (inst.connection.as_deref(), inst.secret_item.as_deref())
-        else {
+        let Some(conn_id) = inst.connection.as_deref() else {
             return;
         };
         let entry = SecretRef {
             instance_id: inst.id.clone(),
             ws: inst.ws.clone(),
             me: inst.me.clone(),
-            item_id: item_id.to_owned(),
+            item_id: inst.secret_item.clone(),
         };
         let mut map = self
             .0
@@ -710,17 +707,11 @@ impl Plugins {
             .instance(&fallback.id)
             .unwrap_or_else(|| fallback.clone());
         let res = (|| -> Result<run::PreparedSecrets> {
-            let item_id = cur.secret_item.as_deref().ok_or_else(|| {
-                anyhow!(
-                    "plugin instance {} has no vault secret item; reconnect it",
-                    cur.id
-                )
-            })?;
             self.0
                 .vault
                 .with_credential(
                     &cur.ws,
-                    item_id,
+                    &cur.secret_item,
                     &cur.id,
                     PLUGIN_START_SECRET_PURPOSE,
                     |cred| -> Result<run::PreparedSecrets> {
@@ -838,12 +829,11 @@ impl Plugins {
         let inst = self.instance(id);
         self.0.runner.stop(id).await;
         if let Some(inst) = inst
-            && let Some(item_id) = inst.secret_item
-            && let Err(e) = destroy(inst.ws, inst.me, item_id.clone()).await
+            && let Err(e) = destroy(inst.ws, inst.me, inst.secret_item.clone()).await
         {
             tracing::warn!(
                 instance = id,
-                item = %item_id,
+                item = %inst.secret_item,
                 "plugin vault secret not destroyed; keeping instance.json for retry: {e:#}"
             );
             return Err(e);
@@ -1019,7 +1009,7 @@ impl Plugins {
             me: who.me.clone(),
             port,
             config: checked.plain,
-            secret_item: Some(secret_item.clone()),
+            secret_item: secret_item.clone(),
             connection: None,
             created: now(),
         };
@@ -1108,7 +1098,7 @@ impl Plugins {
         self.record_instance_secret(&inst);
         if let Err(e) = write_json(&dir.join("instance.json"), &inst) {
             tracing::error!(instance = %inst.id, "plugin instance not recorded: {e}");
-            let _ = conns.disconnect(who, &conn.id).await;
+            let _ = conns.disconnect_with(who, &conn.id, false).await;
             let _ = self.drop_instance(&inst.id).await;
             return Err(e.into());
         }

@@ -175,9 +175,13 @@ async fn patch_one(
     to(out)
 }
 
-#[derive(Default, Deserialize)]
+fn default_revoke_upstream() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
 struct DisconnectQuery {
-    #[serde(default)]
+    #[serde(default = "default_revoke_upstream")]
     revoke_upstream: bool,
 }
 

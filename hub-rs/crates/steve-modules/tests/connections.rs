@@ -956,10 +956,10 @@ async fn credential_health_backoff_caps_pause_and_disconnect() {
     assert_eq!(s, 200);
     assert_eq!(v["ok"], true);
     assert_eq!(v["usage"]["flows"][0]["id"], "flw_1");
-    assert_eq!(v["upstream_revoke"]["status"], "skipped");
+    assert_eq!(v["upstream_revoke"]["status"], "revoked");
     assert!(
-        !fp.calls().iter().any(|c| c == &format!("revoke:{con}")),
-        "default disconnect must keep upstream credentials intact unless opted in"
+        fp.calls().iter().any(|c| c == &format!("revoke:{con}")),
+        "default disconnect must attempt upstream credential revocation"
     );
     let it = fixture::retained_credential(h.env.store(), &item2)
         .unwrap()
@@ -1245,12 +1245,12 @@ async fn disconnect_reports_upstream_revoke_outcomes_and_usage_metadata() {
         }
     }
 
-    // 1. Default disconnect (without ?revoke_upstream=true) NEVER revokes upstream credentials,
+    // 1. Explicit opt-out (?revoke_upstream=false) NEVER revokes upstream credentials,
     //    even when the provider supports automatic revocation.
     {
         let calls = Arc::new(AtomicUsize::new(0));
         let provider = Arc::new(RevokeProvider {
-            inner: FakeProvider::credential(AccountInfo::new("cli_default", "Bot default")),
+            inner: FakeProvider::credential(AccountInfo::new("cli_optout", "Bot optout")),
             supports_revoke: true,
             hint: Some("example-gateway cred revoke <id>"),
             outcome: Outcome::Revoked,
@@ -1265,7 +1265,7 @@ async fn disconnect_reports_upstream_revoke_outcomes_and_usage_metadata() {
             "/connections",
             Some(json!({
                 "adapter": "fake_cred",
-                "fields": {"app_id": "cli_default", "App Secret": "PLAINTEXT-secret"}
+                "fields": {"app_id": "cli_optout", "App Secret": "PLAINTEXT-secret"}
             })),
             None,
         )
@@ -1277,7 +1277,7 @@ async fn disconnect_reports_upstream_revoke_outcomes_and_usage_metadata() {
             &h.api,
             Some(&me),
             "DELETE",
-            &format!("/connections/{id}"),
+            &format!("/connections/{id}?revoke_upstream=false"),
             None,
             None,
         )
@@ -1288,7 +1288,7 @@ async fn disconnect_reports_upstream_revoke_outcomes_and_usage_metadata() {
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
-            "default disconnect must not invoke upstream revoke"
+            "opt-out disconnect must not invoke upstream revoke"
         );
         let (s, _, _) = send(
             &h.api,
@@ -1313,8 +1313,8 @@ async fn disconnect_reports_upstream_revoke_outcomes_and_usage_metadata() {
         assert_eq!(del_audit.detail["upstream_revoke"], json!("skipped"));
     }
 
-    // 2. Explicit opt-in (?revoke_upstream=true) invokes provider.revoke and reports typed status
-    //    without ever blocking local disconnect.
+    // 2. Default disconnect (without query param) invokes provider.revoke and records typed status
+    //    (plus error in audit on failure) without ever blocking local disconnect.
     let cases = [
         (
             "revoked",
@@ -1407,7 +1407,7 @@ async fn disconnect_reports_upstream_revoke_outcomes_and_usage_metadata() {
             &h.api,
             Some(&me),
             "DELETE",
-            &format!("/connections/{id}?revoke_upstream=true"),
+            &format!("/connections/{id}"),
             None,
             None,
         )
@@ -1470,6 +1470,19 @@ async fn disconnect_reports_upstream_revoke_outcomes_and_usage_metadata() {
             json!(want_status),
             "{label}: {del_audit:?}"
         );
+        if let Some(expected_err) = want_err {
+            assert!(
+                del_audit.detail["upstream_revoke_error"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(expected_err)),
+                "{label}: expected upstream_revoke_error containing {expected_err:?}, got {del_audit:?}"
+            );
+        } else {
+            assert!(
+                del_audit.detail.get("upstream_revoke_error").is_none(),
+                "{label}: unexpected upstream_revoke_error in {del_audit:?}"
+            );
+        }
     }
 }
 
@@ -1567,12 +1580,12 @@ async fn non_disconnect_lifecycle_paths_never_revoke_upstream() {
     .await;
     assert_eq!(s, 200);
 
-    // Default disconnect also skips upstream revoke
+    // Opt-out disconnect also skips upstream revoke
     let (s, del, _) = send(
         &h.api,
         Some(&me),
         "DELETE",
-        &format!("/connections/{id}"),
+        &format!("/connections/{id}?revoke_upstream=false"),
         None,
         None,
     )
@@ -1581,7 +1594,7 @@ async fn non_disconnect_lifecycle_paths_never_revoke_upstream() {
     assert_eq!(del["upstream_revoke"]["status"], json!("skipped"));
     assert!(
         !fp.calls().iter().any(|c| c.starts_with("revoke:")),
-        "pause/resume, network health failure/recovery, reauth, reconnect, and default disconnect must never call revoke: {:?}",
+        "pause/resume, network health failure/recovery, reauth, reconnect, and opt-out disconnect must never call revoke: {:?}",
         fp.calls()
     );
 }
