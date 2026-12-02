@@ -1312,33 +1312,43 @@ async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposa
     h.fake
         .set_branch_required_checks(REPO, "main", &["CI gate"]);
 
-    // Repro 2: In GitHub Actions, a job that ran steps and exceeded `timeout-minutes` ends with
-    // `conclusion = "cancelled"`, non-empty `steps`, and a `"has exceeded the maximum execution
-    // time"` annotation, while `if: always()` `CI gate` fails and `workflow_run.conclusion` is
-    // `"failure"` (NOT `"cancelled"`). This is a genuine hang/timeout failure and MUST NOT be
-    // swallowed as a cancelled or unacquired run!
+    // Repro 2 / Issue #903 (#881 exact scenario): In GitHub Actions, a job that ran steps and
+    // exceeded `timeout-minutes` ends with `conclusion = "cancelled"`, non-empty `steps`, and a
+    // `"The job has exceeded the maximum execution time of 45m0s"` platform annotation, while
+    // `if: always()` `CI gate` fails and `workflow_run.conclusion` is `"failure"`.
+    // Steve must include the timed-out job and its annotation in the evidence and classify it as
+    // `Timeout` + `Investigate` (NOT `Unknown` + `FixCode`, NOT `gh_ci_rerun`, and NOT swallowed).
     let sha1 = defaults::BASE_SHA;
     let web1 = h.fake.set_check(REPO, sha1, "web", Some("success"));
     h.fake.set_check_steps(web1, &["Checkout", "npm test"]);
     let hung1 = h.fake.set_check(
         REPO,
         sha1,
-        "rust-test (ubuntu-22.04, 1/4)",
+        "rust-test (ubuntu-22.04, 4/4)",
         Some("cancelled"),
     );
     h.fake
-        .set_check_steps(hung1, &["Checkout", "Run cargo test"]);
+        .set_check_steps(hung1, &["Set up job", "Checkout", "Run cargo test"]);
     h.fake.set_check_annotations(
         hung1,
         vec![json!({
             "path": ".github",
             "annotation_level": "failure",
             "title": "",
-            "message": "The job running on runner GitHub Actions 12 has exceeded the maximum execution time of 45 minutes."
+            "message": "The job has exceeded the maximum execution time of 45m0s"
         })],
     );
     let gate1 = h.fake.set_check(REPO, sha1, "CI gate", Some("failure"));
     h.fake.set_check_steps(gate1, &["Require every job"]);
+    h.fake.set_check_annotations(
+        gate1,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "Process completed with exit code 1."
+        })],
+    );
     let run1 = h.fake.run_of(gate1).expect("run1");
     h.fake.set_run_state(run1, "completed", Some("failure"), 1);
 
@@ -1364,17 +1374,61 @@ async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposa
     assert_eq!(res.status, 202);
     settle_all(&h).await;
 
-    let total_cards =
-        h.flow_core.created().len() + h.env.store().decisions().open(WS).unwrap().len();
+    assert!(
+        h.env.store().decisions().open(WS).unwrap().is_empty(),
+        "timeout-minutes hang must propose investigation rather than a blind gh_ci_rerun card"
+    );
+    let created = h.flow_core.created();
     assert_eq!(
-        total_cards, 1,
-        "step-running timeout-minutes cancelled job with workflow_run.conclusion=failure must open a card"
+        created.len(),
+        1,
+        "step-running timeout-minutes cancelled job with workflow_run.conclusion=failure must open 1 proposal"
+    );
+    let Some(DecisionPrompt::CiFailureProposal {
+        failed,
+        category,
+        suggested_action,
+        ..
+    }) = &created[0].proposal_prompt
+    else {
+        panic!("expected CiFailureProposal: {:?}", created[0]);
+    };
+    assert_eq!(*category, CiFailureCategory::Timeout);
+    assert_eq!(*suggested_action, CiSuggestedAction::Investigate);
+    let failed_names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        failed_names,
+        vec!["CI gate", "rust-test (ubuntu-22.04, 4/4)"],
+        "timed-out cancelled job must be included alongside CI gate"
+    );
+    assert_eq!(
+        failed
+            .iter()
+            .find(|c| c.name == "rust-test (ubuntu-22.04, 4/4)")
+            .and_then(|c| c.conclusion.as_deref()),
+        Some("cancelled")
+    );
+    assert_eq!(
+        failed
+            .iter()
+            .find(|c| c.name == "CI gate")
+            .and_then(|c| c.conclusion.as_deref()),
+        Some("failure")
+    );
+    let draft1 = created[0]
+        .proposal_draft
+        .as_deref()
+        .expect("raw evidence draft");
+    assert!(
+        draft1.contains("The job has exceeded the maximum execution time of 45m0s"),
+        "raw proposal evidence must retain the timeout annotation: {draft1}"
     );
 
     // Mixed run: one unacquired macOS job (`steps = []`, `"not acquired by Runner"`) + one
     // step-running timed-out/cancelled Linux job (`steps` non-empty) + failing `CI gate` ->
     // `scripts/rerun-unacquired.py` refuses to treat this as unacquired-only, so Steve MUST open
-    // a proposal card here too!
+    // a Timeout/Investigate proposal card including the timed-out Linux job (and excluding the
+    // unacquired macOS job).
     let sha2 = "dddddddddddddddddddddddddddddddddddddddd";
     h.fake.with(|w| {
         if let Some(r) = w.repos.get_mut(REPO) {
@@ -1416,9 +1470,362 @@ async fn b46_step_running_timeout_cancelled_job_with_ci_gate_still_opens_proposa
     h.fake.set_run_state(run2, "completed", Some("failure"), 1);
 
     emit_suite_completed(&h, sha2, "main").await;
+    let created = h.flow_core.created();
     assert_eq!(
-        h.flow_core.created().len(),
+        created.len(),
         2,
         "mixed unacquired macOS + step-running timeout-cancelled Linux run must still open a proposal"
+    );
+    let Some(DecisionPrompt::CiFailureProposal {
+        failed: failed2,
+        category: cat2,
+        suggested_action: act2,
+        ..
+    }) = &created[1].proposal_prompt
+    else {
+        panic!("expected CiFailureProposal for mixed run: {:?}", created[1]);
+    };
+    assert_eq!(*cat2, CiFailureCategory::Timeout);
+    assert_eq!(*act2, CiSuggestedAction::Investigate);
+    let names2: Vec<&str> = failed2.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names2, vec!["CI gate", "rust-test (ubuntu-22.04, 1/4)"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn b46_timeout_cancelled_job_handles_out_of_order_gate_no_gate_run_and_owned_pr() {
+    let h = setup().await;
+    h.fake
+        .set_branch_required_checks(REPO, "main", &["CI gate"]);
+
+    // 1) Out-of-order `check_run.completed` for `CI gate` ONLY (before `rust-test` is written to
+    //    `gh_checks`): `sync.rs` fetches `/actions/runs/{rid}/jobs?filter=latest` and the sibling
+    //    timeout annotation, includes `rust-test (ubuntu-22.04, 4/4)` in `failed`, classifies as
+    //    `Timeout` + `Investigate`, and deduplicates the subsequent `workflow_run.completed`.
+    let sha1 = defaults::BASE_SHA;
+    let web1 = h.fake.set_check(REPO, sha1, "web", Some("success"));
+    h.fake.set_check_steps(web1, &["Checkout", "npm test"]);
+    let hung1 = h.fake.set_check(
+        REPO,
+        sha1,
+        "rust-test (ubuntu-22.04, 4/4)",
+        Some("cancelled"),
+    );
+    h.fake
+        .set_check_steps(hung1, &["Set up job", "Checkout", "Run cargo test"]);
+    h.fake.set_check_annotations(
+        hung1,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job has exceeded the maximum execution time of 45m0s"
+        })],
+    );
+    let gate1 = h.fake.set_check(REPO, sha1, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate1, &["Require every job"]);
+    let run1 = h.fake.run_of(gate1).expect("run1");
+    h.fake.set_run_state(run1, "completed", Some("failure"), 1);
+
+    let cr_gate = json!({
+        "action": "completed",
+        "check_run": {
+            "id": gate1,
+            "name": "CI gate",
+            "head_sha": sha1,
+            "status": "completed",
+            "conclusion": "failure",
+            "app": {"slug": "github-actions"},
+            "html_url": format!("https://github.com/{REPO}/actions/runs/{run1}/job/{gate1}"),
+            "check_suite": {"id": 9101, "head_branch": "main", "head_sha": sha1},
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res = h
+        .fake
+        .emit("check_run", &cr_gate)
+        .await
+        .expect("emit out-of-order CI gate check_run");
+    assert_eq!(res.status, 202);
+    settle_all(&h).await;
+
+    let created = h.flow_core.created();
+    assert_eq!(created.len(), 1);
+    let Some(DecisionPrompt::CiFailureProposal {
+        failed,
+        category,
+        suggested_action,
+        ..
+    }) = &created[0].proposal_prompt
+    else {
+        panic!("expected CiFailureProposal: {:?}", created[0]);
+    };
+    assert_eq!(*category, CiFailureCategory::Timeout);
+    assert_eq!(*suggested_action, CiSuggestedAction::Investigate);
+    assert_eq!(
+        failed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["CI gate", "rust-test (ubuntu-22.04, 4/4)"]
+    );
+    assert!(
+        created[0]
+            .proposal_draft
+            .as_deref()
+            .unwrap_or_default()
+            .contains("The job has exceeded the maximum execution time of 45m0s")
+    );
+
+    // Subsequent `workflow_run.completed` produces the identical `fail_key` -> 0 duplicate cards.
+    let wf1 = json!({
+        "action": "completed",
+        "workflow_run": {
+            "id": run1,
+            "run_attempt": 1,
+            "head_branch": "main",
+            "head_sha": sha1,
+            "status": "completed",
+            "conclusion": "failure",
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res_wf = h
+        .fake
+        .emit("workflow_run", &wf1)
+        .await
+        .expect("emit follow-up workflow_run");
+    assert_eq!(res_wf.status, 202);
+    settle_all(&h).await;
+    assert_eq!(
+        h.flow_core.created().len(),
+        1,
+        "follow-up workflow_run after out-of-order CI gate check_run must stay deduplicated"
+    );
+
+    // 2) Workflow WITHOUT `CI gate` where `rust-test` hit `timeout-minutes` and GitHub marked
+    //    `workflow_run.conclusion = "cancelled"`: must open a Timeout/Investigate card (distinct
+    //    from manual cancel).
+    h.fake.set_branch_required_checks(REPO, "main", &[]);
+    // Expire required_checks cache by advancing clock past TTL so empty required checks apply.
+    h.env
+        .clock
+        .advance(ci_triage::REQUIRED_CHECKS_TTL_MS + 1_000);
+    let sha2 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha2.into());
+        }
+    });
+    let web2 = h.fake.set_check(REPO, sha2, "web", Some("success"));
+    h.fake.set_check_steps(web2, &["Checkout", "npm test"]);
+    let hung2 = h.fake.set_check(
+        REPO,
+        sha2,
+        "rust-test (ubuntu-22.04, 4/4)",
+        Some("cancelled"),
+    );
+    h.fake
+        .set_check_steps(hung2, &["Set up job", "Checkout", "Run cargo test"]);
+    h.fake.set_check_annotations(
+        hung2,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job has exceeded the maximum execution time of 45m0s"
+        })],
+    );
+    let run2 = h.fake.run_of(hung2).expect("run2");
+    h.fake
+        .set_run_state(run2, "completed", Some("cancelled"), 1);
+
+    let wf2 = json!({
+        "action": "completed",
+        "workflow_run": {
+            "id": run2,
+            "run_attempt": 1,
+            "head_branch": "main",
+            "head_sha": sha2,
+            "status": "completed",
+            "conclusion": "cancelled",
+            "pull_requests": []
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res2 = h
+        .fake
+        .emit("workflow_run", &wf2)
+        .await
+        .expect("emit no-gate timeout workflow_run");
+    assert_eq!(res2.status, 202);
+    settle_all(&h).await;
+
+    let created = h.flow_core.created();
+    assert_eq!(
+        created.len(),
+        2,
+        "timeout-minutes run without CI gate must not be misclassified as manual cancel"
+    );
+    let Some(DecisionPrompt::CiFailureProposal {
+        failed: failed2,
+        category: cat2,
+        suggested_action: act2,
+        ..
+    }) = &created[1].proposal_prompt
+    else {
+        panic!("expected CiFailureProposal: {:?}", created[1]);
+    };
+    assert_eq!(*cat2, CiFailureCategory::Timeout);
+    assert_eq!(*act2, CiSuggestedAction::Investigate);
+    assert_eq!(
+        failed2.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["rust-test (ubuntu-22.04, 4/4)"]
+    );
+
+    // 3) Timeout-cancelled job + real code failure sibling -> CodeFailure + FixCode takes precedence,
+    //    while both the failing job and timed-out job appear in `failed`.
+    let sha3 = "ffffffffffffffffffffffffffffffffffffffff";
+    h.fake.with(|w| {
+        if let Some(r) = w.repos.get_mut(REPO) {
+            r.branches.insert("main".into(), sha3.into());
+        }
+    });
+    let web3 = h.fake.set_check(REPO, sha3, "web", Some("failure"));
+    h.fake.set_check_steps(web3, &["Checkout", "npm test"]);
+    h.fake.set_check_annotations(
+        web3,
+        vec![json!({
+            "path": "web/src/app.tsx",
+            "annotation_level": "failure",
+            "title": "TypeError",
+            "message": "Cannot read properties of undefined"
+        })],
+    );
+    let hung3 = h.fake.set_check(
+        REPO,
+        sha3,
+        "rust-test (ubuntu-22.04, 4/4)",
+        Some("cancelled"),
+    );
+    h.fake
+        .set_check_steps(hung3, &["Set up job", "Checkout", "Run cargo test"]);
+    h.fake.set_check_annotations(
+        hung3,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job has exceeded the maximum execution time of 45m0s"
+        })],
+    );
+    let gate3 = h.fake.set_check(REPO, sha3, "CI gate", Some("failure"));
+    h.fake.set_check_steps(gate3, &["Require every job"]);
+    let run3 = h.fake.run_of(gate3).expect("run3");
+    h.fake.set_run_state(run3, "completed", Some("failure"), 1);
+    emit_suite_completed(&h, sha3, "main").await;
+
+    let created = h.flow_core.created();
+    assert_eq!(created.len(), 3);
+    let Some(DecisionPrompt::CiFailureProposal {
+        failed: failed3,
+        category: cat3,
+        suggested_action: act3,
+        ..
+    }) = &created[2].proposal_prompt
+    else {
+        panic!("expected CiFailureProposal: {:?}", created[2]);
+    };
+    assert_eq!(*cat3, CiFailureCategory::CodeFailure);
+    assert_eq!(*act3, CiSuggestedAction::FixCode);
+    let names3: Vec<&str> = failed3.iter().map(|c| c.name.as_str()).collect();
+    assert!(names3.contains(&"web"));
+    assert!(names3.contains(&"rust-test (ubuntu-22.04, 4/4)"));
+
+    // 4) Owned PR (#881 exact ownership): Rule ④ opens 0 new items and 0 rerun cards, and the
+    //    owner notice explicitly names `rust-test (ubuntu-22.04, 4/4)` (not just `CI gate`).
+    let me = caller(WS, ME);
+    let (s, c) = call(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/connections",
+        Some(&json!({"adapter": "github_pat", "fields": {"令牌": defaults::PAT}, "config": {"api_base": h.fake.url()}})),
+    )
+    .await;
+    assert_eq!(s, 200, "{c}");
+    let pr_sha = "1212121212121212121212121212121212121212";
+    let pr_no = h
+        .fake
+        .open_pr(
+            REPO,
+            "fix/auto-smoke-flake",
+            pr_sha,
+            "fix: auto smoke flake",
+            "",
+            defaults::USER,
+        )
+        .expect("open owned PR");
+    h.gh.poll_repo(&h.repo).await.expect("poll owned PR");
+    settle_all(&h).await;
+
+    let pr_hung = h.fake.set_check(
+        REPO,
+        pr_sha,
+        "rust-test (ubuntu-22.04, 4/4)",
+        Some("cancelled"),
+    );
+    h.fake
+        .set_check_steps(pr_hung, &["Set up job", "Checkout", "Run cargo test"]);
+    h.fake.set_check_annotations(
+        pr_hung,
+        vec![json!({
+            "path": ".github",
+            "annotation_level": "failure",
+            "title": "",
+            "message": "The job has exceeded the maximum execution time of 45m0s"
+        })],
+    );
+    let pr_gate = h.fake.set_check(REPO, pr_sha, "CI gate", Some("failure"));
+    h.fake.set_check_steps(pr_gate, &["Require every job"]);
+    let pr_run = h.fake.run_of(pr_gate).expect("pr_run");
+    h.fake
+        .set_run_state(pr_run, "completed", Some("failure"), 1);
+
+    let pr_wf = json!({
+        "action": "completed",
+        "workflow_run": {
+            "id": pr_run,
+            "run_attempt": 1,
+            "head_branch": "fix/auto-smoke-flake",
+            "head_sha": pr_sha,
+            "status": "completed",
+            "conclusion": "failure",
+            "pull_requests": [{"number": pr_no, "base": {"ref": "main"}}]
+        },
+        "repository": {"id": defaults::REPO_ID, "full_name": REPO},
+        "installation": {"id": defaults::INSTALLATION_ID}
+    });
+    let res_pr = h
+        .fake
+        .emit("workflow_run", &pr_wf)
+        .await
+        .expect("emit owned PR timeout workflow_run");
+    assert_eq!(res_pr.status, 202);
+    settle_all(&h).await;
+
+    assert_eq!(
+        h.flow_core.created().len(),
+        3,
+        "owned PR timeout must still follow Rule ④ and never open a new proposal item"
+    );
+    assert!(h.env.store().decisions().open(WS).unwrap().is_empty());
+    let posts = h.flow_core.posts();
+    assert!(
+        posts
+            .iter()
+            .any(|(text, _)| text.contains("rust-test (ubuntu-22.04, 4/4)")),
+        "owned PR notice must name the timed-out job, got: {posts:?}"
     );
 }
