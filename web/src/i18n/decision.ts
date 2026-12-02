@@ -103,7 +103,7 @@ export function decisionText(said: Said): string {
     case "project_node_access_alert": return t("views:decision.projectNodeAccessAlert", {
       project: prompt.project_name,
       node: prompt.node_name,
-      reason: prompt.reason,
+      reason: t(`pages:projects.accessReasons.${prompt.reason}`, { defaultValue: prompt.reason }),
     })
     case "project_node_binding_proposal": return t("views:decision.projectNodeBindingProposal", {
       project: prompt.project_name,

@@ -439,7 +439,7 @@ export function DispatchDetails({ dispatch, placement, unassigned }: { dispatch?
   </div>
 }
 
-export function BlockedPlacement({ blocked }: { blocked: PlacementBlocked }) {
+export function BlockedPlacement({ blocked, projectId }: { blocked: PlacementBlocked; projectId?: string | null }) {
   const t = useT()
   const reasons = [...new Set(blocked.rejected.map(b => b.reason))].filter(reason => reason !== blocked.reason)
   const botSetup: PlacementRejection[] = ["bot", "excluded", "no_bindings", "no_candidates", "outside_team", "unauthorized"]
@@ -448,10 +448,11 @@ export function BlockedPlacement({ blocked }: { blocked: PlacementBlocked }) {
   const pickFix = (r: PlacementRejection): "bots" | "devices" | "projects" | undefined =>
     botSetup.includes(r) ? "bots" : deviceSetup.includes(r) ? "devices" : projectSetup.includes(r) ? "projects" : undefined
   const fix = pickFix(blocked.reason) ?? reasons.map(pickFix).find(Boolean)
+  const href = fix === "projects" && projectId ? `#/projects/${encodeURIComponent(projectId)}` : fix ? `#/${fix}` : undefined
   return <div role="alert" className="rounded-lg bg-muted p-3 type-footnote" data-placement-blocked={blocked.reason}>
     <p>{reasonLabel(t, blocked.reason)}</p>
     {reasons.map(reason => <p key={reason} className="text-muted-foreground">{reasonLabel(t, reason)}</p>)}
-    {fix && <a href={`#/${fix}`} className="type-footnote underline">{t(`manage:dispatch.recover.${fix}`)}</a>}
+    {fix && href && <a href={href} className="type-footnote underline">{t(`manage:dispatch.recover.${fix}`)}</a>}
   </div>
 }
 
