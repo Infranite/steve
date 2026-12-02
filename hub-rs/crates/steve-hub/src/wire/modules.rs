@@ -184,6 +184,13 @@ impl steve_flow::Core for FlowCore {
             text.to_string(),
         );
         tokio::task::spawn_blocking(move || {
+            let is_ending_or_closed = |i: &steve_store::Item| {
+                i.phase == steve_types::ItemPhase::Closed
+                    || (i.phase == steve_types::ItemPhase::Closing
+                        && i.closing
+                            .as_ref()
+                            .is_none_or(|c| c.kind != steve_types::CloseKind::Complete))
+            };
             match c
                 .store()
                 .store()
@@ -192,7 +199,7 @@ impl steve_flow::Core for FlowCore {
                 .map_err(|e| steve_flow::SupplementError::Other(e.to_string()))?
             {
                 Some(i) if i.workspace_id == ws => {
-                    if i.phase == steve_types::ItemPhase::Closed {
+                    if is_ending_or_closed(&i) {
                         return Err(steve_flow::SupplementError::ItemClosed(
                             steve_core::cycle::closed_msg(),
                         ));
@@ -205,8 +212,8 @@ impl steve_flow::Core for FlowCore {
                 }
             }
             c.supplement(&id, &text, mode, &[], "steve").map_err(|e| {
-                // Re-check the committed phase on 409 conflict to catch concurrent close without
-                // matching localized error text.
+                // Re-check the committed phase on 409 conflict to catch concurrent close or
+                // non-completing closing states without matching localized error text.
                 if matches!(e, steve_core::CoreError::Status(409, _))
                     && c.store()
                         .store()
@@ -214,7 +221,7 @@ impl steve_flow::Core for FlowCore {
                         .get(&id)
                         .ok()
                         .flatten()
-                        .is_some_and(|i| i.phase == steve_types::ItemPhase::Closed)
+                        .is_some_and(|i| is_ending_or_closed(&i))
                 {
                     steve_flow::SupplementError::ItemClosed(e.to_string())
                 } else {
@@ -406,6 +413,50 @@ mod tests {
         assert!(
             matches!(err, steve_flow::SupplementError::ItemClosed(_)),
             "expected SupplementError::ItemClosed, got {err:?}"
+        );
+
+        // Ending (`ItemPhase::Closing` with Cancel) must also map to SupplementError::ItemClosed.
+        let closing_item = store
+            .items()
+            .create(
+                "default",
+                &steve_store::NewItem {
+                    title: "Cancelling PR item".into(),
+                    goal: "Stopping".into(),
+                    bot_id: "steve".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("create closing item")
+            .expect("closing item row");
+        store
+            .write::<_, steve_store::StoreError>(|tx| {
+                steve_store::lifecycle_write_in(
+                    tx,
+                    &closing_item.id,
+                    &steve_store::LifecycleWrite {
+                        phase: steve_types::ItemPhase::Closing,
+                        cycle: closing_item.cycle,
+                        delivery_revision: closing_item.delivery_revision,
+                        closing: Some(steve_types::CloseRequest {
+                            kind: steve_types::CloseKind::Cancel,
+                            reason: "cancelled".into(),
+                            by: "owner".into(),
+                            at: now,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+            })
+            .expect("set closing");
+        let closing_err = flow_core
+            .supplement("default", &closing_item.id, "PR #100 checks failed", "auto")
+            .await
+            .expect_err("closing/cancelling item supplement must be refused");
+        assert!(
+            matches!(closing_err, steve_flow::SupplementError::ItemClosed(_)),
+            "expected SupplementError::ItemClosed for Closing/Cancel, got {closing_err:?}"
         );
     }
 }

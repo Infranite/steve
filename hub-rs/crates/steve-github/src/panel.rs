@@ -179,8 +179,7 @@ pub fn item_panels(
     item: &str,
     now: i64,
 ) -> ApiResult<Vec<Panel>> {
-    let mut prs = steve_store::github::prs(c, ws, None, false, Some(item))?;
-    prs.sort_by_key(|p| (p.state != "open", -p.updated));
+    let prs = crate::link::prs_for_item(c, ws, item)?;
     let mut out = Vec::new();
     for pr in prs {
         if let Some(r) = steve_store::github::repo_get(c, &pr.repo_id)? {
@@ -226,8 +225,10 @@ impl ItemPanel for GhPanels {
         let (pr, r) = m
             .store
             .read(|c| {
-                let pr = steve_store::github::pr_get(c, pr_id)?
-                    .filter(|p| p.workspace_id == ws && p.item_id.as_deref() == Some(item_id));
+                let pr = match steve_store::github::pr_get(c, pr_id)? {
+                    Some(p) if crate::link::item_has_pr(c, &ws, item_id, &p)? => Some(p),
+                    _ => None,
+                };
                 let r = match &pr {
                     Some(p) => steve_store::github::repo_get(c, &p.repo_id)?,
                     None => None,

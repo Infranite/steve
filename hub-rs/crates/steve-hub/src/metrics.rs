@@ -2384,4 +2384,42 @@ mod tests {
             assert!(text.contains(line), "missing `{line}` in:\n{text}");
         }
     }
+
+    #[test]
+    fn github_pr_link_metric_is_described_and_recorded() {
+        let recorder = recorder();
+        let handle = recorder.handle();
+        let outcomes = [
+            "linked",
+            "not_found",
+            "ignored_pr_merged",
+            "ignored_pr_closed",
+            "ignored_pr_missing",
+            "ignored_head_superseded",
+            "ignored_item_closed",
+            "proposed_item_closed",
+            "deduped_closed_proposal",
+            "deduped_closed_proposal_handled",
+            "failed",
+        ];
+        metrics::with_local_recorder(&recorder, || {
+            catalog::describe();
+            for outcome in outcomes {
+                metrics::counter!("steve_github_pr_link_total", "outcome" => outcome).increment(1);
+            }
+        });
+        let text = handle.render();
+        assert!(
+            text.contains("# HELP steve_github_pr_link_total "),
+            "missing HELP in:\n{text}"
+        );
+        assert!(
+            text.contains("# TYPE steve_github_pr_link_total counter"),
+            "missing TYPE in:\n{text}"
+        );
+        for outcome in outcomes {
+            let line = format!("steve_github_pr_link_total{{outcome=\"{outcome}\"}} 1");
+            assert!(text.contains(&line), "missing `{line}` in:\n{text}");
+        }
+    }
 }

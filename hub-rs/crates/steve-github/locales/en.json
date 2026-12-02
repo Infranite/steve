@@ -64,6 +64,8 @@
   "github.sync.head_verify_retry_exhausted": "Couldn't verify live head after %{limit} concurrent updates",
   "github.flow.pr_merged_ignored": "PR #%{number} is already merged; check failure ignored",
   "github.flow.pr_closed_ignored": "PR #%{number} is already closed; check failure ignored",
+  "github.flow.pr_missing_ignored": "PR #%{number} is no longer in a linked repository; check failure ignored",
+  "github.flow.pr_missing_no_number_ignored": "Pull request is no longer in a linked repository; check failure ignored",
   "github.flow.pr_head_superseded": "PR #%{number} has newer commits; stale check failure ignored",
   "github.flow.item_closed_ignored": "Item %{item} has already ended; not supplemented",
   "github.flow.item_closed_proposed": "Item %{item} has ended; proposed fix %{proposal}",

@@ -64,6 +64,8 @@
   "github.sync.head_verify_retry_exhausted": "并发更新超过 %{limit} 次，未能核实最新头提交",
   "github.flow.pr_merged_ignored": "PR #%{number} 已合并，忽略检查失败",
   "github.flow.pr_closed_ignored": "PR #%{number} 已关闭，忽略检查失败",
+  "github.flow.pr_missing_ignored": "PR #%{number} 不再属于已关联仓库，忽略检查失败",
+  "github.flow.pr_missing_no_number_ignored": "关联 PR 已不存在于当前仓库，忽略检查失败",
   "github.flow.pr_head_superseded": "PR #%{number} 已有新提交，忽略旧提交的检查失败",
   "github.flow.item_closed_ignored": "原事项 %{item} 已结束，未补充",
   "github.flow.item_closed_proposed": "原事项 %{item} 已结束，已提修复方案 %{proposal}",

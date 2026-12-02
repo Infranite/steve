@@ -27,6 +27,62 @@ use steve_store::github::RepoRow;
 
 /// `links.source` of the links this module writes.
 pub const LINK_SOURCE: &str = "github";
+/// Link predicate connecting a follow-up CI item to the ended item and/or source pull request.
+pub(crate) const FOLLOWS_PREDICATE: &str = "follows";
+
+/// All pull requests accessible to `item_id`: directly linked (`gh_prs.item_id = item_id`) plus
+/// any pull requests followed by this item via `links(item, "follows", gh_pr)`, open first then
+/// newest.
+pub(crate) fn prs_for_item(
+    c: &mut impl steve_store::Read,
+    ws: &str,
+    item_id: &str,
+) -> steve_store::Result<Vec<PrRow>> {
+    let mut prs = steve_store::github::prs(c, ws, None, false, Some(item_id))?;
+    let followed_ids = steve_store::base::links::Links(c).destinations(
+        ws,
+        &item_ref(item_id),
+        FOLLOWS_PREDICATE,
+        "gh_pr",
+    )?;
+    for pr_id in followed_ids {
+        if prs.iter().any(|p| p.id == pr_id) {
+            continue;
+        }
+        if let Some(pr) = steve_store::github::pr_get(c, &pr_id)?
+            && pr.workspace_id == ws
+        {
+            prs.push(pr);
+        }
+    }
+    prs.sort_by_key(|p| (p.state != "open", -p.updated));
+    Ok(prs)
+}
+
+/// Whether `pr` belongs to `item_id` directly (`gh_prs.item_id`) or via a `follows` PR link.
+pub(crate) fn item_has_pr(
+    c: &mut impl steve_store::Read,
+    ws: &str,
+    item_id: &str,
+    pr: &PrRow,
+) -> steve_store::Result<bool> {
+    if pr.workspace_id != ws {
+        return Ok(false);
+    }
+    if pr.item_id.as_deref() == Some(item_id) {
+        return Ok(true);
+    }
+    Ok(steve_store::base::links::Links(c)
+        .get(
+            ws,
+            &LinkKey {
+                subject: item_ref(item_id),
+                predicate: FOLLOWS_PREDICATE.into(),
+                object: pr_ref(pr),
+            },
+        )?
+        .is_some())
+}
 
 /// The item an unlinked PR belongs to, by branch, else by a reference in its title or body.
 pub fn match_item(

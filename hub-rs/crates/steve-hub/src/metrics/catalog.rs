@@ -1565,4 +1565,9 @@ pub(super) fn describe() {
         Count,
         "GitHub CI check settlement decisions across PRs and default branches. Labels: scope (pr, branch), outcome (failed, passed, superseded, non_failing)."
     );
+    describe_counter!(
+        "steve_github_pr_link_total",
+        Count,
+        "GitHub PR item.link flow outcomes. Labels: outcome (linked, not_found, ignored_pr_merged, ignored_pr_closed, ignored_pr_missing, ignored_head_superseded, ignored_item_closed, proposed_item_closed, deduped_closed_proposal, deduped_closed_proposal_handled, failed)."
+    );
 }

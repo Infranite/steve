@@ -1659,6 +1659,12 @@ async fn a_failed_check_on_a_closed_item_with_open_pr_proposes_once_and_dedupes_
         })
         .expect("follows link");
     assert_eq!(follows_linked.as_deref(), Some(proposal_id.as_str()));
+    let panels = h
+        .env
+        .store()
+        .read(|r| steve_github::panel::item_panels(r, WS, &proposal_id, h.env.clock.now()))
+        .expect("proposal panels");
+    assert_eq!(panels.len(), 1, "{panels:?}");
 
     // Second check failure on the SAME head commit -> deduped and linked to the existing proposal.
     let pr_id = q(&h, Inspect::GhPrsId, &[&(n as i64)])
