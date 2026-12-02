@@ -1,9 +1,9 @@
-//! Harness parity guard (harness parity S0), in ratchet mode: production code chooses behaviour
-//! by what an adapter declares or what ACP advertises, never by a harness's name. Every place that
-//! still names one is listed in `tests/harness_parity.txt` (file, pattern, count); a new one fails
-//! the test, and so does a listed one that is gone, so the list only shrinks. The adapter layer,
-//! where the built-in adapters are described as data, is the one place names belong
-//! (`steve-acp/src/config.rs`, `steve-acp/src/adapters.rs`).
+//! Harness parity guard (harness parity S0), in one-way ratchet mode: production code chooses
+//! behaviour by what an adapter declares or what ACP advertises, never by a harness's name. Every
+//! place that still names one is listed in `tests/harness_parity.txt` (file, pattern, count); new
+//! or growing entries fail, while removals pass without touching the baseline and can be tightened
+//! on `main`. The adapter layer, where the built-in adapters are described as data, is the one
+//! place names belong (`steve-acp/src/config.rs`, `steve-acp/src/adapters.rs`).
 //!
 //! It reads every workspace crate's production sources (the module tree from `src/lib.rs` and
 //! `src/main.rs`, without comments and test-only items) with the Node boundary guard's reader.
