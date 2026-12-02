@@ -321,5 +321,66 @@ class BundleTests(unittest.TestCase):
                 release.verify(SimpleNamespace(**base_args))
 
 
+class VerifiedDownloadTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_verified_download_uses_github_token_retries_618_and_caches(self):
+        import hashlib
+        import os
+        import urllib.error
+
+        payload = b"restic-bz2-payload"
+        sha256 = hashlib.sha256(payload).hexdigest()
+        url = "https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_linux_amd64.bz2"
+        metadata = json.dumps({
+            "assets": [{"name": "restic_0.19.1_linux_amd64.bz2", "id": 777}]
+        }).encode("utf-8")
+
+        class FakeResp(io.BytesIO):
+            def __init__(self, data, resp_url):
+                super().__init__(data)
+                self.headers = {"Content-Length": str(len(data))}
+                self.status = 200
+                self._url = resp_url
+
+            def geturl(self):
+                return self._url
+
+        class FakeOpener:
+            def __init__(self, items):
+                self.items = list(items)
+                self.requests = []
+
+            def open(self, req, **kwargs):
+                self.requests.append(req)
+                item = self.items.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        cache_dir = self.root / "restic-cache"
+        sleeps = []
+        opener = FakeOpener([
+            FakeResp(metadata, "https://api.github.com/repos/restic/restic/releases/tags/v0.19.1"),
+            urllib.error.HTTPError("https://release-assets.githubusercontent.com/x?jwt=expired", 618, "jwt:expired", {}, None),
+            FakeResp(payload, "https://release-assets.githubusercontent.com/x?jwt=fresh"),
+        ])
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "tok-ci", "STEVE_CI_TOOL_CACHE": str(cache_dir)}, clear=False):
+            got = release.verified_download(url, sha256, opener=opener, nonce=lambda: "n1", sleep=sleeps.append)
+            self.assertEqual(got, payload)
+            self.assertEqual(sleeps, [release.github_asset.BACKOFF_INITIAL_SECONDS])
+            self.assertEqual(opener.requests[0].get_header("Authorization"), "Bearer tok-ci")
+            self.assertEqual(opener.requests[1].get_header("Authorization"), "Bearer tok-ci")
+            self.assertIsNone(opener.requests[2].get_header("Authorization"))
+            self.assertTrue(opener.requests[2].full_url.endswith("?steve_ci=n1"))
+
+            # Subsequent call reads verified cache with zero network traffic.
+            cached = release.verified_download(url, sha256, opener=FakeOpener([]), sleep=sleeps.append)
+            self.assertEqual(cached, payload)
+
+
 if __name__ == "__main__":
     unittest.main()

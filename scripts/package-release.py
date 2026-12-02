@@ -8,42 +8,90 @@ import bz2
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
-import urllib.request
 from pathlib import Path, PurePosixPath
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import github_asset
 
 
 RESTIC_VERSION = "0.19.1"
+RESTIC_REPOSITORY = "restic/restic"
 # Published in restic's v0.19.1 SHA256SUMS. Pin the checksums independently of the downloads.
 RESTIC_ASSETS = {
     "aarch64-apple-darwin": ("darwin_arm64", "7be0a144ccc377880f294204aa271d76e4b79554b42a751151d425ce6ebac143"),
     "x86_64-unknown-linux-gnu": ("linux_amd64", "f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c"),
 }
+RESTIC_LICENSE_SHA256 = "6f08a01a9fab5b24e139a09f15cc24a73087c7bc09e3bacf099fdf2d767bf897"
+MAX_RESTIC_ARCHIVE_BYTES = 48 * 1024 * 1024
+MAX_RESTIC_LICENSE_BYTES = 1024 * 1024
 VERSION_RE = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 
 
-def verified_download(url, sha256):
-    with urllib.request.urlopen(url, timeout=60) as response:
-        data = response.read(48 * 1024 * 1024)
-    if hashlib.sha256(data).hexdigest() != sha256:
-        raise ValueError(f"upstream SHA-256 mismatch: {url}")
+def verified_download(
+    url,
+    sha256,
+    *,
+    size=None,
+    max_bytes=MAX_RESTIC_ARCHIVE_BYTES,
+    asset_id=None,
+    token=None,
+    cache_dir=None,
+    opener=None,
+    nonce=None,
+    now=None,
+    sleep=None,
+    label=None,
+):
+    data, route = github_asset.download_bytes(
+        url,
+        sha256=sha256,
+        size=size,
+        max_bytes=max_bytes,
+        asset_id=asset_id,
+        token=os.environ.get(github_asset.ENV_GITHUB_TOKEN) if token is None else token,
+        cache_dir=os.environ.get(github_asset.ENV_TOOL_CACHE_DIR) if cache_dir is None else cache_dir,
+        opener=opener,
+        nonce=nonce,
+        now=now,
+        sleep=sleep,
+        user_agent="Steve-CI-release/1",
+        label=label or "upstream release asset",
+    )
+    if label:
+        print(f"Verified {label} ({route})")
     return data
 
 
-def restic(target, out):
+def restic(target, out, *, cache_dir=None, token=None):
     suffix, sha256 = RESTIC_ASSETS[target]
     tag = f"v{RESTIC_VERSION}"
     filename = f"restic_{RESTIC_VERSION}_{suffix}.bz2"
-    binary = verified_download(f"https://github.com/restic/restic/releases/download/{tag}/{filename}", sha256)
+    binary = verified_download(
+        f"https://github.com/{RESTIC_REPOSITORY}/releases/download/{tag}/{filename}",
+        sha256,
+        max_bytes=MAX_RESTIC_ARCHIVE_BYTES,
+        token=token,
+        cache_dir=cache_dir,
+        label=f"restic {RESTIC_VERSION} ({target})",
+    )
     license_text = verified_download(
-        f"https://raw.githubusercontent.com/restic/restic/{tag}/LICENSE",
-        "6f08a01a9fab5b24e139a09f15cc24a73087c7bc09e3bacf099fdf2d767bf897",
+        f"https://raw.githubusercontent.com/{RESTIC_REPOSITORY}/{tag}/LICENSE",
+        RESTIC_LICENSE_SHA256,
+        max_bytes=MAX_RESTIC_LICENSE_BYTES,
+        token=token,
+        cache_dir=cache_dir,
+        label=f"restic {RESTIC_VERSION} LICENSE",
     )
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out) as tmp:
@@ -367,6 +415,11 @@ if __name__ == "__main__":
     tool = sub.add_parser("restic", help="stage the verified upstream restic binary and license")
     tool.add_argument("--target", required=True, choices=RESTIC_ASSETS)
     tool.add_argument("--out", required=True, type=Path)
+    tool.add_argument(
+        "--cache-dir",
+        default=os.environ.get(github_asset.ENV_TOOL_CACHE_DIR),
+        help="optional verified download cache directory (default: STEVE_CI_TOOL_CACHE)",
+    )
     join = sub.add_parser("merge")
     join.add_argument("--out", required=True)
     join.add_argument("--expected-target", action="append")
@@ -377,6 +430,6 @@ if __name__ == "__main__":
     elif args.action == "verify":
         verify(args)
     elif args.action == "restic":
-        restic(args.target, args.out)
+        restic(args.target, args.out, cache_dir=args.cache_dir)
     else:
         merge(args)
