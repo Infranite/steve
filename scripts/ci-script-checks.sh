@@ -19,6 +19,9 @@ bash ops/check-migration-lock.sh "$@"
 python3 scripts/test-nextest-summary.py
 python3 scripts/test-nextest-partitions.py
 python3 scripts/test-skip-rust-jobs.py
+python3 scripts/test-select-macos-runner.py
+python3 scripts/test-macos-runner-watchdog.py
+python3 scripts/test-prune-self-hosted-cache.py
 python3 scripts/test-rerun-unacquired.py
 python3 scripts/test-ci-workflow.py
 python3 ops/test-rehearse-upgrade.py

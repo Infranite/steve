@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
-"""Rerun a failed CI push run on main when its only failures are jobs GitHub never gave a runner.
+"""Rerun a CI or Release push run when it failed or was cancelled only due to runner availability.
 
-    python3 scripts/rerun-unacquired.py RUN_ID ATTEMPT     (in .github/workflows/ci-rerun.yml)
+    python3 scripts/rerun-unacquired.py RUN_ID ATTEMPT     (in ci-rerun.yml / release-rerun.yml)
 
-GitHub's hosted macOS arm64 runners are sometimes all taken. A job that waits too long is cancelled by
-GitHub itself, with no step run and the annotation "The job was not acquired by Runner of type hosted
-even after multiple attempts". Such a run says nothing about the code, so this script asks GitHub to
-rerun its failed jobs (`rerun-failed-jobs`), at most MAX_RERUNS times per run.
+Handles three runner-infrastructure failure modes without ever masking real code failures:
+1. Hosted runner unacquired: GitHub cancelled waiting jobs with no steps run and the
+   annotation "not acquired by Runner". Requests `rerun-failed-jobs` (or a full `rerun`
+   if the unacquired runner was `self-hosted`).
+2. Self-hosted queue watchdog cancel: `macos-watchdog` cancelled the run after a watched
+   self-hosted macOS stage waited past the queue timeout, emitting `STEVE_MACOS_WATCHDOG_CANCEL`.
+   Requests a full `rerun` so the next attempt (`attempt > 1`) automatically falls back to
+   GitHub-hosted `macos-15`.
+3. Mid-run runner loss: a runner lost communication or received a shutdown signal mid-job
+   with no earlier failed step (ignoring trailing successful teardown steps such as
+   `Complete job`, `Post ...`, and the `if: always()` cache-prune step). Requests a full
+   `rerun` so the next attempt falls back to GitHub-hosted `macos-15`.
 
-It reruns only when every failed or cancelled job of that attempt is either such an unacquired job (no
-step and that annotation) or one that only reports on others: the `CI gate`, and a platform's `rust`
-job when that platform's `rust-build` job or one of its `rust-test` shards went unacquired. A job that
-ran any step and failed (a test, a build, a check) is never rerun: that is a result to investigate, not
-a missing runner.
-
-A rerun goes back into the `ci-main` concurrency group, where GitHub cancels the group's pending run to
-make room: rerunning an older run would cancel the pending run of a newer push. So a run is rerun only
-when no newer CI push run on main exists; a newer one tests newer code anyway.
-The exit code is 0 either way; the decision is printed.
+A job that ran and failed a real build, test, or check step is never rerun, nor is a manual
+user cancellation. Each run is rerun at most MAX_RERUNS times, and only when no newer push
+run exists on the same workflow and branch/tag. Exit code is 0 either way.
 """
+from __future__ import annotations
+
 import argparse
+from dataclasses import dataclass
+from enum import Enum
 import json
 import os
 import re
@@ -27,50 +32,193 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from typing import Callable, Sequence
 
 MAX_RERUNS = 3
 UNACQUIRED = "not acquired by Runner"
+SELF_HOSTED_UNACQUIRED_HINT = "self-hosted"
+WATCHDOG_CANCEL_MARKER = "STEVE_MACOS_WATCHDOG_CANCEL"
+WATCHDOG_JOB_NAMES = frozenset({"macos-watchdog", "macOS runner watchdog"})
+RUNNER_LOST_MARKERS: tuple[str, ...] = (
+    "lost communication with the server",
+    "received a shutdown signal",
+    "runner has shut down",
+    "unexpectedly shut down",
+)
+# Trailing teardown steps that GitHub Actions (or our `if: always()` disk-cap post-step)
+# may record as `success` after an interrupted work step. Stripped from the tail ONLY when
+# their own conclusion is `success`.
+COMPLETE_JOB_STEP_NAME = "Complete job"
+POST_STEP_PREFIX = "Post "
+PRUNE_STEP_NAME = "Prune ephemeral artifacts and enforce self-hosted disk cap"
 GATE = "CI gate"
 NET_TIMEOUT = 30
-FAILED = {"failure", "cancelled", "timed_out", "startup_failure"}
+FAILED = frozenset({"failure", "cancelled", "timed_out", "startup_failure"})
+HARD_FAILURE = frozenset({"failure", "timed_out", "startup_failure"})
+EXECUTED_STEP_CONCLUSIONS = frozenset({"success", "failure", "cancelled"})
 
 
-def platform(name, job):
+class RerunMode(str, Enum):
+    FAILED_JOBS = "rerun-failed-jobs"
+    FULL_RUN = "rerun"
+
+
+@dataclass(frozen=True)
+class RerunDecision:
+    why: str | None
+    refusal: str | None
+    mode: RerunMode | None = None
+
+
+def platform(name: str, job: str) -> str | None:
     """The runner in a `rust-build (RUNNER)`, `rust-test (RUNNER, k/N)` or `rust (RUNNER)` job name, or None."""
     m = re.fullmatch(rf"{job} \(([^,)]+)(?:, [^)]*)?\)", name)
     return m and m.group(1)
 
 
-def decide(jobs, annotations, attempt):
-    """Return why the run may be rerun, or None with the reason it must not. `annotations(job)` lists the
-    messages of one job's annotations."""
+def is_teardown_step(step: dict) -> bool:
+    name = str(step.get("name") or "")
+    return (
+        name == COMPLETE_JOB_STEP_NAME
+        or name.startswith(POST_STEP_PREFIX)
+        or name == PRUNE_STEP_NAME
+    )
+
+
+def has_any_failed_step(job: dict) -> bool:
+    return any(step.get("conclusion") == "failure" for step in (job.get("steps") or []))
+
+
+def has_prior_failed_step(job: dict) -> bool:
+    """True when an earlier work step failed and a later step also executed (real failure before runner died)."""
+    steps = sorted(job.get("steps") or [], key=lambda s: s.get("number", 0))
+    executed = [
+        s for s in steps
+        if s.get("conclusion") in EXECUTED_STEP_CONCLUSIONS or s.get("status") == "in_progress"
+    ]
+    # Strip trailing successful teardown steps (`Complete job`, `Post ...`, `if: always()` cache prune).
+    # If a teardown step ended `cancelled` or `failure`, stop stripping so a real failure followed by
+    # a runner crash during teardown is still detected as a prior failed step.
+    while executed and executed[-1].get("conclusion") == "success" and is_teardown_step(executed[-1]):
+        executed.pop()
+    return any(s.get("conclusion") == "failure" for s in executed[:-1])
+
+
+def has_runner_lost_annotation(messages: Sequence[str]) -> bool:
+    lowered = [m.lower() for m in messages]
+    return any(marker in msg for msg in lowered for marker in RUNNER_LOST_MARKERS)
+
+
+def decide(jobs: Sequence[dict], annotations: Callable[[dict], Sequence[str]], attempt: int) -> RerunDecision:
+    """Return a RerunDecision stating why/how the run may be rerun, or why it must not."""
     if attempt > MAX_RERUNS:
-        return None, f"attempt {attempt}: already rerun {MAX_RERUNS} times"
+        return RerunDecision(None, f"attempt {attempt}: already rerun {MAX_RERUNS} times")
+
     failed = [j for j in jobs if j.get("conclusion") in FAILED]
     if not failed:
-        return None, "no failed job"
-    unacquired = [j for j in failed
-                  if not j.get("steps") and any(UNACQUIRED in m for m in annotations(j))]
-    if not unacquired:
-        return None, "no job failed for want of a runner"
+        return RerunDecision(None, "no failed job")
+
+    notes_cache: dict[int, list[str]] = {}
+
+    def notes_of(job: dict) -> list[str]:
+        job_id = int(job["id"])
+        if job_id not in notes_cache:
+            notes_cache[job_id] = list(annotations(job))
+        return notes_cache[job_id]
+
+    # Path 2: macOS queue watchdog cancelled the run after self-hosted stayed queued too long.
+    watchdog_cancelled = [
+        j for j in jobs
+        if j.get("name") in WATCHDOG_JOB_NAMES and any(WATCHDOG_CANCEL_MARKER in m for m in notes_of(j))
+    ]
+    if watchdog_cancelled:
+        for j in failed:
+            if j in watchdog_cancelled or j.get("name") == GATE:
+                continue
+            if j.get("conclusion") in HARD_FAILURE:
+                return RerunDecision(None, f"{j['name']} ended {j.get('conclusion')} before watchdog cancel")
+            if has_any_failed_step(j):
+                return RerunDecision(None, f"{j['name']} had a failed step before watchdog cancel")
+        names = ", ".join(j["name"] for j in watchdog_cancelled)
+        return RerunDecision(
+            why=f"macOS runner watchdog cancelled stalled queue ({names})",
+            refusal=None,
+            mode=RerunMode.FULL_RUN,
+        )
+
+    # Path 1 (unacquired) and Path 3 (runner lost mid-run).
+    unacquired = [
+        j for j in failed
+        if not j.get("steps") and any(UNACQUIRED in m for m in notes_of(j))
+    ]
+    unacquired_ids = {j["id"] for j in unacquired}
+    runner_lost = [
+        j for j in failed
+        if j["id"] not in unacquired_ids
+        and has_runner_lost_annotation(notes_of(j))
+        and not has_prior_failed_step(j)
+    ]
+    runner_lost_ids = {j["id"] for j in runner_lost}
+
+    infra_jobs = unacquired + runner_lost
+    if not infra_jobs:
+        return RerunDecision(None, "no job failed for want of a runner")
+
     starved = (
-        {platform(j["name"], "rust-build") for j in unacquired}
-        | {platform(j["name"], "rust-test") for j in unacquired}
+        {platform(j["name"], "rust-build") for j in infra_jobs}
+        | {platform(j["name"], "rust-test") for j in infra_jobs}
     ) - {None}
+
     for j in failed:
-        if j in unacquired or j["name"] == GATE or platform(j["name"], "rust") in starved:
+        jid = j["id"]
+        if jid in unacquired_ids or jid in runner_lost_ids:
             continue
-        return None, f"{j['name']} ran and ended {j.get('conclusion')}"
+        if j["name"] == GATE or platform(j["name"], "rust") in starved:
+            continue
+        if j["name"] in WATCHDOG_JOB_NAMES and j.get("conclusion") == "cancelled":
+            continue
+        return RerunDecision(None, f"{j['name']} ran and ended {j.get('conclusion')}")
+
+    self_hosted_unacquired = any(
+        SELF_HOSTED_UNACQUIRED_HINT in m.lower()
+        for j in unacquired
+        for m in notes_of(j)
+    )
+    if runner_lost:
+        names = ", ".join(j["name"] for j in infra_jobs)
+        return RerunDecision(
+            why=f"runner lost communication or shut down mid-run ({names})",
+            refusal=None,
+            mode=RerunMode.FULL_RUN,
+        )
+    if self_hosted_unacquired:
+        names = ", ".join(j["name"] for j in unacquired)
+        return RerunDecision(
+            why=f"self-hosted runner did not acquire jobs ({names})",
+            refusal=None,
+            mode=RerunMode.FULL_RUN,
+        )
     names = ", ".join(j["name"] for j in unacquired)
-    return f"only unacquired jobs failed ({names})", None
+    return RerunDecision(
+        why=f"only unacquired jobs failed ({names})",
+        refusal=None,
+        mode=RerunMode.FAILED_JOBS,
+    )
 
 
 def newer_run(call, run):
-    """A CI push run on main started after `run`, if any (any status)."""
+    """A push run on the same workflow and branch/tag started after `run`, if any (any status)."""
     this = call(f"actions/runs/{run}")
-    found = call(f"actions/workflows/{this['workflow_id']}/runs?branch=main&event=push&per_page=20")
-    return next((r for r in found.get("workflow_runs") or []
-                 if (r.get("run_number") or 0) > this["run_number"]), None)
+    branch = this.get("head_branch") or "main"
+    if branch == "main":
+        found = call(f"actions/workflows/{this['workflow_id']}/runs?branch=main&event=push&per_page=20")
+        runs = found.get("workflow_runs") or []
+    else:
+        # GitHub's `?branch=` query matches branches only and returns an empty list for tag pushes.
+        # Fetch recent push runs of this workflow and filter client-side by `head_branch`.
+        found = call(f"actions/workflows/{this['workflow_id']}/runs?event=push&per_page=20")
+        runs = [r for r in (found.get("workflow_runs") or []) if r.get("head_branch") == branch]
+    return next((r for r in runs if (r.get("run_number") or 0) > this["run_number"]), None)
 
 
 def api(repository, token, base, *, tries=3, sleep=time.sleep, opener=urllib.request.urlopen):
@@ -115,15 +263,21 @@ def main(argv=None, env=os.environ, call=None):
         if newer := newer_run(call, args.run):
             print(f"Not rerun: a newer push run exists ({newer.get('html_url', newer.get('id'))})")
             return 0
-        why, refusal = decide(jobs, lambda j: [a.get("message", "") for a in
-                                               call(f"check-runs/{j['id']}/annotations") or []], args.attempt)
+        decision = decide(
+            jobs,
+            lambda j: [a.get("message", "") for a in call(f"check-runs/{j['id']}/annotations") or []],
+            args.attempt,
+        )
     except (OSError, ValueError, KeyError) as error:
-        why, refusal = None, f"could not tell ({type(error).__name__}: {error})"
-    if why is None:
-        print(f"Not rerun: {refusal}")
+        decision = RerunDecision(None, f"could not tell ({type(error).__name__}: {error})")
+    if decision.why is None or decision.mode is None:
+        print(f"Not rerun: {decision.refusal}")
         return 0
-    call(f"actions/runs/{args.run}/rerun-failed-jobs", method="POST")
-    print(f"Rerun of the failed jobs requested: {why}")
+    call(f"actions/runs/{args.run}/{decision.mode.value}", method="POST")
+    if decision.mode == RerunMode.FULL_RUN:
+        print(f"Full run rerun requested (hosted fallback): {decision.why}")
+    else:
+        print(f"Rerun of the failed jobs requested: {decision.why}")
     return 0
 
 

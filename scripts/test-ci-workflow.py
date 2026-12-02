@@ -1,14 +1,29 @@
 #!/usr/bin/env python3
 """Verify CI workflow path filters, Apple web-artifact reuse, and CI gate rules."""
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import sys
 import textwrap
 import unittest
 from unittest.mock import patch
 
 CI_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+RELEASE_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
+RERUN_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci-rerun.yml"
+RELEASE_RERUN_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release-rerun.yml"
+
+
+def load_script_module(name, filename):
+    path = Path(__file__).with_name(filename)
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 ALL_GATE_JOBS = (
     "changes",
@@ -34,14 +49,14 @@ PR_SKIPPED_MACOS_RUST = {
 }
 
 
-def extract_job_block(text, job_name):
+def extract_job_block(text, job_name, workflow_path=CI_WORKFLOW):
     match = re.search(
         rf"^  {re.escape(job_name)}:\n(?P<body>(?:^(?:    .*|\s*)\n)*)",
         text,
         re.MULTILINE,
     )
     if not match:
-        raise AssertionError(f"job {job_name!r} not found in {CI_WORKFLOW}")
+        raise AssertionError(f"job {job_name!r} not found in {workflow_path}")
     return match.group("body")
 
 
@@ -236,6 +251,125 @@ class CiWorkflowTests(unittest.TestCase):
         for name, event_name, results in failing_cases:
             with self.subTest(case=name), self.assertRaises(AssertionError):
                 self.run_gate(event_name, results)
+
+    def test_ci_self_hosted_macos_runner_routing_and_security_guards(self):
+        watchdog_mod = load_script_module("test_ci_workflow_wd", "macos-runner-watchdog.py")
+        rerun_mod = load_script_module("test_ci_workflow_rerun", "rerun-unacquired.py")
+        select_mod = load_script_module("test_ci_workflow_sel", "select-macos-runner.py")
+        self.assertEqual(select_mod.DEFAULT_SELF_HOSTED_LABELS, ("self-hosted", "macOS", "ARM64"))
+
+        plan = extract_job_block(self.text, "rust-plan")
+        self.assertIn("scripts/select-macos-runner.py --mode ci --allowed-ref refs/heads/main", plan)
+        for key in ("macos_runs_on", "macos_self_hosted", "macos_shard_count", "macos_shards"):
+            self.assertIn(f"{key}:", plan)
+        for var in ("MACOS_RUNNER_STATUS", "MACOS_RUNNER_DISABLED", "MACOS_RUNNER_LABELS"):
+            self.assertIn(f"vars.{var}", plan)
+
+        watchdog = extract_job_block(self.text, "macos-watchdog")
+        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", watchdog)
+        self.assertIn("needs.rust-plan.outputs.macos_self_hosted == 'true'", watchdog)
+        self.assertIn("runs-on: ubuntu-22.04", watchdog)
+        self.assertIn("actions: write", watchdog)
+        self.assertIn("scripts/macos-runner-watchdog.py", watchdog)
+        self.assertIn('--stage "rust-build (macos-15)"', watchdog)
+        self.assertIn('--stage "rust-test (macos-15,"', watchdog)
+        self._assert_watchdog_timeout_exceeds_max_runtime(watchdog, watchdog_mod.WATCHDOG_MAX_RUNTIME_SECONDS, "ci.yml")
+
+        for job_name in ("rust-build-macos", "rust-test-macos"):
+            body = extract_job_block(self.text, job_name)
+            self.assertIn(
+                "runs-on: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') "
+                "&& fromJSON(needs.rust-plan.outputs.macos_runs_on) || 'macos-15' }}",
+                body,
+            )
+            self.assertIn(f"name: {rerun_mod.PRUNE_STEP_NAME}", body)
+            self.assertIn("scripts/prune-self-hosted-cache.py", body)
+
+        build_macos = extract_job_block(self.text, "rust-build-macos")
+        self.assertIn('touch "$RUNNER_WORKSPACE/cargo-target-ci"', build_macos)
+        self.assertIn('CARGO_TARGET_DIR=$RUNNER_WORKSPACE/cargo-target-ci', build_macos)
+        self.assertIn('${CARGO_TARGET_DIR:-hub-rs/target}/cargo-timings/cargo-timing.html', build_macos)
+
+        verify_macos = extract_job_block(self.text, "rust-macos")
+        self.assertIn("SHARDS: ${{ needs.rust-plan.outputs.macos_shard_count }}", verify_macos)
+
+        # Apple builds require full Xcode and must stay on GitHub-hosted macos-15.
+        apple = extract_job_block(self.text, "apple")
+        self.assertIn("runs-on: macos-15", apple)
+        self.assertNotIn("macos_runs_on", apple)
+
+        # CI gate must not depend on macos-watchdog (a transient watchdog API hiccup must not fail a green run).
+        gate = extract_job_block(self.text, "test")
+        self.assertNotIn("macos-watchdog", gate)
+
+    def _assert_watchdog_timeout_exceeds_max_runtime(self, watchdog_body, default_max_runtime_s, label):
+        timeout_match = re.search(r"^\s+timeout-minutes:\s*(\d+)\b", watchdog_body, re.MULTILINE)
+        self.assertIsNotNone(timeout_match, f"timeout-minutes missing in {label} macos-watchdog")
+        timeout_s = int(timeout_match.group(1)) * 60
+        max_rt_match = re.search(r"--max-runtime\s+(\d+)\b", watchdog_body)
+        max_runtime_s = int(max_rt_match.group(1)) if max_rt_match else int(default_max_runtime_s)
+        self.assertGreater(
+            timeout_s,
+            max_runtime_s,
+            f"{label} macos-watchdog timeout ({timeout_s}s) must strictly exceed --max-runtime ({max_runtime_s}s)",
+        )
+
+    def test_release_workflow_self_hosted_macos_routing_and_hosted_publish(self):
+        watchdog_mod = load_script_module("test_rel_workflow_wd", "macos-runner-watchdog.py")
+        rerun_mod = load_script_module("test_rel_workflow_rerun", "rerun-unacquired.py")
+        release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        plan = extract_job_block(release_text, "plan", RELEASE_WORKFLOW)
+        self.assertIn("scripts/select-macos-runner.py --mode release --allowed-ref-prefix refs/tags/v", plan)
+        self.assertIn("release_matrix:", plan)
+
+        watchdog = extract_job_block(release_text, "macos-watchdog", RELEASE_WORKFLOW)
+        self.assertIn("needs.plan.outputs.macos_self_hosted == 'true'", watchdog)
+        self.assertIn("runs-on: ubuntu-22.04", watchdog)
+        self.assertIn("actions: write", watchdog)
+        self.assertIn('--stage "build (aarch64-apple-darwin)"', watchdog)
+        self.assertIn('--stage "package (aarch64-apple-darwin)"', watchdog)
+        self._assert_watchdog_timeout_exceeds_max_runtime(watchdog, watchdog_mod.WATCHDOG_MAX_RUNTIME_SECONDS, "release.yml")
+
+        build = extract_job_block(release_text, "build", RELEASE_WORKFLOW)
+        self.assertIn("name: build (${{ matrix.target }})", build)
+        self.assertIn("fromJSON(needs.plan.outputs.release_matrix)", build)
+        self.assertIn('touch "$RUNNER_WORKSPACE/cargo-target-release"', build)
+        self.assertIn("CARGO_TARGET_DIR=$RUNNER_WORKSPACE/cargo-target-release", build)
+        self.assertIn("${CARGO_TARGET_DIR:-hub-rs/target}/release", build)
+        self.assertIn(f"name: {rerun_mod.PRUNE_STEP_NAME}", build)
+        self.assertIn("scripts/prune-self-hosted-cache.py", build)
+
+        package = extract_job_block(release_text, "package", RELEASE_WORKFLOW)
+        self.assertIn("name: package (${{ matrix.target }})", package)
+        self.assertIn("fromJSON(needs.plan.outputs.release_matrix)", package)
+        self.assertIn(f"name: {rerun_mod.PRUNE_STEP_NAME}", package)
+        self.assertIn("scripts/prune-self-hosted-cache.py", package)
+
+        # Release attestation uses `--deny-self-hosted-runners`, so `publish` must stay on hosted Ubuntu.
+        publish = extract_job_block(release_text, "publish", RELEASE_WORKFLOW)
+        self.assertIn("runs-on: ubuntu-24.04", publish)
+        self.assertIn("--deny-self-hosted-runners", publish)
+
+    def test_ci_and_release_rerun_workflows_are_split_and_cover_failures_and_cancellations(self):
+        ci_rerun_text = RERUN_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("workflows: [CI]", ci_rerun_text)
+        self.assertIn("branches: [main]", ci_rerun_text)
+        ci_rerun_job = extract_job_block(ci_rerun_text, "rerun", RERUN_WORKFLOW)
+        self.assertIn("github.event.workflow_run.event == 'push'", ci_rerun_job)
+        self.assertIn("github.event.workflow_run.head_branch == 'main'", ci_rerun_job)
+        self.assertIn("github.event.workflow_run.conclusion == 'failure'", ci_rerun_job)
+        self.assertIn("github.event.workflow_run.conclusion == 'cancelled'", ci_rerun_job)
+        self.assertIn('scripts/rerun-unacquired.py "$RUN_ID" "$ATTEMPT"', ci_rerun_job)
+
+        rel_rerun_text = RELEASE_RERUN_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("workflows: [Release]", rel_rerun_text)
+        self.assertNotIn("branches: [main]", rel_rerun_text)
+        rel_rerun_job = extract_job_block(rel_rerun_text, "rerun", RELEASE_RERUN_WORKFLOW)
+        self.assertIn("github.event.workflow_run.event == 'push'", rel_rerun_job)
+        self.assertIn("startsWith(github.event.workflow_run.head_branch, 'v')", rel_rerun_job)
+        self.assertIn("github.event.workflow_run.conclusion == 'failure'", rel_rerun_job)
+        self.assertIn("github.event.workflow_run.conclusion == 'cancelled'", rel_rerun_job)
+        self.assertIn('scripts/rerun-unacquired.py "$RUN_ID" "$ATTEMPT"', rel_rerun_job)
 
 
 if __name__ == "__main__":

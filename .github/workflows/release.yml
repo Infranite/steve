@@ -3,7 +3,12 @@ name: Release
 # release notes on a main commit whose CI workflow (ci.yml) passed. A build here that fails on something
 # passing (a runner hiccup) is run again on the same tag with `gh run rerun <run id> --failed`: nothing is
 # published before every target built, so the version is not lost.
-# Cargo builds use no cache: a cache saved on a tag can be read only by that tag, never by the next one.
+# Cargo builds on hosted runners use no GitHub cache: a cache saved on a tag can be read only by that
+# tag, never by the next one. When an optional self-hosted macOS ARM64 runner is reported online via
+# repository variable `MACOS_RUNNER_STATUS`, `build` and `package` for `aarch64-apple-darwin` run on
+# it using a persistent Cargo target directory outside the checkout (always rebuilding workspace crates
+# fresh) with automatic fallback to `macos-15`. `publish` always stays on GitHub-hosted `ubuntu-24.04`
+# so `--deny-self-hosted-runners` attestation verification remains intact.
 # Pinned upstream tools (restic) still restore the read-only cache saved by main and re-verify SHA-256.
 # Every job has a time limit of two to several times its longest run; one stopped there is rerun the same way.
 on:
@@ -17,6 +22,45 @@ concurrency:
 env:
   CARGO_INCREMENTAL: '0'
 jobs:
+  plan:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      macos_runs_on: ${{ steps.plan.outputs.macos_runs_on }}
+      macos_self_hosted: ${{ steps.plan.outputs.macos_self_hosted }}
+      macos_runner_mode: ${{ steps.plan.outputs.macos_runner_mode }}
+      macos_reason: ${{ steps.plan.outputs.macos_reason }}
+      release_matrix: ${{ steps.plan.outputs.release_matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Select macOS release runner and build matrix
+        id: plan
+        env:
+          MACOS_RUNNER_STATUS: ${{ vars.MACOS_RUNNER_STATUS }}
+          MACOS_RUNNER_DISABLED: ${{ vars.MACOS_RUNNER_DISABLED }}
+          MACOS_RUNNER_LABELS: ${{ vars.MACOS_RUNNER_LABELS }}
+        run: python3 scripts/select-macos-runner.py --mode release --allowed-ref-prefix refs/tags/v
+  macos-watchdog:
+    name: macOS runner watchdog
+    needs: plan
+    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.plan.result == 'success' && needs.plan.outputs.macos_self_hosted == 'true' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Watch self-hosted macOS release queue and cancel on timeout
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: >-
+          python3 scripts/macos-runner-watchdog.py "$RUN_ID" "$ATTEMPT"
+          --max-runtime 3300
+          --stage "build (aarch64-apple-darwin)"
+          --stage "package (aarch64-apple-darwin)"
   web:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
@@ -35,15 +79,13 @@ jobs:
           if-no-files-found: error
           retention-days: 2
   build:
+    name: build (${{ matrix.target }})
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - runner: macos-15
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.runner }}
+        include: ${{ fromJSON(needs.plan.outputs.release_matrix) }}
+    runs-on: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) && matrix.runner || (matrix.target == 'aarch64-apple-darwin' && 'macos-15' || 'ubuntu-22.04') }}
     timeout-minutes: 40
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -55,6 +97,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: 1.99.1
+      - name: Use persistent Cargo target directory on self-hosted runner
+        if: ${{ matrix.self_hosted }}
+        run: |
+          mkdir -p "$RUNNER_WORKSPACE/cargo-target-release"
+          touch "$RUNNER_WORKSPACE/cargo-target-release"
+          echo "CARGO_TARGET_DIR=$RUNNER_WORKSPACE/cargo-target-release" >> "$GITHUB_ENV"
+      - name: Always rebuild workspace release binaries from this tag
+        if: ${{ matrix.self_hosted }}
+        run: cargo clean --locked --manifest-path hub-rs/Cargo.toml --workspace --profile release
       - name: Install Linux test prerequisites
         if: runner.os == 'Linux'
         run: sh scripts/install-ci-zsh.sh
@@ -64,10 +115,11 @@ jobs:
         shell: bash
         run: STEVE_RELEASE_VERSION="${GITHUB_REF_NAME#v}" STEVE_RELEASE_COMMIT="$GITHUB_SHA" cargo build --locked --release --manifest-path hub-rs/Cargo.toml -p steve-install -p steve-hub -p steve-node-cli -p steve-keyhelper
       - name: Verify actual release binary identity and health
-        run: python3 ops/test-release-identity.py hub-rs/target/release/steve-hub --version "${GITHUB_REF_NAME#v}" --commit "$GITHUB_SHA" --target "${{ matrix.target }}"
+        run: python3 ops/test-release-identity.py "${CARGO_TARGET_DIR:-hub-rs/target}/release/steve-hub" --version "${GITHUB_REF_NAME#v}" --commit "$GITHUB_SHA" --target "${{ matrix.target }}"
       - name: Restore cached restic archives
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: restic-cache
+        if: ${{ !matrix.self_hosted }}
         with:
           path: ~/.cache/steve-ci-tools/restic
           key: ci-tool-restic-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/package-release.py', 'scripts/github_asset.py') }}
@@ -76,26 +128,26 @@ jobs:
           TARGET: ${{ matrix.target }}
           GITHUB_TOKEN: ${{ github.token }}
           STEVE_CI_TOOL_CACHE: ~/.cache/steve-ci-tools/restic
-        run: python3 scripts/package-release.py restic --target "$TARGET" --out hub-rs/target/release
+        run: python3 scripts/package-release.py restic --target "$TARGET" --out "${CARGO_TARGET_DIR:-hub-rs/target}/release"
       - name: Preserve executable modes for packaging
-        run: tar -cf release-binaries.tar -C hub-rs/target/release steve steve-hub steve-node steve-keyhelper restic restic.LICENSE
+        run: tar -cf release-binaries.tar -C "${CARGO_TARGET_DIR:-hub-rs/target}/release" steve steve-hub steve-node steve-keyhelper restic restic.LICENSE
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: binaries-${{ matrix.target }}
           path: release-binaries.tar
           if-no-files-found: error
           retention-days: 2
+      - name: Prune ephemeral artifacts and enforce self-hosted disk cap
+        if: ${{ always() && matrix.self_hosted }}
+        run: python3 scripts/prune-self-hosted-cache.py
   package:
-    needs: [web, build]
+    name: package (${{ matrix.target }})
+    needs: [plan, web, build]
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - runner: macos-15
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.runner }}
+        include: ${{ fromJSON(needs.plan.outputs.release_matrix) }}
+    runs-on: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) && matrix.runner || (matrix.target == 'aarch64-apple-darwin' && 'macos-15' || 'ubuntu-22.04') }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -133,6 +185,9 @@ jobs:
           name: bundle-${{ matrix.target }}
           path: release-assets/*
           if-no-files-found: error
+      - name: Prune ephemeral artifacts and enforce self-hosted disk cap
+        if: ${{ always() && matrix.self_hosted }}
+        run: python3 scripts/prune-self-hosted-cache.py
   publish:
     needs: package
     runs-on: ubuntu-24.04
