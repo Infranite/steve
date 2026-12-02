@@ -37,6 +37,7 @@ class SelectMacosRunnerTests(unittest.TestCase):
             now=NOW,
         )
         self.assertTrue(dec.self_hosted)
+        self.assertEqual(sel.DEFAULT_SELF_HOSTED_LABELS, ("self-hosted", "macOS", "ARM64"))
         self.assertEqual(dec.runs_on, sel.DEFAULT_SELF_HOSTED_LABELS)
         self.assertEqual(dec.reason, sel.SelectionReason.SELF_HOSTED_ONLINE)
 

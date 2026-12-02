@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rerun a CI or Release push run when it failed or was cancelled only due to runner availability.
 
-    python3 scripts/rerun-unacquired.py RUN_ID ATTEMPT     (in .github/workflows/ci-rerun.yml)
+    python3 scripts/rerun-unacquired.py RUN_ID ATTEMPT     (in ci-rerun.yml / release-rerun.yml)
 
 Handles three runner-infrastructure failure modes without ever masking real code failures:
 1. Hosted runner unacquired: GitHub cancelled waiting jobs with no steps run and the
@@ -12,8 +12,9 @@ Handles three runner-infrastructure failure modes without ever masking real code
    Requests a full `rerun` so the next attempt (`attempt > 1`) automatically falls back to
    GitHub-hosted `macos-15`.
 3. Mid-run runner loss: a runner lost communication or received a shutdown signal mid-job
-   with no earlier failed step. Requests a full `rerun` so the next attempt falls back to
-   GitHub-hosted `macos-15`.
+   with no earlier failed step (ignoring trailing successful teardown steps such as
+   `Complete job`, `Post ...`, and the `if: always()` cache-prune step). Requests a full
+   `rerun` so the next attempt falls back to GitHub-hosted `macos-15`.
 
 A job that ran and failed a real build, test, or check step is never rerun, nor is a manual
 user cancellation. Each run is rerun at most MAX_RERUNS times, and only when no newer push
@@ -30,7 +31,6 @@ import re
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from typing import Callable, Sequence
 
@@ -45,6 +45,12 @@ RUNNER_LOST_MARKERS: tuple[str, ...] = (
     "runner has shut down",
     "unexpectedly shut down",
 )
+# Trailing teardown steps that GitHub Actions (or our `if: always()` disk-cap post-step)
+# may record as `success` after an interrupted work step. Stripped from the tail ONLY when
+# their own conclusion is `success`.
+COMPLETE_JOB_STEP_NAME = "Complete job"
+POST_STEP_PREFIX = "Post "
+PRUNE_STEP_NAME = "Prune ephemeral artifacts and enforce self-hosted disk cap"
 GATE = "CI gate"
 NET_TIMEOUT = 30
 FAILED = frozenset({"failure", "cancelled", "timed_out", "startup_failure"})
@@ -70,17 +76,31 @@ def platform(name: str, job: str) -> str | None:
     return m and m.group(1)
 
 
+def is_teardown_step(step: dict) -> bool:
+    name = str(step.get("name") or "")
+    return (
+        name == COMPLETE_JOB_STEP_NAME
+        or name.startswith(POST_STEP_PREFIX)
+        or name == PRUNE_STEP_NAME
+    )
+
+
 def has_any_failed_step(job: dict) -> bool:
     return any(step.get("conclusion") == "failure" for step in (job.get("steps") or []))
 
 
 def has_prior_failed_step(job: dict) -> bool:
-    """True when an earlier step failed and a later step also executed (real failure before runner died)."""
+    """True when an earlier work step failed and a later step also executed (real failure before runner died)."""
     steps = sorted(job.get("steps") or [], key=lambda s: s.get("number", 0))
     executed = [
         s for s in steps
         if s.get("conclusion") in EXECUTED_STEP_CONCLUSIONS or s.get("status") == "in_progress"
     ]
+    # Strip trailing successful teardown steps (`Complete job`, `Post ...`, `if: always()` cache prune).
+    # If a teardown step ended `cancelled` or `failure`, stop stripping so a real failure followed by
+    # a runner crash during teardown is still detected as a prior failed step.
+    while executed and executed[-1].get("conclusion") == "success" and is_teardown_step(executed[-1]):
+        executed.pop()
     return any(s.get("conclusion") == "failure" for s in executed[:-1])
 
 
@@ -190,10 +210,15 @@ def newer_run(call, run):
     """A push run on the same workflow and branch/tag started after `run`, if any (any status)."""
     this = call(f"actions/runs/{run}")
     branch = this.get("head_branch") or "main"
-    branch_q = urllib.parse.quote(branch, safe="")
-    found = call(f"actions/workflows/{this['workflow_id']}/runs?branch={branch_q}&event=push&per_page=20")
-    return next((r for r in found.get("workflow_runs") or []
-                 if (r.get("run_number") or 0) > this["run_number"]), None)
+    if branch == "main":
+        found = call(f"actions/workflows/{this['workflow_id']}/runs?branch=main&event=push&per_page=20")
+        runs = found.get("workflow_runs") or []
+    else:
+        # GitHub's `?branch=` query matches branches only and returns an empty list for tag pushes.
+        # Fetch recent push runs of this workflow and filter client-side by `head_branch`.
+        found = call(f"actions/workflows/{this['workflow_id']}/runs?event=push&per_page=20")
+        runs = [r for r in (found.get("workflow_runs") or []) if r.get("head_branch") == branch]
+    return next((r for r in runs if (r.get("run_number") or 0) > this["run_number"]), None)
 
 
 def api(repository, token, base, *, tries=3, sleep=time.sleep, opener=urllib.request.urlopen):

@@ -58,6 +58,7 @@ jobs:
           ATTEMPT: ${{ github.run_attempt }}
         run: >-
           python3 scripts/macos-runner-watchdog.py "$RUN_ID" "$ATTEMPT"
+          --max-runtime 3300
           --stage "build (aarch64-apple-darwin)"
           --stage "package (aarch64-apple-darwin)"
   web:
@@ -100,6 +101,7 @@ jobs:
         if: ${{ matrix.self_hosted }}
         run: |
           mkdir -p "$RUNNER_WORKSPACE/cargo-target-release"
+          touch "$RUNNER_WORKSPACE/cargo-target-release"
           echo "CARGO_TARGET_DIR=$RUNNER_WORKSPACE/cargo-target-release" >> "$GITHUB_ENV"
       - name: Always rebuild workspace release binaries from this tag
         if: ${{ matrix.self_hosted }}

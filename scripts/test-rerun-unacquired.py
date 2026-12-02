@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/rerun-unacquired.py: hosted unacquired reruns, watchdog-cancelled
-self-hosted fallback reruns, mid-run runner disconnect reruns, and strict refusal of real failures."""
+self-hosted fallback reruns, mid-run runner disconnect reruns (with realistic GitHub teardown
+steps), tag-push newer-run checks, and strict refusal of real failures."""
 import contextlib
 import importlib.util
 import io
@@ -20,13 +21,18 @@ NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after mul
 SELF_HOSTED_NOT_ACQUIRED = "The job was not acquired by Runner of type self-hosted even after multiple attempts"
 CAPACITY = "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
 WATCHDOG_NOTE = f"{rerun.WATCHDOG_CANCEL_MARKER}: queued_timeout job=rust-build (macos-15) waited=480s limit=480s"
-LOST_COMM = "The self-hosted runner: steve-mbp lost communication with the server. Verify the machine is running and has a healthy network connection."
+LOST_COMM = "The self-hosted runner: macos-arm64-runner lost communication with the server. Verify the machine is running and has a healthy network connection."
 SHUTDOWN_SIGNAL = "The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled."
 
 
-def job(id, name, conclusion="success", steps=3, step_conclusions=None):
-    if step_conclusions is not None:
-        step_list = [{"number": n + 1, "conclusion": c} for n, c in enumerate(step_conclusions)]
+def job(id, name, conclusion="success", steps=3, step_conclusions=None, step_specs=None):
+    if step_specs is not None:
+        step_list = [
+            {"number": n + 1, "name": step_name, "conclusion": step_conclusion}
+            for n, (step_name, step_conclusion) in enumerate(step_specs)
+        ]
+    elif step_conclusions is not None:
+        step_list = [{"number": n + 1, "name": f"step-{n + 1}", "conclusion": c} for n, c in enumerate(step_conclusions)]
     else:
         step_list = [{"number": n + 1} for n in range(steps)]
     return {"id": id, "name": name, "conclusion": conclusion, "steps": step_list}
@@ -206,20 +212,48 @@ class Decide(unittest.TestCase):
         self.assertIsNone(dec.why)
         self.assertIn("want of a runner", dec.refusal)
 
-    def test_mid_run_runner_lost_communication_requests_full_rerun_in_ci(self):
-        NOTES.clear()
-        NOTES[10] = [LOST_COMM]
-        jobs = [
-            job(1, "scripts", "success"),
-            job(2, "rust-build (ubuntu-22.04)", "success"),
-            job(10, "rust-test (macos-15, 1/1)", "failure", step_conclusions=["success", "success", "failure", "skipped"]),
-            job(13, "rust (macos-15)", "skipped", steps=0),
-            job(14, "CI gate", "failure", steps=2),
-        ]
-        dec = rerun.decide(jobs, annotations, attempt=1)
-        self.assertIsNone(dec.refusal)
-        self.assertEqual(dec.mode, rerun.RerunMode.FULL_RUN)
-        self.assertIn("rust-test (macos-15, 1/1)", dec.why)
+    def test_mid_run_runner_lost_with_trailing_teardown_steps_requests_full_rerun(self):
+        # Realistic GitHub Actions step payload: interrupted work step marked `failure`,
+        # followed by `if: always()` cache prune, `Post Run actions/checkout`, and `Complete job`
+        # all recorded as `success`.
+        for case_name, trailing in (
+            (
+                "prune_post_complete",
+                [
+                    (rerun.PRUNE_STEP_NAME, "success"),
+                    ("Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "success"),
+                    ("Complete job", "success"),
+                ],
+            ),
+            (
+                "only_complete_job",
+                [
+                    ("Complete job", "success"),
+                ],
+            ),
+        ):
+            with self.subTest(case=case_name):
+                NOTES.clear()
+                NOTES[10] = [LOST_COMM]
+                steps = [
+                    ("Set up job", "success"),
+                    ("Run actions/checkout", "success"),
+                    ("Compile, archive Rust tests, and record the full inventory", "failure"),
+                    ("Rust doctests (reuse the compiled workspace)", "skipped"),
+                    *trailing,
+                ]
+                jobs = [
+                    job(1, "scripts", "success"),
+                    job(2, "rust-build (ubuntu-22.04)", "success"),
+                    job(10, "rust-build (macos-15)", "failure", step_specs=steps),
+                    job(11, "rust-test (macos-15, 1/1)", "skipped", steps=0),
+                    job(13, "rust (macos-15)", "skipped", steps=0),
+                    job(14, "CI gate", "failure", steps=2),
+                ]
+                dec = rerun.decide(jobs, annotations, attempt=1)
+                self.assertIsNone(dec.refusal)
+                self.assertEqual(dec.mode, rerun.RerunMode.FULL_RUN)
+                self.assertIn("rust-build (macos-15)", dec.why)
 
     def test_mid_run_runner_shutdown_signal_requests_full_rerun_in_release(self):
         NOTES.clear()
@@ -228,7 +262,17 @@ class Decide(unittest.TestCase):
             job(1, "plan", "success"),
             job(2, "web", "success"),
             job(3, "build (x86_64-unknown-linux-gnu)", "success"),
-            job(30, "build (aarch64-apple-darwin)", "cancelled", step_conclusions=["success", "cancelled", "skipped"]),
+            job(
+                30,
+                "build (aarch64-apple-darwin)",
+                "cancelled",
+                step_specs=[
+                    ("Set up job", "success"),
+                    ("Build native CLI, Hub, Node and keyhelper", "cancelled"),
+                    ("Post Run actions/checkout", "success"),
+                    ("Complete job", "success"),
+                ],
+            ),
             job(31, "package (aarch64-apple-darwin)", "skipped", steps=0),
             job(32, "macOS runner watchdog", "success"),
         ]
@@ -237,22 +281,42 @@ class Decide(unittest.TestCase):
         self.assertEqual(dec.mode, rerun.RerunMode.FULL_RUN)
         self.assertIn("build (aarch64-apple-darwin)", dec.why)
 
-    def test_runner_lost_after_prior_failed_step_is_refused(self):
-        NOTES.clear()
-        NOTES[10] = [LOST_COMM]
-        # Step 2 failed a real test, step 3 ran report, then runner died on step 4 -> must NOT rerun!
-        jobs = [
-            job(1, "scripts", "success"),
-            job(10, "rust-test (macos-15, 1/1)", "failure", step_conclusions=["success", "failure", "success", "cancelled"]),
-            job(14, "CI gate", "failure", steps=2),
-        ]
-        dec = rerun.decide(jobs, annotations, attempt=1)
-        self.assertIsNone(dec.why)
-        self.assertIn("want of a runner", dec.refusal)
+    def test_real_failure_followed_by_runner_crash_during_teardown_or_report_is_refused(self):
+        for case_name, steps in (
+            (
+                "real_test_failure_then_report_then_crash",
+                [
+                    ("Set up job", "success"),
+                    ("Rust tests", "failure"),
+                    ("Rust test report (first-attempt failures remain failures)", "success"),
+                    (rerun.PRUNE_STEP_NAME, "cancelled"),
+                    ("Complete job", "success"),
+                ],
+            ),
+            (
+                "real_compile_failure_then_crash_in_prune",
+                [
+                    ("Set up job", "success"),
+                    ("Compile, archive Rust tests, and record the full inventory", "failure"),
+                    (rerun.PRUNE_STEP_NAME, "cancelled"),
+                ],
+            ),
+        ):
+            with self.subTest(case=case_name):
+                NOTES.clear()
+                NOTES[10] = [LOST_COMM]
+                jobs = [
+                    job(1, "scripts", "success"),
+                    job(10, "rust-test (macos-15, 1/1)", "failure", step_specs=steps),
+                    job(14, "CI gate", "failure", steps=2),
+                ]
+                dec = rerun.decide(jobs, annotations, attempt=1)
+                self.assertIsNone(dec.why)
+                self.assertIn("want of a runner", dec.refusal)
 
 
 class Main(unittest.TestCase):
-    def calls(self, jobs, notes, numbers=(7,), head_branch="main"):
+    def calls(self, jobs, notes, numbers=(7,), head_branch="main", workflow_runs=None):
         asked = []
 
         def call(path, method="GET"):
@@ -265,7 +329,14 @@ class Main(unittest.TestCase):
                     "head_branch": head_branch,
                 }
             if path.startswith("actions/workflows/99/runs"):
-                return {"workflow_runs": [{"id": n, "run_number": n, "html_url": f"run/{n}"} for n in numbers]}
+                if workflow_runs is not None:
+                    return {"workflow_runs": list(workflow_runs)}
+                return {
+                    "workflow_runs": [
+                        {"id": n, "run_number": n, "head_branch": head_branch, "html_url": f"run/{n}"}
+                        for n in numbers
+                    ]
+                }
             if "/jobs?" in path:
                 return {"total_count": len(jobs), "jobs": jobs}
             if path.startswith("check-runs/"):
@@ -278,6 +349,7 @@ class Main(unittest.TestCase):
         asked, call = self.calls(jobs, dict(NOTES))
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(rerun.main(["44562771299", "1"], env={}, call=call), 0)
+        self.assertIn(("GET", "actions/workflows/99/runs?branch=main&event=push&per_page=20"), asked)
         self.assertIn(("POST", "actions/runs/44562771299/rerun-failed-jobs"), asked)
         self.assertIn("Rerun of the failed jobs requested", out.getvalue())
 
@@ -294,18 +366,52 @@ class Main(unittest.TestCase):
         self.assertIn(("POST", "actions/runs/555001/rerun"), asked)
         self.assertIn("Full run rerun requested (hosted fallback)", out.getvalue())
 
-    def test_requests_full_run_rerun_on_release_tag_runner_disconnect(self):
+    def test_release_tag_newer_run_filters_client_side_without_branch_param(self):
         notes = {30: [LOST_COMM]}
         jobs = [
             job(1, "plan", "success"),
-            job(30, "build (aarch64-apple-darwin)", "failure", step_conclusions=["success", "failure", "skipped"]),
+            job(
+                30,
+                "build (aarch64-apple-darwin)",
+                "failure",
+                step_specs=[
+                    ("Set up job", "success"),
+                    ("Build native CLI, Hub, Node and keyhelper", "failure"),
+                    (rerun.PRUNE_STEP_NAME, "success"),
+                    ("Complete job", "success"),
+                ],
+            ),
         ]
-        asked, call = self.calls(jobs, notes, head_branch="v0.23.0")
+        # Another tag (`v0.23.1`) with a higher run_number must NOT block rerunning `v0.23.0`.
+        asked, call = self.calls(
+            jobs,
+            notes,
+            head_branch="v0.23.0",
+            workflow_runs=[
+                {"id": 8, "run_number": 8, "head_branch": "v0.23.1", "html_url": "run/8"},
+                {"id": 7, "run_number": 7, "head_branch": "v0.23.0", "html_url": "run/7"},
+            ],
+        )
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(rerun.main(["777001", "1"], env={}, call=call), 0)
-        self.assertIn(("GET", "actions/workflows/99/runs?branch=v0.23.0&event=push&per_page=20"), asked)
+        self.assertIn(("GET", "actions/workflows/99/runs?event=push&per_page=20"), asked)
         self.assertIn(("POST", "actions/runs/777001/rerun"), asked)
         self.assertIn("Full run rerun requested (hosted fallback)", out.getvalue())
+
+        # A newer run on the SAME tag (`v0.23.0`) DOES block rerunning.
+        asked2, call2 = self.calls(
+            jobs,
+            notes,
+            head_branch="v0.23.0",
+            workflow_runs=[
+                {"id": 9, "run_number": 9, "head_branch": "v0.23.0", "html_url": "run/9"},
+                {"id": 7, "run_number": 7, "head_branch": "v0.23.0", "html_url": "run/7"},
+            ],
+        )
+        with contextlib.redirect_stdout(io.StringIO()) as out2:
+            self.assertEqual(rerun.main(["777001", "1"], env={}, call=call2), 0)
+        self.assertNotIn("POST", [m for m, _ in asked2])
+        self.assertIn("a newer push run exists (run/9)", out2.getvalue())
 
     def test_does_not_rerun_a_real_failure(self):
         jobs = run_44562771299()

@@ -27,7 +27,9 @@ from typing import Mapping, Sequence
 
 HOSTED_MACOS_RUNNER = "macos-15"
 HOSTED_LINUX_RUNNER = "ubuntu-22.04"
-DEFAULT_SELF_HOSTED_LABELS: tuple[str, ...] = ("self-hosted", "macOS", "ARM64", "steve-mbp")
+# Generic default labels so any standard self-hosted macOS ARM64 runner matches out of the box;
+# operators who want to pin a specific machine label configure repository variable `MACOS_RUNNER_LABELS`.
+DEFAULT_SELF_HOSTED_LABELS: tuple[str, ...] = ("self-hosted", "macOS", "ARM64")
 
 # Freshness window for `MACOS_RUNNER_STATUS.checked_at` (seconds). A heartbeat written
 # every minute allows up to 5 missed probes before falling back to GitHub-hosted macOS.

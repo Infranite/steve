@@ -1,0 +1,32 @@
+name: Release rerun
+# Automatic runner-availability recovery for `v*` tag push runs of the Release workflow:
+# handles self-hosted macOS queue watchdog cancellations, mid-run runner disconnect/shutdown,
+# and unacquired runner failures by requesting a full rerun (`attempt > 1` falls back to
+# GitHub-hosted `macos-15`). Kept separate from `ci-rerun.yml` so pull requests do not create
+# skipped rerun records in the Actions list.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+permissions:
+  actions: write
+  checks: read
+  contents: read
+jobs:
+  rerun:
+    if: >-
+      ${{
+        github.event.workflow_run.event == 'push'
+        && startsWith(github.event.workflow_run.head_branch, 'v')
+        && (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled')
+      }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Rerun Release jobs failed or cancelled by runner availability
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: python3 scripts/rerun-unacquired.py "$RUN_ID" "$ATTEMPT"

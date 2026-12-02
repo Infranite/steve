@@ -1,17 +1,20 @@
 name: CI rerun
-# Automatic runner-availability recovery for trusted CI (`main`) and Release (`v*`) push runs:
+# Automatic runner-availability recovery for trusted CI push runs on `main`:
 # 1. Hosted macOS runner unacquired (0 steps run, "not acquired by Runner"): reruns failed jobs only.
 # 2. Self-hosted macOS queue watchdog cancel (`STEVE_MACOS_WATCHDOG_CANCEL` annotation): requests a
 #    full run rerun so the next attempt (`attempt > 1`) automatically falls back to GitHub-hosted
 #    `macos-15`.
 # 3. Mid-run runner loss ("lost communication with the server" / shutdown signal with no earlier
 #    failed step): requests a full run rerun so the next attempt falls back to `macos-15`.
+# Keeping `branches: [main]` avoids creating skipped workflow runs for pull requests; tag releases
+# are handled separately by `.github/workflows/release-rerun.yml`.
 # Real build/test failures and manual cancellations are never rerun. At most three reruns per run,
-# and only while no newer push run exists on the same workflow and branch/tag.
+# and only while no newer push run exists on `main`.
 on:
   workflow_run:
-    workflows: [CI, Release]
+    workflows: [CI]
     types: [completed]
+    branches: [main]
 permissions:
   actions: write
   checks: read
@@ -21,17 +24,14 @@ jobs:
     if: >-
       ${{
         github.event.workflow_run.event == 'push'
+        && github.event.workflow_run.head_branch == 'main'
         && (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled')
-        && (
-          (github.event.workflow_run.name == 'CI' && github.event.workflow_run.head_branch == 'main')
-          || github.event.workflow_run.name == 'Release'
-        )
       }}
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Rerun jobs failed or cancelled by runner availability
+      - name: Rerun CI jobs failed or cancelled by runner availability
         env:
           GITHUB_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}

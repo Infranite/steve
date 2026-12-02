@@ -10,9 +10,10 @@ stage failed/skipped).
 
 If any watched job stays continuously in `status == "queued"` longer than
 `WATCHDOG_QUEUE_TIMEOUT_SECONDS` (8 minutes), the watchdog emits a structured
-`::error::STEVE_MACOS_WATCHDOG_CANCEL: ...` annotation and cancels the workflow run
-so `ci-rerun.yml` (`scripts/rerun-unacquired.py`) triggers a full rerun that falls
-back to GitHub-hosted `macos-15`.
+`::error::STEVE_MACOS_WATCHDOG_CANCEL: ...` annotation once and retries
+`POST /actions/runs/{run_id}/cancel` until accepted (or 409/run completed) so
+`ci-rerun.yml` / `release-rerun.yml` (`scripts/rerun-unacquired.py`) triggers a
+full rerun that falls back to GitHub-hosted `macos-15`.
 
 Usage:
     python3 scripts/macos-runner-watchdog.py RUN_ID ATTEMPT \\
@@ -38,9 +39,11 @@ WATCHDOG_QUEUE_TIMEOUT_SECONDS = 8 * 60
 WATCHDOG_POLL_INTERVAL_SECONDS = 20
 WATCHDOG_MAX_RUNTIME_SECONDS = 75 * 60
 WATCHDOG_CANCEL_FLUSH_SECONDS = 3
-# Consecutive polls where stage 1 already completed and every non-watchdog job in the run
-# is completed (e.g. a downstream release `package` job was skipped unexpanded after `web` failed).
-WATCHDOG_IDLE_EXIT_POLLS = 2
+# Consecutive polls where stage 1 succeeded and every non-watchdog job in the run
+# is completed with `success` before assuming no downstream stage will be spawned
+# (5 polls = 4 full 20s intervals = 80s matrix expansion grace window).
+WATCHDOG_IDLE_EXIT_POLLS = 5
+HTTP_CONFLICT_STATUS = 409
 NET_TIMEOUT_SECONDS = 30
 
 
@@ -165,8 +168,12 @@ def evaluate_poll(
     return None
 
 
+def non_watchdog_jobs(jobs: Sequence[dict]) -> list[dict]:
+    return [j for j in jobs if str(j.get("name", "")) not in WATCHDOG_JOB_NAMES]
+
+
 def all_non_watchdog_completed(jobs: Sequence[dict]) -> bool:
-    other = [j for j in jobs if str(j.get("name", "")) not in WATCHDOG_JOB_NAMES]
+    other = non_watchdog_jobs(jobs)
     return bool(other) and all(j.get("status") == "completed" for j in other)
 
 
@@ -190,16 +197,56 @@ def watch(
     started_at = monotonic()
     queued_since: dict[int, float] = {}
     idle_after_stage1_polls = 0
+    pending_cancel: WatchdogResult | None = None
 
     while True:
         now = monotonic()
         if now - started_at >= max_runtime_s:
+            if pending_cancel is not None:
+                print(
+                    f"macos-watchdog: reached safety ceiling ({int(max_runtime_s)}s) while retrying cancel",
+                    file=out,
+                    flush=True,
+                )
+                return pending_cancel
             result = WatchdogResult(
                 outcome=WatchdogOutcome.MAX_RUNTIME_EXCEEDED,
                 detail=f"watchdog reached safety ceiling ({int(max_runtime_s)}s); exiting without cancelling",
             )
             print(f"macos-watchdog: {result.detail}", file=out, flush=True)
             return result
+
+        # Retry cancel requests until GitHub accepts the cancellation (or reports 409 / run completed)
+        # so a transient 5xx or network blip never strands a self-hosted job queued for 24 hours.
+        if pending_cancel is not None:
+            try:
+                run_info = call(f"actions/runs/{run_id}")
+                if isinstance(run_info, dict) and run_info.get("status") == "completed":
+                    print("macos-watchdog: run completed before cancel retry; exiting", file=out, flush=True)
+                    return pending_cancel
+                call(f"actions/runs/{run_id}/cancel", method="POST")
+                return pending_cancel
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                exc.close()
+                if code == HTTP_CONFLICT_STATUS:
+                    print("macos-watchdog: cancel returned 409 Conflict (already cancelling/completed)", file=out, flush=True)
+                    return pending_cancel
+                print(
+                    f"macos-watchdog: transient cancel API error (HTTP {code}: {exc}); retrying",
+                    file=out,
+                    flush=True,
+                )
+                sleep(poll_interval_s)
+                continue
+            except OSError as exc:
+                print(
+                    f"macos-watchdog: transient cancel API error ({type(exc).__name__}: {exc}); retrying",
+                    file=out,
+                    flush=True,
+                )
+                sleep(poll_interval_s)
+                continue
 
         try:
             run_info = call(f"actions/runs/{run_id}")
@@ -220,18 +267,49 @@ def watch(
         verdict = evaluate_poll(jobs, stages, queued_since, now, queue_timeout_s)
         if verdict is not None:
             if verdict.outcome == WatchdogOutcome.TIMED_OUT_CANCELLED:
-                # Emit structured workflow error annotation before cancelling so `rerun-unacquired.py`
-                # can distinguish watchdog-triggered fallback from manual user cancellation.
+                # Emit structured workflow error annotation once before cancelling so
+                # `rerun-unacquired.py` can distinguish watchdog fallback from manual cancellation.
                 print(f"::error::{WATCHDOG_CANCEL_MARKER}: {verdict.detail}", file=out, flush=True)
                 if cancel_flush_s > 0:
                     sleep(cancel_flush_s)
-                call(f"actions/runs/{run_id}/cancel", method="POST")
-            else:
-                print(f"macos-watchdog: {verdict.detail}", file=out, flush=True)
+                pending_cancel = verdict
+                try:
+                    call(f"actions/runs/{run_id}/cancel", method="POST")
+                    return pending_cancel
+                except urllib.error.HTTPError as exc:
+                    code = exc.code
+                    exc.close()
+                    if code == HTTP_CONFLICT_STATUS:
+                        print("macos-watchdog: cancel returned 409 Conflict (already cancelling/completed)", file=out, flush=True)
+                        return pending_cancel
+                    print(
+                        f"macos-watchdog: transient cancel API error (HTTP {code}: {exc}); retrying",
+                        file=out,
+                        flush=True,
+                    )
+                    sleep(poll_interval_s)
+                    continue
+                except OSError as exc:
+                    print(
+                        f"macos-watchdog: transient cancel API error ({type(exc).__name__}: {exc}); retrying",
+                        file=out,
+                        flush=True,
+                    )
+                    sleep(poll_interval_s)
+                    continue
+            print(f"macos-watchdog: {verdict.detail}", file=out, flush=True)
             return verdict
 
         stage1 = match_stage_jobs(jobs, stages[0])
         if stage1 and all(j.get("status") == "completed" for j in stage1) and all_non_watchdog_completed(jobs):
+            other = non_watchdog_jobs(jobs)
+            if any(j.get("conclusion") != "success" for j in other):
+                result = WatchdogResult(
+                    outcome=WatchdogOutcome.UPSTREAM_FAILED,
+                    detail="non-watchdog job completed without success and no downstream macOS stage started",
+                )
+                print(f"macos-watchdog: {result.detail}", file=out, flush=True)
+                return result
             idle_after_stage1_polls += 1
             if idle_after_stage1_polls >= WATCHDOG_IDLE_EXIT_POLLS:
                 result = WatchdogResult(
