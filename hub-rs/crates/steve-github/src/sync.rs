@@ -1700,6 +1700,58 @@ impl GitHub {
         Ok(())
     }
 
+    /// Upserts an issue Steve just created and links it to `item_id` without firing a spurious
+    /// `github.issue_opened` automation signal.
+    pub(crate) fn sync_issue_for_item(
+        &self,
+        tx: &mut steve_store::W<'_>,
+        repo: &RepoRow,
+        v: &Value,
+        item_id: &str,
+        now: i64,
+        fx: &mut Effects,
+    ) -> Result<Option<IssueRow>, ApiError> {
+        let Some(number) = v["number"].as_i64() else {
+            return Ok(None);
+        };
+        if !v["pull_request"].is_null() {
+            return Ok(None);
+        }
+        let prev = steve_store::github::issue_by_number(tx, &repo.id, number)?;
+        let labels: Vec<String> = v["labels"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|l| l["name"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let created = ts(&v["created_at"]).unwrap_or(now);
+        let row = IssueRow {
+            id: prev
+                .as_ref()
+                .map(|i| i.id.clone())
+                .unwrap_or_else(|| uid("ghi")),
+            workspace_id: repo.workspace_id.clone(),
+            repo_id: repo.id.clone(),
+            number,
+            title: cut(&s(&v["title"]), 500),
+            url: s(&v["html_url"]),
+            state: v["state"].as_str().unwrap_or("open").into(),
+            labels,
+            author_login: s(&v["user"]["login"]),
+            author_account_id: prev.as_ref().and_then(|i| i.author_account_id.clone()),
+            item_id: Some(item_id.to_owned()),
+            created: prev.as_ref().map(|i| i.created).unwrap_or(created),
+            updated: ts(&v["updated_at"]).unwrap_or(now),
+        };
+        if prev.as_ref() != Some(&row) {
+            steve_store::github::upsert_issue(tx, &row)?;
+            fx.gh.insert(row.id.clone());
+        }
+        Ok(Some(row))
+    }
+
     /// Check rows that may span commits (a `check_run` event plus whatever came with it).
     #[allow(clippy::too_many_arguments)]
     fn write_checks(

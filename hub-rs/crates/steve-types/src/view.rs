@@ -478,6 +478,17 @@ pub enum CiSuggestedAction {
     Investigate,
 }
 
+/// Warning from the outbound disclosure check attached to an external write approval card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum OutboundDisclosureWarning {
+    /// Disclosure check flagged a potential internal-information leak.
+    Leak,
+    /// Disclosure check did not finish running; review carefully before sending.
+    Unchecked,
+}
+
 /// Machine-authored prompts carry their arguments separately from the UI text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -515,6 +526,19 @@ pub enum DecisionPrompt {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         configured_goal: Option<String>,
+    },
+    OpenGithubIssue {
+        repo: String,
+        title: String,
+        public_repo: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        pat_login: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        disclosure_warning: Option<OutboundDisclosureWarning>,
     },
     NoExecutor {
         items: Vec<NoExecutorItem>,

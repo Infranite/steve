@@ -17,17 +17,22 @@ use crate::push;
 use crate::repos::Settings;
 use crate::sync::Effects;
 use crate::{GitHub, Inner};
-use steve_store::github::PrRow;
-use steve_store::github::RepoRow;
+use steve_store::base::ObjRef;
+use steve_store::base::links::NewLink;
+use steve_store::github::{IssueRow, PrRow, RepoRow};
 
 /// `subject_type` of “open a PR from this item's branch” (subject = the item).
 pub const PR_OPEN: &str = "gh_pr_open";
+/// `subject_type` of “open a GitHub issue in this item's linked repo” (subject = the item).
+pub const ISSUE_OPEN: &str = "gh_issue_open";
 /// `subject_type` of “merge this PR” (subject = the `ghp_…`).
 pub const PR_MERGE: &str = "gh_pr_merge";
 pub const OPTIONS: [&str; 2] = ["yes", "no"];
 /// The message to an agent's session after you said no to its PR, verbatim.
 pub const PR_DENIED: &str =
     "用户没有批准开 PR。不要自己推送分支或开 PR；需要的话用 steve_ask 问用户。";
+/// The message to an agent's session after you said no to opening an issue, verbatim.
+pub const ISSUE_DENIED: &str = "用户没有批准开 Issue。不要通过 shell 自己开 Issue；需要的话用 steve_ask 问用户，或先复用已有 Issue。";
 
 /// The [`GitHub`] service for things registered before it exists (decision handlers and item
 /// hooks go into the [`Registry`], which `Modules` needs, which the connections need, which
@@ -56,6 +61,7 @@ impl Slot {
 pub fn register(r: &mut Registry) -> Slot {
     let slot = Slot::default();
     r.decision(PR_OPEN, Box::new(PrOpenDecisions(slot.clone())));
+    r.decision(ISSUE_OPEN, Box::new(IssueOpenDecisions(slot.clone())));
     r.decision(PR_MERGE, Box::new(PrMergeDecisions(slot.clone())));
     r.decision(
         crate::comment::COMMENT,
@@ -163,6 +169,246 @@ impl GitHub {
                 self.tell_session(&ws, Some(&item_id), session, &text).await;
                 Ran::Failed(f.message)
             }
+        }
+    }
+
+    /// After a `gh_issue_open` answer: creates the issue on `yes` (reconciling uncertain writes
+    /// before sending again) or notifies the session on `no`.
+    pub(crate) async fn open_issue(
+        &self,
+        d: &Decision,
+        _e: &steve_store::github::EffectRow,
+        reconcile: bool,
+    ) -> Ran {
+        let ws = d.workspace_id.clone();
+        let Some(item_id) = d.item_id.clone() else {
+            return Ran::Failed("决定没有事项".into());
+        };
+        let session = d.session_id.as_deref();
+        if d.result["choice"] != "yes" {
+            self.tell_session(&ws, Some(&item_id), session, ISSUE_DENIED)
+                .await;
+            return Ran::Done(json!({}));
+        }
+        match self.create_and_sync_issue(d, &item_id, reconcile).await {
+            Ok((repo_id, issue)) => {
+                let text = format!(
+                    "用户批准了开 Issue。Issue #{} 已创建：{}。提交 PR 时可在正文中引用 Closes #{}。",
+                    issue.number, issue.url, issue.number
+                );
+                self.timeline(
+                    &item_id,
+                    &format!("已开 Issue #{}：{}", issue.number, issue.url),
+                );
+                self.tell_session(&ws, Some(&item_id), session, &text).await;
+                Ran::Done(effects::issue_result(&repo_id, issue.number))
+            }
+            Err(f) => {
+                if let Some(r) = f.ran() {
+                    return r;
+                }
+                let text = format!("开 Issue 失败：{f}");
+                tracing::warn!(item = %item_id, "{text}");
+                self.timeline(&item_id, &text);
+                self.tell_session(&ws, Some(&item_id), session, &text).await;
+                Ran::Failed(f.message)
+            }
+        }
+    }
+
+    async fn create_and_sync_issue(
+        &self,
+        d: &Decision,
+        item_id: &str,
+        reconcile: bool,
+    ) -> Result<(String, IssueRow), Fail> {
+        let ws = d.workspace_id.clone();
+        let item = self
+            .store()
+            .items()
+            .get(item_id)
+            .map_err(|e| e.to_string())?
+            .filter(|i| i.workspace_id == ws)
+            .ok_or_else(|| Fail::definite("事项不在了"))?;
+        let project = item
+            .project_id
+            .clone()
+            .ok_or_else(|| Fail::definite("事项不属于项目"))?;
+        let actor = d.resolved_by.as_deref().unwrap_or(&d.requested_by);
+        let r = match self.resolve_project_repo(&ws, actor, &project).await {
+            Ok(crate::resolve::ProjectRepoResolution::Direct(r)) => r,
+            Ok(crate::resolve::ProjectRepoResolution::Unlinked(
+                crate::resolve::UnlinkedReason::RepoDisabled {
+                    full_name, repo_id, ..
+                },
+            )) => {
+                return Err(Fail::definite(format!(
+                    "项目关联的仓库 {full_name} 已停用，请在 #/github/{repo_id} 重新启用"
+                )));
+            }
+            Ok(crate::resolve::ProjectRepoResolution::Unlinked(
+                crate::resolve::UnlinkedReason::RepoConnectionRevoked { full_name, .. },
+            )) => {
+                return Err(Fail::definite(format!(
+                    "项目关联的仓库 {full_name} 所属 GitHub 连接已吊销，请在 #/github 重新连接"
+                )));
+            }
+            Ok(crate::resolve::ProjectRepoResolution::Unlinked(
+                crate::resolve::UnlinkedReason::RepoSuggested {
+                    full_name, repo_id, ..
+                },
+            )) => {
+                return Err(Fail::definite(format!(
+                    "项目未绑定仓库 {full_name}（不会自动重新绑定），请在 #/github/{repo_id} 确认绑定后再试"
+                )));
+            }
+            Ok(crate::resolve::ProjectRepoResolution::Unlinked(reason)) => {
+                return Err(Fail::definite(format!(
+                    "项目没有关联可用的仓库（{}）：{}",
+                    reason.code(),
+                    reason.message()
+                )));
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = ?err,
+                    item = %item_id,
+                    project = %project,
+                    "github repo resolution failed"
+                );
+                return Err(Fail::unknown("无法读取项目的 GitHub 仓库绑定，稍后重试"));
+            }
+        };
+        // Public-repo boundary defense-in-depth: never create an issue on a public repository
+        // unless the approver is a workspace owner.
+        if !r.private {
+            let approver = d.resolved_by.as_deref().unwrap_or("");
+            let is_owner = self
+                .store()
+                .read(|c| {
+                    steve_store::UserRows(c)
+                        .role(approver)
+                        .map_err(ApiError::from)
+                })
+                .map_err(|e| Fail::unknown(e.to_string()))?
+                .as_deref()
+                == Some("owner");
+            if !is_owner {
+                return Err(Fail::definite(
+                    "只有工作空间所有者可以批准向公开仓库创建 Issue",
+                ));
+            }
+        }
+        let (title, body) = title_body(d);
+        if title.trim().is_empty() {
+            return Err(Fail::definite("Issue 标题不能为空"));
+        }
+        let labels: Vec<String> = match &d.question_template {
+            Some(steve_types::DecisionPrompt::OpenGithubIssue { labels, .. }) => labels.clone(),
+            _ => Vec::new(),
+        };
+        let conn = self.effect_conn(&ws, &r.connection_id)?;
+        let resp = if reconcile {
+            self.find_opened_issue(&conn, &r, &title, &body).await?
+        } else {
+            self.mark_issue_write(d)?;
+            let mut payload = json!({ "title": title, "body": body });
+            if !labels.is_empty() {
+                payload["labels"] = json!(labels);
+            }
+            let opened = conn
+                .post(&format!("/repos/{}/issues", r.full_name), &payload)
+                .await?;
+            if opened["number"].as_i64().is_none() {
+                return Err(Fail::unknown("GitHub 的回答里没有 Issue 编号"));
+            }
+            opened
+        };
+        let now = self.now();
+        let issue = self
+            .store()
+            .write(|tx| {
+                let mut fx = Effects::default();
+                let issue = self
+                    .sync_issue_for_item(tx, &r, &resp, item_id, now, &mut fx)?
+                    .ok_or_else(|| ApiError::Internal("GitHub 没有给出 Issue 编号".into()))?;
+                steve_store::base::links::Links(tx).add(
+                    &ws,
+                    &NewLink::new(
+                        ObjRef::new("item", item_id),
+                        "from",
+                        ObjRef::new(crate::issues::ISSUE, &issue.id),
+                        crate::issues::LINK_SOURCE,
+                    ),
+                )?;
+                tx.audit(
+                    &ws,
+                    actor,
+                    "github.issue_open",
+                    &issue.id,
+                    &json!({
+                        "item": item_id,
+                        "repo": r.full_name,
+                        "number": issue.number,
+                        "private": r.private,
+                    }),
+                )?;
+                crate::after::emit(tx, &r.workspace_id, &r.connection_id, &mut fx)?;
+                Ok::<_, ApiError>(issue)
+            })
+            .map_err(|e| Fail::unknown(e.to_string()))?;
+        tracing::info!(
+            repo = %r.full_name,
+            number = issue.number,
+            item = %item_id,
+            private = r.private,
+            "github issue opened"
+        );
+        Ok((r.id, issue))
+    }
+
+    /// Reconciles an uncertain `POST /repos/{o}/{r}/issues` write by finding an unclaimed issue
+    /// with the exact approved title and body. Never creates a duplicate if evidence is ambiguous.
+    async fn find_opened_issue(
+        &self,
+        conn: &crate::api::GhConn,
+        r: &RepoRow,
+        title: &str,
+        body: &str,
+    ) -> Result<Value, Fail> {
+        let all = conn
+            .get_all_complete(
+                &format!("/repos/{}/issues?state=all&per_page=100", r.full_name),
+                None,
+            )
+            .await?;
+        let mut found = Vec::new();
+        for issue in all.into_iter().filter(|v| {
+            v["pull_request"].is_null()
+                && v["title"].as_str() == Some(title)
+                && v["body"].as_str().unwrap_or("") == body
+        }) {
+            let Some(number) = issue["number"].as_i64() else {
+                continue;
+            };
+            let claimed = self
+                .store()
+                .read(|db| {
+                    steve_store::github::issue_claimed(db, &r.id, number).map_err(ApiError::from)
+                })
+                .map_err(|e| Fail::unknown(e.to_string()))?;
+            if !claimed {
+                found.push(issue);
+            }
+        }
+        match found.len() {
+            1 => Ok(found.remove(0)),
+            0 => Err(Fail::stuck(
+                "GitHub 上没有找到这个 Issue：可能没创建成功，也可能被删掉了；不会自动重发",
+            )),
+            n => Err(Fail::stuck(format!(
+                "GitHub 上有 {n} 个标题和正文相同的 Issue，不知道哪个是这次开的"
+            ))),
         }
     }
 
@@ -570,6 +816,36 @@ impl DecisionHandler for PrOpenDecisions {
     }
 
     /// The branch may be pushed and the PR open by now; there is nothing to take back.
+    fn before_undo(&self, _tx: &mut W<'_>, _d: &Decision) -> ApiResult<()> {
+        Err(ApiError::rule(steve_i18n::t!("github.decision.no_undo")))
+    }
+}
+
+/// `gh_issue_open`: `yes` (owner approval, with optional edited title and body in `text`) or `no`.
+struct IssueOpenDecisions(Slot);
+
+impl DecisionHandler for IssueOpenDecisions {
+    fn resolve(&self, tx: &mut W<'_>, cx: &DecisionCx, d: &Decision) -> ApiResult<DecisionOutcome> {
+        let gh = self.0.need()?;
+        let item = d
+            .item_id
+            .as_deref()
+            .ok_or_else(|| ApiError::not_found("事项"))?;
+        if cx.choice == "yes" {
+            if steve_store::UserRows(tx).role(cx.actor)?.as_deref() != Some("owner") {
+                return Err(ApiError::forbidden(
+                    "only the owner can approve opening a GitHub issue",
+                ));
+            }
+            if steve_store::item_repo::open_cycle(tx, cx.ws, item)?.is_none() {
+                return Err(ApiError::conflict("item cycle is closed"));
+            }
+        }
+        effects::queue(tx, &gh, cx.ws, &d.id, effects::OPEN_ISSUE)?;
+        Ok(choice_result(cx).into())
+    }
+
+    /// The issue may already be created on GitHub; there is nothing to take back.
     fn before_undo(&self, _tx: &mut W<'_>, _d: &Decision) -> ApiResult<()> {
         Err(ApiError::rule(steve_i18n::t!("github.decision.no_undo")))
     }

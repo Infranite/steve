@@ -333,6 +333,7 @@ async fn an_unlinked_item_gets_the_fixed_hint() {
         (mcp::CI_LOG, json!({"job": "build"})),
         (mcp::COMMENT, json!({"body": "LGTM"})),
         (mcp::OPEN_PR, json!({"title": "t", "body": "b"})),
+        (mcp::OPEN_ISSUE, json!({"title": "t", "body": "b"})),
     ];
     for (it, want_code) in [
         (Some(plain.as_str()), "no_project"),
@@ -360,6 +361,7 @@ async fn an_unlinked_item_gets_the_fixed_hint() {
     }
     assert!(open_decision(&h, comment::COMMENT).is_none());
     assert!(open_decision(&h, accept::PR_OPEN).is_none());
+    assert!(open_decision(&h, accept::ISSUE_OPEN).is_none());
     // argument errors come before the hint, in steve-mcp's wording
     let e = tool(&h, &cx(Some(&plain), BOT), mcp::CI_LOG, json!({}))
         .await
@@ -368,7 +370,7 @@ async fn an_unlinked_item_gets_the_fixed_hint() {
         e.starts_with("MCP error -32602: Input validation error"),
         "{e}"
     );
-    assert_eq!(mcp::tools().len(), 4);
+    assert_eq!(mcp::tools().len(), 5);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2099,6 +2101,19 @@ async fn assert_revoked_pr_blocks_all_tools(
         "open_pr error: {open_err}"
     );
 
+    let open_issue_err = tool(
+        h,
+        &tool_cx,
+        mcp::OPEN_ISSUE,
+        json!({"title": "fix", "body": "body"}),
+    )
+    .await
+    .expect_err("open_issue must fail after revoke");
+    assert!(
+        open_issue_err.contains("repo_connection_revoked"),
+        "open_issue error: {open_issue_err}"
+    );
+
     assert!(
         h.fake.calls().is_empty(),
         "expected zero external GitHub API calls after connection revocation, got: {:?}",
@@ -2106,6 +2121,7 @@ async fn assert_revoked_pr_blocks_all_tools(
     );
     assert!(open_decision(h, comment::COMMENT).is_none());
     assert!(open_decision(h, accept::PR_OPEN).is_none());
+    assert!(open_decision(h, accept::ISSUE_OPEN).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2168,4 +2184,401 @@ async fn revoked_connection_with_existing_pr_blocks_all_github_mcp_tools() {
     let pat_item = item(&h_pat, 2, Some(PROJECT), Some(BRANCH));
     let (pat_pr, pat_job) = pr_with_failure(&h_pat, "step 1\n##[error]pat boom\n").await;
     assert_revoked_pr_blocks_all_tools(&h_pat, &pat_item, &pat_conn_id, pat_pr, pat_job).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_issue_approval_flow_links_issue_and_prevents_duplicates_before_pr() {
+    use steve_types::DecisionPrompt;
+
+    let h = setup().await;
+    let id = item(&h, 1, Some(PROJECT), Some(BRANCH));
+    let c = cx(Some(&id), BOT);
+
+    let o = tool(
+        &h,
+        &c,
+        mcp::OPEN_ISSUE,
+        json!({
+            "title": "Track retry timeout fix",
+            "body": "Needed so the PR can reference Closes #N.",
+            "labels": ["bug", "ci", "bug"]
+        }),
+    )
+    .await
+    .expect("open_issue");
+    assert!(o.awaiting_approval);
+    assert!(o.text.starts_with("Approval requested. End your turn now."));
+    assert!(
+        h.fake
+            .calls_to("POST", &format!("/repos/{REPO}/issues"))
+            .is_empty(),
+        "must not create issue before owner approval"
+    );
+
+    let (dec_id, _question, draft) = open_decision(&h, accept::ISSUE_OPEN).expect("asked");
+    assert_eq!(
+        draft,
+        "Track retry timeout fix\n\nNeeded so the PR can reference Closes #N."
+    );
+    let dec = h
+        .env
+        .store()
+        .read(|r| steve_store::decision_repo::get(r, &dec_id))
+        .expect("read decision")
+        .expect("decision");
+    assert_eq!(
+        dec.question_template,
+        Some(DecisionPrompt::OpenGithubIssue {
+            repo: REPO.into(),
+            title: "Track retry timeout fix".into(),
+            public_repo: false,
+            labels: vec!["bug".into(), "ci".into()],
+            pat_login: None,
+            disclosure_warning: None,
+        })
+    );
+
+    // Second request while pending is refused.
+    let err = tool(
+        &h,
+        &c,
+        mcp::OPEN_ISSUE,
+        json!({"title": "Another", "body": "Body"}),
+    )
+    .await
+    .expect_err("pending");
+    assert!(err.contains("has not answered"), "{err}");
+
+    // Non-owner cannot approve opening a GitHub issue.
+    let other_who = caller(WS, OTHER);
+    let m = h.env.modules.clone();
+    let dec_for_other = dec_id.clone();
+    let other_res = tokio::task::spawn_blocking(move || {
+        decisions::dispatch(&m, &other_who, &dec_for_other, "yes", "").expect("module")
+    })
+    .await
+    .expect("join");
+    assert!(other_res.is_err(), "non-owner approval must be refused");
+    assert!(h.fake.issues_of(REPO).is_empty());
+
+    // Owner approves with edited title/body -> issue created, synced, linked to item, and session told.
+    answer(
+        &h,
+        &dec_id,
+        "yes",
+        "Fix retry timeout on webhook worker\n\nUpdated description from owner.",
+    )
+    .await;
+    let created = h.fake.issues_of(REPO);
+    assert_eq!(created.len(), 1);
+    let issue = &created[0];
+    assert_eq!(issue.title, "Fix retry timeout on webhook worker");
+    assert_eq!(issue.body, "Updated description from owner.");
+    assert_eq!(issue.labels, vec!["bug", "ci"]);
+
+    let linked = h
+        .env
+        .store()
+        .read(|r| steve_store::github::issues_of_item(r, WS, &id))
+        .expect("issues_of_item");
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[0].number, issue.number as i64);
+
+    let told = h.sink.texts();
+    assert_eq!(told.len(), 1);
+    assert!(
+        told[0].contains(&format!("Issue #{} 已创建", issue.number))
+            && told[0].contains(&format!("Closes #{}", issue.number)),
+        "{}",
+        told[0]
+    );
+
+    // `steve_github_status` now shows the linked issue so the agent can reuse Closes #N in its PR.
+    let st = tool(&h, &c, mcp::STATUS, json!({})).await.expect("status");
+    assert!(
+        st.text.contains("Linked issues:")
+            && st
+                .text
+                .contains(&format!("#{} Fix retry timeout", issue.number)),
+        "{}",
+        st.text
+    );
+
+    // Asking to open another issue on the same item while this linked issue is open is refused.
+    let dup = tool(
+        &h,
+        &c,
+        mcp::OPEN_ISSUE,
+        json!({"title": "Second issue", "body": "Should reuse existing"}),
+    )
+    .await
+    .expect_err("duplicate linked issue");
+    assert!(dup.contains(&format!("Closes #{}", issue.number)), "{dup}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_issue_reuses_existing_open_repo_issue_and_handles_rejection() {
+    let h = setup().await;
+    let id = item(&h, 1, Some(PROJECT), Some(BRANCH));
+    let c = cx(Some(&id), BOT);
+
+    // Seed an existing open issue in the repository (not linked to the item yet).
+    let repo_row = h
+        .env
+        .store()
+        .read(|r| steve_store::github::repo_of_project(r, WS, PROJECT))
+        .expect("read")
+        .expect("repo");
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            steve_store::github::upsert_issue(
+                tx,
+                &steve_store::github::IssueRow {
+                    id: "ghi_existing_77".into(),
+                    workspace_id: WS.into(),
+                    repo_id: repo_row.id.clone(),
+                    number: 77,
+                    title: "Fix timeout on retry".into(),
+                    url: format!("https://github.com/{REPO}/issues/77"),
+                    state: "open".into(),
+                    labels: vec!["bug".into()],
+                    author_login: defaults::USER.into(),
+                    author_account_id: None,
+                    item_id: None,
+                    created: 100,
+                    updated: 200,
+                },
+            )?;
+            Ok(())
+        })
+        .expect("seed existing issue");
+
+    // Status surfaces existing open issues in the repo for reuse before PR.
+    let st = tool(&h, &c, mcp::STATUS, json!({})).await.expect("status");
+    assert!(
+        st.text.contains("Open issues in") && st.text.contains("#77 Fix timeout on retry"),
+        "{}",
+        st.text
+    );
+
+    // Exact normalized title match is refused with reuse guidance.
+    let err = tool(
+        &h,
+        &c,
+        mcp::OPEN_ISSUE,
+        json!({"title": "  fix timeout on retry ", "body": "Details"}),
+    )
+    .await
+    .expect_err("matching open issue");
+    assert!(err.contains("Closes #77"), "{err}");
+
+    // Distinct title opens an approval card; owner rejection sends nothing to GitHub.
+    tool(
+        &h,
+        &c,
+        mcp::OPEN_ISSUE,
+        json!({"title": "Distinct tracking issue", "body": "Details"}),
+    )
+    .await
+    .expect("open_issue");
+    let (dec_id, _, _) = open_decision(&h, accept::ISSUE_OPEN).expect("asked");
+    answer(&h, &dec_id, "no", "").await;
+    assert!(
+        h.fake
+            .calls_to("POST", &format!("/repos/{REPO}/issues"))
+            .is_empty()
+    );
+    assert_eq!(h.sink.texts(), [accept::ISSUE_DENIED]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_issue_public_repo_boundary_flags_public_visibility_and_outbound_disclosure() {
+    use steve_modules::outbound::{
+        Audience, CheckCx, CheckResult, KnowledgeUse, OutboundCheck, Span, Verdict,
+    };
+    use steve_types::{DecisionPrompt, OutboundDisclosureWarning};
+
+    struct PublicLeakCheck;
+
+    #[async_trait]
+    impl OutboundCheck for PublicLeakCheck {
+        async fn check(
+            &self,
+            _cx: &CheckCx,
+            audience: &Audience,
+            text: &str,
+            _knowledge: &[KnowledgeUse],
+        ) -> CheckResult {
+            assert!(audience.external, "GitHub audience must be external");
+            assert!(
+                audience.description.contains("公开仓库"),
+                "public repo audience must say 公开仓库: {}",
+                audience.description
+            );
+            if text.contains("INTERNAL-SECRET-CODENAME") {
+                CheckResult {
+                    verdict: Verdict::Leak,
+                    entries: Vec::new(),
+                    spans: vec![Span {
+                        text: "INTERNAL-SECRET-CODENAME".into(),
+                        reason: "internal codename".into(),
+                    }],
+                    check_model: Some("test-check".into()),
+                }
+            } else {
+                CheckResult {
+                    verdict: Verdict::Pass,
+                    entries: Vec::new(),
+                    spans: Vec::new(),
+                    check_model: Some("test-check".into()),
+                }
+            }
+        }
+    }
+
+    // Build harness with PublicLeakCheck registered and a public repository (private = false).
+    let fake = FakeGitHub::start().await.expect("fake github");
+    let bare = fake.bare_remote(REPO).expect("bare remote");
+    let git_root = bare
+        .parent()
+        .and_then(Path::parent)
+        .expect("root")
+        .display()
+        .to_string();
+    let work = tempfile::tempdir().expect("work");
+    let w = work.path();
+    git(w, &["init", "-q", "-b", "main"]);
+    commit(w, "a.txt", "hi\n");
+    git(
+        w,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/steve-test/demo.git",
+        ],
+    );
+    git(w, &["push", "-q", &bare.display().to_string(), "main:main"]);
+
+    let mut slot = None;
+    let env = TestEnv::new(|r| {
+        connections::register(r);
+        slot = Some(accept::register(r));
+        r.outbound_check(Box::new(PublicLeakCheck));
+    });
+    let keys = tempfile::tempdir().expect("tmp");
+    let vault = Vault::new(
+        env.store().clone(),
+        Arc::new(FileKeyStore::open(keys.path()).expect("keys")),
+    );
+    vault.init(WS, ME).expect("vault init");
+    let cfg = ConnectionsConfig::new(vec![ORIGIN.into()], true, |_| None);
+    let mut b = Connections::builder(env.modules.clone(), vault.clone(), cfg);
+    for p in steve_github::providers() {
+        b = b.provider(p);
+    }
+    let conns = b.build();
+    let gh = GitHub::new(
+        conns.clone(),
+        GitHubEnv {
+            api_base: fake.url(),
+            git_base: git_root,
+            ..Default::default()
+        },
+        std::sync::Arc::new(steve_runtime::cache::Caches::new(Default::default())),
+    );
+    slot.expect("slot").bind(&gh);
+    let sink = Arc::new(Sink::default());
+    gh.set_session_sink(sink.clone());
+    let api = manifest::routes(gh.clone())
+        .merge(repos::routes(gh.clone()))
+        .merge(comment::routes(gh.clone()))
+        .merge(connections::routes(conns.clone()))
+        .with_state(env.modules.clone());
+    env.store()
+        .write::<_, steve_store::StoreError>(|c| {
+            Seed::InsertProjects2.apply(c, &[&PROJECT, &WS, &w.display().to_string()])?;
+            Seed::InsertBots2.apply(c, &[&BOT, &WS, &"前端 Bot"])?;
+            Seed::InsertBotWorkspaces.apply(c, &[&BOT, &WS])?;
+            Ok(())
+        })
+        .expect("seed");
+    let mut h = H {
+        env,
+        _keys: keys,
+        gh,
+        api,
+        fake,
+        sink,
+        work,
+        conn: String::new(),
+    };
+    h.conn = install(&h).await;
+    let me = caller(WS, ME);
+    let (s, v) = call(
+        &h.api,
+        Some(&me),
+        "POST",
+        "/github/repos",
+        Some(&json!({"connection_id": h.conn, "gh_id": defaults::REPO_ID, "project_id": PROJECT})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    // Mark repo as public (`private = false`).
+    h.env
+        .store()
+        .write::<_, steve_store::StoreError>(|tx| {
+            let mut r = steve_store::github::repo_of_project(tx, WS, PROJECT)?.expect("repo");
+            r.private = false;
+            steve_store::github::update_repo(tx, &r)?;
+            Ok(())
+        })
+        .expect("mark public");
+
+    let id = item(&h, 1, Some(PROJECT), Some(BRANCH));
+    let c = cx(Some(&id), BOT);
+    let body = "Mentions INTERNAL-SECRET-CODENAME in diagnostics";
+    let o = tool(
+        &h,
+        &c,
+        mcp::OPEN_ISSUE,
+        json!({"title": "Public bug report", "body": body}),
+    )
+    .await
+    .expect("open_issue");
+    assert!(o.awaiting_approval);
+
+    let (dec_id, _, draft) = open_decision(&h, accept::ISSUE_OPEN).expect("asked");
+    // No auto-masking: draft stays verbatim for owner inspection.
+    assert!(draft.contains("INTERNAL-SECRET-CODENAME"), "{draft}");
+    let dec = h
+        .env
+        .store()
+        .read(|r| steve_store::decision_repo::get(r, &dec_id))
+        .expect("read")
+        .expect("dec");
+    assert_eq!(
+        dec.question_template,
+        Some(DecisionPrompt::OpenGithubIssue {
+            repo: REPO.into(),
+            title: "Public bug report".into(),
+            public_repo: true,
+            labels: vec![],
+            pat_login: None,
+            disclosure_warning: Some(OutboundDisclosureWarning::Leak),
+        })
+    );
+
+    // Owner edits out internal text and approves -> published cleanly to public repo.
+    answer(
+        &h,
+        &dec_id,
+        "yes",
+        "Public bug report\n\nSanitized public description.",
+    )
+    .await;
+    let created = h.fake.issues_of(REPO);
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].body, "Sanitized public description.");
 }

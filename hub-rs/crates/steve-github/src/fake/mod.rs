@@ -26,7 +26,9 @@ use jsonwebtoken::DecodingKey;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-pub use model::{App, Call, CheckRun, CommitStatus, Fault, Hook, Installation, Pull, Repo, World};
+pub use model::{
+    App, Call, CheckRun, CommitStatus, Fault, Hook, Installation, Issue, Pull, Repo, World,
+};
 pub use webhook::{Delivery, FIXTURES, WebhookSender, fixture, new_guid};
 
 use model::{Job, PendingFault};
@@ -182,6 +184,25 @@ impl FakeGitHub {
                 .iter()
                 .find(|p| p.repo == repo && p.number == number)
                 .cloned()
+        })
+    }
+
+    pub fn issue(&self, repo: &str, number: u64) -> Option<Issue> {
+        self.with(|w| {
+            w.issues
+                .iter()
+                .find(|i| i.repo == repo && i.number == number)
+                .cloned()
+        })
+    }
+
+    pub fn issues_of(&self, repo: &str) -> Vec<Issue> {
+        self.with(|w| {
+            w.issues
+                .iter()
+                .filter(|i| i.repo == repo)
+                .cloned()
+                .collect()
         })
     }
 

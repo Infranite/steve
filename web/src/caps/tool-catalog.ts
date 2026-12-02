@@ -10,7 +10,7 @@ const DESC = {
   steve_event_get: "eventGet", steve_im_read: "imRead", steve_knowledge_search: "knowledgeSearch", steve_knowledge_read: "knowledgeRead",
   steve_remember: "remember", steve_memory_list: "memoryList", steve_memory_tidy: "memoryTidy", steve_contacts_remember: "contactsRemember",
   steve_steward_propose: "stewardPropose", steve_secret_list: "secretList", steve_secret_use: "secretUse",
-  steve_github_comment: "githubComment", steve_github_open_pr: "githubOpenPr",
+  steve_github_comment: "githubComment", steve_github_open_pr: "githubOpenPr", steve_github_open_issue: "githubOpenIssue",
   steve_mail_draft: "mailDraft",
   steve_contacts: "contacts", steve_github_read: "githubRead", steve_mail_read: "mailRead", steve_matters: "matters",
   steve_tools_search: "toolsSearch", steve_tool_call: "toolCall",

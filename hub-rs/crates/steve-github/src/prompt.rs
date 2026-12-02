@@ -99,7 +99,7 @@ impl PromptContext for GhPromptContext {
                             MAX_PROMPT_DEFAULT_BRANCH_CHARS,
                         );
                         return Ok(Some(format!(
-                            "GitHub workflow for project '{}' ({}): linked repository is {} (default branch: {}). Use `steve_github_read` to inspect PR/CI status and `steve_github_open_pr` when delivering code changes; never bypass this workflow by pushing branches or creating PRs/issues via shell `git push`, `gh pr create`, or `gh issue create`.",
+                            "GitHub workflow for project '{}' ({}): linked repository is {} (default branch: {}). Use `steve_github_read` to inspect PR/issue/CI status, reuse an existing linked or open issue (`Closes #N`) before creating a new one, use `steve_github_open_issue` (owner approval card) if a new issue is required, and use `steve_github_open_pr` when delivering code changes; never bypass this workflow by pushing branches or creating PRs/issues via shell `git push`, `gh pr create`, or `gh issue create`.",
                             project_name, project_id, full_name, default_branch
                         )));
                     }

@@ -1912,11 +1912,11 @@ async fn github_tools_are_listed_for_github_project_sessions() {
         .unwrap()
         .clone();
     assert_eq!(plain_tools.len(), 9);
-    assert!(
-        plain_tools
-            .iter()
-            .all(|t| t["name"] != "steve_github_read" && t["name"] != "steve_github_open_pr")
-    );
+    assert!(plain_tools.iter().all(|t| {
+        t["name"] != "steve_github_read"
+            && t["name"] != "steve_github_open_pr"
+            && t["name"] != "steve_github_open_issue"
+    }));
 
     // Seed a Git project linked to an enabled GitHub repo, an item on it, and a session token.
     let (s, me) = c.call("GET", "/api/me", None, None).await;
@@ -2033,6 +2033,12 @@ async fn github_tools_are_listed_for_github_project_sessions() {
         "expected steve_github_open_pr in {gh_tools:?}"
     );
     assert!(
+        gh_tools
+            .iter()
+            .any(|t| t["name"] == "steve_github_open_issue"),
+        "expected steve_github_open_issue in {gh_tools:?}"
+    );
+    assert!(
         gh_tools.iter().all(|t| t["name"] != "steve_github_comment"),
         "write comment tool should stay out of default list: {gh_tools:?}"
     );
@@ -2051,9 +2057,11 @@ async fn github_tools_are_listed_for_github_project_sessions() {
         .unwrap();
     let archived_tools = list_tools().await;
     assert!(
-        archived_tools
-            .iter()
-            .all(|t| t["name"] != "steve_github_read" && t["name"] != "steve_github_open_pr"),
+        archived_tools.iter().all(|t| {
+            t["name"] != "steve_github_read"
+                && t["name"] != "steve_github_open_pr"
+                && t["name"] != "steve_github_open_issue"
+        }),
         "archived project must not expose GitHub tools: {archived_tools:?}"
     );
 
@@ -2076,7 +2084,10 @@ async fn github_tools_are_listed_for_github_project_sessions() {
             .any(|t| t["name"] == "steve_github_read")
             && restored_tools
                 .iter()
-                .any(|t| t["name"] == "steve_github_open_pr"),
+                .any(|t| t["name"] == "steve_github_open_pr")
+            && restored_tools
+                .iter()
+                .any(|t| t["name"] == "steve_github_open_issue"),
         "restored active project should re-expose GitHub tools: {restored_tools:?}"
     );
 
@@ -2085,9 +2096,11 @@ async fn github_tools_are_listed_for_github_project_sessions() {
         .unwrap();
     let revoked_tools = list_tools().await;
     assert!(
-        revoked_tools
-            .iter()
-            .all(|t| t["name"] != "steve_github_read" && t["name"] != "steve_github_open_pr"),
+        revoked_tools.iter().all(|t| {
+            t["name"] != "steve_github_read"
+                && t["name"] != "steve_github_open_pr"
+                && t["name"] != "steve_github_open_issue"
+        }),
         "revoked connection must not expose GitHub tools: {revoked_tools:?}"
     );
 }

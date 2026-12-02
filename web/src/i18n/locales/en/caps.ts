@@ -296,6 +296,7 @@ export default {
     secretUse: "Run a command with a vault credential, usually after your approval",
     githubComment: "Comment on a pull request or issue, after your approval",
     githubOpenPr: "Ask you to open a pull request from the item's branch",
+    githubOpenIssue: "Ask you to open a GitHub issue in the linked repository",
     mailDraft: "Draft the email reply; you decide whether to send it",
     onboardProfile: "Save your profile during the first meeting",
     onboardModels: "Choose models for each purpose during the first meeting",

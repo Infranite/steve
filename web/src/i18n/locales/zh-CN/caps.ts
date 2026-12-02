@@ -287,6 +287,7 @@ export default {
     secretUse: "用保险箱里的凭据运行命令，通常先经你批准",
     githubComment: "在 PR 或 Issue 上发评论，先经你批准",
     githubOpenPr: "请你从事项的分支开一个 PR",
+    githubOpenIssue: "请你在关联仓库开一个 GitHub Issue",
     mailDraft: "起草邮件回复，由你决定是否发送",
     onboardProfile: "初次见面时保存你的资料",
     onboardModels: "初次见面时为各项用途选模型",

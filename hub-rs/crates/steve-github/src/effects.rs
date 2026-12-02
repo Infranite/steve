@@ -33,6 +33,7 @@ use crate::{GitHub, Inner};
 use steve_store::github::EffectRow;
 
 pub const OPEN: &str = "open";
+pub const OPEN_ISSUE: &str = "open_issue";
 pub const MERGE: &str = "merge";
 pub const COMMENT: &str = "comment";
 
@@ -223,6 +224,7 @@ impl GitHub {
             Ok(Some(d)) if d.status == steve_types::DecisionStatus::Resolved => {
                 match e.kind.as_str() {
                     OPEN => self.open_pr(&d, e, reconcile).await,
+                    OPEN_ISSUE => self.open_issue(&d, e, reconcile).await,
                     MERGE => self.merge_pr(&d, reconcile).await,
                     COMMENT => self.comment_answered(&d, reconcile).await,
                     k => Ran::Failed(format!("不认识的 GitHub 动作 {k}")),
@@ -288,6 +290,7 @@ impl GitHub {
     async fn effect_note(&self, e: &EffectRow, why: &str, last: bool) {
         let what = match e.kind.as_str() {
             OPEN => "开 PR",
+            OPEN_ISSUE => "开 Issue",
             MERGE => "合并 PR",
             _ => "发评论",
         };
@@ -420,6 +423,39 @@ impl GitHub {
         }
     }
 
+    /// Claims the outbound issue-creation step under the same writer that closes the item. A closed
+    /// cycle may still be reconciled by readback, but no new issue can be created for it.
+    pub(crate) fn mark_issue_write(&self, d: &steve_store::Decision) -> Result<(), Fail> {
+        let recorded = self
+            .store()
+            .write(|tx| {
+                if let Some(item) = d.item_id.as_deref() {
+                    let Some(cycle) =
+                        steve_store::item_repo::open_cycle(tx, &d.workspace_id, item)?
+                    else {
+                        return Ok(false);
+                    };
+                    let scope = steve_store::item_delivery::scope(tx, item)?;
+                    let effect = steve_store::github::effect_of(tx, &d.id)?;
+                    if !effect.is_some_and(|effect| {
+                        effect.item_cycle == Some(cycle) && effect.item_scope == Some(scope)
+                    }) {
+                        return Ok(false);
+                    }
+                }
+                steve_store::github::effect_intent(tx, &d.id, &json!({ "tried": true }))?;
+                Ok::<_, steve_store::StoreError>(true)
+            })
+            .map_err(|error| Fail::new(error.to_string(), Why::Wait))?;
+        if recorded {
+            Ok(())
+        } else {
+            Err(Fail::definite(
+                "issue creation approval is no longer current",
+            ))
+        }
+    }
+
     /// Right before the write goes to GitHub: from here on, a run that does not hear back
     /// reconciles before writing again.
     pub(crate) fn effect_sending(&self, decision: &str) -> Result<(), Fail> {
@@ -447,4 +483,9 @@ fn merge_json(a: Value, b: Value) -> Value {
 /// `{"pr": n}`.
 pub(crate) fn pr_result(number: i64) -> Value {
     json!({ "pr": number })
+}
+
+/// `{"repo_id": repo_id, "issue": n}`.
+pub(crate) fn issue_result(repo_id: &str, number: i64) -> Value {
+    json!({ "repo_id": repo_id, "issue": number })
 }

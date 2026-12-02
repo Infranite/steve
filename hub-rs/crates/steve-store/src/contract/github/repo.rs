@@ -969,7 +969,10 @@ pub fn issues_of_item(c: &mut impl Read, ws: &str, item: &str) -> Result<Vec<Iss
 /// A pending effect for `decision`, once (an answer given twice is still one write).
 pub fn insert_effect(c: &mut W<'_>, ws: &str, decision: &str, kind: &str, now: i64) -> Result<()> {
     let item = crate::decision_repo::get(c, decision)?.and_then(|d| d.item_id);
-    let scope = match item.as_deref().filter(|_| matches!(kind, "open" | "merge")) {
+    let scope = match item
+        .as_deref()
+        .filter(|_| matches!(kind, "open" | "merge" | "open_issue"))
+    {
         Some(item) => Some((
             crate::item_repo::open_cycle(c, ws, item)?
                 .ok_or_else(|| crate::StoreError::Conflict("item cycle is closed".into()))?,
@@ -1132,6 +1135,31 @@ pub fn interrupted_effects(c: &mut W<'_>, now: i64, next_at: i64) -> Result<usiz
             .value("updated", now)
             .and_where(Expr::col("state").eq("running")),
     )? as usize)
+}
+
+/// Whether an issue number in `repo_id` is already the result of another `open_issue` effect.
+pub fn issue_claimed(c: &mut impl Read, repo_id: &str, issue_number: i64) -> Result<bool> {
+    let dialect = c.db().dialect();
+    c.one(
+        Query::select()
+            .expr(Expr::cust("1"))
+            .from("gh_effects")
+            .and_where(Expr::col("kind").eq("open_issue"))
+            .and_where(Expr::col("state").eq("done"))
+            .and_where(
+                dialect
+                    .json_field(Expr::col("result"), "repo_id")
+                    .eq(repo_id),
+            )
+            .and_where(
+                dialect
+                    .json_field(Expr::col("result"), "issue")
+                    .eq(issue_number),
+            )
+            .limit(1),
+        |_| Ok(()),
+    )
+    .map(|row| row.is_some())
 }
 
 /// Whether a comment id is already the result of another effect (reconciling a comment).

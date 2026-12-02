@@ -361,7 +361,8 @@ export function PlainApproval({ i, w, showItem }: { i: Item; w: Wait; showItem: 
   const t = useT()
   const [reason, setReason] = useState("")
   const busy = busyOf(w)
-  const risk: ApprovalRisk = w.subject === "release" || w.subject === GITHUB_PR_MERGE ? "high" : "medium"
+  const publicIssueRisk = w.prompt?.code === "open_github_issue" && (w.prompt.public_repo || w.prompt.disclosure_warning === "leak")
+  const risk: ApprovalRisk = w.subject === "release" || w.subject === GITHUB_PR_MERGE || publicIssueRisk ? "high" : "medium"
   const approveText = t(w.subject === "release" ? "core:card.approveRelease" : w.subject === GITHUB_PR_MERGE ? "core:card.approveMerge" : "core:card.approve")
   const submit = (choice: string, text?: string) => { if (!busy) void decide(i.id, choice, text, w.decision) }
   return <ApprovalCard

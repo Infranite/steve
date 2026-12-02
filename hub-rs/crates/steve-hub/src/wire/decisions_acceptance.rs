@@ -839,6 +839,77 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         assert_success_replay_and_conflict(&h.w, store, &owner, &d.id, "no", "yes", "gh_pr_open");
     }
 
+    // 6b. gh_issue_open (module)
+    {
+        covered_modules.insert("gh_issue_open".into());
+        let d_closed = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "approve".into(),
+                subject_type: "gh_issue_open".into(),
+                subject_id: closed_item_id.clone(),
+                item_id: Some(closed_item_id.clone()),
+                question: "Open issue?".into(),
+                draft: Some("Fix bug\n\nDetails".into()),
+                options: Some(vec!["yes".into(), "no".into()]),
+                requested_by: "steve".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "accept:gh_issue_open:closed".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &owner,
+            &d_closed.id,
+            d_closed.revision,
+            "yes",
+            "",
+            "gh_issue_open closed cycle",
+        );
+        let d = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "approve".into(),
+                subject_type: "gh_issue_open".into(),
+                subject_id: item_id.clone(),
+                item_id: Some(item_id.clone()),
+                question: "Open issue?".into(),
+                draft: Some("Fix bug\n\nDetails".into()),
+                options: Some(vec!["yes".into(), "no".into()]),
+                requested_by: "steve".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "accept:gh_issue_open:open".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        // Non-owner cannot approve opening a GitHub issue.
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &member,
+            &d.id,
+            d.revision,
+            "yes",
+            "",
+            "gh_issue_open non-owner",
+        );
+        assert_success_replay_and_conflict(
+            &h.w,
+            store,
+            &owner,
+            &d.id,
+            "no",
+            "yes",
+            "gh_issue_open",
+        );
+    }
+
     // 7. gh_pr_merge (module)
     {
         covered_modules.insert("gh_pr_merge".into());
