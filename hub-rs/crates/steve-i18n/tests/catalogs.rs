@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use steve_i18n::LOCALES;
 
@@ -47,7 +48,8 @@ fn load(path: &Path) -> Result<BTreeMap<String, String>, String> {
 }
 
 fn placeholders(s: &str) -> BTreeSet<String> {
-    let re = regex::Regex::new(r"%\{(\w+)\}").expect("regex");
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"%\{(\w+)\}").expect("regex"));
     re.captures_iter(s).map(|c| c[1].to_string()).collect()
 }
 
@@ -114,7 +116,8 @@ fn check_crate(dir: &Path) -> Vec<String> {
             }
         }
     }
-    let used = regex::Regex::new(r#"\bt!\(\s*"([^"]+)""#).expect("regex");
+    static USED: OnceLock<regex::Regex> = OnceLock::new();
+    let used = USED.get_or_init(|| regex::Regex::new(r#"\bt!\(\s*"([^"]+)""#).expect("regex"));
     let mut files = Vec::new();
     rust_files(&dir.join("src"), &mut files);
     for f in files {
