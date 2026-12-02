@@ -358,7 +358,7 @@ fn skipped(
     why: &str,
 ) -> NodeOutcome {
     cx.effects.set_ignored(skip_reason, why, None);
-    NodeOutcome::next(json!({"skipped": why, "skip_reason": skip_reason}))
+    NodeOutcome::stop(json!({"skipped": why, "skip_reason": skip_reason}))
 }
 
 fn skipped_with_reason(
@@ -1215,20 +1215,15 @@ async fn run_analysis_model(
                 "reason" => u.reason.code()
             )
             .increment(1);
-            cx.effects.outcome = Some("ignored".into());
-            cx.effects.reason = Some(reason_code.clone());
-            cx.effects.label = Some(label.clone());
-            cx.effects.skipped = true;
-            Err(NodeOutcome::next(json!({
-                "blocked": true,
-                "reason": reason_code,
-                "harness": u.harness,
-                "node": u.node,
-                "detected_version": u.detected_version,
-                "minimum_version": u.minimum_version,
-                "fix": "devices",
-                "label": label,
-            })))
+            Err(NodeOutcome::blocked(
+                steve_types::SignalBlocker::harness_unavailable(
+                    reason_code.clone(),
+                    Some(u.harness.clone()),
+                    Some(u.node.clone()),
+                ),
+                label,
+                Some(reason_code),
+            ))
         }
         Err(e) => fail("Bot 分析", e.to_string()),
     }
@@ -2122,10 +2117,19 @@ mod harness_block_tests {
         let outcome = run_analysis_model(&mut cx, "default", Tier::Smart, "review", &store)
             .await
             .unwrap_err();
-        assert!(matches!(outcome, NodeOutcome::Next { .. }), "{outcome:?}");
-        assert_eq!(cx.effects.outcome.as_deref(), Some("ignored"));
-        assert_eq!(cx.effects.reason.as_deref(), Some("harness_cli_too_old"));
-        assert!(cx.effects.skipped);
+        match outcome {
+            NodeOutcome::Blocked(blocked) => {
+                assert_eq!(
+                    blocked.blocker.kind,
+                    steve_types::SignalBlockKind::HarnessUnavailable
+                );
+                assert_eq!(blocked.blocker.code, "harness_cli_too_old");
+                assert_eq!(blocked.blocker.harness.as_deref(), Some("claude-code"));
+                assert_eq!(blocked.blocker.node.as_deref(), Some("local"));
+                assert_eq!(blocked.reason.as_deref(), Some("harness_cli_too_old"));
+            }
+            other => panic!("expected NodeOutcome::Blocked, got {other:?}"),
+        }
         assert_eq!(count_notices(), 1);
 
         // 2. Repeated blocked run with same failure signature: still only 1 owner notice.

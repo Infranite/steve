@@ -378,10 +378,19 @@ pub fn inspect_schema(path: &Path) -> Result<Compat> {
 }
 
 /// Read-only inspection of harnesses configured for core model purposes (`models.route`,
-/// `models.lightweight`, and the main bot's harness) without migrating or mutating the database.
-/// Returns an empty list when the database file or relevant tables do not exist yet.
-pub fn inspect_core_harnesses(path: &Path) -> Result<Vec<String>> {
-    if_exists(path, Vec::new(), |c| {
+/// `models.lightweight`, and the main bot's harness — falling back to `default_adapter` whenever
+/// no active main bot is configured, matching `Models::steve()`) without migrating or mutating
+/// the database.
+pub fn inspect_core_harnesses(path: &Path, default_adapter: &str) -> Result<Vec<String>> {
+    let fallback = || {
+        let trimmed = default_adapter.trim();
+        if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_string()]
+        }
+    };
+    if_exists(path, fallback(), |c| {
         let mut out = Vec::new();
         let mut push_unique = |h: String| {
             let trimmed = h.trim();
@@ -401,11 +410,21 @@ pub fn inspect_core_harnesses(path: &Path) -> Result<Vec<String>> {
                 }
             }
         }
-        if let Ok(mut stmt) = c.prepare(
-            "SELECT harness FROM bots WHERE main = 1 AND deleted = 0 ORDER BY updated LIMIT 1",
-        ) && let Ok(Some(h)) = stmt.query_row([], |r| r.get::<_, String>(0)).optional()
-        {
-            push_unique(h);
+        let main_bot_harness = c
+            .prepare(
+                "SELECT harness FROM bots WHERE main = 1 AND deleted = 0 ORDER BY updated LIMIT 1",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_row([], |r| r.get::<_, String>(0))
+                    .optional()
+                    .ok()
+            })
+            .flatten()
+            .filter(|h| !h.trim().is_empty());
+        match main_bot_harness {
+            Some(h) => push_unique(h),
+            None => push_unique(default_adapter.to_string()),
         }
         Ok(out)
     })
@@ -528,22 +547,38 @@ fn inspect_schema_reads_uncheckpointed_commits() {
 fn inspect_core_harnesses_reads_route_lightweight_and_main_bot() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.sqlite3");
-    assert!(inspect_core_harnesses(&path).unwrap().is_empty());
+    assert_eq!(
+        inspect_core_harnesses(&path, "claude-code").unwrap(),
+        vec!["claude-code"]
+    );
 
     let c = Connection::open(&path).unwrap();
     migrate(&c).unwrap();
+    // Custom route configured, but no main bot yet -> must still include default_adapter because
+    // Models::steve() falls back to it at runtime.
     c.execute_batch(
         "INSERT OR REPLACE INTO settings (workspace_id, key, value, updated) VALUES
             ('default', 'models.route', '{\"harness\":\"codex\",\"models\":[\"gpt-5\"]}', 1),
-            ('default', 'models.lightweight', '{\"harness\":\"gemini-cli\",\"models\":[]}', 1);
-         INSERT INTO bots (id, workspace_id, name, main, harness, updated, deleted) VALUES
-            ('bot_main', 'default', 'Steve', 1, 'claude-code', 1, 0);",
+            ('default', 'models.lightweight', '{\"harness\":\"gemini-cli\",\"models\":[]}', 1);",
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_core_harnesses(&path, "claude-code").unwrap(),
+        vec!["gemini-cli", "codex", "claude-code"]
+    );
+
+    // Once a main bot exists on codex, default_adapter is no longer implicitly required.
+    c.execute_batch(
+        "INSERT INTO bots (id, workspace_id, name, main, harness, updated, deleted) VALUES
+            ('bot_main', 'default', 'Steve', 1, 'codex', 1, 0);",
     )
     .unwrap();
     drop(c);
 
-    let got = inspect_core_harnesses(&path).unwrap();
-    assert_eq!(got, vec!["gemini-cli", "codex", "claude-code"]);
+    assert_eq!(
+        inspect_core_harnesses(&path, "claude-code").unwrap(),
+        vec!["gemini-cli", "codex"]
+    );
 }
 
 /// Read [`Compat`] off a connection. A database no build stamped yet (before 0.2.14) is readable only by

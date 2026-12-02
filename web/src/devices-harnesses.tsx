@@ -55,6 +55,7 @@ import {
 } from "@/devices-harness-updates"
 import {
   effectiveAutoUpgrade,
+  hasUnmetRequirement,
   mergeNodeHarnesses,
   receiptStatus,
   selfUpdateTargets,
@@ -752,6 +753,8 @@ function AvailableHarnessCard({
       <Badge tone="info" dot live>{t("devices:harnessUpdates.badge.waiting")}</Badge>
     ) : uStatus === "running" ? (
       <Badge tone="info" dot live>{t("devices:harnessUpdates.badge.running")}</Badge>
+    ) : hasUnmetRequirement(update) ? (
+      <Badge tone="warning" data-harness-requirement="unmet">{t("devices:harnessUpdates.badge.belowMinimum")}</Badge>
     ) : hasUpdate ? (
       <Badge tone="warning">{t("devices:harnessUpdates.available")}</Badge>
     ) : selfOnly ? (
@@ -972,7 +975,7 @@ function AttentionHarnessCard({
     !!update &&
     !!updates &&
     !suppressDuplicateExecDeniedBanner &&
-    (primaryAction !== "upgrade" || !!receipt || !!update.blocked_reason)
+    (primaryAction !== "upgrade" || !!receipt || !!update.blocked_reason || hasUnmetRequirement(update))
 
   return (
     <IntegrationSettings
@@ -992,7 +995,12 @@ function AttentionHarnessCard({
           </Badge>
           {uStatus === "running" && <Badge tone="info" dot live>{t("devices:harnessUpdates.badge.running")}</Badge>}
           {uStatus === "waiting" && <Badge tone="info" dot live>{t("devices:harnessUpdates.badge.waiting")}</Badge>}
-          {!uStatus && hasUpdate && <Badge tone="warning">{t("devices:harnessUpdates.available")}</Badge>}
+          {!uStatus && hasUnmetRequirement(update) && (
+            <Badge tone="warning" data-harness-requirement="unmet">{t("devices:harnessUpdates.badge.belowMinimum")}</Badge>
+          )}
+          {!uStatus && !hasUnmetRequirement(update) && hasUpdate && (
+            <Badge tone="warning">{t("devices:harnessUpdates.available")}</Badge>
+          )}
         </span>
       }
       meta={

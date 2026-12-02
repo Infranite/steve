@@ -465,5 +465,8 @@
   "hub.tag_cat.delivery": "交付",
   "hub.tag_cat.domain": "领域",
   "hub.tag_cat.client": "客户",
-  "hub.tag_cat.topic": "主题"
+  "hub.tag_cat.topic": "主题",
+  "hub.check.harness_probe_failed": "核心运行环境核验未能完成：%{detail}",
+  "hub.check.harness_verify_missing": "核心运行环境 %{harness} 未返回核验结果",
+  "hub.gateway.unsupported_multimodal": "运行环境 `%{harness}` 不支持读取图片"
 }

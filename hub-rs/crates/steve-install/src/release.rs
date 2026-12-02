@@ -650,9 +650,15 @@ impl Runtime {
                         .collect()
                 })
                 .unwrap_or_default();
-            let unready_verified: Vec<String> = harnesses
+            let verify_enforced = harnesses
+                .get("verify_enforced")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let verified_items = harnesses
                 .get("verified_harnesses")
-                .and_then(Value::as_array)
+                .and_then(Value::as_array);
+            let missing_verified = verify_enforced && verified_items.is_none_or(Vec::is_empty);
+            let unready_verified: Vec<String> = verified_items
                 .map(|items| {
                     items
                         .iter()
@@ -670,8 +676,9 @@ impl Runtime {
                     && !missing_tailcat
                     && missing_adapters.is_empty()
                     && incompatible.is_empty()
+                    && !missing_verified
                     && unready_verified.is_empty(),
-                "candidate service environment cannot satisfy configured harnesses/Node/tailcat (missing_node={missing_node}, missing_tailcat={missing_tailcat}, missing_adapters={missing_adapters:?}, incompatible={incompatible:?}, verified_failed={unready_verified:?}, PATH={})",
+                "candidate service environment cannot satisfy configured harnesses/Node/tailcat (missing_node={missing_node}, missing_tailcat={missing_tailcat}, missing_adapters={missing_adapters:?}, incompatible={incompatible:?}, missing_verified={missing_verified}, verified_failed={unready_verified:?}, PATH={})",
                 env.get("PATH").map(String::as_str).unwrap_or("")
             );
         }

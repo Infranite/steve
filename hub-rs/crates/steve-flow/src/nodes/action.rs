@@ -605,7 +605,7 @@ fn from_schedule(cx: &mut RunCx<'_>, o: ActionOutcome) -> NodeOutcome {
             cx.effects.outcome = Some(outcome.into());
             cx.effects.label = Some(label);
             cx.effects.skipped = true;
-            NodeOutcome::next(output)
+            NodeOutcome::stop(output)
         }
         ActionOutcome::Retry { error, cost } => {
             cx.effects.cost += cost;

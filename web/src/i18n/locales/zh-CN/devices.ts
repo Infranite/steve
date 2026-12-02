@@ -37,6 +37,10 @@ export default {
     autoUnsupported: "此 Harness 不支持自动检测并自动升级",
     autoReset: "恢复跟随 Node",
     versionsLabel: "组件版本与升级",
+    minimumMet: "满足最低要求 ≥ {{minimum}}",
+    minimumUnmet: "低于最低要求 {{minimum}}",
+    minimumRequired: "最低要求 ≥ {{minimum}}",
+    requirementUnmetNotice: "版本低于最低要求（{{detail}}），请更新后再用于路由或自动化。",
     componentReason: {
       not_installed: "该组件尚未在此 Node 安装。",
       custom_manifest: "该 Harness 由自定义清单配置，请在 Node 宿主机手动更新。",
@@ -70,6 +74,7 @@ export default {
       waiting: "排队等待空闲",
       running: "升级中",
       checkOnUpgrade: "手动升级",
+      belowMinimum: "低于最低版本",
     },
     source: {
       steve_managed: "Steve 受管",

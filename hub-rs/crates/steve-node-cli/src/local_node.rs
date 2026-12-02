@@ -236,17 +236,21 @@ async fn verify_one_harness(
     steve_node_api::VerifiedHarness,
     Option<steve_node_api::IncompatibleHarness>,
 ) {
-    let (cli_version, probed) = tokio::join!(
-        probe_cli_version(acp, id),
-        steve_acp::adapters::probe(acp, id, probe_dir, HARNESS_VERIFY_TIMEOUT),
-    );
     if let Some(incompat) = static_incompat.iter().find(|i| id == i.harness) {
+        let cli_version = if incompat.component == "cli" {
+            incompat.installed.clone()
+        } else {
+            probe_cli_version(acp, id).await
+        };
+        let adapter_version = (incompat.component == "adapter")
+            .then(|| incompat.installed.clone())
+            .flatten();
         return (
             steve_node_api::VerifiedHarness {
                 harness: id.to_string(),
                 status: steve_node_api::HarnessVerifyStatus::VersionTooOld,
                 cli_version,
-                adapter_version: probed.version,
+                adapter_version,
                 minimum_version: Some(incompat.minimum.clone()),
                 error: Some(format!(
                     "{} {} is below minimum {}",
@@ -258,6 +262,10 @@ async fn verify_one_harness(
             None,
         );
     }
+    let (cli_version, probed) = tokio::join!(
+        probe_cli_version(acp, id),
+        steve_acp::adapters::probe(acp, id, probe_dir, HARNESS_VERIFY_TIMEOUT),
+    );
     match probed.status {
         steve_acp::adapters::ProbeStatus::AdapterMissing => (
             steve_node_api::VerifiedHarness {
@@ -375,7 +383,14 @@ pub async fn probe_harnesses_with_verify(
     if let Some(ref acp) = acp {
         out.incompatible_harnesses = static_incompatible_components(acp);
         if !verify.is_empty() {
-            let probe_dir = std::env::temp_dir();
+            let isolated_dir = tempfile::Builder::new()
+                .prefix("steve-harness-probe-")
+                .tempdir()
+                .ok();
+            let probe_dir = isolated_dir
+                .as_ref()
+                .map(|d| d.path().to_path_buf())
+                .unwrap_or_else(std::env::temp_dir);
             for id in verify {
                 if out.missing_adapters.iter().any(|m| id == &m.harness) {
                     out.verified_harnesses

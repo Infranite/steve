@@ -332,6 +332,9 @@ async fn check_candidate_with_timeouts(
     if !asks {
         return Ok(());
     }
+    let verify_enforced_env = std::env::var_os(crate::check::VERIFY_HARNESSES_ENV)
+        .map(|v| v == "1")
+        .unwrap_or(true);
     let mut c = candidate_std_command(&bin, Some((cfg, bundle, manifest)));
     if std::env::var_os(crate::check::VERIFY_HARNESSES_ENV).is_none() {
         c.env(crate::check::VERIFY_HARNESSES_ENV, "1");
@@ -346,16 +349,47 @@ async fn check_candidate_with_timeouts(
     .await?;
     let report = serde_json::from_slice::<Value>(&out.stdout).ok();
     if out.status.success() {
+        let Some(report) = report else {
+            bail!(
+                "{}",
+                steve_i18n::t!(
+                    "hub.upgrade.preflight_failed",
+                    version = manifest.version,
+                    errors = steve_i18n::t!(
+                        "hub.check.harness_probe_failed",
+                        detail = "invalid --check-config JSON"
+                    )
+                )
+            );
+        };
+        if report["ok"] != true {
+            let errors = report["errors"]
+                .as_array()
+                .map(|e| {
+                    e.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    steve_i18n::t!("hub.check.harness_probe_failed", detail = "ok=false")
+                });
+            bail!(
+                "{}",
+                steve_i18n::t!(
+                    "hub.upgrade.preflight_failed",
+                    version = manifest.version,
+                    errors = errors
+                )
+            );
+        }
         let mut harness_errors = Vec::new();
-        if let Some(harnesses) = report
-            .as_ref()
-            .and_then(|v| v.get("harnesses"))
-            .and_then(Value::as_object)
-        {
-            if let Some(items) = harnesses
+        if let Some(harnesses) = report.get("harnesses").and_then(Value::as_object) {
+            let verified_items = harnesses
                 .get("verified_harnesses")
-                .and_then(Value::as_array)
-            {
+                .and_then(Value::as_array);
+            if let Some(items) = verified_items {
                 for item in items {
                     if item.get("status").and_then(Value::as_str) != Some("ready") {
                         let h = item
@@ -366,17 +400,48 @@ async fn check_candidate_with_timeouts(
                             .get("status")
                             .and_then(Value::as_str)
                             .unwrap_or("failed");
-                        let detail = item.get("error").and_then(Value::as_str).unwrap_or("");
-                        if detail.is_empty() {
-                            harness_errors
-                                .push(format!("core harness {h} verification failed ({s})"));
-                        } else {
-                            harness_errors.push(format!(
-                                "core harness {h} verification failed ({s}): {detail}"
-                            ));
-                        }
+                        let detail = item
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("probe failed");
+                        let msg = match s {
+                            "version_too_old" => steve_i18n::t!(
+                                "hub.check.harness_too_old",
+                                harness = h,
+                                installed = item
+                                    .get("cli_version")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown"),
+                                minimum = item
+                                    .get("minimum_version")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown")
+                            ),
+                            "auth_required" => {
+                                steve_i18n::t!("hub.check.harness_auth_required", harness = h)
+                            }
+                            _ => steve_i18n::t!(
+                                "hub.check.harness_verify_failed",
+                                harness = h,
+                                status = s,
+                                detail = detail
+                            ),
+                        };
+                        harness_errors.push(msg);
                     }
                 }
+            }
+            if verify_enforced_env
+                && harnesses
+                    .get("verify_enforced")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                && verified_items.is_none_or(Vec::is_empty)
+            {
+                harness_errors.push(steve_i18n::t!(
+                    "hub.check.harness_probe_failed",
+                    detail = "empty verified_harnesses"
+                ));
             }
             if harness_errors.is_empty()
                 && let Some(items) = harnesses
@@ -400,7 +465,13 @@ async fn check_candidate_with_timeouts(
                         .get("minimum")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
-                    harness_errors.push(format!("{h}/{comp} version {inst} < minimum {min}"));
+                    harness_errors.push(steve_i18n::t!(
+                        "hub.check.harness_component_too_old",
+                        harness = h,
+                        component = comp,
+                        installed = inst,
+                        minimum = min
+                    ));
                 }
             }
         }
@@ -1742,8 +1813,48 @@ server.serve_forever()
         .expect_err("unready verified harness must fail upgrade preflight");
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("claude-code") && msg.contains("version_too_old"),
+            msg.contains("claude-code") && msg.contains("2.1.326") && msg.contains("2.1.328"),
             "{msg}"
+        );
+
+        // Invalid JSON on exit 0 must also fail closed.
+        fs::write(
+            &bin,
+            "#!/bin/sh\nif [ \"$1\" = --build-info ]; then\n  printf '{\"check_config\":true}'\n  exit 0\nfi\nprintf 'not-json'\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            check_candidate_with_timeouts(
+                &cfg,
+                &dir,
+                &fixture("0.22.1"),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await
+            .is_err(),
+            "invalid --check-config JSON must fail closed"
+        );
+
+        // `verify_enforced: true` with empty `verified_harnesses` must fail closed.
+        fs::write(
+            &bin,
+            "#!/bin/sh\nif [ \"$1\" = --build-info ]; then\n  printf '{\"check_config\":true}'\n  exit 0\nfi\nprintf '{\"ok\":true,\"errors\":[],\"warnings\":[],\"harnesses\":{\"missing_adapters\":[],\"missing_node\":false,\"missing_tailcat\":false,\"resolved_adapters\":[],\"verify_enforced\":true,\"verified_harnesses\":[]}}'\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            check_candidate_with_timeouts(
+                &cfg,
+                &dir,
+                &fixture("0.22.1"),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await
+            .is_err(),
+            "verify_enforced with empty verified_harnesses must fail closed"
         );
     }
 }

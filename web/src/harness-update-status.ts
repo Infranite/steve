@@ -57,6 +57,22 @@ export function hasUpgradeAction(h: Pick<HarnessUpdateView, "can_upgrade" | "com
   return Object.keys(updateTargets(h)).length > 0 || selfUpdateTargets(h).length > 0
 }
 
+/** Components whose installed version fails their declared or probed minimum requirement. */
+export function unmetRequirementComponents(
+  h: Pick<HarnessUpdateView, "components"> | null | undefined,
+): HarnessComponentUpdateView[] {
+  if (!h) return []
+  return h.components.filter((c) => c.requirement_met === false)
+}
+
+/** True when the harness reports any component below its required minimum version. */
+export function hasUnmetRequirement(
+  h: Pick<HarnessUpdateView, "requirement_met" | "components"> | null | undefined,
+): boolean {
+  if (!h) return false
+  return h.requirement_met === false || unmetRequirementComponents(h).length > 0
+}
+
 export function receiptStatus(r?: HarnessUpgradeReceipt | null): ReceiptStatus {
   if (!r) return null
   if (r.state.state === "finished") return r.state.outcome === "succeeded" ? "succeeded" : "failed"

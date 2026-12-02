@@ -244,6 +244,7 @@ fn health_routes(st: &AppState) -> Router {
         .route("/healthz", get({
             let cfg = st.cfg.clone();
             let store = st.modules.as_ref().map(|m| m.store.clone());
+            let domain = st.domain.clone();
             let (local, nodes) = (st.node.clone(), st.nodes.clone());
             let remote = nodes.is_some();
             move || async move {
@@ -259,11 +260,14 @@ fn health_routes(st: &AppState) -> Router {
                 });
                 let (outbox, node) = match store {
                     Some(s) => tokio::task::spawn_blocking(move || {
+                        let router_harness =
+                            domain.core.models().for_purpose(steve_store::WS, "route").harness;
                         let node = crate::wire::node_runtime::health(
                             &s,
                             local.as_deref(),
                             remote,
                             linked,
+                            Some(&router_harness),
                         )
                         .inspect_err(|e| tracing::warn!("healthz node: {e}"))
                         .ok();

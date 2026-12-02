@@ -39,6 +39,10 @@ export default {
     autoUnsupported: "Auto-upgrade is unavailable for this harness",
     autoReset: "Follow Node",
     versionsLabel: "Components & updates",
+    minimumMet: "Meets min ≥ {{minimum}}",
+    minimumUnmet: "Below min {{minimum}}",
+    minimumRequired: "Min ≥ {{minimum}}",
+    requirementUnmetNotice: "Version is below the required minimum ({{detail}}). Update it before using this harness for routing or automation.",
     componentReason: {
       not_installed: "Component is not installed on this Node.",
       custom_manifest: "Configured via a custom manifest command; upgrade it manually on this Node.",
@@ -72,6 +76,7 @@ export default {
       waiting: "Queued",
       running: "Upgrading",
       checkOnUpgrade: "Manual updater",
+      belowMinimum: "Below minimum",
     },
     source: {
       steve_managed: "Steve managed",

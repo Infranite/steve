@@ -1010,9 +1010,9 @@ impl OneModel for NodePrint {
         } else if needs_read || needs_dispatch {
             return Err(GatewayError::MissingCapability.into());
         } else if needs_images {
-            return Err(GatewayError::UnsupportedMultimodal(format!(
-                "运行环境 `{}` 不支持读取图片",
-                call.harness
+            return Err(GatewayError::UnsupportedMultimodal(steve_i18n::t!(
+                "hub.gateway.unsupported_multimodal",
+                harness = call.harness
             ))
             .into());
         } else {
@@ -1032,9 +1032,9 @@ impl OneModel for NodePrint {
             return Err(GatewayError::MissingCapability.into());
         }
         if needs_images && !harness.is_some_and(|h| h.images) {
-            return Err(GatewayError::UnsupportedMultimodal(format!(
-                "运行环境 `{}` 不支持读取图片",
-                call.harness
+            return Err(GatewayError::UnsupportedMultimodal(steve_i18n::t!(
+                "hub.gateway.unsupported_multimodal",
+                harness = call.harness
             ))
             .into());
         }
