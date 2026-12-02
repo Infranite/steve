@@ -78,24 +78,55 @@ export const mondayOf = (day: string) => plusDays(day, 1 - isoWeekday(day))
 export const dateForName = (day: string) => new Date(utc(day) + 12 * 3_600_000)
 export const isDay = (s: string | null | undefined): s is string => !!s && /^\d{4}-\d{2}-\d{2}$/.test(s) && ymd(utc(s)) === s
 
-/** the six weeks (Monday first) of the month `day` is in, so the grid never changes height */
+/** the six weeks (Monday first) of the month `day` is in, so the mini-month rail never changes height */
 export function monthGrid(day: string): string[][] {
   const first = day.slice(0, 8) + "01", start = mondayOf(first)
   return Array.from({ length: 6 }, (_, w) => Array.from({ length: 7 }, (_, d) => plusDays(start, w * 7 + d)))
 }
+/** first day ("YYYY-MM-01") of `day`'s month */
+export const firstOfMonth = (day: string) => day.slice(0, 8) + "01"
+/** last day ("YYYY-MM-DD") of `day`'s month */
+export function lastOfMonth(day: string): string {
+  const [y, m] = day.split("-").map(Number)
+  return ymd(Date.UTC(y, m, 0))
+}
+/** shift `day` by `delta` whole calendar months, clamping day-of-month to the target month's length */
+export function plusMonths(day: string, delta: number): string {
+  const [y, m, d] = day.split("-").map(Number)
+  const total = y * 12 + (m - 1) + delta
+  const ny = Math.floor(total / 12), nm = ((total % 12) + 12) % 12
+  const maxDay = new Date(Date.UTC(ny, nm + 1, 0)).getUTCDate()
+  return `${ny}-${pad(nm + 1)}-${pad(Math.min(d, maxDay))}`
+}
+/** Monday–Sunday weeks covering `day`'s calendar month (4, 5, or 6 rows) */
+export function monthWeeks(day: string): string[][] {
+  const start = mondayOf(firstOfMonth(day))
+  const end = plusDays(mondayOf(lastOfMonth(day)), 6)
+  const count = Math.round((daysBetween(start, end) + 1) / 7)
+  return Array.from({ length: count }, (_, w) => Array.from({ length: 7 }, (_, d) => plusDays(start, w * 7 + d)))
+}
+/** ISO-8601 week number (1..53) for a local "YYYY-MM-DD" day */
+export function isoWeekNumber(day: string): number {
+  const thu = plusDays(day, 4 - isoWeekday(day))
+  return Math.floor(daysBetween(thu.slice(0, 4) + "-01-01", thu) / 7) + 1
+}
 
 /* ───────── views and what each reads ───────── */
-export type View = "day" | "week" | "three" | "agenda"
+export type View = "day" | "week" | "three" | "month" | "agenda"
 /** how many days the agenda lists from the day it starts on */
 export const AGENDA_DAYS = 14
 /** the days a view shows around `day` */
 export function daysOf(view: View, day: string): string[] {
+  if (view === "month") return monthWeeks(day).flat()
   const n = view === "day" ? 1 : view === "three" ? 3 : view === "agenda" ? AGENDA_DAYS : 7
   const start = view === "week" ? mondayOf(day) : day
   return Array.from({ length: n }, (_, i) => plusDays(start, i))
 }
 /** the day the 上一页 / 下一页 buttons go to */
-export const step = (view: View, day: string, dir: 1 | -1) => plusDays(view === "week" ? mondayOf(day) : day, dir * (view === "day" ? 1 : view === "three" ? 3 : 7))
+export const step = (view: View, day: string, dir: 1 | -1) =>
+  view === "month"
+    ? plusMonths(firstOfMonth(day), dir)
+    : plusDays(view === "week" ? mondayOf(day) : day, dir * (view === "day" ? 1 : view === "three" ? 3 : 7))
 /** the query of the events route for a view: whole local days, `to` a date meaning the end of that day */
 export function rangeOf(view: View, day: string) { const ds = daysOf(view, day); return { from: ds[0], to: ds[ds.length - 1] } }
 
@@ -151,19 +182,72 @@ export type SpanLayout = {
   perCol: number[]
 }
 
-/** Packs all-day and >= 24h multi-day events across `days` into non-overlapping horizontal tracks.
- *  Shared by the day/3-day/week top banner and month view week rows. */
-export function layoutSpan(events: CalEvent[], days: string[], tz: string): SpanLayout {
+export type IndexedBanner = { e: CalEvent; start: string; end: string }
+export type DayEventIndex = {
+  banners: IndexedBanner[]
+  bannersByDay: Map<string, CalEvent[]>
+  timedByDay: Map<string, CalEvent[]>
+}
+
+/** Single-pass day bucketing for non-cancelled events overlapping `[firstDay, lastDay]`.
+ *  Calls `eventDays` (and thus `Intl.DateTimeFormat`) at most once per event instead of once per day column. */
+export function indexEventsByDay(events: CalEvent[], firstDay: string, lastDay: string, tz: string): DayEventIndex {
+  const banners: IndexedBanner[] = []
+  const bannersByDay = new Map<string, CalEvent[]>()
+  const timedByDay = new Map<string, CalEvent[]>()
+  if (!firstDay || !lastDay || lastDay < firstDay) return { banners, bannersByDay, timedByDay }
+  for (const e of events) {
+    if (e.status === "cancelled") continue
+    const [rawStart, rawEnd] = eventDays(e, tz)
+    const evStart = rawStart, evEnd = rawEnd < rawStart ? rawStart : rawEnd
+    if (evEnd < firstDay || evStart > lastDay) continue
+    const from = evStart < firstDay ? firstDay : evStart
+    const to = evEnd > lastDay ? lastDay : evEnd
+    const target = isBannerEvent(e) ? bannersByDay : timedByDay
+    if (target === bannersByDay) banners.push({ e, start: evStart, end: evEnd })
+    for (let d = from; d <= to; d = plusDays(d, 1)) {
+      let bucket = target.get(d)
+      if (!bucket) { bucket = []; target.set(d, bucket) }
+      bucket.push(e)
+    }
+  }
+  return { banners, bannersByDay, timedByDay }
+}
+
+/** Single-pass day bucketing for open goal/todo marks within `[firstDay, lastDay]`. */
+export function indexMarksByDay(todos: Todo[], firstDay: string, lastDay: string, tz: string, now: number): Map<string, DayMark[]> {
+  const byDay = new Map<string, DayMark[]>()
+  if (!firstDay || !lastDay || lastDay < firstDay) return byDay
+  for (const t of todos) {
+    if (t.state !== "open") continue
+    let day: string | null
+    let mark: DayMark
+    if (t.kind === "goal") {
+      day = t.target_date
+      mark = { kind: "goal", todo: t }
+    } else {
+      day = todoDay(t, tz)
+      mark = { kind: "todo", todo: t, overdue: isOverdue(t, now) }
+    }
+    if (!day || day < firstDay || day > lastDay) continue
+    let bucket = byDay.get(day)
+    if (!bucket) { bucket = []; byDay.set(day, bucket) }
+    bucket.push(mark)
+  }
+  for (const bucket of byDay.values()) {
+    bucket.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "goal" ? -1 : 1) || Number(b.todo.star) - Number(a.todo.star) || (a.todo.due ?? 0) - (b.todo.due ?? 0))
+  }
+  return byDay
+}
+
+function layoutSpanIndexed(banners: IndexedBanner[], days: string[]): SpanLayout {
   const n = days.length
   const perCol = Array<number>(n).fill(0)
   if (!n) return { bars: [], rows: 0, perCol }
   const first = days[0], last = days[n - 1]
   const index = new Map(days.map((d, i) => [d, i]))
   const items: Omit<SpanBar, "row">[] = []
-  for (const e of events) {
-    if (e.status === "cancelled" || !isBannerEvent(e)) continue
-    const [rawStart, rawEnd] = eventDays(e, tz)
-    const evStart = rawStart, evEnd = rawEnd < rawStart ? rawStart : rawEnd
+  for (const { e, start: evStart, end: evEnd } of banners) {
     if (evEnd < first || evStart > last) continue
     const cutStart = evStart < first
     const cutEnd = evEnd > last
@@ -194,6 +278,133 @@ export function layoutSpan(events: CalEvent[], days: string[], tz: string): Span
     bars.push({ ...item, row })
   }
   return { bars, rows: trackEnds.length, perCol }
+}
+
+/** Packs all-day and >= 24h multi-day events across `days` into non-overlapping horizontal tracks.
+ *  Shared by the day/3-day/week top banner and month view week rows. */
+export function layoutSpan(events: CalEvent[], days: string[], tz: string): SpanLayout {
+  if (!days.length) return { bars: [], rows: 0, perCol: [] }
+  const banners: IndexedBanner[] = []
+  for (const e of events) {
+    if (e.status === "cancelled" || !isBannerEvent(e)) continue
+    const [rawStart, rawEnd] = eventDays(e, tz)
+    banners.push({ e, start: rawStart, end: rawEnd < rawStart ? rawStart : rawEnd })
+  }
+  return layoutSpanIndexed(banners, days)
+}
+
+/** maximum inline rows (spanning tracks + single-day timed events/marks) shown per day cell in month view */
+export const MONTH_CELL_MAX_ROWS = 4
+
+export type MonthDayItem =
+  | { kind: "event"; e: CalEvent }
+  | { kind: "mark"; mark: DayMark }
+
+export type MonthDayCell = {
+  day: string
+  /** 0-based grid row where single-day items start (strictly below every visible spanning bar covering this column) */
+  startRow: number
+  /** inline single-day timed events and todo/goal marks */
+  shown: MonthDayItem[]
+  /** all non-cancelled events on this day (banner first, then timed by start_ms) for the overflow popover */
+  allEvents: CalEvent[]
+  /** all open goal/todo marks on this day for the overflow popover */
+  allMarks: DayMark[]
+  /** count of hidden items in this column (overflowing spanning bars + overflowing timed events/marks) */
+  hidden: number
+}
+
+export type MonthWeekLayout = {
+  days: string[]
+  weekNumber: number
+  /** spanning bars drawn inline across the week (row < maxRows) */
+  bars: SpanBar[]
+  /** highest inline content row used across the week (0..maxRows) */
+  contentRows: number
+  /** true when any column in this week overflows and shows a "+N more" button */
+  hasMore: boolean
+  cells: MonthDayCell[]
+}
+
+const byStartThenId = (a: CalEvent, b: CalEvent) => a.start_ms - b.start_ms || a.id.localeCompare(b.id)
+
+function buildMonthWeek(
+  weekDays: string[],
+  indexed: DayEventIndex,
+  marksByDay: Map<string, DayMark[]>,
+  maxRows: number,
+): MonthWeekLayout {
+  const span = layoutSpanIndexed(indexed.banners, weekDays)
+  const bars = span.bars.filter((b) => b.row < maxRows)
+  let contentRows = bars.reduce((m, b) => Math.max(m, b.row + 1), 0)
+  let hasMore = false
+
+  const cells: MonthDayCell[] = weekDays.map((day, col) => {
+    let startRow = 0
+    let hiddenBars = 0
+    for (const b of span.bars) {
+      if (b.startCol <= col && col < b.startCol + b.span) {
+        if (b.row < maxRows) startRow = Math.max(startRow, b.row + 1)
+        else hiddenBars++
+      }
+    }
+    const dayBanners = indexed.bannersByDay.get(day)?.slice().sort(byStartThenId) ?? []
+    const timed = indexed.timedByDay.get(day)?.slice().sort(byStartThenId) ?? []
+    const allEvents = dayBanners.length ? [...dayBanners, ...timed] : timed
+    const allMarks = marksByDay.get(day) ?? []
+    const singleItems: MonthDayItem[] = [
+      ...timed.map((e): MonthDayItem => ({ kind: "event", e })),
+      ...allMarks.map((mark): MonthDayItem => ({ kind: "mark", mark })),
+    ]
+    const budget = Math.max(0, maxRows - startRow)
+    const shown = singleItems.slice(0, budget)
+    const hidden = hiddenBars + Math.max(0, singleItems.length - shown.length)
+    contentRows = Math.max(contentRows, startRow + shown.length)
+    if (hidden > 0) hasMore = true
+    return { day, startRow, shown, allEvents, allMarks, hidden }
+  })
+
+  return {
+    days: weekDays,
+    weekNumber: weekDays.length ? isoWeekNumber(weekDays[0]) : 1,
+    bars,
+    contentRows,
+    hasMore,
+    cells,
+  }
+}
+
+/** Packs one week row of Month view using `layoutSpan` for multi-day/all-day bars plus single-day timed rows & marks. */
+export function layoutMonthWeek(
+  events: CalEvent[],
+  todos: Todo[],
+  weekDays: string[],
+  tz: string,
+  now: number,
+  maxRows = MONTH_CELL_MAX_ROWS,
+): MonthWeekLayout {
+  const firstDay = weekDays[0] ?? "", lastDay = weekDays[weekDays.length - 1] ?? ""
+  const indexed = indexEventsByDay(events, firstDay, lastDay, tz)
+  const marksByDay = indexMarksByDay(todos, firstDay, lastDay, tz, now)
+  return buildMonthWeek(weekDays, indexed, marksByDay, maxRows)
+}
+
+/** Packs every week row of `day`'s calendar month with a single O(E + T) pass over events and todos. */
+export function layoutMonth(
+  events: CalEvent[],
+  todos: Todo[],
+  day: string,
+  tz: string,
+  now: number,
+  maxRows = MONTH_CELL_MAX_ROWS,
+): MonthWeekLayout[] {
+  const weeks = monthWeeks(day)
+  const firstDay = weeks[0]?.[0] ?? ""
+  const lastWeek = weeks[weeks.length - 1]
+  const lastDay = lastWeek?.[lastWeek.length - 1] ?? ""
+  const indexed = indexEventsByDay(events, firstDay, lastDay, tz)
+  const marksByDay = indexMarksByDay(todos, firstDay, lastDay, tz, now)
+  return weeks.map((w) => buildMonthWeek(w, indexed, marksByDay, maxRows))
 }
 
 export type Placed = { e: CalEvent; top: number; bottom: number; col: number; cols: number; cutStart: boolean; cutEnd: boolean }

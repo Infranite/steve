@@ -5,7 +5,7 @@ export default {
   title: "Calendar",
   sub: "Your schedule, synced from the calendars you connect",
   failed: "The calendar did not load",
-  view: { label: "Calendar view", day: "Day", week: "Week", three: "3 days", agenda: "Agenda" },
+  view: { label: "Calendar view", day: "Day", week: "Week", three: "3 days", month: "Month", agenda: "Agenda" },
   nav: { today: "Today", prev: "Earlier", next: "Later" },
   fresh: { asOf: "Data as of {{ago}}", notYet: "First sync still running", failed_one: "{{count}} calendar failed to sync", failed_other: "{{count}} calendars failed to sync", zone: "Shown in {{tz}}" },
   time: {
@@ -29,6 +29,8 @@ export default {
     more_one: "{{count}} more",
     more_other: "{{count}} more",
     less: "Show less",
+    weekNum: "Week {{n}}",
+    openDay: "Open day",
     now: "Now",
     goal: "Goal date: {{text}}",
     due: "Due: {{text}}",

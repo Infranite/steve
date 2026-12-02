@@ -3,20 +3,21 @@
  * week view, so these are Steve's own, drawn with its tokens: each calendar in its colour (the source's, else a series
  * colour), an invitation you have not answered dashed, a conflict with a red edge, a declined meeting faded, the
  * current time as a red line. */
-import { useState, type CSSProperties } from "react"
+import { useMemo, useState, type CSSProperties } from "react"
 import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, FlagIcon, SquareIcon } from "lucide-react"
 import { cn } from "cn"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { useT } from "@/i18n"
 import { ago } from "@/i18n/format"
 import type { CalSource } from "@/api/calendar"
-import type { Todo } from "@/todos/model"
+import { isOverdue, type Todo } from "@/todos/model"
 import { CalendarColorPicker } from "./color-picker"
-import { daysLabel, dayLong, monthLabel, weekdayLabel, weekdayNarrow } from "./format"
+import { dayLabel, daysLabel, dayLong, monthLabel, weekdayLabel, weekdayNarrow } from "./format"
 import {
-  awaitsReply, dayIn, declined, eventDays, groupCalendars, hmIn, hoursOf, isBannerEvent, layoutDay, layoutSpan, marksOn, monthGrid, onDay, plusDays, zoned,
-  type CalEvent, type DayMark, type Placed, type SpanBar,
+  awaitsReply, dayIn, declined, eventDays, groupCalendars, hmIn, hoursOf, isBannerEvent, layoutDay, layoutMonth, layoutSpan, marksOn, monthGrid, onDay, plusDays, zoned,
+  type CalEvent, type DayMark, type MonthDayCell, type Placed, type SpanBar,
 } from "./model"
 
 /** where the page is and how to get elsewhere: the links of a day, a view, an event */
@@ -70,18 +71,20 @@ function Block({ p, from, color, nav, tz, narrow }: { p: Placed; from: number; c
   )
 }
 
-/** one spanning bar in the top all-day strip (all-day or >= 24h multi-day event) */
-function SpanChip({ bar, colors, nav, tz }: { bar: SpanBar; colors: Colors; nav: Nav; tz: string }) {
+/** tooltip range text for a banner event (all-day or >= 24h timed multi-day) */
+function bannerRangeText(e: CalEvent, tz: string, when: (ev: CalEvent, zone: string) => string): string {
+  if (e.all_day) return when(e, tz)
+  const [d0, d1] = eventDays(e, tz)
+  return d0 !== d1 ? `${daysLabel(d0, d1)} · ${hmIn(e.start_ms, tz)}–${hmIn(e.end_ms, tz)}` : when(e, tz)
+}
+
+/** one spanning bar in the top all-day strip or a month week row (all-day or >= 24h multi-day event) */
+function SpanChip({ bar, colors, nav, tz, compact = false }: { bar: SpanBar; colors: Colors; nav: Nav; tz: string; compact?: boolean }) {
   const title = useTitle(), when = useWhen()
   const e = bar.e
   const c = colorFor(colors, e)
   const invite = awaitsReply(e), no = declined(e), subscribed = e.calendar.scope === "subscribed"
-  const [d0, d1] = eventDays(e, tz)
-  const rangeText = e.all_day
-    ? when(e, tz)
-    : d0 !== d1
-      ? `${daysLabel(d0, d1)} · ${hmIn(e.start_ms, tz)}–${hmIn(e.end_ms, tz)}`
-      : when(e, tz)
+  const rangeText = bannerRangeText(e, tz, when)
   const style: CSSProperties = {
     gridColumn: `${bar.startCol + 1} / span ${bar.span}`,
     gridRow: bar.row + 1,
@@ -93,7 +96,8 @@ function SpanChip({ bar, colors, nav, tz }: { bar: SpanBar; colors: Colors; nav:
       style={style}
       title={`${title(e)} · ${rangeText} · ${e.calendar.name}`}
       className={cn(
-        "flex h-6 min-w-0 items-center gap-1 overflow-hidden px-1.5 type-label text-foreground outline-none transition-shadow duration-120 hover:brightness-95 focus-visible:ring-2 focus-visible:ring-ring",
+        "flex min-w-0 items-center gap-1 overflow-hidden px-1.5 text-foreground outline-none transition-shadow duration-120 hover:brightness-95 focus-visible:ring-2 focus-visible:ring-ring",
+        compact ? "h-[21px] text-[12px] leading-none" : "h-6 type-label",
         bar.cutStart ? "ml-0 rounded-l-none" : "ml-1 rounded-l-[5px]",
         bar.cutEnd ? "mr-0 rounded-r-none" : "mr-1 rounded-r-[5px]",
         invite
@@ -123,12 +127,13 @@ function SpanChip({ bar, colors, nav, tz }: { bar: SpanBar; colors: Colors; nav:
   )
 }
 
-/** a single-day todo deadline or goal target mark inside the all-day strip or agenda */
-function MarkChip({ x }: { x: DayMark }) {
+/** a single-day todo deadline or goal target mark inside the all-day strip, month grid, or agenda */
+function MarkChip({ x, compact = false, style }: { x: DayMark; compact?: boolean; style?: CSSProperties }) {
   const t = useT()
-  if (x.kind === "goal") return <a href={"#/todos/" + x.todo.id} className="flex min-w-0 items-center gap-1 rounded-[5px] bg-primary/10 px-1.5 py-0.5 type-label text-primary hover:bg-primary/15" title={t("calendar:grid.goal", { text: x.todo.text })} data-cal-mark="goal">
+  const base = compact ? "mx-1 h-[21px] py-0 text-[11px] leading-none" : "py-0.5 type-label"
+  if (x.kind === "goal") return <a href={"#/todos/" + x.todo.id} style={style} className={cn("flex min-w-0 items-center gap-1 rounded-[5px] bg-primary/10 px-1.5 text-primary hover:bg-primary/15", base)} title={t("calendar:grid.goal", { text: x.todo.text })} data-cal-mark="goal">
     <FlagIcon className="size-3 shrink-0" aria-hidden /><span className="truncate">{x.todo.text}</span></a>
-  return <a href={"#/todos/" + x.todo.id} className={cn("flex min-w-0 items-center gap-1 rounded-[5px] bg-muted px-1.5 py-0.5 type-label hover:bg-accent", x.overdue ? "text-destructive" : "text-foreground/85")} title={t(x.overdue ? "calendar:grid.overdue" : "calendar:grid.due", { text: x.todo.text })} data-cal-mark="todo">
+  return <a href={"#/todos/" + x.todo.id} style={style} className={cn("flex min-w-0 items-center gap-1 rounded-[5px] bg-muted px-1.5 hover:bg-accent", base, x.overdue ? "text-destructive" : "text-foreground/85")} title={t(x.overdue ? "calendar:grid.overdue" : "calendar:grid.due", { text: x.todo.text })} data-cal-mark="todo">
     <SquareIcon className="size-3 shrink-0" aria-hidden /><span className="truncate">{x.todo.text}</span></a>
 }
 
@@ -254,6 +259,264 @@ export function Legend() {
       <span className="inline-flex items-center gap-1.5"><span className="h-3 w-4 rounded-[3px] bg-muted shadow-[inset_-2px_0_0_var(--destructive)]" aria-hidden />{t("calendar:legend.conflict")}</span>
       <span className="inline-flex items-center gap-1.5"><span className="h-3 w-4 rounded-[3px] bg-muted opacity-55" aria-hidden />{t("calendar:legend.declined")}</span>
       <span className="inline-flex items-center gap-1.5"><SquareIcon className="size-3" aria-hidden />{t("calendar:legend.due")}</span>
+    </div>
+  )
+}
+
+/* ───────── the month grid ───────── */
+/** fixed row height for month-view spanning bars and timed rows (px) */
+const MONTH_ROW_PX = 21
+
+function MonthTimedRow({
+  e,
+  day,
+  colors,
+  nav,
+  tz,
+  style,
+  onSelect,
+}: {
+  e: CalEvent
+  day: string
+  colors: Colors
+  nav: Nav
+  tz: string
+  style?: CSSProperties
+  onSelect?: () => void
+}) {
+  const t = useT(), title = useTitle()
+  const c = colorFor(colors, e)
+  const invite = awaitsReply(e), clash = !!e.conflicts_with?.length, no = declined(e)
+  const startsEarlier = dayIn(e.start_ms, tz) < day
+  const clock = startsEarlier ? "…" : hmIn(e.start_ms, tz)
+  const tip = `${title(e)} · ${hmIn(e.start_ms, tz)}–${hmIn(e.end_ms, tz)}${e.location ? " · " + e.location : ""} · ${e.calendar.name}${invite ? " · " + t("calendar:grid.invite") : ""}${clash ? " · " + t("calendar:grid.conflict") : ""}`
+  return (
+    <a
+      href={nav.event(e.id)}
+      style={style}
+      title={tip}
+      onClick={onSelect}
+      className={cn(
+        "mx-1 flex h-[21px] min-w-0 items-center gap-1 overflow-hidden rounded-[4px] px-1 text-left text-[12px] leading-none text-foreground outline-none hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-ring",
+        clash && "shadow-[inset_-2px_0_0_var(--destructive)]",
+        no && "opacity-50",
+        nav.selected === e.id && "bg-accent ring-1 ring-primary",
+      )}
+      data-cal-event={e.id}
+      data-cal-month-event={e.id}
+      data-cal-scope={e.calendar.scope ?? "mine"}
+      data-cal-invite={invite || undefined}
+      data-cal-conflict={clash || undefined}
+      data-cal-declined={no || undefined}
+    >
+      <span
+        className={cn("size-1.5 shrink-0 rounded-full", invite && "border-[1.5px] bg-transparent")}
+        style={invite ? { borderColor: c } : { backgroundColor: c }}
+        aria-hidden
+      />
+      <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{clock}</span>
+      <span className={cn("truncate", no && "line-through")}>{title(e)}</span>
+    </a>
+  )
+}
+
+function MonthMorePopover({
+  cell,
+  col,
+  colors,
+  nav,
+  tz,
+}: {
+  cell: MonthDayCell
+  col: number
+  colors: Colors
+  nav: Nav
+  tz: string
+}) {
+  const t = useT(), title = useTitle(), when = useWhen()
+  const [open, setOpen] = useState(false)
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger
+        render={
+          <button
+            type="button"
+            style={{ gridColumn: col + 1, gridRow: cell.startRow + cell.shown.length + 1 }}
+            className="mx-1 flex h-[21px] min-w-0 items-center rounded-[4px] px-1 text-left text-[11px] font-medium text-muted-foreground hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            data-cal-month-more={cell.day}
+          />
+        }
+      >
+        <span className="truncate">{t("calendar:grid.more", { count: cell.hidden })}</span>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-[min(300px,calc(100vw-24px))] gap-0 rounded-xl p-2.5" data-cal-month-popover={cell.day}>
+        <div className="mb-2 flex items-center justify-between gap-2 border-b pb-1.5">
+          <span className="type-callout font-medium">{dayLong(cell.day)}</span>
+          <a href={nav.day(cell.day)} onClick={() => setOpen(false)} className="type-footnote text-muted-foreground hover:text-foreground" data-cal-month-popover-day={cell.day}>
+            {t("calendar:grid.openDay")}
+          </a>
+        </div>
+        <div className="flex max-h-[320px] flex-col gap-1 overflow-y-auto">
+          {cell.allEvents.map((e) => {
+            if (isBannerEvent(e)) {
+              const c = colorFor(colors, e), invite = awaitsReply(e), no = declined(e), subscribed = e.calendar.scope === "subscribed"
+              return (
+                <a
+                  key={e.id}
+                  href={nav.event(e.id)}
+                  onClick={() => setOpen(false)}
+                  style={invite ? { borderColor: c } : { ...tint(c, subscribed ? 15 : 20), borderLeftColor: c }}
+                  title={`${title(e)} · ${bannerRangeText(e, tz, when)} · ${e.calendar.name}`}
+                  className={cn(
+                    "flex min-h-6 min-w-0 items-center gap-1 rounded-[5px] px-2 py-0.5 type-label text-foreground hover:brightness-95",
+                    invite ? "border border-dashed bg-card/60" : subscribed ? "border-l-2" : "border-l-[3px]",
+                    no && "opacity-55",
+                  )}
+                  data-cal-month-popover-event={e.id}
+                >
+                  {!e.all_day && dayIn(e.start_ms, tz) === cell.day && (
+                    <span className="shrink-0 tabular-nums text-muted-foreground">{hmIn(e.start_ms, tz)}</span>
+                  )}
+                  <span className={cn("truncate font-medium", no && "line-through")}>{title(e)}</span>
+                </a>
+              )
+            }
+            return (
+              <MonthTimedRow
+                key={e.id}
+                e={e}
+                day={cell.day}
+                colors={colors}
+                nav={nav}
+                tz={tz}
+                style={{ marginInline: 0 }}
+                onSelect={() => setOpen(false)}
+              />
+            )
+          })}
+          {cell.allMarks.map((m) => (
+            <MarkChip key={m.kind + m.todo.id} x={m} />
+          ))}
+        </div>
+      </PopoverContent>
+    </Popover>
+  )
+}
+
+/** Month view: Monday–Sunday weeks covering `day`'s month, reusing `layoutSpan` for continuous cross-day bars,
+ *  compact "HH:MM Title" rows per cell, and an affectUI Popover when a day overflows. */
+export function MonthGrid({
+  day,
+  events,
+  todos,
+  tz,
+  now,
+  nav,
+  colors,
+}: {
+  day: string
+  events: CalEvent[]
+  todos: Todo[]
+  tz: string
+  now: number
+  nav: Nav
+  colors: Colors
+}) {
+  const t = useT()
+  const today = dayIn(now, tz), month = day.slice(0, 7)
+  const overdueTick = todos.reduce(
+    (n, x) => (x.state === "open" && x.kind === "todo" && (x.due != null || x.due_date != null) && isOverdue(x, now) ? n + 1 : n),
+    0,
+  )
+  const weeks = useMemo(
+    () => layoutMonth(events, todos, day, tz, now),
+    // `today` + `overdueTick` capture every time-dependent transition (`isOverdue`) so clicks and quiet minute ticks hit cache.
+    [events, todos, day, tz, today, overdueTick], // eslint-disable-line react-hooks/exhaustive-deps
+  )
+  const todayCol = weeks.some((w) => w.days.includes(today)) ? weeks[0].days.findIndex((_, i) => weeks.some((w) => w.days[i] === today)) : -1
+  return (
+    <div className="min-w-0 overflow-hidden rounded-xl border bg-card" data-cal-month-grid={month}>
+      <div className="grid border-b" style={{ gridTemplateColumns: "1.75rem repeat(7, minmax(0, 1fr))" }}>
+        <span />
+        {weeks[0].days.map((d, i) => (
+          <div
+            key={d}
+            className={cn("border-l px-2 py-1.5 type-footnote", i === todayCol ? "font-medium text-foreground" : "text-muted-foreground")}
+          >
+            {weekdayLabel(d)}
+          </div>
+        ))}
+      </div>
+      {weeks.map((week, wIdx) => (
+        <div
+          key={week.days[0]}
+          className={cn("grid", wIdx > 0 && "border-t")}
+          style={{ gridTemplateColumns: "1.75rem minmax(0, 1fr)" }}
+          data-cal-month-week={week.days[0]}
+        >
+          <span
+            className="flex items-start justify-center pt-2 text-[11px] tabular-nums text-tertiary/80"
+            title={t("calendar:grid.weekNum", { n: week.weekNumber })}
+            data-cal-week-num={week.weekNumber}
+          >
+            {week.weekNumber}
+          </span>
+          <div className="relative min-w-0">
+            <div className="pointer-events-none absolute inset-0 grid grid-cols-7" aria-hidden>
+              {week.days.map((d) => {
+                const outside = d.slice(0, 7) !== month
+                return <span key={d} className={cn("border-l", outside && "bg-muted/25", d === today && "bg-primary/[0.03]")} />
+              })}
+            </div>
+            <div className="relative z-[1] grid grid-cols-7">
+              {week.days.map((d, col) => {
+                const outside = d.slice(0, 7) !== month
+                const isToday = d === today
+                const showMonth = !isToday && (d.endsWith("-01") || (wIdx === 0 && col === 0 && outside))
+                return (
+                  <div key={d} className="flex items-center px-1.5 pt-1.5 pb-1" data-cal-month-cell={d} data-cal-outside={outside || undefined}>
+                    <a
+                      href={nav.day(d)}
+                      aria-current={isToday ? "date" : undefined}
+                      aria-label={dayLong(d)}
+                      className={cn(
+                        "inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 text-[12px] tabular-nums transition-colors hover:bg-accent",
+                        isToday
+                          ? "bg-primary font-semibold text-primary-foreground hover:bg-primary"
+                          : outside
+                            ? "text-tertiary/80"
+                            : "font-medium text-foreground",
+                      )}
+                      data-cal-month-date={d}
+                    >
+                      {showMonth ? dayLabel(d) : Number(d.slice(8))}
+                    </a>
+                  </div>
+                )
+              })}
+            </div>
+            <div
+              className="relative z-[1] grid grid-cols-7 gap-y-0.5 pb-1.5"
+              style={{ gridAutoRows: `${MONTH_ROW_PX}px`, minHeight: `${MONTH_ROW_PX * 4 + 14}px` }}
+            >
+              {week.bars.map((bar) => (
+                <SpanChip key={bar.e.id} bar={bar} colors={colors} nav={nav} tz={tz} compact />
+              ))}
+              {week.cells.flatMap((cell, col) => [
+                ...cell.shown.map((item, idx) => {
+                  const pos: CSSProperties = { gridColumn: col + 1, gridRow: cell.startRow + idx + 1 }
+                  return item.kind === "event"
+                    ? <MonthTimedRow key={item.e.id} e={item.e} day={cell.day} colors={colors} nav={nav} tz={tz} style={pos} />
+                    : <MarkChip key={item.mark.kind + item.mark.todo.id} x={item.mark} compact style={pos} />
+                }),
+                ...(cell.hidden > 0
+                  ? [<MonthMorePopover key={`more-${cell.day}`} cell={cell} col={col} colors={colors} nav={nav} tz={tz} />]
+                  : []),
+              ])}
+            </div>
+          </div>
+        </div>
+      ))}
     </div>
   )
 }
