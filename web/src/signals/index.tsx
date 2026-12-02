@@ -11,7 +11,22 @@ import { flowApi, errText, sourceLabel, SOURCE_LABEL, type Signal, type SignalDe
 import { useHubQuery } from "@/data/use-hub-query"
 import { HubError } from "@/api"
 import { WORKSPACE_SETTING_DEFAULTS } from "@/gen"
+import { useRuntimeSetupHref } from "@/runtime-access"
 import { srcIcon, Json, Failed, Clamp, ms, RUN_STATUS } from "@/auto/common"
+import {
+  DEFAULT_OPEN_GROUPS,
+  OUTCOME_GROUP_KEYS,
+  groupCountOf,
+  isSignalGroupKey,
+  repairActionKey,
+  repairHrefFor,
+  signalDotOf,
+  signalGroupOf,
+  signalInlineReason,
+  signalRowKey,
+  signalStatsOf,
+  type SignalGroupKey,
+} from "@/auto/outcome-model"
 import { partyActor } from "@/actor"
 import { ActorAvatar } from "@/components/actor-avatar"
 import { t, useT } from "@/i18n"
@@ -19,24 +34,23 @@ import { t, useT } from "@/i18n"
 type Mode = "outcome" | "source"
 /* the range as the API takes it */
 type Range = "today" | "7d"
-/* each outcome group's label is misc:signals.group.<key> */
-const OUTCOME_GROUPS: [Group, string[]][] = [
-  ["need", ["need"]], ["failed", ["failed"]], ["item", ["item", "linked"]], ["digest", ["digest"]],
-  ["ignored", ["ignored"]], ["recorded", ["recorded"]], ["pending", ["pending"]],
-]
-type Group = "need" | "failed" | "item" | "digest" | "ignored" | "recorded" | "pending"
-const dotOf = (o: string) => (o === "need" ? "wait" : o === "failed" ? "fail" : o === "item" || o === "linked" ? "prop" : o === "pending" ? "run" : "idle")
 /* page state survives leaving and coming back, like the prototype's module-level filters */
 let mode: Mode = "outcome", range: Range = "today", query = ""
-const openGroups = new Set<string>(["need", "failed"])
+const openGroups = new Set<string>(DEFAULT_OPEN_GROUPS)
 
 /** `#/signals?e=<id>`: the signal to open and scroll to */
 const focusOf = () => new URLSearchParams(location.hash.split("?")[1] ?? "").get("e")
+/** `#/signals?g=<group>`: an outcome group to expand and scroll to */
+const focusGroupOf = (): SignalGroupKey | null => {
+  const g = new URLSearchParams(location.hash.split("?")[1] ?? "").get("g")
+  return isSignalGroupKey(g) ? g : null
+}
 
 export function SignalsView() {
   useShellStore()
   const t = useT(), [, force] = useState(0), r = () => force((x) => x + 1)
   const focus = focusOf()
+  const focusGroup = focusGroupOf()
   if (focus && range === "today") range = "7d"
   const [q, setQ] = useState(query)
   useEffect(() => { const h = setTimeout(() => { query = q; r() }, 300); return () => clearTimeout(h) }, [q])
@@ -45,24 +59,43 @@ export function SignalsView() {
   const src = useHubQuery(["flow", "sources-safe"], () => flowApi.sources().catch(() => null), { events: ["signal"], debounceMs: 300 })
   const connected = src.data ? src.data.some((s) => s.source !== "im" && s.connections.length > 0) : true
   const [row, setRow] = useState<string | null>(null)
+  const stats = useMemo(() => (L.data ? signalStatsOf(L.data) : null), [L.data])
   const groups = useMemo(() => {
     const xs = L.data?.items ?? []
-    const gs: [string, string, Signal[]][] = mode === "outcome"
-      ? OUTCOME_GROUPS.map(([k, os]) => [k, t(`misc:signals.group.${k}`), xs.filter((s) => os.includes(s.outcome))])
-      : [...new Set(xs.map((s) => s.source))].sort((a, b) => Object.keys(SOURCE_LABEL).indexOf(a) - Object.keys(SOURCE_LABEL).indexOf(b)).map((s) => [s, sourceLabel(s), xs.filter((x) => x.source === s)])
+    const gs: [string, string, Signal[], number][] = mode === "outcome"
+      ? OUTCOME_GROUP_KEYS.map((k) => {
+          const items = xs.filter((s) => signalGroupOf(s) === k)
+          return [k, t(`misc:signals.group.${k}`), items, groupCountOf(k, items.length, stats)]
+        })
+      : [...new Set(xs.map((s) => s.source))]
+          .sort((a, b) => Object.keys(SOURCE_LABEL).indexOf(a) - Object.keys(SOURCE_LABEL).indexOf(b))
+          .map((s) => {
+            const items = xs.filter((x) => x.source === s)
+            return [s, sourceLabel(s), items, items.length]
+          })
     return gs.filter((g) => g[2].length)
-  }, [L.data, mode, t])
+  }, [L.data, mode, stats, t])
   /* open the linked signal once it is loaded */
   const done = useRef<string | null>(null)
   useEffect(() => {
     if (!focus || !L.data || done.current === focus) return
     const s = L.data.items.find((x) => x.id === focus); if (!s) return
     done.current = focus
-    const g = OUTCOME_GROUPS.find((x) => x[1].includes(s.outcome))?.[0]
-    if (mode === "outcome" && g) openGroups.add(g)
-    setRow(rowKey(s)); r()
+    const g = signalGroupOf(s)
+    if (mode === "outcome") openGroups.add(g)
+    setRow(signalRowKey(s)); r()
     setTimeout(() => document.querySelector(`[data-sig-id="${CSS.escape(focus)}"]`)?.scrollIntoView({ block: "center" }), 250)
   }, [focus, L.data])
+  /* open the linked outcome group (`#/signals?g=blocked` / `?g=failed`) */
+  const doneGroup = useRef<string | null>(null)
+  useEffect(() => {
+    if (!focusGroup || !L.data || doneGroup.current === focusGroup) return
+    doneGroup.current = focusGroup
+    mode = "outcome"
+    openGroups.add(focusGroup)
+    r()
+    setTimeout(() => document.querySelector(`[data-sig-group="${CSS.escape(focusGroup)}"]`)?.scrollIntoView({ block: "start" }), 200)
+  }, [focusGroup, L.data])
 
   if (L.error && !L.data) return <Failed title={t("misc:signals.title")} msg={errText(L.error)} retry={() => void L.reload()} />
   /* nothing has ever been connected and nothing came in: no filters to show, only the way to start */
@@ -81,17 +114,17 @@ export function SignalsView() {
           sub={query ? undefined : range === "today" ? t("misc:signals.empty.todaySub") : undefined}
           action={!query && range === "today" ? <Button variant="outline" onClick={() => { range = "7d"; r() }} data-sig-week>{t("misc:signals.empty.seeWeek")}</Button> : undefined} />}
       <div key={mode} className="flex flex-col gap-6 anim-in">
-        {groups.map(([gk, gl, xs]) => {
+        {groups.map(([gk, gl, xs, totalCount]) => {
           const open = mode === "source" || openGroups.has(gk)
           const byG = groupRows(xs)
           return (
             <Collapsible key={gk} open={open} onOpenChange={(o) => { o ? openGroups.add(gk) : openGroups.delete(gk); r() }}>
               <CollapsibleTrigger className="group/sg mb-2 flex w-full items-center gap-1.5 text-left" data-sig-group={gk}>
                 <ChevronRightIcon className="size-3.5 text-muted-foreground transition-transform duration-180 ease-(--ease-out) group-aria-expanded/sg:rotate-90" aria-hidden />
-                <span className="type-label text-muted-foreground group-hover/sg:text-foreground">{gl}</span><span className="type-footnote tabular-nums text-muted-foreground">{xs.length}</span>
+                <span className="type-label text-muted-foreground group-hover/sg:text-foreground">{gl}</span><span className="type-footnote tabular-nums text-muted-foreground">{totalCount}</span>
               </CollapsibleTrigger>
               <CollapsibleContent>
-                <Group>{byG.map((g) => <SignalRow key={rowKey(g[0])} g={g} open={row === rowKey(g[0])} onOpen={(o) => setRow(o ? rowKey(g[0]) : null)} reload={() => void L.reload()} />)}</Group>
+                <Group>{byG.map((g) => <SignalRow key={signalRowKey(g[0])} g={g} groupLabel={mode === "outcome" ? gl : undefined} open={row === signalRowKey(g[0])} onOpen={(o) => setRow(o ? signalRowKey(g[0]) : null)} reload={() => void L.reload()} />)}</Group>
               </CollapsibleContent>
             </Collapsible>
           )
@@ -101,24 +134,37 @@ export function SignalsView() {
   )
 }
 
-/* one row per (group, outcome): a batch of 30 alerts of the same kind reads as one line */
-const rowKey = (s: Signal) => (s.group_key ? "g:" + s.group_key : "e:" + s.id) + "|" + s.outcome
+/* one row per (group, outcome[, skip_reason|blocker]): a batch of identical alerts reads as one line */
 function groupRows(xs: Signal[]) {
   const m = new Map<string, Signal[]>()
-  for (const s of xs) { const k = rowKey(s); m.set(k, [...(m.get(k) ?? []), s]) }
+  for (const s of xs) { const k = signalRowKey(s); m.set(k, [...(m.get(k) ?? []), s]) }
   return [...m.values()]
 }
 
-function SignalRow({ g, open, onOpen, reload }: { g: Signal[]; open: boolean; onOpen: (o: boolean) => void; reload: () => void }) {
+function SignalRow({ g, groupLabel, open, onOpen, reload }: { g: Signal[]; groupLabel?: string; open: boolean; onOpen: (o: boolean) => void; reload: () => void }) {
   const t = useT(), s0 = g[0], many = g.length > 1, Ic = srcIcon(s0.source)
+  const inlineReason = signalInlineReason(s0, groupLabel)
   return (
     <Collapsible open={open} onOpenChange={onOpen}>
-      <CollapsibleTrigger className="flex w-full items-center gap-3 rounded-lg px-2 py-2.5 text-left transition-colors hover:bg-accent" data-sig-row={s0.group_key ?? s0.id} data-sig-id={s0.id}>
-        <Ic className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.5} aria-label={sourceLabel(s0.source)} />
-        <span className="min-w-0 flex-1 truncate type-body">{many ? s0.group_label || s0.group_key : s0.summary}{many && <span className="ml-1.5 type-footnote tabular-nums text-muted-foreground">{t("misc:signals.count", { count: g.length })}</span>}</span>
-        {mode === "source" ? <span className="hidden items-center gap-1.5 type-footnote text-muted-foreground sm:inline-flex"><StatusDot s={dotOf(s0.outcome)} />{s0.outcome_label}</span>
-          : !many && s0.actor && <span className="hidden max-w-44 items-center gap-1.5 type-footnote text-muted-foreground sm:inline-flex"><ActorAvatar actor={partyActor({ id: s0.actor.party_id, name: s0.actor.name })} size={16} tooltip={false} /><span className="truncate">{s0.actor.name}</span></span>}
-        <span className="w-16 shrink-0 text-right type-footnote tabular-nums text-muted-foreground">{tm(s0.received)}</span>
+      <CollapsibleTrigger className="flex w-full items-start gap-3 rounded-lg px-2 py-2.5 text-left transition-colors hover:bg-accent" data-sig-row={s0.group_key ?? s0.id} data-sig-id={s0.id}>
+        <Ic className="mt-0.5 size-4 shrink-0 text-muted-foreground" strokeWidth={1.5} aria-label={sourceLabel(s0.source)} />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate type-body">{many ? s0.group_label || s0.group_key : s0.summary}{many && <span className="ml-1.5 type-footnote tabular-nums text-muted-foreground">{t("misc:signals.count", { count: g.length })}</span>}</span>
+          {inlineReason && (
+            <span
+              className={cn(
+                "mt-0.5 block truncate type-footnote",
+                s0.outcome === "failed" ? "text-destructive/85" : s0.outcome === "blocked" ? "text-attention" : "text-muted-foreground",
+              )}
+              data-sig-inline-reason
+            >
+              {inlineReason}
+            </span>
+          )}
+        </span>
+        {mode === "source" ? <span className="mt-0.5 hidden items-center gap-1.5 type-footnote text-muted-foreground sm:inline-flex"><StatusDot s={signalDotOf(s0.outcome)} />{s0.outcome_label}</span>
+          : !many && s0.actor && <span className="mt-0.5 hidden max-w-44 items-center gap-1.5 type-footnote text-muted-foreground sm:inline-flex"><ActorAvatar actor={partyActor({ id: s0.actor.party_id, name: s0.actor.name })} size={16} tooltip={false} /><span className="truncate">{s0.actor.name}</span></span>}
+        <span className="mt-0.5 w-16 shrink-0 text-right type-footnote tabular-nums text-muted-foreground">{tm(s0.received)}</span>
       </CollapsibleTrigger>
       <CollapsibleContent data-sig-detail={s0.id}>
         <SignalDetailBox g={g} reload={reload} />
@@ -131,6 +177,7 @@ const keepDays = () => st.settings.keepRaw || WORKSPACE_SETTING_DEFAULTS.keepRaw
 const rangeLabel = (r: Range) => (r === "today" ? t("misc:signals.today") : t("misc:signals.week"))
 function SignalDetailBox({ g, reload }: { g: Signal[]; reload: () => void }) {
   const t = useT(), s0 = g[0], many = g.length > 1
+  const runtimeSetupHref = useRuntimeSetupHref(s0.outcome === "blocked")
   const [raw, setRaw] = useState<{ v?: unknown; gone?: boolean; err?: string } | null>(null)
   const [runs, setRuns] = useState<SignalDetail["runs"] | null>(null), [showRuns, setShowRuns] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -156,12 +203,25 @@ function SignalDetailBox({ g, reload }: { g: Signal[]; reload: () => void }) {
   }
   const who = s0.handled_by ? botName(s0.handled_by) : ""
   const item = s0.work_item_id ? getItem(s0.work_item_id) : undefined
+  const detailReason = s0.reason || (s0.outcome === "blocked" ? s0.outcome_label : "")
+  const metaParts = [
+    !many ? s0.actor?.name : null,
+    !many ? s0.connection?.name : null,
+    !many && (s0.actor || s0.connection) ? sourceLabel(s0.source) : null,
+    s0.outcome === "ignored" && s0.skip_reason ? t(`misc:signals.skipReason.${s0.skip_reason}`) : null,
+  ].filter(Boolean)
   const LINK = "inline-flex items-center gap-1 type-footnote hover:text-foreground"
   return (
     <div className="flex flex-col gap-2.5 px-2 pb-4 pl-9 type-callout text-muted-foreground">
       {many && <div className="max-h-48 overflow-y-auto border-l pl-3">{g.map((x) => <div key={x.id} className="flex gap-2 py-0.5 text-foreground"><span className="min-w-0 flex-1 truncate">{x.summary}</span><span className="shrink-0 tabular-nums text-muted-foreground">{tm(x.received)}</span></div>)}</div>}
-      {!many && (s0.actor || s0.connection) && <div className="type-footnote">{[s0.actor?.name, s0.connection?.name, sourceLabel(s0.source)].filter(Boolean).join(" · ")}</div>}
-      {s0.reason && <div className={cn("flex min-w-0 gap-1", s0.outcome === "failed" && "text-destructive")} data-sig-reason>{who && <span className="shrink-0 text-foreground">{t("misc:signals.who", { who })}</span>}<Clamp text={s0.reason} /></div>}
+      {metaParts.length > 0 && <div className="type-footnote" data-sig-skip-reason={s0.skip_reason ?? undefined}>{metaParts.join(" · ")}</div>}
+      {detailReason && <div className={cn("flex min-w-0 gap-1", s0.outcome === "failed" && "text-destructive", s0.outcome === "blocked" && "text-attention")} data-sig-reason>{who && <span className="shrink-0 text-foreground">{t("misc:signals.who", { who })}</span>}<Clamp text={detailReason} /></div>}
+      {s0.outcome === "blocked" && (
+        <a href={repairHrefFor(s0.blocker, runtimeSetupHref)} className="inline-flex items-center gap-1 self-start type-footnote text-attention hover:underline" data-sig-repair>
+          <span>{t(`misc:signals.repair.${repairActionKey(s0.blocker)}`)}</span>
+          <ArrowRightIcon className="size-3 shrink-0" aria-hidden />
+        </a>
+      )}
       {s0.work_item_id && <a href={"#/items/" + s0.work_item_id} className="group inline-flex min-w-0 items-center gap-1.5 self-start text-blue" data-sig-item><span className="font-mono type-footnote steve-link">{s0.work_item_id}</span><span className="truncate steve-link">{item?.t ?? ""}</span><ArrowRightIcon className="size-3 shrink-0" aria-hidden /></a>}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
         {s0.flow && <a href={s0.flow.kind === "schedule" ? "#/auto/schedules" : "#/auto/rule/" + s0.flow.id} className={LINK} data-sig-flow><WorkflowIcon className="size-3.5" aria-hidden />{s0.flow.kind === "schedule" ? t("misc:signals.bySchedule", { name: s0.flow.name }) : t("misc:signals.byFlow", { name: s0.flow.name })}</a>}

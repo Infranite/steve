@@ -340,6 +340,38 @@ impl<C: Read> RunRows<'_, C> {
         )
     }
 
+    /// Batch-loads `flow_runs.context` for the given run ids in `ws`.
+    pub fn contexts_by_ids<'a>(
+        &mut self,
+        ws: &str,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<std::collections::HashMap<String, Value>> {
+        let mut unique: Vec<&str> = ids.into_iter().collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut out = std::collections::HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(500) {
+            for (id, ctx) in self.0.all(
+                Query::select()
+                    .columns(["id", "context"])
+                    .from("flow_runs")
+                    .and_where(Expr::col("workspace_id").eq(ws))
+                    .and_where(Expr::col("id").is_in(chunk.iter().copied())),
+                |row| {
+                    let ctx = row
+                        .get::<String>(1)
+                        .ok()
+                        .and_then(|raw| serde_json::from_str(&raw).ok())
+                        .unwrap_or(Value::Null);
+                    Ok((row.get::<String>(0)?, ctx))
+                },
+            )? {
+                out.insert(id, ctx);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn interrupted(&mut self, schedules: bool) -> Result<Vec<String>> {
         let kind = Expr::col(("f", "kind"));
         self.0.all(

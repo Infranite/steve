@@ -186,6 +186,10 @@ async fn configured_bot_brings_its_duty_and_rules() {
     assert!(p.contains("你的职责：运维值班"));
     assert!(p.contains("只看告警，别的都忽略"));
     assert_eq!(e.signal_row(&evt).handled_by.unwrap(), "ops");
+    let (st, detail) = api(&e, WS, "GET", &format!("/signals/{evt}"), None).await;
+    assert_eq!(st, 200, "{detail}");
+    assert_eq!(detail["skip_reason"], "rule_skipped");
+    assert_eq!(detail["runs"][0]["skip_reason"], "rule_skipped");
     // a bot of another workspace cannot be referenced
     let mut cfg = bot_cfg();
     cfg["bot_id"] = json!("w2bot");
@@ -253,6 +257,49 @@ async fn gateway_timeout_fails_the_plan_without_scheduling_another_model_call() 
     e.env.clock.advance(10 * 60 * 1000);
     assert!(steve_flow::testkit::claim_due(&e.flow).unwrap().is_empty());
     assert_eq!(e.env.gateway.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn local_node_updating_settles_as_blocked_with_typed_blocker_and_not_failed() {
+    use steve_modules::gateway::GatewayError;
+
+    let e = env();
+    let flow_id = flow(&e, triage(bot_cfg())).await;
+    e.env.gateway.fail_with(GatewayError::LocalNodeUpdating);
+    let evt = ingest(&e, "m_blk", "Sarah：请帮我看下 PR", "").await;
+    eventually_sync("the blocked gateway plan settles", || {
+        outcome(&e, &evt) == "blocked"
+    })
+    .await;
+    let run = run_of(&e, &evt);
+    let row = e.run_row(&run);
+    assert_eq!(row.status, "done");
+    assert_eq!(row.outcome.as_deref(), Some("blocked"));
+    assert!(row.error.is_none());
+
+    let (st, list) = api(&e, WS, "GET", "/signals", None).await;
+    assert_eq!(st, 200, "{list}");
+    assert_eq!(list["stats"]["failed"], 0);
+    assert_eq!(list["stats"]["blocked"], 1);
+    assert_eq!(
+        list["by_flow"],
+        json!([{"flow_id": flow_id, "failed": 0, "blocked": 1}])
+    );
+    assert_eq!(list["blocked_groups"][0]["count"], 1);
+    assert_eq!(
+        list["blocked_groups"][0]["blocker"],
+        json!({
+            "kind": "node_unavailable",
+            "code": "local_node_updating",
+            "repair": "devices"
+        })
+    );
+
+    let (st, detail) = api(&e, WS, "GET", &format!("/signals/{evt}"), None).await;
+    assert_eq!(st, 200, "{detail}");
+    assert_eq!(detail["outcome"], "blocked");
+    assert_eq!(detail["blocker"]["code"], "local_node_updating");
+    assert_eq!(detail["runs"][0]["blocker"]["code"], "local_node_updating");
 }
 
 #[tokio::test]

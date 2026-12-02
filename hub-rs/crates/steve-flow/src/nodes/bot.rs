@@ -305,6 +305,15 @@ impl NodeKind for BotNode {
                 }
                 o
             }
+            Ok(Err(steve_modules::gateway::GatewayError::LocalNodeUpdating)) => {
+                let why = steve_modules::gateway::GatewayError::LocalNodeUpdating.to_string();
+                tracing::info!(run = %cx.run.id, node = %cx.node.id, "bot node blocked: local node updating");
+                return NodeOutcome::blocked(
+                    steve_types::SignalBlocker::local_node_updating(),
+                    why.clone(),
+                    Some(why),
+                );
+            }
             Ok(Err(e)) => {
                 tracing::warn!(run = %cx.run.id, node = %cx.node.id, "bot node: gateway failed: {e}");
                 return NodeOutcome::Fail(format!("{} 没有给出判断：{e}", bot.name));

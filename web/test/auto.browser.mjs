@@ -161,7 +161,7 @@ const run = async ({ width, height, scheme }) => {
     sigs = { stats: { total: 1, need: 0, item: 0, quiet: 0 }, items: [{ id: "ev_1", source: "mail", type: "mail.received", summary: "AWS 账单", group_key: null, group_label: null, thread_key: null, connection: null, actor: null,
       outcome: "failed", outcome_label: "处理失败", reason, handled_by: null, flow: { id: "flw_1", name: "分支对不上", kind: "flow" }, work_item_id: null, decision_id: null, received: Date.now(), raw_available: false }] }
     await page.reload(); await page.locator('[data-sig-group="failed"]').waitFor()
-    assert.equal(await page.locator('[data-sig-group="failed"]').innerText(), "处理失败\n1")
+    assert.equal(await page.locator('[data-sig-group="failed"]').innerText(), "系统失败\n1")
     await page.locator('[data-sig-row="ev_1"]').click()
     const box = page.locator("[data-sig-reason] [data-clamp] > span").first()
     await page.locator("[data-sig-reason] [data-clamp-toggle]").waitFor()

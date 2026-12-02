@@ -142,7 +142,8 @@ pub use project_rows::{ProjectRows, TagRows};
 pub use revisions::Revisions;
 pub use run_rows::{NewRun, NewStep, RunRow, RunRows, RunStep, StartupRecord};
 pub use signal_rows::{
-    NewCorrection, NewSignal, SignalFilter, SignalRow, SignalRows, SignalTriage,
+    BlockedSignalRow, NewCorrection, NewSignal, SignalFilter, SignalListRows, SignalRow,
+    SignalRows, SignalTriage,
 };
 pub(crate) use sqlite::Sqlite;
 pub use steward_rows::{Key as StewardKey, Steward, Stewards};

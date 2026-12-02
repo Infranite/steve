@@ -384,6 +384,20 @@ pub struct SignalFilter<'a> {
     pub matching_sources: &'a [&'a str],
 }
 
+pub struct BlockedSignalRow {
+    pub label: String,
+    pub reason: String,
+    pub received: i64,
+    pub run: Option<String>,
+}
+
+pub struct SignalListRows {
+    pub counts: Vec<(String, i64)>,
+    pub by_flow: Vec<(String, String, i64)>,
+    pub blocked_rows: Vec<BlockedSignalRow>,
+    pub rows: Vec<SignalRow>,
+}
+
 pub struct SignalRow {
     pub id: String,
     pub source: String,
@@ -399,6 +413,7 @@ pub struct SignalRow {
     pub reason: String,
     pub handled_by: Option<String>,
     pub flow: Option<String>,
+    pub run: Option<String>,
     pub item: Option<String>,
     pub decision: Option<String>,
     pub raw_available: bool,
@@ -422,11 +437,12 @@ fn signal(row: &super::Row<'_>) -> Result<SignalRow> {
         reason: row.get(11)?,
         handled_by: row.get(12)?,
         flow: row.get(13)?,
-        item: row.get(14)?,
-        decision: row.get(15)?,
-        raw_available: row.get(16)?,
-        occurred: row.get(17)?,
-        received: row.get(18)?,
+        run: row.get(14)?,
+        item: row.get(15)?,
+        decision: row.get(16)?,
+        raw_available: row.get(17)?,
+        occurred: row.get(18)?,
+        received: row.get(19)?,
     })
 }
 
@@ -446,6 +462,7 @@ fn with_projection(q: &mut sea_query::SelectStatement) -> &mut sea_query::Select
         "reason",
         "handled_by",
         "flow_id",
+        "run_id",
         "work_item_id",
         "decision_id",
     ])
@@ -489,7 +506,7 @@ impl<C: Read> SignalRows<'_, C> {
         viewer: &crate::base::Viewer,
         filter: &SignalFilter<'_>,
         limit: u64,
-    ) -> Result<(Vec<(String, i64)>, Vec<SignalRow>)> {
+    ) -> Result<SignalListRows> {
         use sea_query::{Cond, Func};
 
         let dialect = self.0.db().dialect();
@@ -499,15 +516,14 @@ impl<C: Read> SignalRows<'_, C> {
             q.and_where(Expr::col("source").eq(source));
         }
         if let Some(text) = filter.text {
-            let matched = ["summary", "group_key", "outcome_label"].into_iter().fold(
-                Cond::any(),
-                |condition, col| {
+            let matched = ["summary", "group_key", "outcome_label", "reason"]
+                .into_iter()
+                .fold(Cond::any(), |condition, col| {
                     condition.add(dialect.contains(
                         Func::cust("lower").arg(Expr::col(col)).into(),
                         Expr::value(text),
                     ))
-                },
-            );
+                });
             let matched = if filter.matching_sources.is_empty() {
                 matched
             } else {
@@ -522,6 +538,37 @@ impl<C: Read> SignalRows<'_, C> {
                 .group_by_col("outcome"),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let by_flow = self.0.all(
+            q.clone()
+                .columns(["flow_id", "outcome"])
+                .expr(Func::count(Expr::col("id")))
+                .and_where(Expr::col("flow_id").is_not_null())
+                .and_where(Expr::col("outcome").is_in(["failed", "blocked"]))
+                .group_by_columns(["flow_id", "outcome"]),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let has_blocked = counts
+            .iter()
+            .any(|(outcome, count)| outcome == "blocked" && *count > 0);
+        let blocked_rows = if has_blocked {
+            self.0.all(
+                q.clone()
+                    .columns(["outcome_label", "reason", "received", "run_id"])
+                    .and_where(Expr::col("outcome").eq("blocked"))
+                    .order_by("received", Order::Desc)
+                    .order_by_expr(dialect.insertion_order(None), Order::Desc),
+                |row| {
+                    Ok(BlockedSignalRow {
+                        label: row.get(0)?,
+                        reason: row.get(1)?,
+                        received: row.get(2)?,
+                        run: row.get(3)?,
+                    })
+                },
+            )?
+        } else {
+            Vec::new()
+        };
         if let Some(outcome) = filter.outcome {
             q.and_where(Expr::col("outcome").eq(outcome));
         }
@@ -532,7 +579,12 @@ impl<C: Read> SignalRows<'_, C> {
                 .limit(limit),
             signal,
         )?;
-        Ok((counts, rows))
+        Ok(SignalListRows {
+            counts,
+            by_flow,
+            blocked_rows,
+            rows,
+        })
     }
 }
 

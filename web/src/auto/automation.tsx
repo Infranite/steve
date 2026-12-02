@@ -9,9 +9,11 @@ import { Switch } from "@/components/ui/switch"
 import { Page, Row, Segmented, Empty, go, Panel, Section, Chevron, FieldRow, Tile, Pill, Notice, Disclosure } from "@/ui"
 import { cn } from "cn"
 import { toast, tm } from "@/store"
-import { flowApi, errText, sourceLabel, type FlowSummary, type Schedule, type Signal, type Source } from "@/api/flow"
+import { flowApi, errText, sourceLabel, type BlockedSignalGroup, type FlowSummary, type Schedule, type SignalList, type Source } from "@/api/flow"
 import { useHubQuery, type HubQuery } from "@/data/use-hub-query"
+import { useRuntimeSetupHref } from "@/runtime-access"
 import { srcIcon, Failed } from "@/auto/common"
+import { blockedGroupsOf, flowCountsMap, repairActionKey, repairHrefFor, signalStatsOf } from "@/auto/outcome-model"
 import { NewRuleDialog } from "@/auto/new-rule"
 import { Schedules, NewScheduleDialog } from "@/auto/schedules"
 import { RuleView } from "@/auto/rule"
@@ -38,10 +40,16 @@ export function AutomationView({ tab }: { tab: Tab }) {
   const src = useHubQuery(["flow", "sources"], () => flowApi.sources(), { events: ["signal"], debounceMs: 300 })
   const [dialog, setDialog] = useState<null | "rule" | "schedule">(null)
   const t = useT()
-  /* today's signals, in one line under the title: the way to 信号 and the count that matters there */
-  const st = sig.data?.stats, failed = (sig.data?.items ?? []).filter((s) => s.outcome === "failed").length
-  const pulse = st ? (st.total
-    ? <a href="#/signals" className="hover:text-foreground hover:underline" data-auto-pulse>{[t("auto:pulse.signals", { count: st.total }), st.need ? t("auto:pulse.need", { count: st.need }) : "", failed ? t("auto:pulse.failed", { count: failed }) : ""].filter(Boolean).join(t("auto:pulse.sep"))}</a>
+  /* today's signals, in one line under the title: full server-side window counts, showing only non-zero attention items */
+  const stats = sig.data ? signalStatsOf(sig.data) : null
+  const blockedGroups = blockedGroupsOf(sig.data)
+  const pulse = stats ? (stats.total
+    ? <a href="#/signals" className="hover:text-foreground hover:underline" data-auto-pulse>{[
+        t("auto:pulse.signals", { count: stats.total }),
+        stats.need ? t("auto:pulse.need", { count: stats.need }) : "",
+        stats.blocked ? t("auto:pulse.blocked", { count: stats.blocked }) : "",
+        stats.failed ? t("auto:pulse.failed", { count: stats.failed }) : "",
+      ].filter(Boolean).join(t("auto:pulse.sep"))}</a>
     : <a href="#/signals" className="hover:text-foreground hover:underline" data-auto-pulse>{t("auto:pulse.none")}</a>) : t("auto:sub")
   const fresh = flows.data && !flows.data.length && sch.data && !sch.data.length
   return (
@@ -51,10 +59,11 @@ export function AutomationView({ tab }: { tab: Tab }) {
       {dialog === "rule" && <NewRuleDialog onClose={() => setDialog(null)} />}
       {dialog === "schedule" && <NewScheduleDialog onClose={() => setDialog(null)} onSaved={() => void sch.reload()} />}
       <div className="flex flex-col gap-8">
-        <Attention tab={tab} flows={flows.data} schedules={sch.data} signals={sig.data?.items} sources={src.data} />
+        <BlockedNotice groups={blockedGroups} total={stats?.blocked ?? 0} />
+        <Attention tab={tab} flows={flows.data} schedules={sch.data} signals={sig.data} sources={src.data} />
         {tab === "rules" && (fresh
           ? <Guide accounts={realSources(src.data).reduce((n, s) => n + s.connections.length, 0)} onFlow={() => setDialog("rule")} onSchedule={() => setDialog("schedule")} />
-          : <FlowList L={flows} signals={sig.data?.items} sources={src.data} onNew={() => setDialog("rule")} />)}
+          : <FlowList L={flows} signals={sig.data} sources={src.data} onNew={() => setDialog("rule")} />)}
         {tab === "rules" && <AllowPrivate />}
         {tab === "schedules" && <Schedules L={sch} onNew={() => setDialog("schedule")} />}
         {tab === "sources" && <SourceList L={src} />}
@@ -63,13 +72,54 @@ export function AutomationView({ tab }: { tab: Tab }) {
   )
 }
 
+/** deduplicated environment blockers with direct repair entry; hidden completely when nothing is blocked */
+function BlockedNotice({ groups, total }: { groups: BlockedSignalGroup[]; total: number }) {
+  const t = useT()
+  const active = groups.length > 0 && total > 0
+  const runtimeSetupHref = useRuntimeSetupHref(active)
+  if (!active) return null
+  if (groups.length === 1) {
+    const g = groups[0]
+    const reason = (g.reason || g.label || "").trim()
+    const repairHref = repairHrefFor(g.blocker, runtimeSetupHref)
+    const repairLabel = t(`auto:blocked.repair.${repairActionKey(g.blocker)}`)
+    return (
+      <Notice tone="attention" data-auto-blocked action={
+        <span className="flex shrink-0 items-center gap-3 whitespace-nowrap">
+          <a href={repairHref} className="steve-link" data-auto-blocked-repair>{repairLabel}</a>
+          <a href="#/signals?g=blocked" className="type-footnote text-muted-foreground hover:text-foreground hover:underline" data-auto-blocked-signals>{t("auto:blocked.viewSignals")}</a>
+        </span>
+      }>
+        {reason ? t("auto:blocked.single", { count: total, reason }) : t("auto:blocked.singleNoReason", { count: total })}
+      </Notice>
+    )
+  }
+  return (
+    <Notice tone="attention" data-auto-blocked action={<a href="#/signals?g=blocked" className="whitespace-nowrap steve-link" data-auto-blocked-signals>{t("auto:blocked.viewSignals")}</a>}>
+      <div>{t("auto:blocked.multiTitle", { count: total })}</div>
+      <ul className="mt-1.5 flex flex-col gap-1">
+        {groups.slice(0, 3).map((g, i) => {
+          const reason = (g.reason || g.label || "").trim()
+          const repairHref = repairHrefFor(g.blocker, runtimeSetupHref)
+          const repairLabel = t(`auto:blocked.repair.${repairActionKey(g.blocker)}`)
+          return (
+            <li key={`${g.blocker?.code ?? g.label}:${i}`} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 type-footnote">
+              <span className="min-w-0 flex-1 text-foreground/85">{reason}{" · "}<span className="tabular-nums text-muted-foreground">{t("auto:blocked.groupCount", { count: g.count })}</span></span>
+              <a href={repairHref} className="shrink-0 steve-link" data-auto-blocked-repair>{repairLabel}</a>
+            </li>
+          )
+        })}
+      </ul>
+    </Notice>
+  )
+}
+
 /** what needs you in the other tabs (the open tab marks its own rows); nothing at all when all is well */
-function Attention({ tab, flows, schedules, signals, sources }: { tab: Tab; flows?: FlowSummary[]; schedules?: Schedule[]; signals?: Signal[]; sources?: Source[] }) {
+function Attention({ tab, flows, schedules, signals, sources }: { tab: Tab; flows?: FlowSummary[]; schedules?: Schedule[]; signals?: SignalList; sources?: Source[] }) {
   const t = useT()
   const xs: { key: string; text: string; href: string }[] = []
-  const failedBy = new Map<string, number>()
-  for (const s of signals ?? []) if (s.outcome === "failed" && s.flow?.kind === "flow") failedBy.set(s.flow.id, (failedBy.get(s.flow.id) ?? 0) + 1)
-  if (tab !== "rules") for (const f of flows ?? []) { const n = failedBy.get(f.id); if (n) xs.push({ key: "f" + f.id, text: t("auto:attn.flowFailed", { name: f.name, count: n }), href: "#/signals" }) }
+  const flowCounts = flowCountsMap(signals)
+  if (tab !== "rules") for (const f of flows ?? []) { const n = flowCounts.get(f.id)?.failed ?? 0; if (n) xs.push({ key: "f" + f.id, text: t("auto:attn.flowFailed", { name: f.name, count: n }), href: "#/signals?g=failed" }) }
   if (tab !== "schedules") for (const s of schedules ?? []) if (s.enabled && s.last?.status === "failed") xs.push({ key: "s" + s.id, text: t("auto:attn.scheduleFailed", { name: s.name }), href: "#/auto/schedules" })
   if (tab !== "sources") for (const s of realSources(sources)) {
     const bad = s.connections.filter((c) => c.status !== "ok").length
@@ -109,7 +159,7 @@ function Guide({ accounts, onFlow, onSchedule }: { accounts: number; onFlow: () 
   )
 }
 
-function FlowList({ L, signals, sources, onNew }: { L: HubQuery<FlowSummary[]>; signals?: Signal[]; sources?: Source[]; onNew: () => void }) {
+function FlowList({ L, signals, sources, onNew }: { L: HubQuery<FlowSummary[]>; signals?: SignalList; sources?: Source[]; onNew: () => void }) {
   const [busy, setBusy] = useState<string | null>(null)
   const t = useT()
   if (L.error && !L.data) return <Failed title="" msg={errText(L.error)} retry={() => void L.reload()} />
@@ -126,22 +176,26 @@ function FlowList({ L, signals, sources, onNew }: { L: HubQuery<FlowSummary[]>; 
     const ys = (f.trigger.types ?? []).map((k) => typeLabel.get(k) ?? k)
     return ys.length ? t("auto:flows.trigger", { source: sourceLabel(f.trigger.source), types: ys.join(t("auto:sep.list")) }) : sourceLabel(f.trigger.source)
   }
-  const failed = (id: string) => (signals ?? []).filter((s) => s.outcome === "failed" && s.flow?.id === id).length
+  const counts = flowCountsMap(signals)
   /* on ones first, then the most recently run */
   const xs = [...L.data].sort((a, b) => Number(b.enabled) - Number(a.enabled) || (b.last_run ?? 0) - (a.last_run ?? 0))
   return (
     <Panel data-flow-list>{xs.map((f) => {
-      const bad = failed(f.id)
+      const bad = counts.get(f.id)?.failed ?? 0
+      const blocked = counts.get(f.id)?.blocked ?? 0
       return (
         <div key={f.id} className="flex items-center gap-3 rounded-lg px-3 py-3 transition-colors hover:bg-accent anim-in">
           <Tile I={srcIcon(f.trigger?.source)} className={cn(!f.enabled && "opacity-60")} />
           <button type="button" className="min-w-0 flex-1 text-left" onClick={() => go("#/auto/rule/" + f.id)} data-rule-row={f.id}>
             <div className={cn("truncate type-body font-medium", !f.enabled && "text-muted-foreground")}>{f.name}</div>
             <div className="mt-0.5 truncate type-footnote text-muted-foreground">{f.description || trigger(f)}</div>
-            {/* on a phone the failures go under the description: a pill beside it leaves the description a few characters */}
+            {/* on a phone the failures/blocks go under the description; when both exist, keep blocked as quiet footnote */}
             {bad > 0 && <div className="mt-0.5 truncate type-footnote text-destructive sm:hidden" data-flow-failed-line>{t("auto:flows.failedToday", { count: bad })}</div>}
+            {blocked > 0 && bad === 0 && <div className="mt-0.5 truncate type-footnote text-attention sm:hidden" data-flow-blocked-line>{t("auto:flows.blockedToday", { count: blocked })}</div>}
+            {blocked > 0 && bad > 0 && <div className="mt-0.5 truncate type-footnote text-muted-foreground" data-flow-blocked-footnote>{t("auto:flows.blockedFootnote", { count: blocked })}</div>}
           </button>
           {bad > 0 ? <Pill tone="destructive" className="hidden sm:inline-flex" data-flow-failed>{t("auto:flows.failedToday", { count: bad })}</Pill>
+            : blocked > 0 ? <Pill tone="attention" className="hidden sm:inline-flex" data-flow-blocked>{t("auto:flows.blockedToday", { count: blocked })}</Pill>
             : <span className="hidden shrink-0 type-footnote tabular-nums text-muted-foreground sm:inline" title={t("auto:flows.runs24", { count: f.runs24 })}>{!f.enabled ? t("auto:disabled") : f.last_run ? t("auto:rule.lastRun", { time: tm(f.last_run) }) : t("auto:flows.neverRan")}</span>}
           <Switch checked={f.enabled} disabled={busy === f.id} onCheckedChange={(v) => void toggle(f, v)} aria-label={t("auto:enableName", { name: f.name })} />
         </div>

@@ -31,13 +31,27 @@ export default {
   pulse: {
     signals_other: "今天 {{count}} 条信号",
     need_other: "{{count}} 条需要你",
-    failed_other: "{{count}} 条处理失败",
+    blocked_other: "{{count}} 条环境受阻",
+    failed_other: "{{count}} 条系统失败",
     none: "今天还没有信号",
     sep: " · ",
   },
+  /* deduplicated environment preconditions blocking flows today */
+  blocked: {
+    single_other: "环境受阻 {{count}} 条：{{reason}}",
+    singleNoReason_other: "今天有 {{count}} 条事件因环境受阻未运行",
+    multiTitle_other: "今天有 {{count}} 条事件因环境受阻未运行",
+    groupCount_other: "{{count}} 条",
+    viewSignals: "查看信号",
+    repair: {
+      devices: "去设备页修复",
+      connections: "去检查连接",
+      models: "去检查模型设置",
+    },
+  },
   /* what needs you, above the tabs */
   attn: {
-    flowFailed_other: "流程「{{name}}」今天有 {{count}} 条事件处理失败",
+    flowFailed_other: "流程「{{name}}」今天有 {{count}} 条事件系统失败",
     scheduleFailed: "定时任务「{{name}}」上次运行失败",
     reauth_other: "{{name}}：{{count}} 个账号要重新授权",
   },
@@ -64,6 +78,8 @@ export default {
     noTrigger: "未设置触发",
     trigger: "{{source}}：{{types}}",
     failedToday_other: "今天失败 {{count}} 条",
+    blockedToday_other: "环境受阻 {{count}} 条",
+    blockedFootnote_other: "另有 {{count}} 条环境受阻",
     neverRan: "还没运行",
     runs24_other: "24 小时 {{count}} 次",
   },

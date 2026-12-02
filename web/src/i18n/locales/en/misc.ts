@@ -99,12 +99,24 @@ export default {
     searchPlaceholder: "Search signal content, source or outcome",
     group: {
       need: "Need you",
-      failed: "Failed",
+      failed: "System errors",
+      blocked: "Blocked by environment",
       item: "Became items",
       digest: "In digest",
-      ignored: "Ignored",
+      ignored_stale: "Skipped · target changed",
+      ignored_rule: "Skipped · by rule",
+      ignored: "Skipped",
       recorded: "Recorded only",
       pending: "Processing",
+    },
+    skipReason: {
+      target_stale: "Target changed",
+      rule_skipped: "Skipped by rule",
+    },
+    repair: {
+      devices: "Open Devices to fix",
+      connections: "Check connection",
+      models: "Check model settings",
     },
     empty: {
       noMatch: "No matching signals",

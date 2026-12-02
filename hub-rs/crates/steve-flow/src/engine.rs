@@ -31,7 +31,9 @@ use steve_store::{
 use crate::exec::{MAX_RETRIES, RETRY_AFTER_MS, RunExecutor, RunStatus};
 use crate::graph::{Graph, OnFail};
 use crate::nodes::approve::SUBJECT as STEP_SUBJECT;
-use crate::nodes::{DRY_EFFECT, NodeOutcome, RunCx, WaitSpec, flow::MAX_DEPTH, skipped, wait};
+use crate::nodes::{
+    BlockedOutcome, DRY_EFFECT, NodeOutcome, RunCx, WaitSpec, flow::MAX_DEPTH, skipped, wait,
+};
 use crate::runs::{NewRun, NewStep, RunRow};
 use crate::{FlowCx, FlowError, FlowResult, flows, signals};
 
@@ -345,6 +347,7 @@ enum Step {
         status: &'static str,
     },
     Wait(Box<WaitSpec>),
+    Blocked(Box<BlockedOutcome>),
     Retry(String),
     Fail(String),
     /// You did not approve the effect: the run ends here.
@@ -373,6 +376,7 @@ fn step_of(g: &Graph, node: &crate::graph::Node, o: NodeOutcome) -> Step {
             }
         }
         NodeOutcome::Wait(w) => Step::Wait(w),
+        NodeOutcome::Blocked(b) => Step::Blocked(b),
         NodeOutcome::Retry(e) => Step::Retry(e),
         NodeOutcome::Fail(e) => match node.on_fail() {
             OnFail::Stop => Step::Fail(e),
