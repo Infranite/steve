@@ -227,6 +227,12 @@ pub struct World {
     pub issue_timelines: HashMap<(String, u64), Vec<Value>>,
     pub comments: Vec<Comment>,
     pub check_runs: Vec<CheckRun>,
+    pub check_annotations: HashMap<u64, Vec<Value>>,
+    pub check_steps: HashMap<u64, Vec<String>>,
+    pub run_statuses: HashMap<u64, String>,
+    pub run_conclusions: HashMap<u64, String>,
+    pub run_attempts: HashMap<u64, u64>,
+    pub branch_rules: HashMap<(String, String), Vec<String>>,
     pub statuses: Vec<CommitStatus>,
     pub jobs: HashMap<u64, Job>,
     /// Workflow run id → how many times failed jobs were re-run.
@@ -263,6 +269,12 @@ impl World {
             issue_timelines: HashMap::new(),
             comments: Vec::new(),
             check_runs: Vec::new(),
+            check_annotations: HashMap::new(),
+            check_steps: HashMap::new(),
+            run_statuses: HashMap::new(),
+            run_conclusions: HashMap::new(),
+            run_attempts: HashMap::new(),
+            branch_rules: HashMap::new(),
             statuses: Vec::new(),
             jobs: HashMap::new(),
             reruns: HashMap::new(),
@@ -619,7 +631,24 @@ impl World {
             "completed_at": c.completed.map(iso),
             "name": c.name,
             "check_run_url": self.api(&format!("/repos/{}/check-runs/{}", c.repo, c.id)),
-            "steps": [],
+            "steps": self
+                .check_steps
+                .get(&c.id)
+                .map(|steps| {
+                    steps
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, name)| {
+                            json!({
+                                "name": name,
+                                "number": idx + 1,
+                                "status": "completed",
+                                "conclusion": c.conclusion,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
             "labels": ["ubuntu-latest"],
         })
     }

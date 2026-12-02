@@ -572,6 +572,143 @@ pub enum DecisionPrompt {
     WorkflowSingleSessionOverride,
 }
 
+impl DecisionPrompt {
+    /// Canonical deduplication key for a CI failure proposal: `(repo, PR/branch, head_sha)`.
+    pub fn ci_failure_dedupe_key(&self) -> Option<String> {
+        let Self::CiFailureProposal {
+            repo,
+            target,
+            head_sha,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let repo_norm = repo.trim().to_ascii_lowercase();
+        let sha_norm = head_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "no_sha".to_owned());
+        let key = match target {
+            CiFailureTarget::PullRequest { number, .. } => {
+                format!("ci_failure:{repo_norm}:pr:{number}:{sha_norm}")
+            }
+            CiFailureTarget::Branch { name } => {
+                format!("ci_failure:{repo_norm}:branch:{}:{sha_norm}", name.trim())
+            }
+        };
+        Some(key)
+    }
+
+    /// Deterministically merges a later CI failure update for the same `(repo, target, head_sha)`
+    /// into `self`, returning `None` if either prompt is not a `CiFailureProposal` or keys differ.
+    pub fn merge_ci_failure(&self, incoming: &Self) -> Option<Self> {
+        let key = self.ci_failure_dedupe_key()?;
+        if incoming.ci_failure_dedupe_key().as_deref() != Some(key.as_str()) {
+            return None;
+        }
+        let (
+            Self::CiFailureProposal {
+                repo,
+                target,
+                head_sha,
+                url,
+                failed,
+                category,
+                suggested_action,
+                configured_goal,
+            },
+            Self::CiFailureProposal {
+                target: inc_target,
+                url: inc_url,
+                failed: inc_failed,
+                category: inc_category,
+                suggested_action: inc_action,
+                configured_goal: inc_configured_goal,
+                ..
+            },
+        ) = (self, incoming)
+        else {
+            return None;
+        };
+        let merged_target = match (target, inc_target) {
+            (
+                CiFailureTarget::PullRequest {
+                    number,
+                    title,
+                    branch,
+                },
+                CiFailureTarget::PullRequest {
+                    title: inc_title,
+                    branch: inc_branch,
+                    ..
+                },
+            ) => CiFailureTarget::PullRequest {
+                number: *number,
+                title: inc_title.clone().or_else(|| title.clone()),
+                branch: inc_branch.clone().or_else(|| branch.clone()),
+            },
+            (CiFailureTarget::Branch { name }, _) => CiFailureTarget::Branch { name: name.clone() },
+            _ => target.clone(),
+        };
+        let mut merged_failed = failed.clone();
+        for check in inc_failed {
+            let trimmed = check.name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(existing) = merged_failed
+                .iter_mut()
+                .find(|c| c.name.trim().eq_ignore_ascii_case(trimmed))
+            {
+                if check.conclusion.is_some() {
+                    existing.conclusion = check.conclusion.clone();
+                }
+                if check.url.is_some() {
+                    existing.url = check.url.clone();
+                }
+            } else {
+                merged_failed.push(check.clone());
+            }
+        }
+        let cat_rank = |c: CiFailureCategory| match c {
+            CiFailureCategory::Infrastructure => 0u8,
+            CiFailureCategory::Timeout => 1,
+            CiFailureCategory::Unknown => 2,
+            CiFailureCategory::CodeFailure => 3,
+        };
+        let act_rank = |a: CiSuggestedAction| match a {
+            CiSuggestedAction::RerunFailedJobs => 0u8,
+            CiSuggestedAction::Investigate => 1,
+            CiSuggestedAction::FixCode => 2,
+        };
+        let merged_category = if cat_rank(*inc_category) >= cat_rank(*category) {
+            *inc_category
+        } else {
+            *category
+        };
+        let merged_action = if act_rank(*inc_action) >= act_rank(*suggested_action) {
+            *inc_action
+        } else {
+            *suggested_action
+        };
+        Some(Self::CiFailureProposal {
+            repo: repo.clone(),
+            target: merged_target,
+            head_sha: head_sha.clone(),
+            url: inc_url.clone().or_else(|| url.clone()),
+            failed: merged_failed,
+            category: merged_category,
+            suggested_action: merged_action,
+            configured_goal: inc_configured_goal
+                .clone()
+                .or_else(|| configured_goal.clone()),
+        })
+    }
+}
+
 /// The current state of a decision. An answer receipt survives reopening.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize, strum::EnumString)]
 #[serde(rename_all = "snake_case")]

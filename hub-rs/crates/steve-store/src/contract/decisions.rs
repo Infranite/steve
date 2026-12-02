@@ -392,6 +392,33 @@ impl DecisionRows<'_, W<'_>> {
         Ok(updated != 0)
     }
 
+    /// Updates the structured prompt template, draft, and options of an open decision in place,
+    /// incrementing its revision so live clients observe the merged card update.
+    pub fn update_template_and_draft(
+        &mut self,
+        id: &str,
+        template: &steve_types::DecisionPrompt,
+        draft: &str,
+        options: &[String],
+    ) -> Result<bool> {
+        let updated = self.0.exec(
+            Query::update()
+                .table("decisions")
+                .value("question", "")
+                .value("question_template", serde_json::to_string(template)?)
+                .value("draft", draft)
+                .value("options", serde_json::to_string(options)?)
+                .value("revision", Expr::col("revision").add(1_i64))
+                .and_where(Expr::col("id").eq(id))
+                .and_where(Expr::col("status").eq("open")),
+        )?;
+        if updated != 0 {
+            let d = crate::repo::must(self.get(id)?)?;
+            emit(self.0, &d);
+        }
+        Ok(updated != 0)
+    }
+
     /// Writes the card shown to the user in the same transaction as the checked draft.
     pub fn edit_card(
         &mut self,
@@ -863,6 +890,45 @@ pub fn open_item_decisions(c: &mut impl Read, item: &str) -> Result<Vec<Decision
             .and_where(Expr::col("status").eq("open")),
         decode,
     )
+}
+
+/// Lists all open `propose` decisions with a structured `question_template` for `(ws, subject_type)`,
+/// followed by up to `settled_limit` most recent non-open ones, for CI failure proposal deduplication.
+pub fn recent_templated_proposals(
+    c: &mut impl Read,
+    ws: &str,
+    subject_type: &str,
+    settled_limit: u64,
+) -> Result<Vec<Decision>> {
+    let mut rows = c.all(
+        Query::select()
+            .columns(COLUMNS)
+            .from("decisions")
+            .and_where(Expr::col("workspace_id").eq(ws))
+            .and_where(Expr::col("kind").eq("propose"))
+            .and_where(Expr::col("subject_type").eq(subject_type))
+            .and_where(Expr::col("status").eq("open"))
+            .and_where(Expr::col("question_template").is_not_null())
+            .order_by("created", Order::Desc),
+        decode,
+    )?;
+    if settled_limit > 0 {
+        let settled = c.all(
+            Query::select()
+                .columns(COLUMNS)
+                .from("decisions")
+                .and_where(Expr::col("workspace_id").eq(ws))
+                .and_where(Expr::col("kind").eq("propose"))
+                .and_where(Expr::col("subject_type").eq(subject_type))
+                .and_where(Expr::col("status").ne("open"))
+                .and_where(Expr::col("question_template").is_not_null())
+                .order_by("created", Order::Desc)
+                .limit(settled_limit),
+            decode,
+        )?;
+        rows.extend(settled);
+    }
+    Ok(rows)
 }
 
 /// Settles the item's open decisions as `expired` with `result`, inside the caller's transaction

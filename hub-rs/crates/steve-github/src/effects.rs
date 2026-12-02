@@ -36,6 +36,7 @@ pub const OPEN: &str = "open";
 pub const OPEN_ISSUE: &str = "open_issue";
 pub const MERGE: &str = "merge";
 pub const COMMENT: &str = "comment";
+pub const RERUN: &str = "rerun";
 
 /// Fallback ceiling for the due loop (re-exported for callers inspecting the loop bound).
 pub const EVERY: Duration = steve_runtime::due::FALLBACK;
@@ -227,6 +228,7 @@ impl GitHub {
                     OPEN_ISSUE => self.open_issue(&d, e, reconcile).await,
                     MERGE => self.merge_pr(&d, reconcile).await,
                     COMMENT => self.comment_answered(&d, reconcile).await,
+                    RERUN => self.rerun_failed_jobs(&d, e, reconcile).await,
                     k => Ran::Failed(format!("不认识的 GitHub 动作 {k}")),
                 }
             }
@@ -292,6 +294,7 @@ impl GitHub {
             OPEN => "开 PR",
             OPEN_ISSUE => "开 Issue",
             MERGE => "合并 PR",
+            RERUN => "重跑失败的 CI 任务",
             _ => "发评论",
         };
         let text = if last {

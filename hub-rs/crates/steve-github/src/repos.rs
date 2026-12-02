@@ -58,6 +58,9 @@ pub struct Settings {
     /// `all|unlinked|external`.
     pub pr_review_scope: String,
     pub issue_triage: bool,
+    /// Optional owner-declared required/gate check names (unioned with GitHub branch rulesets /
+    /// branch protection when filtering CI failure proposals).
+    pub required_checks: Vec<String>,
 }
 
 const ENUMS: [(&str, &[&str]); 3] = [
@@ -66,6 +69,26 @@ const ENUMS: [(&str, &[&str]); 3] = [
     ("pr_review_scope", &["all", "unlinked", "external"]),
 ];
 const BOOLS: [&str; 3] = ["delete_branch", "pr_review", "issue_triage"];
+const REQUIRED_CHECKS_KEY: &str = "required_checks";
+
+fn parse_required_checks(v: &Value) -> Option<Vec<String>> {
+    let arr = v.as_array()?;
+    if arr.len() > crate::ci_triage::REQUIRED_CHECKS_MAX_COUNT {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let name = item.as_str()?.trim();
+        if name.is_empty() || name.chars().count() > crate::ci_triage::REQUIRED_CHECK_NAME_MAX_CHARS
+        {
+            return None;
+        }
+        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(name)) {
+            out.push(name.to_owned());
+        }
+    }
+    Some(out)
+}
 
 impl Settings {
     /// From `gh_repos.settings`; missing or odd values take the default.
@@ -88,6 +111,7 @@ impl Settings {
             pr_review: v["pr_review"].as_bool().unwrap_or(false),
             pr_review_scope: e("pr_review_scope", "all"),
             issue_triage: v["issue_triage"].as_bool().unwrap_or(false),
+            required_checks: parse_required_checks(&v[REQUIRED_CHECKS_KEY]).unwrap_or_default(),
         }
     }
 
@@ -97,6 +121,7 @@ impl Settings {
             "ci_fail": self.ci_fail,
             "pr_review": self.pr_review, "pr_review_scope": self.pr_review_scope,
             "issue_triage": self.issue_triage,
+            "required_checks": self.required_checks,
         })
     }
 
@@ -105,6 +130,14 @@ impl Settings {
         let mut bad = Vec::new();
         let mut out = Self::of(current).to_json();
         for (k, v) in patch {
+            if k == REQUIRED_CHECKS_KEY {
+                if let Some(list) = parse_required_checks(v) {
+                    out[k] = json!(list);
+                } else {
+                    bad.push(format!("settings.{k}"));
+                }
+                continue;
+            }
             let ok = match ENUMS.iter().find(|(n, _)| n == k) {
                 Some((_, allowed)) => v.as_str().is_some_and(|s| allowed.contains(&s)),
                 None => BOOLS.contains(&k.as_str()) && v.is_boolean(),

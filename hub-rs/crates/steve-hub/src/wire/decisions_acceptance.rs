@@ -998,6 +998,76 @@ async fn every_registered_decision_subject_has_success_and_refusal_contract() {
         assert_success_replay_and_conflict(&h.w, store, &owner, &d.id, "no", "yes", "gh_comment");
     }
 
+    // 8b. gh_ci_rerun (module)
+    {
+        covered_modules.insert("gh_ci_rerun".into());
+        let d_missing = open_with_dedupe(
+            store,
+            NewDecision {
+                workspace_id: ws.into(),
+                kind: "propose".into(),
+                subject_type: "gh_ci_rerun".into(),
+                subject_id: "ci_failure:acme/widget:branch:main:missing".into(),
+                question: String::new(),
+                question_template: Some(steve_types::DecisionPrompt::CiFailureProposal {
+                    repo: "acme/widget".into(),
+                    target: steve_types::CiFailureTarget::Branch {
+                        name: "main".into(),
+                    },
+                    head_sha: Some("deadbeef".into()),
+                    url: None,
+                    failed: vec![steve_types::CiFailedCheck {
+                        name: "build".into(),
+                        conclusion: Some("failure".into()),
+                        url: None,
+                    }],
+                    category: steve_types::CiFailureCategory::Infrastructure,
+                    suggested_action: steve_types::CiSuggestedAction::RerunFailedJobs,
+                    configured_goal: None,
+                }),
+                draft: Some(json!({"repo_id": "ghr_missing", "run_ids": [101]}).to_string()),
+                options: Some(vec!["yes".into(), "no".into()]),
+                requested_by: "steve".into(),
+                source: Some(DecisionSource::Revision {
+                    revision: "accept:gh_ci_rerun:missing".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        // Non-owner cannot approve re-running failed CI jobs.
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &member,
+            &d_missing.id,
+            d_missing.revision,
+            "yes",
+            "",
+            "gh_ci_rerun non-owner",
+        );
+        // Missing repository refuses cleanly without settling.
+        assert_refused_cleanly(
+            &h.w,
+            store,
+            &owner,
+            &d_missing.id,
+            d_missing.revision,
+            "yes",
+            "",
+            "gh_ci_rerun missing repo",
+        );
+        // Owner declining settles cleanly and replays idempotently.
+        assert_success_replay_and_conflict(
+            &h.w,
+            store,
+            &owner,
+            &d_missing.id,
+            "no",
+            "yes",
+            "gh_ci_rerun",
+        );
+    }
+
     // 9. mem (module)
     {
         covered_modules.insert("mem".into());

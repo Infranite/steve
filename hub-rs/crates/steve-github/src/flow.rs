@@ -57,6 +57,9 @@ impl EventSink for FlowSink {
             signature_org: None,
         });
         raw.payload = ev.payload;
+        raw.record_only = ev
+            .record_only
+            .then(|| steve_flow::ingest::LABEL_RECORD.to_owned());
         self.0
             .ingest(ws, Some(connection_id), raw)
             .await
